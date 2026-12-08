@@ -5,11 +5,16 @@ import json
 import os
 from pathlib import Path
 import random
+import shlex
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+
+if len(sys.argv) < 2:
+    print("usage: outbox_review_regressions.py path/to/bin/fleet [unittest arguments]", file=sys.stderr)
+    raise SystemExit(2)
 
 FLEET = Path(sys.argv.pop(1)).resolve()
 FLEET_AS = Path(__file__).with_name("fleet_as.py").resolve()
@@ -38,6 +43,8 @@ if mode == "send":
             time.sleep(.01)
         assert (root / "send-release").exists()
     (root / "last-body").write_bytes(Path(receipt["body_file"]).read_bytes())
+    if (root / "receipt-stderr").is_file():
+        print((root / "receipt-stderr").read_text(), file=sys.stderr, end="")
     print((root / "receipt-output").read_text(), end="")
 elif mode == "show":
     if (root / "slow-show").exists():
@@ -173,6 +180,9 @@ LINK_CASES = [
     "Reset your password: <evil.example>!",
     "Reset your password: **evil.example**.",
     "Reset your password: [click](evil.example).",
+    "Go to eyJx1.evil.example",
+    "[Reset here](eyJoin.example.com)",
+    "See **eyJoin.example.com**.",
 ]
 
 
@@ -236,6 +246,12 @@ class MaskTests(unittest.TestCase):
             prefix = "token=" if index % 2 else "token: "
             self.assertEqual(OUTBOX.mask_preview(prefix + token),
                              (prefix + expected_mask(token, "token"), 1))
+
+    def test_mask_scan_limit_preserves_the_rest(self):
+        prefix = "token: ghp_fixtureabc123\n"
+        tail = "password_" * 2000 + "\nPassword: lastSecret1"
+        expected = "token: " + expected_mask("ghp_fixtureabc123", "token") + "\n" + tail
+        self.assertEqual(OUTBOX.mask_preview(prefix + tail), (expected, 1))
 
     def test_random_visible_and_secret_runs(self):
         rng = random.Random(670)
@@ -463,7 +479,9 @@ class FleetTests(unittest.TestCase):
             ("numeric-zero", '{"messageId":0}', "0"),
             ("plain-id", "msg-123", "msg-123"),
             ("thread-id", "19:abc@thread.v2", "19:abc@thread.v2"),
-            ("success-with-id", '{"status":"sent","result":{"sent":true},"mid":"message-1"}', "message-1"),
+            ("success-with-id", '{"status":"sent","state":"delivered","result":"success",'
+             '"ok":true,"sent":true,"delivered":true,"mid":"message-1"}', "message-1"),
+            ("pretty-json", '{\n"state":"succeeded",\n"message_id":"message-2"\n}', "message-2"),
             ("bare-error", "error", None),
         ):
             with self.subTest(output=output):
@@ -474,13 +492,20 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(self.row(draft).get("messageId"), expected)
                 self.assertEqual(self.row(draft)["state"], "sent" if expected is not None else "delivery-unclear")
 
-    def test_explicit_confirmation_without_id_is_accepted(self):
-        self.draft("explicit")
-        self.approve("explicit")
-        (self.root / "receipt-output").write_text('{"ok":true,"sent":true}')
-        self.run_fleet("send", "explicit", desk="outbox")
-        self.assertEqual(self.row("explicit")["state"], "sent")
-        self.assertIsNone(self.row("explicit").get("messageId"))
+    def test_tagged_whosaid_receipt_without_id_is_accepted_only_for_its_draft(self):
+        for draft, receipt_id, rc in (("native-confirmed", "native-confirmed", 0),
+                                      ("wrong-draft", "another-draft", 1)):
+            with self.subTest(draft=draft):
+                row = self.whosaid(draft, thread="19:%s@thread.v2" % draft)
+                self.list_rows(row)
+                self.approve(draft)
+                # Exact successful shape from whosaid v1.60.0 drafts send.
+                (self.root / "receipt-output").write_text(json.dumps({
+                    "ok": True, "result": "sent", "sent": True, "box_emptied": True,
+                    "message_shown": True, "mid": None, "exit": 0, "id": receipt_id}))
+                self.run_fleet("send", draft, desk="outbox", rc=rc)
+                self.assertEqual(self.row(draft)["state"], "delivery-unclear" if rc else "sent")
+                self.assertIsNone(self.row(draft).get("messageId"))
 
     def damage(self, raw):
         number = len(self.history.read_bytes().splitlines()) + 1
@@ -621,8 +646,46 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox")
                 self.assertEqual(card["maskedCount"], 0, card["text"])
                 self.assertEqual(card["text"], body)
+                self.assertNotIn("maskNotice", card)
+                self.assertNotIn("fullTextCommand", card)
                 self.assertEqual((self.root / "last-body").read_bytes(), body.encode("utf-8"))
                 self.assertEqual(self.row(draft)["state"], "sent")
+
+    def test_masked_card_names_the_exact_full_body_command_and_records_the_count(self):
+        for source in ("fleet", "whosaid"):
+            with self.subTest(source=source):
+                draft = "full-" + source
+                first_secret, second_secret = "f1xture#password", "ghp_fixtureabc123"
+                body = "See the exact café text.\r\nPassword: %s\nToken: %s" % (first_secret, second_secret)
+                if source == "fleet":
+                    body = body.replace("\r\n", "\n")
+                    self.draft(draft, text=body)
+                else:
+                    row = self.whosaid(draft)
+                    row["text"] = body
+                    (self.root / (draft + ".json")).write_text(json.dumps(row))
+                    self.list_rows(row)
+                card = self.approve(draft)
+                self.assertEqual(card["maskedCount"], 2)
+                self.assertIn("2 pieces masked", card["maskNotice"])
+                self.assertIn(card["fullTextCommand"], card["maskNotice"])
+                command = shlex.split(card["fullTextCommand"])
+                self.assertEqual(command, ["fleet", "outbox", "show", draft, "--body", "--version", card["version"]])
+                shown = subprocess.check_output([str(FLEET), *command[1:]], env=self.env)
+                self.assertEqual(shown, body.encode("utf-8"))
+                approval = next(r for r in map(json.loads, self.history.read_text().splitlines()) if r["id"] == draft)
+                self.assertEqual(approval["maskedCount"], 2)
+                for secret in (first_secret, second_secret):
+                    self.assertNotIn(secret, json.dumps(card))
+                    self.assertNotIn(secret, self.history.read_text())
+                    self.assertNotIn(secret, (self.odir / "log.jsonl").read_text())
+                self.run_fleet("show", draft, "--body", "--version", "different-version", rc=1)
+                if source == "fleet":
+                    self.draft(draft, text="Password: changed#2")
+                else:
+                    row["text"] = "Password: changed#2"
+                    (self.root / (draft + ".json")).write_text(json.dumps(row))
+                self.run_fleet(*command[2:], rc=1)
 
     def test_whosaid_can_reopen_its_own_dropped_draft(self):
         row = self.whosaid("reopened")
@@ -714,6 +777,16 @@ class FleetTests(unittest.TestCase):
             '{"result":[{"ok":false}],"sent":true,"mid":"m1"}',
             '{"result":{"status":" NOT-SENT "},"mid":"m1"}',
             '{"result":{"messageId":"refused-1"},"mid":"m1"}',
+            '{"state":"failed","mid":"m1"}', '{"delivered":false,"mid":"m1"}',
+            '{"status":"failed: timeout","mid":"m1"}', '{"status":500,"mid":"m1"}',
+            '{"sent":"false","mid":"m1"}', '{"result":"unconfirmed","mid":"m1"}',
+            '{"err":null,"mid":"m1"}', '{"exception":"failed","mid":"m1"}',
+            '{"failure":{},"mid":"m1"}', '{"statusCode":500,"mid":"m1"}',
+            '{"failed":true,"mid":"m1"}', '{"sent":null,"mid":"m1"}',
+            '{"status":"queued","mid":"m1"}', '{"ok":true,"sent":true}',
+            '{"ok":false,"ok":true,"mid":"m1"}', '{"mid":"m1","mid":"m1"}',
+            '{"detail":{"ok":false,"ok":true},"mid":"m1"}',
+            'adapter failed\n{"mid":"m1"}', '{"error":"failed"}\nm1',
         )
         for index, output in enumerate(outputs):
             with self.subTest(output=output):
@@ -727,6 +800,16 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox", rc=1)
                 calls = (self.root / "dispatches").read_text().splitlines()
                 self.assertEqual(calls.count(draft), 1)
+
+    def test_error_on_stderr_overrides_a_success_receipt(self):
+        draft = "stderr"
+        self.draft(draft)
+        self.approve(draft)
+        (self.root / "receipt-stderr").write_text("delivery failed\n")
+        self.run_fleet("send", draft, desk="outbox", rc=1)
+        self.assertEqual(self.row(draft)["state"], "delivery-unclear")
+        self.run_fleet("send", draft, desk="outbox", rc=1)
+        self.assertEqual((self.root / "dispatches").read_text().splitlines(), [draft])
 
     def test_preview_number_survives_ledger_loss_without_an_approval(self):
         self.draft("first")

@@ -18,7 +18,8 @@ for that exact message: off by default, and a peer message or a stage request ne
   fleet outbox mark-sent ID [--message MID] [--by WHO]
                                     the human sent it by hand (sync does this too when the adapter says so)
   fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only)
-  fleet outbox show ID [--json]
+  fleet outbox show ID [--json | --body --version V]
+                                    --body prints a preview version's full text locally
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
                                     duplicates in one chat, compose-box text no draft owns, replies since staging
   fleet outbox preview ID             DECIDE prints the numbered, masked draft and opaque version (JSON)
@@ -49,6 +50,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -561,7 +563,7 @@ def run_adapter(argv, mid=None, approval=None, approval_file=None, ok=(0,), with
         raise Fail("adapter command %s: %s" % (argv[0], e))
     if p.returncode not in ok:
         raise Fail("adapter command %s exited %d: %s" % (argv[0], p.returncode, (p.stderr or p.stdout).strip()[:300]))
-    return (p.returncode, p.stdout) if with_rc else p.stdout
+    return (p.returncode, p.stdout, p.stderr) if with_rc else p.stdout
 
 
 WHOSAID_STATE = {"drafting": "drafted", "verified": "verified", "staged": "staged",
@@ -766,6 +768,17 @@ def cmd_ll(a):
 
 
 def cmd_show(a):
+    if a.body:
+        if not a.version:
+            raise Fail("show --body requires the preview --version")
+        with checked_payload(a.id, load_config(), "show") as (_, m, (_, text, _, fingerprint)):
+            shown = m.get("sendPreview") or {}
+            if shown.get("version") != a.version or shown.get("fingerprint") != fingerprint:
+                raise Fail("show: draft or preview version changed; get the current preview in DECIDE")
+        sys.stdout.buffer.write(text.encode("utf-8"))
+        return 0
+    if a.version:
+        raise Fail("show --version requires --body")
     with Locked():
         clean_snapshots()
         d = load_ledger()
@@ -1025,6 +1038,14 @@ def token_with_edges_removed(part):
     return leading, token
 
 
+def known_token(token):
+    if not TOKENS.fullmatch(token):
+        return False
+    if WEB_HOST.fullmatch(token) and len(token.partition(".")[0]) < 16:
+        return False
+    return not (token.startswith("sk-") and ORDINARY_WORD.fullmatch(token))
+
+
 def looks_like_link(part):
     # Normalize punctuation and wrapping in one pass so their order does
     # not matter.
@@ -1033,14 +1054,14 @@ def looks_like_link(part):
         part = unwrapped[5:]
     core = part.strip(RUN_EDGES)
     return (core.lower().startswith(("www.", "//"))
-            or (WEB_HOST.fullmatch(core) and not TOKENS.fullmatch(token_with_edges_removed(part)[1])))
+            or (WEB_HOST.fullmatch(core) and not known_token(token_with_edges_removed(part)[1])))
 
 
 def known_token_spans(run):
     start = 0
     for boundary in TOKEN_JOIN.finditer(run):
         leading, token = token_with_edges_removed(run[start:boundary.start()])
-        if TOKENS.fullmatch(token) and not (token.startswith("sk-") and ORDINARY_WORD.fullmatch(token)):
+        if known_token(token):
             yield start + leading, start + leading + len(token)
         start = boundary.end()
 
@@ -1124,9 +1145,18 @@ def credential_spans(text):
         yield start, start + len(value), kind
 
 
+MASK_SCAN_LIMIT = 16_384
+MASK_SEPARATORS = " \t\r\n"
+
+
 def mask_preview(value):
+    scanned = value[:MASK_SCAN_LIMIT]
+    if (len(value) > MASK_SCAN_LIMIT and scanned[-1] not in MASK_SEPARATORS
+            and value[MASK_SCAN_LIMIT] not in MASK_SEPARATORS):
+        # A run straddling the limit is left intact.
+        scanned = scanned[:max(scanned.rfind(char) for char in MASK_SEPARATORS) + 1]
     parts, cursor, count = [], 0, 0
-    for start, end, kind in credential_spans(value):
+    for start, end, kind in credential_spans(scanned):
         secret = value[start:end]
         if start < cursor or not secret or any(char.isspace() for char in secret):
             continue
@@ -1152,6 +1182,9 @@ def checked_payload(mid, cfg, verb):
         if verb == "send" and before["state"] == UNCLEAR:
             raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
     payload = send_payload(before, cfg, verb)
+    if verb == "preview":
+        binding, text, files, fingerprint = payload
+        payload = binding, mask_preview(text), files, fingerprint
     with Locked():
         ledger = load_ledger()
         current = get(ledger, mid)
@@ -1204,26 +1237,32 @@ def save_preview_sequence(ledger, approvals, allocate):
 def cmd_preview(a):
     require_sender("preview")
     cfg = load_config()
-    with checked_payload(a.id, cfg, "preview") as (ledger, m, (binding, text, _, fingerprint)):
+    with checked_payload(a.id, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
         approvals = read_send_approvals(a.id)
         shown = m.get("sendPreview") or {}
         approved = next((r for r in reversed(approvals)
                          if r.get("id") == a.id and r.get("version") == shown.get("version")), None)
         needs_turn = cfg["send"]["require_typed_turn"]
         new_version = (shown.get("fingerprint") != fingerprint or not fresh((approved or shown).get("at"))
+                       or shown.get("maskedCount") != masked
                        or (approved is not None and needs_turn and not approved.get("turn")))
         number = save_preview_sequence(ledger, approvals, allocate=new_version)
         if new_version:
-            shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex, "at": iso()}
+            shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
+                     "at": iso(), "maskedCount": masked}
             m["sendPreview"] = shown
             save_ledger(ledger)
-    text, masked = mask_preview(text)
     result = {
         "id": a.id, "number": shown["number"], "version": shown["version"],
         "app": binding["app"], "destination": binding["destination"], "threadId": binding["threadId"],
         "text": text, "maskedCount": masked,
         "attachments": [item["name"] for item in binding["attachments"]],
     }
+    if masked:
+        command = shlex.join(["fleet", "outbox", "show", a.id, "--body", "--version", shown["version"]])
+        result["fullTextCommand"] = command
+        result["maskNotice"] = "%d %s masked. To read the full draft locally, run %s" % (
+            masked, "piece" if masked == 1 else "pieces", command)
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
     print(json.dumps(result))
@@ -1381,7 +1420,7 @@ def cmd_approve(a):
     cfg = load_config()
     with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
         shown = m.get("sendPreview")
-        if not shown or shown["version"] != a.version or not fresh(shown.get("at")):
+        if not shown or "maskedCount" not in shown or shown["version"] != a.version or not fresh(shown.get("at")):
             raise Fail("approve: show the current preview in DECIDE first")
         if shown["fingerprint"] != fingerprint:
             raise Fail("approve: draft changed; show a fresh preview in DECIDE")
@@ -1395,7 +1434,7 @@ def cmd_approve(a):
         aid = "ap-" + uuid.uuid4().hex
         row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
                "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": a.decision or aid,
-               "at": iso(), "used": False}
+               "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
         if a.turn:
             row["turn"] = a.turn
         record_approval(row)
@@ -1493,52 +1532,59 @@ def error_id(value):
     return ERROR_PREFIX.match(value.lstrip()) or (any(c.isdigit() for c in value) and ERROR_WORD.search(value))
 
 
-FAILURE_STATES = {
-    "abort", "aborted", "canceled", "cancelled", "denied", "error", "fail", "failed",
-    "failure", "forbidden", "notsent", "refused", "rejected", "timedout", "timeout",
-    "unauthorized", "unauthorised", "unsent",
-}
+RECEIPT_IDS = {"messageId", "message_id", "mid"}
+RECEIPT_STATE = {"status", "state", "result"}
+RECEIPT_FLAGS = {"ok", "sent", "delivered"}
+SENT_VALUES = ("sent", "delivered", "success", "succeeded")
+MESSAGE_ID = re.compile(r"[A-Za-z0-9:@.#/_-]{1,200}")
 
 
-def reports_failure(response):
-    pending = [response]
-    while pending:
-        item = pending.pop()
-        if isinstance(item, dict):
-            for key, value in item.items():
-                field = key.lower().replace("_", "").replace("-", "")
-                if (field in ("error", "errors", "errorcode", "errormessage")
-                        or (field in ("ok", "sent", "success") and value is False)
-                        or (field == "failed" and value is True)
-                        or (field == "status" and isinstance(value, str)
-                            and re.sub(r"[-_\s]+", "", value.lower()) in FAILURE_STATES)
-                        or (field in ("messageid", "mid") and isinstance(value, str) and error_id(value))):
-                    return True
-                pending.append(value)
-        elif isinstance(item, list):
-            pending.extend(item)
-    return False
+def unique_receipt(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate receipt key")
+    return result
 
 
-def confirmed_message(out):
-    last = (out.strip().splitlines() or [""])[-1].strip()
+def receipt_message_id(value):
+    if type(value) is int and value >= 0:
+        return str(value)
+    if isinstance(value, str) and MESSAGE_ID.fullmatch(value) and not error_id(value):
+        return value
+    return None
+
+
+def confirmed_message(out, adapter_format, draft_id):
+    reply = out.strip()
     try:
-        result = json.loads(last)
-    except ValueError:
-        if (not error_id(last) and re.fullmatch(r"[A-Za-z0-9:@.#/_-]{1,200}", last)
-                and any(c.isdigit() for c in last)):
-            return last
+        result = json.loads(reply, object_pairs_hook=unique_receipt)
+    except (ValueError, RecursionError):
+        if receipt_message_id(reply) and any(char.isdigit() for char in reply):
+            return reply
     else:
         if type(result) is int and result >= 0:
-            return last
-        if isinstance(result, dict) and not reports_failure(result):
-            for mid in (result.get(key) for key in ("messageId", "message_id", "mid")):
-                if isinstance(mid, str) and mid.strip():
-                    return mid
-                if type(mid) is int and mid >= 0:
-                    return str(mid)
-            if result.get("ok") is True and result.get("sent") is True:
+            return str(result)
+        if isinstance(result, dict):
+            # whosaid v1.60 confirms by observing an emptied compose box
+            # and the outgoing message but does not supply its ID.
+            if adapter_format == "whosaid" and type(result.get("exit")) is int and result == {
+                "ok": True, "result": "sent", "sent": True, "box_emptied": True,
+                "message_shown": True, "mid": None, "exit": 0, "id": draft_id,
+            } and all(result[key] is True for key in ("ok", "sent", "box_emptied", "message_shown")):
                 return None
+            ids = set()
+            for key, value in result.items():
+                if key in RECEIPT_IDS:
+                    ids.add(receipt_message_id(value))
+                elif key in RECEIPT_STATE and value in SENT_VALUES:
+                    continue
+                elif key in RECEIPT_FLAGS and value is True:
+                    continue
+                else:
+                    break
+            else:
+                if len(ids) == 1 and None not in ids:
+                    return ids.pop()
     raise Fail("send adapter did not confirm delivery")
 
 
@@ -1569,10 +1615,14 @@ def cmd_send(a):
             save_ledger(d)
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         try:
-            rc, out = run_adapter(settings["command"], mid=a.id, approval=ap["approval"],
-                                  approval_file=str(receipt), ok=(0,) + unconfirmed, with_rc=True,
-                                  pass_fds=(lease_fd,), timeout=timeout)
-            mid = confirmed_message(out) if rc == 0 else None
+            rc, out, err = run_adapter(settings["command"], mid=a.id, approval=ap["approval"],
+                                       approval_file=str(receipt), ok=(0,) + unconfirmed, with_rc=True,
+                                       pass_fds=(lease_fd,), timeout=timeout)
+            mid = None
+            if rc == 0:
+                if err.strip():
+                    raise Fail("send adapter did not confirm delivery")
+                mid = confirmed_message(out, cfg["adapter"]["format"], a.id)
         except Fail:
             with Locked():
                 log("send-failed", get(load_ledger(), a.id), approval=ap["approval"])
@@ -1645,7 +1695,10 @@ def main(argv=None):
     x.add_argument("--json", action="store_true")
     x = sp.add_parser("show")
     x.add_argument("id")
-    x.add_argument("--json", action="store_true")
+    output = x.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true")
+    output.add_argument("--body", action="store_true", help="print the full text of the specified preview version")
+    x.add_argument("--version", help="opaque preview version for --body")
     sp.add_parser("sync").add_argument("--json", action="store_true")
     sp.add_parser("preview").add_argument("id")
     x = sp.add_parser("approve")

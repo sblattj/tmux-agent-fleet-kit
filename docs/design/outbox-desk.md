@@ -36,10 +36,11 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and displays a plain-text card showing the
    body, app, destination, thread if available, attachment names and any mentions. Each mask covers one
    whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
-   `maskedCount` gives the number of values replaced. Ordinary or ambiguous text stays visible, including links
-   (apart from recognizable URL credentials), email addresses, mentions, amounts, dates, times, letters-only
-   passwords and passphrases with spaces. Changed or expired previews get a new number. Reopening an unchanged current preview
-   keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
+   `maskedCount` gives the number of values replaced. When it is positive, DECIDE also shows `maskNotice`,
+   which includes the exact local command `fleet outbox show ID --body --version VERSION`. The command prints
+   the full draft only while that version matches the displayed payload. The approval journal records the mask
+   count. The masker leaves ambiguous text and the portion beyond its 16,384-character scan limit visible.
+   Changed or expired previews get a new number. Reopening an unchanged current preview keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
    approvals journal, so loss of the draft ledger cannot reuse a number.
 3. DECIDE records the exact local human command with
    `fleet outbox approve ID --version VERSION --words 'send NUMBER' --turn TURN_ID`. The turn reference points to a
@@ -58,10 +59,14 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_id`, `at`, `approval`,
 `number`, `version`, `app`, `destination`, `threadId`, `body_file`, optional whosaid `adapterHash` and
 `mentions`, and an `attachments` array with filenames, hashes and snapshot paths. The adapter must use this
-snapshot and finish processing it before returning. A confirmed send reports its message ID in its last stdout line
-as a string or integer under `messageId`, `message_id` or `mid`, or returns JSON with `ok: true` and `sent: true`.
-A plain numeric or structured message ID also works. Error indicators such as `ERR-500` and `timeout_30s` leave
-delivery unclear, as does any reply containing an error field.
+snapshot and finish processing it before returning. Confirmation requires exit 0 and a single receipt on
+stdout with no diagnostics on stderr. A JSON receipt includes the message ID in `messageId`, `message_id` or `mid`. It may include
+`status`, `state` or `result` with one of `sent`, `delivered`, `success` or `succeeded`, and
+`ok`, `sent` or `delivered` with JSON `true`. A standalone numeric or structured message ID also works.
+Unknown fields, duplicate keys, extra output and error-shaped IDs such as `ERR-500` leave delivery unclear.
+For whosaid v1.60.0, the native receipt also counts when it gives the matching draft ID, zero exit, and
+explicit confirmation that the compose box emptied and the sent message appeared. That receipt has a null
+message ID.
 
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
