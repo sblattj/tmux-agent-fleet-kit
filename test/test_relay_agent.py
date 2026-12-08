@@ -492,45 +492,44 @@ class TestRelayAgent(RelayAgentBase):
 
     def test_agent_backs_off_until_seen_ledger_can_be_read_and_written(self):
         self.assert_started(self.a, self.a.start())
-        self.assert_started(self.b, self.b.start())
         seen = os.path.join(self.b.state, "relay", "seen", "a.jsonl")
         os.makedirs(os.path.dirname(seen), exist_ok=True)
-
-        # Corrupt but valid JSON used to spin without recording anything.
-        with open(seen, "w") as f:
-            f.write("[1]\n")
+        with open(seen, "w"):
+            pass
+        with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as f:
+            f.write(
+                "import builtins, errno, os\n"
+                "real_open = builtins.open\n"
+                "def guarded(path, mode='r', *args, **kwargs):\n"
+                "    if path == %r:\n"
+                "        if 'r' in mode and os.path.exists(%r):\n"
+                "            raise OSError(errno.EIO, 'synthetic seen read failure')\n"
+                "        if 'a' in mode and os.path.exists(%r):\n"
+                "            raise PermissionError('synthetic seen write failure')\n"
+                "    return real_open(path, mode, *args, **kwargs)\n"
+                "builtins.open = guarded\n" % (seen, seen + ".unreadable", seen + ".unwritable")
+            )
+        self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
+        with open(seen + ".unreadable", "w"):
+            pass
+        self.assert_started(self.b, self.b.start())
         first = "wait for readable relay ledger"
         self.assertEqual(self.a.send("ROUTE", "ROUTE@b", first).returncode, 0)
         self.assertTrue(wait_for(lambda: self.b.status().startswith("stalled (1:"), 5), self.b.log())
         self.assertEqual(self.delivered(self.b, "ROUTE", first), [])
-        os.unlink(seen)
+        os.unlink(seen + ".unreadable")
         self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 1))
         self.assertEqual(len(self.delivered(self.b, "ROUTE", first)), 1)
         self.assertTrue(wait_for(lambda: self.b.status() == "ok"))
 
-        # The ledger is readable but remains unwritable until the access error clears.
-        with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as f:
-            f.write(
-                "import builtins, os\n"
-                "real_open = builtins.open\n"
-                "def guarded(path, mode='r', *args, **kwargs):\n"
-                "    if path == %r and 'a' in mode and os.path.exists(%r):\n"
-                "        raise PermissionError('synthetic seen failure')\n"
-                "    return real_open(path, mode, *args, **kwargs)\n"
-                "builtins.open = guarded\n" % (seen, seen + ".blocked")
-            )
-        self.b.stop()
-        self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20))
-        self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
-        self.assert_started(self.b, self.b.start())
-        with open(seen + ".blocked", "w"):
+        with open(seen + ".unwritable", "w"):
             pass
         second = "wait for writable relay ledger"
         self.assertEqual(self.a.send("ROUTE", "ROUTE@b", second).returncode, 0)
         self.assertTrue(wait_for(lambda: self.b.status().startswith("stalled (2:"), 8), self.b.log())
         self.assertEqual(self.delivered(self.b, "ROUTE", second), [])
         self.assertEqual(len(self.a.acks("ROUTE")), 1)
-        os.unlink(seen + ".blocked")
+        os.unlink(seen + ".unwritable")
         self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 2))
         self.assertEqual(len(self.delivered(self.b, "ROUTE", second)), 1)
         self.assertEqual(len(_lines(seen)), 2)

@@ -210,7 +210,10 @@ def open_item(recipient_private, recipient_name, roster, envelope, now=None):
         key, b64_decode(envelope.get("nonce"), 12), b64_decode(envelope.get("ct")),
         canonical_header(envelope),
     )
-    obj = json.loads(pt.decode("utf-8"))
+    try:
+        obj = json.loads(pt.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("Plaintext JSON nesting exceeds the decoder limit") from exc
     if not isinstance(obj, dict):
         raise ValueError("Invalid plaintext payload")
     return obj

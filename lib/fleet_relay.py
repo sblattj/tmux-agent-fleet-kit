@@ -20,6 +20,7 @@ env, in logs or in an inbox. Crypto: fleet_seal (X25519 + HKDF-SHA256 + ChaCha20
 import base64
 import errno
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -55,7 +56,7 @@ class RelayReceiveError(Exception):
 
 
 class LocalStateError(OSError):
-    """A local state read or decode failed. The incoming item may still be valid."""
+    """A local state operation failed. The incoming item may still be valid."""
 
 
 class DeliveryStorageError(Exception):
@@ -291,35 +292,38 @@ def _append_item(item):
     mesh._append_line(outbox_path(), json.dumps(item, sort_keys=True))
 
 
+def _valid_outbox_item(item):
+    return (isinstance(item.get("id"), str) and fleet_seal.MESSAGE_ID.fullmatch(item["id"])
+            and isinstance(item.get("to"), str) and FLEET_NAME.fullmatch(item["to"])
+            and isinstance(item.get("kind"), str) and (item["kind"] != "msg" or _valid_msg(item)))
+
+
 def read_items(offset=0):
-    """Outbox items from byte offset on: [(end_offset, item)]. A torn last line (no newline yet) is left for later."""
+    """Outbox items from byte offset on. Leave an unterminated row out of the send batch."""
+    path = outbox_path()
     try:
-        with open(outbox_path(), "rb") as f:
+        with open(path, "rb") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH)
             f.seek(offset)
             data = f.read()
     except FileNotFoundError:
         return []
     out, pos = [], offset
-    for raw in data.split(b"\n")[:-1]:
-        pos += len(raw) + 1
-        try:
-            item = json.loads(raw.decode("utf-8"))
-            if not isinstance(item, dict):
-                raise ValueError("expected object in outbox")
-        except (ValueError, RecursionError):
-            mesh.log("relay: skipped an unreadable outbox line ending at byte %d" % pos)
-            continue
-        out.append((pos, item))
+    lines = data.split(b"\n")
+    for raw in lines[:-1]:
+        start, pos = pos, pos + len(raw) + 1
+        if raw.strip():
+            item = _state_row(path, raw, _valid_outbox_item, location=" at byte %d" % start)
+            if item is not None:
+                out.append((pos, item))
+    if lines[-1]:
+        _state_row(path, lines[-1], _valid_outbox_item, location=" at byte %d" % pos)
     return out
 
 
 def _next_seq(fleet):
     path = relay_dir("seq", fleet)
-    try:
-        with open(path) as f:
-            n = int(f.read().strip() or 0)
-    except (FileNotFoundError, ValueError):
-        n = 0
+    n = _read_int(path, 0)
     mesh._atomic_write(path, "%d\n" % (n + 1))
     return n + 1
 
@@ -378,43 +382,66 @@ def _ack(cfg, fleet, of, status, detail, to_lane=None):
                   "ts": int(time.time())})
 
 
-def state_rows(path, *, ignore_bad_rows=False):
-    """Read an object ledger. Only a duplicate lookup may ignore damaged rows."""
+def preserve_damage(path, raw, location=""):
+    """Copy damaged bytes to a private store once, without changing ledger offsets."""
+    relative = os.path.relpath(path, mesh.state_dir())
+    digest = hashlib.sha256(os.fsencode(relative) + b"\0" + raw).hexdigest()
+    archive = relay_dir("damaged", digest)
     try:
-        lines = mesh._read_lines(path, errors="surrogateescape") if ignore_bad_rows else mesh._read_lines(path)
-        for line in lines:
+        with _Lock("damaged-state"):
             try:
-                if re.search(r"[\udc80-\udcff]", line):
-                    raise ValueError("invalid UTF-8 in ledger row")
-                row = json.loads(line)
-                if not isinstance(row, dict):
-                    raise ValueError("expected object in ledger")
-            except (ValueError, RecursionError):
-                if ignore_bad_rows:
-                    continue
-                raise
-            yield row
-    except (OSError, ValueError, RecursionError) as exc:
-        raise LocalStateError("could not read ledger %s" % os.path.basename(path)) from exc
+                os.stat(archive)
+            except FileNotFoundError:
+                _files()._write_bytes(archive, raw)
+                mesh.log("relay: preserved damaged relay state %s%s as damaged/%s" % (relative, location, digest))
+    except OSError as exc:
+        raise LocalStateError("could not preserve damaged relay state %s" % relative) from exc
+
+
+def _state_row(path, raw, valid=None, *, location=""):
+    try:
+        row = json.loads(raw.decode("utf-8"))
+        if not isinstance(row, dict) or (valid is not None and not valid(row)):
+            raise ValueError("invalid ledger row")
+    except (ValueError, RecursionError):
+        preserve_damage(path, raw, location)
+        return None
+    return row
+
+
+def state_rows(path, valid=None):
+    """Skip preserved bad rows. A read error still leaves the item pending."""
+    try:
+        for line in mesh._read_lines(path, errors="surrogateescape"):
+            row = _state_row(path, line.encode("utf-8", errors="surrogateescape"), valid)
+            if row is not None:
+                yield row
+    except OSError as exc:
+        raise LocalStateError("could not read or preserve ledger %s" % os.path.basename(path)) from exc
 
 
 def _seen(fleet):
     path = relay_dir("seen", "%s.jsonl" % fleet)
-    records = {}
-    for row in state_rows(path):
-        if (not isinstance(row.get("id"), str) or type(row.get("seq")) is not int
-                or row.get("status") not in STATUSES or not isinstance(row.get("detail"), str)):
-            raise LocalStateError("invalid row in seen ledger")
-        records[row["id"]] = row
-    return records
+
+    def valid(row):
+        return (isinstance(row.get("id"), str) and type(row.get("seq")) is int
+                and row.get("status") in STATUSES and isinstance(row.get("detail"), str))
+
+    return {row["id"]: row for row in state_rows(path, valid)}
 
 
 def _read_int(path, default):
     try:
-        with open(path) as f:
-            return int(f.read().strip())
-    except (FileNotFoundError, ValueError):
+        with open(path, "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
         return default
+    if raw.strip():
+        try:
+            return int(raw)
+        except ValueError:
+            preserve_damage(path, raw)
+    return default
 
 
 def _held_dir(fleet):
@@ -663,8 +690,18 @@ def _drain(cfg, fleet):
             mesh._atomic_write(relay_dir("next", fleet), "%d\n" % low)
             nxt = low
         path = held[nxt]
-        with open(path) as f:
-            rec = json.load(f)
+        with open(path, "rb") as f:
+            raw = f.read()
+
+        def valid(record):
+            inner = record.get("inner")
+            return (isinstance(record.get("id"), str) and isinstance(inner, dict)
+                    and _valid_msg(inner) and inner["seq"] == nxt)
+
+        rec = _state_row(path, raw, valid)
+        if rec is None:
+            os.unlink(path)
+            continue
         seen = _seen(fleet).get(rec["id"])
         if seen:
             _ack(cfg, fleet, rec["id"], seen["status"], seen.get("detail"), rec["inner"]["from_lane"])
@@ -706,9 +743,7 @@ def _on_ack(cfg, fleet, inner):
     key = "%s %s" % (of, status)
     acked = relay_dir("acked.jsonl")
     with _Lock("acked"):
-        for row in state_rows(acked):
-            if not isinstance(row.get("key"), str):
-                raise LocalStateError("invalid row in receipt ledger")
+        for row in state_rows(acked, lambda record: isinstance(record.get("key"), str)):
             if row["key"] == key:
                 return "dup", "ack already recorded"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
@@ -717,7 +752,7 @@ def _on_ack(cfg, fleet, inner):
         rec = {"id": "relay-ack-%s-%s" % (of, status), "at": mesh.now(), "from": "RELAY", "to": frm_lane,
                "text": text}
         path = mesh._inbox_path(frm_lane)
-        if not any(row.get("id") == rec["id"] for row in state_rows(path, ignore_bad_rows=True)):
+        if not any(row.get("id") == rec["id"] for row in state_rows(path)):
             mesh._append_line(path, json.dumps(rec))  # an ack never wakes or reopens
         mesh._append_line(acked, json.dumps({"key": key, "at": mesh.now()}))
     mesh.log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))

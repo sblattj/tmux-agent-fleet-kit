@@ -123,10 +123,16 @@ def _ensure_write_dir(path):
 
 def _append_line(path, line):
     _ensure_write_dir(path)
-    with open(path, "a") as f:
+    with open(path, "a+b") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
-            f.write(line.rstrip("\n") + "\n")
+            end = f.seek(0, os.SEEK_END)
+            prefix = b""
+            if end:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    prefix = b"\n"
+            f.write(prefix + (line.rstrip("\n") + "\n").encode("utf-8"))
             f.flush()
         finally:
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
@@ -153,7 +159,7 @@ def _read_lines(path, *, errors=None):
     stray fragment of a longer new row. No caller reads a store while it holds that store's LOCK_EX (that would
     block on itself); the writers' callbacks only touch the rows they are handed."""
     try:
-        f = open(path, errors=errors) if errors else open(path)
+        f = open(path, encoding="utf-8", errors=errors, newline="\n") if errors else open(path)
     except FileNotFoundError:
         return []
     with f:
@@ -444,7 +450,7 @@ def read_inbox(name, all_msgs=False):
     _check_name(name)
     path = _inbox_path(name)
     held = set() if all_msgs else opencode_confirm(name)
-    lines = _read_lines(path)
+    lines = _read_lines(path, errors="replace")
     if all_msgs:
         start = 0
     else:
@@ -2025,9 +2031,11 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     roster = load_roster()
     if message_id is None:
         message_id = "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
-    elif any(isinstance(row, dict) and row.get("id") == message_id for row in _parse_lines(path)):
-        status = "delivered" if to in roster else "queued"
-        return "%s %s -> %s (inbox already written)" % (status, frm, to)
+    else:
+        from fleet_relay import state_rows
+        if any(row.get("id") == message_id for row in state_rows(path)):
+            status = "delivered" if to in roster else "queued"
+            return "%s %s -> %s (inbox already written)" % (status, frm, to)
     rec = {"id": message_id, "at": ts, "from": frm, "to": to, "text": text}
     entry = roster.get(to)
     is_stopped = stopped(entry, to)

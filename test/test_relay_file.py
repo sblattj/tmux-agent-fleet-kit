@@ -242,6 +242,173 @@ class TestOrdinaryStorageRecovery(FileBase):
                     self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
                 self.settle_and_check(xfer, expected)
 
+    def test_torn_ledger_rows_do_not_require_repair(self):
+        cases = (
+            ("relay/seen/alpha.jsonl", "bravo",
+             {"id": "prior", "seq": 0, "status": "delivered", "detail": ""}),
+            ("relay/incoming/alpha/done.jsonl", "bravo",
+             {"xfer": "prior", "status": "delivered", "detail": ""}),
+            ("relay/acked.jsonl", "alpha", {"key": "prior delivered"}),
+        )
+        torn = b'{"interrupted":'
+        for relative, fleet, prior in cases:
+            for middle in (False, True):
+                with self.subTest(ledger=relative, middle=middle):
+                    self.tearDown()
+                    self.setUp()
+                    state = self.a.state if fleet == "alpha" else self.b.state
+                    path = Path(state, relative)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    good = json.dumps(prior).encode() + b"\n"
+                    path.write_bytes(torn + b"\n" + good if middle else good + torn)
+                    xfer, expected = self.send_fixture()
+                    try:
+                        self.settle_and_check(xfer, expected)
+                    except relay.RelayReceiveError as exc:
+                        self.fail("a torn row stopped the relay: %s" % exc)
+                    rows = path.read_bytes().splitlines()
+                    self.assertIn(torn, rows)
+                    self.assertIn(good.rstrip(), rows)
+                    copies = list(Path(state, "relay", "damaged").glob("*"))
+                    self.assertEqual([copy.read_bytes() for copy in copies], [torn])
+                    log = Path(state, "log", "fleet.log").read_text()
+                    self.assertEqual(log.count("preserved damaged relay state"), 1)
+
+    def test_bad_utf8_in_inbox_does_not_hide_later_texts(self):
+        path = Path(self.b.state, "inbox", "bob.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"\xff")
+        xfer, expected = self.send_fixture()
+        for _ in range(3):
+            self.round(self.b, self.a, self.c)
+        with self.at(self.b):
+            messages = mesh.read_inbox("bob", all_msgs=True)
+        self.assertEqual(sorted(row["text"] for row in messages if row.get("id")),
+                         ["alpha text", "charlie text"])
+        self.assertEqual(self.dropped(xfer), expected)
+        copies = list(Path(self.b.state, "relay", "damaged").glob("*"))
+        self.assertEqual([copy.read_bytes() for copy in copies], [b"\xff"])
+
+    def test_damaged_held_sequence_does_not_stop_later_items(self):
+        self.send(self.a, "alice", "bob@bravo", "alpha text")
+        self.send(self.c, "alice", "bob@bravo", "charlie text")
+        held = Path(self.b.state, "relay", "held", "alpha", "2.json")
+        held.parent.mkdir(parents=True)
+        held.write_bytes(b'{"inner":')
+        self.round(self.a, self.c, self.b)
+        self.round(self.a, self.c)
+        self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+        self.assertFalse(held.exists())
+        copies = list(Path(self.b.state, "relay", "damaged").glob("*"))
+        self.assertEqual([copy.read_bytes() for copy in copies], [b'{"inner":'])
+
+    def test_damaged_manifest_state_is_rebuilt(self):
+        os.environ["FLEET_RELAY_FILE_NACK_S"] = "1"
+        os.environ["FLEET_RELAY_FILE_RETRY_S"] = "10000"
+        # The first text, manifest, and first two chunks go through. Keeping the
+        # sender's quiet timer beyond the test proves the receiver asks again.
+        self.relay.drop = {5}
+        xfer, expected = self.send_fixture()
+        self.round(self.b)
+        partial = Path(self.b.state, "relay/incoming/alpha", xfer)
+        meta = partial / "meta.json"
+        self.assertTrue(meta.stat().st_size)
+        torn = b'{"manifest":'
+        meta.write_bytes(torn)
+        self.settle_and_check(xfer, expected)
+        with self.at(self.b):
+            self.assertTrue(any(row.get("kind") == "file-nack" and row.get("manifest") is True
+                                and row.get("xfer") == xfer for _, row in relay.read_items()))
+        copies = list(Path(self.b.state, "relay", "damaged").glob("*"))
+        self.assertEqual([copy.read_bytes() for copy in copies], [torn])
+
+    def test_nested_authenticated_item_is_refused_without_blocking_peers(self):
+        with self.at(self.a):
+            cfg = relay.load_config()
+            dumps = json.dumps
+
+            def encode_nested(value, *args, **kwargs):
+                return dumps(value, *args, **kwargs).replace('"nested-test"', "[" * 4096 + "]" * 4096)
+
+            with patch.object(relay.fleet_seal.json, "dumps", encode_nested):
+                body = relay.seal(cfg, {"kind": "msg", "id": "0" * 32, "to": "bravo", "text": "nested-test"})
+            self.relay.send(self.a.token, body)
+        xfer, expected = self.send_fixture()
+        try:
+            self.settle_and_check(xfer, expected)
+        except relay.RelayReceiveError as exc:
+            self.fail("the authenticated bad item stopped the batch: %s" % exc)
+        with self.at(self.b):
+            self.assertEqual([row["status"] for _, row in relay.read_items()
+                              if row.get("of") == "0" * 32], ["refused"])
+
+    def test_sender_storage_error_retries_without_terminal_failure(self):
+        for location in ("payload", "meta.json"):
+            with self.subTest(location=location):
+                self.tearDown()
+                self.setUp()
+                expected = make_tree(self.src, 68000)
+                xfer = self.send_file([os.path.join(self.src, "call-0001")])["xfer"]
+                self.send(self.a, "alice", "bob@bravo", "alpha text")
+                self.send(self.c, "alice", "bob@bravo", "charlie text")
+                target = Path(self.a.state, "relay", "sending", xfer, location)
+                open_file, write = builtins.open, rfile._write_json
+                hits = []
+
+                def open_payload(path, *args, **kwargs):
+                    if location == "payload" and Path(path) == target:
+                        hits.append(path)
+                        raise OSError(errno.EIO, "payload temporarily unreadable")
+                    return open_file(path, *args, **kwargs)
+
+                def write_progress(path, value):
+                    if location == "meta.json" and Path(path) == target and not hits:
+                        hits.append(path)
+                        raise OSError(errno.EIO, "metadata temporarily unwritable")
+                    return write(path, value)
+
+                with patch.object(builtins, "open", open_payload), patch.object(rfile, "_write_json", write_progress):
+                    self.round(self.a, self.c, self.b)
+                self.assertTrue(hits)
+                self.assertIn(self.state(xfer)["state"], ("sending", "sent"))
+                self.settle_and_check(xfer, expected)
+
+    def test_outbox_torn_tail_preserves_later_messages(self):
+        target = Path(self.a.state, "relay", "outbox.jsonl")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        torn = b'{"interrupted":'
+        bad_shape = b'{"kind":"msg","to":"bravo"}'
+        target.write_bytes(bad_shape + b"\n" + torn)
+        with self.at(self.a):
+            self.assertEqual(relay.read_items(), [])
+        xfer, expected = self.send_fixture()
+        self.settle_and_check(xfer, expected)
+        self.assertIn(torn, target.read_bytes().splitlines())
+        log = Path(self.a.state, "log", "fleet.log").read_text()
+        self.assertEqual(log.count("outbox.jsonl at byte "), 2)
+        self.assertIn("outbox.jsonl at byte 0", log)
+
+    def test_refused_transfer_queues_one_receipt_with_blocked_cleanup(self):
+        make_tree(self.src, 68000)
+        xfer = self.send_file([os.path.join(self.src, "call-0001")], to="blocked@bravo")["xfer"]
+        partial = Path(self.b.state, "relay/incoming/alpha", xfer)
+        partial.mkdir(parents=True)
+        remove = rfile.shutil.rmtree
+
+        def blocked_remove(path, *args, **kwargs):
+            if Path(path) != partial:
+                return remove(path, *args, **kwargs)
+
+        with patch.object(rfile.shutil, "rmtree", blocked_remove):
+            for _ in range(4):
+                self.clock += 10
+                self.round(self.a, self.b)
+        with self.at(self.b):
+            receipts = [row["status"] for _, row in relay.read_items()
+                        if row.get("kind") == "file-ack" and row.get("xfer") == xfer]
+        self.assertEqual(receipts, ["refused"])
+        self.assertIn("not on", self.state(xfer)["detail"])
+
     def test_local_state_fault_matrix(self):
         faults = {"bad byte": b"\xff\n", "odd row": b"[1]\n",
                   "EMFILE": errno.EMFILE, "EACCES": errno.EACCES}
