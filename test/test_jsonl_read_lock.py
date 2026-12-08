@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -88,7 +89,8 @@ class ReadLockTest(unittest.TestCase):
         with open(path, "w") as f:
             f.write(body)
         self.hold(path, "r+", "", body)
-        self.assertEqual([r["id"] for r in fleet_ui_calls._read_jsonl(path)], ["Q1"])
+        ctx = SimpleNamespace(mesh=self.mesh, path=lambda name: os.path.join(self.tmp, name))
+        self.assertEqual([r["id"] for r in fleet_ui_calls.open_rows(ctx)], ["Q1"])
         self.hold(path, "r+", "", body)
         self.assertEqual([r["id"] for r in fleet_revisions._jsonl(path)], ["Q1"])
 

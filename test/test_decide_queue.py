@@ -1262,6 +1262,17 @@ class TestDecideQueue(Base):
                 self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
                 self.assertEqual(self.rows()["Q10"]["shownVersion"], version)
 
+    def test_join_does_not_invalidate_a_shown_answer(self):
+        row = self.opened("Q10", laneCall=True, **{"from": "lane-a"})
+        self.store_rows()
+        shown = self.receipt()
+        row["askers"] = ["lane-a", "lane-b"]
+        self.store_rows()
+        result = self.operator_input("Q10b", shown)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for lane in ("lane-a", "lane-b"):
+            self.assertEqual(len(self.answers_in(lane)), 1)
+
     def test_review_clipped_card_background_gives_a_working_pick(self):
         question = "Which plan? " + "Read all the details before deciding. " * 20
         self.opened("Q10", question=question, options=["First option", "Second option"])
