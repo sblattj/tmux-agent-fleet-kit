@@ -420,7 +420,8 @@ class TestSameStateAsDesk(Base):
         self.assertIn("state removed", late.stdout)
 
     def snapshot(self):
-        rows = {k: {f: v for f, v in r.items() if f not in ("at", "answeredAt", "answerKind", "via")}
+        # Delivery receipts and keys describe the transport. Compare their user-visible effects via the inboxes.
+        rows = {k: {f: v for f, v in r.items() if f not in ("at", "answeredAt", "answerKind", "via", "answerDelivery")}
                 for k, r in self.rows().items()}
         g = self.goalfile()
         ofh = [{f: v for f, v in i.items() if f not in ("at", "answeredAt")} for i in g["openCalls"]]

@@ -302,18 +302,18 @@ class Wired(unittest.TestCase):
         self.assertIn("can't revise", self.tool_text(res))
 
     # ---- decision_answer against an older rev
-    def test_answer_against_older_rev_warns(self):
+    def test_answer_against_older_rev_is_refused(self):
         self.tool("decision_revise", {"from": "lane-a", "id": "Q1", "question": Q_REWORD, "why": "jitter"})
         os.environ["FLEET_NAME"] = "DECISIONS"
         try:
             res = self.tool("decision_answer", {"id": "Q1", "answer": "a: cap at 3", "rev": 1})
         finally:
             os.environ.pop("FLEET_NAME", None)
-        self.assertIn("answered rev 1, now rev 2", self.tool_text(res))
-        self.assertEqual(self.rows()[0]["answeredRev"], 1)
-        lg = self.log_lines()[-1]
-        self.assertEqual((lg["answeredRev"], lg["warning"]), (1, "answered rev 1, now rev 2"))
-        self.assertIn("[answer Q1] (answered rev 1, now rev 2) a: cap at 3", self.inbox("lane-a"))
+        self.assertTrue(res["isError"])
+        self.assertIn("shown at rev 1, now rev 2", self.tool_text(res))
+        self.assertEqual(self.rows()[0]["status"], "open")
+        self.assertEqual(self.log_lines(), [])
+        self.assertFalse(any(text.startswith("[answer Q1]") for text in self.inbox("lane-a")))
 
     def desk_answer(self, args):
         """decision_answer as the desk: over MCP an answer needs the server's own roster lane name (issue #260)."""

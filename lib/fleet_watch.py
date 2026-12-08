@@ -645,7 +645,10 @@ class Engine:
                 result["polled"].append(name)
                 batch = self._pipeline(evs, src, settings, seen, filters, min_score, now, result, secret_sources)
                 routed.extend(batch)
-            # persist events, then seen, then route (a crash after write but before route re-routes nothing,
+            # Persist stale facts before marking their events seen so a restart can retry the fact check.
+            pool = result.pop("_stale_pool", [])
+            hits = self._record_stale(pool, now) if gate is None or gate["watch"] else []
+            # Persist events, then seen, then route (a crash after write but before route re-routes nothing,
             # because the eids are already seen: lost delivery beats a duplicate ask)
             lines = [ev.to_json() for ev in routed]
             _append(self.p["events"], lines)
@@ -656,9 +659,8 @@ class Engine:
         finally:
             seen.close()
         self._route(routed, min_score, hold, result)
-        pool = result.pop("_stale_pool", [])
         if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
-            self._stale(pool, now, result)
+            self._stale(pool, now, result, hits=hits)
             self._wake_pr_loops(pool, result)
             if not only or "prSweep" in only:
                 self._pr_sweep(now, force, result)
@@ -858,11 +860,15 @@ class Engine:
             out.append(ev)
         return out
 
-    def _stale(self, pool, now, result):
+    def _record_stale(self, pool, now):
+        return stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(mesh.decisions(), pool), now)
+
+    def _stale(self, pool, now, result, hits=None):
         """#63: open calls whose claim refs match an event of this run, and calls past their recheckAfter, go to
         DECIDE as STALE / RECHECK lines, each once (ledgers in watch/). Exact ref or url match only."""
         calls = [d for d in mesh.decisions() if stale.is_open(d)]
-        hits = stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(calls, pool), now)
+        if hits is None:
+            hits = self._record_stale(pool, now)
         ledger = os.path.join(self.p["dir"], "recheck.jsonl")
         send, notes, refreshed = [], {}, 0
         for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now)):
