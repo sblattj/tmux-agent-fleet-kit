@@ -43,7 +43,7 @@ streams every frame record (same shape as the frame log) until the client hangs 
   subscribe             stream frames
 
 Permission requests are answered by the role policy in lib/fleet_acp_perm.py (issue #292: allow_once by kind, never
-allow_always; probe rejects; outbox rejects `outbox approve|send`; config perm.deny rejects first; agy's role rules ride as perm.agyDeny, issue #320), one perm.jsonl
+allow_always; probe rejects; each role rejects the outbox verbs it may not run; config perm.deny rejects first; agy's role rules ride as perm.agyDeny, issue #320), one perm.jsonl
 row each. On an agy lane (perm.watchUnasked) a guarded tool call that runs with no request is an `unasked` row too. Every other agent-to-client request is refused (-32601): the host
 declares no fs or terminal capability.
 """

@@ -3,7 +3,7 @@
 
 One list, one state per message: drafted, verified, staged, sent, dropped, stale, delivery-unclear. Lanes hand drafts to OUTBOX
 (`fleet outbox add`), not to DECIDE. Nothing here sends unless the box turned sending on AND the human typed "send"
-for that exact message: off by default, and a peer message or a stage request never counts.
+for that exact version in DECIDE: off by default, and a peer message or a stage request never counts.
 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
                                     [--app APP] [--attachment FILE ... | --clear-attachments]
@@ -15,16 +15,21 @@ for that exact message: off by default, and a peer message or a stage request ne
   fleet outbox stage ID             runs the adapter's stage command when one is set (it fills a compose box; it never
                                     sends), then state staged with the staged hash
   fleet outbox drop ID [--reason R]
-  fleet outbox mark-sent ID [--message MID] [--by WHO]
-                                    the human sent it by hand (sync does this too when the adapter says so)
+  fleet outbox mark-sent ID [--version V] [--message MID]
+                                    the human says it was sent (sync does this too when the adapter says so). Only for
+                                    DECIDE, with the version it showed, and for the human's own shell
+  fleet outbox status [--json]      each draft's number and state: waiting, approved, expired, sending, unclear, copy,
+                                    sent. Read-only, for everyone, no recipients and no text
   fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only)
   fleet outbox show ID [--json | --body --version V]
                                     --body prints a preview version's full text locally
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
                                     duplicates in one chat, compose-box text no draft owns, replies since staging
-  fleet outbox preview ID             DECIDE prints the numbered, masked draft and opaque version (JSON)
+  fleet outbox preview ID [--card]    DECIDE prints the numbered, masked draft and opaque version (JSON); --card
+                                    prints the whole card as plain text, also for a draft with unclear delivery
   fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID]
-                                    DECIDE relays the human's exact "send NUMBER" for the displayed version
+                                    DECIDE relays the human's exact "send NUMBER" for the displayed version, and
+                                    OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
   fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
@@ -62,6 +67,11 @@ import unicodedata
 from pathlib import Path
 import uuid
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
+
+desk.bind(globals())
+
 STATE = os.environ.get("FLEET_STATE") or os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state"), "fleet")
 ODIR = os.path.join(STATE, "outbox")
@@ -82,7 +92,12 @@ SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox"}
 
 
 class Fail(Exception):
-    pass
+    code = 1
+
+
+class Changed(Fail):
+    """What the human answered is no longer what is there. Nothing was recorded; DECIDE shows a new card."""
+    code = 4
 
 
 def now():
@@ -686,10 +701,12 @@ def cmd_add(a):
     return 0
 
 
-def _transition(a, to, allowed, **extra):
+def _transition(a, to, allowed, seen=None, **extra):
     with Locked():
         d = load_ledger()
         m = get(d, a.id)
+        if seen:
+            seen(m)
         if to == "dropped" and snapshot_active(m):
             raise Fail("%s is being sent; wait for delivery confirmation before dropping it" % a.id)
         if m["state"] not in allowed:
@@ -726,7 +743,9 @@ def cmd_drop(a):
 
 
 def cmd_mark_sent(a):
-    return _transition(a, "sent", OPEN + (UNCLEAR,), messageId=a.message, sentAt=iso(), sentBy=a.by or "human")
+    by = desk.recorder(a)
+    return _transition(a, "sent", OPEN + (UNCLEAR,), seen=desk.as_shown(a.version),
+                       messageId=a.message, sentAt=iso(), sentBy=by)
 
 
 def flags(m, d):
@@ -1220,7 +1239,8 @@ def checked_payload(mid, cfg, verb):
         ledger = load_ledger()
         current = get(ledger, mid)
         if any(before.get(field) != current.get(field) for field in PAYLOAD_FIELDS):
-            raise Fail("%s: draft changed while reading it; show a fresh preview in DECIDE" % verb)
+            raise (Changed if verb == "approve" else Fail)(
+                "%s: draft changed while reading it; show a fresh preview in DECIDE" % verb)
         yield ledger, current, payload
 
 
@@ -1265,23 +1285,38 @@ def save_preview_sequence(ledger, approvals, allocate):
     return number
 
 
+def mask_notice(mid, version, masked):
+    command = shlex.join(["fleet", "outbox", "show", mid, "--body", "--version", version])
+    return command, "%d %s masked. To read the full draft locally, run %s" % (
+        masked, "piece" if masked == 1 else "pieces", command)
+
+
 def cmd_preview(a):
     require_sender("preview")
     cfg = load_config()
+    if a.card:
+        done = desk.unclear_card(a, cfg)
+        if done is not None:
+            return done
     with checked_payload(a.id, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
         approvals = read_send_approvals(a.id)
         shown = m.get("sendPreview") or {}
         approved = next((r for r in reversed(approvals)
                          if r.get("id") == a.id and r.get("version") == shown.get("version")), None)
         needs_turn = cfg["send"]["require_typed_turn"]
-        new_version = (shown.get("fingerprint") != fingerprint or not fresh((approved or shown).get("at"))
+        way, reason = desk.way(cfg, binding["app"], m)
+        new_version = (shown.get("fingerprint") != fingerprint or shown.get("way") != way
+                       or not fresh((approved or shown).get("at"))
                        or shown.get("maskedCount") != masked
                        or (approved is not None and needs_turn and not approved.get("turn")))
         number = save_preview_sequence(ledger, approvals, allocate=new_version)
         if new_version:
             shown = {"number": number, "fingerprint": fingerprint, "version": uuid.uuid4().hex,
-                     "at": iso(), "maskedCount": masked}
+                     "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
             m["sendPreview"] = shown
+        if a.card:
+            shown["card"] = way
+        if new_version or a.card:
             save_ledger(ledger)
     result = {
         "id": a.id, "number": shown["number"], "version": shown["version"],
@@ -1290,13 +1325,10 @@ def cmd_preview(a):
         "attachments": [item["name"] for item in binding["attachments"]],
     }
     if masked:
-        command = shlex.join(["fleet", "outbox", "show", a.id, "--body", "--version", shown["version"]])
-        result["fullTextCommand"] = command
-        result["maskNotice"] = "%d %s masked. To read the full draft locally, run %s" % (
-            masked, "piece" if masked == 1 else "pieces", command)
+        result["fullTextCommand"], result["maskNotice"] = mask_notice(a.id, shown["version"], masked)
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
-    print(json.dumps(result))
+    print(desk.card(result, m, way, reason) if a.card else json.dumps(result))
     return 0
 
 
@@ -1449,29 +1481,38 @@ def verify_typed_turn(turn_id, words, shown, approvals, required):
 def cmd_approve(a):
     require_sender("approve")
     cfg = load_config()
+    desk.require_shown(a.id, a.version)
     with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
-        shown = m.get("sendPreview")
-        if not shown or "maskedCount" not in shown or shown["version"] != a.version or not fresh(shown.get("at")):
-            raise Fail("approve: show the current preview in DECIDE first")
+        shown = m.get("sendPreview") or {}
+        approvals = read_send_approvals(a.id)
+        earlier = [r for r in approvals if r.get("id") == a.id and r.get("version") == a.version]
+        if ("maskedCount" not in shown or shown["version"] != a.version
+                or not fresh((earlier[-1] if earlier else shown).get("at"))):
+            raise Changed("approve: show the current preview in DECIDE first")
         if shown["fingerprint"] != fingerprint:
-            raise Fail("approve: draft changed; show a fresh preview in DECIDE")
+            raise Changed("approve: draft changed; show a fresh preview in DECIDE")
+        desk.require_way(cfg, binding["app"], m, shown, "approve")
         words = "send %d" % shown["number"]
         if a.words != words:
             raise Fail("approve: expected %s from the human in DECIDE" % words)
-        approvals = read_send_approvals(a.id)
-        if any(r.get("id") == a.id and r.get("version") == a.version for r in approvals):
-            raise Fail("approve: this version already has an approval")
-        verify_typed_turn(a.turn, words, shown, approvals, cfg["send"]["require_typed_turn"])
-        aid = "ap-" + uuid.uuid4().hex
-        decision = (a.decision or "").strip() or aid
-        row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
-               "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
-               "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
-        if a.turn:
-            row["turn"] = a.turn
-        record_approval(row)
-        log("approve", m, approval=aid, words=words, approvedBy=row["by"])
-    print("OK approval %s for %s: %s" % (aid, a.id, words))
+        needs_turn = cfg["send"]["require_typed_turn"]
+        if any(r["used"] or r.get("voided") or (needs_turn and not r.get("turn")) for r in earlier):
+            raise Fail("approve: this version already has an approval that can't be used again")
+        if earlier:
+            row = earlier[-1]
+        else:
+            verify_typed_turn(a.turn, words, shown, approvals, needs_turn)
+            aid = "ap-" + uuid.uuid4().hex
+            decision = (a.decision or "").strip() or aid
+            row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
+                   "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
+                   "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
+            if a.turn:
+                row["turn"] = a.turn
+            record_approval(row)
+            log("approve", m, approval=aid, words=words, approvedBy=row["by"])
+    print("OK %s %s for %s: %s" % ("already approved," if earlier else "approval", row["approval"], a.id, words))
+    desk.tell_outbox(row)
     return 0
 
 
@@ -1662,13 +1703,14 @@ def cmd_send(a):
     unconfirmed = tuple(settings["unconfirmed_exit"])
     timeout = adapter_timeout()
     with ExitStack() as snapshot:
-        with checked_payload(a.id, cfg, "send") as (d, m, (_, text, files, fingerprint)):
+        with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             clean_snapshots()
             shown = m.get("sendPreview")
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
             if shown["fingerprint"] != fingerprint:
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
+            desk.require_way(cfg, binding["app"], m, shown, "send")
             ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             record_approval({**ap, "used": True})
@@ -1689,6 +1731,7 @@ def cmd_send(a):
         except Fail:
             with Locked():
                 log("send-failed", get(load_ledger(), a.id), approval=ap["approval"])
+            desk.tell_decide(ap, "unclear")
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived.")
         with Locked():
             d = load_ledger()
@@ -1706,6 +1749,7 @@ def cmd_send(a):
         print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
     else:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
+    desk.tell_decide(ap, "sent" if rc == 0 else "unclear")
     return 0
 
 
@@ -1752,7 +1796,8 @@ def main(argv=None):
     x = sp.add_parser("mark-sent")
     x.add_argument("id")
     x.add_argument("--message")
-    x.add_argument("--by")
+    x.add_argument("--version", help="the version on the card DECIDE showed; DECIDE must pass it")
+    x.add_argument("--by", help="ignored; the checked caller is recorded")
     x = sp.add_parser("ll")
     x.add_argument("--all", action="store_true")
     x.add_argument("--json", action="store_true")
@@ -1763,7 +1808,10 @@ def main(argv=None):
     output.add_argument("--body", action="store_true", help="print the full text of the specified preview version")
     x.add_argument("--version", help="opaque preview version for --body")
     sp.add_parser("sync").add_argument("--json", action="store_true")
-    sp.add_parser("preview").add_argument("id")
+    sp.add_parser("status").add_argument("--json", action="store_true")
+    x = sp.add_parser("preview")
+    x.add_argument("id")
+    x.add_argument("--card", action="store_true", help="print the draft as plain text for the human")
     x = sp.add_parser("approve")
     x.add_argument("id")
     x.add_argument("--words", required=True)
@@ -1780,12 +1828,13 @@ def main(argv=None):
         return 2
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
-          "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config}[a.verb]
+          "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
+          "status": desk.cmd_status}[a.verb]
     try:
         return fn(a)
     except Fail as e:
         print("FAIL %s" % e, file=sys.stderr)
-        return 1
+        return e.code
 
 
 if __name__ == "__main__":

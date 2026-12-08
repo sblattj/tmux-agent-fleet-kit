@@ -67,14 +67,15 @@ done
 want_orch='["Edit","Write","NotebookEdit","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
 want_desk='["Edit","Write","NotebookEdit","Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(fleet restore:*)","Bash(tafk reopen:*)","Bash(tafk restore:*)","Bash(git commit:*)","Bash(git push:*)","AskUserQuestion"]'
 want_work='["Bash(fleet launch:*)","Bash(tafk launch:*)","Bash(fleet park:*)","Bash(tafk park:*)","Bash(fleet stop:*)","Bash(tafk stop:*)","Bash(fleet reopen:*)","Bash(fleet restore:*)","Bash(tafk reopen:*)","Bash(tafk restore:*)","AskUserQuestion"]'
-# issue #163: every role but OUTBOX also denies the two verbs that reach a person (outbox approve and send, tafk twins)
-want_ob='["Bash(fleet outbox approve:*)","Bash(tafk outbox approve:*)","Bash(fleet outbox send:*)","Bash(tafk outbox send:*)"]'
+# issues #163, #503: the outbox verbs a role may not run (tafk twins too). DECIDE previews, approves and records, OUTBOX
+# sends, every other role does none of the four.
+ob_denied() { case $1 in decide) echo send ;; outbox) echo preview approve mark-sent ;; *) echo preview approve mark-sent send ;; esac; }
 # issue #345: INBOX also fences the outbox stage verb and whosaid's draft send and stage verbs (it reads mail and chat)
 want_inbox='["Bash(fleet outbox stage:*)","Bash(tafk outbox stage:*)","Bash(whosaid drafts send:*)","Bash(whosaid drafts stage:*)"]'
 G="$ROOT/lib/fleet_role_guard.py"
 for r in $ROLES; do
   case $r in route) w=$want_orch ;; decide|watch|learn|auth|browse|listen|outbox|inbox) w=$want_desk ;; worker) w=$want_work ;; esac
-  [ "$r" = outbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_ob" '$w + $o')
+  w=$(jq -cn --argjson w "$w" --arg v "$(ob_denied "$r")" '$w + [$v | split(" ")[] as $x | ("fleet","tafk") | "Bash(\(.) outbox \($x):*)"]')
   [ "$r" != inbox ] || w=$(jq -cn --argjson w "$w" --argjson o "$want_inbox" '$w + $o')  # issue #345
   t "$r.claude.json parses with only permissions.deny and hooks" jq -e '(keys == ["hooks","permissions"]) and (.permissions|keys == ["deny"])' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json settings deny is only AskUserQuestion (#88)" jq -e '.permissions.deny == ["AskUserQuestion"]' "$ROOT/roles/$r.claude.json"
@@ -84,7 +85,7 @@ for r in $ROLES; do
   [ "$r" != decide ] || t "decide.claude.json waits for the stopped-turn signal (StopFailure, asyncRewake, #374)" jq -e '(.hooks.StopFailure|length == 1) and (.hooks.StopFailure[0].hooks[0]|.asyncRewake == true and .timeout == 777600 and (.command|test("fleet_stopped.py\" hook ")))' "$ROOT/roles/decide.claude.json"
   t "$r.claude.json records PR opens in the PR ledger (PostToolUse Bash, exit 0, issue #213)" jq -e '(.hooks.PostToolUse[2].matcher == "Bash") and (.hooks.PostToolUse[2].hooks[0].command|test("fleet_pr_ledger.py\" hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
   t "$r.claude.json adds skill add-ons via fleet_skill_local.py --hook (PostToolUse Skill, exit 0, issue #82)" jq -e '(.hooks.PostToolUse[1].matcher == "Skill") and (.hooks.PostToolUse[1].hooks[0].command|test("fleet_skill_local.py\" local --hook") and endswith("exit 0"))' "$ROOT/roles/$r.claude.json"
-  t "$r.guard.json deny list is exact (the old --settings list minus AskUserQuestion, plus the #163 outbox denies but on outbox)" jq -e --argjson w "$w" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/$r.guard.json"
+  t "$r.guard.json deny list is exact (the old --settings list minus AskUserQuestion, plus the outbox denies of #503)" jq -e --argjson w "$w" '.deny == ($w - ["AskUserQuestion"])' "$ROOT/roles/$r.guard.json"
   t "control: $r guard list != a perturbed list" bash -c '! jq -e --argjson w "$1" ".deny == (\$w + [\"X\"])" "$2" >/dev/null' _ "$w" "$ROOT/roles/$r.guard.json"
   [ "$r" != listen ] || t "listen.claude.json arms the live-call watch: fleet_live_nudge.py hook on SessionStart startup|resume (issue #134, LISTEN since #208)" jq -e '(.hooks.SessionStart|length == 1) and (.hooks.SessionStart[0].matcher == "startup|resume") and (.hooks.SessionStart[0].hooks[0].command|test("fleet_live_nudge.py\" hook$"))' "$ROOT/roles/listen.claude.json"
   [ "$r" != learn ] || t "learn.claude.json logs each prompt for attested seen/review: fleet_learn_turns.py hook on UserPromptSubmit, exit 0 (issue #275)" jq -e '(.hooks.UserPromptSubmit|length == 1) and (.hooks.UserPromptSubmit[0].hooks[0].command|test("fleet_learn_turns.py\" hook") and endswith("exit 0"))' "$ROOT/roles/learn.claude.json"
@@ -153,26 +154,50 @@ substitution in an unquoted heredoc body|cat <<EOF\n$(fleet stop x)\nEOF|deny
 quoted heredoc body is literal input to cat (#432)|cat <<'EOF'\nfleet stop x\nEOF|allow
 GUARD2
 
-# ---- issue #163: outbox approve and send reach a person, so every role but OUTBOX fences them in its role files too,
-# not only behind the CLI's FLEET_ROLE check (lib/fleet_outbox.py require_sender). Other outbox verbs stay open.
-ob_roles=$(cd "$ROOT/roles" && ls *.guard.json | sed 's/\.guard\.json$//' | grep -vx outbox | tr '\n' ' ')
-t "#163 the non-OUTBOX guard roles are the nine known ones (a new role must be fenced too)" test "$ob_roles" = "auth browse decide inbox learn listen route watch worker "
+# ---- issues #163, #503: the outbox verbs that show, approve, send or record a message to a person are fenced per role
+# in its role files too, not only behind the live desk check in lib/fleet_outbox.py. Every verb is checked for every
+# role, so each deny has an allow on another role as its control.
+ob_roles=$(cd "$ROOT/roles" && ls *.guard.json | sed 's/\.guard\.json$//' | tr '\n' ' ')
+t "#503 the guard roles are the ten known ones (a new role must be fenced too)" test "$ob_roles" = "auth browse decide inbox learn listen outbox route watch worker "
+cat > "$T/rulefile.py" <<'PY'
+# rulefile.py FILE COMMAND: what an OpenCode, Kiro or Antigravity rule file gives a shell command (deny or allow).
+# OpenCode: the last matching pattern wins. Kiro: any matching deny wins. Antigravity: the kit's own matcher.
+import fnmatch, json, os, sys
+path, cmd = sys.argv[1:]
+d = json.load(open(path))
+if path.endswith(".opencode.json"):
+    got = "allow"
+    for pat, act in d["permission"]["bash"].items():
+        if fnmatch.fnmatchcase(cmd, pat):
+            got = act
+elif path.endswith(".kiro.json"):
+    got = "deny" if any(r["capability"] == "shell" and r["effect"] == "deny" and
+                        any(fnmatch.fnmatchcase(cmd, m) for m in r["match"]) for r in d["permissions"]["rules"]) else "allow"
+else:
+    sys.path.insert(0, os.environ["KIT_LIB"])
+    import fleet_acp_perm as P
+    req = {"toolCall": {"kind": "execute", "rawInput": {"CommandLine": cmd}}}
+    got = "deny" if any(P.agy_match(r, req) for r in d["permissions"]["deny"]) else "allow"
+print("deny" if got == "deny" else "allow")
+PY
 for r in $ob_roles; do
-  t "#163 guard hook (PreToolUse JSON on stdin) denies $r fleet outbox send" bash -c 'printf "%s" "{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"fleet outbox send m1\"}}" | python3 "$1" hook "$2" | jq -e ".hookSpecificOutput.permissionDecision == \"deny\""' _ "$G" "$r"
-  for v in approve send; do
-    for c in "fleet outbox $v m1" "tafk outbox $v m1" "cd /tmp && fleet outbox $v m1" "/usr/local/bin/fleet outbox $v m1" "FLEET_ROLE= fleet outbox $v m1"; do
-      t "#163 guard $r Bash [$c] -> deny" bash -c 'case "$(python3 "$1" match "$2" Bash "$3")" in deny*) exit 0 ;; *) exit 1 ;; esac' _ "$G" "$r" "$c"
+  for v in preview approve mark-sent send; do
+    case " $(ob_denied "$r") " in *" $v "*) want=deny ;; *) want=allow ;; esac
+    for c in "fleet outbox $v m1" "tafk outbox $v m1" "/usr/local/bin/fleet outbox $v m1" "/usr/local/bin/tafk outbox $v m1"; do
+      t "#503 hook $r [$c] -> $want" bash -c 'out=$(jq -cn --arg c "$3" "{tool_name:\"Bash\",tool_input:{command:\$c}}" | python3 "$1" hook "$2") || exit 1
+        if [ "$4" = deny ]; then printf "%s" "$out" | jq -e ".hookSpecificOutput.permissionDecision == \"deny\""; else [ -z "$out" ]; fi' _ "$G" "$r" "$c" "$want"
+      for f in opencode kiro agy; do
+        t "#503 $r.$f.json [$c] -> $want" test "$(KIT_LIB="$ROOT/lib" python3 "$T/rulefile.py" "$ROOT/roles/$r.$f.json" "$c")" = "$want"
+      done
+    done
+    for c in "cd /tmp && fleet outbox $v m1" "FLEET_ROLE= fleet outbox $v m1"; do
+      t "#503 guard $r Bash [$c] -> $want" bash -c 'case "$(python3 "$1" match "$2" Bash "$3")" in "$4"*) exit 0 ;; *) exit 1 ;; esac' _ "$G" "$r" "$c" "$want"
     done
   done
-  t "#163 $r.opencode.json denies fleet/tafk outbox approve/send" jq -e '.permission.bash as $b | ["fleet outbox approve*","tafk outbox approve*","fleet outbox send*","tafk outbox send*"] | all($b[.] == "deny")' "$ROOT/roles/$r.opencode.json"
-  t "#163 $r.kiro.json denies fleet/tafk outbox approve/send (shell)" jq -e '[.permissions.rules[] | select(.capability=="shell" and .effect=="deny") | .match[]] as $m | ["fleet outbox approve*","tafk outbox approve*","fleet outbox send*","tafk outbox send*"] | all(. as $x | $m | index($x))' "$ROOT/roles/$r.kiro.json"
-  t "#163 $r.agy.json denies fleet/tafk outbox approve/send" jq -e '.permissions.deny as $d | ["command(fleet outbox approve)","command(tafk outbox approve)","command(fleet outbox send)","command(tafk outbox send)"] | all(. as $x | $d | index($x))' "$ROOT/roles/$r.agy.json"
+  for f in opencode kiro agy; do
+    t "#503 control: $r.$f.json allows fleet outbox status" test "$(KIT_LIB="$ROOT/lib" python3 "$T/rulefile.py" "$ROOT/roles/$r.$f.json" "fleet outbox status")" = allow
+  done
 done
-for v in approve send; do
-  t "#163 control: outbox may $v (guard allows fleet outbox $v)" bash -c 'test "$(python3 "$1" match outbox Bash "fleet outbox $2 m1")" = allow' _ "$G" "$v"
-done
-t "#163 control: guard hook prints nothing for outbox fleet outbox send" test -z "$(printf '%s' '{"tool_name":"Bash","tool_input":{"command":"fleet outbox send m1"}}' | python3 "$G" hook outbox)"
-t "#163 control: OUTBOX role files carry no outbox deny (guard, kiro, opencode, agy)" bash -c '! grep -l "outbox \(approve\|send\)" "$@"' _ "$ROOT"/roles/outbox.guard.json "$ROOT"/roles/outbox.kiro.json "$ROOT"/roles/outbox.opencode.json "$ROOT"/roles/outbox.agy.json
 for c in "fleet outbox add m1 --chat c --topic t --text-file f" "fleet outbox ls" "fleet outbox show m1" "echo fleet outbox send"; do
   t "#163 control: worker guard allows [$c]" bash -c 'test "$(python3 "$1" match worker Bash "$2")" = allow' _ "$G" "$c"
 done
@@ -481,8 +506,8 @@ for r in route decide watch learn auth browse listen outbox inbox; do
 done
 for r in $OLD_ROLES; do t "retired: no roles/$r.* files" bash -c '! ls "$1"/roles/"$2".* >/dev/null 2>&1' _ "$ROOT" "$r"; done
 t "control: the retired-file check sees an existing role" bash -c 'ls "$1"/roles/route.* >/dev/null 2>&1' _ "$ROOT"
-t "route deny list is the old orchestrator list plus the #163 outbox denies (claude guard, literal)" jq -e --argjson w "$want_orch" --argjson o "$want_ob" '.deny == ($w - ["AskUserQuestion"] + $o)' "$ROOT/roles/route.guard.json"
-t "decide deny list is the old desk list plus the #163 outbox denies (claude guard, literal)" jq -e --argjson w "$want_desk" --argjson o "$want_ob" '.deny == ($w - ["AskUserQuestion"] + $o)' "$ROOT/roles/decide.guard.json"
+t "route deny list is the old list plus its outbox denies (claude guard, literal, #503)" jq -e --argjson w "$want_orch" '.deny == ($w - ["AskUserQuestion"] + ["Bash(fleet outbox preview:*)","Bash(tafk outbox preview:*)","Bash(fleet outbox approve:*)","Bash(tafk outbox approve:*)","Bash(fleet outbox mark-sent:*)","Bash(tafk outbox mark-sent:*)","Bash(fleet outbox send:*)","Bash(tafk outbox send:*)"])' "$ROOT/roles/route.guard.json"
+t "decide deny list is the old list plus its outbox denies (claude guard, literal, #503)" jq -e --argjson w "$want_desk" '.deny == ($w - ["AskUserQuestion"] + ["Bash(fleet outbox send:*)","Bash(tafk outbox send:*)"])' "$ROOT/roles/decide.guard.json"
 t "learn deny list present (claude guard): Edit, Write, fleet launch, git push" jq -e '.deny as $d | ["Edit","Write","Bash(fleet launch:*)","Bash(git push:*)"] | all(. as $x | $d | index($x))' "$ROOT/roles/learn.guard.json"
 t "learn deny list present (kiro): fs_write ** and fleet launch*" jq -e '([.permissions.rules[]|select(.capability=="fs_write" and .effect=="deny")]|length==1) and ([.permissions.rules[].match[]]|index("fleet launch*")!=null)' "$ROOT/roles/learn.kiro.json"
 t "learn deny list present (opencode): no write/edit, bash denies fleet launch and git push" jq -e '.tools.write==false and .tools.edit==false and .permission.bash["fleet launch*"]=="deny" and .permission.bash["git push*"]=="deny"' "$ROOT/roles/learn.opencode.json"

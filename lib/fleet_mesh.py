@@ -3920,8 +3920,8 @@ def is_send_call(row):
 
 def check_send_answer(row, kind="pick"):
     if kind != "refuse" and is_send_call(row):
-        raise Refused("%s requires the explicit send path. In OUTBOX, type send for that draft. "
-                      "If there is no staged draft, ask the lane to stage it first." %
+        raise Refused("%s requires the explicit send path. In DECIDE, type send NUMBER for the draft card it shows. "
+                      "If there is no draft yet, ask the lane to hand one to OUTBOX first." %
                       (row.get("id") or "This call"))
 
 

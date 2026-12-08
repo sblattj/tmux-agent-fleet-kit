@@ -15,8 +15,12 @@
     "Bash(tafk restore:*)",
     "Bash(git commit:*)",
     "Bash(git push:*)",
+    "Bash(fleet outbox preview:*)",
+    "Bash(tafk outbox preview:*)",
     "Bash(fleet outbox approve:*)",
     "Bash(tafk outbox approve:*)",
+    "Bash(fleet outbox mark-sent:*)",
+    "Bash(tafk outbox mark-sent:*)",
     "Bash(fleet outbox send:*)",
     "Bash(tafk outbox send:*)"
   ]

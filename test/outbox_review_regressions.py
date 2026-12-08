@@ -326,7 +326,9 @@ class FleetTests(unittest.TestCase):
 
     def argv(self, *args, desk=None):
         command = [str(FLEET), "outbox", *args]
-        return [sys.executable, str(FLEET_AS), "lane:" + desk, "--", *command] if desk else command
+        if not desk:
+            return command
+        return [sys.executable, str(FLEET_AS), desk if desk == "human" else "lane:" + desk, "--", *command]
 
     def run_fleet(self, *args, desk=None, rc=0, timeout=15):
         result = subprocess.run(self.argv(*args, desk=desk), env=self.env, stdout=subprocess.PIPE,
@@ -446,7 +448,7 @@ class FleetTests(unittest.TestCase):
                     (self.root / "show-release").touch()
                     output, _ = process.communicate(timeout=10)
                     (self.root / "slow-show").unlink()
-                self.assertEqual(process.returncode, 1, output)
+                self.assertEqual(process.returncode, 4 if verb == "approve" else 1, output)
                 self.assertIn("draft changed while reading", output)
                 self.assertFalse((self.root / "dispatches").exists())
 
@@ -592,7 +594,7 @@ class FleetTests(unittest.TestCase):
                                      "dropped" if confirmation == "dropped" else "delivery-unclear")
                 self.assertFalse(self.log_has("sync-sent", draft, None))
                 if confirmation == "human":
-                    self.run_fleet("mark-sent", draft)
+                    self.run_fleet("mark-sent", draft, desk="human")
                     self.assertTrue(self.log_has("sent", draft, None))
                 else:
                     mid = 0 if confirmation == "numeric" else "fixture-confirmed-1"
@@ -682,7 +684,7 @@ class FleetTests(unittest.TestCase):
                         self.assertEqual(self.row(first)["state"], "delivery-unclear")
 
                         if manual:
-                            self.run_fleet("mark-sent", replacement)
+                            self.run_fleet("mark-sent", replacement, desk="human")
                         else:
                             card = self.approve(replacement, "--decision", "replacement")
                             receipt = {"sent": True, "mid": "receipt-" + first}
@@ -844,7 +846,7 @@ class FleetTests(unittest.TestCase):
                     compose["sha"] = sha
                 (self.root / "list.json").write_text(json.dumps({"compose": [compose]}))
                 self.run_fleet("sync")
-                self.run_fleet("mark-sent", row_id, "--message", "confirmed-1")
+                self.run_fleet("mark-sent", row_id, "--message", "confirmed-1", desk="human")
                 self.assertEqual(self.row(row_id)["state"], "sent")
                 changes = json.loads(self.run_fleet("sync", "--json"))["changes"]
                 self.assertEqual(changes, [{"kind": "orphan", "id": row_id, "what": chat}])
@@ -1032,7 +1034,7 @@ class FleetTests(unittest.TestCase):
             self.assertFalse((self.root / "dispatches").exists())
         with self.subTest(verb="approve"):
             self.assertIn("current preview", self.run_fleet("approve", "expired-preview", "--version",
-                         card["version"], "--words", "send %s" % card["number"], desk="decide", rc=1))
+                         card["version"], "--words", "send %s" % card["number"], desk="decide", rc=4))
         del self.env["FLEET_NOW"]
 
     def test_bad_timeout_does_not_spend(self):

@@ -5,7 +5,7 @@
 #   - --uninstall removes the fleet MCP entry only, preserving the rest of config.toml
 #   - writes ${CODEX_HOME:-~/.codex}/fleet-<role>.config.toml from roles/<role>.codex.toml (prints
 #     `no role profiles found` when none exist); FLEET_ROLES_DIR overrides the roles directory
-#   - writes ${CODEX_HOME:-~/.codex}/rules/fleet-outbox.rules (issue #175: forbids outbox approve/send in codex sessions)
+#   - writes ${CODEX_HOME:-~/.codex}/rules/fleet-outbox.rules (issue #175: forbids outbox send in codex sessions)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli codex`)  --prefix DIR (default $HOME/.local)  --trust DIR
 #   --trust  append [projects."DIR"] trust_level = "trusted" to $CODEX_HOME/config.toml (Codex asks otherwise)

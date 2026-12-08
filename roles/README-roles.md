@@ -25,14 +25,16 @@ to the config, so the installer should rewrite it to an absolute path.
 
 Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Only route, or an unset `FLEET_ROLE`
 (the human's own shell), may launch, park, stop, reopen or restore lanes.
-Every role but `outbox` also denies `fleet outbox approve` and `fleet outbox send` (and their `tafk` twins) in its
-guard, kiro, opencode and agy files: the two verbs that reach a person stay fenced even if the CLI's `FLEET_ROLE`
-check in `lib/fleet_outbox.py` is bypassed. Other `fleet outbox` verbs (`add`, `ls`, `show`) stay open, since lanes
+The guard, kiro, opencode and agy files also fence the `fleet outbox` verbs that approve, send or record a message to
+a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `approve` and `mark-sent` but not `send`.
+OUTBOX may only `send`. Every other role is denied all four. This is the second layer: `lib/fleet_outbox.py` checks the
+live calling desk for each of them. Other `fleet outbox` verbs (`add`, `ll`, `show`, `status`) stay open, since lanes
 hand drafts over with `fleet outbox add` (issue #163). Codex profiles carry no deny lists, so codex gets
 `codex-outbox-deny.rules` instead (issue #175): `install/codex.sh` writes it to `$CODEX_HOME/rules/fleet-outbox.rules`
-with `host_executable()` lines for the kit's `bin/fleet` and `bin/tafk`, and codex execpolicy forbids the two verbs.
+with `host_executable()` lines for the kit's `bin/fleet` and `bin/tafk`, and codex execpolicy forbids `send`.
 Codex loads rules per `CODEX_HOME`, not per profile, and a forbidden match beats any allow, so the rule fences every codex
-session, OUTBOX included. The kit refuses OUTBOX on Codex and checks the pairing before starting selected desks. Run
+session, OUTBOX included. It leaves `preview`, `approve` and `mark-sent` alone, since a Codex DECIDE needs them: there the
+live desk check is the only layer. The kit refuses OUTBOX on Codex and checks the pairing before starting selected desks. Run
 `fleet desks up --only OUTBOX --cli claude` to start OUTBOX with a compatible CLI. PROVEN on codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain
 command, `cd x && ...` and an absolute path are refused. Not caught: a nested `bash -lc '...'` and an `env ...` prefix,
 so the rule is a guardrail; the CLI check covers those by failing closed (an empty `FLEET_ROLE` with codex's
@@ -68,5 +70,5 @@ turns it into `event`, since a poll needs a timer), reads email and chat read-on
 the chat app), and sends DECIDE only `TASK-CANDIDATE`, `FYI` and ask lines. It reads only what the human accepted
 (`fleet inbox sources`, #402); `accept` and `drop` refuse every `FLEET_ROLE`. Its files start from `watch`'s and add
 denies for `fleet outbox stage` and the chat stager's `drafts send` and `drafts stage`, on top of `watch`'s
-`outbox approve|send`: a reply is a draft handed to OUTBOX with `fleet outbox add`. PRs, tickets and feeds stay
+outbox verbs above: a reply is a draft handed to OUTBOX with `fleet outbox add`. PRs, tickets and feeds stay
 `watch`'s. Idle-parkable like `watch` (roles.toml `idle_park`, 15m under the cost-mode preset); not a night desk.

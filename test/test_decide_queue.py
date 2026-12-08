@@ -856,7 +856,7 @@ class TestDecideQueue(Base):
             self.assertIn("needs its displayed draft preview",
                           self.operator_input("send 42", shown, send_card=preview).stderr)
         send = self.operator_input("send  42", shown, send_card=("42", "draft-a", "shown-version"))
-        self.assertEqual(json.loads(send.stdout), {"route": "send", "text": "send  42", "number": 42,
+        self.assertEqual(json.loads(send.stdout), {"route": "send", "text": "send  42", "words": "send 42", "number": 42,
                                                   "id": "draft-a", "version": "shown-version"})
         second.update(question="Send the staged message?", options=["Approve"], sendApproval=True)
         self.store_rows()
@@ -1337,10 +1337,10 @@ class TestDecideQueue(Base):
                     self.sh([sys.executable, mesh_script, "decision", "mark", "Q12", "a", "--version", version]),
                 ):
                     self.assertNotEqual(result.returncode, 0, result.stdout)
-                    self.assertIn("In OUTBOX, type send", result.stderr)
+                    self.assertIn("In DECIDE, type send NUMBER", result.stderr)
                 result = self.mcp("decision_answer", caller={}, id="Q12", answer="a", version=version)
                 self.assertTrue(result["isError"], result)
-                self.assertIn("In OUTBOX, type send", result["content"][0]["text"])
+                self.assertIn("In DECIDE, type send NUMBER", result["content"][0]["text"])
                 self.assertEqual(self.rows()["Q12"]["status"], "open")
                 self.assertEqual(self.log_lines(), [])
                 Path(self.goal).write_text("{}")
@@ -1362,7 +1362,7 @@ class TestDecideQueue(Base):
                 if "outboxDraftId" in fields:
                     self.assertEqual(row["outboxDraftId"], fields["outboxDraftId"])
                 denied = self.fleet("pick", cid, "a")
-                self.assertIn("In OUTBOX, type send", denied.stderr)
+                self.assertIn("In DECIDE, type send NUMBER", denied.stderr)
                 self.assertEqual(self.log_lines(), [])
 
     def test_changed_claim_refuses_every_answer_route(self):

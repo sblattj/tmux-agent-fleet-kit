@@ -49,7 +49,7 @@ so that point was not run.
 
 **What this means for the kit:** an agy lane over ACP keeps the bypass (pass `--dangerously-skip-permissions` on
 every start and every reopen) but loses the role deny rules. Over ACP, the guard for `fleet launch|park|stop|reopen|restore`
-and `outbox approve|send` must be the host's permission policy (#292): reject a request whose command matches
+and the role's denied `outbox` verbs must be the host's permission policy (#292): reject a request whose command matches
 `roles/<role>.agy.json` deny. The agent still sends those as permission requests when the lane has no `always-proceed`,
 so for agy the host should leave `toolPermission` unset, pass no danger flag, and approve everything except the deny
 list. That design point is not run here. Until it is proven, agy stays on `--transport tmux`.

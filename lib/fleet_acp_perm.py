@@ -9,8 +9,9 @@ turns into a request. On agy `permissions.deny` in settings.json does not block 
 rules itself: config perm.agyDeny (issue #320) holds roles/<role>.agy.json's rules, matched on agy's own request shape.
 
 Policy by role (NAME.config.json "role"; design 2.2):
-  worker, pr-loop, route, decide, watch, learn, listen, browse, auth   approve once
-  outbox                                         approve once, reject a request matching `outbox approve|send`
+  worker, pr-loop, route, decide, watch, learn, listen, browse, auth, outbox   approve once, but reject the
+                                                 `fleet|tafk outbox` verbs the role may not run (issue #503): `send`
+                                                 for decide, `preview|approve|mark-sent` for outbox, all four for others
   probe                                          reject
   anything else, or no role                      reject (fail closed)
 Config perm.deny (regexes over the title, the tool kind and the raw input) rejects before the role rule.
@@ -48,8 +49,9 @@ import sys
 import threading
 import time
 
-APPROVE_ROLES = ("worker", "pr-loop", "route", "decide", "watch", "learn", "listen", "browse", "auth")
-OUTBOX_GUARD = re.compile(r"\boutbox\b\W+(approve|send)\b", re.I)
+APPROVE_ROLES = ("worker", "pr-loop", "route", "decide", "watch", "learn", "listen", "browse", "auth", "outbox")
+OUTBOX_VERBS = {"decide": ("send",), "outbox": ("preview", "approve", "mark-sent")}  # denied; any other role: all four
+OUTBOX_ALL = ("preview", "approve", "mark-sent", "send")
 ALLOW_IDS = ("allow_once", "allow-once", "accept", "allow")
 REJECT_IDS = ("reject_once", "reject", "deny")
 # CLIs whose ACP adapter asks even with full danger on (claude: the SDK always adds --permission-prompt-tool=stdio)
@@ -106,14 +108,14 @@ def pick_option(options, want):
     return None
 
 
-def role_rule(role, text):
-    """(verdict, rule): verdict is 'allow' or 'reject'."""
+def role_rule(role, command):
+    """(verdict, rule): verdict is 'allow' or 'reject'. command is None for a request that runs none, so text in a file
+    or a message never matches."""
     if role in APPROVE_ROLES:
+        verbs = "|".join(OUTBOX_VERBS.get(role, OUTBOX_ALL))
+        if re.search(r"\b(?:fleet|tafk)\W+outbox\W+(?:%s)(?![\w-])" % verbs, command or "", re.I):
+            return "reject", "role:%s guard outbox %s" % (role, verbs)
         return "allow", "role:%s approve" % role
-    if role == "outbox":
-        if OUTBOX_GUARD.search(text):
-            return "reject", "role:outbox guard outbox approve|send"
-        return "allow", "role:outbox approve"
     if role == "probe":
         return "reject", "role:probe reject"
     if not role:
@@ -209,7 +211,7 @@ def decide(cfg, params):
                 return {"verdict": "reject", "rule": "agy-deny:%s" % rule}
         except ValueError as e:  # unlike a bad regex, a rule we can't read rejects: it may be the one that matters
             return {"verdict": "reject", "rule": "%s: reject" % e}
-    v, rule = role_rule(cfg.get("role"), text)
+    v, rule = role_rule(cfg.get("role"), command_of(params))
     return {"verdict": v, "rule": rule}
 
 

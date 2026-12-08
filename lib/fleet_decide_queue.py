@@ -15,6 +15,7 @@ from difflib import SequenceMatcher
 from itertools import combinations
 
 import fleet_calls_table as table
+import fleet_decide_send
 import fleet_decisions as decisions
 import fleet_mesh as mesh
 import fleet_stale as stale
@@ -399,7 +400,8 @@ def receipt_for(slots, rows, cards, state, meta=None):
 
 def show(width=None, receipt=False):
     width = max(12, width or table.term_width())
-    height = max(6, min(18, shutil.get_terminal_size((width, 18)).lines)) - int(receipt)
+    drafts = fleet_decide_send.drafts_line(mesh.state_dir()) if receipt else ""
+    height = max(6, min(18, shutil.get_terminal_size((width, 18)).lines)) - int(receipt) - int(bool(drafts))
     warnings = set()
     if receipt:
         try:
@@ -409,7 +411,7 @@ def show(width=None, receipt=False):
     with queue_lock(warnings) as locked_path:
         path = locked_path
         if quiet_setting(warnings).get("quietQueue") is False:
-            print(CLASSIC)
+            print(CLASSIC + ("\n" + drafts if drafts else ""))
             return 0
         if path is None and receipt:
             raise ValueError("Could not lock the queue to issue a view receipt.")
@@ -462,6 +464,8 @@ def show(width=None, receipt=False):
         if not receipt:
             screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now)
         print(screen)
+        if drafts:
+            print(drafts)
         if receipt and any(slots):
             print("View receipt: " + receipt_for(slots, rows, cards, state))
     return 0
@@ -709,6 +713,16 @@ def mode(value):
     return show(receipt=True)
 
 
+def call_showing(shown):
+    """Whether a call on the screen could take a bare word as its answer. When in doubt, yes."""
+    if shown:
+        return True
+    if quiet_setting(set()).get("quietQueue") is False:
+        return any(row.get("status") == "open" for row in table.display_rows(set()))
+    with queue_lock() as path:
+        return any(saved_slots(queue_state(path)))
+
+
 def route_input(words, context, shown, send_card=None):
     decisions.human_only("handle DECIDE input")
     text = words.strip()
@@ -724,8 +738,12 @@ def route_input(words, context, shown, send_card=None):
         _, draft_id, version = send_card
         if not draft_id or not version:
             raise ValueError("The displayed draft preview needs an ID and version.")
-        print(json.dumps({"route": "send", "text": words, "number": int(send[1]),
+        print(json.dumps({"route": "send", "text": words, "words": "send " + send[1], "number": int(send[1]),
                           "id": draft_id, "version": version}))
+        return 0
+    sent = fleet_decide_send.sent_route(words, mesh.state_dir(), lambda: call_showing(shown))
+    if sent:
+        print(json.dumps(sent))
         return 0
     match = re.fullmatch(r"Q?([1-9]\d*)\??", text, re.I)
     if match:

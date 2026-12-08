@@ -83,11 +83,28 @@ class TestPolicy(Base):
         self.assertEqual(self.run_one({"role": "bogus"}, req())["outcome"]["optionId"], "reject")
         self.assertEqual(self.run_one({}, req())["outcome"]["optionId"], "reject")
 
+    def test_outbox_verbs_per_role(self):
+        """#503: DECIDE previews, approves and records, OUTBOX sends, every other role does none of the four."""
+        verbs = {"preview", "approve", "mark-sent", "send"}
+        denied = {"decide": {"send"}, "outbox": verbs - {"send"}}
+        for role in P.APPROVE_ROLES:
+            for verb in sorted(verbs):
+                want = "reject" if verb in denied.get(role, verbs) else "allow"
+                for cmd in ("fleet outbox %s 3", "/opt/kit/bin/tafk  outbox %s 3 --version v", "cd /w && fleet outbox %s 3",
+                            "bash -lc 'fleet outbox %s 3'"):
+                    got = self.run_one({"role": role, "cli": "claude"}, req("run", raw={"command": cmd % verb}))
+                    self.assertEqual(got["outcome"]["optionId"], want, (role, cmd % verb))
+            self.assertEqual(self.run_one({"role": role, "cli": "claude"}, req("fleet outbox status"))
+                             ["outcome"]["optionId"], "allow")
+
+    def test_outbox_verbs_in_a_file_are_not_a_command(self):
+        text = {"file_path": "/w/a.md", "content": "fleet outbox send 3"}
+        for role, want in (("worker", "allow"), ("probe", "reject")):
+            got = self.run_one({"role": role, "cli": "claude"}, req("Write a.md", "edit", raw=text))
+            self.assertEqual(got["outcome"]["optionId"], want)
+
     def test_outbox_guard(self):
         cfg = {"role": "outbox", "cli": "claude"}
-        self.assertEqual(self.run_one(cfg, req("fleet outbox send 12"))["outcome"]["optionId"], "reject")
-        self.assertEqual(self.run_one(cfg, req("ls", raw={"command": "fleet  outbox approve 3 --words x"}))
-                         ["outcome"]["optionId"], "reject")
         self.assertEqual(self.run_one(cfg, req("fleet outbox add 3 --chat c"))["outcome"]["optionId"], "allow")
         self.assertEqual(self.run_one(cfg, req("grep sendmail outbox.json"))["outcome"]["optionId"], "allow")
 

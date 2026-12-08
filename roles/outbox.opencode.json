@@ -19,7 +19,19 @@
       "tafk reopen*": "deny",
       "tafk restore*": "deny",
       "git commit*": "deny",
-      "git push*": "deny"
+      "git push*": "deny",
+      "fleet outbox preview*": "deny",
+      "*/fleet outbox preview*": "deny",
+      "tafk outbox preview*": "deny",
+      "*/tafk outbox preview*": "deny",
+      "fleet outbox approve*": "deny",
+      "*/fleet outbox approve*": "deny",
+      "tafk outbox approve*": "deny",
+      "*/tafk outbox approve*": "deny",
+      "fleet outbox mark-sent*": "deny",
+      "*/fleet outbox mark-sent*": "deny",
+      "tafk outbox mark-sent*": "deny",
+      "*/tafk outbox mark-sent*": "deny"
     }
   }
 }

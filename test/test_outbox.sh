@@ -107,6 +107,12 @@ refused() {
   "$@" >"$T/refusal" 2>&1 || rc=$?
   eq "$label" 1 "$rc"
 }
+changed() {
+  local label=$1 rc=0; shift
+  "$@" >"$T/refusal" 2>&1 || rc=$?
+  eq "$label" 4 "$rc"
+}
+approvals() { wc -l < "$FLEET_STATE/outbox/approvals.jsonl" | tr -d ' '; }
 invocations() { if [ -f "$T/sent.log" ]; then wc -l < "$T/sent.log" | tr -d ' '; else echo 0; fi; }
 refused "send is off with no config" send m1
 cat > "$T/bin/fake-send" <<EOS
@@ -133,7 +139,7 @@ printf 'First line.\nPassword: example-secret9 please store it\nYour security co
 printf old > "$T/note.txt"
 ob add m1 --app teams --chat 5551234 --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
 ob verify m1 >/dev/null
-refused "DECIDE cannot approve before preview" as_decide approve m1 --version unseen --words 'send 1'
+changed "DECIDE cannot approve before preview" as_decide approve m1 --version unseen --words 'send 1'
 preview m1
 first_number=$number
 old_version=$version
@@ -148,14 +154,18 @@ refused "an adjacent number cannot approve" as_decide approve m1 --version "$ver
 refused "OUTBOX cannot approve even with the displayed version" as_outbox "$FLEET" outbox approve m1 --version "$version" --words "send $number"
 refused "relay process with forged DECIDE variables cannot approve" python3 "$HERE/fleet_as.py" lane:worker:RELAY -- env FLEET_ROLE=decide FLEET_NAME=DECIDE "$FLEET" outbox approve m1 --version "$version" --words "send $number"
 t "DECIDE approves from a new process using the persisted preview" approve m1
-refused "approval replay before sending is refused" approve m1
+before=$(approvals)
+out=$(approve m1 2>&1); rc=$?
+eq "approving the same shown version again before it is sent exits 0" 0 "$rc"
+t "and says it was already approved" has "$out" "OK already approved,"
+eq "and records no second approval" "$before" "$(approvals)"
 refused "DECIDE cannot execute the adapter" as_decide send m1
 printf edited > "$T/note.txt"
 refused "in-place attachment edit invalidates approval" send m1
 preview m1
 t "a changed preview gets a new send number" test "$number" -gt "$first_number"
 refused "old typed words cannot approve with a fresh version token" as_decide approve m1 --version "$version" --words "send $first_number"
-refused "previously displayed version cannot approve after new preview" as_decide approve m1 --version "$old_version" --words "send $number"
+changed "previously displayed version cannot approve after new preview" as_decide approve m1 --version "$old_version" --words "send $number"
 t "fresh attachment approval succeeds" approve m1
 ob add m1 --chat chat-b >/dev/null; ob verify m1 >/dev/null
 refused "destination-only edit invalidates approval" send m1

@@ -522,7 +522,7 @@ fc_install_codex_roles() {
 }
 
 # Write $CODEX_HOME/rules/fleet-outbox.rules from roles/codex-outbox-deny.rules (issue #175): codex profiles carry no
-# deny list, so a codex execpolicy rule forbids `fleet|tafk outbox approve|send`. host_executable() lines name the
+# deny list, so a codex execpolicy rule forbids `fleet|tafk outbox send`. host_executable() lines name the
 # kit's bin/fleet and bin/tafk (checkout and $FC_PREFIX/bin links), so an absolute path to either matches too. The
 # rule is global to this CODEX_HOME (codex has no per-profile rules), which is why a codex OUTBOX lane is refused.
 fc_install_codex_outbox_rules() {
@@ -535,7 +535,7 @@ fc_install_codex_outbox_rules() {
       printf 'host_executable(name = "%s", paths = ["%s", "%s"])\n' "$b" "$FC_REPO/bin/$b" "$FC_PREFIX/bin/$b"
     done
   } > "$t"
-  fc_commit "$t" "$home/rules/fleet-outbox.rules" "codex execpolicy rules fleet-outbox (outbox approve/send)"
+  fc_commit "$t" "$home/rules/fleet-outbox.rules" "codex execpolicy rules fleet-outbox (outbox send)"
 }
 
 # fc_codex_add_rules <profile.toml>: issue #94, lanes scope. Append the rendered rules to the profile's

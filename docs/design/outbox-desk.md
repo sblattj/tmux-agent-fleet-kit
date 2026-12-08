@@ -33,8 +33,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 1. Drafts for automatic delivery need an explicit app, destination and full body. Use
    `fleet outbox add ID --app APP --chat DESTINATION --text-file FILE` and repeat `--attachment FILE` for
    attachments. Attachments must be regular files. Use `--clear-attachments` to remove the attachment list.
-2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and displays a plain-text card showing the
-   body, app, destination, thread if available, attachment names and any mentions. Each mask covers one
+2. DECIDE runs `fleet outbox preview ID --card` for a verified or staged draft and shows the printed plain-text card. It
+   has the number, whether the draft will be sent or copied by hand, the body, app, destination, thread if available, attachment names and any mentions. Each mask covers one
    whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
    `maskedCount` gives the number of values replaced. When it is positive, DECIDE also shows `maskNotice`,
    which includes the exact local command `fleet outbox show ID --body --version VERSION`. The command prints
@@ -45,10 +45,14 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    Changed or expired previews get a new number. Reopening an unchanged current preview keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
    approvals journal, so loss of the draft ledger cannot reuse a number.
 3. DECIDE records the exact local human command with
-   `fleet outbox approve ID --version VERSION --words 'send NUMBER' --turn TURN_ID`. The turn reference points to a
+   `fleet outbox approve ID --version VERSION --words 'send NUMBER'`. Exit 4 means the draft, or whether it is sent or
+   copied, changed since the card: nothing is recorded and a new card is needed. Approving the same version again
+   before it is sent records nothing new and wakes OUTBOX again. A draft that is copied by hand can't be approved.
+   `--turn TURN_ID` is optional unless `send.require_typed_turn` is true. The turn reference points to a
    record in `$FLEET_STATE/outbox/decide-turns.jsonl` containing `id`, `at` (UTC ISO 8601), exact `text` and
    `human: true`. It must be from the displayed preview onward and is single-use. When `send.require_typed_turn` is true, approvals require a valid journal and matching record. The DECIDE runtime writes the record from the local human turn.
-4. OUTBOX runs `fleet outbox send ID`. Each verb checks the live roster, process ancestry and, where applicable,
+4. `approve` writes OUTBOX one inbox line, which only wakes it. OUTBOX reads `fleet outbox status` and runs
+   `fleet outbox send ID` for what is `approved`; the result goes to DECIDE as one line. Each verb checks the live roster, process ancestry and, where applicable,
    the tmux pane and its launch script. Any rostered desk PID must start within its registration window, including
    in a pane.
 5. Sending requires literal JSON `send.enabled: true` and `send.snapshot: true`, and an adapter command that
@@ -56,8 +60,10 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    thread, attachment names and bytes, and adapter configuration. The preview can be approved for two hours, and
    the approval can be dispatched for two hours from approval, using the system clock. Invalid adapter timeout settings
    are refused before the approval is spent. A drop voids the approval permanently.
-   A confirmed adapter receipt records delivery. After the human confirms delivery, OUTBOX runs
-   `fleet outbox mark-sent ID`. That command currently accepts any caller.
+   A confirmed adapter receipt records delivery. For a draft copied by hand or with unclear
+   delivery the human types `sent NUMBER` or `not sent NUMBER` in DECIDE. DECIDE records `sent` with
+   `fleet outbox mark-sent ID --version VERSION`. The human's own shell may run `mark-sent` too; every other caller is
+   refused, OUTBOX included.
    A whosaid list row can resolve an unclear attempt only when it includes a valid message ID,
    no other draft has that ID in the ledger or the same adapter list, and the draft ID has no
    collision between Fleet and whosaid. A shared ID leaves unclear drafts unclear in either row

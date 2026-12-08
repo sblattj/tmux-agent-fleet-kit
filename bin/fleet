@@ -69,10 +69,10 @@
 #                                                       agent-tab reaping, the one-relauncher lock, one foreground job at a
 #                                                       time (lib/fleet_browse.py)
 #   fleet browser-job request --text T|list|show|cancel ...   hand a browser job to a session that starts on demand (opt-in, lib/fleet_browser_job.py)
-#   fleet outbox add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config ...
+#   fleet outbox add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config ...
 #                                                       OUTBOX desk: one list of every outbound message to people, one
 #                                                       state each; sending is off by default and needs the human's
-#                                                       per-message "send" (lib/fleet_outbox.py, issue #151)
+#                                                       "send NUMBER" in DECIDE (lib/fleet_outbox.py, #151, #503)
 #   fleet inbox poll [--source mail|chat|all] [--json] [--no-mark] | path
 #                                                       new mail and chat messages for the INBOX desk from the source
 #                                                       commands in inbox.toml, seen-state per source; never judges or
@@ -2529,7 +2529,7 @@ case $sub in
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   browser-job) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_browser_job.py" "$@" ;;  # issue #483
-  outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
+  outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
   inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
   pr-grant) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_grant.py" "$@" ;;
