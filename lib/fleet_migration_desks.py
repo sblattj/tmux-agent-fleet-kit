@@ -1,7 +1,7 @@
 """The desks in the move to 1.0 (part of issue #505). Python 3.9+.
 
 units(): the kept desks restart on the new code, each on its own session. late_units(): the four old desks are closed,
-the schedule (lib/fleet_schedule.py) starts, and last the desk whose pane the update runs in gets its restart.
+the schedule (lib/fleet_schedule.py) and INBOX start, and last the desk whose pane the update runs in gets its restart.
 
 A closed desk keeps its roster row, its session and its files. What makes it retired is its entry in desks-off.json
 (lib/fleet_desks_retired.py), which also keeps the entry from before, so going back knows whether the human had already
@@ -16,12 +16,15 @@ from contextlib import suppress
 
 import fleet_desks_off
 import fleet_live_nudge
+import fleet_migration_panes as panes
 import fleet_migration_save as save
 import fleet_pane_owner as owner
+import fleet_roles
+import fleet_roster
 import fleet_side
 import fleet_side_lifecycle
 import fleet_update_migration as core
-from fleet_desks_retired import RETIRED
+from fleet_desks_retired import RETIRED, inbox_runs
 
 KEPT = ("DECIDE", "OUTBOX", "INBOX", "AUTH", "ROUTE")  # in this order
 AGAIN = "then run the update again"
@@ -89,13 +92,36 @@ def is_live(ctx, desk):
     return state == owner.OWN
 
 
+def no_proof():
+    return ["--no-proof"] if os.environ.get("FLEET_MIGRATION_NO_PROOF") == "1" else []  # stub CLIs in tests
+
+
+def wait_idle(ctx, desk, again=AGAIN):
+    """Two idle reads in a row, with the check `fleet desks restart` uses. Nothing is stopped while it is busy."""
+    end, idle = time.monotonic() + idle_limit(), 0
+    while True:
+        code, out, _ = ctx.run([ctx.install_root / "bin/fleet-desks-restart", "_idle", desk], 60)
+        idle = idle + 1 if code == 0 else 0
+        if idle == 2:
+            return
+        if time.monotonic() >= end:
+            raise core.Refusal(f"{desk} is still busy ({out.strip() or 'no reason given'}) and was not closed; "
+                               f"let it finish, {again}")
+        time.sleep(min(3, idle_limit() / 10))
+
+
+def end_pane(ctx, desk, *command, again=AGAIN):
+    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", ctx.install_root / "bin/fleet", *command], 180)
+    if code:
+        raise core.Refusal(f"{desk} could not be closed: {(err or out).strip()}; {again}")
+
+
 def restart(ctx, desk, *args, env=()):
     """`fleet desks restart`: it waits until DESK is idle, stops it and checks that the same session is back. A desk that
     is down is only started."""
-    proof = ["--no-proof"] if os.environ.get("FLEET_MIGRATION_NO_PROOF") == "1" else []  # stub CLIs in tests
     limit = int(idle_limit())
     code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", *env, ctx.install_root / "bin/fleet", "desks", "restart",
-                              desk, "--timeout", max(1, limit), *proof, *args], limit + 600)
+                              desk, "--timeout", max(1, limit), *no_proof(), *args], limit + 600)
     return code, (err.strip() or out.strip()).split("\n")[-1]
 
 
@@ -218,19 +244,6 @@ class Close(core.Unit):
         off_entries(self.ctx)
         self.check()
 
-    def wait_idle(self):
-        """Two idle reads in a row, with the check `fleet desks restart` uses. Nothing is stopped while it is busy."""
-        end, idle = time.monotonic() + idle_limit(), 0
-        while True:
-            code, out, _ = self.ctx.run([self.ctx.install_root / "bin/fleet-desks-restart", "_idle", self.desk], 60)
-            idle = idle + 1 if code == 0 else 0
-            if idle == 2:
-                return
-            if time.monotonic() >= end:
-                raise core.Refusal(f"{self.desk} is still busy ({out.strip() or 'no reason given'}) and was not closed; "
-                                   f"let it finish, {AGAIN}")
-            time.sleep(min(3, idle_limit() / 10))
-
     def mark(self):
         """Record the desk as retired. An entry the human made, also one made since the last try, is kept in it."""
         now = off_entries(self.ctx)[0].get(self.desk)
@@ -243,7 +256,7 @@ class Close(core.Unit):
     def apply(self):
         desk, live = self.desk, self.check()
         if live:
-            self.wait_idle()
+            wait_idle(self.ctx, desk)
             self.remember(live=True, session=row(self.ctx, desk).get("session_id"))
         self.mark()
         try:
@@ -255,10 +268,7 @@ class Close(core.Unit):
             raise
         if self.record.get("live") and row(self.ctx, desk).get("status") not in DOWN:
             # --force: its Monitors and background commands end with it, and its PR loops are in the save file
-            code, out, err = self.ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", self.ctx.install_root / "bin/fleet", "park", desk,
-                                           "--no-compact", "--force"], 180)
-            if code:
-                raise core.Refusal(f"{desk} could not be closed: {(err or out).strip()}; {AGAIN}")
+            end_pane(self.ctx, desk, "park", desk, "--no-compact", "--force")
         save.check_desk(self.ctx, desk)  # what reached it just before the record did
 
     def done(self):
@@ -326,6 +336,60 @@ class Schedule(core.Unit):
         return not self.up()
 
 
+class StartInbox(core.Unit):
+    """Start INBOX, which 1.0 runs by default, before the read-back writes to it. It comes after the schedule, because
+    `fleet desks up` would start that one too. No source is accepted or turned on. A live INBOX stays as it is; `desks up`
+    then only sees to the call watcher, which the settings may just have given to it."""
+    BACK = "then run the rollback again"
+
+    def wanted(self):
+        """Not on a fleet that is down: there the next `fleet desks up` starts it."""
+        return (inbox_runs(self.ctx.roles().get("desks"), off_entries(self.ctx)[0])
+                and panes.RUNNING in panes.desk_states(self.ctx, self.ctx.roster()).values())
+
+    def preflight(self):
+        if self.wanted():
+            cli = row(self.ctx, "INBOX").get("cli") or fleet_roles.resolve("cli", "desks", settings=self.ctx.roles())[0]
+            core.require_tested_cli("INBOX", cli, self.ctx.old)
+
+    def apply(self):
+        if self.wanted():
+            if "started" not in self.record:
+                self.remember(started=not is_live(self.ctx, "INBOX"), had_row="INBOX" in self.ctx.roster())
+            where = row(self.ctx, "ROUTE").get("dir")
+            code, out, err = self.ctx.fleet("desks", "up", "--only", "INBOX", "--resume", *no_proof(),
+                                            *(["--dir", where] if where and os.path.isdir(where) else []), timeout=1200)
+            # parked: roles.toml idle_park did that, and a message reopens it
+            if code or not (is_live(self.ctx, "INBOX") or stays_down(self.ctx, "INBOX")):
+                raise core.Refusal(f"INBOX did not start: {(err.strip() or out.strip()).split(chr(10))[-1]}; {AGAIN}")
+        self.remember(up=True)
+
+    def done(self):
+        return bool(self.record.get("up"))
+
+    def preflight_undo(self):
+        if not self.record.get("started") or not is_live(self.ctx, "INBOX"):
+            return
+        if started_here(self.ctx, "INBOX"):
+            raise core.Refusal("the rollback closes INBOX and was started in its pane; start it in a plain shell or in ROUTE")
+        why = running_work(self.ctx, "INBOX")
+        if why:
+            raise core.Refusal(f"{why}, {self.BACK}")
+
+    def undo(self):
+        if not self.record.get("started"):
+            return
+        if is_live(self.ctx, "INBOX"):
+            wait_idle(self.ctx, "INBOX", self.BACK)
+            end_pane(self.ctx, "INBOX", "stop", "INBOX", again=self.BACK)  # park refuses a standing desk
+        if not self.record["had_row"]:  # with a row, `fleet desks up` of 0.x would start it. Its messages stay on disk.
+            fleet_roster.delete("INBOX", str(self.ctx.roots.state))
+
+    def undone(self):
+        return not self.record.get("started") or (not is_live(self.ctx, "INBOX")
+                                                  and (self.record["had_row"] or "INBOX" not in self.ctx.roster()))
+
+
 def kept(ctx):
     """The kept desks that are running. One that is off, parked or down stays as it is."""
     roster = ctx.roster()
@@ -340,5 +404,6 @@ def units(ctx):
 def late_units(ctx):
     return [*(Close(ctx, f"close-{desk}", f"close {desk}", {"desk": desk}) for desk in RETIRED),
             Schedule(ctx, "schedule", "start the schedule"),
+            StartInbox(ctx, "start-INBOX", "start INBOX, unless it is turned off or left out"),
             RestartLast(ctx, "restart-last", "restart the desk this update runs in, if it is one, after everything else",
                         {"desks": kept(ctx)})]

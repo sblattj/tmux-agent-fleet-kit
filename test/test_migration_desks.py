@@ -3,9 +3,11 @@
 at 1.0.0) and through core's own journal, each run in its own process so it can be killed."""
 import json
 import os
+from contextlib import suppress
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -63,6 +65,38 @@ except core.Refusal as e:
 '''
 
 
+def processes():
+    out = subprocess.run(["ps", "-axwwo", "pid=,ppid=,command="], stdout=subprocess.PIPE, text=True, errors="replace",
+                         check=True).stdout
+    rows = [ln.split(None, 2) for ln in out.splitlines()]
+    return {int(row[0]): (int(row[1]), row[2]) for row in rows if len(row) == 3}
+
+
+def end_all(tmp):
+    """End every process that names TMP, a test's own directory, and their children. A stub outlives its tmux server."""
+    table = processes()
+    ours = {pid for pid, (_, command) in table.items() if f"{tmp}/" in command}
+    more = ours
+    while more:
+        more = {pid for pid, (up, _) in table.items() if up in ours} - ours
+        ours = ours | more
+
+    def left():
+        now = processes()
+        return [pid for pid in ours if pid in now and now[pid][1] == table[pid][1]]
+
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        for pid in left():
+            with suppress(ProcessLookupError):
+                os.kill(pid, number)
+        end = time.time() + 5
+        while left() and time.time() < end:
+            time.sleep(0.2)
+    late = [command for _, command in processes().values() if f"{tmp}/" in command]
+    if left() or late:
+        raise AssertionError(f"still running from {tmp}: {left()} {late}")
+
+
 class Case(unittest.TestCase):
     modules = "fleet_migration_save fleet_migration_desks:late_units"
     desks = "route,decide,watch,learn,listen,browse"
@@ -70,10 +104,11 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fleet-mdesks-", dir="/tmp")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.addCleanup(end_all, self.tmp)
         self.kit, self.state = self.tmp / "kit", self.tmp / "state"
         shutil.copytree(ROOT, self.kit, symlinks=True,
                         ignore=shutil.ignore_patterns(".git", "test", "docs", "__pycache__", "node_modules"))
-        (self.kit / "VERSION").write_text("1.0.0\n")
+        (self.kit / "VERSION").write_text("0.74.1\n")  # 1.0 starts none of the old desks
         for name in ("state", "config", "work", "bin", "cmd", "claude/projects/slug", "claude/sessions"):
             (self.tmp / name).mkdir(parents=True)
         stub = self.tmp / "bin/claude"
@@ -81,6 +116,8 @@ class Case(unittest.TestCase):
         stub.chmod(0o755)
         self.sock = "mdesks-" + uuid.uuid4().hex[:8]
         self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": str(self.tmp), "LC_ALL": "en_US.UTF-8"}, str(self.tmp))
+        if "TMUX_TMPDIR" in os.environ:
+            self.env["TMUX_TMPDIR"] = os.environ["TMUX_TMPDIR"]  # else kill_own_tmux looks for the server somewhere else
         self.env.update(FLEET_STATE=str(self.state), FLEET_CONFIG_DIR=str(self.tmp / "config"), FLEET_TMUX_SOCKET=self.sock,
                         FLEET_TMUX_SESSION="md", FLEET_BG_SESSION="md-restarts", FLEET_CLAUDE_HOME=str(self.tmp / "claude"),
                         FLEET_CLAUDE_BIN=str(stub), FLEET_SIDE_WATCH_SPAWN="0", FLEET_STOP_WAIT="0", FLEET_RESTART_SETTLE="1",
@@ -90,10 +127,15 @@ class Case(unittest.TestCase):
         if self.desks:
             code, out = self.fleet("desks", "up", "--no-proof", "--dir", self.tmp / "work", "--only", self.desks)
             self.assertEqual(code, 0, out)
+            self.assertEqual(sorted(self.roster()), sorted(self.desks.upper().split(",")))
+        (self.kit / "VERSION").write_text("1.0.0\n")
+        self.transcripts()
+        self.save()
+
+    def transcripts(self):
         for row in self.roster().values():
             (self.tmp / "claude/projects/slug" / (row["session_id"] + ".jsonl")).write_text(
                 '{"type":"user","timestamp":"2026-11-30T10:00:00Z","message":{"role":"user","content":"desk work"}}\n')
-        self.save()
 
     def sh(self, *argv, timeout=240, **env):
         done = subprocess.run(list(map(str, argv)), env={**self.env, **env}, stdin=subprocess.DEVNULL, text=True,
@@ -143,10 +185,21 @@ class Case(unittest.TestCase):
             json.dumps({"pid": 1, "sessionId": self.roster()[desk]["session_id"], "status": value}))
 
     def sessions(self):
-        return {desk: row["session_id"] for desk, row in self.roster().items()}
+        """Without INBOX, which the update starts and the rollback removes: class Inbox."""
+        return {desk: row["session_id"] for desk, row in self.roster().items() if desk != "INBOX"}
 
     def schedule_runs(self):
         return json.loads(self.fleet("schedule", "status", "--json")[1])["running"]
+
+    def damaged_off_file_refuses(self, *mode):
+        """A desks-off.json that can't be read: nothing is changed, and the file stays as it is."""
+        path = self.state / "desks-off.json"
+        good = path.read_bytes() if path.exists() else None
+        path.write_text('{"WATCH": {"ret')
+        before = self.panes(), self.roster(), self.schedule_runs()
+        self.refused("desks-off.json", *mode)
+        self.assertEqual((path.read_text(), (self.panes(), self.roster(), self.schedule_runs())), ('{"WATCH": {"ret', before))
+        path.unlink() if good is None else path.write_bytes(good)
 
     def phase(self):
         return self.get("migration-1.0/journal.json").get("phase")
@@ -171,6 +224,7 @@ class Close(Case):
                          {"WATCH": (True, None), "LEARN": (True, off["LEARN"]), "LISTEN": (True, None), "BROWSE": (True, None)})
         self.assertEqual(self.phase(), "complete")
 
+        self.damaged_off_file_refuses("rollback")
         self.ok("rollback")
         self.assertEqual([d for d in OLD if self.live(d)], ["WATCH", "LISTEN", "BROWSE"])
         self.assertEqual((self.get("desks-off.json"), self.sessions(), self.schedule_runs()), (off, before, False))
@@ -191,6 +245,8 @@ class Close(Case):
         self.assertEqual(([d for d in OLD if self.live(d)], self.get("desks-off.json"), self.sessions()), (list(OLD), {}, before))
 
     def test_refusals_leave_the_desk_open(self):
+        self.damaged_off_file_refuses("dry_run")
+        self.damaged_off_file_refuses()
         self.status("WATCH", "busy")
         self.refused("WATCH is still busy .*claude session status busy", FLEET_MIGRATION_IDLE_WAIT="2")
         self.assertEqual((self.live("WATCH"), self.get("desks-off.json")), (True, {}))
@@ -261,7 +317,7 @@ at("desks restart ROUTE", off("AUTH"))"""
         self.assertEqual([self.live(d) for d in ("ROUTE", "DECIDE", "OUTBOX", "AUTH")], [True, True, False, False])
         self.assertTrue(all(self.panes_of()[d] != panes[d] for d in ("ROUTE", "DECIDE")))
         starts = [ln.split()[0] for ln in (self.tmp / "starts").read_text().splitlines()]
-        self.assertEqual(sorted(starts[4:]), ["AUTH", "DECIDE", "ROUTE"])  # each once, and OUTBOX not again
+        self.assertEqual(sorted(starts[4:]), ["AUTH", "DECIDE", "INBOX", "ROUTE"])  # each once, and OUTBOX not again
 
     def test_from_routes_own_pane(self):
         before, panes = self.sessions(), self.panes_of()
@@ -285,6 +341,69 @@ at("desks restart AUTH", lambda: (__import__("subprocess").run([kit + "/bin/flee
         self.assertEqual(self.panes_of()["ROUTE"], panes["ROUTE"])
         self.ok()
         self.back(before, panes)
+
+
+class Inbox(Case):
+    modules = "fleet_migration_save fleet_migration_desks:late_units fleet_migration_readback"
+    desks = "route,decide,watch"
+
+    def setUp(self):
+        super().setUp()
+        self.save({"desk": "WATCH", "id": "w1", "kind": "task", "source": "session", "what": "a feed", "next": "read it",
+                   "to": "INBOX"})
+
+    def told(self, desk):
+        path = self.state / f"inbox/{desk}.jsonl"
+        rows = map(json.loads, path.read_text().splitlines()) if path.exists() else ()
+        return [row["id"] for row in rows if row["id"].startswith("saved-work-")]
+
+    def inbox_starts(self):
+        return [ln for ln in (self.tmp / "starts").read_text().splitlines() if ln.startswith("INBOX ")]
+
+    def roles(self, text):
+        Path(self.env.get("FLEET_ROLES_FILE") or self.tmp / "config/roles.toml").write_text(text)
+
+    def test_started_once_and_told_once_and_gone_after_the_rollback(self):
+        config = sorted(p.name for p in (self.tmp / "config").rglob("*"))
+        self.ok("dry_run")
+        self.assertEqual(self.inbox_starts(), [])
+        self.assertEqual(self.run_it(hook='at("desks up --only INBOX", die, after=True)')[0], 9)
+        self.assertEqual((self.live("INBOX"), self.told("INBOX")), (True, []))
+        self.ok()
+        self.assertEqual((self.phase(), self.live("INBOX"), self.schedule_runs()), ("complete", True, True))
+        self.assertEqual((len(self.inbox_starts()), len(self.told("INBOX")), self.told("DECIDE")), (1, 1, []))
+        self.assertEqual(sorted(p.name for p in (self.tmp / "config").rglob("*")), config)  # no source turned on
+        self.ok("rollback")
+        self.assertEqual((sorted(self.roster()), len(self.told("INBOX"))), (["DECIDE", "ROUTE", "WATCH"], 1))
+        self.assertEqual((len(self.panes()), self.live("WATCH"), self.schedule_runs()), (3 + self.status_panes(), True, False))
+
+    def status_panes(self):
+        return self.sh("tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{@fleet-watch-status}")[1].split().count("1")
+
+    def test_not_started_when_left_out(self):
+        self.roles('[cli]\ndesks = "codex"\n')
+        self.refused("desk INBOX runs on codex", "dry_run")
+        self.roles('desks = ["ROUTE", "DECIDE"]\n')
+        self.ok()
+        self.assertEqual((self.inbox_starts(), "INBOX" in self.roster(), self.told("INBOX")), ([], False, []))
+        self.assertEqual(len(self.told("DECIDE")), 1)
+
+    def test_not_started_when_turned_off(self):
+        self.roles('desks = ["ROUTE", "DECIDE", "INBOX"]\n')
+        (self.state / "desks-off.json").write_text('{"INBOX": {"since": "2026-12-01T00:00:00Z", "by": "human"}}')
+        self.ok()
+        self.assertEqual((self.inbox_starts(), self.told("INBOX"), self.phase()), ([], [], "complete"))
+        self.assertEqual(len(self.told("DECIDE")), 1)
+
+    def test_one_that_already_runs_stays(self):
+        code, out = self.fleet("desks", "up", "--no-proof", "--dir", self.tmp / "work", "--only", "inbox")
+        self.assertEqual(code, 0, out)
+        self.transcripts()
+        session = self.roster()["INBOX"]["session_id"]
+        for mode in ((), ("rollback",)):
+            self.ok(*mode)
+            self.assertEqual((self.roster()["INBOX"]["session_id"], self.live("INBOX")), (session, True))
+            self.assertEqual((len(self.inbox_starts()), len(self.told("INBOX"))), (2, 1))  # the second is its restart
 
 
 if __name__ == "__main__":
