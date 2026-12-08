@@ -1,7 +1,7 @@
 """The desks in the move to 1.0 (part of issue #505). Python 3.9+.
 
 units(): the kept desks restart on the new code, each on its own session. late_units(): the four old desks are closed,
-the schedule (lib/fleet_schedule.py) starts, and last the desk whose pane the update was started in gets its restart.
+the schedule (lib/fleet_schedule.py) starts, and last the desk whose pane the update runs in gets its restart.
 
 A closed desk keeps its roster row, its session and its files. What makes it retired is its entry in desks-off.json
 (lib/fleet_desks_retired.py), which also keeps the entry from before, so going back knows whether the human had already
@@ -10,6 +10,7 @@ turned the desk off.
 import json
 import os
 import re
+import subprocess
 import time
 from contextlib import suppress
 
@@ -102,11 +103,40 @@ def same_session(ctx, desk, session):
     return pane_state(ctx, desk) == owner.OWN and row(ctx, desk).get("session_id") == session
 
 
+def above():
+    """[(pid, command)] of the processes this one runs under, nearest first."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], stdout=subprocess.PIPE, text=True, errors="replace", timeout=20,
+                         check=True).stdout
+    table = {int(pid): (int(up), command) for pid, up, command in
+             ((ln.split(None, 2) + [""])[:3] for ln in out.splitlines() if ln.strip())}
+    found, pid = [], table.get(os.getpid(), (0, ""))[0]
+    while pid > 1 and pid in table:
+        found.append((pid, table[pid][1]))
+        pid = table[pid][0]
+    return found
+
+
+def started_here(ctx, desk):
+    """True when the update runs in DESK's pane: ending the pane would end the update."""
+    pane = row(ctx, desk).get("pane")
+    if not pane or not is_live(ctx, desk):
+        return False
+    pid = ctx.tmux("display-message", "-p", "-t", pane, "#{pane_pid}")
+    return pane == ctx.pane or (pid or "").strip() in [str(up) for up, _ in above()]
+
+
+def stays_down(ctx, desk):
+    """The human turned DESK off or parked it, maybe since the update began. It stays that way."""
+    return desk in off_entries(ctx)[0] or row(ctx, desk).get("status") in DOWN
+
+
 class Restart(core.Unit):
-    """Restart one kept desk. Going back leaves it alone: it is already on the same session."""
+    """Restart one kept desk. The one the update runs in is left for RestartLast, also when an earlier try ran elsewhere."""
 
     def preflight(self):
         desk, found = self.plan["desk"], row(self.ctx, self.plan["desk"])
+        if stays_down(self.ctx, desk):
+            return
         core.require_tested_cli(desk, found.get("cli") or "claude", self.ctx.old)
         if found.get("session_id") != self.plan["session"]:
             raise core.Refusal(f"{desk} is on another session than when the update began; run fleet update --rollback, "
@@ -116,24 +146,50 @@ class Restart(core.Unit):
             raise core.Refusal(f"{why}, {AGAIN}")
 
     def apply(self):
-        code, why = restart(self.ctx, self.plan["desk"], "--wait")
-        if code:
-            raise core.Refusal(f"{self.plan['desk']} was not restarted: {why}; {AGAIN}")
+        desk = self.plan["desk"]
+        if not stays_down(self.ctx, desk) and not started_here(self.ctx, desk):
+            restart_now(self.ctx, desk)
         self.remember(back=True)
 
     def done(self):
-        return bool(self.record.get("back")) and same_session(self.ctx, self.plan["desk"], self.plan["session"])
+        """`fleet desks restart` has checked the pane and the session. Later the human may turn the desk off."""
+        return bool(self.record.get("back"))
 
 
-class RestartLater(Restart):
-    """The desk whose pane the update was started in. Stopping that pane ends the update, so the restart is queued and
-    begins once this process is gone and the desk is idle. The desk and ROUTE get its outcome as a message."""
+def restart_now(ctx, desk):
+    why = running_work(ctx, desk)
+    if why:
+        raise core.Refusal(f"{why}, {AGAIN}")
+    code, why = restart(ctx, desk, "--wait")
+    if code:
+        raise core.Refusal(f"{desk} was not restarted: {why}; {AGAIN}")
+
+
+class RestartLast(core.Unit):
+    """Restart the kept desks that are still in the pane they had when the update was planned. Stopping the pane the update
+    runs in ends the update, so that restart is queued: a process outside the pane does it once the update has ended and the
+    desk is idle. The desk and ROUTE get its outcome as a message."""
+
+    def waiting(self):
+        return [plan["desk"] for plan in self.plan["desks"]
+                if row(self.ctx, plan["desk"]).get("pane") == plan["pane"] and not stays_down(self.ctx, plan["desk"])]
 
     def apply(self):
-        code, why = restart(self.ctx, self.plan["desk"], "--timeout", "3600", env=[f"FLEET_RESTART_AFTER_PID={os.getpid()}"])
-        if code and "already pending" not in why:
-            raise core.Refusal(f"the restart of {self.plan['desk']} could not be queued: {why}; {AGAIN}")
+        here = [desk for desk in self.waiting() if started_here(self.ctx, desk)]
+        for desk in self.waiting():
+            if desk not in here:
+                restart_now(self.ctx, desk)
+        for desk in here:
+            # fleet-update still has steps of its own after the migration
+            pids = [os.getpid()] + [pid for pid, command in above() if "fleet-update" in command or "fleet_update" in command]
+            code, why = restart(self.ctx, desk, "--timeout", "3600",
+                                env=["FLEET_RESTART_AFTER_PIDS=" + " ".join(map(str, pids))])
+            if code and "already pending" not in why:
+                raise core.Refusal(f"the restart of {desk} could not be queued: {why}; {AGAIN}")
         self.remember(back=True)
+
+    def done(self):
+        return bool(self.record.get("back"))
 
 
 class Close(core.Unit):
@@ -151,8 +207,8 @@ class Close(core.Unit):
         found = row(self.ctx, desk)
         if found.get("status") in DOWN:
             raise core.Refusal(f"{desk} is marked {found['status']} but its pane is still open; close that pane, {AGAIN}")
-        if self.ctx.pane and self.ctx.pane == found.get("pane"):
-            raise core.Refusal(f"the update closes {desk} and was started in its pane; start it in a plain shell")
+        if started_here(self.ctx, desk):
+            raise core.Refusal(f"the update closes {desk} and was started in its pane; start it in a plain shell or in ROUTE")
         why = running_work(self.ctx, desk)
         if why:
             raise core.Refusal(f"{why}, {AGAIN}")
@@ -271,23 +327,18 @@ class Schedule(core.Unit):
 
 
 def kept(ctx):
-    """[(desk, plan)] of the kept desks that are running. One that is off, parked or down stays as it is."""
+    """The kept desks that are running. One that is off, parked or down stays as it is."""
     roster = ctx.roster()
-    return [(desk, {"desk": desk, "session": row(ctx, desk).get("session_id")})
+    return [{"desk": desk, "session": row(ctx, desk).get("session_id"), "pane": row(ctx, desk).get("pane")}
             for desk in KEPT if desk in roster and is_live(ctx, desk)]
 
 
-def started_here(ctx, desk):
-    return bool(ctx.pane) and ctx.pane == row(ctx, desk).get("pane")
-
-
 def units(ctx):
-    return [Restart(ctx, f"restart-{desk}", f"restart {desk} on its own session", plan)
-            for desk, plan in kept(ctx) if not started_here(ctx, desk)]
+    return [Restart(ctx, f"restart-{plan['desk']}", f"restart {plan['desk']} on its own session", plan) for plan in kept(ctx)]
 
 
 def late_units(ctx):
-    return ([Close(ctx, f"close-{desk}", f"close {desk}", {"desk": desk}) for desk in RETIRED]
-            + [Schedule(ctx, "schedule", "start the schedule")]
-            + [RestartLater(ctx, f"restart-{desk}", f"restart {desk} once this update has ended", plan)
-               for desk, plan in kept(ctx) if started_here(ctx, desk)])
+    return [*(Close(ctx, f"close-{desk}", f"close {desk}", {"desk": desk}) for desk in RETIRED),
+            Schedule(ctx, "schedule", "start the schedule"),
+            RestartLast(ctx, "restart-last", "restart the desk this update runs in, if it is one, after everything else",
+                        {"desks": kept(ctx)})]

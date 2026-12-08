@@ -112,10 +112,25 @@ claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, o
     [ -z "$s" ] || { printf '%s' "$s"; return 0; }
   done
 }
+update_runs() { # 0 while a process of the update that queued this restart lives, or any update holds the migration lock
+  local p
+  for p in $FLEET_RESTART_AFTER_PIDS; do if kill -0 "$p" 2>/dev/null; then return 0; fi; done
+  python3 - "$STATE/migration-1.0/lock" <<'PY'
+import fcntl, sys
+try:
+    with open(sys.argv[1]) as f:
+        fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit(0)
+except FileNotFoundError:
+    pass
+sys.exit(1)
+PY
+}
 idle_now() { # pane sid -> 0 when no turn is running (prints "background task running" when one is, #204); prints why not
   local st bg=
-  # a restart queued by `fleet update` from DESK's own pane: the stop would end the update too
-  if [ -n "${FLEET_RESTART_AFTER_PID:-}" ] && kill -0 "$FLEET_RESTART_AFTER_PID" 2>/dev/null; then echo "fleet update is still running"; return 1; fi
+  # a restart queued by `fleet update` from DESK's own pane: the stop would end the update too, also one run again there
+  if [ -n "${FLEET_RESTART_AFTER_PIDS:-}" ] && update_runs; then echo "fleet update is still running"; return 1; fi
   st=$(claude_status "$2")
   # issue #204: Claude Code writes `shell` for an idle session with a background task still running (a standing
   # Monitor or a background shell; 2.1.334 derives it as idle + background, and its own idle test is idle||shell).

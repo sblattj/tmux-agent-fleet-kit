@@ -4,6 +4,7 @@ at 1.0.0) and through core's own journal, each run in its own process so it can 
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -28,7 +29,7 @@ printf '> '
 while :; do
   f="@TMP@/cmd/$n"
   if [ -f "$f" ]; then mv "$f" "$f.run"; bash "$f.run"; fi
-  sleep 0.2
+  if read -t 1 -r _; then printf '> '; fi  # a typed message is taken, like the real CLI does
 done
 '''
 
@@ -215,6 +216,75 @@ class Close(Case):
         self.refused("started in its pane", TMUX=f"/x/{self.sock},1,0", TMUX_PANE=self.roster()["BROWSE"]["pane"])
         self.ok()  # the control: the same fleet with nothing in the way, and the message saved
         self.assertEqual([d for d in OLD if self.live(d)], [])
+
+
+class Restart(Case):
+    modules = "fleet_migration_save fleet_migration_desks fleet_migration_desks:late_units"
+    desks = "route,decide,auth,outbox"
+
+    def panes_of(self):
+        return {desk: row["pane"] for desk, row in self.roster().items()}
+
+    def in_route(self, hook=""):
+        """Run the update in ROUTE's pane as a background command. Like bin/fleet-update it has a step of its own after it."""
+        self.status("ROUTE", "shell")
+        (self.tmp / "drive.py").write_text(DRIVE)
+        script = self.tmp / "fleet-update"
+        script.write_text(f"""export HOOK={shlex.quote(hook)} MODULES={shlex.quote(self.modules)}
+{shlex.quote(sys.executable)} -B {self.tmp}/drive.py {self.kit} > {self.tmp}/out 2>&1; rc=$?
+sleep 8; echo $rc > {self.tmp}/rc
+""")
+        (self.tmp / "rc").unlink() if (self.tmp / "rc").exists() else None
+        (self.tmp / "cmd/ROUTE").write_text(f"bash {script} &\n")
+        self.until(lambda: (self.tmp / "rc").exists(), 200)
+        return int((self.tmp / "rc").read_text()), (self.tmp / "out").read_text()
+
+    def until(self, test, seconds):
+        end = time.time() + seconds
+        while not test():
+            self.assertLess(time.time(), end, (self.tmp / "out").read_text() if (self.tmp / "out").exists() else "no output")
+            time.sleep(0.3)
+
+    def back(self, before, panes):
+        self.until(lambda: self.panes_of()["ROUTE"] != panes["ROUTE"] and self.live("ROUTE"), 60)
+        self.assertEqual(self.sessions(), before)
+        self.assertEqual([d for d in before if self.panes_of()[d] == panes[d] or not self.live(d)], [])
+
+    def test_from_a_plain_shell_and_a_desk_turned_off_meanwhile(self):
+        before, panes = self.sessions(), self.panes_of()
+        off = """
+off = lambda d: lambda: __import__("subprocess").run([kit + "/bin/fleet", "desks", "off", d, "--no-compact"], check=True)
+at("desks restart DECIDE", off("OUTBOX"))
+at("desks restart ROUTE", off("AUTH"))"""
+        self.ok(hook=off)
+        self.assertEqual((self.phase(), self.sessions()), ("complete", before))
+        self.assertEqual([self.live(d) for d in ("ROUTE", "DECIDE", "OUTBOX", "AUTH")], [True, True, False, False])
+        self.assertTrue(all(self.panes_of()[d] != panes[d] for d in ("ROUTE", "DECIDE")))
+        starts = [ln.split()[0] for ln in (self.tmp / "starts").read_text().splitlines()]
+        self.assertEqual(sorted(starts[4:]), ["AUTH", "DECIDE", "ROUTE"])  # each once, and OUTBOX not again
+
+    def test_from_routes_own_pane(self):
+        before, panes = self.sessions(), self.panes_of()
+        code, out = self.in_route()
+        self.assertEqual((code, self.phase()), (0, "complete"), out)
+        self.back(before, panes)
+
+    def test_killed_in_a_plain_shell_and_run_again_in_route(self):
+        before, panes = self.sessions(), self.panes_of()
+        stop = """
+at("desks restart AUTH", lambda: (__import__("subprocess").run([kit + "/bin/fleet", "stop", "AUTH"], check=True), die()))"""
+        self.assertEqual(self.run_it(hook=stop)[0], 9)
+        self.assertFalse(self.live("AUTH"))
+        code, out = self.in_route()
+        self.assertEqual((code, self.phase()), (0, "complete"), out)
+        self.back(before, panes)
+
+    def test_killed_in_route_and_run_again_in_a_plain_shell(self):
+        before, panes = self.sessions(), self.panes_of()
+        self.assertEqual(self.in_route(hook='at("schedule start", die)')[0], 9)
+        self.assertEqual(self.panes_of()["ROUTE"], panes["ROUTE"])
+        self.ok()
+        self.back(before, panes)
 
 
 if __name__ == "__main__":
