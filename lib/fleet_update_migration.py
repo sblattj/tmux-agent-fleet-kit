@@ -622,7 +622,8 @@ class Journal:
         if backup.get("roots") != roots.binding():
             raise Refusal(f"{self.backup_path} belongs to another state or config directory; "
                           "run fleet update with the FLEET_STATE and FLEET_CONFIG_DIR it names")
-        self.entries, self.rows = backup["entries"], backup["units"]
+        self.entries, self.rows = self.part(self.backup_path, backup, "entries", list), \
+            self.part(self.backup_path, backup, "units", list)
         self.digest = hashlib.sha256(base64.b64decode(image["data"], validate=True)).hexdigest()
         self.phase = "applying"
         if progress_image is None:
@@ -637,7 +638,13 @@ class Journal:
             raise Refusal(f"{self.path} does not match {self.backup_path}; restore the two files together")
         elif phase == "rolled-back":
             return  # killed after the new backup was written: nothing of the new plan has started
-        self.units, self.settled = progress["units"], progress["settled"]
+        self.units, self.settled = self.part(self.path, progress, "units", dict), self.part(self.path, progress, "settled", int)
+
+    @staticmethod
+    def part(path, doc, key, kind):
+        if not isinstance(doc.get(key), kind):
+            raise Refusal(f"{path} is damaged (no {key}); restore it")
+        return doc[key]
 
     @staticmethod
     def known_schema(path, doc):

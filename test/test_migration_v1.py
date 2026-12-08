@@ -23,7 +23,8 @@ ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "lib/fleet_update_migration.py"
 V0_74_0 = "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
 TREE = ("bin", "bootstrap.sh", "install", "lib", "roles", "rules")
-BRIDGE = ("bin/fleet-update", "bootstrap.sh", "install/common.sh", "install/rules.sh")
+BRIDGE = ("bin/fleet-update", "bootstrap.sh", "install/common.sh", "install/rules.sh",
+          "lib/fleet_rules_env.py")
 
 
 def write_json(path, doc):
@@ -244,10 +245,14 @@ class Migration(unittest.TestCase):
         journal = (self.work / "journal.json").read_bytes()
         self.update(install)
         self.assertEqual((self.work / "journal.json").read_bytes(), journal)
-        self.run_hook(install, "--rollback")
-        self.git(install, "branch", "before-migration", before)
-        self.git(install, "checkout", "-q", "before-migration")
+        said = self.run_hook(install, "--rollback").stdout
+        self.assertIn("the fleet's state is the earlier one again", said)
+        commands = [line.strip() for line in said.splitlines() if line.startswith("  ")]
+        self.assertEqual(commands[-1], "fleet rules refresh")
+        for line in commands:
+            self.command("sh", "-c", line.replace("fleet rules", f"{install}/bin/fleet rules"))
         self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
+        self.assertEqual(self.git(install, "status", "--porcelain"), "")
         self.assertFalse((self.config / "browser-jobs.json").exists())
 
     def test_claude_local_only_commits_refused(self):

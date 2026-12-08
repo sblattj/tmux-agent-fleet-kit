@@ -36,7 +36,8 @@ cp "$bridge/install/rules.sh" "$tmp/src/install/rules.sh"
 printf '0.99.0\n' > "$tmp/src/VERSION"
 cp "$bridge/bootstrap.sh" "$tmp/src/bootstrap.sh"
 cp "$bridge/install/common.sh" "$tmp/src/install/common.sh"
-g add VERSION bin/fleet-update bootstrap.sh install/common.sh install/rules.sh
+[ ! -f "$bridge/lib/fleet_rules_env.py" ] || cp "$bridge/lib/fleet_rules_env.py" "$tmp/src/lib/"
+g add VERSION bin/fleet-update bootstrap.sh install/common.sh install/rules.sh lib
 g commit -qm bridge
 g tag -a v0.99.0 -m bridge
 

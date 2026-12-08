@@ -290,6 +290,18 @@ class Journal(Case):
         with mock.patch.object(core, "version", lambda root: (2, 1, 0) if root == ROOT else real(root)):
             self.assertIn("finished", self.run_it("v0.74.0"))
 
+    def test_backup_with_a_missing_part_is_a_plain_message(self):
+        self.run_it()
+        backup = self.get("state/migration-1.0/backup.json")
+        del backup["units"]
+        self.put("state/migration-1.0/backup.json", backup)
+        before, err, real = self.files(), io.StringIO(), core.version
+        with mock.patch.object(core, "version", lambda root: (1, 0, 0) if root == ROOT else real(root)):
+            with redirect_stderr(err):
+                code = core.main(["--from", "v0.74.0", "--to", "v1.0.0", "--install-root", str(ROOT), "--worker"])
+        self.assertEqual((code, self.files()), (1, before))
+        self.assertIn("backup.json", err.getvalue())
+
     def test_check_never_fails(self):
         self.put("state/roster.json", "{")
         out, err = io.StringIO(), io.StringIO()
