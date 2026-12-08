@@ -125,7 +125,8 @@ class Migration(unittest.TestCase):
         roles = {}
         for index, (name, cli) in enumerate(clis):
             stub = self.tmp / f"stub-{cli}"
-            stub.write_text("#!/bin/sh\nexec sleep 600\n")
+            if not stub.exists():  # a pane that is just starting would read a file being written again as empty, and exit
+                stub.write_text("#!/bin/sh\nexec sleep 600\n")
             stub.chmod(0o700)
             action = ["-f", "/dev/null", "new-session", "-d", "-s", "fixture"] if index == 0 else [
                 "new-window", "-d", "-t", "fixture:"]
@@ -540,7 +541,8 @@ def wait_at(path):
     def test_backup_journal_and_settings_are_private(self):
         tree = self.hook_tree()
         self.state_fixture()
-        self.work.mkdir(mode=0o755)
+        self.work.mkdir()
+        self.work.chmod(0o755)  # mkdir's own mode is cut by the umask, 077 in run_all.py
         self.assertIn("must be a private directory", self.run_hook(tree, code=1).stderr)
         self.assertEqual(list(self.work.iterdir()), [])
         self.work.rmdir()
