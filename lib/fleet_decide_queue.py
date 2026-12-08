@@ -603,7 +603,7 @@ def answer(letter, shown, target=None, targets=None):
                 marked = {}
                 for card, verbatim, fields, note in prepared:
                     row = mesh.decision_store_row(store, damaged, card["id"], require_row=True)
-                    mesh.set_decision_answer(row, verbatim, fields)
+                    mesh.set_decision_answer(row, verbatim, fields, explicit=True)
                     decisions.queue_pick_delivery(row, note, card["relayTo"])
                     marked[card["id"]] = row
                 return meta, marked

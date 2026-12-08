@@ -3120,12 +3120,12 @@ def damaged_decision_ids(damaged):
     return {match.decode("ascii") for _, raw, _ in damaged for match in _RAW_DECISION_ID.findall(raw)}
 
 
-def read_decision_file(path, *, require_id=True):
+def read_decision_file(path, *, require_id=True, answer_log=False, line_numbers=None):
     """Read the valid rows and preserved damage under the decision file's shared lock."""
     try:
         with open(path, "rb") as f:
             fcntl.flock(f, fcntl.LOCK_SH)
-            return _read_decision_rows(f, require_id=require_id)
+            return _read_decision_rows(f, require_id=require_id, answer_log=answer_log, line_numbers=line_numbers)
     except FileNotFoundError:
         return [], []
 
@@ -3217,7 +3217,28 @@ def _locked_rows(f):
     return rows
 
 
-def _read_decision_rows(stream, *, require_id=True, path=None, limit=None):
+def _answer_log_issue(row):
+    if "id" in row and not isinstance(row["id"], str):
+        return "invalid answer log ID"
+    if "amend" not in row:
+        return None
+    if (row["amend"] is not True or not isinstance(row.get("id"), str)
+            or not isinstance(row.get("verbatim"), str)
+            or any(row.get(field) is not None and not isinstance(row[field], str)
+                   for field in ("amendmentId", "amendsDeliveryId", "at"))):
+        return "invalid amendment log fields"
+    if "amendsIdentity" in row:
+        identity = row["amendsIdentity"]
+        if (not isinstance(identity, list) or len(identity) != 5
+                or not isinstance(identity[0], str) or type(identity[1]) is not int
+                or (identity[2] is not None and not isinstance(identity[2], str))
+                or (identity[3] is not None and not isinstance(identity[3], str))
+                or type(identity[4]) is not int):
+            return "invalid logged answer identity"
+    return None
+
+
+def _read_decision_rows(stream, *, require_id=True, path=None, limit=None, answer_log=False, line_numbers=None):
     rows, damaged, entries = [], [], []
     stream.seek(0)
     for number, raw in enumerate(stream, 1):
@@ -3240,6 +3261,8 @@ def _read_decision_rows(stream, *, require_id=True, path=None, limit=None):
                 issue = "not a JSON object"
             elif require_id and not (isinstance(row.get("id"), str) and row["id"].strip()):
                 issue = "missing or invalid decision ID"
+            elif answer_log:
+                issue = _answer_log_issue(row)
             elif require_id and ((row.get("laneCall") and not isinstance(row.get("question"), str)) or any(
                     row.get(key) is not None and not isinstance(row[key], kind)
                     for key, kind in (("question", str), ("from", str), ("subject", dict), ("askers", list), ("aliases", list),
@@ -3270,6 +3293,8 @@ def _read_decision_rows(stream, *, require_id=True, path=None, limit=None):
                 _warned_decision_ttls.add(warning_key)
                 stderr_write("fleet-mesh: %s: %s; using the default TTL\n" % (row["id"], _stale()._MALFORMED_TTL))
         rows.append(row)
+        if line_numbers is not None:
+            line_numbers.append(number)
     return rows, damaged
 
 
@@ -4552,7 +4577,7 @@ def t_decision_list(args):
     if not rows:
         return "no decisions"
     out = []
-    amendments = [entry for entry in decision_log_rows() if entry.get("amend")]
+    amendments = answer_log()
     for d in rows:
         line = "%s [%s] from %s: %s" % (d.get("id"), d.get("status"), d.get("from"), d.get("question"))
         if d.get("options"):
@@ -4584,7 +4609,7 @@ def _ago_iso(at):
 
 _ANSWER_FIELDS = (
     "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
-    "via", "answerFrontend", "answerKind", "answeredRev",
+    "via", "answerFrontend", "answerKind", "answeredRev", "answerLogDamageBefore",
 )
 
 
@@ -4602,13 +4627,21 @@ def check_answer_facts(row, kind="pick"):
                       % (did, did, did))
 
 
-def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False):
+def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False, explicit=False):
     """Start a new answer generation on a row held under the store lock."""
     if status == "answered" and not recorded:
         check_answer_facts(row, (fields or {}).get("answerKind"))
     clear_decision_answer_fields(row)
     row.update(status=status, answer=answer, answeredAt=stamp or now())
     row.update(fields or {})
+    if explicit:
+        try:
+            damage = answer_log().unresolved_damage(row)
+        except OSError:
+            pass  # A later reader must still verify the answer before acting.
+        else:
+            if damage:
+                row["answerLogDamageBefore"] = damage
 
 
 def reopen_decision(row, stamp=None):
@@ -4715,7 +4748,7 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered", c
             else:
                 original = checked
             check_answer_version(compared, version=decision_version(original))
-        set_decision_answer(target, answer, extra, status=status, recorded=already_relayed)
+        set_decision_answer(target, answer, extra, status=status, recorded=already_relayed, explicit=True)
         if answer_delivery is not None:
             queue_decision_delivery(target, *answer_delivery, askers=askers,
                                     desk_relay=desk_relay, relayed_to=relayed_to)
@@ -4742,19 +4775,55 @@ def _resume_legacy_delivery(row):
                              "from": old["from"], "lanes": records}
 
 
+class AnswerLog:
+    """One ordered snapshot of the intact answers and opaque lines in the log."""
+
+    def __init__(self, rows, damaged, line_numbers=()):
+        self.rows = rows
+        self.line_numbers = line_numbers
+        self.damaged_count = len(damaged)
+        self.amendments = [line for line in rows if line.get("amend")]
+        self.answers = {}
+        self.positions = {}
+        self.damage = {}
+        for position, line in enumerate(rows, 1):
+            did = line.get("id")
+            self.positions[id(line)] = position
+            if (isinstance(did, str) and not line.get("action") and not line.get("retry") and "amend" not in line
+                    and isinstance(line.get("verbatim"), str)):
+                self.answers[did] = position
+        for position, raw, info in damaged:
+            ids = damaged_decision_ids([(position, raw, info)])
+            if ids:
+                marker = [info["line"], hashlib.sha256(raw.rstrip(b"\n")).hexdigest()]
+                for did in ids:
+                    self.damage[did] = (position, marker)
+
+    def unresolved_damage(self, row, amendment=None):
+        ids = _decision_identities(row)
+        answered = max(self.positions.get(id(amendment), 0),
+                       max((self.answers.get(did, 0) for did in ids), default=0))
+        newest = max((self.damage[did] for did in ids if did in self.damage), default=None)
+        if newest and newest[0] >= answered and newest[1] != row.get("answerLogDamageBefore"):
+            return newest[1]
+        return None
+
+
 @lru_cache(maxsize=8)
-def _amendments_for_log_version(path, _version):
-    return [line for line in read_decision_file(path, require_id=False)[0] if line.get("amend")]
+def _answer_log_version(path, _version):
+    line_numbers = []
+    rows, damaged = read_decision_file(path, require_id=False, answer_log=True, line_numbers=line_numbers)
+    return AnswerLog(rows, damaged, line_numbers)
 
 
-def _cached_answer_amendments():
+def answer_log():
     path = decisions_log_path()
     try:
         stat = os.stat(path)
     except FileNotFoundError:
-        return []
+        return AnswerLog([], [])
     version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-    return _amendments_for_log_version(path, version)
+    return _answer_log_version(path, version)
 
 
 @contextmanager
@@ -4772,6 +4841,12 @@ class UnverifiedDecisionAnswer(OSError):
     """A row's amendment evidence cannot prove which text is current."""
 
 
+class DamagedDecisionAnswerLog(UnverifiedDecisionAnswer):
+    def __init__(self, did, marker):
+        super().__init__("%s: answer unavailable after damaged decisions log line %s" % (did, marker[0]))
+        self.marker = marker
+
+
 def current_answer_amendment(row, entries=None):
     if row.get("status") not in ("answered", "answered-elsewhere"):
         return None
@@ -4780,41 +4855,39 @@ def current_answer_amendment(row, entries=None):
     def damaged(field):
         return UnverifiedDecisionAnswer("%s: cannot verify the current answer with damaged %s" % (did, field))
 
-    if answer is None:
-        return None
-    if not isinstance(did, str) or not did or not isinstance(answer, str):
+    if not isinstance(did, str) or not did or (answer is not None and not isinstance(answer, str)):
         raise damaged("decision ID or answer text")
     stored = row.get("answerAmendment")
     if stored is not None and (not isinstance(stored, dict) or stored.get("id") != did
                                or not isinstance(stored.get("amendmentId"), str)
                                or stored.get("amend") is not True
-                               or stored.get("verbatim") != row["answer"]):
+                               or stored.get("verbatim") != answer):
         raise damaged("stored amendment")
-    # Older desks only recorded amendments in the log. A delayed answer logger can
-    # have appended the original answer after the amendment, so check its generation.
-    ids = _decision_identities(row)
     if entries is None:
         try:
-            entries = _cached_answer_amendments()
+            entries = answer_log()
         except OSError:
             if stored is not None:
                 return stored
             raise
-    for line in reversed(entries):
-        if line.get("id") not in ids or not line.get("amend"):
+    amendment = _logged_amendment(row, entries.amendments, stored, damaged)
+    if (marker := entries.unresolved_damage(row, amendment)) is not None:
+        raise DamagedDecisionAnswerLog(did, marker)
+    return amendment
+
+
+def _logged_amendment(row, amendments, stored, damaged):
+    # A delayed answer logger may have appended the original after an amendment.
+    # Match the amendment to the generation independently of that append order.
+    ids = _decision_identities(row)
+    for line in reversed(amendments):
+        if line.get("id") not in ids:
             continue
         amendment_id = line.get("amendmentId")
-        if (line["amend"] is not True or not isinstance(line.get("verbatim"), str)
-                or (amendment_id is not None and not isinstance(amendment_id, str))):
-            raise damaged("amendment log entry")
+        if line == stored:
+            return line
         if "amendsIdentity" in line:
             identity = line["amendsIdentity"]
-            if (not isinstance(identity, list) or len(identity) != 5
-                    or not isinstance(identity[0], str) or type(identity[1]) is not int
-                    or not isinstance(identity[2], str)
-                    or (identity[3] is not None and not isinstance(identity[3], str))
-                    or type(identity[4]) is not int):
-                raise damaged("logged answer identity")
             history, rev, stamp = row.get("earlierAnswers"), row.get("rev"), row.get("answeredAt")
             if history is not None and (not isinstance(history, list)
                                         or any(not isinstance(entry, dict) for entry in history)):
@@ -4825,7 +4898,7 @@ def current_answer_amendment(row, entries=None):
                 return line
             continue
         if stored is not None:
-            break
+            return stored
         reference = line.get("amendsDeliveryId")
         if amendment_id or reference is not None:
             # A durable entry for another generation also bounds older unkeyed entries.
@@ -4833,12 +4906,13 @@ def current_answer_amendment(row, entries=None):
             if receipt is not None and not isinstance(receipt, dict):
                 raise damaged("delivery receipt")
             key = (receipt or {}).get("key")
-            if (not amendment_id or (key is not None and not isinstance(key, str))
-                    or (reference is not None and not isinstance(reference, str))):
+            if not amendment_id or (key is not None and not isinstance(key, str)):
                 raise damaged("delivery key")
             return line if key and reference == key else None
+        if row.get("answer") is None:
+            continue  # A legacy timestamp alone cannot bind an amendment to a missing answer.
         logged_at = line.get("at")
-        if logged_at is None or logged_at == "":
+        if logged_at is None or (isinstance(logged_at, str) and not logged_at.strip()):
             continue  # An undated legacy amendment cannot identify the answer generation.
         answered_at = row.get("answeredAt")
         stamp = _stale().parse_iso(answered_at)
@@ -4850,23 +4924,28 @@ def current_answer_amendment(row, entries=None):
     return stored
 
 
-def decision_answer_history(rows=None):
+def decision_answer_history(rows=None, *, log=None):
     """Show a committed amendment even during recovery of its append-only log."""
-    entries = decision_log_rows()
-    amendments = [line for line in entries if line.get("amend")]
+    if log is None:
+        log = answer_log()
+    rows = decisions() if rows is None else rows
+    entries = list(log.rows)
     latest = {line.get("id"): line for line in entries if isinstance(line.get("id"), str) and not line.get("action")}
-    unverified = set()
-    for row in decisions() if rows is None else rows:
+    unverified = {did for did in log.damage if log.unresolved_damage({"id": did})}
+    repairs = []
+    for row in rows:
         try:
-            amendment = current_answer_amendment(row, amendments)
+            amendment = current_answer_amendment(row, log)
         except UnverifiedDecisionAnswer:
             unverified.update(_decision_identities(row))
             continue
+        if amendment and amendment is not row.get("answerAmendment"):
+            unverified.discard(row["id"])
         if amendment and latest.get(row["id"]) != amendment:
-            entries.append(amendment)
+            repairs.append(amendment)
     # Hiding only the damaged amendment would make the earlier answer look current.
     return [line for line in entries
-            if line.get("action") or not isinstance(line.get("id"), str) or line["id"] not in unverified]
+            if line.get("action") or not isinstance(line.get("id"), str) or line["id"] not in unverified] + repairs
 
 
 def latest_decision_answers(rows=None):
@@ -4885,7 +4964,7 @@ def effective_answer_row(row, amendments=None):
     if row is None or row.get("status") not in ("answered", "answered-elsewhere"):
         return row
     if amendments is None:
-        amendments = _cached_answer_amendments()
+        amendments = answer_log()
     amendment = current_answer_amendment(row, amendments)
     if amendment is None or amendment == row.get("answerAmendment"):
         return row
@@ -4925,13 +5004,19 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         if row.get("status") not in ("answered", "answered-elsewhere"):
             raise Refused("%s is %s: amend adds to an answer already given" % (cid, row.get("status")))
         try:
-            entries = decision_log_rows()
+            entries = answer_log()
         except OSError as exc:
             raise Refused("%s: nothing was saved and the old answer can still go out. Amendment log: %s"
                           % (cid, exc)) from exc
-        prior_amendment = current_answer_amendment(row, entries)
+        def prior(row, entries=None):
+            try:
+                return current_answer_amendment(row, entries), None
+            except DamagedDecisionAnswerLog as exc:
+                return None, exc.marker
+
+        prior_amendment, damaged_before = prior(row, entries)
         previous = prior_amendment or next(
-            (line for line in reversed(entries) if line.get("id") == cid and not line.get("action")
+            (line for line in reversed(entries.rows) if line.get("id") == cid and not line.get("action")
              and line.get("verbatim") == row.get("answer")), {})
         receipt = row.get("answerDelivery") or {}
         original = previous.get("verbatim") or row.get("answer") or ""
@@ -4959,12 +5044,14 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
         def check_target(target):
             if (answer_delivery_identity(target) != answer_delivery_identity(row)
                     or target.get("status") != row.get("status")
-                    or current_answer_amendment(target) != prior_amendment):
+                    or prior(target) != (prior_amendment, damaged_before)):
                 raise AnswerVersionChanged("%s changed before the amendment could be saved" % cid)
 
         def commit(target):
             check_target(target)
             _save_amendment(target, line)
+            if damaged_before:
+                target["answerLogDamageBefore"] = damaged_before
 
         try:
             if lock_error is not None:
@@ -5038,10 +5125,10 @@ def _recover_answer_logs(rows, results=None, extra=None):
         with open(path, "a+b") as f:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             keys, legacy = set(), {}
-            lines = _read_decision_rows(f, require_id=False)[0]
-            amendments = [line for line in lines if line.get("amend")]
-            amendment_ids = {line["amendmentId"] for line in amendments if isinstance(line.get("amendmentId"), str)}
-            for line in lines:
+            amendments = AnswerLog(*_read_decision_rows(f, require_id=False, answer_log=True))
+            amendment_ids = {line["amendmentId"] for line in amendments.amendments
+                             if isinstance(line.get("amendmentId"), str)}
+            for line in amendments.rows:
                 if isinstance(line.get("deliveryId"), str):
                     keys.add(line["deliveryId"])
                 elif isinstance(line.get("id"), str) and isinstance(line.get("verbatim"), str):
@@ -5596,7 +5683,7 @@ def find_decisions(text):
     latest = latest_decision_answers(rows)
     hits = []
     for d in rows:
-        if d.get("status") != "answered":
+        if d.get("status") not in ("answered", "answered-elsewhere"):
             continue
         q = _norm(d.get("question"))
         exact = q == want

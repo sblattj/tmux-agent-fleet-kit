@@ -268,7 +268,7 @@ def all_calls():
         question, raw_options = question_options(d)
         calls[d["id"]] = {"id": d["id"], "at": d.get("at"), "from": d.get("from"), "question": question,
                           "rawOptions": raw_options, "allow": d.get("allow"), "relayTo": [],
-                          "mesh": d.get("status"), "goal": None, "answer": d.get("answer"),
+                          "mesh": d.get("status"), "goal": None,
                           "askers": decision_askers(d), "answerDelivery": d.get("answerDelivery"),
                           "watch": clean_watch(d.get("watch")), "source": d.get("source")}
     alias = {a: d["id"] for d in rows for a in (d.get("aliases") or [])}  # issue #58: old desk ids
@@ -283,7 +283,7 @@ def all_calls():
             inline = g.get("options") or inline
             c = calls[gid] = {"id": gid, "at": g.get("at"), "from": g.get("from"), "question": q,
                               "rawOptions": inline, "allow": None, "relayTo": [], "mesh": None, "goal": None,
-                              "answer": g.get("answer"), "watch": None, "source": g.get("source")}
+                              "watch": None, "source": g.get("source")}
         elif c["mesh"] is not None:
             if not c["rawOptions"]:  # a desk-added row (#58) keeps its options inline in the question text
                 q, inline = split_inline(g.get("question") or "")
@@ -297,8 +297,6 @@ def all_calls():
                 c["conflict"] = conflict
         c["goal"] = g.get("status")
         c["relayTo"] = list(g.get("relayTo") or [])
-        if c["answer"] is None:
-            c["answer"] = g.get("answer")
     closed = ui_state().get("closed") or {}
     for c in calls.values():
         stores = [s for s in (c["mesh"], c["goal"]) if s is not None]
@@ -579,17 +577,27 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
 
 
 def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, task_meta=None, marked=None):
-    if marked is not None and marked.get("answerDelivery"):
+    if marked is None:
+        return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
+    try:
         with mesh.decision_delivery_lock(marked["id"]):
             current = mesh.get_decision(marked["id"]) or {}
             amendment = mesh.current_answer_amendment(current)
-            if ((current.get("answerDelivery") or {}).get("key") != marked["answerDelivery"]["key"]
-                    or current.get("status") != "answered" or amendment):
-                return {"ok": True, "id": card["id"], "ids": ids, "verbatim": (amendment or {}).get("verbatim", current.get("answer")),
+            current_key = (current.get("answerDelivery") or {}).get("key")
+            marked_key = (marked.get("answerDelivery") or {}).get("key")
+            if (current_key != marked_key or current.get("status") != "answered" or amendment
+                    or mesh.answer_delivery_identity(current) != mesh.answer_delivery_identity(marked)):
+                return {"ok": True, "id": card["id"], "ids": ids,
+                        "verbatim": (amendment or {}).get("verbatim", current.get("answer")),
                         "kind": fields["answerKind"], "delivery": {}, "status": "superseded", "copiedTo": [],
                         "notes": ["Answer superseded before relay"], "forwarded": None}
-            return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
-    return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
+            if marked_key:
+                return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
+        return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
+    except mesh.UnverifiedDecisionAnswer as exc:
+        return {"ok": True, "id": card["id"], "ids": ids, "verbatim": verbatim,
+                "kind": fields["answerKind"], "delivery": {}, "status": "saved, not delivered", "copiedTo": [],
+                "notes": [str(exc)], "forwarded": None}
 
 
 def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked):
@@ -679,9 +687,9 @@ def rewake(frm, to, text):
 
 def recover_answer_deliveries():
     """Find answers interrupted between the store commit, inbox writes and shared log."""
-    entries = mesh.decision_log_rows()
-    logged = {line.get("deliveryId") for line in entries}
-    amendments = {line.get("amendmentId") for line in entries}
+    entries = mesh.answer_log()
+    logged = {line.get("deliveryId") for line in entries.rows}
+    amendments = {line.get("amendmentId") for line in entries.amendments}
     with _lock():
         for row in mesh.decisions():
             try:
@@ -916,11 +924,18 @@ def find(text):
     seen = {h["id"] for h in hits}
     want = mesh._norm(text)
     logs = latest_log()
+    entries = mesh.answer_log()
     for g in goal_items():
         if g.get("id") in seen or g.get("status") not in ("answered", "answered-elsewhere"):
             continue
         q = mesh._norm(g.get("question"))
         if want and (q == want or want in q or q in want):
+            try:
+                if mesh.decision_write_target(g["id"], g) is not None:
+                    continue
+                g = mesh.effective_answer_row(g, entries)
+            except (mesh.Refused, mesh.UnverifiedDecisionAnswer):
+                continue
             lg = logs.get(g["id"]) or {}
             hits.append({"id": g["id"], "question": g.get("question"), "verbatim": lg.get("verbatim") or g.get("answer"),
                          "at": lg.get("at") or g.get("answeredAt"), "asker": g.get("from"), "exact": q == want})
@@ -1052,8 +1067,12 @@ def refresh_all(cfg=None):
         kind, label = src.get("kind"), src.get("label") or src.get("kind")
         try:
             if kind in ("jsonl", "file", "text"):
-                with open(expand(src["path"])) as f:
-                    raw = f.read()
+                path = expand(src["path"])
+                if os.path.realpath(path) == os.path.realpath(mesh.decisions_log_path()):
+                    raw = "\n".join(json.dumps(row) for row in mesh.decision_answer_history())
+                else:
+                    with open(path) as f:
+                        raw = f.read()
                 docs = _docs_from_lines(raw)
                 label = src.get("label") or os.path.basename(src["path"])
             elif kind == "command":

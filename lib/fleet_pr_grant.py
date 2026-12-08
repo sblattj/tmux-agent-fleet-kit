@@ -166,7 +166,7 @@ def verify_subject_host(key, subject):
 
 
 def latest_answer(call):
-    rows, damaged = mesh.read_decision_file(mesh.decisions_log_path(), require_id=False)
+    rows, damaged = mesh.read_decision_file(mesh.decisions_log_path(), require_id=False, answer_log=True)
     cid = call["id"]
     identities = set(mesh._decision_identities(call))
     # Delivery can append the original pick after the desk recorded an amendment.

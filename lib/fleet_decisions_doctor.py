@@ -217,6 +217,17 @@ def apply():
                 row.update(_overtaken_fields(desk[gh["desk"]]), status=mesh.OVERTAKEN, via="doctor")
                 actions.append("ghost %s closed as overtaken, as on the desk" % gh["id"])
                 continue
+            copy = desk[gh["desk"]]
+            recorded = dict(row, status=gh["deskStatus"], answer=gh.get("answer"),
+                            answeredAt=copy.get("answeredAt"), aliases=[*mesh._decision_identities(row), gh["desk"]])
+            try:
+                answer = mesh.effective_answer_row(recorded)
+            except mesh.UnverifiedDecisionAnswer as exc:
+                actions.append("ghost %s left for repair: %s" % (gh["id"], exc))
+                continue
+            if answer.get("answerAmendment"):
+                actions.append("ghost %s left for repair: the desk answer was amended" % gh["id"])
+                continue
             mesh.set_decision_answer(row, gh.get("answer"), {"via": "doctor"}, status=gh["deskStatus"],
                                      stamp=stamp, recorded=True)
             actions.append("ghost %s closed from the desk answer" % gh["id"])

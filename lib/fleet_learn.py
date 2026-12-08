@@ -1556,14 +1556,15 @@ def _sync_decisions(res, now):
         return []
     answers, heard = {}, []
     calls = [None]  # decisions.jsonl rows, read once on the first bare letter (#59)
-    for n, ln in enumerate(mesh._read_lines(path), 1):
-        st["read"] += 1
-        try:
-            r = json.loads(ln)
-        except ValueError:
-            st["skipped"] += 1
-            continue
-        if not isinstance(r, dict) or r.get("retry") is True or not str(r.get("verbatim") or "").strip():
+    log = mesh.answer_log()
+    history = mesh.decision_answer_history(log=log)
+    numbers = {id(row): number for row, number in zip(log.rows, log.line_numbers)}
+    st["read"] = len(log.rows) + log.damaged_count
+    st["skipped"] = st["read"] - len([row for row in history if id(row) in numbers])
+    for line in history:
+        n = numbers.get(id(line))
+        r = dict(line)
+        if r.get("retry") is True or not isinstance(r.get("verbatim"), str) or not r["verbatim"].strip():
             st["skipped"] += 1
             continue
         if r.get("id"):
@@ -1574,7 +1575,7 @@ def _sync_decisions(res, now):
         else:
             st["skipped"] += 1
     qs, have = _questions(), _by_source()
-    ordered = sorted(answers.items(), key=lambda kv: kv[1][0])
+    ordered = sorted(answers.items(), key=lambda kv: kv[1][0] or float("inf"))
     # fold: a bare answer ("a", "13-a") goes into the row that holds its full option text (a row that names its
     # id, e.g. 'the human typed "13-a" (desk Q12): (a) ...'); a row that repeats an earlier answer folds into it.
     folded, overrides = {}, {}
@@ -1589,7 +1590,7 @@ def _sync_decisions(res, now):
             continue
         nv = _norm(v)
         for d2, (n2, r2) in ordered:
-            if d2 == did or n2 >= n:
+            if d2 == did or n2 is None or (n is not None and n2 >= n):
                 continue
             n2v = _norm(r2["verbatim"])
             if len(n2v) >= 20 and nv.startswith(n2v) and answer_bearing(r2["verbatim"]):
