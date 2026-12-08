@@ -23,6 +23,7 @@
 #                        with the quotes around a quoted phrase in its first line gone
 #                        OC_STUB_LONGER=1: the others' prompt is this one with a "2" at the end
 # While $FLEET_STATE/oc-stall exists, every GET whose path holds its text (empty: every GET) waits, like a stalled opencode.
+# While $FLEET_STATE/oc-gets exists, the path of every GET is added to it.
 # OC_STUB_NOMINE=1: a fresh launch never makes its own session. Settings come from the env, overridden per launch by
 # $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
 # argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the tests bake
@@ -93,6 +94,9 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def do_GET(self):
+        if os.path.exists(os.path.join(state, "oc-gets")):
+            with open(os.path.join(state, "oc-gets"), "a") as fh:
+                fh.write(self.path + "\n")
         while True:
             try:
                 with open(os.path.join(state, "oc-stall")) as fh:

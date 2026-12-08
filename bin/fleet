@@ -803,7 +803,7 @@ publish_lane_launch() {
   esac
   [ -n "$identity" ] || identity=$(new_uuid)
   payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" --argjson goalLaunchAt "${goal_launch_at:-null}" '
-    {parkLeft:null} + . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
+    {parkLeft:null, sidSince:null} + . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
          launchPending:true, launchWasContinuation:($continuation == 1),
          browseStopped:false, goalState:null, goalStoppedAt:null, goalSnapshot:false,
          goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
@@ -1726,15 +1726,15 @@ EOF
   # a resume keeps the row's earlier mode (a desk stays mode desk in fleet ls) and stamps resumedAt (issue #102).
   # Issue #337: the row is live now. fleet desks up relaunches a desk cleanup parked through here, not fleet reopen,
   # so a merge without a status left it parked over a live pane and every message then failed a reopen.
+  # sidSince (issue #479): when this launch started, for a session that appears after the proof gave up. In the same
+  # write as the rest, so opencode_late_sid can tell this launch from the one before
   local rmode=${resumed_mode:-$mode}
   publish_lane_launch "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
-    --arg msrc "$modelsrc" --arg gfile "$gpath" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
+    --arg msrc "$modelsrc" --arg gfile "$gpath" --argjson since "$t0ms" \
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,sidSince:(if $cli=="opencode" and $sid=="" then $since else null end),pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
-  # issue #479: when this launch started, for a session that appears after the proof gave up (opencode_late_sid)
-  [ "$cli" != opencode ] || roster_merge "$name" "$(jq -n --arg s "$sid" --argjson t "$t0ms" '{sidSince:(if $s=="" then $t else null end)}')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -2031,17 +2031,29 @@ opencode_fresh_sid() { # name port dir start-ms [late] -> the session this launc
 }
 
 opencode_late_sid() { # name -> records the session of a live lane whose launch found none (issue #479); fleet tick and park. 3: its server didn't answer
-  local name=$1 port start dir sid rc=0
-  [ "$(roster_get "$name" cli)" = opencode ] && [ -z "$(roster_get "$name" session_id)" ] || return 0
-  port=$(roster_get "$name" port); start=$(roster_get "$name" sidSince); dir=$(roster_get "$name" dir)
-  if [ -n "$port" ] && [ -n "$start" ] && lane_owns_pane "$name" "$(roster_get "$name" pane)"; then
+  # Tick takes no lane lock, so the lane can be launched again while its old server is asked: the row is read once, and
+  # the id is written only into that same launch's row, in one step
+  local name=$1 row port start dir sid rc=0
+  row=$(jq -c --arg n "$name" '.[$n] | objects' "$ROSTER" 2>/dev/null) || row=
+  [ -n "$row" ] || { echo "WARN can't read the roster row of $name" >&2; return 3; }
+  jq -e '.cli=="opencode" and (.session_id // "")==""' <<< "$row" >/dev/null || return 0
+  port=$(jq -r '.port // empty' <<< "$row"); start=$(jq -r '.sidSince // empty' <<< "$row"); dir=$(jq -r '.dir // empty' <<< "$row")
+  if [ -n "$port" ] && [ -n "$start" ] && lane_owns_pane "$name" "$(jq -r '.pane // empty' <<< "$row")"; then
     sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start" late) || rc=$?
     if [ "$rc" = 2 ]; then
       echo "WARN $name has no session id yet: its opencode on port $port didn't answer; fleet tick looks again" >&2
       return 3
     fi
-    if [ -n "$sid" ] && jq -e --arg me "$name" --arg s "$sid" 'any(to_entries[]; .key!=$me and .value.session_id==$s) | not' "$ROSTER" >/dev/null 2>&1; then
-      roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
+    if [ -n "$sid" ]; then
+      roster_update --arg n "$name" --arg s "$sid" --argjson was "$row" '
+        def launch: [.laneId, .sidSince, .port, .pane];
+        if (.[$n] | type=="object" and launch==($was | launch) and (.session_id // "")=="")
+          and (any(to_entries[]; .key!=$n and (.value | type=="object" and .session_id==$s)) | not)
+        then .[$n].session_id = $s else . end'
+      if [ "$(roster_get "$name" session_id)" != "$sid" ]; then
+        echo "WARN session $sid not recorded for $name: the lane was launched again, or another lane holds it" >&2
+        return 3
+      fi
       flog "$name session $sid recorded late"
       echo "OK $name session=$sid (it appeared after the launch)"
       return 0
