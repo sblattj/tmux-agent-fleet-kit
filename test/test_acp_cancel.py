@@ -1,5 +1,6 @@
 """Issue #494: a session/cancel the agent can't take yet is kept for its own turn. A real pipe stands in for the agent's
 stdin, and this test decides when it is read."""
+import errno
 import json
 import os
 import sys
@@ -117,6 +118,26 @@ class Cancel(unittest.TestCase):
             self.host.lock.release()
             self.host.turn = None
             self.assertTrue(turn["cancel"]["done"].wait(5))
+
+    def test_a_frame_log_that_cannot_be_written_costs_the_agent_nothing(self):
+        turn = self.host.turn = a_turn()
+        full = mock.Mock()
+        full.write.side_effect = OSError(errno.ENOSPC, "No space left on device")
+        for logf in (self.host.logf, full):  # the host's own log is on the same disk
+            with mock.patch.object(self.host, "framef", full), mock.patch.object(self.host, "logf", logf):
+                c = self.host.cancel(turn)
+                self.assertTrue(c["done"].wait(5))
+            self.assertEqual((c["sent"], c["error"]), (True, None))
+            self.assertTrue(self.host.send({"id": 8}))
+            self.assertEqual([json.loads(x).get("method") for x in self.drain().splitlines()], ["session/cancel", None])
+        with open(h.paths("L")["log"]) as f:
+            self.assertIn("frame not logged: [Errno 28] No space left on device", f.read())
+
+    def test_the_newline_follows_whatever_the_frame_log_raises(self):
+        with mock.patch.object(self.host, "frame", side_effect=ValueError("closed file")):
+            self.assertRaises(ValueError, self.host.send, {"id": 7})
+        self.host.send({"id": 8})
+        self.assertEqual([json.loads(x)["id"] for x in self.drain().splitlines()], [7, 8])
 
 
 if __name__ == "__main__":
