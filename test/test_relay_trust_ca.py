@@ -14,6 +14,7 @@ real and the only reason left to fail is strictness. Cases go through the real e
 
   control: a well-formed CA in the trust store passes with no option
   red:     the keyUsage-less CA in the trust store fails for strictness with no option (Python 3.13+)
+  green:   a well-formed private CA outside the default store passes with --trust-ca-file
   green:   the same CA passes with --trust-ca-file, whether or not it is in the trust store
   still failing with the option: a cert from an unrelated CA, a hostname mismatch, a redirect (never followed)
   refused: a trust_ca_file holding two certificates, or none; relay.json keeps trust_ca_file across a join rerun
@@ -154,16 +155,18 @@ class TrustOneCA(unittest.TestCase):
         self.state = tempfile.mkdtemp(prefix="state-", dir=self.root)
         self.home = tempfile.mkdtemp(prefix="home-", dir=self.root)
 
-    def env(self, store):
+    def env(self, store, capath=None):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith(("FLEET_", "TAFK_")) and k not in ("SSL_CERT_DIR", "SSL_CERT_FILE", "TMUX")}
-        env.update(FLEET_STATE=self.state, HOME=self.home, SSL_CERT_FILE=store,
-                   SSL_CERT_DIR=os.path.join(self.root, "no-such-dir"))
+        env.update(FLEET_STATE=self.state, HOME=self.home)
+        if store is not None:
+            env["SSL_CERT_FILE"] = store
+            env["SSL_CERT_DIR"] = capath or os.path.join(self.root, "no-such-dir")
         return env
 
-    def join(self, relay, store, *extra, host="localhost", check=True):
+    def join(self, relay, store, *extra, host="localhost", check=True, capath=None):
         args = [FLEET, "relay", "join", "--name", "alpha", "--endpoint", self.relays[relay].url(host), "--no-tools"]
-        p = subprocess.run(args + list(extra), env=self.env(store), capture_output=True, text=True, timeout=60)
+        p = subprocess.run(args + list(extra), env=self.env(store, capath), capture_output=True, text=True, timeout=60)
         out = p.stdout + p.stderr
         if check and p.returncode != 0:
             raise AssertionError("join -> %d\n%s" % (p.returncode, out))
@@ -189,6 +192,32 @@ class TrustOneCA(unittest.TestCase):
             self.assertNotJoined(out, "key usage")
         else:  # before Python 3.13 the default context is not strict: nothing to fix there
             self.assertJoined(out)
+
+    def test_private_ca_requires_the_option_when_missing_from_the_default_store(self):
+        _, out = self.join("goodca", self.bad_ca)
+        self.assertNotJoined(out, "certificate verify failed")
+        _, out = self.join("goodca", self.bad_ca, "--trust-ca-file", self.good_ca)
+        self.assertJoined(out)
+
+    def test_default_store_still_checks_hostname(self):
+        _, out = self.join("goodca", self.good_ca, host="127.0.0.1")
+        self.assertNotJoined(out, "certificate verify failed")
+
+    def test_unset_store_uses_default_trust(self):
+        _, out = self.join("goodca", None)
+        self.assertNotJoined(out, "certificate verify failed")
+
+    def test_default_file_and_directory_are_independent(self):
+        capath = os.path.join(self.state, "cert-dir")
+        os.mkdir(capath)
+        ca_hash = subprocess.check_output([OPENSSL, "x509", "-subject_hash", "-noout", "-in", self.good_ca],
+                                          text=True, timeout=30).strip()
+        shutil.copyfile(self.good_ca, os.path.join(capath, ca_hash + ".0"))
+        missing = os.path.join(self.root, "no-such-file")
+        for store in (missing, self.empty):
+            with self.subTest(store=store):
+                _, out = self.join("goodca", store, capath=capath)
+                self.assertJoined(out)
 
     def test_green_malformed_ca_passes_with_option(self):
         _, out = self.join("badca", self.store_bad, "--trust-ca-file", self.bad_ca)

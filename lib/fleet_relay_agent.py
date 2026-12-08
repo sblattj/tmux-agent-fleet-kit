@@ -176,6 +176,26 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
 
+def _default_relay_opener():
+    # Apple's LibreSSL default trust loader ignores SSL_CERT_FILE and SSL_CERT_DIR.
+    # Pass the paths explicitly so the requested trust store gets the normal verification policy.
+    if (sys.platform != "darwin" or not ssl.OPENSSL_VERSION.startswith("LibreSSL ")
+            or not {"SSL_CERT_FILE", "SSL_CERT_DIR"}.intersection(os.environ)):
+        return _OPENER
+    paths = ssl.get_default_verify_paths()
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.verify_flags = ssl.create_default_context().verify_flags
+    # OpenSSL's default-path loader ignores missing or unreadable sources and
+    # still uses the other source. Never replace a failed override with system roots.
+    for name, path in (("cafile", paths.cafile), ("capath", paths.capath)):
+        if path:
+            try:
+                ctx.load_verify_locations(**{name: path})
+            except OSError:
+                pass
+    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=ctx))
+
+
 def trust_ca_context(path):
     """The one dedicated TLS context for relay.trust_ca_file (#356): it trusts only that one CA and clears
     VERIFY_X509_STRICT (Python 3.13+ sets it, and OpenSSL then refuses a slightly malformed root such as a
@@ -214,7 +234,7 @@ class HttpRelayClient:
         self._http_error = http_error
         # The default strict context first; only a certificate verification failure retries on the one trusted CA's
         # relaxed context (#356). The one that worked is tried first next time.
-        self._openers = [_OPENER]
+        self._openers = [_default_relay_opener()]
         if trust_ca_file:
             self._openers.append(urllib.request.build_opener(
                 _NoRedirect, urllib.request.HTTPSHandler(context=trust_ca_context(trust_ca_file))))
