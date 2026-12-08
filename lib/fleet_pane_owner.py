@@ -94,6 +94,14 @@ def launch_script(start):
     return ""
 
 
+def same_dir(a, b):
+    """One directory under two spellings: a symlink, or other letter case on a disk that ignores it."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:  # one of them doesn't exist
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
 def state(name, pane, snap, state_path=None, no_dead=False):
     if not pane:
         return GONE
@@ -107,9 +115,8 @@ def state(name, pane, snap, state_path=None, no_dead=False):
         return UNKNOWN
     if os.path.basename(script) != "%s.sh" % name:  # the whole file name: never a prefix (a, a-2)
         return OTHER
-    mine = os.path.realpath(os.path.join(state_path or state_dir(), "launch"))
     theirs = os.path.dirname(script)
-    if os.path.realpath(theirs) == mine:
+    if same_dir(theirs, os.path.join(state_path or state_dir(), "launch")):
         return OWN
     # the right lane name under another state dir: another fleet's, unless that dir can't be seen from here
     return OTHER if os.path.isdir(theirs) else UNKNOWN

@@ -6,6 +6,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 import fleet_pane_owner as po  # noqa: E402
@@ -70,6 +71,30 @@ class TestState(Base):
         os.symlink(self.state, link)
         self.assertEqual(self.of("a", self.start("a", link)), po.OWN)
         self.assertEqual(self.of("a", self.start("a"), state_path=link), po.OWN)
+
+    def test_other_letter_case_is_the_same_fleet_where_the_disk_says_so(self):
+        upper = os.path.join(self.tmp, "STATE")
+        if not os.path.exists(upper):  # a disk that tells them apart: another fleet's directory
+            os.makedirs(os.path.join(upper, "launch"))
+            self.assertEqual(self.of("a", self.start("a", upper)), po.OTHER)
+            return
+        self.assertEqual(self.of("a", self.start("a", upper)), po.OWN)
+        self.assertEqual(self.of("a", self.start("a"), state_path=upper), po.OWN)
+        self.assertEqual(self.of("a", self.start("b", upper)), po.OTHER)
+
+    def test_one_directory_under_two_names_that_realpath_does_not_join(self):
+        """What other letter case looks like, on every disk."""
+        other = os.path.join(self.tmp, "other")
+        os.makedirs(os.path.join(other, "launch"))
+        self.assertEqual(self.of("a", self.start("a", other)), po.OTHER)  # control
+        with mock.patch.object(po.os.path, "samefile", return_value=True):
+            self.assertEqual(self.of("a", self.start("a", other)), po.OWN)
+
+    def test_a_directory_that_is_gone(self):
+        self.assertEqual(self.of("a", self.start("a"), state_path=os.path.join(self.tmp, "new")), po.OTHER)
+        shutil.rmtree(self.state)
+        self.assertEqual(self.of("a", self.start("a")), po.OWN)  # both gone, the same path
+        self.assertEqual(self.of("a", self.start("a"), state_path=os.path.join(self.tmp, "new")), po.UNKNOWN)
 
     def test_two_rows_on_one_pane(self):
         snap = {"%1": po.Pane(False, 7, 0, self.start("new"))}

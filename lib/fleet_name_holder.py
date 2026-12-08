@@ -76,8 +76,8 @@ def procargs(pid):
     return None
 
 
-def ppid_table():
-    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True).stdout
+def ppid_table(timeout=None):
+    out = subprocess.run(["ps", "-A", "-o", "pid=,ppid="], capture_output=True, text=True, timeout=timeout).stdout
     t = {}
     for line in out.splitlines():
         f = line.split()

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import uuid
@@ -344,17 +345,30 @@ class SaveFile(Case):
         self.saved(at=stamp(hours=3))
         self.refused("inbox/WATCH.jsonl#m1", "inbox/LEARN.jsonl#m2", "more than 2 hours old")
 
+    def launch_script(self, name, state=None):
+        """A file like the launcher's. bash stays, as in a real one."""
+        path = (state or self.state) / "launch" / f"{name}.sh"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"export FLEET_NAME={name} FLEET_STATE={path.parents[1]}\n: > \"$0.up\"\nsleep 60\n:\n")
+        return path
+
+    def wait_for(self, path):
+        """bash has opened the script, so the directory may be moved."""
+        end = time.monotonic() + 20
+        while not Path(f"{path}.up").exists():
+            self.assertLess(time.monotonic(), end, path)
+            time.sleep(0.02)
+
     def server(self, name, *lanes, state=None):
         """A real tmux server with one pane for each lane, started as the launcher does. Returns their roster rows."""
-        launch = (state or self.state) / "launch"
-        launch.mkdir(parents=True, exist_ok=True)
         self.addCleanup(kill_own_tmux, name)
         rows = {}
         for n, lane in enumerate(lanes):
-            (launch / f"{lane}.sh").write_text("sleep 60\n:\n")  # bash stays, as in a real one
+            path = self.launch_script(lane, state)
             start = ["-f", "/dev/null", "new-session", "-s", "fixture"] if n == 0 else ["new-window", "-t", "fixture:"]
             pane = subprocess.run(["tmux", "-L", name, *start, "-d", "-P", "-F", "#{pane_id}",
-                                   f"bash {launch / lane}.sh"], check=True, capture_output=True, text=True, timeout=20)
+                                   f"bash {path}"], check=True, capture_output=True, text=True, timeout=20)
+            self.wait_for(path)
             rows[lane] = {"pane": pane.stdout.strip(), "status": "live"}
         return rows
 
@@ -409,9 +423,7 @@ class SaveFile(Case):
 
     def script(self, name, state=None):
         """A launch script that runs without a pane on the server that answers."""
-        path = (state or self.state) / "launch" / f"{name}.sh"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("sleep 60\n:\n")
+        path = self.launch_script(name, state)
         child = subprocess.Popen(["bash", str(path)], start_new_session=True)
 
         def end():
@@ -419,6 +431,7 @@ class SaveFile(Case):
                 os.killpg(child.pid, 9)
             child.wait()
         self.addCleanup(end)
+        self.wait_for(path)
         return end
 
     def test_a_lane_on_the_wrong_server_proves_nothing(self):
@@ -469,10 +482,90 @@ class SaveFile(Case):
                 self.assertEqual(panes.desk_states(ctx, names)["WATCH"], panes.CANT_TELL)
                 self.assertEqual(sleep.call_count, waits)
             self.script("LEARN")  # another one gets its own wait
+            sleep.reset_mock()
             self.assertEqual(panes.desk_states(ctx, ["WATCH", "LEARN"])["LEARN"], panes.CANT_TELL)
             self.assertEqual(sleep.call_count, 2)
             end()
             self.assertEqual(panes.desk_states(ctx, ["WATCH"]), {"WATCH": panes.STOPPED})
+
+    def test_waits_again_after_the_desk_was_seen(self):
+        """Can't tell, then running on the right server, then closed: its script gets its time to end."""
+        ctx, end = self.ctx(), self.script("WATCH")
+        with mock.patch.object(panes, "WAITS", (0, 0)), mock.patch.object(panes.time, "sleep") as sleep:
+            self.assertEqual(panes.desk_states(ctx, ["WATCH"])["WATCH"], panes.CANT_TELL)
+            self.live("WATCH")
+            self.assertEqual(panes.desk_states(ctx, ["WATCH"])["WATCH"], panes.RUNNING)
+            self.panes = ""
+            sleep.side_effect = lambda _: end()
+            self.assertEqual(panes.desk_states(ctx, ["WATCH"])["WATCH"], panes.STOPPED)
+
+    def test_a_slow_process_list_shortens_the_wait(self):
+        self.script("WATCH")
+        table, clock = panes.procs.ppid_table, [0.0]
+        for slow, most in ((0, 7.5), (1, 10), (3, 10), (6, 6)):
+            def ps(timeout=None):
+                self.assertEqual(timeout, panes.LIMIT)
+                clock[0] += slow
+                return table()
+
+            def sleep(seconds):
+                clock[0] += seconds
+            panes.WAITED.clear()
+            with self.subTest(slow=slow), mock.patch.object(panes.procs, "ppid_table", ps), \
+                    mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)), \
+                    mock.patch.object(panes, "time", mock.Mock(monotonic=lambda: clock[0], sleep=sleep)):
+                began = clock[0]
+                self.refused("WATCH may be running", "FLEET_TMUX_SOCKET")
+                self.assertLessEqual(clock[0] - began, most)
+                self.assertGreaterEqual(clock[0] - began, min(most, 6))
+
+    def test_the_state_directory_under_another_spelling(self):
+        self.put("roster.json", self.server(self.env["FLEET_TMUX_SOCKET"], "ROUTE", "WATCH"))
+        link = self.tmp / "link"
+        link.symlink_to(self.state)
+        spellings = [self.state, link]
+        if (self.tmp / "STATE").exists():  # a disk that ignores letter case
+            spellings.append(self.tmp / "STATE")
+        for path in spellings:
+            with self.subTest(path=path.name), mock.patch.dict(os.environ, {"FLEET_STATE": str(path)}):
+                code, _, err = self.cli("check")
+                self.assertEqual(code, 1)
+                self.assertIn("WATCH still running", err)
+                self.assertNotIn("FLEET_TMUX_SOCKET", err)
+                with mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": "none-" + uuid.uuid4().hex[:10]}):
+                    code, _, err = self.cli("check")
+                self.assertEqual(code, 1)
+                self.assertIn("WATCH may be running", err)
+
+    def test_the_state_directory_was_moved(self):
+        own = self.env["FLEET_TMUX_SOCKET"]
+        rows = self.server(own, "ROUTE", "WATCH")
+        self.put("roster.json", {**rows, "LEARN": {"pane": rows["ROUTE"]["pane"]}})
+        moved = self.tmp / "moved"
+        for name in ("LISTEN", "BROWSE"):  # left behind by another fleet: this one has no LISTEN, and a BROWSE of its own
+            self.script(name, self.tmp / "deleted")
+        shutil.rmtree(self.tmp / "deleted")
+        self.launch_script("BROWSE")
+        self.assertEqual(panes.running_scripts(self.ctx()), {"ROUTE", "WATCH"})  # before the move
+        self.state.rename(moved)
+        path = moved / "launch/BROWSE.sh"  # started again after the move
+        path.write_text(path.read_text().replace(str(self.state), str(moved)))
+        with mock.patch.dict(os.environ, {"FLEET_STATE": str(moved)}):
+            for socket in (own, "none-" + own):
+                with self.subTest(socket=socket), mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": socket}):
+                    self.assertEqual(panes.desk_states(core.Ctx(core.Roots(), ROOT, "preview"), save.DESKS), {
+                        **dict.fromkeys(save.DESKS, panes.STOPPED), "WATCH": panes.CANT_TELL})
+                    code, _, err = self.cli("check")
+                    self.assertEqual(code, 1)
+                    self.assertIn("if the state directory was moved while the desk ran, move it back", err)
+            # tmux alone is enough: the pane's script is WATCH's, from a directory that is gone
+            with mock.patch.object(panes, "running_scripts", return_value=set()):
+                ctx = core.Ctx(core.Roots(), ROOT, "preview")
+                self.assertEqual(panes.desk_states(ctx, ["WATCH", "LEARN"]), {
+                    "WATCH": panes.CANT_TELL, "LEARN": panes.STOPPED})
+            subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
+            with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
+                self.assertEqual(self.cli("check")[0], 0)  # control: closed
 
     def test_process_list_that_cannot_be_read(self):
         self.live("WATCH")
