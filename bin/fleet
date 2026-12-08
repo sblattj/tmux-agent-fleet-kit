@@ -2309,6 +2309,7 @@ reap_procs() { # "pid<TAB>args" lines -> waits FLEET_STOP_WAIT (5 s), then TERM,
 stop_lane_pane() { # name pane -> kill the pane, then end the pids it held that outlived it (still the same command
   # line); prints those leftover pids. cmd_stop's teardown, also used by a launch that leaves a half-started lane (#326)
   local panepid procs
+  if [ "$1" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
   lane_owns_pane "$1" "$2" || return 1  # issue #388: the last check before the kill
   panepid=$(tm display-message -p -t "$2" '#{pane_pid}' 2>/dev/null || true)
   procs=$(stop_procs "$panepid" "$(roster_get "$1" pid)")

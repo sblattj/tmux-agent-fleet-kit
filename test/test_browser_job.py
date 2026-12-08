@@ -1,5 +1,7 @@
 """fleet browser-job (issue #483) through the real bin/fleet: own state dir, own tmux server, a stub CLI, no browser."""
+import contextlib
 import fcntl
+import io
 import json
 import os
 from pathlib import Path
@@ -687,6 +689,39 @@ class BrowserJobTests(unittest.TestCase):
             with mock.patch.object(bj, "send", return_value=True):
                 rounds(300)
         self.assertEqual(self.saved()["tells"], [])
+
+    def test_a_paused_line_does_not_hold_up_the_next_one(self):
+        self.in_process()
+        now, sent = 1e6, []
+        with bj.store() as doc:
+            bj.tell(doc, "ROUTE", "paused", keep=True)
+            doc["tells"][0].update(sends=bj.MAX_SENDS + 50, tried=now)
+            bj.tell(doc, "asker", "next")
+        with mock.patch.object(bj, "send", lambda to, text: sent.append((to, text)) or True), \
+                mock.patch.object(bj.time, "time", lambda: now + 1):
+            bj.send_notices()
+        self.assertEqual(sent, [("asker", "next")])
+        self.assertEqual([t["text"] for t in self.saved()["tells"]], ["paused"])
+
+    def test_a_result_names_the_reserved_tab_and_never_its_address(self):
+        self.in_process()
+        rows = self.roster()
+        rows["asker"].update(laneId="lane-one", session_id="one")
+        self.roster(rows)
+        with mock.patch.dict(os.environ, FLEET_NAME="asker", FLEET_BROWSER_JOBS_WAIT="0"), \
+                mock.patch.object(bj, "spawn_supervisor"), contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO())):
+            bj.main(["request", "--text", "x"])
+        j, = self.saved()["jobs"]
+        self.assertEqual((j["fromLaneId"], j["fromSession"]), ("lane-one", "one"))
+        tab = {"lane": "asker", "url": "https://example.test/?token=PRIVATE-FIXTURE", "target": "A"}
+        records = {"key-1": dict(tab, job=j["id"]), "key-2": dict(tab, job="bj-other"), "key-3": tab}
+        with mock.patch("fleet_browse.advisory_tab_records", return_value=records), bj.store() as doc:
+            bj.close(doc["jobs"][0], "done", "the result", result="the result")
+        j, = self.saved()["jobs"]
+        self.assertEqual((j["tabs"], j["result"]), ("key-1", "the result"))
+        self.assertIn("fleet browse tabs reopen key-1", j["notice"])
+        for other in ("PRIVATE-FIXTURE", "key-2", "key-3"):
+            self.assertNotIn(other, json.dumps(j))
 
     def test_damage_just_under_the_depth_limit_stays_readable(self):
         self.hurt = True

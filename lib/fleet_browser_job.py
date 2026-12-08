@@ -11,6 +11,8 @@ For the session (lane BROWSER-JOBS):
   fail ID --why T
   wait ID --on human|auth|decide --why T
   resume ID
+  tab ID LEASE                       a tab it opened for this running job goes to the lane that asked, as a reservation
+                                     (fleet browse tabs); the lane gets the reservation id with its result
 Internal: supervise (the detached supervisor), recover (fleet tick).
 
 Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/browser-jobs.json
@@ -136,7 +138,8 @@ def _str(v):
     return True
 
 
-JOB_TEXT = ("notice", "why", "result", "run", "session", "takenAt", "closedAt", "reportedAt", "reportFailedAt", "waitOn")
+JOB_TEXT = ("notice", "why", "result", "run", "session", "takenAt", "closedAt", "reportedAt", "reportFailedAt", "waitOn",
+            "fromLaneId", "fromSession", "tabs")
 JOB_NUM = ("sends", "nudges", "nudgedAt", "runAt")
 SESSION_OK = {"state": lambda v: v in ("none", "starting", "live", "stopping"), "error": _str,
               "shown": lambda v: v in ("yes", "no"), "paneVerb": lambda v: v in ("show", "hide"),
@@ -338,7 +341,13 @@ def having(doc, *states):
 
 
 def close(job, state, notice, **more):
-    """Close the job; the supervisor sends `notice` and stamps reportedAt."""
+    """Close the job; the supervisor sends `notice` and stamps reportedAt. Only reservation ids go in, never an address:
+    every lane can read a job."""
+    import fleet_browse
+    ids = [k for k, r in fleet_browse.advisory_tab_records().items() if r.get("job") == job["id"]]
+    if ids:
+        more["tabs"] = " ".join(ids)
+        notice += "\nTabs left open for you: " + ", ".join("fleet browse tabs reopen " + k for k in ids)
     job.update(more, state=state, closedAt=_iso(), notice=notice, sends=0)
 
 
@@ -633,6 +642,48 @@ def act(what):
     return ok
 
 
+def finish_tabs():
+    """fleet stop and fleet park, before they end the session: a handover that was killed between the reservation and the
+    release. The session's toolkit server would close that tab when it ends, so give the lease back first."""
+    import fleet_browse as fb
+    for r in fb.advisory_tab_records().values():
+        try:
+            lease = fb.tab_lease(r["target"]) if r.get("job") and r["target"] else None
+            if lease and lease["label"] == SESSION:
+                fb.hand_over_tab("chrome:%s:%s" % (r["target"], lease.get("nonce")), SESSION, r["lane"], r, r["job"])
+        except (OSError, ValueError, RuntimeError) as e:
+            say("WARN tab of %s: %s" % (r["job"], e))
+
+
+def leftovers():
+    """One line for fleet tick with the switch on, or None: how many agent tabs are open with nobody left to use them.
+    Records and the tab list only: it closes nothing and never asks a page."""
+    if not enabled():
+        return None
+    import fleet_browse as fb
+    live = fb.targets()
+    if not live:
+        return None
+    kept = {r["target"] for r in fb.advisory_tab_records().values()}
+    kept |= {q["target"] for q in fb.load_reap() if q.get("releasedReservation")}
+    found = []
+    for o in fb.cdp_origins():
+        t = o["targetId"]
+        if o["backend"] != "chrome" or t not in live or t in kept or fb.not_leftover(o):
+            continue
+        lease = fb.read_record("lease", "chrome", t)
+        if not lease or fb.lease_stale(lease):
+            found.append((o, (lease or {}).get("label")))
+    if not found:
+        return None
+    r = fb.roster()
+    names = {n for o, held in found for n in (o.get("label"), held) if isinstance(n, str) and n in r}
+    up = names - set(fb.gone_lanes(sorted(names), r))
+    n = sum(1 for o, held in found if o.get("label") not in up and held not in up
+            and (o.get("label") in names or (isinstance(o.get("pid"), int) and not fb.pid_alive(o["pid"]))))
+    return "browse: %d leftover agent tab(s) left open" % n if n else None
+
+
 def decide(lk):
     """One round of plan(). A missing pane is judged under the lane lock that launch, park, stop and reopen hold: park
     kills the pane before it marks the row, and a reopen has no pane yet."""
@@ -732,9 +783,11 @@ def cmd_request(a):
         raise Refused("browser jobs are off on this box (browser-jobs.json in the fleet config dir, enabled: true)", 3)
     who = asker()
     text = text_arg(a.text, a.text_file, "the job text")
+    me = fleet_mesh.load_roster().get(who) or {}
     jid = "bj-" + uuid.uuid4().hex[:10]
     with store() as doc:
-        doc["jobs"].append({"id": jid, "from": who, "text": text, "state": "queued", "at": _iso(), "t": time.time()})
+        doc["jobs"].append({"id": jid, "from": who, "text": text, "state": "queued", "at": _iso(), "t": time.time(),
+                            "fromLaneId": me.get("laneId"), "fromSession": me.get("session_id")})
     try:
         spawn_supervisor()
     except OSError as e:
@@ -855,6 +908,37 @@ def cmd_resume(a):
     move(a.id, ("waiting",), change, look())
 
 
+def cmd_tab(a):
+    session_only()
+    if os.environ.get("FLEET_BROWSER_JOBS_TAB") != "1":  # in its own process group: the end of the pane must not cut it in half
+        return subprocess.run([sys.executable, os.path.abspath(__file__), "tab", a.id, a.lease], start_new_session=True,
+                              env=dict(os.environ, FLEET_BROWSER_JOBS_TAB="1")).returncode
+    import fleet_browse
+    try:
+        with contextlib.ExitStack() as held:  # no fleet stop or park between the reservation and the release
+            for n in range(25):
+                try:
+                    held.enter_context(fleet_move.lane_lock(SESSION))
+                    break
+                except fleet_move.Refused:  # the supervisor takes it for a moment each round
+                    if n == 24:
+                        raise
+                    time.sleep(0.2)
+            seen = look()
+            with store() as doc:
+                r = own_run(doc, seen)
+                j = dict(find(doc, a.id))
+            if j["state"] != "running" or j.get("run") != token(r):
+                raise Refused("%s is %s, not running" % (a.id, j["state"]))
+            key = fleet_browse.hand_over_tab(a.lease, SESSION, j["from"], {"laneId": j.get("fromLaneId"),
+                                                                           "session": j.get("fromSession")}, a.id)
+    except BlockingIOError:
+        raise Refused("tab reservations are busy; run the command again", 1)
+    except (fleet_move.Refused, RuntimeError) as e:
+        raise Refused(str(e), 1)
+    print("OK %s tab reserved for %s: %s" % (a.id, j["from"], key))
+
+
 def main(argv):
     p = argparse.ArgumentParser(prog="fleet browser-job", description="Hand a browser job to a session that starts on demand.")
     sub = p.add_subparsers(dest="cmd", metavar="VERB")
@@ -882,8 +966,10 @@ def main(argv):
     q.add_argument("--on", required=True, choices=HOLDS)
     q.add_argument("--why", required=True)
     verb("resume", cmd_resume, "id")
+    verb("tab", cmd_tab, "id", "lease")
     verb("supervise", lambda a: supervise())
     verb("recover", lambda a: recover())
+    verb("finish-tabs", lambda a: finish_tabs())
     for f in (sys.stdout, sys.stderr):  # `next` marks the job running before it prints: no locale may break the print
         f.reconfigure(encoding="utf-8", errors="backslashreplace")
     a = p.parse_args(argv)

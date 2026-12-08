@@ -364,12 +364,14 @@ def run(facts_fn, emit):
 
 
 def _browser_jobs(emit):
-    """Issue #483: recorded browser jobs get their supervisor back after a reboot or a kill. No job store: nothing."""
-    if not os.path.isfile(os.path.join(_state(), "browser-jobs", "jobs.json")):
-        return
+    """Issue #483: recorded browser jobs get their supervisor back after a reboot or a kill. No job store: nothing.
+    With the opt-in on, one line counts the agent tabs that nobody uses any more; nothing is closed."""
     try:
         import fleet_browser_job
         fleet_browser_job.recover()
+        line = fleet_browser_job.leftovers()
+        if line:
+            emit(line)
     except Exception as e:  # noqa: BLE001
         emit("WARN browser jobs: %s: %s" % (type(e).__name__, e))
 

@@ -2053,6 +2053,7 @@ cmd_park() {
     res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name") || arc=$?
     case $arc in 0|3) ;; *) die "$name not parked: $res" ;; esac
   fi
+  if [ "$name" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
   if lane_owns_pane "$name" "$pane"; then
     panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
     if [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi

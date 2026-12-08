@@ -137,6 +137,18 @@ A reservation from before lane IDs follows the first continuation only if it mat
 roster session. Lease release and reap also protect exact matches to a pending tab reopen's marker
 across endpoint spellings.
 
+A tab that the on-demand browser session opened for another lane's job (`fleet browser-job`, #483) can go to that
+lane. While the job runs, the session runs `fleet browser-job tab ID LEASE`. Fleet checks that the session opened the
+tab and holds it, writes a reservation for the lane that asked, and then gives the lease back with the tab left open.
+The lane gets the reservation ID with its result and uses `fleet browse tabs reopen ID`. A parked lane keeps it. If
+the lane is gone or its name was reused, the command is refused and the tab stays with the session. `fleet stop` and
+`fleet park` of the session are refused while the command runs, and they finish a handover that was killed halfway. If
+the session's toolkit server exits some other way between the two steps, for example because its pane was closed by
+hand, it can close the tab. The lane still has the reservation, and reopen loads the saved address again.
+
+With browser jobs on, `fleet tick` prints one line with the number of agent tabs that nobody uses any more. It reads
+records and the tab list, and closes nothing.
+
 Fleet keeps a target reserved until two `fleet tick` sweeps at least 60 seconds apart omit it from
 healthy listings of the same browser instance, or the browser is verified to have restarted.
 Manual sweeps and reopen listings do not count toward the two ticks.

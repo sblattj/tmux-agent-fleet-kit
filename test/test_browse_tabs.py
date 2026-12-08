@@ -10,6 +10,7 @@ import runpy
 import shlex
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -1201,6 +1202,247 @@ esac
         self.assertEqual(self.private_records()[key]["url"], ADDRESS)
         self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
         self.assert_can_use_and_release(key)
+
+    # ---- a tab opened for a browser job goes to the lane that asked (#483)
+    JOBS = "BROWSER-JOBS"
+
+    def browser_job(self, *, status="running", run="%5|start|", asked=None, tab="A"):
+        """The on-demand session with one job for OWNER, and a tab it opened and holds. Returns the lease token."""
+        self.rows = json.loads(self.roster.read_text())
+        self.rows[OWNER].setdefault("laneId", "lane-one")
+        self.rows[self.JOBS] = dict(name=self.JOBS, role="browse", status="live", pane="%5", at="start",
+                                    session_id="jobs-session", laneId="jobs-lane")
+        self.write_roster()
+        with (self.root / "panes").open("a") as panes:
+            print(f"%5\t0\t1\t7\tbash {self.state}/launch/{self.JOBS}.sh", file=panes)
+        asked = asked or dict(fromLaneId=self.rows[OWNER]["laneId"], fromSession=self.rows[OWNER]["session_id"])
+        job = dict(asked, id="bj-1", text="x", state=status, at="x", t=1.0, run=run, runAt=1.0, session="jobs-session")
+        job["from"] = OWNER
+        (self.state / "browser-jobs").mkdir(exist_ok=True)
+        (self.state / "browser-jobs" / "jobs.json").write_text(json.dumps(
+            dict(jobs=[job], session={}, tells=[], damaged=[])))
+        self.add_tab(tab, label=self.JOBS)
+        return self.claim_lease(tab, lane=self.JOBS)
+
+    def hand_over(self, token, *, lane=JOBS, **kwargs):
+        return self.fleet("browser-job", "tab", "bj-1", token, lane=lane, **kwargs)
+
+    def end_browser_session(self):
+        """Parked, its job closed and reported: a tick has no supervisor to start."""
+        self.edit_roster_lane(self.JOBS, status="parked")
+        panes = self.root / "panes"
+        panes.write_text("".join(x for x in panes.read_text().splitlines(True) if not x.startswith("%5\t")))
+        path = self.state / "browser-jobs" / "jobs.json"
+        doc = json.loads(path.read_text())
+        doc["jobs"][0].update(state="done")
+        path.write_text(json.dumps(doc))
+
+    def held(self):
+        """Everything a refused handover must leave as it was."""
+        ledger = self.ledger_path()
+        return {str(p): p.read_text() for p in [*self.art.glob("*.json"), self.pages, ledger,
+                                                self.state / "browse" / "leases.json"] if p.exists()}
+
+    def test_job_tab_goes_to_the_lane_that_asked(self):
+        out = self.hand_over(self.browser_job())
+        key = out.split()[-1]
+        self.assertNotIn("PRIVATE-FIXTURE", out)
+        self.assertEqual(list(self.private_records()), [key])
+        self.assertFalse((self.art / "lease-chrome-A.json").exists())
+        self.assertEqual(self.list_tabs(lane=self.JOBS), {})
+        self.assertIn("owned by this lane", self.command("reopen", key, lane=OTHER, ok=False))
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=self.JOBS, ok=False))
+        self.end_browser_session()
+        self.fleet("tick", now=NOW + 600)
+        self.fleet("browse", "reap", now=NOW + 600)
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(self.command("reopen", key), "A")
+        self.assert_can_use_and_release(key)
+
+    def test_refused_job_tab_changes_nothing(self):
+        token = self.browser_job()
+        self.add_tab("MINE", label=OTHER)
+        foreign = self.claim_lease("MINE", lane=OTHER)
+        before = self.held()
+        self.assertTrue(any(p.endswith("leases.json") for p in before), list(before))
+        rows = json.loads(self.roster.read_text())
+        jobs = self.state / "browser-jobs" / "jobs.json"
+        doc = jobs.read_text()
+
+        def refused(what, why, tok=token, **kwargs):
+            with self.subTest(what):
+                self.assertIn(why, self.hand_over(tok, ok=False, **kwargs))
+                self.assertEqual(self.held(), before)
+        refused("another lane runs it", "only the BROWSER-JOBS session", lane=OWNER)
+        refused("another lane's tab", "does not hold this tab", foreign)
+        refused("a wrong nonce", "does not hold this tab", token[:-1] + "b")
+        refused("not a token", "not a lease token", "A")
+        for what, change in (("archived", dict(status="archived")), ("done", dict(status="done")),
+                             ("name reused", dict(laneId="lane-two"))):
+            self.edit_roster_lane(OWNER, **change)
+            refused(what, "the lane that asked is gone")
+            self.roster.write_text(json.dumps(rows))
+        self.roster.write_text(json.dumps({k: v for k, v in rows.items() if k != OWNER}))
+        refused("forgotten", "the lane that asked is gone")
+        self.roster.write_text(json.dumps(rows))
+        for state in ("queued", "done"):
+            jobs.write_text(doc.replace('"running"', json.dumps(state)))
+            refused(state, "not running")
+        jobs.write_text(doc)
+        self.hand_over(token)  # control: the same call works once nothing is wrong
+
+    def test_a_tab_a_person_opened_is_not_handed_over(self):
+        token = self.browser_job()
+        (self.art / "origin-chrome-A.json").unlink()
+        before = self.held()
+        self.assertIn("not an open web page that BROWSER-JOBS opened itself", self.hand_over(token, ok=False))
+        self.assertEqual(self.held(), before)
+
+    def killed_handover(self):
+        """kill -9 of the command after the reservation is written and before the lease is given back."""
+        token = self.browser_job()
+        self.hand_over(token, ok=False, FLEET_CDP_CLI=shlex.join(
+            [sys.executable, "-c", "import os, signal; os.kill(os.getppid(), signal.SIGKILL)"]))
+        (key, row), = self.private_records().items()
+        self.assertEqual((row["lane"], row["target"]), (OWNER, "A"))
+        self.assertTrue((self.art / "lease-chrome-A.json").exists())
+        self.assertFalse((self.root / "release-page").exists())
+        return token, key
+
+    def test_killed_handover_leaves_one_owner_and_an_open_tab(self):
+        _, key = self.killed_handover()
+        lease = self.art / "lease-chrome-A.json"  # the session was killed too: its lease has a dead holder
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        lease.write_text(json.dumps(dict(json.loads(lease.read_text()), pid=gone.pid)))
+        self.end_browser_session()
+        self.fleet("tick", now=NOW + 600)
+        self.fleet("browse", "reap", now=NOW + 600)
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(list(self.private_records()), [key])
+        self.assertIn("owned by this lane", self.command("reopen", key, lane=OTHER, ok=False))
+        self.assertEqual(self.command("reopen", key), "A")
+
+    def test_killed_handover_is_finished_by_the_same_command(self):
+        token, key = self.killed_handover()
+        self.assertEqual(self.hand_over(token).split()[-1], key)
+        self.assertFalse((self.art / "lease-chrome-A.json").exists())
+        self.assertEqual(self.hand_over(token).split()[-1], key)
+        self.assertEqual(list(self.private_records()), [key])
+        self.assertEqual(self.command("reopen", key), "A")
+
+    def end_server_with_the_pane(self):
+        """Ending the pane ends the session's toolkit server, which closes every tab it opened and did not mark kept."""
+        server = self.root / "server-exit.py"
+        server.write_text("""import json, os, pathlib
+root, art = pathlib.Path(os.environ["TAB_TEST_FIXTURE"]), pathlib.Path(os.environ["CDP_ARTIFACT_DIR"])
+def closes(t):
+    p = art / ("origin-chrome-%s.json" % t["id"])
+    return p.exists() and json.loads(p.read_text())["label"] == "BROWSER-JOBS" and not json.loads(p.read_text())["kept"]
+pages = root / "targets.json"
+pages.write_text(json.dumps([t for t in json.loads(pages.read_text()) if not closes(t)]))
+panes = root / "panes"
+panes.write_text("".join(x for x in panes.read_text().splitlines(True) if not x.startswith("%5\\t")))
+""")
+        (self.root / "bin" / "tmux").write_text(f"""#!/bin/sh
+case "$*" in
+  *list-panes*) cat "$TAB_TEST_FIXTURE/panes" ;;
+  *kill-pane*|*C-c*) {shlex.quote(sys.executable)} {shlex.quote(str(server))} ;;
+esac
+""")
+
+    def test_killed_handover_is_finished_before_fleet_stops_the_session(self):
+        _, key = self.killed_handover()
+        self.add_tab("B", label=self.JOBS)  # control: a tab that was not handed over closes with the server
+        self.end_server_with_the_pane()
+        self.assertIn("OK stopped", self.fleet("stop", self.JOBS, lane=""))
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(self.command("reopen", key), "A")
+
+    def test_killed_handover_is_finished_before_fleet_parks_the_session(self):
+        _, key = self.killed_handover()
+        self.add_tab("B", label=self.JOBS)
+        self.end_server_with_the_pane()
+        Path(self.env["FLEET_ROLES_FILE"]).write_text('[idle_park]\nbrowse = "10m"\n')
+        self.edit_roster_lane(self.JOBS, cli="claude", dir=str(self.root))
+        self.fleet("park", self.JOBS, "--no-compact", lane="", FLEET_PARK_WAIT="2", FLEET_PARK_CC_GAP="0")
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(self.command("reopen", key), "A")
+
+    def test_fleet_cannot_stop_the_session_during_a_handover(self):
+        token = self.browser_job()
+        ready, go = self.root / "handover-ready", self.root / "handover-go"
+        slow = ("import pathlib, subprocess, sys, time\npathlib.Path(sys.argv[1]).touch()\nend = time.monotonic() + 15\n"
+                "while not pathlib.Path(sys.argv[2]).exists() and time.monotonic() < end: time.sleep(0.02)\n"
+                "sys.exit(subprocess.call(sys.argv[3:]))")
+        env = dict(self.env, FLEET_NAME=self.JOBS, FLEET_NOW=str(NOW), FLEET_CDP_CLI=shlex.join(
+            [sys.executable, "-c", slow, str(ready), str(go), *shlex.split(self.env["FLEET_CDP_CLI"])]))
+        with self.child([str(ROOT / "bin" / "fleet"), "browser-job", "tab", "bj-1", token], env=env,
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as process:
+            try:
+                end = time.monotonic() + 15
+                while not ready.exists() and time.monotonic() < end:
+                    time.sleep(0.02)
+                self.assertTrue(ready.exists())
+                self.assertIn("lifecycle command in progress", self.fleet("stop", self.JOBS, lane="", ok=False))
+            finally:
+                go.touch()
+            output, _ = process.communicate(timeout=15)
+        self.assertEqual(process.returncode, 0, output)
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_parked_lane_reopened_with_a_new_session_gets_its_job_tab(self):
+        self.continuation_fixture(OWNER)  # parked
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER)
+        key = self.hand_over(self.browser_job()).split()[-1]
+        self.end_browser_session()
+        self.fleet("tick", now=NOW + 60)
+        self.assertIn(key, self.private_records())
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.assertNotEqual(json.loads(self.roster.read_text())[OWNER]["session_id"], "old-session")
+        self.assertEqual(self.command("reopen", key), "A")
+        self.assert_can_use_and_release(key)
+
+    def silent_port(self):
+        sock = socket.socket()
+        self.addCleanup(sock.close)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(16)
+        return sock.getsockname()[1]
+
+    def test_tick_counts_leftover_agent_tabs_and_closes_none(self):
+        conf = Path(self.env["HOME"]) / ".config" / "fleet"
+        conf.mkdir(parents=True)
+        self.rows["tabtest-gone"] = dict(status="archived", pane=None, session_id="gone")
+        self.write_roster()
+
+        def line(**settings):
+            found = [x for x in self.fleet("tick", **settings).splitlines() if "leftover agent tab" in x]
+            return found[0] if found else None
+
+        def agent_tab(target, label):
+            self.add_tab(target, label=label)
+            path = self.art / f"origin-chrome-{target}.json"
+            path.write_text(json.dumps(dict(json.loads(path.read_text()), openedBy="server", group="agents")))
+        agent_tab("LIVE", OWNER)
+        self.add_tab("PERSON", human=True)
+        (conf / "browser-jobs.json").write_text('{"enabled": true}')
+        self.assertIsNone(line())  # nothing left over: no line
+        agent_tab("LEFT", "tabtest-gone")
+        self.assertIn("1 leftover agent tab(s) left open", line() or "")
+        self.assertIsNone(line(CDP_BASE="http://127.0.0.1:1", FLEET_CDP_URL="http://127.0.0.1:1"))  # browser closed
+        url, start = f"http://127.0.0.1:{self.silent_port()}", time.monotonic()  # it connects and never answers
+        self.assertIsNone(line(CDP_BASE=url, FLEET_CDP_URL=url))
+        self.assertLess(time.monotonic() - start, 15)
+        odd = self.art / "origin-chrome-ODD.json"
+        for text in ("[]", "{", '{"targetId": "LEFT", "label": 5, "pid": "x"}'):
+            odd.write_text(text)
+            self.assertIn("1 leftover agent tab(s) left open", line() or "", text)
+        odd.unlink()
+        (conf / "browser-jobs.json").write_text('{"enabled": false}')
+        self.assertIsNone(line())
+        self.assertEqual(self.targets(), {"LIVE", "PERSON", "LEFT"})
+        self.assertEqual(self.toolkit_calls(), [])
 
     def prepare_live_desk(self):
         lane = "BROWSE"

@@ -1585,6 +1585,56 @@ def reserve_tab(rows, lane, entry, target):
     return key
 
 
+def hand_over_tab(token, holder, lane, asked, job):
+    """Issue #483: the tab that `holder` opened for a browser job becomes a reservation of `lane`, and its lease is given
+    back with the tab left open. Returns the reservation id. asked: {"laneId", "session"} of the lane at request time.
+    The reservation is written first, so a kill at any point leaves one owner; running it again finishes the release.
+    ValueError or RuntimeError: refused, nothing changed, or the release failed and the text says so."""
+    parts = parse_token(token)
+    if not parts or parts[0] != "chrome":
+        raise ValueError("not a lease token of the default browser")
+    target = parts[1]
+    with tab_lock("operations"):
+        rows = tab_records(strict=False)
+        mine = [key for key, row in rows.items() if valid_tab_record(row) and row["target"] == target
+                and row.get("job") == job and row["lane"] == lane]
+        lease = tab_lease(target)
+        if mine and (not lease or lease["label"] != holder):
+            return mine[0]
+        if not lease or lease.get("nonce") != parts[2] or lease["label"] != holder or lease_stale(lease):
+            raise ValueError("%s does not hold this tab with that lease" % holder)
+        if not mine:
+            entry = roster().get(lane)
+            if not isinstance(entry, dict) or entry.get("status") in ("done", "archived") or not owns_lane(asked, entry):
+                raise ValueError("the lane that asked is gone, so the tab stays with %s" % holder)
+            org, tab = tab_origin(target), (targets() or {}).get(target)
+            if not org or org["label"] != holder or not tab or not restorable_url(tab["url"]):
+                raise ValueError("not an open web page that %s opened itself" % holder)
+            if any(isinstance(row, dict) and row.get("target") == target for row in rows.values()):
+                raise ValueError("target already has a reservation")
+            key, why = uuid.uuid4().hex, "used by a browser job"
+            # `used`: the job worked in this page, so it is never parked by itself. releasedByFleet: the release below.
+            rows[key] = dict(lane=lane, laneId=asked.get("laneId"), session=asked.get("session"), endpoint=cdp_url(),
+                             instance=browser_instance(), target=target, url=tab["url"], label=org["label"],
+                             createdAt=org["createdAt"], lastUsed=tab_clock(), state="open", used=why, reason=why, job=job,
+                             releasedByFleet=True)
+            with tab_lock():
+                claims = load_json(LEDGER, {})
+                held = {n for n, rs in claims.items() if any(c.get("target") == target for c in rs)}
+                if held - {holder, lane}:
+                    raise ValueError("target is recorded as claimed by another lane")
+                save_tabs(rows)
+                if holder in held:
+                    claims[holder] = [c for c in claims[holder] if c.get("target") != target]
+                    save_ledger({n: rs for n, rs in claims.items() if rs})
+            mine = [key]
+        rc, out = run_cdp("release_page", "--lease", token, "--close", "false")
+        if rc != 0:
+            raise RuntimeError("the tab is reserved for %s, but its lease was not given back: run the command again (%s)"
+                               % (lane, out.splitlines()[-1] if out else "rc %d" % rc))
+    return mine[0]
+
+
 def reopen_tab(rows, row):
     if row["endpoint"] != cdp_url():
         raise ValueError("reservation is for a different browser endpoint")
