@@ -96,6 +96,16 @@ MASK_CASES = [
     ("Visit https://sample:bad%24idea@example.invalid/path.", "sample:bad%24idea", "URL credentials"),
     ("Use ghp_abcd1234EFGH.", "ghp_abcd1234EFGH", "token"),
     ("Please reset your password: https://example.invalid/login", None, None),
+    ("Reset your password: www.example.invalid/login", None, None),
+    ("Your new password: alice@example.invalid", None, None),
+    ("Password: //example.invalid/login", None, None),
+    ("Password: example.invalid", None, None),
+    ("Password: example.invalid/reset", None, None),
+    ("Password: example.invalid:9443/reset?flow=2", None, None),
+    ("DB_PASSWORD=example.invalid/reset#part", None, None),
+    ('Password is "bob@example.invalid".', None, None),
+    ("Password: name@handle9", None, None),
+    ("password: www.", None, None),
     ("Good news, the password isn't compromised", None, None),
     ("We will pay 50000 for the code", None, None),
     ("$50000 for the code review", None, None),
@@ -160,6 +170,8 @@ class MaskTests(unittest.TestCase):
                 ("password: ", "run&" + suffix, " next", "password"),
                 ("use ", suffix, " for your verification code", "code"),
                 ("password: ", "https://example.invalid/" + known, "", None),
+                ("password: ", "www.example.invalid/" + known, "", None),
+                ("password: ", "person" + suffix + "@example.invalid", "", None),
                 ("visit https://", "guest:p" + suffix, "@example.invalid/path", "URL credentials"),
                 ("use ", known, ".", "token"),
                 ("password: ", "(keep-it's-visible)", "", None),
@@ -478,6 +490,34 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(rows[0]["flags"], ["orphan-compose"])
         self.assertEqual(rows[0]["line"], "Compose two")
 
+    def test_hashless_compose_is_flagged_again_after_drop(self):
+        item = {"chat": "inbox", "line": "Stray compose text"}
+        (self.root / "list.json").write_text(json.dumps({"compose": [item]}))
+        self.run_fleet("sync")
+        self.run_fleet("drop", "compose:inbox")
+        self.assertEqual(self.row("compose:inbox")["state"], "dropped")
+        changes = json.loads(self.run_fleet("sync", "--json"))["changes"]
+        self.assertEqual(changes, [{"kind": "orphan", "id": "compose:inbox", "what": "inbox"}])
+        rows = json.loads(self.run_fleet("ll", "--json"))
+        self.assertEqual([(r["state"], r["flags"]) for r in rows], [("staged", ["orphan-compose"])])
+        self.assertEqual(json.loads(self.run_fleet("sync", "--json"))["changes"], [])
+        self.assertEqual(self.row("compose:inbox")["state"], "staged")
+
+    def test_whosaid_can_reopen_its_own_dropped_draft(self):
+        row = self.whosaid("reopened")
+        config = json.loads(self.config.read_text())
+        config["send"]["enabled"] = False
+        self.config.write_text(json.dumps(config))
+        self.list_rows({**row, "state": "dropped"})
+        self.assertEqual(self.row("reopened")["state"], "dropped")
+        self.list_rows(row)
+        current = self.row("reopened")
+        self.assertEqual((current["state"], current["sha"]), ("staged", row["content_hash"]))
+        self.assertTrue(self.log_has("sync-staged", "reopened", None))
+        self.run_fleet("drop", "reopened")
+        self.list_rows(row)
+        self.assertEqual(self.row("reopened")["state"], "dropped")
+
     def test_whosaid_send_requires_staging_before_spend(self):
         row = {**self.whosaid("verified"), "state": "verified"}
         draft = self.root / "verified.json"
@@ -539,8 +579,14 @@ class FleetTests(unittest.TestCase):
                 self.assertFalse((self.root / "dispatches").exists())
 
     def test_error_shaped_message_ids_leave_delivery_unclear(self):
-        for index, output in enumerate(("ERR-500", "timeout_30s", '{"mid":"ERR-500"}',
-                                        '{"ok":true,"sent":true,"mid":"timeout_30s"}')):
+        outputs = (
+            "ERR-500", "timeout_30s", '{"mid":"ERR-500"}', '{"ok":true,"sent":true,"mid":"timeout_30s"}',
+            "HTTP-500", "status_500", "denied-403", "unauthorized-401", "not_sent_1", "cancelled-2", "exit-1",
+            "timedout-5", "adapter-status-500", '{"error":"refused","mid":"m2"}',
+            '{"ok":true,"sent":true,"error":null}', '{"message_id":"HTTP-500"}',
+            '{"messageId":"message-1","mid":"denied-403"}',
+        )
+        for index, output in enumerate(outputs):
             with self.subTest(output=output):
                 draft = "bad-id-%s" % index
                 self.draft(draft)
@@ -549,6 +595,9 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox", rc=1)
                 self.assertEqual(self.row(draft)["state"], "delivery-unclear")
                 self.assertIsNone(self.row(draft).get("messageId"))
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                calls = (self.root / "dispatches").read_text().splitlines()
+                self.assertEqual(calls.count(draft), 1)
 
     def test_preview_number_survives_ledger_loss_without_an_approval(self):
         self.draft("first")

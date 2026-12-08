@@ -37,8 +37,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    body, app, destination, thread if available, attachment names and any mentions. Each mask covers one
    whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
    `maskedCount` gives the number of values replaced. Ordinary or ambiguous text stays visible, including links
-   apart from recognizable URL credentials, mentions, amounts, dates, times, letters-only passwords and
-   passphrases with spaces. Changed or expired previews get a new number. Reopening an unchanged current preview
+   (apart from recognizable URL credentials), email addresses, mentions, amounts, dates, times, letters-only
+   passwords and passphrases with spaces. Changed or expired previews get a new number. Reopening an unchanged current preview
    keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
    approvals journal, so loss of the draft ledger cannot reuse a number.
 3. DECIDE records the exact local human command with
@@ -61,7 +61,7 @@ The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_
 snapshot and finish processing it before returning. A confirmed send reports its message ID in its last stdout line
 as a string or integer under `messageId`, `message_id` or `mid`, or returns JSON with `ok: true` and `sent: true`.
 A plain numeric or structured message ID also works. Error indicators such as `ERR-500` and `timeout_30s` leave
-delivery unclear.
+delivery unclear, as does any reply containing an error field.
 
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
