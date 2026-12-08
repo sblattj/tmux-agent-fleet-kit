@@ -166,6 +166,11 @@ LINK_CASES = [
     "Reset your password: link=www.evil.example/login",
     "Reset your password: link=www.evil.example/login?link=value2",
     "Reset your password: reset->www.evil.example/login",
+    "Reset your password: (evil.example).",
+    "Your new password: [evil.example:8443],",
+    "Reset your password: <evil.example>!",
+    "Reset your password: **evil.example**.",
+    "Reset your password: [click](evil.example).",
 ]
 
 
@@ -179,6 +184,43 @@ class MaskTests(unittest.TestCase):
             with self.subTest(body=body):
                 wanted = (body.replace(secret, expected_mask(secret, kind), 1), 1) if secret else (body, 0)
                 self.assertEqual(OUTBOX.mask_preview(body), wanted)
+
+    def test_link_edge_order(self):
+        links = ("example.invalid", "example.invalid:8443", "example.invalid/login?token=abc123",
+                 "//example.invalid", "www.example.invalid", "https://example.invalid",
+                 "www.example.invalid/?code=1234&link=second.invalid",
+                 "[click](example.invalid)", "link=example.invalid", "go->example.invalid")
+        wrappers = (("", ""), ("(", ")"), ("[", "]"), ("<", ">"), ("{", "}"), ("'", "'"),
+                    ('"', '"'), ("`", "`"), ("**", "**"), ("_", "_"), ("~", "~"), ("|", "|"))
+        changed = []
+        for link in links:
+            for opening, closing in wrappers:
+                for inner_open, inner_close in wrappers:
+                    for punctuation in ("", ".", ",", "!", "?", "?!", ";", ":"):
+                        for run in (opening + inner_open + link + inner_close + closing + punctuation,
+                                    opening + inner_open + link + inner_close + punctuation + closing):
+                            text = "Reset your password: " + run
+                            if OUTBOX.mask_preview(text) != (text, 0):
+                                changed.append(text)
+        self.assertEqual(len(changed), 0, changed[:8])
+
+    def test_wrapped_known_tokens_and_ordinary_words(self):
+        tokens = ("ghp_fixtureabc123", "github_pat_fixturesample123__", "sk-fixture-sample123",
+                  "AKIA" + "A" * 16, "eyJhbGciOiJIUzI1NiJ9.e30.Signature123__", "eyJabc.letters.________")
+        wrappers = (("", ""), ("(", ")"), ("**", "**"), ("_", "_"), ("__", "__"), ("~", "~"),
+                    ("|", "|"), ('"', '".'), ("[x](", ")."), ("link=", ""), ("a->", "!"),
+                    ("[x](**", "**)."), ("token=", ""), ("[x](_", "_),"))
+        for prefix in ("See ", "token: "):
+            for left, right in wrappers:
+                for token in tokens:
+                    with self.subTest(prefix=prefix, left=left, right=right, token=token):
+                        body = prefix + left + token + right
+                        wanted = prefix + left + expected_mask(token, "token") + right
+                        self.assertEqual(OUTBOX.mask_preview(body), (wanted, 1))
+        for body in ("I joined sk-onboarding today", "token: sk-learning-session",
+                     "See [x](sk-onboarding).", "token: **sk-learning-session**."):
+            with self.subTest(body=body):
+                self.assertEqual(OUTBOX.mask_preview(body), (body, 0))
 
     def test_signed_tokens_stay_masked(self):
         rng = random.Random(463)
@@ -417,6 +459,9 @@ class FleetTests(unittest.TestCase):
             ("numeric-plain", "1733600000000", "1733600000000"),
             ("numeric-json", '{"mid":1733600000000}', "1733600000000"),
             ("numeric-zero", '{"messageId":0}', "0"),
+            ("plain-id", "msg-123", "msg-123"),
+            ("thread-id", "19:abc@thread.v2", "19:abc@thread.v2"),
+            ("success-with-id", '{"status":"sent","result":{"sent":true},"mid":"message-1"}', "message-1"),
             ("bare-error", "error", None),
         ):
             with self.subTest(output=output):
@@ -426,6 +471,14 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox", rc=0 if expected is not None else 1)
                 self.assertEqual(self.row(draft).get("messageId"), expected)
                 self.assertEqual(self.row(draft)["state"], "sent" if expected is not None else "delivery-unclear")
+
+    def test_explicit_confirmation_without_id_is_accepted(self):
+        self.draft("explicit")
+        self.approve("explicit")
+        (self.root / "receipt-output").write_text('{"ok":true,"sent":true}')
+        self.run_fleet("send", "explicit", desk="outbox")
+        self.assertEqual(self.row("explicit")["state"], "sent")
+        self.assertIsNone(self.row("explicit").get("messageId"))
 
     def damage(self, raw):
         number = len(self.history.read_bytes().splitlines()) + 1
@@ -654,6 +707,11 @@ class FleetTests(unittest.TestCase):
             "refused-1", "rejected_403", "forbidden-403", "abort-9",
             '{"errorCode":5,"mid":"m1"}', '{"result":{"error":"failed"},"mid":"m1"}',
             '{"details":[{"error_code":5}],"mid":"m1"}',
+            '{"errorMessage":"x","mid":"m1"}', '{"status":"failed","mid":"m1"}',
+            '{"result":{"sent":false},"mid":"m1"}',
+            '{"result":[{"ok":false}],"sent":true,"mid":"m1"}',
+            '{"result":{"status":" NOT-SENT "},"mid":"m1"}',
+            '{"result":{"messageId":"refused-1"},"mid":"m1"}',
         )
         for index, output in enumerate(outputs):
             with self.subTest(output=output):

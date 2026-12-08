@@ -987,8 +987,10 @@ URL_AUTH = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?P<value>[^\s/@:]+:[^\s/@]+)@
 TERMINAL = ".!?,;:"
 WRAPPERS = "'\x22\x60([{<"
 CODE_NUMBER = re.compile(r"[0-9]{4,8}")
-LINK_EDGES = WRAPPERS + "*_~|])}>"
+RUN_EDGES = WRAPPERS + "*_~|])}>" + TERMINAL
+TOKEN_RIGHT_EDGES = RUN_EDGES.replace("_", "")
 LINK_JOIN = re.compile(r"\]\(|->")
+TOKEN_JOIN = re.compile(r"\]\(|->|=|$")
 
 
 def printable_ascii(value):
@@ -1012,16 +1014,39 @@ def named_code(text, start, end):
     return None
 
 
+def token_with_edges_removed(part):
+    token = part.lstrip(RUN_EDGES)
+    leading = len(part) - len(token)
+    token = token.rstrip(TOKEN_RIGHT_EDGES)
+    # Remove paired Markdown underscores without dropping a token suffix.
+    underscores = "_" * part[:leading].count("_")
+    if underscores and token.endswith(underscores):
+        token = token[:-len(underscores)]
+    return leading, token
+
+
 def looks_like_link(run):
-    # Check only explicit link wrappers and joins. Splitting broadly on
-    # punctuation can turn a fragment of a signed token into a hostname.
-    for part in LINK_JOIN.split(run):
-        part = part.strip(LINK_EDGES)
-        if part[:5].lower() == "link=":
-            part = part[5:].strip(LINK_EDGES)
-        if part.lower().startswith(("www.", "//")) or WEB_HOST.fullmatch(part.rstrip(TERMINAL)):
+    # Normalize punctuation and wrapping in one pass so their order does
+    # not matter. Only explicit joins can introduce a new link target.
+    for part in (run, *LINK_JOIN.split(run)):
+        unwrapped = part.lstrip(RUN_EDGES)
+        if unwrapped[:5].lower() == "link=":
+            part = unwrapped[5:]
+        core = part.strip(RUN_EDGES)
+        if core.lower().startswith(("www.", "//")):
+            return True
+        if WEB_HOST.fullmatch(core) and not TOKENS.fullmatch(token_with_edges_removed(part)[1]):
             return True
     return False
+
+
+def known_token_spans(run):
+    start = 0
+    for boundary in TOKEN_JOIN.finditer(run):
+        leading, token = token_with_edges_removed(run[start:boundary.start()])
+        if TOKENS.fullmatch(token) and not (token.startswith("sk-") and ORDINARY_WORD.fullmatch(token)):
+            yield start + leading, start + leading + len(token)
+        start = boundary.end()
 
 
 def credential_spans(text):
@@ -1047,14 +1072,26 @@ def credential_spans(text):
                 yield start + credentials.start("value"), start + credentials.end("value"), "URL credentials"
             continue
 
-        # A cue can end inside the run only at an explicit separator, as
-        # in DB_PASSWORD=hunter2. Inspect the value without its cue.
+        if "@" in token:
+            continue
+        # A cue can end inside the run at a separator, as in
+        # DB_PASSWORD=hunter2. Neither links nor known formats need a cue.
         cue_start = next((pos for pos in range(start, end) if pos in cues), None)
         cue = cues.get(cue_start)
         value = text[cue_start:end] if cue else token
-        start = cue_start if cue else start
-        if "@" in token:
+        if looks_like_link(token) or (cue and looks_like_link(value)):
             continue
+        kind = cue["kind"].lower() if cue else None
+        kind = {"pwd": "password", "passwd": "password", "apikey": "api key"}.get(kind, kind)
+        if kind:
+            kind = kind.replace("_", " ").replace("-", " ")
+        known = list(known_token_spans(token))
+        if known:
+            for left, right in known:
+                yield start + left, start + right, kind or "token"
+            continue
+
+        start = cue_start if cue else start
         trimmed = value.rstrip(TERMINAL)
         quoted = value[0] in "'\x22\x60"
         if quoted:
@@ -1062,22 +1099,16 @@ def credential_spans(text):
                 continue
             start += 1
             value = trimmed[1:-1]
-        core = value.strip(WRAPPERS + "])}>" + TERMINAL)
-        if not core:
-            continue
-        known = TOKENS.fullmatch(core)
-        if not known and (looks_like_link(token) or looks_like_link(value)):
+        core = value.strip(RUN_EDGES)
+        if not core or len(value) > 64 or ORDINARY_WORD.fullmatch(core):
             continue
         if ORDINARY_NUMBER.fullmatch(core) and not CODE_NUMBER.fullmatch(core):
             continue
-        if len(value) > 64 and not known:
-            continue
         if core.isdecimal() and (AMOUNT_UNIT.match(text, end) or re.match(r"[ \t]+[0-9]", text[end:])):
             continue
-        kind = cue["kind"].lower() if cue else None
         is_code_number = CODE_NUMBER.fullmatch(core)
         has_letter = any(char.isalpha() for char in core)
-        shaped = any(char.isdigit() for char in core) or (has_letter and not ORDINARY_WORD.fullmatch(core))
+        shaped = has_letter or any(char.isdigit() for char in core)
         if kind in ("passcode", "code", "pin", "otp"):
             if (not (is_code_number or (has_letter and shaped))
                     or ordinary_code(text, cue.start("kind"), cue.end("kind"))):
@@ -1087,14 +1118,12 @@ def credential_spans(text):
             kind = None
         if not kind and is_code_number:
             kind = named_code(text, start, end)
-        if not (kind or known):
+        if not kind:
             continue
-        if (kind in ("passcode", "code", "pin", "otp") and is_code_number) or (known and not quoted):
-            # Keep surrounding punctuation around a recognized fixed format.
+        if kind in ("passcode", "code", "pin", "otp") and is_code_number:
             start += value.index(core)
             value = core
-        kind = {"pwd": "password", "passwd": "password", "apikey": "api key"}.get(kind, kind)
-        yield start, start + len(value), (kind or "token").replace("_", " ").replace("-", " ")
+        yield start, start + len(value), kind
 
 
 def mask_preview(value):
@@ -1466,15 +1495,28 @@ def error_id(value):
     return ERROR_PREFIX.match(value.lstrip()) or (any(c.isdigit() for c in value) and ERROR_WORD.search(value))
 
 
-def reports_error(response):
+FAILURE_STATES = {
+    "abort", "aborted", "canceled", "cancelled", "denied", "error", "fail", "failed",
+    "failure", "forbidden", "notsent", "refused", "rejected", "timedout", "timeout",
+    "unauthorized", "unauthorised", "unsent",
+}
+
+
+def reports_failure(response):
     pending = [response]
     while pending:
         item = pending.pop()
         if isinstance(item, dict):
-            if any(key.lower().replace("_", "").replace("-", "") in ("error", "errors", "errorcode")
-                   for key in item):
-                return True
-            pending.extend(item.values())
+            for key, value in item.items():
+                field = key.lower().replace("_", "").replace("-", "")
+                if (field in ("error", "errors", "errorcode", "errormessage")
+                        or (field in ("ok", "sent", "success") and value is False)
+                        or (field == "failed" and value is True)
+                        or (field == "status" and isinstance(value, str)
+                            and re.sub(r"[-_\s]+", "", value.lower()) in FAILURE_STATES)
+                        or (field in ("messageid", "mid") and isinstance(value, str) and error_id(value))):
+                    return True
+                pending.append(value)
         elif isinstance(item, list):
             pending.extend(item)
     return False
@@ -1491,13 +1533,8 @@ def confirmed_message(out):
     else:
         if type(result) is int and result >= 0:
             return last
-        if isinstance(result, dict) and result.get("ok") is not False and result.get("sent") is not False:
-            if reports_error(result):
-                raise Fail("send adapter did not confirm delivery")
-            ids = [result.get(key) for key in ("messageId", "message_id", "mid")]
-            if any(isinstance(mid, str) and error_id(mid) for mid in ids):
-                raise Fail("send adapter did not confirm delivery")
-            for mid in ids:
+        if isinstance(result, dict) and not reports_failure(result):
+            for mid in (result.get(key) for key in ("messageId", "message_id", "mid")):
                 if isinstance(mid, str) and mid.strip():
                     return mid
                 if type(mid) is int and mid >= 0:
