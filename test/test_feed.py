@@ -436,15 +436,18 @@ class WhosaidTest(Base):
         self.assertTrue(wait_for(lambda: self.status(d) == "ok"))
         s.down = True
         self.assertTrue(wait_for(lambda: self.status(d) == "stalled (3 failed polls)", secs=40), self.log(d))
+        # set_status writes the status file before the log and transcript note.
+        stalled_note = "source: http-feed stalled (3 failed polls)"
+        self.assertTrue(wait_for(lambda: stalled_note in self.notes(d)), self.notes(d))
         n = len(s.requests)
         self.assertTrue(wait_for(lambda: len(s.requests) >= n + 4, secs=20))  # more failed polls
-        self.assertEqual(self.notes(d).count("source: http-feed stalled (3 failed polls)"), 1, self.notes(d))
         self.assertEqual(self.log(d).count("source: http-feed stalled"), 1, self.log(d))
         s.down = False
         self.assertTrue(wait_for(lambda: self.status(d) == "ok", secs=40), self.log(d))
-        self.assertEqual(self.notes(d), ["source: http-feed ok", "source: http-feed stalled (3 failed polls)",
-                                         "source: http-feed ok"])
-        self.stop(p)
+        self.assertTrue(wait_for(lambda: self.notes(d).count("source: http-feed ok") >= 2), self.notes(d))
+        self.assertEqual(self.stop(p), 0)
+        self.assertEqual(self.notes(d), ["source: http-feed ok", stalled_note, "source: http-feed ok",
+                                         "source: http-feed stopped"])
 
     def test_wrong_token_is_auth_refused_once_and_stops(self):
         s = self.stub(WhosaidStub, token="the-server-wants-another-token")
@@ -467,14 +470,17 @@ class WhosaidTest(Base):
         self.assertTrue(wait_for(lambda: s.served.get("20261126T100000", 0) >= 1))
         s.add("20261126T100000", "the last thing said on the first call", name="Ann_Example", ended=True)
         self.assertTrue(wait_for(lambda: self.status(d) == "gone"), self.log(d))
-        time.sleep(1.0)
-        self.assertEqual(self.notes(d).count("source: http-feed gone"), 1)
+        self.assertTrue(wait_for(lambda: "source: http-feed gone" in self.notes(d)), self.notes(d))
+        n = len(s.requests)
+        self.assertTrue(wait_for(lambda: len(s.requests) >= n + 3), s.requests)
         s.add("20261126T110000", "the first thing said on the next call", name="Cy_Example")
         self.assertTrue(wait_for(lambda: len(self.utts(d)) == 2), self.rows(d))
         self.assertEqual([(r["stem"], r["n"]) for r in self.utts(d)],
                          [("20261126T100000", 2), ("20261126T110000", 1)])
         self.assertTrue(wait_for(lambda: self.status(d) == "ok"))
-        self.stop(p)
+        self.assertEqual(self.stop(p), 0)
+        self.assertEqual(self.notes(d), ["source: http-feed ok", "source: http-feed gone", "source: http-feed ok",
+                                         "source: http-feed stopped"])
 
     def test_a_cut_connection_is_a_failed_poll_not_a_dead_feed(self):
         s = self.stub(WhosaidStub)
@@ -501,9 +507,11 @@ class WhosaidTest(Base):
         self.assertIsNone(p.poll(), self.log(d))
         s.cut = False
         self.assertTrue(wait_for(lambda: self.status(d) == "ok", secs=40), self.log(d))
-        self.assertEqual(self.notes(d).count("source: http-feed stalled (3 failed polls)"), 1)
+        self.assertTrue(wait_for(lambda: self.notes(d).count("source: http-feed ok") >= 2), self.notes(d))
         self.assertIn("IncompleteRead", self.log(d))
-        self.stop(p)
+        self.assertEqual(self.stop(p), 0)
+        self.assertEqual(self.notes(d), ["source: http-feed ok", "source: http-feed stalled (3 failed polls)",
+                                         "source: http-feed ok", "source: http-feed stopped"])
 
     def test_bad_request_is_stalled_and_stops(self):
         s = self.stub(WhosaidStub)
