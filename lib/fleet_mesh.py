@@ -3006,14 +3006,33 @@ def decision_log_rows():
     return _decision_log()[0]
 
 
+def decision_desk_items(path=None):
+    """Read the desk's current and historical calls without loading a frontend."""
+    if path is None:
+        path = os.environ.get("FLEET_DESK_GOAL") or os.path.join(state_dir(), "desk.goal.json")
+    try:
+        with open(path, encoding="utf-8") as stream:
+            goal = decode_json(stream.read())
+    except (OSError, ValueError):
+        return []
+    if isinstance(goal, dict):
+        for key in ("openCalls", "openForHuman"):
+            if key in goal:
+                return [item for item in goal[key] if isinstance(item, dict)] if isinstance(goal[key], list) else []
+    return []
+
+
+def decision_desk_item(did, path=None):
+    return next((item for item in decision_desk_items(path) if did in _decision_identities(item)), None)
+
+
 def next_decision_id(rows, damaged=()):
-    import fleet_decisions
     logged, damaged_log = _decision_log()
     reserved = damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)
     highest = max(max(_decision_numbers(rows), default=0),
                   max(map(_idnum, reserved), default=0),
                   max(_decision_numbers(logged), default=0),
-                  max(_decision_numbers(fleet_decisions.goal_items()), default=0))
+                  max(_decision_numbers(decision_desk_items()), default=0))
     return "Q%d" % (highest + 1)
 
 
@@ -3043,8 +3062,7 @@ def _decision_identities(row):
 
 def decision_write_target(did, desk_item=None, *, require_row=False):
     if desk_item is None:
-        import fleet_decisions
-        desk_item = fleet_decisions._goal_item(did)
+        desk_item = decision_desk_item(did)
     aliases = _decision_identities(desk_item or {})
     return _with_decisions(lambda rows, damaged: decision_store_row(rows, damaged, did, aliases, require_row),
                            write=False, with_damage=True)
@@ -3214,9 +3232,8 @@ def append_decision(rec):
     def go(rows, damaged):
         want = rec.get("id")
         if want:
-            import fleet_decisions
             logged, damaged_log = _decision_log()
-            occupied = rows + logged + fleet_decisions.goal_items()
+            occupied = rows + logged + decision_desk_items()
             if (_find_row(occupied, want) is not None or
                     want in damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)):
                 raise ValueError("%s is already a decision id or appears in a damaged row" % want)
@@ -4966,8 +4983,7 @@ def decision_cli(args):
             parser.add_argument("--rev", type=int)
             parser.add_argument("--version")
             parsed = parser.parse_args(args[3:])
-            import fleet_decisions
-            desk_item = fleet_decisions._goal_item(did)
+            desk_item = decision_desk_item(did)
             row = decision_write_target(did, desk_item)
             if row is None and verb == "check" and desk_item is not None:
                 row = desk_item
