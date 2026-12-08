@@ -215,8 +215,21 @@ class ReservationTest(unittest.TestCase):
             finally:
                 # The real entry point can leave descendants after its wrapper
                 # exits or times out. End only our isolated process group.
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
+                # macOS refuses (EPERM) while only dead processes that nobody
+                # has reaped yet are left in the group, so ask again.
+                end = time.monotonic() + 5
+                while True:
+                    process.poll()
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        if time.monotonic() < end:
+                            time.sleep(0.01)
+                            continue
+                        raise
+                    break
                 # Drain the pipes after cancellation so descendants have
                 # released their inherited descriptors before fixture cleanup.
                 process.communicate(timeout=5)
@@ -242,6 +255,23 @@ class ReservationTest(unittest.TestCase):
                                         timeout=5).stdout.strip(), str(tmux.resolve()))
         tmux.unlink()
         self.assertNotEqual(self.run_child(cmd, env=env, timeout=5).returncode, 0)
+
+    def test_cleanup_waits_for_a_dead_descendant_to_be_reaped(self):
+        # The group's last member is dead, and its parent, outside the group, reaps it half a second later.
+        code = """import os, time
+r, w = os.pipe()
+if os.fork() == 0:
+    if os.fork() == 0:
+        os._exit(0)
+    os.setpgid(0, 0)
+    time.sleep(0.1)
+    os.write(w, b"x")
+    time.sleep(0.5)
+    os._exit(0)
+os.read(r, 1)
+"""
+        result = self.run_child([sys.executable, "-c", code], env=self.env, timeout=10)
+        self.assertEqual(result.returncode, 0)
 
     def test_timed_out_command_drains_its_descendants(self):
         cmd = ["/bin/sh", "-c", "sleep 60 & printf 'ready\\n'; wait"]
