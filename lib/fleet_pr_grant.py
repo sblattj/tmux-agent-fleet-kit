@@ -16,6 +16,8 @@ from uuid import uuid4
 from urllib.parse import quote
 
 import fleet_mesh as mesh
+import fleet_stale as stale
+from fleet_decisions import goal_items, split_inline
 from fleet_revisions import REVISABLE, changed_fields
 
 
@@ -81,17 +83,90 @@ def verify_call_history(call):
         snapshot.update(old)
 
 
+def verify_pick_scope(call, decisions, row, log, answered):
+    """The old picker could mark and log answers for every normalized match."""
+    exact_rev = type(row.get("answeredRev")) is int and row["answeredRev"] == call.get("answeredRev")
+    if row.get("via") in ("ui", "quiet-queue") and not row.get("by") and (
+            "shownVersion" in row or "shownVersion" in call or "deliveryId" in row or "answerDelivery" in call):
+        # Answer binding records the same displayed content token in both stores.
+        shown = row.get("shownVersion")
+        if (not exact_rev or not isinstance(shown, str) or not re.fullmatch(r"[a-f0-9]{64}", shown)
+                or shown != call.get("shownVersion") or row.get("kind") != call.get("answerKind")):
+            raise Refused("decision answer is missing a matching shown version; open a fresh call")
+        return
+    if exact_rev and (row.get("via") == "quiet-queue" or (row.get("via") == "ui" and not row.get("warning"))):
+        # The old UI picker included a revision in the log only with a warning.
+        return
+    question = mesh._norm(call["question"])
+    # The DECIDE store records picks to whole seconds. Include calls opened in
+    # that same second even if their source supplied a fractional timestamp.
+    second = answered[:19]
+    neighbors = set()
+    ids = {cid for decision in decisions for cid in [decision.get("id"), *(decision.get("aliases") or [])]}
+    desk_only = [dict(item, question=split_inline(item.get("question") or "")[0])
+                 for item in goal_items() if item.get("id") not in ids]
+    for other in decisions + desk_only:
+        if other.get("id") == call["id"]:
+            continue
+        opened = timestamp(other.get("at"))
+        if opened and opened[:19] > second:
+            continue
+        questions = [other.get("question")]
+        for entry in other.get("revisions") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("old"), dict):
+                questions.append(entry["old"].get("question"))
+        if not any(mesh._norm(value) == question for value in questions if isinstance(value, str)):
+            continue
+        neighbors.add(other.get("id"))
+        closed = timestamp(other.get("answeredAt") or other.get("overtakenAt"))
+        if other.get("status") == "open" or not closed or closed[:19] >= second:
+            raise Refused("similar decision call was open when this answer was recorded; open a fresh call")
+    if row.get("via") == "ui" and neighbors:
+        # Legacy picks copied the same relay metadata and text to each call.
+        # The individual answer timestamps can straddle a second boundary.
+        fields = ("via", "frontend", "kind", "verbatim", "relayedTo", "delivery")
+        logged_at = timestamp(row.get("at"))
+        for other in log:
+            at = timestamp(other.get("at"))
+            if (other.get("id") in neighbors and at and logged_at
+                    and abs((datetime.fromisoformat(at) - datetime.fromisoformat(logged_at)).total_seconds()) <= 1
+                    and all(other.get(field) == row.get(field) for field in fields)):
+                raise Refused("answer may have been copied from another call in the same pick; open a fresh call")
+
+
+def verify_notes(call, row, answered):
+    subject = call.get("subject")
+    pinned = isinstance(subject, dict) and bool(subject.get("ref"))
+    confirmation = f"subject {mesh.subject_text(subject)} re-checked: unchanged"
+    for field in ("warning", "check", "subjectCheck"):
+        note = row.get(field)
+        if note in (None, "", "subject re-checked: unchanged") or (pinned and note == confirmation):
+            continue
+        if isinstance(note, str) and note.startswith("answered while STALE:"):
+            raise Refused("unpinned grant call was stale when answered; open a fresh call and answer it again")
+        if isinstance(note, str) and re.search(r"changed|moved|could not|couldn't|unavailable|not confirmed|wasn't confirmed", note, re.I):
+            raise Refused(f"decision subject check did not confirm the call: {note}. Open a fresh call.")
+        raise Refused(f"unrecognized decision check note in {field}; open a fresh call")
+    if not pinned and stale.age_info(dict(call, status="open"), now=datetime.fromisoformat(answered))["stale"]:
+        raise Refused("unpinned grant call was stale when answered; open a fresh call and answer it again")
+
+
 def decision(key, cid):
     if not re.fullmatch(r"Q[1-9][0-9]*", cid):
         raise Refused("expected DECIDE call Q<number>")
-    call = mesh.get_decision(cid)
+    decisions = mesh.decisions()
+    matches = [row for row in decisions if row.get("id") == cid]
+    if len(matches) > 1:
+        raise Refused("multiple records for the grant call; open a fresh call")
+    call = matches[0] if matches else None
     question = f"Authorize standing PR actions for {key} until stopped or closed?"
     if not call or call.get("id") != cid or call.get("question") != question or call.get("status") != "answered":
         raise Refused("no answered standing grant call for this PR")
     if call.get("answeredRev", call.get("rev", 1)) != call.get("rev", 1):
         raise Refused("grant answer was for a previous call revision")
     verify_call_history(call)
-    rows = [r for r in mesh._parse_lines(mesh.decisions_log_path()) if r.get("id") == cid]
+    log = mesh._parse_lines(mesh.decisions_log_path())
+    rows = [r for r in log if r.get("id") == cid]
     row = rows[-1] if rows else {}
     words = row.get("verbatim", "")
     picks = {f"{o['letter']}: {YES}".lower(): o["letter"] for o in mesh.option_list(call) if o["text"] == YES}
@@ -102,16 +177,22 @@ def decision(key, cid):
     via_desk = row.get("by") == mesh.desk_name() or (
         set(row) == {"id", "at", "asker", "verbatim", "relayedTo"}
         and any(r.get("by") == mesh.desk_name() and r.get("verbatim") == expanded
-                and not r.get("warning") and r.get("human") is not False for r in rows[:-1]))
+                and r.get("human") is not False for r in rows[:-1]))
     via_ui_pick = (row.get("via") == "ui" and row.get("frontend") in ("web", "cli", "tui")
                    and row.get("kind") in ("pick", "own"))
     via_queue_pick = (row.get("via") == "quiet-queue" and row.get("frontend") == "cli"
                       and row.get("kind") == "pick" and type(row.get("answeredRev")) is int
                       and row["answeredRev"] == call.get("answeredRev") == call.get("rev", 1))
     via_pick = not row.get("by") and (via_ui_pick or via_queue_pick)
-    if (not (via_desk or via_pick) or row.get("human") is False or row.get("warning") or not answered
+    if (not (via_desk or via_pick) or row.get("human") is False or not answered
             or expanded != call.get("answer") or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
         raise Refused("missing an explicit current grant answer from DECIDE")
+    verify_pick_scope(call, decisions, row, log, answered)
+    verify_notes(call, row, answered)
+    if via_desk and not row.get("by"):
+        desk_row = next(r for r in reversed(rows[:-1]) if r.get("by") == mesh.desk_name()
+                        and r.get("verbatim") == expanded and r.get("human") is not False)
+        verify_notes(call, desk_row, answered)
     if via_pick and row.get("kind") == "pick":
         words = picks.get(words.strip().lower(), words)
     return words, call["answeredAt"], answered
@@ -137,10 +218,11 @@ AUTHORITY_SCHEMA = """
 CREATE TABLE used_calls (call TEXT PRIMARY KEY, pr TEXT NOT NULL, stopped_at TEXT);
 CREATE INDEX used_calls_pr ON used_calls(pr);
 CREATE TABLE stops (pr TEXT PRIMARY KEY, at TEXT NOT NULL);
+CREATE TABLE recovery (after TEXT NOT NULL);
 """
 
 
-def open_database(path, schema):
+def open_database(path, schema, seed=None):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if not path.exists():
         fd, scratch = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
@@ -148,6 +230,9 @@ def open_database(path, schema):
         try:
             with closing(sqlite3.connect(scratch)) as db:
                 db.executescript(schema)
+                if seed:
+                    db.execute(*seed)
+                    db.commit()
             try:
                 os.link(scratch, path)
             except FileExistsError:
@@ -161,8 +246,12 @@ def open_database(path, schema):
     return db
 
 
+def receipt_path():
+    return Path(mesh.state_dir()) / "pr-grants.sqlite3"
+
+
 def connect():
-    db = open_database(Path(mesh.state_dir()) / "pr-grants.sqlite3", SCHEMA)
+    db = open_database(receipt_path(), SCHEMA)
     try:
         db.execute("PRAGMA foreign_keys = ON")
         with write(db):
@@ -177,9 +266,31 @@ def connect():
     return db
 
 
+AUTHORITY_RECOVERY = (
+    "PR grant authority is damaged or unreadable. Do not delete it. Preserve the file and "
+    "restore it from a trusted backup before opening a fresh call."
+)
+
+
+@contextmanager
 def connect_authority():
     path = Path(mesh.decisions_log_path()).with_name("pr-grant-authority.sqlite3")
-    return open_database(path, AUTHORITY_SCHEMA)
+    seed = ("INSERT INTO recovery VALUES (?)", (now(),)) if not path.exists() and receipt_path().exists() else None
+    db = None
+    try:
+        db = open_database(path, AUTHORITY_SCHEMA, seed)
+        with db:
+            if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
+                raise Refused(AUTHORITY_RECOVERY)
+            db.execute("SELECT call, pr, stopped_at FROM used_calls LIMIT 0")
+            db.execute("SELECT pr, at FROM stops LIMIT 0")
+            db.execute("CREATE TABLE IF NOT EXISTS recovery (after TEXT NOT NULL)")
+    except (sqlite3.Error, OSError, Refused) as exc:
+        if db is not None:
+            db.close()
+        raise Refused(AUTHORITY_RECOVERY) from exc
+    with closing(db):
+        yield db
 
 
 @contextmanager
@@ -196,7 +307,7 @@ def grant_status(row, authority):
     record = authority.execute("SELECT * FROM used_calls WHERE call = ? AND pr = ?",
                                (row["call"], row["pr"])).fetchone()
     if record is None:
-        raise Refused("grant authority is missing for this PR; open a new call")
+        raise Refused("grant authority is missing for this PR. Do not delete it. Open a fresh call.")
     if record["stopped_at"] and row["state"] == "active":
         row.update(state="stopped", ended_at=record["stopped_at"])
     return row
@@ -218,6 +329,10 @@ def grant(db, authority, key, cid, host):
     # Commit the one-use record first. A crash can consume a yes without
     # activating it, but never activates a yes whose consumption was lost.
     with write(db), write(authority):
+        recovered = authority.execute("SELECT max(after) FROM recovery").fetchone()[0]
+        if recovered and answered <= recovered:
+            raise Refused("PR grant authority was missing when receipts existed. Do not delete it. "
+                          "Open a fresh call and answer it again before importing the grant.")
         stopped = authority.execute("SELECT at FROM stops WHERE pr = ?", (key,)).fetchone()
         if stopped and answered <= stopped["at"]:
             raise Refused("grant predates the stop")
@@ -244,7 +359,7 @@ def stop(key):
     if ((lane and lane != mesh.desk_name())
             or os.environ.get("FLEET_ROLE", "").lower() not in ("", "decide")):
         raise Refused("stop is for the operator or DECIDE")
-    with closing(connect_authority()) as authority, write(authority):
+    with connect_authority() as authority, write(authority):
         at = now()
         authority.execute("INSERT OR REPLACE INTO stops VALUES (?, ?)", (key, at))
         authority.execute("UPDATE used_calls SET stopped_at = ? WHERE pr = ? AND stopped_at IS NULL", (at, key))
@@ -402,7 +517,7 @@ class GitHub:
 
     def require_clean_merge(self, key, head, base):
         repo, number = key.split("#")
-        opts = ["--repo", f"{self.hostname}/{repo}"]
+        opts = ["--repo", repo]
         result = json.loads(self.gh(["pr", "view", number, *opts, "--json",
                                     "headRefOid,baseRefName,mergeStateStatus,reviewDecision,isDraft,state"]))
         if (result.get("headRefOid") != head or result.get("baseRefName") != base or result.get("state") != "OPEN"):
@@ -647,6 +762,9 @@ def parser():
     resolver.add_argument("receipt", type=int)
     resolver.add_argument("--outcome", choices=("posted", "not-posted"), required=True)
     runner = cmds.choices["run"]
+    runner.epilog = ("For a bypass-capable account, GitHub can accept a merge if a review is withdrawn "
+                     "after eligibility was checked. The merge pins the commit, and GitHub exposes no "
+                     "review-state precondition on the single-PR endpoint.")
     runner.add_argument("action", choices=ACTIONS)
     runner.add_argument("--request-id", required=True)
     runner.add_argument("--body-file", type=Path)
@@ -712,7 +830,7 @@ def validate_run(args):
     line = mention_line(args.body) if args.body else None
     if line:
         raise Refused(f"line {line} could send mention notifications. Remove the @ or use a closed top-level "
-                      "code fence at the start of the body for code.")
+                      "code fence at the start of the body or inline code in a one-line body.")
 
 
 
@@ -726,7 +844,7 @@ def main(argv=None):
         if args.cmd == "stop":
             print(json.dumps(stop(key)))
             return 0
-        with closing(connect()) as db, closing(connect_authority()) as authority:
+        with connect_authority() as authority, closing(connect()) as db:
             if args.cmd == "grant":
                 result = grant(db, authority, key, args.call, host)
             elif args.cmd == "run":

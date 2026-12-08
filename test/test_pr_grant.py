@@ -1,4 +1,5 @@
 """Exercise the real fleet dispatch with isolated state and a fake gh executable."""
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -12,6 +13,7 @@ from threading import Thread
 import time
 import unittest
 from unittest.mock import patch
+
 
 
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
@@ -35,8 +37,19 @@ from pathlib import Path
 
 cfg = json.loads(Path(os.environ["FIXTURE"]).read_text())
 assert os.environ["GH_HOST"] == "github.com"
+args = sys.argv[1:]
+if "--repo" in args:
+    owner = args[args.index("--repo") + 1].split("/")[0]
+elif args[:2] == ["api", "graphql"]:
+    owner = next(arg.split("=", 1)[1] for arg in args if arg.startswith("owner="))
+else:
+    owner = next(arg.split("/")[1] for arg in args if arg.startswith("repos/"))
+if any(arg.startswith("repos/example-root/upstream/rulesets") for arg in args):
+    assert owner == "example-root", args
+else:
+    assert owner == "example-lab", args
 if sys.argv[1:3] == ["pr", "view"]:
-    assert sys.argv[3:7] == ["12", "--repo", "github.com/example-lab/fixture", "--json"]
+    assert sys.argv[3:7] == ["12", "--repo", "example-lab/fixture", "--json"]
     print(json.dumps(cfg["merge_view"]))
     sys.exit(0)
 if sys.argv[1:3] == ["pr", "checks"]:
@@ -164,12 +177,12 @@ class GrantCLI(unittest.TestCase):
         self.cli("grant", PR, "--call", "Q3", error="no answered standing grant")
         self.answer("Q4", rev=2, answeredRev=1)
         self.cli("grant", PR, "--call", "Q4", error="previous call revision")
-        self.answer("Q5", words="a: " + YES)
+        self.answer("Q5", words="a: " + YES, at="2026-01-02T00:00:00Z")
         with (self.state / "decisions-log.jsonl").open("a") as f:
             print(json.dumps({"id": "Q5", "at": THEN, "asker": "lane", "verbatim": "a", "relayedTo": ["lane"]}), file=f)
         self.cli("grant", PR, "--call", "Q5")
         row = self.cli("status", PR)
-        self.assertEqual((row["call"], row["words"], row["answered_at"]), ("Q5", "a", THEN))
+        self.assertEqual((row["call"], row["words"], row["answered_at"]), ("Q5", "a", "2026-01-02T00:00:00Z"))
         self.assertEqual(self.state.joinpath("pr-grants.sqlite3").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.mutations(), [])
 
@@ -221,6 +234,105 @@ class GrantCLI(unittest.TestCase):
                 else:
                     self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
         self.assertEqual(self.mutations(), [])
+
+    def test_copied_legacy_pick_never_grants_a_hidden_call(self):
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        options = [YES, "Decline the grant"]
+        path = self.state / "decisions.jsonl"
+        log = self.state / "decisions-log.jsonl"
+        first = {"id": "Q1", "from": "first-lane", "at": THEN, "status": "open",
+                 "question": question.replace(PR, "example/lab-fixture#12"), "options": options}
+        answer = f"a: {YES}"
+        second = dict(first, id="Q2", **{"from": "second-lane"}, question=question,
+                      status="answered", answer=answer, answeredAt=THEN, answeredRev=1)
+        pick = {"id": "Q2", "via": "ui", "frontend": "cli", "kind": "pick", "at": THEN,
+                "verbatim": answer, "relayedTo": ["first-lane", "second-lane"]}
+        for escaped, other in (
+            (False, first),
+            (True, dict(first, status="answered", answer=answer, answeredAt=THEN, answeredRev=1)),
+            (False, dict(first, at="2025-12-31T00:00:00Z")),
+        ):
+            with self.subTest(escaped=escaped, other=other):
+                path.write_text(json.dumps(other) + "\n" + json.dumps(second) + "\n")
+                rows = [dict(pick, id="Q1")] if escaped else []
+                rows.append(pick)
+                log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                self.cli("grant", PR, "--call", "Q2", error="open a fresh call")
+        path.write_text(json.dumps(first) + "\n" + json.dumps(second) + "\n")
+        log.write_text(json.dumps(dict(pick, answeredRev=1, relayedTo=["second-lane"])) + "\n")
+        self.cli("grant", PR, "--call", "Q2")
+        self.assertEqual(self.mutations(), [])
+
+    def test_bound_answer_requires_matching_shown_version_and_revision(self):
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        subject = {"ref": PR, "headSha": HEAD, "state": "open"}
+        call = {"id": "Q1", "question": question, "options": [YES], "subject": subject,
+                "status": "answered", "answeredAt": THEN, "answer": f"a: {YES}", "answeredRev": 1,
+                "shownVersion": HEAD + "b" * 24, "answerKind": "pick"}
+        neighbor = {"id": "Q2", "question": question, "at": THEN, "status": "open"}
+        pick = {"id": "Q1", "via": "ui", "frontend": "cli", "kind": "pick",
+                "verbatim": call["answer"], "answeredRev": 1, "shownVersion": call["shownVersion"],
+                "warning": f"subject {PR} @ {HEAD[:7]} (open) re-checked: unchanged"}
+        path = self.state / "decisions.jsonl"
+        path.write_text(json.dumps(call) + "\n" + json.dumps(neighbor) + "\n")
+        log = self.state / "decisions-log.jsonl"
+        for changes in ({"shownVersion": None}, {"shownVersion": "c" * 64}, {"answeredRev": 2}, {"kind": "own"}):
+            with self.subTest(changes=changes):
+                log.write_text(json.dumps(dict(pick, **changes)) + "\n")
+                self.cli("grant", PR, "--call", "Q1", error="missing a matching shown version")
+        log.write_text(json.dumps(pick) + "\n")
+        self.cli("grant", PR, "--call", "Q1")
+
+    def test_real_pick_respects_single_call_binding_when_present(self):
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        at = datetime.now(timezone.utc).isoformat()
+        shown = {"id": "Q1", "from": "first-lane", "question": question, "at": at,
+                 "status": "open", "options": [YES]}
+        neighbor = dict(shown, id="Q2", **{"from": "second-lane"},
+                        question=question.replace(PR, "example/lab-fixture#12"))
+        path = self.state / "decisions.jsonl"
+        path.write_text(json.dumps(shown) + "\n" + json.dumps(neighbor) + "\n")
+        result = subprocess.run([str(FLEET), "decisions", "pick", "Q1", "a"], env=self.env,
+                                text=True, capture_output=True, timeout=8)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        if rows[1]["status"] == "answered":
+            self.cli("grant", PR, "--call", "Q1", error="open a fresh call")
+            self.cli("grant", "example/lab-fixture#12", "--call", "Q2", error="open a fresh call")
+        else:
+            self.assertEqual(rows[1]["status"], "open")
+            self.cli("grant", PR, "--call", "Q1")
+            self.cli("grant", "example/lab-fixture#12", "--call", "Q2", error="no answered standing grant")
+        self.assertEqual(self.mutations(), [])
+
+    def test_grant_notes_distinguish_confirmation_stale_and_unknown(self):
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        old = (now - timedelta(hours=25)).isoformat()
+        current = now.isoformat()
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        subject = {"ref": PR, "headSha": HEAD, "state": "open"}
+        record = {"id": "Q1", "question": question, "options": [YES], "status": "answered",
+                  "at": current, "answeredAt": current, "answer": f"a: {YES}", "answeredRev": 1}
+        picked = {"id": "Q1", "via": "ui", "frontend": "cli", "kind": "pick",
+                  "at": current, "verbatim": record["answer"], "answeredRev": 1}
+        path = self.state / "decisions.jsonl"
+        log = self.state / "decisions-log.jsonl"
+        for note, reason in (
+            ("subject moved: head changed", "subject check did not confirm"),
+            ("subject could not be re-read", "subject check did not confirm"),
+            ("subject wasn't confirmed", "subject check did not confirm"),
+            ("unrecognized note", "unrecognized decision check note"),
+        ):
+            with self.subTest(note=note):
+                path.write_text(json.dumps(dict(record, subject=subject)) + "\n")
+                log.write_text(json.dumps(dict(picked, warning=note)) + "\n")
+                self.cli("grant", PR, "--call", "Q1", error=reason)
+        path.write_text(json.dumps(dict(record, at=old)) + "\n")
+        log.write_text(json.dumps(dict(picked, warning="answered while STALE: asked 25h ago, not refreshed")) + "\n")
+        self.cli("grant", PR, "--call", "Q1", error="stale when answered")
+        path.write_text(json.dumps(dict(record, at=old, subject=subject)) + "\n")
+        log.write_text(json.dumps(dict(picked, warning=f"subject {PR} @ {HEAD[:7]} (open) re-checked: unchanged")) + "\n")
+        self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
 
     def test_quiet_queue_requires_the_exact_human_pick_revision(self):
         decision_file = self.state / "decisions.jsonl"
@@ -561,6 +673,7 @@ class GrantCLI(unittest.TestCase):
                 self.body.write_text(body)
                 error = self.cli(*args, "--request-id", f"blocked-{index}", error="mention notifications")
                 self.assertRegex(error, r"line [1-9]")
+                self.assertIn("inline code in a one-line body", error)
         self.assertEqual(self.mutations(), [])
         for index, body in enumerate(("Use `@types/node`.", "```python\n@dataclass\n```",
                                       "```suggestion\n@decorator\n```")):
@@ -716,16 +829,42 @@ class GrantCLI(unittest.TestCase):
         db.write_bytes(b"")
         self.cli("stop", PR)
         db.unlink()
-        self.answer("Q2")
-        for call in ("Q1", "Q2"):
-            self.cli("grant", PR, "--call", call, error="predates the stop")
+        self.cli("grant", PR, "--call", "Q1", error="predates the stop")
+        self.answer("Q2", at="2026-01-02T00:00:00Z")
+        self.cli("grant", PR, "--call", "Q2", error="predates the stop")
         self.answer("Q3", at="2099-01-01T00:00:00Z")
         self.cli("grant", PR, "--call", "Q3")
         db.unlink()
         self.cli("grant", PR, "--call", "Q3", error="already been used")
         self.assertEqual(self.mutations(), [])
 
-    def test_pr_view_and_checks_use_the_pr_host(self):
+    def test_lost_authority_refuses_old_yes_and_allows_new_call(self):
+        self.grant()
+        self.cli("stop", PR)
+        self.answer("Q2", at="2026-01-02T00:00:00Z")
+        db = self.state / "pr-grant-authority.sqlite3"
+        db.unlink()
+        self.cli("grant", PR, "--call", "Q2", error="Do not delete it")
+        self.cli("grant", PR, "--call", "Q2", error="Open a fresh call")
+        self.answer("Q3", at="2099-01-01T00:00:00Z")
+        self.assertEqual(self.cli("grant", PR, "--call", "Q3")["state"], "active")
+        self.assertEqual(self.mutations(), [])
+
+    def test_damaged_authority_explains_recovery(self):
+        self.grant()
+        db = self.state / "pr-grant-authority.sqlite3"
+        db.write_bytes(b"damaged")
+        err = self.cli("stop", PR, error="Do not delete it")
+        self.assertIn("restore it from a trusted backup", err)
+        self.cli("run", PR, "approve", "--head", HEAD, error="PR grant authority")
+        self.assertEqual(self.mutations(), [])
+
+    def test_run_help_discloses_withdrawn_review_gap(self):
+        result = subprocess.run([str(FLEET), "pr-grant", "run", "--help"], env=self.env,
+                                text=True, capture_output=True, timeout=8, check=True)
+        self.assertIn("withdrawn after eligibility", " ".join(result.stdout.split()))
+
+    def test_pr_view_and_checks_use_owner_repo_with_an_explicit_host(self):
         gh = GitHub()
         view = dict(self.merge_view, mergeStateStatus="UNSTABLE")
         with patch.dict(os.environ, {"GH_HOST": "elsewhere.invalid"}), \
@@ -733,7 +872,7 @@ class GrantCLI(unittest.TestCase):
             gh.require_clean_merge(PR, HEAD, BASE)
         for call in command.call_args_list:
             args = call.args[0]
-            self.assertEqual(args[args.index("--repo") + 1], "github.com/example-lab/fixture")
+            self.assertEqual(args[args.index("--repo") + 1], "example-lab/fixture")
 
     def test_empty_existing_receipt_database_refuses_replay(self):
         self.grant()
