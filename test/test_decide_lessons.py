@@ -81,7 +81,8 @@ class TestDecideLessons(Base):
 
     def fleet(self, *argv, role="decide", code=0, env=None):
         result = self.sh([FLEET] + list(argv), env={**self.as_env(role), **(env or {})})
-        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        if code is not None:
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout if code == 0 or result.stdout else result.stderr
 
     def start(self, *argv, role="decide"):
@@ -602,6 +603,118 @@ class TestDecideLessons(Base):
             self.assertIn("Lesson:", self.type("learn"), name)
             self.assert_calls_work(number)
         self.assertEqual(self.route(), [])
+
+    def blocked(self, path, mode=0):
+        """Take permissions away. The returned function gives them back."""
+        if os.geteuid() == 0:
+            self.skipTest("root can write anything")
+        old = path.stat().st_mode & 0o777
+        path.chmod(mode)
+        return lambda: path.chmod(old)
+
+    def assert_no_quiz_in_the_way(self, calls, screen, number):
+        """A quiz is up on disk, but it can't be saved. Uses up four calls from `number` on."""
+        self.type("%db" % number, calls, code=4)  # a receipt from before the quiz stays dead
+        fresh = self.type("b", screen, code=4)
+        self.assertIn("Nothing was recorded.", fresh)
+        self.assertNotIn("Quiz:", fresh)
+        self.assertEqual(self.status(number), "open")
+        self.type("%db" % number, fresh)
+        self.answer_calls(number + 1)
+        result = self.desk("answer", "Q%d" % (number + 2), "b", "lane-a")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("A quiz is up", self.mcp_answer("Q%d" % (number + 3)))
+        self.assertEqual([self.status(n) for n in range(number, number + 4)], ["answered"] * 4)
+        for _ in range(3):
+            self.assertNotIn("Quiz:", self.draw())
+
+    def test_unopenable_state_lock_never_stops_a_call(self):
+        self.desk_calls(12)
+        calls = self.draw()
+        screen = self.quiz()
+        self.blocked(Path(str(self.lessons) + ".lock"))
+        self.assert_no_quiz_in_the_way(calls, screen, 10)
+        self.assertNotIn("A quiz is up", self.fleet("decisions", "lessons", "status", code=None))
+        self.assertNotIn("A quiz is up", self.fleet("decisions", "lessons", "pause"))
+        self.assertEqual(len(self.route()), 1, self.route())
+        self.assertIn("Lessons are off.", self.fleet("decisions", "lessons", "off"))
+        self.assertEqual(self.fleet("decisions", "lessons", "status"), "Lessons are off.\n")
+
+    def test_unwritable_state_never_stops_a_call(self):
+        """In the real case the disk is full or the file is immutable. Here the state file's write fails."""
+        screen = self.quiz()
+        script = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import errno, os, fleet_mesh as m\n"
+                  "real = m._atomic_write\n"
+                  "def write(path, text):\n"
+                  "    if path.endswith('decisions-lessons.json'):\n"
+                  "        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), '%s.%d.tmp' % (path, os.getpid()))\n"
+                  "    return real(path, text)\n"
+                  "m._atomic_write = write\n"
+                  "if sys.argv[1] == 'stuck':\n"
+                  "    del sys.argv[1]\n"
+                  "    def unlink(path, *a, **k): raise OSError(errno.EPERM, os.strerror(errno.EPERM), path)\n"
+                  "    os.unlink = unlink\n"
+                  "import fleet_decisions as d; sys.exit(d.main(sys.argv))")
+
+        def run(*argv, code=0):
+            result = self.sh([sys.executable, "-c", script, str(Path(ROOT, "lib"))] + list(argv), env=self.as_env())
+            self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
+            return result.stdout
+
+        card = re.search(r"^Card receipt: (\S+)$", screen, re.M)[1]
+        self.answer_calls(10, code=4)  # the control: this state blocks while it can be written
+        for _ in range(3):
+            shown = run("queue", "--receipt")
+            self.assertNotIn("Quiz:", shown)
+        shown = run("queue", "input", "--card", card, "--", "b", code=4)
+        view = re.search(r"^View receipt: (\S+)$", shown, re.M)[1]
+        run("queue", "input", "--shown", view, "--", "10b")
+        run("pick", "Q11", "b")
+        self.assertEqual((self.status(10), self.status(11)), ("answered", "answered"))
+        self.assertIn("No card stops a call.", run("lessons", "pause"))
+        self.assertIn("can't be used", run("lessons", "status", code=1))
+        self.assertEqual(len(self.route()), 1, self.route())
+        self.assertIn("can't be switched off", run("stuck", "lessons", "off", code=1))
+        self.assertTrue(self.lessons.exists())
+        self.assertIn("Lessons are off.", run("lessons", "off"))
+        self.assertEqual(self.fleet("decisions", "lessons", "status"), "Lessons are off.\n")
+
+    def test_unwritable_ledger_never_stops_a_call(self):
+        self.desk_calls(12, 16)
+        number = 10
+        for name, mode in (("practice.jsonl", 0o444), (".lock", 0)):
+            with self.subTest(name=name):
+                calls = self.draw()
+                screen = self.quiz() if number == 10 else self.type("learn")
+                self.assertIn("Quiz:", screen)
+                allowed = self.blocked(self.learn / name, mode)
+                self.assert_no_quiz_in_the_way(calls, screen, number)
+                allowed()
+                self.assertIn("Quiz:", self.type("learn"))  # the card wasn't lost
+                allowed = self.blocked(self.learn / name, mode)
+                self.assertIn("No card stops a call.", self.fleet("decisions", "lessons", "pause"))
+                self.assertNotIn("Quiz:", self.draw())
+                allowed()
+                number += 4
+        self.assertEqual(len(self.history()), 1)
+        self.assertEqual(len(self.route()), 1, self.route())
+
+    def test_wrong_types_in_the_card_never_stop_a_call(self):
+        self.quiz()
+        good = json.loads(self.lessons.read_text())
+        number = 10
+        for field in ({"up": 1}, {"up": "yes"}, {"up": [1]}, {"wait": True}, {"wait": "yes"}, {"wait": 1}):
+            with self.subTest(field=field):
+                self.lessons.write_text(json.dumps(dict(good, card=dict(good["card"], **field))))
+                screen = self.draw()
+                if "Quiz:" in screen:  # then its answer counts, and only for the quiz
+                    self.assertRegex(self.type("my words", screen), "You said: my words")
+                else:
+                    self.type("%db" % number, screen)
+                    self.assertEqual(self.status(number), "answered")
+                    number += 1
+        self.assertEqual(number, 11)  # only a true `wait` holds the card back
 
     def test_busy_locks_give_up_and_keep_the_card(self):
         screen = self.quiz()

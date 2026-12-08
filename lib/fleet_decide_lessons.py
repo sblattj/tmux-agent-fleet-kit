@@ -7,8 +7,9 @@
   fleet decisions lessons list       past cards and how they went (read-only, any role, no answers)
 
 The practice queue (fleet_learn_practice) picks the material, grades and schedules. This file keeps the switch, the
-count of answered calls and the card that is up. A quiz that is up blocks every answer path DECIDE has. If lesson data
-can't be read, nothing is blocked and calls work as if lessons were off.
+count of answered calls and the card that is up. A quiz that is up blocks every answer path DECIDE has. A card counts as
+up only while this state and the practice log can both be written (standing). If they can't be read or written, nothing
+is blocked and calls work as if lessons were off.
 """
 import datetime
 import fcntl
@@ -77,6 +78,9 @@ def read_state():
         state["card"] = None
     elif card.get("step") == "rate" and not isinstance(card.get("answer"), str):
         card["step"] = "ask"
+    if state["card"]:
+        card["wait"] = card.get("wait") is True
+        card["up"] = card.get("up") is True and not card["wait"]
     if not isinstance(state.get("missed"), list):
         state["missed"] = []
     return state
@@ -88,14 +92,26 @@ def save(state, force=False):
         state["turn"] = uuid.uuid4().hex
     elif read_state().get("turn") != state.get("turn"):
         raise Busy("%s was changed by another command" % STATE_FILE)
-    mesh._atomic_write(state_path(), json.dumps(state) + "\n")
+    try:
+        mesh._atomic_write(state_path(), json.dumps(state) + "\n")
+    except OSError as exc:  # without its file name, which has the process ID in it
+        raise Unreadable("%s can't be written: %s" % (STATE_FILE, exc.strerror)) from exc
 
 
 @contextmanager
 def state_lock(force=False):
-    """Serialize changes. `force` goes on without a lock that stays busy, so off and pause always work."""
-    mesh._ensure_write_dir(state_path())
-    with open(state_path() + ".lock", "a") as lock:
+    """Serialize changes. `force` goes on without a lock that stays busy or can't be opened."""
+    try:
+        mesh._ensure_write_dir(state_path())
+        lock = open(state_path() + ".lock", "a")
+    except OSError as exc:
+        if not force:
+            raise Unreadable("%s.lock can't be opened: %s" % (STATE_FILE, exc.strerror)) from exc
+        lock = None
+    if lock is None:
+        yield
+        return
+    with lock:
         end = time.monotonic() + LOCK_WAIT
         while True:
             try:
@@ -120,16 +136,35 @@ def up(state, kind=None):
     return bool(state["on"] and card and card.get("up") is True and kind in (None, card["kind"]) and quiet())
 
 
+def standing():
+    """The state, once a card that is up in it has been checked: the state was just written and the practice log can be.
+    Anything else raises Unreadable, and then no card is up, whatever the file says. A busy lock is not a fault."""
+    state = read_state()
+    if not up(state):
+        return state
+    try:
+        with state_lock():
+            state = read_state()
+            if up(state):
+                save(state)
+                ask_practice("check_writable")
+            return state
+    except Busy:
+        return read_state()
+
+
 def quiz_is_up():
     """For the answer commands. Every fault means no, so lesson data can never stop a call."""
     try:
-        return up(read_state(), "quiz")
+        return up(standing(), "quiz")
     except Exception:
         return False
 
 
 def tell_route(exc):
-    """One inbox line per fault, however often a redraw meets it."""
+    """One inbox line per fault, however often a redraw meets it. Busy is no fault."""
+    if isinstance(exc, Busy):
+        return
     text = "Lessons in DECIDE can't be used: %s. Calls go on as if lessons were off." % exc
     to = mesh.orch_name()
     key = "decide-lessons-" + hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
@@ -186,15 +221,18 @@ def time_limit():
 
 
 def ask_practice(call, *args):
-    """Run one read. Any failure in the learning data becomes Unreadable."""
+    """Run one read or check_writable. Any failure in the learning data becomes Unreadable."""
     try:
         import fleet_learn_practice as practice
         with time_limit():
             return getattr(practice, call)(*args)
-    except (Unreadable, PermissionError) as exc:
+    except Unreadable:
+        raise
+    except OSError as exc:
         if isinstance(exc, PermissionError) and exc.errno is None:
             raise  # the caller guard, not a file
-        raise Unreadable(str(exc)) from exc
+        # Without the file name: a temporary one differs each time.
+        raise Unreadable("the learning ledger: %s" % (exc.strerror or exc)) from exc
     except Exception as exc:
         raise Unreadable("the learning ledger: %s %s" % (type(exc).__name__, exc)) from exc
 
@@ -296,14 +334,17 @@ def end_showing(state):
         tell_route(exc)
 
 
-def take_down():
-    """Open the answer commands again. True if a card was up. It returns at the next redraw."""
+def take_down(wait=False):
+    """Open the answer commands again. True if a card was up. It returns at the next redraw, or with `wait` after five
+    more answers. If the state can't be written this does nothing, and standing() keeps the card from counting as up."""
     try:
         with state_lock(force=True):
             state = read_state()
             if not up(state):
                 return False
-            state["card"].update(up=False, wait=False)
+            state["card"].update(up=False, wait=wait)
+            if wait:
+                state["since"] = count_from_now()
             save(state, force=True)
             return True
     except (Unreadable, OSError):
@@ -363,6 +404,7 @@ def _draw(state, width, urgent, waiting):
             if offer:
                 card = {"token": view["token"], "kind": view["kind"], "step": "ask"}
         if offer:
+            ask_practice("check_writable")  # a card that can't be recorded would come back at every redraw
             lines = (quiz_lines(card, offer, width, waiting) if card["kind"] == "quiz"
                      else lesson_lines(offer["view"], width))
     except Exception as exc:
@@ -395,7 +437,11 @@ def say(lines):
 
 def redraw(code):
     import fleet_decide_queue as queue
-    queue.show(receipt=True)
+    try:
+        queue.show(receipt=True)
+    except OSError as exc:  # no view receipt can be saved, with or without lessons
+        print("The calls can't be drawn here: %s. Run fleet decisions ll." % exc.strerror)
+        return code or 1
     return code
 
 
@@ -420,7 +466,7 @@ def handle(words, receipt):
         return ask_next(typed=True)
     for_quiz = bool(receipt) and not receipt.startswith("lesson-")
     try:
-        state = read_state()
+        state = standing()
     except Unreadable as exc:
         tell_route(exc)
         state = {"on": False}
@@ -458,6 +504,7 @@ def failed(exc):
         print("The learning data is busy. Nothing was recorded. Try again.")
         return 1
     tell_route(exc)
+    take_down(wait=True)
     print("Lessons can't be used right now. Nothing was recorded.")
     return redraw(1)
 
@@ -592,9 +639,19 @@ def switch(on):
             if on and not state["on"]:
                 save({"on": True, "since": count_from_now(), "card": None, "missed": []}, force=True)
             elif not on and (state["on"] or os.path.lexists(state_path())):
-                save({"on": False}, force=True)
+                try:
+                    save({"on": False}, force=True)
+                except Unreadable:
+                    try:
+                        os.unlink(state_path())  # no file means off, and a full disk still allows this
+                    except OSError:
+                        pass
+                    if os.path.lexists(state_path()):
+                        raise
     except Unreadable as exc:
-        raise ValueError("Could not change the switch: %s" % exc) from exc
+        print("Lessons can't be switched %s: %s.%s" % ("on" if on else "off", exc, "" if on else (
+            " No card stops a call while that lasts. Type lessons off again once it is fixed.")))
+        return 1
     if not on:
         print("Lessons are off.")
     else:
@@ -605,6 +662,13 @@ def switch(on):
 
 def pause():
     """Take the card down so DECIDE can answer calls. What is typed for the old screen still goes nowhere."""
+    try:
+        standing()
+    except Unreadable as exc:
+        tell_route(exc)
+        take_down(wait=True)
+        print("Lessons can't be used: %s. No card stops a call." % exc)
+        return 0
     print("The card is down. It comes back when the queue is next drawn with a receipt." if take_down()
           else "No card is up.")
     return 0
@@ -626,8 +690,7 @@ def ask_next(typed=False):
                 state["want"] = True
                 save(state)
     except Unreadable as exc:
-        if not isinstance(exc, Busy):
-            tell_route(exc)
+        tell_route(exc)
         print("Lessons can't be used right now.")
         return redraw(1) if typed else 1
     if typed:
@@ -638,7 +701,8 @@ def ask_next(typed=False):
 
 def show_status():
     try:
-        state = read_state()
+        # The check writes, so a lane that may only look gets what the file says.
+        state = standing() if mesh.human_caller(allow_decide=True) else read_state()
     except Unreadable as exc:
         print("Lessons can't be used: %s. Calls work as if lessons were off. Type lessons off, then lessons on." % exc)
         return 1

@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 from typing import Optional
@@ -150,6 +151,19 @@ def _append_event(event):
         log.flush()
         os.fsync(log.fileno())
     return event
+
+
+def check_writable():
+    """Raise OSError unless an event could be recorded now. DECIDE's lessons (issue #502) ask before a card goes up."""
+    for name in (".lock", EVENTS):
+        path = fl._guard(fl._p(name))
+        if os.path.lexists(path):
+            with open(path, "ab"):
+                pass
+    with tempfile.TemporaryFile(dir=fl.learn_dir()) as probe:  # opening a file doesn't show that the disk is full
+        probe.write(os.urandom(16384))
+        probe.flush()
+        os.fsync(probe.fileno())
 
 
 @dataclass
