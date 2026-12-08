@@ -156,7 +156,7 @@ class GrantCLI(unittest.TestCase):
         token = sha256(json.dumps(call, sort_keys=True).encode()).hexdigest()[:32]
         delivery_id = "delivery-" + call["id"]
         call = dict(call, shownVersion=token, answerKind="pick", via=via, answerFrontend=frontend,
-                    answerDelivery={"key": delivery_id, "from": by})
+                    answerDelivery={"key": delivery_id, "from": by, "text": call["answer"], "pending": []})
         log = {"id": call["id"], "at": call["answeredAt"], "verbatim": call["answer"], "by": by,
                "via": via, "frontend": frontend, "kind": "pick", "shownVersion": token,
                "answeredRev": call["answeredRev"], "deliveryId": delivery_id}
@@ -599,7 +599,7 @@ listener._route("DECIDED", "Use the existing fixture", {},
         call = {"id": "Q1", "question": question, "options": [YES], "subject": subject,
                 "status": "answered", "answeredAt": THEN, "answer": f"a: {YES}", "answeredRev": 1,
                 "shownVersion": token, "answerKind": "pick", "via": "quiet-queue", "answerFrontend": "cli",
-                "answerDelivery": {"key": "delivered", "from": "DECIDE"}}
+                "answerDelivery": {"key": "delivered", "from": "DECIDE", "text": f"a: {YES}", "pending": []}}
         pick = {"id": "Q1", "via": "quiet-queue", "frontend": "cli", "kind": "pick", "by": "DECIDE",
                 "verbatim": call["answer"], "answeredRev": 1, "shownVersion": token, "deliveryId": "delivered",
                 "subjectCheck": f"subject {PR} @ {HEAD[:7]} (OPEN) re-checked: unchanged"}
@@ -748,7 +748,8 @@ listener._route("DECIDED", "Use the existing fixture", {},
         recorded({key: value for key, value in row.items() if key != "answeredRev"})
         self.cli("grant", PR, "--call", "Q1", error="missing a matching shown version")
         refusal = "b: Decline the grant"
-        decision_file.write_text(json.dumps(dict(call, answer=refusal)) + "\n")
+        delivery = dict(call["answerDelivery"], text=refusal)
+        decision_file.write_text(json.dumps(dict(call, answer=refusal, answerDelivery=delivery)) + "\n")
         recorded(dict(row, verbatim=refusal))
         self.cli("grant", PR, "--call", "Q1", error="explicit current grant")
 
