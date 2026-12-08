@@ -30,112 +30,88 @@
 # This check lives here so curl | bash can run it before cloning the checkout.
 # Keep traps and job control local to this subshell.
 fleet_python_check() (
-  local python result= version status=0 line count=0
+  local python status=0 expired= version= field
   local prefix=${1:-} suffix=${2:-}
-  python_check_error() { printf '%s%s (Python 3.9 or newer is required)%s\n' "$prefix" "$1" "$suffix" >&2; }
-  # Startup can be slow on a busy machine. Give the version probe 15 seconds.
+  # Startup can be slow on a busy machine. Give the check 15 seconds.
   local limit=15
+  python_check_error() { printf '%s%s (Python 3.9 or newer is required)%s\n' "$prefix" "$1" "$suffix" >&2; }
   python=$(type -P python3) || {
     python_check_error "python3 is missing from PATH"
     return 1
   }
-  # Bash 3.2 clears function locals before running the EXIT trap.
-  probe= timer=
-  scratch=$(mktemp -d "${TMPDIR:-/tmp}/fleet-python.XXXXXXXX") || return 1
 
+  local probe= grouped=
   stop_probe() {
-    local child=
     [ -n "$probe" ] || return 0
-    if ! kill -KILL -- "-$probe" 2>/dev/null; then
-      # If job control failed, stop the worker by PID as well as its wrapper.
-      if [ -f "$scratch/python-pid" ]; then
-        IFS= read -r child < "$scratch/python-pid" || :
-        [ -z "$child" ] || kill -KILL "$child" 2>/dev/null || :
+    # A shim can leave children behind even after its own process exits.
+    if [ -z "$grouped" ] || ! kill -KILL -- "-$probe" 2>/dev/null; then
+      if kill -0 "$probe" 2>/dev/null; then
+        kill -KILL "$probe" 2>/dev/null || :
       fi
-      kill -KILL "$probe" 2>/dev/null || :
     fi
-  }
-  clean_up_probe() {
-    if [ -n "$timer" ]; then
-      kill -KILL "$timer" 2>/dev/null || :
-      wait "$timer" 2>/dev/null || :
-      timer=
-    fi
-    stop_probe
-    [ -z "$probe" ] || wait "$probe" 2>/dev/null || :
+    wait "$probe" 2>/dev/null || :
     probe=
   }
-  trap 'clean_up_probe 2>/dev/null; rm -r "$scratch"' EXIT
-  trap 'exit 129' HUP
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  mkfifo "$scratch/out" "$scratch/err" "$scratch/deadline" || return 1
+  interrupted() {
+    stop_probe 2>/dev/null
+    exit "$1"
+  }
+  trap 'interrupted 129' HUP
+  trap 'interrupted 130' INT
+  trap 'interrupted 143' TERM
 
-  # Both streams must reach EOF and the interpreter must exit. Drain past
-  # the captured bytes so a noisy shim cannot fill a pipe or a temporary file.
-  {
-    set -m
-    (
+  run_probe() {
+    status=0 expired=
+    {
+      set -m || :
+      case $- in *m*) grouped=1 ;; *) grouped= ;; esac
+      "$python" -B -c "$@" </dev/null >/dev/null 2>&1 &
+      probe=$!
       set +m
-      { head -c 4096 > "$scratch/answer"; cat >/dev/null; } < "$scratch/out" &
-      local output=$!
-      { head -c 4096 > "$scratch/errors"; cat >/dev/null; } < "$scratch/err" &
-      local errors=$!
-      "$python" -B -c '
-import sys
-print("supported" if sys.version_info >= (3, 9) else "unsupported",
-      ".".join(map(str, sys.version_info[:3])))
-' </dev/null > "$scratch/out" 2> "$scratch/err" &
-      local child=$!
-      printf '%s\n' "$child" > "$scratch/python-pid"
-      wait "$child" || status=$?
-      wait "$output" "$errors"
-      exit "$status"
-    ) &
-    probe=$!
-    (
-      # Opening both ends keeps the FIFO open until Bash's read deadline.
-      IFS= read -r -t "$limit" unused <> "$scratch/deadline" || :
-      : > "$scratch/expired" || :
-      stop_probe
-    ) &
-    timer=$!
-    wait "$probe" || status=$?
-    clean_up_probe
-    set +m
-  } 2>/dev/null
-
-  local expired=
-  [ ! -f "$scratch/expired" ] || expired=1
-  if [ -f "$scratch/answer" ]; then
-    result=$(<"$scratch/answer")
-  fi
-  if [ "$status" != 0 ] && [ -s "$scratch/errors" ]; then
-    result=$(<"$scratch/errors")
-  fi
+      while kill -0 "$probe" 2>/dev/null; do
+        if [ "$SECONDS" -ge "$limit" ]; then
+          stop_probe
+          expired=1
+          return
+        fi
+        /bin/sleep 0.05 || :
+      done
+      # Stop any remaining children before waiting for the result. A missing
+      # group here means there is nothing else to stop.
+      [ -z "$grouped" ] || kill -KILL -- "-$probe" 2>/dev/null || :
+      local finished=$probe
+      probe=
+      wait "$finished" || status=$?
+    } 2>/dev/null
+  }
+  SECONDS=0
+  # Reserve codes outside the ordinary success and shell error statuses.
+  run_probe 'import sys; sys.exit(73 if sys.version_info >= (3, 9) else 74)'
   if [ -n "$expired" ]; then
     python_check_error "python3 at $python did not answer within $limit seconds"
     return 1
   fi
-  case $status in 129|130|143) return "$status" ;; esac
-  if [ "$status" = 0 ]; then
-    version=${result#* }
-    if [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-      case $result in
-        "supported $version") return 0 ;;
-        "unsupported $version")
-          python_check_error "python3 at $python is Python $version"
-          return 1
-          ;;
-      esac
-    fi
-  fi
-  python_check_error "python3 at $python could not report its version"
-  while IFS= read -r line; do
-    [ -z "$line" ] || printf '%s\n' "${line:0:240}" >&2
-    count=$((count + 1))
-    [ "$count" -lt 3 ] || break
-  done <<< "$result"
+  case $status in
+    73) return 0 ;;
+    74)
+      # The refusal is already decided. Read version components through exit
+      # codes as well, using only time left in the original startup budget.
+      for field in 0 1 2; do
+        run_probe 'import sys; v = sys.version_info[int(sys.argv[1])]; sys.exit(10 + v if 0 <= v < 63 else 1)' "$field"
+        if [ -n "$expired" ] || [ "$status" -lt 10 ] || [ "$status" -ge 73 ]; then
+          version=
+          break
+        fi
+        version=${version:+$version.}$((status - 10))
+      done
+      if [ -n "$version" ]; then
+        python_check_error "python3 at $python is Python $version"
+      else
+        python_check_error "python3 at $python is older than Python 3.9"
+      fi
+      ;;
+    *) python_check_error "python3 at $python could not report its version" ;;
+  esac
   return 1
 )
 

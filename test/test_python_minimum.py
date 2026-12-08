@@ -1,4 +1,5 @@
 """Check that unsupported Python is refused before touching a scratch install."""
+import errno
 import hashlib
 import os
 from pathlib import Path
@@ -53,7 +54,7 @@ class PythonMinimum(unittest.TestCase):
 
             # Prevent fallback to a system Python, real CLIs, network or tmux.
             path = scratch / "path"
-            for tool in ("bash", "cat", "date", "dirname", "head", "mkfifo", "mktemp", "readlink", "rm", "sed"):
+            for tool in ("bash", "date", "dirname", "readlink", "sed"):
                 (path / tool).symlink_to(shutil.which(tool))
             python = path / "python3"
             env = {
@@ -89,10 +90,7 @@ class PythonMinimum(unittest.TestCase):
                     python.symlink_to(old_python)
                 elif kind != "missing":
                     body = {
-                        "broken": (
-                            "printf '%s\\n' 'developer tools are missing' "
-                            f"'second{'x' * 3000}width marker' third fourth >&2; exit 1"
-                        ),
+                        "broken": "echo 'developer tools are missing' >&2; exit 1",
                         "invalid output": "echo unexpected",
                         "old": self.version_stub((3, 8, 20)),
                     }[kind]
@@ -111,12 +109,7 @@ class PythonMinimum(unittest.TestCase):
                         self.assertIn(error, result.stderr)
                         self.assertIn("Python 3.9 or newer is required", result.stderr)
                         if kind == "broken":
-                            self.assertIn("developer tools are missing", result.stderr)
-                            self.assertIn("third", result.stderr)
-                            self.assertNotIn("fourth", result.stderr)
-                            self.assertIn("second" + "x" * 234, result.stderr)
-                            self.assertNotIn("x" * 235, result.stderr)
-                            self.assertNotIn("width marker", result.stderr)
+                            self.assertNotIn("developer tools are missing", result.stderr)
                         if args and args[0] == "update":
                             self.assertIn("nothing changed", result.stderr)
                         else:
@@ -134,8 +127,8 @@ class PythonMinimum(unittest.TestCase):
 
     @staticmethod
     def version_stub(version):
-        patch = shlex.quote(f"import sys; sys.version_info = {version!r}; exec(sys.argv[1])")
-        return f'exec {shlex.quote(sys.executable)} -B -c {patch} "$3"'
+        patch = shlex.quote(f"import sys; sys.version_info = {version!r}; exec(sys.argv.pop(1))")
+        return f'shift 2; exec {shlex.quote(sys.executable)} -B -c {patch} "$@"'
 
     def test_supported_versions(self):
         with tempfile.TemporaryDirectory(prefix="fleet-test-python-path-") as directory:
@@ -144,7 +137,8 @@ class PythonMinimum(unittest.TestCase):
             for version in ((3, 9, 6), (3, 10, 0)):
                 with self.subTest(version=version):
                     # A working but slow shim is a different case from no response.
-                    python.write_text("#!/bin/sh\nsleep 2\necho 'startup warning' >&2\n"
+                    delay = 12 if version == (3, 9, 6) else 0
+                    python.write_text(f"#!/bin/sh\nsleep {delay}\necho 'startup warning' >&2\n"
                                       + self.version_stub(version) + "\n")
                     python.chmod(0o755)
                     result = subprocess.run(
@@ -187,6 +181,55 @@ class PythonMinimum(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, result)
                     self.assertNotIn("could not report", result.stderr)
 
+    def test_unusable_temp_dir_does_not_affect_probe(self):
+        with tempfile.TemporaryDirectory(prefix="fleet-test-python-no-scratch-") as directory:
+            root = Path(directory)
+            (root / "python3").symlink_to(sys.executable)
+            readonly = root / "readonly"
+            readonly.mkdir(mode=0o500)
+            command = ["/bin/bash", "-euo", "pipefail", "-c",
+                       '. "$1"; fleet_python_check', "_", ROOT / "bootstrap.sh"]
+            paths = {
+                "missing": root / "missing",
+                "read-only": Path(os.environ.get("FLEET_TEST_READONLY_TMPDIR", readonly)),
+            }
+            full = os.environ.get("FLEET_TEST_FULL_TMPDIR")
+            if full:
+                paths["full"] = Path(full)
+            for name, path in paths.items():
+                with self.subTest(name=name):
+                    if name == "read-only" and os.access(path, os.W_OK):
+                        self.skipTest("test account can write to the read-only directory")
+                    if name == "full":
+                        test_file = path / "fleet-full-control"
+                        try:
+                            with self.assertRaises(OSError) as error:
+                                test_file.write_bytes(b"x")
+                            self.assertEqual(error.exception.errno, errno.ENOSPC)
+                        finally:
+                            test_file.unlink(missing_ok=True)
+                    env = dict(os.environ, TMPDIR=str(path),
+                               PATH=str(root) + os.pathsep + os.environ["PATH"])
+                    result = subprocess.run(command, env=env, capture_output=True,
+                                            text=True, timeout=45)
+                    self.assertEqual(result.returncode, 0, result)
+                    self.assertEqual(result.stdout + result.stderr, "")
+
+    def test_interpreter_statuses_and_optional_old_version(self):
+        with tempfile.TemporaryDirectory(prefix="fleet-test-python-status-") as directory:
+            python = Path(directory) / "python3"
+            command = ["/bin/bash", "-c", '. "$1"; fleet_python_check', "_", ROOT / "bootstrap.sh"]
+            env = dict(os.environ, PATH=directory + os.pathsep + os.environ["PATH"])
+            for status in (0, 1, 74, 124, 126, 127, 129, 130, 143):
+                with self.subTest(status=status):
+                    python.write_text(f"#!/bin/sh\nexit {status}\n")
+                    python.chmod(0o755)
+                    result = subprocess.run(command, env=env, capture_output=True,
+                                            text=True, timeout=45)
+                    self.assertEqual(result.returncode, 1, result)
+                    message = "is older than Python 3.9" if status == 74 else "could not report its version"
+                    self.assertIn(message, result.stderr)
+
     def test_deadline_and_interrupt_clean_up_the_probe_group(self):
         with tempfile.TemporaryDirectory(prefix="fleet-test-python-deadline-") as directory:
             scratch = Path(directory).resolve()
@@ -205,7 +248,7 @@ class PythonMinimum(unittest.TestCase):
                 (("bin/fleet", "update", "--check"),
                  'echo "$$" > "$PROBE_PIDS"; exec sleep 120', False),
                 (("bin/fleet", "doctor", "install"),
-                 "trap '' TERM; sleep 120 2>/dev/null & echo \"$$ $!\" > \"$PROBE_PIDS\"; exit 0", False),
+                 "trap '' TERM; sleep 120 2>/dev/null & echo \"$$ $!\" > \"$PROBE_PIDS\"; wait", False),
                 (("bin/fleet", "update", "--check"),
                  'sleep 120 & echo "$$ $!" > "$PROBE_PIDS"; wait', True),
             ):
