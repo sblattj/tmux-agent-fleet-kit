@@ -21,11 +21,11 @@
 set -eu
 cmd=${1:-}; [ $# -gt 0 ] && shift
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
-# common.sh reads the saved names and scope (rules.env, as data); an explicit FLEET_* in the env wins over them
+# fc_load_names (common.sh) reads the saved names and scope (rules.env, as data); an explicit FLEET_* in the env wins
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 CLIS=claude,codex,opencode,kiro,agy
-OLD_SCOPE=$FC_RULES_SCOPE NEW_SCOPE=
+OLD_SCOPE= NEW_SCOPE=
 while [ $# -gt 0 ]; do
   case $1 in
     --dry-run) FC_DRY=1; shift ;;
@@ -102,7 +102,9 @@ refresh_migration() {
   [ -f "$migration" ] && [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" != 1 ] || return 0
   version=v$(tr -d ' \n' < "$FC_REPO/VERSION")
   if [ "$FC_DRY" = 0 ] && legacy_updater_parent; then
-    python3 -B "$migration" --from legacy --to "$version" --install-root "$FC_REPO" </dev/null \
+    # That updater has already moved the code, so a rules.env line we refuse must not hold up the migration: the refresh
+    # inside it leaves the rules alone, and ours refuses afterwards with the line and the one command that is left.
+    FLEET_RULES_SKIP_UNREADABLE=1 python3 -B "$migration" --from legacy --to "$version" --install-root "$FC_REPO" </dev/null \
       || fc_die "migration failed; fix the error and rerun fleet update from the installed release"
   else
     python3 -B "$migration" --from "$version" --to "$version" --install-root "$FC_REPO" --check </dev/null \
@@ -112,10 +114,15 @@ refresh_migration() {
 
 case $cmd in
   path) printf '%s\n' "$FC_FLEET_MD" ;;
-  scope) printf '%s\n' "$FC_RULES_SCOPE" ;;
+  scope) fc_require_python; printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
-    fc_require_python
+    fleet_python_check "FAIL " || exit $?
     refresh_migration
+    if [ "${FLEET_RULES_SKIP_UNREADABLE:-0}" = 1 ] && ! (fc_load_names); then
+      fc_warn "left the fleet rules as they are; correct that line, then run: fleet rules refresh"; exit 0
+    fi
+    fc_load_names
+    OLD_SCOPE=$FC_RULES_SCOPE
     if [ -z "$NEW_SCOPE" ] && [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
       fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"; exit 0
     fi
@@ -146,7 +153,10 @@ case $cmd in
     fc_say "done: fleet rules refreshed ($FC_FLEET_MD, scope $FC_RULES_SCOPE)"
     ;;
   uninstall)
-    fc_require_python
+    fleet_python_check "FAIL " || exit $?
+    # no name is needed to take the rules out; with an unreadable rules.env every role prompt is written without them
+    OLD_SCOPE=lanes
+    if (fc_load_names) 2>/dev/null; then fc_load_names; OLD_SCOPE=$FC_RULES_SCOPE; fi
     if want claude; then fc_claude_unimport "$CLAUDE_MD"; fi  # issue #80: same rule as the install
     if want codex; then fc_remove_block "$CODEX_MD"; fi
     if want opencode; then

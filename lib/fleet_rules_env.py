@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""rules.env as data: the names the fleet rules are rendered with. The file is parsed, never run.
+"""rules.env as data: the names and the scope of the fleet rules. The file is parsed, never run.
 
-  fleet_rules_env.py names RULES_ENV   print human, decide, route, each ended by a NUL
+  fleet_rules_env.py read RULES_ENV   print human, decide, route, scope, each ended by a NUL
   fleet_rules_env.py write RULES_ENV OUT HUMAN DECIDE ROUTE SCOPE   render the new rules.env into OUT
 
-Each name on its own: a non-empty FLEET_* variable, then the saved one, then the default.
-Every line of rules.env that is not one of our four keys keeps its place and its bytes.
+Each value on its own: a non-empty FLEET_* variable, then the saved one, then the default.
+A value is what a shell would get from the file, or the file is refused with the line: never a guess. So the
+file holds NAME=value lines and comments. One exception: a bare ~ is a ~, because bash 3.2's printf %q, which older kits
+saved the names with, does not escape it. Every line that does not set one of our four keys keeps its bytes.
 """
 import os
 import re
 import shlex
 import sys
 
-NAMES = (("FLEET_HUMAN", "the human"), ("FLEET_DECIDE", "DECIDE"), ("FLEET_ROUTE", "ROUTE"))
+DEFAULTS = {"FLEET_HUMAN": "the human", "FLEET_DECIDE": "DECIDE", "FLEET_ROUTE": "ROUTE", "FLEET_RULES_SCOPE": "global"}
+KEYS = tuple(DEFAULTS)
 SCOPE = "FLEET_RULES_SCOPE"
-KEYS = tuple(k for k, _ in NAMES) + (SCOPE,)
-ASSIGN = re.compile(r"[ \t]*(?:export[ \t]+)?(%s)=(.*)" % "|".join(KEYS), re.S)
-ANSI = {"a": 7, "b": 8, "e": 27, "E": 27, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, "'": 39, '"': 34, "?": 63}
+OURS = re.compile(r"(%s)=(.*)" % "|".join(KEYS), re.S)
+ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+ANSI = {"a": 7, "b": 8, "e": 27, "E": 27, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, "'": 39}
+ESCAPE = re.compile(r"\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|(.))", re.S)
 
 
 class Bad(Exception):
@@ -31,76 +36,130 @@ def dec(b):
     return b.decode("utf-8", "surrogateescape")
 
 
-def ansi_c(s, i):
-    """The body of $'...' (what bash's printf %q writes for non-ASCII), from just after the quote: (bytes, next)."""
-    out = bytearray()
+def quoted_end(s, i):
+    """The index after the quoted part that starts at i: '...', "..." or $'...'."""
+    close, escapes = (s[i], s[i] == '"') if s[i] != "$" else ("'", True)
+    i += 1 if s[i] != "$" else 2
     while i < len(s):
-        c = s[i]
-        if c == "'":
-            return bytes(out), i + 1
-        if c != "\\":
-            out += enc(c)
-            i += 1
-            continue
-        m = re.compile(r"\\(?:([0-7]{1,3})|x([0-9a-fA-F]{1,2})|u([0-9a-fA-F]{1,4})|U([0-9a-fA-F]{1,8})|(.))").match(s, i)
-        if not m:
-            break
-        octal, hexa, u4, u8, ch = m.groups()
-        if octal:
-            out.append(int(octal, 8) & 255)
-        elif hexa:
-            out.append(int(hexa, 16))
-        elif u4 or u8:
-            try:
-                out += chr(int(u4 or u8, 16)).encode("utf-8")
-            except (ValueError, OverflowError):
-                raise Bad("an invalid character code")
-        elif ch in ANSI:
-            out.append(ANSI[ch])
-        else:
-            raise Bad("an unknown escape \\%s" % ch)
-        i = m.end()
+        if s[i] == close:
+            return i + 1
+        i += 2 if escapes and s[i] == "\\" else 1
     raise Bad("a quote that is not closed")
 
 
-def decode(raw):
-    """One shell value as plain text. Anything the shell would have expanded is refused, never guessed."""
-    s, out, i, gap = raw.strip(" \t\r\n"), bytearray(), 0, False
-    while i < len(s):
-        c = s[i]
-        if c in " \t":
-            gap = True
+class Statement:
+    """One shell line, with the lines a quote or a backslash joins to it: text[start:end], without its line break."""
+
+    def __init__(self, text, start):
+        self.start, self.words, self.special = start, [], set()  # special: what a shell acts on outside quotes
+        i, word = start, None
+        # a last backslash would join the lines we add to it
+        last = len(text) - (2 if text.endswith("\\\n") else 1)
+        while i < len(text) and text[i] != "\n" and not text.startswith("\r\n", i):
+            c = text[i]
+            if word is None and c == "#":
+                while i < len(text) and text[i] != "\n":
+                    i += 1
+                break
+            if c == "\\" and i >= last:
+                raise Bad("a backslash at the end of the file")
+            if c in " \t" or (word is None and text.startswith("\\\n", i)):
+                if word is not None:
+                    self.words.append(text[word:i])
+                    word = None
+                i += 1 if c != "\\" else 2
+                continue
+            word = i if word is None else word
+            if c in "'\"" or text.startswith("$'", i):
+                j = quoted_end(text, i)
+                if c == '"' and re.search(r"\$[({]|`", text[i:j]):
+                    self.special.add("$(")
+                i = j
+            elif c == "\\":
+                i += 2
+            else:
+                if c in ";&|<>()":
+                    self.special.add(c)
+                elif c == "`" or re.compile(r"\$[({]").match(text, i):
+                    self.special.add("$(")
+                i += 1
+        if word is not None:
+            self.words.append(text[word:i])
+        self.end, self.raw = i, text[start:i]
+        self.exported = self.words[:1] == ["export"]
+        self.values = self.words[1:] if self.exported else self.words
+        self.ours = [m.groups() for m in map(OURS.match, self.values) if m]
+
+    def check(self):
+        """Refuse what could set one of our keys in a way that only a shell can tell."""
+        if not self.words or self.words in (["set", "-a"], ["set", "+a"]):
+            return
+        plain = self.values and all(ASSIGN.match(w) or (self.exported and NAME.match(w)) for w in self.values)
+        if plain and not self.special:
+            if not self.ours and re.search(r"\n%s=" % SCOPE, self.raw):
+                raise Bad("a value with a line that starts with %s=" % SCOPE)  # bin/fleet reads the scope by line
+            return
+        for _, raw in self.ours:
+            decode(raw)  # its own reason, when it has one
+        if self.ours:
+            raise Bad("more than NAME=value")
+        # the user's own X=$(command): its words are not ours to read, as long as it ends on its line and stays off our keys
+        if (self.values and ASSIGN.match(self.values[0]) and self.special & {"$(", "("} and not self.special & set(";&<>")
+                and "\n" not in self.raw and not any(k in self.raw for k in KEYS)):
+            return
+        raise Bad("a command or a value that only a shell can read")
+
+
+def ansi_c(s, i):
+    """The body of $'...' (what bash's printf %q writes for non-ASCII), from just after the quote: (bytes, next)."""
+    out = bytearray()
+    while s[i] != "'":
+        if s[i] != "\\":
+            out += enc(s[i])
             i += 1
             continue
-        if gap:
-            if c == "#":
-                break
-            out += b" "  # an unquoted `Ann Lee`, read the way fleet doctor reads it
-            gap = False
-        if c == "'":
-            j = s.find("'", i + 1)
-            if j < 0:
-                raise Bad("a quote that is not closed")
-            out += enc(s[i + 1:j])
-            i = j + 1
+        m = ESCAPE.match(s, i)
+        octal, hexa, ch = m.groups()
+        if octal or hexa:
+            out.append(int(octal, 8) & 255 if octal else int(hexa, 16))
+        elif ch in ANSI:
+            out.append(ANSI[ch])
+        else:
+            raise Bad("an escape \\%s that not every shell reads the same way" % ch)
+        i = m.end()
+    return bytes(out), i + 1
+
+
+def decode(s):
+    """One shell word as plain text. Anything the shell would have expanded is refused, never guessed."""
+    out, i = bytearray(), 0
+    while i < len(s):
+        c = s[i]
+        if s.startswith("\\\n", i):
+            i += 2
+        elif c == "'":
+            j = quoted_end(s, i)
+            out += enc(s[i + 1:j - 1])
+            i = j
         elif s.startswith("$'", i):
+            quoted_end(s, i)
             part, i = ansi_c(s, i + 2)
             out += part
         elif c == '"':
+            end = quoted_end(s, i) - 1
             i += 1
-            while i < len(s) and s[i] != '"':
-                if s[i] == "\\" and i + 1 < len(s) and s[i + 1] in '"\\$`':
+            while i < end:
+                if s.startswith("\\\n", i):
+                    i += 2
+                    continue
+                if s[i] == "\\" and s[i + 1] in '"\\$`':
                     i += 1
                 elif s[i] in "$`":
                     raise Bad("an unescaped %s" % s[i])
                 out += enc(s[i])
                 i += 1
-            if i >= len(s):
-                raise Bad("a quote that is not closed")
-            i += 1
+            i = end + 1
         elif c == "\\":
-            if i + 1 >= len(s):
-                raise Bad("a backslash at the end")
             out += enc(s[i + 1])
             i += 2
         elif c in "$`;&|<>()":
@@ -116,70 +175,97 @@ def read_text(path):
         with open(path, "rb") as f:
             return dec(f.read())
     except FileNotFoundError:
-        return None
+        return ""
 
 
-def saved(path):
-    vals = {}
-    for n, line in enumerate((read_text(path) or "").split("\n"), 1):
-        m = ASSIGN.match(line)
-        if m:
+def refusal(path, line, why, key="FLEET_HUMAN"):
+    example = "%s=global or %s=lanes" % (SCOPE, SCOPE) if key == SCOPE else "%s='Ann Lee'" % key
+    return Bad("%s line %d has %s. The kit reads this file without running it. Write the value itself on a line of its "
+               "own, for example %s, and run the command again. The file was not changed" % (path, line, why, example))
+
+
+def parse(path):
+    """(text, statements, values, refusals by key). Raises Bad when no key can be trusted."""
+    text, pos, found, vals, bad = read_text(path), 0, [], {}, {}
+    while pos < len(text):
+        line, st = text.count("\n", 0, pos) + 1, None
+        try:
+            st = Statement(text, pos)
+            st.check()
+        except Bad as e:
+            raise refusal(path, line, e, st.ours[0][0] if st and st.ours else "FLEET_HUMAN")
+        for key, raw in st.ours:  # the last one wins, as in a shell
+            vals.pop(key, None)
+            bad.pop(key, None)
             try:
-                vals[m.group(1)] = decode(m.group(2))
+                vals[key] = decode(raw)
+                if re.search(r"[\x00\n\r]", vals[key]):
+                    raise Bad("a line break in %s" % key)
+                if key == SCOPE and vals[key] not in ("", "global", "lanes"):
+                    raise Bad("a rules scope that is not global or lanes")
             except Bad as e:
-                raise Bad("%s line %d (%s) has %s, so the saved name can't be read. Put the value in single quotes "
-                          "and rerun; nothing was changed" % (path, n, m.group(1), e))
-    return vals
+                bad[key] = refusal(path, line, e, key)
+        found.append(st)
+        pos = text.find("\n", st.end) + 1 or len(text)
+    return text, found, vals, bad
 
 
-def check_name(key, val, where):
-    if re.search(r"[\x00\n\r]", val):
-        raise Bad("%s from %s has a line break; a name is one line. Nothing was changed" % (key, where))
-    return val
-
-
-def names(path):
-    have, out = saved(path), []
-    for key, default in NAMES:
-        val, where = os.environ.get(key), "the environment"
-        if not val:
-            val, where = have.get(key), path
-        out.append(check_name(key, val, where) if val else default)
+def read(path):
+    """All four values by key."""
+    _, _, vals, bad = parse(path)
+    out = {}
+    for key, default in DEFAULTS.items():
+        out[key] = os.environ.get(key)
+        if not out[key]:
+            if key in bad:
+                raise bad[key]
+            out[key] = vals.get(key) or default
+        elif re.search(r"[\n\r]", out[key]):
+            raise Bad("%s from the environment has a line break; a name is one line. Nothing was changed" % key)
     return out
 
 
 def render(path, values):
     """The new text of rules.env: our four keys set to values, in place, everything else as it was."""
-    text = read_text(path) or ""
-    lines, seen = text.split("\n"), set()
-    if lines[-1] == "":
-        lines.pop()
-    for i, line in enumerate(lines):
-        m = ASSIGN.match(line)
-        if not m:
+    text, found, _, _ = parse(path)
+    out, pos, seen = [], 0, set()
+    for st in found:
+        if not st.ours:
             continue
-        key = m.group(1)
-        seen.add(key)
-        if not same(key, m.group(2), values[key]) or line != line.lstrip() or line.startswith("export"):
-            lines[i] = "%s=%s" % (key, shlex.quote(values[key]))
-    lines += ["%s=%s" % (k, shlex.quote(values[k])) for k in KEYS if k not in seen]
-    return "\n".join(lines) + "\n"
+        seen.update(key for key, _ in st.ours)
+        if len(st.words) == 1 and says(text, st, values[st.ours[0][0]]):
+            continue
+        own = [w for w in st.values if not OURS.match(w)]
+        new = [("export " if st.exported else "") + " ".join(own)] if own else []
+        new += [line(key, values[key]) for key in dict(st.ours)]
+        out += [text[pos:st.start], "\n".join(new)]
+        pos = st.end + text.startswith("\r\n", st.end)
+    out.append(text[pos:])
+    body = "".join(out)
+    if body and not body.endswith("\n"):
+        body += "\n"
+    return body + "".join(line(k, values[k]) + "\n" for k in KEYS if k not in seen)
 
 
-def same(key, raw, want):
-    """True when the line already says want to every reader: ours, doctor's shlex, and bin/fleet's sed for the scope."""
-    if key == SCOPE:
-        return raw == want
+def line(key, value):
+    return "%s=%s" % (key, shlex.quote(value))
+
+
+def says(text, st, want):
+    """True when the line can stay: it starts with the key, holds want, and bin/fleet's sed reads the scope off it."""
+    key, raw = st.ours[0]
+    if not st.raw.startswith(key) or text.startswith("\r\n", st.end):
+        return False
     try:
-        return decode(raw) == want and " ".join(shlex.split(raw)) == want
-    except (Bad, ValueError):
+        return st.raw == line(key, want) if key == SCOPE or "~" in raw else decode(raw) == want
+    except Bad:
         return False
 
 
 def main(argv):
     try:
-        if len(argv) == 2 and argv[0] == "names":
-            sys.stdout.buffer.write(b"".join(os.fsencode(v) + b"\0" for v in names(argv[1])))
+        if len(argv) == 2 and argv[0] == "read":
+            sys.stdout.buffer.write(b"".join(os.fsencode(v) + b"\0" for v in read(argv[1]).values()))
             return 0
         if len(argv) == 7 and argv[0] == "write":
             text = render(argv[1], dict(zip(KEYS, argv[3:7])))

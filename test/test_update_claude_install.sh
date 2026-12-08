@@ -2,14 +2,17 @@
 # test_update_claude_install.sh: a Claude Code fleet goes from an old release through v0.74.0 to 1.0 with `fleet update`.
 # What must be the same afterwards: the three names, rules.env lines that are not ours, the links, the user's own
 # settings, hooks and local plugin. Both rules scopes. Scratch HOME, local bare origin, stub claude, own tmux socket.
+# Then a rules.env line that 1.0 refuses: an updater from before v0.74.0 moves the code first, so the migration must still
+# finish; v0.74.0 checks first and must change nothing.
 # OLD_REF / MID_REF: the releases to start from and to go through (default v0.70.1 and ae4dd94, the v0.74.0 commit);
-# without that history (a shallow clone) this tree stands in for them. One PASS/FAIL line per assertion; exit 1 on any FAIL.
+# without that history (a shallow clone) this tree stands in for them. The refused-line cases need the real v0.73.1
+# (LEGACY_REF) and MID_REF: without them they fail. One PASS/FAIL line per assertion; exit 1 on any FAIL.
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"
 . "$(dirname "$0")/reap_run_procs.sh"
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 BASH_BIN=${BASH_BIN:-$(command -v bash)}
-OLD_REF=${OLD_REF:-v0.70.1} MID_REF=${MID_REF:-ae4dd94e}
+OLD_REF=${OLD_REF:-v0.70.1} MID_REF=${MID_REF:-ae4dd94e} LEGACY_REF=${LEGACY_REF:-v0.73.1}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-upclaude.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 SOCK=upclaude-$$
 cleanup() {
@@ -44,7 +47,7 @@ release() {
   printf '%s\n' "$ver" > "$src/VERSION"
   g -C "$src" add -A; g -C "$src" commit -q -m "v$ver"; g -C "$src" tag -a "v$ver" -m "v$ver"
 }
-release "$OLD_REF" 0.70.1; release "$MID_REF" 0.74.0; release tree 1.0.0
+release "$OLD_REF" 0.70.1; release "$LEGACY_REF" 0.73.1; release "$MID_REF" 0.74.0; release tree 1.0.0
 
 # run <home> <command...>: one command as a user of that scratch fleet, from an empty environment; NAMES adds variables
 NAMES=()
@@ -120,6 +123,49 @@ check() {
 case_ plain global Ann DESKX ROUTEX
 case_ awkward global 'José "Q" O'\''Neil $HOME `id` \ & | x' 'DESK TWO' 'ROUTE$1'
 case_ lanes lanes 'José' DESKX ROUTEX
+
+# refused_ <from version> <ref>: rules.env has FLEET_HUMAN=$USER, which only a shell can read, and watch.json an old setting
+refused_() {
+  local l="refused line from v$1" h=$tmp/refused-$1 old
+  local env=$h/.config/fleet/rules.env md=$h/.config/fleet/AGENTS.fleet.md watch=$h/.local/state/fleet/watch.json
+  git -C "$ROOT" rev-parse -q --verify "$2^{commit}" >/dev/null 2>&1 || { fail "$l: needs the real release $2 (fetch the tags)"; return; }
+  mkdir -p "$h/tmp" "$h/.claude" "$h/.local/state/fleet"
+  g init -q --bare -b main "$h/origin.git"; g -C "$src" push -q "$h/origin.git" "v$1^{commit}:refs/heads/main" "v$1"
+  g clone -q "$h/origin.git" "$h/kit"
+  NAMES=(FLEET_HUMAN=Ann FLEET_DECIDE=DESKX FLEET_ROUTE=ROUTEX); run "$h" "$BASH_BIN" "$h/kit/install/claude.sh"; eq "$l: installed" "$?" 0
+  NAMES=(USER=user)
+  # shellcheck disable=SC2016
+  { echo 'FLEET_HUMAN=$USER'; sed 1d "$env"; } > "$h/env.new"; cat "$h/env.new" > "$env"
+  echo '{"prSweep":{}}' > "$watch"; cp "$md" "$h/md.before"
+  old=$(g -C "$h/kit" rev-parse HEAD)
+  g -C "$src" push -q "$h/origin.git" "v1.0.0^{commit}:refs/heads/main" v1.0.0
+  run "$h" "$h/.local/bin/fleet" update; echo "$?" > "$h/rc"; cp "$h/out" "$h/update.out"
+  has "$l: the update names the line" "$env line 1 has an unescaped \$" "$h/update.out"
+  eq "$l: rules.env is as it was" "$(cat "$env")" "$(cat "$h/env.new")"
+  eq "$l: the rules are as they were" "$(cat "$md")" "$(cat "$h/md.before")"
+  if [ "$1" = 0.74.0 ]; then
+    if [ "$(cat "$h/rc")" != 0 ]; then pass "$l: the update fails"; else fail "$l: the update fails (rc 0)"; fi
+    eq "$l: the code did not move" "$(g -C "$h/kit" rev-parse HEAD)" "$old"
+    eq "$l: the old setting is as it was" "$(cat "$watch")" '{"prSweep":{}}'
+    sed 's/^FLEET_HUMAN=.*/FLEET_HUMAN=Ann/' "$h/env.new" > "$env"
+    run "$h" "$h/.local/bin/fleet" update; eq "$l: with the line corrected, fleet update exits 0" "$?" 0
+  else
+    has "$l: the update names the one command that is left" "rerun: fleet rules refresh" "$h/update.out"
+    run "$h" "$h/.local/bin/fleet" update --check; cp "$h/out" "$h/check.out"
+    if grep -qi 'pending' "$h/check.out"; then fail "$l: the migration is finished ($(grep -i pending "$h/check.out" | head -1))"; else pass "$l: the migration is finished"; fi
+    sed 's/^FLEET_HUMAN=.*/FLEET_HUMAN=Ann/' "$h/env.new" > "$env"
+    run "$h" "$h/.local/bin/fleet" rules refresh; eq "$l: with the line corrected, that command exits 0" "$?" 0
+    if grep -qi 'pending' "$h/out"; then fail "$l: nothing is left to do ($(grep -i pending "$h/out" | head -1))"; else pass "$l: nothing is left to do"; fi
+  fi
+  eq "$l: the kit is 1.0" "$(cat "$h/kit/VERSION")" 1.0.0
+  has "$l: the rules are 1.0" "AGENTS.fleet.md v1.0.0" "$md"
+  eq "$l: the names are right" "$(shown "$md")" "Ann|DESKX|ROUTEX"
+  has "$l: the old setting was migrated" '"lanes"' "$watch"
+  has "$l: the migration's journal is complete" '"phase": "complete"' "$h/.local/state/fleet/migration-1.0/journal.json"
+  NAMES=()
+}
+refused_ 0.73.1 "$LEGACY_REF"
+refused_ 0.74.0 "$MID_REF"
 
 # rules.env is data: a command in it is refused before anything is written, and never runs
 for s in claude.sh 'rules.sh refresh'; do

@@ -8,7 +8,7 @@ FC_PREFIX=${FLEET_PREFIX:-$HOME/.local}
 FC_TRUST=""
 FC_DESKS=1  # --no-desks (or FLEET_NO_DESKS=1) skips the closing `fleet desks up` step
 [ "${FLEET_NO_DESKS:-0}" != 1 ] || FC_DESKS=0
-FC_HUMAN="" FC_DESK="" FC_ORCH=""  # set by fc_load_names (fc_require_python calls it), before any write
+FC_HUMAN="" FC_DESK="" FC_ORCH=""  # set, with the saved rules scope, by fc_load_names (fc_require_python calls it), before any write
 FC_TMP=""
 # one id per install run (a child installer inherits it): every backup this run makes carries it, so each file is
 # backed up once, before its first edit, even when the run crosses a second boundary, and two runs in the same second
@@ -34,12 +34,13 @@ fc_require_python() {
   fc_load_names
 }
 
-# The three names, each on its own: FLEET_* in the environment, then rules.env (read as data, never run), then the default.
+# The three names and the rules scope, each on its own: FLEET_* in the environment (for the scope also --rules-scope),
+# then rules.env (read as data, never run), then the default.
 fc_load_names() {
   local t
   fc_mktemp; t=$FC_TMP
-  if ! python3 -B "$FC_REPO/lib/fleet_rules_env.py" names "$FC_FLEET_DIR/rules.env" > "$t"; then rm -f "$t"; exit 1; fi
-  { IFS= read -r -d '' FC_HUMAN && IFS= read -r -d '' FC_DESK && IFS= read -r -d '' FC_ORCH; } < "$t" \
+  if ! FLEET_RULES_SCOPE=$FC_RULES_SCOPE python3 -B "$FC_REPO/lib/fleet_rules_env.py" read "$FC_FLEET_DIR/rules.env" > "$t"; then rm -f "$t"; exit 1; fi
+  { IFS= read -r -d '' FC_HUMAN && IFS= read -r -d '' FC_DESK && IFS= read -r -d '' FC_ORCH && IFS= read -r -d '' FC_RULES_SCOPE; } < "$t" \
     || { rm -f "$t"; fc_die "could not read the fleet names from $FC_FLEET_DIR/rules.env"; }
   rm -f "$t"
 }
@@ -96,17 +97,12 @@ FC_LANES_DIR=$FC_FLEET_DIR/lanes  # lanes scope: OpenCode agents' rendered promp
 # issue #94: the rules scope. global (the default): each CLI's home config loads the rules, so every session on the
 # machine sees them. lanes: no home config is touched; only fleet lanes get the rules, through their role prompt
 # (Claude per launch, Codex in the role profile, OpenCode, Kiro and agy in the fleet agent). FLEET_RULES_SCOPE or
-# --rules-scope win over the scope saved in rules.env.
-fc_saved_scope() {
-  [ -f "$FC_FLEET_DIR/rules.env" ] || return 0
-  sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}FLEET_RULES_SCOPE=\([^[:space:]]*\).*/\2/p' "$FC_FLEET_DIR/rules.env" | tail -1 | tr -d "\"'"
-}
-FC_RULES_SCOPE=${FLEET_RULES_SCOPE:-$(fc_saved_scope)}
-FC_RULES_SCOPE=${FC_RULES_SCOPE:-global}
+# --rules-scope win over the scope saved in rules.env, which fc_load_names reads. Empty until then, unless one is given.
+FC_RULES_SCOPE=${FLEET_RULES_SCOPE:-}
 fc_check_scope() {
   case $1 in global|lanes) ;; *) fc_die "rules scope must be global or lanes (got: $1)" ;; esac
 }
-fc_check_scope "$FC_RULES_SCOPE"
+[ -z "$FC_RULES_SCOPE" ] || fc_check_scope "$FC_RULES_SCOPE"
 
 # Render rules/AGENTS.fleet.md with the placeholder values into a temp file ($FC_TMP), no markers.
 fc_render_rules() {
