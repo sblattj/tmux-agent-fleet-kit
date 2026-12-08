@@ -1172,6 +1172,8 @@ cmd_launch() {
     done <<< "$hout"
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+  # A decide lane speaks as its own desk, even with a stale tmux or saved environment.
+  [ "$role" != decide ] || env_add "FLEET_DECIDE=$name" "DECIDE identity"
   local codex_home=${CODEX_HOME:-$HOME/.codex}
   if [ "$cli" = codex ] && [ "$transport" = tmux ]; then
     local lane_home=$HOME ce

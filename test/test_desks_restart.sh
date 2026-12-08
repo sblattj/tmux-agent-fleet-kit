@@ -68,9 +68,35 @@ argsid() { awk 'p {print; exit} $0=="--resume" {p=1}' "$T/argv/$1" 2>/dev/null; 
 status() { printf '{"pid":1,"sessionId":"%s","status":"%s"}\n' "$(sid "$1")" "$2" > "$FLEET_CLAUDE_HOME/sessions/$1.json"; }
 LOG=$FLEET_STATE/log/desk-restart-DECIDE.log
 
-out=$("$FLEET" desks up --no-proof --dir "$W" --only route,decide 2>&1); rc=$?
+out=$(FLEET_DECIDE=DECISIONS "$FLEET" desks up --no-proof --dir "$W" --only route,decide 2>&1); rc=$?
 t "setup: desks up --only route,decide exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 t "setup: DECIDE is live" live DECIDE
+t "setup: private tmux server carries the old DECIDE name" has "$(tm show-environment -g FLEET_DECIDE)" "FLEET_DECIDE=DECISIONS"
+
+# Exercise the commands from the stub CLI's actual launch environment.
+lane_decisions() {
+  local lane=$1 run=$2 cid
+  cid=$("$FLEET" decisions ask "Choose a fixture option for $run?" --options First,Second | awk 'NR==1 {print $2}')
+  cid=${cid%;}
+  t "$run: setup opened a call" test -n "$cid"
+  cat > "$T/$run.cmd" <<EOS
+echo "\$FLEET_DECIDE" > "$T/$run.desk"
+"$FLEET" decisions intake 'PROBE-ASK acme/widget "read the test" (A, 09:00:00)' > "$T/$run.intake" 2>&1
+echo \$? > "$T/$run.intake.rc"
+"$FLEET" decisions pick "$cid" a > "$T/$run.pick" 2>&1
+echo \$? > "$T/$run.pick.rc"
+EOS
+  mv "$T/$run.cmd" "$T/cmd/$lane"
+  t "$run: commands ran in the pane" until_ok 40 test -s "$T/$run.pick.rc"
+}
+desk_works() {
+  local lane=$1 run=$2
+  lane_decisions "$lane" "$run"
+  eq "$run: exported desk name" "$lane" "$(cat "$T/$run.desk" 2>/dev/null)"
+  t "$run: intake works" test "$(cat "$T/$run.intake.rc" 2>/dev/null)" = 0 || cat "$T/$run.intake"
+  t "$run: pick works" test "$(cat "$T/$run.pick.rc" 2>/dev/null)" = 0 || cat "$T/$run.pick"
+}
+desk_works DECIDE fresh
 for d in ROUTE DECIDE; do
   printf '{"type":"user","timestamp":"2026-12-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$(sid $d).jsonl"
 done
@@ -122,6 +148,22 @@ t "ROUTE's inbox has one outcome line" until_ok 20 bash -c 'test "$(grep -c "des
 t "the bg window closed after the run" until_ok 20 bash -c '! tmux -L "$1" list-windows -a -F "#{window_name}" | grep -qx desk-restart-DECIDE' _ "$FLEET_TMUX_SOCKET"
 t "the lock is released" test ! -e "$FLEET_STATE/locks/desk-restart-DECIDE"
 t "ROUTE was left alone" live ROUTE
+desk_works DECIDE restarted
+
+# An explicit override cannot displace a custom decide lane's identity. A worker still inherits
+# the old default and cannot use either command.
+out=$(FLEET_NO_DESKS=1 "$FLEET" launch --no-proof --dir "$W" --role decide --env FLEET_DECIDE=DECISIONS CALLS desk "Test desk" 2>&1); rc=$?
+t "custom DECIDE launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+desk_works CALLS custom
+out=$(FLEET_NO_DESKS=1 "$FLEET" launch --no-proof --dir "$W" --role worker WORKER prompt "Test worker" 2>&1); rc=$?
+t "worker launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+lane_decisions WORKER worker
+eq "worker retains the inherited desk setting" DECISIONS "$(cat "$T/worker.desk" 2>/dev/null)"
+eq "worker intake is refused" 4 "$(cat "$T/worker.intake.rc" 2>/dev/null)"
+eq "worker pick is refused" 4 "$(cat "$T/worker.pick.rc" 2>/dev/null)"
+for verb in intake pick; do
+  t "worker $verb is refused by the human-only guard" has "$(cat "$T/worker.$verb" 2>/dev/null)" "only the human (or DECIDE) answers calls"
+done
 
 # ---- (3) bounded: ROUTE restarts DECIDE, which never goes idle: FAIL after the timeout, nothing stopped
 status DECIDE busy; p2=$(pane DECIDE)
