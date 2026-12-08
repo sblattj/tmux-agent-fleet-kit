@@ -1769,10 +1769,16 @@ def _goal_hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _goal_identity(name, entry, g, path):
+def _goal_identity(name, entry, g):
     lane_id = entry.get("laneId") or "legacy-" + _goal_hash([name, entry.get("session_id")])
-    goal_id = _goal_hash([g.get("createdAt") or os.path.abspath(path), g.get("goal")])
+    created = g.get("createdAt")
+    goal_id = _goal_hash(["createdAt", created] if created else ["goal", g.get("goal")])
     return "%s:%s" % (lane_id, goal_id)
+
+
+def _goal_record(name, entry, g, path):
+    return {"goal": g, "path": path, "identity": _goal_identity(name, entry, g),
+            "legacySession": entry.get("legacyLaneSession")}
 
 
 def sync_goal(path, lane, now=None, res=None):
@@ -1782,46 +1788,59 @@ def sync_goal(path, lane, now=None, res=None):
     except (OSError, ValueError, RecursionError) as e:
         raise Refused("cannot read goal file %s: %s" % (path, e))
     e = mesh.load_roster().get(lane) or {}
-    record = {"goal": g, "path": path, "identity": _goal_identity(lane, e, g, path)}
     with _goal_lock("import"):
-        return _import_goal(record, lane, now, res)
+        return _import_goal(_goal_record(lane, e, g, path), lane, now, res, add_records())
 
 
-def _import_goal(record, lane, now, res, kept=None, bindings=None):
-    """Import goal items after relevance filtering. Keep automatic imports for rebuild."""
+def _legacy_goal_items(have, lane, path):
+    refs = re.compile(re.escape(lane) + r":(?:done|decisions)\[\d+\]")
+    rows = {}
+    for (kind, ref), row in have.items():
+        source_path = (row.get("source") or {}).get("path")
+        quote = row.get("quote")
+        if (kind == "goal" and refs.fullmatch(ref) and isinstance(quote, str)
+                and isinstance(source_path, str) and os.path.abspath(source_path) == os.path.abspath(path)):
+            rows.setdefault(quote, []).append(row)
+    return rows
+
+
+def _import_goal(record, lane, now, res, kept):
+    """Import using the same item identity for manual, migrated and parked goals."""
     g, path, identity = record["goal"], record["path"], record["identity"]
     res = res if res is not None else {}
     have, out = _by_source(), []
+    legacy_items = _legacy_goal_items(have, lane, path)
+    bindings = _goal_cursor().get("legacyItems", {})
+    original_bindings = dict(bindings)
     legacy_session = record.get("legacySession")
-    older_identity = _goal_identity(lane, {"session_id": legacy_session}, g, path) if legacy_session else None
+    older_identity = _goal_identity(lane, {"session_id": legacy_session}, g) if legacy_session else None
+    created = _parse_ts(g.get("createdAt"))
     lane_ov = _goal_override(g)
     gsubj = subjects(g.get("goal") if isinstance(g.get("goal"), str) else "")
     for field, kind in (("done", "done"), ("decisions", "decision")):
-        for i, d in enumerate(g.get(field) or []):
+        for d in g.get(field) or []:
             text = _goal_text(d)
             if not text.strip():
                 continue
-            slot = "%s[%s]" % (field, _goal_hash(text))
+            slot = "item[%s]" % _goal_hash(text)
             ref = "%s:%s" % (identity, slot)
             previous = have.get(("goal", ref))
             if not previous and older_identity:
                 previous = have.get(("goal", "%s:%s" % (older_identity, slot)))
-            if not previous and bindings is not None:
-                old = have.get(("goal", "%s:%s[%d]" % (lane, field, i)))
-                # Old releases keyed by name and index. Match the actual item and its source,
-                # and rule out a goal created after that ledger item was learned.
-                if old and old.get("quote") == text and old["source"].get("path") == path:
-                    created, learned = _parse_ts(g.get("createdAt")), _parse_ts(old.get("at"))
+            if not previous:
+                for old in legacy_items.get(text, ()):
                     key = skey(old)
                     owner = bindings.get(key)
+                    learned = _parse_ts(old.get("at"))
                     if owner in (identity, older_identity) and owner is not None:
                         previous = old
-                    elif owner is None and record.get("legacy") and (not created or (learned and created <= learned)):
+                        break
+                    if owner is None and (not created or (learned and created <= learned)):
                         bindings[key] = identity
                         previous = old
+                        break
             if previous:
-                if kept is not None:
-                    _keep_goal_item(previous, kept)
+                _keep_goal_item(previous, kept)
                 continue
             verdict, why = relevance(text, lane=lane, field=field, lane_override=lane_ov)
             if verdict == "skip":
@@ -1835,9 +1854,13 @@ def _import_goal(record, lane, now, res, kept=None, bindings=None):
                            title="", topic=subj[0] if subj else lane, by="sync", now=now,
                            teach="lane" if lane_ov == "teach" else None)
             have[("goal", ref)] = row
-            if kept is not None:
-                _keep_goal_item(row, kept)
+            _keep_goal_item(row, kept)
             out.append(row["lid"])
+    if bindings != original_bindings:
+        with _goal_lock("queue"):
+            cur = _goal_cursor()
+            cur["legacyItems"] = bindings
+            _write(_GOAL_CURSOR, json.dumps(cur, sort_keys=True) + "\n")
     return out
 
 
@@ -1863,11 +1886,15 @@ def _goal_cursor():
     try:
         with open(_p(_GOAL_CURSOR)) as f:
             cur = json.load(f)
-        if not isinstance(cur, dict) or any(not isinstance(cur.get(k, {}), dict) for k in ("legacy", "learned", "legacyItems")):
+        if not isinstance(cur, dict) or any(not isinstance(cur.get(k, {}), dict)
+                                           for k in ("legacy", "learned", "legacyItems")):
             raise ValueError("invalid completed-goal cursor")
         return cur
     except FileNotFoundError:
         return {}
+    except (OSError, ValueError, RecursionError) as e:
+        raise Refused("cannot read %s; restore a valid copy or rename the damaged file and retry"
+                      % _p(_GOAL_CURSOR)) from e
 
 
 def _pending_goals():
@@ -1876,85 +1903,176 @@ def _pending_goals():
     return path
 
 
-def _capture_goal(name, e, legacy=False, replacing=False):
-    if legacy and (e.get("goalSnapshot") or e.get("goalState") != "achieved"
-                   or e.get("status") not in (None, "parked", "done")):
+def _snapshot_record(name, entry, path, g):
+    saved = {k: g[k] for k in ("createdAt", "goal", "learn", "done", "decisions") if k in g}
+    record = _goal_record(name, entry, saved, path)
+    return record, _goal_hash([record["identity"], saved])
+
+
+def _queue_goal(record, suffix, directory, waiting):
+    latest = max((int(entry.partition(".")[0]) for entry in waiting
+                  if entry.partition(".")[0].isascii() and entry.partition(".")[0].isdigit()), default=0)
+    order = max(time.time_ns(), latest + 1)
+    with tempfile.NamedTemporaryFile(mode="w", prefix=".snapshot-", dir=directory, delete=False) as f:
+        tmp = f.name
+        try:
+            json.dump(record, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+            os.replace(tmp, _guard(os.path.join(directory, ("%020d" % order) + suffix)))
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+def _save_goal(name, record, key, cur):
+    if key in cur.get("learned", {}):
+        return
+    directory = _pending_goals()
+    waiting = os.listdir(directory)
+    suffix = ".%s.%s.json" % (name, key)
+    if not any(entry.endswith(suffix) for entry in waiting):
+        _queue_goal(record, suffix, directory, waiting)
+
+
+def _capture_parked_goal(name, entry, completed):
+    """Capture at park, or return a fingerprint allowing an unchanged file to be retried."""
+    result = {"goalSnapshot": False, "goalSnapshotRetry": None}
+    path = entry.get("goalFile") or _lane_goal_file(name)
+    if not path:
+        return result  # inline goal
+    launch = entry.get("goalLaunchAt")
+    if not isinstance(launch, (float, int)):
+        # Older launch stamps have only second precision. Refuse the ambiguous second.
+        stamps = [_parse_ts(entry.get(field)) for field in ("at", "resumedAt")]
+        launch = max((stamp.timestamp() + 1 for stamp in stamps if stamp), default=0)
+    if not (0 < launch < completed):
+        print("WARN %s: skipped Learn capture because a completion newer than launch could not be verified"
+              % name, file=sys.stderr)
+        return result
+    try:
+        g = _read_goal(path)
+        record, key = _snapshot_record(name, entry, path, g)
+        result["goalSnapshotRetry"] = {"path": path, "digest": _goal_hash(g), "key": key}
+        with _goal_lock("queue"):
+            _save_goal(name, record, key, _goal_cursor())
+    except _GOAL_SNAPSHOT_ERRORS as e:
+        detail = ": %s" % e if isinstance(e, Refused) else ""
+        print("WARN could not save the completed goal of %s%s" % (name, detail), file=sys.stderr)
+    else:
+        result = {"goalSnapshot": True, "goalSnapshotRetry": None}
+    return result
+
+
+def _capture_legacy_goal(name, entry, replacing=False):
+    if entry.get("goalState") != "achieved" or entry.get("status") not in (None, "parked", "done"):
+        return
+    retry = entry.get("goalSnapshotRetry")
+    if retry is not None and (not isinstance(retry, dict) or
+                              any(not isinstance(retry.get(k), str) or not retry[k]
+                                  for k in ("path", "key", "digest"))):
+        raise Refused("invalid completed-goal retry record")
+    if not retry:
+        old = _read_json("cursors.json", {})
+        old_goals = old.get("goals") if isinstance(old, dict) else None
+        if "goalSnapshot" in entry or (isinstance(old_goals, dict) and old_goals.get(name) == "achieved"):
+            return
+    path = retry["path"] if retry else entry.get("goalFile") or _lane_goal_file(name)
+    if not path:
         return
     mesh._check_name(name)
     with _goal_lock("queue"):
         cur = _goal_cursor()
         stamps = cur.setdefault("legacy", {})
-        stamp = _goal_hash([name, e.get("laneId"), e.get("session_id"), e.get("parkedAt")])
-        if legacy and stamp in stamps:
+        stamp = _goal_hash([name, entry.get("laneId"), entry.get("session_id"), entry.get("parkedAt")])
+        if stamp in stamps:
             return
         try:
-            path = e.get("goalFile") or _lane_goal_file(name)
-            if not isinstance(path, str):
-                raise ValueError("missing goal")
+            if retry:
+                if retry["key"] in cur.get("learned", {}):
+                    return
+                suffix = ".%s.%s.json" % (name, retry["key"])
+                if any(filename.endswith(suffix) for filename in os.listdir(_pending_goals())):
+                    return
             g = _read_goal(path)
-            created, parked = _parse_ts(g.get("createdAt")), _parse_ts(e.get("parkedAt"))
-            if legacy and created and parked and created > parked:
-                raise ValueError("the goal was created after the lane parked")
-            g = {k: g[k] for k in ("createdAt", "goal", "learn", "done", "decisions") if k in g}
-            identity = _goal_identity(name, e, g, path)
-            key = _goal_hash([identity, g])
-            if key not in cur.get("learned", {}):
-                directory = _pending_goals()
-                suffix = ".%s.%s.json" % (name, key)
-                waiting = os.listdir(directory)
-                if not any(entry.endswith(suffix) for entry in waiting):
-                    latest = max((int(entry.partition(".")[0]) for entry in waiting
-                                  if entry.partition(".")[0].isascii() and entry.partition(".")[0].isdigit()), default=0)
-                    order = max(time.time_ns(), latest + 1)
-                    record = {"path": path, "identity": identity, "goal": g, "legacy": legacy,
-                              "legacySession": e.get("legacyLaneSession")}
-                    with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
-                        tmp = f.name
-                        try:
-                            json.dump(record, f, sort_keys=True)
-                            f.flush()
-                            os.fsync(f.fileno())
-                            os.replace(tmp, _guard(os.path.join(directory, ("%020d" % order) + suffix)))
-                        finally:
-                            if os.path.exists(tmp):
-                                os.unlink(tmp)
+            if retry and _goal_hash(g) != retry["digest"]:
+                raise Refused("completed goal file changed since park; skipped %s" % path)
+            created, parked = _parse_ts(g.get("createdAt")), _parse_ts(entry.get("parkedAt"))
+            if created and parked and created > parked:
+                raise Refused("goal file was created after the lane parked; skipped %s" % path)
+            record, key = _snapshot_record(name, entry, path, g)
+            if retry and key != retry["key"]:
+                raise Refused("completed goal identity changed since park; skipped %s" % path)
+            _save_goal(name, record, key, cur)
         except _GOAL_SNAPSHOT_ERRORS:
             if not replacing:
                 raise
-            # Launch will replace the live source. Never retry this legacy stamp against that source.
+            # The launch can replace this source, so a later migration must not read its replacement.
             stamps[stamp] = True
             _write(_GOAL_CURSOR, json.dumps(cur, sort_keys=True) + "\n")
             raise
-        if legacy:
-            stamps[stamp] = True
-            _write(_GOAL_CURSOR, json.dumps(cur, sort_keys=True) + "\n")
+        stamps[stamp] = True
+        _write(_GOAL_CURSOR, json.dumps(cur, sort_keys=True) + "\n")
 
 
-def _capture_goal_cli(name, mode):
+def _capture_goal_cli(name, mode, completed=0):
     try:
-        e = mesh.load_roster().get(name)
-        if not isinstance(e, dict):
+        entry = mesh.load_roster().get(name)
+        if not isinstance(entry, dict):
             return 1
-        _capture_goal(name, e, legacy=mode == "legacy", replacing=mode == "legacy")
-    except _GOAL_SNAPSHOT_ERRORS:
+        if mode == "legacy":
+            _capture_legacy_goal(name, entry, replacing=True)
+        elif mode == "parked":
+            print(json.dumps(_capture_parked_goal(name, entry, completed)))
+        else:
+            return 1
+    except _GOAL_SNAPSHOT_ERRORS as e:
+        if isinstance(e, Refused):
+            print("WARN %s: %s" % (name, e), file=sys.stderr)
         return 1
     return 0
 
 
+def _goal_error(res, lane, reason, error=None):
+    if isinstance(error, Refused) or (lane == "pending-goals" and isinstance(error, OSError)):
+        reason += ": " + str(error)
+    res.setdefault("goalErrors", []).append({"lane": lane, "reason": reason})
+
+
 def _sync_goals(res, now):
-    # Capture can proceed while Learn imports older snapshots. Only one importer advances the cursor.
+    # Snapshot writers use the queue lock, including while their private temp file exists.
     with _goal_lock("import"):
-        for name, e in sorted(mesh.load_roster().items()):
-            if isinstance(e, dict):
+        try:
+            with _goal_lock("queue"):
                 try:
-                    _capture_goal(name, e, legacy=True)
-                except _GOAL_SNAPSHOT_ERRORS:
-                    res.setdefault("goalErrors", []).append({"lane": name, "reason": "cannot save completed goal"})
+                    names = os.listdir(_guard(_p("pending-goals")))
+                except FileNotFoundError:
+                    names = []
+                for filename in names:
+                    if re.fullmatch(r"(?:\.snapshot-|tmp)[a-z0-9_]{8}", filename):
+                        os.unlink(_guard(os.path.join(_p("pending-goals"), filename)))
+                _goal_cursor()
+        except _GOAL_SNAPSHOT_ERRORS as e:
+            _goal_error(res, "pending-goals", "cannot access completed goals", e)
+            return
+        for name, entry in sorted(mesh.load_roster().items()):
+            if isinstance(entry, dict):
+                try:
+                    _capture_legacy_goal(name, entry)
+                except _GOAL_SNAPSHOT_ERRORS as e:
+                    _goal_error(res, name, "cannot save completed goal", e)
         kept = add_records()
-        for filename in sorted(os.listdir(_pending_goals())):
+        try:
+            filenames = sorted(os.listdir(_p("pending-goals")))
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            _goal_error(res, "pending-goals", "cannot list saved goals", e)
+            return
+        for filename in filenames:
             parts = filename.partition(".")[2].rsplit(".", 2)
             if len(parts) != 3 or parts[2] != "json":
-                continue  # an interrupted write can leave a private temporary file
+                continue
             name, key, _ = parts
             try:
                 path = _guard(os.path.join(_p("pending-goals"), filename))
@@ -1966,17 +2084,14 @@ def _sync_goals(res, now):
                             or not isinstance(record.get("path"), str) or not isinstance(record.get("identity"), str)
                             or _goal_hash([record["identity"], record["goal"]]) != key):
                         raise ValueError("invalid saved goal")
-                    bindings = cur.get("legacyItems", {})
-                    res["added"] += _import_goal(record, name, now, res, kept, bindings)
+                    res["added"] += _import_goal(record, name, now, res, kept)
                     with _goal_lock("queue"):
                         cur = _goal_cursor()
                         cur.setdefault("learned", {})[key] = True
-                        if bindings:
-                            cur["legacyItems"] = bindings
                         _write(_GOAL_CURSOR, json.dumps(cur, sort_keys=True) + "\n")
                 os.unlink(path)
-            except _GOAL_SNAPSHOT_ERRORS:
-                res.setdefault("goalErrors", []).append({"lane": name, "reason": "cannot import saved goal"})
+            except _GOAL_SNAPSHOT_ERRORS as e:
+                _goal_error(res, name, "cannot import saved goal", e)
 
 
 def sync(now=None, source_events=None):
@@ -3354,7 +3469,13 @@ def rebuild(now=None, source_events=None):
             if r.get("status") == "dropped" and skey(r) not in have:
                 _append("drops.jsonl", _drop_record(r, r.get("dropReason") or "dropped", r.get("at")))
         seeded = _seed_ids(now)  # issue #252: surviving rows and cards keep their ids
-        before = {skey(r): r["lid"] for r in items(include_retired=True)}
+        rows = items(include_retired=True)
+        # Already-learned legacy goals no longer read their original file at rebuild.
+        kept = add_records()
+        for row in rows:
+            if (row.get("source") or {}).get("type") == "goal":
+                _keep_goal_item(row, kept)
+        before = {skey(r): r["lid"] for r in rows}
         before_c = {"%s/%s" % (c["skey"], c.get("format")): c["cid"] for c in _cards() if c.get("skey")}
         from fleet_learn_practice import preserve_legacy_misses
         preserve_legacy_misses()
@@ -4223,6 +4344,6 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.modules.setdefault("fleet_learn", sys.modules[__name__])  # helpers import fleet_learn: one module, one Refused
-    if len(sys.argv) == 4 and sys.argv[1] == "_capture-goal":
-        sys.exit(_capture_goal_cli(sys.argv[2], sys.argv[3]))
+    if len(sys.argv) in (4, 5) and sys.argv[1] == "_capture-goal":
+        sys.exit(_capture_goal_cli(sys.argv[2], sys.argv[3], float(sys.argv[4]) if len(sys.argv) == 5 else 0))
     sys.exit(main())

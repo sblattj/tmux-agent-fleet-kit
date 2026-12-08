@@ -758,10 +758,11 @@ publish_lane_launch() {
       ;;
   esac
   [ -n "$identity" ] || identity=$(new_uuid)
-  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" '
+  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" --argjson goalLaunchAt "${goal_launch_at:-null}" '
     . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
          launchPending:true, launchWasContinuation:($continuation == 1),
-         browseStopped:false, goalState:null, goalStoppedAt:null, goalSnapshot:false}
+         browseStopped:false, goalState:null, goalStoppedAt:null, goalSnapshot:false,
+         goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
   ' <<< "$payload")
   roster_merge "$lane" "$payload"
 }
@@ -1601,6 +1602,8 @@ EOF
     FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_learn.py" _capture-goal "$name" legacy \
       || echo "WARN could not save the completed goal of $name" >&2
   fi
+  local goal_launch_at
+  goal_launch_at=$(python3 -c 'import time; print(time.time())') || goal_launch_at=null
   if [ "$transport" = acp ]; then acp_start; return; fi
   need tmux
   mkdir -p "$ldir" "$STATE/log"

@@ -232,7 +232,7 @@ def to_epoch(v):
         sign = 1 if z[0] == "+" else -1
         zz = z[1:].replace(":", "")
         t -= sign * (int(zz[:2]) * 3600 + int(zz[2:]) * 60)
-    return t
+    return t + (float(m.group(7)) if m.group(7) else 0)
 
 
 def strings(o):
@@ -270,9 +270,12 @@ def claude_goal(sid, *, preserve_resume_state=False):
             att = r.get("attachment")
             if r.get("type") == "attachment" and isinstance(att, dict) and att.get("type") == "goal_status":
                 if att.get("met") is True:
+                    # A repeated status report on the same achieved goal isn't a new completion.
+                    if state != "achieved":
+                        since = ts
                     state = "achieved"
                 else:
-                    state = "active"
+                    state, since = "active", 0
                 continue
             if r.get("type") == "assistant":
                 continue
@@ -280,11 +283,11 @@ def claude_goal(sid, *, preserve_resume_state=False):
             if txt is None:
                 continue
             if txt.startswith("Goal set:"):
-                state = "active"
+                state, since = "active", 0
             elif (marker := re.match(r"Goal (cleared|paused)", txt)) and state != "none":
                 state = marker[1] if preserve_resume_state else "stopped"
                 since = ts or mt
-    return state, since or mt
+    return state, since if state == "achieved" else since or mt
 
 
 def claude_marker(r):
@@ -307,8 +310,9 @@ def codex_goal(sid, *, preserve_resume_state=False):
     try:
         c = sqlite3.connect("file:%s?mode=ro" % db, uri=True)
         cols = [r[1] for r in c.execute("pragma table_info(thread_goals)")]
-        sel = "status" + (", updated_at" if "updated_at" in cols else ", null")
-        row = c.execute("select %s from thread_goals where thread_id=? order by rowid desc limit 1" % sel, (sid,)).fetchone()
+        updated = next((column for column in ("updated_at_ms", "updated_at") if column in cols), "null")
+        row = c.execute("select status, %s from thread_goals where thread_id=? order by rowid desc limit 1"
+                        % updated, (sid,)).fetchone()
         c.close()
     except sqlite3.Error:
         return None
@@ -316,7 +320,8 @@ def codex_goal(sid, *, preserve_resume_state=False):
         return "none", 0
     st = row[0]
     state = "active" if st == "active" else ("achieved" if st == "complete" else st if preserve_resume_state else "stopped")
-    return state, to_epoch(row[1]) or os.path.getmtime(db)
+    updated = to_epoch(row[1])
+    return state, updated if state == "achieved" else updated or os.path.getmtime(db)
 
 
 def http_json(url, timeout=3):
@@ -442,7 +447,8 @@ def kiro_goal(sid):
             state, wid, since = "active", d.get("workflowId"), 0
         elif d["method"].endswith("run_complete") and (name == "goal" or (wid and d.get("workflowId") == wid)):
             if d.get("status") == "completed":
-                state, since = "achieved", 0
+                if state != "achieved":
+                    state, since = "achieved", (ts if p.get("source") == "steer" else 0)
             else:   # failed / paused at max iterations / cancelled: the goal isn't running and wasn't met
                 state, since = "stopped", (ts or mt)
     return state, since
@@ -507,7 +513,7 @@ def agy_goal(sid):
         elif r.get("type") == "PLANNER_RESPONSE" and state == "active":
             # only model rows: the /goal USER_INPUT itself quotes both markers in its injected metadata
             if "<!-- GOAL_COMPLETE -->" in c:
-                state, since = "achieved", 0
+                state, since = "achieved", to_epoch(r.get("created_at"))
             elif "<!-- GOAL_CANCELLED -->" in c:
                 state, since = "stopped", (to_epoch(r.get("created_at")) or mt)
     return state, since
@@ -969,6 +975,7 @@ def facts(name, e, act):
     status = e.get("status") or "live"
     role = e.get("role") or "worker"
     gs, since = goal_state(e)
+    completed = since if gs == "achieved" and e.get("cli") in ("claude", "codex", "kiro", "agy") else 0
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
     un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
     own, turn = own_activity(name, e, launched)
@@ -1005,7 +1012,7 @@ def facts(name, e, act):
     return {"name": name, "cli": e.get("cli"), "role": role, "tier": e.get("model") or "-", "status": status,
             "pane": pane, "paneAlive": alive, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
             "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
-            "turnOpen": bool(turn), "launchedAt": int(launched),
+            "turnOpen": bool(turn), "launchedAt": int(launched), "goalCompletedAt": completed,
             "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, [])}
 
 
@@ -2027,13 +2034,15 @@ cmd_park() {
   # after the cost mode goes off or idle_park leaves roles.toml (desks up, restore and tick key on it). Workers: none
   local idp=false
   case $(roster_get "$name" role) in watch|learn|auth|browse|outbox) idp=true ;; esac
+  local capture='{"goalSnapshot":false,"goalSnapshotRetry":null}'
   if [ "$gs" = achieved ]; then
-    FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_learn.py" _capture-goal "$name" parked \
-      || echo "WARN could not save the completed goal of $name" >&2
+    capture=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_learn.py" _capture-goal "$name" parked \
+      "$(jq -r '.goalCompletedAt // 0' <<< "$facts")") \
+      || { capture='{"goalSnapshot":false,"goalSnapshotRetry":null}'; echo "WARN could not save the completed goal of $name" >&2; }
   fi
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
-    --argjson night "$night" \
-    '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,goalSnapshot:($gs == "achieved"),lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
+    --argjson night "$night" --argjson capture "$capture" \
+    '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + $capture + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   rm -f "${STATE:?}/parking/${name:?}"
   flog "$name parked pane=$pane goal=$gs"
   echo "OK parked $name goal=$gs resume=${res:-none}"
