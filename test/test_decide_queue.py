@@ -1468,13 +1468,14 @@ class TestDecideQueue(Base):
         result = self.fleet("pick", "Q10", "--refuse", "Leave it staged")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.rows()["Q10"]["answerKind"], "refuse")
+        self.assertEqual(self.answers_in("lane-a"), ["[answer Q10] (refused) Leave it staged"])
         self.assertFalse(Path(self.state, "outbox").exists())
 
     def test_watch_delayed_events_use_source_time_through_pick(self):
         stale = decisions.stale
         ref = "example/widget#1"
         row = self.opened("Q10", claims=[{"id": "c1", "text": "Relevant change", "refs": [ref]}])
-        row["refreshedAt"] = stale.iso(self.at + datetime.timedelta(minutes=5))
+        row["factsRefreshedAt"] = row["refreshedAt"] = stale.iso(self.at + datetime.timedelta(minutes=5))
         ledger = Path(self.state, "watch", "stale.jsonl")
         old = {"eid": "old", "ref": ref, "type": "pr-updated",
                "at": stale.iso(self.at + datetime.timedelta(minutes=1))}

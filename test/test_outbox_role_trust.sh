@@ -6,6 +6,7 @@
 # FLEET_CONFIG_DIR and tmux socket; the send command is a fake script that writes a local file.
 # OUTBOX_TEST_FLEET: run against an older tree for a red run. Exit 1 on any FAIL.
 set -u
+unset CODEX_THREAD_ID CODEX_SESSION_ID
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=${OUTBOX_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/obtrust.XXXXXX")

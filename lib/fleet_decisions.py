@@ -594,7 +594,7 @@ def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, ta
         else:
             for to in card["askerOf"].get(i, []):
                 try:
-                    delivery[to] = mesh.deliver(frm, to, answer_line(i, verbatim, stale))
+                    delivery[to] = mesh.deliver(frm, to, mesh.decision_answer_line(i, verbatim, stale, kind))
                 except (ValueError, OSError) as exc:
                     delivery[to] = "FAILED %s: %s" % (to, exc)
     copied = []
@@ -664,10 +664,6 @@ def rewake(frm, to, text):
     return mesh.wake_result(prefix, frm, to, how, ok, detail)
 
 
-def answer_line(cid, answer, note):
-    return "[answer %s]%s %s" % (cid, " (%s)" % note if note else "", answer)
-
-
 def recover_answer_deliveries():
     """Find answers interrupted between the store commit, inbox writes and shared log."""
     logged = {line.get("deliveryId") for line in mesh._parse_lines(mesh.decisions_log_path()) if isinstance(line, dict)}
@@ -705,7 +701,7 @@ def retry(cid):
         delivery = dict(ln["delivery"])
         frm = sender()
         askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
-        answer = answer_line(cid, ln.get("verbatim"), ln.get("warning"))
+        answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"))
         for to in askers:
             if to not in delivery:
                 delivery[to] = mesh.deliver(frm, to, answer)
