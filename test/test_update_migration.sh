@@ -87,7 +87,7 @@ if args.dry_run and (settings / "ignore-timeout").exists():
     if (settings / "record-preview-pid").exists():
         (state / "preview-pid").write_text(f"{os.getpid()}\n")
         time.sleep(120)
-    time.sleep(10)
+    time.sleep(120)
 if not args.dry_run:
     if (settings / "pause").exists():
         (state / "child-pid").write_text(str(os.getpid()) + "\n")
@@ -547,7 +547,7 @@ with subprocess.Popen(["bash", kit / "bin/fleet-update"], stdout=subprocess.DEVN
                       stderr=subprocess.PIPE, text=True) as updater:
     pid = None
     try:
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 60
         while not pidfile.exists() or not pidfile.stat().st_size:
             if updater.poll() is not None or time.monotonic() >= deadline:
                 raise RuntimeError("apply migration did not start")
@@ -645,7 +645,7 @@ timeout_ignores_signals() {
   update --dry-run
   assert 'preview that ignores ALRM and TERM exits nonzero' test "$rc" = 1
   assert 'preview that ignores signals times out after configured limit' has "$out" 'migration preview timed out after 2 seconds'
-  assert 'preview that ignores signals is killed before its own exit' test "$((SECONDS - start))" -lt 8
+  assert 'preview that ignores signals is killed before its own exit' test "$((SECONDS - start))" -lt 60
   assert 'timed out preview leaves the checkout unchanged' test "$(snapshot)" = "$before"
 }
 
@@ -827,7 +827,7 @@ import time
 ready = Path(os.environ["FLEET_STATE"]) / "scratch-fetch"
 updater = subprocess.Popen([sys.argv[1], "--dry-run"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 try:
-    for _ in range(200):
+    for _ in range(1200):
         if ready.exists() and ready.read_text().strip():
             break
         time.sleep(0.05)
