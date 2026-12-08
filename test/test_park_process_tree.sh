@@ -32,6 +32,29 @@ has() { printf '%s' "$1" | grep -qF -- "$2"; }
 gone() { ! kill -0 "$1" 2>/dev/null; }
 row() { jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$R"; }
 
+# ---- a process that has exited and that nobody has waited for (a zombie) doesn't count as running
+python3 - "$T/zombie" <<'PY' &
+import os, subprocess, sys, time
+p = subprocess.Popen(["sleep", "300"])
+open(sys.argv[1] + ".pid", "w").write(str(p.pid))
+end = time.time() + 60
+while not os.path.exists(sys.argv[1] + ".end") and time.time() < end:
+    time.sleep(0.1)
+p.kill()  # and no wait: it stays a zombie until this process exits
+while not os.path.exists(sys.argv[1] + ".done") and time.time() < end:
+    time.sleep(0.1)
+PY
+HOLDER=$!
+for i in $(seq 100); do [ -s "$T/zombie.pid" ] && break; sleep 0.1; done; Z=$(cat "$T/zombie.pid")
+id_of() { bash -c '. "$1"; proc_id "$2"' _ "$(dirname "$LC")/../lib/fleet_procs.sh" "$1"; }
+zombie() { case $(ps -p "$1" -o stat= 2>/dev/null) in Z*) ;; *) return 1 ;; esac; }
+t "zombie: control, it has an id while it runs" test -n "$(id_of "$Z")"
+: > "$T/zombie.end"
+for i in $(seq 50); do zombie "$Z" && break; sleep 0.1; done
+t "zombie: control, ps still lists it once it has exited" zombie "$Z"
+eq "zombie: it has no id then" "" "$(id_of "$Z")"
+: > "$T/zombie.done"; wait "$HOLDER"
+
 cat > "$T/tool.py" <<'PY'
 import os, signal, sys, time
 if sys.argv[1] == "tidy":  # cleans up after itself on TERM, which a KILL would not let it

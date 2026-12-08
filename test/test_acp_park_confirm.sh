@@ -142,6 +142,10 @@ store = os.environ["STUB_ACP_STORE"]
 for name in ["tool"] + (["side"] if os.environ.get("TOOLS") == "side" else []):
     subprocess.Popen([sys.executable, "-c", TOOL, os.path.join(store, name + ".pid")], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if os.environ.get("TOOLS") == "steps":  # a script in its own group: its next step starts 1 s after "go"
+    subprocess.Popen(["bash", "-c", 'while [ ! -e "$2/go" ]; do sleep 0.1; done; sleep 1; "$0" -c "$1" "$2/step.pid"; :',
+                      sys.executable, TOOL, store], start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 if os.environ.get("TOOLS") == "park":  # a park that this lane starts itself, in its own process group
     env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME")}
     subprocess.Popen(["bash", "-c", 'while [ ! -e "$1/go" ]; do sleep 0.1; done; "$0" park "$2" --no-compact > "$1/self.out" 2>&1',
@@ -170,6 +174,20 @@ for verb in park marked stop; do
   if [ "$verb" = stop ]; then out=$(lane stop kstop --keep-sides); else out=$(lane park "k$verb" --no-compact --keep-sides); fi
   t "$verb --keep-sides: says OK" has "$out" "OK "; t "$verb --keep-sides: the side run still runs" runs "$SIDE"
   t "$verb --keep-sides: the other command is gone" gone "$TOOL"
+done
+# a script that starts its next step while park waits for the host: that step is ended too. With --keep-sides it stays when it
+# was registered as a side run meanwhile, and the rest of the lane is ended
+for verb in step sidestep; do
+  export TOOLS=steps; FLEET_ACP_STOP_WAIT=4 tup "n$verb" late; unset TOOLS; rm -f "$STUB_ACP_STORE/step.pid"
+  flag=; [ "$verb" = step ] || flag=--keep-sides
+  : > "$STUB_ACP_STORE/go"; FLEET_ACP_STOP_WAIT=4 lane park "n$verb" --no-compact $flag > "$T/steps.out" & PARK=$!
+  STEP=$(pidof step); TOOLPIDS="$TOOLPIDS $STEP"
+  t "$verb: control, it started while park was at work" [ -n "$STEP" -a "$(row "n$verb")" = live ]
+  [ "$verb" = step ] || python3 "$HERE/../lib/fleet_side.py" start --parent "n$verb" --host codex --pid "$STEP" > /dev/null
+  wait "$PARK"; rc=$?
+  t "$verb: park says OK" [ "$rc:$(row "n$verb")" = 0:parked ] || cat "$T/steps.out"
+  t "$verb: the other command is gone" gone "$TOOL"
+  if [ "$verb" = step ]; then t "step: it is gone" gone "${STEP:-0}"; else t "sidestep: the side run still runs" runs "${STEP:-0}"; fi
 done
 # a park the lane starts itself ends the lane and not itself
 export TOOLS=park PARK_FLEET=$FLEET PARK_NAME=e1; tup e1; unset TOOLS; : > "$STUB_ACP_STORE/go"

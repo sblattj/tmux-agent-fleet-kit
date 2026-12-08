@@ -469,7 +469,8 @@ def end(name, check=False, tree=False, keep=False):
     group ended from here, and after it the host. Every signal goes to a process that is confirmed right before it.
     check: only say which of the three it is (0: something to end). tree: also end what is left of the host's
     descendants (the agent's, when the host is gone) and its wrapper script, but never this process and the commands it runs
-    in when the lane itself started it. keep: nor the lane's kept side runs (issue #479)."""
+    in when the lane itself started it. keep: nor the lane's kept side runs (issue #479). What those processes start meanwhile
+    counts too, as long as a look at the table still finds its parent running."""
     t, st, host, agent, doubt = find_procs(name)
     if doubt:
         return 1, "can't confirm that %s still belongs to %s, so nothing was ended. Look at it with ps: a retry says the same while " \
@@ -485,14 +486,34 @@ def end(name, check=False, tree=False, keep=False):
         return 0, ""
     hstart = t[host][2] if host else None
     astart = t[agent][2] if agent in t else None
-    snap, forced = {}, []
-    if tree and (host or agent in t):
-        root, kept, mine = host or agent, set(), set()
-        if host and t[host][0] in t and t[host][0] == roster_row(name).get("wrapperPid"):
-            root = t[host][0]
+    snap, forced, kept, mine = {}, [], {}, set()
+
+    def spare(t):
+        """Leave the side runs alone, also one that was started or registered since the last look."""
         if keep:
             import fleet_side_lifecycle
-            kept = fleet_side_lifecycle.kept(name, t)
+            kept.update((p, t[p][2]) for p in fleet_side_lifecycle.kept(name, t) if p in t)
+            for p in [p for p in snap if kept.get(p) == snap[p]]:
+                del snap[p]
+
+    def look():
+        """The process table now, with what the recorded processes have started since added to snap."""
+        t = proc_table()
+        if snap:
+            spare(t)
+            todo = rest(t)
+            while todo:
+                p = todo.pop()
+                new = [c for c in t if t[c][0] == p and c not in mine and kept.get(c) != t[c][2] and snap.get(c) != t[c][2]]
+                snap.update((c, t[c][2]) for c in new)
+                todo += new
+        return t
+
+    if tree and (host or agent in t):
+        root = host or agent
+        if host and t[host][0] in t and t[host][0] == roster_row(name).get("wrapperPid"):
+            root = t[host][0]
+        spare(t)
         p = os.getpid()
         while p in t and p not in (root, host, agent) and p not in mine:
             mine.add(p)
@@ -519,7 +540,7 @@ def end(name, check=False, tree=False, keep=False):
 
     def wait_gone(which, secs):
         until = time.time() + secs
-        while which(proc_table()):
+        while which(look()):
             if time.time() > until:
                 return False
             time.sleep(0.2)
@@ -527,7 +548,7 @@ def end(name, check=False, tree=False, keep=False):
 
     def force(which, steps):
         for sig, secs in steps:
-            for p in which(proc_table()):
+            for p in which(look()):
                 try:
                     os.kill(p, sig)
                 except OSError:
@@ -543,7 +564,7 @@ def end(name, check=False, tree=False, keep=False):
         for sig, secs in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 5.0)):
             until, sent = time.time() + secs, False
             while True:
-                left = group(proc_table()) or group(proc_table())
+                left = group(look()) or group(look())
                 if not left:
                     return True
                 if time.time() > until:
@@ -564,7 +585,7 @@ def end(name, check=False, tree=False, keep=False):
             took = request(name, {"verb": "stop"}, 5.0).get("ok")
         except (OSError, ValueError):
             took = False
-        if not took and hosts(proc_table()):
+        if not took and hosts(look()):
             try:
                 os.kill(host, signal.SIGTERM)  # a host that is only busy shuts down on this as on the verb
             except OSError:
@@ -574,11 +595,11 @@ def end(name, check=False, tree=False, keep=False):
     # the group before the host: while the host runs the group id is its agent's, so a group that could not be ended
     # keeps its host, and the next call still knows whose it is
     if not force_group():
-        return 1, "%s still runs: pid %s" % (name, " ".join(map(str, group(proc_table()))))
+        return 1, "%s still runs: pid %s" % (name, " ".join(map(str, group(look()))))
     force(hosts, ((signal.SIGKILL, 2.0),))
     if not wait_gone(rest, own if snap else 0):
         force(rest, ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)))
-    t = proc_table()
+    t = look()
     left = sorted(set(hosts(t) + group(t) + rest(t)))
     if left:
         return 1, "%s still runs: pid %s" % (name, " ".join(map(str, left)))
