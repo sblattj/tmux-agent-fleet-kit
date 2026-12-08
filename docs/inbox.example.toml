@@ -7,7 +7,11 @@
 # Optional account: the account signed in where the message was read, as an email address, an E.164 phone number or
 # teams:<tenant uuid>/<user uuid>. Never a sender, recipient or chat name. Only account routing uses it (off by default,
 # see `fleet inbox routing status`): the message then goes to the fleet that owns the account. Without it the message
-# stays here. Two fleets that read the same mailbox need the same id for the same message, or it shows on both.
+# stays here, with one question to DECIDE for the source.
+# Two fleets that read the same mailbox need the same id for the same message, or it shows on both.
+# Text messages need no account. A source with text, texts, sms or imessage in its name (texts, my-sms) always stays on
+# the fleet that reads it, with no question, even if its items have an account. Only the name counts, so give a source
+# of texts such a name. A source with kind = "mail" is mail, whatever its name.
 # Optional category: question, task, deadline, update, recruiter, newsletter or automated.
 # Exporters should label known recruiter outreach and newsletters with category. Mark machine-generated mail with
 # automated = true or the JSON auto_submitted field (boolean or the header value). A boolean for_operator can

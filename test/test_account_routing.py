@@ -614,6 +614,40 @@ class TestItems(RoutingBase):
         self.assertFalse(Path(self.a.state, "account-routing").exists())
         self.assertEqual(self.questions(), [])
 
+    def test_texts_stay_and_ask_nothing_while_mail_and_chat_are_routed(self):
+        self.claim()
+        names = ("texts", "my-sms", "imessage", "text_home")
+        source = "[sources.%s]\ncmd = " + json.dumps(["cat", str(Path(self.a.root, "NAME.jsonl"))]) + "\n"
+        extra = "".join((source % n).replace("NAME", n) for n in names + ("text-news",)) + 'kind = "mail"\n'
+        self.config(self.a, extra=extra)
+        chat = {"from": "Person", "chat": "Widgets", "body": "Can you look at it?"}
+        for n in names:
+            self.export(self.a, n, *[dict(chat, id="%s-%d" % (n, i), **({"account": a} if a else {}))
+                                     for i, a in enumerate((THEIRS, NOBODY, BOTH, "+15550100", None))])
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        self.export(self.a, "chat", dict(chat, id="c-1", account=THEIRS))
+        self.export(self.a, "text-news", self.mail("news", THEIRS))  # its kind says mail
+        texts = sorted("%s-%d" % (n, i) for n in names for i in range(5))
+        self.assertEqual(sorted(r["id"] for r in self.poll(self.a, "--no-mark")), texts)
+        self.assertEqual(sorted(r["id"] for r in self.poll(self.a)), texts)
+        self.assertEqual(sorted(d["item"]["id"] for d in self.outgoing()), ["c-1", "m-1", "m-news"])
+        self.relay_rounds()
+        self.assertEqual(len(self.poll(self.b)), 3)
+        self.assertEqual((self.poll(self.a), self.questions()), ([], []))
+        # The same unlabeled item from a source that is not texts does ask.
+        self.export(self.a, "chat", dict(chat, id="c-2"))
+        self.assertEqual(([r["id"] for r in self.poll(self.a)], len(self.questions())), (["c-2"], 1))
+
+    def test_texts_with_routing_off_are_as_before(self):
+        self.claim()
+        Path(self.a.state, "account-routing.json").unlink()
+        self.config(self.a, extra="[sources.texts]\ncmd = " + json.dumps(["cat", str(Path(self.a.root, "texts.jsonl"))]))
+        self.export(self.a, "texts", {"id": "t-1", "chat": "Widgets", "body": "Can you look?", "account": THEIRS},
+                    {"id": "t-2", "chat": "Widgets", "body": "Can you look?"})
+        self.assertEqual([r["id"] for r in self.poll(self.a)], ["t-1", "t-2"])
+        self.assertFalse(Path(self.a.state, "account-routing").exists())
+        self.assertEqual((self.poll(self.a), self.questions()), ([], []))
+
     def test_unsettled_owners_stay_with_one_question_each(self):
         self.claim()
         accounts = (NOBODY, BOTH, None, "not an account")

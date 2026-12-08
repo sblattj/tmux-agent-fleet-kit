@@ -1228,7 +1228,7 @@ NEEDS = {"mail and chat": "relay.json names no other fleet",
                   "\"inboxLocal\": false, and the live switch on in inbox.toml"}
 USAGE = """fleet inbox routing status [--json]
     Whether account routing is on and what it really routes, the accounts DECIDE was asked about, and what waits for
-    which fleet. No bodies.
+    which fleet. No bodies. Text messages are never routed: they stay on the fleet that reads them.
 fleet inbox routing keep-here FLEET
     Stop waiting for that fleet and give what waits to this fleet's INBOX. For the human's shell and DECIDE."""
 

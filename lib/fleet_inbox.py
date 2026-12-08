@@ -45,10 +45,11 @@ def _routing():
 
 KNOWN = ("mail", "chat")
 KINDS = ("live", "mail", "chat")
+TEXT_NAMES = {"text", "texts", "sms", "imessage"}
 KIND_NAMES = {
     "live": {"live"},
     "mail": {"mail", "email", "gmail", "imap", "outlook"},
-    "chat": {"chat", "chats", "text", "texts", "sms", "imessage", "slack", "teams"},
+    "chat": {"chat", "chats", "slack", "teams"} | TEXT_NAMES,
 }
 LABEL = {"mail": "subject", "chat": "chat"}
 DEFAULT_TIMEOUT = 60
@@ -181,6 +182,11 @@ def load_config(path):
         out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to), "kind": kind,
                      "possible_kinds": possible, "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
     return out, switches
+
+
+def is_texts(name, src):
+    """A source of text messages, by its name. They always stay on the fleet that reads them."""
+    return src["kind"] in (None, "chat") and bool(TEXT_NAMES & set(re.split(r"[-_]", name)))
 
 
 def switch_status(src, switches):
@@ -818,7 +824,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                 if current[n].get("relay"):
                     received = routing.Received(current[n]["kind"])
                     results[n] = "\n".join(map(json.dumps, received.items)), None
-                elif current[n]["kind"] != "live" and routing.active():
+                elif current[n]["kind"] != "live" and not is_texts(n, current[n]) and routing.active():
                     reader = routing.Reader(sys.modules[__name__], n, current[n]["kind"], mark)
             except (OSError, ValueError) as e:
                 report_error(n, "account routing: %s; tried again at the next poll" % type(e).__name__, as_json, out)
