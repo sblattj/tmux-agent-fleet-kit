@@ -178,12 +178,12 @@ class TestNotAnAnswer(OvertakenBase):
         self.assertEqual(open(p).read(), before)
         self.assertEqual(self.touched("lane-b"), [])
 
-    def test_same_question_from_two_lanes_closes_both(self):
+    def test_same_question_with_other_options_closes_only_selected_call(self):
         mesh.call_tool("decision_open", {"from": "lane-c", "question": TD.Q1, "options": ["retry once"]})
         self.close_ok("Q1")
         self.assert_overtaken("Q1")
-        self.assert_overtaken("Q3")
-        self.assertIn("[overtaken Q3 ", self.inbox("lane-c")[-1]["text"])
+        self.assertEqual(self.rows()["Q3"]["status"], "open")
+        self.assertFalse(any("[overtaken Q3 " in item["text"] for item in self.inbox("lane-c")))
 
     def test_desk_verb_is_the_same_close(self):
         p = self.fleet("desk", "overtaken", "Q2", WHY, env=AS_DESK)

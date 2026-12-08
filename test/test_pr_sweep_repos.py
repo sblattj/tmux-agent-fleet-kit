@@ -56,11 +56,17 @@ class Base(unittest.TestCase):
 
     def answer_as(self, who, cid, answer):
         import fleet_mesh as mesh
-        os.environ["FLEET_NAME"] = who
+        old_role = os.environ.get("FLEET_ROLE")
+        os.environ.update(FLEET_NAME=who, FLEET_ROLE="decide" if who == mesh.desk_name() else "worker")
         try:
-            return mesh.t_decision_answer({"id": cid, "answer": answer})
+            return mesh.call_tool("decision_answer", {"id": cid, "answer": answer,
+                                                       "version": mesh.decision_version(mesh.get_decision(cid))})
         finally:
             os.environ.pop("FLEET_NAME", None)
+            if old_role is None:
+                os.environ.pop("FLEET_ROLE", None)
+            else:
+                os.environ["FLEET_ROLE"] = old_role
 
 
 class TestList(Base):
@@ -164,10 +170,11 @@ class TestSuggestAndAsk(Base):
         self.write_watch({"hosts": [{"kind": "github"}], "repos": ["acme/widget"]})
         os.environ["FLEET_NAME"] = "WATCH"
         R.reconcile(self.st, None, ["acme/gadget"])
-        self.answer_as("some-lane", self.calls()[0]["id"], "a")
+        result = self.answer_as("some-lane", self.calls()[0]["id"], "a")
+        self.assertTrue(result["isError"], result)
         os.environ["FLEET_NAME"] = "WATCH"
-        line = R.reconcile(self.st, None, ["acme/gadget"])
-        self.assertIn("not the human", line)
+        R.reconcile(self.st, None, ["acme/gadget"])
+        self.assertEqual(self.calls()[0]["status"], "open")
         self.assertEqual(self.block()["repos"], ["acme/widget"])
 
     def test_own_answer_takes_only_offered_repos_it_names(self):

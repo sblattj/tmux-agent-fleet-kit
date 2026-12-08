@@ -7,7 +7,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
 
   fleet decisions serve [--port P] [--bind 127.0.0.1] [--open]   local web page (loopback + per-launch token)
   fleet decisions tui [--one] [--plain]                           terminal / tmux fallback (also a display-popup)
-  fleet decisions pick <id> <letter|--text "..."|--edit "..."|--refuse ["why"]>
+  fleet decisions pick <id> [--version TOKEN] <letter|--text "..."|--edit "..."|--refuse ["why"]>
   fleet decisions retry <id>                                      re-wake the targets whose relay failed or queued
   fleet decisions revise <id> [--question Q] [--options-json JSON] --why W [--source S] [--by NAME]
                                                                   new rev of an open call (old text kept, same topic)
@@ -16,8 +16,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   lane woken; works on a stale or moved call
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
+  fleet decisions queue [--width N] [--receipt]                    DECIDE pane: up to two stable call cards
   fleet decisions queue mode [quiet|classic]                      switch pane view (no argument toggles)
-  fleet decisions queue [--width N]                                DECIDE pane: up to two stable call cards
+  fleet decisions queue input [--shown RECEIPT] -- "WORDS"         route the exact operator input
   fleet decisions ll [--json] [--width N]                         every open call, one block each, fit to the width:
                                                                   age (STALE, ttl, last refresh), rec, asker, the
                                                                   full question, options with their downsides (#141)
@@ -103,7 +104,7 @@ def load_config():
             user = json.load(f)
         if isinstance(user, dict):
             cfg.update(user)
-    except (FileNotFoundError, ValueError):
+    except (OSError, ValueError, RecursionError):
         pass
     return cfg
 
@@ -180,6 +181,13 @@ def split_inline(question):
     return question[:marks[0].start()].strip(), opts
 
 
+def question_options(row):
+    """Use structured options when supplied, otherwise read the options in the question."""
+    question = str(row.get("question") or "")
+    raw = row.get("options") or []
+    return (question, raw) if raw else split_inline(question)
+
+
 def build_options(raw):
     """Card options: the stored letters in the asker's order; rec is a flag and a badge, never a position (#59)."""
     opts = mesh.option_list({"options": list(raw or [])})
@@ -236,6 +244,21 @@ def _uniq(xs):
     return out
 
 
+def decision_askers(row):
+    """Use the store's asker list when available, with legacy row support."""
+    askers = getattr(mesh, "decision_askers", None)
+    if askers is not None:
+        return askers(row)
+    return _uniq([row.get("from")] + (row.get("askers") or []))
+
+
+def include_marked_askers(card, marked):
+    """Join store membership at the commit point with explicit desk relay targets."""
+    askers = _uniq(decision_askers(marked) + ([] if marked.get("laneCall") else card["relayTo"]))
+    card["askers"] = askers
+    card["askerOf"][marked["id"]] = askers
+
+
 def question_conflict(cid, store_question, desk_question):
     """Report a material difference between two copies of a call's question."""
     gq = mesh._norm(split_inline(desk_question or "")[0])
@@ -248,12 +271,15 @@ def question_conflict(cid, store_question, desk_question):
 def all_calls():
     """Every call keyed by id, merged across decisions.jsonl and the desk goal file."""
     calls = {}
-    for d in mesh.decisions():
-        calls[d["id"]] = {"id": d["id"], "at": d.get("at"), "from": d.get("from"), "question": d.get("question") or "",
-                          "rawOptions": d.get("options") or [], "allow": d.get("allow"), "relayTo": [],
+    rows = mesh.decisions()
+    for d in rows:
+        question, raw_options = question_options(d)
+        calls[d["id"]] = {"id": d["id"], "at": d.get("at"), "from": d.get("from"), "question": question,
+                          "rawOptions": raw_options, "allow": d.get("allow"), "relayTo": [],
                           "mesh": d.get("status"), "goal": None, "answer": d.get("answer"),
+                          "askers": decision_askers(d), "answerDelivery": d.get("answerDelivery"),
                           "watch": clean_watch(d.get("watch")), "source": d.get("source")}
-    alias = {a: d["id"] for d in mesh.decisions() for a in (d.get("aliases") or [])}  # issue #58: old desk ids
+    alias = {a: d["id"] for d in rows for a in (d.get("aliases") or [])}  # issue #58: old desk ids
     for g in goal_items():
         gid = g.get("id")
         if not gid:
@@ -301,31 +327,26 @@ def open_cards(include_snoozed=False):
     calls = all_calls()
     meta = calls_meta()
     opened = sorted((c for c in calls.values() if c["open"]), key=lambda c: (c.get("at") or "", _idnum(c["id"])))
-    groups, order = {}, []
-    for c in opened:  # oldest first: the oldest id of a duplicate group is the primary
-        key = mesh._norm(c["question"])
-        if key in groups:
-            groups[key].append(c)
-        else:
-            groups[key] = [c]
-            order.append(key)
     snoozed = {k: v for k, v in (ui_state().get("snoozed") or {}).items()
                if (_parse_at(v) or datetime.datetime.min.replace(tzinfo=datetime.timezone.utc))
                > datetime.datetime.now(datetime.timezone.utc)}
     cards, n_snoozed = [], 0
     rows = _rev_rows()
-    for key in order:
-        prim, dups = groups[key][0], groups[key][1:]
-        askers = _uniq([prim["from"]] + prim["relayTo"] + [x for d in dups for x in [d["from"]] + d["relayTo"]])
-        card = {"id": prim["id"], "at": prim.get("at"), "ago": ago(prim.get("at")), "from": prim["from"],
+    # The store owns equivalence. Distinct row IDs can bind different subjects
+    # or actions, even when their questions have the same wording.
+    for prim in opened:
+        cid = prim["id"]
+        relay_to = [] if rows.get(cid, {}).get("laneCall") else prim["relayTo"]
+        askers = _uniq(prim.get("askers", [prim["from"]]) + relay_to)
+        card = {"id": cid, "at": prim.get("at"), "ago": ago(prim.get("at")), "from": prim["from"],
                 "question": prim["question"], "options": build_options(prim["rawOptions"]),
                 "allow": prim.get("allow") or DEFAULT_ALLOW, "askers": askers,
-                "alsoAskedBy": [a for a in askers if a != prim["from"]], "dupIds": [d["id"] for d in dups],
-                "conflict": prim.get("conflict"),
-                "askerOf": {d["id"]: _uniq([d["from"]] + d["relayTo"]) for d in [prim] + dups},
-                "watch": watch_of(prim["id"], prim, meta), "task": (meta.get(prim["id"]) or {}).get("kind"),
+                "alsoAskedBy": [a for a in askers if a != prim["from"]], "dupIds": [],
+                "conflict": prim.get("conflict"), "askerOf": {cid: askers}, "relayTo": prim["relayTo"],
+                "watch": watch_of(cid, prim, meta), "task": (meta.get(cid) or {}).get("kind"),
                 "sourceTag": mesh.source_tag(prim)}
-        card.update(_rev_fields(prim["id"], rows))
+        card.update(_rev_fields(cid, rows))
+        card["pickVersion"] = pick_version(card, rows.get(cid) or {})
         card.update(card_claims(prim["id"], card["options"]))
         card["unchecked"] = card_unchecked(prim["id"])  # issue #62
         if prim["id"] in snoozed and not include_snoozed:
@@ -393,6 +414,10 @@ def called_list():
         if c.get("open"):
             continue
         delivery = ln.get("delivery") or {}
+        receipt = c.get("answerDelivery") or {}
+        if receipt.get("key") and ln.get("deliveryId") == receipt["key"]:
+            delivery = {**delivery, **{lane: step["result"] for lane, step in (receipt.get("lanes") or {}).items()
+                                      if step.get("result")}}
         b = badge_of(delivery)
         rep = reports.get(cid)
         out.append({"id": cid, "at": ln.get("at"), "time": hhmm(ln.get("at")), "question": c.get("question", ""),
@@ -467,100 +492,159 @@ def find_open(cid):
     raise NotFound("no such call: %s" % cid)
 
 
-def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=None, frontend="web", rev=None):
-    """Answer one call: mark it, relay at once to every asker (+ a ROUTE copy only with copyOrchestrator on), record one log line.
+class PickChanged(ValueError):
+    def __init__(self, card):
+        self.card = card
+        super().__init__("%s changed. Review current rev %s before answering." % (card["id"], card["rev"]))
 
-    Idempotent on the call id: a second pick (any front end) raises AlreadyAnswered and relays nothing.
-    Issue #140: an irreversible pick first re-checks the call's pinned subject (or its TTL) and raises
-    mesh.Refused, with nothing marked or relayed and the asker asked to refresh, when it moved or went stale."""
+
+def pick_row_version(row):
+    """Bind the call content, including refreshes, independently of recipient joins."""
+    return mesh.decision_version(row)
+
+
+def pick_version(card, row):
+    if not card["options"] or card["options"] == build_options(question_options(row)[1]):
+        return mesh.decision_version(row)
+    # Some historical desk mirrors are the only copy of the display options.
+    return mesh.decision_version(dict(row, deskOptions=card["options"]))
+
+
+def queue_pick_delivery(row, note, relay_to=()):
+    mesh.queue_decision_delivery(row, sender(), note, askers=relay_to)
+
+
+def mark_checked_pick(card, checked, verbatim, fields, note):
+    try:
+        return mesh.mark_decision(card["id"], verbatim, fields, only_open=True, checked=checked,
+                                  answer_delivery=(sender(), note), askers=card["relayTo"])
+    except mesh.AnswerVersionChanged:
+        raise PickChanged(card) from None
+
+
+def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=None, frontend="web",
+         rev=None, version=None):
+    """Validate the displayed call, commit the checked row, then relay its answer."""
     cfg = load_config()
-    pre = find_open(cid)  # the gate reads the subject (gh, up to 20 s) before the lock, never under it
-    pv, pk = resolve_answer(pre, option, text, kind, refuse)
-    prow = mesh.get_decision(pre["id"])
-    gate_note = ""
-    if prow is not None and prow.get("status") == "open":
+    pre = find_open(cid)
+    if ((rev is not None and str(rev) != str(pre["rev"])) or
+            (version is not None and version != pre["pickVersion"])):
+        raise PickChanged(pre)
+    if pre.get("conflict"):
+        raise ValueError("%s is ambiguous (%s); answer it in the desk pane" % (pre["id"], pre["conflict"]))
+    verbatim, kind = resolve_answer(pre, option, text, kind, refuse)
+    if kind in ("pick", "own", "edit", "refuse") and kind not in pre["allow"]:
+        raise ValueError("%s does not allow %s (allow: %s)" % (pre["id"], kind, ", ".join(pre["allow"])))
+    row = mesh.get_decision(pre["id"])
+    if row is not None and pick_version(pre, row) != pre["pickVersion"]:
+        raise PickChanged(find_open(cid))
+    proposition = row or dict(pre, id=pre["id"])
+    irreversible = mesh.decision_irreversible(proposition, verbatim, kind)
+    mesh.check_answer_version(proposition, rev, mesh.decision_version(proposition) if version else None,
+                              irreversible=irreversible)
+    mesh.check_send_answer(dict(proposition, question=pre["question"]), verbatim, kind,
+                           chosen=next((item["text"] for item in pre["options"] if item["letter"] == option), None))
+    note = ""
+    if kind != "refuse" and pre.get("factsChanged"):
+        why = "%s has changed facts. Review the card and ask for a revision." % pre["id"]
+        if irreversible and row is not None:
+            mesh.ask_refresh(row, why, sender())
+        raise ValueError(why)
+    if row is not None:
         try:
-            gate_note = mesh.pick_check(prow, pv, pk)
+            note = mesh.pick_check(row, verbatim, kind)
         except mesh.Refused as e:
-            mesh.ask_refresh(prow, str(e), sender())
+            mesh.ask_refresh(row, str(e), sender())
             mesh.log("decisions-ui pick %s refused: %s" % (pre["id"], e))
             raise
-    lk = _lock()
-    try:
+    with _lock():
         card = find_open(cid)
-        if card.get("conflict"):
-            raise ValueError("%s is ambiguous (%s); answer it in the desk pane" % (card["id"], card["conflict"]))
-        verbatim, kind = resolve_answer(card, option, text, kind, refuse)
-        need = {"pick": "pick", "own": "own", "edit": "edit", "refuse": "refuse"}.get(kind)
-        if need and need not in card["allow"]:
-            raise ValueError("%s does not allow %s (allow: %s)" % (card["id"], need, ", ".join(card["allow"])))
-        ids = [card["id"]] + card["dupIds"]
-        mesh_ids = {d["id"] for d in mesh.decisions()}
-        goal_only = [i for i in ids if i not in mesh_ids]
-        if goal_only:  # no decisions.jsonl row to mark: close them in the UI's own state first, so a failed
-            st = ui_state()  # desk.sh answer below can never let a second click relay again
-            st.setdefault("closed", {}).update({i: verbatim for i in goal_only})
+        if pre["pickVersion"] != card["pickVersion"] or (kind != "refuse" and card.get("factsChanged")):
+            raise PickChanged(card)
+        fields = {"answerKind": kind, "via": via, "answeredRev": card["rev"], "answerFrontend": frontend}
+        if version:
+            fields["shownVersion"] = version
+        if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
+            fields["subjectCheck"] = note
+        marked = None
+        if row is None:
+            st = ui_state()
+            st.setdefault("closed", {})[card["id"]] = verbatim
             _save_ui_state(st)
-        rv = mesh._revisions()  # issue #60: the rev this answer was given against (the card the front end showed)
-        arev = rv.answered_rev(rev, card)
-        stale = rv.stale_note(arev, card)
-        if gate_note:  # issue #140: the subject re-check or the call's age rides with the answer
-            stale = "; ".join(x for x in (stale, gate_note) if x)
-        fields = {"answerKind": kind, "via": via, "answeredRev": arev}
-        for i in ids:  # the commit point: a racing desk-pane decision_answer makes this raise for the primary
-            if i in mesh_ids:
-                try:
-                    mesh.mark_decision(i, verbatim, extra=fields, only_open=True)
-                except AlreadyAnswered:
-                    if i == card["id"]:
-                        raise
-        frm = sender()
-        delivery = {}
-        for i in ids:
+        else:
+            try:
+                marked = mark_checked_pick(card, row, verbatim, fields, note)
+            except PickChanged:
+                raise PickChanged(find_open(cid)) from None
+            include_marked_askers(card, marked)
+        warning = "" if "subjectCheck" in fields else note
+        return relay_pick(card, [card["id"]], verbatim, fields, frontend, warning, cfg, extra, marked=marked)
+
+
+def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, task_meta=None, marked=None):
+    """Deliver and log answers already committed by a pick."""
+    kind, via, arev = fields["answerKind"], fields["via"], fields["answeredRev"]
+    frm = sender()
+    delivery = {}
+    for i in ids:
+        durable = retry_store_delivery(i)
+        if durable is not None:
+            delivery.update(durable)
+        else:
             for to in card["askerOf"].get(i, []):
-                if to not in delivery:
-                    delivery[to] = mesh.deliver(frm, to, "[answer %s]%s %s" % (
-                        i, " (%s)" % stale if stale else "", verbatim))
-        copied = []
-        orch = mesh.orch_name()
-        tmeta = calls_meta().get(card["id"]) or {}
-        forwarded, notes = None, []
-        if tmeta.get("kind") in TASK_KINDS:  # a task reaches ROUTE only as TASK, only after a yes (Q88, 3.7)
-            forwarded, notes = _settle_task(card["id"], tmeta, verbatim, kind, card["options"])
-            if forwarded:
-                delivery[orch] = forwarded
-        elif cfg.get("copyOrchestrator", False) and orch not in card["askers"]:
-            delivery[orch] = mesh.deliver(frm, orch, "[DECISIONS UI copy] %s from %s -> %s: %s" % (
-                card["id"], card["from"], ", ".join(card["askers"]), verbatim))
-            copied.append(orch)
-        rec_extra = {"via": via, "frontend": frontend, "kind": kind, "copiedTo": copied, "delivery": delivery}
-        if stale:  # issue #60: the row always records answeredRev; the log line only when it is behind
-            rec_extra.update(answeredRev=arev, warning=stale)
+                try:
+                    delivery[to] = mesh.deliver(frm, to, answer_line(i, verbatim, stale))
+                except (ValueError, OSError) as exc:
+                    delivery[to] = "FAILED %s: %s" % (to, exc)
+    copied = []
+    orch = mesh.orch_name()
+    tmeta = (calls_meta().get(card["id"]) or {}) if task_meta is None else task_meta
+    forwarded, notes = None, []
+    if tmeta.get("kind") in TASK_KINDS:  # a task reaches ROUTE only as TASK, only after a yes (Q88, 3.7)
+        forwarded, notes = _settle_task(card["id"], tmeta, verbatim, kind, card["options"])
         if forwarded:
-            rec_extra["forwarded"] = orch
-        rec_extra.update(extra or {})
-        goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open"}
-        for i in ids:
-            done = False
+            delivery[orch] = forwarded
+    elif cfg.get("copyOrchestrator", False) and orch not in card["askers"]:
+        delivery[orch] = mesh.deliver(frm, orch, "[DECISIONS UI copy] %s from %s -> %s: %s" % (
+            card["id"], card["from"], ", ".join(card["askers"]), verbatim))
+        copied.append(orch)
+    rec_extra = {"via": via, "frontend": frontend, "kind": kind, "copiedTo": copied,
+                 "delivery": delivery, "answeredRev": arev}
+    for field in ("shownVersion", "subjectCheck"):
+        if field in fields:
+            rec_extra[field] = fields[field]
+    if stale:
+        rec_extra.update(answeredRev=arev, warning=stale)
+    if forwarded:
+        rec_extra["forwarded"] = orch
+    rec_extra.update(extra or {})
+    goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open"}
+    for i in ids:
+        if marked is not None and marked.get("answerDelivery"):
+            mesh.record_answer_delivery_log(marked, delivery, rec_extra)
             if i in goal_open:
-                ok, out = _desk_sh(["answer", i, verbatim] + card["askers"], rec_extra)
-                done = ok
+                ok, out = _desk_sh(["_record-answer", i, verbatim] + card["askers"])
                 if not ok:
                     notes.append("desk.sh answer %s failed: %s" % (i, out))
-            if not done:
-                c = all_calls().get(i) or {}
-                line = {"id": i, "at": mesh.now(), "asker": c.get("from") or card["from"], "verbatim": verbatim,
-                        "relayedTo": card["askers"]}
-                line.update(rec_extra)
-                mesh._append_line(mesh.decisions_log_path(), json.dumps(line))
-        mesh.log("decisions-ui pick %s kind=%s via=%s badge=%s" % (card["id"], kind, via, badge_of(delivery)))
-        if stale:
-            notes.append(stale)
-        return {"ok": True, "id": card["id"], "ids": ids, "verbatim": verbatim, "kind": kind, "delivery": delivery,
-                "status": badge_of(delivery), "copiedTo": copied, "notes": notes,
-                "forwarded": orch if forwarded else None}
-    finally:
-        lk.close()
+            continue
+        done = False
+        if i in goal_open:
+            ok, out = _desk_sh(["answer", i, verbatim] + card["askers"], rec_extra)
+            done = ok
+            if not ok:
+                notes.append("desk.sh answer %s failed: %s" % (i, out))
+        if not done:
+            c = all_calls().get(i) or {}
+            line = {"id": i, "at": mesh.now(), "asker": c.get("from") or card["from"], "verbatim": verbatim,
+                    "relayedTo": card["askers"]}
+            line.update(rec_extra)
+            mesh._append_line(mesh.decisions_log_path(), json.dumps(line))
+    mesh.log("decisions-ui pick %s kind=%s via=%s badge=%s" % (card["id"], kind, via, badge_of(delivery)))
+    if stale:
+        notes.append(stale)
+    return {"ok": True, "id": card["id"], "ids": ids, "verbatim": verbatim, "kind": kind, "delivery": delivery,
+            "status": badge_of(delivery), "copiedTo": copied, "notes": notes,
+            "forwarded": orch if forwarded else None}
 
 
 def rewake(frm, to, text):
@@ -579,21 +663,54 @@ def rewake(frm, to, text):
     return mesh.wake_result(prefix, frm, to, how, ok, detail)
 
 
+def answer_line(cid, answer, note):
+    return "[answer %s]%s %s" % (cid, " (%s)" % note if note else "", answer)
+
+
+def recover_answer_deliveries():
+    """Find answers interrupted between the store commit, inbox writes and shared log."""
+    logged = {line.get("deliveryId") for line in mesh._parse_lines(mesh.decisions_log_path()) if isinstance(line, dict)}
+    with _lock():
+        for row in mesh.decisions():
+            receipt = row.get("answerDelivery")
+            if not receipt or row.get("status") != "answered":
+                continue
+            pending = any(not lane["inbox"] and not lane.get("handoff")
+                          for lane in (receipt.get("lanes") or {}).values())
+            if pending or receipt["key"] not in logged:
+                results = retry_store_delivery(row["id"])
+                if results is not None:
+                    mesh.record_answer_delivery_log(row, results)
+
+
+def retry_store_delivery(cid, *, retry_wakes=False):
+    retry_store = getattr(mesh, "retry_decision_delivery", None)
+    return retry_store(cid, retry_wakes=retry_wakes) if retry_store else None
+
+
 def retry(cid):
     lk = _lock()
     try:
         ln = latest_log().get(cid)
-        if not ln or not ln.get("delivery"):
+        row = mesh.get_decision(cid)
+        durable = retry_store_delivery(cid, retry_wakes=True)
+        if durable is not None:
+            return {"ok": True, "id": cid, "delivery": durable, "status": badge_of(durable)}
+        if row and row.get("laneCall") or not (ln and ln.get("delivery")):
             raise NotFound("no UI relay recorded for %s" % cid)
         delivery = dict(ln["delivery"])
         frm = sender()
-        for to, res in ln["delivery"].items():
+        askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
+        answer = answer_line(cid, ln.get("verbatim"), ln.get("warning"))
+        for to in askers:
+            if to not in delivery:
+                delivery[to] = mesh.deliver(frm, to, answer)
+        for to, res in (ln.get("delivery") or {}).items():
             if classify(res) in ("failed", "queued"):
-                text = ("[answer %s] %s" % (cid, ln.get("verbatim")) if to != mesh.orch_name() or
-                        to in (ln.get("relayedTo") or []) else "[DECISIONS UI copy] %s: %s" % (cid, ln.get("verbatim")))
-                delivery[to] = rewake(frm, to, text)
+                line = answer if to in askers else "[DECISIONS UI copy] %s: %s" % (cid, ln.get("verbatim"))
+                delivery[to] = rewake(frm, to, line)
         new = dict(ln)
-        new.update({"at": mesh.now(), "delivery": delivery, "retry": True})
+        new.update(at=mesh.now(), delivery=delivery, retry=True, relayedTo=askers)
         mesh._append_line(mesh.decisions_log_path(), json.dumps(new))
         return {"ok": True, "id": cid, "delivery": delivery, "status": badge_of(delivery)}
     finally:
@@ -601,14 +718,15 @@ def retry(cid):
 
 
 def snooze(cid, minutes=30):
-    card = find_open(cid)
-    if "snooze" not in card["allow"]:
-        raise ValueError("%s does not allow snooze" % cid)
-    s = ui_state()
-    until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=float(minutes)))
-    s.setdefault("snoozed", {})[cid] = until.strftime("%Y-%m-%dT%H:%M:%SZ")
-    _save_ui_state(s)
-    return {"ok": True, "id": cid, "snoozedUntil": s["snoozed"][cid]}
+    with _lock():
+        card = find_open(cid)
+        if "snooze" not in card["allow"]:
+            raise ValueError("%s does not allow snooze" % cid)
+        s = ui_state()
+        until = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=float(minutes)))
+        s.setdefault("snoozed", {})[cid] = until.strftime("%Y-%m-%dT%H:%M:%SZ")
+        _save_ui_state(s)
+        return {"ok": True, "id": cid, "snoozedUntil": s["snoozed"][cid]}
 
 
 def _goal_item(cid):
@@ -658,8 +776,9 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         ok, out = _desk_sh(["_revised", gi["id"], json.dumps(fields)])
         if not ok:
             raise ValueError("desk.sh _revised %s failed: %s" % (gi["id"], out))
-    asker = row.get("from")
-    to = mesh.desk_name() if by == asker else asker
+    askers = decision_askers(row)
+    desk = mesh.desk_name()
+    recipients = _uniq(askers + ([desk] if by in askers else []))
     text = "[revised %s rev %d by %s] changed: %s; why: %s%s; now: %s" % (
         row.get("id") or cid, entry["rev"], by, ", ".join(entry["changed"]), entry["why"],
         ("; source: " + entry["source"]) if entry.get("source") else "", row.get("question"))
@@ -667,7 +786,8 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     opts = mesh.option_list(row)
     if opts:
         text += " options: " + " | ".join(mesh.option_text(o) for o in opts)
-    delivery = mesh.deliver(by, to, text, record_only=True) if to and to != by else None  # issue #244
+    deliveries = {to: mesh.deliver(by, to, text, record_only=True) for to in recipients if to != by}
+    delivery = next(iter(deliveries.values()), None) if len(deliveries) <= 1 else deliveries
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
     return {"ok": True, "id": row.get("id") or cid, "question": row.get("question"), "rev": entry["rev"],
@@ -679,7 +799,7 @@ def overtaken(cid, reason):
     """Issue #384: DECIDE closes a call that events have overtaken. Not an answer: the row and the desk's copy get status
     `overtaken` with the reason, `answer` stays empty, no decisions-log.jsonl row, no pick forwarded. Each asker gets
     one inbox line and is never reopened, typed into or re-armed. No subject read and no TTL gate: a stale or moved call
-    is what this is for. The same question from several lanes is one card, so it closes whole, as a pick does."""
+    is what this is for. Joined askers on the committed row each receive the close notice."""
     mesh.overtaken_fence()
     reason = " ".join(str(reason or "").split())
     if not reason:
@@ -700,7 +820,7 @@ def overtaken(cid, reason):
         for i in [card["id"]] + card["dupIds"]:
             try:
                 if mesh.get_decision(i) is not None:
-                    mesh.update_decision(i, fn)
+                    include_marked_askers(card, mesh.update_decision(i, fn))
             except AlreadyAnswered:
                 if i == card["id"]:
                     raise
@@ -944,7 +1064,7 @@ def refresh_all(cfg=None):
                     ungrounded += 1
                 break
     rows = [{"id": c["id"], "from": c["from"], "question": c["question"], "b": found[c["id"]], "choice": None,
-             "state": "pending"} for c in cards if c["id"] in found]
+             "state": "pending", "pickVersion": c["pickVersion"]} for c in cards if c["id"] in found]
     res = {"at": mesh.now(), "request": request, "rows": rows, "ungrounded": ungrounded, "errors": errors}
     mesh._atomic_write(state_path("decisions-refresh.json"), json.dumps(res, indent=2) + "\n")
     return res
@@ -998,7 +1118,11 @@ def refresh_confirm(cid):
         res = revise(cid, b["text"], why="refresh: a grounded source changed the call",
                      source=b.get("source") or b.get("quote"))
     else:
-        res = pick(cid, text=b["quote"], kind="found", extra={"source": b["source"], "quoteAt": b.get("at")})
+        version = r.get("pickVersion")
+        if not version:
+            raise ValueError("Run refresh again to display the current call before confirming.")
+        res = pick(cid, text=b["quote"], kind="found", version=version,
+                   extra={"source": b["source"], "quoteAt": b.get("at")})
     lk = _lock()
     try:
         doc = _refresh_doc()
@@ -1032,6 +1156,17 @@ def _age(at):
     return sec, "%dd" % (sec // 86400)
 
 
+def current_fact_changes(row, hits):
+    opened = stale.parse_iso(row.get("at"))
+    refreshed = stale.parse_iso(row.get("refreshedAt"))
+    current = []
+    for hit in hits:
+        when = stale.parse_iso(hit.get("eventAt")) or stale.parse_iso(hit.get("at"))
+        if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
+            current.append(hit)
+    return current
+
+
 def stale_fields(call):
     """Card fields: age (open for, e.g. 27h), ageSec, recheckAfter, recheck (past it), stale [{claim, ref, type}];
     issue #140: openedAt, refreshedAt, refreshedAgo, ttl, ttlSource, kind, dueAt, ageText (the one-line form),
@@ -1043,10 +1178,14 @@ def stale_fields(call):
     table = row.get("table") or {}
     ra = row.get("recheckAfter")
     t = _parse_at(ra)
-    rows = stale.stale_by_call(_stale_paths()["stale"], {call["id"]}).get(call["id"], [])
+    hits = stale.stale_by_call(_stale_paths()["stale"], {call["id"]}).get(call["id"], [])
+    rows = current_fact_changes(row, hits)
+    upkeep = getattr(mesh, "decision_upkeep", None)
+    reasons = upkeep(row)["reasons"] if upkeep else []
     info = stale.age_info(row)
     return {"age": age, "ageSec": sec, "recheckAfter": ra,
             "recheck": bool(t and t <= datetime.datetime.now(datetime.timezone.utc)), "stale": rows,
+            "factsChanged": bool(rows or "facts-changed" in reasons),
             "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"],
             "ttl": info["ttl"], "ttlSource": info["ttlSource"], "kind": info["kind"], "dueAt": info["dueAt"],
             "staleTtl": info["stale"], "ageText": info["text"], "subject": row.get("subject"),
@@ -1070,6 +1209,8 @@ def stale_card_lines(c):
         out.append("    subject: %s (re-checked before an irreversible pick)" % c["subjectText"])
     if c.get("recheck"):
         out.append("    recheck: open %s, recheck time %s passed" % (c.get("age") or "?", c.get("recheckAfter")))
+    if c.get("factsChanged"):
+        out.append("    !! facts changed. This call is out of date.")
     for r in c.get("stale") or []:
         out.append("    stale: claim %s ref %s changed (%s)" % (r.get("claim"), r.get("ref"), r.get("type")))
     return out
@@ -1713,9 +1854,12 @@ def _learn_outside(cid, tmeta):
 
 
 def human_only(verb):
+    name = os.environ.get("FLEET_NAME") or ""
     role = os.environ.get("FLEET_ROLE") or ""
-    if role not in ("", "decide"):
-        raise PermissionError("role %s can't %s: only the human (or DECIDE) answers calls" % (role, verb))
+    if mesh.human_caller(allow_decide=True):
+        return
+    caller = ("%s (role %s)" % (name, role or "unset")) if name else "role %s" % role
+    raise PermissionError("%s can't %s: only the human (or DECIDE) answers calls" % (caller, verb))
 
 
 # ---------------------------------------------------------------- web server
@@ -1884,7 +2028,8 @@ def make_handler(token, hub, allowed_hosts):
             try:
                 if path == "/api/pick":
                     res = pick(body.get("id"), option=body.get("option"), text=body.get("text"),
-                               kind=body.get("kind"), refuse=bool(body.get("refuse")), via="ui", rev=body.get("rev"))
+                               kind=body.get("kind"), refuse=bool(body.get("refuse")), via="ui", rev=body.get("rev"),
+                               version=body.get("pickVersion"))
                 elif path == "/api/retry":
                     res = retry(body.get("id"))
                 elif path == "/api/learn":
@@ -1899,6 +2044,8 @@ def make_handler(token, hub, allowed_hosts):
                     res = refresh_confirm(body.get("id"))
                 else:
                     return self._send(404, {"error": "not found"})
+            except PickChanged as e:
+                return self._send(409, {"error": str(e), "current": e.card})
             except AlreadyAnswered as e:
                 return self._send(409, {"error": str(e)})
             except NotFound as e:
@@ -1990,6 +2137,7 @@ HELP = """keys: j/k or arrows move | a/b/c/d pick that option | o own answer | e
 class Tui:
     def __init__(self, out):
         self.out, self.cursor = out, 0
+        self.shown = []
 
     def cards(self):
         return open_cards()[0]
@@ -1999,6 +2147,7 @@ class Tui:
                                             ("  [%s]" % c["sourceTag"]) if c.get("sourceTag") else "", c["ago"],
                                             ("   also asked by: " + ", ".join(c["alsoAskedBy"])) if c["alsoAskedBy"]
                                             else "")]
+        lines.append("    Version: " + c["pickVersion"])
         lines.append("    " + c["question"])
         if c.get("revSummary"):  # issue #60
             r = c.get("revision") or {}
@@ -2021,7 +2170,7 @@ class Tui:
         return lines
 
     def screen(self):
-        cards = self.cards()
+        cards = self.shown = self.cards()
         self.cursor = max(0, min(self.cursor, len(cards) - 1))
         snap_called = called_list()
         lines = ["DECISIONS   %d open | %d called" % (len(cards), len(snap_called))]
@@ -2046,7 +2195,7 @@ class Tui:
         return lines
 
     def current(self):
-        cards = self.cards()
+        cards = self.shown
         if not cards:
             return None
         self.cursor = max(0, min(self.cursor, len(cards) - 1))
@@ -2088,17 +2237,22 @@ class Tui:
             if c is None:
                 return ["no open calls"]
             if key in ("a", "b", "c", "d"):
-                return [self.result_line(pick(c["id"], option=key, via="ui", frontend="tui"))] + self.screen()
+                return [self.result_line(pick(c["id"], option=key, via="ui", frontend="tui",
+                                                   version=c["pickVersion"]))] + self.screen()
             if key in ("o", "e"):
                 if not arg:
                     return ["%s needs text" % key]
                 return [self.result_line(pick(c["id"], text=arg, kind="own" if key == "o" else "edit",
-                                              via="ui", frontend="tui"))] + self.screen()
+                                              via="ui", frontend="tui",
+                                                   version=c["pickVersion"]))] + self.screen()
             if key == "x":
-                return [self.result_line(pick(c["id"], text=arg or None, refuse=True, via="ui", frontend="tui"))] + self.screen()
+                return [self.result_line(pick(c["id"], text=arg or None, refuse=True, via="ui", frontend="tui",
+                                                   version=c["pickVersion"]))] + self.screen()
             if key == "s":
                 snooze(c["id"], 30)
                 return ["snoozed %s for 30m" % c["id"]] + self.screen()
+        except PickChanged as e:
+            return ["error: %s" % e] + self.screen()
         except (ValueError, PermissionError) as e:  # AlreadyAnswered and NotFound are ValueErrors too
             return ["error: %s" % e]
         return ["unknown key %r; ? for help" % key]
@@ -2126,26 +2280,33 @@ def tui_gum_one():
         print("no open calls")
         return 0
     c = cards[0]
+    tui = Tui(sys.stdout)
+    tui.shown = [c]
     labels = ["%s%s: %s" % (o["letter"], " (rec)" if o["rec"] else "", o["text"]) for o in c["options"]]
     labels += ["own answer...", "snooze 30m", "skip"]
-    p = subprocess.run(["gum", "choose", "--header", "%s from %s: %s" % (c["id"], c["from"], c["question"])] + labels,
+    header = "\n".join(tui.render_card(c, True))
+    p = subprocess.run(["gum", "choose", "--header", header] + labels,
                        stdout=subprocess.PIPE, universal_newlines=True)
     sel = p.stdout.strip()
     if not sel or sel == "skip":
-        return 0
-    if sel == "snooze 30m":
-        snooze(c["id"], 30)
         return 0
     if sel == "own answer...":
         q = subprocess.run(["gum", "input", "--placeholder", "own answer"], stdout=subprocess.PIPE,
                            universal_newlines=True)
         if not q.stdout.strip():
             return 0
-        res = pick(c["id"], text=q.stdout.strip(), via="ui", frontend="tui")
+        result = tui.do("o", q.stdout.strip())
     else:
-        res = pick(c["id"], option=sel[0], via="ui", frontend="tui")
-    print(Tui(sys.stdout).result_line(res))
-    return 0
+        if sel == "snooze 30m":
+            result = tui.do("s")
+        else:
+            try:
+                picked = pick(c["id"], option=sel[0], version=c["pickVersion"], frontend="tui")
+                result = ["%s %s" % (picked["id"], picked["verbatim"])]
+            except (ValueError, OSError) as exc:
+                result = ["error: " + str(exc)]
+    print("\n".join(result))
+    return 4 if result[0].startswith("error:") else 0
 
 
 def tui_curses(one=False):
@@ -2175,7 +2336,7 @@ def tui_curses(one=False):
         while True:
             lines = t.called_lines() if view == "called" else t.screen()
             if one and view == "open":  # popup mode: the newest call only
-                cards = t.cards()
+                cards = t.shown
                 t.cursor = 0
                 lines = lines[:1] + (t.render_card(cards[0], True) if cards else ["  no open calls"])
             scr.erase()
@@ -2193,6 +2354,8 @@ def tui_curses(one=False):
             key = {curses.KEY_DOWN: "down", curses.KEY_UP: "up"}.get(ch, chr(ch) if 0 <= ch < 256 else "")
             if key == "v":
                 view = "open" if view == "called" else "called"
+                continue
+            if view == "called" and key in ("a", "b", "c", "d", "o", "e", "x", "s"):
                 continue
             arg = None
             if key == "o":
@@ -2286,18 +2449,22 @@ def main(argv):
         if cmd == "pick":
             human_only("answer calls")
             if not rest:
-                raise ValueError("usage: pick <id> <letter|--text T|--edit T|--refuse [why]>")
+                raise ValueError("usage: pick <id> [--version TOKEN] <letter|--text T|--edit T|--refuse [why]>")
             cid, r = rest[0], rest[1:]
+            binding = {}
+            while r and r[0] in ("--rev", "--version"):
+                binding[{"--rev": "rev", "--version": "version"}[r[0]]] = r[1]
+                r = r[2:]
             if r[:1] == ["--text"] and len(r) >= 2:
-                res = pick(cid, text=r[1], kind="own", via="ui", frontend="cli")
+                res = pick(cid, text=r[1], kind="own", via="ui", frontend="cli", **binding)
             elif r[:1] == ["--edit"] and len(r) >= 2:
-                res = pick(cid, text=r[1], kind="edit", via="ui", frontend="cli")
+                res = pick(cid, text=r[1], kind="edit", via="ui", frontend="cli", **binding)
             elif r[:1] == ["--refuse"]:
-                res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend="cli")
+                res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend="cli", **binding)
             elif len(r) == 1:
-                res = pick(cid, option=r[0], via="ui", frontend="cli")
+                res = pick(cid, option=r[0], via="ui", frontend="cli", **binding)
             else:
-                raise ValueError("usage: pick <id> <letter|--text T|--edit T|--refuse [why]>")
+                raise ValueError("usage: pick <id> [--version TOKEN] <letter|--text T|--edit T|--refuse [why]>")
             print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
             for n in res.get("notes") or []:
                 sys.stderr.write("WARN %s\n" % n)
@@ -2458,6 +2625,9 @@ def main(argv):
     except AlreadyAnswered as e:
         sys.stderr.write("already answered: %s\n" % e)
         return EXIT_ALREADY
+    except PickChanged as e:
+        sys.stderr.write("FAIL %s\n%s\n" % (e, "\n".join(Tui.render_card(None, e.card, False))))
+        return 4
     except PermissionError as e:
         sys.stderr.write("FAIL %s\n" % e)
         return 4

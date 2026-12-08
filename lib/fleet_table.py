@@ -190,6 +190,17 @@ def table_call(args):
         return cid
 
 
+def reschedule_call(cid, requested):
+    mesh.overtaken_fence("reschedule a tabled call")
+    with _lock():
+        def save(row):
+            if row.get("status") != mesh.TABLED or not row.get("table"):
+                raise ValueError("%s is no longer tabled. Run fleet decisions queue." % cid)
+            row["table"].update(token=uuid.uuid4().hex, trigger={"kind": "time", "ref": requested.isoformat()})
+
+        mesh.update_decision(cid, save)
+
+
 def _work_fence(owner):
     mesh.side_refuse("table work")
     name, role = os.environ.get("FLEET_NAME"), os.environ.get("FLEET_ROLE")

@@ -3,6 +3,7 @@
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,10 @@ SLOTS = 2
 LAST = datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
 STATE_FILE = "decisions-queue.json"
 CLASSIC = "Classic DECIDE view is enabled."
+
+
+class Changed(ValueError):
+    pass
 
 
 def blocking_calls(rows, warnings):
@@ -49,12 +54,15 @@ def blocking_calls(rows, warnings):
     return calls
 
 
-def choose_slots(saved, eligible, blocked):
+def choose_slots(saved, eligible, blocked, fill=True):
     """Keep surviving IDs in their slots. Rank candidates when a slot frees up."""
     slots = [None] * SLOTS
     for i, cid in enumerate(saved[:SLOTS]):
         if isinstance(cid, str) and cid in eligible and cid not in slots:
             slots[i] = cid
+
+    if not fill:
+        return slots
 
     def rank(cid):
         card = eligible[cid]
@@ -125,7 +133,15 @@ def card_lines(card, row, width):
     heading = [plain(card["id"]), "rev " + plain(row.get("rev") or 1)]
     if card.get("sourceTag"):
         heading.append(plain(card["sourceTag"]))
-    groups = [[clip("  ".join(heading), width)], wrap(plain(card["question"]) or "(question unavailable)", width, "  ", "  ")]
+    title = "  ".join(heading)
+    askers = decisions.decision_askers(row)
+    asker_text = "Asked by " + ", ".join(plain(asker) for asker in askers) if askers else ""
+    if asker_text and columns(title) + columns(asker_text) + 2 <= width:
+        title += "  " + asker_text
+        asker_text = ""
+    groups = [[clip(title, width)], wrap(asker_text, width, "  ", "  "),
+              wrap("Version: " + mesh.decision_version(row), width, "  ", "  "),
+              wrap(card["question"] or "(question unavailable)", width, "  ", "  ")]
     for option in card["options"]:
         lead, text, rec, downside = option_parts(option)
         groups.append(wrap(text + rec + downside, width, lead, " " * columns(lead)))
@@ -192,29 +208,32 @@ def compact_options(options, width):
     return lines, omitted
 
 
-def render(card, row, width, budget):
+def render(card, row, width, budget, bound=False):
     groups = card_lines(card, row, width)
     visible_texts = [option_parts(option)[1] for option in card["options"]]
     if sum(map(len, groups)) <= budget and len(set(visible_texts)) == len(visible_texts):
-        return [line for group in groups for line in group], False
+        return [line for group in groups for line in group], True, False
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
-    lines = groups[0] + [question]
+    details = [line for group in groups[1:-max(1, len(card["options"])) - 1] for line in group]
+    spare = max(0, budget - len(card["options"]) - 2)
+    lines = groups[0] + details[:spare] + [question]
     options, omitted = None, False
     if not card["options"]:
-        options = groups[2]
+        options = groups[-1]
     elif len(card["options"]) <= budget - len(lines):
         options, omitted = compact_options(card["options"], width)
     if options is not None and len(lines) + len(options) <= budget:
-        return lines + options, omitted
+        return lines + options, False, omitted
     rec = next((option for option in card["options"] if option["rec"]), None)
-    notice = "  ll for full options"
+    more = "Type %s for full options" % plain(card["id"]) if bound else "ll for full options"
+    notice = "  " + more
     if rec:
-        notice = "  %s (rec), ll for full options" % plain(rec["letter"])
+        notice = "  %s (rec), %s" % (plain(rec["letter"]), more)
         if budget >= 4:
             lead, body, marker, _ = option_parts(rec)
             lines.append(lead + clip(body, width - columns(lead + marker), keep_end=True) + marker)
-            notice = "  ll for full options"
-    return lines[:max(1, budget - 1)] + [clip(notice, width)], False
+            notice = "  " + more
+    return lines[:max(1, budget - 1)] + [clip(notice, width)], False, False
 
 
 def overflow(cards, shown, now):
@@ -241,7 +260,7 @@ def overflow(cards, shown, now):
     return count + ". Type ll for the full list."
 
 
-def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), height=18, now=None):
+def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), height=18, now=None, displayed=None):
     shown = {cid for cid in slots if cid}
     count = overflow(cards, shown, now or stale.utcnow())
     footer = wrap(count, width)
@@ -271,9 +290,11 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
         if index:
             lines.append("")
         allowance = min(full[index], max(budget // (len(full) - index), budget - sum(full[index + 1:])))
-        card_output, downside_omitted = render(cards[cid], rows[cid], width, allowance)
+        rendered, complete, downside_omitted = render(cards[cid], rows[cid], width, allowance, displayed is not None)
+        if displayed is not None:
+            displayed[cid] = {"lines": rendered, "complete": complete}
         omitted |= downside_omitted
-        lines += card_output
+        lines += rendered
         budget -= allowance
     if omitted or any("…" in line for line in lines):
         footer.insert(0, clip("Type ll for the full text.", width))
@@ -299,7 +320,7 @@ def quiet_setting(warnings, strict=False):
             raise ValueError("expected a JSON object")
     except FileNotFoundError:
         config = {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError("Could not read %s: %s" % (path, exc)) from exc
         warnings.add("Invalid quietQueue settings. Using the quiet view.")
@@ -330,6 +351,328 @@ def queue_lock(warnings=None):
         yield path
 
 
+def view(store, saved, warnings=None, failed_checks=None, fill=True):
+    warnings = warnings if warnings is not None else set()
+    store = table.display_rows(warnings, rows=store)
+    findings, desk_items = table.desk_findings(store, warnings, decisions.goal_path())
+    hidden = {item["id"] for item in findings["ghost"]}
+    legacy_open = any(item["status"] == "open" for item in findings["unrowed"])
+    rows = {row["id"]: row for row in table.open_rows(store) if row["id"] not in hidden}
+    now = stale.utcnow()
+    cards = {cid: table.call_entry(row, now) for cid, row in rows.items()}
+    add_conflicts(cards, rows, desk_items)
+    ui_state = table.read_display_object(decisions.state_path("decisions-ui-state.json"), warnings,
+                                         "Could not read DECIDE UI state. Snoozes are unavailable.")
+    snoozed = ui_state.get("snoozed")
+    snoozed = snoozed if isinstance(snoozed, dict) else {}
+    upkeep = getattr(mesh, "decision_upkeep", None)
+    stale_facts = {} if upkeep else stale.stale_by_call(decisions._stale_paths()["stale"], set(rows))
+
+    def fresh(cid):
+        if (failed_checks or {}).get(cid) == decisions.pick_row_version(rows[cid]):
+            return False
+        if upkeep:
+            return upkeep(rows[cid], now)["state"] == "fresh"
+        return not cards[cid]["stale"] and not decisions.current_fact_changes(rows[cid], stale_facts.get(cid, []))
+
+    for cid, card in cards.items():
+        card["stale"] = not fresh(cid)
+    eligible = {cid: card for cid, card in cards.items()
+                if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+    slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings), fill)
+    return slots, rows, cards, legacy_open, warnings, hidden, now
+
+
+def saved_slots(state):
+    slots = state.get("slots")
+    return slots if isinstance(slots, list) else []
+
+
+def receipt_for(slots, rows, cards, state, meta=None):
+    meta = decisions.calls_meta() if meta is None else meta
+    data = [state.get("epoch"), state.get("displayed"),
+            [(rows.get(cid), meta.get(cid), cards.get(cid, {}).get("conflict")) for cid in slots]]
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def show(width=None, receipt=False):
+    width = max(12, width or table.term_width())
+    height = max(6, min(18, shutil.get_terminal_size((width, 18)).lines)) - int(receipt)
+    warnings = set()
+    if receipt:
+        try:
+            decisions.recover_answer_deliveries()
+        except (OSError, ValueError) as exc:
+            warnings.add("An earlier answer still needs delivery. Run fleet decisions retry: " + str(exc))
+    with queue_lock(warnings) as locked_path:
+        path = locked_path
+        if quiet_setting(warnings).get("quietQueue") is False:
+            print(CLASSIC)
+            return 0
+        if path is None and receipt:
+            raise ValueError("Could not lock the queue to issue a view receipt.")
+        path = path or decisions.state_path(STATE_FILE)
+        writable = locked_path is not None and not os.path.islink(path)
+        if receipt and not writable:
+            raise ValueError("Cannot issue a view receipt through a symbolic link.")
+        state = queue_state(path, warnings)
+        saved = saved_slots(state)
+        slots, rows, cards, legacy_open, warnings, hidden, now = view(
+            None, saved, warnings, failed_checks(state))
+        checked = check_visible_pins(slots, rows)
+        if checked:
+            # Remote checks run outside the decision-store lock. Read the file again
+            # and display only cards still matching the checked versions.
+            current = table.display_rows(warnings)
+            versions = {row["id"]: decisions.pick_row_version(row) for row in current}
+            failures = {cid: value for cid, value in failed_checks(state).items() if versions.get(cid) == value}
+            for index, cid in enumerate(slots):
+                if cid not in checked:
+                    continue
+                version, status = checked[cid]
+                if version != versions.get(cid):
+                    slots[index] = None
+                    warnings.add(cid + " changed during its recheck. Redraw the queue.")
+                elif status.get("subjectCheck") == "unavailable" and "facts-changed" not in status["reasons"]:
+                    slots[index] = None
+                    warnings.add(cid + " could not be rechecked. Redraw the queue to retry.")
+                elif status["state"] == "stale":
+                    failures[cid] = version
+                    warnings.add(cid + " is out of date. Run fleet decisions ll for details.")
+            slots, rows, cards, legacy_open, warnings, hidden, now = view(
+                current, slots, warnings, failures, fill=False)
+            if failures:
+                state["failedChecks"] = failures
+            else:
+                state.pop("failedChecks", None)
+        state["slots"] = slots
+        displayed = {} if receipt else None
+        if receipt:
+            screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now, displayed)
+            state["displayed"] = displayed
+        if writable and (receipt or checked or slots != saved and (any(slots) or saved)):
+            try:
+                mesh._atomic_write(path, json.dumps(state) + "\n")
+            except OSError:
+                if receipt:
+                    raise
+                warnings.add("Could not save queue slots.")
+        if not receipt:
+            screen = render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now)
+        print(screen)
+        if receipt and any(slots):
+            print("View receipt: " + receipt_for(slots, rows, cards, state))
+    return 0
+
+
+def failed_checks(state):
+    recorded = state.get("failedChecks")
+    return recorded if isinstance(recorded, dict) else {}
+
+
+def check_visible_pins(slots, rows):
+    recheck = getattr(mesh, "decision_recheck", None)
+    if not recheck:
+        return {}
+    return {cid: (decisions.pick_row_version(rows[cid]), recheck(rows[cid]))
+            for cid in slots if cid and rows[cid].get("subject")}
+
+
+def queue_state(path, warnings=None):
+    if os.path.islink(path):
+        if warnings is None:
+            raise ValueError("Cannot bind a view receipt through a symbolic link.")
+        warnings.add("Invalid saved queue slots. Rebuilt from open calls.")
+        return {}
+    state = table.read_display_object(path, warnings if warnings is not None else set(),
+                                      "Could not read saved queue slots.")
+    slots = state.get("slots") if isinstance(state, dict) else None
+    if warnings is not None and os.path.exists(path) and (
+            not isinstance(state, dict) or not state or
+            slots is not None and (not isinstance(slots, list) or
+                                   any(cid is not None and not isinstance(cid, str) for cid in slots))):
+        warnings.add("Invalid saved queue slots. Rebuilt from open calls.")
+    return state if isinstance(state, dict) else {}
+
+
+def require_view(store, state, shown, meta=None):
+    slots, rows, cards, _, _, _, _ = view(store, saved_slots(state), failed_checks=failed_checks(state), fill=False)
+    if not shown or not state.get("displayed") or receipt_for(slots, rows, cards, state, meta) != shown:
+        raise Changed("The shown calls changed or the view receipt is missing. Review the current cards and answer again.")
+    return [(rows[cid], cards[cid]) for cid in slots if cid]
+
+
+def choices_for(shown, letter, target=None):
+    with queue_lock() as path:
+        state = queue_state(path)
+        current = require_view(mesh.decisions(), state, shown)
+    matching = [(row, card) for row, card in current
+                if (target is None or row["id"] == target) and any(o["letter"] == letter for o in card["options"])]
+    if target is None and len(current) == 2 and len(matching) == 1:  # Reading: ask for a call ID when only one card offers the letter.
+        cid = matching[0][0]["id"]
+        raise ValueError("Only %s offers %s. Which call did you mean? Use %s%s to choose it explicitly." %
+                         (cid, letter, cid, letter))
+    if not matching:
+        raise ValueError("The displayed calls do not offer %s." % letter)
+    for row, _ in matching:
+        if not state["displayed"].get(row["id"], {}).get("complete"):
+            cid = row["id"]
+            raise ValueError("Open %s in full (type %s or use ll) before answering it." % (cid, cid))
+    return matching
+
+
+def answer(letter, shown, target=None, targets=None):
+    if quiet_setting(set()).get("quietQueue") is False:
+        raise ValueError(CLASSIC)
+    prepared = []
+    if targets is None:
+        selected = [(row, card, letter) for row, card in choices_for(shown, letter, target)]
+    else:
+        if len({cid for cid, _ in targets}) != len(targets):
+            raise ValueError("Give one answer per call.")
+        selected = [(row, card, choice) for cid, choice in targets
+                    for row, card in choices_for(shown, choice, cid)]
+    for row, displayed, letter in selected:
+        cid = row["id"]
+        option = next(o for o in displayed["options"] if o["letter"] == letter)
+        mesh.check_send_answer(dict(row, question=displayed["question"]), option["text"], "pick")
+        try:
+            card = decisions.find_open(cid)
+            verbatim, kind = decisions.resolve_answer(card, option=letter)
+        except ValueError as exc:
+            # An update can race the preparation as well as the store write.
+            raise Changed("%s changed. Review the current cards and answer again." % cid) from exc
+        if card.get("conflict") or "pick" not in card["allow"]:
+            raise ValueError("%s cannot be answered from the compact view." % cid)
+        if verbatim != "%s: %s" % (letter, option["text"]):
+            raise Changed("%s changed. Review the current cards and answer again." % cid)
+        try:
+            note = mesh.pick_check(row, verbatim, kind)
+        except mesh.Refused as exc:
+            mesh.ask_refresh(row, str(exc), decisions.sender())
+            raise Changed(str(exc)) from exc
+        fields = {"answerKind": kind, "via": "quiet-queue", "answeredRev": row.get("rev") or 1,
+                  "answerFrontend": "cli", "shownVersion": mesh.decision_version(row)}
+        if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
+            fields["subjectCheck"] = note
+        prepared.append((card, verbatim, fields, note))
+
+    with decisions._lock():
+        with queue_lock() as path:
+            state = queue_state(path)
+            if quiet_setting(set()).get("quietQueue") is False:
+                raise Changed(CLASSIC)
+
+            def commit(store):
+                # Re-read both versions under the same lock used by revisers and all store writers.
+                meta = decisions.calls_meta()
+                require_view(store, state, shown, meta)
+                marked = {}
+                for card, verbatim, fields, note in prepared:
+                    row = mesh._find_row(store, card["id"])
+                    row.update(status="answered", answer=verbatim, answeredAt=mesh.now(), **fields)
+                    decisions.queue_pick_delivery(row, note, card["relayTo"])
+                    marked[card["id"]] = row
+                return meta, marked
+
+            task_meta, marked = mesh._with_decisions(commit)
+        cfg = decisions.load_config()
+        for card, verbatim, fields, note in prepared:
+            cid = card["id"]
+            decisions.include_marked_askers(card, marked[cid])
+            warning = "" if "subjectCheck" in fields else note
+            try:
+                res = decisions.relay_pick(card, [cid], verbatim, fields, "cli", warning, cfg,
+                                           task_meta=task_meta.get(cid) or {}, marked=marked[cid])
+            except Exception as exc:
+                print("WARN %s was answered. Delivery is pending: %s. Use fleet decisions retry %s." % (cid, exc, cid))
+                continue
+            print("%s %s: %s" % (cid, res["status"], json.dumps(res["delivery"])))
+            for item in res["notes"]:
+                print("WARN " + item)
+    return 0
+
+
+def background(cid):
+    row = mesh.get_decision(cid) or decisions._goal_item(cid)
+    if not row:
+        raise ValueError("No call %s." % cid)
+    print("\n".join(table._block(table.call_entry(row), max(40, table.term_width()))))
+    recheck = getattr(mesh, "decision_recheck", None)
+    if recheck and row.get("status") == "open":
+        status = recheck(row)
+        if status["state"] == "stale":
+            detail = status.get("subjectDetail") or ", ".join(status["reasons"])
+            print("Out of date: " + detail)
+    for claim in row.get("claims") or []:
+        print("Evidence: " + claim["text"])
+        for source in [claim.get("source"), *(claim.get("refs") or [])]:
+            if source:
+                print("  " + source)
+    for key in ("source", "url"):
+        value = (row.get("watch") or {}).get(key)
+        if value:
+            print(value)
+    for item in (row.get("revisions") or [])[-1:]:
+        if item.get("why"):
+            print("Revision reason: " + item["why"])
+    return 0
+
+
+def later(cid, when, shown):
+    import fleet_table
+
+    if cid is None:
+        with queue_lock() as path:
+            current = require_view(mesh.decisions(), queue_state(path), shown)
+        if len(current) != 1:
+            raise ValueError("Which call should return later? Use later QN.")
+        cid = current[0][0]["id"]
+    row = mesh.get_decision(cid)
+    if not row:
+        raise ValueError("No call %s." % cid)
+    now = stale.utcnow()
+    if when in (None, "tomorrow"):
+        tomorrow = now.astimezone().date() + datetime.timedelta(days=1)
+        requested = datetime.datetime.combine(tomorrow, datetime.time(9)).astimezone()
+    else:
+        duration = stale.parse_duration(when)
+        if duration:
+            requested = now + duration
+        elif re.fullmatch(r"\d{1,2}:\d{2}", when):
+            hh, mm = map(int, when.split(":"))
+            try:
+                local_time = datetime.time(hh, mm)
+            except ValueError:
+                raise ValueError("Use a valid local time such as 09:30.") from None
+            today = now.astimezone().date()
+            requested = datetime.datetime.combine(today, local_time).astimezone()
+            if requested <= now:
+                requested = datetime.datetime.combine(today + datetime.timedelta(days=1), local_time).astimezone()
+        else:
+            try:
+                requested = fleet_table._clock(when)
+            except ValueError:
+                raise ValueError("Use tomorrow, a time such as 09:30, 30m, or a date and time with a timezone.") from None
+    if requested <= now:
+        raise ValueError("Give a return time in the future.")
+    deadline = stale.due_at(row)
+    if deadline is not None:
+        lead = min(datetime.timedelta(minutes=15), max(datetime.timedelta(seconds=15), (deadline - now) / 2))
+        requested = min(requested, deadline - lead)
+        if requested <= now:
+            raise ValueError("%s is too close to its deadline to defer." % cid)
+    if row.get("status") == mesh.TABLED:
+        fleet_table.reschedule_call(cid, requested)
+        rc = 0
+    else:
+        rc = fleet_table.main(["call", cid, "--until", requested.isoformat(), "--reason", "Deferred in DECIDE"])
+    if rc:
+        return rc
+    print("%s returns at %s." % (cid, requested.astimezone().isoformat(timespec="seconds")))
+    return show(receipt=True)
+
+
 def mode(value):
     decisions.human_only("change the DECIDE view")
     with queue_lock() as path:
@@ -345,56 +688,67 @@ def mode(value):
             state = state if isinstance(state, dict) else {}
             state["epoch"] = uuid.uuid4().hex
             mesh._atomic_write(path, json.dumps(state) + "\n")
-            mesh._atomic_write(config_path, json.dumps(config, indent=2) + "\n")
-    return main([])
+            mesh._atomic_write(decisions.state_path("decisions-ui.json"), json.dumps(config, indent=2) + "\n")
+    return show(receipt=True)
+
+
+def route_input(words, context, shown, send_card=None):
+    decisions.human_only("handle DECIDE input")
+    text = words.strip()
+    if context == "quiz":
+        print(json.dumps({"route": "quiz", "text": words}))
+        return 0
+    if re.match(r"send(?:\s|$)", text, re.I):
+        send = re.fullmatch(r"send\s+([1-9]\d*)", text, re.I)
+        if not send:
+            raise ValueError("Use send NUMBER for a displayed draft.")
+        if not send_card or send_card[0] != send[1]:
+            raise ValueError("Send %s needs its displayed draft preview." % send[1])
+        _, draft_id, version = send_card
+        if not draft_id or not version:
+            raise ValueError("The displayed draft preview needs an ID and version.")
+        print(json.dumps({"route": "send", "text": words, "number": int(send[1]),
+                          "id": draft_id, "version": version}))
+        return 0
+    match = re.fullmatch(r"Q?([1-9]\d*)\??", text, re.I)
+    if match:
+        return background("Q" + match[1])
+    try:
+        deferred = re.fullmatch(r"later(?:\s+Q?([1-9]\d*)(?=\s|$))?(?:\s+(?:until\s+)?(.+))?", text, re.I)
+        if deferred:
+            return later("Q" + deferred[1] if deferred[1] else None, deferred[2], shown)
+        explicit_pattern = r"Q?([1-9]\d*)\s*([a-z])"
+        explicit = re.fullmatch(r"(?:%s\s*)+" % explicit_pattern, text, re.I | re.ASCII)
+        if explicit:
+            targets = re.findall(explicit_pattern, text, re.I | re.ASCII)
+            return answer(None, shown, targets=[("Q" + cid, letter.lower()) for cid, letter in targets])
+        if re.fullmatch(r"[a-z]", text, re.I | re.ASCII):
+            return answer(text.lower(), shown)
+    except Changed as exc:
+        print(str(exc))
+        show(receipt=True)
+        return 4
+    print(json.dumps({"route": "decision", "text": words}))
+    return 0
 
 
 def main(args):
+    if args[:1] == ["input"]:
+        parser = argparse.ArgumentParser(prog="fleet decisions queue input")
+        parser.add_argument("--shown")
+        parser.add_argument("--send-card", nargs=3, metavar=("NUMBER", "ID", "VERSION"))
+        parser.add_argument("--context", choices=("calls", "quiz"), default="calls")
+        parser.add_argument("words")
+        options = parser.parse_args(args[1:])
+        return route_input(options.words, options.context, options.shown, options.send_card)
     if args[:1] == ["mode"]:
         parser = argparse.ArgumentParser(prog="fleet decisions queue mode")
         parser.add_argument("value", choices=("quiet", "classic"), nargs="?")
         return mode(parser.parse_args(args[1:]).value)
     parser = argparse.ArgumentParser(prog="fleet decisions queue")
     parser.add_argument("--width", type=int)
+    parser.add_argument("--receipt", action="store_true")
     options = parser.parse_args(args)
-    width = max(12, options.width or table.term_width())
-    height = max(6, min(18, shutil.get_terminal_size((width, 18)).lines))
-    warnings = set()
-    with queue_lock(warnings) as writable_path:
-        path = decisions.state_path(STATE_FILE)
-        if quiet_setting(warnings).get("quietQueue") is False:
-            print(CLASSIC)
-            return 0
-        bad_slots = "Invalid saved queue slots. Rebuilt from open calls."
-        if os.path.islink(path):
-            warnings.add(bad_slots)
-            state, writable_path = {}, None
-        else:
-            state = table.read_display_object(path, warnings, bad_slots)
-        saved = state.get("slots", [])
-        if not isinstance(saved, list) or any(cid is not None and not isinstance(cid, str) for cid in saved):
-            warnings.add(bad_slots)
-        saved = saved if isinstance(saved, list) else []
-        store = table.display_rows(warnings)
-        findings, desk_items = table.desk_findings(store, warnings)
-        hidden = {item["id"] for item in findings["ghost"]}
-        legacy_open = any(item["status"] == "open" for item in findings["unrowed"])
-        rows = {row["id"]: row for row in table.open_rows(store) if row["id"] not in hidden}
-        now = stale.utcnow()
-        cards = {cid: table.call_entry(row, now) for cid, row in rows.items()}
-        add_conflicts(cards, rows, desk_items)
-        ui_state = table.read_display_object(decisions.state_path("decisions-ui-state.json"), warnings,
-                                             "Could not read DECIDE UI state. Snoozes are unavailable.")
-        snoozed = ui_state.get("snoozed")
-        snoozed = snoozed if isinstance(snoozed, dict) else {}
-        eligible = {cid: card for cid, card in cards.items()
-                    if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
-        slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings))
-        if writable_path and slots != saved and (any(slots) or saved):
-            state["slots"] = slots
-            try:
-                mesh._atomic_write(writable_path, json.dumps(state) + "\n")
-            except OSError:
-                warnings.add("Could not save queue slots.")
-    print(render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now))
-    return 0
+    if options.receipt:
+        decisions.human_only("bind the DECIDE view")
+    return show(options.width, options.receipt)

@@ -139,8 +139,11 @@ class Base(unittest.TestCase):
         return json.loads(self.py("print(json.dumps(mesh.decisions()))"))
 
     def answer(self, cid, text, who=None):
-        who = who or self.py("print(mesh.desk_name())").strip()
-        self.py("mesh.t_decision_answer({'id': sys.argv[1], 'answer': sys.argv[2]})", cid, text, FLEET_NAME=who)
+        desk = self.py("print(mesh.desk_name())").strip()
+        who = who or desk
+        return json.loads(self.py("print(json.dumps(mesh.call_tool('decision_answer', "
+                                  "{'id': sys.argv[1], 'answer': sys.argv[2]})))", cid, text,
+                                  FLEET_NAME=who, FLEET_ROLE="decide" if who == desk else "inbox"))
 
     def handed(self):
         with open(self.src("handed.json")) as f:
@@ -302,7 +305,8 @@ class AskTest(Base):
 
     def test_an_answer_that_is_not_the_humans_writes_nothing(self):
         rows = self.ask()
-        self.answer(rows[0]["id"], "a", who="INBOX")
+        result = self.answer(rows[0]["id"], "a", who="INBOX")
+        self.assertTrue(result["isError"], result)
         self.ask()
         self.assertFalse(self.ran())
 

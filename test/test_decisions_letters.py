@@ -117,7 +117,7 @@ class TestRelayCarriesLetterAndText(Letters):
         self.assertEqual(mesh.answer_with_text(None, "b"), "b")
 
     def test_decision_answer_with_a_bare_letter_relays_its_text(self):
-        os.environ["FLEET_NAME"] = "DECISIONS"
+        os.environ.update(FLEET_NAME="DECISIONS", FLEET_ROLE="decide")
         r = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "b"})
         self.assertFalse(r["isError"], r)
         self.assertEqual(self.rows()["Q1"]["answer"], "b: cap at three with jitter")

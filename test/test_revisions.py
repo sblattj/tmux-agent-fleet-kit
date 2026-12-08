@@ -302,34 +302,31 @@ class Wired(unittest.TestCase):
         self.assertIn("can't revise", self.tool_text(res))
 
     # ---- decision_answer against an older rev
-    def test_answer_against_older_rev_warns(self):
+    def test_answer_against_older_rev_is_refused(self):
         self.tool("decision_revise", {"from": "lane-a", "id": "Q1", "question": Q_REWORD, "why": "jitter"})
-        os.environ["FLEET_NAME"] = "DECISIONS"
-        try:
-            res = self.tool("decision_answer", {"id": "Q1", "answer": "a: cap at 3", "rev": 1})
-        finally:
-            os.environ.pop("FLEET_NAME", None)
-        self.assertIn("answered rev 1, now rev 2", self.tool_text(res))
-        self.assertEqual(self.rows()[0]["answeredRev"], 1)
-        lg = self.log_lines()[-1]
-        self.assertEqual((lg["answeredRev"], lg["warning"]), (1, "answered rev 1, now rev 2"))
-        self.assertIn("[answer Q1] (answered rev 1, now rev 2) a: cap at 3", self.inbox("lane-a"))
+        res = self.desk_answer({"id": "Q1", "answer": "a: cap at 3", "rev": 1})
+        self.assertTrue(res["isError"], res)
+        self.assertIn("Review rev 2", self.tool_text(res))
+        self.assertEqual(self.rows()[0]["status"], "open")
+        self.assertEqual(self.log_lines(), [])
+        self.assertFalse(any(text.startswith("[answer Q1]") for text in self.inbox("lane-a")))
 
     def desk_answer(self, args):
-        """decision_answer as the desk: over MCP an answer needs the server's own roster lane name (issue #260)."""
-        os.environ["FLEET_NAME"] = "DECISIONS"
+        os.environ.update(FLEET_NAME="DECISIONS", FLEET_ROLE="decide")
         try:
             return self.tool("decision_answer", args)
         finally:
             os.environ.pop("FLEET_NAME", None)
+            os.environ.pop("FLEET_ROLE", None)
 
-    def test_answer_without_rev_is_current(self):
+    def test_answer_requires_shown_rev_on_revised_call(self):
         self.tool("decision_revise", {"from": "lane-a", "id": "Q1", "question": Q_REWORD, "why": "jitter"})
-        self.desk_answer({"id": "Q1", "answer": "a"})
+        self.assertTrue(self.desk_answer({"id": "Q1", "answer": "a"})["isError"])
+        self.assertFalse(self.desk_answer({"id": "Q1", "answer": "a", "rev": 2})["isError"])
         self.assertEqual(self.rows()[0]["answeredRev"], 2)
         self.assertNotIn("warning", self.log_lines()[-1])
-        self.assertNotIn("answeredRev", self.log_lines()[-1])
-        self.assertIn("[answer Q1] a: cap at 3", self.inbox("lane-a"))  # #59: a bare letter relays with its text
+        self.assertEqual(self.log_lines()[-1]["answeredRev"], 2)
+        self.assertIn("[answer Q1] a: cap at 3", self.inbox("lane-a"))
 
     def test_revise_after_answer_is_refused(self):
         self.desk_answer({"id": "Q1", "answer": "a"})
@@ -376,8 +373,7 @@ class Wired(unittest.TestCase):
 
     def test_desk_amend_logs_a_row_every_reader_parses(self):
         # issue #207: ROUTE reads only decisions-log.jsonl; an amend that stays in the goal file is invisible to it
-        self.run_ok([DESK, "answer", "Q1", "a", "lane-a"],
-                    env={"FLEET_DECISION_EXTRA": json.dumps({"by": "DECISIONS", "kind": "pick", "via": "ui"})})
+        self.run_ok([DESK, "answer", "Q1", "a", "lane-a"])
         self.assertEqual(len(self.log_lines()), 1)
         self.run_ok([DESK, "amend", "Q1", "and tag the release"])
         lines = self.log_lines()
@@ -387,7 +383,7 @@ class Wired(unittest.TestCase):
         self.assertIs(am["amend"], True)
         self.assertEqual(am["amended"], "and tag the release")
         self.assertEqual(am["verbatim"], "a | amended: and tag the release")
-        self.assertEqual((am["by"], am["kind"], am["via"]), ("DECISIONS", "pick", "ui"), "answer row fields carry over")
+        self.assertEqual((am["by"], am["kind"], am["via"]), ("DECISIONS", "pick", "desk"), "answer row fields carry over")
         self.assertNotIn("amend", lines[0])
         # readers that keep the last row per id see the whole amended answer, not the addendum alone
         self.assertEqual(self.dec.latest_log()["Q1"]["verbatim"], "a | amended: and tag the release")
@@ -412,13 +408,14 @@ class Wired(unittest.TestCase):
         lines = self.dec.Tui.render_card(None, c, False)
         self.assertIn("    rev 2, changed: question (why: jitter)", lines)
 
-    def test_pick_against_older_rev_warns(self):
+    def test_pick_against_older_rev_refuses(self):
         self.dec.revise("Q1", question=Q_REWORD, why="jitter", by="lane-a")
-        res = self.dec.pick("Q1", option="a", rev=1)
-        self.assertIn("answered rev 1, now rev 2", res["notes"])
-        self.assertTrue(any(t.startswith("[answer Q1] (answered rev 1, now rev 2) a: ") for t in self.inbox("lane-a")))
-        self.assertEqual(self.rows()[0]["answeredRev"], 1)
-        self.assertEqual(self.log_lines()[-1]["warning"], "answered rev 1, now rev 2")
+        with self.assertRaises(self.dec.PickChanged) as refused:
+            self.dec.pick("Q1", option="a", rev=1)
+        self.assertEqual(refused.exception.card["rev"], 2)
+        self.assertFalse(any(t.startswith("[answer Q1]") for t in self.inbox("lane-a")))
+        self.assertEqual(self.rows()[0]["status"], "open")
+        self.assertEqual(self.log_lines(), [])
 
     def test_pick_current_rev_has_no_warning(self):
         self.dec.revise("Q1", question=Q_REWORD, why="jitter", by="lane-a")

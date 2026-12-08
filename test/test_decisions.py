@@ -115,6 +115,8 @@ class Base(unittest.TestCase):
             "(a, rec) alone (downside: two small releases)", "bundle (downside: docs wait a week)"]})
         self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
         self.run_ok([DESK, "add", "Q2", "lane-a", Q2, "lane-a"])
+        # Q2 exercises the legacy desk-only relay list. Managed membership lives in the store.
+        mesh.update_decision("Q2", lambda row: row.pop("laneCall", None))
         self.run_ok([DESK, "relayto", "Q2", "add", "lane-c"])
         self.reset_stub_calls()
 
@@ -190,13 +192,17 @@ class TestCards(Base):
         self.assertEqual(q2["alsoAskedBy"], ["lane-c"])
         self.assertEqual(q2["askers"], ["lane-a", "lane-c"])
 
-    def test_duplicate_question_from_two_lanes_shows_once(self):
+    def test_same_question_with_other_options_keeps_independent_call_ids(self):
         mesh.call_tool("decision_open", {"from": "lane-c", "question": Q1.upper(), "options": ["retry once"]})
         st = self.state_json()
-        self.assertEqual([c["id"] for c in st["open"]], ["Q2", "Q1"])
-        q1 = [c for c in st["open"] if c["id"] == "Q1"][0]
-        self.assertEqual(q1["alsoAskedBy"], ["lane-c"])
-        self.assertEqual(q1["dupIds"], ["Q3"])
+        self.assertEqual({c["id"] for c in st["open"]}, {"Q1", "Q2", "Q3"})
+        q1 = next(c for c in st["open"] if c["id"] == "Q1")
+        self.assertEqual(q1["alsoAskedBy"], [])
+        self.assertEqual(q1["dupIds"], [])
+        self.run_ok([FLEET, "decisions", "pick", "Q3", "a"])
+        self.assertEqual(self.rows()["Q1"]["status"], "open")
+        self.assertEqual(self.answers_in("lane-c"), ["[answer Q3] a: retry once"])
+        self.assertEqual(self.answers_in("lane-b"), [])
 
 
 # ------------------------------------------------------------------ pick
@@ -245,7 +251,9 @@ class TestPick(Base):
 
     def test_own_answer_is_verbatim(self):
         text = "b, but only for the staging profile\nand tag it"
-        p = self.fleet("pick", "Q1", "--text", text)
+        cards = json.loads(self.fleet("state", "--json").stdout)["open"]
+        version = next(card["pickVersion"] for card in cards if card["id"] == "Q1")
+        p = self.fleet("pick", "Q1", "--version", version, "--text", text)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertEqual(self.log_lines()[-1]["verbatim"], text)
         self.assertEqual(self.log_lines()[-1]["kind"], "own")
@@ -420,7 +428,7 @@ class TestSameStateAsDesk(Base):
         self.assertIn("state removed", late.stdout)
 
     def snapshot(self):
-        rows = {k: {f: v for f, v in r.items() if f not in ("at", "answeredAt", "answerKind", "via")}
+        rows = {k: {f: v for f, v in r.items() if f not in ("at", "answeredAt", "answerKind", "via", "answerFrontend", "answerDelivery")}
                 for k, r in self.rows().items()}
         g = self.goalfile()
         ofh = [{f: v for f, v in i.items() if f not in ("at", "answeredAt")} for i in g["openCalls"]]
@@ -436,17 +444,15 @@ class TestSameStateAsDesk(Base):
         # path 1: the UI
         self.assertEqual(self.fleet("pick", "Q2", "a").returncode, 0)
         ui = self.snapshot()
-        # path 2: an independent copy, answered the desk-pane way (decision_answer + peer_send + desk.sh)
+        # path 2: an independent copy of a legacy desk-pane relay, recorded by desk.sh
         self.state = tempfile.mkdtemp(prefix="desk-state-", dir=self.tmp)
         self.goal = os.path.join(self.state, "desk.goal.json")
         self.env.update(FLEET_STATE=self.state, FLEET_DESK_GOAL=self.goal)
         os.environ.update(self.env)
         self.write_roster()
         self.fixture()
-        os.environ["FLEET_NAME"] = "DECISIONS"
-        mesh.call_tool("decision_answer", {"id": "Q2", "answer": verbatim})
-        mesh.call_tool("peer_send", {"to": "lane-c", "text": "[answer Q2] %s" % verbatim})
-        os.environ.pop("FLEET_NAME")
+        for lane in ("lane-a", "lane-c"):
+            mesh.deliver("DECISIONS", lane, "[answer Q2] %s" % verbatim)
         self.run_ok([DESK, "answer", "Q2", verbatim, "lane-a", "lane-c"])
         desk = self.snapshot()
         self.assertEqual(ui, desk)
@@ -645,6 +651,30 @@ class TestServer(Base):
         self.assertEqual(len(self.answers_in("lane-b")), 1)
         last = self.log_lines()[-1]
         self.assertEqual(last["via"], "ui")
+
+    def test_http_old_revision_returns_current_card_without_relay(self):
+        mesh.update_decision("Q1", lambda row: row.update(rev=2, options=["keep current settings"]))
+        st, body = self.s.req("POST", "/api/pick", {"id": "Q1", "option": "a", "rev": 1})
+        self.assertEqual(st, 409, body)
+        current = json.loads(body)["current"]
+        self.assertEqual((current["rev"], current["options"][0]["text"]), (2, "keep current settings"))
+        self.assertEqual(self.answers_in("lane-b"), [])
+
+    def test_http_refresh_rejects_same_revision_with_old_version(self):
+        _, body = self.s.req("GET", "/api/state")
+        displayed = next(card for card in json.loads(body)["open"] if card["id"] == "Q1")
+        mesh.update_decision("Q1", lambda row: row.update(refreshedAt=mesh.now()))
+        st, body = self.s.req("POST", "/api/pick", {"id": "Q1", "option": "a",
+                                                   "rev": displayed["rev"], "pickVersion": displayed["pickVersion"]})
+        self.assertEqual(st, 409, body)
+        current = json.loads(body)["current"]
+        self.assertEqual(current["rev"], displayed["rev"])
+        self.assertNotEqual(current["pickVersion"], displayed["pickVersion"])
+        self.assertEqual(self.answers_in("lane-b"), [])
+        st, body = self.s.req("POST", "/api/pick", {"id": "Q1", "option": "a",
+                                                   "rev": current["rev"], "pickVersion": current["pickVersion"]})
+        self.assertEqual(st, 200, body)
+        self.assertEqual(len(self.answers_in("lane-b")), 1)
 
     def test_page_shape(self):
         st, html = self.s.req("GET", "/?t=%s" % self.s.token, token=False)
@@ -898,12 +928,13 @@ class TestTaskGate(DeskBase):
         self.intake(TC1)
         os.environ["FLEET_NAME"] = "lane-a"
         try:
-            mesh.call_tool("decision_answer", {"id": "Q3", "answer": "a: yes: start a writing lane"})
+            result = mesh.call_tool("decision_answer", {"id": "Q3", "answer": "a: yes: start a writing lane"})
+            self.assertTrue(result["isError"], result)
         finally:
             os.environ.pop("FLEET_NAME")
         p = self.fleet("forward")
         self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertTrue(json.loads(p.stdout)[0]["unverified"])
+        self.assertEqual(json.loads(p.stdout), [])
         self.intake(TC2)  # intake sweeps answered task calls too
         self.assertEqual(self.task_lines(), [], "a yes not given by the desk never reaches ROUTE")
         self.assertNotIn("settledAt", self.meta()["Q3"])
@@ -912,12 +943,14 @@ class TestTaskGate(DeskBase):
                          "needs the decision_answer `by` patch (LANDER-NOTES-fd-decide-ui.md)")
     def test_desk_pane_answer_forwards_once_through_forward(self):
         self.intake(TC1 + "\n" + TC2)
-        os.environ["FLEET_NAME"] = "DECISIONS"
+        os.environ.update(FLEET_NAME="DECISIONS", FLEET_ROLE="decide")
         try:
-            mesh.call_tool("decision_answer", {"id": "Q3", "answer": "a: yes: start a writing lane"})
-            mesh.call_tool("decision_answer", {"id": "Q4", "answer": "yes, but only after the release"})
+            for did, answer in (("Q3", "a: yes: start a writing lane"), ("Q4", "yes, but only after the release")):
+                result = mesh.call_tool("decision_answer", {"id": did, "answer": answer})
+                self.assertFalse(result["isError"], result)
         finally:
             os.environ.pop("FLEET_NAME")
+            os.environ.pop("FLEET_ROLE")
         self.assertEqual(self.task_lines(), [], "decision_answer alone does not forward")
         self.run_ok([FLEET, "decisions", "forward"])
         self.run_ok([FLEET, "decisions", "forward"])
@@ -936,7 +969,7 @@ class TestTaskGate(DeskBase):
         p = self.intake(TC1, env={"FLEET_ROLE": "watch"})
         self.assertEqual(p.returncode, 4)
         self.assertEqual(self.task_lines(), [])
-        p = self.intake(TC1, env={"FLEET_ROLE": "decide"})
+        p = self.intake(TC1, env={"FLEET_ROLE": "decide", "FLEET_NAME": "DECISIONS"})
         self.assertEqual(p.returncode, 0, "control: DECIDE can")
 
     def test_prose_candidate_gets_why_and_form_and_a_well_formed_one_is_accepted_issue_193(self):

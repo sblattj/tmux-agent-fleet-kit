@@ -57,12 +57,7 @@ def _options(row):
     """(stem, [{letter, text, rec, downside}]): the stored options, else the ones written inline in the question."""
     import fleet_decisions
     import fleet_mesh
-    question = str(row.get("question") or "")
-    raw = row.get("options") or []
-    if not raw:
-        stem, inline = fleet_decisions.split_inline(question)
-        if inline:
-            question, raw = stem, inline
+    question, raw = fleet_decisions.question_options(row)
     opts = []
     for o in fleet_mesh.option_list({"options": list(raw)}):
         opts.append({"letter": o["letter"], "text": o["text"], "rec": bool(o.get("rec")),

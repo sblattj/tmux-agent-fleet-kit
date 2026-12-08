@@ -85,17 +85,21 @@ class UnlistedSender(unittest.TestCase):
         self.assertTrue(err, text)
         self.assertEqual(self.lines(self.dpath), [])
 
-    def test_answer_from_a_session_with_no_lane_name_is_refused(self):
+    def test_answer_requires_the_human_shell_or_the_decide_lane(self):
+        self.call("decision_open", {"question": QUESTION}, FLEET_NAME="lane-a")
         self.call("decision_open", {"question": QUESTION}, FLEET_NAME="lane-a")
         before = self.lines(self.dpath)
+        for env in ({"FLEET_NAME": "DECIDE"}, {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"}):
+            with self.subTest(env=env):
+                err, text = self.call("decision_answer", {"id": "Q1", "answer": "a"}, **env)
+                self.assertTrue(err, text)
+                self.assertEqual(self.lines(self.dpath), before)
         err, text = self.call("decision_answer", {"id": "Q1", "answer": "a"})
-        print("verdict decision_answer, no FLEET_NAME: isError=%s text=%r" % (err, text))
-        self.assertTrue(err, text)
-        self.assertEqual(self.lines(self.dpath), before)
-        err, text = self.call("decision_answer", {"id": "Q1", "answer": "a"}, FLEET_NAME="DECIDE")
-        print("verdict control decision_answer from DECIDE: isError=%s text=%r" % (err, text))
         self.assertFalse(err, text)
-        self.assertEqual(json.loads(self.lines(self.dpath)[0])["status"], "answered")
+        err, text = self.call("decision_answer", {"id": "Q2", "answer": "a"},
+                              FLEET_NAME="DECIDE", FLEET_ROLE="decide")
+        self.assertFalse(err, text)
+        self.assertEqual([json.loads(line)["status"] for line in self.lines(self.dpath)], ["answered", "answered"])
 
     def test_control_a_roster_lane_still_lands(self):
         err, text = self.call("decision_open", {"question": QUESTION}, FLEET_NAME="lane-a")

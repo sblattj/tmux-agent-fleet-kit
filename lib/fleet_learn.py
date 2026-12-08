@@ -171,10 +171,10 @@ class NotHuman(PermissionError):
 
 
 def human_only(verb):
-    """Seen-marking, the quiz and review() are the human's (Q695). Any FLEET_ROLE is refused."""
-    role = os.environ.get("FLEET_ROLE") or ""
-    if role:
-        raise NotHuman("role %s can't %s: only the human takes LEARN quizzes and lessons" % (role, verb))
+    """Reserve seen-marking, quizzes and review() for the operator shell (Q695)."""
+    if not mesh.human_caller():
+        caller = os.environ.get("FLEET_ROLE") or os.environ.get("FLEET_NAME") or "side run"
+        raise NotHuman("role %s can't %s: only the human takes LEARN quizzes and lessons" % (caller, verb))
 
 
 TURN_MAX_AGE = datetime.timedelta(hours=2)  # FLEET_LEARN_TURN_MAX_AGE (seconds) overrides

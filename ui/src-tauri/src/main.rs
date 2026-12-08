@@ -150,8 +150,7 @@ fn script(name: &str) -> PathBuf {
     }
 }
 
-/// `python3 lib/<name> <args>`, with a PATH a GUI app can find python3 and tmux on. FLEET_ROLE is dropped:
-/// the app is the human, and the hub and every `fleet app` verb refuse any FLEET_ROLE.
+/// Keep the caller environment so the kit command applies the same guard as the CLI.
 fn kit_cmd(name: &str, args: &[&str]) -> Result<Command, String> {
     let root = kit_root()?;
     let path = match std::env::var("PATH") {
@@ -159,7 +158,7 @@ fn kit_cmd(name: &str, args: &[&str]) -> Result<Command, String> {
         _ => PATH.to_string(),
     };
     let mut c = Command::new("python3");
-    c.arg(root.join("lib").join(name)).args(args).env("PATH", path).env_remove("FLEET_ROLE");
+    c.arg(root.join("lib").join(name)).args(args).env("PATH", path);
     Ok(c)
 }
 

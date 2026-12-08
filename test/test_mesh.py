@@ -89,7 +89,7 @@ class MeshBase(unittest.TestCase):
         threading.Thread(target=self.srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.env = {"FLEET_STATE": self.state, "FLEET_CODEX_BIN": self.codex,
                     "FLEET_TMUX_SOCKET": "testsock", "FLEET_NAME": "alpha",
-                    "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
+                    "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR", "FLEET_ROLE": "",
                     # has_mesh reads CLI configs: point every one at the temp dir, never the real home
                     "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
                     "CODEX_HOME": os.path.join(self.tmp, "codex"), "KIRO_HOME": os.path.join(self.tmp, "kiro"),
@@ -589,6 +589,7 @@ class TestReopen(MeshBase):
         self.assertTrue(self.inbox_lines("cx")[-1]["text"].startswith("[refreshed Q1 by "))
         self.assertEqual(mesh.load_roster()["cx"]["status"], "parked")
         # control: a real answer to the same parked asker still reopens it
+        os.environ["FLEET_ROLE"] = "decide"
         a = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "a"})
         self.assertFalse(a["isError"], a)
         self.assertEqual(calls(self.fleet), [["reopen", "cx", "--for-message"]])
@@ -836,7 +837,7 @@ class TestDecisions(MeshBase):
         self.assertEqual(rows[0]["options"], [{"letter": "a", "text": "yes", "rec": False},
                                               {"letter": "b", "text": "no", "rec": False}])  # #59
 
-        os.environ["FLEET_NAME"] = "DECISIONS"
+        os.environ.update(FLEET_NAME="DECISIONS", FLEET_ROLE="decide")
         a = mesh.call_tool("decision_answer", {"id": "Q1", "answer": "yes"})
         self.assertFalse(a["isError"], a)
         self.assertEqual(self.inbox_lines("cx")[-1]["text"], "[answer Q1] yes")
@@ -874,13 +875,13 @@ class TestDecisions(MeshBase):
         self.assertTrue(r["isError"], "a non-object watch is refused")
 
     def test_answer_to_orchestrator_asker_delivers_once(self):
-        self.enlist("alpha")  # the answering desk lane (FLEET_NAME) is on the roster (issue #260)
+        os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
         mesh.call_tool("decision_open", {"question": "q?", "from": "ORCHESTRATOR"})
         mesh.call_tool("decision_answer", {"id": "Q1", "answer": "ok"})
         self.assertEqual(len(self.inbox_lines("ORCHESTRATOR")), 1)
 
     def test_answer_appends_decisions_log(self):
-        self.enlist("alpha")  # the answering desk lane (FLEET_NAME) is on the roster (issue #260)
+        os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
         mesh.call_tool("decision_open", {"question": "q?", "from": "cx"})
         mesh.call_tool("decision_open", {"question": "r?", "from": "oc"})
         mesh.call_tool("decision_answer", {"id": "Q2", "answer": "exactly this, verbatim"})
@@ -891,7 +892,8 @@ class TestDecisions(MeshBase):
         self.assertEqual(rows[0]["asker"], "oc")
         self.assertEqual(rows[0]["verbatim"], "exactly this, verbatim")
         self.assertEqual(rows[0]["relayedTo"], ["oc"])
-        self.assertEqual(sorted(rows[0]), ["asker", "at", "by", "id", "relayedTo", "verbatim"])
+        self.assertEqual(rows[0]["by"], mesh.desk_name())
+        self.assertEqual(rows[0]["deliveryId"], mesh.get_decision("Q2")["answerDelivery"]["key"])
         self.assertTrue(rows[0]["at"])
         # control: nobody but the asker was messaged, and the orchestrator inbox is absent
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "ORCHESTRATOR.jsonl")))
@@ -937,7 +939,7 @@ class TestRetiredDeskNames(MeshBase):
         self.assertFalse(os.path.exists(self.path("ORCHESTRATOR")))
 
     def test_answer_to_old_orchestrator_asker_reaches_route(self):
-        self.enlist("alpha")  # the answering desk lane (FLEET_NAME) is on the roster (issue #260)
+        os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
         mesh.call_tool("decision_open", {"question": "q?", "from": "ORCHESTRATOR"})
         mesh.call_tool("decision_answer", {"id": "Q1", "answer": "ok"})
         self.assertEqual(len(self.inbox_lines("ROUTE")), 1)

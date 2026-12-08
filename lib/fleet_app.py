@@ -15,7 +15,7 @@ Every desk is a tab of the one `fleet ui serve` hub (lib/fleet_ui.py, Q700): one
   fleet app build                  build the unsigned local Fleet UI app: the same steps as `fleet ui build`
   fleet app open                   open the built app (in the background); fails when it is not built
 
-Every verb is the human's: any FLEET_ROLE is refused (the URLs carry the page tokens). Python 3.9+ stdlib only.
+The app commands are for the operator shell. The desk URLs carry the hub token. Python 3.9+ stdlib only.
 """
 import argparse
 import datetime
@@ -81,9 +81,9 @@ class NotHuman(PermissionError):
 
 
 def human_only(verb):
-    role = os.environ.get("FLEET_ROLE") or ""
-    if role:
-        raise NotHuman("role %s can't %s: the Fleet UI app and its URLs are the human's" % (role, verb))
+    if not mesh.human_caller():
+        caller = os.environ.get("FLEET_ROLE") or os.environ.get("FLEET_NAME") or "side run"
+        raise NotHuman("role %s can't %s: the Fleet UI app and its URLs are the human's" % (caller, verb))
 
 
 def _now():
@@ -162,11 +162,9 @@ def serve(wait=START_WAIT):
     for s, spec in SERVERS.items():
         if alive(read_url(s)):
             continue
-        log = open(_state("app-%s.log" % s), "a")
-        env = dict(os.environ)
-        env.pop("FLEET_ROLE", None)
-        subprocess.Popen([fleet] + spec["argv"] + ["--port", str(configured_port(s))], stdin=subprocess.DEVNULL, stdout=log, stderr=log, env=env,
-                         start_new_session=True, close_fds=True)
+        with open(_state("app-%s.log" % s), "a") as log:
+            subprocess.Popen([fleet] + spec["argv"] + ["--port", str(configured_port(s))],
+                             stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True, close_fds=True)
         started.append(s)
     deadline = time.time() + wait
     while started and time.time() < deadline:
@@ -303,13 +301,14 @@ def build():
 
 
 def open_app():
+    human_only("open the Fleet UI app")
     p = app_path()
     if not p:
         raise RuntimeError("the Fleet UI app is not built yet: fleet app build (or fleet ui build)")
     opener = os.environ.get("FLEET_OPEN_CMD") or ("open -g" if sys.platform == "darwin" else "")
     argv = (shlex.split(opener) + [p]) if (p.endswith(".app") and opener) else [p]
-    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
+    subprocess.Popen(argv, env=fleet_ui.native_app_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
     print("OK opened %s" % p)
     return 0
 
@@ -356,7 +355,6 @@ def main(argv=None):
             human_only("build the Fleet UI app")
             return build()
         elif a.verb == "open":
-            human_only("open the Fleet UI app")
             return open_app()
     except PermissionError as e:
         sys.stderr.write("FAIL %s\n" % e)

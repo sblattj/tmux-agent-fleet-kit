@@ -1,15 +1,23 @@
 """Use the production fleet CLI with isolated desk, decisions, and worker-goal state."""
 
+from contextlib import redirect_stderr, redirect_stdout
 import datetime
 import fcntl
+import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
-from test.test_decisions import Base, FLEET, ROOT, scrubbed_env
+from test.test_decisions import Base, FLEET, GOAL, ROOT, scrubbed_env
+
+sys.path.insert(0, str(Path(ROOT, "lib")))
+import fleet_decide_queue as queue
+import fleet_decisions as decisions
 
 
 class TestDecideQueue(Base):
@@ -32,9 +40,9 @@ class TestDecideQueue(Base):
     def store_rows(self):
         self.store.write_text("".join(json.dumps(row) + "\n" for row in self.rows_to_write))
 
-    def queue(self, width=80):
+    def queue(self, width=80, env=None):
         return self.run_ok([FLEET, "decisions", "queue", "--width", str(width)],
-                           env={"FLEET_ROLE": "decide"}).stdout
+                           env={"FLEET_ROLE": "decide", **(env or {})}).stdout
 
     def ids(self, out):
         return re.findall(r"^(Q\d+)(?:\s|$)", out, re.M)
@@ -445,17 +453,34 @@ class TestDecideQueue(Base):
         self.assertEqual([call["id"] for call in full["calls"]], ["Q10", "Q20"])
         self.assertTrue(any("Ignored malformed fields in decision row Q10" in warning for warning in full["warnings"]))
 
+    def require_depth_limit(self, nested):
+        probe = self.sh(["python3", "-c", "import json, sys; json.loads(sys.stdin.read())"], stdin=nested)
+        if probe.returncode == 0:
+            self.skipTest("The fleet CLI's JSON parser accepts deeply nested arrays")
+        self.assertIn("RecursionError", probe.stderr)
+
+    def test_over_nested_config_warns_and_keeps_calls(self):
+        self.opened("Q10")
+        self.store_rows()
+        nested = '{"nested":' + "[" * 2500 + "0" + "]" * 2500 + "}"
+        self.require_depth_limit(nested)
+        Path(self.state, "decisions-ui.json").write_text(nested)
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10"])
+        self.assertIn("Invalid quietQueue settings. Using the quiet view.", out)
+        refused = self.fleet("queue", "mode", "classic")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Could not read", refused.stderr + refused.stdout)
+        answer = self.operator_input("Q10a", self.receipt())
+        self.assertEqual(answer.returncode, 0, answer.stderr + answer.stdout)
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+
     def test_over_nested_goals_warn_and_keep_calls(self):
         self.opened("Q10")
         self.store_rows()
         worker = Path(self.state, "worker-depth.json")
         nested = '{"nested":' + "[" * 2500 + "0" + "]" * 2500 + "}"
-        try:
-            json.loads(nested)
-        except RecursionError:
-            pass
-        else:
-            self.skipTest("This JSON parser accepts deeply nested arrays")
+        self.require_depth_limit(nested)
         for path in (worker, Path(self.goal)):
             path.write_text(nested)
         self.roster["lane-a"]["goalFile"] = str(worker)
@@ -631,6 +656,692 @@ class TestDecideQueue(Base):
             {"id": "Q10", "status": "open", "question": "Legacy question"}]}))
         self.assertIn("fleet decisions desk open", self.queue())
         self.assertIn("Q10", self.run_ok([FLEET, "decisions", "desk", "open"]).stdout)
+
+
+    def receipt(self, env=None):
+        out = self.run_ok([FLEET, "decisions", "queue", "--receipt"], env=env).stdout
+        return re.search(r"^View receipt: ([a-f0-9]+)$", out, re.M)[1]
+
+    def subject_env(self, head="a" * 40):
+        gh = Path(self.bin, "gh-unchanged")
+        gh.write_text("#!/usr/bin/env python3\nimport json\n"
+                      f"print(json.dumps(dict(headRefOid={head!r}, state='OPEN', reviewDecision='')))\n")
+        gh.chmod(0o755)
+        return {"FLEET_GH_BIN": str(gh)}
+
+    def operator_input(self, words, shown=None, context=None, env=None, send_card=None):
+        args = ["queue", "input"]
+        if shown:
+            args += ["--shown", shown]
+        if context:
+            args += ["--context", context]
+        if send_card:
+            args += ["--send-card", *send_card]
+        return self.fleet(*args, "--", words, env={"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide", **(env or {})})
+
+    def open_through_mcp(self, question, lane="lane-a", **args):
+        result = self.mcp("decision_open", question=question, **{"from": lane}, **args)
+        message = result["content"][0]["text"]
+        self.assertFalse(result.get("isError"), message)
+        return re.search(r"opened (Q[0-9]+)", message)[1]
+
+    def test_inline_options_from_queue_receipt_match_the_delivered_answer(self):
+        cid = self.open_through_mcp("Which tool? (a, rec) Brush (b) Roller")
+        self.assertIn("b: Roller", self.queue())
+        answer = self.operator_input("b", self.receipt())
+        self.assertEqual(answer.returncode, 0, answer.stderr + answer.stdout)
+        self.assertEqual([(line["id"], line["verbatim"]) for line in self.log_lines()], [(cid, "b: Roller")])
+        self.assertIn("b: Roller", self.answers_in("lane-a")[0])
+
+    def test_inline_options_from_ll_match_the_explicit_pick(self):
+        cid = self.open_through_mcp("Which tool? (a, rec) Brush (b) Roller")
+        card = json.loads(self.fleet("ll", "--json").stdout)["calls"][0]
+        self.assertEqual(card["id"], cid)
+        self.assertEqual(card["options"][1]["text"], "Roller")
+        answer = self.fleet("pick", cid, "--version", card["pickVersion"], "b")
+        self.assertEqual(answer.returncode, 0, answer.stderr + answer.stdout)
+        self.assertIn("b: Roller", self.answers_in("lane-a")[0])
+
+    def test_same_question_keeps_each_lanes_option_order(self):
+        first = self.open_through_mcp("Which tool?", options=["Brush", "Roller"])
+        second = self.open_through_mcp("Which tool?", lane="lane-b", options=["Roller", "Brush"])
+        full = json.loads(self.fleet("ll", "--json").stdout)["calls"]
+        shown = {card["id"]: card["options"][0]["text"] for card in full}
+        self.assertEqual(shown, {first: "Brush", second: "Roller"})
+        receipt = self.receipt()
+        answer = self.operator_input("a", receipt)
+        self.assertEqual(answer.returncode, 0, answer.stderr + answer.stdout)
+        for lane, cid in (("lane-a", first), ("lane-b", second)):
+            messages = self.answers_in(lane)
+            self.assertEqual(len(messages), 1)
+            self.assertIn("[answer %s] a: %s" % (cid, shown[cid]), messages[0])
+
+    def test_batch_binds_exact_ids_and_delivers_each_option_once(self):
+        self.opened("Q10", question="Proceed?", rev=2, options=["Merge the send feature"],
+                    askers=["lane-a", "lane-c"])
+        self.opened("Q20", question="Proceed?", rev=3, options=["Release the prepared package"], **{"from": "lane-b"})
+        self.opened("Q30", options=["Delete the example record"])
+        self.store_rows()
+        shown = self.receipt()
+        self.assertEqual(self.receipt(), shown)
+        out = self.operator_input("a", shown)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        rows = [json.loads(line) for line in self.store.read_text().splitlines()]
+        self.assertEqual([(r["id"], r["status"], r.get("answeredRev"), r.get("answer")) for r in rows],
+                         [("Q10", "answered", 2, "a: Merge the send feature"),
+                          ("Q20", "answered", 3, "a: Release the prepared package"), ("Q30", "open", None, None)])
+        self.assertEqual([(r["id"], r["answeredRev"]) for r in self.log_lines()], [("Q10", 2), ("Q20", 3)])
+        self.assertIn("[answer Q10]", self.inbox("lane-c")[0]["text"])
+        self.assertIn("[answer Q20]", self.inbox("lane-b")[0]["text"])
+        self.assertEqual(self.operator_input("a", shown).returncode, 4)
+        self.assertEqual(len(self.log_lines()), 2)
+
+    def test_changed_card_refuses_both_and_displays_its_new_revision(self):
+        self.opened("Q10", options=["Delete the old example"])
+        second = self.opened("Q20", options=["Grant authority for the pull request"])
+        self.store_rows()
+        shown = self.receipt()
+        second.update(rev=2, question="Grant authority for the revised pull request?")
+        self.store_rows()
+        before = self.store.read_bytes()
+        out = self.operator_input("a", shown)
+        self.assertEqual(out.returncode, 4, out.stderr)
+        self.assertIn("Q20  rev 2", out.stdout)
+        self.assertEqual(self.store.read_bytes(), before)
+        self.assertEqual(self.log_lines(), [])
+        self.assertEqual(self.operator_input("a", self.receipt()).returncode, 0)
+
+    def test_pinned_standing_grant_keeps_current_cli_pick_provenance(self):
+        head = "a" * 40
+        self.opened("Q10", question="Authorize standing PR actions for example/widget#1 until stopped or closed?",
+                    subject={"ref": "example/widget#1", "headSha": head, "state": "OPEN"},
+                    options=[{"letter": "a", "text": "Yes, grant standing PR actions", "irreversible": True}])
+        self.opened("Q20", options=["Release the prepared package"])
+        self.store_rows()
+        env = self.subject_env(head)
+        out = self.operator_input("a", self.receipt(env), env=env)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        grant = self.log_lines()[0]
+        self.assertEqual((grant["via"], grant["frontend"], grant["kind"], grant["answeredRev"]),
+                         ("quiet-queue", "cli", "pick", 1))
+        self.assertIn("re-checked: unchanged", grant["subjectCheck"])
+        self.assertNotIn("warning", grant)
+
+    def test_revision_during_subject_read_refuses_at_commit(self):
+        head = "a" * 40
+        self.opened("Q10", subject={"ref": "example/widget#1", "headSha": head, "state": "OPEN"},
+                    options=["Merge the prepared change"])
+        self.opened("Q20", options=["Release the prepared package"])
+        self.store_rows()
+        shown = self.receipt(self.subject_env(head))
+        gh = Path(self.bin, "gh-gate")
+        gh.write_text("#!/usr/bin/env python3\n"
+                      "import json, subprocess\n"
+                      "from pathlib import Path\n"
+                      "marker = Path(__file__).with_suffix('.revised')\n"
+                      "if not marker.exists():\n"
+                      f"    subprocess.run([{FLEET!r}, 'decisions', 'revise', 'Q20', '--options-json', "
+                      "'[\"Release the prepared package\", \"Hold\"]', '--why', 'Updated context'], "
+                      "check=True, capture_output=True)\n"
+                      "    marker.touch()\n"
+                      f"print(json.dumps(dict(headRefOid={head!r}, state='OPEN', reviewDecision='')))\n")
+        gh.chmod(0o755)
+        out = self.operator_input("a", shown, env={"FLEET_GH_BIN": str(gh)})
+        self.assertEqual(out.returncode, 4, out.stderr)
+        self.assertIn("shown calls changed", out.stdout)
+        self.assertIn("Q20  rev 2", out.stdout)
+        self.assertEqual(self.log_lines(), [])
+        self.assertTrue(all(json.loads(line)["status"] == "open" for line in self.store.read_text().splitlines()))
+
+    def test_clarification_background_and_reserved_routes_do_not_answer(self):
+        self.opened("Q10", options=["Hold"], claims=[
+            {"id": "c1", "text": "The example is reproducible", "source": "https://example.invalid/evidence"}])
+        second = self.opened("Q20", options=[{"letter": "b", "text": "Retry"}])
+        self.store_rows()
+        shown = self.receipt()
+        ambiguous = self.operator_input("a", shown)
+        self.assertNotEqual(ambiguous.returncode, 0)
+        self.assertIn("Which call did you mean?", ambiguous.stderr)
+        for query in ("10", "10?"):
+            background = self.operator_input(query)
+            self.assertEqual(background.returncode, 0, background.stderr)
+            self.assertIn("The example is reproducible", background.stdout)
+            self.assertIn("https://example.invalid/evidence", background.stdout)
+        for words in ("a", "send 42"):
+            out = self.operator_input(words, shown, context="quiz")
+            self.assertEqual(json.loads(out.stdout), {"route": "quiz", "text": words})
+        for preview in (None, ("41", "draft-a", "shown-version")):
+            self.assertIn("needs its displayed draft preview",
+                          self.operator_input("send 42", shown, send_card=preview).stderr)
+        send = self.operator_input("send  42", shown, send_card=("42", "draft-a", "shown-version"))
+        self.assertEqual(json.loads(send.stdout), {"route": "send", "text": "send  42", "number": 42,
+                                                  "id": "draft-a", "version": "shown-version"})
+        second.update(question="Send the staged message?", options=["Approve"])
+        self.store_rows()
+        shown = self.receipt()
+        guarded = self.operator_input("a", shown)
+        self.assertIn("explicit send path", guarded.stderr)
+        self.assertEqual(self.log_lines(), [])
+        self.assertEqual(self.inbox("lane-a"), [])
+
+    def test_later_clamps_to_deadline_and_existing_table_watcher_returns_it(self):
+        first = self.opened("Q10", ttl="40m")
+        self.opened("Q20")
+        self.store_rows()
+        shown = self.receipt()
+        ambiguous = self.operator_input("later", shown)
+        self.assertIn("Which call", ambiguous.stderr)
+        postponed = self.operator_input("later Q10 until 2h", shown)
+        self.assertEqual(postponed.returncode, 0, postponed.stderr)
+        self.assertEqual(self.ids(self.queue()), ["Q20"])
+        rows = [json.loads(line) for line in self.store.read_text().splitlines()]
+        self.assertEqual(rows[0]["status"], "tabled")
+        due = datetime.datetime.fromisoformat(rows[0]["table"]["trigger"]["ref"])
+        self.assertLess(due, datetime.datetime.fromisoformat(first["at"].replace("Z", "+00:00")) + datetime.timedelta(minutes=40))
+        # The fake tmux does not run a watcher. Simulate elapsed time in the persisted trigger,
+        # then use the production one-sweep entry point against the same state.
+        rows[0]["table"]["trigger"]["ref"] = self.at.isoformat()
+        self.rows_to_write = rows
+        self.store_rows()
+        self.run_ok([FLEET, "account-dialog", "run", "--once"])
+        self.assertEqual(set(self.ids(self.queue())), {"Q10", "Q20"})
+        self.assertEqual(self.log_lines(), [])
+
+    def test_shared_guard_for_all_gated_verbs(self):
+        # Leave dispatch and the real permission check running. Stop at the first
+        # operation after each check so successful controls cannot mutate state.
+        verbs = (
+            (["serve"], decisions, "load_config"),
+            (["tui", "--plain"], decisions, "tui_plain"),
+            (["pick", "Q10", "a"], decisions, "pick"),
+            (["learn", "Q10"], decisions, "learn_this"),
+            (["intake", "FYI example"], decisions, "intake"),
+            (["forward"], decisions, "forward_answered"),
+            (["retry", "Q10"], decisions, "retry"),
+            (["snooze", "Q10"], decisions, "snooze"),
+            (["refresh"], decisions, "refresh_all"),
+            (["refresh", "choose", "Q10", "A"], decisions, "refresh_choose"),
+            (["refresh", "confirm", "Q10"], decisions, "refresh_confirm"),
+            (["queue", "--receipt"], queue, "show"),
+            (["queue", "mode"], queue, "queue_lock"),
+            (["queue", "input", "--", "a"], queue, "answer"),
+        )
+        actors = (("", "", True), ("lane-a", "", False), ("DECIDE", "", False),
+                  ("lane-a", "worker", False), ("lane-a", "decide", False), ("DECIDE", "decide", True))
+        for argv, module, operation in verbs:
+            for name, role, allowed in actors:
+                with self.subTest(verb=argv, name=name, role=role):
+                    stderr = io.StringIO()
+                    with patch.dict(os.environ, FLEET_NAME=name, FLEET_ROLE=role, FLEET_DECIDE="DECIDE"), \
+                            patch.object(module, operation, side_effect=ValueError("reached operation")) as invoked, \
+                            redirect_stderr(stderr), redirect_stdout(io.StringIO()):
+                        rc = decisions.main(["decisions", *argv])
+                    self.assertEqual(invoked.call_count, int(allowed))
+                    self.assertEqual(rc, 1 if allowed else 4)
+                    self.assertIn("reached operation" if allowed else "only the human (or DECIDE)", stderr.getvalue())
+
+    def test_explicit_pick_relays_to_asker_joined_before_mark(self):
+        self.opened("Q10", options=["Keep the local setting"])
+        self.store_rows()
+        mark = decisions.mark_checked_pick
+
+        def join_before_mark(card, *args, **kwargs):
+            decisions.mesh.update_decision(card["id"], lambda row: row.update(askers=["lane-a", "lane-c"]))
+            return mark(card, *args, **kwargs)
+
+        with patch.object(decisions, "mark_checked_pick", side_effect=join_before_mark):
+            decisions.pick("Q10", option="a")
+        self.assertEqual(self.answers_in("lane-a"), ["[answer Q10] a: Keep the local setting"])
+        self.assertEqual(self.answers_in("lane-c"), ["[answer Q10] a: Keep the local setting"])
+
+    def test_queue_lists_each_asker_and_distinguishes_pinned_subjects(self):
+        self.opened("Q10", question="Proceed?", askers=["lane-a", "lane-b", "lane-c"],
+                    subject={"ref": "example/widget#1"})
+        self.opened("Q20", question="Proceed?", subject={"ref": "example/widget#2"})
+        self.store_rows()
+        out = self.queue(env=self.subject_env())
+        self.assertEqual(self.ids(out), ["Q10", "Q20"])
+        self.assertIn("Asked by lane-a, lane-b, lane-c", out)
+        cards, _ = decisions.open_cards()
+        self.assertEqual({card["subject"]["ref"] for card in cards}, {"example/widget#1", "example/widget#2"})
+
+    def test_fact_change_hides_quiet_card_and_marks_the_full_card(self):
+        self.opened("Q10", claims=[{"id": "c1", "text": "Review the pinned facts.",
+                                    "refs": ["example/widget#1"]}])
+        self.opened("Q20")
+        self.store_rows()
+        ledger = Path(decisions._stale_paths()["stale"])
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(json.dumps({"id": "Q10", "at": decisions.mesh.now(), "claim": "c1",
+                                      "ref": "example/widget#1", "type": "pr-updated"}) + "\n")
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q20"])
+        self.assertIn("1 more open (1 stale)", out)
+        card = decisions.find_open("Q10")
+        self.assertTrue(card["factsChanged"])
+        self.assertIn("This call is out of date", "\n".join(decisions.Tui.render_card(None, card, True)))
+        with self.assertRaisesRegex(ValueError, "changed facts"):
+            decisions.pick("Q10", option="b", version=card["pickVersion"])
+        self.assertEqual(self.log_lines(), [])
+
+    def test_clarified_letter_only_answers_the_selected_call(self):
+        self.opened("Q10", options=["Hold"])
+        self.opened("Q20", options=[{"letter": "b", "text": "Retry"}])
+        self.store_rows()
+        shown = self.receipt()
+        self.assertIn("Which call did you mean?", self.operator_input("a", shown).stderr)
+        selected = self.operator_input("Q10a", shown)
+        self.assertEqual(selected.returncode, 0, selected.stderr)
+        self.assertEqual([(line["id"], line["verbatim"]) for line in self.log_lines()], [("Q10", "a: Hold")])
+        self.assertEqual(decisions.mesh.get_decision("Q20")["status"], "open")
+
+    def test_overtaken_delivers_to_members_from_committed_row(self):
+        self.opened("Q10")
+        self.store_rows()
+        update = decisions.mesh.update_decision
+
+        def join_before_close(cid, fn):
+            update(cid, lambda row: row.update(askers=["lane-a", "lane-c"]))
+            return update(cid, fn)
+
+        with patch.object(decisions.mesh, "update_decision", side_effect=join_before_close):
+            decisions.overtaken("Q10", "The change already landed elsewhere")
+        self.assertTrue(any("overtaken Q10" in item["text"] for item in self.inbox("lane-c")))
+        self.assertEqual(self.log_lines(), [])
+
+    def test_revision_notifies_original_and_joined_askers_of_current_calls(self):
+        self.opened("Q10", askers=["lane-a", "lane-c"])
+        self.store_rows()
+        decisions.revise("Q10", options=["Keep current settings"], why="New example", by=decisions.mesh.desk_name())
+        self.assertTrue(any("revised Q10 rev 2" in item["text"] for item in self.inbox("lane-a")))
+        split = next((row for row in decisions.mesh.decisions() if row.get("splitFrom") == "Q10"), None)
+        notice = "split from Q10" if split else "revised Q10 rev 2"
+        self.assertTrue(any(notice in item["text"] for item in self.inbox("lane-c")))
+        if split:
+            self.assertEqual(decisions.decision_askers(split), ["lane-c"])
+            self.assertEqual(split["question"], "Choose for Q10")
+
+    def test_live_recheck_only_checks_calls_about_to_be_shown(self):
+        first = self.opened("Q10", subject={"ref": "example/widget#1"})
+        self.opened("Q20", subject={"ref": "example/widget#2"})
+        self.opened("Q30", subject={"ref": "example/widget#3"})
+        self.store_rows()
+
+        def recheck(row):
+            if row["id"] == "Q10" and row.get("rev", 1) == 1:
+                return {"state": "stale", "reasons": ["facts-changed"]}
+            return {"state": "fresh", "reasons": []}
+
+        def shown():
+            output = io.StringIO()
+            with redirect_stdout(output):
+                queue.show(width=80, receipt=True)
+            return output.getvalue()
+
+        with patch.object(queue.mesh, "decision_recheck", side_effect=recheck, create=True) as check:
+            out = shown()
+            self.assertEqual(re.findall(r"^(Q\d+)  rev ", out, re.M), ["Q20"])
+            self.assertIn("Q10 is out of date", out)
+            self.assertEqual([call.args[0]["id"] for call in check.call_args_list], ["Q10", "Q20"])
+            receipt = re.search(r"^View receipt: ([a-f0-9]+)$", out, re.M)[1]
+            self.assertEqual([row["id"] for row, _ in queue.choices_for(receipt, "a")], ["Q20"])
+            self.assertEqual(set(self.ids(shown())), {"Q20", "Q30"})
+            first["rev"] = 2
+            self.rows_to_write[-1]["status"] = "answered"
+            self.store_rows()
+            self.assertEqual(set(self.ids(shown())), {"Q10", "Q20"})
+
+    def test_unavailable_pin_can_return_without_a_revision(self):
+        self.opened("Q10", subject={"ref": "example/widget#1"})
+        self.store_rows()
+        results = [{"state": "stale", "subjectCheck": "unavailable", "reasons": ["subject-unavailable"]},
+                   {"state": "fresh", "subjectCheck": "unchanged", "reasons": []}]
+        with patch.object(queue.mesh, "decision_recheck", side_effect=results, create=True):
+            first, second = io.StringIO(), io.StringIO()
+            with redirect_stdout(first):
+                queue.show(width=80, receipt=True)
+            with redirect_stdout(second):
+                queue.show(width=80, receipt=True)
+        self.assertIn("could not be rechecked", first.getvalue())
+        self.assertNotIn("View receipt", first.getvalue())
+        self.assertIn("Q10  rev 1", second.getvalue())
+        self.assertIn("View receipt", second.getvalue())
+
+    def test_legacy_retry_delivers_to_missing_asker_without_repeating_a_written_answer(self):
+        self.opened("Q10", options=["Keep current settings"])
+        self.store_rows()
+        decisions.pick("Q10", option="a")
+        def as_legacy(row):
+            row.pop("answerDelivery", None)
+            row["askers"] = ["lane-a", "lane-c"]
+        decisions.mesh.update_decision("Q10", as_legacy)
+        decisions.retry("Q10")
+        decisions.retry("Q10")
+        self.assertEqual(self.answers_in("lane-a"), ["[answer Q10] a: Keep current settings"])
+        self.assertEqual(self.answers_in("lane-c"), ["[answer Q10] a: Keep current settings"])
+
+    def test_explicit_pick_refuses_refresh_after_version_check(self):
+        self.opened("Q10", options=["Apply local setting"])
+        self.store_rows()
+        shown = decisions.find_open("Q10")
+        mark = decisions.mark_checked_pick
+
+        def refresh_before_mark(card, *args, **kwargs):
+            decisions.mesh.update_decision(card["id"], lambda row: row.update(refreshedAt=decisions.mesh.now()))
+            return mark(card, *args, **kwargs)
+
+        with patch.object(decisions, "mark_checked_pick", side_effect=refresh_before_mark):
+            with self.assertRaises(decisions.PickChanged) as refused:
+                decisions.pick("Q10", option="a", version=shown["pickVersion"])
+        current = refused.exception.card
+        self.assertEqual(current["rev"], shown["rev"])
+        self.assertNotEqual(current["pickVersion"], shown["pickVersion"])
+        self.assertEqual(self.log_lines(), [])
+        self.assertEqual(self.answers_in("lane-a"), [])
+
+    def test_tui_answers_displayed_card_even_if_store_revision_changes(self):
+        self.opened("Q10", options=["Apply local setting"])
+        self.store_rows()
+        tui = decisions.Tui(io.StringIO())
+        tui.screen()
+        decisions.mesh.update_decision("Q10", lambda row: row.update(rev=2, options=["Change local setting"]))
+        result = "\n".join(tui.do("a"))
+        self.assertIn("Q10 changed", result)
+        self.assertIn("Change local setting", result)
+        self.assertEqual(self.log_lines(), [])
+
+    def test_irreversible_explicit_pick_requires_version(self):
+        self.opened("Q10", options=["Merge example/widget#1"])
+        self.store_rows()
+        with self.assertRaisesRegex(ValueError, "requires the displayed pickVersion"):
+            decisions.pick("Q10", option="a", rev=1)
+        self.assertEqual(self.log_lines(), [])
+
+    def test_mode_toggle_preserves_other_settings_and_invalidates_old_receipt(self):
+        self.opened("Q10")
+        self.store_rows()
+        shown = self.receipt()
+        config = Path(self.state, "decisions-ui.json")
+        config.write_text('{"notify": false}')
+        self.assertIn("Classic DECIDE view", self.run_ok([FLEET, "decisions", "queue", "mode"]).stdout)
+        self.assertNotEqual(self.operator_input("a", shown).returncode, 0)
+        self.assertIn("Q10", self.run_ok([FLEET, "decisions", "queue", "mode"]).stdout)
+        self.assertEqual(json.loads(config.read_text()), {"notify": False, "quietQueue": True})
+        self.assertEqual(self.operator_input("a", shown).returncode, 4)
+        self.assertEqual(self.log_lines(), [])
+
+    def test_review_explicit_revision_required_and_mismatch_refused(self):
+        from test.test_decisions import MESH
+
+        self.opened("Q12", rev=2, question="Apply the updated settings?", options=["Yes", "No"])
+        self.store_rows()
+        desk = {"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"}
+        self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
+        p = self.fleet("desk", "take", "Q12", env=desk)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for label, command in (
+            ("pick", [FLEET, "decisions", "pick", "Q12", "a"]),
+            ("desk check", [FLEET, "decisions", "desk", "check", "Q12", "a"]),
+            ("desk answer", [FLEET, "decisions", "desk", "answer", "Q12", "a"]),
+            ("mesh mark", [sys.executable, MESH, "decision", "mark", "Q12", "a"]),
+        ):
+            with self.subTest(path=label):
+                self.store_rows()
+                denied = self.sh(command, env=desk)
+                self.assertNotEqual(denied.returncode, 0, denied.stdout)
+                self.assertIn("displayed", denied.stderr + denied.stdout)
+                self.assertEqual(self.answers_in("lane-a"), [])
+        self.store_rows()
+        with patch.dict(os.environ, desk):
+            for rev in (None, 1):
+                args = dict(id="Q12", answer="a")
+                if rev is not None:
+                    args["rev"] = rev
+                denied = decisions.mesh.call_tool("decision_answer", args)
+                self.assertTrue(denied["isError"], denied)
+                self.assertEqual(self.answers_in("lane-a"), [])
+            allowed = decisions.mesh.call_tool("decision_answer", dict(id="Q12", answer="a", rev=2))
+        self.assertFalse(allowed["isError"], allowed)
+        self.assertEqual(self.log_lines()[0]["answeredRev"], 2)
+
+    def test_review_refresh_invalidates_token_in_cli_mesh_and_mcp(self):
+        from test.test_decisions import MESH
+
+        row = self.opened("Q12", options=["Keep settings"], subject={"ref": "example/widget#1",
+                                                                   "headSha": "a" * 40})
+        self.store_rows()
+        displayed = decisions.find_open("Q12")["pickVersion"]
+        row["refreshedAt"] = row["at"]
+        self.store_rows()
+        for path in (
+            [FLEET, "decisions", "pick", "Q12", "--version", displayed, "a"],
+            [sys.executable, MESH, "decision", "mark", "Q12", "a", "--version", displayed],
+        ):
+            denied = self.sh(path)
+            self.assertNotEqual(denied.returncode, 0, denied.stdout)
+            self.assertIn("changed", denied.stderr + denied.stdout)
+        for proof in ({"rev": 1}, {"version": displayed}):
+            denied = decisions.mesh.call_tool("decision_answer", dict(id="Q12", answer="a", **proof))
+            self.assertTrue(denied["isError"], denied)
+            self.assertEqual(self.answers_in("lane-a"), [])
+        current = json.loads(self.fleet("ll", "--json").stdout)["calls"][0]["pickVersion"]
+        self.assertNotEqual(current, displayed)
+        self.assertIn(current, self.fleet("ll").stdout)
+        self.assertIn(current, self.queue(env=self.subject_env()))
+        with patch.dict(os.environ, self.subject_env()):
+            allowed = decisions.mesh.call_tool("decision_answer", dict(id="Q12", answer="a", version=current))
+        self.assertFalse(allowed["isError"], allowed)
+        self.assertEqual(self.log_lines()[0]["shownVersion"], current)
+
+    def test_review_numbered_letters_use_the_same_receipt(self):
+        first = self.opened("Q1")
+        self.opened("Q2", **{"from": "lane-b"})
+        self.store_rows()
+        receipt = self.receipt()
+        first["rev"] = 2
+        self.store_rows()
+        for words in ("Q1a", "1a", "1a2b"):
+            refused = self.operator_input(words, receipt)
+            self.assertEqual(refused.returncode, 4, (words, refused.stdout, refused.stderr))
+            self.assertIn("changed", refused.stdout)
+        self.assertEqual(self.log_lines(), [])
+        fresh = self.operator_input("1a2b", self.receipt())
+        self.assertEqual(fresh.returncode, 0, fresh.stdout + fresh.stderr)
+        self.assertEqual([(line["id"], line["verbatim"][:2]) for line in self.log_lines()],
+                         [("Q1", "a:"), ("Q2", "b:")])
+
+    def test_review_cut_off_call_refuses_both_answers(self):
+        self.opened("Q10")
+        self.opened("Q20", question="The actual question " * 30, options=["Confirm " * 20] * 7,
+                    **{"from": "lane-b"})
+        self.store_rows()
+        size = {"LINES": "9", "COLUMNS": "60"}
+        displayed = self.fleet("queue", "--receipt", env=size).stdout
+        self.assertIn("Type Q20 for full options", displayed)
+        shown = re.search(r"View receipt: (\w+)", displayed)[1]
+        refused = self.operator_input("a", shown, env=size)
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        self.assertIn("in full", refused.stderr)
+        self.assertEqual(self.log_lines(), [])
+        self.assertEqual(self.answers_in("lane-a"), [])
+
+    def test_review_send_question_and_option_are_guarded(self):
+        row = self.opened("Q12", question="Post the draft to #chat?", options=["Yes", "Decline"])
+        self.store_rows()
+        for question, choice in (
+            ("Draft ready for Dana. Send it?", "Approve"),
+            ("Reply to Dana with the draft?", "Approve"),
+            ("Ready to post the update to #channel?", "Approve"),
+            ("Proceed with the plan?", "Approve and send the message"),
+        ):
+            with self.subTest(question=question, choice=choice):
+                row.update(question=question, options=[choice, "Decline"])
+                self.store_rows()
+                shown = self.receipt()
+                refused = self.operator_input("a", shown)
+                self.assertNotEqual(refused.returncode, 0, refused.stdout)
+                self.assertIn("In OUTBOX, type send", refused.stderr)
+                explicit = self.fleet("pick", "Q12", "--version", decisions.find_open("Q12")["pickVersion"], "a")
+                self.assertNotEqual(explicit.returncode, 0, explicit.stdout)
+                self.assertIn("In OUTBOX, type send", explicit.stderr)
+                self.assertEqual(self.log_lines(), [])
+        row.update(question="Draft ready. Send it?", options=["Send the message", "Don't send"])
+        self.store_rows()
+        self.assertEqual(self.operator_input("b", self.receipt()).returncode, 0)
+        self.opened("Q20", question="Send the PR for review?", options=["Ask for a review"])
+        self.store_rows()
+        result = self.operator_input("Q20a", self.receipt())
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_review_message_send_marker_is_written_when_opened(self):
+        for fields in ({"options": ["Yes"], "sendApproval": True},
+                       {"options": ["Approve and send the note", "Decline"]}):
+            with self.subTest(fields=fields), patch.object(decisions.mesh, "deliver", return_value="delivered"):
+                opened = decisions.mesh.t_decision_open(dict(question="Do we have the go-ahead?",
+                                                             **fields, **{"from": "lane-a"}))
+                cid = opened.split()[1].rstrip(";")
+                self.assertIs(decisions.mesh.get_decision(cid).get("sendApproval"), True)
+                denied = self.operator_input(cid + "a", self.receipt())
+                self.assertIn("In OUTBOX, type send", denied.stderr)
+                self.assertEqual(self.log_lines(), [])
+
+    def test_review_delivery_failure_does_not_lose_another_answer(self):
+        self.opened("Q10")
+        self.opened("Q20", **{"from": "lane-b"})
+        self.store_rows()
+        shown = self.receipt()
+        deliver = decisions.mesh.deliver
+
+        def break_first(frm, to, text, **kwargs):
+            if to == "lane-a":
+                raise OSError("synthetic transport failure")
+            return deliver(frm, to, text, **kwargs)
+
+        with patch.object(decisions.mesh, "deliver", side_effect=break_first):
+            with redirect_stdout(io.StringIO()):
+                queue.answer("a", shown)
+        self.assertEqual(len(self.answers_in("lane-b")), 1)
+        self.assertEqual(self.answers_in("lane-a"), [])
+        self.assertEqual(len(self.log_lines()), 2)
+        self.assertFalse(decisions.mesh.get_decision("Q10")["answerDelivery"]["lanes"]["lane-a"]["inbox"])
+        decisions.retry("Q10")
+        decisions.retry("Q10")
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+        self.assertEqual(len(self.log_lines()), 2)
+
+    def test_review_restart_recovers_answers_committed_before_any_relay(self):
+        self.opened("Q10")
+        self.opened("Q20", **{"from": "lane-b"})
+        self.store_rows()
+        shown = self.receipt()
+        with patch.object(decisions, "relay_pick", side_effect=SystemExit(106)):
+            with self.assertRaises(SystemExit):
+                queue.answer("a", shown)
+        self.assertEqual(self.log_lines(), [])
+        self.assertTrue(all(row["status"] == "answered" for row in decisions.mesh.decisions()))
+        self.assertEqual(self.fleet("retry", "Q10").returncode, 0)
+        self.assertEqual(self.fleet("queue", "--receipt").returncode, 0)
+        self.assertEqual(self.fleet("queue", "--receipt").returncode, 0)
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+        self.assertEqual(len(self.answers_in("lane-b")), 1)
+        lines = self.log_lines()
+        self.assertEqual({line["id"] for line in lines}, {"Q10", "Q20"})
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertEqual(line["frontend"], "cli")
+            self.assertEqual(line["shownVersion"], decisions.mesh.get_decision(line["id"])["shownVersion"])
+
+    def test_review_popup_can_pick_letters_that_are_tui_commands(self):
+        for letter in "efsx":
+            with self.subTest(letter=letter):
+                self.rows_to_write.clear()
+                self.opened("Q10", options=[{"letter": letter, "text": "Use the local setting"}])
+                self.store_rows()
+                output = io.StringIO()
+                native = decisions.subprocess.run
+
+                def choose(argv, **kwargs):
+                    if argv[0] == "gum":
+                        return subprocess.CompletedProcess(argv, 0, stdout=letter + ": Use the local setting")
+                    return native(argv, **kwargs)
+
+                with patch.object(decisions.subprocess, "run", side_effect=choose), redirect_stdout(output):
+                    result = decisions.tui_gum_one()
+                self.assertEqual(result, 0, output.getvalue())
+                self.assertEqual(decisions.mesh.get_decision("Q10")["answer"],
+                                 letter + ": Use the local setting")
+
+    def test_review_lane_call_ignores_old_desk_targets(self):
+        self.opened("Q10", laneCall=True, **{"from": "lane-b"})
+        self.store_rows()
+        self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
+        take = self.fleet("desk", "take", "Q10", "lane-a")
+        self.assertEqual(take.returncode, 0, take.stderr)
+        shown = decisions.find_open("Q10")
+        self.assertEqual(shown["askers"], ["lane-b"])
+        refused = self.fleet("desk", "relayto", "Q10", "set", "lane-a")
+        self.assertNotEqual(refused.returncode, 0, refused.stdout)
+        decisions.pick("Q10", option="a", version=shown["pickVersion"])
+        decisions.retry("Q10")
+        self.assertEqual(self.answers_in("lane-a"), [])
+        self.assertEqual(len(self.answers_in("lane-b")), 1)
+
+    def test_review_mcp_answer_requires_human_or_real_decide(self):
+        self.opened("Q10")
+        self.store_rows()
+        for env in (
+            {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"},
+            {"FLEET_NAME": "DECISIONS"},
+            {"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide", "FLEET_SIDE": "s1"},
+            {"FLEET_NAME": "ORCHESTRATOR", "FLEET_ROLE": "route"},
+        ):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                result = decisions.mesh.call_tool("decision_answer", {"id": "Q10", "answer": "a"})
+                self.assertTrue(result["isError"], result)
+                self.assertIn("side run" if env.get("FLEET_SIDE") else "only DECIDE or the human", result["content"][0]["text"])
+        for env in ({}, {"FLEET_NAME": "DECISIONS", "FLEET_ROLE": "decide"}):
+            self.store_rows()
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                result = decisions.mesh.call_tool("decision_answer", {"id": "Q10", "answer": "a"})
+                self.assertFalse(result["isError"], result)
+
+    def test_review_later_reschedules_an_existing_deferral(self):
+        self.opened("Q10")
+        self.store_rows()
+        self.assertEqual(self.operator_input("later Q10 1h").returncode, 0)
+        first = decisions.mesh.get_decision("Q10")["table"]["trigger"]["ref"]
+        second = self.operator_input("later Q10 2h")
+        self.assertEqual(second.returncode, 0, second.stderr)
+        table = decisions.mesh.get_decision("Q10")["table"]
+        self.assertNotEqual(table["trigger"]["ref"], first)
+        invalid = self.operator_input("later Q10 99:30")
+        self.assertNotEqual(invalid.returncode, 0, invalid.stdout)
+        self.assertIn("Use a valid local time", invalid.stderr)
+        self.assertEqual(decisions.mesh.get_decision("Q10")["table"], table)
+
+    def test_review_named_roleless_lane_cannot_access_app_or_hub(self):
+        import fleet_app
+        import fleet_ui
+
+        env = {"FLEET_NAME": "lane-a"}
+        for args in (("ui", "url"), ("decisions", "serve", "--bind", "192.0.2.1"), ("app", "urls"),
+                     ("app", "tunnel"), ("app", "open")):
+            with self.subTest(args=args):
+                result = self.sh([FLEET, *args], env=env)
+                self.assertEqual(result.returncode, 4, (result.stdout, result.stderr))
+                self.assertIn("lane-a", result.stderr)
+        with patch.object(fleet_ui, "ensure_hub", return_value="http://127.0.0.1:9/?t=fake"), \
+             patch.object(fleet_ui.subprocess, "Popen") as launch, \
+             patch.object(fleet_app, "alive", return_value=True), \
+             patch.object(fleet_app, "desks", return_value=[]), \
+             redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with patch.dict(os.environ, env):
+                self.assertEqual(fleet_ui.main(["open", "--browser"]), 4)
+                self.assertEqual(fleet_app.main(["serve"]), 4)
+                launch.assert_not_called()
+            self.assertEqual(fleet_ui.main(["open", "--browser"]), 0)
+            self.assertEqual(fleet_app.main(["serve"]), 0)
+            launch.assert_called_once()
 
 
 if __name__ == "__main__":

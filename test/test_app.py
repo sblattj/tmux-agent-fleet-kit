@@ -4,6 +4,7 @@ human-only verbs, deduped notifications, live desk URLs, the phone tunnel (same 
 intact), build and open on the new app, and Q698 parity for the app. No cargo, no network: the Rust source is read
 as text, and build and open run with subprocess mocked."""
 import http.client
+import io
 import json
 import os
 import re
@@ -48,7 +49,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="apptest-")
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(self.state, "learn"))
-        self.env = scrubbed_env({"FLEET_STATE": self.state, "FLEET_NAME": "tester"})
+        self.env = scrubbed_env({"FLEET_STATE": self.state})
         self.assertTrue(self.state.startswith(self.tmp))
 
     def tearDown(self):
@@ -57,7 +58,7 @@ class Base(unittest.TestCase):
     def run_fleet(self, *args, role=None):
         env = dict(self.env)
         if role:
-            env["FLEET_ROLE"] = role
+            env.update(FLEET_NAME="tester", FLEET_ROLE=role)
         return subprocess.run([FLEET] + list(args), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               universal_newlines=True, timeout=60)
 
@@ -92,6 +93,56 @@ class TestHumanOnly(Base):
         rows = json.loads(p.stdout)
         self.assertEqual([r["name"] for r in rows], [d["name"] for d in fa.DESKS])
         self.assertFalse(any(r["alive"] for r in rows))  # nothing serves in a fresh state
+
+
+class TestAppHubCallerGuard(Base):
+    HUB_URL = "http://127.0.0.1:7343/?t=test-token"
+
+    def save_hub_url(self):
+        with open(os.path.join(self.state, "ui.url"), "w") as f:
+            f.write(self.HUB_URL + "\n")
+
+    def test_app_commands_gate_the_running_hub_token(self):
+        self.save_hub_url()
+        for verb in ("urls", "serve", "tunnel"):
+            for caller, code in (({}, 0), ({"FLEET_NAME": "tester"}, 4),
+                                 ({"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}, 4)):
+                with (self.subTest(verb=verb, caller=caller),
+                      mock.patch.dict(os.environ, dict(self.env, **caller), clear=True),
+                      mock.patch.object(fa.urllib.request, "urlopen") as probe,
+                      mock.patch.object(fa.subprocess, "Popen") as spawn,
+                      mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                      mock.patch("sys.stderr", new_callable=io.StringIO) as err):
+                    probe.return_value.__enter__.return_value.status = 200
+                    self.assertEqual(fa.main([verb]), code, out.getvalue() + err.getvalue())
+                    spawn.assert_not_called()
+                    if code == 0:
+                        self.assertIn("?t=test-token", out.getvalue())
+                    else:
+                        probe.assert_not_called()
+                        self.assertEqual(out.getvalue(), "")
+
+    def test_app_serve_gates_starting_a_cold_hub(self):
+        def start_stub(*args, **kwargs):
+            self.save_hub_url()
+
+        for caller, code in (({}, 0), ({"FLEET_NAME": "tester"}, 4)):
+            with (self.subTest(caller=caller),
+                  mock.patch.dict(os.environ, dict(self.env, **caller), clear=True),
+                  mock.patch.object(fa.urllib.request, "urlopen") as probe,
+                  mock.patch.object(fa.subprocess, "Popen", side_effect=start_stub) as spawn,
+                  mock.patch("sys.stdout", new_callable=io.StringIO) as out,
+                  mock.patch("sys.stderr", new_callable=io.StringIO) as err):
+                probe.return_value.__enter__.return_value.status = 200
+                self.assertEqual(fa.main(["serve"]), code, out.getvalue() + err.getvalue())
+                if code == 0:
+                    spawn.assert_called_once()
+                    self.assertIn("?t=test-token", out.getvalue())
+                    os.remove(os.path.join(self.state, "ui.url"))
+                else:
+                    spawn.assert_not_called()
+                    probe.assert_not_called()
+                    self.assertEqual(out.getvalue(), "")
 
 
 class TestNotify(Base):
@@ -293,6 +344,53 @@ class TestBuildAndOpen(unittest.TestCase):
         self.assertEqual(popen.call_args[0][0], ["open", "-g", bundle])
 
 
+class TestOpenCallerGuard(Base):
+    def test_open_checks_caller_before_starting_a_hub_or_app(self):
+        ui = fa.fleet_ui
+        routes = ((ui, []), (ui, ["open", "--browser"]), (fa, ["open"]))
+        for module, args in routes:
+            for caller in ({"FLEET_NAME": "tester"}, {"FLEET_NAME": "tester", "FLEET_ROLE": "worker"},
+                           {"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}):
+                with self.subTest(command=(module.__name__, args), caller=caller), \
+                        mock.patch.dict(os.environ, dict(self.env, **caller), clear=True), \
+                        mock.patch.object(ui, "ensure_hub", return_value="http://127.0.0.1:7343/?t=test-token") as hub, \
+                        mock.patch.object(ui, "app_path", return_value="/scratch/fleet-ui") as app, \
+                        mock.patch.object(ui.subprocess, "Popen") as spawn, \
+                        mock.patch("sys.stdout") as out, mock.patch("sys.stderr"):
+                    self.assertEqual(module.main(args), 4)
+                    hub.assert_not_called()
+                    app.assert_not_called()
+                    spawn.assert_not_called()
+                    out.write.assert_not_called()
+
+    def test_operator_opens_native_app_with_clean_caller_environment(self):
+        ui = fa.fleet_ui
+        env = dict(self.env, FLEET_NAME="", FLEET_ROLE="", FLEET_SIDE="")
+        for module, args in ((ui, []), (fa, ["open"])):
+            with self.subTest(module=module.__name__), \
+                    mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(ui, "ensure_hub"), \
+                    mock.patch.object(ui, "app_path", return_value="/scratch/fleet-ui"), \
+                    mock.patch.object(ui.subprocess, "Popen") as spawn, mock.patch("sys.stdout"):
+                self.assertEqual(module.main(args), 0)
+                spawn.assert_called_once()
+                self.assertEqual(spawn.call_args.args[0], ["/scratch/fleet-ui"])
+                self.assertIn("env", spawn.call_args.kwargs)
+                child = spawn.call_args.kwargs["env"]
+                self.assertEqual(child["FLEET_STATE"], self.state)
+                self.assertFalse({"FLEET_NAME", "FLEET_ROLE", "FLEET_SIDE"} & child.keys())
+
+    def test_operator_opens_browser_with_running_hub_token(self):
+        ui = fa.fleet_ui
+        with mock.patch.dict(os.environ, dict(self.env, FLEET_OPEN_CMD="browser-stub"), clear=True), \
+                mock.patch.object(ui, "ensure_hub", return_value="http://127.0.0.1:7343/?t=test-token"), \
+                mock.patch.object(ui, "app_path") as app, mock.patch.object(ui.subprocess, "Popen") as spawn, \
+                mock.patch("sys.stdout"):
+            self.assertEqual(ui.main(["open", "--browser"]), 0)
+            self.assertEqual(spawn.call_args.args[0], ["browser-stub", "http://127.0.0.1:7343/app/?t=test-token"])
+            app.assert_not_called()
+
+
 class TestAppParity(unittest.TestCase):
     """Q698 for the Fleet UI app: the app is a superset of the pane. Every app action runs a `fleet app` or
     `fleet ui` verb, every desk in its menu has a pane command, and the app ships no copy of a desk page."""
@@ -317,9 +415,12 @@ class TestAppParity(unittest.TestCase):
         self.assertLessEqual(used, set(fa.VERBS))
         ui = set(re.findall(r'fleet_ui\(&\[\s*"(\w+)"', self.code))
         self.assertEqual(ui, set(fa.UI_VERBS))
-        # every python3 run goes through kit_cmd, which drops FLEET_ROLE
+        # The Python commands apply the shared caller guard to the inherited environment.
         self.assertEqual(self.code.count('Command::new("python3")'), 1)
-        self.assertIn('env_remove("FLEET_ROLE")', self.code)
+        kit_cmd = self.code.split("fn kit_cmd(", 1)[1].split("\n}", 1)[0]
+        self.assertNotIn("env_remove", kit_cmd)
+        self.assertNotIn("env_clear", kit_cmd)
+        self.assertNotIn("FLEET_", kit_cmd)
         scripts = set(re.findall(r'kit_cmd\("(\w+\.py)"', self.code))
         self.assertEqual(scripts, {"fleet_ui.py", "fleet_app.py"})
 

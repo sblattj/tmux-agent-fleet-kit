@@ -36,7 +36,7 @@ class Base(unittest.TestCase):
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(os.path.join(self.state, "learn"))
         self.assertTrue(self.state.startswith(self.tmp))
-        self.env = scrubbed_env({"FLEET_STATE": self.state, "FLEET_NAME": "tester",
+        self.env = scrubbed_env({"FLEET_STATE": self.state,
                                  "FLEET_TMUX_SOCKET": "uitest-none-%d" % os.getpid()})
 
     def tearDown(self):
@@ -45,7 +45,7 @@ class Base(unittest.TestCase):
     def run_fleet(self, *args, role=None, timeout=30):
         env = dict(self.env)
         if role:
-            env["FLEET_ROLE"] = role
+            env.update(FLEET_NAME="tester", FLEET_ROLE=role)
         return subprocess.run([FLEET] + list(args), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               universal_newlines=True, timeout=timeout)
 
@@ -292,6 +292,63 @@ class TestStop(Base):
         with self.assertRaisesRegex(AssertionError, "still up 10 s after SIGTERM, so it was killed"):
             h.stop()
         self.assertEqual(h.p.returncode, -signal.SIGKILL)
+
+
+class TestHubCallerGuard(Base):
+    NOT_LOOPBACK = ("--bind", "0.0.0.0")  # an allowed caller reaches validation without starting a server
+
+    def test_named_roleless_caller_cannot_start_a_hub_via_decisions(self):
+        self.env["FLEET_NAME"] = "tester"
+        p = self.run_fleet("decisions", "serve", *self.NOT_LOOPBACK)
+        self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+        self.assertIn("FAIL role tester", p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "ui.url")))
+
+    def test_named_roleless_caller_cannot_print_hub_url(self):
+        for name in ("tester", "DECIDE"):
+            with self.subTest(name=name):
+                self.env["FLEET_NAME"] = name
+                p = self.run_fleet("ui", "url")
+                self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+                self.assertIn("FAIL role %s" % name, p.stderr)
+                self.assertEqual(p.stdout, "")
+
+    def test_running_hub_url_and_alias_still_work_for_operator_only(self):
+        url = "http://127.0.0.1:7343/?t=test-token"
+        with open(os.path.join(self.state, "ui.url"), "w") as f:
+            f.write(url + "\n")
+        # Stub only the HTTP probe. The CLI still reads the scratch token file and routes through the actual guard.
+        script = """
+import sys
+from unittest.mock import MagicMock
+import fleet_ui
+fleet_ui.urllib.request.urlopen = MagicMock()
+fleet_ui.urllib.request.urlopen.return_value.__enter__.return_value.status = 200
+sys.exit(fleet_ui.main(sys.argv[1:]))
+"""
+        for caller, expected in (({}, 0), ({"FLEET_NAME": "tester"}, 4),
+                                 ({"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}, 4)):
+            for args in (("url", "--tab", "decide"), ("alias", "decisions", *self.NOT_LOOPBACK)):
+                with self.subTest(caller=caller, args=args):
+                    env = dict(self.env, PYTHONPATH=LIB, **caller)
+                    p = subprocess.run([sys.executable, "-c", script, *args], env=env,
+                                       capture_output=True, text=True, timeout=10)
+                    self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
+                    if expected:
+                        self.assertEqual(p.stdout, "")
+                    else:
+                        self.assertIn("/decide/?t=test-token", p.stdout)
+
+    def test_standalone_pages_keep_their_operator_and_desk_rules(self):
+        for module, argv, decide_code in (("fleet_decisions.py", ["serve"], 1), ("fleet_learn_serve.py", [], 4)):
+            for caller, expected in (({}, 1), ({"FLEET_NAME": "tester"}, 4),
+                                     ({"FLEET_NAME": "DECIDE", "FLEET_ROLE": "decide"}, decide_code),
+                                     ({"FLEET_NAME": "LEARN", "FLEET_ROLE": "learn"}, 4)):
+                with self.subTest(module=module, caller=caller):
+                    p = subprocess.run([sys.executable, os.path.join(LIB, module), *argv, *self.NOT_LOOPBACK],
+                                       env=dict(self.env, **caller), capture_output=True, text=True, timeout=10)
+                    self.assertEqual(p.returncode, expected, p.stdout + p.stderr)
+                    self.assertIn("loopback only" if expected == 1 else "can't serve", p.stderr)
 
 
 class TestGuards(Base):
