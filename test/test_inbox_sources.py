@@ -775,6 +775,88 @@ class FilterTest(Base):
         self.assertEqual([i for _, i, _ in self.records(self.poll("--json"))], ["via", "person", "direct"])
         self.assertEqual({i for _, i, _ in self.digest()}, {"paper", "shop", "notifications"})
 
+    def test_list_sender_matches_accented_and_reversed_names(self):
+        self.config(texts=False, plain=["mail"])
+        headers = {"list_id": "<team.example.com>", "list_unsubscribe": "<mailto:team@example.com>"}
+        self.jsonl("mail.jsonl", [
+            {"id": "given", "from": "José García <jose@example.com>", "body": "Can you sign?", **headers},
+            {"id": "accented", "from": "José García <jose.garcia@example.com>",
+             "body": "Can you sign?", **headers},
+            {"id": "reversed", "from": '"Example, Alex" <alex.example@example.com>',
+             "body": "Can you sign?", **headers},
+            {"id": "unrelated", "from": "José García <staff@example.com>", "body": "Can you sign?", **headers},
+        ])
+        self.assertEqual([i for _, i, _ in self.records(self.poll("--json"))], ["given", "accented", "reversed"])
+        self.assertEqual(self.digest(), [("mail", "unrelated", "newsletter")])
+
+    def test_unreadable_queue_raises_requests_and_retries_deferred_items(self):
+        self.config(texts=False, plain=["mail", "chat"])
+        path = os.path.join(self.lists, "deferred-mail.json")
+        self.jsonl("mail.jsonl", [{"id": "existing", "category": "update"}])
+        self.poll()
+        with open(path, "rb") as f:
+            contents = f.read()
+        for shape in ("directory", "permissions"):
+            with self.subTest(shape=shape):
+                if shape == "directory":
+                    os.rename(path, path + ".saved")
+                    os.mkdir(path)
+                else:
+                    if os.geteuid() == 0:
+                        continue  # root can read a file with mode 000
+                    os.chmod(path, 0)
+                before = os.stat(path)
+                self.jsonl("mail.jsonl", [
+                    {"id": shape, "body": "Please sign today"},
+                    {"id": shape + "-held", "category": "update"},
+                ])
+                self.jsonl("chat.jsonl", [{"id": shape, "category": "task"}])
+                try:
+                    received = self.poll("--json")
+                    self.assertCountEqual(self.records(received), [
+                        ("mail", shape, "attention"), ("chat", shape, "task"),
+                    ])
+                    errors = [row for row in map(json.loads, received.stdout.splitlines()) if "error" in row]
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual(errors[0]["source"], "mail")
+                    self.assertIn(path, errors[0]["error"])
+                    after = os.stat(path)
+                    self.assertEqual((after.st_ino, after.st_mode), (before.st_ino, before.st_mode))
+                finally:
+                    if shape == "directory":
+                        os.rmdir(path)
+                        os.rename(path + ".saved", path)
+                    else:
+                        os.chmod(path, 0o600)
+                with open(path, "rb") as f:
+                    self.assertEqual(f.read(), contents)
+                self.assertEqual(self.records(self.poll("--json")), [])
+                self.assertCountEqual(self.digest(), [
+                    ("mail", "existing", "update"), ("mail", shape + "-held", "update"),
+                ] if shape == "directory" else [("mail", shape + "-held", "update")])
+                with open(path, "rb") as f:
+                    contents = f.read()
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read a file with mode 000")
+    def test_drop_blocks_reads_and_retries_cleanup_of_unreadable_queue(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "existing", "category": "update"}])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        os.chmod(path, 0)
+        try:
+            dropped = self.fleet("sources", "drop", "mail")
+            self.assertEqual(dropped.returncode, 0, dropped.stderr)
+            self.assertIn("preview cleanup pending", dropped.stderr)
+            self.assertTrue(os.path.isfile(path))
+            self.jsonl("mail.jsonl", [{"id": "after-drop", "category": "task"}])
+            self.assertEqual(self.records(self.poll("--json")), [])
+        finally:
+            if os.path.isfile(path):
+                os.chmod(path, 0o600)
+        self.assertEqual(self.records(self.poll("--json")), [])
+        self.assertFalse(os.path.exists(path))
+
     def test_cut_digest_subject_marks_cut_and_keeps_reference(self):
         self.config(texts=False, plain=["mail"])
         self.jsonl("mail.jsonl", [{"id": "long", "category": "update", "subject": "x" * 81,

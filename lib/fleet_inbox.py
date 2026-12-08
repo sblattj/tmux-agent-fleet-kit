@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -351,6 +352,7 @@ def personal_list_sender(item):
     local, sep, host = address.lower().partition("@")
     mailbox = local.split("+", 1)[0]
     person, via, _ = name.casefold().partition(" via ")
+    person = "".join(ch for ch in unicodedata.normalize("NFD", person) if not unicodedata.combining(ch))
     words = re.findall(r"[^\W\d_]+", person)
     if not (sep and mailbox and host and len(words) >= 2) or words[0] == "the":
         return False
@@ -361,7 +363,8 @@ def personal_list_sender(item):
     if mailbox == list_name:
         return False
     given = words[-1] if "," in person else words[0]
-    return mailbox == given or re.sub(r"[._-]", "", mailbox) == "".join(words)
+    compact = re.sub(r"[._-]", "", mailbox)
+    return mailbox == given or compact in ("".join(words), "".join(reversed(words)))
 
 
 def category_of(kind, item):
@@ -548,6 +551,9 @@ def purge_backlog(cfg, doc, name, lets_through, is_read):
             if damaged or len(kept) != len(items):
                 save_backlog(name, kept, expired)
             return
+    else:
+        # Keep approval dropped and retry cleanup if the queue cannot be read.
+        load_backlog(name, recover=True)
     try:
         os.unlink(backlog_path(name))
     except FileNotFoundError:
@@ -753,32 +759,41 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if len(kept) < len(items):
                 print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
                       file=err)
-            repaired = False
             try:
                 seen = load_seen(n, err)
+            except ValueError as e:
+                report_error(n, str(e), as_json, out)
+                failed.add(n)
+                continue
+            repaired = False
+            queue_available = True
+            try:
                 try:
                     pending, expired = load_backlog(n)
                 except ValueError as e:
+                    if isinstance(e.__cause__, OSError):
+                        raise
                     pending, expired = load_backlog(n, recover=True)
                     report_error(n, "%s; recovered readable previews" % e, as_json, out)
                     repaired = True
             except ValueError as e:
                 report_error(n, str(e), as_json, out)
-                failed.add(n)
-                continue
+                pending, expired = {}, 0
+                queue_available = False
             new, added = [], {}
             for o in kept:
                 if o["id"] in seen:
                     continue
                 seen.add(o["id"])
+                if o["id"] not in pending:
+                    category, priority = category_of(cfg[n]["kind"], o)
+                    if category in _ACTIONABLE:
+                        emit(n, o, category, as_json, out)
+                    elif mark and queue_available:
+                        added[o["id"]] = backlog_item(n, o, category, priority, now)
+                    else:
+                        continue  # leave a preview eligible for retry until it can be saved
                 new.append(o["id"])
-                if o["id"] in pending:
-                    continue
-                category, priority = category_of(cfg[n]["kind"], o)
-                if category in _ACTIONABLE:
-                    emit(n, o, category, as_json, out)
-                elif mark:
-                    added[o["id"]] = backlog_item(n, o, category, priority, now)
             out.flush()
             if mark:
                 try:
