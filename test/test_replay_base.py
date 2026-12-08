@@ -32,15 +32,16 @@ def _load(name):
 P = _load("test_pr_poller")
 M = _load("test_mesh")
 A = _load("test_fleet_accounts")
+BoundedCase = A.BoundedCase
 LANE, OTHER = "test-poll-a", "test-poll-b"
 
 
-class ReplayPollToQueue(unittest.TestCase):
+class ReplayPollToQueue(BoundedCase):
     def setUp(self):
         # The poller tests' box, used as a fixture: its own tests don't run here.
         self.box = P.PollerCLI("once")
+        self.addCleanup(self.box.doCleanups)  # first, so a setup that fails halfway is cleaned up too
         self.box.setUp()
-        self.addCleanup(self.box.doCleanups)
         self.state = self.box.state
         self.tmux = self.state / "tmux"
         self.tmux.write_text(M.FAKE_TMUX)
@@ -84,13 +85,34 @@ class ReplayPollToQueue(unittest.TestCase):
     def texts(self, lane, prefix):
         return [m["text"] for m in self.box.inbox(lane) if m["text"].startswith(prefix)]
 
-    def replay(self, cli):
+    def read_inbox(self):
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "peer_inbox", "arguments": {}}}
+        p = subprocess.run([sys.executable, str(ROOT / "lib" / "fleet_mesh.py"), "serve"], text=True, timeout=30,
+                           env=dict(self.box.env, FLEET_NAME=LANE, FLEET_ROLE="worker"),
+                           input=json.dumps(call) + "\n", capture_output=True)
+        return json.loads(p.stdout)["result"]["content"][0]["text"]
+
+    def event_while_down(self, cli):
+        """The PR's checks fail while its lane can't be woken. Returns the snapshots of that moment."""
         quiet = [P.snapshot(P.SECOND), P.snapshot(P.THIRD)]
         red = P.snapshot(P.FIRST, build="failing")
         self.lane(cli, up=False)
         self.box.once(P.snapshot(P.FIRST), *quiet)
         self.assertEqual(self.box.once(red, *quiet)["sent"], 0)
         self.assertEqual(self.wakes(cli), 0)
+        return red, quiet
+
+    def already_read(self, cli):
+        red, quiet = self.event_while_down(cli)
+        self.assertIn("PR-LOOP WAKE " + P.FIRST, self.read_inbox())
+        self.lane(cli, up=True)
+        for _ in range(2):
+            self.box.once(red, *quiet)
+        self.assertEqual(self.wakes(cli), 0)
+        self.assertEqual(len(self.texts(LANE, "PR-LOOP WAKE " + P.FIRST)), 1)
+
+    def replay(self, cli):
+        red, quiet = self.event_while_down(cli)
 
         self.lane(cli, up=True)  # the lane is back; the next pass is a new process
         self.assertEqual(self.box.once(red, *quiet)["sent"], 1)
@@ -111,9 +133,13 @@ class ReplayPollToQueue(unittest.TestCase):
 
         self.fleet("pick", cid, "b", name="DECIDE", role="decide")
         self.assertEqual(self.shown(), [])
-        self.assertEqual(len(self.texts(LANE, "[answer %s]" % cid)), 1)
-        self.assertEqual(self.texts(OTHER, "[answer"), [])
+        self.assertEqual(self.wakes(cli), 2)
         self.assertEqual(self.box.once(red, *quiet)["sent"], 0)
+        self.assertEqual(self.wakes(cli), 2)
+        answer, = self.texts(LANE, "[answer %s]" % cid)
+        self.assertIn("hold", answer)
+        self.assertNotIn("post it", answer)
+        self.assertEqual(self.texts(OTHER, "[answer"), [])
         self.assertEqual(len(self.texts(LANE, "PR-LOOP WAKE " + P.FIRST)), 1)
 
     def test_claude_lane(self):
@@ -125,13 +151,22 @@ class ReplayPollToQueue(unittest.TestCase):
     def test_opencode_lane(self):
         self.replay("opencode")
 
+    def test_claude_lane_that_already_read_the_line_is_not_woken(self):
+        self.already_read("claude")
 
-class ReplayCallBesideClaims(unittest.TestCase):
+    def test_kiro_lane_that_already_read_the_line_is_not_woken(self):
+        self.already_read("kiro")
+
+    def test_opencode_lane_that_already_read_the_line_is_not_woken(self):
+        self.already_read("opencode")
+
+
+class ReplayCallBesideClaims(BoundedCase):
     def setUp(self):
         # The account tests' box: a real relay server and one real agent process per fleet.
         self.box = A.AccountClaims("claim")
+        self.addCleanup(self.box.doCleanups)  # first, so a setup that fails halfway is cleaned up too
         self.box.setUp()
-        self.addCleanup(self.box.doCleanups)
         self.here, self.there = self.box.a, self.box.b
         for fleet, peer in ((self.here, self.there), (self.there, self.here)):
             self.box.configure(fleet, peer)
@@ -186,22 +221,33 @@ class ReplayCallBesideClaims(unittest.TestCase):
         checkpoint = box.cache(self.here, self.there, "checkpoint.json")
         kept = checkpoint.read_bytes()
         checkpoint.write_text("damaged")
+        held = box.relay.held_for(self.here.name)
         box.settings(self.there, A.OTHER, A.SHARED)
+        # The claim that will be refused has to be ahead of the call in the relay's queue.
+        self.assertTrue(A.wait_for(lambda: box.relay.held_for(self.here.name) > held, 30), self.there.log())
         cid = self.ingest("First line")
         box.start(self.here)
         self.assertTrue(A.wait_for(lambda: self.followed(cid) == ["start", "line"], 20), self.here.log())
+        self.assertEqual(self.followed(cid), ["start", "line"])  # one more pass while the call is open
         self.assertEqual(len(self.starts()), 1)
         self.assertNotEqual(box.lookup(self.here, A.SHARED)["owner"], self.there.name)
 
+        outgoing = box.cache(self.there, self.here, "outgoing.json")
+
+        def refusal_known():
+            sender = json.loads(outgoing.read_text())
+            return sender.get("refused") is True and "wire" not in sender
+
+        self.assertTrue(A.wait_for(refusal_known, 30), self.there.log())
         box.stop(self.here)
         checkpoint.write_bytes(kept)
         box.stop(self.there)
-        outgoing = box.cache(self.there, self.here, "outgoing.json")
         outgoing.write_text(json.dumps(dict(json.loads(outgoing.read_text()), retry_at=0)))  # its retry is due
         box.start(self.there)
         self.ingest("First line", "Second line", ended=True)
         box.start(self.here)
         self.assertTrue(A.wait_for(lambda: self.followed(cid) == ["start", "line", "line", "end"], 20), self.here.log())
+        self.followed(cid)
         box.expect(self.here, A.SHARED, "owner", self.there.name)
         self.assertEqual(len(self.starts()), 1)
         self.assertEqual(Path(self.here.bin, "codex.log").read_text().count("wake"), 1)
