@@ -276,6 +276,55 @@ class TestHostFromTheShellAndUnreadRevise(HostBase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("no subject", p.stderr)
 
+    def test_refresh_call_refuses_an_unusable_host_and_reads_nothing(self):
+        self.hosts(self.bitbucket(repos=["acme/other"]))  # unlisted: without a host this ref is read with gh
+        cid = self.open_call(hours=5, headSha=H1, state="open")
+        before = self.rows()[cid]
+        for bad in ("", "  ", "b" * 201, "bitbucket\n", "bit\nbucket"):
+            with self.subTest(host=bad[:12]):
+                p = self.cli("refresh-call", cid, "--host", bad)
+                self.assertNotEqual(p.returncode, 0, p.stdout)
+                self.assertIn("--host must be", p.stderr)
+                self.assertEqual((self.gh_calls(), self.seen), ("", []))
+                self.assertEqual(self.rows()[cid], before)
+        self.assertEqual(self.cli("refresh-call", cid).returncode, 0)  # control: no flag, and gh answers here
+        self.assertIn("pr\nview\n39\n", self.gh_calls())
+
+    def test_refresh_call_host_takes_an_entry_name(self):
+        self.hosts(self.bitbucket(name="bb-a", api=self.url + "/wrong", repos=["acme/other"]),
+                   self.bitbucket(name="bb-b", repos=["acme/third"]))
+        cid = self.open_call(hours=5, headSha=H1, state="open")
+        self.bb(head=H2)
+        p = self.cli("refresh-call", cid, "--host", "bb-b")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        subj = self.rows()[cid]["subject"]
+        self.assertEqual((subj["host"], subj["headSha"]), ("bb-b", H2))
+        self.assertEqual((self.gh_calls(), self.seen), ("", [BB]))
+
+    def test_refresh_call_host_keeps_the_asker_and_open_checks(self):
+        cid = self.open_call(headSha=H1, state="open")
+        p = self.sh([TD.FLEET, "decisions", "refresh-call", cid, "--host", "bitbucket"],
+                    env=dict(self.env, FLEET_NAME="lane-x", FLEET_ROLE="worker"))
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("only its asker or the desk", p.stderr)
+        self.assertEqual(self.seen, [])
+        self.passes(cid)
+        del self.seen[:]
+        p = self.cli("refresh-call", cid, "--host", "bitbucket")
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertIn("answered", p.stderr)
+        self.assertEqual(self.seen, [])
+        self.assertNotIn("refreshedAt", self.rows()[cid])
+
+    def test_a_failed_read_keeps_the_last_refresh(self):
+        cid = self.open_call(hours=5, headSha=H1, state="open", host="bitbucket")
+        self.set_row(cid, refreshedAt="2030-01-02T09:00:00Z", refreshedBy="DECISIONS")
+        self.code = 401
+        self.assertIn("not re-read", self.revise(cid, " Two findings."))
+        self.assertNotEqual(self.cli("refresh-call", cid, "--host", "bitbucket").returncode, 0)
+        row = self.rows()[cid]
+        self.assertEqual((row["refreshedAt"], row["refreshedBy"]), ("2030-01-02T09:00:00Z", "DECISIONS"))
+
     def test_revise_says_the_subject_was_not_read_and_is_no_refresh(self):
         cid = self.open_call(hours=5, headSha=H1, state="open", host="bitbucket")
         self.set_row(cid, recheckAfter="2030-01-02T10:00:00Z")
