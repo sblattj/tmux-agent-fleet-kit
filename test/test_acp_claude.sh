@@ -63,7 +63,7 @@ t "meta: --env pairs join the meta env" bash -c 'printf "%s" "$1" | grep -q "\"F
 # issue #318: the probe role over ACP, claude only (#301 Q2 proved the tools allowlist there). Each probe lane name is a
 # registered probe row, so a refusal below is the transport gate, never launch-check.
 mkdir -p "$FLEET_STATE/decide"
-for p in p318 p318d p318o p318k; do printf '{"id":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
+for p in p318 p318d p318o p318k; do printf '{"id":"%s","lane":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
 out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --role probe p318d prompt "$T/first.txt" 2>&1); rc=$?
 t "probe over acp on claude: the dry run is accepted" bash -c '[ "$2" = 0 ]' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 pcfg=$(printf '%s\n' "$out" | sed -n '/^## acp config/,$p' | sed '1d' | python3 -c 'import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); print(json.dumps(d.raw_decode(s.lstrip())[0]))' 2>/dev/null)

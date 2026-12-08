@@ -1347,6 +1347,25 @@ def cmd_facts(args):
     print(json.dumps(facts(n, r[n], pane_activity())))
 
 
+def left_open_probes(fs):
+    """Issue #493: probes whose lane is parked while their row is still open, past the stall limit. An earlier cleanup
+    parked the lane and its `fleet probe stalled --apply` failed; until the row is closed the repo stays BUSY."""
+    lanes = {f["name"]: f for f in fs if f["role"] == "probe" and f["status"] != "live"}
+    if not lanes:
+        return []
+    lib = os.environ.get("FLEET_KIT_LIB") or ""
+    if lib and lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_probe
+        idle = [(r["lane"], fleet_probe.idle_for(r, lanes, NOW)) for r in fleet_probe.rows()
+                if r.get("status") in ("queued", "running") and r["lane"] in lanes]
+    except Exception as e:  # the rest of the cleanup goes on
+        print("WARN could not read the probe rows: %s" % type(e).__name__, file=sys.stderr)
+        return []
+    return [{"name": n, "age": age(NOW - s)} for n, s in idle if s is not None and s > probe_limits()[0]]
+
+
 def cmd_scan(args):
     r = load_roster()
     act = pane_activity()
@@ -1466,6 +1485,7 @@ def cmd_scan(args):
     print(json.dumps({"quiet": [{"name": f["name"], "age": age(f["lastActive"])} for f in quiet],
                       "orphanWindows": orphans, "deadLanes": dead, "orphanProcs": procs,
                       "stalledProbes": [{"name": f["name"], "age": age(f["lastActive"])} for f in stalled],
+                      "openProbes": left_open_probes(fs),
                       "idleDesks": [{"name": f["name"], "age": age(f["lastActive"])} for f in fs
                                     if f["action"] == "park" and f["role"] != "worker"],
                       "stale": stale}))
@@ -2442,6 +2462,7 @@ cmd_cleanup() {
   printf '%s' "$scan" | jq -r '.orphanProcs[] | "  ORPHAN-PROC pid=\(.pid) lane=\(.lane) \(.args)"'
   echo "(5) probe lanes with no progress for 10 min (Q105, #493):"
   printf '%s' "$scan" | jq -r '.stalledProbes[] | "  STALLED-PROBE \(.name) idle=\(.age)"'
+  printf '%s' "$scan" | jq -r '.openProbes[] | "  OPEN-PROBE \(.name) idle=\(.age) (its lane is parked, its row is still open)"'
   echo "(5b) standing desks idle past their idle_park (roles.toml or cost mode; issues #143, #147):"
   printf '%s' "$scan" | jq -r '.idleDesks[] | "  IDLE-DESK \(.name) idle=\(.age)"'
   echo "(6) side runs whose parent is parked, done or gone, or whose pid outlived its bound:"
@@ -2466,8 +2487,8 @@ cmd_cleanup() {
   for n in $(printf '%s' "$scan" | jq -r '.idleDesks[].name'); do
     ( cmd_park "$n" ) || echo "WARN could not park idle desk $n" >&2
   done
-  if [ "$(printf '%s' "$scan" | jq '.stalledProbes|length')" != 0 ] && [ -x "$HERE/fleet-probe" ]; then
-    "$HERE/fleet-probe" stalled --apply || echo "WARN fleet probe stalled --apply failed" >&2  # marks probes.jsonl rows
+  if [ "$(printf '%s' "$scan" | jq '.stalledProbes + .openProbes | length')" != 0 ] && [ -x "$HERE/fleet-probe" ]; then
+    "$HERE/fleet-probe" stalled --apply || echo "WARN fleet probe stalled --apply failed; the next cleanup --apply tries again" >&2  # marks probes.jsonl rows
   fi
   local drole idp
   for n in $(printf '%s' "$scan" | jq -r '.deadLanes[].name'); do

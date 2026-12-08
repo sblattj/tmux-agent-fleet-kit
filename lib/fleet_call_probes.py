@@ -14,7 +14,7 @@ wait, oldest first, and none is dropped.
 State: $FLEET_STATE/call-probes/calls/<call id>.json, one ledger per call this fleet saw open. Every step is saved
 there before it acts and every message has a fixed id, so a pass that dies is finished by the next one. Lock order:
 call-probes/lock, then the intake lock or probes.jsonl. Call text is data: it goes into a brief and the ledger, never
-into a file name or an argument. Python 3.8+ stdlib only.
+into a file name or an argument. Python 3.9+ stdlib only.
 
 Faults: every item, every call and every phase of a pass has its own boundary (Pass.attempt, Pass.step). What can clear
 by itself is Held: it waits and is tried again. What keeps failing is given up after TRIES, frees its slot, and ROUTE is
@@ -54,7 +54,7 @@ R_GLUED = re.compile(r"[-# ]{1,2}(\d+)\b")  # WID-42, widget #42, widget 42
 R_ITEM = re.compile(r"ci-[0-9a-f]{8}-([1-9][0-9]{0,8})")
 R_FINDING = re.compile(r"cf-[0-9a-f]{8}-([1-9][0-9]{0,8})")
 # control characters that are no white space, lone surrogates, and marks that reorder the text around them
-R_UNCLEAN = re.compile("[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
+R_UNCLEAN = re.compile("[\x00-\x08\x0e-\x1b\x7f-\x84\x86-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\ud800-\udfff]")
 
 
 class Held(RuntimeError):
@@ -329,13 +329,13 @@ def new_ledger(call_id, start):
             "lists": [], "noRepo": False, "sent": {}}
 
 
-def _rebuild(call_id, start=0):
-    """A ledger made from the probe rows alone. What else the call named is not known any more, so `damaged` keeps it
-    from adding anything: a thing it can't remember would be probed twice."""
-    doc = new_ledger(call_id, start)
+def _rebuild(call_id, rows):
+    """A ledger made from the call's probe rows alone. What else the call named is not known any more, so `damaged`
+    keeps it from adding anything: a thing it can't remember would be probed twice."""
+    doc = new_ledger(call_id, 0)
     doc["damaged"] = True
     items = {}
-    for r in call_rows(call_id):
+    for r in rows:
         at = P.to_epoch(r["startedAt"])
         doc["start"] = min(doc["start"] or at, at)
         items.setdefault(r["callItem"], {
@@ -354,15 +354,15 @@ def _parse(data):
         return None
 
 
-def _whole(doc, call_id):
+def _whole(doc, call_id, rows):
     """Nothing in the ledger is damaged, and no probe of the call is missing from it."""
     return (_has(LEDGER)(doc) and doc["callId"] == call_id and len(_good_items(doc, call_id)) == len(doc["items"])
-            and {r["callItem"] for r in call_rows(call_id)} <= {x["id"] for x in doc["items"]})
+            and {r["callItem"] for r in rows} <= {x["id"] for x in doc["items"]})
 
 
-def _repair(doc, call_id):
+def _repair(doc, call_id, rows):
     """What can be used of a damaged ledger, with the rest made again from the probe rows."""
-    new = _rebuild(call_id)
+    new = _rebuild(call_id, rows)
     if isinstance(doc, dict) and doc.get("callId") == call_id and doc.get("version") == 1:
         new.update({k: doc[k] for k, ok in LEDGER.items() if k not in ("items", "damaged") and k in doc and ok(doc[k])})
         items = {x["id"]: x for x in new["items"]}
@@ -383,20 +383,20 @@ def set_aside(name, data):
 
 def load(call_id):
     """The call's ledger, or None. Damage is set aside with its bytes kept, and ROUTE is told once. Needs the lock."""
-    path = ledger_path(call_id)
+    path, rows = ledger_path(call_id), call_rows(call_id)
     try:
         data = path.read_bytes()
     except FileNotFoundError:
-        if not call_rows(call_id):
+        if not rows:
             return None
-        doc = _rebuild(call_id)
+        doc = _rebuild(call_id, rows)
         save(doc)
         return doc
     doc = _parse(data)
-    if _whole(doc, call_id):
+    if _whole(doc, call_id, rows):
         return doc
     aside, digest = set_aside("ledger-" + call_id, data)
-    doc = _repair(doc, call_id)
+    doc = _repair(doc, call_id, rows)
     # tell ROUTE before the repaired ledger replaces the evidence: a crash in between tells it again under the same id
     send(mesh.orch_name(), "CALL-PROBE-DAMAGED %s its ledger was damaged and is kept at %s. The items that can be read "
          "go on, and nothing the call names from now on is started." % (call_id, aside), "call-probe-damaged-" + digest)
@@ -405,8 +405,11 @@ def load(call_id):
 
 
 def ledgers():
-    """Every ledger. A damaged one is repaired in what is returned, not on disk."""
-    out = []
+    """Every ledger. A damaged one is repaired in what is returned, not on disk. The probe rows are read once, and
+    first: a ledger has its item before the item has a row."""
+    out, rows = [], {}
+    for r in call_rows():
+        rows.setdefault(r["liveCall"], []).append(r)
     for call_id in call_ids(root() / "calls", ".json"):
         try:
             doc = _parse(ledger_path(call_id).read_bytes())
@@ -414,7 +417,8 @@ def ledgers():
             continue
         except OSError:
             doc = None
-        out.append(doc if _whole(doc, call_id) else _repair(doc, call_id))
+        mine = rows.get(call_id, [])
+        out.append(doc if _whole(doc, call_id, mine) else _repair(doc, call_id, mine))
     return out
 
 
@@ -828,14 +832,11 @@ def write_brief(pid, doc, x):
 
 def _add_row(doc, x):
     """The item's row in probes.jsonl, written once: a repeat finds it by the item id."""
-    known = [{"id": y["probe"]} for d in ledgers() for y in d["items"] if y.get("probe")]
-
     def add(rs):
         for r in rs:
             if r.get("callItem") == x["id"] and r.get("liveCall") == doc["callId"]:
                 return None, r
-        ids = {r.get("id") for r in rs}
-        pid = P._next_id(rs + [k for k in known if k["id"] not in ids])
+        pid = P._next_id()
         r = C.new_row(pid, x["candidates"][0], pid, "claude", P.iso())
         heard = {"text": one_line(x["texts"][0], 300), "speaker": one_line(x["speaker"], 60) or "?", "clock": "?"}
         r.update({"status": "queued", "eid": None, "what": "live call: " + x["thing"], "lastSeenAt": None,
@@ -854,7 +855,7 @@ def _add_row(doc, x):
 def _in_damaged_row(item_id):
     try:
         with open(P.paths()["rows"] + ".damaged", "rb") as f:
-            return item_id.encode() in f.read()
+            return re.search(rb"%s(?![0-9])" % re.escape(item_id.encode()), f.read()) is not None
     except FileNotFoundError:
         return False
 

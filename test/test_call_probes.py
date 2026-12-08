@@ -883,6 +883,26 @@ class Damage(Base):
         self.assertEqual(len(self.got("ROUTE", "CALL-PROBE-FAILED")), 1)
         self.assertEqual(self.states()["acme/widget#1"], "failed")
 
+    def test_a_new_probe_never_gets_the_id_of_a_damaged_row(self):
+        self.call("Look at acme/widget#1")
+        self.tick()
+        p = Path(self.a.state, "decide", "probes.jsonl")
+        p.write_text(p.read_text(encoding="utf-8")[:-9] + "\n", encoding="utf-8")
+        self.fleet_cmd("probe", "start", "acme/docs", role="decide", name="DECIDE")  # before the next pass
+        row, = self.rows()
+        self.assertEqual((row["id"], row["target"]), ("probe-2", "acme/docs"))
+        self.found(row["id"], "The docs are old")
+        self.tick()
+        self.assertEqual(self.got("DECIDE", "CALL-FINDING "), [])  # the docs finding is not the call's
+        self.assertEqual(self.states(), {"acme/widget#1": "failed"})
+
+    def test_direction_marks_are_removed(self):
+        self.call("Look at acme/widget#1")
+        self.tick()
+        self.found("probe-1", "The \u200ecache\u200f is \u061cfull")
+        line, = self.got("DECIDE", "CALL-FINDING ")
+        self.assertIn("The cache is full", line)
+
     def test_bad_ledger_starts_nothing_twice(self):
         self.call("Look at acme/widget#1")
         self.tick()

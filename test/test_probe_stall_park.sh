@@ -104,7 +104,20 @@ ok "$(printf '%s\n' "$out" | grep '^  STALLED-PROBE' | tr -s ' ' | cut -d' ' -f3
 ok "$(wc -l < "$FLEET_STATE/no-tick.log" | tr -d ' ')" 1 "the second tick ran and failed"
 ok "$(row probe-3)" running "the working probe goes on when the second tick fails"
 ok "$(printf '%s\n' "$out" | grep -c 'WARN fleet probe stalled --apply failed')" 1 "cleanup says the second tick failed"
-FLEET_NOW=$((act + 660)) FLEET_PROBE_NOW=$((act + 660)) "$ROOT/bin/fleet" probe stalled --apply > /dev/null 2>&1
-ok "$(row probe-3) $(row probe-4)" "running stalled" "control: with an answer only the silent one is stopped"
+ok "$(jq -r '."probe-4".status' "$FLEET_STATE/roster.json") $(row probe-4)" "parked running" "the silent probe's lane is parked and its row is still open"
+# a later cleanup finishes the job: the lane is not listed as stalled any more, its open row is
+clean() { FLEET_NOW=$((act + $1)) FLEET_PROBE_NOW=$((act + $1)) "$ROOT/bin/fleet" cleanup ${2:+"$2"} 2>&1; }
+start4() { FLEET_ROLE=decide FLEET_NAME=DECIDE FLEET_NOW=$((act + 700)) FLEET_PROBE_NOW=$((act + 700)) "$ROOT/bin/fleet" probe start acme/probe-4 2>&1 | grep -o '^BUSY\|^PROBE-REQUEST'; }
+ok "$(start4)" BUSY "control: its repo is busy until then"
+out=$(FLEET_BIN=$FLEET_STATE/no-tick clean 670 --apply)
+ok "$(row probe-3) $(row probe-4)" "running running" "a cleanup whose tick fails again still judges nothing"
+out=$(clean 680)
+ok "$(printf '%s\n' "$out" | grep -o 'STALLED-PROBE [^ ]*\|OPEN-PROBE [^ ]*')" "OPEN-PROBE probe-4" "a dry cleanup lists only the open row of the parked lane"
+ok "$(row probe-4)" running "control: the dry run closed nothing"
+out=$(clean 680 --apply)
+ok "$(row probe-3) $(row probe-4)" "running stalled" "the next cleanup closes the parked probe's row and the working one goes on"
+ok "$(clean 690 | grep -c 'OPEN-PROBE')" 0 "then nothing is left to close"
+ok "$(start4)" PROBE-REQUEST "a new probe on that repo starts"
+ok "$(jq -r '."probe-3".status' "$FLEET_STATE/roster.json") $(row probe-3)" "live running" "the working probe is still open"
 echo "probe stall park: $pass passed, $fail failed"
 [ "$fail" = 0 ]

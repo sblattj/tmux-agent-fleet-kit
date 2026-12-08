@@ -174,12 +174,16 @@ def _texts(v):
     return v is None or isinstance(v, list) and all(isinstance(x, str) for x in v)
 
 
-# what the readers of a probe row rely on; a key may be missing
-ROW_KEYS = dict({k: _text for k in ("target", "lane", "cli", "what", "kind", "startedBy", "liveCall", "callItem",
+def _time(v):
+    return _text(v) or isinstance(v, (int, float)) and abs(v) < 1e11  # seconds; no infinity and no NaN
+
+
+# what the readers of a probe row rely on; a key may be missing, but not the lane and the target
+ROW_KEYS = dict({k: _text for k in ("cli", "what", "kind", "startedBy", "liveCall", "callItem",
                                     "callThing", "summary", "callId", "eid")},
                 candidates=_texts, heard=lambda v: v is None or isinstance(v, dict) and all(map(_text, v.values())),
-                **{k: lambda v: v is None or isinstance(v, (str, int, float)) for k in ("startedAt", "endedAt",
-                                                                                      "lastSeenAt")})
+                **{k: lambda v: bool(v) and isinstance(v, str) for k in ("target", "lane")},
+                **{k: _time for k in ("startedAt", "endedAt", "lastSeenAt")})
 
 
 R_CALL = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
@@ -876,10 +880,22 @@ def launch_check(pid):
     return r
 
 
-def _next_id(rs):
-    n = len(rs) + 1
-    ids = set(r.get("id") for r in rs)
-    while "probe-%d" % n in ids:
+def _next_id():
+    """A probe id nothing has used: not a row, not a damaged line, not a call's ledger (#493). It reads their bytes, as
+    a damaged one doesn't parse, and takes no lock: it runs inside _flock_rw of the rows."""
+    p = paths()["rows"]
+    files = [p, p + ".damaged"]
+    n, ids = 1, set()
+    for path in files + glob.glob(os.path.join(glob.escape(state()), "call-probes", "calls", "*.json")):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        ids.update(re.findall(rb"probe-[0-9]+", data))
+        if path in files:
+            n += sum(bool(ln.strip()) for ln in data.split(b"\n"))  # also past a line whose id is the damaged part
+    while b"probe-%d" % n in ids:
         n += 1
     return "probe-%d" % n
 
@@ -924,7 +940,7 @@ def start(target, cli="claude", what="", eid=None):
                     and r.get("kind") != "problem"):  # a problem probe (#144) never makes its repo busy
                 holder["busy"] = r["id"]
                 return None, None
-        pid = _next_id(rs)
+        pid = _next_id()
         r = C.new_row(pid, target, pid, cli, t)
         r.update({"status": "queued", "eid": eid, "what": what or None, "lastSeenAt": None})
         errs = C.validate_row(r)
@@ -1038,7 +1054,7 @@ def start_problem(candidates, statement, text, speaker="", clock="", cli="claude
                     and H.same_problem((r.get("heard") or {}).get("text") or "", heard["text"])):
                 holder["busy"] = r["id"]
                 return None, None
-        pid = _next_id(rs)
+        pid = _next_id()
         r = C.new_row(pid, live[0], pid, cli, t)
         r.update({"status": "queued", "eid": None, "what": statement, "lastSeenAt": None, "kind": "problem",
                   "candidates": live, "heard": heard, "startedBy": role() or "human"})

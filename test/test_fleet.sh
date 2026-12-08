@@ -289,7 +289,7 @@ TH=$FLEET_STATE/home; mkdir -p "$TH"
 tdlg() { env -u CLAUDE_CONFIG_DIR -u FLEET_CLAUDE_JSON HOME="$TH" FLEET_CLAUDE_BIN=$HERE/stubs/claude-dialog FLEET_CLAUDE_HOME=$FLEET_STATE/claude-home FLEET_PROOF_TIMEOUT=${DLG_T:-10} "$FLEET" launch "$@" 2>&1; }
 trusted() { jq -e --arg d "$1" '.projects[$d].hasTrustDialogAccepted == true' "$TH/.claude.json" >/dev/null 2>&1; }
 mkdir -p "$FLEET_STATE/decide/probes/PTRUSTCHK1" "$FLEET_STATE/decide/probes/PTRUSTCHKD"
-for p in PTRUSTCHK1 PTRUSTCHKD; do printf '{"id":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
+for p in PTRUSTCHK1 PTRUSTCHKD; do printf '{"id":"%s","lane":"%s","status":"queued","target":"ACME/widgets"}\n' "$p" "$p" >> "$FLEET_STATE/decide/probes.jsonl"; done
 pdir=$(cd "$FLEET_STATE/decide/probes/PTRUSTCHK1" && pwd -P)
 out=$(tdlg --dry-run --role probe --cli claude --dir "$FLEET_STATE/decide/probes/PTRUSTCHKD" PTRUSTCHKD prompt "$T/prompt.txt"); rc=$?
 t "probe trust: a dry run writes no trust entry" bash -c '[ "$1" = 0 ] && ! jq -e ".projects | keys | map(test(\"PTRUSTCHKD\")) | any" "$2" >/dev/null 2>&1' _ "$rc" "$TH/.claude.json" \

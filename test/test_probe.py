@@ -20,6 +20,7 @@ import threading
 import traceback
 import types
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
@@ -543,6 +544,66 @@ class TestDamagedRows(Base):
         self.assertEqual([r["id"] for r in P.rows()], [pid, second])
         with open(path + ".damaged", "rb") as f:
             self.assertEqual(f.read().splitlines(), bad)
+
+
+    def test_a_row_the_stall_check_cannot_judge_is_set_aside(self):
+        ids = [P.start("acme/" + n)[0] for n in ("a", "b", "c", "d", "e")]
+        path = P.paths()["rows"]
+        rs = P.rows()
+        del rs[0]["lane"]
+        del rs[1]["target"]
+        rs[2]["lastSeenAt"] = float("inf")
+        rs[3]["startedAt"] = float("nan")
+        with open(path, "w") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rs))
+        mesh._atomic_write(os.path.join(self.state, "tick.json"), json.dumps([{"name": "ROUTE", "lastActive": 0}]))
+        self.at(3600)
+        self.as_role("route")
+        self.assertEqual([x["id"] for x in P.stalled(apply=True)], ids[4:])
+        self.assertEqual([(r["id"], r["status"]) for r in P.rows()], [(ids[4], "stalled")])
+        with open(path + ".damaged") as f:
+            self.assertEqual([json.loads(ln)["id"] for ln in f], ids[:4])
+
+    def test_the_id_of_a_damaged_row_is_never_used_again(self):
+        path = P.paths()["rows"]
+        for cut in (b'{"id": "probe-2", "status"', b'{"id": "pro'):  # the second lost its id too
+            with self.subTest(cut=cut):
+                for p in (path, path + ".damaged"):
+                    if os.path.exists(p):
+                        os.remove(p)
+                first, second = P.start("acme/a")[0], P.start("acme/b")[0]
+                self.assertEqual((first, second), ("probe-1", "probe-2"))
+                with open(path, "rb") as f:
+                    lines = f.read().splitlines()
+                with open(path, "wb") as f:
+                    f.write(lines[0] + b"\n" + cut + b"\n")
+                self.assertEqual(P.start("acme/c")[0], "probe-3")  # the damaged line is still in the file
+                self.assertEqual(P.start("acme/d")[0], "probe-4")  # and now it is in .damaged
+
+    def test_an_id_in_a_calls_ledger_is_never_used_again(self):
+        d = os.path.join(self.state, "call-probes", "calls")
+        os.makedirs(d)
+        with open(os.path.join(d, "x.json"), "w") as f:
+            f.write('{"items": [{"probe": "probe-1"}, {"probe": "probe-20"}')  # damaged as well
+        self.assertEqual(P.start("acme/a")[0], "probe-2")  # probe-20 is not probe-2
+
+    def test_the_rows_are_read_once_for_all_ledgers(self):
+        import fleet_call_probes as CP
+        ids = ["%08x-0000-4000-8000-000000000000" % n for n in range(6)]
+        for i in ids:
+            CP.save(CP.new_ledger(i, 1))
+        P.start("acme/a")
+        with mock.patch.object(P, "parse_rows", wraps=P.parse_rows) as parse:
+            self.assertEqual([d["callId"] for d in CP.ledgers()], ids)
+        self.assertEqual(parse.call_count, 1)
+
+    def test_a_damaged_row_is_found_by_its_exact_item(self):
+        import fleet_call_probes as CP
+        os.makedirs(os.path.dirname(P.paths()["rows"]), exist_ok=True)
+        with open(P.paths()["rows"] + ".damaged", "w") as f:
+            f.write('{"callItem": "ci-3c952b2a-10", "sta\n')
+        self.assertFalse(CP._in_damaged_row("ci-3c952b2a-1"))
+        self.assertTrue(CP._in_damaged_row("ci-3c952b2a-10"))
 
 
 class TestNukeCase(Base):
