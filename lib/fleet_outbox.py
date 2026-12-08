@@ -6,15 +6,21 @@ One list, one state per message: drafted, verified, staged, sent, dropped, stale
 for that exact version in DECIDE: off by default, and a peer message or a stage request never counts.
 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
-                                    [--app APP] [--attachment FILE ... | --clear-attachments]
+                                    [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]
         record a draft (state drafted). With text, the body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
         refused with an ASK line, exit 3, instead of overwriting it: --join OLD drops OLD into ID, --separate keeps
-        both. Re-adding an open ID with new text records the new hash (staged -> stale)
+        both. An open draft with the same --app and the same exact --thread takes the new one in instead (MERGE line).
+        Re-adding an open ID with new text records the new hash (staged -> stale)
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
   fleet outbox stage ID             runs the adapter's stage command when one is set (it fills a compose box; it never
                                     sends), then state staged with the staged hash
-  fleet outbox drop ID [--reason R]
+  fleet outbox merge ID [--json]    every text that waits to be combined, in full, and the token for the next command
+  fleet outbox merge ID --token T --text-file F|-
+                                    the combined text as a new version (drafted). Until then nothing can be sent
+  fleet outbox recheck ID [--by LANE]
+                                    the owner looked again and nothing changed
+  fleet outbox drop ID [--reason R] [--with-merged]
   fleet outbox mark-sent ID [--version V] [--message MID]
                                     the human says it was sent (sync does this too when the adapter says so). Only for
                                     DECIDE, with the version it showed, and for the human's own shell
@@ -31,18 +37,31 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     DECIDE relays the human's exact "send NUMBER" for the displayed version, and
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
+  fleet outbox copy ID              put a verified draft on the clipboard as rich text: the human pastes and sends it, then
+                                    mark-sent. An approval that wasn't used is void
+  fleet outbox answer ID sent|not-sent --attempt A
+                                    DECIDE relays the human's answer about an unclear delivery. not-sent sends nothing:
+                                    the draft needs a new preview and a new send
+  fleet outbox switches [--json]    per app: the switch, the adapter, and whether the way out is send or copy
+  fleet outbox tick                 run by fleet tick: reminders, unclear deliveries, damaged rows
   fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
   fleet outbox config               the resolved config (send on or off, adapter commands)
 
 Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/outbox.json:
   {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
-   "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3]}}
+   "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3],
+            "apps": ["teams"], "not_delivered_exit": []},
+   "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
+  A send needs the app's switch, send.enabled and the app in send.apps (the apps the send command can reach).
+  not_delivered_exit: exit codes that mean "nothing was sent" when the last output line is JSON with ok false and sent
+  false. copy.command replaces the built-in macOS clipboard copy.
   The send command reports a message ID or explicit confirmation. A configured unconfirmed exit leaves the
   draft in delivery-unclear for reconciliation. The approval is spent before invoking the adapter.
   {approval_file} points to the approved snapshot receipt, valid for the duration of the send command.
   No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
-State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md).
+State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md, and the files of
+lib/fleet_outbox_living.py: living.json, parts/<sha256>.md).
 Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME,
 FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
@@ -69,6 +88,7 @@ import uuid
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
+import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
 
 desk.bind(globals())
 
@@ -88,7 +108,7 @@ LOCK = os.path.join(ODIR, ".lock")
 STATES = ("drafted", "verified", "staged", "sent", "dropped", "stale")
 OPEN = ("drafted", "verified", "staged", "stale")
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox"}
+SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "answer": "decide"}
 
 
 class Fail(Exception):
@@ -98,6 +118,10 @@ class Fail(Exception):
 class Changed(Fail):
     """What the human answered is no longer what is there. Nothing was recorded; DECIDE shows a new card."""
     code = 4
+
+
+class Unreadable(Fail):
+    """The whole ledger can't be read, not only one row."""
 
 
 def now():
@@ -166,7 +190,8 @@ def load_config():
             "list": ad.get("list"), "show": ad.get("show"), "stage": ad.get("stage"), "reconcile": ad.get("reconcile")},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
-                     "require_typed_turn": sd.get("require_typed_turn") is True}}
+                     "require_typed_turn": sd.get("require_typed_turn") is True},
+            **living.read_config(cfg, p)}
 
 
 # ---- storage ------------------------------------------------------------------------------------------------
@@ -180,11 +205,25 @@ def _mkdirs():
 
 
 class Locked:
+    def __init__(self, wait=None):
+        self.wait = wait  # seconds; None waits as long as it takes
+
     def __enter__(self):
         _mkdirs()
         self.f = open(LOCK, "a")
-        fcntl.flock(self.f, fcntl.LOCK_EX)
-        return self
+        if self.wait is None:
+            fcntl.flock(self.f, fcntl.LOCK_EX)
+            return self
+        due = time.monotonic() + self.wait
+        while True:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= due:
+                    self.f.close()
+                    raise Fail("the outbox is busy")
+                time.sleep(.05)
 
     def __exit__(self, *a):
         fcntl.flock(self.f, fcntl.LOCK_UN)
@@ -196,19 +235,18 @@ def load_ledger():
         with open(LEDGER) as f:
             d = json.load(f)
     except FileNotFoundError:
-        return {}
+        return living.Ledger()
     except (OSError, ValueError):
-        raise Fail("cannot read the outbox ledger")
-    if not isinstance(d, dict) or any(not isinstance(row, dict) for row in d.values()):
-        raise Fail("cannot read the outbox ledger")
+        raise Unreadable("cannot read the outbox ledger")
+    if not isinstance(d, dict):
+        raise Unreadable("cannot read the outbox ledger")
+    d = living.split_damaged(d)
     # A crash can land between the durable spend and the ledger write.
     try:
         approvals, _ = approval_history()
     except Fail:
         approvals = []
-    for row in approvals:
-        if row.get("used") is not True or not row.get("version"):
-            continue
+    for row in living.unsettled(approvals):
         m = d.get(row.get("id"))
         if m and m.get("state") in OPEN:
             m.update(state=UNCLEAR, approval=row.get("approval"))
@@ -218,7 +256,7 @@ def load_ledger():
 def save_ledger(d):
     tmp = LEDGER + ".tmp.%d" % os.getpid()
     with open(tmp, "w") as f:
-        json.dump(d, f, indent=1, sort_keys=True)
+        json.dump({**d, **d.damaged}, f, indent=1, sort_keys=True)
     os.replace(tmp, LEDGER)
 
 
@@ -277,6 +315,7 @@ def check_id(mid):
 
 
 def get(d, mid):
+    living.refuse_damaged(d, mid)
     if mid not in d:
         raise Fail("no message %s in the outbox (fleet outbox ll --all)" % mid)
     return d[mid]
@@ -623,7 +662,8 @@ def normalize(fmt, raw):
                                        "updatedAt", "replied")}
             if m["state"] not in STATES:
                 m["state"] = "drafted"
-        out.append(m)
+        if living.clean_row(m)["id"]:
+            out.append(m)
     return out, [c for c in compose if isinstance(c, dict) and c.get("chat")]
 
 
@@ -647,17 +687,40 @@ def cmd_add(a):
         if not re.fullmatch(r"[a-z][a-z0-9-]*", a.app):
             raise Fail("--app needs a lowercase app identifier")
         metadata["app"] = a.app
+    if a.thread is not None:
+        if not a.thread or a.thread != a.thread.strip() or not a.thread.isprintable():
+            raise Fail("--thread needs the exact thread or chat id")
+        metadata["threadId"] = a.thread
     if a.attachment is not None or a.clear_attachments:
         metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
         for path in metadata["attachments"]:
             check_attachment(path)
     with Locked():
         d = load_ledger()
+        living.refuse_damaged(d, a.id)
         cur = d.get(a.id)
+        if living.in_merge(cur, text):
+            return living.add_part(d, a, cur, text, sha, metadata)
         if cur and cur["state"] in ("sent", "dropped", UNCLEAR):
             raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
-        others = open_in_chat(d, a.chat, but=a.id)
-        if a.join:
+        app, thread = (metadata.get(k, (cur or {}).get(k)) for k in ("app", "threadId"))
+        has_text = text is not None or (cur and living.local(cur) and os.path.isfile(body_path(a.id)))
+        twins = [x["id"] for x in living.twins(d, a.id, app, thread)] if has_text else []
+        if twins and a.separate:
+            raise Fail("%s waits for the same %s thread, so %s can't stay separate; add it without --separate and they "
+                       "become one draft" % (twins[0], app, a.id))
+        if twins and a.join and a.join not in twins:
+            raise Fail("--join %s: %s waits for the same %s thread; add it without --join and they become one draft"
+                       % (a.join, twins[0], app))
+        if text is not None:
+            living.check_body_name(d, a.id)
+        others = [o for o in open_in_chat(d, a.chat, but=a.id) if living.may_match(o, app, thread)]
+        if twins:
+            a.join = None  # the same app and thread: merged below, where no text is dropped
+        elif a.join:
+            for m in (cur, d.get(a.join)):
+                if m and (m.get("merge") or m.get("mergedFrom")):
+                    raise Fail("--join: %s holds merged texts; give both drafts the same --app and --thread" % m["id"])
             if a.join not in [o["id"] for o in others if o["state"] in OPEN]:
                 raise Fail("--join %s: not an open draft in chat %s" % (a.join, a.chat))
         elif others and not a.separate and not cur:
@@ -667,15 +730,14 @@ def cmd_add(a):
                       "(--separate); nothing was written" % (a.chat, o["id"]))
                 return 3
             print("ASK chat %s already holds open draft %s (%s, %s, %s): ask the human whether this one joins it "
-                  "(--join %s) or stays separate (--separate); nothing was written"
+                  "(--join %s) or stays separate (--separate); nothing was written. It isn't certain that both go to the "
+                  "same place: only drafts with the same --app and --thread are merged"
                   % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"]))
             return 3
         if text is not None:
-            p = body_path(a.id)
-            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(text)
+            living.write_private(body_path(a.id), text.encode())
         if cur:
+            living.touch(cur, a.from_ or who())
             changed = (bool(sha and sha != cur.get("sha")) or a.chat != cur.get("chat")
                        or any(cur.get(key) != value for key, value in metadata.items()))
             cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), **metadata)
@@ -695,8 +757,15 @@ def cmd_add(a):
             set_state(old, "dropped")
             old["droppedReason"] = "joined into %s" % a.id
             log("drop", old, reason=old["droppedReason"])
+        host = living.fold(d, m, new=ev == "add") if twins else None
         save_ledger(d)
         log(ev, m)
+        if host:
+            for mid in [a.id] + twins:
+                if mid != host["id"]:
+                    living.say_merged(mid, host)
+            return 0
+        living.kept_apart(d, m)
     print("OK %s %s (chat %s, sha %s)" % (a.id, m["state"], m["chat"], (m.get("sha") or "-")[:12]))
     return 0
 
@@ -709,6 +778,11 @@ def _transition(a, to, allowed, seen=None, **extra):
             seen(m)
         if to == "dropped" and snapshot_active(m):
             raise Fail("%s is being sent; wait for delivery confirmation before dropping it" % a.id)
+        if to != "dropped":
+            living.refuse_pending(m, to)
+        elif m.get("merge") and not a.with_merged:
+            raise Fail("%s holds %d texts that aren't combined yet; --with-merged drops all of them"
+                       % (a.id, len(m["merge"]["parts"])))
         if m["state"] not in allowed:
             raise Fail("%s is %s; %s needs %s" % (a.id, m["state"], to, " or ".join(allowed)))
         set_state(m, to)
@@ -752,7 +826,8 @@ def flags(m, d):
     out = []
     if m.get("orphan"):
         out.append("orphan-compose")
-    if m.get("state") in OPEN and len(open_in_chat(d, m.get("chat"))) > 1:
+    if m.get("state") in OPEN and any(living.may_match(o, m.get("app"), m.get("threadId"))
+                                      for o in open_in_chat(d, m.get("chat"), but=m["id"])):
         out.append("dup-chat")
     if m.get("state") == "staged" and m.get("stagedSha") and m.get("sha") and m["stagedSha"] != m["sha"]:
         out.append("changed-since-staged")
@@ -760,7 +835,7 @@ def flags(m, d):
         out.append(m["flag"])
     if m.get("replied") and m.get("state") in OPEN:
         out.append("replied-since-staged")
-    return sorted(set(out))
+    return sorted(set(out + living.flags(m)))
 
 
 def rows(d, everything=False):
@@ -833,11 +908,23 @@ def cmd_sync(a):
     if not ad["list"]:
         print("outbox sync: no adapter.list in %s; the ledger is the whole list" % cfg["path"])
         return 0
+    changes, msgs = sync_once(cfg)
+    if a.json:
+        print(json.dumps({"changes": [{"kind": k, "id": i, "what": w} for k, i, w in changes]}, indent=1))
+    else:
+        for k, i, w in changes:
+            print("%-6s %s %s" % (k, i, w))
+        print("OK outbox sync: %d change(s), %d adapter message(s)" % (len(changes), len(msgs)))
+    return 0
+
+
+def sync_once(cfg, timeout=None, wait=None):
+    ad = cfg["adapter"]
     if ad["reconcile"]:
-        run_adapter(ad["reconcile"])
-    msgs, compose = normalize(ad["format"], run_adapter(ad["list"]))
+        run_adapter(ad["reconcile"], timeout=timeout)
+    msgs, compose = normalize(ad["format"], run_adapter(ad["list"], timeout=timeout))
     changes = []
-    with Locked():
+    with Locked(wait):
         d = load_ledger()
         whosaid = ad["format"] == "whosaid"
         if whosaid:
@@ -852,17 +939,21 @@ def cmd_sync(a):
             if message_id is not None:
                 drafts_by_message.setdefault(message_id, set()).add(draft_id)
         for r in msgs:
+            if r["id"] in d.damaged:
+                continue
             m = d.get(r["id"])
             if whosaid and m and m.get("source") != "adapter" and not m.get("whosaidCollision"):
                 m.update(whosaidCollision=True, sendRevision=uuid.uuid4().hex)
             if m and r["state"] == "sent" and (
-                    m["state"] == UNCLEAR or (m["state"] == "dropped" and m.get("approval"))):
+                    m["state"] == UNCLEAR or (m["state"] == "dropped" and m.get("approval")) or m.get("notSent")):
                 message_id = receipt_message_id(r.get("messageId"))
                 # whosaid also lists an unconfirmed press as sent, without a message ID.
                 if whosaid and (m.get("whosaidCollision") or message_id is None):
                     continue
                 if message_id is not None and len(drafts_by_message[message_id]) > 1:
                     continue
+            if m and living.sync_skips(d, m, r):
+                continue
             if m and r["state"] != "sent" and (
                     m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):
                 continue
@@ -901,6 +992,8 @@ def cmd_sync(a):
                     or (not c.get("sha") and c["chat"] in staged_chats)):
                 continue
             oid = "compose:%s" % re.sub(r"[^A-Za-z0-9._@-]", "_", c["chat"])[:100]
+            if oid in d.damaged:
+                continue
             live.add(oid)
             previous = d.get(oid)
             sha = c.get("sha")
@@ -920,13 +1013,7 @@ def cmd_sync(a):
                 m["composeCleared"] = True
                 log("drop", m, reason=m["droppedReason"])
         save_ledger(d)
-    if a.json:
-        print(json.dumps({"changes": [{"kind": k, "id": i, "what": w} for k, i, w in changes]}, indent=1))
-    else:
-        for k, i, w in changes:
-            print("%-6s %s %s" % (k, i, w))
-        print("OK outbox sync: %d change(s), %d adapter message(s)" % (len(changes), len(msgs)))
-    return 0
+    return changes, msgs
 
 
 # Adapters are trusted local programs. Dispatch receives a private copy of
@@ -991,7 +1078,8 @@ def send_payload(m, cfg, verb):
             body = text.encode("utf-8")
         else:
             app, chat, thread = m.get("app"), m.get("chat"), m.get("threadId")
-            if adapter["format"] == "whosaid" and (not isinstance(thread, str) or not thread.strip()):
+            # whosaid only knows Teams chats, and a copy needs no thread.
+            if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
                 raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
@@ -999,7 +1087,7 @@ def send_payload(m, cfg, verb):
         files = [] if spent_view else [(Path(path).name, read_attachment(path)) for path in paths]
     except (OSError, UnicodeError):
         raise Fail("cannot read the full draft and its attachments")
-    if not (isinstance(app, str) and app and isinstance(chat, str) and chat
+    if not (((isinstance(app, str) and app) or (verb == "copy" and app is None)) and isinstance(chat, str) and chat
             and (thread is None or isinstance(thread, str))):
         raise Fail("send requires an explicit app and destination")
     digest = hashlib.sha256(body).hexdigest()
@@ -1228,6 +1316,7 @@ def checked_payload(mid, cfg, verb):
     with Locked():
         ledger = load_ledger()
         before = get(ledger, mid)
+        living.refuse_pending(before, verb)
         read_send_approvals(mid)
         if verb == "send" and before["state"] == UNCLEAR:
             raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
@@ -1328,6 +1417,11 @@ def cmd_preview(a):
         result["fullTextCommand"], result["maskNotice"] = mask_notice(a.id, shown["version"], masked)
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
+    result["delivery"] = {"way": way, "reason": reason}
+    if m.get("copiedAt"):
+        result["copiedAt"] = m["copiedAt"]
+    if m.get("sentOutside"):
+        result["earlierTextSent"] = sorted(m["sentOutside"])
     print(desk.card(result, m, way, reason) if a.card else json.dumps(result))
     return 0
 
@@ -1489,9 +1583,9 @@ def cmd_approve(a):
         if ("maskedCount" not in shown or shown["version"] != a.version
                 or not fresh((earlier[-1] if earlier else shown).get("at"))):
             raise Changed("approve: show the current preview in DECIDE first")
+        desk.require_way(cfg, binding["app"], m, shown, "approve")
         if shown["fingerprint"] != fingerprint:
             raise Changed("approve: draft changed; show a fresh preview in DECIDE")
-        desk.require_way(cfg, binding["app"], m, shown, "approve")
         words = "send %d" % shown["number"]
         if a.words != words:
             raise Fail("approve: expected %s from the human in DECIDE" % words)
@@ -1518,10 +1612,11 @@ def cmd_approve(a):
 
 def live_approval(mid, shown, fingerprint, require_typed_turn):
     rows = [r for r in read_send_approvals(mid) if r.get("id") == mid and r.get("version")]
-    if any(r.get("used") for r in rows):
+    if living.unsettled(rows):
         raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
+    spent = {r["approval"] for r in rows if r["used"]}
     for row in reversed(rows):
-        if not row.get("voided") and row["version"] == shown["version"] and row["fingerprint"] == fingerprint:
+        if not row.get("voided") and row["approval"] not in spent and row["version"] == shown["version"] and row["fingerprint"] == fingerprint:
             if not fresh(row.get("at")):
                 raise Fail("send: approval expired; obtain a new preview and approval in DECIDE")
             if require_typed_turn and not row.get("turn"):
@@ -1697,20 +1792,25 @@ def cmd_send(a):
     cfg = load_config()
     settings = cfg["send"]
     if not settings["enabled"]:
-        raise Fail("send is off: stage it and have the human send in the chat app")
+        raise Fail("send is off: set send.enabled to true in %s, or use fleet outbox copy %s and have the human send it "
+                   "in the chat app" % (cfg["path"], a.id))
     if not (settings["snapshot"] and any("{approval_file}" in arg for arg in settings["command"])):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
     timeout = adapter_timeout()
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
+            # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
+            current = load_config()
+            if current != cfg:
+                raise Fail("send: %s changed just now; run it again" % cfg["path"])
             clean_snapshots()
             shown = m.get("sendPreview")
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
+            desk.require_way(cfg, binding["app"], m, shown, "send")
             if shown["fingerprint"] != fingerprint:
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
-            desk.require_way(cfg, binding["app"], m, shown, "send")
             ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
             record_approval({**ap, "used": True})
@@ -1721,21 +1821,31 @@ def cmd_send(a):
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         try:
             rc, out, err = run_adapter(settings["command"], mid=a.id, approval=ap["approval"],
-                                       approval_file=str(receipt), ok=(0,) + unconfirmed, with_rc=True,
-                                       pass_fds=(lease_fd,), timeout=timeout)
+                                       approval_file=str(receipt), with_rc=True,
+                                       ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,), timeout=timeout)
             mid = None
             if rc == 0:
                 if err.strip():
                     raise Fail("send adapter did not confirm delivery")
                 mid = confirmed_message(out, cfg["adapter"]["format"], ap, receipt)
+            undelivered = living.confirmed_not_delivered(rc, out, cfg)
+            if rc in cfg["notDeliveredExit"] and not undelivered:
+                raise Fail("send adapter did not confirm that nothing was sent")
         except Fail:
             with Locked():
                 log("send-failed", get(load_ledger(), a.id), approval=ap["approval"])
             desk.tell_decide(ap, "unclear")
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived.")
+        if undelivered:
+            if living.record_not_delivered(a.id, ap["approval"]):
+                raise Fail("%s wasn't sent: the adapter proved that nothing went out. It needs a new preview and a new send"
+                           % a.id)
+            raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
+                       % (a.id, a.id))
         with Locked():
             d = load_ledger()
             m = get(d, a.id)
+            earlier = m.get("messageId") if m["state"] == "sent" else None
             if rc == 0:
                 set_state(m, "sent")
                 m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
@@ -1745,11 +1855,17 @@ def cmd_send(a):
                 log("sent", m, approval=ap["approval"], words=ap["words"], messageId=m.get("messageId"))
             else:
                 log("send-unconfirmed", m, approval=ap["approval"])
+            twice = earlier and earlier != mid
+            if twice:
+                log("sent-twice" if mid else "maybe-sent-twice", m, approval=ap["approval"], messageId=earlier)
     if rc == 0:
         print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
-    else:
+    elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
     desk.tell_decide(ap, "sent" if rc == 0 else "unclear")
+    if twice:
+        print("WARN %s %s: message %s of an earlier attempt was found while this one was being sent; tell DECIDE"
+              % (a.id, "went out twice" if mid else "may have gone out twice", earlier))
     return 0
 
 
@@ -1780,6 +1896,7 @@ def main(argv=None):
     x.add_argument("--topic")
     x.add_argument("--text-file")
     x.add_argument("--app")
+    x.add_argument("--thread", help="the exact thread or chat id in the app")
     attachments = x.add_mutually_exclusive_group()
     attachments.add_argument("--attachment", action="append")
     attachments.add_argument("--clear-attachments", action="store_true")
@@ -1793,6 +1910,7 @@ def main(argv=None):
     x = sp.add_parser("drop")
     x.add_argument("id")
     x.add_argument("--reason")
+    x.add_argument("--with-merged", action="store_true", help="also drop texts that wait to be combined")
     x = sp.add_parser("mark-sent")
     x.add_argument("id")
     x.add_argument("--message")
@@ -1822,6 +1940,7 @@ def main(argv=None):
     sp.add_parser("repair-approvals")
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")
+    more = living.add_parsers(sp)
     a = p.parse_args(argv)
     if not a.verb:
         print(__doc__)
@@ -1829,13 +1948,15 @@ def main(argv=None):
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
           "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
-          "status": desk.cmd_status}[a.verb]
+          "status": desk.cmd_status, **more}[a.verb]
     try:
         return fn(a)
     except Fail as e:
         print("FAIL %s" % e, file=sys.stderr)
         return e.code
 
+
+living.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())

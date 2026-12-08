@@ -70,6 +70,7 @@
 #                                                       time (lib/fleet_browse.py)
 #   fleet browser-job request --text T|list|show|cancel ...   hand a browser job to a session that starts on demand (opt-in, lib/fleet_browser_job.py)
 #   fleet outbox add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config ...
+#                merge|recheck|copy|answer|switches|tick  one draft per thread, reminders, unclear sends, app switches (#492)
 #                                                       OUTBOX desk: one list of every outbound message to people, one
 #                                                       state each; sending is off by default and needs the human's
 #                                                       "send NUMBER" in DECIDE (lib/fleet_outbox.py, #151, #503)

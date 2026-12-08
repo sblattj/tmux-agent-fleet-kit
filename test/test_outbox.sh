@@ -129,7 +129,7 @@ echo '{"sent": true, "mid": "mid-42"}'
 [ ! -f "$T/send-unconfirmed" ] || exit 3
 EOS
 chmod +x "$T/bin/fake-send"
-config() { printf '{"send":{"enabled":%s,"snapshot":%s,"command":["%s","{id}","{approval_file}"],"unconfirmed_exit":[3]}}\n' "$1" "$2" "$T/bin/fake-send" > "$CFG"; }
+config() { printf '{"switches":{"teams":true,"messages":true},"send":{"apps":["teams","messages"],"enabled":%s,"snapshot":%s,"command":["%s","{id}","{approval_file}"],"unconfirmed_exit":[3]}}\n' "$1" "$2" "$T/bin/fake-send" > "$CFG"; }
 config '"true"' true
 refused "send.enabled as a string leaves sending off" send m1
 config true false

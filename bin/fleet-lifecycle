@@ -1292,6 +1292,22 @@ def relay_tick(args):
         print("WARN relay tick: %s" % e, file=sys.stderr)
 
 
+def outbox_tick(args):
+    """Issue #492: reminders for unsent drafts and questions about unclear deliveries (lib/fleet_outbox_living.py).
+    Nothing without an outbox ledger; a line only on news (stderr under --json); --no-hooks skips it. It gets 60 s, then
+    the next tick goes on where it stopped. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args or not os.path.isfile(os.path.join(STATE, "outbox", "ledger.json")):
+        return
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_outbox.py"), "tick"], capture_output=True,
+                             text=True, timeout=60, env=dict(os.environ, FLEET_STATE=STATE))
+        for ln in (out.stdout + out.stderr).splitlines():
+            print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN outbox tick: %s" % e, file=sys.stderr)
+
+
 def account_dialog_tick(args):
     """Issue #374: start the account-dialog watcher when roles.toml account_dialog is on and it is not running (a tmux
     server restart ends it). A line only on news (stderr under --json); --no-hooks skips it. Never fails tick."""
@@ -1313,6 +1329,7 @@ def cmd_tick(args):
     tick_hooks(args)
     pr_ledger_tick(args)
     relay_tick(args)
+    outbox_tick(args)
     account_dialog_tick(args)
 
 

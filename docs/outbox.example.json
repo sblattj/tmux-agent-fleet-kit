@@ -11,6 +11,12 @@
     "snapshot": false,
     "require_typed_turn": true,
     "command": ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"],
-    "unconfirmed_exit": [3]
+    "unconfirmed_exit": [3],
+    "apps": ["teams"],
+    "not_delivered_exit": []
+  },
+  "switches": {
+    "teams": false,
+    "messages": false
   }
 }

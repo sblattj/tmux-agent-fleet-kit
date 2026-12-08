@@ -44,7 +44,7 @@ printf '%s\n' "\$*" >> "$T/sent.log"
 echo '{"sent": true, "messageId": "mid-1"}'
 EOS
 chmod +x "$T/bin/fake-send"
-printf '{"send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \
+printf '{"switches": {"teams": true}, "send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \
   > "$FLEET_CONFIG_DIR/outbox.json"
 for m in m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11; do
   printf 'note %s for the chat\n' "$m" > "$T/$m.txt"

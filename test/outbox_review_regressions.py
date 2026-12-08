@@ -319,6 +319,7 @@ class FleetTests(unittest.TestCase):
     def mode(self, adapter_format="fleet"):
         adapter = [sys.executable, str(self.adapter)]
         self.config.write_text(json.dumps({
+            "switches": {"teams": True},
             "adapter": {"format": adapter_format, "list": adapter + ["list", "{id}"],
                         "show": adapter + ["show", "{id}"]},
             "send": {"enabled": True, "snapshot": True,
