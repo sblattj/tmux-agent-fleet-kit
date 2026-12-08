@@ -6,6 +6,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 import fcntl
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,10 @@ import subprocess
 import sys
 import tempfile
 
+
+# The updater runs this file as a script. Unit modules import it by name and must get these same classes,
+# or a Refusal they raise would not be the Refusal main() catches.
+sys.modules.setdefault("fleet_update_migration", sys.modules[__name__])
 
 MODULE = Path(__file__).resolve()
 RETIRED_DESKS = {"WATCH", "LEARN", "LISTEN", "BROWSE"}
@@ -200,6 +205,277 @@ class Step:
             wanted = self.before if rollback else self.after
             if current != wanted:
                 put_image(path, wanted)
+
+
+# The unit contract. Each module in UNIT_MODULES exports units(ctx) and returns its units in order. Core runs them
+# in that order, and in reverse for a rollback. A module on the list that cannot be loaded refuses the migration.
+# The order, each name added with its module: fleet_migration_settings, fleet_migration_install (names, links, rules
+# and role texts), fleet_migration_feeds, fleet_migration_desks (carry work over, restart the kept desks, new services
+# on, retire the old desks with the invoking pane last).
+UNIT_MODULES = ()
+
+# CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
+TESTED_DESK_CLIS = ("claude",)
+
+# Who typed the update must not decide what a fleet command started by the migration may do.
+LANE_IDENTITY = ("FLEET_ROLE", "FLEET_NAME", "FLEET_DESK", "FLEET_GOAL_FILE", "FLEET_MESH", "TMUX_PANE")
+
+
+def require_tested_cli(desk, cli):
+    """For the preflight of every unit that restarts or retires a running desk."""
+    if cli not in TESTED_DESK_CLIS:
+        raise Refusal(f"desk {desk} runs on {cli}, and the move to 1.0 is not tested for {cli} desks yet; "
+                      "keep the installed version and run fleet update again after a later release")
+
+
+class Ctx:
+    """What a unit may know and use. mode is preview, apply or rollback."""
+
+    def __init__(self, roots, install_root, mode, old=None, env=None):
+        env = os.environ if env is None else env
+        self.roots = roots
+        self.mode = mode
+        self.old = old  # (major, minor, patch), or None when a legacy updater did not say
+        self.tree = MODULE.parent.parent  # the 1.0 tree: staged in a preview, installed otherwise
+        self.new = version(self.tree)
+        self.install_root = Path(install_root).resolve()
+        self.socket = env.get("FLEET_TMUX_SOCKET") or None
+        self.session = env.get("FLEET_TMUX_SESSION") or "fleet"
+        server = os.path.basename((env.get("TMUX") or "").split(",")[0])
+        same_server = server and (self.socket is None or self.socket == server)
+        self.pane = env.get("TMUX_PANE") if same_server else None  # where the update was typed, if in this fleet
+        self.env = {key: value for key, value in env.items() if key not in LANE_IDENTITY}
+        self.env.update(FLEET_STATE=str(roots.state), FLEET_CONFIG_DIR=str(roots.config), PYTHONDONTWRITEBYTECODE="1")
+
+    def private(self, unit):
+        """A private directory for one unit's own before-images, kept with the backup."""
+        if self.mode == "preview":
+            raise RuntimeError("a migration preview must not write")
+        path = self.roots.work / "units" / unit.key
+        if path.resolve().parent != (self.roots.work / "units").resolve():
+            raise RuntimeError(f"unit key {unit.key} is not a plain name")
+        mkdir_durable(path)
+        return path
+
+    def roster(self):
+        """The roster as it is now."""
+        return read_object(self.roots.target("state", "roster.json"))[0]
+
+    def roles(self):
+        """The validated roles.toml settings ({} without a file), for fleet_roles.resolve(settings=...)."""
+        settings, path, error = importlib.import_module("fleet_roles").load(warn=False)
+        if error:
+            raise Refusal(f"{path}: {error}; correct it (fleet roles check) and run fleet update again")
+        return settings
+
+    def run(self, argv, timeout):
+        """Run one command with its own process group. Returns (exit code, stdout, stderr)."""
+        # Files, not pipes: a service the command leaves running would hold a pipe open.
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            child = subprocess.Popen(list(map(str, argv)), env=self.env, stdin=subprocess.DEVNULL,
+                                     stdout=out, stderr=err, start_new_session=True)
+            try:
+                code = child.wait(timeout)
+            except BaseException as exc:
+                with suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                child.wait()
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    raise Refusal(f"{Path(argv[0]).name} {argv[1]} did not finish in {timeout} seconds; "
+                                  "run fleet update again") from exc
+                raise
+            texts = []
+            for file in (out, err):
+                file.seek(0)
+                texts.append(file.read().decode("utf-8", "replace"))
+            return (code, *texts)
+
+    def fleet(self, *args, timeout=60, reads=False):
+        """Run the 1.0 fleet command as the human's own shell would. Returns (exit code, stdout, stderr).
+
+        A preview may only run commands that change nothing. The caller says so with reads=True.
+        """
+        if self.mode == "preview" and not reads:
+            raise RuntimeError("a migration preview must not run a fleet command that changes something")
+        root = self.tree if self.mode == "preview" else self.install_root
+        return self.run([root / "bin/fleet", *args], timeout)
+
+    def tmux(self, *args, timeout=10):
+        """One tmux command. Returns its stdout, or None when the fleet has no tmux server.
+
+        Ask for one field per call. Without UTF-8, tmux replaces a tab between two fields.
+        """
+        base = ["tmux", "-u"] + (["-L", self.socket] if self.socket else [])
+        try:
+            code, out, err = self.run([*base, *args], timeout)
+        except FileNotFoundError:
+            return None
+        if code == 0:
+            return out.rstrip("\n")
+        if any(text in err for text in ("no server running", "No such file or directory")):
+            return None
+        raise Refusal(f"tmux {args[0]} failed: {err.strip()}")
+
+
+class Unit:
+    """One step of the migration. Nothing in it prints: the label is the only text core shows.
+
+    plan holds everything the unit decided while it was made, as plain JSON. Core saves it before the first change
+    and, after a kill, makes the unit again from it with the same constructor. units(ctx) is not called again then,
+    because the state it looked at has changed. A subclass therefore keeps this constructor's arguments.
+    """
+
+    def __init__(self, ctx, key, label, plan=None):
+        self.ctx = ctx
+        self.key = key
+        self.label = label
+        self.plan = {} if plan is None else plan
+        self.record = {}  # facts learned while applying; change it only through remember()
+        self.started = False  # True once core has recorded that apply() is about to run
+        self.save = None
+
+    def remember(self, **facts):
+        """Save facts for a later retry or undo() (a session id, what was moved). Durable when this returns."""
+        self.record = {**self.record, **facts}
+        if self.save:
+            self.save()
+
+    def preflight(self):
+        """Read only. Raise Refusal with the path and the next step if this unit can't be done safely.
+
+        Core calls it for all units before the first change, from the staged tree while the old kit is still
+        installed, within the updater's 20 second limit for the whole preview. Core calls it again on a retry for
+        each unit that isn't finished, so it has to accept this unit's own half-done work (see started).
+        """
+
+    def apply(self):
+        """Safe to run again after a kill at any point. Ends in the same state, with the effect only once."""
+
+    def done(self):
+        """Look at the real state. Core refuses to go on when this is False after apply()."""
+        return True
+
+    def preflight_undo(self):
+        """Read only. Core calls it for all units before the first undo(). Refuse if undo() would lose newer work."""
+
+    def undo(self):
+        """The same rules as apply(). Core calls it only for units that started, last one first."""
+
+    def undone(self):
+        """Look at the real state after undo()."""
+        return True
+
+
+class FileUnit(Unit):
+    """One file under the state or config root, with the images from before and after. Make it with change()."""
+
+    @classmethod
+    def change(cls, ctx, key, label, root, name, after, before=None):
+        """after is an image from json_snapshot() or snapshot(), or None to remove the file.
+
+        Pass the image that the decision was based on as before. It is read here when the caller has none.
+        """
+        if before is None:
+            before = snapshot(ctx.roots.target(root, name))
+        return cls(ctx, key, label, {"root": root, "name": name, "before": before, "after": after})
+
+    def step(self):
+        return Step(self.key, self.label, **self.plan)
+
+    def check(self, *allowed):
+        step = self.step()
+        if step.changed():
+            step.verify(self.ctx.roots, allowed)
+
+    def holds(self, image):
+        step = self.step()
+        return not step.changed() or snapshot(self.ctx.roots.target(step.root, step.name)) == image
+
+    def preflight(self):
+        self.check(self.plan["before"], *([self.plan["after"]] if self.started else []))
+
+    def apply(self):
+        self.step().apply(self.ctx.roots)
+
+    def done(self):
+        return self.holds(self.plan["after"])
+
+    def preflight_undo(self):
+        self.check(self.plan["before"], self.plan["after"])
+
+    def undo(self):
+        self.step().apply(self.ctx.roots, rollback=True)
+
+    def undone(self):
+        return self.holds(self.plan["before"])
+
+
+class NoOp(Unit):
+    """The smallest unit."""
+
+
+def unit_module(name):
+    if name == "fleet_update_migration":
+        return sys.modules[name]
+    if name not in UNIT_MODULES:
+        raise Refusal(f"migration backup names an unknown unit module {name}")
+    try:
+        return importlib.import_module(name)
+    except Exception as exc:
+        raise Refusal(f"cannot load {MODULE.parent / (name + '.py')} ({type(exc).__name__}); "
+                      "restore the released file and run fleet update again") from exc
+
+
+def unit_call(unit, action):
+    """Run one method of a unit. A fault in it refuses with the unit's name, never with a traceback."""
+    try:
+        return getattr(unit, action)()
+    except (Refusal, Interrupted):
+        raise
+    except Exception as exc:
+        raise Refusal(f"{unit.key}: {action} failed ({type(exc).__name__}); run fleet update again") from exc
+
+
+def planned_units(ctx):
+    """All units of a fresh migration, in order."""
+    result = []
+    for name in UNIT_MODULES:
+        try:
+            result.extend(unit_module(name).units(ctx))
+        except (Refusal, Interrupted):
+            raise
+        except Exception as exc:
+            raise Refusal(f"cannot plan {name} ({type(exc).__name__}); run fleet update again") from exc
+    keys = [unit.key for unit in result]
+    if len(set(keys)) != len(keys):
+        raise Refusal("two migration units have the same key")
+    return result
+
+
+def unit_row(unit):
+    """What the backup keeps of a unit."""
+    kind = type(unit)
+    module = "fleet_update_migration" if kind.__module__ == "__main__" else kind.__module__
+    return {"module": module, "kind": kind.__name__, "key": unit.key, "label": unit.label, "plan": unit.plan}
+
+
+def unit_from_row(ctx, row):
+    kind = getattr(unit_module(row["module"]), row["kind"], None)
+    if not (isinstance(kind, type) and issubclass(kind, Unit)):
+        raise Refusal(f"migration backup names an unknown unit {row['module']}.{row['kind']}")
+    return kind(ctx, row["key"], row["label"], row["plan"])
+
+
+def preflight_all(units, action="preflight"):
+    """Run every preflight and refuse with all the reasons at once."""
+    reasons = []
+    for unit in units:
+        try:
+            unit_call(unit, action)
+        except Refusal as exc:
+            reasons.append(str(exc))
+    if reasons:
+        raise Refusal("\n".join(reasons))
 
 
 def watch_config(roots):
