@@ -2778,7 +2778,13 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
         row.update(humanWords=" ".join(human_words.split()), turnAt=turn["at"])
     sched_fn = scheduler()  # resolved before the append: a scheduler error writes nothing
     with _Lock():
-        _append("reviews.jsonl", row)
+        persisted = row
+        if c.get("format") == OUTCOME:
+            members = {r["lid"]: r for r in items(include_retired=True)}
+            source_keys = list(dict.fromkeys(skey(members[lid]) for lid in taught_by(c) if lid in members))
+            if source_keys:
+                persisted = dict(row, sourceKeys=source_keys)
+        _append("reviews.jsonl", persisted)
         cs = _cards()
         for x in cs:
             if x.get("cid") == cid:

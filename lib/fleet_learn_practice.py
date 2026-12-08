@@ -12,8 +12,9 @@ The existing lesson, due and review commands keep their own schedule and proof.
 History follows source rows as cards join and split. A quiz after a lesson
 and a lesson after a miss become due on the next local calendar day. The first
 and second passes bring material back in 7 and 30 days, and the third completes
-practice for that material. Skip defers the offer with a cap tied to its due
-date. Bad retires only the material or detail format that was offered.
+practice for that material. Skip defers the offer to the next local day.
+Future-dated skips are bounded after a clock correction. Bad retires only
+the material or detail format that was offered.
 Bad-similar also defers cards with the same normalized topic for seven days
 and ranks them behind unreduced topics afterward. An empty topic matches none.
 """
@@ -24,8 +25,10 @@ import hashlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
+from typing import Optional
 
 import fleet_learn as fl
 import fleet_learn_lesson as lessons
@@ -37,7 +40,7 @@ EVENTS = "practice.jsonl"
 FORMATS = ("short", "choice", "recall", fl.OUTCOME, "source", "explain", "apply")
 ACTIONS = ("seen", "answer", "skip", "bad", "bad-similar")
 KINDS = ("lesson", "quiz")
-Offer = namedtuple("Offer", "rank view card row state key topic_key facts studies lesson_retired has_alternate")
+Offer = namedtuple("Offer", "rank view card row state key topic_key facts studies lesson_retired has_alternate studied")
 
 
 def _read_rows(name, valid_row):
@@ -148,7 +151,7 @@ def _append_event(event):
 
 @dataclass
 class SourceHistory:
-    seen: datetime.datetime | None = None
+    seen: Optional[datetime.datetime] = None
     study: set = field(default_factory=set)
     events: list = field(default_factory=list)
     reviews: list = field(default_factory=list)
@@ -189,78 +192,103 @@ def _after_grade(passes, grade, at, kind):
     return State(kind, at + REPEAT_DAYS[passes] * DAY, passes + 1, "repeat")
 
 
-def _legacy_coverage(review, cards_by_key, cards_by_id, rows, by_source, by_owner):
-    """Old records lack coverage. Prefer their saved card identity, then its work-item alias."""
-    at = fl._parse_ts(review["at"])
-    saved = review.get("ckey")
-    if saved:
-        skey, fmt = saved.rsplit("/", 1)
+class LegacyReviewCoverage:
+    """Resolve grades against the ledger versions available at the time of review."""
+
+    def __init__(self, ledger):
+        self.versions = sorted((fl._parse_ts(r["at"]), i, r) for i, r in enumerate(ledger)
+                               if isinstance(r, dict) and isinstance(r.get("lid"), str)
+                               and _valid_time(r.get("at")))
+        self.stamps = [at for at, _, _ in self.versions]
+        self.position = 0
+        self.rows = {}
+        self.groups = {}
+        self.groups_by_lid = {}
+        self.summaries = fl.outcome_summaries()
+        self.calls = [None]
+        ids = fl._ids_state()
+        self.card_keys = {cid: key for key, cids in ids["cid"][0].items() for cid in cids}
+        self.source_keys = {lid: key for key, lids in ids["lid"][0].items() for lid in lids}
+
+    def _advance(self, at):
+        end = bisect_right(self.stamps, at)
+        if end == self.position:
+            return
+        for _, _, row in self.versions[self.position:end]:
+            self.rows[row["lid"]] = row
+        self.position = end
+        pool = [r for r in fl.taught_rows(self.rows.values()) if fl.stack_of(r) == "auto"]
+        groups = fl.work_items(pool)
+        self.groups = {key: group for group in groups for key in group["keys"]}
+        self.groups_by_lid = {r["lid"]: group for group in groups for r in group["rows"]}
+
+    def source_keys_for(self, review):
+        recorded = review.get("sourceKeys")
+        if isinstance(recorded, list) and recorded and all(isinstance(k, str) for k in recorded):
+            return recorded
+        saved = review.get("ckey")
+        if not saved and review.get("skey") and review.get("format") in FORMATS:
+            saved = review["skey"] + "/" + review["format"]
+        saved = saved or self.card_keys.get(review.get("cid"))
+        lid = review.get("lid")
+        if not saved:
+            return [self.source_keys[lid]] if lid in self.source_keys else []
+        key, fmt = saved.rsplit("/", 1)
         if fmt != fl.OUTCOME:
-            row = by_source.get(skey)
-            return [skey] if row and _existed(row, at) else []
-        exact = cards_by_key.get(saved, ())
-        owner = skey.removeprefix("outcome:")
-        aliases = cards_by_key.get(("alias", saved), ())
-        candidates = exact or aliases
-        owned = [r for r in by_owner.get(owner, ()) if _existed(r, at)]
+            return [key]
+
+        at = fl._parse_ts(review["at"])
+        self._advance(at)
+        owner = key[len("outcome:"):] if key.startswith("outcome:") else key
+        group = self.groups.get(owner)
+        anchor_group = self.groups_by_lid.get(lid)
+        anchor = [self.source_keys[lid]] if lid in self.source_keys else []
         if review["grade"] == "fail":
-            related = {owner, *(k for c in (*exact, *aliases) for k in c.get("keys") or ())}
-            return [fl.skey(r) for key in related for r in by_owner.get(key, ()) if _existed(r, at)]
-    else:
-        candidates = cards_by_id.get(review.get("cid"), ())
-        owned = []
-    c = next((c for c in candidates if c["cid"] == review.get("cid")), None)
-    c = c or next(iter(candidates), None)
-    if not c:
-        return [fl.skey(r) for r in owned] if len(owned) == 1 else []
-    cited = [rows[lid] for lid in fl.taught_by(c) if lid in rows and _existed(rows[lid], at)]
-    if owned and any(r not in owned for r in cited):
-        # The current card's citations may have been replaced after a join.
-        cited = [r for r in cited if r in owned]
-    if not cited:
-        anchor = rows.get(review.get("lid"))
-        cited = [anchor] if anchor in owned else owned if len(owned) == 1 else []
-    return [fl.skey(r) for r in cited]
+            # The saved key and anchor can disagree after a split reused a key.
+            # Both historical groups are plausible, while later groups are not.
+            return anchor + [fl.skey(r) for g in (group, anchor_group) if g for r in g["rows"]]
+        group = group or anchor_group
+        if not group:
+            return anchor
+        summary = self.summaries.get((group["key"], fl.members_hash(group)))
+        if summary and _valid_time(summary.get("at")) and fl._parse_ts(summary["at"]) <= at:
+            by_key = {fl.skey(r): r for r in group["rows"]}
+            cited = [by_key[k] for k in (summary.get("cited") or ()) if k in by_key]
+        else:
+            _, cited = fl.outcome_answer(group, self.calls)
+        if lid and (not cited or lid != cited[0]["lid"]):
+            # We cannot recover the exact answer if the historical anchor disagrees.
+            return anchor
+        return [fl.skey(r) for r in cited]
 
 
-def _existed(row, at):
-    start = fl._parse_ts(row.get("at"))
-    return start is None or start <= at
-
-
-def _histories(events, seen_rows, reviews, cards, rows):
+def _histories(events, seen_rows, reviews, rows, ledger, now):
     histories = defaultdict(SourceHistory)
-    cards_by_key, cards_by_id = defaultdict(list), defaultdict(list)
-    by_owner, by_source = defaultdict(list), {}
-    for row in rows.values():
-        by_owner[fl.item_key(row)].append(row)
-        by_source[fl.skey(row)] = row
-    for c in cards:
-        cards_by_id[c["cid"]].append(c)
-        if c.get("skey"):
-            cards_by_key[c["skey"] + "/" + c["format"]].append(c)
-        if c["format"] == fl.OUTCOME:
-            for key in c.get("keys") or ():
-                cards_by_key[("alias", "outcome:" + key + "/" + fl.OUTCOME)].append(c)
     for r in seen_rows:
         at = fl._parse_ts(r.get("at"))
-        if r.get("skey") and at:
+        if r.get("skey") and at and at <= now:
             h = histories[r["skey"]]
             h.seen = min(h.seen or at, at)
-    for seq, review in enumerate(reviews):
-        if review.get("grade") not in ("pass", "fail") or not review.get("at") or review.get("unrecoverable"):
-            continue
-        for key in set(_legacy_coverage(review, cards_by_key, cards_by_id, rows, by_source, by_owner)):
-            histories[key].reviews.append((seq, review))
+    graded = [(fl._parse_ts(r.get("at")), seq, r) for seq, r in enumerate(reviews)
+              if r.get("grade") in ("pass", "fail") and r.get("at") and not r.get("unrecoverable")]
+    if graded:
+        coverage = LegacyReviewCoverage(ledger)
+        for at, seq, review in sorted(graded):
+            if at <= now:
+                for key in set(coverage.source_keys_for(review)):
+                    histories[key].reviews.append((seq, review))
     lids = {lid: fl.skey(row) for lid, row in rows.items()}
     shown, reduced = {}, {}
     for seq, event in enumerate(events, 1):
+        at = fl._parse_ts(event["at"])
+        if at > now and event["action"] in ("seen", "answer", "bad-similar"):
+            continue
         track = event["practiceKey"], event["cid"]
         if event["action"] == "seen":
             shown[track] = event["lessonKeys"]
         material = event.get("lessonKeys") or shown.get(track) or [lids.get(event.get("lid"))]
         if event["action"] == "bad-similar" and event["similarTopic"]:
-            reduced[event["similarTopic"]] = fl._parse_ts(event["at"])
+            reduced[event["similarTopic"]] = at
         for key in set(material) - {None}:
             h = histories[key]
             h.events.append((seq, event))
@@ -284,9 +312,12 @@ def _grade_history(history):
                for seq, e in history.events if e["action"] == "answer" and "review" in e]
     sittings = []
     for at, practice, _, grade, cid in sorted(grades):
-        if not practice and sittings and not sittings[-1][0] and at < sittings[-1][1] + DAY:
-            _, start, _, previous, _ = sittings[-1]
-            sittings[-1] = (0, start, at, "fail" if "fail" in (previous, grade) else "pass", cid)
+        same_date = sittings and at.astimezone().date() == sittings[-1][2].astimezone().date()
+        legacy_sitting = sittings and not practice and not sittings[-1][0] and at < sittings[-1][1] + DAY
+        duplicate_pass = same_date and grade == sittings[-1][3] == "pass" and not (practice and sittings[-1][0])
+        if legacy_sitting or duplicate_pass:
+            prior_practice, start, _, previous, _ = sittings[-1]
+            sittings[-1] = (prior_practice or practice, start, at, "fail" if "fail" in (previous, grade) else "pass", cid)
         else:
             sittings.append((practice, at, at, grade, cid))
     if not sittings:
@@ -301,6 +332,8 @@ def _state(fact, history, grades, now, lesson_retired=False):
     practice_seen = next((fl._parse_ts(e["at"]) for _, e in reversed(history.events) if e["action"] == "seen"), None)
     exposed = practice_seen or history.seen
     studied = exposed and (not fact.requires_study or fact.digest in history.study)
+    if lesson_retired and not studied:
+        return None
     kind = "quiz" if lesson_retired and studied else "lesson"
     if graded_at:
         state = _after_grade(passes, grade, graded_at, kind)
@@ -315,8 +348,11 @@ def _state(fact, history, grades, now, lesson_retired=False):
     if last.get("action") in ("bad", "bad-similar") and last["kind"] == "lesson" and kind == "quiz":
         state = State("quiz", max(state.due, _next_day(fl._parse_ts(last["at"]))), state.passes, state.reason)
     if last.get("action") == "skip" and (not graded_at or fl._parse_ts(last["at"]) >= graded_at):
-        cap = _next_day(fl._parse_ts(last.get("offerDue")) or state.due, 7)
-        state = State(state.kind, max(state.due, min(fl._parse_ts(last["due"]), cap)), state.passes, state.reason)
+        due = fl._parse_ts(last["due"])
+        if fl._parse_ts(last["at"]) > now:
+            original_due = fl._parse_ts(last.get("offerDue")) or state.due
+            due = min(due, _next_day(min(original_due, state.due), 7))
+        state = State(state.kind, max(state.due, due), state.passes, state.reason)
     return state
 
 
@@ -327,6 +363,12 @@ def _study_key(text, lesson_keys):
 
 def _fact(row, text, requires_study=False):
     return Fact(fl.skey(row), row, text, requires_study or not fl.ground(text, row["quote"], allow_rewording=False))
+
+
+def _period_variant(row):
+    quote = row["quote"].rstrip()
+    quote = quote[:-1] if quote.endswith(".") else quote + "."
+    return fl.skey(dict(row, quote=quote))
 
 
 def _outcome_facts(card, rows, calls):
@@ -341,20 +383,28 @@ def _outcome_facts(card, rows, calls):
             yield _fact(row, parts[lid], True) if lid in parts else _fact(row, fl.recall_answer(row, calls))
 
 
-def _hidden_prompt(card, facts):
+def _quiz_prompt(card, fact):
     # Compare words to detect punctuation-only changes such as an outcome
     # answer's terminal period or a title wrapped in quotes.
     def words(text):
         return " " + " ".join(re.findall(r"\w+", text.casefold())) + " "
 
-    protected = [words(text) for f in facts for text in (f.text, f.row["quote"])]
+    row = fact.row
+    fmt = card["format"]
+    outcome = fmt == fl.OUTCOME
+    item = {"keys": card.get("keys") or [], "rows": [row]}
+    prompt = fl.outcome_prompt(item, row, fact.text) if outcome else card["prompt"]
+    protected = [words(text) for text in (fact.text, row["quote"])]
     fallback = {
         "outcome": "What did this piece of work deliver?",
         "source": "What did the source say?",
         "apply": "Why was this approach used?",
         "explain": "What changed here?",
-    }.get(card["format"], "What was learned here?")
-    return next((p for p in (card["prompt"], fallback) if not any(t in words(p) for t in protected)), "?")
+        "short": "What short fact did the %s record establish?" % row["kind"],
+    }.get(fmt, "What was learned here?")
+    suffix = " (Source %s)" % row["lid"] if outcome else ""
+    candidates = (p + suffix for p in (prompt, fallback, "?"))
+    return next((p for p in candidates if not any(t in words(p) for t in protected)), "?")
 
 
 def _offer(card, facts, state, studies, histories, now, order, reduced,
@@ -370,19 +420,26 @@ def _offer(card, facts, state, studies, histories, now, order, reduced,
     view = {"cid": card["cid"], "lid": row["lid"], "topic": topic, "kind": state.kind,
             "due": fl._iso(due), "reason": state.reason}
     if state.kind == "quiz":
-        view.update(format=card["format"], prompt=_hidden_prompt(card, facts))
+        view.update(format=card["format"], prompt=_quiz_prompt(card, facts[0]))
         if card["format"] == "choice":
             view["options"] = card.get("options") or []
     else:
         view["lesson"] = lessons.lesson_model([f.row for f in facts])
         view["lesson"]["terms"] = [t for t in view["lesson"]["terms"] if t["quote"] not in excluded_quotes]
-        view["lesson"]["study"] = [{"format": fmt, "text": fact.text} for fmt, fact in studies]
+        view["lesson"]["study"] = [
+            dict(format=fmt, text=fact.text, prompt=_quiz_prompt(card, fact))
+            if fmt == fl.OUTCOME else dict(format=fmt, text=fact.text)
+            for fmt, fact in studies
+        ]
     sequences = [(f.key, histories[f.key].events[-1][0] if histories[f.key].events else 0) for f in facts]
     version = [sequences, key, state.passes, view, card["answer"], card.get("grounding")]
     view["token"] = hashlib.sha256(json.dumps(version, sort_keys=True).encode()).hexdigest()
     rank = (bool(reduced_at), state.reason == "first" and state.kind == "lesson", order(row),
             view["due"], fl._idnum(card["cid"]), tuple(f.key for f in facts))
-    return Offer(rank, view, card, row, state, key, topic_key, facts, studies, lesson_retired, has_alternate)
+    studied = all(f.digest in histories[f.key].study or not f.requires_study and
+                  (histories[f.key].seen or any(e["action"] == "seen" for _, e in histories[f.key].events))
+                  for f in facts)
+    return Offer(rank, view, card, row, state, key, topic_key, facts, studies, lesson_retired, has_alternate, studied)
 
 
 def _offers(now, events):
@@ -393,11 +450,20 @@ def _offers(now, events):
     cards, _ = _read_rows("cards.jsonl", _valid_card)
     seen, _ = _legacy_rows("seen.jsonl")
     reviews, _ = _legacy_rows("reviews.jsonl")
-    histories, reduced = _histories(events, seen, reviews, cards, {r["lid"]: r for r in every})
+    ledger = []
+    if reviews:
+        archived, _ = _read_rows("rebuild-prev/ledger.jsonl", lambda row: isinstance(row, dict))
+        ledger = archived + fl._rows()
+    histories, reduced = _histories(events, seen, reviews, {r["lid"]: r for r in every}, ledger, now)
     offers, detail, calls = [], defaultdict(list), [None]
     retired_quotes = defaultdict(set)
     for row in taught.values():
-        for fmt in histories[fl.skey(row)].retired_formats:
+        h = histories[fl.skey(row)]
+        variant = histories.get(_period_variant(row))
+        if variant:
+            h.lesson_retired = h.lesson_retired or variant.lesson_retired
+            h.retired_formats.update(variant.retired_formats)
+        for fmt in h.retired_formats:
             retired_quotes[fmt].add(row["quote"])
     for card in cards:
         lid = card["lid"]
@@ -413,12 +479,11 @@ def _offers(now, events):
                 continue
             state = _state(fact, h, _grade_history(h), now)
             if state and state.due <= now:
-                groups[state].append(fact)
-        for state, facts in groups.items():
+                groups[(state, fact.key if state.kind == "quiz" else None)].append(fact)
+        for (state, _), facts in groups.items():
             row = facts[0].row
             answer = "\n".join(f.text for f in facts)
-            item = {"keys": card.get("keys") or [], "rows": [f.row for f in facts]}
-            selected = dict(card, lid=row["lid"], answer=answer, prompt=fl.outcome_prompt(item, row, answer))
+            selected = dict(card, lid=row["lid"], answer=answer)
             studies = [(fl.OUTCOME, f) for f in facts]
             offer = _offer(selected, facts, state, studies, histories, now, order, reduced, retired_quotes[fl.OUTCOME])
             if offer:
@@ -441,7 +506,7 @@ def _offers(now, events):
                                lesson_retired=h.lesson_retired, has_alternate=len(variants) > 1)
                 if offer:
                     offers.append(offer)
-            break
+                break
     return sorted(offers, key=lambda offer: offer.rank)
 
 
@@ -478,7 +543,7 @@ def act(token, action, *, answer=None, rating=None, grade=None, now=None):
         offer = next((o for o in _offers(now, events) if o.view["token"] == token), None)
         if not offer:
             raise fl.Refused("practice card changed, was handled already, or is no longer due; get the next card")
-        _, view, c, row, state, key, topic_key, facts, studies, lesson_retired, has_alternate = offer
+        _, view, c, row, state, key, topic_key, facts, studies, lesson_retired, has_alternate, studied = offer
         kind, reason, passes = state.kind, state.reason, state.passes
         lesson_keys = [f.key for f in facts]
         outcome = c["format"] == fl.OUTCOME
@@ -502,13 +567,13 @@ def act(token, action, *, answer=None, rating=None, grade=None, now=None):
             record.update(review=review, expected=c["answer"])
         elif action == "skip":
             record["offerDue"] = view["due"]
-            due = min(_next_day(now), _next_day(fl._parse_ts(view["due"]), 7))
+            due = _next_day(now)
         else:
             if kind == "lesson":
                 lesson_retired = True
             if not outcome and kind == "quiz" and has_alternate:
                 due = now
-            elif not outcome and kind == "lesson" and reason != "first":
+            elif not outcome and kind == "lesson" and reason != "first" and studied:
                 # The lesson was taught before. The separately offered quiz can still return.
                 kind, due = "quiz", _next_day(now)
             else:
