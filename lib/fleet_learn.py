@@ -287,17 +287,38 @@ def _append(name, row):
 def _write(name, text):
     p = _guard(_p(name))
     tmp = _guard(_p(".%s.%d.tmp" % (name, os.getpid())))
-    with open(tmp, "w") as f:
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as f:  # _split's other lines keep their bytes
         f.write(text)
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, p)
 
 
+def _object(line):
+    """The JSON object on a line read with surrogateescape, or None."""
+    try:
+        line.encode("utf-8")  # fails for a line with bytes that aren't UTF-8
+        row = mesh.decode_json(line)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) else None
+
+
+def _split(path):
+    """(the log's JSON objects, every other line as it is). How deep a row may nest before it fails to parse differs by
+    Python version, so a damaged row can come back as a list. A command that rewrites a log writes the other lines back."""
+    objects, others = [], []
+    for line in mesh._read_lines(path, errors="surrogateescape"):
+        row = _object(line)
+        if row is None:
+            others.append(line)
+        else:
+            objects.append(row)
+    return objects, others
+
+
 def _objects(path):
-    """The log's JSON objects. Any other row is skipped: how deep a row may nest before it fails to parse differs by
-    Python version, so a damaged row can come back as a list."""
-    return [r for r in mesh._parse_lines(path) if isinstance(r, dict)]
+    return _split(path)[0]
 
 
 def _read_json(name, default):
@@ -2181,7 +2202,9 @@ def _cards():
 
 
 def _save_cards(cs):
-    _write("cards.jsonl", "".join(json.dumps(c, sort_keys=True) + "\n" for c in cs))
+    """Lines _cards() skips stay in the file, after the cards."""
+    others = _split(_p("cards.jsonl"))[1]
+    _write("cards.jsonl", "".join(x + "\n" for x in [json.dumps(c, sort_keys=True) for c in cs] + others))
 
 
 def _label(r):
@@ -3204,15 +3227,14 @@ def reattach_review(cid, at, key=None, unrecoverable=False, reason="", now=None)
         p = _p("reviews.jsonl")
         if not os.path.exists(p):
             raise Refused("no reviews.jsonl")
-        with open(p) as f:
+        with open(p, encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             text = f.read()
-        lines, hit = text.splitlines(), []
+        lines, hit = text.split("\n"), []
+        if not lines[-1]:
+            lines.pop()
         for n, ln in enumerate(lines):
-            try:
-                rv = json.loads(ln)
-            except ValueError:
-                continue
-            if rv.get("skey") or rv.get("unrecoverable") or rv.get("cid") != cid or rv.get("at") != at:
+            rv = _object(ln)
+            if rv is None or rv.get("skey") or rv.get("unrecoverable") or rv.get("cid") != cid or rv.get("at") != at:
                 continue
             rv = dict(rv, lidWas=rv.get("lid"), cidWas=rv.get("cid"), reattachedAt=stamp)
             if key:
@@ -3225,7 +3247,7 @@ def reattach_review(cid, at, key=None, unrecoverable=False, reason="", now=None)
             raise Refused("no keyless review with cid %s at %s" % (cid, at))
         bak = _guard(_p("reviews.jsonl.pre-reattach-%s" % stamp.replace(":", "")))
         if not os.path.exists(bak):
-            with open(bak, "w") as f:
+            with open(bak, "w", encoding="utf-8", errors="surrogateescape") as f:
                 f.write(text)
         _write("reviews.jsonl", "".join(x + "\n" for x in lines))
     write_proof()

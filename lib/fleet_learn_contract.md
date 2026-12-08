@@ -10,7 +10,7 @@ Other lanes call the API below (import `fleet_learn` from `lib/`) or the CLI; th
 ```
 $FLEET_STATE/learn/
   ledger.jsonl    append-only rows (below); a later row with the same lid supersedes the earlier one
-  cards.jsonl     quiz cards with schedule, rewritten atomically
+  cards.jsonl     quiz cards with schedule, rewritten atomically; lines that are not JSON objects are kept as they are
   reviews.jsonl   append-only review results: the record
   proof.json      derived cache per lid; rebuildable from reviews.jsonl + ledger + cards (rebuild_proof())
   manual.jsonl    append-only record of the human's manual card requests {at, skey, stack: manual|auto|dropped, row};
