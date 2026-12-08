@@ -57,10 +57,10 @@ def _left(end):
     return left
 
 
-def _ask(port, path, end, directory=None, missing=None, body=None):
+def _ask(port, path, end, directory=None, missing=None, body=None, absent=None):
     """The JSON at path, by the deadline end (time.monotonic), or ServerError. It talks to 127.0.0.1 over its own socket, so
     proxy settings don't apply and a redirect is only another status that is not 200. missing: the reason for a 404.
-    body: POST this as JSON instead of a GET."""
+    body: POST this as JSON instead of a GET. absent: the answer for a route this version doesn't have (a 404, or its web page)."""
     data = b"" if body is None else json.dumps(body).encode("ascii")
     try:
         if directory is not None:
@@ -72,12 +72,15 @@ def _ask(port, path, end, directory=None, missing=None, body=None):
             with http.client.HTTPResponse(_Wire(sock, end), method="GET" if body is None else "POST") as r:
                 r.begin()
                 status, reply = r.status, r.read() if r.status == 200 else b""
+                page = r.status == 200 and (r.getheader("Content-Type") or "").lower().startswith("text/html")
     except socket.timeout:
         raise ServerError("the OpenCode server did not answer in time") from None
     except (OSError, ValueError, OverflowError, http.client.HTTPException):
         raise ServerError(NO_ANSWER) from None
     if status == 401:
         raise ServerError("the OpenCode server needs a password")
+    if absent is not None and (status == 404 or page):
+        return absent
     if status == 404 and missing:
         raise ServerError(missing)
     if status != 200:
@@ -185,13 +188,12 @@ def _directories(port, sid, end):
 
 
 def _running(port, dirs, end):
-    out = {}
-    for d in dirs:
-        status = _ask(port, "/session/status", end, d)  # only the sessions that are not idle
-        if not isinstance(status, dict):
-            raise ServerError(UNEXPECTED)
-        out.update((k, v) for k, v in status.items() if not isinstance(v, dict) or v.get("type") != "idle")
-    return out
+    # /session/status doesn't show a turn started through the v2 API; this route does, for the whole server
+    v2 = _ask(port, "/api/session/active", end, absent={"data": {}})
+    states = [_ask(port, "/session/status", end, d) for d in dirs] + [v2.get("data") if isinstance(v2, dict) else None]
+    if not all(isinstance(s, dict) for s in states):
+        raise ServerError(UNEXPECTED)
+    return {k: v for s in states for k, v in s.items() if not isinstance(v, dict) or v.get("type") != "idle"}
 
 
 def running_sessions(port, sid, timeout=5):

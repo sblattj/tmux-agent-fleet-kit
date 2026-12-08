@@ -220,6 +220,25 @@ class ServerTest(unittest.TestCase):
             with self.subTest(status=status), FakeServer(routes(idle, session_status=status)) as port:
                 self.assertEqual(oc.server_reason(port, SID) is None, want)
 
+    def test_a_turn_started_through_the_v2_api_counts(self):
+        idle, path, html = routes(SCREENS["1.19.0"]["idle"]), "/api/session/active", {"Content-Type": "text/html;charset=UTF-8"}
+        v2 = {"ses_v2": {"type": "running"}}
+        with FakeServer(dict(idle, **{path: {"data": v2}})) as port:
+            self.assertEqual(oc.running_sessions(port, SID), v2)
+            self.assertEqual(oc.server_reason(port, SID), "an OpenCode turn is running")
+        with FakeServer(dict(idle, **{path: {"data": v2}, "/session/status " + OWN: TURN})) as port:
+            self.assertEqual(oc.running_sessions(port, SID), dict(v2, **TURN))
+        for label, body in (("nothing runs", {"data": {}}), ("no such route", None), ("a web page for it", (200, html, b"<!doctype html>"))):
+            with self.subTest(label), FakeServer(dict(idle, **{path: body})) as port:
+                self.assertEqual(oc.running_sessions(port, SID), {})
+                self.assertIsNone(oc.server_reason(port, SID))
+        for body in ({}, [], {"data": []}, {"data": None}, b"null", b'{"data":', b"<html>", (500, {}, b"{}"), (500, html, b"<html>")):
+            with self.subTest(body=body), FakeServer(dict(idle, **{path: body})) as port:
+                self.assertRaises(oc.ServerError, oc.running_sessions, port, SID)
+                self.assertIsNotNone(oc.server_reason(port, SID))
+        with FakeServer(dict(idle, **{"/session/status " + OWN: (200, html, b"<html>")})) as port:  # only that route can be absent
+            self.assertRaises(oc.ServerError, oc.running_sessions, port, SID)
+
     def test_fails_closed(self):
         idle = SCREENS["1.19.0"]["idle"]
         with FakeServer(routes(idle)) as port:
