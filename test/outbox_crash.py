@@ -50,7 +50,7 @@ if os.environ["CRASH_WHEN"] == "during":
     while not release.exists() and time.monotonic() < due:
         time.sleep(0.02)
     body.read_bytes()
-print('{"mid":"fixture-mid"}')
+print('{"sent":true,"mid":"fixture-mid"}')
 """
 
 

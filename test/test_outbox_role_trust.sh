@@ -41,7 +41,7 @@ cat > "$T/bin/fake-send" <<EOS
 #!/usr/bin/env bash
 # fake chat: records the call locally; never talks to any chat app
 printf '%s\n' "\$*" >> "$T/sent.log"
-echo '{"messageId": "mid-1"}'
+echo '{"sent": true, "messageId": "mid-1"}'
 EOS
 chmod +x "$T/bin/fake-send"
 printf '{"send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \

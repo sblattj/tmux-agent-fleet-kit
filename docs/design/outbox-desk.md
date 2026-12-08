@@ -38,8 +38,9 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
    `maskedCount` gives the number of values replaced. When it is positive, DECIDE also shows `maskNotice`,
    which includes the exact local command `fleet outbox show ID --body --version VERSION`. The command prints
-   the full draft only while that version matches the displayed payload. The approval journal records the mask
-   count. The masker leaves ambiguous text and the portion beyond its 16,384-character scan limit visible.
+   the full body for that version. After confirmed delivery, it verifies the body against the spent approval.
+   A pipe receives the exact UTF-8 bytes. On a terminal, the command escapes control characters while preserving
+   line breaks. The approval journal records the mask count. The masker leaves ambiguous text and the portion beyond its 16,384-character scan limit visible.
    Changed or expired previews get a new number. Reopening an unchanged current preview keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
    approvals journal, so loss of the draft ledger cannot reuse a number.
 3. DECIDE records the exact local human command with
@@ -60,13 +61,17 @@ The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_
 `number`, `version`, `app`, `destination`, `threadId`, `body_file`, optional whosaid `adapterHash` and
 `mentions`, and an `attachments` array with filenames, hashes and snapshot paths. The adapter must use this
 snapshot and finish processing it before returning. Confirmation requires exit 0 and a single receipt on
-stdout with no diagnostics on stderr. A JSON receipt includes the message ID in `messageId`, `message_id` or `mid`. It may include
-`status`, `state` or `result` with one of `sent`, `delivered`, `success` or `succeeded`, and
-`ok`, `sent` or `delivered` with JSON `true`. A standalone numeric or structured message ID also works.
-Unknown fields, duplicate keys, extra output and error-shaped IDs such as `ERR-500` leave delivery unclear.
-For whosaid v1.60.0, the native receipt also counts when it gives the matching draft ID, zero exit, and
-explicit confirmation that the compose box emptied and the sent message appeared. That receipt has a null
-message ID.
+stdout with no diagnostics on stderr. A generic JSON receipt includes the message ID in `messageId`,
+`message_id` or `mid` and at least one explicit success field. Accepted success fields are `status`, `state`
+or `result` with `sent`, `delivered`, `success` or `succeeded`, and `ok`, `sent` or `delivered` with JSON
+`true`. All supplied fields must agree. A bare ID or ID-only object, unknown fields, duplicate keys, extra
+output and error-shaped IDs leave delivery unclear.
+
+The native whosaid receipts from v1.60.0 and commit `c83748133` identify the approved draft, chat, thread,
+content hash and approval. They report zero exit, `ok: true`, `result: "sent"`, and `sent: true` after confirming
+that the compose box emptied and the sent message appeared. Both versions emit `mid: null`. The newer
+receipt also echoes the approved app, destination, thread, body hash, mentions and attachment digests. Fleet
+verifies the echoed fields against the spent approval and records a successful native send with no message ID.
 
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in

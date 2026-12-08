@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Run the OUTBOX review regressions via fleet and local fake adapters."""
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import pty
 import random
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
+import tty
 import unittest
 
 if len(sys.argv) < 2:
@@ -45,7 +48,8 @@ if mode == "send":
     (root / "last-body").write_bytes(Path(receipt["body_file"]).read_bytes())
     if (root / "receipt-stderr").is_file():
         print((root / "receipt-stderr").read_text(), file=sys.stderr, end="")
-    print((root / "receipt-output").read_text(), end="")
+    output = (root / "receipt-output").read_text()
+    print(output.replace('"fixture-approval-file"', json.dumps(os.path.abspath(sys.argv[3]))), end="")
 elif mode == "show":
     if (root / "slow-show").exists():
         (root / "reading").touch()
@@ -310,7 +314,7 @@ class FleetTests(unittest.TestCase):
         self.env.update(FLEET_STATE=str(self.state), FLEET_OUTBOX_CONFIG=str(self.config),
                         FLEET_OUTBOX_TIMEOUT="10", FIXTURE=str(self.root))
         self.mode()
-        (self.root / "receipt-output").write_text('{"mid":"fixture-mid"}')
+        (self.root / "receipt-output").write_text('{"sent":true,"mid":"fixture-mid"}')
 
     def mode(self, adapter_format="fleet"):
         adapter = [sys.executable, str(self.adapter)]
@@ -336,10 +340,10 @@ class FleetTests(unittest.TestCase):
         self.run_fleet("add", draft, "--chat", chat or draft, "--app", "teams", "--text-file", str(body), *args)
         self.run_fleet("verify", draft)
 
-    def approve(self, draft):
+    def approve(self, draft, *options):
         card = json.loads(self.run_fleet("preview", draft, desk="decide"))
         self.run_fleet("approve", draft, "--version", card["version"], "--words",
-                       "send %s" % card["number"], desk="decide")
+                       "send %s" % card["number"], *options, desk="decide")
         return card
 
     def row(self, draft):
@@ -472,17 +476,24 @@ class FleetTests(unittest.TestCase):
         self.run_fleet("add", "second", "--chat", "shared", "--separate")
         self.assertEqual(self.row("first")["state"], "delivery-unclear")
 
-    def test_numeric_message_ids_and_bare_words(self):
+    def test_structured_message_ids_require_explicit_success(self):
         for draft, output, expected in (
-            ("numeric-plain", "1733600000000", "1733600000000"),
-            ("numeric-json", '{"mid":1733600000000}', "1733600000000"),
-            ("numeric-zero", '{"messageId":0}', "0"),
-            ("plain-id", "msg-123", "msg-123"),
-            ("thread-id", "19:abc@thread.v2", "19:abc@thread.v2"),
+            ("numeric-json", '{"sent":true,"mid":1733600000000}', "1733600000000"),
+            ("numeric-zero", '{"delivered":true,"messageId":0}', "0"),
+            ("thread-id", '{"ok":true,"mid":"19:abc@thread.v2"}', "19:abc@thread.v2"),
             ("success-with-id", '{"status":"sent","state":"delivered","result":"success",'
              '"ok":true,"sent":true,"delivered":true,"mid":"message-1"}', "message-1"),
             ("pretty-json", '{\n"state":"succeeded",\n"message_id":"message-2"\n}', "message-2"),
             ("bare-error", "error", None),
+            ("bare-number", "404", None),
+            ("bare-message-id", "msg-123", None),
+            ("bare-queue", "queued-1", None),
+            ("bare-unsent", "unsent-1", None),
+            ("bare-dry-run", "dry-run-1", None),
+            ("bare-pending", "pending", None),
+            ("no-proof", '{"mid":"fixture-mid"}', None),
+            ("pending", '{"mid":"pending"}', None),
+            ("unknown", '{"messageId":"unknown"}', None),
         ):
             with self.subTest(output=output):
                 self.draft(draft)
@@ -491,21 +502,66 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox", rc=0 if expected is not None else 1)
                 self.assertEqual(self.row(draft).get("messageId"), expected)
                 self.assertEqual(self.row(draft)["state"], "sent" if expected is not None else "delivery-unclear")
+                if expected is None:
+                    self.run_fleet("send", draft, desk="outbox", rc=1)
+                    self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
 
-    def test_tagged_whosaid_receipt_without_id_is_accepted_only_for_its_draft(self):
-        for draft, receipt_id, rc in (("native-confirmed", "native-confirmed", 0),
-                                      ("wrong-draft", "another-draft", 1)):
-            with self.subTest(draft=draft):
+    def test_native_whosaid_receipts_match_the_approved_draft(self):
+        # Compare against the CLI shapes captured with fake pages on v1.60.0
+        # and c83748133a3e59f860722f079d1788cd774ad9d6, both using --approval-file.
+        damaged = (
+            ("tag", "box_emptied", False), ("tag", "id", "other-draft"),
+            ("tag", "exit", False), ("tag", "error", "failed"),
+            ("tag", "attempt_at", None), ("tag", "approval.file", "other-file"),
+            ("tag", "approval.decision_id", "other-decision"),
+            ("tag", "mid", "message-1"), ("main", "mid", 1733600000000),
+            ("main", "chat", "Other Chat"), ("main", "thread_id", "19:other@thread.v2"),
+            ("main", "hash", "wrong-hash"), ("main", "ok", 1), ("main", "sent", False),
+            ("main", "result", "dry-run"), ("main", "message_shown", False),
+            ("main", "approval.bodyHash", "wrong-hash"), ("main", "approval.attachments", []),
+            ("main", "approval.mentions", ["Other Person"]), ("main", "approval.error", "failed"),
+            ("main", "approval.threadId", None), ("main", "approval.session", {}),
+        )
+        cases = (("tag", None, None), ("main", None, None), ("forwarded-tag", None, None), *damaged)
+        for index, (variant, field, value) in enumerate(cases):
+            with self.subTest(variant=variant, field=field, value=value):
+                draft = "native-%d" % index
                 row = self.whosaid(draft, thread="19:%s@thread.v2" % draft)
+                page = self.root / "fixture.html"
+                page.write_text("<p>Fixture</p>")
+                row.update(to="Fixture Chat " + draft, mentions=["Fixture Person"], pages=[str(page)])
+                (self.root / (draft + ".json")).write_text(json.dumps(row))
                 self.list_rows(row)
-                self.approve(draft)
-                # Exact successful shape from whosaid v1.60.0 drafts send.
-                (self.root / "receipt-output").write_text(json.dumps({
+                card = self.approve(draft, "--decision", "fixture-decision")
+                approval = {
+                    "id": draft, "hash": row["content_hash"], "by": "human",
+                    "words": "send %d" % card["number"], "decision_id": "fixture-decision",
+                    "file": "fixture-approval-file", "session": "fixture-session",
+                }
+                receipt = {
+                    "id": draft, "chat": row["to"], "thread_id": row["thread_id"], "hash": row["content_hash"],
+                    "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
                     "ok": True, "result": "sent", "sent": True, "box_emptied": True,
-                    "message_shown": True, "mid": None, "exit": 0, "id": receipt_id}))
-                self.run_fleet("send", draft, desk="outbox", rc=rc)
-                self.assertEqual(self.row(draft)["state"], "delivery-unclear" if rc else "sent")
+                    "message_shown": True, "mid": None, "attempt_at": "2026-01-01T00:00:00.000Z",
+                    "approval": approval, "exit": 0,
+                }
+                if variant == "forwarded-tag":
+                    receipt["approval"] = {key: approval[key] for key in ("by", "words", "decision_id")}
+                if variant == "main":
+                    approval.update(threadId=row["thread_id"], app="teams", destination=row["to"],
+                                    bodyHash=hashlib.sha256(row["text"].encode()).hexdigest(),
+                                    mentions=row["mentions"], attachments=[
+                                        {"name": page.name, "hash": hashlib.sha256(page.read_bytes()).hexdigest()}])
+                if field:
+                    key = field.split(".")[-1]
+                    record = approval if field.startswith("approval.") else receipt
+                    record[key] = value
+                (self.root / "receipt-output").write_text(json.dumps(receipt))
+                self.run_fleet("send", draft, desk="outbox", rc=1 if field else 0)
+                self.assertEqual(self.row(draft)["state"], "delivery-unclear" if field else "sent")
                 self.assertIsNone(self.row(draft).get("messageId"))
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
 
     def damage(self, raw):
         number = len(self.history.read_bytes().splitlines()) + 1
@@ -687,6 +743,56 @@ class FleetTests(unittest.TestCase):
                     (self.root / (draft + ".json")).write_text(json.dumps(row))
                 self.run_fleet(*command[2:], rc=1)
 
+    def test_full_body_escapes_control_characters_only_on_a_terminal(self):
+        draft = "terminal"
+        body = "Token: ghp_fixtureabc123\nEsc \x1b[2J NUL \x00 TAB \t BIDI \u202e café"
+        self.draft(draft, text=body)
+        command = shlex.split(self.approve(draft)["fullTextCommand"])
+        argv = [str(FLEET), *command[1:]]
+        self.assertEqual(subprocess.check_output(argv, env=self.env, timeout=15), body.encode())
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            result = subprocess.run(argv, env=self.env, stdout=slave, stderr=subprocess.PIPE, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(os.read(master, 8192),
+                             b"Token: ghp_fixtureabc123\nEsc \\x1b[2J NUL \\x00 TAB \\t BIDI \\u202e caf\xc3\xa9")
+        finally:
+            os.close(slave)
+            os.close(master)
+
+    def test_exact_sent_version_body_remains_available_in_both_formats(self):
+        for source in ("fleet", "whosaid"):
+            with self.subTest(source=source):
+                draft = "sent-" + source
+                text = "Fixture.\nToken: ghp_fixtureabc123"
+                page = self.root / "sent-fixture.html"
+                page.write_text("fixture")
+                if source == "fleet":
+                    self.draft(draft, draft, "--attachment", str(page), text=text)
+                else:
+                    row = self.whosaid(draft)
+                    row.update(text=text, pages=[str(page)])
+                    row_path = self.root / (draft + ".json")
+                    row_path.write_text(json.dumps(row))
+                    self.list_rows(row)
+                command = shlex.split(self.approve(draft)["fullTextCommand"])
+                self.run_fleet("send", draft, desk="outbox")
+                self.assertEqual(self.row(draft)["state"], "sent")
+                page.unlink()
+                if source == "whosaid":
+                    row.update(state="sent")
+                    row_path.write_text(json.dumps(row))
+                self.assertEqual(subprocess.check_output([str(FLEET), *command[1:]], env=self.env, timeout=15),
+                                 (self.root / "last-body").read_bytes())
+                self.run_fleet("show", draft, "--body", "--version", "different-version", rc=1)
+                if source == "fleet":
+                    (self.odir / "bodies" / (draft + ".md")).write_text("changed")
+                else:
+                    row.update(text="changed")
+                    row_path.write_text(json.dumps(row))
+                self.assertIn("cannot verify the body", self.run_fleet(*command[2:], rc=1))
+
     def test_whosaid_can_reopen_its_own_dropped_draft(self):
         row = self.whosaid("reopened")
         config = json.loads(self.config.read_text())
@@ -784,8 +890,8 @@ class FleetTests(unittest.TestCase):
             '{"failure":{},"mid":"m1"}', '{"statusCode":500,"mid":"m1"}',
             '{"failed":true,"mid":"m1"}', '{"sent":null,"mid":"m1"}',
             '{"status":"queued","mid":"m1"}', '{"ok":true,"sent":true}',
-            '{"ok":false,"ok":true,"mid":"m1"}', '{"mid":"m1","mid":"m1"}',
-            '{"detail":{"ok":false,"ok":true},"mid":"m1"}',
+            '{"ok":false,"ok":true,"mid":"m1"}', '{"sent":true,"mid":"m1","mid":"m1"}',
+            '{"detail":{"ok":false,"ok":true},"sent":true,"mid":"m1"}',
             'adapter failed\n{"mid":"m1"}', '{"error":"failed"}\nm1',
         )
         for index, output in enumerate(outputs):

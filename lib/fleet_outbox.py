@@ -771,10 +771,21 @@ def cmd_show(a):
     if a.body:
         if not a.version:
             raise Fail("show --body requires the preview --version")
-        with checked_payload(a.id, load_config(), "show") as (_, m, (_, text, _, fingerprint)):
+        with checked_payload(a.id, load_config(), "show") as (_, m, (binding, text, _, fingerprint)):
             shown = m.get("sendPreview") or {}
-            if shown.get("version") != a.version or shown.get("fingerprint") != fingerprint:
-                raise Fail("show: draft or preview version changed; get the current preview in DECIDE")
+            if shown.get("version") != a.version:
+                raise Fail("show: preview version changed; get the current preview in DECIDE")
+            if m["state"] == "sent":
+                spent = any(row.get("used") is True and row["id"] == a.id and row.get("approval") == m.get("approval")
+                            and row.get("version") == a.version and row.get("bodyHash") == binding["bodyHash"]
+                            for row in read_send_approvals(a.id))
+                if not spent:
+                    raise Fail("show: cannot verify the body of this sent version")
+            elif shown.get("fingerprint") != fingerprint:
+                raise Fail("show: draft changed; get the current preview in DECIDE")
+        if sys.stdout.isatty():
+            text = "".join(ascii(char)[1:-1] if unicodedata.category(char) in ("Cc", "Cf", "Zl", "Zp")
+                           and char != "\n" else char for char in text)
         sys.stdout.buffer.write(text.encode("utf-8"))
         return 0
     if a.version:
@@ -892,14 +903,15 @@ def whosaid_payload(m, adapter, verb):
         raise Fail("cannot read the whosaid draft for preview")
     if not isinstance(row, dict) or row.get("id") != m["id"]:
         raise Fail("whosaid adapter.show returned the wrong draft")
-    if row.get("state") not in ("verified", "staged"):
+    sent_view = verb == "show" and m["state"] == "sent"
+    if row.get("state") not in ("verified", "staged") and not (sent_view and row.get("state") == "sent"):
         raise Fail("whosaid draft must be verified or staged")
     if verb == "send" and row["state"] != "staged":
         raise Fail("send: stage the draft in whosaid before sending it")
     chat, thread = row.get("to"), row.get("thread_id")
     if not isinstance(thread, str) or not thread.strip():
         raise Fail("whosaid draft has no thread; set it to the intended chat in whosaid, then sync and preview again")
-    if (chat, thread, row.get("content_hash")) != (m.get("chat"), m.get("threadId"), m.get("sha")):
+    if not sent_view and (chat, thread, row.get("content_hash")) != (m.get("chat"), m.get("threadId"), m.get("sha")):
         raise Fail("whosaid draft changed; sync it and show a fresh preview in DECIDE")
     text, paths, mentions = row.get("text"), row.get("pages", []), row.get("mentions", [])
     if not (isinstance(text, str) and isinstance(paths, list) and all(isinstance(x, str) for x in paths)
@@ -932,7 +944,8 @@ def send_payload(m, cfg, verb):
     adapter = cfg["adapter"]
     if adapter["format"] == "whosaid" and m.get("whosaidCollision"):
         raise Fail("this ID belongs to a local draft and also exists in whosaid; use a new ID in whosaid, then sync")
-    if m["state"] not in ("verified", "staged") or m.get("orphan"):
+    sent_view = verb == "show" and m["state"] == "sent"
+    if (m["state"] not in ("verified", "staged") and not sent_view) or m.get("orphan"):
         raise Fail("send requires a verified or staged draft")
     extra = {}
     try:
@@ -946,14 +959,14 @@ def send_payload(m, cfg, verb):
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
             paths = m.get("attachments", [])
-        files = [(Path(path).name, read_attachment(path)) for path in paths]
+        files = [] if sent_view else [(Path(path).name, read_attachment(path)) for path in paths]
     except (OSError, UnicodeError):
         raise Fail("cannot read the full draft and its attachments")
     if not (isinstance(app, str) and app and isinstance(chat, str) and chat
             and (thread is None or isinstance(thread, str))):
         raise Fail("send requires an explicit app and destination")
     digest = hashlib.sha256(body).hexdigest()
-    if not extra and digest != m.get("sha"):
+    if not sent_view and not extra and digest != m.get("sha"):
         raise Fail("draft body differs from its ledger hash; refresh and verify it")
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "bodyHash": digest,
@@ -1554,37 +1567,68 @@ def receipt_message_id(value):
     return None
 
 
-def confirmed_message(out, adapter_format, draft_id):
-    reply = out.strip()
+WHOSAID_RECEIPT_FIELDS = {
+    "id", "chat", "thread_id", "hash", "target", "title", "ok", "result", "sent",
+    "box_emptied", "message_shown", "mid", "attempt_at", "approval", "exit",
+}
+WHOSAID_APPROVAL_FIELDS = ("id", "hash", "by", "words", "decision_id")
+WHOSAID_CHAT_APPROVAL_FIELDS = ("threadId", "app", "destination", "bodyHash", "mentions", "attachments")
+
+
+def whosaid_confirmed(result, approval, approval_file):
+    if set(result) != WHOSAID_RECEIPT_FIELDS:
+        return False
+    if not (type(result["exit"]) is int and result["exit"] == 0
+            and result["result"] == "sent" and result["mid"] is None
+            and all(result[key] is True for key in ("ok", "sent", "box_emptied", "message_shown"))
+            and result["id"] == approval["id"] and result["chat"] == approval["destination"]
+            and result["thread_id"] == approval["threadId"] and result["hash"] == approval["hash"]
+            and isinstance(result["target"], str) and result["target"]
+            and isinstance(result["title"], str)
+            and isinstance(result["attempt_at"], str) and parse_iso(result["attempt_at"]) is not None):
+        return False
+    echoed = result["approval"]
+    if not isinstance(echoed, dict):
+        return False
+    # Some wrappers forward only the original three approval fields. The
+    # outer receipt still has to bind draft, destination, thread and hash.
+    if echoed == {key: approval[key] for key in ("by", "words", "decision_id")}:
+        return True
+    if "session" not in echoed:
+        return False
+    session = echoed["session"]
+    if session is not None and not (isinstance(session, str) and session):
+        return False
+    expected = {key: approval[key] for key in WHOSAID_APPROVAL_FIELDS}
+    expected.update(file=os.path.abspath(approval_file), session=session)
+    if echoed == expected:
+        return True
+    if not all(key in approval for key in WHOSAID_CHAT_APPROVAL_FIELDS):
+        return False
+    expected.update({key: approval[key] for key in WHOSAID_CHAT_APPROVAL_FIELDS})
+    return echoed == expected
+
+
+def confirmed_message(out, adapter_format, approval, approval_file):
     try:
-        result = json.loads(reply, object_pairs_hook=unique_receipt)
+        result = json.loads(out, object_pairs_hook=unique_receipt)
     except (ValueError, RecursionError):
-        if receipt_message_id(reply) and any(char.isdigit() for char in reply):
-            return reply
-    else:
-        if type(result) is int and result >= 0:
-            return str(result)
-        if isinstance(result, dict):
-            # whosaid v1.60 confirms by observing an emptied compose box
-            # and the outgoing message but does not supply its ID.
-            if adapter_format == "whosaid" and type(result.get("exit")) is int and result == {
-                "ok": True, "result": "sent", "sent": True, "box_emptied": True,
-                "message_shown": True, "mid": None, "exit": 0, "id": draft_id,
-            } and all(result[key] is True for key in ("ok", "sent", "box_emptied", "message_shown")):
-                return None
-            ids = set()
-            for key, value in result.items():
-                if key in RECEIPT_IDS:
-                    ids.add(receipt_message_id(value))
-                elif key in RECEIPT_STATE and value in SENT_VALUES:
-                    continue
-                elif key in RECEIPT_FLAGS and value is True:
-                    continue
-                else:
-                    break
+        result = None
+    if isinstance(result, dict):
+        if adapter_format == "whosaid" and whosaid_confirmed(result, approval, approval_file):
+            return None
+        ids = set()
+        confirmed = False
+        for key, value in result.items():
+            if key in RECEIPT_IDS:
+                ids.add(receipt_message_id(value))
+            elif (key in RECEIPT_STATE and value in SENT_VALUES) or (key in RECEIPT_FLAGS and value is True):
+                confirmed = True
             else:
-                if len(ids) == 1 and None not in ids:
-                    return ids.pop()
+                break
+        else:
+            if confirmed and len(ids) == 1 and None not in ids:
+                return ids.pop()
     raise Fail("send adapter did not confirm delivery")
 
 
@@ -1622,7 +1666,7 @@ def cmd_send(a):
             if rc == 0:
                 if err.strip():
                     raise Fail("send adapter did not confirm delivery")
-                mid = confirmed_message(out, cfg["adapter"]["format"], a.id)
+                mid = confirmed_message(out, cfg["adapter"]["format"], ap, receipt)
         except Fail:
             with Locked():
                 log("send-failed", get(load_ledger(), a.id), approval=ap["approval"])

@@ -119,7 +119,7 @@ if [ -n "\$attachment" ]; then cp "\$attachment" "$T/snapshot-attachment"; fi
 [ -f "$T/send-fails" ] && { echo 'adapter details must stay private' >&2; exit 1; }
 [ -f "$T/send-invalid" ] && { printf '{broken'; exit 0; }
 [ -f "$T/send-bad-bytes" ] && { printf '\\377'; exit 0; }
-echo '{"mid": "mid-42"}'
+echo '{"sent": true, "mid": "mid-42"}'
 [ ! -f "$T/send-unconfirmed" ] || exit 3
 EOS
 chmod +x "$T/bin/fake-send"
