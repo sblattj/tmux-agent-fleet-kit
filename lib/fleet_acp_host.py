@@ -360,6 +360,27 @@ def end(name, check=False, tree=False):
             if wait_gone(which, secs):
                 return
 
+    def force_group():
+        """TERM, then KILL until nothing is left: one signal to the whole group, since a member that keeps forking is
+        another pid by the time its own signal goes out. Empty means empty twice, as ps can miss such a member once."""
+        for sig, secs in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 5.0)):
+            until, sent = time.time() + secs, False
+            while True:
+                left = group(proc_table()) or group(proc_table())
+                if not left:
+                    return True
+                if time.time() > until:
+                    break
+                if not sent or sig == signal.SIGKILL:
+                    try:
+                        os.killpg(agent, sig)
+                        forced.extend(p for p in left if p not in forced)
+                    except OSError:
+                        pass
+                    sent = True
+                time.sleep(0.1)
+        return False
+
     own = float(os.environ.get("FLEET_STOP_WAIT") or 5)
     if host:
         try:
@@ -373,7 +394,10 @@ def end(name, check=False, tree=False):
                 pass
         agent_wait = max(float(st.get("stopWait") or 0), float(os.environ.get("FLEET_ACP_STOP_WAIT") or 5))
         wait_gone(hosts, agent_wait + HOST_GRACE + own)
-    force(group, ((signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)))  # before the host: while it runs the group id is its agent's
+    # the group before the host: while the host runs the group id is its agent's, so a group that could not be ended
+    # keeps its host, and the next call still knows whose it is
+    if not force_group():
+        return 1, "%s still runs: pid %s" % (name, " ".join(map(str, group(proc_table()))))
     force(hosts, ((signal.SIGKILL, 2.0),))
     if not wait_gone(rest, own if snap else 0):
         force(rest, ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)))
