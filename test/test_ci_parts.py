@@ -61,6 +61,8 @@ class Runs(unittest.TestCase):
         os.makedirs(cls.test_dir)
         for f in ("run_all.py", "check_parts.py"):
             shutil.copy(os.path.join(HERE, f), cls.test_dir)
+        # without it, `test` is Python's own test package where one is installed (the Linux runners)
+        open(os.path.join(cls.test_dir, "__init__.py"), "w").close()
         for n in "abcde":
             with open(os.path.join(cls.test_dir, f"test_{n}.sh"), "w") as f:
                 f.write('[ ! -e "$(dirname "$0")/fail_%s" ]\n' % n)
