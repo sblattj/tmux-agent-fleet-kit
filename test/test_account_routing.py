@@ -1472,6 +1472,14 @@ class TestFaults(TestItems):
         self.assertGreater(took, 1.9)
         self.assertLess(took, 5)
 
+    def test_tee_does_not_read_the_settings_for_every_line(self):
+        self.claim()
+        self.write_call(OURS, live.turn(0, 1, "Line"), name="known")
+        self.watch()
+        out, took = self.timed_tee(2, *["known"] * 5000)
+        self.assertEqual(len(out), 5000)
+        self.assertLess(took, 10)  # 40 s when every line reads them
+
     def test_a_forwarded_call_that_waits_is_reported_where_routing_was_never_on(self):
         for fleet in (self.a, self.b):
             Path(fleet.state, "account-routing.json").unlink()

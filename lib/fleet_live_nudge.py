@@ -379,11 +379,17 @@ class Gate:
         self.known = {}
         self.held = {}  # {session: (path, end of its wait, its lines)}
         self.logged = set()
+        self.asked = None  # (when, calls_routed()): it reads several settings files, too slow for every line
 
     def note(self, text):
         if text not in self.logged:
             self.logged.add(text)
             mesh.log("live-nudge: tee: " + text)
+
+    def routed(self):
+        if self.asked is None or time.monotonic() - self.asked[0] >= 1:
+            self.asked = (time.monotonic(), calls_routed())
+        return self.asked[1]
 
     def take(self, line):
         """The lines to print now that this one has arrived."""
@@ -403,13 +409,13 @@ class Gate:
         except (ValueError, AttributeError, RecursionError):
             session = None
         if not isinstance(session, str) or not session:
-            if line.strip() and calls_routed():
+            if line.strip() and self.routed():
                 self.note("lines without a call name pass unchecked; use --agent --format jsonl")
             return True
         if session in self.held:
             self.held[session][2].append(line)
             return False
-        if not calls_routed():
+        if not self.routed():
             return True
         if session not in self.known:
             paths = [p for p in glob.glob(live_glob()) if Path(p).stem == session]
@@ -428,7 +434,7 @@ class Gate:
         out = []
         for session, (path, end, lines) in list(self.held.items()):
             try:
-                may = listen_may_hear(path) if calls_routed() else True
+                may = listen_may_hear(path) if self.routed() else True
                 if may is None and time.monotonic() >= end:
                     may = hear_anyway(path)
             except Exception as exc:
