@@ -1082,6 +1082,54 @@ class PollerCLI(unittest.TestCase):
                     self.put("watch.json", cfg)
                     self.assertEqual(self.fleet("once")["checked"], 1)
 
+    def test_repo_hints_choose_between_entries_on_the_saved_server(self):
+        for kind in ("gitlab", "bitbucket", "ado"):
+            for named in (False, True):
+                for url_only in (False, True):
+                    with self.subTest(kind=kind, named=named, url_only=url_only):
+                        self.same_server_repo_hints(kind, named, url_only)
+
+    def same_server_repo_hints(self, kind, named, url_only):
+        shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+        key, publish = self.compatibility_host(kind, "author", with_url=True)
+        cfg = self.get("watch.json")
+        host = cfg["prSweep"]["hosts"][0]
+        other = dict(host, repos=["other" if kind == "ado" else "example/other"])
+        if named:
+            host["name"], other["name"] = "first", "second"
+        cfg["prSweep"]["hosts"] = [other, host]
+        self.put("watch.json", cfg)
+        self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+        publish(0)
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        saved = self.get("pr-loops.json")["loops"][key]
+        if url_only:
+            self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a", "url": saved["url"]}))
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        snap = json.loads(self.loop("snapshot", kind, key))
+        self.assertEqual(snap["pr"]["url"], saved["url"])
+        self.assertEqual(snap["pr"].get("hostName"), "first" if named else None)
+
+        # Clear the account name to exercise URL-only selection in both controls.
+        self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a", "url": saved["url"]}))
+        cfg["prSweep"]["hosts"] = [dict(other, repos=host["repos"]), host]
+        self.put("watch.json", cfg)
+        self.assertEqual(self.fleet("once", rc=1)["checked"], 0)
+        refused = self.parity_capture(FLEET, [], "snapshot", kind, key)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("ambiguous PR server", refused.stderr)
+
+        wrong, _routes, wrong_hits = self.http()
+        address = "base" if kind == "ado" else "api"
+        cfg["prSweep"]["hosts"] = [dict(other, repos=host["repos"], **{address: wrong}),
+                                   dict(host, repos=other["repos"])]
+        self.put("watch.json", cfg)
+        publish(1)
+        report = self.fleet("once")
+        self.assertEqual((report["checked"], report["sent"]), (1, 1))
+        self.assertEqual(json.loads(self.loop("snapshot", kind, key))["pr"]["url"], saved["url"])
+        self.assertEqual(wrong_hits, [])
+
     def test_invalid_optional_web_keeps_api_reads_working(self):
         key, _path, _api, _routes, _hits, pr = self.gitlab()
         cfg = self.get("watch.json")
@@ -1114,8 +1162,11 @@ class PollerCLI(unittest.TestCase):
         self.once(snapshot(FIRST), snapshot(SECOND), snapshot(THIRD))
         path = "pr-poller/heartbeat.json"
         good = self.get(path)
-        for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs"):
-            for value in (None, 5, "unstructured", [{}]):
+        for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs", "waitingOwners"):
+            values = (None, 5, "unstructured", [{}])
+            if field == "waitingOwners":
+                values += ({FIRST: []},)
+            for value in values:
                 with self.subTest(field=field, value=value):
                     self.put(path, dict(good, **{field: value}))
                     status = self.fleet("status", "--json", rc=1)
@@ -1188,6 +1239,54 @@ class PollerCLI(unittest.TestCase):
                 self.assertEqual(self.fleet("once")["checked"], 2)
                 self.assertGreater(len(hits), before)
                 self.assertEqual(self.get(checkpoint)["backoff"], {})
+
+    def test_damaged_watch_backoff_shared_by_poll_and_discover(self):
+        key, pr_path, _api, routes, hits, _pr = self.gitlab()
+        self.tracks((key, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}),
+                    (FIRST, {"host": "github", "as": "author", "lane": "test-poll-b"}))
+        self.put("api-mode", {})
+        cfg = self.get("watch.json")
+        cfg["prSweep"]["hosts"] = [cfg["prSweep"]["hosts"][-1]]
+        cfg["prSweep"]["hosts"][0]["repos"] = ["example/lab"]
+        self.put("watch.json", cfg)
+        original = routes[pr_path]
+        routes[pr_path] = (429, {})
+        self.assertEqual(self.fleet("once")["limited"], 1)
+        checkpoint = "pr-poller/checkpoints.json"
+        doc = self.get(checkpoint)
+        account, = doc["backoff"]
+        doc["backoff"].clear()
+        self.put(checkpoint, doc)
+        routes[pr_path] = original
+        routes["/merge_requests"] = (200, [{"references": {"full": "example/lab!9"}}])
+        path = "pr-sweep/backoff.json"
+        (self.state / "pr-sweep").mkdir(exist_ok=True)
+        discover = ("discover", "--config", str(self.state / "watch.json"), "--json")
+        for first in ("poll", "discover"):
+            for bad in (5, {"until": 5}, {"until": "2000-01-01T00:00:00Z", "streak": "x"}):
+                with self.subTest(first=first, bad=bad):
+                    self.put(path, {account: bad})
+                    before = len(hits)
+                    if first == "discover":
+                        self.assertEqual(len(json.loads(self.loop(*discover))["backoff"]), 1)
+                    else:
+                        report = self.fleet("once")
+                        self.assertEqual((report["limited"], report["checked"], report["errors"]), (1, 1, 0))
+                    repaired = self.get(path)
+                    deadline = datetime.fromisoformat(repaired[account]["until"].replace("Z", "+00:00"))
+                    remaining = deadline - datetime.now(timezone.utc)
+                    self.assertGreater(remaining, timedelta(0))
+                    self.assertLessEqual(remaining, timedelta(hours=6))
+                    self.assertEqual(self.fleet("once")["limited"], 1)
+                    self.assertEqual(len(json.loads(self.loop(*discover))["backoff"]), 1)
+                    self.assertEqual(len(hits), before)
+                    self.assertEqual(self.get(path), repaired)
+                    repaired[account]["until"] = "2000-01-01T00:00:00Z"
+                    self.put(path, repaired)
+                    self.assertEqual(self.fleet("once")["checked"], 2)
+                    self.assertEqual(json.loads(self.loop(*discover))["backoff"], [])
+                    self.assertGreater(len(hits), before)
+                    self.assertEqual(self.get(path), {})
 
     def test_unnamed_host_move_explains_how_to_rebind(self):
         key, _path, api, _routes, _hits, pr = self.gitlab()

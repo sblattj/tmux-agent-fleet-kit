@@ -43,9 +43,6 @@ REASON_NEXT = {
 REOPEN_WINDOW = datetime.timedelta(days=14)
 REOPEN_INTERVAL = datetime.timedelta(hours=6)
 MAX_READ_ORDER = (1 << 63) - 1
-UNKNOWN_BACKOFF = datetime.timedelta(minutes=hosts.BACKOFF_CAP_MIN)
-MAX_BACKOFF = datetime.timedelta(days=30)
-MAX_BACKOFF_STREAK = (1 << 31) - 1
 
 
 def merge_ready(pr):
@@ -169,25 +166,6 @@ def repair_attempt_history(doc):
         doc["attemptOrder"] = last_order
         repairs.append("reset attemptOrder")
     return repairs
-
-
-def repair_backoff(backoff):
-    """Quarantine damaged account limits without shortening a usable deadline."""
-    now = hosts._now()
-    repaired = 0
-    for key, value in backoff.items():
-        row = value if isinstance(value, dict) else {}
-        until = hosts._parse(row.get("until"))
-        at = hosts._parse(row.get("at"))
-        streak = row.get("streak")
-        usable = until is not None and until <= now + MAX_BACKOFF
-        if (usable and at is not None and at <= now
-                and type(streak) is int and 0 < streak <= MAX_BACKOFF_STREAK):
-            continue
-        deadline = until if usable and until > now else now + UNKNOWN_BACKOFF
-        backoff[key] = {"until": hosts._iso(deadline), "at": hosts._iso(now), "streak": 1, "kind": "secondary"}
-        repaired += 1
-    return ["repaired %d invalid backoff row(s)" % repaired] if repaired else []
 
 
 def checkpoint(key):
@@ -341,7 +319,7 @@ class Poller:
     def load(self):
         self.doc = read_checkpoints(self.doc_path)
         self.records = self.doc["prs"]
-        return repair_attempt_history(self.doc) + repair_backoff(self.doc["backoff"])
+        return repair_attempt_history(self.doc) + hosts.repair_backoff(self.doc["backoff"])
 
     def save(self):
         with self.save_lock:
@@ -809,17 +787,20 @@ def status(directory, args):
     try:
         doc = read_checkpoints(directory / "checkpoints.json", missing_ok=not last)
         invalid = any(not valid_record(record) for record in doc["prs"].values())
-        repairs = repair_attempt_history(doc) + repair_backoff(doc["backoff"])
+        repairs = repair_attempt_history(doc) + hosts.repair_backoff(doc["backoff"])
     except (OSError, ValueError):
         invalid, repairs = True, []
     diagnostics = {}
     damaged = []
-    for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs"):
-        value = last.get(field, [])
-        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+    for field, empty in (("checkpointRepairs", []), ("hostConfigErrors", []),
+                         ("partialPRs", []), ("waitingOwners", {})):
+        value = last.get(field, empty)
+        valid = isinstance(value, type(empty)) and all(isinstance(item, str) for item in
+                    (value.values() if isinstance(empty, dict) else value))
+        if not valid:
             damaged.append(field)
             data.pop(field, None)
-            value = []
+            value = empty
         diagnostics[field] = value
     if damaged:
         data["heartbeatError"] = "invalid heartbeat fields: " + ", ".join(damaged)
@@ -850,7 +831,7 @@ def status(directory, args):
             print("  invalid host configuration: " + host)
         for key in sorted(diagnostics["partialPRs"]):
             print("  %s partly read" % key)
-        for key, owner in sorted(last.get("waitingOwners", {}).items()):
+        for key, owner in sorted(diagnostics["waitingOwners"].items()):
             print("  %s waiting for %s (owner missing from roster)" % (key, owner))
     return 0 if state == "ok" else 1
 

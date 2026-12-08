@@ -57,7 +57,9 @@ or a POST that only reads (WIQL, batch): no votes, comments or completes.
 Python 3.8+ stdlib only.
 """
 import base64
+import contextlib
 import datetime
+import fcntl
 import hashlib
 import http.client
 import json
@@ -1187,6 +1189,8 @@ def task_candidate(t):
 
 BACKOFF_BASE_MIN = 30  # a limit with no Retry-After: 30 min, doubling per hit in a row, capped
 BACKOFF_CAP_MIN = 360
+MAX_BACKOFF = datetime.timedelta(days=30)
+MAX_BACKOFF_STREAK = (1 << 31) - 1
 CACHE_MAX_AGE_MIN = 60  # an unchanged PR is snapshotted again at least this often
 
 
@@ -1269,6 +1273,64 @@ def _save(path, d):
     os.replace(tmp, path)
 
 
+def repair_backoff(backoff, now=None):
+    """Quarantine malformed account limits without shortening a usable deadline."""
+    now = now or _now()
+    repaired = 0
+    for key, value in backoff.items():
+        row = value if isinstance(value, dict) else {}
+        until = _parse(row.get("until"))
+        at = _parse(row.get("at"))
+        streak = row.get("streak")
+        kind = row.get("kind", "secondary")
+        usable = until is not None and until <= now + MAX_BACKOFF
+        if (usable and at is not None and at <= now and isinstance(kind, str)
+                and type(streak) is int and 0 < streak <= MAX_BACKOFF_STREAK):
+            continue
+        deadline = until if usable and until > now else now + datetime.timedelta(minutes=BACKOFF_CAP_MIN)
+        backoff[key] = {"until": _iso(deadline), "at": _iso(now), "streak": 1, "kind": "secondary"}
+        repaired += 1
+    return ["repaired %d invalid backoff row(s)" % repaired] if repaired else []
+
+
+@contextlib.contextmanager
+def _sweep_backoff_lock(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def _load_sweep_backoff(path, now=None):
+    limits = _load(path)
+    if not repair_backoff(limits, now):
+        return limits
+    try:
+        with _sweep_backoff_lock(path):
+            limits = _load(path)
+            if repair_backoff(limits, now):
+                _save(path, limits)  # persist the deadline so successive reads do not restart it
+    except OSError:
+        pass  # keep the repaired limits in memory if the ledger is unwritable
+    return limits
+
+
+def _save_sweep_backoff(path, before, after):
+    """Apply this sweep's changes without undoing a repair made during host reads."""
+    with _sweep_backoff_lock(path):
+        current = _load(path)
+        for key in before.keys() - after.keys():
+            if current.get(key) == before[key]:
+                current.pop(key, None)
+        for key, row in after.items():
+            if row != before.get(key):
+                previous = current.get(key)
+                previous_until = previous.get("until") if isinstance(previous, dict) else None
+                if previous == before.get(key) or not _parse(previous_until) or row["until"] >= previous_until:
+                    current[key] = row
+        _save(path, current)
+
+
 def backoff_until(e, prev, now):
     """Retry-After wins, then the quota reset, else BASE doubling per hit in a row (capped). Never under a minute."""
     if e.retry_after is not None:
@@ -1306,7 +1368,8 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
     prl = _prl()
     now = now or _now()
     _d, bpath, cpath = _paths(state)
-    boff = _load(bpath)
+    boff = _load_sweep_backoff(bpath, now)
+    backoff_before = dict(boff)
     ident = _load(_ident_path(state))  # account key -> token key, hashes only
     cache_in = _load(cpath)
     cache_out = {}
@@ -1467,7 +1530,7 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
         boff.pop(k, None)
     try:
         if boff or os.path.exists(bpath):
-            _save(bpath, boff)
+            _save_sweep_backoff(bpath, backoff_before, boff)
         if ident:
             _save(_ident_path(state), ident)
         # keep the entries of hosts that did not run this pass, so a backoff does not cost their cache
@@ -1635,8 +1698,7 @@ class TrackedSnapshots:
         if kind == "ado" and not requested:
             project_choices = [cfg for cfg in matching if str(cfg.get("project") or "").casefold() == project]
             matching = project_choices or matching
-        if not bound:
-            matching = [cfg for cfg in matching if cfg in direct] or matching
+        matching = [cfg for cfg in matching if cfg in direct] or matching
         if len(matching) > 1:
             raise HostError("ambiguous PR server")
         if not matching:
@@ -1645,7 +1707,7 @@ class TrackedSnapshots:
         return matching[0]
 
     def prior_limit(self, keys):
-        sweep_limits = _load(_paths(self.state)[1])
+        sweep_limits = _load_sweep_backoff(_paths(self.state)[1])
         with self.lock:
             return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
                        key=lambda item: item.get("until") or "")
