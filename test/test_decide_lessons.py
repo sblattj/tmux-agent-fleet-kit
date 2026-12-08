@@ -304,7 +304,7 @@ class TestDecideLessons(Base):
         self.assertEqual((self.status(10), self.status(11)), ("answered", "answered"))
 
     def test_page_answers_go_on_during_a_quiz(self):
-        self.desk_calls(10, 11, 70)  # Q70 is only in the desk's goal file
+        self.desk_calls(10, 11, 70, 71)  # Q70 and Q71 are only in the desk's goal file
         self.quiz()
         script = ("import sys; sys.path.insert(0, sys.argv[1]); import fleet_decisions as d; "
                   "print(d.pick(sys.argv[2], option='b', frontend='web')['notes'])")
@@ -315,8 +315,10 @@ class TestDecideLessons(Base):
             self.assertEqual(self.desk_status(number), "answered")
         self.assertEqual(self.status(10), "answered")
         self.assertEqual(self.desk("answer", "Q11", "b", "lane-a").returncode, 4)  # the control
-        self.assertEqual(self.desk("elsewhere", "Q11", "b").returncode, 4)
-        self.assertEqual((self.status(11), self.desk_status(11)), ("open", "open"))
+        for number in (11, 71):
+            self.assertEqual(self.desk("elsewhere", "Q%d" % number, "b").returncode, 4)
+            self.assertEqual(self.desk_status(number), "open")
+        self.assertEqual(self.status(11), "open")
         self.fleet("decisions", "lessons", "pause")
         result = self.desk("elsewhere", "Q11", "b")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
