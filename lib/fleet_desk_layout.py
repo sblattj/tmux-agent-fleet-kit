@@ -302,28 +302,27 @@ def reconcile(target, action, desk):
                     destinations[session] = mirror
             elif fmt(pane, "#{window_name}") != "hidden-" + name.lower():
                 commands.append(["rename-window", "-t", home, "hidden-" + name.lower()])
-        arriving = []
+        followers = set()
         for pane in wanted:
             if pane in current:
                 continue
             src = fmt(pane, "#{window_id}")
             affected.add(src)
-            arriving.append(pane)
-            if pane == route:
-                commands.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", decide])
-            else:
-                commands.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane,
-                                 "-t", route if pane == desks.get("AUTH") else decide])
             for session, (active_window, selected) in focus.items():
-                if (active_window, selected) == (src, pane) and session in indexes:
-                    if window not in indexes[session].values():
-                        commands.append(["link-window", "-d", "-s", window, "-t", allocate(indexes, session)])
-                    destinations[session] = session + ":" + window
+                if (active_window, selected) != (src, pane) or session not in indexes:
+                    continue
+                if window not in indexes[session].values():
+                    commands.append(["link-window", "-d", "-s", window, "-t", allocate(indexes, session)])
+                # Select the destination before join-pane can destroy the source
+                # window. tmux 3.8 may use the freed window in a later select hook.
+                commands.append(["select-window", "-t", session + ":" + window])
+                followers.add(session)
+            join_target = route if pane == desks.get("AUTH") else decide
+            commands.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", join_target])
 
         occupants = {pane for session, (active_window, pane) in focus.items()
                      if session in attached and active_window == window and pane in wanted}
-        followed = {pane for session, (_, pane) in focus.items()
-                    if session in attached and session in destinations and pane in arriving}
+        followed = {focus[session][1] for session in followers & attached}
         # A shared tmux window has one active pane. Keep both existing inputs valid
         # until every affected session agrees on which pane should receive keys.
         if followed and len(occupants | followed) > 1:
@@ -337,7 +336,7 @@ def reconcile(target, action, desk):
             if selected is None:
                 selected = fmt(window, "#{pane_id}")
             selected = next(iter(followed), selected)
-            if not attached and target in destinations and focus[target][1] in arriving:
+            if not attached and target in followers:
                 selected = focus[target][1]
             commands.append(["select-pane", "-t", selected if selected in wanted else decide])
         for dest in destinations.values():
@@ -415,15 +414,18 @@ def plan_restore(target):
                     flags = ["-v", "-l", "40%"]
                 elif name in ("INBOX", "OUTBOX"):
                     flags = ["-f", "-h"]
-                commands.append(["join-pane", "-d", *flags, "-s", pane, "-t", host])
+                restore_focus = False
+                # As in reconcile, move followers before a join can close their window.
                 for session, selection in focus.items():
                     if selection == (source, pane) and session in indexes:
                         if dest not in indexes[session].values():
                             commands.append(["link-window", "-d", "-s", dest,
                                              "-t", allocate(indexes, session)])
                         commands.append(["select-window", "-t", session + ":" + dest])
-                        if not watching or pane in watching:
-                            commands.append(["select-pane", "-t", pane])
+                        restore_focus = not watching or pane in watching
+                commands.append(["join-pane", "-d", *flags, "-s", pane, "-t", host])
+                if restore_focus:
+                    commands.append(["select-pane", "-t", pane])
         elif len(panes_in(source)) == 1:
             commands.append(["rename-window", "-t", source, window_name])
         else:

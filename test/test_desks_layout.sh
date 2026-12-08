@@ -481,13 +481,21 @@ try:
     mirror.close()
     mirror = None
 
-    # Leave a detached linked mirror on the hidden pane while the human
-    # asks to show it from deskA. That dormant focus must not veto resizing.
+    # Leave deskA as the detached mirror's last window. tmux 3.8 can
+    # crash if the join closes the current window before our select-window.
+    poll("linked mirror is detached", lambda: not tm("list-clients", "-t", "linked"))
     layout("hide", "OUTBOX")
     hidden = geo("OUTBOX", "window_id")
+    server_pid = geo("DECIDE", "pid")
+    outbox_pid = geo("OUTBOX", "pane_pid")
     tm("link-window", "-d", "-s", session + ":" + hidden, "-t", "linked:8")
+    tm("select-window", "-t", "linked:7")
     tm("select-window", "-t", "linked:8")
     assert layout("show", "OUTBOX") == "OUTBOX: visible"
+    assert geo("DECIDE", "pid") == server_pid
+    assert geo("OUTBOX", "pane_pid") == outbox_pid
+    assert tm("display-message", "-p", "-t", "linked:", "#{window_id}") == window
+    print("PASS show survives closing the detached mirror's current window with the same server and pane", flush=True)
     first.resize(110, 34)
     poll("clientless linked mirror does not veto DECIDE size repair",
          lambda: geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
@@ -819,5 +827,24 @@ t "placement failure during disable reaches window placement" has "$late" "focus
 eq "failed rollback leaves adaptive mode available" 1 "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
 t "manual refresh survives a failed rollback" layout refresh
 layout disable || exit 1
+
+# Rollback uses join-pane too. Select the linked deskA before closing
+# hidden AUTH and check that both sessions still select deskA.
+FLEET_DESK_LAYOUT=1 up || exit 1
+tm select-window -t "$(pane DECIDE)"
+tm select-pane -t "$(pane DECIDE)"
+server_pid=$(geo DECIDE pid)
+auth_pid=$(geo AUTH pane_pid)
+desk_a=$(geo DECIDE window_id)
+tm new-session -d -s rollback-linked 'sleep 90'
+tm link-window -d -s "$FLEET_TMUX_SESSION:$desk_a" -t rollback-linked:7
+tm link-window -d -s "$FLEET_TMUX_SESSION:$(geo AUTH window_id)" -t rollback-linked:8
+tm select-window -t rollback-linked:7
+tm select-window -t rollback-linked:8
+layout disable || exit 1
+eq "rollback keeps the same server and AUTH process" "$server_pid $auth_pid" "$(geo DECIDE pid) $(geo AUTH pane_pid)"
+eq "rollback selects deskA in the detached mirror" "$desk_a" "$(tm display-message -p -t rollback-linked: '#{window_id}')"
+eq "rollback preserves the main session window" "$desk_a" "$(tm display-message -p -t "=$FLEET_TMUX_SESSION:" '#{window_id}')"
+tm kill-session -t rollback-linked
 
 exit "$((FAILS != 0))"
