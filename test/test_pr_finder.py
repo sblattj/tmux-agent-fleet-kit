@@ -6,10 +6,12 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_pr_sweep as S  # noqa: E402
+from pr_lanes_box import AUTHORED, Box, ONE, snapshot  # noqa: E402
 
 GH, BB = "acme/widget#12", "ws/app#7"
 ON = {"state": "on"}
@@ -40,8 +42,13 @@ class FindNew(S.SweepCase):
         self.watch()
 
     def env(self, **kw):
-        env = super().env(**kw)
-        env["PATH"] = self.path("bin") + os.pathsep + env["PATH"]
+        env = {k: v for k, v in super().env().items() if not k.startswith(("FLEET_", "TMUX", "GH_", "GITHUB_", "XDG_"))}
+        os.makedirs(self.path("home"), exist_ok=True)
+        env.update(HOME=self.path("home"), FLEET_STATE=self.state, FLEET_CONFIG_DIR=self.path("home/config"),
+                   FLEET_ROLES_FILE=self.path("no-roles.toml"), FLEET_CODEX_BIN=self.path("bin/codex"),
+                   FLEET_GOAL_REARM_SPAWN="0", FLEET_PR_SWEEP_GAP_SEC="0", TMUX_TMPDIR=self.state,
+                   PATH=self.path("bin") + os.pathsep + env["PATH"])
+        env.update(kw)
         return env
 
     def path(self, name):
@@ -70,10 +77,19 @@ class FindNew(S.SweepCase):
         out = []
         for text in self.lines():
             head, path = text.split(" file=")
-            got = [w.split("(")[0] for w in head.split(" pending: ")[1].split()]
+            got = [w.split("(")[0] for w in head.split(" pending: ")[1].split(" (reported before")[0].split()]
             self.assertEqual(sorted(s["pr"]["key"] for s in S.jsonl(path)), sorted(got))
             out.append(sorted(got))
         return out
+
+    def sweep(self, line):
+        """Run what ROUTE runs for LINE. Returns how many lanes were started so far."""
+        S.write_exe(self.path("bin/fleet-stub"), STUB)
+        r = subprocess.run([S.FLEET, "pr-loop", "sweep", line.split(" file=")[1], "--cli", "codex", "--dir", self.state,
+                            "--no-proof"], env=self.env(FLEET_BIN=self.path("bin/fleet-stub")), capture_output=True,
+                           text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return sum(a[0] == "launch" for a in S.jsonl(self.path("stub.log")))
 
     def new_head(self, sha):
         doc = json.loads(json.dumps(S.GQL).replace(S.HEAD_GH, sha * 40))
@@ -92,6 +108,68 @@ class FindNew(S.SweepCase):
         self.new_head("c")
         self.find()
         self.assertEqual(self.keys(), [[GH, BB], [GH]])
+
+    def aged(self, **fields):
+        """Change what the job remembers about GH."""
+        doc = json.loads(S.read(self.path("pr-sweep/finder.json")))
+        doc["sent"][GH].update(fields)
+        self.put("pr-sweep/finder.json", doc)
+
+    def test_a_pr_still_without_a_lane_is_repeated_after_an_hour_then_daily(self):
+        self.find()
+        self.assertNotIn("reported before", self.lines()[0])
+        for ago, lines in ((3500, 1), (3700, 2), (3700, 2), (86000, 2), (86500, 3), (3700, 3), (86500, 4)):
+            self.aged(at=time.time() - ago)
+            self.find()
+            self.assertEqual(len(self.lines()), lines, ago)
+        for text in self.lines()[1:]:
+            self.assertIn("reported before and still without a lane, look at the cause: %s)" % GH, text)
+        self.assertEqual(self.keys(), [[GH, BB], [GH], [GH], [GH]])
+        self.new_head("c")  # reported at once, as new, and the hour starts again
+        self.find()
+        self.assertNotIn("reported before", self.lines()[4])
+        self.aged(at=time.time() - 3700)
+        self.find()
+        self.assertEqual(len(self.lines()), 6)
+
+    def test_a_time_that_cannot_be_right_silences_nothing(self):
+        self.find()
+        for n, at in enumerate((time.time() + 1e6, float("nan"), float("inf"), -5, "yesterday", None, True, [1]), 2):
+            self.aged(at=at, times="x")
+            self.find()
+            self.assertEqual(len(self.lines()), n, at)
+            self.find()
+            self.assertEqual(len(self.lines()), n, "once")
+
+    def test_a_lane_that_could_not_start_is_repeated_and_the_repeat_reaches_route(self):
+        self.put("roster.json", {"ROUTE": {"cli": "codex", "status": "parked"}})
+        self.put("desks-off.json", {d: {"since": 1, "by": "test"} for d in ("DECIDE", "ROUTE")})
+        self.find()
+        S.write_exe(self.path("bin/fleet-stub"), "#!/bin/sh\necho no room >&2\nexit 1\n")
+        r = subprocess.run([S.FLEET, "pr-loop", "sweep", self.lines()[0].split(" file=")[1], "--cli", "codex", "--dir",
+                            self.state, "--no-proof"], env=self.env(FLEET_BIN=self.path("bin/fleet-stub")),
+                           capture_output=True, text=True, timeout=120)
+        self.assertIn("FAIL " + GH, r.stdout)
+        self.aged(at=time.time() - 3700)
+        self.find()
+        r = subprocess.run([S.FLEET, "decisions", "intake"], input=self.lines()[1] + "\n",
+                           env=self.env(FLEET_ROLE="decide", FLEET_NAME="DECIDE"), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("still without a lane, look at the cause: %s) file=" % GH, self.texts("ROUTE"))
+        self.assertEqual(self.sweep(self.lines()[1]), 1)
+        self.aged(at=1)
+        self.find()
+        self.assertEqual(len(self.lines()), 2, "it has a lane now")
+
+    def test_a_pr_the_sweep_leaves_alone_is_not_reported(self):
+        # The lane that opened it is live: the sweep prints OWNED. Control: the same lane parked.
+        self.put("pr-ledger.jsonl", json.dumps({"at": "2026-11-30T10:00:00Z", "host": "github.com", "repo": "acme/widget",
+                                                "number": 12, "lane": "opener", "source": "hook",
+                                                "url": "https://github.com/acme/widget/pull/12"}) + "\n")
+        for status, want in (("live", [BB]), ("parked", [GH])):
+            self.put("roster.json", {"opener": {"cli": "codex", "status": status}})
+            self.find()
+            self.assertEqual(self.keys()[-1], want, status)
 
     def test_off_draining_and_no_repo_list_read_no_host(self):
         for kw in ({"lanes": None}, {"lanes": {"state": "draining"}}, {"repos": None}, {"repos": []}):
@@ -230,23 +308,105 @@ class FindNew(S.SweepCase):
                            env=self.env(FLEET_ROLE="decide", FLEET_NAME="DECIDE"), capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.texts("ROUTE").count("-> run `fleet pr-loop sweep "), 2, r.stdout + r.stderr)
-        S.write_exe(self.path("bin/fleet-stub"), STUB)
-        started = []
-        for line in (first, second):
-            r = subprocess.run([S.FLEET, "pr-loop", "sweep", line.split(" file=")[1], "--cli", "codex", "--dir", self.state,
-                                "--no-proof"], env=self.env(FLEET_BIN=self.path("bin/fleet-stub")), capture_output=True,
-                               text=True, timeout=120)
-            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-            started.append(sum(a[0] == "launch" for a in S.jsonl(self.path("stub.log"))))
-        self.assertEqual(started, [2, 2], "one lane per PR after the first file, none from the second")
+        self.assertEqual([self.sweep(line) for line in (first, second)], [2, 2], "one lane per PR after the first file, none from the second")
         self.find()
         self.assertEqual(len(self.lines()), 2, "both PRs have a lane now")
+
+    def test_a_pr_of_watch_or_of_a_lane_that_is_gone_gets_a_lane(self):
+        for holder in ("WATCH", "gone"):
+            with self.subTest(holder):
+                self.put("roster.json", {})
+                self.put("stub.log", "")
+                self.put("pr-sweep/finder.json", {})
+                self.put("pr-loops.json", {"loops": {GH: {
+                    "key": GH, "as": "reviewer", "lane": holder, "state": "waiting-on-us", "host": "github",
+                    "url": "https://github.com/acme/widget/pull/12"}}})
+                self.find()
+                self.assertEqual(self.keys()[-1], [GH, BB])
+                self.assertEqual(self.sweep(self.lines()[-1]), 2)
+                rows = json.loads(S.read(self.path("pr-loops.json")))["loops"]
+                self.assertIn(rows[GH]["lane"], json.loads(S.read(self.path("roster.json"))))
+                n = len(self.lines())
+                self.find()
+                self.assertEqual(len(self.lines()), n)
 
     def test_only_route_the_human_or_the_timer_runs_it(self):
         self.find(rc=1, FLEET_ROLE="worker", FLEET_NAME="w")
         self.assertEqual((self.calls(), self.lines()), ("", []))
         self.find(FLEET_ROLE="route", FLEET_NAME="ROUTE")
         self.assertEqual(len(self.lines()), 1)
+
+
+class SweepAndAdopt(Box, unittest.TestCase):
+    """A PR that WATCH held: ROUTE's sweep of the reported file and `fleet pr-lanes adopt --apply`, in any order."""
+
+    def held_by_watch(self):
+        self.start(ONE)
+        self.put("roster.json", {"WATCH": {"cli": "codex", "role": "watch", "session_id": "w", "dir": str(self.work),
+                                           "status": "parked"}})
+        self.put("desks-off.json", {"WATCH": {"by": "fleet update", "retired": True, "prior": None}})
+        self.edit_row(lane="WATCH", calls=["Q7"], notes=[{"at": "2026-11-30T10:00:00Z", "lane": "WATCH", "text": "known flake"}])
+        self.decision("Q7", "WATCH", attachments=["the drafted reply"])
+        self.on()
+        (self.state / "fake.log").write_text("")
+        (self.state / "found.jsonl").write_text(json.dumps(snapshot(ONE, build="failing")) + "\n")
+
+    SWEEP = ("pr-loop", "sweep")
+    ADOPT = ("pr-lanes", "adopt", "--apply")
+
+    def args(self, cmd):
+        return cmd + ((str(self.state / "found.jsonl"), "--cli", "codex", "--dir", str(self.work)) if cmd == self.SWEEP else ())
+
+    def whole(self):
+        self.assertEqual(self.launched(), [AUTHORED], "one lane, started once")
+        self.assertEqual(self.owner(), AUTHORED)
+        row = self.row()
+        self.assertNotIn("handoff", row)
+        self.assertEqual((row["calls"], [n["text"] for n in row["notes"]]), (["Q7"], ["known flake"]))
+        call = json.loads(self.lines("decisions.jsonl")[-1])
+        self.assertEqual((call["id"], call["status"], call["attachments"]), ("Q7", "open", ["the drafted reply"]))
+        brief = self.lanes("brief", ONE, lane=AUTHORED).stdout
+        self.assertIn("Q7", brief)
+        self.assertIn("known flake", brief)
+
+    def test_one_after_the_other(self):
+        for first, second in ((self.SWEEP, self.ADOPT), (self.ADOPT, self.SWEEP), (self.SWEEP, self.SWEEP)):
+            with self.subTest(first=first[1], second=second[1]):
+                self.held_by_watch()
+                for cmd in (first, second):
+                    self.run_fleet(*self.args(cmd), env=self.as_route())
+                self.whole()
+                self.put("pr-loops.json", {"loops": {}})
+                cfg = self.get("watch.json")
+                del cfg["prSweep"]["lanes"]
+                self.put("watch.json", cfg)
+
+    def at_once(self, first, second):
+        """SECOND runs while FIRST is in the middle of the launch. Whatever SECOND says, `sync` then finds it whole."""
+        (self.state / "launch-wait").touch()
+        p = self.spawn(*self.args(first), env=self.as_route())
+        self.wait_for(self.state / "launch-ready")
+        self.run_fleet(*self.args(second), env=self.as_route(), rc=None)
+        (self.state / "launch-wait").unlink()
+        out, err = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 0, out + err)
+        self.lanes("sync", env=self.as_route())
+
+    def test_adopt_during_a_sweep(self):
+        self.held_by_watch()
+        self.at_once(self.SWEEP, self.ADOPT)
+        self.whole()
+
+    def test_sweep_during_an_adopt(self):
+        self.held_by_watch()
+        self.at_once(self.ADOPT, self.SWEEP)
+        self.whole()
+
+    def test_a_repeat_during_the_first_sweep_of_a_new_pr(self):
+        self.on()
+        (self.state / "found.jsonl").write_text(json.dumps(snapshot(ONE, build="failing")) + "\n")
+        self.at_once(self.SWEEP, self.SWEEP)
+        self.assertEqual((self.launched(), self.owner()), ([AUTHORED], AUTHORED))
 
 
 if __name__ == "__main__":

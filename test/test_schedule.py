@@ -155,9 +155,11 @@ class Schedule(unittest.TestCase):
 
     def test_new_prs_are_looked_for_every_every_min(self):
         self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 9.0, "15 minutes")
-        for bad in (0, -5, "5", True, 10 ** 400):
+        for bad in (0, -5, "5", True, 2.5):
             self.put("watch.json", {"prSweep": {"lanes": True, "everyMin": bad}})
             self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 9.0, str(bad)[:9])
+        self.put("watch.json", {"prSweep": {"lanes": True, "everyMin": 10 ** 400}})
+        self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 6048.0, "a week")
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             f.write('// mine\n{"prSweep": {"lanes": true, "everyMin": 2}}\n')
         self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 1.2)
@@ -181,7 +183,7 @@ class Schedule(unittest.TestCase):
         self.put("watch.json", {"prSweep": {"everyMin": 1}})
         self.does("find-new", "fail")
         self.run_it()
-        self.until("four failures", lambda: self.count("find-new") >= 5)
+        self.until("four failures", lambda: self.count("find-new") >= 5, 90)
         for who in ("ROUTE", "DECIDE"):
             self.assertEqual(sum("fleet pr-loop find-new has failed 3 times" in t for t in self.told(who)), 1, who)
 

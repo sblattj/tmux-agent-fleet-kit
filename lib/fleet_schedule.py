@@ -108,7 +108,7 @@ def _every_min():
         n = (fleet_pr_repos.sweep_block(mesh.state_dir()) or {}).get("everyMin")
     except RecursionError:
         n = None
-    return n if type(n) is int and 0 < n <= 10080 else 15
+    return min(n, 10080) if type(n) is int and n > 0 else 15
 
 
 def interval(job):

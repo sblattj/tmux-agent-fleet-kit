@@ -5,8 +5,10 @@ While PR lanes are on, it reads the open PRs of the human on the prSweep hosts (
 DECIDE one `PR-SWEEP` line for those that newly wait on us. DECIDE's intake passes it to ROUTE, whose `fleet pr-loop
 sweep FILE` gives each PR its lane. This command starts no lane, posts nothing, reads no tickets and asks about no repo.
 
-A PR is new until it was reported with the same role, head and next action. A PR that a lane holds is left out, and
-counts as new again when that lane is gone. The state is saved after the delivery: a kill in between repeats the line,
+A PR is new until it was reported with the same role, head and next action. One that still waits without a lane an hour
+later is reported again, then once a day, and the line says so: its lane could not be started, or nobody ran the sweep.
+What the sweep skips on purpose is never in the line, because `discover` and `_taken` ask the same questions as the sweep.
+A PR that a lane holds is left out, and counts as new again when that lane is gone. The state is saved after the delivery: a kill in between repeats the line,
 and `sweep` starts no second lane for a PR that has one. It does not read the old sweep's state, because that also
 marks PRs that only WATCH was told about.
 
@@ -29,10 +31,11 @@ import fleet_pr_repos as repos
 
 SENDER = "pr-finder"
 KEEP_DAYS = 30
+AGAIN, LATER = 3600, 86400  # seconds from the first report to the second, and between all later ones
 
 
 def _sent(path):
-    """{key: mark} of the last run. A missing or damaged file is empty: the pending PRs are then reported once more."""
+    """{key: {mark, at, times}} of the last run. A missing or damaged file is empty: the pending PRs are then reported once more."""
     try:
         with open(path) as f:
             got = json.load(f)["sent"]
@@ -41,8 +44,18 @@ def _sent(path):
         return {}
 
 
+def _due(old, mark, now):
+    """(report it, it was reported before) for a PR without a lane. A time that can't be right counts as long ago."""
+    if not isinstance(old, dict) or old.get("mark") != mark:
+        return True, False
+    at = old.get("at")
+    if type(at) not in (int, float) or not 0 <= at <= now:
+        return True, True
+    return now - at >= (AGAIN if old.get("times") == 1 else LATER), True
+
+
 def _taken(rows, key):
-    """Why KEY needs no report: a lane holds it, or `fleet pr-lanes sync` still has to finish or repair its row."""
+    """Why KEY needs no report: a lane holds it, `fleet pr-lanes sync` finishes its move, or its row is damaged."""
     try:
         row = lanes.find(rows, key)[1]
     except lanes.Damaged as e:
@@ -69,15 +82,19 @@ def find_new():
     r = loops.discover(dict(cfg, tickets=[]), found, ask=False)
     lanes.roster()  # unreadable: stop here, or every PR would look like one without a lane
     rows = lanes.registry()["loops"]  # read after the hosts, which can take minutes
-    marks, fresh = {}, []
+    marks, fresh, again, now = {}, [], [], time.time()
     for ev in r["pending"]:
         why = _taken(rows, ev["key"])
         if why:
             print("SKIP %s: %s" % (ev["key"], why))
             continue
-        marks[ev["key"]] = loops.pending_mark(ev)
-        if sent.get(ev["key"]) != marks[ev["key"]]:
+        old, mark = sent.get(ev["key"]), loops.pending_mark(ev)
+        report, before = _due(old, mark, now)
+        if report:
             fresh.append(ev)
+            again += [ev["key"]] if before else []
+            old = {"mark": mark, "at": now, "times": 2 if before else 1}
+        marks[ev["key"]] = old
     waiting = len(marks)
     if r["errors"] or r["backoff"]:  # what could not be read this time is not new when it can be read again
         read = {ev["key"] for ev in r["evals"]}
@@ -85,7 +102,7 @@ def find_new():
     if fresh:
         at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         own = loops.write_subset(found, [ev["key"] for ev in fresh], at)  # DECIDE passes each file on only once
-        print(mesh.deliver(SENDER, mesh.desk_name(), loops.pending_report(fresh, own)))
+        print(mesh.deliver(SENDER, mesh.desk_name(), loops.pending_report(fresh, own, again)))
     mesh._atomic_write(path, json.dumps({"sent": marks}, indent=1, sort_keys=True) + "\n")
     _clean(folder)
     limited = {x["host"] for x in r["limited"]}

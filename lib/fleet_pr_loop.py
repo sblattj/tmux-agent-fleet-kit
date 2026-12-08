@@ -843,10 +843,11 @@ def pending_mark(ev):
     return hashlib.sha256(("%s|%s|%s" % (ev.get("as"), ev.get("headSha"), ev.get("next"))).encode()).hexdigest()[:16]
 
 
-def pending_report(evs, path):
-    """The line DECIDE's intake passes to ROUTE, for `fleet pr-loop sweep PATH`."""
-    return "PR-SWEEP %d pending: %s file=%s" % (len(evs), " ".join(
-        "%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in evs), path)
+def pending_report(evs, path, again=()):
+    """The line DECIDE's intake passes to ROUTE, for `fleet pr-loop sweep PATH`. AGAIN: keys an earlier line had."""
+    return "PR-SWEEP %d pending: %s%s file=%s" % (len(evs), " ".join(
+        "%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in evs),
+        " (reported before and still without a lane, look at the cause: %s)" % " ".join(again) if again else "", path)
 
 
 def write_subset(src, keys, suffix):
