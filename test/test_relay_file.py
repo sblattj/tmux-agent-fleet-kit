@@ -824,6 +824,24 @@ class TestOrdinaryStorageRecovery(FileBase):
         self.assertEqual(receipts, ["refused"])
         self.assertIn("not on", self.state(xfer)["detail"])
 
+    def test_a_peers_refusal_text_is_one_plain_line_in_the_log(self):
+        make_tree(self.src, 68000)
+        xfer = self.send_file([os.path.join(self.src, "call-0001")], to="blocked@bravo")["xfer"]
+        real = rfile._ack_file
+
+        def rude(cfg, fleet, x, status, detail, **more):
+            return real(cfg, fleet, x, status, "marker\x1b]0;title\x07\nrelay: a made-up line", **more)
+
+        with patch.object(rfile, "_ack_file", rude):
+            for _ in range(4):
+                self.clock += 10
+                self.round(self.a, self.b)
+        self.assertEqual(self.state(xfer)["state"], "failed")
+        log = Path(self.a.state, "log", "fleet.log").read_text()
+        line, = [row for row in log.splitlines() if "marker" in row]
+        self.assertIn("a made-up line", line)
+        self.assertTrue(line.isprintable(), line)
+
     def test_local_state_fault_matrix(self):
         faults = {"bad byte": b"\xff\n", "odd row": b"[1]\n",
                   "EMFILE": errno.EMFILE, "EACCES": errno.EACCES}

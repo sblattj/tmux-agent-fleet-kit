@@ -448,7 +448,8 @@ def _finish_sender(meta, status, detail):
         except OSError:
             # The durable result remains available to the sender timer.
             mesh.log("relay: file transfer %s receipt is pending mailbox storage" % meta["xfer"])
-    mesh.log("relay: file transfer %s %s: %s" % (meta["xfer"], status, meta["detail"]))
+    detail = "".join(c if c.isprintable() else " " for c in str(meta["detail"])[:300])  # it can be the peer's text
+    mesh.log("relay: file transfer %s %s: %s" % (meta["xfer"], status, detail))
     return True
 
 
