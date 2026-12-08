@@ -87,20 +87,17 @@ class Rehearsal(unittest.TestCase):
         self.check(when + ": nothing was sent, no PR touched", checks.outside(f))
         self.check(when + ": the feed script didn't run", ["it ran"] if (f.log / "feed.txt").exists() else [])
 
-    def refused(self, f, why, *words, fetched=False):
-        """The update says no, names the words and changes nothing. fetched: an already released updater gets the new
-        tag before it looks, so new git objects and that tag are allowed; the checkout and everything else aren't."""
+    def refused(self, f, why, *words):
+        """The update says no, names the words and changes nothing. It has to fetch the new release before it can look,
+        and says so: git objects, the new tag and FETCH_HEAD may change, the checkout and everything else may not."""
         before = checks.everything(f)
         r = f.fleet("update", code=None, timeout=300)
         said = r.stdout + r.stderr
         self.check(why + ": refused", [] if r.returncode else ["exit 0: " + said.strip()[-300:]])
         self.check(why + ": the line names it", ["no %r in: %s" % (w, said.strip()[-600:]) for w in words if w not in said])
         self.check(why + ": no message text in the line", ["it shows seeded text"] if "seed-" in said else [])
-        changed = checks.untouched(before, f)
-        if fetched:
-            changed = [c for c in changed if not c.startswith(("added kit/.git/objects/", "added kit/.git/refs/tags/",
-                                                               "added kit/.git/FETCH_HEAD"))]
-        self.check(why + ": nothing changed", changed)
+        fetched = ("added kit/.git/objects/", "added kit/.git/refs/tags/", "added kit/.git/FETCH_HEAD", "changed kit/.git/FETCH_HEAD")
+        self.check(why + ": nothing changed", [c for c in checks.untouched(before, f) if not c.startswith(fetched)])
         # an update that went through leaves nothing to refuse
         self.assertNotEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "\n".join(self.bad))
 
@@ -122,6 +119,59 @@ class Rehearsal(unittest.TestCase):
         self.refused(f, "save file too old", str(seed.save_path(f)))
         seed.save(f, self.items)
         self.refused(f, "a message after the save", seed.message(f, "WATCH", "seed-late"))
+        self.verdict()
+
+    def saved_by_the_steps(self, f):
+        """The steps the agents follow on the old kit: unpack 1.0 next to it, look what is open, save it, compare."""
+        tree = f.tmp / "unpacked/kit"
+        tree.parent.mkdir(mode=0o700)
+        f.run("git", "clone", "-q", "--depth", "1", "--branch", "v1.0.0", f.git(f.kit, "remote", "get-url", "origin"), tree)
+        self.assertEqual(f.git(tree, "rev-parse", "HEAD"), self.target)
+        tool = tree / "lib/fleet_migration_save.py"
+        self.assertTrue(tool.exists(), "MISSING save module: no lib/fleet_migration_save.py in the candidate")
+
+        def look(*args):
+            return f.run("python3", "-B", tool, "check", *args, code=None)
+
+        def keys(said):
+            return sorted(tuple(ln.split(" ", 2)) for ln in said.splitlines() if ln.startswith(seed.RETIRED))
+        want = sorted((desk, row["kind"], key) for desk, rows in self.items.items() for row in rows
+                      if row["source"] != "session"
+                      for key in ([row["source"]] if isinstance(row["source"], str) else row["source"]))
+        before = checks.everything(f)
+        r = look()
+        self.check("steps: the check says no before anything is saved", [] if r.returncode else ["exit 0"])
+        got = keys(r.stdout)
+        self.check("steps: the check finds the seeded work and nothing else",
+                   ["not found: %s %s %s" % k for k in want if k not in got] +
+                   ["not seeded: %s %s %s" % k for k in got if k not in want])
+        self.check("steps: no message text without --raw", ["it shows seeded text"] if "seed-" in r.stdout + r.stderr else [])
+        raw = look("--desk", "LEARN", "--raw").stdout
+        self.check("steps: --raw shows the desk's messages", [] if "seed-message" in raw else [raw[-300:]])
+        if any("#line:" in k for d, _, k in want if d == "LEARN"):
+            self.check("steps: --raw shows the damaged line", [] if "cut off in the mid" in raw else [raw[-300:]])
+        self.check("steps: looking changes nothing", checks.untouched(before, f))
+        seed.save(f, self.items)
+        r = look()
+        self.check("steps: with everything saved the check says ok",
+                   [] if r.returncode == 0 and "ok: the update would accept" in r.stdout else [(r.stdout + r.stderr)[-600:]])
+        late = seed.message(f, "BROWSE", "seed-late")
+        r = look()
+        self.check("steps: a message after the save is named, and only that one",
+                   [] if r.returncode and keys(r.stdout) == [("BROWSE", "message", late)] else [(r.stdout + r.stderr)[-600:]])
+
+    def test_a_save_steps(self):
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        self.saved_by_the_steps(f)
+        self.verdict()
+
+    def test_e_save_steps(self):
+        f = self.claude_fleet("E", "v0.70.1", python=python310(), held=seed.held_by_stopped_desks)
+        for d in ("WATCH", "LEARN"):
+            f.tmux("kill-pane", "-t", f.roster()[d]["pane"])
+        self.to_bridge(f)
+        self.saved_by_the_steps(f)
         self.verdict()
 
     def test_a_update_with_a_save_file(self):
@@ -184,6 +234,38 @@ class Rehearsal(unittest.TestCase):
         self.unchanged(f, "forward again")
         self.verdict()
 
+    def test_a_direct_jump(self):
+        """0.73.1 straight to 1.0: its updater moves the kit first, the new kit does the rest."""
+        f = self.claude_fleet("A", "v0.73.1")
+        f.publish_bridge()
+        self.target = f.publish_candidate()
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        r = f.fleet("update", code=None, timeout=600)
+        print("direct jump: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-3000:]), flush=True)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
+        self.after(f, roster, panes, "direct jump")
+        self.verdict()
+
+    def test_g_fresh_install(self):
+        """Nothing to move: no migration files, no message, and an update changes nothing."""
+        f = Fleet("G", "v0.73.1")
+        self.addCleanup(f.close)
+        f.build_origin()
+        f.publish_bridge()
+        f.publish_candidate()
+        f.tag = "v1.0.0"
+        f.checkout()
+        f.run("bash", f.kit / "install/claude.sh", "--prefix", f.tmp / "prefix", "--no-desks")
+        f.fleet("desks", "up", "--no-proof", "--dir", f.work, "--cli", "claude", timeout=300)
+        self.check("fresh 1.0: no old desk", checks.desks(f, seed.KEPT, gone=seed.RETIRED))
+        before = checks.everything(f)
+        f.fleet("update", timeout=300)
+        self.check("fresh 1.0: an update changes nothing", [c for c in checks.untouched(before, f) if "FETCH_HEAD" not in c])
+        self.check("fresh 1.0: no migration files", ["migration-1.0 is there"] if seed.save_path(f).parent.exists() else [])
+        self.check("fresh 1.0: no read-back message", checks.read_back(f, {}))
+        self.verdict()
+
     def test_e_local_commits_and_stopped_desks(self):
         py = python310()
         print("python: %s" % (py or "no 3.10 here, using %s" % sys.version.split()[0]), flush=True)
@@ -197,7 +279,7 @@ class Rehearsal(unittest.TestCase):
             f.git(f.kit, "commit", "-q", "-m", "local change %d" % n)
         ours = f.git(f.kit, "rev-parse", "HEAD")
         self.target = f.publish_bridge()
-        self.refused(f, "two local commits", "diverged", fetched=True)
+        self.refused(f, "two local commits", "diverged")
         # what the refusal asks for, in the form that keeps the commits: they stay on their branch
         f.git(f.kit, "checkout", "-q", "-B", "main", "v0.70.1")
         self.to_bridge(f)
