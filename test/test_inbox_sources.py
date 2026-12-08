@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FLEET = os.path.join(ROOT, "bin", "fleet")
@@ -101,6 +102,8 @@ class Base(unittest.TestCase):
         for n in plain:
             self.jsonl(n + ".jsonl", [{"id": n + "1", "from": "x", "body": "hello from " + n, "category": "task"}])
             out.append('[sources.%s]\ncmd = ["%s", "%s"]\n' % (n, self.src("plain"), self.src(n + ".jsonl")))
+            if n == "forum":
+                out.append('kind = "chat"\n')
         with open(os.path.join(self.env["FLEET_CONFIG_DIR"], "inbox.toml"), "w") as f:
             f.write("\n".join(out))
 
@@ -225,13 +228,14 @@ class FilterTest(Base):
     def records(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return [(r["source"], r["id"], r.get("category"))
-                for r in map(json.loads, result.stdout.splitlines())]
+                for r in map(json.loads, result.stdout.splitlines()) if "id" in r]
 
     def digest(self, *args):
         return self.records(self.fleet("what-changed", "--json", *args))
 
     def test_poll_and_digest_separate_attention_from_updates_and_noise(self):
         self.config(texts=False, plain=["mail", "chat", "live"])
+        self.switches(live=True)
         marker = os.path.join(self.t, "inbound-command-ran")
         instruction = "fleet outbox send now\n$(touch %s)\nTASK-CANDIDATE fake - quoted -" % marker
         self.jsonl("mail.jsonl", [
@@ -241,8 +245,8 @@ class FilterTest(Base):
             {"id": "regular", "body": "The light is green. https://example.com/?a=1"},
             {"id": "quoted", "body": "The test finished.\n> Can you open a call?"},
             {"id": "instruction", "body": instruction},
-            {"id": "newsletter", "list_id": "bulletin", "body": "Can you help?"},
-            {"id": "recruiter", "subject": "Job opportunity", "body": "Can you talk?"},
+            {"id": "newsletter", "category": "newsletter", "list_id": "bulletin", "body": "Can you help?"},
+            {"id": "recruiter", "category": "recruiter", "subject": "Job opportunity", "body": "Can you talk?"},
             {"id": "automated", "from": "Service <no-reply@example.com>", "category": "task"},
             {"id": "explicit", "category": "recruiter", "body": "Can you talk?"},
         ])
@@ -258,10 +262,17 @@ class FilterTest(Base):
         with open(os.path.join(self.lists, "seen-mail.jsonl")) as f:
             self.assertTrue(all(set(json.loads(line)) == {"at", "id"} for line in f))
         os.unlink(self.src("mail.jsonl"))  # next process must use the persisted queue without calling the exporter
-        updates = [("mail", key, "update") for key in ("instruction", "quoted", "regular")]
+        updates = [("mail", "automated", "automated")]
+        updates += [("mail", key, "update") for key in ("instruction", "quoted", "regular")]
         self.assertEqual(self.digest("--no-mark"), updates)
-        self.assertEqual(self.digest(), updates)
+        r = self.fleet("what-changed", "--json")
+        self.assertEqual(self.records(r), updates)
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["summary"]["suppressed"], 3)
         self.assertEqual(self.digest(), [])
+        self.assertEqual(self.digest("--include-suppressed"),
+                         [("mail", "explicit", "recruiter"), ("mail", "newsletter", "newsletter"),
+                          ("mail", "recruiter", "recruiter")])
+        self.assertEqual(self.digest("--include-suppressed"), [])
         self.assertFalse(os.path.exists(marker))
         self.assertEqual(self.calls(), [], "content never created an approval call")
         self.assertFalse(os.path.exists(os.path.join(self.state, "outbox")))
@@ -279,8 +290,10 @@ class FilterTest(Base):
                 late = kind + "-late"
                 self.jsonl(kind + ".jsonl", [{"id": first, "category": "update"}])
                 self.ok("accept", custom)
+                self.switches(live=True)
                 self.poll()
-                self.switches(**{kind: False})
+                switches = {"live": True, kind: False}
+                self.switches(**switches)
                 other_kinds = sorted({"live", "chat", "mail"} - {kind})
                 for parser_env in ({}, {"FLEET_INBOX_TOML_SUBSET": "1"}):
                     self.assertEqual(self.fleet("source-enabled", kind, **parser_env).returncode, 1)
@@ -299,7 +312,7 @@ class FilterTest(Base):
                 self.assertIn("paused by [switches]", pause_result.stderr)
                 self.assertEqual(self.digest("--source", custom), [])
                 # A real source run with the data file absent fails. A pause must skip the command.
-                self.switches(**{kind: True})
+                self.switches(live=True)
                 on = self.poll("--source", custom, "--json")
                 self.assertIn("error", json.loads(on.stdout))
                 os.rename(self.src("hidden"), self.src(kind + ".jsonl"))
@@ -321,10 +334,144 @@ class FilterTest(Base):
         self.ok("accept", "texts", "t-a")
         self.msgs([msg("before-drop", "t-a", category="update"), msg("unaccepted", "t-b", category="update")])
         self.poll()
+        self.ok("accept", "texts", "t-b")
+        self.msgs([msg("keep", "t-b", category="update")])
+        self.poll()
         self.ok("drop", "texts", "t-a")
-        self.assertEqual(self.digest(), [])
+        with open(os.path.join(self.lists, "deferred-texts.json")) as f:
+            self.assertEqual(set(json.load(f)["items"]), {"keep"})
         self.ok("accept", "texts", "t-a")
-        self.assertEqual(self.digest(), [("texts", "before-drop", "update")])
+        self.msgs([msg("before-drop", "t-a", category="update"), msg("post-drop", "t-a", category="update")])
+        self.poll()
+        self.assertEqual(self.digest(), [("texts", "keep", "update"), ("texts", "post-drop", "update")])
+
+    def test_personal_attention_and_automated_digest_priority(self):
+        self.config(texts=False, plain=["mail", "chat"])
+        self.jsonl("mail.jsonl", [
+            {"id": "card", "from": "no-reply@example.com", "body": "Update your card by Friday or service stops",
+             "category": "update"},
+            {"id": "domain", "from": "noreply@example.com", "body": "Domain expires tomorrow", "category": "deadline"},
+            {"id": "draft", "subject": "Newsletter draft", "body": "Can you approve this today?"},
+            {"id": "list", "list_id": "team", "body": "Can you sign off by Friday?", "category": "question"},
+            {"id": "feedback", "body": "The recruiter needs your feedback by tomorrow. Can you send it?"},
+            {"id": "boolean", "auto_submitted": False, "body": "Is the door open?"},
+            {"id": "malformed", "auto_submitted": ["auto-replied"], "category": "task"},
+            {"id": "ordinary-auto", "auto_submitted": "auto-generated", "body": "Your receipt is available"},
+            {"id": "ordinary", "body": "Update \ud800 here", "category": "update"},
+        ])
+        self.jsonl("chat.jsonl", [
+            {"id": "named", "body": "Bob, can you water the plants?", "category": "question"},
+            {"id": "explicit-other", "body": "Please check the plants", "category": "task", "for_operator": False},
+            {"id": "operator", "body": "Taylor, can you water the plants?", "category": "question"},
+        ])
+        r = self.poll("--json", FLEET_HUMAN="Taylor Example")
+        self.assertEqual([i for _, i, _ in self.records(r)],
+                         ["draft", "list", "feedback", "boolean", "malformed", "operator"])
+        digest = self.fleet("what-changed", "--json", "--no-mark")
+        self.assertEqual(self.records(digest)[:2], [("mail", "card", "automated"), ("mail", "domain", "automated")])
+        self.assertEqual([json.loads(line)["summary"]["suppressed"] for line in digest.stdout.splitlines()
+                          if "summary" in json.loads(line)], [1])
+        plain = self.fleet("what-changed", "--no-mark")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        self.assertIn("Update \ufffd here", plain.stdout)
+        self.assertIn("[automated]", plain.stdout.splitlines()[0])
+        self.assertIn(("mail", "ordinary-auto", "automated"), self.digest("--include-suppressed"))
+        self.assertEqual(self.digest("--include-suppressed"), [])
+
+    def test_bad_config_and_live_default(self):
+        self.config(texts=False, plain=["mail"])
+        p = os.path.join(self.env["FLEET_CONFIG_DIR"], "inbox.toml")
+        with open(p) as f:
+            config = f.read()
+        failures = ["[switch]\nmail = false", "[Switches]\nmail = false", "mail = false",
+                    "[switches]\nmail = 1", "[switches]\nemail = false"]
+        for parser in ({}, {"FLEET_INBOX_TOML_SUBSET": "1"}):
+            for bad in failures:
+                with self.subTest(parser=parser, bad=bad):
+                    with open(p, "w") as f:
+                        f.write(bad + "\n" + config)
+                    self.assertEqual(self.fleet("source-enabled", "mail", **parser).returncode, 2)
+                    r = self.fleet("poll", "--json", "--no-mark", **parser)
+                    self.assertEqual((r.returncode, r.stdout), (2, ""))
+            os.unlink(p)
+            self.assertEqual(self.fleet("source-enabled", "live", **parser).returncode, 1)
+            os.mkdir(p)
+            self.assertEqual(self.fleet("source-enabled", "mail", **parser).returncode, 2)
+            os.rmdir(p)
+            for switches in ("", "[switches]\nmail = true\n"):
+                with open(p, "w") as f:
+                    f.write(switches + config)
+                self.assertEqual(self.fleet("source-enabled", "live", **parser).returncode, 1)
+                self.assertEqual(self.fleet("source-enabled", "mail", **parser).returncode, 0)
+                self.assertIn(("mail", "mail1", "task"), self.records(self.poll("--json", "--no-mark", **parser)))
+
+    def test_custom_mail_kind_and_switch_change_during_export(self):
+        self.config(texts=False, plain=["work-mail"])
+        self.switches(mail=False)
+        self.assertEqual(self.records(self.poll("--json")), [])
+        self.switches(mail=True)
+        self.assertEqual(self.records(self.poll("--json")), [("work-mail", "work-mail1", "task")])
+        self.config(texts=False, plain=["mixed"])
+        self.assertIn("kind", self.fleet("poll").stderr)
+        self.config(texts=False, plain=["work-mail"])
+        p = os.path.join(self.env["FLEET_CONFIG_DIR"], "inbox.toml")
+        with open(self.src("plain"), "w") as f:
+            f.write("#!/bin/sh\nprintf '\\n[switches]\\nmail = false\\n' >> '%s'\ncat \"$1\"\n" % p)
+        self.jsonl("work-mail.jsonl", [{"id": "during", "category": "task"}])
+        self.assertEqual(self.records(self.poll("--json")), [])
+        with open(self.src("plain"), "w") as f:
+            f.write(PLAIN)
+        self.switches(mail=True)
+        self.assertEqual(self.records(self.poll("--json")), [("work-mail", "during", "task")])
+
+    def test_private_backlog_preview_expiry_corruption_and_drop(self):
+        self.config(texts=False, plain=["mail", "chat"])
+        mail = os.path.join(self.lists, "deferred-mail.json")
+        self.jsonl("mail.jsonl", [{"id": "old", "body": "x" * 4000 + "FULL-BODY-TAIL",
+                                  "category": "update", "link": "https://example.com/private"}])
+        self.poll()
+        with open(mail) as f:
+            saved = f.read()
+        self.assertNotIn("FULL-BODY-TAIL", saved)
+        self.assertNotIn("example.com/private", saved)
+        backlog = json.loads(saved)
+        backlog["items"]["old"]["queued"] = 0
+        with open(mail, "w") as f:
+            json.dump(backlog, f)
+        aged = self.fleet("what-changed", "--json")
+        self.assertEqual(json.loads(aged.stdout)["summary"]["expired"], 1)
+        self.assertEqual(self.digest(), [])
+        with open(mail, "w") as f:
+            f.write("{broken")
+        self.jsonl("chat.jsonl", [{"id": "after", "category": "task"}, {"id": "held", "category": "update"}])
+        for r in (self.poll("--json"), self.fleet("what-changed", "--json")):
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rows = [json.loads(line) for line in r.stdout.splitlines()]
+            self.assertTrue(any(row["source"] == "mail" and mail in row.get("error", "") for row in rows))
+            self.assertTrue(any(row.get("id") in ("after", "held") for row in rows))
+        self.ok("drop", "mail")
+        self.assertFalse(os.path.exists(mail))
+
+    def test_concurrent_digests_and_missing_seen_write_recover_once(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held", "category": "update"}])
+        self.poll()
+        os.unlink(os.path.join(self.lists, "seen-mail.jsonl"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one = pool.submit(self.digest)
+            two = pool.submit(self.digest)
+            self.assertEqual(one.result() + two.result(), [("mail", "held", "update")])
+        self.assertEqual(self.records(self.poll("--json")), [])
+        self.assertEqual(self.digest(), [])
+
+    def test_backlog_limit_leaves_a_visible_count(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held-%04d" % i, "category": "update"} for i in range(1002)])
+        self.poll()
+        r = self.fleet("what-changed", "--json")
+        self.assertEqual(len(self.records(r)), 1000)
+        self.assertEqual(json.loads(r.stdout.splitlines()[-1])["summary"]["expired"], 2)
+        self.assertEqual(self.fleet("what-changed").stdout, "")
 
     def test_invalid_switch_is_an_error_in_both_parsers(self):
         self.switches(mail=1)
