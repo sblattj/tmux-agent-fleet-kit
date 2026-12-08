@@ -32,7 +32,7 @@ class ReadBack(Case):
         return new
 
     def inbox(self, desk):
-        return [row for _, row in save.read_rows(self.state / f"inbox/{desk}.jsonl")]
+        return [row for _, row, _ in save.read_rows(self.state / f"inbox/{desk}.jsonl")]
 
     def counts(self):
         return {desk: len(self.inbox(desk)) for desk in save.TARGETS}
@@ -72,7 +72,7 @@ class ReadBack(Case):
         real, sent = unit.ctx.run, []
 
         def killed(argv, timeout):
-            result = real(argv, timeout)
+            real(argv, timeout)
             sent.append(argv)
             raise core.Interrupted(15)
         unit.ctx.run = killed
@@ -81,12 +81,47 @@ class ReadBack(Case):
         self.assertEqual((len(sent), sum(self.counts().values())), (1, 1))
         unit = self.again(unit)
         self.assertFalse(unit.done())
-        # The file and the roster changed since. The messages were decided before the first one went out.
-        self.saved(self.item("z", "session", "task"))
-        self.put("roster.json", {"INBOX": {}})
         unit.apply()
         self.assertTrue(unit.done())
         self.assertEqual(self.counts(), {"ROUTE": 1, "DECIDE": 1, "INBOX": 0})
+
+    def test_a_second_update_after_an_undo(self):
+        first = self.unit()
+        first.apply()
+        first.undo()
+        a, b, c, d = (self.item(ident, "session", "task", to=to)
+                      for ident, to in (("a", "ROUTE"), ("b", "ROUTE"), ("c", "DECIDE"), ("d", "INBOX")))
+        for records in ("new", "old"):  # whether or not the engine still has the first update's record
+            with self.subTest(records):
+                unit = self.unit() if records == "new" else self.again(first)
+                self.saved(b, a, c, d, at="2030-01-05T17:00:00Z")
+                self.assertTrue(unit.done())
+                unit.apply()
+                self.assertEqual(self.counts(), {"ROUTE": 1, "DECIDE": 1, "INBOX": 0})
+        self.saved(a, dict(b, next="other"), c, d)
+        unit = self.again(first)
+        self.assertFalse(unit.done())
+        for _ in range(2):
+            unit.apply()
+            self.assertTrue(unit.done())
+            self.assertEqual(self.counts(), {"ROUTE": 2, "DECIDE": 1, "INBOX": 0})
+
+    def test_desks_with_another_name(self):
+        for env, roster, names in (
+                ({"FLEET_ROUTE": "BOSS", "FLEET_DECIDE": "ASK"}, {"BOSS": {}, "ASK": {}}, ("BOSS", "ASK")),
+                ({}, {"BOSS": {"role": "route"}, "ASK": {"role": "decide"}}, ("BOSS", "ASK")),
+                ({}, {"ORCHESTRATOR": {}, "DECISIONS": {}}, ("ORCHESTRATOR", "DECISIONS")),
+                ({"FLEET_ROUTE": "ORCHESTRATOR"}, {"ROUTE": {}, "DECIDE": {}}, ("ROUTE", "DECIDE")),
+                ({"FLEET_ROUTE": "BOSS"}, {}, ("BOSS", "DECIDE"))):
+            with self.subTest(env=env, roster=roster), mock.patch.dict(os.environ, env):
+                self.put("roster.json", roster)
+                for path in (self.state / "inbox").glob("*.jsonl"):
+                    path.unlink()
+                unit = self.unit()
+                unit.apply()
+                self.assertTrue(unit.done())
+                self.assertEqual(sorted(path.stem for path in (self.state / "inbox").glob("*.jsonl")), sorted(names))
+                self.assertIn("--to ROUTE --open", self.inbox(names[0])[0]["text"])
 
     def test_control_without_the_fixed_id_repeats(self):
         import fleet_mesh as mesh
@@ -108,6 +143,22 @@ class ReadBack(Case):
             self.put("inbox/ROUTE.cursor", b"1")
             readback.deliver("ROUTE", "one", "t")
             self.assertEqual(wake.call_count, 1)
+
+    def test_a_retry_with_damaged_lines_in_the_inbox(self):
+        import fleet_mesh as mesh
+        self.put("roster.json", {"ROUTE": {"cli": "claude", "pane": "%1", "status": "live"}})
+        for line in (b'{"id": "\xff"}', b"[]", b"5"):
+            with self.subTest(line):
+                self.rows("inbox/ROUTE.jsonl", line, {"id": "one", "from": readback.SENDER, "text": "t"})
+                with mock.patch.object(mesh, "wake", return_value=("x", True, "")) as wake:
+                    self.assertEqual(readback.deliver("ROUTE", "one", "t"), 0)
+                self.assertEqual(wake.call_count, 1)
+                self.rows("inbox/ROUTE.jsonl", line)
+                for _ in range(2):  # the second time is the retry
+                    unit = self.unit()
+                    unit.apply()
+                    self.assertTrue(unit.done())
+                    self.assertEqual(len(self.inbox("ROUTE")), 2)
 
     def test_nothing_saved_sends_nothing(self):
         (self.state / save.SAVE).unlink()

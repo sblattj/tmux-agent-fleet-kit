@@ -17,8 +17,8 @@ import fcntl
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
+import shutil
 import stat
 import sys
 import time
@@ -85,7 +85,7 @@ def read_json(path, *, comments=False):
 
 
 def read_rows(path):
-    """[(number, object or None)] of a JSONL file, for its non-empty lines counted from 1. None: a damaged line."""
+    """[(number, object or None, bytes)] of a JSONL file's non-empty lines, counted from 1. None: a damaged line."""
     rows = []
     lines = (line for line in (read_bytes(path) or b"").split(b"\n") if line.decode("utf-8", "replace").strip())
     for number, line in enumerate(lines, 1):
@@ -93,8 +93,19 @@ def read_rows(path):
             row = json.loads(line.decode("utf-8"))
         except (ValueError, RecursionError):
             row = None
-        rows.append((number, row if isinstance(row, dict) else None))
+        rows.append((number, row if isinstance(row, dict) else None, line))
     return rows
+
+
+def line_key(number, line):
+    """With a digest: a file that was emptied starts again at line 1."""
+    return f"line:{number}:{hashlib.sha256(line).hexdigest()[:12]}"
+
+
+def escaped(name):
+    """A name from a file as it stands in a key: on one line, printable, and different for different names."""
+    return "".join("\\\\" if char == "\\" else char if char.isprintable() else
+                   f"\\u{ord(char):04x}" if ord(char) < 0x10000 else f"\\U{ord(char):08x}" for char in str(name))
 
 
 def listing(folder):
@@ -119,7 +130,7 @@ def unread(state, desk):
         raise core.Refusal(f"{cursor_path} is not a number; correct it {AGAIN}") from exc
     native = set((read_bytes(state / f"inbox/{desk}.native") or b"").decode("utf-8", "replace").split("\n"))
     seen = set()
-    for number, row in rows:
+    for number, row, line in rows:
         ident = row.get("id") if row else None
         usable = (isinstance(ident, str) and ident.isprintable() and 0 < len(ident) <= 200 and ident not in seen
                   and not ident.startswith("line:"))
@@ -127,10 +138,11 @@ def unread(state, desk):
             seen.add(ident)
         if number <= cursor:
             continue
-        if row and (row.get("via") == "native" or (row.get("native") == "pending" and ident in native)
+        if row and (row.get("via") == "native"
+                    or (row.get("native") == "pending" and isinstance(ident, str) and ident in native)
                     or f"read:{ident}" in native):
             continue
-        yield f"{name}#{ident}" if usable else f"{name}#line:{number}"
+        yield f"{name}#{ident if usable else line_key(number, line)}"
 
 
 def source_lists(state):
@@ -155,37 +167,38 @@ def open_work(state):
     for desk in DESKS:
         found[desk] += [("message", key) for key in unread(state, desk)]
     for name in ("watch/held.jsonl", "watch/held.jsonl.releasing"):
-        found["WATCH"] += [("message", f"{name}#line:{number}") for number, _ in read_rows(state / name)]
+        found["WATCH"] += [("message", f"{name}#{line_key(number, line)}")
+                           for number, _, line in read_rows(state / name)]
     for path in listing(state / "table"):
         if path.name.startswith("T") and path.suffix == ".json":
             row = read_json(path) or {}
             if row.get("state") == "tabled" and row.get("owner") in DESKS:
-                found[row["owner"]].append(("wait", f"table/{path.name}"))
+                found[row["owner"]].append(("wait", f"table/{escaped(path.name)}"))
     registry = read_json(state / "pr-loops.json")
     loops = {} if registry is None else registry.get("loops")
     if not isinstance(loops, dict) or any(not isinstance(row, dict) for row in loops.values()):
         raise core.Refusal(f"invalid PR loop registry in {state / 'pr-loops.json'}; correct it {AGAIN}")
     for key, row in loops.items():
         if row.get("lane") in DESKS and row.get("state") != "done":
-            found[row["lane"]].append(("pr", f"pr-loops.json#{key}"))
+            found[row["lane"]].append(("pr", f"pr-loops.json#{escaped(key)}"))
     names = set()
     for name, cfg in source_lists(state).items():
         for row in cfg["sources"]:
             names.add(row["name"])
-            found["WATCH"].append(("feed", f"{name}#{row['name']}"))
+            found["WATCH"].append(("feed", f"{name}#{escaped(row['name'])}"))
     for name in read_json(state / "watch/cursors.json") or {}:
         if name not in names:
-            found["WATCH"].append(("feed", f"watch/cursors.json#{name}"))
+            found["WATCH"].append(("feed", f"watch/cursors.json#{escaped(name)}"))
     for folder in listing(state / "feeds"):
         if read_bytes(folder / "config.json") is not None if folder.is_dir() else False:
             if (read_bytes(folder / "status") or b"").strip() != b"stopped":
-                found["LISTEN"].append(("feed", f"feeds/{folder.name}"))
+                found["LISTEN"].append(("feed", f"feeds/{escaped(folder.name)}"))
     probes = state / "decide/probes.jsonl"
-    for number, row in read_rows(probes):
+    for number, row, _ in read_rows(probes):
         if row is None:
             raise core.Refusal(f"line {number} of {probes} is damaged; correct it {AGAIN}")
         if row.get("kind") == "problem" and row.get("status") in ("queued", "running"):
-            found["LISTEN"].append(("probe", f"decide/probes.jsonl#{row.get('id')}"))
+            found["LISTEN"].append(("probe", f"decide/probes.jsonl#{escaped(row.get('id'))}"))
     return found
 
 
@@ -201,10 +214,14 @@ def unsupported_feeds(state):
             continue
         for rule in configs[name]["filters"]:
             when = rule.get("when") if isinstance(rule.get("when"), dict) else {}
+            if "drop" in rule or "kind" not in rule:
+                continue
             only = when.get("source")
-            only = [only] if isinstance(only, str) else only
-            if "drop" not in rule and "kind" in rule and (only is None or row["name"] in only):
-                result.append(f"{name}#{row['name']}")
+            if not (only is None or isinstance(only, (str, list))):
+                raise core.Refusal(f"{state / name}: when.source of a filter must be a name or a list; "
+                                   f"correct it {AGAIN}")
+            if only is None or row["name"] in ([only] if isinstance(only, str) else only):
+                result.append(f"{name}#{escaped(row['name'])}")
                 break
     return result
 
@@ -315,9 +332,19 @@ def not_saved(path, desk, keys):
 # ---------------------------------------------------------------- the migration
 
 def live_desks(ctx):
-    panes = (ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") or "").split()
+    """The old desks that run, or that may run because tmux can't tell."""
     roster = ctx.roster()
-    return [desk for desk in DESKS if isinstance(roster.get(desk), dict) and roster[desk].get("pane") in panes]
+    rows = {desk: roster[desk] for desk in DESKS if isinstance(roster.get(desk), dict) and roster[desk].get("pane")}
+    if not rows:
+        return []
+    panes = ctx.tmux("list-panes", "-a", "-F", "#{pane_id}")
+    if panes is not None:
+        return [desk for desk in rows if rows[desk]["pane"] in panes.split()]
+    # No tmux program, no server, or the server has another socket name. A desk that was parked is not running.
+    rows = [desk for desk in rows if not rows[desk].get("parked") and rows[desk].get("status") in (None, "", "live")]
+    if rows and not shutil.which("tmux", path=ctx.env.get("PATH")):
+        raise core.Refusal(f"cannot tell whether {', '.join(rows)} still running: tmux is not on PATH; add it {AGAIN}")
+    return rows
 
 
 def check(ctx, *, age=True):
@@ -335,8 +362,8 @@ def check(ctx, *, age=True):
             if work[desk]:
                 reasons.append(not_saved(path, desk, [key for _, key in work[desk]]))
         if live and not any(work.values()):
-            reasons.append(f"{', '.join(live)} still running and {path} does not exist; have each old desk save its "
-                           f"work there {AGAIN}")
+            reasons.append(f"{', '.join(live)} still running, or tmux does not show it (check FLEET_TMUX_SOCKET), and "
+                           f"{path} does not exist; have each old desk save its work there {AGAIN}")
     else:
         for desk in DESKS:
             keys = missing(doc, desk, work[desk])
@@ -426,7 +453,12 @@ def done_lock(state):
         yield
 
 
-def done_ids(state):
+def item_digest(item):
+    return hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()
+
+
+def done_marks(state):
+    """{item digest: {id, at}}. By digest, because a later save file may use an id again for other work."""
     marks = (read_json(state / DONE) or {}).get("done", {})
     if not isinstance(marks, dict):
         raise core.Refusal(f"{state / DONE} is damaged; correct it and try again")
@@ -442,10 +474,9 @@ def raw_line(state, key):
     name, _, ident = key.partition("#")
     if not name.endswith((".jsonl", ".releasing")):
         return None
-    lines = [line for line in (read_bytes(state / name) or b"").split(b"\n") if line.decode("utf-8", "replace").strip()]
-    for number, row in read_rows(state / name):
-        if ident == f"line:{number}" or (row and row.get("id") == ident):
-            return plain(lines[number - 1].decode("utf-8", "backslashreplace"))
+    for number, row, line in read_rows(state / name):
+        if ident == line_key(number, line) or (row and ident in (row.get("id"), escaped(row.get("id")))):
+            return plain(line.decode("utf-8", "backslashreplace"))
     return None
 
 
@@ -467,9 +498,9 @@ def cmd_check(args):
 
 
 def cmd_list(state, doc, args):
-    marks = done_ids(state)
-    rows = [dict(item, desk=desk, done=item["id"] in marks) for desk in DESKS for item in items_of(doc, desk)
-            if args.to in (None, item["to"]) and not (args.open and item["id"] in marks)]
+    marks = done_marks(state)
+    rows = [dict(item, desk=desk, done=item_digest(item) in marks) for desk in DESKS for item in items_of(doc, desk)
+            if args.to in (None, item["to"]) and not (args.open and item_digest(item) in marks)]
     if args.json:
         print(json.dumps(rows, indent=1))
         return
@@ -494,17 +525,18 @@ def cmd_done(state, doc, args):
         raise core.Refusal(f"{', '.join(feeds)}: a feed is done when INBOX has read it once (an event or an empty poll); "
                            "then use --polled. Nothing was marked")
     with done_lock(state):
-        marks = done_ids(state)
+        marks = done_marks(state)
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        core.atomic_file(state / DONE, core.json_bytes({"done": {**{ident: now for ident in args.ids}, **marks}}), 0o600)
+        new = {item_digest(items[ident]): {"id": ident, "at": now} for ident in args.ids}
+        core.atomic_file(state / DONE, core.json_bytes({"done": {**new, **marks}}), 0o600)
     print(f"marked {len(set(args.ids))} done")
 
 
 def receipt(state, doc, data):
     """Counts only, so that it can go to another fleet."""
-    marks = done_ids(state)
+    marks = done_marks(state)
     items = items_of(doc)
-    closed = [item for item in items if item["id"] in marks]
+    closed = [item for item in items if item_digest(item) in marks]
     saved, finished = Counter(item["kind"] for item in items), Counter(item["kind"] for item in closed)
     return {"schema": 1, "file": hashlib.sha256(data).hexdigest()[:12], "saved": len(items), "done": len(closed),
             "open": len(items) - len(closed),

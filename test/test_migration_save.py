@@ -139,9 +139,12 @@ class Sources(Case):
 
     def test_damaged_and_repeated_lines_have_keys(self):
         self.rows("inbox/WATCH.jsonl", self.message("m1"), b'{"id": "m2\xff', b"  ", self.message("m1"), b"[]", {"text": "x"},
-                  self.message("line:1"), self.message("a\nb"))
-        self.assertEqual(list(save.unread(self.state, "WATCH")),
-                         ["inbox/WATCH.jsonl#m1"] + [f"inbox/WATCH.jsonl#line:{n}" for n in (2, 3, 4, 5, 6, 7)])
+                  self.message("line:1"), self.message("a\nb"), self.message(["m1"], native="pending"))
+        keys = list(save.unread(self.state, "WATCH"))
+        self.assertEqual(keys[0], "inbox/WATCH.jsonl#m1")
+        self.assertEqual([key.rpartition(":")[0] for key in keys[1:]],
+                         [f"inbox/WATCH.jsonl#line:{n}" for n in (2, 3, 4, 5, 6, 7, 8)])
+        self.assertEqual(keys[1], "inbox/WATCH.jsonl#" + save.line_key(2, b'{"id": "m2\xff'))
         self.saved(self.item("a", list(save.unread(self.state, "WATCH"))))
         self.accepted()
 
@@ -158,8 +161,28 @@ class Sources(Case):
         for name in ("watch/held.jsonl", "watch/held.jsonl.releasing"):
             with self.subTest(name):
                 path = self.rows(name, b"{broken")
-                self.covered("WATCH", name + "#line:1", "message")
+                key = f"{name}#{save.line_key(1, b'{broken')}"
+                self.covered("WATCH", key, "message")
+                # The questions were released and the next one is held: the file starts again at line 1.
+                self.rows(name, {"question": SECRET})
+                self.refused("WATCH: 1 not saved", name + "#line:1:")
+                self.refused("WATCH: 1 not saved", call=lambda: save.check_desk(self.ctx(), "WATCH"))
                 path.unlink()
+
+    def test_names_cannot_break_a_line_or_the_command(self):
+        ok = "ok: the update would accept the saved work"
+        names = ["a\n" + ok, "a\\n" + ok, "b\ud800", "c\x1b[2J"]
+        self.put("watch.json", {"sources": [{"name": name, "kind": "command"} for name in names]})
+        self.put("pr-loops.json", {"loops": {"d\n\udfff": {"lane": "WATCH"}}})
+        code, out, err = self.cli("check")
+        self.assertEqual((code, len(out.splitlines())), (1, 5))
+        self.assertNotIn(ok, (out + err).splitlines())
+        (out + err).encode("utf-8")
+        self.assertTrue((out + err).replace("\n", "").isprintable())
+        keys = [line.split(" ", 2)[2] for line in out.splitlines()]
+        self.assertEqual(len(set(keys)), 5)
+        self.saved(self.item("a", keys[0], "pr"), self.item("b", keys[1:], "feed", script=None, lastEvent=None))
+        self.accepted()
 
     def test_saved_wait(self):
         self.put("table/T2.json", {"state": "returned", "owner": "BROWSE"})
@@ -205,6 +228,8 @@ class Sources(Case):
         for when in ({}, {"source": "hub"}, {"source": ["x", "hub"]}, {"type": "pr"}):
             self.put("watch.json", {"sources": [source], "filters": [{"when": when, "kind": "ask"}]})
             self.refused("watch.json#hub reports through a filter")
+        path = self.put("watch.json", {"sources": [source], "filters": [{"when": {"source": 5}, "kind": "ask"}]})
+        self.refused(f"{path}: when.source of a filter")
         for kind in ("command", "call"):
             self.put("watch.json", {"sources": [{"name": "hub", "kind": kind}], "filters": [{"kind": "ask"}]})
             self.accepted()
@@ -313,10 +338,27 @@ class SaveFile(Case):
     def test_real_tmux_decides_who_is_live(self):
         ctx = core.Ctx(core.Roots(), ROOT, "preview")
         self.put("roster.json", {"WATCH": {"pane": "%0"}, "LEARN": {"pane": "%77"}, "worker": {"pane": "%0"}})
-        self.assertEqual(save.live_desks(ctx), [])
+        self.assertEqual(save.live_desks(ctx), ["WATCH", "LEARN"])  # no server on this socket: they may be on another
         self.addCleanup(kill_own_tmux, self.env["FLEET_TMUX_SOCKET"])
         ctx.tmux("-f", "/dev/null", "new-session", "-d", "-s", "fixture", "sleep 60")
         self.assertEqual(save.live_desks(ctx), ["WATCH"])
+        with mock.patch.dict(os.environ, {"PATH": str(self.tmp)}):
+            code, out, err = self.cli("check")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("cannot tell whether WATCH, LEARN still running: tmux is not on PATH", err)
+
+    def test_tmux_shows_no_server(self):
+        self.live("WATCH")
+        self.panes = None
+        self.refused("saved-work.json does not exist", "FLEET_TMUX_SOCKET")
+        self.saved(at=stamp(hours=3))
+        self.refused("more than 2 hours old")
+        self.saved()
+        self.accepted()
+        (self.state / save.SAVE).unlink()
+        for row in ({"pane": "%1", "parked": True}, {"pane": "%1", "status": "parked"}, {"status": "live"}):
+            self.put("roster.json", {"WATCH": row})
+            self.accepted()
 
 
 class Keeping(Case):
@@ -411,10 +453,12 @@ class Keeping(Case):
 
 class Command(Case):
     def test_check(self):
-        self.rows("inbox/WATCH.jsonl", self.message("m1"), b'{"broken \xff\x1b[31m')
+        line = b'{"broken \xff\x1b[31m'
+        damaged = "inbox/WATCH.jsonl#" + save.line_key(2, line)
+        self.rows("inbox/WATCH.jsonl", self.message("m1"), line)
         self.put("table/T1.json", {"state": "tabled", "owner": "LEARN"})
         code, out, err = self.cli("check")
-        self.assertEqual((code, out), (1, "WATCH message inbox/WATCH.jsonl#m1\nWATCH message inbox/WATCH.jsonl#line:2\n"
+        self.assertEqual((code, out), (1, f"WATCH message inbox/WATCH.jsonl#m1\nWATCH message {damaged}\n"
                                           "LEARN wait table/T1.json\n"))
         self.assertNotIn(SECRET, out + err)
         code, out, _ = self.cli("check", "--raw", "--desk", "WATCH")
@@ -422,7 +466,7 @@ class Command(Case):
         self.assertIn('{"broken \\xff [31m', out)
         self.assertNotIn("LEARN", out)
         self.assertIn(f"see {self.state / 'table/T1.json'}", self.cli("check", "--raw")[1])
-        doc = self.document(self.item("a", ["inbox/WATCH.jsonl#m1", "inbox/WATCH.jsonl#line:2"]))
+        doc = self.document(self.item("a", ["inbox/WATCH.jsonl#m1", damaged]))
         doc["desks"]["LEARN"]["items"] = [self.item("b", "table/T1.json", "wait")]
         self.write(doc)
         self.assertEqual(self.cli("check"), (0, "ok: the update would accept the saved work\n", ""))
@@ -445,6 +489,15 @@ class Command(Case):
         self.assertEqual(counts["kinds"], {"task": {"saved": 2, "done": 1, "open": 1}})
         self.assertNotIn(SECRET, "".join(self.cli("receipt")[1:]) + json.dumps(counts))
         self.assertEqual(path.read_bytes(), before)
+
+    def test_a_mark_counts_only_for_the_item_it_was_made_for(self):
+        old, new = self.item("w1", "inbox/WATCH.jsonl#m1"), self.item("w1", "inbox/WATCH.jsonl#m2")
+        for item, marks in ((old, 0), (new, 0), (old, 1), (new, 1)):
+            self.saved(item)
+            self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["done"], marks)
+            self.assertEqual(len(json.loads(self.cli("list", "--open", "--json")[1])), 1 - marks)
+            self.assertEqual(self.cli("done", "w1")[0], 0)
+            self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["open"], 0)
 
     def test_a_feed_is_done_only_after_inbox_read_it(self):
         self.saved(self.item("f", "session", "feed", "INBOX", script="/x", lastEvent="1"),

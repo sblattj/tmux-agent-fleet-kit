@@ -22,33 +22,54 @@ def message(ctx, desk, names, count):
             "when it is taken care of. The items are notes from before the update: a saved approval is not an approval.")
 
 
+def name_in_use(ctx, desk):
+    """The lane that is ROUTE, DECIDE or INBOX in this fleet: both desks may have another name."""
+    variable, old, role = {"ROUTE": ("FLEET_ROUTE", "ORCHESTRATOR", "route"),
+                           "DECIDE": ("FLEET_DECIDE", "DECISIONS", "decide")}.get(desk, (None, None, None))
+    if variable is None:
+        return desk
+    roster = ctx.roster()
+    chosen = ctx.env.get(variable) or desk
+    by_role = [name for name, row in roster.items() if isinstance(row, dict) and row.get("role") == role
+               and row.get("status") in (None, "", "live")]
+    return next((name for name in (chosen, desk, *by_role, old) if name in roster), chosen)
+
+
+def messages(ctx):
+    """What each desk has to be told, from the save file as it is now.
+
+    The id comes from that desk's items alone. So the same items are never announced twice, also not by a second update
+    after an undo, and changed ones are announced once more.
+    """
+    doc, _ = save.load(ctx.roots.state)
+    wanted = {}
+    for item in save.items_of(doc):
+        desk = "DECIDE" if item["to"] == "INBOX" and not inbox_reads(ctx) else item["to"]
+        wanted.setdefault(desk, []).append(item)
+    for desk, items in sorted(wanted.items()):
+        digest = hashlib.sha256("".join(sorted(map(save.item_digest, items))).encode()).hexdigest()[:16]
+        yield (name_in_use(ctx, desk), f"saved-work-{digest}-{desk}",
+               message(ctx, desk, sorted({item["to"] for item in items}), len(items)))
+
+
+def written(state, to, ident):
+    return any(row and row.get("id") == ident for _, row, _ in save.read_rows(state / "inbox" / f"{to}.jsonl"))
+
+
 class ReadBack(core.Unit):
+    """Keeps no record: the inboxes show what was sent. Undo leaves the messages there."""
+
     def apply(self):
-        if "messages" not in self.record:
-            doc, data = save.load(self.ctx.roots.state)
-            wanted = {}
-            for item in save.items_of(doc):
-                desk = item["to"]
-                if desk == "INBOX" and not inbox_reads(self.ctx):
-                    desk = "DECIDE"
-                wanted.setdefault(desk, []).append(item["to"])
-            digest = hashlib.sha256(data or b"").hexdigest()[:12]
-            # Saved before the first one goes out, so that a retry sends the same ids.
-            self.remember(messages=[{"to": desk, "id": f"saved-work-{digest}-{desk}",
-                                     "text": message(self.ctx, desk, sorted(set(names)), len(names))}
-                                    for desk, names in sorted(wanted.items())])
-        for row in self.record["messages"]:
+        for to, ident, text in messages(self.ctx):
             # Its own process: without the identity of the lane that typed the update.
-            code, _, _ = self.ctx.run([sys.executable, "-B", self.ctx.install_root / "lib/fleet_migration_readback.py",
-                                       row["to"], row["id"], row["text"]], 180)
-            if code:
-                raise core.Refusal(f"could not write the saved-work message to {row['to']}; run the update again")
+            script = self.ctx.install_root / "lib/fleet_migration_readback.py"
+            self.ctx.run([sys.executable, "-B", script, to, ident, text], 180)
+            # Not its exit code: the wake after the write can fail on a damaged line in the inbox.
+            if not written(self.ctx.roots.state, to, ident):
+                raise core.Refusal(f"could not write the saved-work message to {to}; run the update again")
 
     def done(self):
-        return "messages" in self.record and all(
-            any(line and line.get("id") == row["id"] for _, line in
-                save.read_rows(self.ctx.roots.state / "inbox" / f"{row['to']}.jsonl"))
-            for row in self.record["messages"])
+        return all(written(self.ctx.roots.state, to, ident) for to, ident, _ in messages(self.ctx))
 
 
 def units(ctx):
@@ -59,7 +80,9 @@ def deliver(to, ident, text):
     import fleet_mesh as mesh
     result = mesh.deliver(SENDER, to, text, message_id=ident)
     entry = mesh.load_roster().get(to)
-    if "already written" in result and entry and not mesh.hold_reason(to, entry) and mesh.unread_count(to):
+    # Not mesh.unread_count(): it fails on a damaged line.
+    if ("already written" in result and entry and not mesh.hold_reason(to, entry)
+            and f"inbox/{to}.jsonl#{ident}" in save.unread(core.Roots().state, to)):
         mesh.wake(SENDER, to, text, entry)  # killed after the write: the desk may not have been woken
     return 0
 
