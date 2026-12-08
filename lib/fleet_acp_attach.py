@@ -224,7 +224,8 @@ class Mirror:
             self.note("· status: %s" % json.dumps({k: ans.get(k) for k in (
                 "state", "turn", "turnFrom", "queue", "lastStop", "sessionId", "observedMode") if k in ans}))
         elif req["verb"] == "cancel":
-            self.note("· cancel: %s" % ("sent" if ans.get("cancelled") else "no turn running"))
+            self.note("· cancel: %s" % ("sent" if ans.get("cancelled") else "waits until the agent reads again" if ans.get("pending")
+                                             else "no turn running"))
         elif ans.get("ok"):
             self.note("· queued (%s in the queue)" % ans.get("queued"))
         else:

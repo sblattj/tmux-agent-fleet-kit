@@ -55,15 +55,15 @@ undate() { # name: the status record of a host from before #494
 }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
 lacks() { ! has "$1" "$2"; }
-up() { # name stubborn-mode prompt-bytes: launch, set HPID and APID, and wait until the prompt is on its way
+up() { # name stubborn-mode prompt-bytes [command]: launch, set HPID and APID, and wait until the prompt is on its way
   local name=$1 i
   export STUBBORN=$2 STUB_ACP_STORE=$T/store-$name; mkdir -p "$STUB_ACP_STORE"
-  python3 -c 'import sys; print("reply " + "x" * int(sys.argv[1]))' "$3" > "$T/$name.txt"
+  python3 -c 'import sys; print(sys.argv[2] + " " + "x" * int(sys.argv[1]))' "$3" "${4:-reply}" > "$T/$name.txt"
   "$FLEET" launch --cli claude --no-proof --dir "$T" --transport acp "$name" prompt "$T/$name.txt" > "$T/$name.out" 2>&1 \
     || { echo "FAIL launch $name: $(tail -2 "$T/$name.out")"; FAILS=$((FAILS+1)); return 1; }
   HPID=$(jq -r .hostPid "$A/$name.status.json"); APID=$(jq -r .agentPid "$A/$name.status.json")
   PIDS="$PIDS $HPID $APID"
-  for i in $(seq 50); do grep -q '"method": "session/prompt"' "$A/$name.frames.jsonl" 2>/dev/null && break; sleep 0.1; done
+  for i in $(seq 50); do [ "$(jq -r .prompts "$A/$name.status.json" 2>/dev/null)" = 1 ] && break; sleep 0.1; done
   sleep 0.5
 }
 ended() { t "$1: the host is gone" gone "$HPID"; t "$1: the agent is gone" gone "$APID"; }
@@ -80,13 +80,46 @@ out=$(lane stop c3); t "stop, frozen agent: OK" has "$out" "OK stopped c3"; ende
 up s1 stuck 100000
 t "blocked write: the host still answers status" python3 "$HOST" alive s1
 out=$(python3 "$HOST" ctl s1 cancel 2>&1)
-t "blocked write: cancel says it did not reach the agent" has "$out" '"ok": false'
+t "blocked write: cancel says it did not reach the agent" bash -c 'printf %s "$1" | jq -e ".pending and (.cancelled | not)"' _ "$out"
 t "blocked write: the host still answers after the cancel" python3 "$HOST" alive s1
 out=$(lane stop s1); rc=$?
 t "stop, blocked write: exit 0" [ "$rc" = 0 ]; t "stop, blocked write: OK" has "$out" "OK stopped s1"; ended "stop, blocked write"
 byself "stop, blocked write" s1
 up p1 stuck 100000
 out=$(lane park p1 --no-compact); t "park, blocked write: OK" has "$out" "OK parked p1"; ended "park, blocked write"; byself "park, blocked write" p1
+
+# ---- (2b) the agent pauses during a 100 KB prompt and then reads on: a cancel asked for meanwhile reaches it after that
+# prompt and before the next one, once, and the frame log names no frame the agent has not taken
+sent() { # name: the methods of the prompts and cancels in the frame log, in order
+  jq -r 'select(.dir == ">") | .msg.method // empty' "$A/$1.frames.jsonl" | grep -E '^session/(prompt|cancel)$' | tr '\n' ' '
+}
+got() { tr '\n' ' ' < "$T/store-$1/got" 2>/dev/null; }
+idle() { # name prompts: no turn and no queue after that many prompts, within 15 s
+  local i; for i in $(seq 75); do
+    jq -e --argjson n "$2" '.turn == "idle" and .queue == 0 and .prompts == $n' "$A/$1.status.json" >/dev/null 2>&1 && return 0; sleep 0.2; done; return 1
+}
+up n1 pause 100000 "sleep 60"
+for i in 1 2 3; do python3 "$HOST" ctl n1 prompt --now "reply urgent$i" > "$T/n1.$i" 2>&1 & eval "J$i=\$!"; done
+t "paused agent, prompt --now 3 times at once: the host answers status within 1 s" python3 -c 'import sys
+sys.path.insert(0, sys.argv[1]); import fleet_acp_host as h
+sys.exit(0 if h.alive("n1", 1.0) else 1)' "$HERE/../lib"
+wait "$J1" "$J2" "$J3"
+t "paused agent, prompt --now: all 3 say OK" [ "$(cat "$T"/n1.[123] | grep -c '"ok": true')" = 3 ]
+t "paused agent: the frame log has no frame that was not sent" [ -z "$(sent n1)" ]
+touch "$T/store-n1/go"
+t "the agent reads again: every turn ends" idle n1 4
+want="session/prompt session/cancel session/prompt session/prompt session/prompt "
+t "the agent got the prompt, one cancel, then the urgent prompts" [ "$(got n1)" = "$want" ]
+t "the frame log has the same order" [ "$(sent n1)" = "$want" ]
+out=$(lane stop n1); t "stop after that: OK" has "$out" "OK stopped n1"; ended "stop after that"
+up n2 pause 100000 "sleep 60"
+out=$(python3 "$HOST" ctl n2 cancel 2>&1)
+t "paused agent, cancel: says it waits" bash -c 'printf %s "$1" | jq -e ".ok and .pending and (.cancelled | not)"' _ "$out"
+touch "$T/store-n2/go"
+t "the agent reads again: the cancelled turn ends" idle n2 1
+t "it ended as cancelled" [ "$(jq -r .lastStop "$A/n2.status.json")" = cancelled ]
+t "the agent got the prompt, then the cancel" [ "$(got n2)" = "session/prompt session/cancel " ]
+out=$(lane stop n2); t "stop after the cancel: OK" has "$out" "OK stopped n2"; ended "stop after the cancel"
 
 # ---- (3) a host that can't answer at all (frozen here): confirmed, then ended. f1's record has no start times, so
 # the session's writer lock confirms it; f2's session is unknown, so its start does
