@@ -45,6 +45,10 @@ class RelayError(ValueError):
     """relay.json, a key file or a token file is missing or wrong."""
 
 
+class RelayReceiveError(Exception):
+    """Local receive state could not be recorded. The agent must back off before retrying."""
+
+
 class RelayHTTPError(Exception):
     """A relay client call failed with an HTTP status (401 bad token, 403, 404 unknown fleet, 413, 400)."""
 
@@ -360,7 +364,10 @@ def _ack(cfg, fleet, of, status, detail, to_lane=None):
 
 
 def _seen(fleet):
-    return {r.get("id"): r for r in mesh._parse_lines(relay_dir("seen", "%s.jsonl" % fleet)) if r.get("id")}
+    records = mesh._parse_lines(relay_dir("seen", "%s.jsonl" % fleet))
+    if any(not isinstance(record, dict) for record in records):
+        raise RelayReceiveError("invalid seen state for %s" % fleet)
+    return {r["id"]: r for r in records if r.get("id")}
 
 
 def _read_int(path, default):
@@ -397,6 +404,11 @@ def _gap_bound():
 def _process(cfg, fleet, msg_id, inner):
     """Deliver one in-order message (or refuse it), record it as seen, then ack it. Caller holds the peer lock."""
     lane, from_lane, text = inner["to_lane"], inner["from_lane"], inner["text"]
+    seen_path = relay_dir("seen", "%s.jsonl" % fleet)
+    # Detect an inaccessible ledger before delivering or waking the lane.
+    os.makedirs(os.path.dirname(seen_path), exist_ok=True)
+    with open(seen_path, "a"):
+        pass
     try:
         if not allowed(cfg, fleet, lane):
             status = "refused"
@@ -410,11 +422,10 @@ def _process(cfg, fleet, msg_id, inner):
     except Exception as exc:
         status, detail = "refused", "local delivery failed (%s)" % type(exc).__name__
     mesh.log("relay: %s %s from %s@%s to %s: %s" % (status, msg_id, from_lane, fleet, lane, detail))
-    mesh._append_line(relay_dir("seen", "%s.jsonl" % fleet),
-                      json.dumps({"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP],
-                                  "at": mesh.now()}))
-    mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (inner["seq"] + 1))
+    record = {"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP], "at": mesh.now()}
+    mesh._append_line(seen_path, json.dumps(record))
     _ack(cfg, fleet, msg_id, status, detail, from_lane)
+    mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (inner["seq"] + 1))
     return status, detail
 
 
@@ -444,10 +455,12 @@ def _drain(cfg, fleet):
         path = held[nxt]
         with open(path) as f:
             rec = json.load(f)
-        if rec["id"] not in _seen(fleet):
-            _process(cfg, fleet, rec["id"], rec["inner"])
-        else:
+        seen = _seen(fleet).get(rec["id"])
+        if seen:
+            _ack(cfg, fleet, rec["id"], seen["status"], seen.get("detail"), rec["inner"]["from_lane"])
             mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (nxt + 1))
+        else:
+            _process(cfg, fleet, rec["id"], rec["inner"])
         os.unlink(path)
         try:
             os.unlink(relay_dir("gap", fleet))
@@ -530,6 +543,8 @@ def receive(cfg, wire, key=None):
                 st, detail = _on_ack(cfg, fleet, inner)
             else:
                 st, detail = _files().on_item(cfg, fleet, wid, inner)
+        except OSError:
+            raise
         except Exception as exc:
             st, detail = "refused", "local relay handling failed (%s)" % type(exc).__name__
             mesh.log("relay: refused %s from %s: %s" % (wid, fleet, detail))
@@ -545,6 +560,9 @@ def receive(cfg, wire, key=None):
         seen = _seen(fleet).get(wid)
         if seen:
             _ack(cfg, fleet, wid, seen["status"], seen.get("detail"), inner["from_lane"])
+            if _read_int(relay_dir("next", fleet), 1) == inner["seq"]:
+                mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (inner["seq"] + 1))
+            _drain(cfg, fleet)
             return {"id": wid, "status": "dup", "detail": "already %s" % seen["status"]}
         nxt = _read_int(relay_dir("next", fleet), 1)
         if inner["seq"] > nxt:
@@ -623,21 +641,20 @@ def pump_once(cfg, client, wait=0):
         stats["recv_error"] = e.status
         return stats
     last = None
-    recording_failed = False
-    for w in got.get("messages") or []:
-        body = {k: v for k, v in w.items() if k != "cursor"}
-        try:
+    try:
+        for w in got.get("messages") or []:
+            body = {k: v for k, v in w.items() if k != "cursor"}
             stats["received"].append(receive(cfg, body, key))
-        except Exception as exc:
-            mesh.log("relay: could not record envelope %s: %s" % (body.get("id"), type(exc).__name__))
-            recording_failed = True
-        if not recording_failed:
-            last = w.get("cursor")
-            mesh._atomic_write(cur_path, "%s\n" % last)
-    if last is not None:
-        client.ack(last)
-    flush_gaps(cfg)
-    files.tick(cfg)
+            cursor = w.get("cursor")
+            mesh._atomic_write(cur_path, "%s\n" % cursor)
+            last = cursor
+        flush_gaps(cfg)
+        files.tick(cfg)
+    except Exception as exc:
+        raise RelayReceiveError("could not record incoming relay state (%s)" % type(exc).__name__) from exc
+    finally:
+        if last is not None:
+            client.ack(last)
     # acks written while receiving go out on this same round
     for end, item in read_items(_read_int(off_path, 0)):
         try:

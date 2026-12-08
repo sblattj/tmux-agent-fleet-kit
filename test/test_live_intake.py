@@ -17,6 +17,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mesh import FAKE_TMUX, keys  # noqa: E402
 from test_relay import Fleet, calls, relay  # noqa: E402
 from test_relay_file import FileBase, ROOT, rfile  # noqa: E402
+from listen_sources.live_intake import Intake  # noqa: E402
+from fleet_live_nudge import fresh_files  # noqa: E402
 
 COMMAND = [str(Path(ROOT) / "bin" / "fleet"), "watch", "live-nudge"]
 STARTED = int(time.time()) - 30
@@ -277,6 +279,8 @@ class TestLiveIntake(FileBase):
         self.assertFalse(self.calls_dir(self.b).exists())
         self.round_trip()
         self.cli("intake", "--relay-only", "--once", fleet=self.b)
+        self.pump(self.b)
+        self.pump(self.a)
         self.assertEqual(self.new_id(self.b), cid)
         self.assertEqual(len(self.starts(self.b)), 1)
         self.assertIn("Run this poller", self.starts(self.b)[0])
@@ -294,6 +298,9 @@ class TestLiveIntake(FileBase):
         self.cli("ingest", str(self.source), "--to", "bravo")
         self.assertEqual(self.following(cid, "--after", "0", fleet=self.b), [])
         self.round_trip()
+        self.cli("intake", "--relay-only", "--once", fleet=self.b)
+        self.pump(self.b)
+        self.pump(self.a)
         self.cli("intake", "--relay-only", "--once")
         self.round_trip()
         self.cli("intake", "--relay-only", "--once", fleet=self.b)
@@ -348,6 +355,9 @@ class TestLiveIntake(FileBase):
             self.cli("intake", "--relay-only", "--once")
         self.assertEqual(self.sending(), [first])
         self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        self.pump(self.b)
+        self.pump(self.a)
         self.assertEqual(self.state(first)["state"], "delivered")
         self.cli("intake", "--relay-only", "--once")
         self.cli("intake", "--relay-only", "--once")
@@ -645,7 +655,7 @@ class TestLiveIntake(FileBase):
         self.switch.write_text(normal)
         accepted = self.send_snapshot(rows)
         self.round_trip()
-        self.assertEqual(self.state(accepted)["state"], "delivered")
+        self.assertEqual(self.state(accepted)["state"], "sent")
         self.assertTrue(self.live_drop(accepted).exists())
 
     def test_relay_busy_and_full_backlog_retry_current_snapshot(self):
@@ -674,8 +684,10 @@ class TestLiveIntake(FileBase):
         cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
         first, = self.sending()
         self.round_trip()
-        self.assertEqual(self.state(first)["state"], "delivered")
         self.cli("intake", "--once", fleet=self.b)
+        self.pump(self.b)
+        self.pump(self.a)
+        self.assertEqual(self.state(first)["state"], "delivered")
         self.set_clock(86400)
         self.pump(self.a)
         # Simulate a sender from before delivery receipts outlived the standard relay expiry.
@@ -694,6 +706,9 @@ class TestLiveIntake(FileBase):
         self.cli("ingest", str(self.source), "--to", "bravo")
         first, = self.sending()
         self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        self.pump(self.b)
+        self.pump(self.a)
         self.assertEqual(self.state(first)["state"], "delivered")
         self.set_clock(86400)
         self.pump(self.a)
@@ -743,10 +758,11 @@ class TestLiveIntake(FileBase):
         self.round_trip()
         self.write_source(turn(0, 2, "First"), turn(1, 5, "Second"), ended=True)
         self.cli("ingest", str(self.source), "--to", "bravo")
+        first, = self.sending()
+        second = self.send_snapshot(self.following(cid))
         with patch.object(rfile, "LIVE_MAX_DROPS", 1):
             self.round_trip()
-        first, second = sorted(self.sending(), key=lambda x: self.state(x)["created"])
-        self.assertEqual(self.state(second)["state"], "delivered")
+        self.assertEqual(self.state(second)["state"], "sent")
         self.assertFalse(self.live_drop(first).exists())
         self.assertTrue(self.live_drop(second).exists())
         self.assert_forwarded(cid)
@@ -757,6 +773,8 @@ class TestLiveIntake(FileBase):
         cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
         self.round_trip()
         self.cli("intake", "--once", fleet=self.b)
+        self.pump(self.b)
+        self.pump(self.a)
         self.set_clock(6 * 3600 - 1)
         self.cli("intake", "--once", fleet=self.b)
         self.assertEqual(self.following(cid, "--after", "1", fleet=self.b), [])
@@ -860,6 +878,180 @@ class TestLiveIntake(FileBase):
         self.assertEqual(self.starts(self.b), [])
         from listen_sources.live_intake import timestamp
         self.assertAlmostEqual(timestamp(rows[0]), old.timestamp() + 0.1, places=5)
+
+    def test_open_calls_expire_even_with_the_source_paused(self):
+        self.set_clock()
+        self.write_source(turn(0, 4, "Still open"))
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        for fleet in (self.a, self.b):
+            Path(fleet.state, "test-switch").write_text("1")
+        for days, expected in ((13, True), (15, False)):
+            self.set_clock(days * 86400)
+            for fleet in (self.a, self.b):
+                self.cli("intake", "--once", fleet=fleet)
+                path = self.calls_dir(fleet) / (call_id + ".jsonl")
+                self.assertEqual(path.exists(), expected, fleet.state)
+
+    def test_local_storage_error_retries_final_snapshot_after_freshness_window(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "Before"))
+        call_id = self.cli("ingest", str(self.source)).strip()
+        self.cli("intake", "--once")
+        self.set_clock(1)
+        self.write_source(turn(0, 3, "Before"), turn(1, 4, "After"), ended=True)
+        write = Intake._write
+
+        def write_snapshot(intake, path, content):
+            if path == intake._call_path(call_id):
+                raise PermissionError("synthetic snapshot write failure")
+            return write(intake, path, content)
+
+        with self.at(self.a), patch.dict(os.environ, FLEET_LIVE_GLOB=str(self.source)):
+            with patch.object(time, "time", return_value=self.clock), patch.object(Intake, "_write", write_snapshot):
+                self.assertTrue(Intake(lambda _: False).scan(fresh_files, True))
+        self.assertEqual(self.following(call_id)[-1]["text"], "Before")
+        self.set_clock(1800)
+        self.cli("intake", "--once")
+        final = self.following(call_id)[-2:]
+        self.assertEqual([r["event"] for r in final], ["line", "end"])
+        self.assertEqual(final[0]["text"], "After")
+        self.assertNotIn("reason", final[1])
+
+    def test_dispatch_storage_error_retries_without_a_new_line(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "Start immediately"))
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        with self.at(self.b), patch.object(time, "time", return_value=self.clock):
+            with patch("fleet_mesh.deliver", side_effect=PermissionError("synthetic mailbox failure")):
+                self.assertTrue(Intake(lambda _: True).scan(None, True))
+        self.assertEqual(self.starts(self.b), [])
+        self.cli("intake", "--once", fleet=self.b)
+        self.assertEqual(len(self.starts(self.b)), 1)
+        self.assertEqual(self.new_id(self.b), call_id)
+
+    def test_relay_storage_error_keeps_drop_and_delays_delivery_receipt(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "Final"), ended=True)
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        xfer, = self.sending()
+        self.round_trip()
+        write = Intake._write
+
+        def write_snapshot(intake, path, content):
+            if path == intake._call_path(call_id):
+                raise PermissionError("synthetic receiver write failure")
+            return write(intake, path, content)
+
+        with self.at(self.b), patch.object(time, "time", return_value=self.clock):
+            with patch.object(Intake, "_write", write_snapshot):
+                self.assertTrue(Intake(lambda _: False).scan(None, True))
+        self.round_trip()
+        self.assertTrue(self.live_drop(xfer).exists())
+        self.assertEqual(self.state(xfer)["state"], "sent")
+        self.assertFalse(self.calls_dir(self.b).exists())
+        self.cli("intake", "--once", fleet=self.b)
+        self.round_trip()
+        self.assertEqual(self.state(xfer)["state"], "delivered")
+        self.assertFalse(self.live_drop(xfer).exists())
+        self.assertEqual(self.following(call_id, fleet=self.b), self.following(call_id))
+
+    def test_relay_staging_error_retries_same_snapshot_without_a_receipt(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "Final"), ended=True)
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        xfer, = self.sending()
+        write = rfile._write_bytes
+
+        def write_manifest(path, content):
+            if path.endswith("/.relay-manifest.json"):
+                raise PermissionError("synthetic relay staging failure")
+            return write(path, content)
+
+        self.pump(self.a)
+        with patch.object(rfile, "_write_bytes", write_manifest):
+            with self.assertRaisesRegex(Exception, "could not record incoming relay state"):
+                self.pump(self.b)
+        self.assertEqual(self.state(xfer)["state"], "sent")
+        self.assertFalse(self.live_drop(xfer).exists())
+        self.assert_forwarded(call_id)
+        self.round_trip()
+        self.assertEqual(self.state(xfer)["state"], "delivered")
+
+    def test_allowlist_repair_arriving_before_refusal_is_observed(self):
+        self.set_clock()
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE"]}})
+        self.write_source(turn(0, 3, "Across policy repair"), ended=True)
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE", "LIVE-INTAKE"]}})
+        self.pump(self.b)
+        self.pump(self.a)
+        self.cli("intake", "--relay-only", "--once", want=1)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(call_id)
+
+    def test_future_peer_end_after_local_lost_end_expires_from_arrival(self):
+        self.set_clock()
+        call_id = str(uuid.uuid4())
+        start = dict(version=1, call_id=call_id, seq=0, event="start", time="2099-01-01T00:00:00Z")
+        self.send_snapshot([start])
+        self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        self.set_clock(6 * 3600)
+        self.cli("intake", "--once", fleet=self.b)
+        self.assertEqual(self.following(call_id, fleet=self.b)[-1]["reason"], "lost")
+        end = dict(start, seq=1, event="end", time="2099-01-01T00:00:01Z")
+        self.send_snapshot([start, end])
+        self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        self.assertEqual(self.following(call_id, fleet=self.b)[-1]["time"], end["time"])
+        self.set_clock(16 * 86400)
+        self.cli("intake", "--once", fleet=self.b)
+        self.assertFalse(self.meta_file(call_id, self.b).exists())
+
+    def test_paused_receiver_requests_one_lost_manifest_from_an_older_sender(self):
+        self.set_clock()
+        self.round_trip()  # Exchange capabilities before choosing which wire to drop.
+        Path(self.b.state, "test-switch").write_text("1")
+        payload = Path(self.src, "ordinary.bin")
+        data = b"ordinary file" * (12 * rfile.CHUNK // len(b"ordinary file"))
+        payload.write_bytes(data)
+        xfer = self.send_file([str(payload)], to="DECIDE@bravo")["xfer"]
+        self.relay.drop = {self.relay.sends + 1}
+        chunk_inner = rfile._chunk_inner
+
+        def unlabelled_chunk(meta, index, stream):
+            body = chunk_inner(meta, index, stream)
+            body.pop("live", None)
+            return body
+
+        with patch.object(rfile, "_chunk_inner", unlabelled_chunk):
+            with patch.dict(os.environ, FLEET_RELAY_FILE_NACK_S="0"):
+                state = self.run_rounds(xfer)
+        self.assertEqual(state["state"], "delivered", state)
+        self.assertEqual(self.dropped(xfer), {payload.name: data})
+        self.assertEqual(len(self.relay.dropped), 1)
+
+    def test_pausing_sender_cancels_a_queued_live_transfer(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "Before pause"), ended=True)
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        xfer, = self.sending()
+        switch = Path(self.a.state, "test-switch")
+        switch.write_text("1")
+        self.round_trip()
+        self.assertFalse(self.live_drop(xfer).exists())
+        self.assertEqual(self.state(xfer)["state"], "failed")
+        self.assertIn("paused", self.state(xfer)["detail"])
+        self.assertFalse(Path(self.a.state, "relay", "sending", xfer, "payload").exists())
+        switch.unlink()
+        self.cli("intake", "--once")
+        self.set_clock(31)
+        self.cli("intake", "--once")
+        self.assert_forwarded(call_id)
 
     def test_reserved_mailboxes_reject_text_delivery(self):
         for lane in ("LIVE-INTAKE", "live-intake"):

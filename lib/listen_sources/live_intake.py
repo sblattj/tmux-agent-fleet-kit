@@ -27,6 +27,7 @@ STALE_SECONDS = 900  # whosaid live.STALE_SECONDS
 FORWARD_MAX_WAIT = 3600
 RELAY_STALE_SECONDS = 6 * 3600
 STATE_MAX_BYTES = 1 << 20
+CONTENT_ERRORS = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
 UTC = dt.timezone.utc
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z\Z")
 
@@ -375,10 +376,11 @@ class Intake:
                 self._save(call_id, meta)
                 xfer = None
             elif state == "failed" or now - meta.get("transfer_at", now) >= relay_file.expire_s():
+                offered_to = meta.get("transfer_capability", capability)
                 self._clear_transfer(meta)
                 detail = receipt.get("detail", "")
                 if self._permanent_refusal(detail):
-                    meta["refused_capability"] = capability
+                    meta["refused_capability"] = offered_to
                     self._save(call_id, meta)
                     raise ForwardStopped("forwarding stopped: %s" % detail)
                 self._forward_later(call_id, meta, now)
@@ -388,7 +390,7 @@ class Intake:
         if not xfer:
             # Persist the selected prefix and transfer id before publishing the spool.
             xfer = uuid.uuid4().hex
-            meta.update(transfer=xfer, transfer_seq=rows[-1]["seq"], transfer_at=now)
+            meta.update(transfer=xfer, transfer_seq=rows[-1]["seq"], transfer_at=now, transfer_capability=capability)
             self._save(call_id, meta)
         try:
             with tempfile.TemporaryDirectory(dir=self.root) as stage:
@@ -406,7 +408,7 @@ class Intake:
 
     @staticmethod
     def _clear_transfer(meta):
-        for field in ("transfer", "transfer_seq", "transfer_at", "queue_attempts"):
+        for field in ("transfer", "transfer_seq", "transfer_at", "transfer_capability", "queue_attempts"):
             meta.pop(field, None)
 
     def _forward_later(self, call_id, meta, now):
@@ -458,14 +460,17 @@ class Intake:
             raise ValueError("call state does not match its identity")
         now = time.time()
         rows = self._view(source_rows, meta)
-        activity = meta.get("source_mtime", max(timestamp(r) for r in source_rows))
         snapshot_at = self._call_path(call_id).stat().st_mtime
+        activity = min(meta.get("source_mtime", snapshot_at), snapshot_at)
         end = rows[-1]["event"] == "end"
+        # Use local storage time for received snapshots, even if the sender's
+        # clock disagrees. A locally projected end has a local timestamp too.
+        retained_at = activity
         if end:
-            retained_at = max(snapshot_at, timestamp(rows[-1])) if len(rows) != len(source_rows) else snapshot_at
-            if now - retained_at > self.retention:
-                self._delete_call(call_id, meta)
-                return
+            retained_at = max(snapshot_at, dict(meta.get("relay_gaps", [])).get(len(source_rows), 0))
+        if now - retained_at > self.retention:
+            self._delete_call(call_id, meta)
+            return
         if not enabled:
             return
         if not end and meta["origin"] == "whosaid" and now - activity >= STALE_SECONDS:
@@ -583,18 +588,40 @@ class Intake:
 
     def _scan_local(self, local_files, start_at, errors):
         rejected = self.root / "rejected-local"
-        for _, source in local_files(start_at):
+        retries_path = self.root / "local-retries.json"
+        try:
+            previous = self._json(retries_path, {})
+            if not isinstance(previous, dict):
+                raise ValueError("invalid local retry state")
+        except CONTENT_ERRORS:
+            errors.append("damaged local retry state reset")
+            retries_path.unlink(missing_ok=True)
+            previous = {}
+        now = time.time()
+        retries = {path: first for path, first in previous.items()
+                   if type(first) in (int, float) and 0 <= now - first <= self.retention}
+        fresh = [os.fspath(source) for _, source in local_files(start_at)]
+        for source in dict.fromkeys([*fresh, *retries]):
             path = Path(source)
             marker = rejected / hashlib.sha256(os.fsencode(path)).hexdigest()
             key = self._file_key(path)
             try:
                 if marker.exists() and self._json(marker, None) == key:
+                    retries.pop(source, None)
                     continue
                 self._local(path, retain_route=True)
                 marker.unlink(missing_ok=True)
-            except Exception as exc:  # A bad snapshot must not short circuit the scan.
+            except CONTENT_ERRORS as exc:
                 errors.append("local transcript rejected: %s" % type(exc).__name__)
                 self._write(marker, json.dumps(key))
+            except Exception as exc:
+                if source not in retries:
+                    errors.append("local transcript retry: %s" % type(exc).__name__)
+                    retries[source] = now
+                continue
+            retries.pop(source, None)
+        if retries != previous:
+            self._write(retries_path, json.dumps(retries) + "\n")
 
     def _scan_relay(self, errors):
         if not os.path.isfile(relay.config_path()):
@@ -607,22 +634,20 @@ class Intake:
                 for folder in relay_file.live_drops(cfg, fleet):
                     path = Path(folder)
                     marker = path / ".intake-processed"
-                    if not marker.exists():
-                        try:
-                            self._relay_drop(path / RELAY_FILE, fleet)
-                        except OSError as exc:
-                            if not isinstance(exc, (FileNotFoundError, PermissionError)):
-                                errors.append("relay %s storage failure: %s" % (path.name, type(exc).__name__))
-                                continue
-                            errors.append("relay %s unreadable: %s" % (path.name, type(exc).__name__))
-                            self._write(marker, "rejected\n")
-                        except Exception as exc:
-                            errors.append("relay %s rejected: %s" % (path.name, type(exc).__name__))
-                            self._write(marker, "rejected\n")
-                        else:
-                            self._write(marker, "stored\n")
-                    # Canonical application and its marker are durable before deletion.
-                    shutil.rmtree(path)
+                    try:
+                        if not marker.exists():
+                            try:
+                                self._relay_drop(path / RELAY_FILE, fleet)
+                            except CONTENT_ERRORS as exc:
+                                errors.append("relay %s rejected: %s" % (path.name, type(exc).__name__))
+                                self._write(marker, "refused\n")
+                            else:
+                                self._write(marker, "stored\n")
+                        stored = marker.read_text(encoding="utf-8").strip() == "stored"
+                        relay_file.finish_live_drop(cfg, fleet, path.name, stored)
+                        shutil.rmtree(path)
+                    except Exception as exc:
+                        errors.append("relay %s retry: %s" % (path.name, type(exc).__name__))
 
     def scan(self, local_files, enabled):
         errors = []
@@ -657,9 +682,12 @@ class Intake:
                 except ForwardStopped as exc:
                     errors.append("call %s: %s" % (call_id, exc))
                     continue
-                except Exception as exc:
+                except CONTENT_ERRORS as exc:
                     errors.append("call %s: %s" % (call_id, type(exc).__name__))
                     self._write(marker, json.dumps(key))
+                except Exception as exc:
+                    errors.append("call %s retry: %s" % (call_id, type(exc).__name__))
+                    continue
                 newest = max((entry[3] / 1e9 for entry in key if entry), default=now)
                 if now - newest > self.retention:
                     self._delete_call(call_id)
@@ -668,7 +696,7 @@ class Intake:
                 for marker in (self.root / directory).glob("*"):
                     if now - marker.stat().st_mtime > self.retention:
                         marker.unlink(missing_ok=True)
-            if enabled and since is not None:
+            if enabled and local_files and since is not None:
                 paused.unlink(missing_ok=True)
         return errors
 

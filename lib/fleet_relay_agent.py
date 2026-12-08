@@ -376,6 +376,12 @@ class Agent:
                 self.sleep(backoff)
                 backoff = min(BACKOFF_MAX, backoff * 2)
                 continue
+            except core.RelayReceiveError as e:
+                self.fails += 1
+                self.set_status("stalled (%d: %s)" % (self.fails, e))
+                self.sleep(backoff)
+                backoff = min(BACKOFF_MAX, backoff * 2)
+                continue
             except core.RelayHTTPError as e:
                 code = getattr(e, "status", None)
                 if code == 401:

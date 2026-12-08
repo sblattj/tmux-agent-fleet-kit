@@ -379,6 +379,7 @@ def push(cfg, client, key):
     other error is raised, so the round stops and the next one retries (nothing is marked pushed)."""
     core = _core()
     budget, pushed = PUSH_PER_ROUND, 0
+    live_enabled = None
     for x in _sending():
         if budget <= 0:
             break
@@ -389,6 +390,12 @@ def push(cfg, client, key):
             if meta["to"] not in cfg["peers"]:
                 _finish_sender(meta, "failed", "fleet %s is no longer a peer in relay.json" % meta["to"])
                 continue
+            if meta["to_lane"] == LIVE_INTAKE:
+                if live_enabled is None:
+                    live_enabled = _live_enabled(cfg, refresh=True)
+                if not live_enabled:
+                    _finish_sender(meta, "failed", LIVE_PAUSED)
+                    continue
             try:
                 if not meta["manifest_sent"]:
                     wid, body = _seal(cfg, key, meta["to"], {"kind": "file-manifest", "xfer": x,
@@ -607,13 +614,13 @@ def _refuse(cfg, fleet, x, detail):
     return "refused", detail
 
 
-def _read_chunk(fleet, x, i):
-    """Read chunk i and remove it: the staged files grow as the chunks go, so a transfer needs its size on disk once.
-    A mismatch or a crash part way loses nothing that matters: the sender keeps its spool until the file-ack."""
+def _read_chunk(fleet, x, i, keep=False):
+    """Keep live chunks until the staged snapshot is durable, so a failed write can retry."""
     path = incoming_dir(fleet, x, "c", str(i))
     with open(path, "rb") as f:
         data = f.read()
-    os.unlink(path)
+    if not keep:
+        os.unlink(path)
     return data
 
 
@@ -689,6 +696,23 @@ def live_drops(cfg, fleet):
             yield os.path.join(root, name)
 
 
+def finish_live_drop(cfg, fleet, x, stored, detail=None):
+    """Acknowledge a live snapshot after the collector has durably applied or rejected it."""
+    done = _done_record(fleet, x)
+    if done is not None:
+        # A replayed manifest can recover a receipt if the outbox write failed.
+        return done["status"], done.get("detail")
+    status = "delivered" if stored else "refused"
+    detail = detail or ("stored by live intake" if stored else "invalid live transcript content")
+    _record_done(fleet, x, status, detail)
+    _ack_file(cfg, fleet, x, status, detail)
+    return status, detail
+
+
+def _staged_live(cfg, fleet, x):
+    return os.path.isdir(os.path.join(live_drop_root(cfg, fleet), x))
+
+
 def _complete(cfg, fleet, x):
     """Assemble, verify and drop a transfer whose manifest and chunks are all here. Caller holds the lock."""
     rec = _read_json(incoming_dir(fleet, x, "meta.json"))
@@ -706,6 +730,9 @@ def _complete(cfg, fleet, x):
     private = rec["to_lane"] == LIVE_INTAKE
     target_dir = live_drop_root(cfg, fleet) if private else os.path.join(root, fleet)
     final = os.path.join(target_dir, x)
+    if private and os.path.isdir(final):
+        shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+        return "partial", "waiting for live intake"
     shutil.rmtree(stage, ignore_errors=True)
     if private and not _live_enabled(cfg, refresh=True):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
@@ -714,7 +741,7 @@ def _complete(cfg, fleet, x):
     # Stream the chunks into the staged files, one chunk in memory at a time, hashing each file and the whole.
     # The staging dir is outside <drop>/<fleet>/, so a mismatch found here never shows a lane anything.
     whole, size, bad = hashlib.sha256(), 0, None
-    chunks = (_read_chunk(fleet, x, i) for i in range(m["chunks"]))
+    chunks = (_read_chunk(fleet, x, i, keep=private) for i in range(m["chunks"]))
     buf = b""
     for f in m["files"]:
         parent = stage
@@ -764,20 +791,26 @@ def _complete(cfg, fleet, x):
         except (ValueError, OverflowError) as exc:
             shutil.rmtree(stage, ignore_errors=True)
             return _refuse(cfg, fleet, x, str(exc))
-    if not keep or os.path.exists(final):
+    if not keep:
+        shutil.rmtree(stage, ignore_errors=True)
+        return _refuse(cfg, fleet, x, "superseded by a newer live transcript")
+    if os.path.exists(final):
         shutil.rmtree(stage, ignore_errors=True)
     else:
         os.rename(stage, final)
     for folder in replaced:
+        finish_live_drop(cfg, fleet, os.path.basename(folder), False, "superseded by a newer live transcript")
         shutil.rmtree(folder)
-    if not private:
-        mesh._append_line(os.path.join(root, "index.jsonl"), json.dumps(dict(info, path=final)))
+    if private:
+        shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+        return "partial", "waiting for live intake"
+    mesh._append_line(os.path.join(root, "index.jsonl"), json.dumps(dict(info, path=final)))
     shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     detail = "%d files, %d bytes, sha256 %s" % (len(files), m["size"], m["sha256"][:16])
     _record_done(fleet, x, "delivered", detail)
     note = "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet, detail, final)
     try:
-        res = "stored for live intake" if private else mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note)
+        res = mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note)
     except Exception as e:  # the files are dropped either way; the notice is a convenience
         res = "notice failed: %s" % e
     _ack_file(cfg, fleet, x, "delivered", detail)
@@ -812,6 +845,8 @@ def _on_manifest(cfg, fleet, inner):
             lane, cfg["self"]["name"], fleet))
     if lane == LIVE_INTAKE and not _live_enabled(cfg):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
+    if lane == LIVE_INTAKE and _staged_live(cfg, fleet, x):
+        return "partial", "waiting for live intake"
     path = incoming_dir(fleet, x, "meta.json")
     rec = _read_json(path)
     if rec is None:
@@ -853,13 +888,19 @@ def _on_chunk(cfg, fleet, inner):
         return "dropped", "malformed chunk"
     if _done_record(fleet, x):
         return "dup", "transfer already finished"
+    if _staged_live(cfg, fleet, x):
+        return "partial", "waiting for live intake"
     rec = _read_json(incoming_dir(fleet, x, "meta.json"))
     if (inner.get("live") is True or (rec and rec["to_lane"] == LIVE_INTAKE)) and not _live_enabled(cfg):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
     if (rec is None and "live" not in inner and LIVE_INTAKE in cfg["peers"][fleet]["allow"]
             and not _live_enabled(cfg)):
         # An older sender did not label its chunks. Wait for a manifest before accepting any bytes.
-        _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": [], "manifest": True})
+        asked = incoming_dir(fleet, x, "asked")
+        if not os.path.exists(asked) and (x in _partials(fleet) or len(_partials(fleet)) < MAX_PARTIALS):
+            _make_private_incoming(fleet, x)
+            _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": [], "manifest": True})
+            _write_json(asked, {"at": time.time()})
         return "partial", "waiting for manifest to classify transfer"
     if rec is None:
         if not cfg["peers"][fleet].get("files", True):
@@ -877,6 +918,10 @@ def _on_chunk(cfg, fleet, inner):
         return "dropped", "chunk is over the chunk size"
     path = incoming_dir(fleet, x, "c", str(i))
     if os.path.exists(path):
+        if rec and rec["to_lane"] == LIVE_INTAKE:
+            result = _complete(cfg, fleet, x)
+            if result:
+                return result
         return "dup", "chunk %d already here" % i
     _make_private_incoming(fleet, x)
     _write_bytes(path, raw)
@@ -921,13 +966,10 @@ def on_item(cfg, fleet, wid, inner):
     if not isinstance(x, str) or not XFER.match(x):
         return "dropped", "malformed transfer id"
     with core._Lock("files-in-%s" % fleet):
-        try:
-            if kind == "file-manifest":
-                return _on_manifest(cfg, fleet, inner)
-            return _on_chunk(cfg, fleet, inner)
-        except OSError as e:
-            mesh.log("relay: file transfer %s from %s: local write failed: %s" % (x, fleet, e))
-            return "error", "local write failed"
+        # Storage errors leave the relay cursor and sender receipt pending.
+        if kind == "file-manifest":
+            return _on_manifest(cfg, fleet, inner)
+        return _on_chunk(cfg, fleet, inner)
 
 
 def _receiver_tick(cfg):

@@ -478,6 +478,51 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(sum("refused" in msg["text"] for msg in self.a.acks("ROUTE")), 2)
         self.assertIn("local delivery failed (RuntimeError)", self.b.log())
 
+    def test_agent_backs_off_until_seen_ledger_can_be_read_and_written(self):
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+        seen = os.path.join(self.b.state, "relay", "seen", "a.jsonl")
+        os.makedirs(os.path.dirname(seen), exist_ok=True)
+
+        # Corrupt but valid JSON used to spin without recording anything.
+        with open(seen, "w") as f:
+            f.write("[1]\n")
+        first = "wait for readable relay ledger"
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", first).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.b.status().startswith("stalled (1:"), 5), self.b.log())
+        self.assertEqual(self.delivered(self.b, "ROUTE", first), [])
+        os.unlink(seen)
+        self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 1))
+        self.assertEqual(len(self.delivered(self.b, "ROUTE", first)), 1)
+        self.assertTrue(wait_for(lambda: self.b.status() == "ok"))
+
+        # The ledger is readable but remains unwritable until the access error clears.
+        with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as f:
+            f.write(
+                "import builtins, os\n"
+                "real_open = builtins.open\n"
+                "def guarded(path, mode='r', *args, **kwargs):\n"
+                "    if path == %r and 'a' in mode and os.path.exists(%r):\n"
+                "        raise PermissionError('synthetic seen failure')\n"
+                "    return real_open(path, mode, *args, **kwargs)\n"
+                "builtins.open = guarded\n" % (seen, seen + ".blocked")
+            )
+        self.b.stop()
+        self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20))
+        self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
+        self.assert_started(self.b, self.b.start())
+        with open(seen + ".blocked", "w"):
+            pass
+        second = "wait for writable relay ledger"
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", second).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.b.status().startswith("stalled (2:"), 8), self.b.log())
+        self.assertEqual(self.delivered(self.b, "ROUTE", second), [])
+        self.assertEqual(len(self.a.acks("ROUTE")), 1)
+        os.unlink(seen + ".blocked")
+        self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 2))
+        self.assertEqual(len(self.delivered(self.b, "ROUTE", second)), 1)
+        self.assertEqual(len(_lines(seen)), 2)
+
     def test_admit_cli_registers_fleet_from_relay_json(self):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
         self.addCleanup(c.stop)
