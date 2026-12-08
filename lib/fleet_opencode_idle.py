@@ -132,7 +132,7 @@ def _loaded(port, end):
     one directory only, and no route lists them. The session list can't stand in for it: a shell command doesn't touch its
     session's time, and a session that is deleted or moved while it runs goes on in a directory the list no longer has.
     OpenCode logs each directory as it loads it, before anything can run there. A marker sent through the server shows which
-    log, and which run in it, is this process; without the marker, or without the server's own directory, nothing is known."""
+    log, and which run in it, is this process; without the marker, or without the start of the run, nothing is known."""
     own = _ask(port, "/path", end)
     if not isinstance(own, dict) or not isinstance(own.get("directory"), str):
         raise ServerError(UNEXPECTED)
@@ -151,18 +151,21 @@ def _loaded(port, end):
                 raise ServerError(NO_LOG)
             time.sleep(0.05)
     time.sleep(max(0, sent + SETTLE - time.monotonic()))  # one process can have two log writers, each with its own batch
-    load = re.compile(rb'timestamp=\S+ level=\S+ run=%s message="(?:creating|reloading) instance" directory=(.+)' % found[1])
-    dirs = {}
-    for m in map(load.match, _lines(found[0], 0, end, b' instance" directory=', must=True)):
+    event = re.compile(rb'timestamp=(\S+) level=\S+ run=%s message="(creating|reloading|disposing) instance" directory=(.+)' % found[1])
+    first = {}  # directory: its earliest event; by time, since the two writers can swap lines
+    for m in map(event.match, _lines(found[0], 0, end, b' instance" directory=', must=True)):
         if m:
             try:
-                d = m.group(1).decode("utf-8")  # a JSON string when it has a space, =, " or \\, else bare
-                dirs[d if re.match(r'[^\s="\\]+$', d) else json.loads(d)] = True
+                d = m.group(3).decode("utf-8")  # a JSON string when it has a space, =, " or \\, else bare
+                d = d if re.match(r'[^\s="\\]+$', d) else json.loads(d)
             except ValueError:
                 raise ServerError(NO_LOG) from None
-    if own["directory"] not in dirs:
-        raise ServerError(NO_LOG)  # the start of this run is gone from the log
-    return list(dirs)
+            at = (m.group(1), m.group(2) != b"creating")
+            first[d] = min(at, first.get(d, at))
+    # a directory starts with "creating": if one doesn't, or the server's own is missing, the start of this run is gone from the log
+    if own["directory"] not in first or any(late for _, late in first.values()):
+        raise ServerError(NO_LOG)
+    return list(first)
 
 
 def _directories(port, sid, end):

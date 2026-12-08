@@ -44,13 +44,13 @@ def setUpModule():
     unittest.addModuleCleanup(shutil.rmtree, DATA)
 
 
-def log(run, message, directory=None, at=None, level="INFO"):
+def log(run, message, directory=None, at=None, level="INFO", sec=0):
     """One log line as OpenCode 1.18.18 and 1.19.0 write it: a value with a space, =, " or \\ is a JSON string."""
     def val(v):
         return json.dumps(v, ensure_ascii=False) if any(c in v for c in ' \n="\\') else v
     with open(at or LOG, "a", encoding="utf-8") as fh:
-        fh.write("timestamp=2026-01-01T00:00:00.000Z level=%s run=%s message=%s%s\n"
-                 % (level, run, val(message), "" if directory is None else " directory=" + val(directory)))
+        fh.write("timestamp=2026-01-01T00:00:%02d.000Z level=%s run=%s message=%s%s\n"
+                 % (sec, level, run, val(message), "" if directory is None else " directory=" + val(directory)))
 
 
 def box(shot, **over):
@@ -255,12 +255,12 @@ class ServerTest(unittest.TestCase):
         srv = FakeServer(r, loaded=[OWN])
         with srv as port:
             log("0therrun", "creating instance", "/again")  # another lane's server over the same store and log
-            log(srv.run, "disposing instance", "/again")
             log(srv.run, 'x message="creating instance" directory=/again')
             self.assertEqual(oc.running_sessions(port, SID), {})
             self.assertIsNone(oc.server_reason(port, SID))
             self.assertNotIn("/session/status /again", srv.asked)  # asking would load it
-            log(srv.run, "reloading instance", "/again")
+            for sec, what in enumerate(("creating", "disposing", "reloading")):
+                log(srv.run, what + " instance", "/again", sec=sec)
             self.assertEqual(oc.running_sessions(port, SID), TURN)
 
     def test_a_log_that_does_not_show_this_server_is_unknown(self):
@@ -290,6 +290,23 @@ class ServerTest(unittest.TestCase):
         for body in (None, [], {}, {"directory": 1}, b"<html>"):
             with self.subTest(path=body), FakeServer(dict(idle, **{"/path": body})) as port:
                 self.assertIsNotNone(oc.server_reason(port, SID))
+
+    def test_a_log_that_was_emptied_before_a_reload_is_unknown(self):
+        r = routes(SCREENS["1.19.0"]["idle"])
+        c, d, l = "creating", "disposing", "reloading"
+        for label, events, known in (("disposed and loaded again", ((1, c), (2, d), (3, c)), True),
+                                     ("reloaded", ((1, c), (2, l)), True),
+                                     ("the two log writers swapped the lines", ((2, d), (1, c), (3, c)), True),
+                                     ("the same millisecond, swapped", ((1, d), (1, c)), True),
+                                     ("emptied, then disposed and loaded again", ((2, d), (3, c)), False),
+                                     ("emptied, then reloaded", ((2, l),), False)):
+            for where in (OWN, "/elsewhere"):
+                srv = FakeServer(dict(r, **{"/session/status /elsewhere": {}, "/permission /elsewhere": [], "/question /elsewhere": []}),
+                                 loaded=[] if where == OWN else [OWN])
+                for sec, what in events:
+                    log(srv.run, what + " instance", where, sec=sec)
+                with self.subTest(label, directory=where), srv as port:
+                    self.assertEqual(oc.server_reason(port, SID), None if known else oc.NO_LOG)
 
     def test_the_log_is_written_late_and_can_be_in_the_home_directory(self):
         idle = routes(SCREENS["1.19.0"]["idle"], ["/late"], session_status={})
