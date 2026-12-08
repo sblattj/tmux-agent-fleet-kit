@@ -218,7 +218,10 @@ def load_config(path=None):
         files = p.get("files", True)
         if not isinstance(files, bool):
             raise RelayError("relay.json peers.%s.files must be true or false" % fleet)
-        peers[fleet] = {"pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
+        account_claims = p.get("account_claims", True)
+        if not isinstance(account_claims, bool):
+            raise RelayError("relay.json peers.%s.account_claims must be true or false" % fleet)
+        peers[fleet] = {"account_claims": account_claims, "pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
                         "files": files}
     trust = relay.get("trust_ca_file")
     if trust is not None and (not isinstance(trust, str) or not trust):
@@ -226,7 +229,11 @@ def load_config(path=None):
     files_dir = me.get("files_dir")
     if files_dir is not None and (not isinstance(files_dir, str) or not files_dir):
         raise RelayError("relay.json self.files_dir must be a directory path")
-    return {"self": {"name": name, "key_file": me["key_file"], "files_dir": files_dir},
+    account_claims = me.get("account_claims", False)
+    if not isinstance(account_claims, bool):
+        raise RelayError("relay.json self.account_claims must be true or false")
+    return {"self": {"name": name, "key_file": me["key_file"], "files_dir": files_dir,
+                     "account_claims": account_claims},
             "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file"),
                       "trust_ca_file": trust},
             "peers": peers}
@@ -346,8 +353,8 @@ def seal(cfg, item, key=None):
 
 # ---------------------------------------------------------------- receive
 
-def _ack(cfg, fleet, of, status, detail, to_lane=None):
-    _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
+def _ack(cfg, fleet, of, status, detail, to_lane=None, ack_id=None):
+    _append_item({"kind": "ack", "id": ack_id or secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
                   "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
                   "ts": int(time.time())})
 
@@ -511,11 +518,16 @@ def receive(cfg, wire, key=None):
     import fleet_accounts
     if kind == fleet_accounts.KIND:
         st, detail = fleet_accounts.accept(cfg, fleet, inner, key)
+        if st != "dropped":
+            ack_id = fleet_accounts.receipt_id(cfg, fleet, wid, key)
+            _ack(cfg, fleet, wid, "refused" if st == "refused" else "delivered", detail, ack_id=ack_id)
         return {"id": wid, "status": st, "detail": detail}
     if kind in _files().KINDS:  # chunked file transfers (#335): kept out of the per-pair message order
         st, detail = _files().on_item(cfg, fleet, wid, inner)
         return {"id": wid, "status": st, "detail": detail}
     if kind == "ack":
+        if fleet_accounts.acknowledge(cfg, fleet, inner, key):
+            return {"id": wid, "status": "acked", "detail": "account claim snapshot receipt"}
         st, detail = _on_ack(cfg, fleet, inner)
         return {"id": wid, "status": st, "detail": detail}
     if kind != "msg" or not _valid_msg(inner):
