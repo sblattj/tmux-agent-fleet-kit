@@ -272,6 +272,58 @@ class Handoff(Box, unittest.TestCase):
         self.assertIn("cancelled", err)
         self.assertEqual(self.owner(), AUTHORED)
         self.assertNotIn("handoff", self.row())
+        self.assertIn("RETIRE " + self.launched()[-1], self.lanes("status").stdout, "the new lane has no PR")
+
+    def test_a_launcher_that_prints_bytes_counts_as_a_failed_try(self):
+        self.failing()
+        (self.state / "launch-fail").write_bytes(b"FAIL \xff\xfe")
+        for rc, tries in ((75, 1), (75, 2), (1, None)):
+            self.dedicate(rc=rc)
+            self.assertEqual(self.row().get("handoff", {}).get("tries"), tries)
+        self.assertEqual(len(self.inbox("ROUTE")), 1)
+        self.assertEqual(self.owner(), AUTHORED)
+
+    def test_sync_goes_on_after_a_pr_whose_launch_fails(self):
+        self.failing(ONE)
+        self.failing(TWO)
+        (self.state / "launch-fail").write_bytes(b"FAIL \xff")
+        self.dedicate(ONE, rc=75)
+        self.dedicate(TWO, rc=75)
+        (self.state / "launch-fail").rename(self.state / ("launch-fail-" + self.row()["handoff"]["to"]))
+        out = self.lanes("sync", env=self.as_route(), rc=75).stdout
+        self.assertIn("HELD " + ONE, out)
+        self.assertEqual(self.row()["handoff"]["tries"], 2)
+        self.assertNotIn(self.owner(TWO), (AUTHORED, "WATCH"))
+
+    def test_sync_goes_on_after_a_row_that_is_damaged_meanwhile(self):
+        third = "example/one#7"
+        self.start(third)
+        (self.state / "launch-fail").write_text("FAIL")
+        for key in (ONE, TWO, third):
+            self.failing(key)
+            self.dedicate(key, rc=75)
+        (self.state / "launch-fail").unlink()
+        (self.state / "launch-wait").touch()
+        job = self.spawn("pr-lanes", "sync", env=self.as_route())
+        self.wait_for(self.state / "launch-ready")
+        self.edit_row(TWO, lane=["x"])
+        (self.state / "launch-wait").unlink()
+        out, err = job.communicate(timeout=60)
+        self.assertEqual(job.returncode, 1, out + err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("REFUSED %s: %s is set aside" % (TWO, TWO), out)
+        for key in (ONE, third):
+            self.assertNotIn(self.owner(key), (AUTHORED, "WATCH"))
+
+    def test_a_roster_row_that_is_no_object_stops_nothing(self):
+        self.failing()
+        roster = self.get("roster.json")
+        roster[AUTHORED] = "x"
+        self.put("roster.json", roster)
+        self.dedicate()
+        self.assertNotEqual(self.owner(), AUTHORED)
+        self.lanes("off")
+        self.assertEqual(self.owner(TWO), "WATCH")
 
     def test_a_launch_that_fails_three_times_leaves_the_pr_and_tells_route_once(self):
         self.failing()
@@ -772,6 +824,44 @@ class Cutover(Box, unittest.TestCase):
         count = len(self.launches())
         self.lanes("adopt", "--apply")
         self.assertEqual(len(self.launches()), count, "a rerun does nothing")
+
+    def test_adopt_goes_on_after_a_lane_that_cannot_be_restarted(self):
+        self.on(author="dedicated")
+        for key in (ONE, TWO):
+            self.start(key)
+        first, second = self.owner(ONE), self.owner(TWO)
+        self.put("roster.json", {})
+        (self.state / ("launch-fail-" + first)).write_bytes(b"FAIL \xff")
+        for n in (1, 2, 3):
+            out = self.lanes("adopt", "--apply", rc=75).stdout
+            self.assertIn("HELD " + ONE, out)
+            self.assertIn(second, self.get("roster.json"))
+            self.assertEqual(self.row()["handoff"]["tries"], n)
+        self.assertEqual(len([m for m in self.inbox("ROUTE") if ONE in m["text"]]), 1, "ROUTE hears once")
+        (self.state / ("launch-fail-" + first)).unlink()
+        self.lanes("sync", env=self.as_route())
+        self.assertIn(first, self.get("roster.json"))
+        self.assertEqual((self.owner(ONE), self.owner(TWO)), (first, second))
+        self.assertNotIn("handoff", self.row())
+
+    def test_a_killed_adopt_finishes_on_a_rerun(self):
+        self.start(ONE)
+        self.edit_row(lane="WATCH")
+        self.on()
+        files = [self.state / n for n in ("pr-loops.json", "roster.json")]
+        keep = [(p, p.read_text()) for p in files]
+        for n in range(1, 80):
+            for path, text in keep:
+                path.write_text(text)
+            with self.subTest(step=n):
+                if not self.kill_at(n, "adopt", "--apply"):
+                    break
+                self.lanes("adopt", "--apply")
+                self.assertEqual(self.owner(), AUTHORED)
+                self.assertNotIn("handoff", self.row())
+        else:
+            self.fail("the command never ran to its end")
+        self.assertGreater(n, 6)
 
     def test_off_drains_the_shared_lane_and_removes_the_setting_last(self):
         self.on()

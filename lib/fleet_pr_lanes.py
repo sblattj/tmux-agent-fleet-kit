@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -405,6 +406,12 @@ def roster():
         raise Held("the roster can't be read: %s" % e) from e
 
 
+def lane_entry(name):
+    """The lane's roster row, or {} when there is none or it is no object."""
+    entry = roster().get(name or "")
+    return entry if isinstance(entry, dict) else {}
+
+
 def dedicated_name(key, rows):
     """lane_for(key), never a name another PR holds, held before or has a goal file under."""
     L = loops()
@@ -499,8 +506,8 @@ def recipients(call, askers, rows):
 
 def _git(path, *args):
     try:
-        r = subprocess.run(["git", "-C", path] + list(args), capture_output=True, text=True, timeout=20,
-                           stdin=subprocess.DEVNULL)
+        r = subprocess.run(["git", "-C", path] + list(args), capture_output=True, encoding="utf-8",
+                           errors="replace", timeout=20, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     return r.stdout.strip() if r.returncode == 0 else None
@@ -521,7 +528,7 @@ def code_facts(key, row, places):
     facts = {"branch": branch or "unknown", "remoteHead": row.get("headSha") or "unknown", "worktree": "unknown",
              "unpushed": "unknown", "uncommitted": "unknown", "at": now_iso()}
     for place in places:
-        if not branch or not place or not os.path.isdir(place):
+        if not branch or not isinstance(place, str) or not os.path.isdir(place):
             continue
         remotes = (_git(place, "remote", "-v") or "").casefold().split()
         if not any(re.search(r"[/:]%s(\.git)?/?$" % re.escape(repo), r) for r in remotes):
@@ -544,8 +551,8 @@ def code_facts(key, row, places):
 
 def lane_dir(row, entry):
     """Where the target starts: the old owner's directory, but never its worktree of this PR."""
-    path = (entry or {}).get("dir")
-    if not path or not os.path.isdir(path):
+    path = entry.get("dir")
+    if not isinstance(path, str) or not os.path.isdir(path):
         return None
     tree = (row.get("code") or {}).get("worktree")
     if tree and tree != "unknown":
@@ -727,7 +734,8 @@ def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False)
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "FLEET_GOAL_FILE")}
         log("%s launches %s for %s" % (caller()[0] or "operator", to, key))
         try:
-            r = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=900, env=env)
+            r = subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL,
+                               timeout=900, env=env)
         except (OSError, subprocess.SubprocessError) as e:
             raise RuntimeError("fleet launch %s: %s" % (to, e)) from e
         if r.returncode != 0:
@@ -770,6 +778,8 @@ def flip(key, hid, launched):
                 raise Held("the handoff of %s changed meanwhile" % k)
             if row.get("state") == "done":
                 del row["handoff"]
+                if h["to"] not in SHARED.values() and h["to"] != L.DESK:  # it may run already: `status` tells ROUTE
+                    row["pastLanes"] = dict(row.get("pastLanes") or {}, **{h["to"]: now_iso()})
                 return False
             old, to, at = row["lane"], h["to"], now_iso()
             found = L.goal_open_calls(row.get("goal")) if old not in SHARED.values() and row.get("goal") else []
@@ -829,6 +839,11 @@ def wake_owner(key, row, h):
         raise Held("could not wake %s: %s" % (h["to"], detail))
 
 
+def reason(e):
+    """An exception as text that can go into a row."""
+    return (str(e) or type(e).__name__).encode("utf-8", "replace").decode("utf-8")
+
+
 def finish(key, start_dir=None, cli=None, no_proof=False, yes=False):
     """Take KEY's handoff from wherever it is to its end. Returns the owner."""
     with working("PR " + key):
@@ -838,19 +853,21 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False):
             return row["lane"]
         launched = False
         if h["to"] != loops().DESK:
-            place = start_dir or lane_dir(row, roster().get(h.get("from") or ""))
             try:
+                place = start_dir or lane_dir(row, lane_entry(h.get("from")))
                 launched = open_lane(k, row, h["to"], place, cli or row.get("cli"), no_proof, yes)
             except Held as e:
-                edit_handoff(k, h["id"], lambda r, why=str(e): r["handoff"].update(hold=why))
+                edit_handoff(k, h["id"], lambda r, why=reason(e): r["handoff"].update(hold=why))
                 raise
-            except (RuntimeError, OSError) as e:
-                failed_launch(k, h, str(e))
+            except Exception as e:  # whatever went wrong, it is a failed try of this PR
+                failed_launch(k, h, reason(e))
         if h["step"] == "begun":
             if not flip(k, h["id"], launched):
                 raise Refused("%s was merged or closed first; the handoff is cancelled" % k)
             k, row = sound(registry(), k)
             h = row["handoff"]
+        elif launched:
+            edit(lambda doc: mark_session(doc, h["to"], True))
         wake_owner(k, row, h)
         drop_handoff(k, h["id"])
         log("%s is with %s (was %s)" % (k, h["to"], h.get("from") or "new"))
@@ -905,8 +922,8 @@ def take(key, verb, to, **launch):
     """Do what `place` said for a PR whose owner is WATCH or a lane that is gone."""
     row = sound(registry(), key)[1]
     if verb == "REVIVE":
-        return revive(key, row, **launch)
-    code = code_facts(key, row, [(roster().get(row["lane"]) or {}).get("dir")])
+        return revive(key, **launch)
+    code = code_facts(key, row, [lane_entry(row["lane"]).get("dir")])
     return move(key, to, "sweep", row["lane"], code, **launch)
 
 
@@ -1262,6 +1279,10 @@ def each(keys, fn):
         except (Refused, NotOwner, Damaged) as e:
             code = code or 1
             print("REFUSED %s: %s" % (k, e))
+        except Exception as e:
+            code = code or 1
+            print("FAILED %s: %s: %s" % (k, type(e).__name__, reason(e)))
+            log("%s failed: %s" % (k, traceback.format_exc()))
     return code
 
 
@@ -1274,6 +1295,9 @@ def cmd_adopt(a):
     for k, row in sorted(rows.items()):
         if row.get("state") == "done":
             continue
+        elif row.get("handoff"):
+            print("FINISH %s: its move to %s stopped halfway" % (k, row["handoff"]["to"]))
+            plan.append(k)
         elif row["lane"] != desk and row["lane"] in lanes:
             print("KEEP %s: %s has it until it closes or is returned" % (k, row["lane"]))
         elif repos.refusal(k):
@@ -1289,17 +1313,26 @@ def cmd_adopt(a):
     def go(k):
         doc = registry()
         row = sound(doc, k)[1]
+        if row.get("handoff"):
+            return finish(k)
         to = target_for(s, row["as"], k, doc["loops"])
         if to == row["lane"]:
-            return revive(k, row)
-        return move(k, to, "adopt", row["lane"], code_facts(k, row, [(lanes.get(row["lane"]) or {}).get("dir")]))
+            return revive(k)
+        return move(k, to, "adopt", row["lane"], code_facts(k, row, [lane_entry(row["lane"]).get("dir")]))
     return each(plan, go)
 
 
-def revive(key, row, **launch):
-    """Start the owner again when its lane is gone from the roster. The owner doesn't change."""
-    open_lane(key, row, row["lane"], launch.pop("start_dir", None), launch.pop("cli", None) or row.get("cli"), **launch)
-    return row["lane"]
+def revive(key, **launch):
+    """Start the owner again when its lane is gone from the roster. The owner doesn't change, so it is a handoff that is
+    past its flip: failed tries, the message to ROUTE and `sync` work the same."""
+    def f(doc):
+        k, row = sound(doc, key)
+        if not row.get("handoff"):
+            row["handoff"] = {"id": "prh-" + uuid.uuid4().hex[:20], "from": None, "to": row["lane"], "step": "moved",
+                              "at": now_iso(), "by": caller()[0] or "operator", "why": "restart", "tries": 0}
+            row.setdefault("lanesSince", (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return k
+    return finish(edit(f), **launch)
 
 
 def cmd_off(_a):
@@ -1329,7 +1362,7 @@ def cmd_off(_a):
         if row["lane"] not in SHARED.values() or row.get("state") == "done":
             return row["lane"]
         to = L.DESK if babysits else dedicated_name(k, doc["loops"])
-        code = code_facts(k, row, [(roster().get(row["lane"]) or {}).get("dir")])
+        code = code_facts(k, row, [lane_entry(row["lane"]).get("dir")])
         return move(k, to, "pr-lanes off", row["lane"], code)
     code = each([k for k, r in sorted(rows.items()) if (
         r.get("handoff") or (r["lane"] in SHARED.values() and r.get("state") != "done"))], go)
@@ -1406,7 +1439,7 @@ def heavy(row):
 
 def places(a, old):
     """Where to look for the old owner's worktree: what it names, where it stands, where it was started."""
-    return [a.worktree, os.getcwd() if caller()[0] == old else None, (roster().get(old) or {}).get("dir")]
+    return [a.worktree, os.getcwd() if caller()[0] == old else None, lane_entry(old).get("dir")]
 
 
 def cmd_dedicate(a):

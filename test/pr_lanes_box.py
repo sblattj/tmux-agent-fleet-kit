@@ -32,9 +32,11 @@ if (s / "launch-wait").exists():
     end = time.monotonic() + 15
     while (s / "launch-wait").exists() and time.monotonic() < end:
         time.sleep(.02)
-if (s / "launch-fail").exists():
-    sys.exit((s / "launch-fail").read_text())
 name, mode, what = args[-3:]
+fail = [p for p in (s / "launch-fail", s / ("launch-fail-" + name)) if p.exists()]
+if fail:
+    sys.stderr.buffer.write(fail[0].read_bytes() + b"\n")
+    sys.exit(1)
 with (s / "fake.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     path = s / "roster.json"
