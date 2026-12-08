@@ -72,6 +72,15 @@ t "default: INBOX outside deskA" hidden INBOX
 t "default: OUTBOX outside deskA" hidden OUTBOX
 t "default: INBOX launch brief still mentions FYIs" grep -q FYI "$FLEET_STATE/launch/INBOX.txt"
 
+tm new-session -d -s legacy-mirror -n terminal 'sleep 600' || exit 1
+tm link-window -d -s "=$FLEET_TMUX_SESSION:deskA" -t '=legacy-mirror:7' || exit 1
+tm select-window -t "=$FLEET_TMUX_SESSION:deskA" || exit 1
+tm select-window -t '=legacy-mirror:terminal' || exit 1
+eq "default: detached mirror starts in terminal" terminal "$(tm display-message -p -t '=legacy-mirror:' '#{window_name}')"
+up || exit 1
+eq "default: desks up preserves the detached mirror's selection" terminal "$(tm display-message -p -t '=legacy-mirror:' '#{window_name}')"
+tm kill-session -t '=legacy-mirror' || exit 1
+
 tm set-option -t "$FLEET_TMUX_SESSION" status-right 'test prior status'
 tm set-option -t "$FLEET_TMUX_SESSION" status-position top
 tm resize-window -t "$(pane DECIDE)" -x 170 -y 38

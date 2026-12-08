@@ -862,7 +862,7 @@ fi
 # deskC: only a deskC desk in a window of its own kind, never a BROWSE that could not move (that would move deskB)
 if [ "$dry" = 1 ]; then slot deskC 2 LISTEN; else slot deskC 2 $(deskc_home); fi
 if [ "$adaptive" = 0 ] && [ -z "$layout_saved" ]; then
-  [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
+  [ -z "$active" ] || tm select-window -t "=$SESSION:$active" 2>/dev/null || true
 elif [ "$created" = 1 ] && [ "$dry" = 0 ]; then
   tm select-window -t "=$SESSION:0" 2>/dev/null || true
 fi
