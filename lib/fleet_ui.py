@@ -142,7 +142,7 @@ def route_state(limit=ROUTE_LOG_ROWS):
              "asker": str(r.get("asker") or r.get("by") or ""),
              # A `fleet auto` flip has no verbatim: show its text.
              "verbatim": str(r.get("verbatim") or r.get("text") or ""), "by": str(r.get("by") or "")}
-            for r in mesh.decision_log_rows()]
+            for r in mesh.decision_answer_history()]
     return {"lanes": lanes, "log": rows[-limit:][::-1]}
 
 

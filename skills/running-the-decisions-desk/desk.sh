@@ -99,6 +99,11 @@ kit_fleet() {  # sets fb
   else echo "fleet not found: install the kit or set FLEET_BIN" >&2; exit 2; fi
 }
 
+record_elsewhere() {
+  local id=$1 a=$2
+  apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
+          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $?
+}
 case $cmd in
   open) lines=$(jq -r --arg k "$k" '(.[$k] // [])[]|select(.status=="open")|"\(.id)\t\(.from // "?")\t\(.question)"' "$f")
         [ -n "$lines" ] || exit 0
@@ -117,7 +122,7 @@ case $cmd in
         [ -z "$(gid "$rid")" ] || { echo "already on the desk: $rid" >&2; exit 1; }
         not_overtaken "$rid"; not_tabled "$rid"
         apply --argjson row "$row" --argjson rt "$rt" --arg chg "Took $rid" --arg why "verbatim from decisions.jsonl" \
-          ".[\$k] += [{id:\$row.id,at:(\$row.at // \$now),from:\$row.from,status:\$row.status,question:\$row.question,options:(\$row.options // []),relayTo:(([\$row.from]+\$rt)|map(select(.!=null))|unique)} + (if (\$row.aliases // [])|length>0 then {aliases:\$row.aliases} else {} end)] $log" ;;
+          ".[\$k] += [{id:\$row.id,at:(\$row.at // \$now),from:\$row.from,status:\$row.status,question:\$row.question,options:(\$row.options // []),relayTo:(([\$row.from]+\$rt)|map(select(.!=null))|unique)} + (\$row | {answer,answeredAt} | with_entries(select(.value != null))) + (if (\$row.aliases // [])|length>0 then {aliases:\$row.aliases} else {} end)] $log" ;;
   add)  id=$1 from=$2 q=$3; shift 3; rt=$(to_json "$@"); given=$id
         if [ "$id" != "-" ] && mesh get "$id" >/dev/null 2>&1; then
           # the same call under its own id is fine (prefer take); another question under a row id is a mislabel
@@ -145,7 +150,9 @@ case $cmd in
           if [ "$cmd" = _record-answer ]; then
             jq -e --arg a "$a" '.status=="answered" and .answer==$a' <<<"$row" >/dev/null || exit 4
           else
-            FLEET_DECISION_RELAYED_TO=$rt mesh mark "$id" "$a" ${proof[@]+"${proof[@]}"} >/dev/null || exit $?
+            FLEET_DECISION_RELAYED_TO=$rt FLEET_DECISION_DESK_SCRIPT=$here/desk.sh \
+              mesh mark "$id" "$a" ${proof[@]+"${proof[@]}"} >/dev/null || exit $?
+            echo OK; exit 0
           fi
         elif [ "$cmd" = _record-answer ]; then
           exit 4
@@ -164,28 +171,25 @@ case $cmd in
         ;;
   elsewhere) mesh may-answer || exit $?
         id=$(need_gid "$1") a=$2; mesh check-store "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
-        if mesh get "$id" >/dev/null 2>&1; then mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?; fi
-        apply --arg id "$id" --arg a "$a" --arg chg "$id closed: answered in another session" --arg why "not re-asked" \
-          "(.[\$k][]|select(.id==\$id)) |= (.status=\"answered-elsewhere\"|.answer=\$a|.answeredAt=\$now) $log" || exit $? ;;
+        if mesh get "$id" >/dev/null 2>&1; then
+          FLEET_DECISION_DESK_SCRIPT=$here/desk.sh mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?
+          echo OK; exit 0
+        fi
+        record_elsewhere "$id" "$a" ;;
+  _record-elsewhere) mesh may-answer || exit $?
+        id=$1 a=$2
+        row=$(mesh get "$id") || exit $?
+        jq -e --arg a "$a" '.status=="answered-elsewhere" and .answer==$a' <<<"$row" >/dev/null || exit 4
+        record_elsewhere "$id" "$a" ;;
   amend) mesh may-answer || exit $?
-        id=$(need_gid "$1") a=$2; shift 2; mesh check-amend "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
-        st=$(jq -r --arg id "$id" --arg k "$k" '(.[$k] // [])[]|select(.id==$id or ((.aliases // [])|index($id)))|.status // "open"' "$f" | head -1)
-        [ -n "$st" ] || { echo "no desk item $id" >&2; exit 2; }
-        # issue #60: amend adds to an answer already given; on an open call it would write an answer nobody gave
-        [ "$st" != open ] || { echo "$id is open: amend adds to an answer already given; use revise or answer" >&2; exit 2; }
-        apply --arg id "$id" --arg a "$a" --arg chg "Amended $id" --arg why "human added to an earlier answer" \
-          "(.[\$k][]|select(.id==\$id)) |= (.answer=((.answer // \"\")+\" | amended: \"+\$a)) | (.decisions[]|select(.item==\$id)) |= (.decision=(.decision+\" | amended: \"+\$a)) $log" || exit $?
-        # issue #207: ROUTE reads only decisions-log.jsonl, so an amend appends a row there too. Readers keep the last
-        # row per id, so verbatim is the whole amended answer and the human's added words go in `amended`. `kind`
-        # stays the answer kind (pick/own/...) and `by`/`via` carry over from the answer row (WATCH checks `by`).
-        prev=$(mesh latest-log "$id") || exit $?
-        item=$(jq -c --arg id "$id" --arg k "$k" '[(.[$k] // [])[]|select(.id==$id)][0] // {}' "$f")
-        if [ $# -gt 0 ]; then rt=$(to_json "$@")
-        else rt=$(jq -cn --argjson p "$prev" --argjson i "$item" '$p.relayedTo // ([$i.from // $p.asker]|map(select(.!=null and .!="")))'); fi
-        extra=${FLEET_DECISION_EXTRA:-}; [ -n "$extra" ] || extra='{}'
-        jq -cn --arg id "$id" --arg at "$now" --arg a "$a" --argjson rt "$rt" --argjson p "$prev" --argjson i "$item" --argjson x "$extra" \
-          '{id:$id,at:$at,asker:($i.from // $p.asker // ""),verbatim:($i.answer // (($p.verbatim // "")+" | amended: "+$a)),
-            relayedTo:$rt,amend:true,amended:$a} + ($p|{by,kind,via}|with_entries(select(.value!=null))) + $x' | mesh append-log ;;
+        id=$(need_gid "$1") a=$2; shift 2
+        mesh amend "$id" "$a" "$(to_json "$@")" "$here/desk.sh" ;;
+  _record-amend) mesh may-answer || exit $?
+        id=$1 a=$2 st=$3 at=$4
+        row=$(mesh get "$id") || exit $?
+        jq -e --arg a "$a" '.answerAmendment.verbatim==$a' <<<"$row" >/dev/null || exit 4
+        apply --arg id "$id" --arg a "$a" --arg st "$st" --arg at "$at" --arg chg "Amended $id" --arg why "human added to an earlier answer" \
+          "(.[\$k][]|select(.id==\$id)) |= (.status=\$st|.answer=\$a|.answeredAt=\$at) | (.decisions[]|select(.item==\$id)) |= (.decision=\$a) $log" || exit $? ;;
   revise) id=$(need_gid "$1") q=$2 w=${3:-desk revise: new facts or the call moved the pick}
         kit_fleet
         out=$(FLEET_DESK_GOAL=$f FLEET_GOAL_BIN=$v "$fb" decisions revise "$id" --question "$q" --why "$w" 2>&1) || { echo "$out" >&2; exit 1; }

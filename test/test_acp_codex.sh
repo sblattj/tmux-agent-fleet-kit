@@ -86,6 +86,8 @@ t "builder: kit profile when none is installed (exit 0, a warning)" bash -c '[ "
 t "builder: role text from roles/worker.codex.toml" bash -c 'printf "%s" "$1" | jq -e ".developer_instructions | length > 100"' _ "$out"
 t "builder: the mesh is a full stdio server (this checkout's fleet_mesh.py serve)" bash -c 'printf "%s" "$1" | jq -e --arg m "$2" ".mcp_servers.fleet.args == [\$m, \"serve\"] and (.mcp_servers.fleet.command | length > 0)"' _ "$out" "$ROOT/lib/fleet_mesh.py"
 t "builder: the mesh env names the fleet, the lane and the role" bash -c 'printf "%s" "$1" | jq -e ".mcp_servers.fleet.env == {FLEET_STATE: \"/st\", FLEET_NAME: \"w1\", FLEET_ROLE: \"worker\"}"' _ "$out"
+decide_cfg=$(FLEET_DECIDE=DECISIONS "$profile_python" "$CC" config --role decide --name CALLS --state "$FLEET_STATE" --mesh "$ROOT/lib/fleet_mesh.py" 2>"$T/cc.err")
+t "builder: a custom decide lane forwards its own desk name to MCP" bash -c 'printf "%s" "$1" | jq -e ".mcp_servers.fleet.env | .FLEET_NAME == \"CALLS\" and .FLEET_DECIDE == \"CALLS\" and .FLEET_ROLE == \"decide\""' _ "$decide_cfg"
 want=$("$profile_python" -c 'import sys, tomllib, json; print(json.dumps(tomllib.load(open(sys.argv[1], "rb"))["mcp_servers"]["fleet"]["enabled_tools"]))' "$ROOT/roles/worker.codex.toml")
 t "builder: the role's enabled_tools allowlist rides on the mesh" bash -c 'printf "%s" "$1" | jq -e --argjson w "$2" ".mcp_servers.fleet.enabled_tools == \$w and (\$w | length > 0)"' _ "$out" "$want"
 printf 'BOX RULES LINE\n' > "$T/rules.md"

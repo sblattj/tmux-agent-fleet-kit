@@ -212,6 +212,12 @@ def apply():
                 desk[sl["desk"]].update(_overtaken_fields(row), status=mesh.OVERTAKEN)
                 actions.append("stale %s closed as overtaken on the desk" % sl["id"])
                 continue
+            amendment = mesh.current_answer_amendment(row)
+            if amendment:
+                desk[sl["desk"]].update(status=row["status"], answer=amendment["verbatim"],
+                                        answeredAt=row.get("answeredAt"))
+                actions.append("stale %s restored the current amendment on the desk" % sl["id"])
+                continue
             mesh.reopen_decision(row, stamp)
             actions.append("stale %s reopened in decisions.jsonl (the desk still has it open)" % sl["id"])
         if goal is not None:

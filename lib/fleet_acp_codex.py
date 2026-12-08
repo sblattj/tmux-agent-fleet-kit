@@ -70,6 +70,8 @@ def build(role, name, state, mesh, codex_home, roles_dir, rules=None):
     fleet = dict(servers.get("fleet") or {})
     env = dict(fleet.get("env") or {})
     env.update({"FLEET_STATE": state, "FLEET_NAME": name, "FLEET_ROLE": role})
+    if role == "decide":
+        env["FLEET_DECIDE"] = name
     fleet.update({"command": sys.executable or "python3", "args": [mesh, "serve"], "env": env})
     servers["fleet"] = fleet
     d["mcp_servers"] = servers

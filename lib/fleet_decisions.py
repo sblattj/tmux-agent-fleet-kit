@@ -204,11 +204,7 @@ def goal_items():
 
 
 def latest_log():
-    out = {}
-    for rec in mesh.decision_log_rows():
-        if isinstance(rec.get("id"), str) and rec["id"] and not rec.get("action"):  # DECIDE's alone/nuke rows (probe contract) are not answers
-            out[rec["id"]] = rec
-    return out
+    return mesh.latest_decision_answers()
 
 
 def latest_reports():
@@ -579,12 +575,29 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
 
 
 def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, task_meta=None, marked=None):
+    if marked is not None and marked.get("answerDelivery"):
+        with mesh.decision_delivery_lock(marked["id"]):
+            current = mesh.get_decision(marked["id"]) or {}
+            amendment = mesh.current_answer_amendment(current)
+            if ((current.get("answerDelivery") or {}).get("key") != marked["answerDelivery"]["key"]
+                    or current.get("status") != "answered" or amendment):
+                return {"ok": True, "id": card["id"], "ids": ids, "verbatim": (amendment or {}).get("verbatim", current.get("answer")),
+                        "kind": fields["answerKind"], "delivery": {}, "status": "superseded", "copiedTo": [],
+                        "notes": ["Answer superseded before relay"], "forwarded": None}
+            return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
+    return _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked)
+
+
+def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_meta, marked):
     """Deliver and log answers already committed by a pick."""
     kind, via, arev = fields["answerKind"], fields["via"], fields["answeredRev"]
     frm = sender()
     delivery = {}
     for i in ids:
-        durable = retry_store_delivery(i)
+        if marked is not None and marked.get("answerDelivery"):
+            durable = mesh.retry_decision_delivery(i, expected_key=marked["answerDelivery"]["key"], locked=True)
+        else:
+            durable = retry_store_delivery(i)
         if durable is not None:
             delivery.update(durable)
         else:
@@ -618,7 +631,7 @@ def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, ta
     goal_open = {g.get("id") for g in goal_items() if g.get("status") == "open"}
     for i in ids:
         if marked is not None and marked.get("answerDelivery"):
-            mesh.record_answer_delivery_log(marked, delivery, rec_extra)
+            mesh.record_answer_delivery_log(marked, delivery, rec_extra, locked=True)
             if i in goal_open:
                 ok, out = _desk_sh(["_record-answer", i, verbatim] + card["askers"])
                 if not ok:
@@ -662,9 +675,16 @@ def rewake(frm, to, text):
 
 def recover_answer_deliveries():
     """Find answers interrupted between the store commit, inbox writes and shared log."""
-    logged = {line.get("deliveryId") for line in mesh.decision_log_rows() if isinstance(line, dict)}
+    entries = mesh.decision_log_rows()
+    logged = {line.get("deliveryId") for line in entries}
+    amendments = {line.get("amendmentId") for line in entries}
     with _lock():
         for row in mesh.decisions():
+            amendment = mesh.current_answer_amendment(row, entries)
+            if amendment:
+                if not row.get("answerAmendment") or amendment.get("amendmentId") not in amendments:
+                    retry_store_delivery(row["id"])
+                continue
             receipt = row.get("answerDelivery")
             if not receipt or row.get("status") != "answered":
                 continue
@@ -684,33 +704,41 @@ def retry_store_delivery(cid, *, retry_wakes=False):
 def retry(cid):
     lk = _lock()
     try:
-        ln = latest_log().get(cid)
         row = mesh.decision_write_target(cid)
-        durable = retry_store_delivery(cid, retry_wakes=True)
-        if durable is not None:
-            return {"ok": True, "id": cid, "delivery": durable, "status": badge_of(durable)}
-        current = row if row is not None else _goal_item(cid)
-        if (not current or current.get("laneCall") or current.get("status") != "answered"
-                or not (ln and ln.get("delivery") and ln.get("verbatim"))
-                or current.get("answer") != ln["verbatim"]):
-            raise NotFound("no UI relay recorded for %s" % cid)
-        delivery = dict(ln["delivery"])
-        frm = sender()
-        askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
-        answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"))
-        for to in askers:
-            if to not in delivery:
-                delivery[to] = mesh.deliver(frm, to, answer)
-        for to, res in (ln.get("delivery") or {}).items():
-            if classify(res) in ("failed", "queued"):
-                line = answer if to in askers else "[DECISIONS UI copy] %s: %s" % (cid, ln.get("verbatim"))
-                delivery[to] = rewake(frm, to, line)
-        new = dict(ln)
-        new.update(at=mesh.now(), delivery=delivery, retry=True, relayedTo=askers)
-        mesh._append_line(mesh.decisions_log_path(), json.dumps(new))
-        return {"ok": True, "id": cid, "delivery": delivery, "status": badge_of(delivery)}
+        cid = row["id"] if row is not None else cid
+        with mesh.decision_delivery_lock(cid):
+            durable = mesh.retry_decision_delivery(cid, retry_wakes=True, locked=True)
+            if durable is not None:
+                current = mesh.get_decision(cid) or {}
+                status = "amended" if current.get("answerAmendment") else badge_of(durable)
+                return {"ok": True, "id": cid, "delivery": durable, "status": status}
+            return _retry_legacy(cid, mesh.decision_write_target(cid))
     finally:
         lk.close()
+
+
+def _retry_legacy(cid, row):
+    ln = latest_log().get(cid)
+    current = row if row is not None else _goal_item(cid)
+    if (not current or current.get("laneCall") or current.get("status") != "answered"
+            or not (ln and not ln.get("amend") and ln.get("delivery") and ln.get("verbatim"))
+            or current.get("answer") != ln["verbatim"]):
+        raise NotFound("no UI relay recorded for %s" % cid)
+    delivery = dict(ln["delivery"])
+    frm = sender()
+    askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
+    answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"))
+    for to in askers:
+        if to not in delivery:
+            delivery[to] = mesh.deliver(frm, to, answer)
+    for to, res in (ln.get("delivery") or {}).items():
+        if classify(res) in ("failed", "queued"):
+            line = answer if to in askers else "[DECISIONS UI copy] %s: %s" % (cid, ln.get("verbatim"))
+            delivery[to] = rewake(frm, to, line)
+    new = dict(ln)
+    new.update(at=mesh.now(), delivery=delivery, retry=True, relayedTo=askers)
+    mesh._append_line(mesh.decisions_log_path(), json.dumps(new))
+    return {"ok": True, "id": cid, "delivery": delivery, "status": badge_of(delivery)}
 
 
 def snooze(cid, minutes=30):
