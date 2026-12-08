@@ -757,6 +757,9 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         pin, unread = _repin(mesh.get_decision(cid))
 
         def fn(r):
+            # Capture it before adding an audit entry that legacy rows could
+            # otherwise mistake for a completed check.
+            r["factsRefreshedAt"] = stale.facts_refreshed_at(r)
             got.update(e=rv.apply_revision(r, changes, why, by, source))
             if unread:  # issue #471: nobody saw the subject, so this is no refresh (decision_refresh refuses here)
                 return
@@ -767,12 +770,14 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         row = mesh.update_decision(cid, fn)
     elif gi is not None:  # a desk-only item from before #58's one store
         row, unread = json.loads(json.dumps(gi)), ""
+        row["factsRefreshedAt"] = stale.facts_refreshed_at(row)
         got = {"e": rv.apply_revision(row, changes, why, by, source)}
     else:
         raise NotFound("no such call: %s" % cid)
     entry = got["e"]
     if gi is not None:
-        fields = {k: row[k] for k in ("question", "options", "claims", "rev", "revisions") if k in row}
+        fields = {k: row[k] for k in ("question", "options", "claims", "rev", "revisions", "factsRefreshedAt")
+                  if k in row}
         ok, out = _desk_sh(["_revised", gi["id"], json.dumps(fields)])
         if not ok:
             raise ValueError("desk.sh _revised %s failed: %s" % (gi["id"], out))
