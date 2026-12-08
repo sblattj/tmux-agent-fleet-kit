@@ -700,6 +700,7 @@ class CallUpkeep(TtlBase):
         self.assertEqual(len(self.answers_in("lane-a")), 1)
 
     def test_busy_unwritable_or_bad_recipient_never_blocks_other_watch_deliveries(self):
+        self.configure_watch("acme/widget#12")
         for case in ("busy", "unwritable", "surrogate", "torn"):
             with self.subTest(case=case):
                 cid = self.ask("Choose for %s?" % case, "lane-b", "left,right")
