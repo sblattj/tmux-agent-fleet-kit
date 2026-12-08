@@ -1273,8 +1273,10 @@ cmd_launch() {
       else printf 'warn: kiro agent fleet-%s not installed (%s/agents/fleet-%s.json); launching without role %s (run install/kiro.sh)\n' "$role" "$khome" "$role" "$role" >&2; fi ;;
     agy)
       [ -f "$rdir/$role.agy.json" ] || die "role file missing: $rdir/$role.agy.json"
-      if [ "$browser_needed" = 1 ] && [[ "$AGY_HOME" != /* ]]; then
-        local AGY_HOME="$PWD/$AGY_HOME"
+      if [ "$browser_needed:$transport" = 1:tmux ]; then
+        # The TUI reads its native home. Only agy acp accepts --gemini-dir.
+        local AGY_HOME="$(launch_config_env HOME)/.gemini"
+        [[ "$AGY_HOME" = /* ]] || AGY_HOME=$dir/$AGY_HOME
       fi
       if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "agy agent fleet-probe not installed (run install/agy.sh); a probe lane never launches without its allowlist"
@@ -1347,7 +1349,6 @@ cmd_launch() {
     agy)
       # per-lane --settings (never saved): trust the dir, no prompts, role deny rules; --log-file names the conversation
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
-      [ "$browser_needed" = 0 ] || cmd="$cmd --gemini-dir $(printf '%q' "$AGY_HOME")"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
       cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then

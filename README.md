@@ -228,11 +228,18 @@ To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.co
 
 Use `fleet launch --needs browser ...` for a lane that needs cdp-toolkit. Fleet selects the CLI as usual
 (explicit flag, saved CLI on resume, or the role default for a new lane) and refuses the launch if the selected
-configuration has no enabled `cdp-toolkit` MCP server. Ordinary Claude lanes get it from the kit plugin.
-Codex reads the selected role profile and its native config, Kiro reads the selected agent and the MCP files
-it includes, OpenCode reads its config layers and launch overlay, and Antigravity reads its home and workspace
-MCP config. A configured but unreachable server can still fail at runtime. The preflight reads local config
-without contacting the server, starting a browser, or signing in.
+configuration exposes neither an enabled `cdp-toolkit` MCP server nor its browser tools through a configured
+HTTP gateway. Ordinary Claude lanes get cdp-toolkit from the kit plugin. Codex reads the selected role profile
+and its native config, Kiro reads the selected agent and the MCP files it includes, and OpenCode reads its
+config layers and launch overlay. Antigravity reads its native home and workspace MCP config. Over ACP it
+uses the home passed via `--gemini-dir`.
+
+Fleet reads dedicated server registrations from configuration. For an enabled Streamable HTTP gateway it
+queries the tool catalog for the namespaced cdp-toolkit `list_pages` tool with a short timeout. The catalog
+check also runs on `--dry-run`. It uses the configured endpoint and static HTTP headers, closes its MCP
+session, and never calls a browser tool or starts a sign-in. A gateway that requires client-managed
+authentication needs a directly configured cdp-toolkit registration for Fleet's preflight. Server startup
+and browser access can still fail when the lane runs.
 
 `--needs monitor` continues to select Claude for a fresh launch without `--cli`. An explicit or saved
 non-Claude CLI is refused. Use `--needs browser,monitor` or repeat the flag to require both.

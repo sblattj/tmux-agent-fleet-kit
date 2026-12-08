@@ -1,11 +1,15 @@
-"""Read the selected lane's cdp-toolkit MCP registration without starting its CLI or server."""
+"""Check browser tools in the selected profile without starting an MCP server or invoking a tool."""
+from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
 import re
 import sys
 
+from fleet_mcp_catalog import find_tool
+
 SERVER = "cdp-toolkit"
+GATEWAY_TOOLS = {"cdp-toolkit_list_pages", "cdp_toolkit_list_pages"}
 # Preserve strings (including URLs) while removing JSONC comments and trailing commas.
 JSON_STRING = r'"(?:\\.|[^"\\])*"'
 JSONC_COMMENTS = re.compile(JSON_STRING + r'|//[^\n]*|/\*[\s\S]*?\*/')
@@ -47,16 +51,14 @@ def read_config(path, jsonc=False):
         raise ConfigError(f"cannot read configuration at {path}") from None
 
 
-def server(config, key="mcpServers"):
-    return object_value(config.get(key)).get(SERVER)
-
-
-def replace_server(current, config, key="mcpServers"):
-    return object_value(config.get(key)).get(SERVER, current)
+def servers(config, key="mcpServers"):
+    return object_value(config.get(key))
 
 
 def merge_codex(current, config):
-    return {**current, **object_value(server(config, "mcp_servers"))}
+    for name, spec in servers(config, "mcp_servers").items():
+        current[name] = {**object_value(current.get(name)), **object_value(spec)}
+    return current
 
 
 def codex(cwd, home, profile, direct, adapter):
@@ -82,7 +84,7 @@ def codex(cwd, home, profile, direct, adapter):
         registration = merge_codex(registration, json.loads(adapter))
     if direct:
         # Fleet's -c entries override the transport, keeping the native enabled/tool filters.
-        registration["command"] = "configured by fleet"
+        registration.setdefault(SERVER, {})["command"] = "configured by fleet"
     return registration
 
 
@@ -101,22 +103,27 @@ def kiro(cwd, home, source, agent, kit_agent):
         elif agent not in ("kiro_default", "default"):
             raise ConfigError(f"cannot find the selected Kiro agent {agent}")
     tools = profile.get("tools", ["*"])
-    if not isinstance(tools, list) or not any(
-        t == "*" or (isinstance(t, str) and (t == f"@{SERVER}" or t.startswith(f"@{SERVER}/")))
-        for t in tools
-    ):
-        return None
-    if f"@{SERVER}" in profile.get("excludedTools", []):
-        return None
-    registration = None
+    excluded = profile.get("excludedTools", [])
+
+    def allowed(name, tool):
+        prefix = f"@{name}"
+        if prefix in excluded or (tool and f"{prefix}/{tool}" in excluded):
+            return False
+        return "*" in tools or prefix in tools or any(
+            rule == f"{prefix}/{tool}" or (tool is None and rule.startswith(prefix + "/"))
+            for rule in tools if isinstance(rule, str)
+        )
+
+    registration = {}
     # For a new ACP lane, kiro-lane-home.sh seeds a missing lane mcp.json from the source.
     if not profile or profile.get("includeMcpJson") is True:
         settings_file = settings / "mcp.json"
         if source and not settings_file.is_file():
             settings_file = source / "settings/mcp.json"
-        registration = server(read_config(settings_file))
-        registration = replace_server(registration, read_config(cwd / ".kiro/settings/mcp.json"))
-    return replace_server(registration, profile)
+        registration.update(servers(read_config(settings_file)))
+        registration.update(servers(read_config(cwd / ".kiro/settings/mcp.json")))
+    registration.update(servers(profile))
+    return registration, allowed
 
 
 def opencode(cwd, home, env, agent):
@@ -136,16 +143,35 @@ def opencode(cwd, home, env, agent):
     configs = [read_config(path, jsonc=True) for path in files]
     if env.get("OPENCODE_CONFIG_CONTENT"):
         configs.append(load_jsonc(env["OPENCODE_CONFIG_CONTENT"]))
-    registration = None
-    tools = {}
+    registration, tools, permissions = {}, {}, {}
+
+    def apply_permissions(config):
+        permission = config.get("permission")
+        if isinstance(permission, str):
+            permissions.clear()
+            permissions["*"] = permission
+        else:
+            permissions.update(object_value(permission))
+
     for config in configs:
-        registration = replace_server(registration, config, "mcp")
+        registration.update(servers(config, "mcp"))
         tools.update(object_value(config.get("tools")))
-        selected = object_value(config.get("agent")).get(agent or config.get("default_agent", "build"))
-        tools.update(object_value(object_value(selected).get("tools")))
-    if tools.get(SERVER + "*") is False or tools.get(SERVER + "_*") is False:
-        return None
-    return registration
+        apply_permissions(config)
+    default_agent = next((config["default_agent"] for config in reversed(configs) if "default_agent" in config), "build")
+    for config in configs:
+        selected = object_value(object_value(config.get("agent")).get(agent or default_agent))
+        tools.update(object_value(selected.get("tools")))
+        apply_permissions(selected)
+
+    def allowed(name, tool):
+        qualified = f"{name}_{tool or '*'}"
+        enabled = next((value for pattern, value in reversed(list(tools.items()))
+                        if fnmatchcase(qualified, pattern)), True)
+        permission = next((value for pattern, value in reversed(list(permissions.items()))
+                           if fnmatchcase(qualified, pattern)), None)
+        return enabled is not False and permission != "deny"
+
+    return registration, allowed
 
 
 def agy(cwd, home, agent):
@@ -153,9 +179,11 @@ def agy(cwd, home, agent):
     if path:
         header = path.read_text(encoding="utf-8").split("---", 2)
         if len(header) == 3 and re.search(r"^inheritMcp:\s*false\b", header[1], re.M):
-            return None
-    registration = server(read_config(home / "config/mcp_config.json"))
-    return replace_server(registration, read_config(cwd / ".agents/mcp_config.json"))
+            return {}
+    return {
+        **servers(read_config(home / "config/mcp_config.json")),
+        **servers(read_config(cwd / ".agents/mcp_config.json")),
+    }
 
 
 def usable(registration, cli):
@@ -173,31 +201,62 @@ def usable(registration, cli):
                for value in (command, spec.get("url"), spec.get("serverUrl")))
 
 
+def has_browser(registrations, cli, allowed):
+    if usable(registrations.get(SERVER), cli) and allowed(SERVER, None):
+        return True
+    endpoints = []
+    gateway_tools = {}
+    for name, registration in registrations.items():
+        spec = object_value(registration)
+        url = spec.get("url") or spec.get("serverUrl")
+        if not isinstance(url, str) or not usable(spec, cli):
+            continue
+        # Do not substitute an anonymous request for a client-managed credential.
+        if any(spec.get(key) for key in ("oauth", "authProviderType", "bearer_token_env_var", "env_http_headers")):
+            continue
+        headers = object_value(spec.get("headers") or spec.get("http_headers"))
+        if any(not isinstance(value, str) or re.search(r"\{(?:env:|file:)|\$\{", value)
+               for value in [url, *headers.values()]):
+            continue
+        enabled = spec.get("enabled_tools", spec.get("enabledTools"))
+        disabled = spec.get("disabled_tools", spec.get("disabledTools", [])) or []
+        available = {tool for tool in GATEWAY_TOOLS
+                     if (enabled is None or tool in enabled) and tool not in disabled and allowed(name, tool)}
+        if available:
+            gateway_tools[name] = available
+            endpoints.append((name, url, headers))
+
+    return bool(endpoints) and find_tool(endpoints, lambda name, tool: isinstance(tool, str) and tool in gateway_tools[name])
+
+
 def main():
     cli, workdir, profile, code_home, kiro_source, kit_agent, agy_home, direct = sys.argv[1:]
     cwd = Path(workdir)
     env = dict(item.split("=", 1) for item in os.fsdecode(sys.stdin.buffer.read()).split("\0") if item)
     home = cwd / (env.get("HOME") or str(Path.home()))
     try:
+        def allowed(_name, _tool):
+            return True
+
         if cli == "codex":
             registration = codex(cwd, cwd / (code_home or env.get("CODEX_HOME") or home / ".codex"), profile, direct, env.get("CODEX_CONFIG"))
             hint = "in the selected Codex home, profile, or trusted project configuration"
         elif cli == "kiro":
             kiro_home = cwd / (env.get("KIRO_HOME") or home / ".kiro")
-            registration = kiro(cwd, kiro_home, Path(kiro_source) if kiro_source else None,
-                                profile, kit_agent)
+            registration, allowed = kiro(cwd, kiro_home, Path(kiro_source) if kiro_source else None,
+                                         profile, kit_agent)
             hint = "in the selected Kiro agent or an MCP file that it includes"
         elif cli == "opencode":
-            registration = opencode(cwd, home, env, profile)
+            registration, allowed = opencode(cwd, home, env, profile)
             hint = "in the selected OpenCode configuration"
         else:
             registration = agy(cwd, cwd / agy_home, profile)
             hint = "in the selected Antigravity home or workspace MCP configuration"
-        if not usable(registration, cli):
-            raise ConfigError(f"configure an enabled {SERVER} MCP server {hint}")
+        if not has_browser(registration, cli, allowed):
+            raise ConfigError(f"configure an enabled {SERVER} MCP server or a gateway exposing its browser tools {hint}")
     except ConfigError as error:
         sys.exit(str(error))
-    except (OSError, ValueError):
+    except (OSError, TypeError, ValueError):
         # Do not echo raw config or decoder contents, which can include credentials.
         sys.exit(f"cannot read the selected {SERVER} MCP configuration")
 

@@ -1,10 +1,13 @@
 """Browser requirements through bin/fleet with synthetic homes and inert CLI/MCP stand-ins."""
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -16,6 +19,75 @@ from own_tmux import kill_own_tmux
 FLEET = HERE.parent / "bin/fleet"
 CLIS = ("claude", "codex", "kiro", "opencode", "agy")
 ENTRY = {"cdp-toolkit": {"command": "fixture-cdp"}}
+
+
+@contextmanager
+def gateway(tool_names, *, sse=False, fault=None):
+    methods = []
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            method = message["method"]
+            methods.append(method)
+            if method == "initialize":
+                result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
+            elif (self.headers.get("Mcp-Session-Id"), self.headers.get("MCP-Protocol-Version")) != (
+                    "fixture-session", "2025-06-18"):
+                self.send_error(400)
+                return
+            elif method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            elif method == "tools/list":
+                if fault == "timeout":
+                    release.wait(15)
+                    return
+                if fault == "redirect":
+                    self.send_response(307)
+                    self.send_header("Location", "/other")
+                    self.end_headers()
+                    return
+                cursor = message["params"].get("cursor")
+                if cursor == "second":
+                    result = {"tools": [{"name": name} for name in tool_names]}
+                else:
+                    result = {"tools": [{"name": "list_pages"}], "nextCursor": "second"}
+            else:
+                self.send_error(405)
+                return
+            body = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+            if method == "tools/list" and fault == "malformed":
+                body = b"fixture-private-response"
+            if sse:
+                body = b"event: message\ndata: " + body + b"\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream" if sse else "application/json")
+            if method == "initialize":
+                self.send_header("Mcp-Session-Id", "fixture-session")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_DELETE(self):
+            methods.append("DELETE")
+            self.send_response(200 if self.headers.get("Mcp-Session-Id") == "fixture-session" else 400)
+            self.end_headers()
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        runner = threading.Thread(target=server.serve_forever, daemon=True)
+        runner.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}/mcp", methods
+        finally:
+            release.set()
+            server.shutdown()
+            runner.join(timeout=5)
 
 
 class LaunchBrowserTests(unittest.TestCase):
@@ -171,17 +243,89 @@ class LaunchBrowserTests(unittest.TestCase):
         self.assert_uses(self.launch(*flags, "--mcp", "cdp-toolkit"), "opencode")
         self.assert_refused(self.launch(*flags, "--mcp-only", "none"), "opencode")
 
-    def test_agy_uses_selected_home_and_inheriting_agent(self):
+    def test_agy_tui_uses_native_home_and_inheriting_agent(self):
         flags = ("--cli", "agy", "--needs", "browser")
-        self.write(".gemini/config/mcp_config.json", {"mcpServers": ENTRY})
-        self.assert_refused(self.launch(*flags), "agy")
         self.write("agy/config/mcp_config.json", {"mcpServers": ENTRY})
-        profile = self.write("agy/config/agents/fleet-worker.md", "---\ninheritMcp: false\n---\n")
+        self.assert_refused(self.launch(*flags), "agy")
+        self.write(".gemini/config/mcp_config.json", {"mcpServers": ENTRY})
+        profile = self.write(".gemini/config/agents/fleet-worker.md", "---\ninheritMcp: false\n---\n")
         self.assert_refused(self.launch(*flags), "agy")
         profile.write_text("---\ninheritMcp: true\n---\n")
         result = self.launch(*flags)
         self.assert_uses(result, "agy")
-        self.assertIn(f"--gemini-dir {self.root / 'agy'}", result.stdout)
+        self.assertIn("--agent fleet-worker", result.stdout)
+        self.assertNotIn("--gemini-dir", result.stdout)
+
+    def test_agy_acp_uses_selected_gemini_dir(self):
+        flags = ("--cli", "agy", "--transport", "acp", "--needs", "browser")
+        self.write(".gemini/config/mcp_config.json", {"mcpServers": ENTRY})
+        self.assert_refused(self.launch(*flags), "agy")
+        self.write("agy/config/mcp_config.json", {"mcpServers": ENTRY})
+        result = self.launch(*flags)
+        self.assert_uses(result, "agy")
+        self.assertIn('"--gemini-dir"', result.stdout)
+        self.assertIn(str(self.root / "agy"), result.stdout)
+
+    def test_gateway_browser_requires_advertised_and_allowed_namespaced_tool(self):
+        successful_requests = ["initialize", "notifications/initialized", "tools/list", "tools/list", "DELETE"]
+        for cli, sse in (("opencode", True), ("agy", False), ("codex", False), ("kiro", False)):
+            with self.subTest(cli=cli), gateway(["cdp-toolkit_list_pages"], sse=sse) as (url, requests):
+                if cli == "opencode":
+                    path = "xdg/opencode/opencode.json"
+                    config = {"mcp": {"toolbox": {"type": "remote", "enabled": True, "url": url}}}
+                    refused = {**config, "tools": {"toolbox_cdp-toolkit_*": False}}
+                elif cli == "agy":
+                    path = ".gemini/config/mcp_config.json"
+                    config = {"mcpServers": {"toolbox": {"serverUrl": url, "disabled": False}}}
+                    refused = {"mcpServers": {"toolbox": {"serverUrl": url, "disabled": True}}}
+                elif cli == "codex":
+                    path = "codex/config.toml"
+                    config = f'[mcp_servers.toolbox]\nurl="{url}"\n'
+                    refused = config + 'enabled=false\n'
+                else:
+                    path = "kiro/agents/fleet-worker.json"
+                    config = {"mcpServers": {"toolbox": {"url": url}}, "tools": ["@toolbox"]}
+                    refused = {**config, "tools": ["read"]}
+                self.write(path, config)
+                flags = ("--cli", cli, "--needs", "browser")
+                self.assert_uses(self.launch(*flags), cli)
+                self.assertEqual(requests, successful_requests)
+                requests.clear()
+                self.write(path, refused)
+                self.assert_refused(self.launch(*flags), cli)
+                # OpenCode's filter blocks the advertised spelling. Before querying,
+                # the alternate underscore spelling could still have been exposed.
+                self.assertEqual(requests, successful_requests if cli == "opencode" else [])
+
+    def test_toolbox_name_or_bare_list_pages_does_not_prove_browser(self):
+        with gateway(["unrelated_read"]) as (url, requests):
+            self.write("xdg/opencode/opencode.json", {
+                "mcp": {"toolbox": {"type": "remote", "enabled": True, "url": url}},
+            })
+            self.assert_refused(self.launch("--cli", "opencode", "--needs", "browser"), "opencode")
+            self.assertEqual(requests, ["initialize", "notifications/initialized", "tools/list", "tools/list", "DELETE"])
+
+    def test_gateway_fails_closed_and_closes_metadata_session(self):
+        for fault in ("timeout", "malformed", "redirect"):
+            with self.subTest(fault=fault), gateway(["cdp-toolkit_list_pages"], fault=fault) as (url, requests):
+                self.write("xdg/opencode/opencode.json", {
+                    "mcp": {"toolbox": {"type": "remote", "enabled": True, "url": url}},
+                })
+                start = time.monotonic()
+                result = self.launch("--cli", "opencode", "--needs", "browser")
+                self.assertLess(time.monotonic() - start, 8)
+                self.assert_refused(result, "opencode")
+                self.assertNotIn(url, result.stderr)
+                self.assertNotIn("fixture-private-response", result.stderr)
+                self.assertEqual(requests, ["initialize", "notifications/initialized", "tools/list", "DELETE"])
+
+    def test_gateway_does_not_bootstrap_client_managed_auth(self):
+        with gateway(["cdp-toolkit_list_pages"]) as (url, requests):
+            self.write("xdg/opencode/opencode.json", {
+                "mcp": {"toolbox": {"type": "remote", "url": url, "oauth": {"clientId": "fixture"}}},
+            })
+            self.assert_refused(self.launch("--cli", "opencode", "--needs", "browser"), "opencode")
+            self.assertEqual(requests, [])
 
     def test_real_launcher_starts_only_the_configured_cli(self):
         for cli in ("codex", "kiro"):
