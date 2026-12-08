@@ -2305,9 +2305,10 @@ def _canon(keys):
     return min(keys, key=lambda k: (0 if k.startswith("lane:") else 1, k))
 
 
-def work_items(rows):
+def work_items(rows, *, possible_membership=False):
     """[{key, keys, rows}] for these rows (callers pass the confirmed, teachable auto rows), joined as described
-    above. key is the canonical key (a lane first, then the smallest), so it is the same on every rebuild."""
+    above. key is the canonical key (a lane first, then the smallest), so it is the same on every rebuild.
+    Old miss evidence uses possible_membership so adding rows can only extend the groups."""
     keys = {r["lid"]: item_key(r) for r in rows}
     allk = set(keys.values())
     par = {k: k for k in allk}
@@ -2336,14 +2337,16 @@ def work_items(rows):
                 if k in allk:
                     union(keys[r["lid"]], k)
     by_ver = {}
-    for r in rows:  # a version exactly one lane names joins that lane's item
+    for r in rows:
         if keys[r["lid"]].startswith("lane:"):
             for v in _VER_RE.findall(r.get("quote") or ""):
                 by_ver.setdefault(v, set()).add(keys[r["lid"]])
     for k in sorted(allk):
         m = _RELEASE_ITEM_RE.match(k)
-        if m and len(by_ver.get(m.group(1), ())) == 1:
-            union(next(iter(by_ver[m.group(1)])), k)
+        lanes = by_ver.get(m.group(1), ()) if m else ()
+        if possible_membership or len(lanes) == 1:
+            for lane in lanes:
+                union(lane, k)
     groups = {}
     for r in rows:
         groups.setdefault(find(keys[r["lid"]]), []).append(r)

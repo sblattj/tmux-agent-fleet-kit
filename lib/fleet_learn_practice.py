@@ -239,7 +239,7 @@ class LegacyReviews:
             if fl.stack_of(row) == "auto" and row.get("status") == "confirmed":
                 possible[(fl.item_key(row), fl.skey(row), row["quote"])] = row
         rows = [dict(row, lid="L%d" % i) for i, row in enumerate(possible.values(), 1)]
-        for group in fl.work_items(rows):
+        for group in fl.work_items(rows, possible_membership=True):
             self._group(group["keys"], {fl.skey(r) for r in group["rows"]})
 
         old_cards, _ = _read_rows("rebuild-prev/cards.jsonl", _valid_card)
@@ -432,18 +432,22 @@ def _outcome_facts(card, rows, calls):
             yield _fact(row, parts[lid], True) if lid in parts else _fact(row, fl.recall_answer(row, calls))
 
 
-def _quiz_prompt(card, fact):
+def _discloses_fact(text, fact):
     # Compare words to detect punctuation-only changes such as an outcome
     # answer's terminal period or a title wrapped in quotes.
     def words(text):
         return " " + " ".join(re.findall(r"\w+", text.casefold())) + " "
 
+    normalized = words(text)
+    return any(words(protected) in normalized for protected in (fact.text, fact.row["quote"]))
+
+
+def _quiz_prompt(card, fact):
     row = fact.row
     fmt = card["format"]
     outcome = fmt == fl.OUTCOME
     item = {"keys": card.get("keys") or [], "rows": [row]}
     prompt = fl.outcome_prompt(item, row, fact.text) if outcome else card["prompt"]
-    protected = [words(text) for text in (fact.text, row["quote"])]
     fallback = {
         "outcome": "What did this piece of work deliver?",
         "source": "What did the source say?",
@@ -451,9 +455,21 @@ def _quiz_prompt(card, fact):
         "explain": "What changed here?",
         "short": "What short fact did the %s record establish?" % row["kind"],
     }.get(fmt, "What was learned here?")
+    source = row.get("source") or {}
+    contexts = (fl.topic_of(row), source.get("itemRef") or source.get("ref"))
     suffixes = (" (Source %s)" % row["lid"], " (%s)" % row["lid"])
-    candidates = (p + suffix for p in (prompt, fallback, "?") for suffix in suffixes)
-    return next((p for p in candidates if not any(t in words(p) for t in protected)), None)
+    for question in (prompt, fallback):
+        if not re.search(r"\w", question):
+            continue
+        generic = question == fallback or any(q.rstrip("?") in question for q in fl._ASK_PLAIN.values())
+        subjects = [c for c in contexts if generic and isinstance(c, str) and c.strip()]
+        for subject in subjects + [""]:
+            label = " (%s)" % subject if subject else ""
+            for suffix in suffixes:
+                candidate = question + label + suffix
+                if not _discloses_fact(candidate, fact):
+                    return candidate
+    return None
 
 
 def _offer(card, facts, state, studies, histories, now, order, reduced,
@@ -472,6 +488,8 @@ def _offer(card, facts, state, studies, histories, now, order, reduced,
         prompt = _quiz_prompt(card, facts[0])
         if prompt is None:
             return None
+        if _discloses_fact(topic, facts[0]):
+            view["topic"] = ""
         view.update(format=card["format"], prompt=prompt)
         if card["format"] == "choice":
             view["options"] = card.get("options") or []

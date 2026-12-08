@@ -915,6 +915,122 @@ bridge = dict(fl.item("L1"), lid="L91", quote="Folded example/widget#7 into exam
         file.write_text("\n".join(lines) + "\n")
         self.assertEqual(self.missed_lids(5), before)
 
+    def test_legacy_miss_survives_a_second_lane_naming_the_release_version(self):
+        self.configure(level=None)
+
+        def add(source, quote, day=0):
+            self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                        "--source", source, "--quote", quote, day=day)
+
+        def groups():
+            return json.loads(self.library("""
+import json
+import fleet_learn as fl
+print(json.dumps([[r["lid"] for r in g["rows"]] for g in fl.work_items(fl.items())]))
+"""))
+
+        add("release:example/crate@v1.0.1", "Zinc trays stack safely.")
+        add("release:example/widget@v1.0.1", "Oak lids fit every crate.")
+        self.run_ok("seen", "--lid", "L1", "--lid", "L2")
+        for offer in self.offers(day=1):
+            for day in (1, 11, 49):
+                self.run_ok("review", offer["cid"], "--grade", "pass", day=day)
+        add("goal:packing.goal.json:done[0]", "Shipped the tin tray kit in 1.0.1 today.", day=51)
+        self.assertEqual(groups(), [["L1", "L2", "L3"]])
+        self.run_ok("seen", "--lid", "L3", day=51)
+        cid = self.next(day=54)["cid"]
+        self.run_ok("review", cid, "--grade", "fail", day=54)
+        self.historical_reviews()
+        self.assertEqual(self.missed_lids(55), {"L1", "L2", "L3"})
+        add("goal:labels.goal.json:done[0]", "Printed labels for the 1.0.1 crates.", day=55)
+        self.assertEqual({tuple(g) for g in groups()}, {("L1",), ("L2",), ("L3",), ("L4",)})
+        self.assertEqual(self.missed_lids(60), {"L1", "L2", "L3", "L4"})
+
+    def test_generated_legacy_miss_coverage_only_grows_as_rows_arrive(self):
+        self.library("""
+import random
+import fleet_learn as fl
+import fleet_learn_practice as practice
+
+rng = random.Random(812)
+rows = []
+for i, version in enumerate(("1.0.1", "1.1.1", "2.0.1", "2.1.1"), 1):
+    for name in ("crate", "tray"):
+        rows.append(({"type": "release", "ref": f"example/{name}@v{version}"}, f"Released {name} #{i}"))
+    rows.append(({"type": "watch", "ref": f"issue-{i}", "itemRef": f"example/crate#{i}"}, f"Closed issue {i}"))
+    for name in ("packing", "labels", "shipping"):
+        rows.append(({"type": "goal", "ref": f"{name}-{i}.goal.json:done[0]"}, f"Shipped {version} today"))
+rng.shuffle(rows)
+reviews, previous = [], {}
+for i, (source, quote) in enumerate(rows, 1):
+    row = dict(lid=f"L{i}", status="confirmed", source=source, quote=quote)
+    fl._append("ledger.jsonl", row)
+    if source["type"] == "release":
+        reviews.append(dict(lid=row["lid"], skey="outcome:" + fl.item_key(row), format="outcome", grade="fail"))
+    snapshot = practice.LegacyReviews(reviews, [])
+    for review in reviews:
+        lid = review["lid"]
+        covered = snapshot.keys_for(review)
+        assert previous.get(lid, set()) <= covered, (i, lid, previous.get(lid, set()) - covered)
+        previous[lid] = covered
+assert sorted(map(len, previous.values())) == [6] * 8, previous
+""")
+
+    def test_legacy_miss_reads_saved_cards(self):
+        self.seed_issue_outcomes()
+        self.run_ok("review", self.next()["cid"], "--grade", "fail", day=1)
+        self.historical_reviews()
+        self.assertEqual(self.missed_lids(2), {"L1"})
+        self.library("""
+import json
+from pathlib import Path
+import fleet_learn as fl
+old = Path(fl._p("rebuild-prev"))
+old.mkdir()
+card = next(c for c in fl._cards() if c["format"] == fl.OUTCOME and c["lid"] == "L1")
+(old / "cards.jsonl").write_text(json.dumps(dict(card, lids=["L1", "L2"])) + chr(10))
+""")
+        self.assertEqual(self.missed_lids(2), {"L1", "L2"})
+
+    def test_legacy_miss_reads_kept_input_rows(self):
+        for name in ("manual.jsonl", "adds.jsonl"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.seed_issue_outcomes()
+                self.run_ok("review", self.next()["cid"], "--grade", "fail", day=1)
+                self.historical_reviews()
+                self.assertEqual(self.missed_lids(2), {"L1"})
+                self.library("""
+import sys
+import fleet_learn as fl
+bridge = dict(fl.item("L1"), quote="Folded example/widget#7 into example/widget#8.")
+record = fl._add_record(bridge, bridge["at"])
+if sys.argv[1] == "manual.jsonl":
+    record["stack"] = "auto"
+fl._append(sys.argv[1], record)
+""", name)
+                self.assertEqual(self.missed_lids(2), {"L1", "L2"})
+
+    def test_generic_row_quiz_uses_safe_topic_or_source_context(self):
+        self.configure(level=None)
+        for name, topic, answer in (("tray inventory", "warehouse packing", "Oak lids"),
+                                    ("bin inventory", "Copper trays", "Copper trays")):
+            self.run_ok("add", "--kind", "change", "--origin", "outside", "--manual",
+                        "--source", "manual:" + name, "--topic", topic, "--quote", answer)
+        while lesson := self.next():
+            self.act(lesson, "seen")
+        offers = {o["lid"]: o for o in self.offers(day=1)}
+        self.assertIn("warehouse packing", offers["L1"]["prompt"])
+        self.assertIn("bin inventory", offers["L2"]["prompt"])
+        self.assertNotIn("copper trays", json.dumps(offers["L2"]).casefold())
+
+    def test_quiz_is_omitted_when_no_real_question_hides_answer(self):
+        self.configure(formats=("recall",))
+        self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                    "--source", "manual:packing", "--quote", "here")
+        self.act(self.next(), "seen")
+        self.assertIsNone(self.next(day=1))
+
     def test_row_quiz_prompts_identify_their_source(self):
         for fmt in ("recall", "short"):
             with self.subTest(format=fmt):
