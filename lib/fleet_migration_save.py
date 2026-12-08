@@ -118,10 +118,9 @@ def listing(folder):
         raise core.Refusal(f"cannot read {folder}: {exc.strerror}; correct it {AGAIN}") from exc
 
 
-def unread(state, desk):
-    """Keys of the messages `peer_inbox` would still show this desk."""
+def messages(state, desk):
+    """[(number, key, whether `peer_inbox` would still show it)] of the rows in this desk's inbox."""
     name = f"inbox/{desk}.jsonl"
-    rows = read_rows(state / name)
     cursor_path = state / f"inbox/{desk}.cursor"
     try:
         cursor = int((read_bytes(cursor_path) or b"").decode("ascii").strip() or 0)
@@ -130,20 +129,28 @@ def unread(state, desk):
     except ValueError as exc:
         raise core.Refusal(f"{cursor_path} is not a number; correct it {AGAIN}") from exc
     native = set((read_bytes(state / f"inbox/{desk}.native") or b"").decode("utf-8", "replace").split("\n"))
-    seen = set()
-    for number, row, line in rows:
+    seen, found = set(), []
+    for number, row, line in read_rows(state / name):  # last: what is read meanwhile still counts as unread
         ident = row.get("id") if row else None
         usable = (isinstance(ident, str) and ident.isprintable() and 0 < len(ident) <= 200 and ident not in seen
                   and not ident.startswith("line:"))
         if usable:
             seen.add(ident)
-        if number <= cursor:
-            continue
-        if row and (row.get("via") == "native"
-                    or (row.get("native") == "pending" and isinstance(ident, str) and ident in native)
-                    or f"read:{ident}" in native):
-            continue
-        yield f"{name}#{ident if usable else line_key(number, line)}"
+        was_read = number <= cursor or bool(row and (
+            row.get("via") == "native" or (row.get("native") == "pending" and isinstance(ident, str) and ident in native)
+            or f"read:{ident}" in native))
+        found.append((number, f"{name}#{ident if usable else line_key(number, line)}", not was_read))
+    return found
+
+
+def unread(state, desk):
+    return [key for _, key, is_open in messages(state, desk) if is_open]
+
+
+def snapshot(state, desk):
+    """This desk's inbox now, as plain JSON for check_desk(since=...)."""
+    found = messages(state, desk)
+    return {"rows": len(found), "unread": [key for _, key, is_open in found if is_open]}
 
 
 def source_lists(state):
@@ -389,10 +396,12 @@ def kept_path(ctx):
     return ctx.roots.work / "units" / "save-check" / "saved-work.json"
 
 
-def check_desk(ctx, desk):
+def check_desk(ctx, desk, since=None):
     """Right before a desk is closed: it has no open work that the save file lacks, and no saved item was lost.
 
     The file may have gained items since the migration began. Its age doesn't matter any more.
+    SINCE is a snapshot() from before the desk was stopped. What was unread then or came later needs an item even if the
+    desk has read it: the stop may have cut off that turn.
     """
     state = ctx.roots.state
     path = state / SAVE
@@ -404,7 +413,11 @@ def check_desk(ctx, desk):
         if lost:
             raise core.Refusal(f"{path} lost or changed {len(lost)} saved items since the update began; put them back "
                                f"from {kept_path(ctx)} {AGAIN}")
-    keys = missing(doc, desk, open_work(state)[desk])
+    work = open_work(state)[desk]
+    if since is not None:
+        later = [key for number, key, _ in messages(state, desk) if number > since["rows"]]
+        work += [("message", key) for key in dict.fromkeys(since["unread"] + later) if ("message", key) not in work]
+    keys = missing(doc, desk, work)
     if keys:
         raise core.Refusal(not_saved(path, desk, keys))
 

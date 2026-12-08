@@ -500,6 +500,30 @@ class Keeping(Case):
         unit.apply()
         self.assertTrue(unit.done() and not unit.undone())
 
+    def test_a_message_read_after_the_snapshot_still_needs_an_item(self):
+        old, new = self.message("m1"), self.message("m2", native="pending")
+        cases = {"cursor moved": ((old, new), b"2", b"", ["m2"]),
+                 "native mark": ((old, new), b"1", b"m2\n", ["m2"]),
+                 "new native row": ((old, new, self.message("m3", via="native")), b"1", b"m2\n", ["m2", "m3"])}
+        for name, (rows, cursor, native, wanted) in cases.items():
+            with self.subTest(name):
+                self.rows("inbox/WATCH.jsonl", old, new)
+                self.put("inbox/WATCH.cursor", b"1")
+                self.put("inbox/WATCH.native", b"")
+                since = json.loads(json.dumps(save.snapshot(self.state, "WATCH")))
+                self.assertEqual(since, {"rows": 2, "unread": ["inbox/WATCH.jsonl#m2"]})
+                self.rows("inbox/WATCH.jsonl", *rows)
+                self.put("inbox/WATCH.cursor", cursor)
+                self.put("inbox/WATCH.native", native)
+                self.saved()
+                save.check_desk(self.ctx(), "WATCH")  # the control: without it they count as read
+                keys = [f"inbox/WATCH.jsonl#{ident}" for ident in wanted]
+                text = self.refused(f"WATCH: {len(keys)} not saved", *keys,
+                                    call=lambda: save.check_desk(self.ctx(), "WATCH", since))
+                self.assertNotIn("#m1", text)
+                self.saved(self.item("w1", keys))
+                save.check_desk(self.ctx(), "WATCH", since)
+
     def test_check_desk_before_closing(self):
         self.kept()
         one, two = self.item("a", "inbox/WATCH.jsonl#m1"), self.item("b", "inbox/WATCH.jsonl#m2")
