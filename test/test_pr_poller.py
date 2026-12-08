@@ -5,6 +5,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -341,7 +342,7 @@ class PollerCLI(unittest.TestCase):
     def test_closed_survives_kill(self):
         self.wake_flow("closed", "kill", "state=done")
 
-    def compatibility_host(self, kind, role):
+    def compatibility_host(self, kind, role, *, with_bot=False):
         """Mutable source shared by the poller, direct snapshots, and discovery."""
         repo = "example/" + kind if kind != "ado" else "example/project/ado"
         key = repo + "#1"
@@ -356,6 +357,9 @@ class PollerCLI(unittest.TestCase):
                 pr = {"isDraft": False, "updatedAt": "2026-01-0%d" % (phase + 1),
                       "headRefOid": "b" * 40 if phase == 2 else SHA, "author": {"login": author},
                       "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks}}}]}}
+                if with_bot:
+                    pr["comments"] = {"nodes": [{"databaseId": 9, "body": "Build notice",
+                                                  "author": {"login": "automated", "__typename": "Bot"}}]}
                 if role == "reviewer":
                     pr["reviewRequests"] = {"nodes": [{"requestedReviewer": {"login": mine}}]}
                     pr["reviews"] = {"nodes": [] if phase else [
@@ -372,7 +376,9 @@ class PollerCLI(unittest.TestCase):
             path = "/projects/example%2Fgitlab/merge_requests/1"
             routes.update({"/user": (200, {"id": 1, "username": mine}),
                            "/merge_requests": (200, [{"references": {"full": repo + "!1"}}]),
-                           path + "/discussions": (200, [])})
+                           path + "/discussions": (200, [{"id": "bot", "individual_note": True, "notes": [
+                               {"id": 9, "body": "Build notice", "author": {"username": "project_10_bot"}}]}]
+                               if with_bot else [])})
 
             def publish(phase):
                 routes[path] = (200, {"state": "opened", "sha": "b" * 40 if phase == 2 else SHA,
@@ -387,6 +393,9 @@ class PollerCLI(unittest.TestCase):
             routes.update({"/user": (200, {"uuid": mine}),
                            path.rsplit("/", 1)[0]: (200, {"values": [{"id": 1}]}),
                            **{path + "/" + field: (200, {"values": []}) for field in ("comments", "tasks", "activity")}})
+            if with_bot:
+                routes[path + "/comments"] = (200, {"values": [
+                    {"id": 9, "user": {"uuid": "automated", "type": "app_user"}, "content": {"raw": "Build notice"}}]})
 
             def publish(phase):
                 you = {"uuid": mine}
@@ -400,7 +409,9 @@ class PollerCLI(unittest.TestCase):
             routes.update({"/_apis/connectionData": (200, {"authenticatedUser": {"id": mine}}),
                            "/project/_apis/git/pullrequests": (200, {"value": [
                                {"pullRequestId": 1, "repository": {"name": "ado", "project": {"name": "project"}}}]}),
-                           path + "/threads": (200, {"value": []})})
+                           path + "/threads": (200, {"value": [{"id": 9, "comments": [
+                               {"id": 1, "content": "Build notice", "author": {"id": "automated", "isBot": True}}]}]
+                               if with_bot else []})})
 
             def publish(phase):
                 routes[path] = (200, {"status": "active", "lastMergeSourceCommit": {
@@ -410,8 +421,29 @@ class PollerCLI(unittest.TestCase):
 
         return key, publish
 
-    def test_checkpoint_free_commands_match_legacy_on_all_hosts(self):
+    def parity_capture(self, fleet, trace, *args, stdin=None):
+        proc = subprocess.run([str(fleet), "pr-loop", *args], input=stdin,
+                              env=self.env, capture_output=True, text=True, timeout=15)
+        trace.append([proc.returncode, proc.stdout, proc.stderr])
+        return proc
+
+    def normalize_parity(self, result):
+        # Preserve distinct host origins and normalize only the fixture's ephemeral paths and ports.
+        ports = {}
+        def fixture_port(match):
+            return ports.setdefault(match[0], "http://127.0.0.1:PORT%d" % (len(ports) + 1))
+        text = json.dumps(result).replace(str(self.state), "<state>")
+        return json.loads(re.sub(r"http://127\.0\.0\.1:[0-9]+", fixture_port, text))
+
+    def assert_legacy_parity(self, label, run):
+        # These captures come from 96d86ba (the PR base before the poller). Use a real copy to verify them locally.
+        expected = json.loads((ROOT / "test/fixtures/pr-loop/pre-poller-parity.json").read_text())[label]
         baseline = os.environ.get("TAFK_POLLER_PARITY_BASE")
+        if baseline:
+            self.assertEqual(run(Path(baseline)), expected)
+        self.assertEqual(run(FLEET), expected)
+
+    def test_checkpoint_free_commands_match_legacy_on_all_hosts(self):
         lane = "test-poll-a"
         rows_path = self.state / "discovery.jsonl"
         goal = self.state / "fixture-goal.json"
@@ -429,10 +461,8 @@ class PollerCLI(unittest.TestCase):
             trace = []
 
             def cli(*args, stdin=None, rc=0):
-                proc = subprocess.run([str(fleet), "pr-loop", *args], input=stdin,
-                                      env=self.env, capture_output=True, text=True, timeout=15)
+                proc = self.parity_capture(fleet, trace, *args, stdin=stdin)
                 self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
-                trace.append((proc.stdout, proc.stderr))
                 return proc.stdout
 
             def discover_sweep():
@@ -466,15 +496,113 @@ class PollerCLI(unittest.TestCase):
             registry = self.get("pr-loops.json")
             self.assertIsNotNone(registry["loops"][key].pop("updated"))
             self.assertFalse((self.state / "pr-poller" / "checkpoints.json").exists())
-            return trace, registry, sends
+            return self.normalize_parity({"trace": trace, "registry": registry, "sends": sends})
 
         for kind in ("github", "gitlab", "bitbucket", "ado"):
             for role in ("author", "reviewer"):
                 with self.subTest(kind=kind, role=role):
                     key, publish = self.compatibility_host(kind, role)
-                    current = run(FLEET, key, kind, role, publish)
-                    if baseline:
-                        self.assertEqual(current, run(Path(baseline), key, kind, role, publish))
+                    self.assert_legacy_parity(kind + "-" + role,
+                                              lambda fleet: run(fleet, key, kind, role, publish))
+
+    def test_checkpoint_free_legacy_server_selection(self):
+        first, second = self.http(), self.http()
+        key = "example/gitlab#1"
+        path = "/projects/example%2Fgitlab/merge_requests/1"
+        separate_web = "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+
+        for name, (api, routes, _hits) in (("one", first), ("two", second)):
+            routes.update({"/user": (200, {"id": 1, "username": "fixture-author"}),
+                           path: (200, {"state": "opened", "sha": SHA, "title": name,
+                                        "author": {"username": "fixture-author"},
+                                        "web_url": api + "/example/gitlab/-/merge_requests/1"}),
+                           path + "/approvals": (200, {"approved_by": []}),
+                           path + "/discussions": (200, [])})
+
+        def run(fleet, case):
+            configs = [{"kind": "gitlab", "name": name, "api": api}
+                       for name, (api, _routes, _hits) in (("one", first), ("two", second))]
+            first_pr = first[1][path][1]
+            first_pr["web_url"] = separate_web if case.startswith("web-") else first[0] + "/pr/1"
+            hosts = configs if case.startswith("two-") else configs[:1]
+            self.put("watch.json", {"prSweep": {"hosts": hosts}})
+            entry = {"key": key, "lane": "test-poll-a", "as": "author",
+                     "host": "bitbucket" if case == "wrong-kind" else "gitlab"}
+            if case == "web-saved":
+                entry["url"] = separate_web
+            self.put("pr-loops.json", {"loops": {key: entry}})
+            trace = []
+            for step in range(2):
+                flags = ("--host-name", "two") if case == "two-named" and not step else ()
+                if step and case == "renamed":
+                    hosts[0]["name"] = "renamed"
+                    self.put("watch.json", {"prSweep": {"hosts": hosts}})
+                snap = self.parity_capture(fleet, trace, "snapshot", "gitlab", key, *flags)
+                self.assertEqual(snap.returncode, 0, snap.stderr)
+                selected = "two" if flags else "one"
+                self.assertEqual(json.loads(snap.stdout)["pr"]["title"], selected)
+                updated = self.parity_capture(fleet, trace, "update", key, "-", stdin=snap.stdout)
+                self.assertEqual(updated.returncode, 0, updated.stderr)
+            registry = self.get("pr-loops.json")
+            registry["loops"][key].pop("updated", None)
+            return self.normalize_parity({"trace": trace, "registry": registry, "sends": self.lines("sweep-sends")})
+
+        for case in ("web-first", "web-saved", "two-default", "two-named", "renamed", "wrong-kind"):
+            with self.subTest(case=case):
+                self.assert_legacy_parity(case, lambda fleet: run(fleet, case))
+
+    def test_checkpointed_stopped_poller_sweeps_stay_quiet_with_bot_comments(self):
+        lane = "test-poll-a"
+        goal = self.state / "fixture-goal.json"
+        goal.touch()
+        (self.state / "goal-wait").mkdir()
+        for kind in ("github", "gitlab", "bitbucket", "ado"):
+            for role in ("author", "reviewer"):
+                with self.subTest(kind=kind, role=role):
+                    shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+                    shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
+                    (self.state / "sweep-sends").unlink(missing_ok=True)
+                    key, publish = self.compatibility_host(kind, role, with_bot=True)
+                    self.tracks((key, {"host": kind, "as": role, "lane": lane}))
+                    self.put("roster.json", {lane: {"role": "worker", "status": "live", "cli": "codex"}})
+                    publish(1)
+                    self.assertEqual(self.fleet("once")["checked"], 1)
+                    tracked = json.loads(self.loop("snapshot", kind, key))
+                    self.assertIn("sweepFingerprint", tracked)
+                    self.assertTrue(any(c["body"] == "Build notice" for th in tracked["threads"] for c in th["comments"]))
+                    self.put("lane-pass", tracked)
+                    self.assertIn("state=waiting-on-us", self.loop("update", key, str(self.state / "lane-pass")))
+                    self.put("roster.json", {lane: {"role": "worker", "status": "parked", "cli": "codex"}})
+                    self.put("decisions.jsonl", {"id": "Q12", "status": "open"})
+                    self.put("goal-wait/" + lane + ".json", {"prLoop": key, "goal": str(goal),
+                                                             "goalMtime": goal.stat().st_mtime, "calls": ["Q12"]})
+                    out = str(self.state / "discovery.jsonl")
+                    for _ in range(2):
+                        self.loop("discover", "--config", str(self.state / "watch.json"), "--out", out)
+                        self.assertIn("idle lane=", self.loop("sweep", out, "--cli", "codex"))
+                    self.assertEqual(self.lines("sweep-sends"), [])
+
+    def test_bad_checkpoint_uses_legacy_snapshot_and_update_and_degrades_status(self):
+        key, publish = self.compatibility_host("gitlab", "author")
+        self.tracks((key, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}))
+        publish(1)
+        legacy = self.loop("snapshot", "gitlab", key)
+        self.put("lane-pass", json.loads(legacy))
+        legacy_update = self.loop("update", key, str(self.state / "lane-pass"))
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        path = self.state / "pr-poller/checkpoints.json"
+        doc = self.get("pr-poller/checkpoints.json")
+        doc["prs"][key]["delivered"] = [None]
+        for damaged in ('{"prs":', json.dumps({"prs": {key: {}}, "backoff": {}}), json.dumps(doc)):
+            path.write_text(damaged)
+            with self.subTest(damaged=damaged, command="status"):
+                health = self.fleet("status", "--json", rc=1)
+                self.assertEqual(health["status"], "degraded")
+                self.assertIn("checkpoints.json", health["checkpointError"])
+            with self.subTest(damaged=damaged, command="lane"):
+                self.assertEqual(self.loop("snapshot", "gitlab", key), legacy)
+                self.assertEqual(self.loop("update", key, str(self.state / "lane-pass")), legacy_update)
+                self.assertEqual(path.read_text(), damaged)
 
     def test_checkpointed_github_sweep_ignores_tracked_only_facts(self):
         key, publish = self.compatibility_host("github", "author")
@@ -854,6 +982,8 @@ os.replace = kill_before_registry
         self.loop("snapshot", "gitlab", key, "--host-name", "other", rc=1)
         self.assertEqual(other_hits, [])
         self.loop("rebind", key, "gitlab", "--host-name", "other", "--url", other_url)
+        self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key, "--host-name", "other"))["pr"]["url"], other_url)
+        self.assertEqual(self.fleet("once")["checked"], 1)
         self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key))["pr"]["url"], other_url)
         self.assertIn(path, other_hits)
         self.assertEqual(hits.count(path), 1)

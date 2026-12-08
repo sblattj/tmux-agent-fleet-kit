@@ -1,0 +1,1134 @@
+{
+  "github-author": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/github#1\", \"url\": \"\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/github#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/github#1 host=github as=author state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/github#1 waiting-on-them as=author next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/github#1\", \"url\": \"\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/github#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/github#1\", \"url\": \"\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/github#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/github#1 host=github as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/github#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/github#1 host=github as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/github#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/github#1 host=github as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/github#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/github#1": {
+          "actions": [
+            "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "github",
+          "key": "example/github#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at bbbbbbbbbbbb: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/github#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "github-reviewer": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/github#1\", \"url\": \"\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/github#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/github#1 host=github as=reviewer state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": {\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"value\": \"approved\"}, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"approved\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/github#1 waiting-on-them as=reviewer next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/github#1\", \"url\": \"\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/github#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/github#1\", \"url\": \"\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/github#1 state=waiting-on-us next: re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/github#1 host=github as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/github#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/github#1 host=github as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/github#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/github#1 host=github as=reviewer next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"github\", \"key\": \"example/github#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/github#1 lane=test-poll-a as=reviewer state=waiting-on-us next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/github#1": {
+          "actions": [
+            "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call"
+          ],
+          "as": "reviewer",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "github",
+          "key": "example/github#1",
+          "lane": "test-poll-a",
+          "next": "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call",
+          "reasons": [
+            {
+              "code": "no-stamp",
+              "text": "no stamp from us (approve or needs-work); never reviewed"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/github#1 (sweep: re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "gitlab-author": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/gitlab#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/gitlab#1 host=gitlab as=author state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/gitlab#1 waiting-on-them as=author next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/gitlab#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/gitlab#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at bbbbbbbbbbbb: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "gitlab-reviewer": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/gitlab#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/gitlab#1 host=gitlab as=reviewer state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": {\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"value\": \"approved\"}, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"approved\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/gitlab#1 waiting-on-them as=reviewer next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/gitlab#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/gitlab#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=reviewer next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\" http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=reviewer state=waiting-on-us next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call"
+          ],
+          "as": "reviewer",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call",
+          "reasons": [
+            {
+              "code": "no-stamp",
+              "text": "no stamp from us (approve or needs-work); never reviewed"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "bitbucket-author": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/bitbucket#1\", \"host\": \"bitbucket\", \"url\": \"\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/bitbucket#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/bitbucket#1 host=bitbucket as=author state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/bitbucket#1 waiting-on-them as=author next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/bitbucket#1\", \"host\": \"bitbucket\", \"url\": \"\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/bitbucket#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/bitbucket#1\", \"host\": \"bitbucket\", \"url\": \"\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/bitbucket#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/bitbucket#1 host=bitbucket as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/bitbucket#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/bitbucket#1 host=bitbucket as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/bitbucket#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/bitbucket#1 host=bitbucket as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/bitbucket#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/bitbucket#1": {
+          "actions": [
+            "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "bitbucket",
+          "key": "example/bitbucket#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at bbbbbbbbbbbb: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/bitbucket#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "bitbucket-reviewer": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/bitbucket#1\", \"host\": \"bitbucket\", \"url\": \"\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/bitbucket#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/bitbucket#1 host=bitbucket as=reviewer state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": {\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"value\": \"approved\"}, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"approved\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/bitbucket#1 waiting-on-them as=reviewer next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/bitbucket#1\", \"host\": \"bitbucket\", \"url\": \"\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/bitbucket#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/bitbucket#1\", \"host\": \"bitbucket\", \"url\": \"\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/bitbucket#1 state=waiting-on-us next: re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/bitbucket#1 host=bitbucket as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/bitbucket#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/bitbucket#1 host=bitbucket as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/bitbucket#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/bitbucket#1 host=bitbucket as=reviewer next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\" -\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"bitbucket\", \"key\": \"example/bitbucket#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/bitbucket#1 lane=test-poll-a as=reviewer state=waiting-on-us next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/bitbucket#1": {
+          "actions": [
+            "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call"
+          ],
+          "as": "reviewer",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "bitbucket",
+          "key": "example/bitbucket#1",
+          "lane": "test-poll-a",
+          "next": "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call",
+          "reasons": [
+            {
+              "code": "no-stamp",
+              "text": "no stamp from us (approve or needs-work); never reviewed"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/bitbucket#1 (sweep: re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "ado-author": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/project/ado#1\", \"host\": \"ado\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/project/ado#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/project/ado#1 host=ado as=author state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": {\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"value\": \"approved\"}, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"approved\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/project/ado#1 waiting-on-them as=author next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/project/ado#1\", \"host\": \"ado\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/project/ado#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/project/ado#1\", \"host\": \"ado\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/project/ado#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/project/ado#1 host=ado as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/project/ado#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/project/ado#1 host=ado as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/project/ado#1 idle lane=test-poll-a as=author state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/project/ado#1 host=ado as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/project/ado#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/project/ado#1": {
+          "actions": [
+            "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "ado",
+          "key": "example/project/ado#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at bbbbbbbbbbbb: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/project/ado#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "ado-reviewer": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/project/ado#1\", \"host\": \"ado\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        1,
+        "",
+        "FAIL no pr-loop for example/project/ado#1 (fleet pr-loop start)\n"
+      ],
+      [
+        0,
+        "QUIET example/project/ado#1 host=ado as=reviewer state=waiting-on-them\nOK 1 PRs, 0 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": {\"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"value\": \"approved\"}, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"approved\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/project/ado#1 waiting-on-them as=reviewer next=\"wait for a pr-loop wake (new commit, comment or reply)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/project/ado#1\", \"host\": \"ado\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"passing\", \"reviewState\": \"approved\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"myStamp\": {\"value\": \"approved\", \"sha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/project/ado#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/project/ado#1\", \"host\": \"ado\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\", \"state\": \"open\", \"author\": \"outside\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [\"fixture-author\"], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/project/ado#1 state=waiting-on-us next: re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/project/ado#1 host=ado as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/project/ado#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/project/ado#1 host=ado as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "SKIP example/project/ado#1 idle lane=test-poll-a as=reviewer state=waiting-on-us waiting=Q12 next=\"unchanged since the lane's last pass; it waits on the open call(s)\"\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/project/ado#1 host=ado as=reviewer next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\" http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"ado\", \"key\": \"example/project/ado#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/project/ado#1 lane=test-poll-a as=reviewer state=waiting-on-us next=\"re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call\"\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/project/ado#1": {
+          "actions": [
+            "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call"
+          ],
+          "as": "reviewer",
+          "headSha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "host": "ado",
+          "key": "example/project/ado#1",
+          "lane": "test-poll-a",
+          "next": "re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call",
+          "reasons": [
+            {
+              "code": "no-stamp",
+              "text": "no stamp from us (approve or needs-work); never reviewed"
+            }
+          ],
+          "seenFingerprint": "f12542d6086343f7",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/project/_git/ado/pullrequest/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/project/ado#1 (sweep: re-review bbbbbbbbbbbb and draft a stamp (approve or needs-work) as one DECIDE call): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ]
+  },
+  "web-first": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [],
+          "as": "author",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "wait for a pr-loop wake (new commit, comment or reply)",
+          "reasons": [
+            {
+              "code": "waiting-on-them",
+              "text": "every thread's last word is ours"
+            }
+          ],
+          "seenFingerprint": "bafaea6bf1d58e33",
+          "state": "waiting-on-them",
+          "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": []
+  },
+  "web-saved": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [],
+          "as": "author",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "wait for a pr-loop wake (new commit, comment or reply)",
+          "reasons": [
+            {
+              "code": "waiting-on-them",
+              "text": "every thread's last word is ours"
+            }
+          ],
+          "seenFingerprint": "bafaea6bf1d58e33",
+          "state": "waiting-on-them",
+          "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": []
+  },
+  "two-default": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [],
+          "as": "author",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "wait for a pr-loop wake (new commit, comment or reply)",
+          "reasons": [
+            {
+              "code": "waiting-on-them",
+              "text": "every thread's last word is ours"
+            }
+          ],
+          "seenFingerprint": "bafaea6bf1d58e33",
+          "state": "waiting-on-them",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": []
+  },
+  "two-named": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"two\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT2/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [],
+          "as": "author",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "wait for a pr-loop wake (new commit, comment or reply)",
+          "reasons": [
+            {
+              "code": "waiting-on-them",
+              "text": "every thread's last word is ours"
+            }
+          ],
+          "seenFingerprint": "bafaea6bf1d58e33",
+          "state": "waiting-on-them",
+          "url": "http://127.0.0.1:PORT2/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": []
+  },
+  "renamed": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [],
+          "as": "author",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "wait for a pr-loop wake (new commit, comment or reply)",
+          "reasons": [
+            {
+              "code": "waiting-on-them",
+              "text": "every thread's last word is ours"
+            }
+          ],
+          "seenFingerprint": "bafaea6bf1d58e33",
+          "state": "waiting-on-them",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": []
+  },
+  "wrong-kind": {
+    "trace": [
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"one\", \"branch\": \"\", \"reviewers\": [], \"build\": \"unknown\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-them next: wait for a pr-loop wake (new commit, comment or reply)\n",
+        ""
+      ]
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [],
+          "as": "author",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "wait for a pr-loop wake (new commit, comment or reply)",
+          "reasons": [
+            {
+              "code": "waiting-on-them",
+              "text": "every thread's last word is ours"
+            }
+          ],
+          "seenFingerprint": "bafaea6bf1d58e33",
+          "state": "waiting-on-them",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": []
+  }
+}

@@ -667,14 +667,14 @@ def owner_lane(ev):
         return None
 
 
-def _apply_eval(entry, ev):
+def _apply_eval(entry, ev, *, legacy_update=False):
     entry.update({"state": ev["state"], "reasons": ev["reasons"], "next": ev["next"], "actions": ev["actions"],
                   "updated": now_iso()})
     for k in ("headSha", "branch", "ticket"):
         if ev.get(k):
             entry[k] = ev[k]
-    for k in ("url", "host", "hostName"):
-        if ev.get(k) and not entry.get(k):
+    for k in ("url", "host") if legacy_update else ("url", "host", "hostName"):
+        if ev.get(k) and (legacy_update or not entry.get(k)):
             entry[k] = ev[k]
     return entry
 
@@ -721,8 +721,15 @@ def sweep_facts(snap):
     if stamp and pr.get("host") in {"gitlab", "bitbucket", "ado"}:
         legacy["myStamp"] = dict(stamp, sha=pr.get("headSha"))
         legacy["lastReviewedSha"] = snap.get("sweepLastReviewedSha", pr.get("headSha"))
-    if pr.get("host") == "ado" and pr.get("build") == "pending":
-        legacy["pr"] = dict(pr, build="unknown")
+    if pr.get("host") == "ado":
+        # Legacy Azure discovery does not attach the poller's bot flag to comments.
+        legacy["threads"] = [
+            dict(thread, comments=[{k: v for k, v in comment.items() if k != "bot"}
+                                   for comment in thread.get("comments") or []])
+            for thread in threads
+        ]
+        if pr.get("build") == "pending":
+            legacy["pr"] = dict(pr, build="unknown")
     return legacy
 
 
@@ -1482,8 +1489,9 @@ def cmd_update(a):
         if not e:
             return None
         from fleet_pr_poller import checkpoint, lane_facts, record_for_entry, visible_events, review_pin
-        require_same_server(e, s["pr"])
         record = record_for_entry(checkpoint(a.key), e) if e.get("lane") else {}
+        if record:
+            require_same_server(e, s["pr"])
         # A snapshot can filter resolved threads only while it still refers to this observation.
         observed = s if s.get("pollObservation") == record.get("observation") else None
         visible = visible_events(record, e, observed)
@@ -1505,9 +1513,9 @@ def cmd_update(a):
         if not record:
             reasons = normalized.get("wakeReasons", [])
         ev = evaluate(dict(normalized, wakeReasons=reasons), e.get("as"), a.ticket_re)
-        if e.get("host"):
+        if record and e.get("host"):
             ev["host"] = e["host"]
-        _apply_eval(e, ev)
+        _apply_eval(e, ev, legacy_update=not record)
         e["seenFingerprint"] = s.get("sweepFingerprint", fingerprint(s))
         if record:
             e["seenPollFingerprint"] = fingerprint(normalized, tracked=True)
@@ -1785,20 +1793,20 @@ def cmd_snapshot(a):
     if a.host not in SNAPSHOT_HOSTS:
         _die("snapshot: producers ship for %s; fill the schema by hand for other hosts" % ", ".join(SNAPSHOT_HOSTS), 2)
     try:
+        from fleet_pr_poller import checkpoint, lane_facts, observed_snapshot, record_for_entry, visible_events
         entry = load_registry()["loops"].get(a.key)
-        source = bound = None
-        record = {}
-        if isinstance(entry, dict) and entry.get("lane"):
-            from fleet_pr_poller import checkpoint, lane_facts, observed_snapshot, record_for_entry, visible_events
+        record = (record_for_entry(checkpoint(a.key), entry)
+                  if isinstance(entry, dict) and entry.get("lane") else {})
+        if record:
             require_same_server(entry, {"host": a.host, "hostName": a.host_name})
-            record = record_for_entry(checkpoint(a.key), entry)
             try:
                 cfg = sweep_config(a.config)
             except (OSError, ValueError):
                 if a.config or a.host != "github":
                     raise
                 cfg = None
-            source = _hosts().TrackedSnapshots(cfg or {}, state_dir(), {}, lambda: None)
+            H = _hosts()
+            source = H.TrackedSnapshots(cfg or {}, state_dir(), {}, lambda: None)
             binding = dict(entry, host=entry.get("host") or a.host)
             if cfg is None and a.host == "github":
                 # Without WATCH configuration, GitHub still resolves the built-in github.com endpoint.
@@ -1808,13 +1816,13 @@ def cmd_snapshot(a):
                     bound = dict(bound, name=entry["hostName"])
             else:
                 bound = source.config_for(a.key, binding)
-            if a.host_name and _hosts().host_name(bound) != a.host_name:
+            if a.host_name and H.host_name(bound) != a.host_name:
                 raise ValueError("requested host is not the registered PR server")
-        if record:
             raw = source.snapshot(a.key, entry, cfg=bound, me=a.me)
             if raw is None:
                 raise ValueError("registered PR server is rate limited")
             snap = observed_snapshot(raw, a.key, entry.get("host") or a.host)
+            require_same_server(entry, snap["pr"])
             sweep_hash = fingerprint(sweep_facts(snap))
             snap["threads"] = [dict(thread, trackedComments=True) for thread in snap.get("threads") or []]
             snap = lane_facts(with_acks(snap), record, entry)
@@ -1823,40 +1831,28 @@ def cmd_snapshot(a):
                         registeredRole=entry.get("as"), sweepFingerprint=sweep_hash,
                         pollObservation=record.get("observation"))
         elif a.host == "github":
-            if bound is None:
-                try:  # issue #258: use the repo's configured account when one exists
-                    cfg = sweep_config(a.config)
-                except (OSError, ValueError):
-                    if a.config:
-                        raise
-                    cfg = None
-            if bound and entry.get("hostName"):
-                token = _hosts().github_token(bound)
-                viewer = a.me or bound.get("me") or bound.get("account")
-            else:
-                token, viewer = None, a.me
-            snap = snapshot_github(a.key, viewer, a.ticket_re, token=token,
-                                   cfg=cfg if isinstance(cfg, dict) else None, pin_me=bool(a.me))
+            try:  # issue #258: use the repo's configured account when one exists
+                cfg = sweep_config(a.config)
+            except (OSError, ValueError):
+                if a.config:
+                    raise
+                cfg = None
+            snap = snapshot_github(a.key, a.me, a.ticket_re, cfg=cfg if isinstance(cfg, dict) else None,
+                                   pin_me=bool(a.me))
             snap["pr"]["host"] = "github"
         else:
             H = _hosts()
             repo, _n = parse_key(a.key)
-            if bound is None:
-                hosts = [h for h in (sweep_config(a.config).get("hosts") or []) if isinstance(h, dict)
-                         and h.get("kind") == a.host and (not a.host_name or H.host_name(h) == a.host_name)]
-                if not hosts:
-                    raise ValueError("no %s host in prSweep.hosts of %s" % (a.host, a.config or "watch.json"))
-                if a.host == "ado":  # issue #262: the key is org/project/repo
-                    bound = H.ado_entry_for(hosts, repo)
-                else:
-                    bound = next((h for h in hosts if isinstance(h.get("repos"), list) and repo in h["repos"]), hosts[0])
-            cfg = bound
+            hosts = [h for h in (sweep_config(a.config).get("hosts") or []) if isinstance(h, dict)
+                     and h.get("kind") == a.host and (not a.host_name or H.host_name(h) == a.host_name)]
+            if not hosts:
+                raise ValueError("no %s host in prSweep.hosts of %s" % (a.host, a.config or "watch.json"))
+            if a.host == "ado":  # issue #262: the key is org/project/repo
+                cfg = H.ado_entry_for(hosts, repo)
+            else:
+                cfg = next((h for h in hosts if isinstance(h.get("repos"), list) and repo in h["repos"]), hosts[0])
             host = H.host_for(cfg, state=state_dir())
             snap = host.snapshot(a.key, [a.me] if a.me else host.me())
-            if cfg.get("name"):
-                snap["pr"]["hostName"] = cfg["name"]
-        if entry and entry.get("lane"):
-            require_same_server(entry, snap["pr"])
         print(json.dumps(snap))  # one line: appends to JSONL
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as e:
         _die("snapshot: %s" % e)

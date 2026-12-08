@@ -124,19 +124,22 @@ def lane_closed_at(entry):
     return (entry.get("closedAt") or entry.get("updated")) if entry.get("state") == "done" and closed else None
 
 
+def read_checkpoints(path):
+    try:
+        doc = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {"prs": {}, "backoff": {}}
+    if not isinstance(doc, dict) or not isinstance(doc.get("prs"), dict) or not isinstance(doc.get("backoff"), dict):
+        raise ValueError("invalid poller checkpoints")
+    return doc
+
+
 def checkpoint(key):
     try:
-        doc = json.loads((Path(loops.state_dir()) / "pr-poller" / "checkpoints.json").read_text())
-    except FileNotFoundError:
+        record = read_checkpoints(Path(loops.state_dir()) / "pr-poller" / "checkpoints.json")["prs"].get(key)
+    except (OSError, ValueError):
         return {}
-    if not isinstance(doc, dict) or not isinstance(doc.get("prs"), dict):
-        raise ValueError("invalid poller checkpoints")
-    record = doc["prs"].get(key)
-    if record is None:
-        return {}
-    if not valid_record(record):
-        raise ValueError("invalid PR checkpoint")
-    return record
+    return record if valid_record(record) else {}
 
 
 def record_for_entry(record, entry):
@@ -231,12 +234,19 @@ def registry_version(entry):
 
 
 def valid_record(record):
+    def valid_events(events):
+        return (isinstance(events, list) and all(
+            isinstance(event, dict) and isinstance(event.get("id"), str)
+            and isinstance(event.get("reason", ""), str)
+            and isinstance(event.get("threads", []), list)
+            and all(isinstance(thread, str) for thread in event.get("threads", []))
+            and (not event.get("terminal") or all(
+                k in event for k in ("head", "fingerprint", "registryVersion")))
+            for event in events))
+
     return (isinstance(record, dict) and isinstance(record.get("actions"), dict)
             and isinstance(record.get("owner"), list) and len(record["owner"]) == 2
-            and isinstance(record.get("pending"), list)
-            and all(isinstance(e, dict) and isinstance(e.get("id"), str)
-                    and (not e.get("terminal") or all(k in e for k in ("head", "fingerprint", "registryVersion")))
-                    for e in record["pending"]))
+            and valid_events(record.get("pending")) and valid_events(record.get("delivered", [])))
 
 
 def review_pin(snapshot, record, entry=None):
@@ -268,14 +278,8 @@ class Poller:
         self.workers = []
 
     def load(self):
-        try:
-            doc = json.loads(self.doc_path.read_text())
-        except FileNotFoundError:
-            doc = {"prs": {}, "backoff": {}}
-        if not isinstance(doc, dict) or not isinstance(doc.get("prs"), dict) or not isinstance(doc.get("backoff"), dict):
-            raise ValueError("invalid poller checkpoints")
-        self.doc = doc
-        self.records = doc["prs"]
+        self.doc = read_checkpoints(self.doc_path)
+        self.records = self.doc["prs"]
 
     def save(self):
         with self.save_lock:
@@ -726,15 +730,24 @@ def status(directory, args):
                     pass
         state = "stale" if stale else ("degraded" if unhealthy else "ok")
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        data, state = {}, "missing"
+        data, last, state = {}, {}, "missing"
+    try:
+        invalid = any(not valid_record(record) for record in
+                      read_checkpoints(directory / "checkpoints.json")["prs"].values())
+    except (OSError, ValueError):
+        invalid = True
+    if invalid:
+        state = "degraded"
+        data["checkpointError"] = "invalid or unreadable checkpoints.json"
     if args.json:
         print(json.dumps(dict(data, status=state), sort_keys=True))
     else:
         print("PR poller: " + state)
-        observed = last if data else {}
-        for key in sorted(observed.get("partialPRs", [])):
+        if invalid:
+            print("  " + data["checkpointError"])
+        for key in sorted(last.get("partialPRs", [])):
             print("  %s partly read" % key)
-        for key, owner in sorted(observed.get("waitingOwners", {}).items()):
+        for key, owner in sorted(last.get("waitingOwners", {}).items()):
             print("  %s waiting for %s (owner missing from roster)" % (key, owner))
     return 0 if state == "ok" else 1
 
