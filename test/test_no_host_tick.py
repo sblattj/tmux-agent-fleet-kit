@@ -162,11 +162,15 @@ class TestRelayFixtures(HostBase):
 RUNS = {".py": re.compile(r"""[,(\[]\s*["']tick["']"""),
         ".sh": re.compile(r"""(?:\$\{?\w+\}?|\bfleet(?:-lifecycle)?)["']*\s+tick\b(?!:)""")}
 CALLS = {".py": re.compile(r"^\s+.*\bno_host_tick\(", re.M), ".sh": re.compile(r'^no_host_tick "\$\w+"', re.M)}
+LIVING = "outbox_living_base.py calls the helper in setUp, and every command runs with that environment"
 # a file that may tick without the helper, and why
 EXEMPT = {
     "test_acp_kiro_live.sh": "opt-in live run: the real CLI needs the real HOME; it pins the browser, transcripts and roles.toml itself",
     "test_acp_opencode.sh": "ticks only in its opt-in live section, with --json --no-hooks (no browser, no ledger)",
     "test_call_probes.py": "runs `fleet probe call tick`, and call_probes_base.py calls the helper for every command",
+    "test_outbox_living.py": LIVING,
+    "test_outbox_living_faults.py": LIVING,
+    "test_outbox_living_unclear.py": LIVING,
 }
 
 
