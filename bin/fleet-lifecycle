@@ -1952,6 +1952,10 @@ cmd_tick() {
   need python3
   local a adopt= rest=()
   for a in "$@"; do case $a in --adopt) adopt=--apply ;; *) rest+=("$a") ;; esac; done
+  # issue #479: OpenCode lanes launched without finding their session; on stderr, so --json stays JSON
+  for a in $(jq -r 'to_entries[] | select(.value.cli=="opencode" and .value.status=="live" and .value.sidSince and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null); do
+    "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$a" >&2 || true
+  done
   pyh tick ${rest[@]+"${rest[@]}"}
   # side runs (issue #19): ach runs under a lane; a dry run unless --adopt. --json keeps stdout pure JSON.
   case " ${rest[*]-} " in
@@ -2043,6 +2047,8 @@ cmd_park() {
   # issue #349: a parking signal for the whole park, from before the /compact, so a goal re-arm never types into a lane
   # being stopped. It holds this shell's pid: a park that dies leaves a dead pid, which the re-arm ignores
   mkdir -p "$STATE/parking" && roster_write_owner "$STATE/parking/$name" || true
+  # issue #479: an OpenCode lane whose session appeared after its launch gave up; only its running server can tell
+  [ "$cli" != opencode ] || [ -n "$(roster_get "$name" session_id)" ] || "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$name" || true
   facts=$(pyh facts "$name")
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
   if lane_owns_pane "$name" "$pane" && [ "$compact" = 1 ]; then

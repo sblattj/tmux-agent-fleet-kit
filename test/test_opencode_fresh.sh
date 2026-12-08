@@ -77,10 +77,48 @@ t "status-preferred launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 eq "the id in /session/status beats a newer unheld rival" "ses_MINE$(port STAT)" "$(sid STAT)"
 stub '{"OC_STUB_RIVAL": "1", "OC_STUB_STATUS": "0"}'
 out=$("$FLEET" launch --cli opencode --dir "$W" NOSTAT prompt "$T/prompt.txt" 2>&1); rc=$?
-eq "control: with no status the newest unheld new root wins" "ses_RIVAL$(port NOSTAT)" "$(sid NOSTAT)"
+eq "with no status the session that holds this launch's prompt wins over a newer rival" "ses_MINE$(port NOSTAT)" "$(sid NOSTAT)"
+
+# ---- (2b) issue #479: lanes launched at the same time in one dir. Another lane's new session (ses_EARLY) is in the
+# shared store, held by no row yet, before this lane's own session exists: it is never recorded for this lane.
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_DELAY": "2"}'
+out=$("$FLEET" launch --cli opencode --dir "$W" EARLYS prompt "$T/prompt.txt" 2>&1); rc=$?
+t "launch next to another lane's new session exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+eq "it waits for its own session (status)" "ses_MINE$(port EARLYS)" "$(sid EARLYS)"
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_DELAY": "2", "OC_STUB_STATUS": "0"}'
+out=$("$FLEET" launch --cli opencode --dir "$W" EARLYP prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "it waits for its own session (first message, no status)" "ses_MINE$(port EARLYP)" "$(sid EARLYP)"
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_DELAY": "2", "OC_STUB_STATUS": "0"}'
+out=$("$FLEET" launch --cli opencode --dir "$W" EARLYG goal "$T/goal.txt" 2>&1); rc=$?
+eq "a goal launch waits for its own session too" "ses_MINE$(port EARLYG)" "$(sid EARLYG)"
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_DELAY": "2", "OC_STUB_STATUS": "0", "OC_STUB_PLUGIN": "1"}'
+printf '/goal finish what "goal two.json" says; the file wins\nor stop after 3 turns\n' > "$T/goalq.txt"
+out=$("$FLEET" launch --cli opencode --dir "$W" EARLYQ goal "$T/goalq.txt" 2>&1); rc=$?
+eq "a goal the plugin rewrote (no quotes) is still its own" "ses_MINE$(port EARLYQ)" "$(sid EARLYQ)"
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_DELAY": "2", "OC_STUB_STATUS": "0", "OC_STUB_PLUGIN": "1", "OC_STUB_LONGER": "1"}'
+printf '/goal finish goal.json, the file wins, or stop after 3 turns, for issue 1\n' > "$T/goal1.txt"
+out=$("$FLEET" launch --cli opencode --dir "$W" EARLYL goal "$T/goal1.txt" 2>&1); rc=$?
+eq "another lane's longer goal (issue 12) is not this one's (issue 1)" "ses_MINE$(port EARLYL)" "$(sid EARLYL)"
+# TWIN: a live lane in the same dir, launched with the same prompt, whose session is not recorded yet. The prompt can't
+# tell the two apart, so only the lane's own /session/status counts.
+printf 'the same words\n' > "$T/same.txt"; cp "$T/same.txt" "$FLEET_STATE/launch/TWIN.txt"
+twinpane=$(tm new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n TWIN "$(lane_cmd "$FLEET_STATE" TWIN)")
+WP=$(cd "$W" && pwd -P)
+jq --arg p "$twinpane" --arg d "$WP" '.TWIN = {name:"TWIN", cli:"opencode", mode:"prompt", pane:$p, session_id:null, dir:$d}' "$R" > "$R.t" && mv "$R.t" "$R"
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_DELAY": "2", "OC_STUB_SAME": "EARLY"}'
+out=$("$FLEET" launch --cli opencode --dir "$W" SAME1 prompt "$T/same.txt" 2>&1); rc=$?
+eq "same prompt as a lane still starting: its own status decides" "ses_MINE$(port SAME1)" "$(sid SAME1)"
+tm kill-pane -t "$(jq -r .SAME1.pane "$R")"
+stub '{"OC_STUB_EARLY": "1", "OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0", "OC_STUB_SAME": "EARLY"}'
+out=$("$FLEET" launch --cli opencode --dir "$W" SAME2 prompt "$T/same.txt" 2>&1); rc=$?
+t "same prompt and no status: the launch fails instead of guessing" test $rc -eq 1
+eq "and it records no session" "" "$(sid SAME2)"
+tm kill-pane -t "$(jq -r .SAME2.pane "$R")"; tm kill-pane -t "$twinpane"
+out=$("$FLEET" launch --cli opencode --dir "$W" SAME3 prompt "$T/same.txt" 2>&1); rc=$?
+eq "control: with the other lane gone the same session is taken" "ses_EARLY$(port SAME3)" "$(sid SAME3)"
 
 # ---- (3) the only candidate is held by a live lane: the launch fails naming both lanes, the roster keeps no copy
-stub '{"OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0"}'
+stub '{"OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0", "OC_STUB_SAME": "ses_NEWEST"}'
 out=$("$FLEET" launch --cli opencode --dir "$W" HELD prompt "$T/prompt.txt" 2>&1); rc=$?
 t "fresh launch whose only candidate is held exits 1" test $rc -eq 1
 t "it says FAIL naming HELD, OTHER and ses_NEWEST" bash -c 'printf "%s" "$1" | grep "^FAIL " | grep "HELD" | grep "OTHER" | grep -q "ses_NEWEST"' _ "$out" \
@@ -105,8 +143,9 @@ t "RESB's roster does not keep OTHER's session" test "$(sid RESB)" != ses_NEWEST
 
 # ---- (5) controls: the same two launches succeed once OTHER's pane is gone (only liveness changed)
 other "%999999"
-stub '{"OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0"}'
-out=$("$FLEET" launch --cli opencode --dir "$W" HELD2 prompt "$T/prompt.txt" 2>&1); rc=$?
+printf 'work on it, again\n' > "$T/prompt2.txt"  # HELD and CLASH are live with no session id and hold prompt.txt
+stub '{"OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0", "OC_STUB_SAME": "ses_NEWEST"}'
+out=$("$FLEET" launch --cli opencode --dir "$W" HELD2 prompt "$T/prompt2.txt" 2>&1); rc=$?
 t "control: with OTHER dead the fresh launch exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 eq "control: with OTHER dead it may take ses_NEWEST" ses_NEWEST "$(sid HELD2)"
 out=$("$FLEET" launch --cli opencode --dir "$W" RESC resume ses_PRE 2>&1); rc=$?

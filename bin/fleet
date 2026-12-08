@@ -1715,6 +1715,8 @@ EOF
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
+  # issue #479: when this launch started, for a session that appears after the proof gave up (opencode_late_sid)
+  [ "$cli" != opencode ] || roster_merge "$name" "$(jq -n --arg s "$sid" --argjson t "$t0ms" '{sidSince:(if $s=="" then $t else null end)}')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -1949,27 +1951,77 @@ live_held_sids() { # self -> JSON array of the session ids OTHER roster rows wit
     "$ROSTER" 2>/dev/null || printf '[]\n'
 }
 
-opencode_fresh_sid() { # name port dir start-ms -> the session this launch created, or nothing (issue #104)
+opencode_prompt_sids() { # name port dir session-ids... -> JSON array of the ids whose first user message is this launch's prompt
+  # issue #479: lanes launched at the same time in one dir see each other's new sessions before any row holds them.
+  # The prompt can't tell this lane from another live one that has the same prompt in the same dir and no id yet: none.
+  local name=$1 port=$2 dir=$3 want other lanes id out=
+  shift 3
+  want=$(cat "$STATE/launch/$name.txt" 2>/dev/null) || want=
+  [ -n "$want" ] || { printf '[]\n'; return 0; }
+  lanes=$(lanes_alive)
+  while IFS= read -r other; do
+    [ -n "$other" ] || continue
+    if printf '%s\n' "$lanes" | grep -qxF -- "$other" && [ "$(cat "$STATE/launch/$other.txt" 2>/dev/null)" = "$want" ]; then printf '[]\n'; return 0; fi
+  done <<< "$(jq -r --arg me "$name" --arg d "$dir" 'to_entries[] | select(.key!=$me and .value.cli=="opencode" and .value.dir==$d and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null || true)"
+  for id in "$@"; do
+    # a /goal prompt may reach the session as the goal plugin's own text, "New active goal: <arguments>" and more lines,
+    # without the quotes around a quoted phrase: the arguments must be there as whole lines ("issue 1" is not "issue 12")
+    if curl -fsS --max-time 3 "http://127.0.0.1:$port/session/$id/message" 2>/dev/null | jq -e --arg w "$want" '
+        def norm: gsub("\\s+"; " ") | ltrimstr(" ") | rtrimstr(" ");
+        def lines: gsub("[\"\\x27]"; "") | split("\n") | map(norm | select(. != "")) | "\n" + join("\n") + "\n";
+        (if ($w | test("^/[^\\s]+\\s+[^\\s]")) then ($w | sub("^/[^\\s]+\\s+"; "") | lines) else null end) as $args
+        | [.[] | select(.info.role=="user")] | first | [.parts[]? | select(.type=="text") | (.text // "")]
+        | any(norm == ($w | norm) or ($args != null and (lines | contains($args) or contains(": " + $args[1:]))))' >/dev/null 2>&1; then out="$out $id"; fi
+  done
+  jq -cn --arg o "$out" '$o | split(" ") | map(select(. != ""))'
+}
+
+opencode_fresh_sid() { # name port dir start-ms [late] -> the session this launch created, or nothing (issue #104)
   # Lanes share one session store, so GET /session lists every lane's sessions in the dir. Only a root session (no
-  # parentID) in the dir, created at or after the launch start, that no other live roster row holds, counts. Before
+  # parentID) in the dir, created at or after the launch start, that no other live roster row holds and that starts with
+  # this launch's prompt (issue #479: another lane's new session may not be in its row yet) counts. Before
   # that, a root session in the dir that the lane's own server names in GET /session/status (in memory, this server
   # only) wins outright, held or not: if another live lane holds it, the guard in proof_opencode fails the launch
   # rather than silently picking some other session. (The /session/status shape is parsed loosely: a map keyed by
   # session id, or a list of {id}; anything else means no preference.)
-  local name=$1 port=$2 dir=$3 start=$4 list st held
+  # late (opencode_late_sid): minutes or hours after the launch, so a session any other row holds, parked ones too, is
+  # out, and so is a choice between two.
+  local name=$1 port=$2 dir=$3 start=$4 late=${5:-} list st held new mine=
   list=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null) || return 0
   st=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session/status" 2>/dev/null \
     | jq -c '(if type=="object" and (.data|type)=="object" then .data else . end)
       | if type=="object" then keys elif type=="array" then map(.id // .sessionID // empty) else [] end' 2>/dev/null) || st=
   [ -n "$st" ] || st='[]'
-  held=$(live_held_sids "$name")
-  jq -r --arg d "$dir" --argjson t "${start:-0}" --argjson st "$st" --argjson held "$held" '
+  if ! jq -e --arg d "$dir" --argjson st "$st" 'any(.[]; .directory==$d and (.parentID // null)==null and (.id as $i | $st | any(.==$i)))' <<< "$list" >/dev/null 2>&1; then
+    new=$(jq -r --arg d "$dir" --argjson t "${start:-0}" '.[] | select(.directory==$d and (.parentID // null)==null and (.time.created // 0) >= $t) | .id' <<< "$list" 2>/dev/null || true)
+    [ -z "$new" ] || mine=$(opencode_prompt_sids "$name" "$port" "$dir" $new)
+  fi
+  [ -n "$mine" ] || mine='[]'
+  if [ -n "$late" ]; then held=$(jq -c --arg me "$name" '[to_entries[] | select(.key!=$me) | .value.session_id // empty]' "$ROSTER" 2>/dev/null) || return 0
+  else held=$(live_held_sids "$name"); fi  # read after the same-prompt check: a lane that just got its id is in one or the other
+  jq -r --arg d "$dir" --argjson t "${start:-0}" --argjson st "$st" --argjson held "$held" --argjson mine "$mine" --arg late "$late" '
     [.[] | select(.directory==$d and (.parentID // null)==null)] | sort_by(.time.created)
     | ((map(select(.id as $i | $st | any(.==$i))) | last)
-       // (map(select((.time.created // 0) >= $t and (.id as $i | $held | any(.==$i) | not))) | last))
+       // (map(select((.time.created // 0) >= $t and (.id as $i | ($mine | any(.==$i)) and ($held | any(.==$i) | not))))
+           | if $late != "" and length > 1 then null else last end))
     | .id // empty' <<< "$list" 2>/dev/null || true
 }
 
+opencode_late_sid() { # name -> records the session of a live lane whose launch found none (issue #479); fleet tick and park
+  local name=$1 port start dir sid
+  [ "$(roster_get "$name" cli)" = opencode ] && [ -z "$(roster_get "$name" session_id)" ] || return 0
+  port=$(roster_get "$name" port); start=$(roster_get "$name" sidSince); dir=$(roster_get "$name" dir)
+  if [ -n "$port" ] && [ -n "$start" ] && lane_owns_pane "$name" "$(roster_get "$name" pane)"; then
+    sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start" late)
+    if [ -n "$sid" ] && jq -e --arg me "$name" --arg s "$sid" 'any(to_entries[]; .key!=$me and .value.session_id==$s) | not' "$ROSTER" >/dev/null 2>&1; then
+      roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
+      flog "$name session $sid recorded late"
+      echo "OK $name session=$sid (it appeared after the launch)"
+      return 0
+    fi
+  fi
+  echo "WARN $name has no session id: no opencode session is provably its own, so fleet reopen $name needs --fresh" >&2
+}
 proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
   local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} sid= holders
   need curl
@@ -1984,14 +2036,14 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
   else
     # issue #104: a fresh launch records only a session it created (opencode_fresh_sid), never the newest in the dir
     if ! poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")"; then
-      local taken
+      local taken noid="; $name is running with no session id, fleet tick or fleet park records its session if it appears"
       taken=$(curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -r --arg d "$dir" --argjson t "${start:-0}" \
         '[.[] | select(.directory==$d and (.parentID // null)==null and (.time.created // 0) >= $t) | .id] | .[]' 2>/dev/null || true)
       for sid in $taken; do
         holders=$(live_sid_holders "$name" "$sid" | paste -sd, -)
-        [ -z "$holders" ] || die "no new opencode session for $name on port $port after $(min 60 "$PROOF_T")s; the only candidate $sid is held by live lane $holders"
+        [ -z "$holders" ] || die "no new opencode session for $name on port $port after $(min 60 "$PROOF_T")s; the only candidate $sid is held by live lane $holders$noid"
       done
-      die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s"
+      die "no opencode session for $name on port $port after $(min 60 "$PROOF_T")s$noid"
     fi
   fi
   # never let two live lanes share a session id: refuse, and drop the id from this lane's row (launch wrote it there)
@@ -2509,6 +2561,7 @@ case $sub in
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # fleet ui [open|build|serve|url]: the fleet UI (#124) and its hub: one port, one token
   send) exec python3 "$ROOT/lib/fleet_send_cli.py" "$@" ;;
+  opencode-sid) [ $# -eq 1 ] || die "opencode-sid is internal to fleet tick and fleet park"; opencode_late_sid "$1" ;;  # issue #479
   goal-rearm) role_guard goal-rearm; { [ $# -eq 1 ] || { [ $# -eq 3 ] && [ "$2" = --turns ]; }; } || die "usage: fleet goal-rearm <name> [--turns N]"
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_mesh.py" goal-rearm "$1" --now "${@:2}" ;;  # issue #259
   account-dialog) # issue #374: status|answer|ensure|run. Keys into a lane's pane: the human, ROUTE or AUTH

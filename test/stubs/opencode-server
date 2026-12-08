@@ -9,16 +9,24 @@
 #                                           the --prompt starts with /goal, like the goal plugin's marker)
 #                          ses_CHILD<port>  child of ses_MINE<port> (parentID), created a bit later
 #                          ses_RIVAL<port>  root, created later still, only when OC_STUB_RIVAL=1 (another server's)
+#                        and from the start, only when OC_STUB_EARLY=1:
+#                          ses_EARLY<port>  root, created when this server started: a lane launched at the same time
+#                                           in the same dir made it, and no roster row holds it yet
 #                        (real opencode caps the list at the newest 100 sessions across every dir, so an old resumed
 #                        session is often missing from it)
 #   GET /session/status  {"ses_MINE<port>": {"type": "busy"}} once it exists; {} when OC_STUB_STATUS=0; names
 #                        OC_STUB_STATUS_ID instead when that is set
 #   GET /session/<id>    200 {"id": id} for every listed id and every id in OC_STUB_KNOWN; else 404
+#   GET /session/<id>/message  the session's first user message: this launch's --prompt for ses_MINE<port> and for every
+#                        id in OC_STUB_SAME (comma list, "EARLY" = ses_EARLY<port>); another prompt for the others
+#                        OC_STUB_PLUGIN=1: a /goal prompt is stored the way the goal plugin stores it, "New active goal: ..."
+#                        with the quotes around a quoted phrase in its first line gone
+#                        OC_STUB_LONGER=1: the others' prompt is this one with a "2" at the end
 # OC_STUB_NOMINE=1: a fresh launch never makes its own session. Settings come from the env, overridden per launch by
 # $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
 # argv is recorded to $FLEET_STATE/oc-argv/<port>. A tmux pane does not inherit the test's env, so the tests bake
 # FLEET_STATE and OC_STUB_KNOWN into a wrapper that execs this file.
-import http.server, json, os, sys, threading, time
+import http.server, json, os, re, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # test/
 from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
 args = sys.argv[1:]
@@ -42,6 +50,16 @@ sessions = [
     {"id": "ses_NEWEST", "directory": lane_dir, "time": {"created": 9999999999999}},
     {"id": "ses_PRE", "directory": lane_dir, "time": {"created": started - 60000}},
 ]
+if cfg.get("OC_STUB_EARLY") == "1":
+    sessions.append({"id": "ses_EARLY%d" % port, "directory": lane_dir, "time": {"created": started}})
+same = {"ses_MINE%d" % port} | {"ses_EARLY%d" % port if x == "EARLY" else x for x in cfg.get("OC_STUB_SAME", "").split(",")}
+def stored(text):
+    """The first user message opencode keeps for this prompt."""
+    if cfg.get("OC_STUB_PLUGIN") != "1" or not text.startswith("/goal "):
+        return text
+    head, _, body = text[len("/goal "):].partition("\n")
+    words = [w[1:-1] if len(w) > 1 and w[0] == w[-1] and w[0] in "\"'" else w for w in re.findall(r"\"[^\"]*\"|'[^']*'|\S+", head)]
+    return "New active goal: " + " ".join(words) + ("\n" + body if body else "") + "\n\nLimits: 50 auto-continues."
 status = {}
 lock = threading.Lock()
 
@@ -79,6 +97,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.reply(200, list(sessions))
             if self.path == "/session/status":
                 return self.reply(200, dict(status))
+            if self.path.startswith("/session/") and self.path.endswith("/message"):
+                sid = self.path.split("/")[2]
+                if not any(s["id"] == sid for s in sessions):
+                    return self.reply(404, {"name": "NotFoundError"})
+                other = prompt.rstrip("\n") + "2" if cfg.get("OC_STUB_LONGER") == "1" else "another lane's prompt"
+                text = stored(prompt if sid in same else other)
+                return self.reply(200, [{"info": {"role": "user"}, "parts": [{"type": "text", "text": text}]}])
             if self.path.startswith("/session/"):
                 sid = self.path[len("/session/"):]
                 ok = sid in known or any(s["id"] == sid for s in sessions)
