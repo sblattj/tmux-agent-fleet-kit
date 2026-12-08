@@ -93,6 +93,7 @@ class Fleet:
             "FLEET_HUMAN": "Sam", "FLEET_RULES_SCOPE": "lanes", "FLEET_CDP_URL": "http://127.0.0.1:1",
             "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
             "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
+            "FLEET_MIGRATION_NO_PROOF": "1", "FLEET_MIGRATION_IDLE_WAIT": "30",  # stubs answer no proof question
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT}
 
     # ---- setup
@@ -146,7 +147,7 @@ class Fleet:
         self._reap(only=("fleet-update", "fleet_update_migration"))
         try:
             os.killpg(p.pid, 9)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group whose processes are all dead
             pass
         p.wait()
 
