@@ -4,6 +4,8 @@ for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; do
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=${DESKS_LAYOUT_TEST_ROOT:-$(cd "$HERE/.." && pwd -P)}
 FLEET=$ROOT/bin/fleet
+pty_count=$(ps -ax -o tty= | awk '$1 != "??" && !seen[$1]++ { n++ } END { print n+0 }')
+[ "$pty_count" -le 200 ] || { echo "FAIL layout test: $pty_count PTYs are already open"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/dltest.XXXXXX")
 export FLEET_TMUX_SOCKET=dltest-$$
 export FLEET_TMUX_SESSION=dls
@@ -23,7 +25,14 @@ cleanup() {
   local rc=$?
   [ -z "${paused_watcher:-}" ] || kill -CONT "$paused_watcher" 2>/dev/null || true
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
-  reap_run_procs "$T"; rm -rf "${T:?}"
+  reap_run_procs "$T"
+  local remaining
+  remaining=$(run_procs "$T")
+  if [ -n "$remaining" ]; then
+    printf 'FAIL layout test left processes: %s\n' "$remaining" >&2
+    rc=1
+  fi
+  rm -rf "${T:?}"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -39,6 +48,9 @@ t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1"
 
 export FLEET_STATE=$T/state
 mkdir -p "$FLEET_STATE" "$T/config"
+printf '/bin/sleep 45\n' > "$T/idle.sh"
+printf "set -g default-command 'exec /bin/sh %s/idle.sh'\nset -s exit-empty off\n" "$T" > "$T/tmux.conf"
+tm -f "$T/tmux.conf" start-server || exit 1
 cat > "$T/bin/claude" <<'STUB'
 #!/usr/bin/env bash
 printf '> '
@@ -252,7 +264,7 @@ if { [ "${3:-}" = source-file ] && [ "${4:-}" = - ]; } ||
       printf '%s\n' "$commands" | "$LAYOUT_REAL_TMUX" "$@"
       exit $? ;;
     join-failure)
-      sed "/^'join-pane'/s/'-s' '%[0-9][0-9]*'/'-s' '%99999'/" | "$LAYOUT_REAL_TMUX" "$@"
+      sed "s/\('join-pane'[^;]*'-s' \)'%[0-9][0-9]*'/\1'%99999'/" | "$LAYOUT_REAL_TMUX" "$@"
       exit $? ;;
     focus)
       : > "$LAYOUT_SHIM_STATE/batch-ready"

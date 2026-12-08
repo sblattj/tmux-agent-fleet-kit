@@ -6,6 +6,8 @@ unset TMUX
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=${DESKS_LAYOUT_TEST_ROOT:-$(cd "$HERE/.." && pwd -P)}
 FLEET=$ROOT/bin/fleet
+pty_count=$(ps -ax -o tty= | awk '$1 != "??" && !seen[$1]++ { n++ } END { print n+0 }')
+[ "$pty_count" -le 200 ] || { echo "FAIL browser layout test: $pty_count PTYs are already open"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/dlbrowser.XXXXXX")
 export FLEET_TMUX_SOCKET=dlbrowser-$$ FLEET_TMUX_SESSION=browser-layout
 export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config FLEET_CLAUDE_HOME=$T/claude
@@ -16,6 +18,12 @@ cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
   reap_run_procs "$T"
+  local remaining
+  remaining=$(run_procs "$T")
+  if [ -n "$remaining" ]; then
+    printf 'FAIL browser layout test left processes: %s\n' "$remaining" >&2
+    rc=1
+  fi
   rm -rf "${T:?}"
   exit "$rc"
 }
@@ -60,7 +68,9 @@ mkdir -p "$T/work" "$FLEET_CLAUDE_HOME" "$FLEET_CONFIG_DIR" "$FLEET_STATE/launch
 printf '#!/bin/sh\nwhile read -r line; do :; done\n' > "$FLEET_CLAUDE_BIN"
 chmod +x "$FLEET_CLAUDE_BIN"
 printf 'exec sleep 120\n' > "$FLEET_STATE/launch/BROWSER-JOBS.sh"
-tm new-session -d -s "$FLEET_TMUX_SESSION" -n terminal 'sleep 120'
+printf '/bin/sleep 45\n' > "$T/idle.sh"
+printf "set -g default-command 'exec /bin/sh %s/idle.sh'\n" "$T" > "$T/tmux.conf"
+tm -f "$T/tmux.conf" new-session -d -s "$FLEET_TMUX_SESSION" -n terminal 'sleep 120'
 tm set-option -g default-size 170x40
 FLEET_DESK_LAYOUT=1 up
 decide=$(jq -r '.DECIDE.pane' "$FLEET_STATE/roster.json")

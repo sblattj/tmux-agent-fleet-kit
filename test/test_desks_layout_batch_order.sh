@@ -80,7 +80,12 @@ for trial in range(300):
     layout.fmt = fmt
     layout.shown_desks = lambda *_: []
     layout.layout_summary = lambda *_: None
-    layout.option = lambda _, key: str(int(key.removeprefix(layout.REQUEST).upper() in requested))
+    def option(_, key):
+        name = key.removeprefix(layout.REQUEST).upper()
+        if name == "BROWSER-JOBS" and name in requested:
+            return live.get(name, "")
+        return str(int(name in requested))
+    layout.option = option
     layout.tm = lambda *_: ""
     layout.focus_snapshot = lambda _: ("", focus, attached)
     layout.session_windows = lambda: ({sid: dict(value) for sid, value in windows.items()},

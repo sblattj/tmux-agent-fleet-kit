@@ -23,6 +23,7 @@ OPTIONAL_DESKS = {
 OPTIONAL = tuple(OPTIONAL_DESKS)
 ENABLED = "@fleet-desk-layout"
 REQUEST = "@fleet-desk-layout-request-"
+BROWSER_REQUEST = REQUEST + BROWSER_JOBS.lower()
 SUMMARY = "@fleet-desk-layout-summary"
 SAVED = "@fleet-desk-layout-saved-status"
 MIN_WIDTH = 80
@@ -216,21 +217,25 @@ WINDOW_MOVES = {"join-pane", "move-pane", "move-window", "swap-window", "kill-wi
 
 def batch_script(commands):
     moved = False
-    lines = []
     for command in commands:
         verb = command[0]
         if moved and verb == "select-window":
             raise ValueError("select-window must precede window moves in a desk layout batch")
         moved = moved or verb in WINDOW_MOVES
-        line = script_line(command)
-        if verb == "break-pane":
+    # Newlines create separate tmux command groups. A semicolon chain
+    # discards its remaining commands when any command fails.
+    separator = " ; "
+    lines = []
+    for command in reversed(commands):
+        lines.append(script_line(command))
+        if command[0] == "break-pane":
             # Recheck at execution time in case another tmux command removed
-            # a pane after planning. Breaking the last pane moves the window.
+            # a pane after planning. The branch owns the entire remainder
+            # so a refused break cannot be followed by a link or selection.
             pane = command[command.index("-s") + 1]
             check = script_line(["if-shell", "-F", "-t", pane, "#{>:#{window_panes},1}"])
-            line = check + " { " + line + " } { display-message -p retry }"
-        lines.append(line)
-    return "\n".join(lines) + "\n"
+            lines = [check + " { " + separator.join(reversed(lines)) + " } { display-message -p retry }"]
+    return separator.join(reversed(lines)) + "\n"
 
 
 def batch(commands, target, snapshot, windows, geometry=None):
@@ -256,11 +261,21 @@ def batch(commands, target, snapshot, windows, geometry=None):
     return "retry" not in tm("source-file", "-", stdin=script).splitlines()
 
 
-def select_join_destination(commands, recovery, indexes, session, source, pane, dest):
-    if dest not in indexes[session].values():
-        slot = allocate(indexes, session)
-        commands.append(["link-window", "-d", "-s", dest, "-t", slot])
-        indexes[session][int(slot.split(":")[1])] = dest
+def link_for_viewer(commands, indexes, groups, session, source):
+    for index, window in indexes[session].items():
+        if window == source:
+            return f"{session}:{index}"
+    slot = allocate(indexes, session)
+    commands.append(["link-window", "-d", "-s", source, "-t", slot])
+    index = int(slot.split(":")[1])
+    for sibling, slots in indexes.items():
+        if sibling == session or (groups[session] and groups[session] == groups[sibling]):
+            slots[index] = source
+    return slot
+
+
+def select_join_destination(commands, recovery, indexes, groups, session, source, pane, dest):
+    link_for_viewer(commands, indexes, groups, session, dest)
     target = session + ":" + dest
     commands.append(["select-window", "-t", target])
     commands.append(["display-message", "-p", "-t", target, "selected " + session + " #{pane_id}"])
@@ -342,15 +357,19 @@ def reconcile(target, action, desk):
                 raise ValueError(f"{BROWSER_JOBS} has no live pane")
             if action in ("show", "hide"):
                 request = REQUEST + desk.lower()
-                value = "1" if action == "show" else "0"
+                value = (browser if desk == BROWSER_JOBS else "1") if action == "show" else "0"
                 if option(target, request) != value:
                     tm("set-option", "-t", target, request, value)
-        requested = [name for name in OPTIONAL if option(target, REQUEST + name.lower()) == "1"]
-        if not browser_live and BROWSER_JOBS in requested:
-            tm("set-option", "-t", target, REQUEST + BROWSER_JOBS.lower(), "0")
-            requested.remove(BROWSER_JOBS)
         if not {"ROUTE", "DECIDE"} <= desks.keys():
             return False
+        requested = [name for name in OPTIONAL if name != BROWSER_JOBS
+                     and option(target, REQUEST + name.lower()) == "1"]
+        browser_request = option(target, BROWSER_REQUEST)
+        if browser_request.startswith("%"):
+            if browser_live and browser_request == browser:
+                requested.append(BROWSER_JOBS)
+            else:
+                tm("set-option", "-t", target, BROWSER_REQUEST, "0")
         decide, route = desks["DECIDE"], desks["ROUTE"]
         window, width, height, zoom, base, previous = fmt(
             decide, "#{window_id} #{window_width} #{window_height} #{window_zoomed_flag} "
@@ -388,15 +407,14 @@ def reconcile(target, action, desk):
                         continue
                     mirror = dest
                     if session != target and (not groups[target] or groups[session] != groups[target]):
-                        mirror = allocate(indexes, session)
-                        commands.append(["link-window", "-d", "-s", dest, "-t", mirror])
+                        mirror = link_for_viewer(commands, indexes, groups, session, dest)
                     elif session != target:
                         mirror = session + ":" + dest.split(":")[1]
                     commands.append(["select-window", "-t", mirror])
             elif fmt(pane, "#{window_name}") != hidden_name:
                 commands.append(["rename-window", "-t", home, hidden_name])
         followers = set()
-        for pane in wanted:
+        for pane in [route, *(pane for pane in wanted if pane != route)]:
             if pane in current:
                 continue
             src = fmt(pane, "#{window_id}")
@@ -404,7 +422,7 @@ def reconcile(target, action, desk):
             for session, (active_window, selected) in focus.items():
                 if (active_window, selected) != (src, pane) or session not in indexes:
                     continue
-                select_join_destination(commands, recovery, indexes, session, src, pane, window)
+                select_join_destination(commands, recovery, indexes, groups, session, src, pane, window)
                 followers.add(session)
             join_target = route if pane in (desks.get("AUTH"), browser) else decide
             joins.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", join_target])
@@ -429,8 +447,12 @@ def reconcile(target, action, desk):
             if not attached and target in followers:
                 selected = focus[target][1]
             commands.append(["select-pane", "-t", selected if selected in wanted else decide])
-        if apply_moves(commands, target, snapshot, affected, recovery, (window, width, height)):
-            break
+        try:
+            if apply_moves(commands, target, snapshot, affected, recovery, (window, width, height)):
+                break
+        except subprocess.CalledProcessError as err:
+            if attempt or "index in use:" not in (err.stderr or ""):
+                raise
     else:
         note("desk layout deferred while the operator changed focus")
         return False
@@ -451,15 +473,29 @@ def place(target, window, index):
         snapshot, focus, _ = focus_snapshot(target)
         indexes, groups = session_windows()
         slots = indexes[target]
-        old_index = next((i for i, wid in slots.items() if wid == window), None)
-        if old_index is None or old_index == index:
-            return
-        source, dest = f"{target}:{old_index}", f"{target}:{index}"
+        linked = [slot for slot, wid in slots.items() if wid == window]
+        grouped_focus = {session: active for session, (active, _) in focus.items()
+                         if session == target or (groups[target] and groups[session] == groups[target])}
+        dest = f"{target}:{index}"
         displaced = slots.get(index)
+        if not linked:
+            slot = allocate(indexes, target) if displaced else dest
+            if batch([["link-window", "-d", "-s", window, "-t", slot]], target, snapshot, {window, displaced}):
+                if slot == dest:
+                    return
+            continue
+        if index in linked:
+            aliases = [f"{target}:{slot}" for slot in linked if slot != index]
+            commands = [["select-window", "-t", f"{session}:{index}"]
+                        for session, active in grouped_focus.items() if active == window and aliases]
+            commands.extend(["unlink-window", "-t", alias] for alias in aliases)
+            if batch(commands, target, snapshot, {window}):
+                return
+            continue
+        old_index = linked[0]
+        source = f"{target}:{old_index}"
         commands = [] if displaced else [["link-window", "-d", "-s", source, "-t", dest]]
-        for session, (active, _) in focus.items():
-            if session != target and (not groups[target] or groups[session] != groups[target]):
-                continue
+        for session, active in grouped_focus.items():
             if active == window:
                 commands.append(["select-window", "-t", f"{session}:{index}"])
             elif active == displaced:
@@ -512,7 +548,7 @@ def plan_restore(target):
                 restore_focus = False
                 for session, selection in focus.items():
                     if selection == (source, pane) and session in indexes:
-                        select_join_destination(commands, recovery, indexes, session, source, pane, dest)
+                        select_join_destination(commands, recovery, indexes, groups, session, source, pane, dest)
                         restore_focus = not watching or pane in watching
                 joins.append(["join-pane", "-d", *flags, "-s", pane, "-t", host])
                 if restore_focus:
@@ -527,8 +563,7 @@ def plan_restore(target):
                     continue
                 mirror = destination
                 if session != target and (not groups[target] or groups[session] != groups[target]):
-                    mirror = allocate(indexes, session)
-                    commands.append(["link-window", "-d", "-s", destination, "-t", mirror])
+                    mirror = link_for_viewer(commands, indexes, groups, session, destination)
                 elif session != target:
                     mirror = session + ":" + destination.split(":")[1]
                 commands.append(["select-window", "-t", mirror])
@@ -630,8 +665,8 @@ def watch(target, state, server_pid):
                             "/#{P:#{pane_dead}}|")
     # A request can arrive and unzoom before the watcher samples either
     # zoom transition. Include request options so that pass still runs.
-    requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL)
-    template = "#{pid}/#{" + ENABLED + "}\t" + requests + "/" + focus + windows
+    requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL if name != BROWSER_JOBS)
+    template = "#{pid}/#{" + ENABLED + "}\t#{" + BROWSER_REQUEST + "}\t" + requests + "/" + focus + windows
     with open(os.path.join(state, "desk-layout.watch.lock"), "a") as watcher:
         try:
             fcntl.flock(watcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -648,12 +683,18 @@ def watch(target, state, server_pid):
                     continue
                 try:
                     try:
-                        identity, _, fingerprint = fmt(target + ":", template).partition("\t")
+                        identity, browser, fingerprint = fmt(target + ":", template).split("\t", 2)
                     except subprocess.CalledProcessError:
                         # The target session or server no longer exists.
                         return
                     if identity != f"{server_pid}/1":
                         return
+                    if browser.startswith("%"):
+                        try:
+                            browser += "/" + fmt(browser, "#{pane_dead}")
+                        except subprocess.CalledProcessError:
+                            browser += "/gone"
+                    fingerprint = browser + "/" + fingerprint
                     if (fingerprint != previous or outage) and reconcile(target, "refresh", None):
                         previous = fingerprint
                 except (OSError, ValueError, subprocess.SubprocessError) as err:
