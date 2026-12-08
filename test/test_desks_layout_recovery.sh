@@ -5,7 +5,7 @@ for key in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$key"
 unset TMUX
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=${DESKS_LAYOUT_TEST_ROOT:-$(cd "$HERE/.." && pwd -P)}
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 pty_count=$(ps -ax -o tty= | awk '$1 != "??" && !seen[$1]++ { n++ } END { print n+0 }')
 [ "$pty_count" -le 200 ] || { echo "FAIL layout recovery: $pty_count PTYs are already open"; exit 1; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/dlrepair.XXXXXX")

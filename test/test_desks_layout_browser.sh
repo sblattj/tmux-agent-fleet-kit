@@ -13,7 +13,7 @@ export FLEET_TMUX_SOCKET=dlbrowser-$$ FLEET_TMUX_SESSION=browser-layout
 export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/config FLEET_CLAUDE_HOME=$T/claude
 export FLEET_CLAUDE_BIN=$T/claude-stub FLEET_SIDE_WATCH_SPAWN=0 FLEET_COST_MODE=off
 export FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
