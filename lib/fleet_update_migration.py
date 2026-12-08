@@ -8,6 +8,7 @@ import fcntl
 import glob
 import hashlib
 import importlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -502,11 +503,42 @@ def unit_row(unit):
     return {"module": module, "kind": kind.__name__, "key": unit.key, "label": unit.label, "plan": unit.plan}
 
 
-def unit_from_row(ctx, row):
+class Gone(Unit):
+    """A finished unit that this release renamed, made differently or dropped. Its work is done; only the release that
+    made it can undo it."""
+
+    def apply(self):
+        raise Refusal(f"{self.key}: this release no longer has this step; run the update with the release that made it")
+
+    def done(self):
+        return True
+
+    def preflight_undo(self):
+        raise Refusal(f"{self.key}: this release can't undo this step; roll back with the release that made it")
+
+
+def unit_from_row(ctx, row, finished=False):
+    """The unit a backup row names. A finished one this release no longer makes the same way comes back as Gone;
+    a module that is still listed but can't be loaded refuses, because its file is broken."""
+    args = (ctx, row["key"], row["label"], row["plan"])
+    if finished and row["module"] != "fleet_update_migration" and \
+            row["module"] not in {entry.partition(":")[0] for entry in UNIT_MODULES}:
+        return Gone(*args)
     kind = getattr(unit_module(row["module"]), row["kind"], None)
     if not (isinstance(kind, type) and issubclass(kind, Unit)):
+        if finished:
+            return Gone(*args)
         raise Refusal(f"migration backup names an unknown unit {row['module']}.{row['kind']}")
-    return kind(ctx, row["key"], row["label"], row["plan"])
+    try:
+        inspect.signature(kind).bind(*args)
+    except TypeError:
+        if finished:
+            return Gone(*args)
+        raise Refusal(f"this release makes {row['module']}.{row['kind']} differently from the one that planned it; "
+                      "run the update with that release") from None
+    except ValueError:  # no signature to read: let the constructor tell
+        pass
+    return kind(*args)
 
 
 def preflight_all(units, action="preflight"):
@@ -773,7 +805,7 @@ class Journal:
         """The planned units, made from their rows, also in the run that planned them."""
         result = []
         for row in self.rows if rows is None else rows:
-            unit = unit_from_row(ctx, row)
+            unit = unit_from_row(ctx, row, self.state(row["key"]) == "finished")
             unit.record = self.units.get(unit.key, {}).get("record", {})
             unit.started = self.state(unit.key) is not None
             unit.save = lambda unit=unit: self.mark(unit, self.state(unit.key))
@@ -782,16 +814,7 @@ class Journal:
 
     def unfinished(self, ctx):
         """The units of a finished migration that have to be applied again. A module this release no longer has isn't asked."""
-        modules = {entry.partition(":")[0] for entry in UNIT_MODULES}
-        rows = [row for row in self.rows if row["module"] in modules] if self.phase == "complete" else []
-        units = []
-        for row in rows:  # a finished unit that a later release renamed or rebuilt did its work; only a rollback needs it
-            try:
-                units += self.load_units(ctx, [row])
-            except Interrupted:
-                raise
-            except Exception:
-                continue
+        units = self.load_units(ctx) if self.phase == "complete" else []  # one this release no longer has is Gone
         return [unit for unit in units if unit_call(unit, "unfinished")]
 
     def reopen(self, units):
@@ -967,6 +990,17 @@ def restarted_desks(roots, args, old):
     except Exception as exc:
         return {"DESK": f"the desks can't be read ({exc}). Solve that, then restart ROUTE, DECIDE and every other desk that runs, "
                         f"each with its own name instead of DESK. For each one, {LOOK}"}
+    end = time.monotonic() + DESK_CHECK
+
+    def leave_out_stopped():  # most desks without a row don't run: drop them first, so the others keep their time
+        states = panes.desk_states(ctx, names[len(rows):])
+        names[len(rows):] = [name for name in names[len(rows):] if states.get(name) != panes.STOPPED]
+    try:
+        within(DESK_CHECK / 5, leave_out_stopped)
+    except Interrupted:
+        raise
+    except (Exception, Expired):
+        pass
     found = dict.fromkeys(names, f"can't tell whether it runs. If it does, {LOOK}; if not, leave its restart out")
 
     def check(name):
@@ -983,7 +1017,6 @@ def restarted_desks(roots, args, old):
             reasons = [tabs.refusal(name, pid) for pid in pids or [None]]
             found[name] = "; ".join(filter(None, reasons)) or None
 
-    end = time.monotonic() + DESK_CHECK
     for number, name in enumerate(names):
         try:  # what one desk doesn't use of its share is there for the next ones
             within((end - time.monotonic()) / (len(names) - number), lambda: check(name))

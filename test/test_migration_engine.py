@@ -359,21 +359,87 @@ class Journal(Case):
         with mock.patch.object(core, "UNIT_MODULES", self.modules), mock.patch.dict(sys.modules, {"fleet_migration_late": None}):
             self.assertEqual((self.run_it(check=True), self.run_it()), ("", ""))
 
-    def test_a_later_release_that_renamed_or_rebuilt_the_unit_does_not_ask(self):
-        """A finished unit did its work. Renaming its class or changing its constructor in a later release must not stop
-        updates of the fleets that ran it (review-engine-9097668, follow-up 1)."""
-        self.lost_unit().lost = True
-        late = sys.modules["fleet_migration_late"]
+    def pair(self):
+        """A finished migration with two units in one module: keep can lose its work, moves is renamed later."""
+        seen = SimpleNamespace(lost=False, applied=0)
 
+        class Keep(core.Unit):
+            __module__ = "fleet_migration_pair"
+
+            def apply(self):
+                seen.applied += 1
+                seen.lost = False
+
+            def unfinished(self):
+                return seen.lost
+
+        class Moves(core.Unit):
+            __module__ = "fleet_migration_pair"
+        module = self.fixture_module("fleet_migration_pair", Keep=Keep, Moves=Moves,
+                                     units=lambda ctx: [Keep(ctx, "keep", "keep step"), Moves(ctx, "moves", "moves step")])
+        patch = mock.patch.object(core, "UNIT_MODULES", (*self.modules, "fleet_migration_pair"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.run_it()
+        self.assertEqual((self.phase(), seen.applied), ("complete", 1))
+        return seen, module
+
+    def test_a_later_release_that_renamed_or_rebuilt_a_finished_unit(self):
+        """A finished unit did its work. A later release that renames its class, makes it differently or drops it
+        doesn't stop updates, also when another unit has to run again or a new unit comes; only a rollback refuses."""
         class Rebuilt(core.Unit):
+            __module__ = "fleet_migration_pair"
+
             def __init__(self, ctx, key, label, plan, more):
                 raise AssertionError("never called with four arguments")
-        for change in ({"Late": None, "Later": late.Late}, {"Late": Rebuilt}):
-            with self.subTest(change=sorted(change)), mock.patch.dict(vars(late), change):
-                if change.get("Late") is None:
-                    del vars(late)["Late"]
-                self.assertEqual((self.run_it(check=True), self.run_it()), ("", ""))
-        self.assertEqual(self.run_it(check=True), core.PENDING + "\n")  # the released class still asks
+        for change in ({"Moved": "rename"}, {"Moves": Rebuilt}):
+            with self.subTest(change=sorted(change)):
+                self.fresh()
+                seen, module = self.pair()
+                vars(module).update(change)
+                if "Moved" in change:
+                    vars(module)["Moved"] = vars(module).pop("Moves")
+                self.assertEqual((self.run_it(check=True), self.run_it(dry_run=True), self.run_it()), ("", "", ""))
+                seen.lost = True  # another unit lost its work: the update goes back to applying
+                self.assertEqual(self.run_it(check=True), core.PENDING + "\n")
+                self.assertIn("finished", self.run_it())
+                self.assertEqual((self.phase(), seen.applied, self.run_it(check=True)), ("complete", 2, ""))
+                self.fixture_module("fleet_migration_new", units=lambda ctx: [core.Unit(ctx, "new", "new step")])
+                with mock.patch.object(core, "UNIT_MODULES", (*core.UNIT_MODULES, "fleet_migration_new")):
+                    self.assertEqual(self.run_it(dry_run=True).splitlines()[1:], ["migration: new step"])
+                    self.assertIn("finished", self.run_it())
+                    journal = self.get("state/migration-1.0/journal.json")
+                    self.assertEqual((journal["phase"], journal["units"]["moves"]["state"], journal["units"]["new"]["state"]),
+                                     ("complete", "finished", "finished"))
+                    before = snapshot(self.state.parent)
+                    with self.assertRaisesRegex(core.Refusal, "moves: this release can't undo this step"):
+                        self.run_it(rollback=True)
+                    self.assertEqual(snapshot(self.state.parent), before)
+
+    def test_a_dropped_unit_module_or_a_broken_one(self):
+        """A module this release dropped is Gone; one it still lists but can't load is a broken file and refuses."""
+        self.pair()
+        with mock.patch.object(core, "UNIT_MODULES", self.modules):
+            self.assertEqual((self.run_it(check=True), self.run_it()), ("", ""))
+        with mock.patch.dict(sys.modules, {"fleet_migration_pair": None}):
+            for mode in ({"dry_run": True}, {}):
+                with self.assertRaisesRegex(core.Refusal, "cannot load .*fleet_migration_pair.py"):
+                    self.run_it(**mode)
+        self.assertEqual(self.phase(), "complete")
+
+    def test_an_unfinished_unit_that_this_release_makes_differently(self):
+        """Only a finished unit may be Gone: one that still has to run refuses with the release to use."""
+        seen, module = self.pair()
+        journal = self.get("state/migration-1.0/journal.json")
+        journal["phase"], journal["units"]["moves"]["state"] = "applying", "started"
+        self.put("state/migration-1.0/journal.json", journal)
+        vars(module)["Moves"] = type("Moves", (core.Unit,), {"__module__": "fleet_migration_pair",
+                                                           "__init__": lambda self, ctx, key, label, plan, more: None})
+        with self.assertRaisesRegex(core.Refusal, "makes fleet_migration_pair.Moves differently"):
+            self.run_it()
+        del vars(module)["Moves"]
+        with self.assertRaisesRegex(core.Refusal, "unknown unit fleet_migration_pair.Moves"):
+            self.run_it()
 
     def test_space(self):
         with mock.patch.object(core.shutil, "disk_usage", return_value=SimpleNamespace(free=5 * 2**20)):
@@ -436,7 +502,7 @@ class Journal(Case):
         self.assertIn(str(self.state / "roster.json"), err.getvalue())
 
     def test_a_time_limit_while_a_unit_module_loads_is_not_a_broken_file(self):
-        """review-engine-9097668, follow-up 2: fleet ls's limit firing in an import showed a false pending line."""
+        """A time limit (fleet ls) that fires while a unit module loads ends the check; it is not a broken file."""
         def slow(name):
             raise core.Interrupted(signal.SIGALRM)
         with mock.patch.object(core, "UNIT_MODULES", ("fleet_migration_slow",)), \
@@ -445,7 +511,7 @@ class Journal(Case):
                 core.unit_module("fleet_migration_slow")
 
     def test_limit_goes_only_with_check(self):
-        """review-engine-9097668, follow-up 4: --limit on a plain run ended it with exit 142 half way."""
+        """--limit is for --check only: on a plain run its alarm would stop the update half way."""
         for mode in ([], ["--dry-run"], ["--rollback"], ["--worker"]):
             with self.subTest(mode=mode), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as stop:
                 core.main(["--from", "v0.74.0", "--to", "v1.0.0", "--install-root", str(ROOT), "--limit", "2", *mode])
@@ -559,7 +625,7 @@ class WayBack(Case):
                 self.assertEqual(self.printed({**self.rows, "AUTH": row}), {"ROUTE": None, "AUTH": "AUTH has a tab"})
 
     def test_a_running_desk_without_its_row(self):
-        """review-unitlist-231d7e8, medium: a desk that runs is restarted after a rollback, row or not."""
+        """A desk that runs is restarted after a rollback, row or not."""
         self.desk("INBOX")
         self.tabs["INBOX"] = "INBOX has a tab"
         self.assertEqual(self.printed(), {"ROUTE": None, "AUTH": None, "INBOX": "INBOX has a tab"})
