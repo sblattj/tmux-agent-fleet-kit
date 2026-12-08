@@ -567,6 +567,28 @@ class SaveFile(Case):
             with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
                 self.assertEqual(self.cli("check")[0], 0)  # control: closed
 
+    def test_a_lane_launched_from_the_old_path_after_the_move(self):
+        # Desks that run keep the old FLEET_STATE, so their next fleet launch makes the old launch directory again
+        own = self.env["FLEET_TMUX_SOCKET"]
+        rows = self.server(own, "ROUTE", "WATCH")
+        self.put("roster.json", rows)
+        moved = self.tmp / "moved"
+        self.state.rename(moved)
+        (self.state / "launch").mkdir(parents=True)
+        (self.state / "launch/worker.sh").write_text("#!/bin/bash\n")
+        with mock.patch.dict(os.environ, {"FLEET_STATE": str(moved)}):
+            for socket in (own, "none-" + own):
+                with self.subTest(socket=socket), mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": socket}):
+                    states = panes.desk_states(core.Ctx(core.Roots(), ROOT, "preview"), ["WATCH"])
+                    self.assertEqual(states, {"WATCH": panes.CANT_TELL})
+                    code, _, err = self.cli("check")
+                    self.assertEqual(code, 1)
+                    self.assertIn("WATCH may be running", err)
+            subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
+            with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
+                self.assertEqual(panes.desk_states(core.Ctx(core.Roots(), ROOT, "preview"), ["WATCH"]),
+                                 {"WATCH": panes.STOPPED})  # control: closed
+
     def test_process_list_that_cannot_be_read(self):
         self.live("WATCH")
         self.saved()

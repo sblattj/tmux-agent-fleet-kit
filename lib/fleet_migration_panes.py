@@ -45,7 +45,7 @@ def may_have_moved(script, state):
 def running_scripts(ctx):
     """The names of this fleet's lanes whose launch script runs, on any tmux server or without a pane.
 
-    Also one whose directory is gone, if the state directory may have been moved. Not what a deleted fleet left behind.
+    Also one whose script is gone, if the state directory may have been moved. Not what a deleted fleet left behind.
     """
     from fleet_update_migration import Refusal  # here, because that module uses this one
     try:
@@ -59,7 +59,8 @@ def running_scripts(ctx):
     for argv, _ in filter(None, map(procs.procargs, pids)):
         if len(argv) == 2 and os.path.basename(argv[0]) == "bash" and argv[1].endswith(".sh"):
             folder, name = os.path.split(argv[1])
-            gone = os.path.basename(folder) == "launch" and not os.path.isdir(folder)
+            # the script, not its folder: a lane launched from the old path makes the folder again
+            gone = os.path.basename(folder) == "launch" and not os.path.exists(argv[1])
             if owner.same_dir(folder, mine) or (gone and may_have_moved(mine / name, ctx.roots.state)):
                 names.add(name[:-len(".sh")])  # the whole file name: never a prefix
     return names
