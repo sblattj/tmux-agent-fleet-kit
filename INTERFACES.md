@@ -96,6 +96,11 @@ relay/incoming/<fleet>/<xfer>/{meta.json,c/<i>}  chunks of an incoming transfer,
 relay/files/<fleet>/<xfer>/  dropped transfers (files plus .relay-manifest.json); relay/files/index.jsonl one line per drop; relay/files/.staging/ build area
 relay/incoming/<fleet>/done.jsonl  {"xfer","status","detail","at"} per finished incoming transfer (dedup and re-ack of late chunks)
 decisions.jsonl        {"id":"Q<n>","at","from","question","options":[...],"status":"open|answered","answer","answeredAt"}
+decisions.jsonl.pending  the new content while decisions.jsonl is being written (600), removed afterwards. One left by a cut-off
+                       write is used and removed by the next reader that can write. `.pending.conflict-<token>`: a copy set aside
+                       because an older kit changed the calls in between; nothing reads it. `.pending.unusable-<id>`: an empty, damaged or
+                       unreadable copy that was moved aside; the calls in decisions.jsonl stay. If decisions.jsonl itself has an
+                       unfinished write then, its raw bytes are saved first in `decisions.jsonl.torn-<sha256>` (#514)
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
 prompts/<name>/<sha256>.txt  the whole text of a first prompt over 120000 bytes, for a lane in a pane (#498; 0600). The CLI gets
                        a short prompt that names the file. OpenCode gets the text itself when the system takes it as an
@@ -1011,12 +1016,14 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 
 ```
-fleet update [--check] [--dry-run]   tafk update ... is the same (bin/tafk -> fleet)
+fleet update [--check] [--dry-run] [--to TAG]   tafk update ... is the same (bin/tafk -> fleet)
 fleet version                         git describe --tags, else v$(cat VERSION), else `unknown`
 ```
 - Install type: ROOT (bin/..) is a git work tree root -> git; otherwise a copied tree (needs `VERSION`, `X.Y.Z`).
-- Versions: only `vX.Y.Z` tags count (no prerelease suffix), compared numerically per field. Latest <= current: `--check` prints `already at vCUR (latest release vLATEST)` and runs the installed migration's read-only check, if there is one. A plain update resumes a pending migration and refreshes links and rules when the installed kit has a migration hook, checks the Claude plugin, then prints `already at`.
+- Versions: without `--to`, only `vX.Y.Z` tags count (no prerelease suffix), compared numerically per field. Latest <= current: `--check` prints `already at vCUR (latest release vLATEST)` and runs the installed migration's read-only check, if there is one. A plain update resumes a pending migration and refreshes links and rules when the installed kit has a migration hook, checks the Claude plugin, then prints `already at`.
 - git: current = `git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*'` (VERSION fallback); latest = highest from `git ls-remote --tags --refs origin 'v*'`. Update = fetch `refs/tags/vX` only, with the checkout's own Git configuration, check its object id and ancestry (a conflicting local tag is refused), extract it into scratch for the migration preview, then `git merge --ff-only` on a branch, `checkout --detach` on a detached HEAD. A dry run fetches into a separate scratch clone.
+- `--to TAG` (git only): TAG is `vX.Y.Z` or `vX.Y.Z-rc.N`, else exit 2; a second `--to` is exit 2 too. The target is that tag on origin, and the rest is a normal update. When TAG is the current version and HEAD is its commit, it does what a plain update does at the latest release (`already at TAG`, pending migration resumed). Exit 1 when origin doesn't have it, when it is otherwise not newer than the current version (`TAG is not newer than vCUR`; `-rc.N` sorts by N and before its `vX.Y.Z`), when HEAD can't fast-forward to it, and on a copied tree (`--to requires a Git checkout`, before any download).
+- Installed release candidate (git): when VERSION is newer than the nearest stable tag and a `vVERSION-rc.N` tag is reachable from HEAD, the highest of those is the current version. With no newer stable tag on origin the update prints `installed: vX.Y.Z-rc.N (VERSION X.Y.Z); waiting for vX.Y.Z` and goes on as for `already at`. The migration hook always gets `vX.Y.Z` without the suffix.
 - copied tree: latest = `tag_name` of `$FLEET_UPDATE_API/releases/latest`; update = tarball into `<parent>/.fleet-update.XXXXXX`, its `VERSION` must equal the tag, then `mv ROOT ROOT.prev-vCUR` and `mv new ROOT` (rolled back on failure).
 - Migration (#468): the destination release's `lib/fleet_update_migration.py`, when it has one, is run with `--dry-run` in scratch before the kit moves, then applied from the installed tree before the relink and the rules refresh. A failed apply exits 1 and leaves the new kit in place; `fleet update` again resumes it. When the terminal closes during the apply (HUP), the updater exits 129 without stopping the hook, and keeps reading its output so a detached writer can finish (not with `2>&1 | tee log`, where a writer that prints gets a broken pipe); INT and TERM stop the hook and exit 130 and 143 (#505). When the release check fails, a plain update still runs an installed hook, then exits 1. This release ships no migration of its own.
 - Output: `update available: vA -> vB (...)` (--check), `would ...` lines and `dry run: vA -> vB, nothing changed` (--dry-run), `updated: vA -> vB (...)`. Link lines: `unchanged:`, `relinked:`, `linked:`, `would link:`, `would relink:`, `left alone:`, `note: no symlink ...`.

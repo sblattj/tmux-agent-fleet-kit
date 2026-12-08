@@ -116,7 +116,7 @@
 #   fleet bootstrap [--dry-run] [--verify] [--no-desks] [--cli C] [--pubkey KEY|FILE]
 #                                                       new computer: brew tools, CLI installers, ssh PATH, desks; writes the root steps
 #                                                       to a script for the human (never sudo); --verify checks them (bootstrap.sh)
-#   fleet update [--check] [--dry-run]                  move this kit to the latest release tag: a git checkout fast-forwards
+#   fleet update [--check] [--dry-run] [--to TAG]       move this kit to the latest release tag, or to TAG: a git checkout fast-forwards
 #                                                       (refused when dirty, diverged or offline), a copied tree swaps in the
 #                                                       release tarball; then refreshes the bin links and re-renders
 #                                                       the rules layer (bin/fleet-update)

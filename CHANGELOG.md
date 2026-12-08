@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v0.74.1 (2026-12-08)
+
+### Added
+
+- `fleet update --to TAG` updates a git checkout to exactly that release or release candidate, for example `v1.0.0-rc.1`. It works with `--check` and `--dry-run`, and never goes back to an older version. Given the installed tag, it finishes a pending migration and otherwise says that it's installed. Plain `fleet update` still takes only final versions. A copied tree refuses `--to` (refs #505).
+
+### Fixed
+
+- A full disk or a process killed during a write can no longer empty the list of calls. Every change to `decisions.jsonl` used to cut the file to nothing before writing it again. Now the new content is saved beside it first, in `decisions.jsonl.pending`. When there is no room, the change fails and the old calls stay. When a write was cut off, the next command that reads the calls through the new code finishes or undoes it. A saved copy that can't be used is moved aside and named in a warning, and the calls in the file stay. A tool that reads the file directly, or an older kit, can see an incomplete list until then (#514).
+
+### Upgrade
+
+- If you added lines of your own to `rules.env` in the fleet config dir (for example `FLEET_CLIS`), copy the file before the update, because the update drops them: `cp -p ~/.config/fleet/rules.env ~/rules.env.before-update`. Afterwards put them back, once: `grep -vE '^(export +)?FLEET_(HUMAN|DECIDE|ROUTE|RULES_SCOPE)=' ~/rules.env.before-update >> ~/.config/fleet/rules.env`. With `FLEET_CONFIG_DIR` set, use that directory instead of `~/.config/fleet`. The saved names and the rules scope are kept. Every later `fleet update`, `fleet rules refresh` or installer run on a 0.x version drops the lines again.
+
 ## v0.74.0 (2026-12-08)
 
 ### Added
