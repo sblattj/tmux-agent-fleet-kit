@@ -2011,12 +2011,9 @@ cmd_park() {
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
   python3 "$HERE/../lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
   if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
-    if FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
-      FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" ctl "$name" stop >/dev/null 2>&1 || true
-      poll '! FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"' "$PARK_WAIT" || true
-      FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name" && die "could not end the ACP host of $name"
-      [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null || { sleep "${FLEET_ACP_STOP_WAIT:-5}"; kill "$pid" 2>/dev/null || true; }
-    fi
+    local arc=0  # issue #494: 0 ended, 3 nothing was running, else something still runs or can't be confirmed
+    res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name") || arc=$?
+    case $arc in 0|3) ;; *) die "$name not parked: $res" ;; esac
   fi
   if lane_owns_pane "$name" "$pane"; then
     panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)

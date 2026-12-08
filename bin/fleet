@@ -2365,16 +2365,15 @@ cmd_stop() {
 }
 
 acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, close stdin, end the agent's process
-  # group), then every process of the lane's tree that is still the same command line is reaped as for a pane
-  local name=$1 keep=${2:-} wpid hpid procs left= ans
-  hpid=$(roster_get "$name" pid); wpid=$(roster_get "$name" wrapperPid)
-  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$name" || die "lane $name has no live ACP host ($STATE/acp/$name.sock)"
+  # group), then whatever is left of the lane's confirmed processes is ended (issue #494: end() in fleet_acp_host.py)
+  local name=$1 keep=${2:-} hpid left rc=0
+  hpid=$(roster_get "$name" pid)
+  left=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --check) || rc=$?
+  [ "$rc" != 3 ] || die "lane $name has no live ACP host ($STATE/acp/$name.sock)"
+  [ "$rc" = 0 ] || die "$name not stopped: $left"
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
-  procs=$(stop_procs "${wpid:-$hpid}" "$hpid")
-  ans=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" ctl "$name" stop 2>&1 || true)
-  case $ans in *'"ok": true'*) ;; *) echo "WARN $name: the host did not take stop ($ans); ending its processes" >&2 ;; esac
-  # the host waits FLEET_ACP_STOP_WAIT (5 s) for the agent, then TERM and KILL its group: give it that long and more
-  FLEET_STOP_WAIT=$(( ${FLEET_ACP_STOP_WAIT:-5} + ${FLEET_STOP_WAIT:-5} )) left=$(reap_procs "$procs" || true)
+  left=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name" --tree) || rc=$?
+  case $rc in 0|3) ;; *) die "$name not stopped: $left" ;; esac
   flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
   echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"
   roster_merge "$name" '{"browseStopped":true,"launchPending":false}'
