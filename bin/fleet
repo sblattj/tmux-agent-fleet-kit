@@ -868,7 +868,7 @@ cmd_launch() {
   case "$name" in
     [Ll][Ii][Vv][Ee]-[Ii][Nn][Tt][Aa][Kk][Ee]) die "lane name $name is reserved for live transcript intake" ;;
     WATCH|LEARN|LISTEN|BROWSE) # part of issue #505: a row with this name would bring the old desk back on 1.x
-      local old_gone; old_gone=$(FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_desks_retired.py" gone) || old_gone=
+      local old_gone; old_gone=$(FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_desks_retired.py" gone) || die "could not read whether $name is retired"
       case " $old_gone " in *" $name "*) die "$(FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_desks_retired.py" describe "$name")" ;; esac ;;
   esac
   # Browser follows normal CLI selection. Monitor picks Claude for a fresh implicit launch.

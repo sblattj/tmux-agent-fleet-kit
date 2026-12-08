@@ -260,7 +260,7 @@ def _write_notice(to, key, text):
 
 def _notify_return(item):
     roster = mesh.load_roster()
-    owner = mesh.live_name(item["owner"], roster)
+    owner = mesh.live_name(item["owner"], roster, sure=True)
     route = mesh.live_name(mesh.orch_name(), roster)
     key = "table-" + item["token"]
     unavailable = _owner_unavailable(owner, roster.get(owner))

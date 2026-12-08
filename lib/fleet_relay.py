@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_desks_retired  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_seal  # noqa: E402
 
@@ -803,9 +804,9 @@ def _on_ack(cfg, fleet, inner):
                 return "dup", "ack already recorded"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
         text = "RELAY-ACK %s %s %s@%s: %s" % (of, status, sent["to_lane"], fleet, detail[:DETAIL_CAP])
-        frm_lane = sent["from_lane"]
-        rec = {"id": "relay-ack-%s-%s" % (of, status), "at": mesh.now(), "from": "RELAY", "to": frm_lane,
-               "text": text}
+        ident = "relay-ack-%s-%s" % (of, status)
+        frm_lane, text = fleet_desks_retired.readdress(sent["from_lane"], text, ident)
+        rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": frm_lane, "text": text}
         path = mesh._inbox_path(frm_lane)
         if not any(row.get("id") == rec["id"] for row in state_rows(path)):
             mesh._append_line(path, json.dumps(rec))  # an ack never wakes or reopens

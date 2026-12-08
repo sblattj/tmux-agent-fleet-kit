@@ -21,9 +21,10 @@ down` and sends it no cron or expiry wake (#279); the restore plan skips it; `fl
 purpose, not missing, and goes ahead with a WARN (#279); and a message to it is written to its inbox and queued, with
 no reopen and no wake (lib/fleet_mesh.py deliver).
 
-State: $FLEET_STATE/desks-off.json {"WATCH": {"since", "by", "why"}}, written before the desk goes down. A missing or
-unreadable file means every desk is on. Every flip appends {"kind": "desks-off", "at", "by", "desk", "on", "why",
-"text"} to decisions-log.jsonl. --by NAME (internal: `fleet night` passes night) sets who the record says turned it off.
+State: $FLEET_STATE/desks-off.json {"WATCH": {"since", "by", "why"}}, written before the desk goes down. A missing
+file means every desk is on. off and on refuse to change a file that can't be read (part of #505). Every flip appends
+{"kind": "desks-off", "at", "by", "desk", "on", "why", "text"} to decisions-log.jsonl. --by NAME (internal: `fleet night`
+passes night) sets who the record says turned it off.
 """
 import datetime
 import json
@@ -83,6 +84,17 @@ def read():
         return {}
 
 
+def unreadable():
+    """Why desks-off.json can't be read, or None. Writing it then would lose every mark in it, a retired desk's too."""
+    sys.path.insert(0, HERE)
+    import fleet_desks_retired
+    try:
+        fleet_desks_retired.check()
+    except fleet_desks_retired.Unreadable as e:
+        return str(e)
+    return None
+
+
 def write(d):
     os.makedirs(state_dir(), exist_ok=True)
     tmp = path() + ".tmp.%d" % os.getpid()
@@ -90,6 +102,19 @@ def write(d):
         json.dump(d, f, indent=1, sort_keys=True)
         f.write("\n")
     os.replace(tmp, path())
+
+
+def put_back(d, prior):
+    """Undo a flip that failed: D's entry is PRIOR again, or gone. Returns the lines to add when that isn't possible."""
+    why = unreadable()
+    if why:
+        return ["FAIL the record of %s was not put back: %s" % (d, why)]
+    cur = read()
+    cur.pop(d, None)
+    if prior:
+        cur[d] = prior
+    write(cur)
+    return []
 
 
 def is_off(desk):
@@ -180,6 +205,9 @@ def off(desk, why=None, yes=False, compact=True, by=None):
     """Record desk off, then park it. Returns (rc, lines)."""
     d = _desk(desk)
     by = by or os.environ.get("FLEET_NAME") or "human"
+    why_not = unreadable()
+    if why_not:
+        return 1, ["FAIL %s" % why_not]
     cur = read()
     if gone(d):
         return 0, ["OK %s" % retired_text(d)]
@@ -209,10 +237,7 @@ def off(desk, why=None, yes=False, compact=True, by=None):
         else:
             rc, out = _fleet(["park", d, "--no-compact"])
         if rc != 0:
-            cur = read()
-            cur.pop(d, None)
-            write(cur)
-            return 1, ["FAIL %s not turned off: fleet park %s failed (rc=%d): %s" % (d, d, rc, out)]
+            return 1, ["FAIL %s not turned off: fleet park %s failed (rc=%d): %s" % (d, d, rc, out)] + put_back(d, None)
         lines += [ln for ln in out.splitlines() if ln.strip()]
     elif not isinstance(row, dict):
         lines.append("%s was never launched; it stays down" % d)
@@ -225,6 +250,9 @@ def off(desk, why=None, yes=False, compact=True, by=None):
 def on(desk, noproof=False, by=None):
     d = _desk(desk)
     by = by or os.environ.get("FLEET_NAME") or "human"
+    why_not = unreadable()
+    if why_not:
+        return 1, ["FAIL %s" % why_not]
     cur = read()
     if gone(d):
         return 1, ["FAIL %s" % retired_text(d)]
@@ -238,10 +266,7 @@ def on(desk, noproof=False, by=None):
         args = ["reopen", d] + (["--no-proof"] if noproof else [])
         rc, out = _fleet(args, {"FLEET_REOPEN_NO_SPEND_GUARD": "1"})
         if rc != 0 and "only parked, done or stopped lanes reopen" not in out:
-            cur = read()
-            cur[d] = prior
-            write(cur)
-            return 1, ["FAIL %s still off: fleet reopen %s failed (rc=%d): %s" % (d, d, rc, out)]
+            return 1, ["FAIL %s still off: fleet reopen %s failed (rc=%d): %s" % (d, d, rc, out)] + put_back(d, prior)
         lines += [ln for ln in out.splitlines() if ln.strip()]
     else:
         lines.append("%s was never launched: fleet desks up --only %s starts it" % (d, d))

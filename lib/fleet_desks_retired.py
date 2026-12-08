@@ -7,6 +7,10 @@ down (desks up, restore, reopen, tick wakes, message delivery) leaves a retired 
 
 Messages to a retired desk, and answers to calls it asked, go to its successor.
 
+With a desks-off.json that is there but can't be read, nobody knows which desks are retired. Then a message to one of
+the four names is refused (its sender keeps it, and a stored answer stays owed), none of them is started, and no
+command writes the file, so the marks in it aren't lost (Unreadable).
+
 On a 1.x kit a desk is also gone when the roster has no row for it (a fleet that never ran it). One with a row and no
 record is still in use: the update has not retired it yet, or took that back. Python 3.9+.
 
@@ -14,6 +18,7 @@ record is still in use: the update has not retired it yet, or took that back. Py
   python3 lib/fleet_desks_retired.py describe DESK   who does its work now
   python3 lib/fleet_desks_retired.py inbox [DESK...]  exit 0 when INBOX runs, given the names in the roles.toml desks line
 """
+import json
 import os
 import sys
 
@@ -24,6 +29,10 @@ if HERE not in sys.path:
 RETIRED = ("WATCH", "LEARN", "LISTEN", "BROWSE")
 
 
+class Unreadable(OSError, ValueError):
+    """desks-off.json is there but can't be read. Both types, because callers of deliver() catch one or the other."""
+
+
 def _mesh():
     import fleet_mesh  # lazy: fleet_mesh calls successor()
     return fleet_mesh
@@ -31,6 +40,23 @@ def _mesh():
 
 def _off():
     return _mesh()._read_state_json("desks-off.json")
+
+
+def check():
+    """Raise Unreadable when desks-off.json is there but can't be read. A missing file means no desk is off."""
+    path = os.path.join(_mesh().state_dir(), "desks-off.json")
+    try:
+        with open(path) as f:
+            why = None if isinstance(json.load(f), dict) else "not a JSON object"
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        why = e.strerror or type(e).__name__
+    except (ValueError, RecursionError):
+        why = "not valid JSON"
+    if why:
+        raise Unreadable("%s can't be read (%s), so it isn't known which desks are off or retired. Repair the file, "
+                         "don't delete it: deleting it brings retired desks back" % (path, why))
 
 
 def entry(desk, off=None):
@@ -50,9 +76,12 @@ def kit_major():
 
 
 def gone(desk, roster=None, off=None):
-    """True when no command may start DESK any more. A recorded desk is gone on any version, as an off desk is."""
+    """True when no command may start DESK any more. A recorded desk is gone on any version, as an off desk is.
+    Without OFF it reads the file, and raises Unreadable when it can't."""
     if desk not in RETIRED:
         return False
+    if off is None:
+        check()
     if entry(desk, off):
         return True
     return kit_major() >= 1 and desk not in (_mesh().load_roster() if roster is None else roster)
@@ -78,7 +107,7 @@ def target(desk, roster, off):
 
 
 def successor(to, roster=None):
-    """The lane a message to TO goes to when TO is gone, else None."""
+    """The lane a message to TO goes to when TO is gone, else None. Never raises Unreadable: use check() before a write."""
     if to not in RETIRED:
         return None
     off = _off()
@@ -95,14 +124,34 @@ def describe(desk, to=None):
     return "%s was retired by the move to 1.0; messages to it go to %s%s" % (desk, to or successor(desk) or "ROUTE", more)
 
 
-def forward(frm, desk, to, text, record_only=False, message_id=None):
-    """fleet_mesh.deliver() for a message to retired DESK: TO gets it with a last line that names DESK, and the sender's
-    result says where it went. Not the native route: there TO would see the sender's own text without that line."""
+def readdress(desk, text, message_id=None):
+    """(lane, text) for a message to DESK: unchanged for a desk that isn't gone, else its successor and the text with a
+    last line that names DESK. A message with an id that is already in INBOX's or DECIDE's inbox stays there: LISTEN's
+    successor changes when INBOX is turned off or on, and a retry would write a second copy. Raises Unreadable."""
+    if desk not in RETIRED:
+        return desk, text
+    check()
+    to = successor(desk)
+    if to is None:
+        return desk, text
+    if desk == "LISTEN" and message_id is not None:
+        mesh = _mesh()
+        for lane in ("INBOX", mesh.desk_name()):
+            if any(row.get("id") == message_id for row in mesh._parse_lines(mesh._inbox_path(lane))):
+                to = lane
+                break
+    return to, "%s\n[sent to %s: %s]" % (text, desk, describe(desk, to))
+
+
+def forward(frm, desk, text, *, message_id=None, message_key=None, **how):
+    """fleet_mesh.deliver() for a message to retired DESK: its successor gets it, and the sender's result says where it
+    went. HOW is the rest of deliver()'s arguments, which keep a stored answer to one copy. Not the native route: there
+    the successor would see the sender's own text without the line that names DESK."""
     mesh = _mesh()
+    to, text = readdress(desk, text, message_key or message_id)
     call, mesh._MCP_CALL[0] = mesh._MCP_CALL[0], False
     try:
-        out = mesh.deliver(frm, to, "%s\n[sent to %s: %s]" % (text, desk, describe(desk, to)), record_only=record_only,
-                           message_id=message_id)
+        out = mesh.deliver(frm, to, text, message_id=message_id, message_key=message_key, **how)
     finally:
         mesh._MCP_CALL[0] = call
     return "%s; %s" % (out, describe(desk, to))
@@ -110,7 +159,11 @@ def forward(frm, desk, to, text, record_only=False, message_id=None):
 
 def main(argv):
     if argv == ["gone"]:
-        print(" ".join(d for d in RETIRED if gone(d)))
+        try:
+            print(" ".join(d for d in RETIRED if gone(d)))
+        except Unreadable as e:
+            print("FAIL %s" % e, file=sys.stderr)
+            return 1
         return 0
     if len(argv) == 2 and argv[0] == "describe" and argv[1] in RETIRED:
         print(describe(argv[1]))

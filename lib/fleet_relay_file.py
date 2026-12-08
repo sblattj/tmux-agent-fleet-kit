@@ -50,6 +50,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_desks_retired  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 
 BLOCK = 1 << 20               # read size when copying a file into the spool
@@ -421,9 +422,10 @@ def _chunk_inner(meta, i, f):
 def _write_sender_receipt(meta):
     status = meta["state"]
     text = "RELAY-FILE-ACK %s %s %s@%s: %s" % (meta["xfer"], status, meta["to_lane"], meta["to"], meta["detail"])
-    rec = {"id": "relay-file-ack-%s-%s" % (meta["xfer"], status), "at": mesh.now(), "from": "RELAY",
-           "to": meta["from_lane"], "text": text}
-    path = mesh._inbox_path(meta["from_lane"])
+    ident = "relay-file-ack-%s-%s" % (meta["xfer"], status)
+    to, text = fleet_desks_retired.readdress(meta["from_lane"], text, ident)
+    rec = {"id": ident, "at": mesh.now(), "from": "RELAY", "to": to, "text": text}
+    path = mesh._inbox_path(to)
     if not any(row.get("id") == rec["id"] for row in _core().state_rows(path)):
         mesh._append_line(path, json.dumps(rec))  # record only, like RELAY-ACK
     meta.pop("receipt_pending")

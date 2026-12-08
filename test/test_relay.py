@@ -198,6 +198,25 @@ class TestReceiptRecovery(RelayBase):
         self.assertTrue(all(" queued " in text for text in receipts), receipts)
         self.assertEqual(self.texts(self.b, "DECIDE"), ["message %d" % i for i in range(5)])
 
+    def test_a_receipt_for_a_retired_desk_goes_to_its_successor(self):
+        self.send(self.a, "WATCH", "DECIDE@bravo", "hello")
+        self.pump(self.a)
+        self.pump(self.b)
+        path = os.path.join(self.a.state, "desks-off.json")
+        with open(path, "w") as f:
+            f.write("{")
+        with contextlib.suppress(relay.RelayReceiveError):
+            self.pump(self.a)
+        self.assertEqual(self.acks(self.a, "WATCH") + self.acks(self.a, "ROUTE"), [], "held while nobody knows")
+        with open(path, "w") as f:
+            json.dump({"WATCH": {"retired": True}}, f)
+        with patch.object(time, "time", return_value=time.time() + 3600):
+            self.pump(self.a)
+            self.pump(self.a)
+        self.assertEqual(self.acks(self.a, "WATCH"), [])
+        receipt, = self.acks(self.a, "ROUTE")
+        self.assertIn("[sent to WATCH: ", receipt)
+
     def test_bad_held_record_does_not_block_subsequent_messages(self):
         with self.at(self.b):
             path = relay.relay_dir("retry", "alpha", "a" * 32 + ".json")

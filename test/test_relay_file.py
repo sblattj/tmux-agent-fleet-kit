@@ -1120,6 +1120,25 @@ class TestOneMiB(FileBase):
         self.assertEqual(self.dropped(meta["xfer"]), {"a.md": b"hello\n", "empty.txt": b""})
 
 
+class TestRetiredSender(FileBase):
+    def test_the_receipt_goes_to_the_successor_once_the_record_can_be_read(self):
+        make_tree(self.src, 2000)
+        xfer = self.send_file([os.path.join(self.src, "call-0001")], frm="WATCH")["xfer"]
+        path = os.path.join(self.a.state, "desks-off.json")
+        with open(path, "w") as f:
+            f.write("{")
+        self.assertEqual(self.run_rounds(xfer)["state"], "delivered")
+        self.assertEqual(self.texts(self.a, "WATCH") + self.texts(self.a, "ROUTE"), [], "held while nobody knows")
+        with open(path, "w") as f:
+            json.dump({"WATCH": {"retired": True}}, f)
+        with patch.object(time, "time", return_value=time.time() + 600):
+            self.pump(self.a)
+            self.pump(self.a)
+        self.assertEqual(self.texts(self.a, "WATCH"), [])
+        receipt, = self.texts(self.a, "ROUTE")
+        self.assertTrue(receipt.startswith("RELAY-FILE-ACK %s delivered" % xfer), receipt)
+
+
 class TestDroppedChunk(FileBase):
     def test_lost_chunk_is_asked_for_resent_and_never_partial(self):
         want = make_tree(self.src)

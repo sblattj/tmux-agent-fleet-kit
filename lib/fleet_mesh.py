@@ -68,16 +68,19 @@ def orch_name():
 RETIRED_DESKS = {"DECISIONS": "DECIDE", "ORCHESTRATOR": "ROUTE"}
 
 
-def live_name(to, roster=None):
+def live_name(to, roster=None, *, sure=False):
     """The lane a message to `to` should reach: a retired desk name maps to its successor when the roster has the
     successor and not the old name; a desk that 1.0 retired maps to the desk that took over its work; any other name
-    is returned as is."""
+    is returned as is. SURE is for a caller that writes to that lane: it raises fleet_desks_retired.Unreadable when
+    `to` can be a desk that 1.0 retired and desks-off.json can't be read."""
     new = RETIRED_DESKS.get(to)
     if not new:
         here = os.path.dirname(os.path.abspath(__file__))
         if here not in sys.path:
             sys.path.insert(0, here)
         import fleet_desks_retired  # lazy: it imports this module
+        if sure and to in fleet_desks_retired.RETIRED:
+            fleet_desks_retired.check()
         return fleet_desks_retired.successor(to, roster) or to
     roster = load_roster() if roster is None else roster
     if to in roster or new not in roster:
@@ -2098,12 +2101,14 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         raise ValueError("LIVE-INTAKE is reserved for live transcript files")
     if to.upper() == "INBOX-INTAKE":
         raise ValueError("INBOX-INTAKE is reserved for routed mail and chat")
-    mapped = live_name(to)
+    mapped = live_name(to, sure=True)
     if mapped != to:
         log("deliver %s -> %s mapped to %s (retired desk name)" % (frm, to, mapped))
         if to not in RETIRED_DESKS:
             import fleet_desks_retired  # live_name put this directory on the path
-            return fleet_desks_retired.forward(frm, to, mapped, text, record_only, message_id)
+            return fleet_desks_retired.forward(frm, to, text, record_only=record_only, message_id=message_id,
+                                               wake_duplicate=wake_duplicate, message_key=message_key,
+                                               wake_existing=wake_existing, steps=steps)
         to = mapped
     ts = now()
     path = _inbox_path(to)
@@ -5411,7 +5416,7 @@ def inbox_note(frm, to, text):
     if "@" in str(to):
         return "not told: %s is on another fleet" % to
     _check_name(to)
-    to = live_name(to)
+    to = live_name(to, sure=True)
     ts = now()
     msg_id = "%s-%s-%d" % (ts, to, len(_read_lines(_inbox_path(to))) + 1)
     _append_line(_inbox_path(to), json.dumps({"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}))
@@ -6375,7 +6380,12 @@ def main(argv):
         serve(kiro="--kiro" in argv[2:])
         return 0
     if cmd == "send" and len(argv) >= 5:
-        print(deliver(argv[2], argv[3], " ".join(argv[4:])))
+        import fleet_desks_retired
+        try:
+            print(deliver(argv[2], argv[3], " ".join(argv[4:])))
+        except fleet_desks_retired.Unreadable as e:
+            sys.stderr.write("FAIL not sent: %s\n" % e)
+            return 1
         return 0
     if cmd == "inbox" and len(argv) == 3:
         for m in read_inbox(argv[2]):

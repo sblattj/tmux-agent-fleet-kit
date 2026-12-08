@@ -72,6 +72,7 @@ import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import fleet_desks_retired  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_httpd  # noqa: E402
 import fleet_stale as stale  # noqa: E402  issue #63: claim refs that changed, recheck times
@@ -670,7 +671,10 @@ def _relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra, task_m
 
 
 def rewake(frm, to, text):
-    """Wake `to` again without writing a second inbox line (the first relay already wrote it)."""
+    """Wake `to` again without writing a second inbox line (the first relay already wrote it). For a desk that 1.0
+    retired that line is in its successor's inbox, or the update saved it for the successor."""
+    if to in fleet_desks_retired.RETIRED:
+        to = mesh.live_name(to, sure=True)
     entry = mesh.load_roster().get(to)
     if not entry:
         return "queued (no live lane): %s -> %s" % (frm, to)
@@ -746,13 +750,17 @@ def _retry_legacy(cid, row):
     frm = sender()
     askers = _uniq(decision_askers(row or {}) + (ln.get("relayedTo") or []))
     answer = mesh.decision_answer_line(cid, ln.get("verbatim"), ln.get("warning"), ln.get("kind"))
+    if any(to in fleet_desks_retired.RETIRED for to in askers + list(delivery)):
+        fleet_desks_retired.check()  # before the first send, so a refusal leaves nothing half done
     for to in askers:
         if to not in delivery:
             delivery[to] = mesh.deliver(frm, to, answer)
     for to, res in (ln.get("delivery") or {}).items():
         if classify(res) in ("failed", "queued"):
             line = answer if to in askers else "[DECISIONS UI copy] %s: %s" % (cid, ln.get("verbatim"))
-            delivery[to] = rewake(frm, to, line)
+            # "FAILED NAME: reason" is an exception, so a retired desk's successor may not have the line yet
+            unwritten = res.startswith("FAILED ") and fleet_desks_retired.successor(to)
+            delivery[to] = (mesh.deliver if unwritten else rewake)(frm, to, line)
     new = dict(ln)
     new.update(at=mesh.now(), delivery=delivery, retry=True, relayedTo=askers)
     mesh._append_line(mesh.decisions_log_path(), json.dumps(new))
