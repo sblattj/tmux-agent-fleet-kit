@@ -521,6 +521,19 @@ class Damage(Box, unittest.TestCase):
         rows = json.loads(text.replace(DEEP, "0"))["loops"]
         self.assertEqual({k: rows[k] for k in bad}, bad, "a damaged row is written back as it was")
 
+    def test_a_number_too_long_for_python_holds_only_its_own_row(self):
+        doc, long = self.get("pr-loops.json"), "-" + "7" * 5000
+        doc["loops"].update({"example/one#98": dict(doc["loops"][TWO], tries="LONG"), "example/one#99": "LONG"})
+        path = self.state / "pr-loops.json"
+        path.write_text(json.dumps(doc).replace('"LONG"', long))
+        out = self.ran(self.lanes("status")).stdout
+        self.assertEqual(out.count("\nASIDE "), 2)
+        self.assertIn("\n%s as=author owner=%s" % (TWO, AUTHORED), out)
+        self.ran(self.dedicate())
+        text = path.read_text()
+        self.assertEqual(text.count(long), 2, "both rows are written back as they were")
+        self.assertNotEqual(json.loads(text.replace(long, "0"))["loops"][ONE]["lane"], AUTHORED)
+
     def owner_of(self, key):
         return json.loads((self.state / "pr-loops.json").read_text().replace(DEEP, "0"))["loops"][key]["lane"]
 
@@ -560,6 +573,7 @@ class Owners(Box, unittest.TestCase):
         before = len(self.lines("gh-calls"))
         p = subprocess.run(["gh", *args], env=e, cwd=str(cwd or self.work), text=True, stdin=subprocess.DEVNULL,
                            capture_output=True, timeout=30)
+        self.said = p.stderr
         return p.returncode, len(self.lines("gh-calls")) - before
 
     def test_a_lane_that_lost_the_pr_cannot_change_its_record(self):
@@ -664,6 +678,54 @@ class Owners(Box, unittest.TestCase):
                 self.assertEqual(self.gh(*args, lane="never-had-one"), (0, 1))
         env = self.as_lane(AUTHORED, GH_REPO="example/one")
         self.assertEqual(self.gh("pr", "comment", "1", "-b", "x", env=env), (3, 0))
+
+    def test_the_default_repo_that_gh_wrote_counts(self):
+        one, me = "https://github.com/example/one.git", "https://github.com/me/one.git"
+        writes = (("pr", "comment", "1", "-b", "x"), ("pr", "merge", "1", "--squash"),
+                  ("api", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x"))
+        # (remotes, [(remote, value)], the old owner is refused); checked against gh 2.92.0
+        for n, (remotes, values, refused) in enumerate([
+                ({"origin": me}, [("origin", "example/one")], True),
+                ({"origin": me}, [("origin", "github.com/Example/One")], True),
+                ({"origin": me}, [("origin", "base"), ("origin", "example/one")], True),
+                ({"origin": me, "up": one}, [("up", "base")], True),
+                ({"a.b": one}, [("a.b", "me/one")], True),
+                ({"origin": one}, [("origin", "base")], True),
+                ({"origin": me}, [("origin", "base")], False),
+                ({"origin": me}, [("origin", "example/one"), ("origin", "base")], False),
+                ({"origin": one}, [("origin", "me/one")], False)]):
+            d = self.clone("d%d" % n, "x", **remotes)
+            for name, v in values:
+                subprocess.run(["git", "-C", str(d), "config", "--add", "remote.%s.gh-resolved" % name, v], check=True)
+            for args in writes:
+                with self.subTest(remotes=remotes, values=values, args=args):
+                    self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=d), (3, 0) if refused else (0, 1))
+                    self.assertEqual(self.gh(*args, lane=self.own, cwd=d), (0, 1), "the owner")
+                    self.assertEqual(self.gh(*args, env=self.env, cwd=d), (0, 1), "a person")
+
+    def test_the_last_help_flag_counts(self):
+        C, A = ("1", "-R", "example/one", "-b", "x"), ("repos/example/one/issues/1/comments", "-f", "body=x")
+        for refused, args in [
+                (True, ("pr", "--help", "comment", *C, "--help=false")), (True, ("--help", "pr", "comment", *C, "--help=F")),
+                (True, ("pr", "comment", *C, "--help", "--help=0")), (True, ("pr", "comment", *C, "--help=no")),
+                (True, ("api", *A, "--help", "--help=false")), (True, ("--help", "api", *A, "--help=false")),
+                (False, ("pr", "--help", "comment", *C)), (False, ("pr", "comment", *C, "--help=false", "--help")),
+                (False, ("pr", "comment", *C, "-h", "--help=false")), (False, ("api", *A, "--help=false", "--help")),
+                (False, ("--help",)), (False, ("pr", "--help"))]:
+            with self.subTest(args=args):
+                self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0) if refused else (0, 1))
+                self.assertEqual(self.gh(*args, lane="never-had-one")[0], 3 if refused and "--help=no" not in args else 0)
+                self.assertEqual(self.gh(*args, lane=self.own), (0, 1), "the owner")
+
+    def test_a_refusal_says_what_works_for_a_thread_or_a_comment(self):
+        for args in (("api", "graphql", "-f", "query=mutation{resolveReviewThread(input:{threadId:\"T\"}){clientMutationId}}"),
+                     ("api", "-X", "PATCH", "repos/example/one/issues/comments/5", "-f", "body=x")):
+            self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0))
+            for text in ("pulls/NUMBER/comments/ID/replies", "--edit-last", "open a call"):
+                self.assertIn(text, self.said)
+        for args in (("api", "repos/example/one/pulls/2/comments/5/replies", "-f", "body=x"),  # what it says does work
+                     ("pr", "comment", "2", "-R", "example/one", "--edit-last", "-b", "x")):
+            self.assertEqual(self.gh(*args, lane=AUTHORED), (0, 1))
 
     def test_the_lane_that_lost_a_pr_keeps_everything_else(self):
         self.edit_row(branch="fix/one")

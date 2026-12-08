@@ -57,6 +57,8 @@ REPO = re.compile(r"(?:(?:https?|ssh|git)://(?:[^/@]+@)?[^/@]+/|[^/@:]+@[^/:]+:/
                   r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?")
 PR_URL = re.compile(r"https?://[^/]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/(?:pull|issues)/([0-9]+)")
 
+TRUE, FALSE = ("1", "t", "T", "TRUE", "true", "True"), ("0", "f", "F", "FALSE", "false", "False")  # Go's ParseBool
+
 
 class Unknown(Exception):
     pass
@@ -77,14 +79,26 @@ def repo_name(text):
 
 
 def repo_here():
-    """(certain, guess): with several remotes gh picks one by its own rules and settings, so none is certain."""
+    """(certain, guess): with several remotes gh picks one by its own rules, so none is certain unless all lead to one repo.
+
+    `gh repo set-default` writes remote.NAME.gh-resolved: "base" is that remote's own repo, "owner/repo" another one, which
+    needs no remote. The last value of a remote counts. gh cuts a remote's name at its first dot here, so with a dotted
+    name nothing is certain."""
     if os.environ.get("GH_REPO"):
         return repo_name(os.environ["GH_REPO"]), None
     urls = {f[0]: f[1] for f in (ln.split("\t") for ln in git("remote", "-v").splitlines()) if len(f) == 2}
     names = {n: repo_name(re.sub(r" \([a-z]+\)( \[.*\])?$", "", u)) for n, u in urls.items()}
+    chosen = {}
+    for entry in git("config", "-z", "--get-regexp", r"^remote\..*\.gh-resolved$").split("\0"):
+        key, _, value = entry.partition("\n")
+        chosen[key[len("remote."):-len(".gh-resolved")]] = value
+    dots = any("." in n for n in chosen)
+    chosen = {n: v for n, v in chosen.items() if n in names and v}
+    names.update({n: repo_name(v) for n, v in chosen.items() if v != "base"})
     found = {(n or "").casefold() for n in names.values()}
-    guess = names.get("origin")
-    return (next(iter(names.values())), None) if len(found) == 1 and found != {""} else (None, guess)
+    first = sorted(chosen, key=lambda n: -{"upstream": 3, "github": 2, "origin": 1}.get(n.lower(), 0))  # gh's own order
+    guess = names.get(first[0] if first else "origin")
+    return (next(iter(names.values())), None) if len(found) == 1 and found != {""} and not dots else (None, guess)
 
 
 def head_here():
@@ -119,8 +133,8 @@ def flags_of(args, takes, bare):
             name, eq, rest = a.partition("=")
             if name in takes:
                 flags[name].append(value(rest if eq else None))
-            elif name in bare or a == "--help":  # gh runs the command for --help=false
-                flags[name].append(rest)
+            elif name in bare or name == "--help":
+                flags[name].append(rest if eq else "true")
             else:
                 raise Unknown
         elif a.startswith("-") and len(a) > 1:
@@ -139,19 +153,24 @@ def flags_of(args, takes, bare):
     return words, flags
 
 
+def asks_help(flags):
+    """-h always shows the help. Of several --help the last one counts, and gh runs the command for --help=false."""
+    if flags["--help"] and flags["--help"][-1] not in TRUE + FALSE:
+        raise Unknown
+    return "-h" in flags or any(v in TRUE for v in flags["--help"][-1:])
+
+
 def command(args):
-    """(words, rest): the command words, with a --repo in front of them moved behind."""
+    """(words, rest): the command words, with a --repo or --help in front of them moved behind."""
     words, moved, i = [], [], 0
     while i < len(args) and len(words) < 2 and words != ["api"]:
         a = args[i]
         if a in ("-R", "--repo") and i + 1 < len(args):
             moved += args[i:i + 2]
             i += 1
-        elif a.startswith("--repo=") or (a.startswith("-R") and len(a) > 2):
+        elif a.startswith(("--repo=", "--help=")) or a in ("--help", "-h") or (a.startswith("-R") and len(a) > 2):
             moved.append(a)
         elif a.startswith("-"):
-            if a in ("--help", "-h", "--version") and not words:
-                return ["help"], []
             break
         else:
             words.append(a)
@@ -161,7 +180,7 @@ def command(args):
 
 def read_api(args):
     words, flags = flags_of(args, *API)
-    if "--help" in flags or "-h" in flags:
+    if asks_help(flags):
         return Call("read", None, None, (), None, None)
     fields = [(f, v) for f in ("-f", "--raw-field", "-F", "--field") for v in flags[f]]
     data = flags["--input"]
@@ -209,7 +228,7 @@ def read_item(group, args):
         raise Unknown
     takes, bare = WRITES[group][sub]
     what, flags = flags_of(rest, takes + " -R --repo", bare)
-    if "--help" in flags or "-h" in flags:
+    if asks_help(flags):
         return Call("read", None, None, (), None, None)
     given = flags["-R"] + flags["--repo"]
     if len(given) > 1:
@@ -245,14 +264,15 @@ def read(args):
     try:
         words, rest = command(args)
         if not words:
-            return Call("other" if not args else "unknown", None, None, (), None, None)
+            known = not args or args == ["--version"] or set(args) <= {"--help", "-h"}
+            return Call("other" if known else "unknown", None, None, (), None, None)
         if words[0] == "api":
             if any(a.startswith("-R") or a.startswith("--repo") for a in rest[:1]):
                 raise Unknown
             return read_api(rest)
         if words[0] in WRITES:
             if len(words) < 2:
-                return Call("unknown" if rest and rest[0] not in ("--help", "-h") else "read", None, None, (), None, None)
+                return Call("read" if set(rest) <= {"--help", "-h"} else "unknown", None, None, (), None, None)
             return read_item(words[0], (words, rest))
         return Call("read" if words[0] == "co" else "other" if words[0] in OTHER else "unknown", None, None, (), None, None)
     except Unknown:

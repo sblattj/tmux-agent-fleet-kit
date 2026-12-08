@@ -210,7 +210,7 @@ def fault(key, row):
     if not is_key(key):
         return "its key is not a PR key"
     if isinstance(row, Deep):
-        return "the row is nested too deep"
+        return "the row is nested too deep or has a number that is too long"
     if not isinstance(row, dict):
         return "the row is not an object"
     if not is_name(row.get("lane")):
@@ -291,11 +291,12 @@ def sound(doc, key):
 
 
 DEPTH = 100  # far above any real row, far below what Python's JSON code can handle
-TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]', re.S)
+TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|[\[\]{}]|-?[0-9]{600,}[0-9.eE+-]*', re.S)
 
 
 class Deep(str):
-    """The JSON text of a row nested deeper than DEPTH. It is set aside and written back as it was."""
+    """The JSON text of a row nested deeper than DEPTH, or with a number too long for Python. It is set aside and written
+    back as it was."""
 
 
 def parse(text):
@@ -307,6 +308,10 @@ def parse(text):
         c = m.group()
         if c[0] == '"':
             last = c
+        elif len(c) > 1:  # a number that newer Pythons refuse to read
+            most = DEPTH + 1
+            if depth == 2 and top == '"loops"':
+                spans.append(m.span())
         elif c in "[{":
             if depth == 1:
                 top = last
@@ -1240,7 +1245,10 @@ def gh_refusal(args):
 
     def no(why):
         return "%s lost %s and %s. Name a PR of its own with `gh pr COMMAND NUMBER -R OWNER/REPO`, or use `fleet pr-grant " \
-            "run`" % (name, ", ".join(sorted(lost)[:5]), why)
+            "run`. On a PR of its own it can answer a review thread with `gh api repos/OWNER/REPO/pulls/NUMBER/comments/ID/" \
+            "replies -f body=TEXT` and change its last comment with `gh pr comment NUMBER -R OWNER/REPO --edit-last`. To " \
+            "resolve a thread or change an older comment, open a call that asks the human to do it" \
+            % (name, ", ".join(sorted(lost)[:5]), why)
     if c.kind == "unknown":
         return no("this command can't be checked") if lost else None
     likely = c.repo or c.guess
