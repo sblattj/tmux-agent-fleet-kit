@@ -613,21 +613,21 @@ def is_desk(name, row):
 
 def check_live_desks(ctx):
     """A desk that is off or parked doesn't count. The desks module checks those it starts."""
-    rows = [(name, row) for name, row in ctx.roster().items() if isinstance(row, dict) and is_desk(name, row)
-            and not row.get("parked") and row.get("status") in (None, "", "live")]
-    panes = ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") if rows else ""
-    reasons = []
-    if panes is None:  # no tmux on PATH, no server, or the server has another socket name: any of them may be running
-        reasons.append("tmux shows no server, so every desk that is not parked counts as running; "
-                       "check PATH and FLEET_TMUX_SOCKET")
-    hint = len(reasons)
-    for name, row in rows:
-        if panes is None or row.get("pane") in panes.split() or row.get("transport") == "acp":
-            try:
-                require_tested_cli(name, row.get("cli") or "claude", ctx.old)
-            except Refusal as exc:
-                reasons.append(str(exc))
-    if len(reasons) > hint:
+    panes = importlib.import_module("fleet_migration_panes")
+    rows = {name: row for name, row in ctx.roster().items() if isinstance(row, dict) and is_desk(name, row)}
+    reasons, unsure = [], False
+    for name, state in panes.desk_states(ctx, rows).items():
+        if state == panes.STOPPED:
+            continue
+        try:
+            require_tested_cli(name, rows[name].get("cli") or "claude", ctx.old)
+        except Refusal as exc:
+            reasons.append(str(exc))
+            unsure = unsure or state == panes.CANT_TELL and rows[name].get("transport") != "acp"
+    if unsure:
+        reasons.insert(0, "tmux does not show this fleet's panes, so a desk that is not parked may be running; "
+                          "check PATH and FLEET_TMUX_SOCKET")
+    if reasons:
         raise Refusal("\n".join(reasons))
 
 

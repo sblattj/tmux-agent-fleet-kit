@@ -128,10 +128,13 @@ class Migration(unittest.TestCase):
             if not stub.exists():  # a pane that is just starting would read a file being written again as empty, and exit
                 stub.write_text("#!/bin/sh\nexec sleep 600\n")
             stub.chmod(0o700)
+            launch = self.state / "launch" / f"{name}.sh"  # as the launcher starts a lane, or the pane isn't the lane's
+            launch.parent.mkdir(parents=True, exist_ok=True)
+            launch.write_text(f"exec {shlex.quote(str(stub))}\n")
             action = ["-f", "/dev/null", "new-session", "-d", "-s", "fixture"] if index == 0 else [
                 "new-window", "-d", "-t", "fixture:"]
             info = self.command(*self.tmux, *action, "-P", "-F", "#{pane_id} #{pane_pid}",
-                                "-n", name, str(stub)).stdout.split()
+                                "-n", name, f"bash {shlex.quote(str(launch))}").stdout.split()
             roles[name] = {"role": "worker" if name.startswith("worker-") else name.lower(),
                            "cli": cli, "pane": info[0], "pid": int(info[1]), "session_id": f"session-{index}"}
         write_json(self.state / "roster.json", roles)

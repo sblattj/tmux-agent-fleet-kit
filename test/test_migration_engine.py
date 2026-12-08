@@ -505,24 +505,34 @@ class Refresh(Case):
 
 
 class LiveDesks(unittest.TestCase):
-    def check(self, roster, old=None, panes="%1\n%2"):
-        ctx = SimpleNamespace(roster=lambda: roster, tmux=lambda *args: panes, old=old)
-        core.check_live_desks(ctx)
+    def check(self, roster, old=None, server="own"):
+        """The fleet's own server has pane %0 of another lane, and every pane up to %2 that a row names."""
+        roster = {"lane": {"cli": "claude", "pane": "%0"}, **roster}
+        state = Path("/nonexistent-fleet-state")
+        start = {"own": "bash %s/launch/{}.sh" % state, "other": "vim"}.get(server)
+        lines = [f"{row['pane']}\t0\t1\t1\t{start.format(name)}" for name, row in roster.items()
+                 if row.get("pane") in ("%0", "%1", "%2")] if start else None
+        core.check_live_desks(SimpleNamespace(roster=lambda: roster, roots=SimpleNamespace(state=state), old=old,
+                                              tmux=lambda *args: lines and "\n".join(lines)))
 
     def test_only_live_desks_count(self):
         self.check({"ROUTE": {"cli": "claude", "pane": "%1"}, "DECIDE": {"pane": "%2"},
-                    "WATCH": {"cli": "codex", "pane": "%1", "parked": True}, "LEARN": {"cli": "codex", "pane": "%9"},
+                    "WATCH": {"cli": "codex", "pane": "%8", "parked": True}, "LEARN": {"cli": "codex", "pane": "%9"},
                     "worker": {"cli": "kiro", "pane": "%1"}})
+        with self.assertRaisesRegex(core.Refusal, "WATCH runs on codex"):  # its row is wrong: the pane is there
+            self.check({"WATCH": {"cli": "codex", "pane": "%1", "parked": True}})
         with self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on codex.*AUTH runs on kiro"):
             self.check({"ROUTE": {"cli": "codex", "pane": "%1"}, "AUTH": {"cli": "kiro", "transport": "acp"}})
 
-    def test_without_a_tmux_answer_every_desk_that_is_not_parked_counts(self):
+    def test_without_an_answer_from_the_fleets_own_tmux_every_desk_that_is_not_parked_counts(self):
         row = {"cli": "codex", "pane": "%9"}
-        self.check({"ROUTE": row})  # the control: tmux answers and doesn't have the pane
-        self.check({"ROUTE": {"cli": "claude", "pane": "%9"}, "AUTH": {**row, "status": "parked"},
-                    "WATCH": {**row, "parked": True}, "worker": {**row, "role": "worker"}}, panes=None)
-        with self.assertRaisesRegex(core.Refusal, "(?s)FLEET_TMUX_SOCKET.*ROUTE runs on codex"):
-            self.check({"ROUTE": row}, panes=None)
+        self.check({"ROUTE": row})  # the control: the fleet's server answers and doesn't have the pane
+        for server in (None, "other"):
+            with self.subTest(server=server):
+                self.check({"ROUTE": {"cli": "claude", "pane": "%9"}, "AUTH": {**row, "status": "parked"},
+                            "WATCH": {**row, "parked": True}, "worker": {**row, "role": "worker"}}, server=server)
+                with self.assertRaisesRegex(core.Refusal, "(?s)FLEET_TMUX_SOCKET.*ROUTE runs on codex"):
+                    self.check({"ROUTE": row}, server=server)
 
     def test_a_desk_with_another_name_counts(self):
         for name, role in (("HUB", "route"), ("CALLS", "decide"), ("ORCHESTRATOR", None), ("DECISIONS", None)):
