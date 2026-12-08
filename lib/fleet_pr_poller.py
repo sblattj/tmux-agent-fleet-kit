@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+import fleet_desks_retired
 import fleet_mesh as mesh
 import fleet_pr_hosts as hosts
 import fleet_pr_loop as loops
@@ -549,6 +550,11 @@ class Poller:
                       allow_work and entry.get("state") != "done"
                       and not (event.get("reason") == "ready" and record.get("readyUnknown")))]
         if not record["pending"]:
+            return 0, 0
+        if fleet_desks_retired.entry(lane):  # part of issue #505: events wait for `fleet pr-lanes adopt`
+            closed = [event for event in events if event.get("terminal")]
+            if closed:  # adopt skips a PR that is done, so nobody would ever get these
+                self.retire(key, record, closed, "PR closed while retired desk %s had it" % lane)
             return 0, 0
         target = loops._roster(strict=True).get(lane)
         if not isinstance(target, dict):

@@ -1205,6 +1205,61 @@ class Cutover(Box, unittest.TestCase):
         self.lanes("adopt", "--apply")
         self.assertEqual(len(self.launches()), count, "a rerun does nothing")
 
+    def watch_owns(self, retired):
+        """WATCH owns ONE and TWO, parked by the update that retired it, or live."""
+        self.start(ONE)
+        self.start(TWO)
+        self.put("roster.json", {"WATCH": {"cli": "codex", "role": "watch", "session_id": "w", "dir": str(self.work),
+                                           "status": "parked" if retired else "live"}})
+        for key in (ONE, TWO):
+            self.edit_row(key, lane="WATCH", state="waiting-on-them", reasons=[])
+        if retired:
+            self.put("desks-off.json", {"WATCH": {"by": "fleet update", "retired": True, "prior": None}})
+        self.on()
+        self.poll(snapshot(ONE), snapshot(TWO))
+        self.inbox_before = self.lines("inbox/WATCH.jsonl")
+
+    def pending(self, key):
+        return self.get("pr-poller/checkpoints.json")["prs"][key]["pending"]
+
+    def test_events_of_a_retired_desk_wait_for_adopt_and_come_once(self):
+        self.watch_owns(retired=True)
+        red = snapshot(ONE, build="failing")
+        for _ in range(2):
+            got = self.poll(red, snapshot(TWO))
+            self.assertEqual((got["sent"], got["waiting"], got["errors"]), (0, 0, 0))
+        self.assertEqual(len(self.pending(ONE)), 1)
+        self.assertEqual(self.lines("inbox/WATCH.jsonl"), self.inbox_before)
+        self.lanes("adopt", "--apply")
+        self.assertEqual((self.owner(ONE), self.owner(TWO)), (AUTHORED, AUTHORED))
+        event = self.pending(ONE)[0]["id"]
+        for _ in range(3):
+            self.poll(red, snapshot(TWO))
+        self.assertEqual(self.pending(ONE), [])
+        self.assertEqual(sum("[%s]" % event in m["text"] for m in self.wakes(AUTHORED)), 1)
+        self.assertEqual(self.lines("inbox/WATCH.jsonl"), self.inbox_before)
+
+    def test_a_pr_that_closes_while_a_retired_desk_has_it_is_settled(self):
+        self.watch_owns(retired=True)
+        self.put("fixtures.json", [snapshot(ONE, state="merged"), snapshot(TWO)])
+        said = [self.run_fleet("pr-loop", "poll", "once", "--snapshots", self.state / "fixtures.json",
+                               env=self.as_route()).stderr for _ in range(3)]
+        self.assertEqual("".join(said).count("PR closed while retired desk WATCH had it"), 1)
+        self.assertEqual(self.row(ONE)["state"], "done")
+        self.assertEqual(self.pending(ONE), [])
+        self.lanes("adopt", "--apply")
+        self.assertEqual((self.owner(ONE), self.owner(TWO)), ("WATCH", AUTHORED))
+        self.poll(snapshot(TWO))
+        self.assertEqual(self.wakes(AUTHORED), [])
+        self.assertEqual(self.lines("inbox/WATCH.jsonl"), self.inbox_before)
+
+    def test_a_live_watch_still_gets_its_events(self):
+        self.watch_owns(retired=False)
+        for _ in range(2):
+            self.poll(snapshot(ONE, build="failing"), snapshot(TWO, state="merged"))
+        self.assertEqual((len(self.wakes("WATCH", ONE)), len(self.wakes("WATCH", TWO))), (1, 1))
+        self.assertEqual((self.pending(ONE), self.pending(TWO)), ([], []))
+
     def test_adopt_goes_on_after_a_lane_that_cannot_be_restarted(self):
         self.on(author="dedicated")
         for key in (ONE, TWO):
