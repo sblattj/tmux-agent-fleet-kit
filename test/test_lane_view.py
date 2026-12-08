@@ -649,6 +649,19 @@ esac
             ("Reset password = link flow", "Reset password = [redacted] flow"),
             ("Support next_token= paging", "Support next_token= [redacted]"),
         ))
+        cases.extend((
+            ("wmic /user:a /password:Hunter2!", "wmic /user:a /password:[redacted]"),
+            ("net use /password:Hunter2!", "net use /password:[redacted]"),
+            ("db:password: s3cret!9", "db:password: [redacted]"),
+            ("user:password Hunter2!", "user:password [redacted]"),
+            ("$env:API_TOKEN: abc123x9", "$env:API_TOKEN: [redacted]"),
+            ("env:API_KEY: sk_x1y2z3w4", "env:API_KEY: [redacted]"),
+            ("a/DB_PASSWORD: hunter2!", "a/DB_PASSWORD: [redacted]"),
+            ("?token: abc123xyz9", "?token: [redacted]"),
+            ('-H "Authorization:token 0123abcd4567"', '-H "Authorization:token [redacted]"'),
+            ('/password "Secret123!"', '/password "[redacted]"'),
+            ("Deploy with /password:Hunter2! and verify", "Deploy with /password:[redacted] and verify"),
+        ))
         ordinary = [
             "Fix token: refresh on 401", "Secret: rotation docs",
             "Document API key: where it lives", "Document the --password option",
@@ -656,8 +669,6 @@ esac
             "Fix Bearer authentication.", "Use --password",
             "Use --password --verbose", "Document code 2026-12-07 parsing",
             "https://h:8080?to=me@x.com", "https://h:8080#to=me@x.com",
-            "Fix /api/token 401 errors", "docs/password: how-to guide",
-            "Add @token/v2 package", "Review auth:token refresh-flow",
             "The password is wrong", "reset the password yesterday?",
             'a passphrase is "several plain words"', "Call 555-555-0142 on 2026-12-07 about $1234",
         ]

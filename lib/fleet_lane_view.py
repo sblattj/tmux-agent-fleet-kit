@@ -129,8 +129,6 @@ def mask_credentials(text):
         if key.start() < end or not (KEY_END.search(name) or SHORT_KEY.search(name)):
             continue
         separator = (key["sep"] or "").strip()
-        if separator != "=" and key.start() and text[key.start() - 1] in "/:@?":
-            continue
         start = key.end()
         quote = text[start:start + 1]
         if quote in ('"', "'"):
