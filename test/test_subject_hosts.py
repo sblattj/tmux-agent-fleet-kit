@@ -570,8 +570,12 @@ class TestWhichHost(HostBase):
     def test_unlisted_repo_is_read_on_github_and_a_failure_says_what_to_do(self):
         self.hosts(self.bitbucket(repos=["acme/other"]))
         cid = self.open_call()
+        self.assertEqual(self.rows()[cid]["subject"]["host"], "github")
         open(self.gh + ".fail", "w").close()
-        self.refused(cid, "gh pr view", "subject.host")
+        self.refused(cid, "gh pr view")
+        reply = self.tool("decision_open", {"question": TT.PRQ, "options": TT.PR_OPTS, "subject": {"ref": REF}})
+        self.assertTrue(reply["isError"], reply)
+        self.assertIn("subject.host", self.text(reply))
         os.unlink(self.gh + ".fail")
         self.passes(cid)
         self.assertEqual(self.seen, [])

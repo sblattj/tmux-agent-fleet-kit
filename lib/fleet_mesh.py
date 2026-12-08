@@ -3825,6 +3825,8 @@ def _clean_subject(v, rec):
         for k in ("host", "headSha", "state", "reviewDecision", "updatedAt"):
             if cur.get(k) and not pin.get(k):
                 pin[k] = cur[k]
+        if cur.get("headSha"):
+            pin.setdefault("host", "github")  # Other PR hosts supply their kind in the read result.
     elif pin.get("host"):
         st.check_host(pin["ref"], pin["host"])
     if pin.get("state"):

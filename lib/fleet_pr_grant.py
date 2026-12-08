@@ -19,6 +19,7 @@ import fleet_mesh as mesh
 import fleet_pr_loop as pr_loop
 import fleet_stale as stale
 import fleet_subject_host as subject_host
+import fleet_watch_repos as watch_repos
 from fleet_revisions import REVISABLE, changed_fields
 
 
@@ -102,7 +103,9 @@ def verify_subject_host(key, subject):
         if not isinstance(ref, str) or ref.lower() != key:
             raise Refused(f"grant call subject does not match {key}; open a fresh call")
         name = subject.get("host")
-        if name is not None and (not isinstance(name, str) or not name.strip()):
+        if name is None:
+            raise Refused("grant call subject has no recorded host; open a fresh call with subject.host set to github")
+        if not isinstance(name, str) or not name.strip():
             raise Refused("cannot resolve the grant PR host from the subject; open a fresh call")
 
     # The normal resolver tolerates unreadable files by falling back to GitHub.
@@ -114,13 +117,28 @@ def verify_subject_host(key, subject):
             if os.path.lexists(Path(pr_loop.state_dir()) / "watch.json"):
                 raise
             config = None
-        pr_loop._read(strict=True)
+        registry = Path(pr_loop.registry_path())
+        if os.path.lexists(registry):
+            registry.stat()  # The shared reader treats a missing target as an empty registry.
+        pr_loop.load_registry(strict=True)
+        accepted = Path(watch_repos.paths(pr_loop.state_dir())["accepted"])
+        try:
+            accepted_text = accepted.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            if os.path.lexists(accepted):
+                raise
+        else:
+            try:
+                if not isinstance(mesh.decode_json(accepted_text), dict):
+                    raise ValueError("expected a JSON object")
+            except ValueError as exc:
+                raise ValueError(f"{accepted}: {exc}") from exc
         hosts = config.get("hosts", []) if isinstance(config, dict) else []
         if ((config is not None and not isinstance(config, dict)) or not isinstance(hosts, list)
                 or any(not isinstance(entry, dict) or entry.get("kind") not in subject_host.LABEL
                        for entry in hosts)):
             raise ValueError("invalid prSweep host list")
-    except (OSError, ValueError, TypeError) as exc:
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         raise Refused(f"cannot read PR host configuration: {exc}. Repair it and open a fresh call.") from exc
 
     try:
@@ -135,11 +153,15 @@ def verify_subject_host(key, subject):
 
 
 def latest_answer(call):
-    rows, damaged = mesh.read_decision_file(mesh.decisions_log_path())
+    rows, damaged = mesh.read_decision_file(mesh.decisions_log_path(), require_id=False)
     cid = call["id"]
+    answer_position = next((i for i in range(len(rows), 0, -1) if rows[i - 1].get("id") == cid), 0)
     identities = set(mesh._decision_identities(call))
     for item in damaged:
-        _, raw, detail = item
+        position, raw, detail = item
+        # Each damage position counts intact rows before the line.
+        if position < answer_position or detail["issue"] == "not a JSON object":
+            continue
         named = bool(mesh.damaged_decision_ids([item]) & identities)
         # The appenders put the primary ID first. A torn object with no
         # intact primary ID could have superseded this answer.
@@ -147,12 +169,11 @@ def latest_answer(call):
         if primary and primary[1].decode("ascii") in identities:
             named = True
         fields = re.search(rb'"(?:id|amend|amended|verbatim|shownVersion|deliveryId|answeredRev)"\s*:', raw)
-        torn_object = detail["issue"] != "missing or invalid decision ID" and raw.lstrip().startswith(b"{")
-        possible = not primary and (fields or torn_object)
+        possible = not primary and (fields or raw.lstrip().startswith(b"{"))
         if named or possible:
             raise Refused(f"decisions-log.jsonl line {detail['line']} may affect {cid} ({detail['issue']}). "
-                          "Preserve the log and restore the damaged record from a trusted backup before retrying.")
-    return next((row for row in reversed(rows) if row["id"] == cid), {})
+                          "Open a fresh call and answer it again.")
+    return rows[answer_position - 1] if answer_position else {}
 
 
 def verify_notes(call, row, answered):

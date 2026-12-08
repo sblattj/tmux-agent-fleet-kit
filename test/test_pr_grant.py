@@ -266,22 +266,21 @@ print(mesh.decision_version(mesh.decisions()[0]))
                 watch = self.state / "watch.json"
                 bitbucket = {"kind": "bitbucket", "name": "bb", "repos": ["example-lab/fixture", "other-org/other"],
                              "api": f"http://127.0.0.1:{server.server_port}"}
-                watch.write_text(json.dumps({"prSweep": {"hosts": [bitbucket]}}))
                 wrong_ref = "other-org/other#99"
                 for fields, expected, reads in (
                     ({"ref": PR}, "does not resolve to github.com", 2),
                     ({"ref": PR, "host": "bb"}, "does not resolve to github.com", 2),
-                    ({"ref": PR, "headSha": HEAD, "state": "open"}, "does not resolve to github.com", 1),
+                    ({"ref": PR, "headSha": HEAD, "state": "open"}, "subject has no recorded host", 1),
                     ({"ref": wrong_ref}, "subject does not match", 2),
                 ):
                     with self.subTest(subject=fields):
                         self.reset_grant_records()
+                        watch.write_text(json.dumps({"prSweep": {"hosts": [bitbucket]}}))
                         seen.clear()
                         self.pick_grant_call(fields)
                         self.assertEqual(seen, ["/repositories/" + fields["ref"].replace("#", "/pullrequests/")] * reads)
                         if "headSha" in fields:
-                            row = json.loads((self.state / "decisions.jsonl").read_text())
-                            self.assertNotIn("host", row["subject"])
+                            watch.unlink()
                         self.cli("grant", PR, "--call", "Q1", error=expected)
             finally:
                 server.shutdown()
@@ -329,7 +328,7 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
 """)
         subject_reader.chmod(0o700)
         self.env["FLEET_GH_BIN"] = str(subject_reader)
-        for subject in (None, {"ref": PR}):
+        for subject in (None, {"ref": PR}, {"ref": PR, "headSha": HEAD, "state": "open", "host": "github"}):
             with self.subTest(subject=subject):
                 self.reset_grant_records()
                 self.pick_grant_call(subject)
@@ -340,7 +339,7 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
         self.cli("grant", PR, "--call", "Q1", error="cannot resolve the grant PR host")
 
     def test_unrelated_decision_log_damage_does_not_block_grants(self):
-        damage = (b'[]', b'"hi"', b'7', b'null', b'\xff', b'{"noise":"unrelated"}', b'{"id":"Q99","amend":')
+        damage = (b'[]', b'["Q1"]', b'"hi"', b'7', b'null', b'\xff', b'{"amend":true}', b'{"id":"Q99","amend":')
         for raw in damage:
             with self.subTest(raw=raw):
                 self.reset_grant_records()
@@ -349,9 +348,41 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
                     log.write(raw + b"\n")
                 self.cli("grant", PR, "--call", "Q1")
 
+    def test_real_non_answer_log_writers_do_not_block_import(self):
+        roles = dict(self.env, FLEET_NAME="DECIDE", FLEET_ROLE="decide")
+        lib = str(FLEET.parents[1] / "lib")
+        listen = """
+from fleet_listen import Listener, load_config
+
+listener = Listener(load_config())
+listener._route("DECIDED", "Use the existing fixture", {},
+                {"speaker": "Fixture", "clock": "12:00", "entry": {"notes": []}}, False)
+"""
+        for command, env, stdin, kind in (
+            ([str(FLEET), "decisions", "intake"], roles, "FYI build is green\n", "fyi-forward"),
+            ([sys.executable, "-c", listen], dict(self.env, PYTHONPATH=lib), None, "decided-on-call"),
+            ([str(FLEET), "auto", "off", "watch", "--why", "see Q1"], roles, None, "auto"),
+        ):
+            with self.subTest(kind=kind):
+                self.reset_grant_records()
+                self.pick_grant_call()
+                result = subprocess.run(command, env=env, input=stdin, capture_output=True, text=True, timeout=8)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                log = self.state / "decisions-log.jsonl"
+                row = json.loads(log.read_bytes().splitlines()[-1])
+                self.assertEqual(row.get("kind", row.get("action")), kind)
+                self.assertIsNone(row.get("id"))
+                self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+
+    def test_damage_before_latest_answer_does_not_block_import(self):
+        log = self.state / "decisions-log.jsonl"
+        self.pick_grant_call()
+        log.write_bytes(b'{"id":"Q1","amend":\n{\n' + log.read_bytes())
+        self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+
     def test_decision_log_damage_for_this_call_reports_line_and_refuses(self):
         damage = (b'{"id":"Q1","amend":', b'{"id":"Q1","amended":"\xff"}',
-                  b'{"id":"Q', b'["Q1"]', b'{"amend":true}')
+                  b'{"id":"Q', b'{')
         for raw in damage:
             with self.subTest(raw=raw):
                 self.reset_grant_records()
@@ -359,8 +390,32 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
                 with (self.state / "decisions-log.jsonl").open("ab") as log:
                     log.write(b"\n" + raw + b"\n")
                 reason = self.cli("grant", PR, "--call", "Q1", error="decisions-log.jsonl line 3")
-                self.assertIn("trusted backup", reason)
+                self.assertIn("Open a fresh call and answer it", reason)
         self.assertFalse(self.requests.exists())
+
+    def test_unreadable_host_routing_files_refuse_grants(self):
+        watch = self.state / "watch.json"
+        bb = {"kind": "bitbucket", "name": "bb", "repos": "accepted"}
+        watch.write_text(json.dumps({"prSweep": {"hosts": [bb]}}))
+        accepted = self.state / "watch" / "accepted-repos.json"
+        accepted.parent.mkdir()
+        for path in (accepted, self.state / "pr-loops.json"):
+            with self.subTest(path=path.name):
+                self.reset_grant_records()
+                self.answer()
+                path.symlink_to(self.state / "missing")
+                try:
+                    reason = self.cli("grant", PR, "--call", "Q1", error="cannot read PR host configuration")
+                    self.assertIn(path.name, reason)
+                finally:
+                    path.unlink()
+        self.assertFalse(self.requests.exists())
+
+    def test_deeply_nested_watch_configuration_refuses_with_guidance(self):
+        self.answer()
+        watch = self.state / "watch.json"
+        watch.write_text('{"prSweep":' + "[" * 5000 + "0" + "]" * 5000 + "}")
+        self.cli("grant", PR, "--call", "Q1", error="Repair it and open a fresh call")
 
     def test_torn_real_desk_amendment_cannot_resurrect_yes(self):
         self.pick_grant_call()
@@ -514,7 +569,7 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
 
     def test_bound_answer_requires_matching_shown_version_and_revision(self):
         question = f"Authorize standing PR actions for {PR} until stopped or closed?"
-        subject = {"ref": PR, "headSha": HEAD, "state": "open"}
+        subject = {"ref": PR, "headSha": HEAD, "state": "open", "host": "github"}
         call, pick = self.bound_pick({"id": "Q1", "question": question, "options": [YES], "subject": subject,
                                       "status": "answered", "answeredAt": THEN, "answer": f"a: {YES}",
                                       "answeredRev": 1})
@@ -538,7 +593,7 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
 
     def test_persisted_named_desk_quiet_pick_requires_the_matching_token(self):
         # A pinned pick recorded by the quiet queue names the trusted desk in its rich log.
-        subject = {"ref": PR, "headSha": HEAD, "state": "OPEN"}
+        subject = {"ref": PR, "headSha": HEAD, "state": "OPEN", "host": "github"}
         question = f"Authorize standing PR actions for {PR} until stopped or closed?"
         token = "a82786fbc5c868c2d14c659f096f94b6"
         call = {"id": "Q1", "question": question, "options": [YES], "subject": subject,
@@ -647,7 +702,7 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
         old = (now - timedelta(hours=25)).isoformat()
         current = now.isoformat()
         question = f"Authorize standing PR actions for {PR} until stopped or closed?"
-        subject = {"ref": PR, "headSha": HEAD, "state": "open"}
+        subject = {"ref": PR, "headSha": HEAD, "state": "open", "host": "github"}
         record = {"id": "Q1", "question": question, "options": [YES], "status": "answered",
                   "at": current, "answeredAt": current, "answer": f"a: {YES}", "answeredRev": 1}
         record, picked = self.bound_pick(record)
