@@ -471,7 +471,7 @@ def decision_rows(rows=None):
     """The calls, each line on its own: one that can't be read is skipped, and a field of the wrong type is empty."""
     if rows is None:
         try:
-            rows = _mesh().decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False)
+            rows = _mesh().decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False, strict=False)
         except OSError as exc:
             raise Held("the decisions store can't be read: %s" % exc) from exc
     out = []
@@ -479,7 +479,7 @@ def decision_rows(rows=None):
         if isinstance(r, dict) and is_text(r.get("id")):
             lists = {k: [v for v in r[k] if is_text(v)] if isinstance(r.get(k), list) else [] for k in ("aliases", "askers")}
             texts = {k: r[k] if is_text(r.get(k)) else "" for k in ("from", "status", "at", "answeredAt")}
-            out.append(dict(r, **lists, **texts))
+            out.append(dict(r, answer=r["answer"] if is_text(r.get("answer")) else None, **lists, **texts))
     return out
 
 
@@ -907,9 +907,9 @@ def receipts_after_decisions(key):
         except OSError as e:
             raise Held("the decisions store can't be read: %s" % e) from e
         if lost:  # a call in an unreadable row would stay behind with the old owner
-            raise Held("the decisions store has an unfinished write and may be missing calls; "
-                       "inspect it with fleet decisions doctor")
-        rows, _ = mesh._read_decision_rows(io.BytesIO(snapshot), path=path)
+            raise Held("the decisions store has an unfinished write and may be missing calls: repair the line that "
+                       "fleet decisions doctor names, if any, then run fleet decisions doctor --apply")
+        rows, _ = mesh._read_decision_rows(io.BytesIO(snapshot), require_id=False)
         with receipts_quiet(key) as appeared:
             yield decision_rows(rows), appeared
 

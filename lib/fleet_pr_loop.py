@@ -785,7 +785,7 @@ def call_rows():
     store before the registry: never call it with the registry or the store locked."""
     import fleet_mesh
     try:
-        return fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False)
+        return fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False, strict=False)
     except OSError:
         return []
 
@@ -799,8 +799,9 @@ def open_calls(ids, calls=None):
     rows = {}
     for row in call_rows() if calls is None else calls:
         if isinstance(row, dict):
-            for cid in [row.get("id")] + list(row.get("aliases") or []):
-                if cid:
+            aliases = row.get("aliases")
+            for cid in [row.get("id")] + (aliases if isinstance(aliases, list) else []):
+                if isinstance(cid, str) and cid:
                     rows[cid] = row
     return [c for c in ids if (rows.get(c) or {}).get("status") == "open"]
 
@@ -893,9 +894,10 @@ def babysit(snaps, regex=None, cfg=None):
             if heavy(ev):
                 res.append(("HEAVY", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
                 continue
+            before = list((cur or {}).get("calls") or [])
             fp, calls = fingerprint(s), call_rows()
 
-            def claim(d, ev=ev, fp=fp, calls=calls):
+            def claim(d, ev=ev, fp=fp, calls=calls, before=before):
                 e = d["loops"].get(ev["key"])
                 on = _lanes().checks_on()
                 if not isinstance(e, dict) or e.get("lane") != DESK:
@@ -906,9 +908,10 @@ def babysit(snaps, regex=None, cfg=None):
                         e["prevLane"] = d["loops"][ev["key"]]["lane"]
                     d["loops"][ev["key"]] = dict(d["loops"].get(ev["key"]) or {}, **e)
                     e = d["loops"][ev["key"]]
-                was_open = open_calls(e.get("calls"), calls)
-                idle = bool(was_open) and was_open == [c for c in e.get("calls") or [] if c] and \
-                    e.get("seenFingerprint") == fp
+                listed = [c for c in e.get("calls") or [] if c]
+                still = set(open_calls(listed, calls))
+                was_open = [c for c in listed if c in still or c not in before]  # CALLS may be older than a new id
+                idle = bool(was_open) and was_open == listed and e.get("seenFingerprint") == fp
                 if not on:  # issue #496: while on, an answered call stays until its owner settles it
                     e["calls"] = was_open
                 _apply_eval(e, ev)

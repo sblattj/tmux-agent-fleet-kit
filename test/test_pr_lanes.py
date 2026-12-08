@@ -168,7 +168,9 @@ class Handoff(Box, unittest.TestCase):
         whole = store.read_bytes()
         store.write_bytes(whole + whole[:40] + b"\n")
         pending.write_bytes(b"")
-        self.assertIn("may be missing calls", self.dedicate(rc=75).stderr)
+        err = self.dedicate(rc=75).stderr
+        self.assertIn("may be missing calls", err)
+        self.assertIn("then run fleet decisions doctor --apply", err)
         self.assertEqual((self.owner(), self.row()["handoff"]["step"]), (AUTHORED, "begun"))
         # Any other read sets the copy aside. The store is still torn.
         subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1])\n"
@@ -188,6 +190,16 @@ class Handoff(Box, unittest.TestCase):
             store.write(b"{oops\n")
         self.dedicate()
         self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7"]))
+
+    def test_a_call_with_a_field_of_the_wrong_type_moves_with_its_pr(self):
+        self.failing()
+        self.decision("Q7", AUTHORED, answer=7)
+        self.decision("Q8", AUTHORED, options="yes", aliases=8)
+        self.dedicate()
+        self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7", "Q8"]))
+        brief = self.lanes("brief", ONE, lane=self.own()).stdout
+        self.assertIn("Q7", brief)
+        self.assertNotIn("not in the decisions store", brief)
 
     def test_a_store_that_cannot_be_read_holds_the_handoff(self):
         script = """

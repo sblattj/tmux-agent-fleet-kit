@@ -10,6 +10,7 @@ import os
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -111,6 +112,29 @@ class TestBabysitVerb(BabysitCase):
         r, _ = self.babysit(cheap_snap())
         self.assertRegex(r.stdout, r"(?m)^WORK acme/widget#12 ")
         self.assertEqual(self.loop()["calls"], [])
+
+    def test_a_call_recorded_after_the_store_was_read_is_kept(self):
+        _, p = self.babysit(cheap_snap())
+        self.fleet("update", KEY, p, "--call", "Q7", FLEET_ROLE="watch")
+        self.decisions(Q7="answered")
+        real = P.call_rows
+
+        def read_then_update():
+            rows = real()
+            self.assertEqual(self.fleet("update", KEY, p, "--call", "Q9", FLEET_ROLE="watch").returncode, 0)
+            return rows
+        with mock.patch.object(P, "call_rows", read_then_update):
+            P.babysit([cheap_snap()])
+        self.assertEqual(self.loop()["calls"], ["Q9"])  # Q7 was listed before the read and is answered
+
+    def test_an_open_call_with_a_field_of_the_wrong_type_still_counts(self):
+        _, p = self.babysit(cheap_snap())
+        self.fleet("update", KEY, p, "--call", "Q7", FLEET_ROLE="watch")
+        for field in ("answer", "aliases"):
+            self.write("decisions.jsonl", [{"id": "Q7", "from": "WATCH", "question": "q", "status": "open", field: 7}],
+                       jsonl=True)
+            r, _ = self.babysit(cheap_snap())
+            self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 idle as=reviewer waiting=Q7 ", r.stderr)
 
     def test_only_watch_or_the_human_runs_it(self):
         r, _ = self.babysit(cheap_snap(), role="route")

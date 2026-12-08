@@ -3048,8 +3048,9 @@ def _decisions_path():
     return os.path.join(state_dir(), "decisions.jsonl")
 
 
-def decisions(*, path=None, repair=True):
-    return _with_decisions(lambda rows: rows, write=False, path=path, repair=repair)
+def decisions(*, path=None, repair=True, strict=True):
+    """The calls. strict=False also returns rows with a missing id or a field of the wrong type, for callers that check."""
+    return _with_decisions(lambda rows: rows, write=False, path=path, repair=repair, strict=strict)
 
 
 def _idnum(did):
@@ -3304,7 +3305,7 @@ def _notify_decision_damage(damaged):
                 pass
 
 
-def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True):
+def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True, strict=True):
     """Take the stable lock first, then the inode lock used by older servers."""
     path = os.fspath(_decisions_path() if path is None else path)
     if not write and not os.path.exists(path):
@@ -3338,7 +3339,7 @@ def _with_decisions(fn, write=True, *, with_damage=False, path=None, repair=True
             with stream:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
                 original = decision_store.recover(stream, path, repair=stream.writable(), report=log, required=write)
-                rows, damaged = _read_decision_rows(io.BytesIO(original), path=path)
+                rows, damaged = _read_decision_rows(io.BytesIO(original), require_id=strict, path=path)
                 out = fn(rows, damaged) if with_damage else fn(rows)
                 if write:
                     try:
