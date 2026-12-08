@@ -47,10 +47,10 @@ core.UNIT_MODULES = tuple(os.environ["MODULES"].split())
 core.way_back = lambda *a, **k: []
 def at(word, act, after=False):
     real = core.Ctx.run
-    def run(self, argv, timeout):
+    def run(self, argv, timeout, **more):
         hit = word in " ".join(map(str, argv))
         if hit and not after: act()
-        result = real(self, argv, timeout)
+        result = real(self, argv, timeout, **more)
         if hit and after: act()
         return result
     core.Ctx.run = run
@@ -100,6 +100,7 @@ def end_all(tmp):
 class Case(unittest.TestCase):
     modules = "fleet_migration_save fleet_migration_desks:late_units"
     desks = "route,decide,watch,learn,listen,browse"
+    claude = CLAUDE
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fleet-mdesks-", dir="/tmp")).resolve()
@@ -112,7 +113,7 @@ class Case(unittest.TestCase):
         for name in ("state", "config", "work", "bin", "cmd", "claude/projects/slug", "claude/sessions"):
             (self.tmp / name).mkdir(parents=True)
         stub = self.tmp / "bin/claude"
-        stub.write_text(CLAUDE.replace("@TMP@", str(self.tmp)))
+        stub.write_text(self.claude.replace("@TMP@", str(self.tmp)))
         stub.chmod(0o755)
         self.sock = "mdesks-" + uuid.uuid4().hex[:8]
         self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": str(self.tmp), "LC_ALL": "en_US.UTF-8"}, str(self.tmp))
@@ -272,6 +273,43 @@ class Close(Case):
         self.refused("started in its pane", TMUX=f"/x/{self.sock},1,0", TMUX_PANE=self.roster()["BROWSE"]["pane"])
         self.ok()  # the control: the same fleet with nothing in the way, and the message saved
         self.assertEqual([d for d in OLD if self.live(d)], [])
+
+
+class KilledInThePark(Case):
+    """The update is killed and the park it started goes on. The next command comes at once and must wait for that park."""
+    desks = "route,decide,watch"
+    claude = CLAUDE.replace("n=; prev=\n", "trap '' INT\nn=; prev=\n")  # so the park takes its whole FLEET_PARK_WAIT
+
+    def killed(self):
+        self.before = self.sessions()
+        code, out = self.run_it(FLEET_PARK_WAIT="12", hook="""
+import threading, time
+def kill():
+    while not os.path.exists(os.environ["FLEET_STATE"] + "/parking/WATCH"): time.sleep(0.05)
+    time.sleep(1)
+    os.kill(os.getpid(), 9)
+at("WATCH --no-compact", lambda: threading.Thread(target=kill).start())""")
+        self.assertEqual(code, -9, out)
+        pid = int((self.state / "parking/WATCH").read_text().split()[0])
+        self.assertIn("fleet-lifecycle", processes()[pid][1])
+        self.assertTrue(self.live("WATCH"))
+
+    def test_run_again_at_once(self):
+        self.killed()
+        self.ok()
+        self.assertEqual((self.live("WATCH"), self.roster()["WATCH"]["status"], self.phase()), (False, "parked", "complete"))
+        self.ok("rollback")
+        self.assertEqual((self.live("WATCH"), self.sessions(), self.get("desks-off.json")), (True, self.before, {}))
+
+    def test_rolled_back_at_once(self):
+        self.killed()
+        self.ok("rollback")
+        time.sleep(15)  # longer than the park that was left running would need
+        self.assertEqual((self.live("WATCH"), self.sessions(), self.get("desks-off.json")), (True, self.before, {}))
+
+    def test_gives_up_after_its_limit(self):
+        self.killed()
+        self.refused("another fleet command is still closing, starting or moving WATCH", "rollback", FLEET_MIGRATION_LANE_WAIT="1")
 
 
 class Restart(Case):

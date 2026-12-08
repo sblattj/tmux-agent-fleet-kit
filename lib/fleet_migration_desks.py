@@ -12,12 +12,13 @@ import os
 import re
 import subprocess
 import time
-from contextlib import suppress
+from contextlib import ExitStack, contextmanager, suppress
 
 import fleet_desks_off
 import fleet_live_nudge
 import fleet_migration_panes as panes
 import fleet_migration_save as save
+import fleet_move
 import fleet_pane_owner as owner
 import fleet_roles
 import fleet_roster
@@ -34,6 +35,34 @@ DOWN = ("parked", "archived", "done")
 def idle_limit():
     """Seconds to wait for a desk that is in the middle of something. Tests shorten it."""
     return float(os.environ.get("FLEET_MIGRATION_IDLE_WAIT") or 900)
+
+
+def lane_limit():
+    """Seconds to wait for another lifecycle command of a desk. end_pane() gives a park or stop 180."""
+    return float(os.environ.get("FLEET_MIGRATION_LANE_WAIT") or 240)
+
+
+@contextmanager
+def lane(desk, again=AGAIN):
+    """Hold DESK's lane lock, which park, stop, launch and reopen also take. Yields its descriptor for end_pane().
+
+    An update that was killed can leave its park running. That park still has the lock, so this waits for it, and the
+    caller reads the desk's state only after that. Leave this before restart(), which takes the lock itself.
+    """
+    end = time.monotonic() + lane_limit()
+    with ExitStack() as held:
+        while True:
+            try:
+                fd = held.enter_context(fleet_move.lane_lock(desk))
+                break
+            except fleet_move.Refused as exc:
+                if time.monotonic() >= end:
+                    raise core.Refusal(f"another fleet command is still closing, starting or moving {desk}; "
+                                       f"wait for it, {again}") from exc
+            time.sleep(0.2)
+        if fleet_move.pending(desk):
+            raise core.Refusal(f"{desk} has an unfinished CLI move; run fleet move {desk} --recover, {again}")
+        yield fd
 
 
 def row(ctx, desk):
@@ -97,9 +126,10 @@ def no_proof():
 
 
 def wait_idle(ctx, desk, again=AGAIN):
-    """Two idle reads in a row, with the check `fleet desks restart` uses. Nothing is stopped while it is busy."""
+    """Two idle reads in a row, with the check `fleet desks restart` uses. Nothing is stopped while it is busy. There is
+    nothing to wait for once its pane is closed."""
     end, idle = time.monotonic() + idle_limit(), 0
-    while True:
+    while is_live(ctx, desk):
         code, out, _ = ctx.run([ctx.install_root / "bin/fleet-desks-restart", "_idle", desk], 60)
         idle = idle + 1 if code == 0 else 0
         if idle == 2:
@@ -110,8 +140,10 @@ def wait_idle(ctx, desk, again=AGAIN):
         time.sleep(min(3, idle_limit() / 10))
 
 
-def end_pane(ctx, desk, *command, again=AGAIN):
-    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", ctx.install_root / "bin/fleet", *command], 180)
+def end_pane(ctx, desk, fd, *command, again=AGAIN):
+    """Run a park or stop under the lock from lane(). The command keeps the lock when the update is killed."""
+    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", f"FLEET_LIFECYCLE_LOCK={desk}:{fd}",
+                              ctx.install_root / "bin/fleet", *command], 180, fds=(fd,))
     if code:
         raise core.Refusal(f"{desk} could not be closed: {(err or out).strip()}; {again}")
 
@@ -254,6 +286,10 @@ class Close(core.Unit):
         put_entry(self.ctx, self.desk, self.record["mark"])
 
     def apply(self):
+        with lane(self.desk) as fd:
+            self.close(fd)
+
+    def close(self, fd):
         desk, live = self.desk, self.check()
         if live:
             wait_idle(self.ctx, desk)
@@ -268,7 +304,7 @@ class Close(core.Unit):
             raise
         if self.record.get("live") and row(self.ctx, desk).get("status") not in DOWN:
             # --force: its Monitors and background commands end with it, and its PR loops are in the save file
-            end_pane(self.ctx, desk, "park", desk, "--no-compact", "--force")
+            end_pane(self.ctx, desk, fd, "park", desk, "--no-compact", "--force")
         save.check_desk(self.ctx, desk)  # what reached it just before the record did
 
     def done(self):
@@ -289,9 +325,11 @@ class Close(core.Unit):
 
     def undo(self):
         mark = self.record.get("mark")
-        if mark and off_entries(self.ctx)[0].get(self.desk) == mark:
-            put_entry(self.ctx, self.desk, mark["prior"])
-        if self.comes_back() and not is_live(self.ctx, self.desk):
+        with lane(self.desk, "then run the rollback again"):
+            if mark and off_entries(self.ctx)[0].get(self.desk) == mark:
+                put_entry(self.ctx, self.desk, mark["prior"])
+            down = self.comes_back() and not is_live(self.ctx, self.desk)
+        if down:
             code, why = restart(self.ctx, self.desk, "--wait")
             if code:
                 raise core.Refusal(f"{self.desk} did not come back: {why}; run the rollback again")
@@ -379,9 +417,10 @@ class StartInbox(core.Unit):
     def undo(self):
         if not self.record.get("started"):
             return
-        if is_live(self.ctx, "INBOX"):
-            wait_idle(self.ctx, "INBOX", self.BACK)
-            end_pane(self.ctx, "INBOX", "stop", "INBOX", again=self.BACK)  # park refuses a standing desk
+        with lane("INBOX", self.BACK) as fd:
+            if is_live(self.ctx, "INBOX"):
+                wait_idle(self.ctx, "INBOX", self.BACK)
+                end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=self.BACK)  # park refuses a standing desk
         if not self.record["had_row"]:  # with a row, `fleet desks up` of 0.x would start it. Its messages stay on disk.
             fleet_roster.delete("INBOX", str(self.ctx.roots.state))
 
