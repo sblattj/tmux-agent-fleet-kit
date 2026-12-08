@@ -83,6 +83,21 @@ def verify_call_history(call):
         snapshot.update(old)
 
 
+def legacy_questions(rows):
+    """Question text the old picker could group, including earlier desk and store copies."""
+    questions = set()
+    for row in rows:
+        texts = [row.get("question")]
+        for entry in row.get("revisions") or []:
+            if isinstance(entry, dict) and isinstance(entry.get("old"), dict):
+                texts.append(entry["old"].get("question"))
+        for value in texts:
+            if isinstance(value, str):
+                questions.update((mesh._norm(value), mesh._norm(split_inline(value)[0])))
+    questions.discard("")
+    return questions
+
+
 def verify_pick_scope(call, decisions, row, log, answered):
     """The old picker could mark and log answers for every normalized match."""
     exact_rev = (type(row.get("answeredRev")) is int and type(call.get("answeredRev")) is int
@@ -100,29 +115,33 @@ def verify_pick_scope(call, decisions, row, log, answered):
     if exact_rev and (row.get("via") == "quiet-queue" or (row.get("via") == "ui" and not row.get("warning"))):
         # The old UI picker included a revision in the log only with a warning.
         return
-    question = mesh._norm(split_inline(call["question"])[0])
-    # The DECIDE store records picks to whole seconds. Include calls opened in
-    # that same second even if their source supplied a fractional timestamp.
+    aliases = {alias: decision["id"] for decision in decisions for alias in (decision.get("aliases") or [])}
+    variants = {}
+    # The desk can supply different punctuation, options and revision history for
+    # a canonical call. Keep both copies even when the desk still uses an alias.
+    for record in decisions + goal_items():
+        cid = record.get("id")
+        if cid:
+            variants.setdefault(aliases.get(cid, cid), []).append(record)
+    questions = legacy_questions(variants[call["id"]])
+    # DECIDE records picks to whole seconds, even when a source supplies fractions.
     second = answered[:19]
     neighbors = set()
-    ids = {cid for decision in decisions for cid in [decision.get("id"), *(decision.get("aliases") or [])]}
-    desk_only = [item for item in goal_items() if item.get("id") not in ids]
-    for other in decisions + desk_only:
-        if other.get("id") == call["id"]:
+    for cid, copies in variants.items():
+        if cid == call["id"]:
             continue
-        opened = timestamp(other.get("at"))
-        if opened and opened[:19] > second:
+        eligible = []
+        for other in copies:
+            opened = timestamp(other.get("at"))
+            if not opened or opened[:19] <= second:
+                eligible.append(other)
+        if questions.isdisjoint(legacy_questions(eligible)):
             continue
-        questions = [other.get("question")]
-        for entry in other.get("revisions") or []:
-            if isinstance(entry, dict) and isinstance(entry.get("old"), dict):
-                questions.append(entry["old"].get("question"))
-        if not any(mesh._norm(split_inline(value)[0]) == question for value in questions if isinstance(value, str)):
-            continue
-        neighbors.add(other.get("id"))
-        closed = timestamp(other.get("answeredAt") or other.get("overtakenAt"))
-        if other.get("status") == "open" or not closed or closed[:19] >= second:
-            raise Refused("similar decision call was open when this answer was recorded; open a fresh call")
+        neighbors.add(cid)
+        for other in eligible:
+            closed = timestamp(other.get("answeredAt") or other.get("overtakenAt"))
+            if other.get("status") == "open" or not closed or closed[:19] >= second:
+                raise Refused("similar decision call was open when this answer was recorded; open a fresh call")
     if row.get("via") == "ui" and neighbors:
         # Legacy picks copied the same relay metadata and text to each call.
         # The individual answer timestamps can straddle a second boundary.
@@ -130,7 +149,8 @@ def verify_pick_scope(call, decisions, row, log, answered):
         logged_at = timestamp(row.get("at"))
         for other in log:
             at = timestamp(other.get("at"))
-            if (other.get("id") in neighbors and at and logged_at
+            other_id = other.get("id")
+            if (aliases.get(other_id, other_id) in neighbors and at and logged_at
                     and abs((datetime.fromisoformat(at) - datetime.fromisoformat(logged_at)).total_seconds()) <= 1
                     and all(other.get(field) == row.get(field) for field in fields)):
                 raise Refused("answer may have been copied from another call in the same pick; open a fresh call")
@@ -267,6 +287,10 @@ def connect():
     except (sqlite3.Error, Refused) as exc:
         if db is not None:
             db.close()
+        if isinstance(exc, sqlite3.OperationalError) and (
+                getattr(exc, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+                or str(exc) in ("database is locked", "database table is locked", "database schema is locked")):
+            raise Refused("PR grant receipts are busy; try again") from exc
         raise Refused(f"PR grant receipts are damaged or unreadable: {exc}. "
                       "Do not delete it. Preserve the file and restore it from a trusted backup.") from exc
     except OSError:

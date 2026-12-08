@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,7 @@ from unittest.mock import patch
 
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
 sys.path.insert(0, str(FLEET.parents[1] / "lib"))
+import fleet_mesh as mesh
 from fleet_pr_grant import GitHub, HostError
 from fleet_revisions import apply_revision
 
@@ -186,13 +188,19 @@ class GrantCLI(unittest.TestCase):
         self.assertEqual(self.state.joinpath("pr-grants.sqlite3").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.mutations(), [])
 
+    def pick_command(self, row):
+        cmd = [str(FLEET), "decisions", "pick", row["id"]]
+        if hasattr(mesh, "decision_version"):
+            cmd += ["--version", mesh.decision_version(row)]
+        return cmd + ["a"]
+
     def test_operator_pick_flows_into_grant(self):
         at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         row = {"id": "Q1", "from": "fixture-lane", "at": at, "status": "open",
                "question": f"Authorize standing PR actions for {PR} until stopped or closed?",
                "options": [YES, "Decline the grant"]}
         (self.state / "decisions.jsonl").write_text(json.dumps(row) + "\n")
-        cmd = [str(FLEET), "decisions", "pick", "Q1", "a"]
+        cmd = self.pick_command(row)
         result = subprocess.run(cmd, env=dict(self.env, FLEET_ROLE="worker"),
                                 capture_output=True, text=True, timeout=8)
         self.assertNotEqual(result.returncode, 0)
@@ -226,7 +234,7 @@ class GrantCLI(unittest.TestCase):
                 elif malformed == "truncated":
                     del call["revisions"][0]["old"]
                 path.write_text(json.dumps(call) + "\n")
-                result = subprocess.run([str(FLEET), "decisions", "pick", "Q1", "a"],
+                result = subprocess.run(self.pick_command(call),
                                         env=self.env, capture_output=True, text=True, timeout=8)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 if initial or malformed:
@@ -321,28 +329,77 @@ class GrantCLI(unittest.TestCase):
         self.cli("grant", PR, "--call", "Q1")
         self.assertEqual(self.cli("status", PR)["words"], "a")
 
-    def test_real_pick_never_grants_the_other_pr_from_an_inline_desk_call(self):
-        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+    def legacy_copy(self, key, cid, at):
+        question = f"Authorize standing PR actions for {key} until stopped or closed?"
+        answer = f"a: {YES}"
+        call = {"id": cid, "at": at, "from": "second-lane", "status": "answered", "question": question,
+                "options": [YES, "Decline the grant"], "answer": answer, "answeredAt": at, "answeredRev": 1}
+        log = {"id": cid, "at": at, "via": "ui", "frontend": "cli", "kind": "pick",
+               "verbatim": answer, "relayedTo": ["first-lane", "second-lane"]}
+        return call, log
+
+    def test_old_inline_desk_pick_refuses_the_other_pr(self):
         at = datetime.now(timezone.utc).isoformat()
         desk = FLEET.parents[1] / "skills" / "running-the-decisions-desk" / "desk.sh"
         goal = FLEET.with_name("fleet-goal")
         env = dict(self.env, FLEET_GOAL_BIN=str(goal))
         subprocess.run([str(goal), "new", str(self.state / "desk.goal.json"), "--goal", "Run the decisions desk"],
                        env=env, text=True, capture_output=True, timeout=8, check=True)
-        other = question.replace(PR, "example/lab-fixture#12") + f" (a) {YES} (b) Decline the grant"
-        subprocess.run(["bash", str(desk), "add", "-", "first-lane", other, "first-lane"],
-                       env=env, text=True, capture_output=True, timeout=8, check=True)
-        neighbor = {"id": "Q2", "from": "second-lane", "at": at, "status": "open",
-                    "question": question, "options": [YES, "Decline the grant"]}
+        template = "Authorize standing PR actions for example/lab-fixture#12 until stopped or closed?"
+        other = {"id": "Q1", "from": "first-lane", "at": at, "status": "open",
+                 "question": f"{template} a) {YES} b) Decline the grant"}
         path = self.state / "decisions.jsonl"
+        path.write_text(json.dumps(other) + "\n")
+        shown = f"{template} (a) {YES} (b) Decline the grant"
+        subprocess.run(["bash", str(desk), "add", "Q1", "first-lane", shown, "first-lane"],
+                       env=env, text=True, capture_output=True, timeout=8, check=True)
+        # Preserve the answer the old picker copied. This still exercises the reader
+        # after DECIDE stops producing legacy copies.
+        call, log = self.legacy_copy(PR, "Q2", at)
         with path.open("a") as file:
-            print(json.dumps(neighbor), file=file)
-        result = subprocess.run([str(FLEET), "decisions", "pick", "Q1", "a"], env=self.env,
-                                text=True, capture_output=True, timeout=8)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
-        self.assertEqual(rows[0]["status"], "answered")
-        self.cli("grant", PR, "--call", "Q2", error="call")
+            print(json.dumps(call), file=file)
+        (self.state / "decisions-log.jsonl").write_text(json.dumps(log) + "\n")
+        self.cli("grant", PR, "--call", "Q2", error="similar decision call was open")
+        self.assertEqual(self.mutations(), [])
+
+    def test_old_pick_compares_stored_and_desk_questions_and_revisions(self):
+        template = "Authorize standing PR actions for example/lab-fixture#12 until stopped or closed?"
+        opts = [YES, "Decline the grant"]
+        inline = f"{template} (a) {opts[0]} (b) {opts[1]}"
+        plain = f"{template} a) {opts[0]} b) {opts[1]}"
+        store = {"id": "Q1", "from": "first-lane", "at": THEN, "status": "answered",
+                 "answer": f"a: {YES}", "answeredAt": THEN, "answeredRev": 1}
+        desk = {"id": "Q1", "from": "first-lane", "at": THEN, "status": "open"}
+        cases = (
+            ("S1 desk inline", dict(store, question=inline), dict(desk, question=inline)),
+            ("S2 store plain with matching desk options", dict(store, question=plain), dict(desk, question=inline)),
+            ("S3 uppercase and whitespace", dict(store, question=f"  {template.upper()}   (A)  {opts[0]}\t(B) {opts[1]}  "), None),
+            ("S4 desk-only with explicit and inline options", None, dict(desk, id="Q50", question=inline, options=opts)),
+            ("S5 recommended option", dict(store, question=inline.replace("(a)", "(a, rec)")), None),
+            ("S6 desk alias", dict(store, aliases=["Q90"], question=plain), dict(desk, id="Q90", question=inline)),
+            ("S7 stored explicit and inline options", dict(store, question=inline, options=opts), None),
+            ("S8 inline without spaces", dict(store, question=f"{template}(a){opts[0]}(b){opts[1]}"), None),
+            ("S9 lane call mirrored on desk", dict(store, origin="lane", question=plain), dict(desk, question=inline)),
+            ("old desk revision", dict(store, question=plain),
+             dict(desk, question="Different desk question", revisions=[{"old": {"question": inline}}])),
+        )
+        for number, (label, stored, mirror) in enumerate(cases, start=100):
+            with self.subTest(label=label):
+                cid = f"Q{number}"
+                (self.state / "pr-grants.sqlite3").unlink(missing_ok=True)
+                call, log = self.legacy_copy(PR, cid, THEN)
+                rows = [stored, call] if stored else [call]
+                (self.state / "decisions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+                (self.state / "desk.goal.json").write_text(json.dumps({"openCalls": [mirror] if mirror else []}))
+                (self.state / "decisions-log.jsonl").write_text(json.dumps(log) + "\n")
+                self.cli("grant", PR, "--call", cid, error="similar decision call was open")
+        call, log = self.legacy_copy(PR, "Q200", THEN)
+        call["aliases"] = ["Q201"]
+        (self.state / "decisions.jsonl").write_text(json.dumps(call) + "\n")
+        mirror = dict(desk, id="Q201", question=call["question"])
+        (self.state / "desk.goal.json").write_text(json.dumps({"openCalls": [mirror]}))
+        (self.state / "decisions-log.jsonl").write_text(json.dumps(log) + "\n")
+        self.assertEqual(self.cli("grant", PR, "--call", "Q200")["state"], "active")
         self.assertEqual(self.mutations(), [])
 
     def test_grant_notes_distinguish_confirmation_stale_and_unknown(self):
@@ -909,6 +966,17 @@ class GrantCLI(unittest.TestCase):
         self.cli("stop", PR)
         self.assertEqual(db.read_bytes(), bad)
         self.assertEqual(self.mutations(), [])
+
+    def test_locked_receipts_can_be_retried(self):
+        self.grant()
+        db = sqlite3.connect(self.state / "pr-grants.sqlite3")
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            err = self.cli("status", PR, error="PR grant receipts are busy; try again")
+            self.assertNotIn("restore", err)
+        finally:
+            db.close()
+        self.assertEqual(self.cli("status", PR)["state"], "active")
 
     def test_run_help_discloses_withdrawn_review_gap(self):
         result = subprocess.run([str(FLEET), "pr-grant", "run", "--help"], env=self.env,
