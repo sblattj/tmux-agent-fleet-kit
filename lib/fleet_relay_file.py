@@ -135,11 +135,20 @@ def drop_dir(cfg=None):
     return d or os.environ.get("FLEET_RELAY_DROP") or _core().relay_dir("files")
 
 
-def _read_json(path, default=None):
+def _read_json(path, default=None, *, required_object=False):
     try:
         with open(path) as f:
-            return json.load(f)
-    except (FileNotFoundError, ValueError):
+            value = json.load(f)
+            if required_object and not isinstance(value, dict):
+                raise ValueError("expected object")
+            return value
+    except FileNotFoundError:
+        return default
+    except (OSError, ValueError, RecursionError) as exc:
+        if required_object:
+            raise _core().LocalStateError("could not read file state %s" % os.path.basename(path)) from exc
+        if isinstance(exc, OSError):
+            raise
         return default
 
 
@@ -309,7 +318,19 @@ def _sending():
 
 
 def _meta(xfer):
-    return _read_json(sending_dir(xfer, "meta.json"))
+    state = _read_json(sending_dir(xfer, "meta.json"), required_object=True)
+    if state is not None and (state.get("xfer") != xfer or not isinstance(state.get("to"), str)
+                              or state.get("state") not in ("sending", "sent", "delivered", "failed")):
+        raise _core().LocalStateError("invalid sender transfer state")
+    return state
+
+
+def _scan_meta(xfer):
+    try:
+        return _meta(xfer)
+    except _core().LocalStateError as exc:
+        mesh.log("relay: could not read sender transfer %s (%s)" % (xfer, exc))
+        return None
 
 
 def transfer_state(xfer):
@@ -330,7 +351,7 @@ def pending():
     """True when a transfer has something to push right now (so the agent should not long-poll). A transfer whose
     window is full waits for the receiver's progress, which a long poll brings, so it does not count."""
     for x in _sending():
-        m = _meta(x)
+        m = _scan_meta(x)
         if m and m.get("state") == "sending" and (not m["manifest_sent"] or _sendable(m) is not None):
             return True
     return False
@@ -358,7 +379,7 @@ def _write_sender_receipt(meta):
     rec = {"id": "relay-file-ack-%s-%s" % (meta["xfer"], status), "at": mesh.now(), "from": "RELAY",
            "to": meta["from_lane"], "text": text}
     path = mesh._inbox_path(meta["from_lane"])
-    if not any(isinstance(row, dict) and row.get("id") == rec["id"] for row in mesh._parse_lines(path)):
+    if not any(row.get("id") == rec["id"] for row in _core().state_rows(path, ignore_bad_rows=True)):
         mesh._append_line(path, json.dumps(rec))  # record only, like RELAY-ACK
     meta.pop("receipt_pending")
     _write_json(sending_dir(meta["xfer"], "meta.json"), meta)
@@ -398,7 +419,7 @@ def push(cfg, client, key):
         if budget <= 0:
             break
         with core._Lock("files-out"):
-            meta = _meta(x)
+            meta = _scan_meta(x)
             if not meta or meta.get("state") != "sending":
                 continue
             if meta["to"] not in cfg["peers"]:
@@ -457,7 +478,7 @@ def _sender_tick():
     now = time.time()
     for x in _sending():
         with core._Lock("files-out"):
-            meta = _meta(x)
+            meta = _scan_meta(x)
             if not meta:
                 continue
             if meta.get("state") in ("delivered", "failed"):
@@ -565,32 +586,49 @@ def on_file_ack(cfg, fleet, inner):
 def on_refused_wire(fleet, of, detail):
     """A plain RELAY ack refusing one of our manifest envelopes (an older kit, or a stale envelope): fail it."""
     core = _core()
+    read_error = None
     for x in _sending():
-        meta = _meta(x)
+        try:
+            meta = _meta(x)
+        except core.LocalStateError as exc:
+            read_error = exc
+            continue
         if meta and meta.get("to") == fleet and of in (meta.get("wires") or []):
             with core._Lock("files-out"):
                 meta = _meta(x)
                 _finish_sender(meta, "failed", detail or "refused by fleet %s" % fleet)
             return True
+    if read_error is not None:
+        raise read_error
     return False
 
 
 # ---------------------------------------------------------------- receiver
 
-def _queue(cfg, fleet, inner):
+def _queue(cfg, fleet, inner, *, item_id=None):
     """A small control item (file-nack, file-ack) for `fleet`, through the ordinary outbox."""
     core = _core()
-    core._append_item(dict(inner, id=secrets.token_hex(16), **{"from": cfg["self"]["name"], "to": fleet,
-                                                                 "ts": int(time.time())}))
+    if item_id and any(item.get("id") == item_id for _, item in core.read_items()):
+        return
+    core._append_item(dict(inner, id=item_id or secrets.token_hex(16), **{
+        "from": cfg["self"]["name"], "to": fleet, "ts": int(time.time())}))
 
 
-def _ack_file(cfg, fleet, x, status, detail):
-    _queue(cfg, fleet, {"kind": "file-ack", "xfer": x, "status": status, "detail": (detail or "")[:DETAIL_CAP]})
+def _ack_file(cfg, fleet, x, status, detail, *, once=False):
+    item_id = None
+    if once:
+        key = "file-ack:%s:%s:%s:%s" % (cfg["self"]["name"], fleet, x, status)
+        item_id = hashlib.sha256(key.encode("ascii")).hexdigest()[:32]
+    _queue(cfg, fleet, {"kind": "file-ack", "xfer": x, "status": status, "detail": (detail or "")[:DETAIL_CAP]},
+           item_id=item_id)
 
 
 def _done_record(fleet, x):
-    for r in mesh._parse_lines(incoming_dir(fleet, "done.jsonl")):
-        if r.get("xfer") == x:
+    for r in _core().state_rows(incoming_dir(fleet, "done.jsonl")):
+        if (not isinstance(r.get("xfer"), str) or r.get("status") not in ("delivered", "refused")
+                or not isinstance(r.get("detail"), str)):
+            raise _core().LocalStateError("invalid row in file completion ledger")
+        if r["xfer"] == x:
             return r
     return None
 
@@ -643,6 +681,8 @@ def refuse_storage(cfg, fleet, x, detail):
             done = _done_record(fleet, x)
             if not done:
                 _record_done(fleet, x, "refused", detail)
+        except _core().LocalStateError:
+            raise
         except OSError:
             done = None
         _ack_file(cfg, fleet, x, done["status"] if done else "refused", done["detail"] if done else detail)
@@ -765,7 +805,7 @@ def _staged_live(cfg, fleet, x):
 def _try_complete(cfg, fleet, x):
     """Retry one transfer's completion independently on the receiver timer."""
     path = incoming_dir(fleet, x, "meta.json")
-    rec = _read_json(path)
+    rec = _read_json(path, required_object=True)
     core = _core()
     stage = os.path.join(drop_dir(cfg), ".staging", fleet, x)
     done = None
@@ -787,10 +827,13 @@ def _try_complete(cfg, fleet, x):
         if not rec.get("failures"):
             mesh.log("relay: held file transfer %s from %s for storage retry (%s)" % (x, fleet, type(exc).__name__))
         # Completion may already have queued a receipt before the mailbox failed.
-        rec = _read_json(path) or rec
+        rec = _read_json(path, required_object=True) or rec
         core.storage_backoff(rec, time.time())
         _write_json(path, rec)
         return "partial", "waiting for local file storage"
+    except (KeyError, TypeError, ValueError) as exc:
+        shutil.rmtree(stage, ignore_errors=True)
+        raise core.LocalStateError("invalid file completion state") from exc
     except Exception:
         shutil.rmtree(stage, ignore_errors=True)
         raise
@@ -798,7 +841,7 @@ def _try_complete(cfg, fleet, x):
 
 def _complete(cfg, fleet, x):
     """Assemble, verify and drop a transfer whose manifest and chunks are all here. Caller holds the lock."""
-    rec = _read_json(incoming_dir(fleet, x, "meta.json"))
+    rec = _read_json(incoming_dir(fleet, x, "meta.json"), required_object=True)
     if not rec:
         return None
     m = rec["manifest"]
@@ -811,7 +854,7 @@ def _complete(cfg, fleet, x):
         if private:
             shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
             return "partial", "waiting for live intake"
-        info = _read_json(os.path.join(final, ".relay-manifest.json"))
+        info = _read_json(os.path.join(final, ".relay-manifest.json"), required_object=True)
         if info:
             return _finish_ordinary_drop(cfg, fleet, x, rec, root, final, info, replay=True)
     have = _have(fleet, x)
@@ -897,10 +940,7 @@ def _finish_incoming(cfg, fleet, x, status, detail, rec):
     # Queue the sender's receipt independently from the receiving lane's inbox.
     # The partial record survives until the local notice is durable as well.
     if not rec or not rec.get("receipt_queued"):
-        _ack_file(cfg, fleet, x, status, detail)
-        if rec:
-            rec["receipt_queued"] = True
-            _write_json(incoming_dir(fleet, x, "meta.json"), rec)
+        _ack_file(cfg, fleet, x, status, detail, once=True)
     if status == "delivered" and rec and rec["to_lane"] != LIVE_INTAKE:
         final = os.path.join(drop_dir(cfg), fleet, x)
         note = "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet, detail, final)
@@ -913,7 +953,7 @@ def _finish_incoming(cfg, fleet, x, status, detail, rec):
 
 def _finish_ordinary_drop(cfg, fleet, x, rec, root, final, info, replay=False):
     index = os.path.join(root, "index.jsonl")
-    if not replay or not any(row.get("path") == final for row in mesh._parse_lines(index) if isinstance(row, dict)):
+    if not replay or not any(row.get("path") == final for row in _core().state_rows(index, ignore_bad_rows=True)):
         mesh._append_line(index, json.dumps(dict(info, path=final)))
     detail = "%d files, %d bytes, sha256 %s" % (len(info["files"]), info["size"], info["sha256"][:16])
     _record_done(fleet, x, "delivered", detail)
@@ -923,8 +963,11 @@ def _finish_ordinary_drop(cfg, fleet, x, rec, root, final, info, replay=False):
 def _on_manifest(cfg, fleet, inner):
     x = inner.get("xfer")
     done = _done_record(fleet, x)
-    if done:  # a repeated manifest after the end: answer the same again, write nothing
-        _ack_file(cfg, fleet, x, done["status"], done.get("detail"))
+    if done:  # A fresh manifest after cleanup requests the receipt again.
+        if os.path.isdir(incoming_dir(fleet, x)):
+            _try_complete(cfg, fleet, x)
+        else:
+            _ack_file(cfg, fleet, x, done["status"], done["detail"])
         return "dup", "already %s" % done["status"]
     peer = cfg["peers"][fleet]
     lane, from_lane = inner.get("to_lane"), inner.get("from_lane")
@@ -950,7 +993,7 @@ def _on_manifest(cfg, fleet, inner):
     if lane == LIVE_INTAKE and _staged_live(cfg, fleet, x):
         return "partial", "waiting for live intake"
     path = incoming_dir(fleet, x, "meta.json")
-    rec = _read_json(path)
+    rec = _read_json(path, required_object=True)
     if rec is None:
         others = [p for p in _partials(fleet) if p != x and os.path.exists(incoming_dir(fleet, p, "meta.json"))]
         if len(others) >= MAX_PARTIALS:
@@ -992,7 +1035,7 @@ def _on_chunk(cfg, fleet, inner):
         return "dup", "transfer already finished"
     if _staged_live(cfg, fleet, x):
         return "partial", "waiting for live intake"
-    rec = _read_json(incoming_dir(fleet, x, "meta.json"))
+    rec = _read_json(incoming_dir(fleet, x, "meta.json"), required_object=True)
     if (inner.get("live") is True or (rec and rec["to_lane"] == LIVE_INTAKE)) and not _live_enabled(cfg):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
     if (rec is None and "live" not in inner and LIVE_INTAKE in cfg["peers"][fleet]["allow"]
@@ -1085,7 +1128,7 @@ def _tick_partial(cfg, fleet, x, now):
         _try_complete(cfg, fleet, x)
         return
     path = incoming_dir(fleet, x, "meta.json")
-    rec = _read_json(path)
+    rec = _read_json(path, required_object=True)
     # A process killed during assembly can leave an incomplete stage and
     # already-consumed chunks. Recover the space before asking for those chunks.
     shutil.rmtree(os.path.join(drop_dir(cfg), ".staging", fleet, x), ignore_errors=True)

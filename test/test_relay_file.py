@@ -13,6 +13,7 @@ The fake relay refuses any body over 64 KiB with 413, like both real relays, and
 
 Run: python3 -m unittest test/test_relay_file.py
 """
+import builtins
 import errno
 import hashlib
 import json
@@ -240,6 +241,173 @@ class TestOrdinaryStorageRecovery(FileBase):
                     self.assertFalse((drop / ".staging" / "alpha" / xfer).exists())
                     self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
                 self.settle_and_check(xfer, expected)
+
+    def test_local_state_fault_matrix(self):
+        faults = {"bad byte": b"\xff\n", "odd row": b"[1]\n",
+                  "EMFILE": errno.EMFILE, "EACCES": errno.EACCES}
+        targets = {
+            "receiving inbox": (self.b.name, "inbox/bob.jsonl"),
+            "sending inbox": (self.a.name, "inbox/alice.jsonl"),
+            "receipt ledger": (self.a.name, "relay/acked.jsonl"),
+            "completion ledger": (self.b.name, "relay/incoming/alpha/done.jsonl"),
+            "seen ledger": (self.b.name, "relay/seen/alpha.jsonl"),
+        }
+        for label, (fleet, relative) in targets.items():
+            for fault, payload in faults.items():
+                with self.subTest(state=label, fault=fault):
+                    self.tearDown()
+                    self.setUp()
+                    state = self.a.state if fleet == self.a.name else self.b.state
+                    target = Path(state, relative)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.touch()
+                    xfer, expected = self.send_fixture()
+                    # Start with a valid file so open/read errors are real failures,
+                    # rather than another spelling of a missing optional ledger.
+                    calls = []
+
+                    def open_state(path, mode="r", *args, **kwargs):
+                        if not isinstance(path, int) and Path(path) == target and "r" in mode:
+                            calls.append(path)
+                            raise OSError(payload, os.strerror(payload))
+                        return original_open(path, mode, *args, **kwargs)
+
+                    original_open = builtins.open
+                    if isinstance(payload, bytes):
+                        target.write_bytes(payload)
+                    try:
+                        with patch.object(builtins, "open", open_state if isinstance(payload, int) else original_open):
+                            for _ in range(10):
+                                for peer in (self.b, self.a, self.c):
+                                    try:
+                                        self.round(peer)
+                                    except (OSError, getattr(relay, "RelayReceiveError", OSError),
+                                            AttributeError, ValueError):
+                                        # The base can stop the entire round. Compare durable
+                                        # outcomes after repair, using the same schedule.
+                                        pass
+                                self.clock += 30
+                    finally:
+                        if isinstance(payload, bytes):
+                            target.write_bytes(target.read_bytes().replace(payload, b"", 1))
+                    if isinstance(payload, int):
+                        # The base does not read the sender's inbox to deduplicate.
+                        self.assertTrue(calls or label == "sending inbox")
+                    self.settle_and_check(xfer, expected)
+
+    def test_retry_record_faults_preserve_receipts_and_texts(self):
+        for receipt in (False, True):
+            for fault in (errno.EMFILE, errno.EACCES, b"\xff", b"[1]"):
+                with self.subTest(receipt=receipt, fault=fault):
+                    self.tearDown()
+                    self.setUp()
+                    self.send(self.a, "alice", "bob@bravo", "first alpha")
+                    source = self.a if receipt else self.b
+                    mailbox = Path(source.state, "inbox", "alice.jsonl" if receipt else "bob.jsonl")
+                    append = mesh._append_line
+
+                    def unwritable(path, line):
+                        if Path(path) == mailbox:
+                            raise OSError(errno.EACCES, "mailbox closed")
+                        return append(path, line)
+
+                    self.round(self.a)
+                    if receipt:
+                        self.round(self.b)
+                    with patch.object(mesh, "_append_line", unwritable):
+                        try:
+                            self.round(source)
+                        except OSError:
+                            pass
+                    content_fault = isinstance(fault, bytes)
+                    if not content_fault:
+                        self.send(self.a, "alice", "bob@bravo", "second alpha")
+                    self.send(self.c, "alice", "bob@bravo", "charlie")
+                    self.round(self.a, self.c) if not receipt else self.round(self.c)
+                    records = list(Path(source.state, "relay/retry").glob("*/*.json"))
+                    target = records[0] if records else None
+                    original_open = builtins.open
+                    hits = []
+                    saved = None
+                    if target and content_fault:
+                        saved = target.read_bytes()
+                        target.write_bytes(fault)
+
+                    def open_state(path, mode="r", *args, **kwargs):
+                        if target and not content_fault and not isinstance(path, int) and Path(path) == target \
+                                and "r" in mode:
+                            hits.append(path)
+                            raise OSError(fault, os.strerror(fault))
+                        return original_open(path, mode, *args, **kwargs)
+
+                    with patch.object(builtins, "open", open_state):
+                        for _ in range(10):
+                            self.clock += 30
+                            self.round(self.a, self.c, self.b)
+                    if target:
+                        if content_fault:
+                            self.assertTrue(target.with_suffix(".json.damaged").exists())
+                            self.assertFalse(target.exists())
+                            target.write_bytes(saved)
+                        else:
+                            self.assertTrue(hits)
+                            self.assertTrue(target.exists())
+                        self.assertIn("charlie", self.texts(self.b, "bob"))
+                    if content_fault:
+                        self.send(self.a, "alice", "bob@bravo", "second alpha")
+                    for _ in range(10):
+                        self.clock += 60
+                        self.round(self.a, self.c, self.b)
+                    self.assertEqual([t for t in self.texts(self.b, "bob") if t != "charlie"],
+                                     ["first alpha", "second alpha"])
+                    self.assertEqual(self.texts(self.b, "bob").count("charlie"), 1)
+                    self.assertEqual(len(self.acks(self.a, "alice")), 2)
+                    self.assertEqual(len(self.acks(self.c, "alice")), 1)
+
+    def test_read_only_sequence_directory_does_not_stop_next_peer_or_file(self):
+        xfer, expected = self.send_fixture()
+        atomic = mesh._atomic_write
+
+        def cannot_advance(path, content):
+            if Path(path).parent.name == "next":
+                raise OSError(errno.EACCES, "sequence directory is read-only")
+            return atomic(path, content)
+
+        with patch.object(mesh, "_atomic_write", cannot_advance):
+            for _ in range(10):
+                self.clock += 10
+                try:
+                    self.round(self.b, self.a, self.c)
+                except (OSError, getattr(relay, "RelayReceiveError", OSError)):
+                    pass
+            self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+            self.assertEqual(self.dropped(xfer), expected)
+        self.settle_and_check(xfer, expected)
+
+    def test_finished_transfer_queues_one_receipt_with_blocked_cleanup(self):
+        xfer, expected = self.send_fixture()
+        partial = Path(self.b.state, "relay/incoming/alpha", xfer)
+        write = rfile._write_json
+        remove = rfile.shutil.rmtree
+
+        def blocked_write(path, value):
+            if Path(path).parent == partial and value.get("receipt_queued"):
+                raise OSError(errno.EACCES, "completion metadata is read-only")
+            return write(path, value)
+
+        def blocked_remove(path, *args, **kwargs):
+            if Path(path) != partial:
+                return remove(path, *args, **kwargs)
+
+        with patch.object(rfile, "_write_json", blocked_write), patch.object(rfile.shutil, "rmtree", blocked_remove):
+            for _ in range(10):
+                self.clock += 10
+                self.round(self.b, self.a, self.c)
+        with self.at(self.b):
+            receipts = [item for _, item in relay.read_items() if
+                        item.get("kind") == "file-ack" and item.get("xfer") == xfer]
+        self.assertEqual(len(receipts), 1)
+        self.settle_and_check(xfer, expected)
 
     def test_file_drop_recovers_from_stop_around_each_completion_write(self):
         points = ("move", "index", "notice", "done", "receipt", "cleanup")

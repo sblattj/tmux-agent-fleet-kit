@@ -54,6 +54,10 @@ class RelayReceiveError(Exception):
     """Local receive state could not be recorded. The agent must back off before retrying."""
 
 
+class LocalStateError(OSError):
+    """A local state read or decode failed. The incoming item may still be valid."""
+
+
 class DeliveryStorageError(Exception):
     """A single mailbox could not store a message."""
 
@@ -300,7 +304,9 @@ def read_items(offset=0):
         pos += len(raw) + 1
         try:
             item = json.loads(raw.decode("utf-8"))
-        except ValueError:
+            if not isinstance(item, dict):
+                raise ValueError("expected object in outbox")
+        except (ValueError, RecursionError):
             mesh.log("relay: skipped an unreadable outbox line ending at byte %d" % pos)
             continue
         out.append((pos, item))
@@ -372,11 +378,35 @@ def _ack(cfg, fleet, of, status, detail, to_lane=None):
                   "ts": int(time.time())})
 
 
+def state_rows(path, *, ignore_bad_rows=False):
+    """Read an object ledger. Only a duplicate lookup may ignore damaged rows."""
+    try:
+        lines = mesh._read_lines(path, errors="surrogateescape") if ignore_bad_rows else mesh._read_lines(path)
+        for line in lines:
+            try:
+                if re.search(r"[\udc80-\udcff]", line):
+                    raise ValueError("invalid UTF-8 in ledger row")
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("expected object in ledger")
+            except (ValueError, RecursionError):
+                if ignore_bad_rows:
+                    continue
+                raise
+            yield row
+    except (OSError, ValueError, RecursionError) as exc:
+        raise LocalStateError("could not read ledger %s" % os.path.basename(path)) from exc
+
+
 def _seen(fleet):
-    records = mesh._parse_lines(relay_dir("seen", "%s.jsonl" % fleet))
-    if any(not isinstance(record, dict) for record in records):
-        raise RelayReceiveError("invalid seen state for %s" % fleet)
-    return {r["id"]: r for r in records if r.get("id")}
+    path = relay_dir("seen", "%s.jsonl" % fleet)
+    records = {}
+    for row in state_rows(path):
+        if (not isinstance(row.get("id"), str) or type(row.get("seq")) is not int
+                or row.get("status") not in STATUSES or not isinstance(row.get("detail"), str)):
+            raise LocalStateError("invalid row in seen ledger")
+        records[row["id"]] = row
+    return records
 
 
 def _read_int(path, default):
@@ -424,7 +454,7 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
         elif not allowed(cfg, fleet, lane):
             status = "refused"
             detail = "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"], fleet)
-        elif lane == _files().LIVE_INTAKE:
+        elif lane.upper() == _files().LIVE_INTAKE:
             status, detail = "refused", "LIVE-INTAKE accepts transcript files only"
         else:
             to = mesh.orch_name() if lane == DOOR else lane
@@ -433,7 +463,7 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
     except OSError as exc:
         raise DeliveryStorageError() from exc
     except Exception as exc:
-        status, detail = "refused", "local delivery failed (%s)" % type(exc).__name__
+        raise DeliveryStorageError() from LocalStateError("local mailbox state (%s)" % type(exc).__name__)
     mesh.log("relay: %s %s from %s@%s to %s: %s" % (status, msg_id, from_lane, fleet, lane, detail))
     record = {"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP], "at": mesh.now()}
     mesh._append_line(seen_path, json.dumps(record))
@@ -449,7 +479,7 @@ def _advance(fleet, seq):
 
 
 def permanent_storage_error(exc):
-    return exc.errno in (errno.ENAMETOOLONG, errno.ELOOP)
+    return not isinstance(exc, LocalStateError) and exc.errno in (errno.ENAMETOOLONG, errno.ELOOP)
 
 
 def storage_backoff(record, now):
@@ -462,8 +492,9 @@ def _retry_items(fleet):
     try:
         names = os.listdir(root)
     except FileNotFoundError:
-        return []
+        return [], set()
     result = []
+    unreadable = set()
     for name in sorted(names):
         if not name.endswith(".json") or not fleet_seal.MESSAGE_ID.fullmatch(name[:-5]):
             continue
@@ -478,9 +509,14 @@ def _retry_items(fleet):
                     or ("message" in record and (not isinstance(record["message"], dict)
                                                   or not _valid_msg(record["message"])))
                     or ("message" not in record and (not isinstance(record.get("wire"), dict)
-                                                      or record["wire"].get("id") != record["id"]))):
+                                                      or record["wire"].get("id") != record["id"]
+                                                      or record["wire"].get("from") != fleet
+                                                      or type(record["wire"].get("ts")) is not int))):
                 raise ValueError("invalid retry record")
-        except (OSError, ValueError, OverflowError, RecursionError) as exc:
+        except OSError:
+            unreadable.add(path)
+            continue
+        except (ValueError, OverflowError, RecursionError) as exc:
             try:
                 os.replace(path, path + ".damaged")
             except OSError:
@@ -488,7 +524,7 @@ def _retry_items(fleet):
             mesh.log("relay: skipped damaged retry %s from %s (%s)" % (name[:-5], fleet, type(exc).__name__))
             continue
         result.append((path, record))
-    return result
+    return result, unreadable
 
 
 def _retry_lane(inner):
@@ -498,9 +534,10 @@ def _retry_lane(inner):
 
 def _defer(fleet, msg_id, items, *, inner=None, wire=None, error=None, receipt=False):
     path = relay_dir("retry", fleet, msg_id + ".json")
-    if any(existing == path for existing, _ in items):
+    records, unreadable = items
+    if path in unreadable or any(existing == path for existing, _ in records):
         return True
-    if not receipt and sum(not rec.get("receipt") for _, rec in items) >= RETRY_MAX_ITEMS:
+    if not receipt and len(unreadable) + sum(not rec.get("receipt") for _, rec in records) >= RETRY_MAX_ITEMS:
         return False
     now = time.time()
     rec = {"id": msg_id, "first": now, "retry_at": now, "receipt": receipt}
@@ -520,7 +557,8 @@ def _deliver_in_order(cfg, fleet, msg_id, inner):
     items = _retry_items(fleet)
     lane = _retry_lane(inner)
     error = None
-    if not any("message" in rec and _retry_lane(rec["message"]) == lane for _, rec in items):
+    records, unreadable = items
+    if not unreadable and not any("message" in rec and _retry_lane(rec["message"]) == lane for _, rec in records):
         try:
             return _process(cfg, fleet, msg_id, inner)
         except DeliveryStorageError as exc:
@@ -544,7 +582,7 @@ def _flush_retries(cfg, key):
             continue
         with _Lock("peer-%s" % fleet):
             blocked = set()
-            items = _retry_items(fleet)
+            items, unreadable = _retry_items(fleet)
             items.sort(key=lambda item: item[1].get("message", {}).get("seq", 0))
             for path, rec in items:
                 msg_id = rec["id"]
@@ -557,7 +595,12 @@ def _flush_retries(cfg, key):
                     continue
                 inner = rec.get("message")
                 lane = _retry_lane(inner) if inner is not None else None
-                if not expired and (lane in blocked or now < rec["retry_at"]):
+                # The destination of an unreadable record is unknown. Keep this peer's texts
+                # in order while still retrying readable control records and other peers.
+                if lane is not None and unreadable:
+                    continue
+                can_expire = lane is not None and expired
+                if lane in blocked or (now < rec["retry_at"] and not can_expire):
                     if lane is not None:
                         blocked.add(lane)
                     continue
@@ -569,23 +612,25 @@ def _flush_retries(cfg, key):
                         _files()._write_json(path, rec)
                         continue
                 else:
-                    seen = _seen(fleet).get(msg_id)
-                    if seen:
-                        _ack(cfg, fleet, msg_id, seen["status"], seen.get("detail"), inner["from_lane"])
-                    else:
-                        refusal = "local mailbox storage retry expired" if expired else None
-                        try:
-                            _process(cfg, fleet, msg_id, inner, refusal)
-                        except DeliveryStorageError as exc:
-                            error = exc.__cause__
-                            if permanent_storage_error(error):
+                    try:
+                        seen = _seen(fleet).get(msg_id)
+                        if seen:
+                            _ack(cfg, fleet, msg_id, seen["status"], seen.get("detail"), inner["from_lane"])
+                        else:
+                            refusal = "local mailbox storage retry expired" if expired else None
+                            try:
+                                _process(cfg, fleet, msg_id, inner, refusal)
+                            except DeliveryStorageError as exc:
+                                error = exc.__cause__
+                                if not permanent_storage_error(error):
+                                    raise error
                                 _process(cfg, fleet, msg_id, inner,
                                          "local mailbox cannot be stored (%s)" % error.strerror)
-                            else:
-                                blocked.add(lane)
-                                storage_backoff(rec, now)
-                                _files()._write_json(path, rec)
-                                continue
+                    except OSError:
+                        blocked.add(lane)
+                        storage_backoff(rec, now)
+                        _files()._write_json(path, rec)
+                        continue
                 os.unlink(path)
 
 
@@ -661,15 +706,18 @@ def _on_ack(cfg, fleet, inner):
     key = "%s %s" % (of, status)
     acked = relay_dir("acked.jsonl")
     with _Lock("acked"):
-        if any(r.get("key") == key for r in mesh._parse_lines(acked)):
-            return "dup", "ack already recorded"
+        for row in state_rows(acked):
+            if not isinstance(row.get("key"), str):
+                raise LocalStateError("invalid row in receipt ledger")
+            if row["key"] == key:
+                return "dup", "ack already recorded"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
         text = "RELAY-ACK %s %s %s@%s: %s" % (of, status, sent["to_lane"], fleet, detail[:DETAIL_CAP])
         frm_lane = sent["from_lane"]
         rec = {"id": "relay-ack-%s-%s" % (of, status), "at": mesh.now(), "from": "RELAY", "to": frm_lane,
                "text": text}
         path = mesh._inbox_path(frm_lane)
-        if not any(isinstance(row, dict) and row.get("id") == rec["id"] for row in mesh._parse_lines(path)):
+        if not any(row.get("id") == rec["id"] for row in state_rows(path, ignore_bad_rows=True)):
             mesh._append_line(path, json.dumps(rec))  # an ack never wakes or reopens
         mesh._append_line(acked, json.dumps({"key": key, "at": mesh.now()}))
     mesh.log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))
@@ -696,7 +744,7 @@ def _handle_control(cfg, fleet, wid, inner, key):
     except OSError:
         raise
     except Exception as exc:
-        return _refuse_control(cfg, fleet, wid, inner, "local relay handling failed (%s)" % type(exc).__name__)
+        raise LocalStateError("could not handle relay control (%s)" % type(exc).__name__) from exc
 
 
 def _retry_control(cfg, fleet, wire, key, expired):
@@ -707,16 +755,20 @@ def _retry_control(cfg, fleet, wire, key, expired):
     except ValueError:
         mesh.log("relay: dropped held %s from %s: peer authentication changed" % (wid, fleet))
         return True
-    if expired:
-        _refuse_control(cfg, fleet, wid, inner, "local storage retry expired", storage=True)
-        return True
     try:
         _handle_control(cfg, fleet, wid, inner, key)
+    except LocalStateError:
+        return False
     except OSError as exc:
-        if inner["kind"] in ("ack", "file-ack") or not permanent_storage_error(exc):
+        if inner["kind"] in ("ack", "file-ack"):
             return False
-        _refuse_control(cfg, fleet, wid, inner, "local storage cannot accept item (%s)" % exc.strerror,
-                        storage=True)
+        if permanent_storage_error(exc):
+            reason = "local storage cannot accept item (%s)" % exc.strerror
+        elif expired:
+            reason = "local storage retry expired"
+        else:
+            return False
+        _refuse_control(cfg, fleet, wid, inner, reason, storage=True)
     return True
 
 
@@ -757,6 +809,9 @@ def receive(cfg, wire, key=None):
                     st, detail = _refuse_control(cfg, fleet, wid, inner, detail, storage=True)
                 elif _defer(fleet, wid, _retry_items(fleet), wire=wire, error=exc, receipt=receipt):
                     st, detail = "held", "waiting for local storage"
+                elif isinstance(exc, LocalStateError):
+                    # The durable local queue is full. Leave this item with the relay.
+                    raise
                 else:
                     st, detail = _refuse_control(cfg, fleet, wid, inner, "local storage retry queue is full", storage=True)
         return {"id": wid, "status": st, "detail": detail}
@@ -770,7 +825,12 @@ def receive(cfg, wire, key=None):
         if seen:
             _ack(cfg, fleet, wid, seen["status"], seen.get("detail"), inner["from_lane"])
             if _read_int(relay_dir("next", fleet), 1) == inner["seq"]:
-                mesh._atomic_write(relay_dir("next", fleet), "%d\n" % (inner["seq"] + 1))
+                try:
+                    _advance(fleet, inner["seq"])
+                except OSError as exc:
+                    # Delivery and its receipt are already durable. Let the rest of
+                    # the batch progress even if the secondary sequence file is blocked.
+                    mesh.log("relay: sequence for %s could not advance (%s)" % (fleet, type(exc).__name__))
             _drain(cfg, fleet)
             return {"id": wid, "status": "dup", "detail": "already %s" % seen["status"]}
         nxt = _read_int(relay_dir("next", fleet), 1)

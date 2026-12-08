@@ -143,7 +143,7 @@ def _atomic_write(path, text):
     os.replace(tmp, path)
 
 
-def _read_lines(path):
+def _read_lines(path, *, errors=None):
     """The non-blank lines of a jsonl store, read under a shared flock on the file itself (issue #307).
 
     Every writer of a store holds LOCK_EX on that same file while it writes: _append_line for the append-only ones
@@ -153,7 +153,7 @@ def _read_lines(path):
     stray fragment of a longer new row. No caller reads a store while it holds that store's LOCK_EX (that would
     block on itself); the writers' callbacks only touch the rows they are handed."""
     try:
-        f = open(path)
+        f = open(path, errors=errors) if errors else open(path)
     except FileNotFoundError:
         return []
     with f:
