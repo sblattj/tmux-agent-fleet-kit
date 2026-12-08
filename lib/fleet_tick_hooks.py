@@ -25,6 +25,9 @@ Nothing wakes a lane while ROUTE is not ticking.
                  $FLEET_STATE/logs/register-renew.log). A failure or a timeout is recorded (rc 124 on timeout) and
                  reported, and never fails the tick.
 
+  browser jobs   not a roles.toml setting (issue #483): with a job store in $FLEET_STATE/browser-jobs, an open or
+                 unreported job gets its supervisor back (lib/fleet_browser_job.py recover). Prints nothing.
+
 Two ticks at once: the hooks hold an exclusive non-blocking flock on $FLEET_STATE/tick-hooks.lock; a tick that finds it
 held skips the hooks quietly (its table still prints), so a wake is never sent twice and register_renew never runs twice.
 
@@ -332,6 +335,7 @@ def _register_renew(lanes, conf, now, emit):
 def run(facts_fn, emit):
     """Run the due hooks. facts_fn() returns the tick's lane facts (only called once a hook is configured); emit(line)
     prints one result line. Never raises: a broken hook is one line, not a failed tick."""
+    _browser_jobs(emit)
     try:
         settings = fleet_roles.load()[0]
         mode = fleet_roles.cost_mode()  # issue #147: the cost-mode preset's wakes count as configured
@@ -357,6 +361,17 @@ def run(facts_fn, emit):
             lock.close()  # closing the fd drops the flock
     except Exception as e:  # noqa: BLE001
         emit("WARN tick hooks: %s: %s" % (type(e).__name__, e))
+
+
+def _browser_jobs(emit):
+    """Issue #483: recorded browser jobs get their supervisor back after a reboot or a kill. No job store: nothing."""
+    if not os.path.isfile(os.path.join(_state(), "browser-jobs", "jobs.json")):
+        return
+    try:
+        import fleet_browser_job
+        fleet_browser_job.recover()
+    except Exception as e:  # noqa: BLE001
+        emit("WARN browser jobs: %s: %s" % (type(e).__name__, e))
 
 
 def _lock():

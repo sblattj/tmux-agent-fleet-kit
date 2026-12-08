@@ -68,6 +68,7 @@
 #                                                       claim_page/release_page (never a gate), lease loss on park/stop,
 #                                                       agent-tab reaping, the one-relauncher lock, one foreground job at a
 #                                                       time (lib/fleet_browse.py)
+#   fleet browser-job request --text T|list|show|cancel ...   hand a browser job to a session that starts on demand (opt-in, lib/fleet_browser_job.py)
 #   fleet outbox add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config ...
 #                                                       OUTBOX desk: one list of every outbound message to people, one
 #                                                       state each; sending is off by default and needs the human's
@@ -2476,6 +2477,7 @@ case $sub in
   bootstrap) role_guard bootstrap; exec bash "$ROOT/bootstrap.sh" "$@" ;;  # new computer: packages, CLIs, ssh PATH, desks, root script (issue #40)
   side) exec python3 "$ROOT/lib/fleet_side.py" "$@" ;;  # side runs: start|end|ls|show (+ later subcommands)
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
+  browser-job) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_browser_job.py" "$@" ;;  # issue #483
   outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|mark-sent|ll|show|sync|approve|send|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
   inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
