@@ -140,14 +140,15 @@ def latest_answer(call):
     identities = set(mesh._decision_identities(call))
     for item in damaged:
         _, raw, detail = item
-        named = mesh.damaged_decision_ids([item]) & identities
+        named = bool(mesh.damaged_decision_ids([item]) & identities)
         # The appenders put the primary ID first. A torn object with no
         # intact primary ID could have superseded this answer.
         primary = re.match(rb'\s*\{\s*"id"\s*:\s*"(Q[1-9][0-9]*)"', raw)
         if primary and primary[1].decode("ascii") in identities:
             named = True
-        possible = not primary and (raw.lstrip().startswith(b"{")
-                                    or re.search(rb'"(?:id|amend|amended|verbatim)"\s*:', raw))
+        fields = re.search(rb'"(?:id|amend|amended|verbatim|shownVersion|deliveryId|answeredRev)"\s*:', raw)
+        torn_object = detail["issue"] != "missing or invalid decision ID" and raw.lstrip().startswith(b"{")
+        possible = not primary and (fields or torn_object)
         if named or possible:
             raise Refused(f"decisions-log.jsonl line {detail['line']} may affect {cid} ({detail['issue']}). "
                           "Preserve the log and restore the damaged record from a trusted backup before retrying.")

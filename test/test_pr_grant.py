@@ -340,7 +340,7 @@ print(json.dumps({"headRefOid": "a" * 40, "state": "OPEN", "reviewDecision": ""}
         self.cli("grant", PR, "--call", "Q1", error="cannot resolve the grant PR host")
 
     def test_unrelated_decision_log_damage_does_not_block_grants(self):
-        damage = (b'[]', b'"hi"', b'7', b'null', b'\xff', b'{"id":"Q99","amend":')
+        damage = (b'[]', b'"hi"', b'7', b'null', b'\xff', b'{"noise":"unrelated"}', b'{"id":"Q99","amend":')
         for raw in damage:
             with self.subTest(raw=raw):
                 self.reset_grant_records()
