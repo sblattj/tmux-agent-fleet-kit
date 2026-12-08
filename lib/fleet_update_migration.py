@@ -567,30 +567,35 @@ def started_path(roots):
 
 def started_on_1(roots):
     """Has this fleet's first lane been started by 1.x? record_start() wrote that down before the roster was there."""
-    path = started_path(roots)
-    record, image = read_object(path)
+    path, why = started_path(roots), ""
+    try:
+        record, image = read_object(path)
+    except Refusal as exc:
+        record, image, why = {}, {}, f" ({exc})"
     if image is not None and not re.fullmatch(r"[1-9]\d*\.\d+\.\d+", str(record.get("version"))):
-        raise Refusal(f"cannot tell from {path} whether this fleet started on 1.x; if it did, put "
+        raise Refusal(f"cannot tell from {path} whether this fleet started on 1.x{why}; if it did, put "
                       '{"version": "1.0.0"} in it, and if it ran 0.x before, delete it')
     return image is not None
 
 
-def watch_ran(roots):
-    """Did the old WATCH desk leave PR work here?"""
+def old_desks_ran(roots):
+    """Did the old desks leave PR work or messages here?"""
     path = roots.target("state", "pr-loops.json")
     registry, image = read_object(path)
     loops = registry.get("loops", {}) if image is None else registry.get("loops")
     if not isinstance(loops, dict):
         raise Refusal(f"invalid PR loop registry in {path}")
     return (any(isinstance(row, dict) and row.get("lane") == "WATCH" for row in loops.values())
-            or roots.target("state", "watch/pr-sweep.json").exists())
+            or roots.target("state", "watch/pr-sweep.json").exists()
+            or any((roots.state / f"inbox/{desk}.jsonl").exists() for desk in RETIRED_DESKS))
 
 
 def record_start(roots, root):
-    """Called under the roster lock by the first roster write. Without a record a roster is from 0.x, so a record that
-    can't be written stops that write. Settings don't count here: they may be older than the first lane on 1.x too."""
+    """Called under the roster lock by the first roster write, and by a watch run before it, since that leaves PR work
+    too. Without a record a roster is from 0.x, so a record that can't be written stops that write. Settings don't count
+    here: they may be older than the first lane on 1.x too."""
     if (version(root)[0] < 1 or os.path.lexists(roots.target("state", "roster.json")) or started_on_1(roots)
-            or Journal(roots).phase is not None or watch_ran(roots)
+            or Journal(roots).phase is not None or old_desks_ran(roots)
             or any(roots.state.glob("archive/roster-*.json"))):
         return
     atomic_file(started_path(roots), json_bytes({"version": ".".join(map(str, version(root)))}), 0o600)
@@ -604,7 +609,7 @@ def migration_needed(roots):
         return bool(RETIRED_DESKS.intersection(roster))  # it went back to 0.x and ran there; 1.x starts none of them
     configs = [cfg for _, cfg in watch_configs(roots)]
     settings = "prSweep" in (configs or [{}])[0] or any(map(command_sources, configs))
-    return bool(roster or watch_ran(roots) or image is not None and settings)
+    return bool(roster or old_desks_ran(roots) or image is not None and settings)
 
 
 def is_desk(name, row):

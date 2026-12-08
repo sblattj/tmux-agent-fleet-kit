@@ -279,8 +279,17 @@ def _first(state):
     except FileNotFoundError:
         old = True
     if not old and not os.path.exists(roster_path(state)):
-        subprocess.run([sys.executable, "-B", os.path.join(root, "lib", "fleet_update_migration.py"), "--record-start"],
-                       env=dict(os.environ, FLEET_STATE=state), stdin=subprocess.DEVNULL, check=True)
+        done = subprocess.run([sys.executable, "-B", os.path.join(root, "lib", "fleet_update_migration.py"), "--record-start"],
+                              env=dict(os.environ, FLEET_STATE=state), stdin=subprocess.DEVNULL)
+        if done.returncode:  # it said why
+            raise RosterUnreadable("could not write %s for the first time" % roster_path(state))
+
+
+def record_start(state):
+    """For a writer of fleet state that can run before the first lane: what _first records, without a roster."""
+    if not os.path.exists(roster_path(state)):
+        with locked(state):
+            _first(state)
 
 
 def update(fn, state=None):

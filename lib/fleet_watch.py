@@ -643,6 +643,12 @@ class Engine:
     def _run_locked(self, force, only, scheduled=False):
         now = self.now()
         now_s = iso(now)
+        try:  # issue #505: this run can come before the first lane, and what it writes must not look like 0.x left it
+            _load("fleet_roster").record_start(self.state)
+            recorded = True
+        except Exception as e:  # noqa: BLE001  the feeds still run
+            recorded = False
+            wlog(self.state, "pr sweep skipped: no record of the fleet's start: %s" % type(e).__name__)
         cursors = self._load_cursors()
         health = _read_json(self.p["health"], {})
         stats = self._stats()
@@ -717,7 +723,10 @@ class Engine:
             self._call_upkeep(now, result, hits)
             self._wake_pr_loops(pool, result)
             if not only or "prSweep" in only:
-                self._pr_sweep(now, force, result)
+                if recorded:
+                    self._pr_sweep(now, force, result)
+                else:
+                    result["prSweep"] = "failed"
         elif not only or "prSweep" in only:
             result["prSweep"] = "skipped"
         if not quiet:

@@ -370,12 +370,16 @@ class Started(Case):
         self.path("state/roster.json").unlink()
         self.record = self.state / "started-on-1.json"
 
-    def lane(self, name, version="1.0.0", shell=True):
-        """Write a roster row with the kit's own writer."""
+    def lane_tree(self, version):
         tree = self.state.parent / ("tree-" + version)
         if not tree.exists():
             shutil.copytree(ROOT / "lib", tree / "lib", ignore=shutil.ignore_patterns("__pycache__"))
             (tree / "VERSION").write_text(version + "\n")
+        return tree
+
+    def lane(self, name, version="1.0.0", shell=True):
+        """Write a roster row with the kit's own writer."""
+        tree = self.lane_tree(version)
         script = 'STATE=$FLEET_STATE ROSTER=$STATE/roster.json; die() { echo "$*" >&2; exit 1; }; . "$0"; roster_merge "$1" "{}"'
         command = ["bash", "-euc", script, str(tree / "lib/fleet_roster.sh"), name] if shell else [
             sys.executable, "-B", str(tree / "lib/fleet_roster.py"), "merge", name, "{}"]
@@ -417,6 +421,11 @@ class Started(Case):
                     self.start(*names, version="0.74.1")
                     for name, value in extra.items():
                         self.put(name, value)
+                    with mock.patch.object(core.Journal, "begin", side_effect=core.Interrupted(15)):
+                        with self.assertRaises(core.Interrupted):  # the files have moved, and there is no journal yet
+                            self.run_it("v0.74.1")
+                    self.assertFalse(self.path("state/migration-1.0/journal.json").exists())
+                    self.migrates(True)
                     self.start("INBOX")  # 1.x files are there, and a lane starts before the migration has run
                     self.assertFalse((self.state / "started-on-1.json").exists())
                     self.migrates(True)
@@ -425,7 +434,8 @@ class Started(Case):
 
     def test_lost_roster_of_0_x(self):
         for name, value in (("pr-loops.json", {"version": 1, "loops": {"org/project#1": {"lane": "WATCH"}}}),
-                            ("watch/pr-sweep.json", {"sent": {}}), ("archive/roster-1.json", {"ROUTE": {}})):
+                            ("watch/pr-sweep.json", {"sent": {}}), ("archive/roster-1.json", {"ROUTE": {}}),
+                            *((f"inbox/{desk}.jsonl", {"id": "1", "text": "old work"}) for desk in core.RETIRED_DESKS)):
             with self.subTest(name):
                 self.fresh()
                 self.path("state/roster.json").unlink()
@@ -433,12 +443,32 @@ class Started(Case):
                 self.start("ROUTE")
                 self.migrates(True)
 
+    def test_pr_sweep_before_the_first_lane(self):
+        """It writes watch/pr-sweep.json, which WATCH on 0.x leaves too."""
+        gh = self.state.parent / "bin/gh"
+        gh.parent.mkdir()
+        gh.write_text("#!/bin/sh\nexit 1\n")
+        gh.chmod(0o755)
+        for version, wanted in (("1.0.0", False), ("0.74.1", True)):
+            with self.subTest(version):
+                self.fresh()
+                self.path("state/roster.json").unlink()
+                self.put("state/watch.json", {"version": 1, "prSweep": {"hosts": [{"kind": "github", "name": "gh"}], "repos": ["acme/widget"]}, "sources": []})
+                result = subprocess.run([sys.executable, "-B", str(self.lane_tree(version) / "lib/fleet_watch.py"), "run", "--once"],
+                                        env={**os.environ, "PATH": f"{gh.parent}:{os.environ['PATH']}"},
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+                self.assertTrue((self.state / "watch/pr-sweep.json").exists(), result.stdout + result.stderr)
+                self.assertFalse((self.state / "roster.json").exists())
+                self.migrates(wanted)
+                self.start("ROUTE")
+                self.migrates(wanted)
+
     def test_record_that_cannot_be_read_or_written(self):
         self.start("ROUTE")
         for text in ("", "{", "[]", "{}", '{"version": "0.74.1"}'):
             self.record.write_text(text)
             for mode in ({"dry_run": True}, {}):
-                with self.assertRaisesRegex(core.Refusal, "started-on-1.json"):
+                with self.assertRaisesRegex(core.Refusal, "started-on-1.json .*put .* in it, .* delete it"):
                     self.run_it("v1.0.0", **mode)
         self.path("state/roster.json").unlink()
         self.record.unlink()
@@ -446,7 +476,8 @@ class Started(Case):
         for shell in (True, False):
             result = self.lane("ROUTE", shell=shell)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("started-on-1.json", result.stderr)
+            self.assertRegex(result.stderr, "started-on-1.json .*put .* in it, .* delete it")
+            self.assertNotIn("Traceback", result.stderr)
             self.assertFalse((self.state / "roster.json").exists())
         self.record.rmdir()
         self.start("ROUTE")  # the lock is free again
