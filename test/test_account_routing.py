@@ -120,7 +120,8 @@ class RoutingBase(live.TestLiveIntake):
         return run.stdout
 
     def log(self, fleet=None):
-        return "".join(p.read_text() for p in Path((fleet or self.a).state).glob("*.log"))
+        path = Path((fleet or self.a).state, "log", "fleet.log")
+        return path.read_text() if path.exists() else ""
 
 
 for _name in dir(live.TestLiveIntake):
@@ -178,6 +179,7 @@ class TestCalls(RoutingBase):
         self.assertEqual(len(self.texts(self.a, "LISTEN")), 8)
         asked = self.questions()
         self.assertEqual(len(asked), 3)  # the two calls without a usable account share their source
+        self.assertIn("DECIDE", self.log())
         everything = json.dumps(asked) + json.dumps(self.texts(self.a, "DECIDE")) + self.log()
         self.assertNotIn("example.com", everything)
         self.assertIn("this answer alone moves nothing", json.dumps(asked[0]["options"]))
@@ -939,6 +941,7 @@ class TestItems(RoutingBase):
             for desk in ("ROUTE", "DECIDE", "INBOX"):
                 self.assertNotIn("touch", json.dumps(self.texts(fleet, desk)))
             self.assertNotIn("touch", self.log(fleet))
+        self.assertIn("relay", self.log(self.a))
 
     def test_only_routing_can_use_the_lane(self):
         with self.at(self.a):
