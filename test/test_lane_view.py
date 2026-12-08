@@ -99,7 +99,8 @@ class LaneViewTest(unittest.TestCase):
         compact = self.view("--width", "40").stdout.splitlines()
         self.assertEqual(len(compact), 4)
         self.assertTrue(all(len(line) + line.count("界") <= 40 for line in compact))
-        self.assertTrue(any("worker waiting" in line and "Read PR" in line and "R1 Publish go" in line for line in compact))
+        wide = self.view("--width", "80").stdout
+        self.assertRegex(wide, r"worker waiting +Review .*Read PR.*R1 Publish go")
         self.write("sides.jsonl", {"id": "S1", "status": "running", "parent": "worker", "cli": "codex"})
         full = self.view("--full").stdout
         self.assertIn(title.replace("\n", " "), full)
@@ -270,6 +271,171 @@ class LaneViewTest(unittest.TestCase):
         self.assertTrue(rows["worker"]["live"])
         self.assertFalse(rows["worker"]["attention"])
         self.assertTrue(all(len(line) <= 40 for line in self.view("--width", "40").stdout.splitlines()))
+
+    def acp_roster(self, rows):
+        (self.root / "acp").mkdir(exist_ok=True)
+        self.write("roster.json", {
+            name: {"transport": "acp", **row} for name, row in rows.items()
+        })
+
+    def test_busy_indicator_precedes_empty_prompt(self):
+        fake = self.root / "tmux"
+        fake.write_text("""#!/bin/sh
+case "$*" in
+*"list-panes"*)
+    printf '%%1\t0\t1\t1\tbash %s/launch/active.sh\n' "$FLEET_STATE"
+    printf '%%2\t0\t1\t1\tbash %s/launch/idle.sh\n' "$FLEET_STATE"
+    printf '%%3\t0\t1\t1\tbash %s/launch/other.sh\n' "$FLEET_STATE"
+    printf '%%4\t0\t1\t1\tbash %s/launch/draft.sh\n' "$FLEET_STATE"
+    ;;
+*%1*) printf '2 2 0\n  Working (esc to interrupt)\n\n› \033[2mAsk Codex to do anything\033[0m\n' ;;
+*%2*|*%3*) printf '2 0 0\n› \033[2mAsk Codex to do anything\033[0m\n' ;;
+*%4*) printf '12 2 0\nUser quoted "esc to interrupt"\n\n› Write this\n' ;;
+esac
+""")
+        fake.chmod(0o755)
+        self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
+        self.write("roster.json", {
+            name: {"pane": f"%{i}", "cli": cli}
+            for i, (name, cli) in enumerate(
+                [("active", "codex"), ("idle", "codex"), ("other", "kiro"), ("draft", "claude")], 1
+            )
+        })
+        rows = {r["name"]: r["state"] for r in json.loads(self.view("--json").stdout)}
+        self.assertEqual(rows, {"active": "working", "idle": "idle", "other": "unknown", "draft": "unknown"})
+
+    def test_bad_wait_and_handoff_rows_are_isolated(self):
+        self.acp_roster({"ROUTE": {}, "worker": {"goalFile": str(self.root / "work.json")}, "crash": {}})
+        self.write("acp/worker.handoff.json", {"state": "tui", "pid": os.getpid()})
+        self.write("acp/crash.handoff.json", {"state": "tui", "pid": 2**40})
+        self.write("work.json", {"goal": "Review work"})
+        self.write("goal-wait/worker.json", {
+            "lane": "worker", "goal": str(self.root / "work.json"), "goalMtime": 10**400,
+        })
+        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
+        self.assertEqual(set(rows), {"ROUTE", "worker", "crash"})
+        for name in ("worker", "crash"):
+            self.assertEqual(rows[name]["reason"], "record unreadable")
+
+    def test_bad_side_rows_preserve_other_runs_and_never_read_a_fifo(self):
+        self.acp_roster({"worker": {}})
+        self.write("acp/worker.handoff.json", {"state": "tui", "pid": os.getpid()})
+        fifo = self.root / "side-result"
+        os.mkfifo(fifo)
+        valid = {"id": "S2", "parent": "worker", "host": "codex"}
+        self.write("result.json", {"tokens": {"in": 20, "out": 22}})
+        side_rows = [
+            [], "bad", dict(valid, parent=[]), dict(valid, id="S1", startedAt=10**400),
+            dict(valid, id="S3", tokensIn=10**400, tokensOut=0),
+            dict(valid, result=str(fifo)), dict(valid, id="S4", result=str(self.root / "result.json")),
+        ]
+        (self.root / "sides.jsonl").write_text("\n".join(map(json.dumps, side_rows)) + "\n")
+        full = self.view("--full").stdout
+        self.assertIn("-> S2 codex ?m ? tok", full)
+        self.assertIn("-> S4 codex ?m 42 tok", full)
+        self.assertNotIn("-> S1", full)
+        self.assertNotIn("-> S3", full)
+
+    def test_handoff_transitions_do_not_mark_desks_stuck(self):
+        self.acp_roster({"ROUTE": {}, "OUTBOX": {}, "idle": {}})
+        self.write("acp/ROUTE.handoff.json", {"state": "starting", "pid": None})
+        self.write("acp/OUTBOX.handoff.json", {"state": "reopening", "pid": os.getpid()})
+        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
+        self.assertEqual(set(rows), {"ROUTE", "OUTBOX"})
+        for row in rows.values():
+            self.assertEqual(row["state"], "starting")
+            self.assertFalse(row["attention"])
+        self.write("acp/OUTBOX.handoff.json", {"state": "failed", "pid": os.getpid()})
+        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
+        self.assertTrue(rows["OUTBOX"]["attention"])
+
+    def test_acp_probe_has_a_total_deadline(self):
+        self.acp_roster({"OUTBOX": {}})
+        with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
+            address = Path(sockdir) / "status.sock"
+            (self.root / "acp" / "OUTBOX.sock").symlink_to(address)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(address))
+                server.listen()
+                server.settimeout(5)
+                done = Event()
+
+                def drip():
+                    with server.accept()[0] as client:
+                        client.recv(1024)
+                        while not done.wait(0.04):
+                            try:
+                                client.sendall(b" ")
+                            except OSError:
+                                break
+
+                responder = Thread(target=drip, daemon=True)
+                responder.start()
+                try:
+                    start = time.monotonic()
+                    row = json.loads(self.view("--json").stdout)[0]
+                    self.assertLess(time.monotonic() - start, 2)
+                finally:
+                    done.set()
+                    responder.join(timeout=5)
+                self.assertEqual(row["state"], "unknown")
+                self.assertFalse(row["attention"])
+
+    def test_acp_refusal_is_inconclusive_while_socket_still_exists(self):
+        self.acp_roster({"OUTBOX": {}})
+        with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
+            address = Path(sockdir) / "status.sock"
+            (self.root / "acp" / "OUTBOX.sock").symlink_to(address)
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(address))
+            # An extant, refusing socket is also what a full listen queue can show.
+            row = json.loads(self.view("--json").stdout)[0]
+            self.assertEqual(row["state"], "unknown")
+            self.assertFalse(row["attention"])
+            address.unlink()
+            self.assertTrue(json.loads(self.view("--json").stdout)[0]["attention"])
+
+    def test_secret_forms_and_ordinary_text(self):
+        secrets = [
+            ("DB_PASSWORD=fixturepass", "fixturepass"), ("GITHUB_TOKEN=abc654fixture", "abc654fixture"),
+            ("client_secret=clientfixture", "clientfixture"), ('{"password": "json fixture!"}', "json fixture!"),
+            ("--password shellfixture", "shellfixture"), ("https://bob:urlfixture@host/x", "urlfixture"),
+            ("Authorization: Bearer bearerfixture", "bearerfixture"),
+            ("glpat-fixture-token-abcde", "glpat-fixture-token-abcde"),
+        ]
+        ordinary = ["Fix token: refresh on 401", "Secret: rotation docs",
+                    "Reset password = link flow", "Document API key: where it lives"]
+        tasks = [task for task, _ in secrets] + ordinary
+        self.acp_roster({f"lane-{i}": {"goal": task} for i, task in enumerate(tasks)})
+        for i in range(len(tasks)):
+            self.write(f"acp/lane-{i}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        for args in ([], ["--full"], ["--json"]):
+            result = self.view(*args).stdout
+            for _, secret in secrets:
+                self.assertNotIn(secret, result)
+            for task in ordinary:
+                self.assertIn(task, result)
+
+    def test_prompt_fallback_is_bounded_masked_and_not_a_symlink(self):
+        self.acp_roster({name: {"mode": "prompt"} for name in ("long", "split", "link")})
+        for name in ("long", "split", "link"):
+            self.write(f"acp/{name}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        outside = self.root / "outside"
+        outside.write_text("Outside content")
+        (self.root / "launch/link.txt").symlink_to(outside)
+        (self.root / "launch/long.txt").write_text("Review " + "x" * 6000 + " tail\nAnother line")
+        (self.root / "launch/split.txt").write_text("x" * 8179 + " ghp_" + "X" * 40)
+        for args in (["--full"], ["--json"]):
+            output = self.view(*args).stdout
+            self.assertIn("Review", output)
+            self.assertNotIn(" tail", output)
+            self.assertNotIn("Another line", output)
+            self.assertNotIn("Outside content", output)
+            self.assertNotIn("ghp_XXXXXXXX", output)
+            self.assertIn("[redacted]", output)
+        rows = {r["name"]: r for r in json.loads(self.view("--json").stdout)}
+        self.assertLessEqual(len(rows["long"]["task"]), 160)
+        self.assertEqual(rows["link"]["task"], "Task unavailable")
 
     def test_empty_and_errors(self):
         self.assertEqual(self.view("--json").stdout, "[]\n")
