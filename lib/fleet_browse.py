@@ -758,9 +758,29 @@ def in_view(target):
         return True
 
 
+def knows_untouched_close(env):
+    """Does this cdp-toolkit's close_page take ifUntouched? Asked before any close: 3.13.0 ignores an argument it does not
+    know and closes the tab anyway. --help reads the tool's own schema and never reaches the browser."""
+    rc, out = run_cdp("close_page", "--help", env=env)
+    return rc == 0 and re.search(r"^\s*--ifUntouched\s", out, re.M) is not None
+
+
+def close_untouched(env, target):
+    """(closed, kept, why): cdp-toolkit checks the page again inside the close. kept means it left the tab open on purpose."""
+    try:
+        doc = cdp_json(env, "inspect_page_close_state", target=target).get("documentId")
+        if not isinstance(doc, str) or not doc:
+            return False, True, "its page could not be inspected"
+        reply = cdp_json(env, "close_page", target=target, ifUntouched=doc)
+        return reply.get("success") is True, reply.get("status") == "kept", reply.get("reason") or "the browser did not close it"
+    except (RuntimeError, AttributeError) as e:
+        return False, False, str(e)
+
+
 def cmd_reap(a):
     """Closes proven leftovers only (#391): the record says a server opened the tab and it was not kept, the tab is still in
-    the group it was put in, its opener is gone, no live lease or live lane holds it, and it is not on screen."""
+    the group it was put in, its opener is gone, no live lease or live lane holds it, and it is not on screen. cdp-toolkit
+    then closes it only if nothing in the page can be lost (#451)."""
     try:
         # The same operations lock covers the handoff from reservations to the queue.
         with tab_lock("operations"), tab_lock("reap"):
@@ -843,6 +863,9 @@ def reap_tabs(dry):
             keep.append(q)
             continue
         ready.append((q, t, org["group"]))
+    if ready and not knows_untouched_close(env):
+        die("refusing to reap: cdp-toolkit's close_page help does not show ifUntouched (too old, or it did not run), so a close "
+            "could lose unsaved input. nothing closed, queue kept")
     # only with a candidate: list_tab_groups installs cdp-toolkit's helper extension in a browser that lacks it
     try:
         now_in = grouped_now(env) if ready else {}
@@ -858,17 +881,17 @@ def reap_tabs(dry):
             keep.append(q)
             continue
         if dry:
-            say("would close %s (%s, group '%s')" % (t, q.get("lane"), group))
+            say("would close %s (%s, group '%s') if nothing in it can be lost" % (t, q.get("lane"), group))
             keep.append(q)
             continue
         # No token: cdp-toolkit refuses one for a stale lease, and without one it still refuses a lease taken since
-        rc, out = run_cdp("close_page", "--target", t, env=env)
-        if rc == 0 and not re.search(r'"success":\s*false', out):
+        done, left_open, why = close_untouched(env, t)
+        if done:
             closed += 1
             say("closed %s (%s, group '%s')" % (t, q.get("lane"), group))
         else:
             keep.append(q)
-            say("WARN could not close %s (%s): %s" % (t, q.get("lane"), out.splitlines()[-1] if out else "rc %d" % rc))
+            say("%s %s (%s): %s" % ("kept" if left_open else "WARN could not close", t, q.get("lane"), why))
     if not dry:
         os.makedirs(BDIR, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=BDIR)

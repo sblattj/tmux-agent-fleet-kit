@@ -49,7 +49,10 @@ An origin record alone can't tell such a leftover from a tab opened for the huma
 says a server opened it (a CLI call's pid is always dead) and that it was not kept, and the tab is still in the group
 cdp-toolkit put it in (`CDP_TAB_GROUPS=1`). Moving a tab out of its group is how the human keeps it. The opener is the lane
 when the label is a roster lane, because one shared server outlives its lanes; otherwise it is the recorded process. A tab on
-screen is kept too. Anything missing or unreadable means keep. So with grouping off reap closes nothing, and after a browser
+screen is kept too. Anything missing or unreadable means keep. The close itself is cdp-toolkit's `close_page` with
+`ifUntouched` (#451): it checks again inside the call and leaves the tab open when something in the page could be lost. Reap
+first asks the toolkit's own help whether it knows that argument and refuses when it doesn't, because 3.13.0 ignores it and
+closes the tab. So with grouping off reap closes nothing, and after a browser
 restart the ids are new, so restored tabs stay.
 
 Another process's hidden tab (`CDP_HIDDEN_TABS=always`, or `1` before 3.12.0) is listed as type `other`, so reap
