@@ -136,7 +136,8 @@ class Living(unittest.TestCase):
 
     def argv(self, *args, desk=None):
         cmd = [FLEET, "outbox", *args]
-        return [sys.executable, str(HERE / "fleet_as.py"), "lane:%s:%s" % (desk, desk.upper()), "--"] + cmd if desk else cmd
+        who = "human" if desk == "human" else "lane:%s:%s" % (desk, (desk or "").upper())
+        return [sys.executable, str(HERE / "fleet_as.py"), who, "--"] + cmd if desk else cmd
 
     def fleet(self, *args, desk=None, rc=0, text=None, **env):
         p = subprocess.run(self.argv(*args, desk=desk), env=dict(self.env, **env), input=text, stdout=subprocess.PIPE,
@@ -168,6 +169,23 @@ class Living(unittest.TestCase):
         card = self.preview(mid)
         return card, self.fleet("approve", mid, "--version", card["version"], "--words", "send %d" % card["number"],
                                 desk="decide", rc=rc)
+
+    def card(self, mid):
+        """The card DECIDE shows, and its number."""
+        out = self.fleet("preview", mid, "--card", desk="decide")
+        return out, int(re.search(r"^Send card: (\d+) ", out, re.M).group(1))
+
+    def typed(self, words, rc=0):
+        """What the human types in DECIDE: the queue names the command, and DECIDE runs it."""
+        argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--", words]
+        p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
+                           timeout=90)
+        self.assertEqual(p.returncode, rc, p.stdout)
+        route = json.loads(p.stdout) if rc == 0 else {}
+        if route.get("run"):
+            self.assertEqual(route["run"][:2], ["fleet", "outbox"])
+            self.fleet(*route["run"][2:], desk="decide")
+        return route or p.stdout
 
     def ready(self, mid, text="The report is done.\n", **kw):
         self.add(mid, text, **kw)
@@ -205,7 +223,8 @@ class Living(unittest.TestCase):
 
     def decide(self, qid, answer):
         code = "import sys; sys.path.insert(0, %r); import fleet_mesh as m; print(m.t_decision_answer({'id': %r, 'answer': %r}))"
-        subprocess.run([sys.executable, "-c", code % (str(HERE.parent / "lib"), qid, answer)], check=True, timeout=60,
+        subprocess.run(self.argv(desk="decide")[:-2]
+                       + [sys.executable, "-c", code % (str(HERE.parent / "lib"), qid, answer)], check=True, timeout=60,
                        env=dict(self.env, FLEET_NAME="DECIDE"), stdout=subprocess.DEVNULL)
 
     def lane(self, name, **row):
@@ -246,7 +265,8 @@ class Living(unittest.TestCase):
         plain = self.fleet("merge", "d1")
         self.assertTrue(one in plain and two in plain)
         self.assertIn("merge-pending", self.fleet("ll"))
-        for verb, desk in (("verify", None), ("stage", None), ("preview", "decide"), ("copy", None), ("mark-sent", None)):
+        for verb, desk in (("verify", None), ("stage", None), ("preview", "decide"), ("copy", None),
+                           ("mark-sent", "human")):
             with self.subTest(verb=verb):
                 self.fleet(verb, "d1", desk=desk, rc=1)
         self.combine("d1", "Both points.\n")
@@ -571,7 +591,7 @@ class Living(unittest.TestCase):
         self.assertEqual(sorted(table), verbs)
         usage = self.fleet("--help")
         commands = set(re.search(r"\{([a-z,-]+)\}", usage).group(1).split(","))
-        reads = {"ll", "show", "log", "config", "switches"}
+        reads = {"ll", "show", "log", "config", "switches", "status"}
         self.assertEqual(commands - set(table), reads | {"sync", "tick"})  # a new verb must be put in one of the lists
 
         def torn():
@@ -633,7 +653,8 @@ class Living(unittest.TestCase):
                             "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
                             "approve": ["--version", "v", "--words", "send 1"],
                             "drop": ["--with-merged"] if state.endswith("+") else []}.get(verb, [])
-                    desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox"}.get(verb)
+                    desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox",
+                            "mark-sent": "human"}.get(verb)
                     if ok and verb == "approve":
                         card = self.preview("d1")
                         args = ["--version", card["version"], "--words", "send %d" % card["number"]]
@@ -855,6 +876,21 @@ class Living(unittest.TestCase):
         this = self.row("d2")["approval"]
         self.assertIn("d2 is sent", self.fleet("answer", "d2", "sent", "--attempt", this, desk="decide"))
 
+    def test_the_answer_typed_for_the_card_settles_the_draft_and_its_question(self):
+        for mid, words, state in (("d1", "sent %d", "sent"), ("d2", "not sent %d", "verified")):
+            with self.subTest(words):
+                this = self.unclear(mid, thread=mid, chat=mid)
+                self.tick()
+                asked = self.questions()[-1]
+                self.assertEqual((asked["status"], asked["sendApproval"], "outboxDraftId" in asked), ("open", False, False))
+                out, number = self.card(mid)
+                self.assertIn("delivery unclear", out)
+                self.assertEqual(self.typed(words % number)["run"][-1], this)
+                self.assertEqual((self.row(mid)["state"], self.questions()[-1]["status"]), (state, "answered"))
+                self.tick()
+                self.assertEqual((self.row(mid)["state"], self.inbox("DECIDE", "settled")), (state, []))
+        self.assertEqual((len(self.sent()), len(self.questions())), (2, 2))
+
     def test_an_answer_about_an_older_attempt_changes_nothing(self):
         first = self.unclear("d1")
         self.tick()
@@ -905,7 +941,9 @@ class Living(unittest.TestCase):
                 (self.root / "hold").unlink()
                 out, _ = p.communicate(timeout=30)
                 self.assertEqual(self.row(mid)["state"], "sent")
-                self.assertIn("went out twice" if rc == 0 else "may have gone out twice", out)
+                double = "went out twice" if rc == 0 else "may have gone out twice"
+                self.assertIn(double, out)
+                self.assertIn(double + ": message late-" + mid, self.inbox("DECIDE", "result")[-1])
                 self.assertIn("sent-twice", self.fleet("log"))
                 self.send(mid, rc=1)
                 self.assertEqual(len(self.sent()), before + 1)
@@ -945,6 +983,7 @@ class Living(unittest.TestCase):
                 self.assertIn("went out twice" if rc == 0 else "may have gone out twice" if rc == 3 else
                               "It may have gone out twice", out)
                 self.assertIn("late-" + mid, out)
+                self.assertRegex(self.inbox("DECIDE", "result")[-1], "gone? out twice|went out twice")
                 self.fleet("sync")  # the old row is still listed
                 rows = [x for x in json.loads(self.fleet("log", "--json")) if x["id"] == mid]
                 twice = [x["messageId"] for x in rows if x["event"] == ("sent-twice" if rc == 0 else "maybe-sent-twice")]
@@ -1009,6 +1048,8 @@ class Living(unittest.TestCase):
                 self.send(mid, rc=1)
                 (self.root / "signal").unlink() if signal else None
                 self.assertEqual(self.row(mid)["state"], state)
+                self.assertIn("(%s): %s" % (mid, "not sent" if state == "verified" else "unclear"),
+                              self.inbox("DECIDE", "result")[-1])
                 before = len(self.sent())
                 self.send(mid, rc=1)
                 self.assertEqual(len(self.sent()), before)
@@ -1141,12 +1182,38 @@ class Living(unittest.TestCase):
         self.assertIn("draft changed", self.send("d1", rc=1))  # the human may have pasted it already
         self.assertEqual(self.sent(), [])
         self.assertIn("copied", self.fleet("ll"))
-        self.fleet("mark-sent", "d1")
+        self.fleet("mark-sent", "d1", desk="human")
         self.fleet("copy", "d1", rc=1)
         for mid, app in (("mail", "email"), ("none", None)):
             self.ready(mid, "for " + mid, app=app, thread=None, chat=mid)
             self.fleet("copy", mid)
             self.assertEqual((self.root / "clipboard").read_text(), "for " + mid)
+
+    def test_a_copied_draft_is_closed_with_the_number_of_its_card(self):
+        for mid, on in (("off", False), ("on", True)):  # a draft the fleet could send may be pasted by hand too
+            with self.subTest(mid):
+                self.configure(switches={"teams": on})
+                self.ready(mid, thread=mid, chat=mid)
+                self.assertIn("type sent NUMBER in DECIDE", self.fleet("copy", mid))  # no card was shown yet
+                _, number = self.card(mid)
+                self.assertIn("type sent %d in DECIDE" % number, self.fleet("copy", mid))
+                if on:  # a card shown after the copy has a new number, and says what to type
+                    out, number = self.card(mid)
+                    self.assertIn("If you already pasted and sent it, type sent %d instead" % number, out)
+                self.assertIsNone(self.typed("not sent %d" % number)["run"])
+                self.assertEqual(self.row(mid)["state"], "verified")
+                self.typed("sent %d" % number)
+                self.assertEqual((self.row(mid)["state"], self.row(mid)["sentBy"]), ("sent", "decide"))
+        # controls, with the switch on: never copied, and copied before the text changed
+        self.ready("d1")
+        self.typed("sent %d" % self.card("d1")[1], rc=1)
+        self.fleet("copy", "d1")
+        self.add("d1", "Another text.")
+        self.fleet("verify", "d1")
+        out, number = self.card("d1")
+        self.assertNotIn("already pasted", out)
+        self.typed("sent %d" % number, rc=1)
+        self.assertEqual((self.row("d1")["state"], self.sent()), ("verified", []))
 
     def test_the_built_in_copy_makes_rich_text(self):
         fake = self.root / "bin"
@@ -1366,6 +1433,8 @@ class Living(unittest.TestCase):
         self.whosaid({"id": "w1"}, {"id": "w2", "to": "doe, pat"}, {"id": "w3", "thread_id": "t-3"})
         self.assertEqual(self.dup(), ["w1", "w2"])  # w3 has w1's name and another thread
         self.assertEqual([self.preview(x).get("sameChat") for x in ("w1", "w2", "w3")], [["w2"], ["w1"], None])
+        self.assertIn("Other unsent drafts for this chat: w2\n", self.card("w1")[0])
+        self.assertNotIn("Other unsent drafts", self.card("w3")[0])
         # The label decides only while a thread id is missing.
         self.whosaid({"id": "w1"}, {"id": "w2", "to": "doe, pat", "thread_id": None}, {"id": "w3", "thread_id": None})
         self.assertEqual(self.dup(), ["w1", "w3"])
@@ -1856,7 +1925,8 @@ class Living(unittest.TestCase):
 
     def test_the_newest_label_counts_when_a_draft_comes_back(self):
         self.unclear("d1", thread="t", chat="Old")
-        self.add("d2", "two", thread="t", chat="New")
+        self.assertIn("delivery unclear for d1", self.add("d2", "two", thread="t", chat="New", rc=3))  # one chat, two names
+        self.add("d2", "two", "--separate", thread="t", chat="New")
         self.tick()
         self.decide(self.questions()[0]["id"], "b")
         self.tick()

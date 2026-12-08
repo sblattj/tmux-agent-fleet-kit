@@ -63,9 +63,10 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    the approval can be dispatched for two hours from approval, using the system clock. Invalid adapter timeout settings
    are refused before the approval is spent. A drop voids the approval permanently.
    A confirmed adapter receipt records delivery. For a draft copied by hand or with unclear
-   delivery the human types `sent NUMBER` or `not sent NUMBER` in DECIDE. DECIDE records `sent` with
-   `fleet outbox mark-sent ID --version VERSION`. The human's own shell may run `mark-sent` too; every other caller is
-   refused, OUTBOX included.
+   delivery the human types `sent NUMBER` or `not sent NUMBER` in DECIDE. For a copied draft DECIDE records `sent` with
+   `fleet outbox mark-sent ID --version VERSION`, and `not sent` leaves it open. For an unclear delivery it records
+   either answer with `fleet outbox answer ID sent|not-sent --attempt ATTEMPT`. The human's own shell may run
+   `mark-sent` too; every other caller is refused, OUTBOX included.
    A whosaid list row can resolve an unclear attempt only when it includes a valid message ID,
    no other draft has that ID in the ledger or the same adapter list, and the draft ID has no
    collision between Fleet and whosaid. A shared ID leaves unclear drafts unclear in either row
@@ -90,10 +91,10 @@ verifies the echoed fields against the spent approval and records a successful n
 
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
-`ll` and `show`. Check the destination and reconcile with the human. Mark confirmed delivery as sent.
-A drop is refused while delivery is in progress. After confirmed non-delivery, drop the original and use a new
-draft for any further attempt. OUTBOX cleans up an interrupted snapshot on a subsequent send or inspection once
-its adapter has released the lease. Preview, approve and send read adapter data and attachments outside the
+`ll` and `show`. `fleet tick` checks the chat once, then asks DECIDE one question, `sent` or `not sent`; it never
+sends again by itself. After `not sent` the same draft needs a new card and a new send.
+A drop is refused while delivery is in progress. OUTBOX cleans up an interrupted snapshot on a subsequent send or
+inspection once its adapter has released the lease. Preview, approve and send read adapter data and attachments outside the
 ledger lock and then recheck the ledger version under the lock.
 
 A damaged approval record blocks approval and sending for its draft. If its draft ID cannot be read, it blocks
@@ -113,8 +114,12 @@ never message text; the adapter's error output is not logged either, because it 
 
 ```json
 {"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}"], "reconcile": [argv]},
- "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"]}}
+ "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
+          "apps": ["teams"], "not_delivered_exit": []},
+ "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
 ```
+
+A send needs the app's switch, `send.enabled` and the app in `send.apps`. Without all three the draft is copied by hand.
 
 `format: fleet` reads `{"messages": [{id, chat, topic, state, sha, line, messageId, replied}], "compose": [{chat, sha,
 line}]}`; `format: whosaid` reads `whosaid drafts list --json` (`to` is the chat, `content_hash`/`staged_hash`, a

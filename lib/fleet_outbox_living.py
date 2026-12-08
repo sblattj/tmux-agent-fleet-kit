@@ -643,12 +643,6 @@ def way(cfg, app, m=None):
     return "send", "the switch is on and the adapter is set"
 
 
-def require_way(cfg, app, m, verb):
-    how, why = way(cfg, app, m)
-    if how != "send":
-        raise ob.Fail("%s: %s. Until then use fleet outbox copy %s" % (verb, why, m["id"]))
-
-
 def cmd_switches(a):
     cfg = ob.load_config()
     out = []
@@ -743,12 +737,15 @@ def cmd_copy(a):
     with ob.checked_payload(a.id, cfg, "copy") as (d, m, (binding, text, files, _)):
         # Once it is on the clipboard the human may send it by hand, so an approval that wasn't used is void first.
         new_revision(m)
-        m["copiedAt"] = ob.iso()
+        m.update(copiedAt=ob.iso(), copiedWhat=ob.desk.what(m))
         ob.save_ledger(d)
         ob.log("copy", m)
     copy_text(text, cfg["copy"]["command"])
-    print("OK %s is on the clipboard for %s %s. Paste it, send it, then: fleet outbox mark-sent %s"
-          % (a.id, binding["app"] or "the chat app", binding["destination"], a.id))
+    shown = m.get("sendPreview") or {}
+    print("OK %s is on the clipboard for %s %s. Paste it, send it, then type %s"
+          % (a.id, binding["app"] or "the chat app", binding["destination"],
+             "sent %d in DECIDE" % shown["number"] if shown.get("card") and shown.get("what") == ob.desk.what(m)
+             else "sent NUMBER in DECIDE, with the number of the card it shows for this draft"))
     for name, _ in files:
         print("attach by hand: %s" % name)
     return 0
@@ -1152,7 +1149,9 @@ def ask_unclear(st, waiting, t):
             continue  # it may work at the next tick
         try:
             if not find_question(m["id"], this):
-                mesh().t_decision_open({"from": SENDER, "options": ["sent", "not sent"], "question": plain(
+                # An ordinary question: a send call would refuse both answers.
+                mesh().t_decision_open({
+                    "from": SENDER, "sendApproval": False, "options": ["sent", "not sent"], "question": plain(
                     "%s Did this message arrive? Draft %s for %s in %s was being sent and nothing confirms it; %s. It is "
                     "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new "
                     "send." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",

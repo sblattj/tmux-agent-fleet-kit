@@ -59,6 +59,11 @@ def what(m):
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()
 
 
+def copied(m):
+    """Whether what is in the draft now was put on the clipboard, and not only an older text."""
+    return bool(m.get("copiedAt")) and m.get("copiedWhat") == what(m)
+
+
 def copy_hint(m, number):
     if later_piece("cmd_copy"):
         return "run fleet outbox copy %s, paste it, then type sent %d" % (m["id"], number)
@@ -135,6 +140,8 @@ def card(result, m, how, why, unclear=None):
         field("Copied", m["copiedAt"])
     if m.get("sentOutside"):
         field("An earlier text was already sent", ", ".join(sorted(m["sentOutside"])))
+    if result.get("sameChat"):
+        field("Other unsent drafts for this chat", ", ".join(result["sameChat"]))
     if result["text"] is None:
         lines.append("The text can't be read right now.")
     else:
@@ -149,6 +156,8 @@ def card(result, m, how, why, unclear=None):
                      "sent %d or not sent %d." % (number, number))
     elif how == "send":
         lines.append("To send exactly this, type send %d." % number)
+        if copied(m):
+            lines.append("If you already pasted and sent it, type sent %d instead." % number)
     else:
         lines.append("It isn't sent from here: %s. To deliver it, %s." % (plain(why)[0], copy_hint(m, number)))
     lines.append("Send card: %d %s %s" % (number, result["id"], result["version"]))
@@ -249,8 +258,9 @@ def tell_outbox(row):
     print("OUTBOX: %s. The approval is good until %s; fleet outbox status shows it." % (told, clock(row["at"])))
 
 
-def tell_decide(row, state):
-    told = tell("OUTBOX", None, "[outbox result %s] Draft %d (%s): %s" % (row["approval"], row["number"], row["id"], state),
+def tell_decide(row, state, more=""):
+    told = tell("OUTBOX", None, "[outbox result %s] Draft %d (%s): %s%s"
+                % (row["approval"], row["number"], row["id"], state, more and ". " + more),
                 "outbox-result-%s-%s" % (row["approval"], state))
     if told.startswith("not told"):
         print("WARN DECIDE was %s" % told, file=sys.stderr)
@@ -338,6 +348,8 @@ def describe(mid, m, approvals, blocked, cfg):
         return None
     shown = m.get("sendPreview") or {}
     entry = {"id": mid, "number": shown.get("number"), "version": shown.get("version"), "card": shown.get("card")}
+    if copied(m):
+        entry["copied"] = True
     if m["state"] == "sent":
         return {**entry, "state": "sent"} if ob.fresh(m.get("sentAt")) else None
     rows = [r for r in approvals if r["id"] == mid]
@@ -454,7 +466,9 @@ def sent_route(words, state_dir, call_showing):
         if number is None:
             return None
         raise ValueError("The draft list can't be read, so nothing was recorded. Run fleet outbox status.")
-    asked = [d for d in found["drafts"] if d["state"] in ("copy", "unclear") and d.get("card") == d["state"]]
+    # A draft that could be sent from here may have been copied and sent by hand all the same.
+    asked = [d for d in found["drafts"] if d["state"] in ("copy", "unclear") and d.get("card") == d["state"]
+             or d["state"] in ("copy", "waiting", "expired") and d.get("copied") and d.get("card")]
     if number is None:
         if not asked:
             return None

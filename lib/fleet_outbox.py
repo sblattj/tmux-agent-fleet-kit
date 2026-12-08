@@ -38,7 +38,7 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
   fleet outbox copy ID              put a verified draft on the clipboard as rich text: the human pastes and sends it, then
-                                    mark-sent. An approval that wasn't used is void
+                                    types sent NUMBER in DECIDE. An approval that wasn't used is void
   fleet outbox answer ID sent|not-sent --attempt A
                                     DECIDE relays the human's answer about an unclear delivery. not-sent sends nothing:
                                     the draft needs a new preview and a new send
@@ -2005,14 +2005,17 @@ def cmd_send(a):
                 late = living.late_ids(m, noted)
                 for message in late:
                     log("maybe-sent-twice", m, approval=ap["approval"], messageId=message)
-            desk.tell_decide(ap, "unclear")
+            double = "It may have gone out twice: message %s was found meanwhile" % ", ".join(late) if late else ""
+            desk.tell_decide(ap, "unclear", double)
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived."
-                       + (" It may have gone out twice: message %s was found meanwhile; tell DECIDE" % ", ".join(late)
-                          if late else ""))
+                       + (double and " " + double))
         if undelivered:
             if living.record_not_delivered(a.id, ap["approval"]):
+                desk.tell_decide(ap, "not sent",
+                                 "The adapter proved that nothing went out; it needs a new card and a new send")
                 raise Fail("%s wasn't sent: the adapter proved that nothing went out. It needs a new preview and a new send"
                            % a.id)
+            desk.tell_decide(ap, "not sent", "That is what the adapter says, but the draft was settled meanwhile")
             raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
                        % (a.id, a.id))
         try:
@@ -2047,10 +2050,11 @@ def cmd_send(a):
         print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
     elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
-    desk.tell_decide(ap, "sent" if rc == 0 else "unclear")
+    double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
+        "went out twice" if mid else "may have gone out twice", ", ".join(twice)) if twice else ""
+    desk.tell_decide(ap, "sent" if rc == 0 else "unclear", double and "It " + double)
     if twice:
-        print("WARN %s %s: message %s of an earlier attempt or text was found while this one was being sent; tell DECIDE"
-              % (a.id, "went out twice" if mid else "may have gone out twice", ", ".join(twice)))
+        print("WARN %s %s" % (a.id, double))
     return 0
 
 
