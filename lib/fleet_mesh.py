@@ -4956,7 +4956,7 @@ def decision_cli(args):
             if verb == "check-amend":
                 answer_fence()
             r = decision_write_target(args[1], require_row=verb == "check-amend")
-            if verb == "check-amend" and r.get("status") != "answered":
+            if verb == "check-amend" and r.get("status") not in ("answered", "answered-elsewhere"):
                 raise Refused("%s is %s: amend adds to an answer already given" % (args[1], r.get("status")))
             return 0
         if verb == "append-log" and len(args) == 1:
