@@ -495,9 +495,7 @@ class BrowserJobTests(unittest.TestCase):
         self.ok(self.session("resume", a))
         self.until("second hide", lambda: self.lines("pane-calls").count("hide " + NAME) >= 2)
         (self.state / "pane-fails").unlink()
-        n = len(self.lines("pane-calls"))
-        self.until("hidden", lambda: len(self.lines("pane-calls")) > n)
-        self.until("saved", lambda: not self.saved()["session"].get("shown"))
+        self.until("hidden", lambda: not self.saved()["session"].get("shown"))  # only a hide that worked clears it
         n = len(self.lines("pane-calls"))
         time.sleep(2.5)  # more than two gaps
         self.assertEqual(len(self.lines("pane-calls")), n)
