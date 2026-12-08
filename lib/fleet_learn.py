@@ -3176,6 +3176,8 @@ def rebuild(now=None, source_events=None):
         seeded = _seed_ids(now)  # issue #252: surviving rows and cards keep their ids
         before = {skey(r): r["lid"] for r in items(include_retired=True)}
         before_c = {"%s/%s" % (c["skey"], c.get("format")): c["cid"] for c in _cards() if c.get("skey")}
+        from fleet_learn_practice import preserve_legacy_misses
+        preserve_legacy_misses()
         os.makedirs(_guard(prev), exist_ok=True)
         for f in DERIVED_FILES:
             if os.path.exists(_p(f)):

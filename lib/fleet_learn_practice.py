@@ -25,7 +25,6 @@ import hashlib
 import json
 import os
 import re
-from bisect import bisect_right
 from collections import defaultdict, namedtuple
 from dataclasses import dataclass, field
 from typing import Optional
@@ -37,6 +36,7 @@ import fleet_learn_lesson as lessons
 DAY = datetime.timedelta(days=1)
 REPEAT_DAYS = (7, 30)
 EVENTS = "practice.jsonl"
+LEGACY_MISSES = "practice-legacy-misses.json"
 FORMATS = ("short", "choice", "recall", fl.OUTCOME, "source", "explain", "apply")
 ACTIONS = ("seen", "answer", "skip", "bad", "bad-similar")
 KINDS = ("lesson", "quiz")
@@ -192,91 +192,140 @@ def _after_grade(passes, grade, at, kind):
     return State(kind, at + REPEAT_DAYS[passes] * DAY, passes + 1, "repeat")
 
 
-class LegacyReviewCoverage:
-    """Resolve grades against the ledger versions available at the time of review."""
+def _source_keys(record, field):
+    keys = record.get(field)
+    return set(keys) if isinstance(keys, list) and all(isinstance(k, str) and k for k in keys) else set()
 
-    def __init__(self, ledger):
-        self.versions = sorted((fl._parse_ts(r["at"]), i, r) for i, r in enumerate(ledger)
-                               if isinstance(r, dict) and isinstance(r.get("lid"), str)
-                               and _valid_time(r.get("at")))
-        self.stamps = [at for at, _, _ in self.versions]
-        self.position = 0
-        self.rows = {}
-        self.groups = {}
-        self.groups_by_lid = {}
-        self.summaries = fl.outcome_summaries()
-        self.calls = [None]
+
+def _outcome_owner(skey):
+    return skey[len("outcome:"):] if skey and skey.startswith("outcome:") else None
+
+
+class LegacyReviews:
+    """Read old review anchors and possible group membership, without replaying timestamps."""
+
+    def __init__(self, reviews, cards):
         ids = fl._ids_state()
         self.card_keys = {cid: key for key, cids in ids["cid"][0].items() for cid in cids}
-        self.source_keys = {lid: key for key, lids in ids["lid"][0].items() for lid in lids}
-
-    def _advance(self, at):
-        end = bisect_right(self.stamps, at)
-        if end == self.position:
+        self.lid_keys = defaultdict(set)
+        for key, lids in ids["lid"][0].items():
+            for lid in lids:
+                self.lid_keys[lid].add(key)
+        self.members = defaultdict(set)
+        archived, _ = _read_rows("rebuild-prev/ledger.jsonl", _ledger_evidence)
+        ledger = [r for r in fl._rows() if _ledger_evidence(r)]
+        for row in archived + ledger:
+            self.lid_keys[row["lid"]].add(fl.skey(row))
+        if not any(r["grade"] == "fail" and self.identity(r)[1] for r in reviews
+                   if not _source_keys(r, "sourceKeys")):
             return
-        for _, _, row in self.versions[self.position:end]:
-            self.rows[row["lid"]] = row
-        self.position = end
-        pool = [r for r in fl.taught_rows(self.rows.values()) if fl.stack_of(r) == "auto"]
-        groups = fl.work_items(pool)
-        self.groups = {key: group for group in groups for key in group["keys"]}
-        self.groups_by_lid = {r["lid"]: group for group in groups for r in group["rows"]}
 
-    def source_keys_for(self, review):
-        recorded = review.get("sourceKeys")
-        if isinstance(recorded, list) and recorded and all(isinstance(k, str) for k in recorded):
-            return recorded
-        saved = review.get("ckey")
-        if not saved and review.get("skey") and review.get("format") in FORMATS:
-            saved = review["skey"] + "/" + review["format"]
-        saved = saved or self.card_keys.get(review.get("cid"))
-        lid = review.get("lid")
-        if not saved:
-            return [self.source_keys[lid]] if lid in self.source_keys else []
-        key, fmt = saved.rsplit("/", 1)
-        if fmt != fl.OUTCOME:
-            return [key]
+        for key, sources in _saved_misses().items():
+            self.members[key].update(sources)
 
-        at = fl._parse_ts(review["at"])
-        self._advance(at)
-        owner = key[len("outcome:"):] if key.startswith("outcome:") else key
-        group = self.groups.get(owner)
-        anchor_group = self.groups_by_lid.get(lid)
-        anchor = [self.source_keys[lid]] if lid in self.source_keys else []
-        if review["grade"] == "fail":
-            # The saved key and anchor can disagree after a split reused a key.
-            # Both historical groups are plausible, while later groups are not.
-            return anchor + [fl.skey(r) for g in (group, anchor_group) if g for r in g["rows"]]
-        group = group or anchor_group
-        if not group:
-            return anchor
-        summary = self.summaries.get((group["key"], fl.members_hash(group)))
-        if summary and _valid_time(summary.get("at")) and fl._parse_ts(summary["at"]) <= at:
-            by_key = {fl.skey(r): r for r in group["rows"]}
-            cited = [by_key[k] for k in (summary.get("cited") or ()) if k in by_key]
-        else:
-            _, cited = fl.outcome_answer(group, self.calls)
-        if lid and (not cited or lid != cited[0]["lid"]):
-            # We cannot recover the exact answer if the historical anchor disagrees.
-            return anchor
-        return [fl.skey(r) for r in cited]
+        # These records show possible membership, even if a row was later
+        # moved, re-curated, or lost from a derived file in a rebuild.
+        input_rows = []
+        for name in ("manual.jsonl", "adds.jsonl"):
+            records, _ = _read_rows(name, lambda r: isinstance(r, dict)
+                                    and isinstance(r.get("row"), dict))
+            for record in records:
+                row = record["row"]
+                if record.get("stack", "auto") != "auto" or not _ledger_evidence(dict(row, lid="")):
+                    continue
+                input_rows.append(dict(row, status="confirmed", stack="auto"))
+        possible = {}
+        for row in archived + ledger + input_rows:
+            if fl.stack_of(row) == "auto" and row.get("status") == "confirmed":
+                possible[(fl.item_key(row), fl.skey(row), row["quote"])] = row
+        rows = [dict(row, lid="L%d" % i) for i, row in enumerate(possible.values(), 1)]
+        for group in fl.work_items(rows):
+            self._group(group["keys"], {fl.skey(r) for r in group["rows"]})
+
+        old_cards, _ = _read_rows("rebuild-prev/cards.jsonl", _valid_card)
+        for card in cards + old_cards:
+            if card["format"] == fl.OUTCOME:
+                keys = (set(card.get("keys") or ()) | {_outcome_owner(card.get("skey"))}) - {None}
+                lids = set(card.get("lids") or ()) | set(fl.taught_by(card)) | {card["lid"]}
+                self._group(keys, set().union(*(self.lid_keys[lid] for lid in lids)))
+
+        summaries, _ = _read_rows("outcomes.jsonl", lambda r: isinstance(r, dict)
+                                  and isinstance(r.get("key"), str) and bool(r["key"]))
+        for summary in summaries:
+            self._group([summary["key"]], _source_keys(summary, "cited"))
+
+    def _group(self, owners, sources):
+        for key in sources | set(owners):
+            self.members[key].update(sources)
+
+    def identity(self, review):
+        key = review.get("ckey")
+        if not key and not review.get("skey"):
+            key = self.card_keys.get(review.get("cid"))
+        skey, _, fmt = key.rpartition("/") if key else (review.get("skey"), "", review.get("format"))
+        owner = _outcome_owner(skey)
+        outcome = owner is not None or fmt == fl.OUTCOME
+        if skey and not outcome:
+            return {skey}, set()
+        anchors = self.lid_keys[review.get("lid")]
+        if not outcome:
+            return anchors, set()
+        return anchors, anchors | ({owner} if owner else set())
+
+    def keys_for(self, review):
+        exact = _source_keys(review, "sourceKeys")
+        if exact:
+            return exact
+        anchors, groups = self.identity(review)
+        if review["grade"] == "pass":
+            return anchors if len(anchors) == 1 else set()
+        return anchors.union(*(self.members[key] for key in groups))
 
 
-def _histories(events, seen_rows, reviews, rows, ledger, now):
+def _ledger_evidence(row):
+    return (isinstance(row, dict) and isinstance(row.get("lid"), str)
+            and isinstance(row.get("source"), dict) and isinstance(row.get("quote"), str))
+
+
+def _saved_misses():
+    saved = fl._read_json(LEGACY_MISSES, {})
+    return {key: sorted(_source_keys(saved, key)) for key in saved} if isinstance(saved, dict) else {}
+
+
+def preserve_legacy_misses():
+    """Preserve coverage before rebuild replaces its only old ledger and cards. Caller holds the learn lock."""
+    reviews, _ = _legacy_rows("reviews.jsonl")
+    misses = [r for r in reviews if r.get("grade") == "fail" and not r.get("unrecoverable")
+              and not _source_keys(r, "sourceKeys")]
+    if not misses:
+        return
+    cards, _ = _read_rows("cards.jsonl", _valid_card)
+    evidence = LegacyReviews(misses, cards)
+    saved = _saved_misses()
+    keys = set().union(*(evidence.identity(review)[1] for review in misses))
+    updated = dict(saved)
+    updated.update((key, sorted(evidence.members[key])) for key in keys if evidence.members[key])
+    if updated != saved:
+        fl._write(LEGACY_MISSES, json.dumps(updated, sort_keys=True) + "\n")
+
+
+def _histories(events, seen_rows, reviews, rows, cards, now):
     histories = defaultdict(SourceHistory)
     for r in seen_rows:
         at = fl._parse_ts(r.get("at"))
         if r.get("skey") and at and at <= now:
             h = histories[r["skey"]]
             h.seen = min(h.seen or at, at)
-    graded = [(fl._parse_ts(r.get("at")), seq, r) for seq, r in enumerate(reviews)
-              if r.get("grade") in ("pass", "fail") and r.get("at") and not r.get("unrecoverable")]
-    if graded:
-        coverage = LegacyReviewCoverage(ledger)
-        for at, seq, review in sorted(graded):
-            if at <= now:
-                for key in set(coverage.source_keys_for(review)):
-                    histories[key].reviews.append((seq, review))
+    graded = [(seq, r) for seq, r in enumerate(reviews)
+              if r.get("grade") in ("pass", "fail") and r.get("at") and not r.get("unrecoverable")
+              and fl._parse_ts(r["at"]) <= now]
+    legacy = LegacyReviews([r for _, r in graded], cards) if any(
+        not _source_keys(r, "sourceKeys") for _, r in graded
+    ) else None
+    for seq, review in graded:
+        keys = _source_keys(review, "sourceKeys") or legacy.keys_for(review)
+        for key in keys:
+            histories[key].reviews.append((seq, review))
     lids = {lid: fl.skey(row) for lid, row in rows.items()}
     shown, reduced = {}, {}
     for seq, event in enumerate(events, 1):
@@ -402,9 +451,9 @@ def _quiz_prompt(card, fact):
         "explain": "What changed here?",
         "short": "What short fact did the %s record establish?" % row["kind"],
     }.get(fmt, "What was learned here?")
-    suffix = " (Source %s)" % row["lid"] if outcome else ""
-    candidates = (p + suffix for p in (prompt, fallback, "?"))
-    return next((p for p in candidates if not any(t in words(p) for t in protected)), "?")
+    suffixes = (" (Source %s)" % row["lid"], " (%s)" % row["lid"])
+    candidates = (p + suffix for p in (prompt, fallback, "?") for suffix in suffixes)
+    return next((p for p in candidates if not any(t in words(p) for t in protected)), None)
 
 
 def _offer(card, facts, state, studies, histories, now, order, reduced,
@@ -420,7 +469,10 @@ def _offer(card, facts, state, studies, histories, now, order, reduced,
     view = {"cid": card["cid"], "lid": row["lid"], "topic": topic, "kind": state.kind,
             "due": fl._iso(due), "reason": state.reason}
     if state.kind == "quiz":
-        view.update(format=card["format"], prompt=_quiz_prompt(card, facts[0]))
+        prompt = _quiz_prompt(card, facts[0])
+        if prompt is None:
+            return None
+        view.update(format=card["format"], prompt=prompt)
         if card["format"] == "choice":
             view["options"] = card.get("options") or []
     else:
@@ -450,11 +502,7 @@ def _offers(now, events):
     cards, _ = _read_rows("cards.jsonl", _valid_card)
     seen, _ = _legacy_rows("seen.jsonl")
     reviews, _ = _legacy_rows("reviews.jsonl")
-    ledger = []
-    if reviews:
-        archived, _ = _read_rows("rebuild-prev/ledger.jsonl", lambda row: isinstance(row, dict))
-        ledger = archived + fl._rows()
-    histories, reduced = _histories(events, seen, reviews, {r["lid"]: r for r in every}, ledger, now)
+    histories, reduced = _histories(events, seen, reviews, {r["lid"]: r for r in every}, cards, now)
     offers, detail, calls = [], defaultdict(list), [None]
     retired_quotes = defaultdict(set)
     for row in taught.values():
@@ -500,6 +548,8 @@ def _offers(now, events):
         for c, fact in variants:
             state = _state(fact, h, grades, now, h.lesson_retired)
             if state:
+                if state.kind == "quiz" and _quiz_prompt(c, fact) is None:
+                    continue
                 studies = [(card["format"], f) for card, f in variants]
                 offer = _offer(c, [fact], state, studies, histories, now, order, reduced,
                                excluded_quotes=retired_quotes[c["format"]],

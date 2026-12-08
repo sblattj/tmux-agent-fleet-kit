@@ -3,6 +3,7 @@
 import datetime
 import json
 import os
+import random
 from pathlib import Path
 import subprocess
 import sys
@@ -654,7 +655,7 @@ learn.make_cards()
         self.assertEqual([o["lesson"]["lids"] for o in repeats], [["L2"]])
         self.assertEqual(self.act(repeats[0], "seen", day=8)["passes"], 1)
 
-    def test_ambiguous_joined_legacy_miss_reaches_earlier_candidates_only(self):
+    def test_ambiguous_joined_legacy_miss_includes_a_later_member(self):
         self.seed_issue_outcomes()
         self.join_issue_outcomes()
         self.library("""
@@ -667,8 +668,7 @@ learn._append("reviews.jsonl", {"cid": c["cid"], "lid": c["lid"], "ckey": learn.
                     "--source", "manual:later-packing", "--quote", "Audited example/widget#7 with new bins.", day=3)
         offers = self.offers(day=3)
         missed = set().union(*(set(o["lesson"]["lids"]) for o in offers if o["reason"] == "miss"))
-        self.assertEqual(missed, {"L1", "L2", "L3"})
-        self.assertTrue(any(o["reason"] == "first" and o["lesson"]["lids"] == ["L4"] for o in offers))
+        self.assertEqual(missed, {"L1", "L2", "L3", "L4"})
 
     def historical_reviews(self):
         path = self.state / "reviews.jsonl"
@@ -706,7 +706,7 @@ learn._append("reviews.jsonl", {"cid": c["cid"], "lid": c["lid"], "ckey": learn.
                             self.assertEqual((offer["kind"], offer["reason"]), ("lesson", "miss"))
                         self.assertEqual(path.read_bytes(), original)
 
-    def test_old_miss_only_reaches_group_that_existed_before_join(self):
+    def test_old_miss_follows_groups_including_members_that_join_later(self):
         self.seed_issue_outcomes()
         first, second = self.offers()
         self.run_ok("seen", "--lid", first["lid"])
@@ -718,7 +718,7 @@ learn._append("reviews.jsonl", {"cid": c["cid"], "lid": c["lid"], "ckey": learn.
                     "--source", "manual:late-join", "--quote",
                     "Folded example/widget#8 into example/widget#7.", day=51)
         misses = [o["lesson"]["lids"] for o in self.offers(day=52) if o["reason"] == "miss"]
-        self.assertEqual(misses, [[second["lid"]]])
+        self.assertEqual({lid for group in misses for lid in group}, {"L1", "L2", "L3"})
         self.assertEqual(path.read_bytes(), original)
 
     def test_ambiguous_old_miss_uses_historical_anchor_group_when_key_is_gone(self):
@@ -732,7 +732,7 @@ learn._append("reviews.jsonl", {"ckey": "outcome:lane:gone/outcome", "lid": "L1"
         self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
                     "--source", "manual:late-packing", "--quote", "Audited example/widget#7 with new bins.", day=4)
         missed = {lid for offer in self.offers(day=4) if offer["reason"] == "miss" for lid in offer["lesson"]["lids"]}
-        self.assertEqual(missed, {"L1", "L2", "L3"})
+        self.assertEqual(missed, {"L1", "L2", "L3", "L4"})
 
     def test_old_pass_stays_with_the_fact_cited_before_a_newer_lane_row(self):
         self.configure(level=None)
@@ -749,7 +749,195 @@ learn._append("reviews.jsonl", {"ckey": "outcome:lane:gone/outcome", "lid": "L1"
         self.historical_reviews()
         self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
                     "--source", source + "[1]", "--quote", "Reported the zinc shipment.", day=50)
-        self.assertEqual([offer["lid"] for offer in self.offers(day=51)], ["L3"])
+        self.assertEqual(self.offered_lids(day=51), {"L2", "L3"})
+
+    def write_watch_group(self, *, teach_in_source):
+        watch = self.state.parent / "watch" / "events.jsonl"
+        watch.parent.mkdir(exist_ok=True)
+        quotes = ["Packed bronze bearings for the sample batch.", "Sorted cobalt jars for the test bench.",
+                  "Labelled zinc lids for the trial shipment."]
+        self.config["teach"] = {"subjects": ["example/widget"]}
+        (self.state / "learn.json").write_text(json.dumps(self.config))
+        watch.write_text("".join(json.dumps(dict(
+            eid="fixture-%d" % i, type="issue-closed", kind="fyi", origin="outside", score=99,
+            ref="example/widget#7", source="fixture", sourceKind="github",
+            quote=quote + (" learn: teach" if teach_in_source else ""), title="Sample report", tags=[],
+        )) + "\n" for i, quote in enumerate(quotes)))
+        self.run_ok("sync")
+
+    def offered_lids(self, day, reason=None):
+        return {lid for offer in self.offers(day=day) if reason is None or offer["reason"] == reason
+                for lid in offer.get("lesson", {}).get("lids", [offer["lid"]])}
+
+    def missed_lids(self, day):
+        return self.offered_lids(day, reason="miss")
+
+    def test_review_after_rebuild_with_curated_rows(self):
+        self.configure(level=None)
+        self.write_watch_group(teach_in_source=False)
+        for lid in ("L1", "L2", "L3"):
+            self.run_ok("curate", lid, "--teach", "yes", day=1)
+        self.run_ok("rebuild", day=9)
+        card = self.next(day=10)
+        self.run_ok("review", card["cid"], "--grade", "fail", day=14)
+        self.historical_reviews()
+        self.assertEqual(self.missed_lids(15), {"L1", "L2", "L3"})
+
+    def test_exact_review_pass_names_cited_sources_and_leaves_other_members_new(self):
+        self.configure(level=None)
+        self.write_watch_group(teach_in_source=False)
+        for lid in ("L1", "L2", "L3"):
+            self.run_ok("curate", lid, "--teach", "yes", day=1)
+        self.run_ok("add", "--kind", "decision", "--origin", "outside", "--source", "manual:packing-choice",
+                    "--quote", "Keep the ash boxes for example/widget#7.", "--teach", day=2)
+        self.run_ok("rebuild", day=9)
+        cid = self.next(day=10)["cid"]
+        cited = json.loads(self.library("""
+import fleet_learn as fl, json, sys
+print(json.dumps({lid: fl.skey(fl.item(lid)) for lid in fl.taught_by(fl.card(sys.argv[1]))}))
+""", cid))
+        self.assertGreater(len(cited), 1)
+        for day in (12, 22, 62):
+            self.run_ok("review", cid, "--grade", "pass", day=day)
+        path = self.state / "reviews.jsonl"
+        self.assertTrue(all(set(json.loads(line).get("sourceKeys") or ()) == set(cited.values())
+                            for line in path.read_text().splitlines()))
+        for lid in cited:
+            self.run_ok("seen", "--lid", lid, day=11)
+        remaining = {"L1", "L2", "L3", "L4"} - cited.keys()
+        self.assertEqual(self.offered_lids(day=65), remaining)
+        path, original = self.historical_reviews()
+        anchor = json.loads(original.decode().splitlines()[0])["lid"]
+        self.assertEqual(self.offered_lids(day=65), {"L1", "L2", "L3", "L4"} - {anchor})
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_miss_follows_item_through_both_stack_moves(self):
+        self.configure(level=None)
+        self.write_watch_group(teach_in_source=True)
+        self.run_ok("stack", "L1", "--manual", day=1)
+        manual = next(o["cid"] for o in self.offers(day=1) if o["lid"] == "L1")
+        self.run_ok("seen", "--lid", "L1", day=1)
+        for day in (2, 12, 45):
+            self.run_ok("review", manual, "--grade", "pass", day=day)
+        outcome = next(o["cid"] for o in self.offers(day=46) if o["lid"] != "L1")
+        self.run_ok("review", outcome, "--grade", "fail", day=50)
+        path, original = self.historical_reviews()
+        self.assertEqual(self.missed_lids(51), {"L1", "L2", "L3"})
+        self.run_ok("stack", "L1", "--auto", day=52)
+        self.run_ok("stack", "L2", "--manual", day=53)
+        self.assertEqual(self.missed_lids(54), {"L1", "L2", "L3"})
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_miss_includes_initially_manual_item_when_it_joins_auto(self):
+        self.configure(level=None)
+        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                    "--source", "goal:packing.goal.json:done[0]", "--quote", "Filed the sample receipt.")
+        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--manual", "--teach",
+                    "--source", "goal:packing.goal.json:done[1]", "--quote", "Filed the batch receipt.")
+        cid = next(o["cid"] for o in self.offers() if o["lid"] == "L1")
+        self.run_ok("review", cid, "--grade", "fail", day=1)
+        self.historical_reviews()
+        self.assertEqual(self.missed_lids(2), {"L1"})
+        self.run_ok("stack", "L2", "--auto", day=3)
+        self.assertEqual(self.missed_lids(4), {"L1", "L2"})
+
+    def test_legacy_miss_coverage_survives_two_and_three_rebuilds(self):
+        self.configure(level=None)
+        self.write_watch_group(teach_in_source=True)
+        self.run_ok("review", self.next()["cid"], "--grade", "fail", day=2)
+        path, original = self.historical_reviews()
+        for day in (10, 20, 30):
+            self.run_ok("rebuild", day=day)
+            self.assertEqual(self.missed_lids(day), {"L1", "L2", "L3"})
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_legacy_miss_reads_saved_ledger_then_preserves_it_across_rebuilds(self):
+        self.seed_issue_outcomes()
+        self.run_ok("review", self.next()["cid"], "--grade", "fail", day=1)
+        self.historical_reviews()
+        self.library("""
+import json
+from pathlib import Path
+import fleet_learn as fl
+# Only this saved ledger retains the join. Current ledger, cards and kept inputs never recorded it.
+ledger = Path(fl._p("ledger.jsonl"))
+old = ledger.parent / "rebuild-prev"
+old.mkdir()
+bridge = dict(fl.item("L1"), lid="L91", quote="Folded example/widget#7 into example/widget#8.")
+(old / "ledger.jsonl").write_text(ledger.read_text() + json.dumps(bridge) + chr(10))
+# Make the separate source items survive the real rebuild.
+for row in fl.items():
+    fl._append("adds.jsonl", fl._add_record(row, row["at"]))
+""")
+        self.assertEqual(self.missed_lids(2), {"L1", "L2"})
+        for day in (10, 20, 30):
+            self.run_ok("rebuild", day=day)
+            self.assertEqual(self.missed_lids(day), {"L1", "L2"})
+
+    def test_legacy_miss_reads_all_saved_summaries_but_pass_does_not_guess(self):
+        self.seed_issue_outcomes()
+        self.run_ok("review", self.next()["cid"], "--grade", "fail", day=1)
+        self.historical_reviews()
+        self.library("""
+import fleet_learn as fl
+a, b = fl.items()
+for cited in ([fl.skey(a), fl.skey(b)], [fl.skey(a)]):
+    fl._append("outcomes.jsonl", dict(key=fl.item_key(a), members="old-summary", cited=cited))
+""")
+        self.assertEqual(self.missed_lids(2), {"L1", "L2"})
+        summary = self.state / "outcomes.jsonl"
+        summary.write_text("\n".join(reversed(summary.read_text().splitlines())) + "\n")
+        self.assertEqual(self.missed_lids(2), {"L1", "L2"})
+        reviews = self.state / "reviews.jsonl"
+        reviews.write_text(reviews.read_text().replace('"fail"', '"pass"'))
+        self.assertEqual([o["lid"] for o in self.offers(day=2)], ["L2"])
+
+    def test_shuffling_historical_membership_evidence_keeps_coverage(self):
+        self.seed_issue_outcomes()
+        self.run_ok("review", self.next()["cid"], "--grade", "fail", day=3)
+        self.historical_reviews()
+        self.library("""
+import json
+from pathlib import Path
+import fleet_learn as fl
+old = Path(fl._p("rebuild-prev"))
+old.mkdir()
+bridge = dict(fl.item("L1"), lid="L91", quote="Folded example/widget#7 into example/widget#8.")
+# Both versions kept the same at, as stack moves do.
+(old / "ledger.jsonl").write_text(chr(10).join(map(json.dumps, (dict(bridge, stack="manual"), bridge))) + chr(10))
+""")
+        before = self.missed_lids(5)
+        self.assertEqual(before, {"L1", "L2"})
+        file = self.state / "rebuild-prev" / "ledger.jsonl"
+        lines = file.read_text().splitlines()
+        rng = random.Random(1)
+        rng.shuffle(lines)
+        file.write_text("\n".join(lines) + "\n")
+        self.assertEqual(self.missed_lids(5), before)
+
+    def test_row_quiz_prompts_identify_their_source(self):
+        for fmt in ("recall", "short"):
+            with self.subTest(format=fmt):
+                self.setUp()
+                self.configure(level=None, formats=(fmt,))
+                answers = ("8080", "12") if fmt == "short" else ("Tin trays", "Oak lids")
+                for i, answer in enumerate(answers, 1):
+                    args = ("--title", "Is it %s?" % answer) if fmt == "short" else ()
+                    kind = "decision" if fmt == "short" else "change"
+                    self.run_ok("add", "--kind", kind, "--origin", "outside", "--manual",
+                                "--source", "manual:fixture-%d" % i, "--quote",
+                                "%s is the recorded value." % answer, *args)
+                    if fmt == "short":
+                        self.run_ok("curate", "L%d" % i, "--answer", answer)
+                while lesson := self.next():
+                    self.act(lesson, "seen")
+                offers = self.offers(day=1)
+                self.assertEqual(len({o["prompt"] for o in offers}), 2)
+                for offer, answer in zip(sorted(offers, key=lambda o: o["lid"]), answers):
+                    self.assertIn("Source " + offer["lid"], offer["prompt"])
+                    self.assertNotIn(answer, offer["prompt"])
+                    event = self.act(offer, "answer", "--answer", answer, "--rating", "good", day=1)
+                    self.assertIn(answer, event["expected"])
 
     def test_retirement_tracks_original_text_and_format(self):
         self.configure(level=None)
@@ -1064,6 +1252,7 @@ assert operations == {"join", "split", "mix", "bad", "seen", "pass", "fail"}, op
         self.library("""
 import json
 import os
+import random
 import sys
 import fleet_learn as learn
 import fleet_learn_practice as practice
