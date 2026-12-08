@@ -165,6 +165,21 @@ def _set_aside(path, current, why, report, required):
         why, aside, "; the store has an unfinished write, its raw bytes are in %s" % kept if kept else ""))
 
 
+def rows_lost(path, snapshot):
+    """Whether an unfinished write may have cost this snapshot rows: it is torn and its recovery copy was no use, now or
+    when an earlier reader set that copy aside. A malformed line alone, with no unfinished write, doesn't count."""
+    if not _torn(snapshot):
+        return False
+    folder, name = os.path.split(path)
+    if any(entry.startswith(name + ".torn-") for entry in os.listdir(folder or ".")):
+        return True
+    try:
+        _load(_pending(path))
+    except ValueError:
+        return True
+    return False
+
+
 def recover(stream, path, *, repair, report, required=False):
     """Return a full snapshot, repairing it when the caller can write."""
     stream.seek(0)

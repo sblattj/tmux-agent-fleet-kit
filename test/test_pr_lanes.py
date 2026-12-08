@@ -135,6 +135,34 @@ class Handoff(Box, unittest.TestCase):
         self.dedicate()
         self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7"]))
 
+    def test_a_torn_store_without_a_usable_copy_holds_the_handoff(self):
+        self.failing()
+        self.decision("Q7", AUTHORED)
+        store, pending = self.state / "decisions.jsonl", self.state / "decisions.jsonl.pending"
+        whole = store.read_bytes()
+        store.write_bytes(whole + whole[:40] + b"\n")
+        pending.write_bytes(b"")
+        self.assertIn("may be missing calls", self.dedicate(rc=75).stderr)
+        self.assertEqual((self.owner(), self.row()["handoff"]["step"]), (AUTHORED, "begun"))
+        # Any other read sets the copy aside. The store is still torn.
+        subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1])\n"
+                        "import fleet_mesh; fleet_mesh.decisions()", str(ROOT / "lib")], env=self.env, check=True,
+                       capture_output=True, timeout=30)
+        self.assertFalse(pending.exists())
+        self.lanes("sync", env=self.as_route(), rc=None)
+        self.assertEqual((self.owner(), self.row()["handoff"]["step"]), (AUTHORED, "begun"))
+        store.write_bytes(whole)
+        self.lanes("sync", env=self.as_route())
+        self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7"]))
+
+    def test_a_malformed_line_alone_does_not_hold_the_handoff(self):
+        self.failing()
+        self.decision("Q7", AUTHORED)
+        with (self.state / "decisions.jsonl").open("ab") as store:
+            store.write(b"{oops\n")
+        self.dedicate()
+        self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7"]))
+
     def test_a_store_that_cannot_be_read_holds_the_handoff(self):
         script = """
 import errno, sys

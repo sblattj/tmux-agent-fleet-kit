@@ -903,8 +903,12 @@ def receipts_after_decisions(key):
         fcntl.flock(f, fcntl.LOCK_EX)
         try:
             snapshot = mesh.decision_store.recover(f, path, repair=False, report=None)
+            lost = mesh.decision_store.rows_lost(path, snapshot)
         except OSError as e:
             raise Held("the decisions store can't be read: %s" % e) from e
+        if lost:  # a call in an unreadable row would stay behind with the old owner
+            raise Held("the decisions store has an unfinished write and may be missing calls; "
+                       "inspect it with fleet decisions doctor")
         rows, _ = mesh._read_decision_rows(io.BytesIO(snapshot), path=path)
         with receipts_quiet(key) as appeared:
             yield decision_rows(rows), appeared
