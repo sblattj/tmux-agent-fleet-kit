@@ -151,21 +151,35 @@ def load_config(path):
         if isinstance(to, bool) or not isinstance(to, (int, float)) or not 0 < to <= sys.float_info.max:
             raise ConfigError("%s: [sources.%s] timeout must be a positive number of seconds" % (path, name))
         kind = t.get("kind")
-        if "kind" not in t:
+        possible = ("mail", "chat")
+        if "kind" in t:
+            if kind not in KINDS:
+                raise ConfigError("%s: [sources.%s] kind must be live, mail or chat" % (path, name))
+        else:
             parts = set(re.split(r"[-_]", name))
             matches = [k for k, labels in KIND_NAMES.items() if labels & parts]
-            if len(matches) != 1:
-                raise ConfigError("%s: [sources.%s] set kind to live, mail or chat" % (path, name))
-            kind = matches[0]
-        if kind not in KINDS:
-            raise ConfigError("%s: [sources.%s] kind must be live, mail or chat" % (path, name))
+            if len(matches) == 1:
+                kind = matches[0]
+            elif "live" in matches:
+                possible = KINDS
         extra = sorted(set(t) - {"cmd", "list_cmd", "timeout", "kind"})
         if extra:
             raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout, kind)"
                               % (path, name, ", ".join(extra)))
         out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to), "kind": kind,
-                     "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
+                     "possible_kinds": possible, "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
     return out, switches
+
+
+def switch_status(src, switches):
+    """Return (enabled, reason) for a configured source."""
+    kind = src["kind"]
+    if kind is not None:
+        return switches[kind], None
+    paused = [name for name in src["possible_kinds"] if not switches[name]]
+    if paused:
+        return False, "source kind is unclear while %s is paused; set kind to live, mail or chat" % ", ".join(paused)
+    return True, None
 
 
 def run_source(cmd, timeout, env=None):
@@ -238,15 +252,21 @@ def seen_path(source):
 
 def load_seen(source):
     ids = set()
+    path = seen_path(source)
     try:
-        with open(seen_path(source), encoding="utf-8") as f:
-            for line in f:
+        with open(path, encoding="utf-8") as f:
+            for n, line in enumerate(f, 1):
                 try:
-                    ids.add(str(json.loads(line)["id"]))
-                except (ValueError, KeyError, TypeError):
-                    continue
+                    item_id = json.loads(line)["id"]
+                    if not isinstance(item_id, str) or not item_id:
+                        raise ValueError("missing item ID")
+                    ids.add(item_id)
+                except (ValueError, KeyError, TypeError) as e:
+                    raise ValueError("invalid seen record at line %d" % n) from e
     except FileNotFoundError:
         pass
+    except (OSError, ValueError) as e:
+        raise ValueError("%s: %s" % (path, e)) from e
     return ids
 
 
@@ -296,76 +316,48 @@ def emit(source, item, category, as_json, out):
     print(line, file=out)
 
 
-_ACTIONABLE = ("question", "task", "deadline")
+_ACTIONABLE = ("question", "task", "deadline", "attention")
 _SUPPRESSED = ("recruiter", "newsletter", "automated")
 _AUTO_SENDER = re.compile(r"(?:^|[\s<])(?:no[._-]?reply|do[._-]?not[._-]?reply|mailer-daemon)(?:[+@]|$)", re.I)
-_DEADLINE = re.compile(r"\b(?:deadline|(?:due|expires?) (?:by|on|before|today|tomorrow|this|next)|"
-                       r"by (?:eod|cob|end of (?:day|week)|today|tomorrow|monday|tuesday|"
-                       r"wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)))\b", re.I)
+_DUE_DATE = (r"(?:eod|cob|noon|midnight|end of (?:day|week)|today|tomorrow|monday|tuesday|"
+             r"wednesday|thursday|friday|saturday|sunday|"
+             r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|"
+             r"aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.? \d{1,2}|"
+             r"\d{1,2}(?:/\d{1,2}|(?::\d{2})?\s*(?:am|pm)))")
+_DEADLINE = re.compile(r"\b(?:deadline|(?:due|expires?) (?:by|on|before|this|next)|"
+                       r"(?:due|expires?|by|before) " + _DUE_DATE + r")\b", re.I)
 _TASK = re.compile(r"\b(?:(?:can|could|would|will) you|please (?:\w+)|action (?:required|needed|item)|"
-                   r"(?:need|want) you to|your task|assigned to you|"
+                   r"(?:need|want) you to|your task|assigned to you|as soon as possible|"
                    r"(?:remember|make sure) to|let me know)\b", re.I)
 
 
-def attention_text(item):
-    # Ignore quoted replies and forwarded blocks.
-    body = []
-    for line in str(item.get("body") or "").splitlines():
-        if re.match(r"^(?:On .+ wrote:|[- ]*Original Message[- ]*|[- ]*Forwarded message[- ]*)$",
-                    line.strip(), re.I):
-            break
-        if not line.lstrip().startswith(">"):
-            body.append(line)
-    return one_line(" ".join([one_line(item.get("subject"))] + body))
-
-
-def addressed_elsewhere(kind, item):
-    operator = item.get("for_operator")
-    if isinstance(operator, bool):
-        return not operator
-    if kind != "chat":
-        return False
-    human = os.environ.get("FLEET_HUMAN", "").strip().casefold()
-    if not human or human == "the human":
-        return False
-    match = re.match(r"^(?:(?:Hi|Hey) )?([A-Z][a-z]+(?: [A-Z][a-z]+)?), "
-                     r"(?:(?:can|could|would|will) you|please)\b", one_line(item.get("body")))
-    if not match:
-        return False
-    name = match[1].casefold()
-    return name not in {"hello", "hi", "hey", "team", "folks", "everyone", "actually", "also", "thanks",
-                        human, human.split()[0]}
-
-
 def category_of(kind, item):
-    """Return the message's category and whether an automated update leads the requested digest."""
+    """Classify from positive evidence. Wording only ranks items already held for the digest."""
     explicit = item.get("category")
-    text = attention_text(item)
-    if _DEADLINE.search(text):
-        inferred = "deadline"
-    elif _TASK.search(text):
-        inferred = "task"
-    elif "?" in re.sub(r"https?://\S+", "", text):
-        inferred = "question"
-    else:
-        inferred = "update"
-    attention = explicit if explicit in _ACTIONABLE or explicit == "update" else inferred
-
     header = item.get("auto_submitted")
     auto = (explicit == "automated" or item.get("automated") is True or header is True
             or isinstance(header, str) and header.partition(";")[0].strip().lower()
             in {"auto-generated", "auto-replied", "auto-notified"}
             or item.get("precedence") == "auto_reply"
-            or kind == "mail" and _AUTO_SENDER.search(one_line(item.get("from"))))
+            or kind in ("mail", None) and _AUTO_SENDER.search(one_line(item.get("from"))))
     if auto:
-        return "automated", attention in _ACTIONABLE or inferred in _ACTIONABLE
-    if explicit in _SUPPRESSED:
-        return explicit, False
-    if kind == "mail" and attention == "update" and item.get("list_id") and item.get("list_unsubscribe"):
-        return "newsletter", False
-    if addressed_elsewhere(kind, item):
-        return "update", False
-    return attention, False
+        category = "automated"
+    elif explicit in (*_ACTIONABLE, *_SUPPRESSED, "update"):
+        category = explicit
+    elif item.get("for_operator") is False:
+        return "update", 0
+    elif kind in ("mail", None) and all(isinstance(item.get(k), str) and item[k].strip()
+                                       for k in ("list_id", "list_unsubscribe")):
+        category = "newsletter"
+    else:
+        category = "attention"
+    if category in _ACTIONABLE:
+        return category, 0
+    text = one_line("%s %s" % (item.get("subject") or "", item.get("body") or ""))
+    text = re.sub(r"https?://\S+", "", text)
+    if explicit == "deadline" or _DEADLINE.search(text):
+        return category, 2
+    return category, int(explicit in ("question", "task") or bool(_TASK.search(text)) or "?" in text)
 
 
 def backlog_path(source):
@@ -381,7 +373,7 @@ def load_backlog(source):
         if (not isinstance(items, dict) or type(expired) is not int or expired < 0
                 or any(not isinstance(o, dict) or o.get("id") != i or type(o.get("queued")) is not int
                        or o.get("category") not in ("update", *_SUPPRESSED)
-                       or type(o.get("priority")) is not bool for i, o in items.items())):
+                       or type(o.get("priority")) not in (bool, int) or o["priority"] not in (0, 1, 2) for i, o in items.items())):
             raise ValueError("invalid deferred items")
         return items, expired
     except FileNotFoundError:
@@ -395,7 +387,7 @@ def save_backlog(source, items, expired):
 
 
 def prune_backlog(items, now):
-    keep = [i for i, o in sorted(items.items(), key=lambda row: row[1]["queued"])
+    keep = [i for i, o in sorted(items.items(), key=lambda row: (row[1]["priority"], row[1]["queued"]))
             if now - o["queued"] < BACKLOG_SECONDS]
     remaining = {i: items[i] for i in keep[-BACKLOG_MAX:]}
     return remaining, set(items) - set(remaining)
@@ -414,20 +406,48 @@ def backlog_item(source, item, category, priority, queued):
                 via="new-senders" if item.get("via") == "new-senders" else None)
 
 
-def purge_backlog(cfg, doc, sources, lets_through):
-    """Purge dropped previews while holding the shared inbox lock."""
-    for n in sources:
-        src = cfg.get(n)
-        if not src or not (n in doc["sources"] or doc["conversations"].get(n)):
-            try:
-                os.unlink(backlog_path(n))
-            except FileNotFoundError:
-                pass
+def purge_backlog(cfg, doc, name, lets_through, is_read):
+    """Purge denied previews while holding the shared inbox lock."""
+    try:
+        if name in cfg and is_read(doc, name, cfg[name]):
+            items, expired = load_backlog(name)
+            kept = {i: o for i, o in items.items() if lets_through(doc, name, cfg[name], o)}
+            if len(kept) != len(items):
+                save_backlog(name, kept, expired)
+            return
+    except ValueError as e:
+        if isinstance(e.__cause__, OSError):
+            raise
+        # A malformed queue cannot be scrubbed by conversation. Discard the damaged file.
+        print("INBOX-ERR %s %s; discarded during approval drop" % (name, e), file=sys.stderr)
+    try:
+        os.unlink(backlog_path(name))
+    except FileNotFoundError:
+        pass
+
+
+def expire_backlogs(now):
+    """Remove aged previews even for exporters that no longer run."""
+    for filename in os.listdir(state_dir()):
+        match = re.fullmatch(r"deferred-([a-z0-9][a-z0-9_-]*)\.json", filename)
+        if not match:
             continue
-        items, expired = load_backlog(n)
-        kept = {i: o for i, o in items.items() if lets_through(doc, n, src, o)}
-        if len(kept) != len(items):
-            save_backlog(n, kept, expired)
+        source = match[1]
+        try:
+            saved, expired = load_backlog(source)
+        except ValueError:
+            continue  # active sources report the named file; a damaged file remains available for repair
+        pending, evicted = prune_backlog(saved, now)
+        if evicted:
+            try:
+                seen = load_seen(source)
+                mark_seen(source, sorted(evicted - seen))
+            except (OSError, ValueError):
+                pass  # retention still applies to a damaged source
+            try:
+                save_backlog(source, pending, expired + len(evicted))
+            except OSError as e:
+                yield source, str(e)
 
 
 def report_error(source, message, as_json, out):
@@ -450,11 +470,22 @@ def what_changed(names, as_json, mark, include_suppressed, out, err):
             print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
             return 2
         now = int(time.time())
+        if mark:
+            for n, e in S.finish_preview_drops(cfg, doc).items():
+                report_error(n, e, as_json, out)
+            for n, e in expire_backlogs(now):
+                report_error(n, e, as_json, out)
         shown, updates = [], {}
         for n in names:
-            if n not in cfg or not switches[cfg[n]["kind"]] or not S.is_read(doc, n, cfg[n]):
+            if n not in cfg or n in doc.get("previewDrops", []) or not S.is_read(doc, n, cfg[n]):
+                continue
+            enabled, why = switch_status(cfg[n], switches)
+            if why:
+                report_error(n, why, as_json, out)
+            if not enabled:
                 continue
             try:
+                seen = load_seen(n)
                 saved, expired = load_backlog(n)
                 pending, evicted = prune_backlog(saved, now)
                 expired += len(evicted)
@@ -472,27 +503,28 @@ def what_changed(names, as_json, mark, include_suppressed, out, err):
                 else:
                     remaining[i] = o
                     held += allowed and suppressed
-            updates[n] = remaining, ids, held, expired
-        for n, o in sorted(shown, key=lambda pair: not pair[1]["priority"]):
+            updates[n] = remaining, ids - seen, held, expired, bool(ids)
+        for n, o in sorted(shown, key=lambda pair: -pair[1]["priority"]):
             emit(n, o, o["category"], as_json, out)
-        for n, (_, _, held, expired) in updates.items():
+        for n, (_, _, held, expired, _) in updates.items():
             summary = {k: v for k, v in (("suppressed", held), ("expired", expired)) if v}
             if summary:
                 print(json.dumps({"source": n, "summary": summary}) if as_json else
                       "INBOX-SUMMARY %s %s" % (n, " ".join("%s=%d" % pair for pair in summary.items())), file=out)
         out.flush()
         if mark:
-            for n, (items, ids, _, expired) in updates.items():
-                # Recover if poll saved the preview but stopped before recording its seen ID.
-                if ids:
-                    seen = load_seen(n)
-                    mark_seen(n, sorted(ids - seen))
-                if ids or expired:
-                    save_backlog(n, items, 0)
+            for n, (items, unseen, _, expired, consumed) in updates.items():
+                try:
+                    # Recover if poll saved the preview but stopped before recording its seen ID.
+                    mark_seen(n, sorted(unseen))
+                    if consumed or expired:
+                        save_backlog(n, items, 0)
+                except OSError as e:
+                    report_error(n, str(e), as_json, out)
     return 0
 
 
-def poll(cfg, names, paused, as_json, mark, out=sys.stdout, err=sys.stderr):
+def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
     import fleet_inbox_sources as S  # here, not at the top: it imports this module
     d = state_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
@@ -508,15 +540,25 @@ def poll(cfg, names, paused, as_json, mark, out=sys.stdout, err=sys.stderr):
     except S.ListError as e:
         print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
         return 2
-    for n in paused:
-        print("INBOX-SKIP %s paused by [switches] %s" % (n, cfg[n]["kind"]), file=err)
-    todo = []
+    todo, failed = [], set()
     for n in names:
         if n not in cfg:
             print("INBOX-SKIP %s no source configured (%s [sources.%s] cmd)" % (n, config_path(), n), file=err)
+            continue
+        enabled, why = switch_status(cfg[n], switches)
+        if why:
+            report_error(n, why, as_json, out)
+        elif not enabled:
+            print("INBOX-SKIP %s paused by [switches] %s" % (n, cfg[n]["kind"]), file=err)
         elif not S.is_read(doc, n, cfg[n]):
             print("INBOX-SKIP %s nothing accepted, not run (fleet inbox sources suggested)" % n, file=err)
         else:
+            try:
+                load_seen(n)
+            except ValueError as e:
+                report_error(n, str(e), as_json, out)
+                failed.add(n)
+                continue
             todo.append(n)
 
     # every source at once, so a hung one costs its own timeout and never delays the others' output
@@ -537,15 +579,28 @@ def poll(cfg, names, paused, as_json, mark, out=sys.stdout, err=sys.stderr):
     with open(os.path.join(d, ".lock"), "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)  # two polls at once never both print the same message
         current, switches = load_config(config_path())
-        active = [n for n in names if n in current and current[n] == cfg.get(n) and switches[current[n]["kind"]]]
+        active = [n for n in names if n in current and current[n] == cfg.get(n)
+                  and switch_status(current[n], switches)[0]]
         try:
             doc, _ = S.load(current)  # a drop made while the commands ran counts
         except S.ListError as e:
             print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
             return 2
         now = int(time.time())
+        if mark:
+            for n, e in S.finish_preview_drops(current, doc).items():
+                report_error(n, e, as_json, out)
+                failed.add(n)
+            for n, e in expire_backlogs(now):
+                report_error(n, e, as_json, out)
         for n in todo:
-            if n not in active or not S.is_read(doc, n, current[n]):
+            if n not in active:
+                if n in current:
+                    _, why = switch_status(current[n], switches)
+                    if why:
+                        report_error(n, why, as_json, out)
+                continue
+            if n in doc.get("previewDrops", []) or not S.is_read(doc, n, current[n]):
                 continue
             text, e = results[n]
             if e:
@@ -558,11 +613,12 @@ def poll(cfg, names, paused, as_json, mark, out=sys.stdout, err=sys.stderr):
             if len(kept) < len(items):
                 print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
                       file=err)
-            seen = load_seen(n)
             try:
+                seen = load_seen(n)
                 pending, expired = load_backlog(n)
             except ValueError as e:
                 report_error(n, str(e), as_json, out)
+                failed.add(n)
                 continue
             new, added = [], {}
             for o in kept:
@@ -579,10 +635,14 @@ def poll(cfg, names, paused, as_json, mark, out=sys.stdout, err=sys.stderr):
                     added[o["id"]] = backlog_item(n, o, category, priority, now)
             out.flush()
             if mark:
-                remaining, evicted = prune_backlog({**pending, **added}, now)
-                if added or evicted:
-                    save_backlog(n, remaining, expired + len(evicted))
-                mark_seen(n, new + sorted(evicted - seen))
+                try:
+                    remaining, evicted = prune_backlog({**pending, **added}, now)
+                    if added or evicted:
+                        save_backlog(n, remaining, expired + len(evicted))
+                    mark_seen(n, new + sorted(evicted - seen))
+                except OSError as e:
+                    report_error(n, str(e), as_json, out)
+    active = [n for n in active if n not in failed]
     if mark and active:
         said, errs = S.scheduled(current, active)
         for n, e in errs:
@@ -641,9 +701,7 @@ def main(argv):
     names = list(KNOWN) + sorted(n for n in cfg if n not in KNOWN) if which == "all" else [which]
     if verb == "what-changed":
         return what_changed(names, as_json, mark, include_suppressed, sys.stdout, sys.stderr)
-    paused = [n for n in names if n in cfg and not switches[cfg[n]["kind"]]]
-    names = [n for n in names if n not in paused]
-    return poll(cfg, names, paused, as_json, mark)
+    return poll(cfg, names, switches, as_json, mark)
 
 
 if __name__ == "__main__":

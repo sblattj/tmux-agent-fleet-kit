@@ -103,6 +103,8 @@ def load(cfg):
     except (OSError, ValueError) as e:
         raise ListError("%s: %s" % (p["accepted"], e))
     good = isinstance(d, dict) and all(isinstance(d.get(k), dict) for k in ("sources", "conversations", "declined"))
+    pending = d.get("previewDrops", []) if good else []
+    good = good and isinstance(pending, list) and all(isinstance(n, str) and I._NAME.fullmatch(n) for n in pending)
     if not (good and all(isinstance(v, dict) and all(isinstance(c, dict) for c in v.values())
                          for v in d["conversations"].values())
             and all(isinstance(v, list) for v in d["declined"].values())):
@@ -160,10 +162,31 @@ def handed(doc, name, src):
         os.unlink(p)
 
 
+def finish_preview_drops(cfg, doc):
+    """Retry durable cleanup before reading previews or changing approval. Call under locked()."""
+    pending = doc.get("previewDrops", [])
+    failed = {}
+    for name in pending:
+        try:
+            I.purge_backlog(cfg, doc, name, lets_through, is_read)
+        except (OSError, ValueError) as e:
+            failed[name] = str(e)
+    if len(failed) != len(pending):
+        if failed:
+            doc["previewDrops"] = sorted(failed)
+        else:
+            del doc["previewDrops"]
+        A._write_private(paths()["accepted"], doc)
+    return failed
+
+
 def _change(cfg, rows, by, how, call_id=None, answer=None):
     """Apply [{"op": "+"|"-", "source", "id" (None = the whole source), "label"}] and log who decided, one log row per
     source. Call it under locked()."""
     doc = _ensure(cfg)
+    pending = finish_preview_drops(cfg, doc)
+    if any(r["op"] == "+" and r["source"] in pending for r in rows):
+        raise ValueError("preview cleanup still pending for %s" % ", ".join(sorted(pending)))
     at, done = _now(), {}
     for r in rows:
         name, i = r["source"], r["id"]
@@ -194,7 +217,7 @@ def _change(cfg, rows, by, how, call_id=None, answer=None):
             no += [c["id"] for c in suggested(name) if c["id"] != NEW and c["id"] not in acc and c["id"] not in no]
     dropped = {r["source"] for r in rows if r["op"] == "-"}
     if dropped:
-        I.purge_backlog(cfg, doc, dropped, lets_through)
+        doc["previewDrops"] = sorted(dropped.union(doc.get("previewDrops", [])))
     doc.update(at=at, by=by)
     A._write_private(paths()["accepted"], doc)
     for name, log in done.items():
@@ -202,6 +225,8 @@ def _change(cfg, rows, by, how, call_id=None, answer=None):
         if call_id:
             row.update(callId=call_id, answer=answer)
         _log(row)
+    for name, why in finish_preview_drops(cfg, doc).items():
+        print("INBOX-ERR %s preview cleanup pending: %s" % (name, why), file=sys.stderr)
     return doc
 
 
@@ -573,7 +598,7 @@ def main(argv):
     a = ap.parse_args(argv)
     try:
         cfg, switches = I.load_config(I.config_path())
-        enabled = [n for n, src in cfg.items() if switches[src["kind"]]]
+        enabled = [n for n, src in cfg.items() if I.switch_status(src, switches)[0]]
         if a.cmd in ("accept", "drop"):
             doc = curate(cfg, "+" if a.cmd == "accept" else "-", a.source, a.ids, getattr(a, "all", False))
             print("\n".join(render_accepted(cfg, doc)))
