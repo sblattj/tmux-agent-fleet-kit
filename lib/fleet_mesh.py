@@ -5795,6 +5795,8 @@ def decision_cli(args):
             return 0
         if verb in ("mark", "check") and len(args) >= 3:
             answer_fence()
+            if verb == "mark" and not os.environ.get("FLEET_DECISION_EXTRA"):  # set by the page and the TUI
+                check_no_quiz()
             did, answer = args[1:3]
             parser = argparse.ArgumentParser(prog="fleet mesh decision " + verb)
             if verb == "mark":

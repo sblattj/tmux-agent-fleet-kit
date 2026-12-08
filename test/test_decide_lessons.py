@@ -289,7 +289,14 @@ class TestDecideLessons(Base):
         self.roster["DECISIONS"] = {"name": "DECISIONS", "cli": "claude", "role": "decide"}
         self.write_roster()
         self.assertIn("A quiz is up", self.mcp_answer("Q10", FLEET_ROLE=""))  # the role comes from the roster
-        self.assertIn("You said: b", self.type("b", screen))
+        for argv in ([sys.executable, str(Path(ROOT, "lib", "fleet_mesh.py")), "decision", "mark", "Q10", "b"],
+                     [sys.executable, str(Path(ROOT, "lib", "fleet_mesh.py")), "decision", "mark", "Q10", "b",
+                      "answered-elsewhere"]):
+            result = self.sh(argv, env=self.as_env())
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+            self.assertIn("A quiz is up", result.stderr)
+        screen = self.type("b", screen)
+        self.assertIn("You said: b", screen)
         self.assertEqual((self.status(10), self.status(11)), ("open", "open"))
         self.answer_calls(10, role=None)  # the human's own shell goes on
         self.type("skip", screen)
@@ -308,7 +315,54 @@ class TestDecideLessons(Base):
             self.assertEqual(self.desk_status(number), "answered")
         self.assertEqual(self.status(10), "answered")
         self.assertEqual(self.desk("answer", "Q11", "b", "lane-a").returncode, 4)  # the control
+        self.assertEqual(self.desk("elsewhere", "Q11", "b").returncode, 4)
         self.assertEqual((self.status(11), self.desk_status(11)), ("open", "open"))
+        self.fleet("decisions", "lessons", "pause")
+        result = self.desk("elsewhere", "Q11", "b")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.status(11), self.desk_status(11)), ("answered-elsewhere", "answered-elsewhere"))
+
+    def test_receipt_from_before_a_quiz_stays_dead_after_it(self):
+        calls = self.draw()
+        screen = self.quiz()
+        self.assertIn("Q10", calls)
+        self.assertIn("Q10", self.type("skip", screen))  # the same calls are on screen again
+        self.type("10b", calls, code=4)
+        self.assertEqual(self.status(10), "open")
+        calls = self.draw()
+        self.draw()
+        self.type("10b", calls)  # the control: without a quiz between them, a redraw leaves the receipt good
+        self.assertEqual(self.status(10), "answered")
+
+    def test_the_same_input_twice_does_not_grade_itself(self):
+        screen = self.quiz()
+        rate = self.type("wrong", screen)
+        self.assertIn("You said: wrong", rate)
+        self.assertIn("You said: wrong", self.type("wrong", screen, code=4))
+        self.assertEqual(len(self.history()), 1)
+        self.type("right", self.draw())
+        self.assertEqual(self.history()[-1]["review"]["grade"], "pass")
+
+    def python(self, script):
+        result = self.sh([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1])\n"
+                          "import fleet_decide_lessons as lessons\n" + script, str(Path(ROOT, "lib"))], env=self.as_env())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout
+
+    def test_card_replaced_after_the_receipt_check_records_nothing(self):
+        self.quiz()
+        self.assertIn("handled or changed elsewhere", self.python(
+            "lessons.finish('quiz-old', 'skip', lambda event: ['recorded'])"))
+        self.assertEqual(len(self.history()), 1)
+
+    def test_slower_command_does_not_write_over_off(self):
+        self.quiz()
+        self.assertEqual(self.python(
+            "state = lessons.read_state()\n"
+            "lessons.switch(False)\n"
+            "try: lessons.save(state)\n"
+            "except lessons.Busy: print('busy')"), "Lessons are off.\nbusy\n")
+        self.assertEqual(self.fleet("decisions", "lessons", "status"), "Lessons are off.\n")
 
     def mcp_answer(self, cid, **env):
         script = ("import sys; sys.path.insert(0, sys.argv[1]); import fleet_mesh as m\n"
@@ -730,12 +784,45 @@ class TestDecideLessons(Base):
             self.fleet("decisions", "lessons", "off")
         self.assertEqual(self.fleet("decisions", "lessons", "status"), "Lessons are off.\n")
 
+    def test_redraw_during_a_busy_state_opens_the_answer_commands(self):
+        self.quiz()
+        with Path(str(self.lessons) + ".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.answer_calls(10, code=4)  # the control: a busy lock alone takes no quiz down
+            self.assertNotIn("Quiz:", self.draw())
+            self.answer_calls(10)
+        self.assertEqual(self.route(), [])  # busy is no fault
+
+    def test_quiz_that_cannot_be_drawn_does_not_stay_up(self):
+        self.quiz()
+        queue = Path(self.state, "decisions-queue.json")
+        queue.rename(queue.with_suffix(".moved"))
+        queue.symlink_to(queue.with_suffix(".moved"))
+        self.answer_calls(10, code=4)
+        self.fleet("decisions", "queue", "--receipt", code=None)  # no view receipt goes through a link
+        self.answer_calls(10)
+
+    def test_stuck_ledger_reader_does_not_hold_up_the_calls(self):
+        self.quiz()
+        with (self.learn / "ledger.jsonl").open("a") as ledger:
+            fcntl.flock(ledger, fcntl.LOCK_EX)
+            redraw = self.start("decisions", "queue", "--receipt")
+            try:
+                out, err = redraw.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                redraw.kill()
+                redraw.communicate()
+                self.fail("the redraw waits for the ledger")
+        self.assertEqual(redraw.returncode, 0, err)
+        self.assertNotIn("Quiz:", out)
+        self.assertIn("View receipt:", out)
+
     def test_odd_typed_text_is_saved_and_shown_safely(self):
         screen = self.quiz()
         result = self.type("red \x1b[2J \udcff text", screen)
         self.assertIn("You said: red", result)
         self.assertNotIn("\x1b", result)
-        self.type("right", screen)
+        self.type("right", self.draw())
         self.assertEqual(self.history()[-1]["action"], "answer")
 
 

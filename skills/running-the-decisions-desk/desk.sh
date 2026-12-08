@@ -172,6 +172,7 @@ case $cmd in
           '{id:$id,at:$at,asker:$asker,verbatim:$a,relayedTo:$rt} + $x' | mesh append-log
         ;;
   elsewhere) mesh may-answer || exit $?
+        mesh no-quiz || exit $?
         id=$(need_gid "$1") a=$2; mesh check-store "$id" || exit $?; not_overtaken "$id"; not_tabled "$id"
         if mesh get "$id" >/dev/null 2>&1; then
           FLEET_DECISION_DESK_SCRIPT=$here/desk.sh mesh mark "$id" "$a" answered-elsewhere >/dev/null || exit $?

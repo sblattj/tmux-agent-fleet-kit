@@ -618,12 +618,13 @@ def commit_answer(words, receipt, offer, width):
     with card_on_screen(receipt) as state:
         card = state["card"]
         if card and card.get("step") != "rate":
-            card.update(step="rate", answer=words)
+            # A new receipt, so the same input sent twice can't also grade the answer.
+            card.update(step="rate", answer=words, receipt="quiz-" + uuid.uuid4().hex)
             save(state)
     if not card:
         return nowhere()
     say(quiz_lines(card, offer, width, 0))
-    print("Card receipt: " + receipt)
+    print("Card receipt: " + card["receipt"])
     return 0
 
 
