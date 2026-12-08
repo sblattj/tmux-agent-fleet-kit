@@ -1,7 +1,7 @@
 """Revocable GitHub PR grants and their action receipts."""
 import argparse
 from contextlib import closing, contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from html import unescape
 import json
@@ -30,9 +30,10 @@ class Refused(ValueError):
 
 
 class HostError(ValueError):
-    def __init__(self, message, rejected=False):
+    def __init__(self, message, status=0, rejected=False):
         super().__init__(message)
-        self.rejected = rejected
+        self.status = status
+        self.rejected = rejected or (400 <= status < 500 and status != 408)
 
 
 def now():
@@ -75,8 +76,12 @@ def decision(key, cid):
         set(row) == {"id", "at", "asker", "verbatim", "relayedTo"}
         and any(r.get("by") == mesh.desk_name() and r.get("verbatim") == expanded
                 and not r.get("warning") and r.get("human") is not False for r in rows[:-1]))
-    via_pick = (not row.get("by") and row.get("via") == "ui"
-                and row.get("frontend") in ("web", "cli", "tui") and row.get("kind") in ("pick", "own"))
+    via_ui_pick = (row.get("via") == "ui" and row.get("frontend") in ("web", "cli", "tui")
+                   and row.get("kind") in ("pick", "own"))
+    via_queue_pick = (row.get("via") == "quiet-queue" and row.get("frontend") == "cli"
+                      and row.get("kind") == "pick" and type(row.get("answeredRev")) is int
+                      and row["answeredRev"] == call.get("answeredRev") == call.get("rev", 1))
+    via_pick = not row.get("by") and (via_ui_pick or via_queue_pick)
     if (not (via_desk or via_pick) or row.get("human") is False or row.get("warning") or not answered
             or expanded != call.get("answer") or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
         raise Refused("missing an explicit current grant answer from DECIDE")
@@ -105,14 +110,18 @@ def connect():
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = state / "pr-grants.sqlite3"
     # The database includes the operator's words. Set the mode on creation, before SQLite opens it.
-    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    try:
+        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+    except FileExistsError:
+        if path.stat().st_size == 0:
+            raise Refused("PR grant receipt database is empty")
     db = sqlite3.connect(path, timeout=5)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys = ON")
     db.executescript(SCHEMA)
     with write(db):
         columns = {row["name"] for row in db.execute("PRAGMA table_info(actions)")}
-        for name in ("request_key", "body_hash", "event", "marker", "classic_protection"):
+        for name in ("request_key", "intent_hash", "body_hash", "event", "marker", "classic_protection", "base"):
             if name not in columns:
                 db.execute(f"ALTER TABLE actions ADD COLUMN {name} TEXT")
         db.execute("CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key)")
@@ -170,17 +179,29 @@ class Closed(Refused):
 class GitHub:
     hostname = "github.com"
 
-    def gh(self, cmd, data=None):
+    def gh(self, cmd, data=None, *, cwd=None, checks=False):
+        env = dict(os.environ, GH_DEBUG="", GH_PROMPT_DISABLED="1")
         try:
             result = subprocess.run(["gh", *cmd], input=json.dumps(data) if data is not None else "",
-                                    capture_output=True, text=True, timeout=20)
+                                    capture_output=True, text=True, timeout=20, env=env, cwd=cwd)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise HostError(f"GitHub request could not be confirmed ({type(exc).__name__})") from exc
         if result.returncode:
-            detail = result.stderr.rstrip("\n") or "GitHub provided no error detail"
-            match = re.search(r"\(HTTP ([1-5][0-9]{2})\)\s*$", detail)
-            code = int(match[1]) if match else 0
-            raise HostError(detail, rejected=400 <= code < 500 and code != 408)
+            stderr = result.stderr.rstrip("\n")
+            if checks and re.fullmatch(r"no required checks reported(?: on the ['\"].*['\"] branch)?", stderr):
+                return "[]"
+            try:
+                payload = json.loads(result.stdout)
+            except ValueError:
+                payload = None
+            if checks and isinstance(payload, list):
+                return result.stdout
+            statuses = re.findall(r"\(HTTP ([1-5][0-9]{2})\)(?:\s|$)", stderr)
+            parts = [stderr] if stderr else []
+            if isinstance(payload, dict) and payload.get("errors"):
+                parts.append(json.dumps(payload["errors"], ensure_ascii=False, indent=2))
+            raise HostError("\n".join(parts) or "GitHub provided no error detail",
+                            status=int(statuses[-1]) if statuses else 0)
         return result.stdout
 
     def api(self, endpoint, method="GET", data=None, pages=False):
@@ -228,6 +249,7 @@ class GitHub:
         branch = quote(base, safe="")
         active_rules = self.api(f"repos/{repo}/rules/branches/{branch}?per_page=100", pages=True)
         branch_ids = {r["ruleset_id"] for r in active_rules}
+        queued = any(r.get("type") == "merge_queue" for r in active_rules)
         repository = self.api(f"repos/{repo}")
         fork = repository.get("fork")
         root = repository.get("source") or {}
@@ -265,25 +287,77 @@ class GitHub:
             raise HostError("GitHub did not confirm branch protection")
         classic_bypass = False
         if protected and classic is not False:
-            protection = self.api(f"{endpoint}/protection")
-            admins = (protection.get("enforce_admins") or {}).get("enabled")
-            if type(admins) is not bool:
-                raise HostError("GitHub did not confirm classic branch protection")
-            reviews = protection.get("required_pull_request_reviews") or {}
-            allowances = reviews.get("bypass_pull_request_allowances") or {}
+            try:
+                protection = self.api(f"{endpoint}/protection")
+            except HostError as exc:
+                if exc.status not in (403, 404):
+                    raise
+                classic_bypass = True
+            else:
+                admins = (protection.get("enforce_admins") or {}).get("enabled")
+                if type(admins) is not bool:
+                    raise HostError("GitHub did not confirm classic branch protection")
+                reviews = protection.get("required_pull_request_reviews") or {}
+                allowances = reviews.get("bypass_pull_request_allowances") or {}
+                classic_bypass = not admins or any(allowances.values())
             classic = True
-            classic_bypass = not admins or any(allowances.values())
-        return sorted(branch_ids | push_ids), bool(classic), branch_bypass or classic_bypass, push_bypass
+        return sorted(branch_ids | push_ids), bool(classic), branch_bypass or classic_bypass, push_bypass, queued
+
+    def require_no_queue(self, repo, base):
+        owner, name = repo.split("/")
+        query = """query($owner: String!, $name: String!, $branch: String!) {
+          repository(owner: $owner, name: $name) { mergeQueue(branch: $branch) { id } }
+        }"""
+        # The owner-aware gh wrapper takes its GraphQL owner from args outside a git checkout.
+        try:
+            raw = self.gh(["api", "graphql", "--hostname", self.hostname, "-f", f"owner={owner}",
+                           "-f", f"name={name}", "-f", f"branch={base}", "-f", f"query={query}"], cwd="/")
+            result = json.loads(raw)
+            queue = result["data"]["repository"]["mergeQueue"]
+            if result.get("errors"):
+                raise ValueError("GraphQL errors")
+        except (HostError, ValueError, KeyError, TypeError) as exc:
+            raise Refused(f"GitHub did not confirm the merge queue for {base}: {exc}") from exc
+        if queue is not None:
+            raise Refused(f"GitHub merge queue applies to base branch {base}.")
 
     def require_clean_merge(self, key, head, base):
         repo, number = key.split("#")
-        result = json.loads(self.gh(["pr", "view", number, "--repo", repo, "--json",
+        opts = ["--repo", repo]
+        result = json.loads(self.gh(["pr", "view", number, *opts, "--json",
                                     "headRefOid,baseRefName,mergeStateStatus,reviewDecision,isDraft,state"]))
-        if (result.get("headRefOid") != head or result.get("baseRefName") != base
-                or result.get("state") != "OPEN" or result.get("isDraft") is not False
-                or result.get("mergeStateStatus") != "CLEAN"
-                or result.get("reviewDecision") not in ("APPROVED", "")):
-            raise Refused("GitHub did not report a clean merge at the exact PR head")
+        if (result.get("headRefOid") != head or result.get("baseRefName") != base or result.get("state") != "OPEN"):
+            raise Refused("GitHub did not confirm merge eligibility at the exact PR head")
+        if result.get("isDraft") is not False:
+            raise Refused("GitHub reports a draft PR")
+        review = result.get("reviewDecision")
+        if review not in ("APPROVED", ""):
+            raise Refused(f"GitHub review decision prevents merge: {review or 'unknown'}")
+        state = result.get("mergeStateStatus")
+        if state == "CLEAN":
+            return
+        if state in ("BLOCKED", "UNSTABLE"):
+            checks = json.loads(self.gh(["pr", "checks", number, *opts, "--required", "--json", "name,state"],
+                                        checks=True))
+            if not isinstance(checks, list):
+                raise Refused("GitHub did not confirm required PR checks")
+            failing = [f"{check['name']} ({check['state']})" for check in checks
+                       if check["state"] not in ("SUCCESS", "NEUTRAL", "SKIPPED")]
+            if failing:
+                raise Refused("GitHub required checks prevent merge: " + ", ".join(failing))
+            if state == "UNSTABLE":
+                return
+        raise Refused(f"GitHub merge status at the exact PR head: {state or 'unknown'}")
+
+    def merge_receipt(self, key, receipt):
+        repo, number = key.split("#")
+        pr = self.api(f"repos/{repo}/pulls/{number}")
+        if (pr.get("id") != receipt["pr_id"] or pr["head"]["sha"] != receipt["head"]
+                or pr["base"]["ref"] != receipt["base"] or pr["base"]["repo"]["full_name"].lower() != repo):
+            raise Refused("GitHub did not confirm the PR and head of the ambiguous merge")
+        if pr.get("merged") is True and SHA.fullmatch(pr.get("merge_commit_sha") or ""):
+            return pr["merge_commit_sha"], False
+        return None, pr.get("state") == "open" and pr.get("merged") is False
 
     def reconcile(self, key, receipt, options):
         repo, number = key.split("#")
@@ -340,23 +414,33 @@ def marked_body(body, marker):
     return (body + "\n\n" if body else "") + f"<!-- fleet-pr-grant:{marker} -->"
 
 
-def request_key(options, pr_id, head):
+def request_intent(options):
     body_hash = sha256(options.body.encode()).hexdigest() if options.body is not None else None
-    action = options.action
-    intent_head = head if action in WRITES_BASE else options.head if action in ("review", "approve") else None
-    intent = (pr_id, action, options.event, options.comment_id, options.method, intent_head, body_hash)
+    intent = (options.action, options.event, options.comment_id, options.method, options.head, body_hash)
     return sha256(json.dumps(intent).encode()).hexdigest(), body_hash
+
+
+def latest_request(db, key, request_id):
+    return db.execute(
+        """SELECT actions.*, grants.pr_id FROM actions JOIN grants ON actions.call = grants.call
+           WHERE actions.pr = ? AND request_key = ? ORDER BY actions.id DESC LIMIT 1""",
+        (key, request_id)).fetchone()
+
+
+def still_sending(row):
+    return row["outcome"] == "started" and datetime.now(timezone.utc) < (
+        datetime.fromisoformat(row["at"]) + timedelta(seconds=30))
 
 
 def receipt_result(row):
     return {field: row[field] for field in ("id", "pr", "action", "head", "host_id", "outcome")}
 
 
-def finish(db, receipt, host_id):
+def finish(db, receipt, host_id, detail=None):
     with write(db):
         at = now()
-        db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ?, detail = NULL WHERE id = ?",
-                   (at, str(host_id), receipt))
+        db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ?, detail = ? WHERE id = ?",
+                   (at, str(host_id) if host_id is not None else None, detail, receipt))
         row = db.execute("SELECT * FROM actions WHERE id = ?", (receipt,)).fetchone()
         if row["action"] == "merge":
             db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
@@ -364,7 +448,50 @@ def finish(db, receipt, host_id):
     return receipt_result(row)
 
 
+def resolve(db, key, options):
+    name, role = os.environ.get("FLEET_NAME"), os.environ.get("FLEET_ROLE", "").lower()
+    if (name and (name != mesh.desk_name() or role != "decide")) or role not in ("", "decide"):
+        raise Refused("resolve is for the operator or DECIDE")
+    with write(db):
+        row = db.execute("SELECT * FROM actions WHERE pr = ? AND id = ?", (key, options.receipt)).fetchone()
+        if row is None or row["outcome"] not in ("started", "unknown") or still_sending(row):
+            raise Refused("receipt does not have an unresolved outcome")
+        outcome = "succeeded" if options.outcome == "posted" else "not-posted"
+        at = now()
+        db.execute("UPDATE actions SET outcome = ?, finished_at = ?, detail = ? WHERE id = ?",
+                   (outcome, at, f"Operator confirmed {options.outcome}", row["id"]))
+        if row["action"] == "merge" and outcome == "succeeded":
+            db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
+                       (at, row["call"]))
+        return receipt_result(db.execute("SELECT * FROM actions WHERE id = ?", (row["id"],)).fetchone())
+
+
 def run(db, key, options, host):
+    intent, body_hash = request_intent(options)
+    previous = latest_request(db, key, options.request_id)
+    retry_head = None
+    if previous is not None:
+        if previous["intent_hash"] != intent:
+            raise Refused("request ID was already used for different action inputs")
+        if previous["outcome"] == "succeeded":
+            return receipt_result(previous)
+        if previous["outcome"] in ("started", "unknown"):
+            if options.action == "merge":
+                host_id, retry = host.merge_receipt(key, previous)
+                if host_id:
+                    return finish(db, previous["id"], host_id)
+                if not retry or still_sending(previous):
+                    raise Refused(f"action {previous['id']} {previous['outcome']}: merge could not be confirmed")
+                retry_head = previous["head"]
+            else:
+                try:
+                    host_id = host.reconcile(key, previous, options)
+                except (HostError, AttributeError, KeyError, TypeError) as exc:
+                    raise Refused(f"action {previous['id']} {previous['outcome']}: {exc}") from exc
+                if host_id is None:
+                    raise Refused(f"action {previous['id']} {previous['outcome']}: no matching GitHub confirmation")
+                return finish(db, previous["id"], host_id)
+
     original = active(db, key)
     action = options.action
     since = timestamp(original["answered_at"])
@@ -375,12 +502,16 @@ def run(db, key, options, host):
         rulesets = None
         classic = None
         if action in WRITES_BASE:
-            if options.head and options.head != head:
-                raise Refused("PR head differs from the head supplied by the caller")
-            rulesets, classic, branch_bypass, push_bypass = host.base_policy(key.split("#")[0], base)
-            if push_bypass or (action == "push-base" and branch_bypass):
+            if (options.head and options.head != head) or (retry_head and retry_head != head):
+                raise Refused("PR head differs from the head supplied by the caller or prior merge")
+            repo = key.split("#")[0]
+            rulesets, classic, branch_bypass, push_bypass, queued = host.base_policy(repo, base)
+            if action == "push-base" and (branch_bypass or push_bypass):
                 raise Refused("cannot verify this base write without bypass")
-            if branch_bypass:
+            if action == "merge" and (branch_bypass or push_bypass):
+                if queued:
+                    raise Refused(f"GitHub merge queue applies to base branch {base}.")
+                host.require_no_queue(repo, base)
                 host.require_clean_merge(key, head, base)
             after_head, after_base, after_id = host.open_pr(key, since)
             if after_id != pr_id:
@@ -393,35 +524,27 @@ def run(db, key, options, host):
                        (now(), original["call"]))
         raise
 
-    request, body_hash = request_key(options, pr_id, head)
     marker = uuid4().hex if action not in WRITES_BASE else None
     event = "APPROVE" if action == "approve" else options.event
     # Reserve the attempt before sending. The final grant check and reservation share the stop lock.
     with write(db):
         if active(db, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
-        previous = db.execute(
-            "SELECT * FROM actions WHERE pr = ? AND request_key = ? AND outcome IN ('started', 'unknown', 'succeeded')",
-            (key, request)).fetchone()
-        if previous is None:
-            if options.head and options.head != head:
-                raise Refused("PR head differs from the head supplied by the caller")
-            receipt = db.execute(
-                """INSERT INTO actions (pr, call, action, head, rulesets, classic_protection, at, outcome,
-                                        request_key, body_hash, event, marker)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?)""",
-                (key, original["call"], action, head, json.dumps(rulesets), json.dumps(classic),
-                 now(), request, body_hash, event, marker)).lastrowid
-    if previous is not None:
-        if previous["outcome"] == "succeeded":
-            return receipt_result(previous)
-        try:
-            host_id = host.reconcile(key, previous, options)
-        except (HostError, AttributeError, KeyError, TypeError) as exc:
-            raise Refused(f"action {previous['id']} {previous['outcome']}: {exc}") from exc
-        if host_id is None:
-            raise Refused(f"action {previous['id']} {previous['outcome']}: no matching GitHub confirmation")
-        return finish(db, previous["id"], host_id)
+        current = latest_request(db, key, options.request_id)
+        if (current and current["id"]) != (previous and previous["id"]):
+            raise Refused("request already reserved by another invocation")
+        if current and current["outcome"] == "succeeded":
+            return receipt_result(current)
+        if current and current["outcome"] in ("started", "unknown") and retry_head is None:
+            raise Refused(f"action {current['id']} {current['outcome']}: request could not be confirmed")
+        if options.head and options.head != head:
+            raise Refused("PR head differs from the head supplied by the caller")
+        receipt = db.execute(
+            """INSERT INTO actions (pr, call, action, head, base, rulesets, classic_protection, at, outcome,
+                                    request_key, intent_hash, body_hash, event, marker)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', ?, ?, ?, ?, ?)""",
+            (key, original["call"], action, head, base, json.dumps(rulesets), json.dumps(classic),
+             now(), options.request_id, intent, body_hash, event, marker)).lastrowid
 
     try:
         host_id = host.submit(key, action, head, base, options, marker)
@@ -438,11 +561,15 @@ def run(db, key, options, host):
 def parser():
     parser = argparse.ArgumentParser(prog="fleet pr-grant", description=__doc__)
     cmds = parser.add_subparsers(dest="cmd", required=True)
-    for verb in ("grant", "stop", "status", "log", "run"):
+    for verb in ("grant", "stop", "status", "log", "run", "resolve"):
         cmds.add_parser(verb).add_argument("pr", type=key_for)
     cmds.choices["grant"].add_argument("--call", required=True)
+    resolver = cmds.choices["resolve"]
+    resolver.add_argument("receipt", type=int)
+    resolver.add_argument("--outcome", choices=("posted", "not-posted"), required=True)
     runner = cmds.choices["run"]
     runner.add_argument("action", choices=ACTIONS)
+    runner.add_argument("--request-id", required=True)
     runner.add_argument("--body-file", type=Path)
     runner.add_argument("--head")
     runner.add_argument("--comment-id", type=int)
@@ -451,8 +578,74 @@ def parser():
     return parser
 
 
+# Recognize only contexts that prevent GitHub mention expansion. Leave raw HTML and
+# uncertain Markdown structure visible to the mention check.
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+HTML_START = re.compile(r"^ {0,3}(?:<!--|<\?|<![A-Z]|</?[a-zA-Z][\w-]*(?:\s|/?>|$))")
+INLINE_TOKEN = re.compile(r"""<!--.*?(?:-->|$)|<(?:[^<>"']|"[^"]*"|'[^']*')*>|(?<![\\`])`+""", re.DOTALL)
+CODE_DELIMITER = re.compile(r"`+")
+PACKAGE_URL = re.compile(r"https://(?:www\.)?npmjs\.com/package/@[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+")
+MENTION = re.compile(r"(?<![a-zA-Z0-9])@+[a-zA-Z0-9_-]")
+
+
+def inline_text(paragraph):
+    visible = []
+    cursor = 0
+    for token in INLINE_TOKEN.finditer(paragraph):
+        if token.start() < cursor:
+            continue
+        if not token[0].startswith("`"):
+            continue
+        closing = next((hit for hit in CODE_DELIMITER.finditer(paragraph, token.end())
+                        if hit[0] == token[0]), None)
+        if closing:
+            visible.append(paragraph[cursor:token.start()])
+            cursor = closing.end()
+    visible.append(paragraph[cursor:])
+    return " ".join(visible)
+
+
+def contains_mention(body):
+    lines = body.splitlines()
+    visible = []
+    paragraph = []
+    html = False
+    comment = False
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        fence = FENCE.fullmatch(line)
+        if fence and not html and not (fence[1][0] == "`" and "`" in fence[2]):
+            visible.append(inline_text("\n".join(paragraph)))
+            paragraph.clear()
+            marker = fence[1][0]
+            close = re.compile(rf" {{0,3}}{marker}{{{len(fence[1])},}}[ \t]*")
+            index += 1
+            while index < len(lines) and not close.fullmatch(lines[index]):
+                index += 1
+        elif HTML_START.match(line) or html or comment:
+            visible.append(inline_text("\n".join(paragraph)))
+            paragraph.clear()
+            visible.append(line)
+            html = bool(line.strip())
+            if "-->" in line:
+                comment = False
+            elif "<!--" in line:
+                comment = True
+        elif line.strip():
+            paragraph.append(line)
+        else:
+            visible.append(inline_text("\n".join(paragraph)))
+            paragraph.clear()
+        index += 1
+    visible.append(inline_text("\n".join(paragraph)))
+    return bool(MENTION.search(PACKAGE_URL.sub(" ", unescape("\n".join(visible)))))
+
+
 def validate_run(args):
     action = args.action
+    if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args.request_id):
+        raise Refused("--request-id must contain 1–128 ASCII letters, digits or ._:-")
     if (action == "review") != (args.event is not None):
         raise Refused("--event is required for review and applies to review")
     if (action == "reply") != (args.comment_id is not None) or (args.comment_id is not None and args.comment_id < 1):
@@ -468,11 +661,7 @@ def validate_run(args):
         raise Refused("--body-file applies to comments, replies and reviews")
     if action in ("comment", "reply", "review") and not (args.body or "").strip():
         raise Refused("this action requires a nonempty --body-file")
-    # Mentions can notify a reviewer without a review-request API call.
-    source = args.body or ""
-    # Strip matched Markdown backtick spans. Incomplete delimiters never suppress a mention.
-    source = re.sub(r"(?<![\\`])(`+)(?!`)[^\n]*?(?<!`)\1(?!`)", " ", source)
-    if re.search(r"(?<![a-zA-Z0-9@])@[a-zA-Z0-9_-]", unescape(source)):
+    if args.body and contains_mention(args.body):
         raise Refused("PR grant actions do not send mention notifications")
 
 
@@ -490,6 +679,8 @@ def main(argv=None):
                 result = stop(db, key)
             elif args.cmd == "run":
                 result = run(db, key, args, host)
+            elif args.cmd == "resolve":
+                result = resolve(db, key, args)
             elif args.cmd == "status":
                 row = db.execute("SELECT * FROM grants WHERE pr = ? ORDER BY rowid DESC LIMIT 1", (key,)).fetchone()
                 result = dict(row) if row else None
