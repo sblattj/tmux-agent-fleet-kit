@@ -2118,13 +2118,14 @@ park_sides() { # name [--keep-sides]
 
 cmd_park() {
   local original_argv=("$@")
-  local name= compact=1 keep= force=0 night=false v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
+  local name= compact=1 keep= force=0 night=false lose=0 v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
   while [ $# -gt 0 ]; do
     case $1 in
       --no-compact) compact=0; shift ;;
       --night) night=true; force=1; shift ;;  # issue #269: fleet night parks an idle pr-loop lane and stamps nightParked
       --keep-sides) keep=--keep-sides; shift ;;
       --force) force=1; shift ;;
+      --lose-session) lose=1; shift ;;  # issue #479: from fleet desks off, for a desk whose OpenCode session id is unknown
       -*) die "unknown flag $1" ;;
       *) name=$1; shift ;;
     esac
@@ -2185,10 +2186,20 @@ cmd_park() {
   # goes on without an id only when that server proves there is none (exit 119), or when the lane's pane is gone. While the
   # id is unknown it waits a limited time, under this lane's own lock only, then refuses. An explicit --force parks
   # without the id; --night (nobody asked to lose it) does not. A probe is read-only and disposable: one look, then it is
-  # parked either way, or a silent one would stay up after every cleanup
+  # parked either way, or a silent one would stay up after every cleanup. So is a desk that a person turned off
+  # (--lose-session, which counts only while the desk is off); fleet night doesn't pass it, so its desk stays up
   if [ "$cli" = opencode ] && [ "$(roster_get "$name" transport)" != acp ] && [ -z "$(roster_get "$name" session_id)" ]; then
-    local said sidrc why sidwait=$OPENCODE_SID_WAIT sidend probe=0
-    if [ "$(roster_get "$name" role)" = probe ]; then probe=1 sidwait=0; fi
+    local said sidrc why sidwait=$OPENCODE_SID_WAIT sidend once=0
+    local next="fleet reopen $name needs --fresh"
+    local way="fleet park $name --force parks it anyway: the session id is then lost and $next"
+    case $name:$(roster_get "$name" role) in
+      *:probe) once=1 ;;
+      ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox)
+        way="fleet desks off $name turns it off anyway: the session id is then lost and its next start is a new session"
+        next="that id is lost and its next start is a new session"
+        if [ "$lose" = 1 ] && desk_is_off "$name"; then once=1; fi ;;
+    esac
+    [ "$once" = 0 ] || sidwait=0
     sidend=$(( $(date +%s) + sidwait ))
     while :; do
       case $(lane_pane_state "$name" "$pane") in
@@ -2205,9 +2216,9 @@ cmd_park() {
     case $sidrc in 0|119) ;; *)
       why=$(printf '%s\n' "$said" | tail -1); why=${why#WARN }; why=${why#FAIL }; why=${why%; fleet tick looks again}
       [ "$sidrc" = 4 ] || why="${why:-no answer} (looked for ${sidwait}s); try again later"
-      [ "$probe" = 1 ] || { [ "$force" = 1 ] && [ "$night" = false ]; } \
-        || die "the opencode session of $name is unknown, not parked: $why (fleet park $name --force parks it anyway: the session id is then lost and fleet reopen $name needs --fresh)"
-      said="WARN the opencode session of $name is unknown: ${why%; try again later}; parking it without its session id, so fleet reopen $name needs --fresh" ;;
+      [ "$once" = 1 ] || { [ "$force" = 1 ] && [ "$night" = false ]; } \
+        || die "the opencode session of $name is unknown, not parked: $why ($way)"
+      said="WARN the opencode session of $name is unknown: ${why%; try again later}; parking it without its session id, so $next" ;;
     esac
     case $said in OK*) printf '%s\n' "$said" ;; ?*) printf '%s\n' "$said" >&2 ;; esac
   fi

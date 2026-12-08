@@ -42,6 +42,10 @@ COMPACT_WAIT = 120  # seconds `off` waits for a desk's /compact before it parks 
 # a Claude session id that changed under the lane, #359)
 # names the no-compact park; other refusals (no CLI binary, a pr-loop lane) do not, and are never retried
 COMPACT_REFUSAL = "--no-compact parks without"
+# cmd_park, for an OpenCode desk whose session id is unknown (issue #479)
+SESSION_REFUSAL = "the opencode session of %s is unknown, not parked: "
+# fleet desks up --resume, for a desk with nothing to resume
+NEW_SESSION = "%s has no session to resume; it starts a new one"
 
 
 def compact_wait():
@@ -201,8 +205,9 @@ def _desk(a):
     return d
 
 
-def off(desk, why=None, yes=False, compact=True, by=None):
-    """Record desk off, then park it. Returns (rc, lines)."""
+def off(desk, why=None, yes=False, compact=True, by=None, lose=False):
+    """Record desk off, then park it. Returns (rc, lines). lose: a person asked for it, so an OpenCode desk whose session
+    id is unknown is parked without it; otherwise it stays up (issue #479)."""
     d = _desk(desk)
     by = by or os.environ.get("FLEET_NAME") or "human"
     why_not = unreadable()
@@ -227,18 +232,19 @@ def off(desk, why=None, yes=False, compact=True, by=None):
                      "messages to %s queue in its inbox until fleet desks on %s" % (d, d, d, d))
     row = _roster().get(d)
     if isinstance(row, dict) and row.get("status") not in ("parked", "archived"):
+        more = ["--lose-session"] if lose else []
         if compact:  # bound the compact, so a busy or slow desk falls back below instead of hitting RUN_TIMEOUT
-            rc, out = _fleet(["park", d], {"FLEET_COMPACT_WAIT": str(compact_wait())})
+            rc, out = _fleet(["park", d] + more, {"FLEET_COMPACT_WAIT": str(compact_wait())})
             if rc != 0 and COMPACT_REFUSAL in out:  # issue #279: busy input box, or no compact record in time
                 lines += [ln for ln in out.splitlines() if ln.strip() and not ln.startswith("FAIL ")]
                 lines.append("WARN %s was not idle for /compact (%s); parking it without the compact" % (
                     d, _compact_why(out)))
-                rc, out = _fleet(["park", d, "--no-compact"])
+                rc, out = _fleet(["park", d, "--no-compact"] + more)
         else:
-            rc, out = _fleet(["park", d, "--no-compact"])
+            rc, out = _fleet(["park", d, "--no-compact"] + more)
         if rc != 0:
             return 1, ["FAIL %s not turned off: fleet park %s failed (rc=%d): %s" % (d, d, rc, out)] + put_back(d, None)
-        lines += [ln for ln in out.splitlines() if ln.strip()]
+        lines += [ln for ln in out.splitlines() if ln.strip() and ln not in lines]
     elif not isinstance(row, dict):
         lines.append("%s was never launched; it stays down" % d)
     text = "%s off%s" % (d, (": " + why) if why else "")
@@ -260,7 +266,7 @@ def on(desk, noproof=False, by=None):
         return 0, ["OK %s is not off: nothing to do" % d]
     prior = cur.pop(d)
     write(cur)  # first: fleet reopen refuses a desk that is off
-    lines = []
+    lines, how = [], "resumed its session"
     row = _roster().get(d)
     if isinstance(row, dict):
         args = ["reopen", d] + (["--no-proof"] if noproof else [])
@@ -268,6 +274,8 @@ def on(desk, noproof=False, by=None):
         if rc != 0 and "only parked, done or stopped lanes reopen" not in out:
             return 1, ["FAIL %s still off: fleet reopen %s failed (rc=%d): %s" % (d, d, rc, out)] + put_back(d, prior)
         lines += [ln for ln in out.splitlines() if ln.strip()]
+        if NEW_SESSION % d in out:
+            how = "a new session"
     else:
         lines.append("%s was never launched: fleet desks up --only %s starts it" % (d, d))
     n = _unread(d)
@@ -281,7 +289,7 @@ def on(desk, noproof=False, by=None):
             lines.append("WARN could not point %s at its inbox: %s" % (d, ex))
     at = now_iso()
     _log({"kind": "desks-off", "at": at, "by": by, "desk": d, "on": True, "why": None, "text": "%s on" % d})
-    lines.append("OK %s on (resumed its session); %d queued message(s) in its inbox" % (d, n))
+    lines.append("OK %s on (%s); %d queued message(s) in its inbox" % (d, how, n))
     return 0, lines
 
 
@@ -344,7 +352,7 @@ def main(argv):
         return 2
     try:
         if cmd == "off":
-            rc, lines = off(desk, why=why, yes=yes, compact=compact, by=by)
+            rc, lines = off(desk, why=why, yes=yes, compact=compact, by=by, lose=True)
         elif cmd == "on":
             rc, lines = on(desk, noproof=noproof, by=by)
         else:

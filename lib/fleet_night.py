@@ -219,7 +219,9 @@ def cmd_on(flag_desks=None, dry=False, compact=True):
             lines.append("%s off" % d)
         else:
             rc = 1
-            lines += out
+            unknown = fleet_desks_off.SESSION_REFUSAL % d  # issue #479: night never loses a session by itself
+            why = [ln.split(unknown, 1)[1] for ln in "\n".join(out).splitlines() if unknown in ln]
+            lines += ["WARN %s stays up, its OpenCode session id is unknown: %s" % (d, why[0])] if why else out
     for n in lanes:
         r, out = _fleet(["park", n, "--night"] + ([] if compact else ["--no-compact"]))
         if r == 0:
