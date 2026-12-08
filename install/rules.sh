@@ -83,22 +83,45 @@ agy_render() {
   fc_commit "$FC_TMP" "$AGY_RULE" "fleet rules (agy global rule)"
 }
 
+legacy_updater_parent() {
+  local shell script args
+  if [ -r "/proc/$PPID/cmdline" ]; then
+    # Read argv as bytes for paths the caller's locale cannot represent.
+    {
+      IFS= read -r -d '' shell && IFS= read -r -d '' script
+    } < "/proc/$PPID/cmdline" || return 1
+  else
+    # BSD ps formats argv rather than exposing it as a NUL-delimited array.
+    args=$(LC_ALL=en_US.UTF-8 ps -ww -p "$PPID" -o args= 2>/dev/null) || return 1
+    shell=${args%% *}
+    script=${args#* }
+  fi
+  case $shell in bash|*/bash) ;; *) return 1 ;; esac
+  case $script in
+    "$FC_REPO/bin/fleet-update") return 0 ;;
+    bin/fleet-update|./bin/fleet-update) [ "$(pwd -P)" = "$FC_REPO" ] ;;
+    *) return 1 ;;
+  esac
+}
+
+refresh_migration() {
+  local migration=$FC_REPO/lib/fleet_update_migration.py version
+  [ -f "$migration" ] && [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" != 1 ] || return 0
+  version=v$(tr -d ' \n' < "$FC_REPO/VERSION")
+  if [ "$FC_DRY" = 0 ] && legacy_updater_parent; then
+    python3 -B "$migration" --from legacy --to "$version" --install-root "$FC_REPO" \
+      || fc_die "migration failed; fix the error and rerun fleet update from the installed release"
+  else
+    python3 -B "$migration" --from "$version" --to "$version" --install-root "$FC_REPO" --check \
+      || fc_warn "could not check for pending migration; run fleet update"
+  fi
+}
+
 case $cmd in
   path) printf '%s\n' "$FC_FLEET_MD" ;;
   scope) printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
-    # Updaters released before the migration handoff still call this after moving
-    # the install. Match that parent, so a manual rules refresh never migrates.
-    migration=$FC_REPO/lib/fleet_update_migration.py
-    if [ -f "$migration" ] && [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" != 1 ]; then
-      parent_command=$(ps -ww -p "$PPID" -o args= 2>/dev/null || true)
-      case $parent_command in
-        "bash $FC_REPO/bin/fleet-update"|*/"bash $FC_REPO/bin/fleet-update")
-          if ! python3 -B "$migration" --from legacy --to "v$(tr -d ' \n' < "$FC_REPO/VERSION")" --install-root "$FC_REPO"; then
-            fc_die "migration failed; fix the error and rerun fleet update from the installed release"
-          fi ;;
-      esac
-    fi
+    refresh_migration
     if [ -z "$NEW_SCOPE" ] && [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
       fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"; exit 0
     fi

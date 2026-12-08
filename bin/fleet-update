@@ -9,20 +9,22 @@
 #   copied tree (no .git): the current version is ROOT/VERSION; the latest is tag_name of the GitHub
 #     releases/latest API. Newer: download the tag's tarball next to ROOT, check its VERSION, then swap it in
 #     with two renames; the old tree stays beside it as ROOT.prev-vOLD (rolled back if the swap fails).
-#   Both: the destination release can run a migration before installer refreshes. A failure exits nonzero;
-#     rerun fleet update to resume. Then the bin symlinks in $FLEET_PREFIX/bin (default ~/.local/bin)
+#   Both: the updater checks the staged migration before replacing the installed kit, then applies it before
+#     refreshing installers. A failure exits nonzero. Rerun fleet update after fixing the cause.
+#     Then the bin symlinks in $FLEET_PREFIX/bin (default ~/.local/bin)
 #     that already point into ROOT are refreshed, and `tafk` is added next to a `fleet` link that points here, the rules layer is re-rendered,
 #     and the Claude Code plugin is checked (issue #284): when the fleet-kit marketplace in
 #     ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json is a directory that no longer exists (the checkout was moved or
 #     deleted), it is re-pointed here (install/claude.sh --plugin-only: `claude plugin marketplace add ROOT`); when it
 #     is another checkout that still exists, a WARN names the one command that moves it. No fleet-kit entry: no claude
 #     call. Prints "updated: vOLD -> vNEW".
-#   Already current (latest <= current, never a downgrade): "already at vX.Y.Z", exit 0, resumes a pending migration and checks
-#     the Claude plugin marketplace.
+#   Already current: resume any installed migration and refresh its links and rules, then check the
+#     Claude plugin marketplace. Prints "already at vX.Y.Z" on success. An installed migration can
+#     also recover locally if the latest release cannot be checked.
 #   --check: report versions and any pending migration in the installed release; writes nothing.
 #   --dry-run: fetch or download the destination into scratch storage to preview its migration.
 #     Leaves the installed tree, Git refs, links and settings unchanged.
-# env: FLEET_UPDATE_TIMEOUT (20 s per network call)  FLEET_UPDATE_REPO (sblattj/tmux-agent-fleet-kit)
+# env: FLEET_UPDATE_TIMEOUT (20 s per Git network call or read-only migration hook)  FLEET_UPDATE_REPO (sblattj/tmux-agent-fleet-kit)
 #      FLEET_UPDATE_API (https://api.github.com/repos/$FLEET_UPDATE_REPO)
 #      FLEET_UPDATE_TARBALLS (https://github.com/$FLEET_UPDATE_REPO/archive/refs/tags)  FLEET_PREFIX (~/.local)
 # ---
@@ -131,32 +133,73 @@ print(s.get("path","") if s.get("source")=="directory" else (json.dumps(s) if s 
 run_migration() {
   local tree=$1 from=$2 to=$3
   shift 3
-  local hook=$tree/lib/fleet_update_migration.py
+  local hook=$tree/lib/fleet_update_migration.py status=0
   [ -f "$hook" ] || return 0
-  if ! python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@"; then
-    local operation
-    case ${1:-} in
-      --check) operation=check ;;
-      --dry-run) operation=preview ;;
-      *) echo "fleet update: migration failed ($from -> $to); fix the error and rerun fleet update" >&2; exit 1 ;;
-    esac
-    refuse "migration $operation failed ($from -> $to)"
+  case ${1:-} in
+    --check|--dry-run)
+      bounded python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" || status=$?
+      [ "$status" = 0 ] && return 0
+      local operation=check
+      [ "$1" = --check ] || operation=preview
+      refuse "migration $operation failed ($from -> $to, exit $status)"
+      ;;
+    *)
+      python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" &
+      MIGRATION_PID=$!
+      trap 'stop_migration 129' HUP
+      trap 'stop_migration 130' INT
+      trap 'stop_migration 143' TERM
+      wait "$MIGRATION_PID" || status=$?
+      trap - HUP INT TERM
+      if [ "$status" != 0 ]; then
+        echo "fleet update: migration failed ($from -> $to); fix the error and rerun fleet update" >&2
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+stop_migration() {
+  kill -TERM "$MIGRATION_PID" 2>/dev/null || true
+  wait "$MIGRATION_PID" 2>/dev/null || true
+  exit "$1"
+}
+
+recover_migration() {
+  local cur=$1 dry=$2
+  [ -f "$ROOT/lib/fleet_update_migration.py" ] || return 0
+  if [ "$dry" = 1 ]; then
+    run_migration "$ROOT" "$cur" "$cur" --dry-run
+  else
+    run_migration "$ROOT" "$cur" "$cur"
   fi
+  relink "$dry"
+  refresh_rules "$dry"
 }
 
 update_current() {
   local check=$1 dry=$2 cur=$3 latest=$4
   if [ "$check" = 1 ]; then
+    echo "already at $cur (latest release $latest)"
     run_migration "$ROOT" "$cur" "$cur" --check
   else
-    if [ "$dry" = 1 ]; then
-      run_migration "$ROOT" "$cur" "$cur" --dry-run
-    else
-      run_migration "$ROOT" "$cur" "$cur"
-    fi
+    recover_migration "$cur" "$dry"
     refresh_plugin "$dry"  # a stale marketplace is fixed even when the kit is current (#284)
+    echo "already at $cur (latest release $latest)"
   fi
-  echo "already at $cur (latest release $latest)"
+}
+
+update_offline() {
+  local check=$1 dry=$2 cur=$3 error=$4
+  [ -f "$ROOT/lib/fleet_update_migration.py" ] || refuse "$error"
+  if [ "$check" = 1 ] || [ "$dry" = 1 ]; then
+    printf 'fleet update: %s\n' "$error" >&2
+    run_migration "$ROOT" "$cur" "$cur" --check
+    exit 1
+  fi
+  recover_migration "$cur" 0
+  refresh_plugin 0
+  printf 'fleet update: %s; local migration recovery finished\n' "$error" >&2
 }
 
 new_stage() {
@@ -177,16 +220,49 @@ check_ancestor() {
     || refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
 }
 
-preview_git() {
-  local latest=$1 sha=$2 head=$3 label=$4 origin out
-  origin=$(git -C "$ROOT" remote get-url origin)
+# Resolve includes against the installed Git directory, then copy the effective
+# repository and worktree settings into scratch. Keep the clone's repository
+# layout and do not run the installed checkout's ref hooks against scratch refs.
+copy_fetch_config() {
+  git -C "$STAGE/repo" config --remove-section remote.origin 2>/dev/null || true
+  git -C "$ROOT" config --null --show-scope --includes --list |
+    perl -0ne '
+      sub quote {
+        my ($value) = @_;
+        $value =~ s/([\\"])/\\$1/g;
+        $value =~ s/\n/\\n/g;
+        $value =~ s/\t/\\t/g;
+        $value =~ s/\x08/\\b/g;
+        return qq{"$value"};
+      }
+      chomp;
+      my $scope = $_;
+      $_ = <>;
+      defined $_ or die "invalid git config output";
+      next unless $scope eq "local" || $scope eq "worktree";
+      chomp;
+      my ($key, $value) = split /\n/, $_, 2;
+      next if $key =~ /^(?:include(?:if)?\.|extensions\.|core\.(?:bare|worktree|hookspath|repositoryformatversion|logallrefupdates)$)/;
+      my ($section, $sub, $name) = $key =~ /^([^.]+)(?:\.(.*))?\.([^.]+)$/;
+      defined $name or die "invalid git config key";
+      print "[", $section, defined($sub) ? " " . quote($sub) : "", "]\n", $name;
+      print " = ", quote($value) if defined $value;
+      print "\n";
+    ' >> "$STAGE/repo/config"
+}
+
+stage_git() {
+  local latest=$1 sha=$2 head=$3 label=$4 out
   new_stage "${TMPDIR:-/tmp}"
-  bounded git clone -q --bare --shared -- "$ROOT" "$STAGE/repo" \
+  # Fetch can refresh the mtime of an existing object. Use independent storage,
+  # including when the installed checkout itself has an alternate object store.
+  bounded git clone -q --bare --no-hardlinks --dissociate -- "$ROOT" "$STAGE/repo" \
     || refuse "can't prepare a scratch checkout for $latest"
-  # Resolve a relative origin from ROOT, as the real fetch would.
-  if ! out=$(bounded git -C "$ROOT" --git-dir="$STAGE/repo" fetch -q --no-tags \
-      "$origin" "+refs/tags/$latest:refs/tags/$latest" 2>&1); then
-    refuse "preview fetch of $latest from origin failed: $out"
+  copy_fetch_config || refuse "can't copy checkout Git settings into scratch"
+  # Resolve relative paths and run transport helpers from ROOT, as a real fetch would.
+  if ! out=$(bounded git -C "$ROOT" --git-dir="$STAGE/repo" -c core.hooksPath=/dev/null \
+      fetch -q --no-tags origin "refs/tags/$latest:refs/tags/$latest" 2>&1); then
+    refuse "scratch fetch of $latest from origin failed: $out"
   fi
   check_tag "$STAGE/repo" "$latest" "$sha"
   check_ancestor "$STAGE/repo" "$head" "$latest" "$label"
@@ -206,9 +282,11 @@ update_git() {
   cur=$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' 2>/dev/null || true)
   [ -n "$cur" ] || { [ -f "$ROOT/VERSION" ] && cur=v$(tr -d ' \n' < "$ROOT/VERSION"); }
   [ -n "$cur" ] || refuse "can't read the current version of $ROOT (no vX.Y.Z tag reachable from HEAD, no VERSION file)"
-  git -C "$ROOT" remote get-url origin >/dev/null 2>&1 || refuse "$ROOT has no origin remote to update from"
   if ! out=$(bounded git -C "$ROOT" ls-remote --tags --refs origin 'v*' 2>&1); then
-    refuse "can't reach origin ($(git -C "$ROOT" remote get-url origin)): offline? $(printf '%s' "$out" | tail -1)"
+    local origin
+    origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)
+    update_offline "$check" "$dry" "$cur" "can't reach origin ${origin:+($origin)}: offline? $(printf '%s' "$out" | tail -1)"
+    return 0
   fi
   latest=$(printf '%s\n' "$out" | awk '{sub("refs/tags/","",$2); print $2}' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
     | awk -F'[v.]' '{printf "%d %d %d %s\n",$2,$3,$4,$0}' | sort -n -k1,1 -k2,2 -k3,3 | tail -1 | awk '{print $4}')
@@ -219,8 +297,8 @@ update_git() {
     return 0
   fi
   if [ "$check" = 1 ]; then
-    run_migration "$ROOT" "$cur" "$cur" --check
     echo "update available: $cur -> $latest (git checkout $ROOT)"
+    run_migration "$ROOT" "$cur" "$cur" --check
     return 0
   fi
   out=$(GIT_OPTIONAL_LOCKS=0 git -C "$ROOT" status --porcelain) || refuse "can't check whether $ROOT is clean"
@@ -228,8 +306,8 @@ update_git() {
     || refuse "$ROOT has uncommitted or untracked changes (git status --porcelain); commit or move them, then rerun"
   branch=$(git -C "$ROOT" symbolic-ref -q --short HEAD || true)
   head=$(git -C "$ROOT" rev-parse HEAD)
+  stage_git "$latest" "$sha" "$head" "${branch:-HEAD}"
   if [ "$dry" = 1 ]; then
-    preview_git "$latest" "$sha" "$head" "${branch:-HEAD}"
     echo "would fetch: tag $latest from origin ($sha)"
     echo "would fast-forward: ${branch:-detached HEAD} $(git -C "$ROOT" rev-parse --short "$head") -> $latest"
     run_migration "$STAGE/tree" "$cur" "$latest" --dry-run
@@ -239,11 +317,9 @@ update_git() {
     echo "dry run: $cur -> $latest, nothing changed"
     return 0
   fi
-  if [ "$(git -C "$ROOT" rev-parse --verify "refs/tags/$latest" 2>/dev/null || true)" = "$sha" ]; then
-    check_ancestor "$ROOT" "$head" "$latest" "${branch:-HEAD}"
-  fi
-  if ! out=$(bounded git -C "$ROOT" fetch -q --no-tags origin "refs/tags/$latest:refs/tags/$latest" 2>&1); then
-    refuse "fetch of $latest from origin failed: offline? $(printf '%s' "$out" | tail -1)"
+  run_migration "$STAGE/tree" "$cur" "$latest" --dry-run
+  if ! out=$(bounded git -C "$ROOT" fetch -q --no-tags "$STAGE/repo" "refs/tags/$latest:refs/tags/$latest" 2>&1); then
+    refuse "can't import staged tag $latest: $out"
   fi
   check_tag "$ROOT" "$latest" "$sha"
   check_ancestor "$ROOT" "$head" "$latest" "${branch:-HEAD}"
@@ -266,7 +342,8 @@ update_tree() {
   semver_tag "$cur" || refuse "$ROOT/VERSION holds '$cur', not X.Y.Z"
   api=${FLEET_UPDATE_API:-https://api.github.com/repos/$REPO}
   if ! json=$(curl -fsSL --max-time "$T" -H 'Accept: application/vnd.github+json' "$api/releases/latest" 2>&1); then
-    refuse "can't read the latest release from $api: offline? $(printf '%s' "$json" | tail -1)"
+    update_offline "$check" "$dry" "$cur" "can't read the latest release from $api: offline? $(printf '%s' "$json" | tail -1)"
+    return 0
   fi
   latest=$(printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)
   semver_tag "$latest" || refuse "the latest release answer from $api has no vX.Y.Z tag_name"
@@ -275,8 +352,8 @@ update_tree() {
     return 0
   fi
   if [ "$check" = 1 ]; then
-    run_migration "$ROOT" "$cur" "$cur" --check
     echo "update available: $cur -> $latest (copied tree $ROOT)"
+    run_migration "$ROOT" "$cur" "$cur" --check
     return 0
   fi
   parent=$(dirname "$ROOT")
@@ -305,6 +382,7 @@ update_tree() {
     echo "dry run: $cur -> $latest, nothing changed"
     return 0
   fi
+  run_migration "$dir" "$cur" "$latest" --dry-run
   mv "$ROOT" "$prev" || refuse "can't move $ROOT aside"
   if ! mv "$dir" "$ROOT"; then mv "$prev" "$ROOT"; refuse "can't move the new tree into $ROOT (rolled back)"; fi
   run_migration "$ROOT" "$cur" "$latest"

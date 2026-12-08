@@ -2,6 +2,7 @@
 # Exercise the destination hook through shipped fleet entry points using local tags and release tarballs.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
+bridge=${FLEET_TEST_BRIDGE:-$ROOT}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-update-migration.XXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
 trap 'rm -rf "${tmp:?}"' EXIT
@@ -13,12 +14,12 @@ isolated() {
 }
 g() { isolated git -C "$tmp/src" "$@"; }
 assert() {
-  local label=$1
+  local label=$1 detail
   shift
-  if "$@"; then
+  if detail=$("$@" 2>&1); then
     printf 'PASS %s\n' "$label"
   else
-    printf 'FAIL %s\n%s\n' "$label" "${out:-}" >&2
+    printf 'FAIL %s\n%s\n%s\n' "$label" "${out:-}" "$detail" >&2
     exit 1
   fi
 }
@@ -30,8 +31,8 @@ isolated git init -q --bare -b fixture "$tmp/origin.git"
 # Use full, shipped 0.x trees as the starting points. The bridge and 1.0 tags exist only in this fixture.
 isolated git clone -q --shared --no-tags --no-checkout "$ROOT" "$tmp/src"
 g checkout -q -B fixture "$(git -C "$ROOT" rev-parse 'v0.73.1^{commit}')"
-cp "$ROOT/bin/fleet-update" "$tmp/src/bin/fleet-update"
-cp "$ROOT/install/rules.sh" "$tmp/src/install/rules.sh"
+cp "$bridge/bin/fleet-update" "$tmp/src/bin/fleet-update"
+cp "$bridge/install/rules.sh" "$tmp/src/install/rules.sh"
 printf '0.99.0\n' > "$tmp/src/VERSION"
 g add VERSION bin/fleet-update install/rules.sh
 g commit -qm bridge
@@ -40,6 +41,7 @@ g tag -a v0.99.0 -m bridge
 cat > "$tmp/src/lib/fleet_update_migration.py" <<'PY'
 import argparse
 import os
+import time
 from pathlib import Path
 from update_fixture import DESTINATION
 
@@ -61,6 +63,8 @@ settings = Path(os.environ["FLEET_CONFIG_DIR"])
 state = Path(os.environ["FLEET_STATE"])
 stamp = state / "migrated"
 if args.check:
+    if (settings / "reject-check").exists():
+        raise SystemExit(19)
     assert loaded == install and args.source == args.to
     if not stamp.exists():
         print("migration pending: run fleet update")
@@ -68,10 +72,15 @@ if args.check:
 mode = "preview" if args.dry_run else "apply"
 where = "installed" if loaded == install else "staged"
 print(f"{mode} {args.source} -> {args.to} ({where})")
-if (settings / "reject").exists():
+if (settings / ("reject-preview" if args.dry_run else "reject")).exists():
     print("fixture rejected migration")
     raise SystemExit(19)
+if args.dry_run and (settings / "delay-preview").exists():
+    time.sleep(30)
 if not args.dry_run:
+    if (settings / "pause").exists():
+        (state / "child-pid").write_text(str(os.getpid()) + "\n")
+        time.sleep(30)
     assert loaded == install
     if not stamp.exists():
         # The updater must invoke migration before refreshing installed rules.
@@ -92,12 +101,15 @@ for tag in v0.10.0 v0.11.0 v0.72.0 v0.73.1; do
 done
 g push -q "$tmp/origin.git" v0.99.0 "v0.99.0^{}:refs/heads/fixture"
 
-fleet_case() {
-  env -i PATH="$PATH" HOME="$case_dir/home" TMPDIR="$case_dir/tmp" GIT_CONFIG_NOSYSTEM=1 \
+case_env() {
+  env -i PATH="${case_path:-$PATH}" HOME="$case_dir/home" TMPDIR="$case_dir/tmp" GIT_CONFIG_NOSYSTEM=1 \
     FLEET_PREFIX="$case_dir/prefix" FLEET_STATE="$case_dir/state" FLEET_CONFIG_DIR="$case_dir/config" \
     FLEET_UPDATE_API="file://$case_dir/api" FLEET_UPDATE_TARBALLS="file://$tmp/tarballs" \
-    "$case_dir/prefix/bin/fleet" "$@"
+    FLEET_UPDATE_TIMEOUT="${case_timeout:-20}" LC_ALL=C \
+    FLEET_TEST_ORIGIN="$tmp/origin.git" FLEET_TEST_MOVED="${moved_tag:-}" \
+    FLEET_TEST_REAL_GIT="$(command -v git)" "$@"
 }
+fleet_case() { case_env "$case_dir/prefix/bin/fleet" "$@"; }
 point_release() {
   printf '{"tag_name":"%s"}\n' "$1" > "$case_dir/api/releases/latest"
 }
@@ -108,14 +120,17 @@ available_major() {
 setup_case() {
   local tag=$1 kind=$2 name=$3
   case_dir="$tmp/$name"
-  kit="$case_dir/kit with spaces"
+  kit="$case_dir/kit with spaces café"
+  case_path=
+  case_timeout=
   mkdir -p "$case_dir"/{api/releases,config,home,prefix/bin,state,tmp}
   if [ "$kind" = git ]; then
-    isolated git clone -q "$tmp/origin.git" "$kit"
+    # Keep origin's ref-race fixture from refreshing a hardlinked object's mtime in the checkout.
+    isolated git clone -q --no-hardlinks "$tmp/origin.git" "$kit"
     isolated git -C "$kit" checkout -q --detach "refs/tags/$tag^{commit}"
     isolated git -C "$kit" remote set-url origin ../../origin.git
   else
-    git -C "$ROOT" archive --prefix="kit with spaces/" "$tag" | tar -xf - -C "$case_dir"
+    git -C "$ROOT" archive --prefix="${kit##*/}/" "$tag" | tar -xf - -C "$case_dir"
   fi
   ln -s "$kit/bin/fleet" "$case_dir/prefix/bin/fleet"
   printf 'STALE\n' > "$case_dir/config/AGENTS.fleet.md"
@@ -143,6 +158,7 @@ update() {
   out=$(fleet_case update "$@" 2>&1) || rc=$?
 }
 
+matrix() {
 for tag in v0.72.0 v0.73.1; do
   for kind in git tree; do
     label="$tag $kind bridge"
@@ -165,12 +181,20 @@ for tag in v0.72.0 v0.73.1; do
     assert "$label preview exits zero" test "$rc" = 0
     assert "$label preview leaves install, refs, metadata, links and scratch unchanged" test "$(snapshot)" = "$before"
 
-    touch "$case_dir/config/reject"
+    touch "$case_dir/config/reject-preview"
     before=$(snapshot)
     update --dry-run
     assert "$label rejected preview exits nonzero and identifies failure" test "$rc" = 1
     assert "$label rejected preview names migration failure" has "$out" 'migration preview failed'
     assert "$label rejected preview leaves install and scratch unchanged" test "$(snapshot)" = "$before"
+
+    update
+    assert "$label real update refuses failed preflight" test "$rc" = 1
+    assert "$label real update identifies preflight failure" has "$out" 'migration preview failed'
+    assert "$label failed preflight preserves original install byte for byte" test "$(snapshot)" = "$before"
+    rm "$case_dir/config/reject-preview"
+    touch "$case_dir/config/reject"
+    rm "$case_dir/prefix/bin/tafk"
 
     update
     assert "$label rejected apply exits nonzero" test "$rc" = 1
@@ -187,6 +211,8 @@ for tag in v0.72.0 v0.73.1; do
     update
     assert "$label retry uses installed destination and same-version recovery" has "$out" 'apply v1.0.0 -> v1.0.0 (installed)'
     assert "$label retry finishes migration" test "$rc:$(cat "$case_dir/state/migrated")" = 0:v1.0.0
+    assert "$label retry restores the tafk link" test -L "$case_dir/prefix/bin/tafk"
+    assert "$label retry refreshes rules" grep -q '^These rules extend' "$case_dir/config/AGENTS.fleet.md"
     before=$(snapshot)
     update
     assert "$label completed rerun leaves state unchanged" test "$rc" = 0 -a "$(snapshot)" = "$before"
@@ -256,3 +282,255 @@ for kind in git tree; do
   update
   assert "$label recovered through installed updater" test "$rc:$(cat "$case_dir/state/migrated")" = 0:v1.0.0
 done
+}
+
+bridge_case() {
+  local kind=$1
+  if isolated git --git-dir="$tmp/origin.git" show-ref --verify --quiet refs/tags/v1.0.0; then
+    g push -q "$tmp/origin.git" :refs/tags/v1.0.0
+  fi
+  setup_case v0.73.1 "$kind" "$2"
+  update
+  assert "$2 reached bridge" has "$out" 'updated: v0.73.1 -> v0.99.0'
+  printf 'STALE\n' > "$case_dir/config/AGENTS.fleet.md"
+  available_major
+}
+
+git_settings() {
+  bridge_case git git-settings
+  git -C "$kit" remote set-url origin "fixture.invalid:$tmp/origin.git"
+  git -C "$kit" config "includeIf.gitdir:$kit/.git.path" ../../ssh-config
+  cat > "$case_dir/ssh-config" <<CONFIG
+[core]
+  sshCommand = "$case_dir/ssh"
+[ssh]
+  variant = simple
+CONFIG
+  cat > "$case_dir/ssh" <<'SSH'
+#!/usr/bin/env bash
+[ "$1" = fixture.invalid ] || exit 1
+exec bash -c "$2"
+SSH
+  mkdir "$case_dir/path"
+  printf '#!/usr/bin/env bash\nexit 91\n' > "$case_dir/path/ssh"
+  chmod +x "$case_dir/ssh" "$case_dir/path/ssh"
+  case_path="$case_dir/path:$PATH"
+  before=$(snapshot)
+  update --dry-run
+  assert 'preview uses checkout SSH config from a conditional include' test "$rc" = 0
+  assert 'checkout SSH preview prints the staged migration' has "$out" '(staged)'
+  assert 'checkout SSH preview preserves the checkout byte for byte' test "$(snapshot)" = "$before"
+  update
+  assert 'apply uses the same checkout SSH config' has "$out" 'updated: v0.99.0 -> v1.0.0'
+}
+
+tag_clash() {
+  bridge_case git tag-clash
+  git -C "$kit" tag v1.0.0 HEAD
+  before=$(snapshot)
+  for mode in --dry-run apply; do
+    if [ "$mode" = apply ]; then update; else update "$mode"; fi
+    assert "clashing local tag refuses $mode" test "$rc" = 1
+    assert "clashing local tag skips migration in $mode" lacks "$out" '(staged)'
+    assert "clashing local tag leaves $mode byte for byte unchanged" test "$(snapshot)" = "$before"
+  done
+}
+
+tag_movement() {
+  bridge_case git tag-movement
+  g tag -a v1.0.0-moved -m moved 'v1.0.0^{}'
+  g push -q "$tmp/origin.git" v1.0.0-moved
+  moved_tag=$(g rev-parse refs/tags/v1.0.0-moved)
+  mkdir "$case_dir/path"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+set -e
+"$FLEET_TEST_REAL_GIT" "$@"
+if [ "${3:-}" = ls-remote ]; then
+  "$FLEET_TEST_REAL_GIT" --git-dir="$FLEET_TEST_ORIGIN" update-ref refs/tags/v1.0.0 "$FLEET_TEST_MOVED"
+fi
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  before=$(snapshot)
+  update --dry-run
+  g push -q --force "$tmp/origin.git" v1.0.0
+  moved_tag=
+  assert 'moving the advertised tag refuses the preview' test "$rc" = 1
+  assert 'moving the advertised tag identifies the SHA mismatch' has "$out" 'tag v1.0.0 moved'
+  assert 'moving the advertised tag skips migration' lacks "$out" '(staged)'
+  assert 'moving the advertised tag leaves the checkout unchanged' diff -u <(printf '%s\n' "$before") <(snapshot)
+}
+
+legacy_parent() {
+  setup_case v0.10.0 tree legacy-parent
+  available_major
+  update
+  assert 'legacy-parent fixture starts with pending migration' test ! -e "$case_dir/state/migrated"
+  out=$(fleet_case rules refresh 2>&1)
+  assert 'manual rules refresh reports pending migration' has "$out" 'migration pending: run fleet update'
+  assert 'manual rules refresh does not migrate' test ! -e "$case_dir/state/migrated"
+  mkdir "$case_dir/lookalike"
+  printf 'bash "$1" refresh\ntrue\n' > "$case_dir/lookalike/fleet-update"
+  out=$(case_env bash "$case_dir/lookalike/fleet-update" "$kit/install/rules.sh" 2>&1)
+  assert 'lookalike updater only reports pending migration' has "$out" 'migration pending'
+  assert 'lookalike updater does not migrate' test ! -e "$case_dir/state/migrated"
+  printf 'STALE\n' > "$case_dir/config/AGENTS.fleet.md"
+  printf 'bash install/rules.sh refresh\ntrue\n' > "$kit/bin/fleet-update"
+  out=$(cd "$kit" && case_env bash bin/fleet-update 2>&1)
+  assert 'relative updater invokes legacy migration' has "$out" 'apply legacy -> v1.0.0'
+  assert 'relative updater completes migration' test -f "$case_dir/state/migrated"
+}
+
+missing_ps() {
+  setup_case v0.73.1 tree missing-ps
+  available_major
+  mkdir "$case_dir/path"
+  printf '#!/usr/bin/env bash\nexit 127\n' > "$case_dir/path/ps"
+  chmod +x "$case_dir/path/ps"
+  case_path="$case_dir/path:$PATH"
+  update
+  assert 'updater completes with ps unavailable' test "$rc" = 0
+  if [ -r /proc/$$/cmdline ]; then
+    assert 'procfs detects the legacy updater without ps' test -f "$case_dir/state/migrated"
+  else
+    assert 'unavailable parent detection reports pending migration' has "$out" 'migration pending'
+    assert 'unknown parent does not run migration' test ! -e "$case_dir/state/migrated"
+  fi
+}
+
+missing_python() {
+  bridge_case git missing-python
+  mkdir "$case_dir/path"
+  local program
+  for program in bash perl git dirname readlink awk grep sort tail head tr mktemp mkdir rm tar; do
+    ln -s "$(command -v "$program")" "$case_dir/path/$program"
+  done
+  case_path="$case_dir/path"
+  before=$(snapshot)
+  rc=0
+  out=$(case_env bash "$kit/bin/fleet-update" 2>&1) || rc=$?
+  assert 'missing Python fails before Git update' test "$rc" = 1
+  assert 'missing Python identifies the preflight failure' has "$out" 'migration preview failed'
+  assert 'missing Python leaves the checkout byte for byte unchanged' test "$(snapshot)" = "$before"
+}
+
+preview_timeout() {
+  bridge_case tree preview-timeout
+  case_timeout=5
+  touch "$case_dir/config/delay-preview"
+  before=$(snapshot)
+  update --dry-run
+  assert 'slow preview times out' test "$rc" = 1
+  assert 'slow preview reports the timeout' has "$out" 'migration preview failed'
+  assert 'slow preview leaves the install byte for byte unchanged' test "$(snapshot)" = "$before"
+}
+
+retry_housekeeping() {
+  bridge_case git retry-housekeeping
+  rm "$case_dir/prefix/bin/tafk"
+  touch "$case_dir/config/reject"
+  update
+  assert 'rejected installed apply fails before housekeeping' test "$rc" = 1
+  rm "$case_dir/config/reject"
+  update
+  assert 'same-version retry migrates and restores the tafk link' test -e "$case_dir/state/migrated" -a -L "$case_dir/prefix/bin/tafk"
+  assert 'same-version retry refreshes rules' grep -q '^These rules extend' "$case_dir/config/AGENTS.fleet.md"
+}
+
+offline_retry() {
+  local kind
+  for kind in git tree; do
+    setup_case v0.10.0 "$kind" "offline-$kind"
+    available_major
+    update
+    assert "$kind offline-retry fixture reaches 1.0" has "$out" 'updated: v0.10.0 -> v1.0.0'
+    if [ "$kind" = git ]; then
+      git -C "$kit" remote set-url origin "$case_dir/unavailable"
+    else
+      rm "$case_dir/api/releases/latest"
+    fi
+    update --check
+    assert "$kind offline check reports pending migration and failed release check" test "$rc" = 1
+    assert "$kind offline check prints pending migration" has "$out" 'migration pending'
+    update
+    assert "$kind offline retry finishes local migration" test "$rc" = 0 -a -e "$case_dir/state/migrated"
+  done
+}
+
+check_release() {
+  local kind
+  for kind in git tree; do
+    setup_case v0.10.0 "$kind" "check-release-$kind"
+    available_major
+    update
+    assert "$kind check-release fixture reaches 1.0" has "$out" 'updated: v0.10.0 -> v1.0.0'
+    touch "$case_dir/config/reject-check"
+    if [ "$kind" = git ]; then
+      g push -q "$tmp/origin.git" 'v1.0.0^{}:refs/tags/v1.1.0'
+    else
+      point_release v1.1.0
+    fi
+    before=$(snapshot)
+    update --check
+    if [ "$kind" = git ]; then g push -q "$tmp/origin.git" :refs/tags/v1.1.0; fi
+    assert "$kind failed migration check returns nonzero" test "$rc" = 1
+    assert "$kind failed migration check still reports the newer version" has "$out" 'update available: v1.0.0 -> v1.1.0'
+    assert "$kind failed migration check identifies the failure" has "$out" 'migration check failed'
+    assert "$kind failed migration check leaves the install unchanged" test "$(snapshot)" = "$before"
+  done
+}
+
+signal_retry() {
+  bridge_case git signal-retry
+  touch "$case_dir/config/pause"
+  rc=0
+  out=$(case_env python3 - "$kit" "$case_dir/state/child-pid" 2>&1 <<'PY_SIGNAL'
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+kit, pidfile = map(Path, sys.argv[1:])
+with subprocess.Popen(["bash", kit / "bin/fleet-update"], stdout=subprocess.DEVNULL,
+                      stderr=subprocess.DEVNULL) as updater:
+    pid = None
+    try:
+        deadline = time.monotonic() + 15
+        while not pidfile.exists() or not pidfile.stat().st_size:
+            if updater.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("apply migration did not start")
+            time.sleep(0.05)
+        pid = int(pidfile.read_text())
+        updater.terminate()
+        status = updater.wait(timeout=5)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            pid = None
+        assert pid is None, "migration child survived updater TERM"
+        assert status == 143, f"expected updater exit 143, got {status}"
+    finally:
+        if pid is not None:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        if updater.poll() is None:
+            updater.kill()
+PY_SIGNAL
+  ) || rc=$?
+  assert 'TERM to updater stops and reaps the migration child' test "$rc" = 0
+  rm "$case_dir/config/pause"
+  update
+  assert 'retry after TERM finishes migration' test "$rc" = 0 -a -e "$case_dir/state/migrated"
+  assert 'retry after TERM refreshes rules' grep -q '^These rules extend' "$case_dir/config/AGENTS.fleet.md"
+}
+
+if [ "$#" = 0 ]; then
+  set -- matrix git_settings tag_clash tag_movement legacy_parent missing_ps missing_python preview_timeout \
+    retry_housekeeping offline_retry check_release signal_retry
+fi
+for scenario in "$@"; do "$scenario"; done
