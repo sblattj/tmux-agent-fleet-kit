@@ -1031,6 +1031,34 @@ fl._append(sys.argv[1], record)
         self.act(self.next(), "seen")
         self.assertIsNone(self.next(day=1))
 
+    def test_quiz_omits_topic_that_gives_away_most_of_the_answer(self):
+        self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                    "--source", "manual:bin inventory", "--topic", "Copper trays",
+                    "--quote", "Copper trays in bin 4.")
+        self.act(self.next(), "seen")
+        quiz = self.next(day=1)
+        self.assertIn("bin inventory", quiz["prompt"])
+        self.assertEqual(quiz["topic"], "")
+        self.assertNotIn("copper trays", json.dumps(quiz).casefold())
+
+    def test_generic_quiz_shortens_source_ref_and_drops_url_query(self):
+        sources = (
+            ("https://inventory.example.invalid/" + "/old-warehouse-records" * 6 + "/bin-list?hidden=quartz", "bin-list"),
+            ("https://inventory.example.invalid/stock?hidden=quartz", "inventory.example.invalid/stock"),
+            ("/archive/old-warehouse-records" * 6 + "/tray-index", "tray-index"),
+        )
+        for ref, label in sources:
+            with self.subTest(ref=ref):
+                self.setUp()
+                self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                            "--source", "manual:" + ref, "--quote", "Oak lids fit the square crates.")
+                self.act(self.next(), "seen")
+                quiz = self.next(day=1)
+                self.assertIn(label, quiz["prompt"])
+                for field in ("prompt", "topic"):
+                    self.assertNotIn("hidden=quartz", quiz[field])
+                    self.assertNotIn("old-warehouse-records", quiz[field])
+
     def test_row_quiz_prompts_identify_their_source(self):
         for fmt in ("recall", "short"):
             with self.subTest(format=fmt):

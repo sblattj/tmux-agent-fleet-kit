@@ -40,6 +40,7 @@ LEGACY_MISSES = "practice-legacy-misses.json"
 FORMATS = ("short", "choice", "recall", fl.OUTCOME, "source", "explain", "apply")
 ACTIONS = ("seen", "answer", "skip", "bad", "bad-similar")
 KINDS = ("lesson", "quiz")
+QUIZ_CONTEXT_MAX = 64
 Offer = namedtuple("Offer", "rank view card row state key topic_key facts studies lesson_retired has_alternate studied")
 
 
@@ -442,6 +443,25 @@ def _discloses_fact(text, fact):
     return any(words(protected) in normalized for protected in (fact.text, fact.row["quote"]))
 
 
+def _quiz_context(label, fact):
+    """A brief display label that keeps most of the answer for the quiz."""
+    if not isinstance(label, str):
+        return ""
+    label = " ".join(label.split())
+    if re.match(r"^[a-z][a-z0-9+.-]*://", label, re.IGNORECASE):
+        label = re.split(r"[?#]", label, maxsplit=1)[0]
+    if len(label) > QUIZ_CONTEXT_MAX:
+        label = label.rstrip("/").rsplit("/", 1)[-1]
+    if len(label) > QUIZ_CONTEXT_MAX:
+        label = label[:QUIZ_CONTEXT_MAX - 3].rstrip() + "..."
+    context_words = fl._content_words(label)
+    for text in (fact.text, fact.row["quote"]):
+        answer_words = fl._content_words(text)
+        if 2 * len(context_words & answer_words) > len(answer_words):
+            return ""
+    return "" if _discloses_fact(label, fact) else label
+
+
 def _quiz_prompt(card, fact):
     row = fact.row
     fmt = card["format"]
@@ -462,9 +482,9 @@ def _quiz_prompt(card, fact):
         if not re.search(r"\w", question):
             continue
         generic = question == fallback or any(q.rstrip("?") in question for q in fl._ASK_PLAIN.values())
-        subjects = [c for c in contexts if generic and isinstance(c, str) and c.strip()]
-        for subject in subjects + [""]:
-            label = " (%s)" % subject if subject else ""
+        subjects = [_quiz_context(c, fact) for c in contexts] if generic else []
+        labels = [" (%s)" % subject for subject in subjects if subject]
+        for label in labels + [""]:
             for suffix in suffixes:
                 candidate = question + label + suffix
                 if not _discloses_fact(candidate, fact):
@@ -488,8 +508,7 @@ def _offer(card, facts, state, studies, histories, now, order, reduced,
         prompt = _quiz_prompt(card, facts[0])
         if prompt is None:
             return None
-        if _discloses_fact(topic, facts[0]):
-            view["topic"] = ""
+        view["topic"] = _quiz_context(topic, facts[0])
         view.update(format=card["format"], prompt=prompt)
         if card["format"] == "choice":
             view["options"] = card.get("options") or []
