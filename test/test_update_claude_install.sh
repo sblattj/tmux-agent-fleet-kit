@@ -6,12 +6,19 @@
 # without that history (a shallow clone) this tree stands in for them. One PASS/FAIL line per assertion; exit 1 on any FAIL.
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 BASH_BIN=${BASH_BIN:-$(command -v bash)}
 OLD_REF=${OLD_REF:-v0.70.1} MID_REF=${MID_REF:-ae4dd94e}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-upclaude.XXXXXX"); tmp=$(cd "$tmp" && pwd -P)
 SOCK=upclaude-$$
-trap 'env -u TMUX tmux -L "$SOCK" kill-server 2>/dev/null; rm -rf "${tmp:?}"' EXIT
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$SOCK" || rc=1  # #305: a refused kill fails the test, never leaks silently
+  reap_run_procs "$tmp"; rm -rf "${tmp:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
 fails=0
 pass() { printf 'PASS %s\n' "$1"; }
 fail() { printf 'FAIL %s\n' "$1"; fails=$((fails + 1)); }
