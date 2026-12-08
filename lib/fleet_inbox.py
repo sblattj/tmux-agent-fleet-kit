@@ -776,14 +776,9 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             return 2
         now = int(time.time())
         if mark:
-            pending_drops = doc.get("previewDrops", [])
-            drop_errors = S.finish_preview_drops(current, doc)
-            for n in pending_drops:
-                if n in drop_errors:
-                    report_queue_outage(n, drop_errors[n], as_json, out)
-                    failed.add(n)
-                else:
-                    clear_queue_outage(n)
+            for n, error in S.finish_preview_drops(current, doc).items():
+                report_queue_outage(n, "source on hold until preview cleanup finishes: %s" % error, as_json, out)
+                failed.add(n)
             for n, e in expire_backlogs(now):
                 report_error(n, e, as_json, out)
         for n in todo:

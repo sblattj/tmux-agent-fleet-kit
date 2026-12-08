@@ -171,6 +171,8 @@ def finish_preview_drops(cfg, doc):
             I.purge_backlog(cfg, doc, name, lets_through, is_read)
         except (OSError, ValueError) as e:
             failed[name] = str(e)
+        else:
+            I.clear_queue_outage(name)
     if len(failed) != len(pending):
         if failed:
             doc["previewDrops"] = sorted(failed)
