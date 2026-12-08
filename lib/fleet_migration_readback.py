@@ -42,7 +42,7 @@ class ReadBack(core.Unit):
             code, _, _ = self.ctx.run([sys.executable, "-B", self.ctx.install_root / "lib/fleet_migration_readback.py",
                                        row["to"], row["id"], row["text"]], 180)
             if code:
-                raise core.Refusal(f"could not write the saved-work message to {row['to']}; run fleet update again")
+                raise core.Refusal(f"could not write the saved-work message to {row['to']}; run the update again")
 
     def done(self):
         return "messages" in self.record and all(

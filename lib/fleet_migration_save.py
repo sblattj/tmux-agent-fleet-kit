@@ -34,7 +34,7 @@ MAX_BYTES = 4 << 20
 MAX_TEXT = 1000
 MAX_AGE = datetime.timedelta(hours=2)
 MAX_AHEAD = datetime.timedelta(minutes=5)
-AGAIN = "and run fleet update again"
+AGAIN = "and run the update again"
 
 
 # ---------------------------------------------------------------- the old files
@@ -57,7 +57,7 @@ def read_bytes(path):
                 break
             except BlockingIOError as exc:
                 if time.monotonic() > end:
-                    raise core.Refusal(f"{path} is being written; run fleet update again") from exc
+                    raise core.Refusal(f"{path} is being written; run the update again") from exc
                 time.sleep(0.05)
             except OSError:  # a filesystem without flock
                 break
