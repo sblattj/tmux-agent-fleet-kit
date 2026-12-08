@@ -9,7 +9,7 @@ lane_pane_state() { # name [pane] [--no-dead] -> own | other | gone | unknown (u
   printf '%s\n' "${s:-unknown}"
 }
 lanes_alive() { # every roster lane whose pane reads alive, from one tmux call (all of them when the check itself fails)
-  pane_owner alive 2>/dev/null || jq -r 'to_entries[] | select(.value.pane) | .key' "$STATE/roster.json" 2>/dev/null || true
+  pane_owner alive 2>/dev/null || jq -r 'to_entries[] | select((.value|type)=="object" and .value.pane) | .key' "$STATE/roster.json" 2>/dev/null || true
 }
 lane_alive() { # name [pane] [--no-dead] -> 0 when the pane is the lane's, or that can't be told: for reads and refusals
   case $(lane_pane_state "$@") in own|unknown) return 0 ;; *) return 1 ;; esac

@@ -2181,21 +2181,31 @@ cmd_park() {
   # issue #349: a parking signal for the whole park, from before the /compact, so a goal re-arm never types into a lane
   # being stopped. It holds this shell's pid: a park that dies leaves a dead pid, which the re-arm ignores
   mkdir -p "$STATE/parking" && roster_write_owner "$STATE/parking/$name" || true
-  # issue #479: an OpenCode lane whose session appeared after its launch gave up; only its running server can tell
-  # while that server is there but doesn't answer, the id can't be known. Wait a limited time, under this lane's own lock
-  # only, then refuse. An explicit --force parks without the id; --night (nobody asked to lose it) does not
-  if [ "$cli" = opencode ] && [ -z "$(roster_get "$name" session_id)" ]; then
-    local said sidrc sidend=$(( $(date +%s) + OPENCODE_SID_WAIT ))
+  # issue #479: an OpenCode lane whose session appeared after its launch gave up; only its running server can tell. Park
+  # goes on without an id only when that server proves there is none (exit 119), or when the lane's pane is gone. While the
+  # id is unknown it waits a limited time, under this lane's own lock only, then refuses. An explicit --force parks
+  # without the id; --night (nobody asked to lose it) does not
+  if [ "$cli" = opencode ] && [ "$(roster_get "$name" transport)" != acp ] && [ -z "$(roster_get "$name" session_id)" ]; then
+    local said sidrc why sidend=$(( $(date +%s) + OPENCODE_SID_WAIT ))
     while :; do
+      case $(lane_pane_state "$name" "$pane") in
+        own) ;;
+        unknown) die "can't tell whether pane $pane is still $name's, so nothing was closed; not parked, look at it with tmux, then retry" ;;
+        *) sidrc=119 said="WARN $name has no session id and its pane is gone, so fleet reopen $name needs --fresh"; break ;;
+      esac
       sidrc=0; said=$("${FLEET_BIN:-$HERE/fleet}" opencode-sid "$name" 2>&1) || sidrc=$?
-      [ "$sidrc" = 3 ] && [ "$(date +%s)" -lt "$sidend" ] || break
+      if [ "$sidrc" = 0 ] && [ -z "$(roster_get "$name" session_id)" ]; then sidrc=3; fi  # only the row counts
+      case $sidrc in 0|4|119) break ;; esac
+      [ "$(date +%s)" -lt "$sidend" ] || break
       sleep 1
     done
-    if [ "$sidrc" = 3 ]; then
+    case $sidrc in 0|119) ;; *)
+      why=$(printf '%s\n' "$said" | tail -1); why=${why#WARN }; why=${why#FAIL }; why=${why%; fleet tick looks again}
+      [ "$sidrc" = 4 ] || why="${why:-no answer} (looked for ${OPENCODE_SID_WAIT}s); try again later"
       [ "$force" = 1 ] && [ "$night" = false ] \
-        || die "opencode for $name didn't answer for ${OPENCODE_SID_WAIT}s, so its session id is unknown; not parked, try again later (fleet park $name --force parks it anyway: the session id is then lost and fleet reopen $name needs --fresh)"
-      said="WARN opencode for $name didn't answer for ${OPENCODE_SID_WAIT}s; parking it without its session id, so fleet reopen $name needs --fresh"
-    fi
+        || die "the opencode session of $name is unknown, not parked: $why (fleet park $name --force parks it anyway: the session id is then lost and fleet reopen $name needs --fresh)"
+      said="WARN the opencode session of $name is unknown: ${why%; try again later}; parking it without its session id, so fleet reopen $name needs --fresh" ;;
+    esac
     case $said in OK*) printf '%s\n' "$said" ;; ?*) printf '%s\n' "$said" >&2 ;; esac
   fi
   facts=$(pyh facts "$name")

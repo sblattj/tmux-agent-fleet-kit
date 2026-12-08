@@ -23,6 +23,8 @@
 #                        with the quotes around a quoted phrase in its first line gone
 #                        OC_STUB_LONGER=1: the others' prompt is this one with a "2" at the end
 # While $FLEET_STATE/oc-stall exists, every GET whose path holds its text (empty: every GET) waits, like a stalled opencode.
+# While $FLEET_STATE/oc-bad holds "KIND PATH-END", a GET whose path ends in PATH-END gets a bad answer: KIND 500 (an HTTP
+# error), html (200, a web page), or anything else: 200 with KIND itself as the body.
 # While $FLEET_STATE/oc-gets exists, the path of every GET is added to it.
 # OC_STUB_NOMINE=1: a fresh launch never makes its own session. Settings come from the env, overridden per launch by
 # $FLEET_STATE/oc-stub.json ({"OC_STUB_STATUS": "0", ...}) read at start.
@@ -105,6 +107,17 @@ class H(http.server.BaseHTTPRequestHandler):
             except OSError:
                 break
             time.sleep(0.1)
+        try:
+            with open(os.path.join(state, "oc-bad")) as fh:
+                kind, end = fh.read().rsplit(None, 1)
+        except (OSError, ValueError):
+            kind = end = None
+        if end and self.path.endswith(end):
+            if kind == "500":
+                return self.reply(500, {"name": "UnknownError"})
+            b = b"<html></html>" if kind == "html" else kind.encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+            return
         with lock:
             if self.path == "/session":
                 return self.reply(200, list(sessions))

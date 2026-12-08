@@ -57,7 +57,7 @@ lane() { # name cli plain|stubborn -> a live lane whose CLI runs a tool command;
   local pane
   pane=$(tm new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n "$1" "$(lane_cmd "$FLEET_STATE" "$1" "exec python3 $T/cli.py $T/tool.py $3 $T/$1.pid")")
   jq --arg n "$1" --arg c "$2" --arg p "$pane" --arg d "$T/work" \
-    '.[$n] = {name:$n,cli:$c,role:"worker",mode:"prompt",status:"live",pane:$p,session_id:null,port:null,dir:$d,pid:null,at:"2026-01-01T00:00:00Z"}' "$R" > "$R.t" && mv "$R.t" "$R"
+    '.[$n] = {name:$n,cli:$c,role:"worker",mode:"prompt",status:"live",pane:$p,session_id:(if $c=="opencode" then "ses_\($n)" else null end),port:null,dir:$d,pid:null,at:"2026-01-01T00:00:00Z"}' "$R" > "$R.t" && mv "$R.t" "$R"
   tool=$(waitpid "$T/$1.pid") || { echo "FAIL setup: $1's command did not start"; exit 1; }
 }
 

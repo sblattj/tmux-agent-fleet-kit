@@ -108,8 +108,10 @@ out=$(FLEET_OPENCODE_BIN=$T/bin/opencode-silent "$FLEET" launch --cli opencode -
 t "a silent server: the launch fails and says it never answered" has "$rc $out" "opencode for MUTE never answered on port" || printf '    %s\n' "$out"
 t "and that the lane has no session id" has "$out" "MUTE is running with no session id"
 eq "and its row holds no id" "1/" "$rc/$(row MUTE session_id)"
-out=$("$FLEET" park MUTE --no-compact 2>&1); rc=$?
-t "a lane whose server isn't there at all still parks" test $rc -eq 0 || printf '    %s\n' "$out"
+out=$(FLEET_OPENCODE_SID_WAIT=1 "$FLEET" park MUTE --no-compact 2>&1); rc=$?
+eq "nobody listens on the port of a live lane: park refuses too" "1/live" "$rc/$(row MUTE status)"
+out=$(FLEET_OPENCODE_SID_WAIT=1 "$FLEET" park MUTE --no-compact --force 2>&1); rc=$?
+eq "and --force parks it" "0/parked" "$rc/$(row MUTE status)"
 
 # ---- (7) a server that is there but doesn't answer in time: unknown, not "no session"
 stub '{"OC_STUB_DELAY": "6", "OC_STUB_STATUS": "0", "OC_STUB_EARLY": "1"}'
@@ -125,7 +127,7 @@ t "tick says the server didn't answer" grep -q "STALL has no session id yet: its
 t "and doesn't send anyone to --fresh" bash -c '! grep -q "reopen STALL needs --fresh" "$1"' _ "$T/tick.err"
 for flag in "" --night; do
   out=$(FLEET_OPENCODE_SID_WAIT=1 "$FLEET" park STALL --no-compact $flag 2>&1); rc=$?
-  t "park $flag refuses while it can't know the id" has "$rc $out" "1 FAIL opencode for STALL didn't answer for 1s" || printf '    %s\n' "$out"
+  t "park $flag refuses while it can't know the id" bash -c '[ "$1" = 1 ] && printf "%s" "$2" | grep -q "FAIL the opencode session of STALL is unknown, not parked: .* didn.t answer .*(looked for 1s)"' _ "$rc" "$out" || printf '    %s\n' "$out"
   t "and names --force and what it costs" has "$out" "fleet park STALL --force parks it anyway: the session id is then lost and fleet reopen STALL needs --fresh"
   t "and leaves the lane running" bash -c '[ "$1" = live ] && printf "%s\n" "$2" | grep -qxF -- "$3"' _ "$(row STALL status)" "$(tm list-panes -a -F '#{pane_id}')" "$(row STALL pane)"
 done
