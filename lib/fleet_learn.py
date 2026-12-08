@@ -1793,9 +1793,12 @@ def _sync_goals(res, now):
     cur = _read_json("cursors.json", {})
     done = cur.get("goals") or {}
     for name, e in sorted(roster.items()):
-        if not isinstance(e, dict) or e.get("goalState") != "achieved" or done.get(name) == "achieved":
+        if not isinstance(e, dict) or done.get(name) == "achieved":
             continue
-        gfile = _lane_goal_file(name)
+        # A continued lane can have a new session with no current goal.
+        gfile = e.get("completedGoalFile")
+        if not isinstance(gfile, str) or not os.path.isfile(gfile):
+            gfile = _lane_goal_file(name) if e.get("goalState") == "achieved" else None
         if gfile:
             res["added"] += sync_goal(gfile, name, now=now, res=res)
             done[name] = "achieved"

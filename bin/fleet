@@ -736,7 +736,7 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
 # A lane can have several agent sessions. Publish its identity with the roster row
 # under the same lifecycle lock, before any post-launch proofs can fail.
 publish_lane_launch() {
-  local lane=$1 payload=$2 identity= legacy=
+  local lane=$1 payload=$2 identity= legacy= completed_goal=
   case $(roster_get "$lane" status) in
     done|archived) ;;
     *)
@@ -754,14 +754,22 @@ publish_lane_launch() {
         else
           legacy=$(roster_get "$lane" session_id)
         fi
+        # LEARN still needs the achieved goal after the new session clears goalState.
+        completed_goal=$(roster_get "$lane" completedGoalFile)
+        if [ -z "$completed_goal" ] && [ "$(roster_get "$lane" goalState)" = achieved ]; then
+          completed_goal=$(roster_get "$lane" goalFile)
+          completed_goal=${completed_goal:-$previous_goal}
+        fi
       fi
       ;;
   esac
   [ -n "$identity" ] || identity=$(new_uuid)
-  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" '
+  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" \
+    --arg completed "$completed_goal" '
     . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
          launchPending:true, launchWasContinuation:($continuation == 1),
-         browseStopped:false, goalState:null, goalStoppedAt:null}
+         browseStopped:false, goalState:null, goalStoppedAt:null,
+         completedGoalFile:(if $completed=="" then null else $completed end)}
   ' <<< "$payload")
   roster_merge "$lane" "$payload"
 }
@@ -964,7 +972,7 @@ cmd_launch() {
   # issue #147: a goal-mode worker's goal file (from the condition fleet-goal writes): its costTag and, under cost
   # mode, its complexity. A relaunch is a resume or a fresh start from the lane's own handoff (fleet reopen,
   # fleet restore, fleet desks up); it and a desk launch are not explicit launches for the spend guard.
-  local gpath= relaunch=0 mgoal= goal_note= resume_text= resumed_mode= previous=
+  local gpath= relaunch=0 mgoal= goal_note= resume_text= resumed_mode= previous= previous_goal=
   if [ "$mode" = goal ]; then gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path <<< "$text"); fi
   if [ "$reuse_settings" = 1 ] || [ "$mode" = resume ] || { [ "$mode" = prompt ] && [ "$arg" = "$STATE/handoff/$name.md" ]; } \
      || { [ "$mode" = goal ] && [ "$arg" = "$STATE/handoff/$name.goal.txt" ]; }; then relaunch=1; fi  # goal: fleet reopen --fresh --with-goal (issue #374)
@@ -978,12 +986,13 @@ cmd_launch() {
     local previous_mode
     previous_mode=$(jq -r '.mode // empty' <<< "$previous")
     [ "$resume" = 0 ] || resumed_mode=$previous_mode
-    [ -n "$gpath" ] || gpath=$(jq -r '.goalFile // empty' <<< "$previous")
+    previous_goal=$(jq -r '.goalFile // empty' <<< "$previous")
     # Older Kiro launches saved the rewritten condition but failed to extract its goal path.
     local previous_prompt=$STATE/launch/$name.txt
-    if [ -z "$gpath" ] && [ -r "$previous_prompt" ] && [ "$previous_mode" = goal ]; then
-      gpath=$(python3 "$ROOT/lib/fleet_items.py" condition-path < "$previous_prompt")
+    if [ -z "$previous_goal" ] && [ -r "$previous_prompt" ] && [ "$previous_mode" = goal ]; then
+      previous_goal=$(python3 "$ROOT/lib/fleet_items.py" condition-path < "$previous_prompt")
     fi
+    gpath=${gpath:-$previous_goal}
   fi
   [ "$role" != worker ] || mgoal=$gpath
   if [ -n "$gpath" ] && [ "$mode" != goal ]; then

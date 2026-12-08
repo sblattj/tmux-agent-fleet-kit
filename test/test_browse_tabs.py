@@ -1306,6 +1306,47 @@ esac
         self.assertNotIn(key, self.private_records())
         self.assertEqual(self.targets(), {"A"})
 
+    def test_learn_syncs_completed_goal_after_fresh_reopen(self):
+        self.continuation_fixture(OWNER, status="live")
+        codex = self.root / "codex"
+        codex.mkdir()
+        with contextlib.closing(sqlite3.connect(codex / "goals_1.sqlite")) as db:
+            db.execute("create table thread_goals(thread_id, status, updated_at)")
+            db.execute("insert into thread_goals values('old-session', 'complete', ?)", (NOW,))
+            db.commit()
+        goal = self.root / "widget-retry.goal.json"
+        goal.write_text(json.dumps({
+            "goal": "Ship PROJ-1",
+            "learn": "teach",
+            "done": ["PROJ-1: uploads now retry 3 times on a 503"],
+        }))
+        self.edit_roster_lane(OWNER, cli="codex", mode="goal", goalFile=str(goal), pane="%88")
+        with (self.root / "panes").open("a") as panes:
+            print(f"%88\t0\t1\t7\tbash {self.state}/launch/{OWNER}.sh", file=panes)
+        (self.state / "launch" / f"{OWNER}.txt").write_text(f"/goal follow {goal}; the file wins\n")
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER, CODEX_HOME=str(codex),
+                    FLEET_CODEX_BIN=str(ROOT / "test" / "stubs" / "codex"),
+                    FLEET_PARK_WAIT="0", FLEET_PARK_CC_GAP="0")
+        self.fleet("park", OWNER, "--no-compact", **opts)
+        self.assertEqual(json.loads(self.roster.read_text())[OWNER]["goalState"], "achieved")
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        current = json.loads(self.roster.read_text())[OWNER]
+        self.assertIsNone(current["goalState"])
+        self.assertEqual(current["mode"], "prompt")
+        self.assertEqual(current["laneId"], f"fixture-{OWNER}")
+        result = json.loads(self.fleet("learn", "sync", "--force", "--json", **opts))
+        self.assertEqual(len(result["added"]), 1)
+        rows = json.loads(self.fleet("learn", "list", "--json", **opts))
+        self.assertEqual(rows[0]["source"]["path"], str(goal))
+        result = json.loads(self.fleet("learn", "sync", "--force", "--json", **opts))
+        self.assertEqual(result["added"], [])
+
+        self.fleet("stop", OWNER, **opts)
+        self.fleet("launch", "--no-proof", "--dir", str(self.root), OWNER, "prompt", "Other job", **opts)
+        replacement = json.loads(self.roster.read_text())[OWNER]
+        self.assertNotEqual(replacement["laneId"], current["laneId"])
+        self.assertIsNone(replacement["completedGoalFile"])
+
     def test_stale_parking_marker_does_not_hold_ended_lane_tabs(self):
         self.continuation_fixture(OWNER, status="live")
         self.add_tab("A")
