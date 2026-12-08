@@ -94,7 +94,7 @@
 # env: FLEET_STATE FLEET_TMUX_SESSION FLEET_TMUX_SOCKET FLEET_CLAUDE_HOME (~/.claude) CODEX_HOME (~/.codex)
 #      KIRO_HOME (~/.kiro)  FLEET_AGY_HOME (~/.gemini)
 #      FLEET_CDP_URL (else CDP_BASE, else http://127.0.0.1:9222) FLEET_TAB_WARN (50) CDP_ARTIFACT_DIR (/tmp/cdp-toolkit, origin records)
-#      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
+#      FLEET_BIN (path of `fleet`, default: sibling of this script) FLEET_PARK_WAIT (20 s) FLEET_OPENCODE_SID_WAIT (60 s) FLEET_COMPACT_WAIT (600 s) FLEET_QUIET_SECS (7200)
 #      FLEET_COMPACT_POLL (1 s between compact-record reads) FLEET_PARK_CC_GAP (1 s between park's two C-c)
 #      FLEET_CLAUDE_BIN / FLEET_OPENCODE_BIN / FLEET_CODEX_BIN / FLEET_KIRO_BIN (kiro-cli) / FLEET_AGY_BIN (agy)
 # ---
@@ -105,6 +105,7 @@ SOCKET=${FLEET_TMUX_SOCKET:-}
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 ROSTER=$STATE/roster.json
 PARK_WAIT=${FLEET_PARK_WAIT:-20}
+OPENCODE_SID_WAIT=${FLEET_OPENCODE_SID_WAIT:-60}
 COMPACT_WAIT=${FLEET_COMPACT_WAIT:-600}
 COMPACT_POLL=${FLEET_COMPACT_POLL:-1}  # issue #290: seconds between transcript reads while park waits for the compact
 PARK_CC_GAP=${FLEET_PARK_CC_GAP:-1}    # issue #290: seconds between park's two C-c keystrokes
@@ -2070,7 +2071,22 @@ cmd_park() {
   # being stopped. It holds this shell's pid: a park that dies leaves a dead pid, which the re-arm ignores
   mkdir -p "$STATE/parking" && roster_write_owner "$STATE/parking/$name" || true
   # issue #479: an OpenCode lane whose session appeared after its launch gave up; only its running server can tell
-  [ "$cli" != opencode ] || [ -n "$(roster_get "$name" session_id)" ] || "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$name" || true
+  # while that server is there but doesn't answer, the id can't be known. Wait a limited time, under this lane's own lock
+  # only, then refuse. An explicit --force parks without the id; --night (nobody asked to lose it) does not
+  if [ "$cli" = opencode ] && [ -z "$(roster_get "$name" session_id)" ]; then
+    local said sidrc sidend=$(( $(date +%s) + OPENCODE_SID_WAIT ))
+    while :; do
+      sidrc=0; said=$("${FLEET_BIN:-$HERE/fleet}" opencode-sid "$name" 2>&1) || sidrc=$?
+      [ "$sidrc" = 3 ] && [ "$(date +%s)" -lt "$sidend" ] || break
+      sleep 1
+    done
+    if [ "$sidrc" = 3 ]; then
+      [ "$force" = 1 ] && [ "$night" = false ] \
+        || die "opencode for $name didn't answer for ${OPENCODE_SID_WAIT}s, so its session id is unknown; not parked, try again later (fleet park $name --force parks it anyway: the session id is then lost and fleet reopen $name needs --fresh)"
+      said="WARN opencode for $name didn't answer for ${OPENCODE_SID_WAIT}s; parking it without its session id, so fleet reopen $name needs --fresh"
+    fi
+    case $said in OK*) printf '%s\n' "$said" ;; ?*) printf '%s\n' "$said" >&2 ;; esac
+  fi
   facts=$(pyh facts "$name")
   gs=$(printf '%s' "$facts" | jq -r .goalState); last=$(printf '%s' "$facts" | jq -r .lastActive)
   if lane_owns_pane "$name" "$pane" && [ "$compact" = 1 ]; then

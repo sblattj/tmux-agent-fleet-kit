@@ -102,6 +102,53 @@ out=$(FLEET_OPENCODE_BIN=$T/bin/opencode-silent "$FLEET" launch --cli opencode -
 t "a silent server: the launch fails and says it never answered" has "$rc $out" "opencode for MUTE never answered on port" || printf '    %s\n' "$out"
 t "and that the lane has no session id" has "$out" "MUTE is running with no session id"
 eq "and its row holds no id" "1/" "$rc/$(row MUTE session_id)"
+out=$("$FLEET" park MUTE --no-compact 2>&1); rc=$?
+t "a lane whose server isn't there at all still parks" test $rc -eq 0 || printf '    %s\n' "$out"
+
+# ---- (7) a server that is there but doesn't answer in time: unknown, not "no session"
+stub '{"OC_STUB_DELAY": "6", "OC_STUB_STATUS": "0", "OC_STUB_EARLY": "1"}'
+launch STALL "stalled for a while"
+eq "STALL starts with no id" "1/" "$rc/$(row STALL session_id)"
+t "control: its session is there" made STALL
+launch LOST "stalled for good"
+t "control: LOST's session is there" made LOST
+want=ses_MINE$(row STALL port)
+: > "$FLEET_STATE/oc-stall"
+"$FLEET" tick >/dev/null 2>"$T/tick.err"
+t "tick says the server didn't answer" grep -q "STALL has no session id yet: its opencode on port .* didn't answer" "$T/tick.err" || cat "$T/tick.err"
+t "and doesn't send anyone to --fresh" bash -c '! grep -q "reopen STALL needs --fresh" "$1"' _ "$T/tick.err"
+for flag in "" --night; do
+  out=$(FLEET_OPENCODE_SID_WAIT=1 "$FLEET" park STALL --no-compact $flag 2>&1); rc=$?
+  t "park $flag refuses while it can't know the id" has "$rc $out" "1 FAIL opencode for STALL didn't answer for 1s" || printf '    %s\n' "$out"
+  t "and names --force and what it costs" has "$out" "fleet park STALL --force parks it anyway: the session id is then lost and fleet reopen STALL needs --fresh"
+  t "and leaves the lane running" bash -c '[ "$1" = live ] && printf "%s\n" "$2" | grep -qxF -- "$3"' _ "$(row STALL status)" "$(tm list-panes -a -F '#{pane_id}')" "$(row STALL pane)"
+done
+t "control: LATE has its id" test -n "$(row LATE session_id)"
+# the wait holds only its own lane's lock: a tick and another lane's park finish while it runs
+rm -f "$FLEET_STATE/parking/STALL"
+FLEET_OPENCODE_SID_WAIT=90 "$FLEET" park STALL --no-compact > "$T/wait.out" 2>&1 & waiter=$!
+for i in $(seq 1 50); do [ -e "$FLEET_STATE/parking/STALL" ] && break; sleep 0.2; done
+"$FLEET" tick >/dev/null 2>&1; rc=$?
+t "a tick finishes while that park waits" bash -c '[ "$1" = 0 ] && kill -0 "$2"' _ "$rc" "$waiter"
+out=$("$FLEET" park LATE --no-compact 2>&1); rc=$?
+t "a lane with an id parks at once, its server stalled too" bash -c '[ "$1" = 0 ] && kill -0 "$2"' _ "$rc" "$waiter" || printf '    %s\n' "$out"
+out=$(FLEET_OPENCODE_SID_WAIT=1 "$FLEET" park LOST --no-compact --force 2>&1); rc=$?
+eq "--force parks a lane whose server never answers" "0/parked/" "$rc/$(row LOST status)/$(row LOST session_id)"
+t "and says the reopen needs --fresh" has "$out" "parking it without its session id, so fleet reopen LOST needs --fresh" || printf '    %s\n' "$out"
+rm -f "$FLEET_STATE/oc-stall"
+wait "$waiter"; rc=$?
+t "a park that waits the stall out exits 0" test $rc -eq 0 || cat "$T/wait.out"
+eq "and has the lane's own session" "parked/$want" "$(row STALL status)/$(row STALL session_id)"
+
+# ---- (8) two sessions with the lane's prompt, one of them unreadable: still a choice between two
+stub '{"OC_STUB_DELAY": "6", "OC_STUB_STATUS": "0", "OC_STUB_EARLY": "1", "OC_STUB_SAME": "EARLY"}'
+printf 'half readable\n' > "$T/HALF.txt"
+"$FLEET" launch --cli opencode --no-proof --dir "$W" HALF prompt "$T/HALF.txt" >/dev/null 2>&1
+t "control: HALF's session is there" made HALF
+printf 'ses_MINE' > "$FLEET_STATE/oc-stall"
+"$FLEET" tick >/dev/null 2>&1
+eq "the readable one isn't taken for the lane's own" "" "$(row HALF session_id)"
+rm -f "$FLEET_STATE/oc-stall"
 
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi
