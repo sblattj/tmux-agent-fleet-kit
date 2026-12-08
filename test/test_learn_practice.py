@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
 LIB = FLEET.parent.parent / "lib"
 START = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
+MIDNIGHT = -12 * 3600
 
 
 class PracticeTest(unittest.TestCase):
@@ -21,7 +22,7 @@ class PracticeTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
-        self.env = dict(os.environ, FLEET_STATE=str(root / "state"),
+        self.env = dict(os.environ, FLEET_STATE=str(root / "state"), TZ="UTC",
                         FLEET_CONFIG_DIR=str(root / "config"), XDG_CONFIG_HOME=str(root / "xdg"))
         self.env.pop("FLEET_ROLE", None)
         self.state = root / "state" / "learn"
@@ -84,7 +85,7 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.assertEqual(first, self.next(seconds=1))
         self.assertFalse((self.state / "practice.jsonl").exists())
         self.act(first, "seen")
-        self.assertIsNone(self.next(day=1, seconds=-1))
+        self.assertIsNone(self.next(day=1, seconds=MIDNIGHT - 1))
         quiz = self.next(day=1)
         self.assertEqual(quiz["kind"], "quiz")
         self.assertEqual(quiz["cid"], first["cid"])
@@ -92,7 +93,7 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.assertNotIn("lesson", quiz)
         failed = self.act(quiz, "answer", "--answer", "green trays", "--grade", "fail", day=1)
         self.assertEqual(failed["review"]["grade"], "fail")
-        self.assertIsNone(self.next(day=2, seconds=-1))
+        self.assertIsNone(self.next(day=2, seconds=MIDNIGHT - 1))
         correction = self.next(day=2)
         self.assertEqual((correction["kind"], correction["reason"]), ("lesson", "miss"))
         self.act(correction, "seen", day=2)
@@ -143,6 +144,18 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.act(self.next(day=100), "bad", day=100)
         self.assertIsNone(self.next(day=101))
 
+    def test_format_added_after_quiz_retirement_is_still_available(self):
+        self.add("linen trays", "packing")
+        self.act(self.next(), "seen")
+        old_quiz = self.next(day=1)
+        self.act(old_quiz, "bad", day=1)
+        self.assertIsNone(self.next(day=2))
+        self.configure(formats=("recall", "source"))
+        self.library("import fleet_learn as learn; learn.make_cards()", day=2)
+        alternate = self.next(day=2)
+        self.assertEqual((alternate["kind"], alternate["format"]), ("quiz", "source"))
+        self.assertNotEqual(alternate["cid"], old_quiz["cid"])
+
     def test_skip_quiz_defers_and_bad_retires_across_restart_and_rebuild(self):
         self.add("red trays", "packing")
         first = self.next()
@@ -150,7 +163,7 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         quiz = self.next(day=1)
         skipped = self.act(quiz, "skip", day=1)
         self.assertEqual(skipped["nextKind"], "quiz")
-        self.assertIsNone(self.next(day=2, seconds=-1))
+        self.assertIsNone(self.next(day=2, seconds=MIDNIGHT - 1))
         later = self.next(day=2)
         self.assertEqual(later["cid"], quiz["cid"])
         self.assertNotEqual(later["token"], quiz["token"])
@@ -193,7 +206,7 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         repeat = self.next(day=8)
         self.assertEqual((repeat["kind"], repeat["reason"]), ("lesson", "repeat"))
         self.act(repeat, "skip", day=8)
-        self.assertIsNone(self.next(day=9, seconds=-1))
+        self.assertIsNone(self.next(day=9, seconds=MIDNIGHT - 1))
         log = self.practice("history")
         self.assertEqual([r["cid"] for r in log["reviews"]], [cid])
         self.assertEqual([r["lid"] for r in log["seen"]], ["L1"])
@@ -233,18 +246,18 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.act(initial, "seen")
         self.run_ok("add", "--kind", "done", "--origin", "fleet", "--source", source + "[1]", "--quote", new_facts,
                     "--teach", day=1, seconds=-3600)
-        updated = self.next(day=1)
+        updated = next(o for o in self.offers(day=1) if o["lid"] == "L2")
         self.assertEqual((updated["cid"], updated["kind"]), (initial["cid"], "lesson"))
         self.assertIn(new_facts, json.dumps(updated["lesson"]))
         self.act(updated, "seen", day=1)
-        self.assertIsNone(self.next(day=2, seconds=-1))
-        quiz = self.next(day=2)
+        self.assertFalse(any(o["lid"] == "L2" for o in self.offers(day=1)))
+        quiz = next(o for o in self.offers(day=2) if o["lid"] == "L2")
         self.assertEqual((quiz["kind"], quiz["format"]), ("quiz", "outcome"))
         for secret in (first_facts, new_facts, "blue ledger", "zinc manifest"):
             self.assertNotIn(secret, json.dumps(quiz))
         self.act(quiz, "answer", "--answer", new_facts, "--rating", "good", day=2)
 
-    def test_quiz_waits_24_hours_after_later_legacy_exposure(self):
+    def test_later_legacy_exposure_waits_for_its_next_local_day(self):
         self.configure(level=None)
         source = "goal:dispatch-counter.goal.json:done"
         self.run_ok("add", "--kind", "done", "--origin", "fleet", "--source", source + "[0]",
@@ -253,9 +266,9 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.run_ok("add", "--kind", "done", "--origin", "fleet", "--source", source + "[1]",
                     "--quote", "Stored the revised counter.", "--teach", day=1, seconds=-3600)
         self.run_ok("seen", "--lid", "L2", day=1, seconds=-3600)
-        self.assertIsNone(self.next(day=1))
-        self.assertIsNone(self.next(day=2, seconds=-3601))
-        self.assertEqual(self.next(day=2, seconds=-3600)["kind"], "quiz")
+        self.assertFalse(any(o["lid"] == "L2" for o in self.offers(day=1)))
+        updated = next(o for o in self.offers(day=2) if o["lid"] == "L2")
+        self.assertEqual((updated["kind"], updated["due"]), ("quiz", "2026-01-03T00:00:00Z"))
 
     def test_new_outcome_material_reopens_retired_lesson(self):
         self.configure(level=None)
@@ -274,7 +287,7 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.assertIn(new, json.dumps(lesson))
         self.assertNotIn(old, json.dumps(lesson))
         self.act(lesson, "seen", day=1)
-        self.assertIsNone(self.next(day=2, seconds=-1))
+        self.assertIsNone(self.next(day=2, seconds=MIDNIGHT - 1))
         self.assertEqual(self.next(day=2)["kind"], "quiz")
 
     def test_join_preserves_retirement_repeat_and_unrelated_material(self):
@@ -308,6 +321,7 @@ learn.make_cards()
         eight = next(offer for offer in initial if second in json.dumps(offer))
         if case == "other lesson bad":
             self.act(seven, "bad")
+            eight = next(offer for offer in self.offers() if second in json.dumps(offer))
         self.act(eight, "seen")
         quiz = next(offer for offer in self.offers(day=1) if offer["cid"] == eight["cid"])
         if case == "quiz bad":
@@ -332,9 +346,9 @@ learn.make_cards()
             self.assertEqual(repeats, [])
             self.assertNotIn(second, json.dumps(late))
             self.assertIn(first, json.dumps(late))
-            for offer in late:
+            while offer := self.next(day=8):
                 self.act(offer, "seen", day=8)
-            for remaining in self.offers(day=9):
+            while remaining := self.next(day=9):
                 event = self.act(remaining, "answer", "--answer", "sample", "--rating", "good", day=9)
                 self.assertNotIn(second.rstrip("."), event["expected"])
         else:
@@ -353,32 +367,261 @@ learn.make_cards()
     def test_picked_option_is_shown_before_recall_and_outcome_quizzes(self):
         for level in ("detail", None):
             with self.subTest(level=level):
+                self.setUp()
                 self.configure(level=level)
-                if level == "detail":
-                    (Path(self.env["FLEET_STATE"]) / "decisions.jsonl").write_text(json.dumps({
-                        "id": "Q357", "question": "What should the crew do?", "options": [
-                            {"letter": "a", "text": "scrap both machines"}
-                        ]
-                    }) + "\n")
-                    self.library("""
+                (Path(self.env["FLEET_STATE"]) / "decisions.jsonl").write_text(json.dumps({
+                    "id": "Q357", "question": "What should the crew do?", "options": [
+                        {"letter": "a", "text": "scrap both machines"}
+                    ]
+                }) + "\n")
+                self.library("""
 import fleet_learn as learn
 learn.add_item("decision", "fleet", "357a but check the spare belts first",
                {"type": "decisions-log", "ref": "Q357", "asker": "machine-audit"}, teach="yes")
 learn.make_cards()
 """)
-                else:
+                if level is None:
                     self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
                                 "--source", "goal:machine-audit.goal.json:done[0]",
                                 "--quote", "The crew tagged both machines for collection.")
-                lesson = self.next()
-                self.assertIn("scrap both machines", json.dumps(lesson["lesson"]))
-                self.act(lesson, "seen")
-                quiz = self.next(day=1)
+                lessons = self.offers()
+                self.assertIn("scrap both machines", json.dumps([o["lesson"] for o in lessons]))
+                for lesson in lessons:
+                    self.act(lesson, "seen")
+                shown = self.practice("history")["practice"]
+                self.assertTrue(any("L1" == r["lid"] or len(r.get("lessonKeys", [])) > 1 for r in shown))
+                quiz = next(o for o in self.offers(day=1) if o["lid"] == "L1" or len(shown) == 1)
                 self.assertEqual(quiz["format"], "recall" if level else "outcome")
                 for secret in ("scrap both machines", "spare belts"):
                     self.assertNotIn(secret, json.dumps(quiz))
                 answer = self.act(quiz, "answer", "--answer", "scrap both machines", "--rating", "good", day=1)
                 self.assertIn("scrap both machines", answer["expected"])
+
+    def test_legacy_grades_keep_their_schedule_when_material_needs_more_study(self):
+        for fmt, passes in (("recall", 3), ("apply", 1)):
+            with self.subTest(format=fmt, passes=passes):
+                self.setUp()
+                self.configure(formats=(fmt,))
+                if fmt == "recall":
+                    (Path(self.env["FLEET_STATE"]) / "decisions.jsonl").write_text(json.dumps({
+                        "id": "Q357", "options": [{"letter": "a", "text": "replace brass mesh"}]
+                    }) + "\n")
+                    self.library("""
+import fleet_learn as learn
+learn.add_item("decision", "fleet", "357a after inventory",
+               {"type": "decisions-log", "ref": "Q357"}, teach="yes")
+learn.make_cards()
+""")
+                else:
+                    self.run_ok("add", "--kind", "decision", "--origin", "outside", "--teach",
+                                "--source", "manual:intake", "--quote", "We tested the shutters.",
+                                "--why", "The incoming draft jammed the meter.")
+                cid = self.next()["cid"]
+                self.run_ok("seen", "--lid", "L1")
+                for day in (1, 10, 45)[:passes]:
+                    self.run_ok("review", cid, "--grade", "pass", day=day)
+                if passes == 3:
+                    self.assertIsNone(self.next(day=46))
+                    self.assertIsNone(self.next(day=400))
+                else:
+                    self.assertIsNone(self.next(day=2))
+                    lesson = self.next(day=8)
+                    self.assertEqual((lesson["kind"], lesson["reason"]), ("lesson", "repeat"))
+                    self.assertIn("incoming draft jammed", json.dumps(lesson))
+                    self.assertEqual(self.act(lesson, "seen", day=8)["passes"], 1)
+                    self.assertEqual(self.next(day=9)["kind"], "quiz")
+
+    def test_legacy_seen_does_not_cover_picked_option_or_command_summary(self):
+        self.configure(level=None)
+        self.library("""
+import fleet_learn as learn
+r = learn.add_item("done", "fleet", "The manifest says the bearings were packed.",
+                   {"type": "goal", "ref": "manifest-check.goal.json:done[0]"}, teach="yes")
+g = learn.work_items([r])[0]
+learn._append("outcomes.jsonl", {"key": g["key"], "members": learn.members_hash(g),
+              "answer": "the bearings were packed", "cited": [learn.skey(r)]})
+learn.make_cards()
+""")
+        self.run_ok("seen", "--lid", "L1")
+        lesson = self.next(day=1)
+        self.assertEqual(lesson["kind"], "lesson")
+        self.assertEqual(lesson["lesson"]["study"][0]["text"], "the bearings were packed")
+        self.act(lesson, "seen", day=1)
+        quiz = self.next(day=2)
+        self.assertEqual(quiz["kind"], "quiz")
+        self.assertEqual(self.act(quiz, "answer", "--answer", "packed", "--rating", "good", day=2)["expected"],
+                         "the bearings were packed")
+
+        self.setUp()
+        self.library("""
+import json
+from pathlib import Path
+import fleet_learn as learn
+Path(learn.mesh.state_dir(), "decisions.jsonl").write_text(json.dumps({
+    "id": "Q357", "options": [{"letter": "a", "text": "replace brass mesh"}]
+}) + "\\n")
+learn.add_item("decision", "fleet", "357a after inventory",
+               {"type": "decisions-log", "ref": "Q357"}, teach="yes")
+learn.make_cards()
+""")
+        self.run_ok("seen", "--lid", "L1")
+        lesson = self.next(day=1)
+        self.assertEqual(lesson["kind"], "lesson")
+        self.assertIn("replace brass mesh", json.dumps(lesson))
+
+    def test_local_day_turns_at_midnight_after_late_lesson_and_miss(self):
+        self.env["TZ"] = "America/Los_Angeles"
+        self.add("tin trays", "packing")
+        self.act(self.next(), "seen", seconds=19 * 3600)
+        self.assertIsNone(self.next(seconds=20 * 3600 - 1))
+        self.assertEqual(self.next(seconds=20 * 3600)["kind"], "quiz")
+        quiz = self.next(day=1, seconds=19 * 3600)
+        self.act(quiz, "answer", "--answer", "wood", "--grade", "fail", day=1, seconds=19 * 3600)
+        self.assertIsNone(self.next(day=1, seconds=20 * 3600 - 1))
+        self.assertEqual(self.next(day=1, seconds=20 * 3600)["reason"], "miss")
+
+    def test_clock_skew_does_not_extend_skip_past_one_week_from_due(self):
+        self.add("stacked trays", "packing")
+        offer = self.next()
+        record = self.act(offer, "skip", day=400)
+        self.assertEqual(record["due"], "2026-01-08T00:00:00Z")
+        self.assertIsNone(self.next(day=1))
+        self.assertEqual(self.next(day=7, seconds=MIDNIGHT)["cid"], offer["cid"])
+
+    def test_outcome_quiz_prompt_hides_answer_even_when_title_is_the_quote(self):
+        self.configure(level=None)
+        quote = "Packed bronze bearings in the sample bin"
+        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                    "--source", "goal:packing.goal.json:done[0]", "--quote", quote, "--title", quote)
+        lesson = self.next()
+        self.act(lesson, "seen")
+        quiz = self.next(day=1)
+        self.assertNotIn(quote, json.dumps(quiz))
+        self.assertEqual(quiz["kind"], "quiz")
+        self.assertIn(quote, self.act(quiz, "answer", "--answer", quote, "--rating", "good", day=1)["expected"])
+
+    def test_split_preserves_scoped_retirement_and_repeat_with_shared_card_keys(self):
+        for first in ("goal", "release"):
+            for action in ("bad", "answer"):
+                with self.subTest(first=first, action=action):
+                    self.setUp()
+                    self.configure(level=None)
+                    records = [
+                        ("goal:guard-work.goal.json:done[0]", "The guard shipped in v1.2.0 with the test build."),
+                        ("release:example/widget@v1.2.0", "The sample release added copper hinges."),
+                    ]
+                    if first == "release":
+                        records.reverse()
+                    for source, quote in records:
+                        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                                    "--source", source, "--quote", quote)
+                    self.act(self.next(), "seen")
+                    quiz = self.next(day=1)
+                    args = ("--answer", "guard and hinges", "--rating", "good") if action == "answer" else ()
+                    prior = self.act(quiz, action, *args, day=1)
+                    self.assertTrue(prior.get("lessonKeys"))
+                    self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                                "--source", "goal:vent-work.goal.json:done[0]", "--quote",
+                                "The vent filter also shipped in v1.2.0 with the test build.", day=6)
+                    early = self.offers(day=6)
+                    self.assertEqual([o["lesson"]["lids"] for o in early if o["kind"] == "lesson"], [["L3"]])
+                    self.assertTrue(all(o["kind"] == "lesson" for o in early))
+                    self.act(early[0], "bad", day=6)
+                    late = self.offers(day=8)
+                    if action == "bad":
+                        self.assertEqual(late, [])
+                    else:
+                        self.assertEqual({tuple(o["lesson"]["lids"]) for o in late}, {("L1",), ("L2",)})
+                        self.assertTrue(all(o["reason"] == "repeat" for o in late))
+                        self.assertEqual(len({o["cid"] for o in late}), 2)
+
+    def seed_issue_outcomes(self):
+        self.configure(level=None)
+        self.library("""
+import fleet_learn as learn
+for number, quote in ((7, "Packed bronze bearings."), (8, "Sealed cobalt jars.")):
+    learn.add_item("closed", "outside", quote,
+                   {"type": "watch", "ref": "fixture-%s" % number, "itemRef": "example/widget#%s" % number},
+                   teach="yes")
+learn.make_cards()
+""")
+
+    def join_issue_outcomes(self, joined=True):
+        quote = "Folded example/widget#8 into example/widget#7." if joined else "Packed a separate test carton."
+        self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                    "--source", "manual:scope-join", "--quote", quote, day=2)
+
+    def test_join_preserves_missed_fact_and_other_facts_keep_their_schedule(self):
+        for joined in (False, True):
+            for missed in ("L1", "L2"):
+                with self.subTest(joined=joined, missed=missed):
+                    self.setUp()
+                    self.seed_issue_outcomes()
+                    for lesson in self.offers():
+                        self.act(lesson, "seen")
+                    quizzes = {o["lid"]: o for o in self.offers(day=1)}
+                    passed = "L1" if missed == "L2" else "L2"
+                    self.act(quizzes[missed], "answer", "--answer", "wrong", "--rating", "again", day=1)
+                    self.act(quizzes[passed], "answer", "--answer", "right", "--rating", "good", day=1, seconds=60)
+                    self.join_issue_outcomes(joined)
+                    corrections = [o for o in self.offers(day=2) if o["reason"] == "miss"]
+                    self.assertEqual([o["lesson"]["lids"] for o in corrections], [[missed]])
+                    self.act(corrections[0], "seen", day=2)
+                    quiz = next(o for o in self.offers(day=3) if o["reason"] == "miss")
+                    answer = self.act(quiz, "answer", "--answer", "right", "--rating", "good", day=3)
+                    self.assertEqual(answer["passes"], 1)
+                    repeats = [o for o in self.offers(day=9) if o["reason"] == "repeat"]
+                    self.assertEqual([o["lesson"]["lids"] for o in repeats], [[passed]])
+
+    def test_joined_legacy_pass_via_absorbed_key_credits_only_old_fact(self):
+        self.seed_issue_outcomes()
+        absorbed = next(o for o in self.offers() if o["lid"] == "L2")
+        self.run_ok("seen", "--lid", "L2")
+        self.run_ok("review", absorbed["cid"], "--grade", "pass", day=1)
+        self.join_issue_outcomes()
+        cards_file = self.state / "cards.jsonl"
+        cards = [json.loads(line) for line in cards_file.read_text().splitlines()]
+        self.assertTrue(any(c.get("retired") for c in cards if c["format"] == "outcome"))
+        cards_file.write_text("".join(json.dumps(c) + "\n" for c in cards if not c.get("retired")))
+        early = self.offers(day=2)
+        self.assertTrue(any("L1" in o["lesson"]["lids"] for o in early if o["kind"] == "lesson"))
+        self.assertFalse(any(o["lid"] == "L2" for o in early))
+        self.assertFalse(any(o["reason"] == "repeat" for o in early))
+        repeats = [o for o in self.offers(day=8) if o["reason"] == "repeat"]
+        self.assertEqual([o["lesson"]["lids"] for o in repeats], [["L2"]])
+        self.assertEqual(self.act(repeats[0], "seen", day=8)["passes"], 1)
+
+    def test_ambiguous_joined_legacy_miss_reaches_earlier_candidates_only(self):
+        self.seed_issue_outcomes()
+        self.join_issue_outcomes()
+        self.library("""
+import fleet_learn as learn
+c = next(c for c in learn._cards() if c["format"] == "outcome" and not c.get("retired"))
+learn._append("reviews.jsonl", {"cid": c["cid"], "lid": c["lid"], "ckey": learn.ckey(c),
+              "skey": c["skey"], "at": learn._iso(learn._now()), "grade": "fail"})
+""", day=2)
+        self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
+                    "--source", "manual:later-packing", "--quote", "Audited example/widget#7 with new bins.", day=3)
+        offers = self.offers(day=3)
+        missed = set().union(*(set(o["lesson"]["lids"]) for o in offers if o["reason"] == "miss"))
+        self.assertEqual(missed, {"L1", "L2", "L3"})
+        self.assertTrue(any(o["reason"] == "first" and o["lesson"]["lids"] == ["L4"] for o in offers))
+
+    def test_retirement_tracks_original_text_and_format(self):
+        self.configure(level=None)
+        cmd = ("add", "--kind", "done", "--origin", "fleet", "--teach",
+               "--source", "goal:dispatch-test.goal.json:done[0]", "--quote")
+        self.run_ok(*cmd, "Filed the copper manifest.")
+        self.act(self.next(), "bad")
+        self.run_ok(*cmd, "Filed the copper manifest.", day=1)
+        self.assertIsNone(self.next(day=1))
+        self.run_ok(*cmd, "Filed the revised cobalt manifest.", day=2)
+        updated = self.next(day=2)
+        self.assertIn("revised cobalt", json.dumps(updated["lesson"]))
+        self.assertNotIn("copper manifest", json.dumps(updated["lesson"]))
+        self.configure(level="detail")
+        old_format = next(o for o in self.offers(day=3) if "copper manifest" in json.dumps(o))
+        self.assertEqual(old_format["kind"], "lesson")
 
     def test_curated_why_and_what_are_shown_for_apply_and_explain(self):
         for fmt, field, expected in (("apply", "why", "reduce dust in the vents"),
@@ -405,7 +648,7 @@ learn.make_cards()
             self.run_ok("review", cid, "--grade", "pass", day=day)
         self.assertIsNone(self.next(day=46))
         self.run_ok("review", cid, "--grade", "fail", day=48)
-        self.assertIsNone(self.next(day=49, seconds=-1))
+        self.assertIsNone(self.next(day=49, seconds=MIDNIGHT - 1))
         correction = self.next(day=49)
         self.assertIsNotNone(correction)
         self.assertEqual((correction["reason"], correction["kind"]), ("miss", "lesson"))
@@ -437,11 +680,11 @@ learn.make_cards()
         source = next(c for c in cards if c["format"] == "source")
         self.run_ok("review", source["cid"], "--answer", "Use folded trays for the sample batch.", day=1, seconds=1)
         self.assertEqual([r["grade"] for r in self.practice("history")["reviews"]], ["fail", "pass"])
-        self.assertIsNone(self.next(day=2))
-        repeat = self.next(day=2, seconds=1)
+        self.assertIsNone(self.next(day=2, seconds=MIDNIGHT - 1))
+        repeat = self.next(day=2, seconds=MIDNIGHT)
         self.assertIsNotNone(repeat)
         self.assertEqual((repeat["kind"], repeat["reason"]), ("lesson", "miss"))
-        self.assertEqual(self.act(repeat, "seen", day=2, seconds=1)["passes"], 0)
+        self.assertEqual(self.act(repeat, "seen", day=2, seconds=MIDNIGHT)["passes"], 0)
 
     def test_later_old_path_miss_overrides_practice_repeat_due(self):
         self.add("ribbed trays", "packing")
@@ -526,6 +769,120 @@ learn.make_cards()
         for name, original in contents.items():
             actual = (self.state / name).read_bytes()
             self.assertEqual(actual[:len(original)] if name == "practice.jsonl" else actual, original)
+
+    def test_damaged_scope_and_overflow_date_are_skipped_and_ckey_can_stand_alone(self):
+        for case in ("bad practice lid", "overflowing legacy date", "legacy missing cid"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.add("foil trays", "packing")
+                offer = self.next()
+                if case == "bad practice lid":
+                    name = "practice.jsonl"
+                    row = {"at": "2026-01-01T12:00:00Z", "cid": "C1", "lid": [], "ckey": "old/recall",
+                           "practiceKey": "old", "reason": "first", "kind": "lesson", "action": "skip",
+                           "nextKind": "lesson", "due": "2026-01-02T12:00:00Z", "passes": 0}
+                    field, skipped, day = "skippedPracticeRows", 1, 0
+                else:
+                    name = "reviews.jsonl"
+                    self.run_ok("seen", "--lid", "L1")
+                    row = self.library("""
+import json
+import fleet_learn as learn
+c = next(c for c in learn._cards() if c["format"] == "recall")
+print(json.dumps({"skey": c["skey"], "ckey": learn.ckey(c), "lid": c["lid"], "grade": "fail",
+                  "at": "2026-01-02T12:00:00Z"}))
+""")
+                    row = json.loads(row)
+                    day = 2
+                    if case == "overflowing legacy date":
+                        row.update(cid=offer["cid"], at="9999-12-31T12:00:00Z")
+                    field, skipped = "skippedReviewRows", int(case == "overflowing legacy date")
+                path = self.state / name
+                original = (json.dumps(row) + "\n").encode()
+                path.write_bytes(original)
+                displayed = self.next(day=day)
+                self.assertIsNotNone(displayed)
+                if case == "legacy missing cid":
+                    self.assertEqual((displayed["kind"], displayed["reason"]), ("lesson", "miss"))
+                self.act(displayed, "skip", day=day)
+                self.assertEqual(self.practice("history")[field], skipped)
+                self.assertTrue(path.read_bytes().startswith(original))
+
+    def test_randomized_outcome_joins_and_splits_match_per_source_model(self):
+        self.configure(level=None)
+        self.library("""
+import datetime as dt
+import random
+import fleet_learn as learn
+import fleet_learn_practice as practice
+
+rng = random.Random(165101)
+start = learn._now().replace(hour=0)
+day = dt.timedelta(days=1)
+rows = {}
+for n in range(12):
+    row = learn.add_item("done", "outside", "A fixture holds sample %d." % n,
+                         {"type": "manual", "ref": "sample-%d" % n}, teach="yes", now=start)
+    rows[learn.skey(row)] = row
+
+# A fact begins with a lesson. A pass earns at most two more returns.
+model = {key: ("lesson", start, 0, "first") for key in rows}
+operations = set()
+clock = start
+for turn in range(110):
+    mode = rng.choice(("join", "split", "mix"))
+    operations.add(mode)
+    groups = {}
+    for key in rows:
+        bucket = 0 if mode == "join" else key if mode == "split" else rng.randrange(4)
+        groups.setdefault(bucket, []).append(key)
+    cards = []
+    for n, keys in enumerate(groups.values(), 101):
+        source = [rows[k] for k in keys]
+        lead = source[0]
+        cards.append({"cid": "C%d" % n, "lid": lead["lid"], "format": "outcome",
+                      "skey": "outcome:fixture", "lids": [r["lid"] for r in source],
+                      "prompt": "What did the project deliver?", "answer": lead["quote"],
+                      "grounding": {"rows": [{"lid": r["lid"], "quote": r["quote"]} for r in source]}})
+    learn._save_cards(cards)
+    due = {k for k, (_, when, _, _) in model.items() if when <= clock}
+    offers = practice._offers(clock, practice._events()[0])
+    observed = {}
+    for offer in offers:
+        coverage = [f.key for f in offer.facts] if hasattr(offer, "facts") else offer.lesson_keys
+        for key in coverage:
+            assert key not in observed, (turn, "duplicated offer", key)
+            observed[key] = offer.view["kind"], offer.view["reason"]
+    expected = {k: (model[k][0], model[k][3]) for k in due}
+    assert observed == expected, (turn, mode, observed, expected)
+    if offers:
+        offer = rng.choice(offers)
+        coverage = [f.key for f in offer.facts] if hasattr(offer, "facts") else offer.lesson_keys
+        kind = offer.view["kind"]
+        if rng.random() < 0.09:
+            action, args, operation = "bad", {}, "bad"
+        elif kind == "lesson":
+            action, args, operation = "seen", {}, "seen"
+        else:
+            operation = rng.choice(("pass", "pass", "fail"))
+            action, args = "answer", {"answer": "fixture", "grade": operation}
+        operations.add(operation)
+        record = practice.act(offer.view["token"], action, now=clock, **args)
+        assert set(record["lessonKeys"]) == set(coverage), (turn, record, coverage)
+        midnight = clock.replace(hour=0)
+        for key in coverage:
+            _, _, passes, reason = model[key]
+            if operation == "bad" or operation == "pass" and passes == 2:
+                del model[key]
+            elif operation == "seen":
+                model[key] = "quiz", midnight + day, passes, reason
+            elif operation == "fail":
+                model[key] = "lesson", midnight + day, passes, "miss"
+            else:
+                model[key] = "lesson", clock + (7 if passes == 0 else 30) * day, passes + 1, "repeat"
+    clock += rng.choice((dt.timedelta(0), dt.timedelta(hours=6), day, 2 * day))
+assert operations == {"join", "split", "mix", "bad", "seen", "pass", "fail"}, operations
+""")
 
     def test_act_flushes_and_fsyncs_appended_event_before_return(self):
         self.add("stamped trays", "packing")

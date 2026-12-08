@@ -2489,7 +2489,11 @@ def _run_outcome_summaries(groups, now):
         if not ok:
             continue
         kept, dropped = ground_summary(lines, g, bool(cfg.get("allowRewording")))
+        parts = {}
+        for text, row in kept:
+            parts.setdefault(skey(row), []).append(text)
         rec = {"key": g["key"], "members": members_hash(g), "at": _iso(now), "dropped": dropped,
+               "parts": {key: " ".join(texts) for key, texts in parts.items()},
                "answer": " ".join(t for t, _r in kept), "cited": [skey(r) for _t, r in kept]}
         out.append(rec)
     if out:
@@ -2527,11 +2531,17 @@ def _outcome_cards(cs, rows, teach, calls, now):
             answer, cited = outcome_answer(g, calls)
             how = "rows"
         anchor = cited[0] if cited else fin[0]  # the row whose words lead the answer: shown after a reveal
+        grounding = [{"lid": r["lid"], "quote": r["quote"]} for r in cited]
+        if how == "command":
+            for entry, row in zip(grounding, cited):
+                part = (summ.get("parts") or {}).get(skey(row))
+                if part:
+                    entry["study"] = part
         want = {"lid": anchor["lid"], "lids": [r["lid"] for r in g["rows"]], "keys": g["keys"],
                 "origin": anchor.get("origin"), "stack": "auto", "prompt": outcome_prompt(g, anchor, answer),
                 "answer": answer, "summary": how,
                 "grounding": {"quote": anchor["quote"], "source": (anchor.get("source") or {}).get("ref"),
-                              "rows": [{"lid": r["lid"], "quote": r["quote"]} for r in cited]}}
+                              "rows": grounding}}
         if summ and summ.get("dropped"):
             want["dropped"] = summ["dropped"]
         c = next((by_key[k] for k in [g["key"]] + g["keys"] if k in by_key and by_key[k]["cid"] not in used_cards),
