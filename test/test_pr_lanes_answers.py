@@ -9,9 +9,11 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pr_lanes_grant as grant  # noqa: E402
+import fleet_pr_lanes as lanes  # noqa: E402
 from pr_lanes_box import AUTHORED, Box, GOAL, ONE, ROOT, TWO  # noqa: E402
 
 DESK = ROOT / "skills" / "running-the-decisions-desk" / "desk.sh"
+OTHER = "example/one#77"  # not registered
 ACTS = ("Post the reply", "Wait")
 
 
@@ -53,6 +55,9 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
 
     def desk_env(self):
         return dict(self.env, FLEET_NAME="DECIDE", FLEET_ROLE="decide")
+
+    def shell(self):
+        return {k: v for k, v in self.env.items() if k not in ("FLEET_NAME", "FLEET_ROLE")}
 
     def desk(self, *commands):
         goal = self.state / "desk.goal.json"
@@ -196,8 +201,7 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         cid = self.ask("helper")
         self.assertEqual(self.ask(AUTHORED), cid)
         own = self.move()
-        shell = {k: v for k, v in self.env.items() if k not in ("FLEET_NAME", "FLEET_ROLE")}
-        self.revise(cid, "--by", AUTHORED, env=shell)
+        self.revise(cid, "--by", AUTHORED, env=self.shell())
         other = next(r for r in map(json.loads, self.lines("decisions.jsonl")) if r.get("splitFrom") == cid)
         self.assertEqual((self.call(cid)["from"], other["from"]), (AUTHORED, "helper"))
         self.pick(cid, "a")
@@ -225,6 +229,108 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         shown = [[c["id"] for c in json.loads(self.lanes("status", key, "--json").stdout)["prs"][0]["calls"]]
                  for key in (ONE, TWO)]
         self.assertEqual(shown, [[moved], [cid]], "each owner has the call it got the answer to")
+
+    def shown(self, key=ONE):
+        """The call ids the PR's owner sees in its brief."""
+        return re.findall(r"^  call (Q\d+) ", self.lanes("brief", key, lane=self.owner(key)).stdout, re.M)
+
+    def listed_and_returned(self, about):
+        """ONE's lane asks about another PR, lists the call on ONE and returns ONE."""
+        old = self.move()
+        cid = self.ask(old, about)
+        self.update(old, ONE, call=[cid])
+        self.lanes("return", ONE, lane=old)
+        self.assertEqual(self.owner(), AUTHORED)
+        return cid, old
+
+    def test_a_call_about_a_pr_the_asker_never_had_follows_the_pr_that_lists_it(self):
+        for about, status in ((OTHER, "live"), (OTHER, "parked"), (OTHER, "done"), (OTHER, "forgotten"), (TWO, "live"),
+                              (TWO, "forgotten")):
+            with self.subTest(about=about, asker=status):
+                if about == TWO:
+                    self.edit_row(TWO, lane="helper", pastLanes={})
+                self.failing()
+                cid, old = self.listed_and_returned(about)
+                if status != "live":
+                    self.edit_lane(old, status="done" if status == "done" else "parked")
+                if status == "forgotten":
+                    self.run_fleet("forget", old, env=self.shell())
+                    self.assertNotIn(old, self.get("roster.json"))
+                self.assertEqual(self.shown(), [cid])
+                self.pick(cid, "a")
+                self.assertEqual(list(self.call(cid)["answerDelivery"]["lanes"]), [AUTHORED])
+                self.assertEqual(self.heard(cid, AUTHORED, old, "helper"), [1, 0, 0])
+                self.assertEqual(self.shown(), [cid], "answered and not settled")
+                if about == TWO:
+                    self.assertEqual(self.shown(TWO), [], "the other PR's owner has nothing to do with it")
+                self.lanes("settle", ONE, cid, lane=AUTHORED)
+                self.assertEqual(self.shown(), [])
+
+    def test_only_the_listing_prs_new_owner_refreshes_and_revises(self):
+        cid, old = self.listed_and_returned(OTHER)
+        change = dict(id=cid, question="Post the shorter reply on %s?" % OTHER, why="the thread moved on")
+        self.assertIn(AUTHORED, self.rpc("decision_refresh", old, error=True, id=cid, note="late"))
+        self.assertIn(AUTHORED, self.rpc("decision_revise", old, error=True, **change))
+        self.rpc("decision_refresh", AUTHORED, id=cid, note="checked again")
+        self.rpc("decision_revise", AUTHORED, **change)
+        self.assertEqual((self.call(cid)["question"], self.call(cid)["from"]), (change["question"], old))
+
+    def refused(self, lane):
+        p = self.goal("wait", lane, rc=1)
+        return p.stdout + p.stderr
+
+    def test_a_red_pr_waits_on_a_listed_call_about_another_pr(self):
+        own = self.move()
+        self.update(own, ONE, build="failing")
+        self.assertIn("no call is open", self.refused(own))
+        cid = self.ask(own, OTHER)
+        self.update(own, ONE, build="failing", call=[cid])
+        self.goal("wait", own)
+        self.assertEqual(self.get("goal-wait/%s.json" % own)["calls"], [cid])
+        self.pick(cid, "a")
+        self.assertIn(cid, self.refused(own), "answered and not settled")
+
+    def test_a_red_pr_does_not_wait_on_a_call_that_is_another_owners(self):
+        cid = self.ask(AUTHORED, TWO)
+        self.update(AUTHORED, ONE, build="failing", call=[cid])
+        own = self.move()
+        self.assertIn("no call is open", self.refused(own))
+        self.assertEqual((self.shown(), self.shown(TWO)), ([], [cid]))
+        self.pick(cid, "a")
+        self.lanes("settle", ONE, cid, lane=own)
+        self.assertNotIn(cid, self.row(ONE)["calls"] + self.row(ONE).get("settled", []))
+        self.assertEqual(self.shown(TWO), [cid], "the owner that heard it still has to act")
+
+    def test_one_decision_for_each_call(self):
+        """Who hears it and which PRs show it, for calls from lane `a`."""
+        def look(subject, one, two, askers=("a",), **call):
+            prs = lanes.Rows({k: dict({"key": k, "as": "author", "calls": ["Q7"]}, **row)
+                              for k, row in ((ONE, one), (TWO, two))})
+            row = dict({"id": "Q7", "from": askers[0], "askers": list(askers), "status": "open",
+                        "subject": {"ref": subject, "headSha": grant.HEAD}}, **call)
+            return (lanes.recipients(row, askers, prs),
+                    [k for k in sorted(prs) if lanes.pending_calls(k, prs[k], [row], prs, include_answers=False)])
+
+        def pr(lane, *past, **fields):
+            return dict({"lane": lane, "pastLanes": {p: "t" for p in past}}, **fields)
+        for why, got, want in (
+                ("the subject's owner asked", look(TWO, pr("b", "a"), pr("a")), (["a"], [TWO])),
+                ("the subject's past owner asked", look(TWO, pr("a"), pr("b", "a")), (["b"], [TWO])),
+                ("no tie to the subject's PR", look(TWO, pr("b", "a"), pr("c")), (["b"], [ONE])),
+                ("it still owns a PR that lists it", look(OTHER, pr("b", "a"), pr("a")), (["a"], [TWO])),
+                ("two past ones: by key", look(OTHER, pr("b", "a"), pr("c", "a")), (["b"], [ONE])),
+                ("two past ones: open first", look(OTHER, pr("b", "a", state="done"), pr("c", "a")), (["c"], [TWO])),
+                ("one owner of both PRs", look(OTHER, pr("b", "a"), pr("b", "a")), (["b"], [ONE, TWO])),
+                ("settled on the PR that decided", look(OTHER, pr("b", "a", calls=[], settled=["Q7"]), pr("c", "a")),
+                 (["b"], [])),
+                ("settled, and that PR closed", look(OTHER, pr("b", "a", calls=[], settled=["Q7"], state="done"),
+                                                     pr("c", "a")), (["b"], [])),
+                ("no tie at all", look(OTHER, pr("b"), pr("c")), (["a"], [ONE])),
+                ("the subject's row is damaged", look(TWO, pr("b", "a"), pr("a", branch=7)), (["a"], [])),
+                ("joined, each asker its own way", look(TWO, pr("b", "a"), pr("c", "x"), ("a", "x")),
+                 (["b", "c"], [ONE, TWO]))):
+            with self.subTest(why):
+                self.assertEqual(got, want)
 
     def test_a_call_whose_subject_is_no_pr_goes_by_the_prs_that_list_it(self):
         ids = []

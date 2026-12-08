@@ -507,21 +507,48 @@ def names(r, key, row):
         not host or host in (call_host(row), row.get("host"), row.get("hostName")))
 
 
-def about(r, key, row):
-    """Does this call belong to this PR. A subject that is a PR decides. Without one (an issue has no head) the row's
-    calls do."""
-    return names(r, key, row) or (not subject_of(r).get("headSha") and bool(set(call_ids(r)) & set(row.get("calls") or [])))
+def lists(r, row):
+    """Does this PR's record list the call. A settled call still counts, so what comes later goes where its answer went."""
+    return bool(set(call_ids(r)) & set((row.get("calls") or []) + (row.get("settled") or [])))
 
 
-def pending_calls(key, row, rows, *, include_answers=True):
-    """Calls the owner still has to deal with: open ones, and answered ones nobody settled."""
+def ties(call, rows):
+    """The PRs a call belongs to: (the one its subject names, the others that list it). First the PR whose owner settled
+    it, so nobody acts on it again when that PR closes, then open PRs, then by key."""
+    ids = set(call_ids(call))
+    order = sorted(rows.items(), key=lambda kv: (not ids & set(kv[1].get("settled") or []), kv[1].get("state") == "done",
+                                                 kv[0].casefold()))
+    named = [row for k, row in order if names(call, k, row)]
+    return named, [row for k, row in order if lists(call, row) and not names(call, k, row)]
+
+
+def shows(call, key, row, rows):
+    """Is this call the business of this PR's owner: it belongs to the PR, and the owner is who `redirect` gives it to.
+    A call from lanes that never had one of its PRs stays with them, and the first PR that lists it shows it too."""
+    if not (names(call, key, row) or lists(call, row)):
+        return False
+    askers = {a for a in [call.get("from")] + list(call.get("askers") or []) if isinstance(a, str) and a}
+    if row["lane"] in {redirect(call, a, rows) for a in askers}:
+        return True
+    prs = [r for tier in ties(call, rows) for r in tier]
+    if any(askers & ({r["lane"]} | set(r.get("pastLanes") or {})) for r in prs):
+        return False
+    return lists(call, row) and row["lane"] == next((r["lane"] for r in prs if lists(call, r)), None)
+
+
+def pending_calls(key, row, rows, prs=None, *, include_answers=True):
+    """Calls the owner still has to deal with: open ones, and answered ones nobody settled. PRS is the registry's rows;
+    without it only this PR is looked at."""
+    if prs is None:
+        prs = Rows({})
+        prs[key] = row
     mine = {row["lane"]} | set(row.get("pastLanes") or {})
     settled, listed = set(row.get("settled") or []), set(row.get("calls") or [])
     out, seen = [], set()
     for r in rows:
         ids = set(call_ids(r))
         seen |= ids
-        if not ids or ids & settled or not about(r, key, row):
+        if not ids or ids & settled or not shows(r, key, row, prs):
             continue
         if not ids & listed:
             askers = {r.get("from")} | {a for a in r.get("askers") or [] if isinstance(a, str)}
@@ -544,25 +571,31 @@ def pending_calls(key, row, rows, *, include_answers=True):
 
 
 def redirect(call, asker, rows):
-    """Who gets what is meant for ASKER about this call: the PR's current owner when ASKER is a past one, else ASKER.
-    It stays with ASKER while ASKER owns a PR the call belongs to. It follows the row and not the setting, so calls opened
-    before `off` still reach the owner."""
-    mine = [row for key, row in split(rows).items() if about(call, key, row)]
-    if any(row["lane"] == asker for row in mine):
-        return asker
-    return next((row["lane"] for row in mine if asker in row.get("pastLanes", {})), asker)
+    """Who gets what is meant for ASKER about this call. The PR its subject names decides, and when ASKER never had that
+    one, the PRs that list the call: ASKER keeps it while it owns one, and the current owner gets it when ASKER is a past
+    one. Otherwise it stays with ASKER. It follows the row and not the setting, so calls opened before `off` still reach
+    the owner."""
+    rows = split(rows)
+    ref = str(subject_of(call).get("ref") or "").casefold()
+    if any(k.casefold() == ref for k in rows.aside):
+        return asker  # the PR that decides can't be read
+    for tier in ties(call, rows):
+        if any(row["lane"] == asker for row in tier):
+            return asker
+        for row in tier:
+            if asker in (row.get("pastLanes") or {}):
+                return row["lane"]
+    return asker
 
 
 def recipients(call, askers, rows):
     """ASKERS with past owners replaced by the current one, each lane once, in order."""
     rows = split(rows)
-    subject = subject_of(call)
-    ref = str(subject.get("ref") or "").casefold()
+    ref = str(subject_of(call).get("ref") or "").casefold()
     for key, why in rows.aside.items():
         kept = rows.kept[key]
         listed = kept.get("calls") if isinstance(kept, dict) else None
-        if key.casefold() == ref or (not subject.get("headSha") and isinstance(listed, list)
-                                     and any(i in listed for i in call_ids(call))):
+        if key.casefold() == ref or (isinstance(listed, list) and any(i in listed for i in call_ids(call))):
             _mesh().log("decision %s: the row of %s is set aside (%s), so a past owner may get what is meant for the "
                         "owner" % (call.get("id"), label(key), why))
     return list(dict.fromkeys(redirect(call, a, rows) for a in askers if a))
@@ -902,7 +935,8 @@ def flip(key, hid, launched):
                 return False
             old, to, at = row["lane"], h["to"], now_iso()
             found = L.goal_open_calls(row.get("goal"), calls) if old not in SHARED.values() and row.get("goal") else []
-            found += [c["id"] for c in pending_calls(k, row, calls, include_answers=False) if c["id"]]
+            found += [c["id"] for c in pending_calls(k, row, calls, doc["loops"], include_answers=False)
+                      if c["id"]]
             row["calls"] = list(dict.fromkeys((row.get("calls") or []) + found))
             past = dict(row.get("pastLanes") or {}, **{old: at})
             past.pop(to, None)
@@ -1089,9 +1123,9 @@ def register(entry, launched):
 
 # ---------------------------------------------------------------- sleep and context rebuild
 
-def row_wait(k, row, calls, held=()):
+def row_wait(k, row, calls, prs, held=()):
     """(open call ids, why not) for one PR. HELD: texts of the goal's own open holds; one that names the PR covers it."""
-    mine = pending_calls(k, row, calls)
+    mine = pending_calls(k, row, calls, prs)
     left = [c["id"] for c in mine if c["status"] != "open"]
     if left:
         unavailable = [c["id"] for c in mine if c["status"] == "answer unavailable"]
@@ -1109,11 +1143,11 @@ def row_wait(k, row, calls, held=()):
 
 def shared_wait(lane, held=()):
     """(open call ids, why not): may this shared lane sleep? Only when each PR it owns may."""
-    ids, calls = [], decision_rows()
-    for k, row in sorted(registry()["loops"].items()):
+    ids, calls, prs = [], decision_rows(), registry()["loops"]
+    for k, row in sorted(prs.items()):
         if row["lane"] != lane or row.get("state") == "done":
             continue
-        got, why = row_wait(k, row, calls, held)
+        got, why = row_wait(k, row, calls, prs, held)
         if why:
             return None, why
         ids += got
@@ -1132,14 +1166,15 @@ def goal_wait(goal, held):
             return None, None, ids, why, lane
         if not isinstance(loop, dict) or not isinstance(loop.get("key"), str):
             return None
-        k, row = find(registry()["loops"], loop["key"])
+        prs = registry()["loops"]
+        k, row = find(prs, loop["key"])
         if k is None or "lanesSince" not in row:
             return None
         if row["lane"] != loop.get("lane"):
             return k, "moved", [], None, None
         if row.get("state") == "done":
             return None
-        ids, why = row_wait(k, row, decision_rows(), [k] if held else ())
+        ids, why = row_wait(k, row, decision_rows(), prs, [k] if held else ())
         return k, row.get("state"), ids, why, None
     except Damaged:
         return None  # nothing here can be trusted: the loop's own wait decides, as without PR lanes
@@ -1149,7 +1184,7 @@ def goal_wait(goal, held):
 
 def idle_calls(entry):
     """For pr-loop's idle check on a sleeping shared lane: this PR's open calls when nothing else is pending, else None."""
-    mine = pending_calls(entry["key"], entry, decision_rows(), include_answers=False)
+    mine = pending_calls(entry["key"], entry, decision_rows(), registry()["loops"], include_answers=False)
     return [c["id"] for c in mine] if mine and all(c["status"] == "open" for c in mine) else None
 
 
@@ -1219,14 +1254,14 @@ def grant_facts(key):
                          for a in acts if a["outcome"] == "succeeded" and a["action"] in ("review", "approve")]}
 
 
-def facts(key, row, calls):
+def facts(key, row, calls, prs):
     g = grant_facts(key)
     posts = [{"kind": p.get("kind"), "head": p.get("head"), "at": p.get("at"), "url": p.get("url")}
              for p in row.get("posts") or []]
     return {"key": key, "as": row["as"], "lane": row["lane"], "state": row.get("state"),
             "reasons": [r.get("code") for r in row.get("reasons") or [] if isinstance(r, dict)],
             "handoff": row.get("handoff"), "code": row.get("code"), "notes": row.get("notes") or [],
-            "calls": pending_calls(key, row, calls), "grant": g["state"], "unsettled": g["unsettled"],
+            "calls": pending_calls(key, row, calls, prs), "grant": g["state"], "unsettled": g["unsettled"],
             "verdicts": g["verdicts"] + [p for p in posts if p["kind"] in ("review", "approve")], "posts": posts}
 
 
@@ -1258,8 +1293,8 @@ def lines(f):
     return out
 
 
-def brief_lines(key, row, calls):
-    out = lines(facts(key, row, calls))
+def brief_lines(key, row, calls, prs):
+    out = lines(facts(key, row, calls, prs))
     ask = grant_call(key, row)
     return out[:1] + ["  subject for a call: " + call_subject(key, row)] + (["  grant call: " + ask] if ask else []) + out[1:]
 
@@ -1273,10 +1308,10 @@ def brief_text(lane, key=None):
             h = row.get("handoff") or {}
             return "%s is not yours: it belongs to %s%s. Do nothing to it.\n" % (
                 k, row["lane"], " and is on its way to you; a wake tells you when it is yours" if h.get("to") == lane else "")
-        return "\n".join(out + brief_lines(k, row, calls)) + "\n"
+        return "\n".join(out + brief_lines(k, row, calls, rows)) + "\n"
     mine = [(k, r) for k, r in sorted(rows.items()) if r["lane"] == lane and r.get("state") != "done"]
     for k, r in mine:
-        out += brief_lines(k, r, calls)
+        out += brief_lines(k, r, calls, rows)
     return "\n".join(out if mine else out + ["none: nothing to do until a wake"]) + "\n"
 
 
@@ -1550,7 +1585,7 @@ def cmd_status(a):
         rows = split({k: r for k, r in rows.all().items() if k.casefold() == a.key.casefold()})
         if not rows.all():
             raise Refused("no pr-loop for %s" % a.key)
-    prs = [facts(k, r, calls) for k, r in sorted(rows.items()) if a.key or r.get("state") != "done"]
+    prs = [facts(k, r, calls, doc["loops"]) for k, r in sorted(rows.items()) if a.key or r.get("state") != "done"]
     res = {"state": s.state, "why": s.why, "author": s.author, "reviewer": s.reviewer, "rebuildAfter": s.rebuildAfter,
            "prs": prs, "aside": rows.aside, "idleLanes": idle_lanes(doc["loops"])}
     if a.json:
@@ -1665,11 +1700,14 @@ def cmd_settle(a):
 
     def f(k, row):
         hit = next((c for c in pending_calls(k, row, calls, include_answers=False) if c["id"] == a.call), None)
+        mine = any(c["id"] == a.call for c in pending_calls(k, row, calls, registry()["loops"], include_answers=False))
         if hit is None and a.call not in (row.get("calls") or []):
             raise Refused("%s has no pending call %s" % (k, a.call))
         if hit and hit["status"] == "open":
             raise Refused("%s is still open; revise or refresh it instead" % a.call)
         row["calls"] = [c for c in row.get("calls") or [] if c != a.call]
+        if not mine:
+            return  # another PR's owner acts on it: only take it off this list
         row["settled"] = list(dict.fromkeys((row.get("settled") or []) + [a.call]))
     print("OK settled %s on %s" % (a.call, owner_edit(a.key, f)))
 
