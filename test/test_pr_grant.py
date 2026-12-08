@@ -32,6 +32,7 @@ from loopback_httpd import Server
 PR = "example-lab/fixture#12"
 REPO = "repos/example-lab/fixture"
 BASE = "release/v1"
+LIMIT = 60  # seconds for one command; a locked database alone takes 5 of them, more on a busy machine
 HEAD = "a" * 40
 NEXT = "b" * 40
 THEN = "2026-01-01T00:00:00Z"
@@ -89,7 +90,7 @@ with Path(os.environ["REQUESTS"]).open("a") as f:
 
 if cfg.get("hold") == endpoint:
     Path(os.environ["READY"]).touch()
-    deadline = time.monotonic() + 4
+    deadline = time.monotonic() + 15  # below the 20 s that the command gives gh
     while not Path(os.environ["RELEASE"]).exists():
         if time.monotonic() > deadline:
             sys.exit("fake host timed out")
@@ -181,7 +182,7 @@ class GrantCLI(unittest.TestCase):
         if args[0] == "run" and "--request-id" not in args:
             args += ("--request-id", sha256(json.dumps(args).encode()).hexdigest())
         result = subprocess.run([str(FLEET), "pr-grant", *args], env=dict(self.env, **(env or {})),
-                                text=True, capture_output=True, timeout=8)
+                                text=True, capture_output=True, timeout=LIMIT)
         if error:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
@@ -216,7 +217,7 @@ class GrantCLI(unittest.TestCase):
 
     def decisions(self, *args, **env):
         return subprocess.run([str(FLEET), "decisions", *args], env=dict(self.env, **env),
-                              capture_output=True, text=True, timeout=8, check=True).stdout
+                              capture_output=True, text=True, timeout=LIMIT, check=True).stdout
 
     def reset_grant_records(self):
         for name in ("decisions.jsonl", "decisions-log.jsonl", "pr-grants.sqlite3", "pr-grant-authority.sqlite3"):
@@ -240,7 +241,7 @@ print(mesh.decision_version(mesh.decisions()[0]))
         lib = str(FLEET.parents[1] / "lib")
         return subprocess.run([sys.executable, "-c", script, json.dumps(args)],
                               env=dict(self.env, PYTHONPATH=lib, FLEET_NAME="fixture-lane"),
-                              capture_output=True, text=True, timeout=8, check=True).stdout.strip()
+                              capture_output=True, text=True, timeout=LIMIT, check=True).stdout.strip()
 
     def pick_grant_call(self, subject=None):
         token = self.open_grant_call(subject)
@@ -369,7 +370,7 @@ listener._route("DECIDED", "Use the existing fixture", {},
             with self.subTest(kind=kind):
                 self.reset_grant_records()
                 self.pick_grant_call()
-                result = subprocess.run(command, env=env, input=stdin, capture_output=True, text=True, timeout=8)
+                result = subprocess.run(command, env=env, input=stdin, capture_output=True, text=True, timeout=LIMIT)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 log = self.state / "decisions-log.jsonl"
                 row = json.loads(log.read_bytes().splitlines()[-1])
@@ -424,11 +425,11 @@ listener._route("DECIDED", "Use the existing fixture", {},
         root = FLEET.parents[1]
         goal = self.state / "desk.goal.json"
         subprocess.run([str(root / "bin/fleet-goal"), "new", str(goal), "--goal", "Run the decisions desk"],
-                       env=self.env, capture_output=True, text=True, timeout=8, check=True)
+                       env=self.env, capture_output=True, text=True, timeout=LIMIT, check=True)
         desk = ["bash", str(root / "skills/running-the-decisions-desk/desk.sh")]
         env = dict(self.env, FLEET_GOAL_BIN=str(root / "bin/fleet-goal"))
         for action in (("take", "Q1"), ("amend", "Q1", "Withdraw the grant")):
-            result = subprocess.run([*desk, *action], env=env, capture_output=True, text=True, timeout=8)
+            result = subprocess.run([*desk, *action], env=env, capture_output=True, text=True, timeout=LIMIT)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_torn_real_desk_amendment_cannot_resurrect_yes(self):
@@ -480,7 +481,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 token = self.open_grant_call()
                 result = subprocess.run([sys.executable, "-c", script, token],
                                         env=dict(self.env, PYTHONPATH=str(FLEET.parents[1] / "lib")),
-                                        capture_output=True, text=True, timeout=8)
+                                        capture_output=True, text=True, timeout=LIMIT)
                 self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
                 self.assertFalse(log.exists() and log.read_bytes())
                 if torn:
@@ -546,7 +547,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                               "t.do('a')")
                     subprocess.run([sys.executable, "-c", "import fleet_decisions as d; import sys; " + action],
                                    env=dict(self.env, PYTHONPATH=str(FLEET.parents[1] / "lib")),
-                                   capture_output=True, text=True, timeout=8, check=True)
+                                   capture_output=True, text=True, timeout=LIMIT, check=True)
                 calls = {row["id"]: row for row in map(json.loads, path.read_text().splitlines())}
                 self.assertEqual(calls["Q2"]["status"], "open")
                 written, = [row for row in map(json.loads, log.read_text().splitlines()) if row["id"] == "Q1"]
@@ -569,16 +570,16 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                  "options": [YES, "Decline the grant"]}
         path.write_text(json.dumps(shown) + "\n")
         subprocess.run([str(root / "bin/fleet-goal"), "new", str(goal), "--goal", "Run the decisions desk"],
-                       env=self.env, capture_output=True, text=True, timeout=8, check=True)
+                       env=self.env, capture_output=True, text=True, timeout=LIMIT, check=True)
         subprocess.run(["bash", str(root / "skills/running-the-decisions-desk/desk.sh"), "take", "Q1"],
                        env=dict(self.env, FLEET_GOAL_BIN=str(root / "bin/fleet-goal")),
-                       capture_output=True, text=True, timeout=8, check=True)
+                       capture_output=True, text=True, timeout=LIMIT, check=True)
 
         def token():
             result = subprocess.run(
                 [sys.executable, "-c", "import fleet_decisions as d; print(d.find_open('Q1')['pickVersion'])"],
                 env=dict(self.env, PYTHONPATH=str(root / "lib")),
-                capture_output=True, text=True, timeout=8, check=True)
+                capture_output=True, text=True, timeout=LIMIT, check=True)
             return result.stdout.strip()
 
         def reopen():
@@ -734,7 +735,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                     desk.rename(moved)
                     subprocess.run([str(FLEET.with_name("fleet-goal")), "new", str(desk),
                                     "--goal", "Run the decisions desk"], env=self.env,
-                                   text=True, capture_output=True, timeout=8, check=True)
+                                   text=True, capture_output=True, timeout=LIMIT, check=True)
                 elif case == "truncated":
                     desk.write_text(desk.read_text()[:40])
                 elif case == "edited":
@@ -878,7 +879,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
         with subprocess.Popen(command, env=self.env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as pending:
             try:
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + LIMIT
                 while not self.ready.exists() and pending.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(self.ready.exists())
@@ -886,7 +887,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.assertEqual(self.cli("stop", PR)["state"], "stopped")
             finally:
                 self.release.touch()
-            _, err = pending.communicate(timeout=5)
+            _, err = pending.communicate(timeout=LIMIT)
             self.assertNotEqual(pending.returncode, 0)
             self.assertIn("no active PR grant", err)
         self.assertEqual(self.cli("status", PR)["state"], "stopped")
@@ -1106,14 +1107,14 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
         with subprocess.Popen(command, env=self.env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as pending:
             try:
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + LIMIT
                 while not self.ready.exists() and pending.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(self.ready.exists())
                 self.cli(*args, error="action 1 started")
             finally:
                 self.release.touch()
-            stdout, err = pending.communicate(timeout=5)
+            stdout, err = pending.communicate(timeout=LIMIT)
             self.assertEqual(pending.returncode, 0, err)
         self.assertEqual(self.cli(*args), json.loads(stdout))
         self.assertEqual(len(self.mutations()), 1)
@@ -1286,7 +1287,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
         pending = [subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                    for _ in range(2)]
         for process in pending:
-            _, err = process.communicate(timeout=8)
+            _, err = process.communicate(timeout=LIMIT)
             self.assertEqual(process.returncode, 0, err)
         self.cli("stop", PR)
 
@@ -1367,7 +1368,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 try:
                     for args, process in zip(commands, processes):
                         with self.subTest(mode=mode, args=args):
-                            out, err = process.communicate(timeout=10)
+                            out, err = process.communicate(timeout=LIMIT)
                             self.assertNotEqual(process.returncode, 0, out)
                             self.assertIn("PR grant authority is busy; try again", err)
                             self.assertNotIn("damaged", err)
@@ -1390,7 +1391,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
         with subprocess.Popen(cmd, env=self.env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as pending:
             try:
-                deadline = time.monotonic() + 3
+                deadline = time.monotonic() + LIMIT
                 while not self.ready.exists() and pending.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(self.ready.exists())
@@ -1407,7 +1408,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 else:
                     locker.execute("BEGIN IMMEDIATE")
                 self.release.touch()
-                out, err = pending.communicate(timeout=8)
+                out, err = pending.communicate(timeout=LIMIT)
                 self.assertNotEqual(pending.returncode, 0, out)
         return err
 
@@ -1616,11 +1617,11 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                     cmd = [str(FLEET), "pr-grant", *args]
                     with subprocess.Popen(cmd, env=self.env, text=True, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE) as concurrent:
-                        out, err = concurrent.communicate(timeout=3)
+                        out, err = concurrent.communicate(timeout=LIMIT)
                     self.assertNotEqual(concurrent.returncode, 0, out)
                     self.assertIn("no matching GitHub confirmation", err)
                     self.release.touch()
-                    out, err = retry.communicate(timeout=3)
+                    out, err = retry.communicate(timeout=LIMIT)
                     self.assertEqual(retry.returncode, 0, err)
                 result = json.loads(out)
                 self.assertEqual(result["host_id"], "8")
@@ -1696,7 +1697,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
             try:
                 self.cli("stop", PR, error="readonly database")
                 self.release.touch()
-                out, err = pending.communicate(timeout=8)
+                out, err = pending.communicate(timeout=LIMIT)
                 self.assertNotEqual(pending.returncode, 0, out)
                 self.assertIn("read-only; cannot record a stop", err)
                 self.assertEqual(self.mutations(), [])
@@ -1708,7 +1709,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
 
     def test_run_help_discloses_withdrawn_review_gap(self):
         result = subprocess.run([str(FLEET), "pr-grant", "run", "--help"], env=self.env,
-                                text=True, capture_output=True, timeout=8, check=True)
+                                text=True, capture_output=True, timeout=LIMIT, check=True)
         self.assertIn("withdrawn after eligibility", " ".join(result.stdout.split()))
 
     def test_pr_view_and_checks_use_owner_repo_with_an_explicit_host(self):
