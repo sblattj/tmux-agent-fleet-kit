@@ -3055,6 +3055,13 @@ _RAW_PRIMARY_ID = re.compile(rb'"id"\s*:\s*"(Q[0-9]{1,18})"')
 
 
 def _valid_recovery(row):
+    amendment = row.get("answerAmendment")
+    if amendment is not None and (not isinstance(amendment, dict) or amendment.get("id") != row["id"]
+                                  or not all(isinstance(amendment.get(key), str)
+                                             for key in ("amendmentId", "verbatim"))):
+        return False
+    if not isinstance(row.get("answerAmendmentLogged", False), bool):
+        return False
     delivery = row.get("answerDelivery")
     if delivery is not None:
         if (not all(isinstance(delivery.get(k), str) for k in ("key", "from", "text"))
@@ -4525,8 +4532,8 @@ def _ago_iso(at):
 
 
 _ANSWER_FIELDS = (
-    "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "via",
-    "answerFrontend", "answerKind", "answeredRev",
+    "shownVersion", "subjectCheck", "answerDelivery", "answerAmendment", "answerAmendmentLogged",
+    "via", "answerFrontend", "answerKind", "answeredRev",
 )
 
 
@@ -4684,35 +4691,139 @@ def _resume_legacy_delivery(row):
                              "from": old["from"], "lanes": records}
 
 
-def _answer_amendments(lines):
-    latest = {}
-    for line in lines:
-        if line.get("amend") is not True:
-            continue
-        cid, stamp = line.get("id"), _stale().parse_iso(line.get("at"))
-        if isinstance(cid, str) and stamp and (cid not in latest or stamp > latest[cid]):
-            latest[cid] = stamp
-    return latest
-
-
 @lru_cache(maxsize=8)
 def _amendments_for_log_version(path, _version):
-    return _answer_amendments(read_decision_file(path, require_id=False)[0])
+    return [line for line in read_decision_file(path, require_id=False)[0] if line.get("amend") is True]
 
 
-def _answer_amended(row, amendments=None):
-    # Older desk.sh versions record amendments only in the shared answer log.
-    if amendments is None:
-        path = decisions_log_path()
+def _cached_answer_amendments():
+    path = decisions_log_path()
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return []
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    return _amendments_for_log_version(path, version)
+
+
+@contextmanager
+def decision_delivery_lock(did):
+    """Serialize relay attempts and amendments for the canonical call ID."""
+    path = os.path.join(state_dir(), ".decision-delivery-%s.lock" % _check_name(did))
+    _ensure_write_dir(path)
+    with open(path, "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def current_answer_amendment(row, entries=None):
+    if row.get("status") not in ("answered", "answered-elsewhere"):
+        return None
+    if isinstance(row.get("answerAmendment"), dict):
+        return row["answerAmendment"]
+    # Older desks only recorded amendments in the log. A delayed answer logger can
+    # have appended the original answer after the amendment, so check its generation.
+    ids = tuple(_decision_identities(row))
+    stamp = _stale().parse_iso(row.get("answeredAt"))
+    key = (row.get("answerDelivery") or {}).get("key")
+    for line in reversed(_cached_answer_amendments() if entries is None else entries):
+        if (line.get("id") not in ids or not line.get("amend") or
+                not isinstance(line.get("verbatim"), str)):
+            continue
+        if line.get("amendmentId"):
+            # A durable entry for another generation also bounds older unkeyed entries.
+            return line if key and line.get("amendsDeliveryId") == key else None
+        at = _stale().parse_iso(line.get("at"))
+        if at and (not stamp or at >= stamp):
+            return line
+    return None
+
+
+def decision_answer_history(rows=None):
+    """Show a committed amendment even during recovery of its append-only log."""
+    entries = decision_log_rows()
+    amendments = [line for line in entries if line.get("amend")]
+    latest = {line.get("id"): line for line in entries if isinstance(line.get("id"), str) and not line.get("action")}
+    for row in decisions() if rows is None else rows:
+        amendment = current_answer_amendment(row, amendments)
+        if amendment and latest.get(row["id"]) != amendment:
+            entries.append(amendment)
+    return entries
+
+
+def latest_decision_answers(rows=None):
+    entries = decision_answer_history(rows)
+    return {line["id"]: line for line in entries
+            if isinstance(line.get("id"), str) and line["id"] and not line.get("action")}
+
+
+def _save_amendment(row, line):
+    clear_decision_answer_fields(row)
+    row.update(answer=line["verbatim"], answerAmendment=line)
+
+
+def _flush_amendment(line):
+    append_once(decisions_log_path(), line, "amendmentId")
+
+    def mark_logged(row):
+        if row.get("answerAmendment") == line:
+            row["answerAmendmentLogged"] = True
+
+    update_decision(line["id"], mark_logged)
+
+
+def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None):
+    """Commit the replacement and cancel the old receipt before returning to the desk."""
+    row = decision_write_target(did, require_row=True)
+    cid = row["id"]
+    with decision_delivery_lock(cid):
+        row = decision_write_target(cid, require_row=True)
+        if row.get("status") not in ("answered", "answered-elsewhere"):
+            raise Refused("%s is %s: amend adds to an answer already given" % (cid, row.get("status")))
+        entries = decision_log_rows()
+        previous = current_answer_amendment(row, entries)
+        if previous is None:
+            previous = next((line for line in reversed(entries)
+                             if line.get("id") == cid and not line.get("action")
+                             and line.get("verbatim") == row.get("answer")), {})
+        receipt = row.get("answerDelivery") or {}
+        original = previous.get("verbatim") or row.get("answer") or ""
+        line = {field: previous[field] for field in ("by", "kind", "via") if field in previous}
+        for field, value in (("by", receipt.get("from")), ("kind", row.get("answerKind")), ("via", row.get("via"))):
+            if value:
+                line.setdefault(field, value)
+        extra = decode_json(os.environ.get("FLEET_DECISION_EXTRA") or "{}")
+        if not isinstance(extra, dict):
+            raise ValueError("amendment log metadata must be an object")
+        # An addendum does not inherit the original pick's grant or delivery proof.
+        unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action"}
+        line.update({k: v for k, v in extra.items() if k not in unsafe})
+        if row.get("laneCall"):
+            recipients = decision_askers(row)
+        line.update(id=cid, at=now(), asker=row.get("from") or "", amend=True, amended=addendum,
+                    verbatim=original + " | amended: " + addendum, amendmentId=uuid.uuid4().hex,
+                    amendsDeliveryId=receipt.get("key"),
+                    relayedTo=recipients or previous.get("relayedTo") or list(receipt.get("lanes") or ())
+                    or ([row["from"]] if row.get("from") else []))
+        if legacy is not None:
+            line.update({k: legacy[k] for k in ("by", "kind", "via") if k in legacy})
+
+        def commit(target):
+            if answer_delivery_identity(target) != answer_delivery_identity(row) or target.get("status") != row.get("status"):
+                raise Refused("%s changed before the amendment could be saved" % cid)
+            _save_amendment(target, line)
         try:
-            stat = os.stat(path)
-        except FileNotFoundError:
-            return False
-        version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
-        amendments = _amendments_for_log_version(path, version)
-    generation = _stale().parse_iso(row.get("answeredAt"))
-    return any(cid in amendments and (not generation or amendments[cid] >= generation)
-               for cid in _decision_identities(row))
+            update_decision(cid, commit)
+        except (OSError, Refused) as exc:
+            raise Refused("%s amendment could not be saved: %s" % (cid, exc)) from exc
+        try:
+            _flush_amendment(line)
+            if desk_script is not None:
+                subprocess.run(["bash", desk_script, "_record-amend", did, line["verbatim"], row["status"],
+                                row.get("answeredAt") or line["at"]], check=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise Refused("%s amendment saved in the store, but finishing the log or desk copy failed: %s" %
+                          (cid, exc)) from exc
 
 
 def _answer_log_line(row, delivery, results):
@@ -4739,12 +4850,15 @@ def _delivery_results(delivery):
 
 
 def _recover_answer_logs(rows, results=None, extra=None):
-    pending = {}
+    pending, pending_amendments = {}, {}
     for row in rows:
+        amendment = row.get("answerAmendment")
+        if amendment and not row.get("answerAmendmentLogged"):
+            pending_amendments[row["id"]] = amendment["amendmentId"]
         delivery = _current_delivery(row)
         if delivery and not delivery.get("logged"):
             pending[row["id"]] = delivery["key"]
-    if not pending:
+    if not pending and not pending_amendments:
         return
 
     def append_current(rows):
@@ -4754,18 +4868,25 @@ def _recover_answer_logs(rows, results=None, extra=None):
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             keys, legacy = set(), {}
             lines = _read_decision_rows(f, require_id=False)[0]
-            amendments = _answer_amendments(lines)
+            amendments = [line for line in lines if line.get("amend") is True]
+            amendment_ids = {line["amendmentId"] for line in amendments if isinstance(line.get("amendmentId"), str)}
             for line in lines:
                 if isinstance(line.get("deliveryId"), str):
                     keys.add(line["deliveryId"])
                 elif isinstance(line.get("id"), str) and isinstance(line.get("verbatim"), str):
                     legacy.setdefault((line["id"], line["verbatim"]), []).append(line)
             for row in rows:
+                amendment = row.get("answerAmendment")
+                if (amendment and not row.get("answerAmendmentLogged")
+                        and amendment["amendmentId"] == pending_amendments.get(row["id"])):
+                    if amendment["amendmentId"] not in amendment_ids:
+                        _append_record(f, json.dumps(amendment))
+                    row["answerAmendmentLogged"] = True
                 if row["id"] not in pending:
                     continue
                 delivery = _current_delivery(row)
                 if (not delivery or delivery.get("logged") or delivery["key"] != pending[row["id"]]
-                        or _answer_amended(row, amendments)):
+                        or current_answer_amendment(row, amendments)):
                     continue
                 rev = _revisions().current_rev(row)
                 existing = legacy.get((row["id"], row["answer"]), ())
@@ -4783,8 +4904,8 @@ def _recover_answer_logs(rows, results=None, extra=None):
     _with_decisions(append_current)
 
 
-def _record_answer_log(row, delivery, results):
-    record_answer_delivery_log(row, results)
+def _record_answer_log(row, delivery, results, *, locked=False):
+    record_answer_delivery_log(row, results, locked=locked)
 
 
 _DECISION_WAKE_BACKOFF = (60, 300, 1800)
@@ -4799,22 +4920,52 @@ def _delivery_due(step, when=None):
 
 
 def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover_notices=True, automatic=False,
-                            native_ok=False):
-    """Finish missing inbox writes and wakes for the current answer."""
+                            expected_key=None, locked=False):
+    """Finish missing inbox writes and wakes within the call's amendment lock."""
     if recover_notices:
         flush_decision_notices(recover_answers=False)
+    if not locked:
+        row = get_decision(did)
+        if row is None:
+            return {} if expected_key else None
+        with decision_delivery_lock(row["id"]):
+            return retry_decision_delivery(row["id"], retry_wakes=retry_wakes, record_log=record_log,
+                                           recover_notices=False, automatic=automatic,
+                                           expected_key=expected_key, locked=True)
     row = get_decision(did)
-    if row and row.get("status") == "answered" and _answer_amended(row):
+    if row is None:
+        return {} if expected_key else None
+    did = row["id"]
+    amendment = current_answer_amendment(row)
+    if amendment:
+        if not row.get("answerAmendment"):
+            amendment = dict(amendment, id=did, amendmentId=uuid.uuid4().hex,
+                             amendsDeliveryId=(row.get("answerDelivery") or {}).get("key"))
+            def adopt(target):
+                if target == row:
+                    _save_amendment(target, amendment)
+            updated = update_decision(did, adopt)
+            if updated.get("answerAmendment") != amendment:
+                return {}
+        elif row.get("answerAmendmentLogged"):
+            return {}
+        try:
+            _flush_amendment(amendment)
+        except OSError as exc:
+            if retry_wakes:
+                raise Refused("%s is amended; its log entry could not be recovered: %s" % (did, exc)) from exc
+            log("%s amendment log recovery failed: %s" % (did, exc))
+        return {}
+    if expected_key is not None and (row.get("answerDelivery") or {}).get("key") != expected_key:
         return {}
     delivery = _current_delivery(row)
     if not delivery and row and (row.get("answerDelivery") or {}).get("pending") is not None:
         row = update_decision(row["id"], _resume_legacy_delivery)
         delivery = _current_delivery(row)
     if not delivery:
-        return None
+        return {} if expected_key else None
     key = delivery["key"]
     when = time.time() if automatic else None
-    native_instructions = {}
     for lane, received in delivery["lanes"].items():
         if not _delivery_due(received, when):
             continue
@@ -4825,7 +4976,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
             def commit(rows):
                 target = _find_row(rows, row["id"])
                 current = _current_delivery(target)
-                if not current or current["key"] != key or _answer_amended(target):
+                if not current or current["key"] != key or current_answer_amendment(target):
                     return False
                 entry = current["lanes"][lane]
                 if not _delivery_due(entry, when):
@@ -4833,9 +4984,6 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
                 if not entry["inbox"]:
                     write_inbox()
                     entry["inbox"] = True
-                    if "nativeAfter" in steps:
-                        entry.update(nativeAfter=steps["nativeAfter"],
-                                     result="delivered (inbox written; native wake pending): %s" % lane)
                 return True
             return _with_decisions(commit)
 
@@ -4843,7 +4991,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
             def commit(rows):
                 target = _find_row(rows, row["id"])
                 current = _current_delivery(target)
-                if not current or current["key"] != key or _answer_amended(target):
+                if not current or current["key"] != key or current_answer_amendment(target):
                     return "queued (answer changed before relay): %s" % lane
                 entry = current["lanes"][lane]
                 if not entry.get("handoff"):
@@ -4853,17 +5001,15 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
 
         steps = {"commit_inbox": commit_inbox, "commit_relay": commit_relay}
         try:
+            # A caller-side SendMessage could outlive an amendment after this lock is released.
             result = deliver(delivery["from"], lane, delivery["text"], message_key="decision-answer-" + key,
-                             wake_existing=True, steps=steps, native_ok=native_ok)
+                             wake_existing=True, steps=steps)
         except Exception as e:
             result = "failed %s (answer still owed: %s)" % (lane, type(e).__name__)
             # A repeat answer also retries an interrupted wake.
             steps["interrupted"] = True
 
         if steps.get("skipped"):
-            continue
-        if "nativeAfter" in steps and not steps.get("interrupted"):
-            native_instructions[lane] = result
             continue
 
         def receipt(current):
@@ -4890,14 +5036,13 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
         row = update_decision(row["id"], receipt)
         if not (current_delivery := _current_delivery(row)) or current_delivery["key"] != key:
             return {}
-    row = get_decision(row["id"]) if native_instructions else row
     delivery = _current_delivery(row)
     if not delivery or delivery["key"] != key:
         return {}
     results = _delivery_results(delivery)
     if record_log or (retry_wakes and not automatic):
-        _record_answer_log(row, delivery, results)
-    return {**results, **native_instructions}
+        _record_answer_log(row, delivery, results, locked=True)
+    return results
 
 
 def retry_pending_decision_deliveries():
@@ -5038,7 +5183,10 @@ def decision_answer_line(cid, answer, note="", kind=None):
     return "[answer %s]%s %s" % (cid, suffix, answer)
 
 
-def record_answer_delivery_log(row, delivery, extra=None):
+def record_answer_delivery_log(row, delivery, extra=None, *, locked=False):
+    if not locked:
+        with decision_delivery_lock(row["id"]):
+            return record_answer_delivery_log(row, delivery, extra, locked=True)
     try:
         _recover_answer_logs([row], delivery, extra)
     except OSError as exc:
@@ -5108,17 +5256,23 @@ def t_decision_answer(args):
     row = decision_write_target(did)
     if not row:
         raise ValueError("no such decision: %s" % did)
+    with decision_delivery_lock(row["id"]):
+        row = decision_write_target(row["id"], require_row=True)
+        return _answer_decision_locked(args, row, answer)
+
+
+def _answer_decision_locked(args, row, answer):
     _check_desk_closed(row)
     answer = answer_with_text(row, answer)
     frm = os.environ.get("FLEET_NAME") or desk_name()
     if row.get("status") == "answered":
-        if answer != answer_with_text(row, row.get("answer")) or _answer_amended(row):
+        if answer != answer_with_text(row, row.get("answer")) or current_answer_amendment(row):
             raise closed_error(row)
         if args.get("rev") is not None and str(args["rev"]) != str(_revisions().current_rev(row)):
             check_answer_version(row, args["rev"])
         receipt = row.get("answerDelivery") or {}
         if _current_delivery(row) or "pending" in receipt:
-            delivery = retry_decision_delivery(row["id"], retry_wakes=True, native_ok=_MCP_CALL[0])
+            delivery = retry_decision_delivery(row["id"], retry_wakes=True, locked=True)
             if delivery is not None:
                 return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
         if not receipt and (row.get("via") in ("desk", "doctor") or not row.get("laneCall")):
@@ -5133,11 +5287,11 @@ def t_decision_answer(args):
             def adopt(current):
                 if decision_version(current) != decision_version(row):
                     raise AnswerVersionChanged("%s changed while recovering delivery" % current["id"])
-                if _answer_amended(current):
+                if current_answer_amendment(current):
                     raise closed_error(current)
                 queue_decision_delivery(current, frm, note, desk_relay=True)
             update_decision(row["id"], adopt)
-            delivery = retry_decision_delivery(row["id"], record_log=True, native_ok=_MCP_CALL[0]) or {}
+            delivery = retry_decision_delivery(row["id"], record_log=True, locked=True) or {}
             return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
     if row.get("status") != "open":
         raise closed_error(row)
@@ -5153,7 +5307,8 @@ def t_decision_answer(args):
     targets = [row.get("from"), *(row.get("askers") or [])]
     target = mark_decision(row["id"], answer, extra=fields, only_open=True, checked=row,
                            answer_delivery=(frm, note), askers=targets)
-    delivery = retry_decision_delivery(target["id"], record_log=True, native_ok=_MCP_CALL[0]) or {}
+    delivery = retry_decision_delivery(target["id"], record_log=True,
+                                       expected_key=target["answerDelivery"]["key"], locked=True) or {}
     return "answered %s; %s" % (target["id"], "; ".join(delivery.values()) or "no asker to deliver to")
 
 
@@ -5854,12 +6009,25 @@ def decision_cli(args):
                 if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
                     fields["subjectCheck"] = note
                 delivery = (sender, note)
-            marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
-                                   answer_delivery=delivery, desk_relay=delivery is not None,
-                                   relayed_to=relayed_to, already_relayed=already_relayed, askers=relayed_to)
-            if delivery is not None:
-                results = retry_decision_delivery(marked["id"]) or {}
-                record_answer_delivery_log(marked, results)
+            with decision_delivery_lock(row["id"]):
+                marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
+                                       answer_delivery=delivery, desk_relay=delivery is not None,
+                                       relayed_to=relayed_to, already_relayed=already_relayed, askers=relayed_to)
+                if delivery is not None:
+                    results = retry_decision_delivery(marked["id"], expected_key=marked["answerDelivery"]["key"],
+                                                      locked=True) or {}
+                    record_answer_delivery_log(marked, results, locked=True)
+                desk_script = os.environ.get("FLEET_DECISION_DESK_SCRIPT")
+                if desk_script:
+                    command = "_record-answer" if delivery is not None else "_record-elsewhere"
+                    callback_args = [did, answer]
+                    if delivery is not None:
+                        callback_args.extend(_delivery_askers(marked, relayed_to))
+                    try:
+                        subprocess.run(["bash", desk_script, command, *callback_args], check=True, timeout=60)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        raise Refused("%s answer saved in the store, but the desk copy failed: %s" %
+                                      (row["id"], exc)) from exc
             print(marked["id"])
             return 0
         if verb == "may-answer" and len(args) == 1:

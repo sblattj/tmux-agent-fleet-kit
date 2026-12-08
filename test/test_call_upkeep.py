@@ -483,7 +483,7 @@ class CallUpkeep(TtlBase):
                                       " return original(path, text)\n"
                                       "m._append_line=fail\n"
                                       "if hasattr(m, '_record_answer_log'): "
-                                      "m._record_answer_log=lambda *a: os._exit(37)\n"
+                                      "m._record_answer_log=lambda *a, **kw: os._exit(37)\n"
                                       + self.mesh_answer_script(cid)))
         self.assertFalse(self.answer(cid, "a")["isError"])
         rows = [r for r in self.log_lines() if r["id"] == cid]
@@ -578,8 +578,8 @@ class CallUpkeep(TtlBase):
     def test_no_retry_or_recovery_can_relay_an_answer_after_amendment(self):
         cid = self.pin_ask("lane-a")
         self.assertEqual(self.pin_ask("lane-b"), cid)
-        row = mesh.mark_decision(cid, "a: round icon", extra={"via": "desk"},
-                                 answer_delivery=("DECISIONS", ""))
+        mesh.mark_decision(cid, "a: round icon", extra={"via": "desk"},
+                           answer_delivery=("DECISIONS", ""))
         self.run_ok([TD.DESK, "take", cid])
         self.run_ok([TD.DESK, "amend", cid, "hold for the reviewer"])
         amendment = self.log_lines()[-1]
@@ -592,7 +592,45 @@ class CallUpkeep(TtlBase):
         self.run_ok([TD.FLEET, "decisions", "queue", "--receipt"])
         self.assertEqual(self.answers_in("lane-a") + self.answers_in("lane-b"), [])
         self.assertEqual(self.log_lines(), [amendment])
-        self.assertEqual(self.rows()[cid]["answer"], row["answer"])
+        current = self.rows()[cid]
+        self.assertEqual(current["answer"], amendment["verbatim"])
+        self.assertEqual(current["answerAmendment"], amendment)
+        self.assertNotIn("answerDelivery", current)
+
+    def test_late_joiners_only_receive_the_current_answer_after_an_amendment(self):
+        cid = self.pin_ask("lane-a")
+        shown = mesh.decision_version(mesh.get_decision(cid))
+        self.assertEqual(self.pin_ask("lane-b"), cid)
+        self.assertEqual(mesh.decision_version(mesh.get_decision(cid)), shown)
+        old = mesh.mark_decision(cid, "a: round icon", checked=mesh.get_decision(cid),
+                                 answer_delivery=("DECISIONS", ""))
+        self.assertEqual(set(old["answerDelivery"]["lanes"]), {"lane-a", "lane-b"})
+        self.run_ok([TD.DESK, "take", cid])
+        # Save the withdrawal, but simulate a crash before its log append.
+        with patch.object(mesh, "_flush_amendment", side_effect=OSError("injected append failure")):
+            with self.assertRaisesRegex(mesh.Refused, "amendment saved in the store"):
+                mesh.amend_decision(cid, "withdraw this answer")
+        mesh.retry_pending_decision_deliveries()
+        mesh.retry_pending_decision_deliveries()
+        self.assertEqual(self.answers_in("lane-a") + self.answers_in("lane-b"), [])
+        amendment, = self.log_lines()
+        self.assertIn("withdraw this answer", amendment["verbatim"])
+
+        mesh.update_decision(cid, mesh.reopen_decision)
+        self.assertEqual(self.pin_ask("lane-c"), cid)
+        result = self.rpc("decision_answer", "DECISIONS", id=cid, answer="b")
+        self.assertFalse(result["isError"], result)
+        self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=cid, answer="b")["isError"])
+        mesh.retry_pending_decision_deliveries()
+        receipt = self.rows()[cid]["answerDelivery"]
+        self.assertNotEqual(receipt["key"], old["answerDelivery"]["key"])
+        self.assertEqual(set(receipt["lanes"]), {"lane-a", "lane-b", "lane-c"})
+        for lane in receipt["lanes"]:
+            answers = [line for line in self.inbox(lane) if line["text"].startswith(f"[answer {cid}]")]
+            line, = answers
+            self.assertTrue(line["text"].endswith(" b: line icon"), line)
+            self.assertEqual(line["id"], "decision-answer-" + receipt["key"])
+        self.assertEqual(len(self.log_lines()), 2)
 
     def test_delivery_checks_receipt_key_at_the_actual_inbox_write(self):
         cid = self.pin_ask("lane-a")
@@ -690,53 +728,44 @@ m.retry_decision_delivery({cid!r})
                 self.assertNotEqual(self.pin_ask("lane-a", question, options),
                                     self.pin_ask("lane-b", question, options))
 
-    def test_claude_answer_uses_native_route_with_one_receipt(self):
+    def test_claude_answer_uses_the_managed_inbox_without_a_late_native_send(self):
         cid = self.ask("Which icon fits?", "lane-a", "round,line")
         env = {"CLAUDECODE": "1", "FLEET_NATIVE_GRACE": "3600"}
-        result = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a", env=env)
-        self.assertFalse(result["isError"], result)
-        self.assertIn("Now call SendMessage", self.text(result))
-        records = [row for row in self.inbox("lane-a") if row["text"].startswith(f"[answer {cid}]")]
-        self.assertEqual(len(records), 1)
-        line, = records
-        self.assertEqual(line["native"], "pending")
-        repeat = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a", env=env)
-        self.assertFalse(repeat["isError"], repeat)
-        self.assertNotIn("Now call SendMessage", self.text(repeat))
-        with patch.object(mesh, "wake") as wake:
-            mesh.retry_pending_decision_deliveries()
-            wake.assert_not_called()
-        from fleet_decisions import called_list
-        card = next(card for card in called_list() if card["id"] == cid)
-        self.assertEqual((card["badge"], card["retry"]), ("relayed", False))
-        with patch.object(mesh, "wake") as wake:
-            mesh.retry_decision_delivery(cid, retry_wakes=True)
-            wake.assert_not_called()
+        for _ in range(2):
+            result = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a", env=env)
+            self.assertFalse(result["isError"], result)
+            self.assertNotIn("Now call SendMessage", self.text(result))
+        line, = [row for row in self.inbox("lane-a") if row["text"].startswith(f"[answer {cid}]")]
         receipt = self.rows()[cid]["answerDelivery"]
-        self.assertFalse(receipt["lanes"]["lane-a"]["wake"])
+        self.assertNotIn("native", line)
         self.assertEqual(line["id"], "decision-answer-" + receipt["key"])
-        mesh._append_line(os.path.join(self.state, "inbox", "lane-a.native"), line["id"])
-        with patch.object(mesh, "wake") as wake, patch.object(mesh.time, "time", return_value=time.time() + 3601):
-            mesh.retry_pending_decision_deliveries()
-            wake.assert_not_called()
-        self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"]["lane-a"]["wake"])
-        self.assertEqual(self.answers_in("lane-a"), [f"[answer {cid}] a: round"])
         self.assertEqual(len([row for row in self.log_lines() if row["id"] == cid]), 1)
 
-    def test_native_answer_without_confirmation_falls_back_after_grace(self):
-        cid = self.ask("Which icon fits?", "lane-a", "round,line")
-        env = {"CLAUDECODE": "1", "FLEET_NATIVE_GRACE": "3600"}
-        result = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a", env=env)
-        self.assertIn("Now call SendMessage", self.text(result))
-        with patch.object(mesh, "wake", return_value=("stub", True, "ok")) as wake:
-            mesh.retry_pending_decision_deliveries()
-            wake.assert_not_called()
-            with patch.object(mesh.time, "time", return_value=time.time() + 3601):
-                mesh.retry_pending_decision_deliveries()
-                mesh.retry_pending_decision_deliveries()
-            wake.assert_called_once()
-        self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"]["lane-a"]["wake"])
-        self.assertEqual(self.answers_in("lane-a"), [f"[answer {cid}] a: round"])
+    def test_legacy_native_answer_waits_for_ack_or_grace_without_duplicate_inbox(self):
+        for confirm in (False, True):
+            with self.subTest(confirm=confirm):
+                cid = self.ask(f"Which icon fits case {confirm}?", "lane-a", "round,line")
+                row = mesh.mark_decision(cid, "a: round", answer_delivery=("DECISIONS", ""))
+                key = "decision-answer-" + row["answerDelivery"]["key"]
+                mesh._append_line(mesh._inbox_path("lane-a"), json.dumps(
+                    dict(id=key, at=mesh.now(), text=f"[answer {cid}] a: round", native="pending",
+                         to="lane-a", **{"from": "DECISIONS"})))
+                until = time.time() + 3600
+                mesh.update_decision(cid, lambda current: current["answerDelivery"]["lanes"]["lane-a"].update(
+                    inbox=True, nativeAfter=until, result="delivered (inbox written; native wake pending): lane-a"))
+                with patch.object(mesh, "wake", return_value=("stub", True, "ok")) as wake:
+                    mesh.retry_pending_decision_deliveries()
+                    mesh.retry_decision_delivery(cid, retry_wakes=True)
+                    wake.assert_not_called()
+                    if confirm:
+                        mesh._append_line(os.path.join(self.state, "inbox", "lane-a.native"), key)
+                    with patch.object(mesh.time, "time", return_value=until + 1):
+                        mesh.retry_pending_decision_deliveries()
+                        mesh.retry_pending_decision_deliveries()
+                    self.assertEqual(wake.call_count, 0 if confirm else 1)
+                self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"]["lane-a"]["wake"])
+                self.assertEqual([text for text in self.answers_in("lane-a") if text.startswith(f"[answer {cid}]")],
+                                 [f"[answer {cid}] a: round"])
 
     def test_send_approval_calls_cannot_join_ordinary_calls(self):
         row = {"from": "lane-a", "at": mesh.now(), "status": "open", "question": "Which icon fits?",
