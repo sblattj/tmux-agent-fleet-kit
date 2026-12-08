@@ -55,6 +55,7 @@ class Schedule(unittest.TestCase):
         os.chmod(fleet, 0o755)
         self.sock = "fleet-sched-%d-%d" % (os.getpid(), time.monotonic_ns() % 10 ** 6)
         self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": self.tmp}, self.tmp)
+        del self.env["FLEET_SCHEDULE_SPAWN"]  # this file is about the schedule
         self.env.update({"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_TMUX_SESSION": "t",
                          "FLEET_SCHEDULE_SCALE": "0.01", "STUB_DIR": self.stub, "FLEET_ROLE": "", "LC_ALL": "C"})
         self.roster({"ROUTE": {"cli": "claude", "status": "live"}})
@@ -265,6 +266,10 @@ class Schedule(unittest.TestCase):
         self.assertNotIn("schedule", tick())
         self.version("1.0.0")
         self.assertNotIn("schedule", tick("--no-hooks"))
+        self.env["FLEET_SCHEDULE_SPAWN"] = "0"
+        self.assertNotIn("schedule", tick())
+        self.assertEqual(self.fleet("status")[0], 1, "not running: the environment said no")
+        del self.env["FLEET_SCHEDULE_SPAWN"]
         self.assertIn("schedule: started in tmux session t-bg", tick())
         self.until("a call", lambda: self.count("decisions"))
         self.assertNotIn("schedule", tick(), "nothing to say while it runs")

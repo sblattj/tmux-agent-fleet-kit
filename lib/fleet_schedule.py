@@ -18,7 +18,8 @@ that hangs or fails never holds up another one. The `job` process keeps the time
 Three failures in a row send ROUTE one message; the next one comes only after a success in between.
 
 It never runs on a kit before 1.0, nor while the roster has a desk that 1.0 retires and `fleet update` has not retired yet.
-After a reboot the first `fleet tick` or `fleet desks up` starts it.
+After a reboot the first `fleet tick` or `fleet desks up` starts it. FLEET_SCHEDULE_SPAWN=0 in their environment keeps
+them from doing so (the kit's tests set it); `fleet schedule start` still works.
 State: $FLEET_STATE/schedule/ {run.lock, hold, NAME.lock, NAME.json, NAME.out, NAME.err}. Python 3.9+ stdlib only.
 """
 import argparse
@@ -469,6 +470,9 @@ def main(argv):
     if o.cmd == "job":
         return run_job(o.name)
     if o.cmd in ("ensure", "start"):
+        if o.cmd == "ensure" and os.environ.get("FLEET_SCHEDULE_SPAWN") == "0":
+            print("schedule: not started (FLEET_SCHEDULE_SPAWN=0)")
+            return 0
         line = ensure() if o.cmd == "ensure" else start()
         print(line)
         return 1 if line.startswith("WARN") or (o.cmd == "start" and not running()) else 0

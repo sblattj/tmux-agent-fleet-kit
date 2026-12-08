@@ -8,5 +8,6 @@ no_host_tick() {
     FLEET_CONFIG_DIR KIRO_HOME XDG_CACHE_HOME XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME
   export HOME=$1/nohost-home FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$1/nohost-cdp
   export FLEET_ROLES_FILE=$1/nohost-roles.toml  # never written
+  export FLEET_SCHEDULE_SPAWN=0  # a 1.x tick starts the timer jobs, which outlive the test
   mkdir -p "$HOME"
 }

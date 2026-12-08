@@ -148,6 +148,9 @@ def clean_env():
     # FLEET_CLAUDE_PROJECTS, else ~/.claude/projects (it ignores FLEET_CLAUDE_HOME), so every test that ticked read the
     # real home, seconds per tick. A test that wants transcripts sets FLEET_CLAUDE_PROJECTS; this dir never exists.
     env["FLEET_CLAUDE_PROJECTS"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-claude-projects")
+    # issue #505: on a 1.x kit `fleet tick` and `fleet desks up` start the timer jobs in a tmux session that outlives them.
+    # test_schedule.py, which is about them, turns this off again.
+    env["FLEET_SCHEDULE_SPAWN"] = "0"
     # issue #147: FLEET_COST_MODE (on|off) beats $FLEET_STATE/cost-mode.json; the FLEET_ filter above drops it, and
     # this pop keeps it dropped if that filter ever narrows. A test that wants the mode sets it or runs `cost-mode on`.
     env.pop("FLEET_COST_MODE", None)

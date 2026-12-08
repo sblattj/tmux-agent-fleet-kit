@@ -4,6 +4,7 @@
 9222), cdp-toolkit's lease files, the transcripts under ~/.claude/projects (PR ledger), ~/.claude/sessions, the other
 CLIs' homes, roles.toml and ach's run records. This points HOME and the browser at the test's own dir and drops every
 variable that would lead back to the host. Call it first, then set what the test needs.
+On a 1.x kit a tick also starts the timer jobs (fleet_schedule.py), which outlive the test: FLEET_SCHEDULE_SPAWN=0.
 """
 import os
 
@@ -21,5 +22,6 @@ def no_host_tick(env, root):
     home = os.path.join(root, "nohost-home")
     os.makedirs(home, exist_ok=True)
     env.update(HOME=home, FLEET_CDP_URL="http://127.0.0.1:1", CDP_ARTIFACT_DIR=os.path.join(root, "nohost-cdp"),
-               FLEET_ROLES_FILE=os.path.join(root, "nohost-roles.toml"))  # never written
+               FLEET_ROLES_FILE=os.path.join(root, "nohost-roles.toml"),  # never written
+               FLEET_SCHEDULE_SPAWN="0")
     return env
