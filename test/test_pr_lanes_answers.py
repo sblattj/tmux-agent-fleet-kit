@@ -145,17 +145,117 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         self.assertEqual([len(self.inbox(lane)) for lane in (own, AUTHORED)], [counts[0] + 1, counts[1]])
         self.assertIn(cid, self.inbox(own)[-1]["text"])
 
-    def test_a_lane_that_loses_the_pr_during_its_check_does_not_refresh_the_call(self):
-        cid = self.ask(AUTHORED)
+    def move_during_the_read(self):
+        """The PR moves while a lane reads the subject. Returns the new owner."""
         before = (self.state / "pr-loops.json").read_text()
         own = self.move()
         (self.state / "moved.json").write_text((self.state / "pr-loops.json").read_text())
         (self.state / "pr-loops.json").write_text(before)
-        reader = self.bin / "gh-reader"  # the PR moves while the lane reads the subject
+        reader = self.bin / "gh-reader"
         reader.write_text(reader.read_text().replace("#!/bin/sh\n", '#!/bin/sh\ncp "%s" "%s"\n' % (
             self.state / "moved.json", self.state / "pr-loops.json")))
+        return own
+
+    def test_a_lane_that_loses_the_pr_during_its_check_does_not_refresh_the_call(self):
+        cid = self.ask(AUTHORED)
+        own = self.move_during_the_read()
         self.assertIn("moved to " + own, self.rpc("decision_refresh", AUTHORED, error=True, id=cid, note="late"))
         self.assertNotIn("refreshedAt", self.call(cid))
+
+    def test_a_lane_that_loses_the_pr_during_its_revise_does_not_change_the_call(self):
+        cid = self.ask(AUTHORED)
+        own = self.move_during_the_read()
+        before = self.call(cid)
+        self.assertIn("%s is %s's call" % (cid, own), self.rpc(
+            "decision_revise", AUTHORED, error=True, id=cid, question="Post the shorter reply on %s?" % ONE, why="late"))
+        self.assertEqual(self.owner(), own, "it moved during the read")
+        self.assertEqual(self.call(cid), before)
+
+    def revise(self, cid, *args, **kw):
+        return self.run_fleet("decisions", "revise", cid, "--question", "Post the shorter reply on %s?" % ONE,
+                              "--why", "the thread moved on", *args, **kw)
+
+    def test_a_past_owner_cannot_revise_a_joined_call_from_its_shell(self):
+        cid = self.ask("helper")
+        self.assertEqual(self.ask(AUTHORED), cid)
+        own = self.move()
+        before = self.lines("decisions.jsonl")
+        for lane in (AUTHORED, "stranger"):
+            p = self.revise(cid, env=dict(self.env, FLEET_NAME=lane, FLEET_ROLE="worker"), rc=None)
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertIn("%s is helper, %s's call" % (cid, own), p.stdout + p.stderr)
+        for name in ("helper", own, "DECIDE"):
+            p = self.revise(cid, "--by", name, env=dict(self.env, FLEET_NAME=AUTHORED, FLEET_ROLE="worker"), rc=None)
+            self.assertNotEqual(p.returncode, 0, p.stdout)
+            self.assertIn("can't revise as " + name, p.stdout + p.stderr)
+        self.assertEqual(self.lines("decisions.jsonl"), before)
+        self.revise(cid, env=dict(self.env, FLEET_NAME=own, FLEET_ROLE="worker"))
+        self.assertEqual(self.call(cid)["from"], AUTHORED, "control: the owner")
+
+    def test_the_operator_revising_for_a_past_owner_changes_only_that_lanes_part(self):
+        cid = self.ask("helper")
+        self.assertEqual(self.ask(AUTHORED), cid)
+        own = self.move()
+        shell = {k: v for k, v in self.env.items() if k not in ("FLEET_NAME", "FLEET_ROLE")}
+        self.revise(cid, "--by", AUTHORED, env=shell)
+        other = next(r for r in map(json.loads, self.lines("decisions.jsonl")) if r.get("splitFrom") == cid)
+        self.assertEqual((self.call(cid)["from"], other["from"]), (AUTHORED, "helper"))
+        self.pick(cid, "a")
+        self.assertEqual(self.heard(cid, own, "helper", AUTHORED), [1, 0, 0])
+
+    def test_the_desk_still_revises_a_call(self):
+        cid = self.ask(AUTHORED)
+        own = self.move()
+        self.revise(cid, env=self.desk_env())
+        self.assertEqual(self.call(cid)["rev"], 2)
+        self.pick(cid, "a")
+        self.assertEqual(self.heard(cid, own, AUTHORED), [1, 0])
+
+    def test_a_call_listed_on_another_pr_follows_the_pr_it_is_about(self):
+        cid, moved = self.ask(AUTHORED, TWO), self.ask(AUTHORED)
+        self.update(AUTHORED, ONE, build="failing", call=[cid])
+        self.update(AUTHORED, TWO, call=[moved])
+        own = self.move()
+        self.assertIn(cid, self.row(ONE)["calls"])
+        self.rpc("decision_refresh", AUTHORED, id=cid, note="still mine")
+        self.pick(cid, "a")
+        self.pick(moved, "a")
+        self.assertEqual(self.heard(cid, own, AUTHORED), [0, 1])
+        self.assertEqual(self.heard(moved, own, AUTHORED), [1, 0], "control: about the PR that moved")
+        shown = [[c["id"] for c in json.loads(self.lanes("status", key, "--json").stdout)["prs"][0]["calls"]]
+                 for key in (ONE, TWO)]
+        self.assertEqual(shown, [[moved], [cid]], "each owner has the call it got the answer to")
+
+    def test_a_call_whose_subject_is_no_pr_goes_by_the_prs_that_list_it(self):
+        ids = []
+        for q in ("Which colour for the demo?", "How long should the pilot run?", "Who writes the release notes?"):
+            out = self.rpc("decision_open", AUTHORED, question=q, options=["one", "two"])
+            ids.append(re.search(r"\bQ\d+", out).group(0))
+        both, one, issue = ids
+        rows = [json.loads(x) for x in self.lines("decisions.jsonl")]
+        for r in rows:
+            if r["id"] == issue:
+                r["subject"] = {"ref": "example/one#900", "state": "open", "host": "github"}  # an issue has no head
+        (self.state / "decisions.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        self.update(AUTHORED, ONE, build="failing", call=ids)
+        self.update(AUTHORED, TWO, call=[both])
+        own = self.move()
+        for cid in ids:
+            self.pick(cid, "a")
+        self.assertEqual(self.heard(both, own, AUTHORED), [0, 1], "the asker still owns the other PR")
+        self.assertEqual(self.heard(one, own, AUTHORED), [1, 0])
+        self.assertEqual(self.heard(issue, own, AUTHORED), [1, 0])
+
+    def test_a_row_that_is_set_aside_is_logged(self):
+        cid, other = self.ask(AUTHORED), self.ask(AUTHORED, TWO)
+        own = self.move()
+        self.edit_row(ONE, branch=7)
+        note = "the row of %s is set aside (branch is not text)" % ONE
+        for call, logged in ((other, False), (cid, True)):
+            p = self.run_fleet("decisions", "pick", call, "--version", grant.grants.mesh.decision_version(self.call(call)),
+                               "a", env=self.desk_env())
+            self.assertEqual("decision %s: %s" % (call, note) in p.stderr, logged, p.stderr)
+        self.assertEqual(self.heard(cid, own, AUTHORED), [0, 1], "the lane that asked")
 
     def test_the_desks_notices_about_a_call_go_to_the_new_owner(self):
         cid, gone = self.ask(AUTHORED), self.ask(AUTHORED, TWO)

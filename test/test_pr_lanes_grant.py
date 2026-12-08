@@ -267,6 +267,8 @@ class GrantAcrossLanes(Box, unittest.TestCase):
         self.dedicate(PR)
         own = self.owner(PR)
         self.pick(cid, "a")
+        self.assertEqual([sum(m["text"].startswith("[answer %s" % cid) for m in self.inbox(lane))
+                          for lane in (own, AUTHORED)], [1, 0], "the new owner hears the yes")
         self.assertEqual(self.cli("grant", PR, "--call", cid, env=dict(FLEET_NAME=own, FLEET_ROLE="worker"))["state"],
                          "active")
         self.post(AUTHORED, error="belongs to " + own)

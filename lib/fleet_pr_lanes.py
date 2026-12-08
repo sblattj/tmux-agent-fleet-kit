@@ -496,13 +496,21 @@ def call_host(row):
     return name if name and name not in loops().SNAPSHOT_HOSTS else host
 
 
+def subject_of(r):
+    return r["subject"] if isinstance(r.get("subject"), dict) else {}
+
+
+def names(r, key, row):
+    """Does this call's pinned subject name this PR."""
+    ref, host = str(subject_of(r).get("ref") or ""), subject_of(r).get("host")
+    return ref.casefold() == key.casefold() and (
+        not host or host in (call_host(row), row.get("host"), row.get("hostName")))
+
+
 def about(r, key, row):
-    """Does this call belong to this PR: its pinned subject names it, or its id is in the row's calls."""
-    subject = r.get("subject") if isinstance(r.get("subject"), dict) else {}
-    ref, host = str(subject.get("ref") or ""), subject.get("host")
-    if ref.casefold() == key.casefold() and (not host or host in (call_host(row), row.get("host"), row.get("hostName"))):
-        return True
-    return bool(set(call_ids(r)) & set(row.get("calls") or []))
+    """Does this call belong to this PR. A subject that is a PR decides. Without one (an issue has no head) the row's
+    calls do."""
+    return names(r, key, row) or (not subject_of(r).get("headSha") and bool(set(call_ids(r)) & set(row.get("calls") or [])))
 
 
 def pending_calls(key, row, rows, *, include_answers=True):
@@ -537,16 +545,26 @@ def pending_calls(key, row, rows, *, include_answers=True):
 
 def redirect(call, asker, rows):
     """Who gets what is meant for ASKER about this call: the PR's current owner when ASKER is a past one, else ASKER.
-    It follows the row and not the setting, so calls opened before `off` still reach the owner."""
-    for key, row in split(rows).items():
-        if asker != row["lane"] and asker in row.get("pastLanes", {}) and about(call, key, row):
-            return row["lane"]
-    return asker
+    It stays with ASKER while ASKER owns a PR the call belongs to. It follows the row and not the setting, so calls opened
+    before `off` still reach the owner."""
+    mine = [row for key, row in split(rows).items() if about(call, key, row)]
+    if any(row["lane"] == asker for row in mine):
+        return asker
+    return next((row["lane"] for row in mine if asker in row.get("pastLanes", {})), asker)
 
 
 def recipients(call, askers, rows):
     """ASKERS with past owners replaced by the current one, each lane once, in order."""
     rows = split(rows)
+    subject = subject_of(call)
+    ref = str(subject.get("ref") or "").casefold()
+    for key, why in rows.aside.items():
+        kept = rows.kept[key]
+        listed = kept.get("calls") if isinstance(kept, dict) else None
+        if key.casefold() == ref or (not subject.get("headSha") and isinstance(listed, list)
+                                     and any(i in listed for i in call_ids(call))):
+            _mesh().log("decision %s: the row of %s is set aside (%s), so a past owner may get what is meant for the "
+                        "owner" % (call.get("id"), label(key), why))
     return list(dict.fromkeys(redirect(call, a, rows) for a in askers if a))
 
 

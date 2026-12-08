@@ -5508,9 +5508,11 @@ def _split_revised_call(rows, damaged, prior, current):
     if len(askers) < 2 or not revisions or current.get("rev") == prior.get("rev"):
         return None
     by = revisions[-1]["by"]
-    # A PR's new owner speaks for the past owner that asked.
+    # A PR's new owner speaks for the past owner that asked. A past owner's words count for that PR, never for another
+    # asker. The desk and the operator revise the first asker's part.
     acting = {lane: current_askers(prior, [lane])[0] for lane in askers}
-    reviser = by if by in acting.values() else acting[askers[0]]
+    speaks = next(iter(current_askers(prior, [by])), by)
+    reviser = speaks if speaks in acting.values() else acting[askers[0]]
     mine = [lane for lane in askers if acting[lane] == reviser]
     actor = by if by in mine else mine[0]
     remaining = [lane for lane in askers if lane not in mine]
@@ -5536,6 +5538,11 @@ def _split_revised_call(rows, damaged, prior, current):
     return split
 
 
+def revise_refusal(row, askers):
+    return Refused("%s is %s's call: only its asker or the desk revises it; send %s the correction"
+                   % (row.get("id"), ", ".join(askers), askers[0] if askers else "the desk"))
+
+
 def t_decision_revise(args):
     """Issue #60: the asker revises an open call. Appends revisions[] {rev, at, by, why, source, old, new} and bumps
     rev in decisions.jsonl and the desk's copy (one path: fleet_decisions.revise), then tells the other side."""
@@ -5551,8 +5558,7 @@ def t_decision_revise(args):
     row = decision_write_target(did)
     askers = current_askers(row) if row is not None else []
     if row is not None and by not in askers and by != desk_name():
-        raise ValueError("%s is %s's call: only its asker or the desk revises it; send %s the correction"
-                         % (row.get("id"), ", ".join(askers), askers[0] if askers else "the desk"))
+        raise revise_refusal(row, askers)
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),
                                  claims=args.get("claims"), why=why, source=args.get("source"), by=by)
     unread = res.get("subjectUnread")

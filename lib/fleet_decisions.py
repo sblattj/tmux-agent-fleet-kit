@@ -771,7 +771,8 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     """Issue #60: the one revise path (decision_revise, desk.sh revise, the UI, refresh). Appends a revisions[] entry
     {rev, at, by, why, source, old, new, changed} and bumps rev on the decisions.jsonl row, mirrors the result onto
     the desk's copy (desk.sh _revised), then tells the other side (the desk when the asker revised, else the asker).
-    Refuses (ValueError): no why, nothing changed, a call no longer open, a different topic from rev 1."""
+    Refuses (ValueError): no why, nothing changed, a call no longer open, a different topic from rev 1, a lane that isn't
+    one of the call's current askers (#496: its PR may have moved while the subject was read)."""
     rv = mesh._revisions()
     changes = {}
     q = question if question is not None else new_q
@@ -792,11 +793,14 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     def fn(r):
         if r.get("status") != "open":
             raise rv.closed_revision(r)
+        askers = mesh.current_askers(r)
+        if by not in askers and by != mesh.desk_name() and not mesh.human_caller(allow_decide=True):
+            raise mesh.revise_refusal(r, askers)
         r["factsRefreshedAt"] = stale.facts_refreshed_at(r)
         got.update(e=rv.apply_revision(r, changes, why, by, source))
         if unread:
             return
-        stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in mesh.current_askers(r))
+        stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in askers)
         r.pop("subjectChangedAt", None)
         r.pop("recheckAfter", None)
         if pin:
@@ -2597,6 +2601,9 @@ def main(argv):
                 k, v = flags[rest[i]], rest[i + 1]
                 kw[k] = json.loads(v) if k in ("options", "claims") else v
                 i += 2
+            if kw.get("by", sender()) != sender() and not mesh.human_caller(allow_decide=True):
+                raise PermissionError("%s can't revise as %s: only %s or the human passes --by for someone else"
+                                      % (sender(), kw["by"], mesh.desk_name()))
             _print(revise(cid, **kw))
             return 0
         if cmd == "overtaken":  # issue #384; desk.sh overtaken calls this
