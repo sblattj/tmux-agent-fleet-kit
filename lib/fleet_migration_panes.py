@@ -17,6 +17,7 @@ UNCLEAR = ("its launch script runs, but the tmux server that answers here does n
            "name of the fleet's own server, or unset it if that is the default server; if no server shows the desk, end the "
            "process that runs its script in the fleet's launch directory, and the CLI under it")
 WAITS = (0.5, 1, 2, 4, 0)  # a script may end a moment after its pane
+WAITED = set()  # scripts that outlasted all of WAITS: several parts ask in one preview, which has 20 seconds
 
 
 def running_scripts(ctx):
@@ -74,7 +75,10 @@ def desk_states(ctx, names):
 
     for wait in WAITS:
         found = look()
-        if CANT_TELL not in found.values():
+        unclear = {(state, name) for name in found if found[name] == CANT_TELL}
+        if unclear <= WAITED:
             break
         time.sleep(wait)
+    else:
+        WAITED.update(unclear)
     return found

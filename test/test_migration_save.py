@@ -461,6 +461,19 @@ class SaveFile(Case):
         with mock.patch.object(panes, "WAITS", (0, 0)), mock.patch.object(panes.time, "sleep", lambda _: end()):
             self.assertEqual(panes.desk_states(self.ctx(), ["WATCH"]), {"WATCH": panes.STOPPED})
 
+    def test_waits_once_for_a_script_that_stays(self):
+        ctx, end = self.ctx(), self.script("WATCH")
+        with mock.patch.object(panes, "WAITS", (1, 2)), mock.patch.object(panes.time, "sleep") as sleep:
+            for names, waits in ((["WATCH"], 2), (["WATCH", "LEARN"], 0)):
+                sleep.reset_mock()
+                self.assertEqual(panes.desk_states(ctx, names)["WATCH"], panes.CANT_TELL)
+                self.assertEqual(sleep.call_count, waits)
+            self.script("LEARN")  # another one gets its own wait
+            self.assertEqual(panes.desk_states(ctx, ["WATCH", "LEARN"])["LEARN"], panes.CANT_TELL)
+            self.assertEqual(sleep.call_count, 2)
+            end()
+            self.assertEqual(panes.desk_states(ctx, ["WATCH"]), {"WATCH": panes.STOPPED})
+
     def test_process_list_that_cannot_be_read(self):
         self.live("WATCH")
         self.saved()
