@@ -68,10 +68,14 @@ t "park exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 eq "park records the lane's own session first" "$want" "$(row PARKL session_id)"
 t "its resume command names that session" has "$(row PARKL resume)" "-s $want"
 printf '%s' "$want" > "$T/known"
+# what an earlier park could not end: its pids can be any process once the lane starts again
+left() { jq --arg n "$1" '.[$n] = ((.[$n] // {name:$n, cli:"opencode", status:"parked"}) + {parkLeft:"999999\tx\tsleep 250"})' "$R" > "$R.t" && mv "$R.t" "$R"; }
+left PARKL
 out=$("$FLEET" reopen PARKL 2>&1); rc=$?
 t "reopen exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 t "reopen resumed that session" grep -qx "$want" "$FLEET_STATE/oc-argv/$(row PARKL port)"
 eq "and the row still holds it" "$want" "$(row PARKL session_id)"
+eq "a reopen forgets what an earlier park could not end" "" "$(row PARKL parkLeft)"
 
 # ---- (4) no session of its own: park and reopen say so and guess nothing
 stub '{"OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0", "OC_STUB_EARLY": "1"}'
@@ -87,8 +91,10 @@ eq "reopen records no id" "" "$(row NONE session_id)"
 # ---- (5) two sessions with the lane's prompt, or one a parked lane holds: not this lane's to take
 stub '{"OC_STUB_DELAY": "6", "OC_STUB_STATUS": "0", "OC_STUB_EARLY": "1", "OC_STUB_SAME": "EARLY"}'
 printf 'two of them\n' > "$T/TWO.txt"
+left TWO
 "$FLEET" launch --cli opencode --no-proof --dir "$W" TWO prompt "$T/TWO.txt" >/dev/null 2>&1
 made TWO; p=$(row TWO port)
+eq "and so does a launch" "live/" "$(row TWO status)/$(row TWO parkLeft)"
 "$FLEET" tick >/dev/null 2>&1
 eq "two sessions with its prompt: no guess" "" "$(row TWO session_id)"
 jq --arg s "ses_EARLY$p" '.GONE = {name:"GONE", cli:"opencode", status:"parked", pane:"%999999", session_id:$s, dir:"x"}' "$R" > "$R.t" && mv "$R.t" "$R"

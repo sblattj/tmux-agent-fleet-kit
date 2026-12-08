@@ -803,7 +803,7 @@ publish_lane_launch() {
   esac
   [ -n "$identity" ] || identity=$(new_uuid)
   payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" --argjson goalLaunchAt "${goal_launch_at:-null}" '
-    . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
+    {parkLeft:null} + . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
          launchPending:true, launchWasContinuation:($continuation == 1),
          browseStopped:false, goalState:null, goalStoppedAt:null, goalSnapshot:false,
          goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
