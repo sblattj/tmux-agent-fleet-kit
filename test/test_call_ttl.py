@@ -82,11 +82,13 @@ class TtlBase(TD.Base):
         mesh.update_decision(cid, lambda r: r.update(fields))
 
     def answer(self, cid, ans, who="DECISIONS"):
-        os.environ["FLEET_NAME"] = who
+        os.environ.update(FLEET_NAME=who, FLEET_ROLE="decide")
         try:
-            return mesh.call_tool("decision_answer", {"id": cid, "answer": ans})
+            return mesh.call_tool("decision_answer", {"id": cid, "answer": ans,
+                                                       "version": mesh.decision_version(mesh.get_decision(cid))})
         finally:
             os.environ.pop("FLEET_NAME", None)
+            os.environ.pop("FLEET_ROLE", None)
 
     def text(self, res):
         return res["content"][0]["text"]
@@ -244,8 +246,10 @@ class TestSubjectRecheck(TtlBase):
 
     def test_short_pinned_head_still_refuses_a_real_move(self):
         cid = self.open_pr_call(subject={"ref": "acme/widget#12", "headSha": HEAD1[:7], "state": "open"})
+        cards = json.loads(self.fleet("state", "--json").stdout)["open"]
+        version = next(card["pickVersion"] for card in cards if card["id"] == cid)
         self.pr(HEAD2)
-        p = self.fleet("pick", cid, "a")
+        p = self.fleet("pick", cid, "--version", version, "a")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("subject moved: head abc1234 -> def5678", p.stdout + p.stderr)
         self.assertEqual(self.rows()[cid]["status"], "open")
@@ -263,13 +267,16 @@ class TestSubjectRecheck(TtlBase):
         self.pr(HEAD2)
         self.assertFalse(self.answer(cid, "b")["isError"])
         cid2 = self.open_pr_call()
-        res = self.fleet("pick", cid2, "--refuse", "not now")
+        version = mesh.decision_version(mesh.get_decision(cid2))
+        res = self.fleet("pick", cid2, "--version", version, "--refuse", "not now")
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
 
     def test_ui_pick_is_refused_the_same_way(self):
         cid = self.open_pr_call()
+        cards = json.loads(self.fleet("state", "--json").stdout)["open"]
+        version = next(card["pickVersion"] for card in cards if card["id"] == cid)
         self.pr(HEAD2)
-        p = self.fleet("pick", cid, "a")
+        p = self.fleet("pick", cid, "--version", version, "a")
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("subject moved: head abc1234 -> def5678", p.stdout + p.stderr)
         self.assertEqual(self.rows()[cid]["status"], "open")
@@ -278,11 +285,12 @@ class TestSubjectRecheck(TtlBase):
     def test_desk_check_before_a_pane_relay(self):
         cid = self.open_pr_call()
         self.run_ok([TD.DESK, "take", cid, "pr-acme-widget-12"])
-        self.assertIn("ok", self.run_ok([TD.DESK, "check", cid, "a"]).stdout)
+        cmd = [TD.DESK, "check", cid, "a", "--version", mesh.decision_version(mesh.get_decision(cid))]
+        self.assertIn("ok", self.run_ok(cmd).stdout)
         self.pr(HEAD2)
-        p = self.sh([TD.DESK, "check", cid, "a"])
+        p = self.sh(cmd)
         self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
-        self.assertIn("subject moved", p.stdout)
+        self.assertIn("subject moved", p.stdout + p.stderr)
 
     def test_stale_call_without_subject_refuses_irreversible_pick_only(self):
         cid = self.open_pr_call(subject=False, hours=5)
@@ -306,14 +314,21 @@ class TestFreeText(TtlBase):
             self.assertIn("subject moved", self.text(res))
         self.assertEqual(self.rows()[cid]["status"], "open")
 
-    def test_cli_text_and_edit_are_refused_on_a_moved_pr(self):
+    def _check_cli_pick_refused_on_moved_pr(self, flag):
         cid = self.open_pr_call()
+        cards = json.loads(self.fleet("state", "--json").stdout)["open"]
+        version = next(card["pickVersion"] for card in cards if card["id"] == cid)
         self.pr(HEAD2)
-        for flag in ("--text", "--edit"):
-            p = self.fleet("pick", cid, flag, "post it, with the nit about naming")
-            self.assertNotEqual(p.returncode, 0, flag)
-            self.assertIn("subject moved", p.stdout + p.stderr)
+        p = self.fleet("pick", cid, "--version", version, flag, "post it, with the nit about naming")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("subject moved", p.stdout + p.stderr)
         self.assertEqual(self.answers_in("pr-acme-widget-12"), [])
+
+    def test_cli_text_is_refused_on_a_moved_pr(self):
+        self._check_cli_pick_refused_on_moved_pr("--text")
+
+    def test_cli_edit_is_refused_on_a_moved_pr(self):
+        self._check_cli_pick_refused_on_moved_pr("--edit")
 
     def test_a_bare_yes_on_a_stale_external_call_is_refused(self):
         cid = self.open_pr_call(subject=False, hours=5)

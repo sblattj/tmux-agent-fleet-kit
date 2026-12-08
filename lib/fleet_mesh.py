@@ -6,10 +6,11 @@ Python 3.9+ stdlib only. See INTERFACES.md for the contract.
                 | wake-later <to> | pane-state <pane> | agy-ready <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version
                 | decision get <id> | decision mark <id> <answer> [status] | decision append < row.json
 """
+import argparse
 import base64
 import datetime
-import hashlib
 import fcntl
+import hashlib
 import http.client
 import json
 import os
@@ -22,6 +23,7 @@ import threading
 import time
 import unicodedata
 import urllib.request
+import uuid
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 DEFAULT_PROTOCOL = "2025-06-18"
@@ -121,19 +123,22 @@ def _ensure_write_dir(path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
+def _append_record(stream, line):
+    end = stream.seek(0, os.SEEK_END)
+    if end:
+        stream.seek(-1, os.SEEK_END)
+        if stream.read(1) != b"\n":
+            stream.write(b"\n")
+    stream.write((line.rstrip("\n") + "\n").encode("utf-8"))
+    stream.flush()
+
+
 def _append_line(path, line):
     _ensure_write_dir(path)
     with open(path, "a+b") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)
         try:
-            end = f.seek(0, os.SEEK_END)
-            prefix = b""
-            if end:
-                f.seek(-1, os.SEEK_END)
-                if f.read(1) != b"\n":
-                    prefix = b"\n"
-            f.write(prefix + (line.rstrip("\n") + "\n").encode("utf-8"))
-            f.flush()
+            _append_record(f, line)
         finally:
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
@@ -2009,10 +2014,10 @@ def hold_reason(to, entry):
     return None
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
-    An authenticated relay replay can supply its stable message_id to avoid appending the same inbox row twice.
+    A stable message_id suppresses a duplicate inbox append. A decision retry can also re-wake an existing row.
 
     native_ok (or an MCP tools/call in progress: peer_send, decision_open, decision_answer): the result goes back to
     the calling agent, so a Claude -> Claude send may ask it to follow up with SendMessage instead of typing into the
@@ -2043,21 +2048,24 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     ts = now()
     path = _inbox_path(to)
     roster = load_roster()
-    if message_id is None:
-        message_id = "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
-    else:
+    if message_id is not None and not wake_duplicate:
         from fleet_relay import state_rows
         if any(row.get("id") == message_id for row in state_rows(path)):
             status = "delivered" if to in roster else "queued"
             return "%s %s -> %s (inbox already written)" % (status, frm, to)
-    rec = {"id": message_id, "at": ts, "from": frm, "to": to, "text": text}
+    msg_id = message_id if message_id is not None else "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
+    rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
     entry = roster.get(to)
     is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
     native = (native_ok or _MCP_CALL[0]) and not is_stopped and not held and native_route(frm, to, entry, roster)
     if native:
         rec["native"] = "pending"
-    _append_line(path, json.dumps(rec))
+    if message_id is None:
+        _append_line(path, json.dumps(rec))
+    elif not append_once(path, rec, "id") and not wake_duplicate:
+        status = "delivered" if to in roster else "queued"
+        return "%s %s -> %s (inbox already written)" % (status, frm, to)
     if frm != to and not move_pending(to):
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
     if held and "CLI move in progress" in held and not move_pending(to):
@@ -2999,6 +3007,24 @@ def _with_decisions(fn, write=True):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
+def append_once(path, row, key):
+    """Append one durable record under the target file's existing append lock."""
+    _ensure_write_dir(path)
+    with open(path, "a+b") as stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        stream.seek(0)
+        for raw in stream:
+            try:
+                previous = decode_json(raw.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(previous, dict) and previous.get(key) == row[key]:
+                return False
+        _append_record(stream, json.dumps(row))
+        os.fsync(stream.fileno())
+        return True
+
+
 def _find_row(rows, did):
     hit = None
     for r in rows:
@@ -3185,6 +3211,13 @@ def _open_fields(args, rec):
             raise ValueError("`external` must be true or false")
         rec["external"] = ext
     rec["source"] = _clean_source(args.get("source")) or rec.get("from")
+    send_approval = args.get("sendApproval")
+    if send_approval is not None and not isinstance(send_approval, bool):
+        raise ValueError("`sendApproval` must be true or false")
+    if (send_approval or send_request(rec.get("question")) or
+            any(send_request(option["text"]) for option in rec["options"]) or
+            str(rec["source"]).casefold() == "outbox"):
+        rec["sendApproval"] = True
     return rec
 
 
@@ -3644,6 +3677,79 @@ def _picked_option(row, answer):
     return None
 
 
+def decision_version(row):
+    """Bind the proposition and pin, independent of recipient joins."""
+    content = {key: value for key, value in row.items() if key != "askers"}
+    return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()[:32]
+
+
+def decision_irreversible(row, answer, kind):
+    if kind == "refuse":
+        return False
+    st = _stale()
+    option = _picked_option(row, answer)
+    return (st.option_irreversible(option if option is not None else answer, row) or
+            option is None and st.call_kind(row) == "external" and not st._SAFE.match(answer))
+
+
+class AnswerVersionChanged(ValueError):
+    pass
+
+
+def check_answer_version(row, rev=None, version=None, *, irreversible=False):
+    current = _revisions().current_rev(row)
+    if ((rev is not None and str(rev) != str(current)) or
+            (version is not None and version != decision_version(row))):
+        latest = ["%s changed. Review rev %s (version %s) before answering." %
+                  (row["id"], current, decision_version(row)), row.get("question") or ""]
+        latest.extend(option_text(option) for option in option_list(row))
+        raise AnswerVersionChanged("\n".join(latest))
+    revised = current != 1 or bool(row.get("revisions"))
+    if not version and (row.get("subject") or irreversible or revised and rev is None):
+        required = "pickVersion" if row.get("subject") or irreversible else "revision or pickVersion"
+        raise AnswerVersionChanged("%s requires the displayed %s. Review the full call before answering." %
+                                   (row["id"], required))
+
+
+_SEND = re.compile(
+    r"\b(?:send(?:ing)?|e-mail|email|reply(?:ing)?|respond(?:ing)?|"
+    r"post(?:ing)?\s+(?:it\s+|(?:the|this|a)\s+\w+\s+)?(?:to|in|on)\s+"
+    r"(?:(?:the\s+)?(?:chat|slack|teams|discord|channel|thread)\b|#[\w-]+)|"
+    r"deliver\s+(?:the\s+|a\s+)?draft)\b",
+    re.I)
+_NO_SEND = re.compile(
+    r"\b(?:do not|don['’]t|never|cannot|can['’]t|decline(?: to)?|refuse(?: to)?|"
+    r"avoid|hold off(?: on)?)\s+(?:send(?:ing)?|e-?mail(?:ing)?|reply(?:ing)?|post(?:ing)?|respond(?:ing)?)\b",
+    re.I)
+_PR_REVIEW = re.compile(
+    r"\bsend\s+(?:(?:the|this|a)\s+)?(?:PR(?:\s*#?[0-9]+)?|pull request(?:\s*#?[0-9]+)?)"
+    r"\s+(?:out\s+)?for\s+(?:a\s+)?review\b", re.I)
+_DECLINE = re.compile(r"^\s*(?:no\b|decline\b|refuse\b|hold\b|skip\b|cancel\b)", re.I)
+
+
+_SEND_FEATURE = re.compile(r"\b(?:the|a|this)\s+send\s+(?:feature|path|guard|button|command)\b", re.I)
+
+
+def send_request(text):
+    text = _SEND_FEATURE.sub("", text or "")
+    return bool(_SEND.search(_PR_REVIEW.sub("", _NO_SEND.sub("", text))))
+
+
+def check_send_answer(row, answer, kind, chosen=None):
+    if kind == "refuse":
+        return
+    option = _picked_option(row, answer)
+    if chosen is None:
+        chosen = option["text"] if option else answer
+    if (_DECLINE.match(chosen) or _NO_SEND.search(chosen)) and not send_request(chosen):
+        return
+    if (row.get("sendApproval") or any(str(row.get(key) or "").casefold() == "outbox"
+                                       for key in ("from", "source")) or
+            send_request(row.get("question")) or send_request(chosen)):
+        raise Refused("%s requires the explicit send path. In OUTBOX, type send for that draft." %
+                      (row.get("id") or "This call"))
+
+
 def pick_check(row, answer, kind="pick", read=None):
     """Issue #140: the gate before a pick is marked or relayed (decision_answer, fleet decisions pick, the UI, and
     the desk's `desk.sh check` before a pane relay). Returns a note ('' when nothing to add); raises Refused.
@@ -3812,7 +3918,8 @@ def _ago_iso(at):
     return "%s ago" % _stale().short_dur((_stale().utcnow() - t).total_seconds())
 
 
-def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
+def mark_decision(did, answer, extra=None, only_open=False, status="answered",
+                  *, checked=None, answer_delivery=None, askers=None, desk_relay=False, relayed_to=()):
     """Mark decision `did` (alias-aware) answered in decisions.jsonl under its file lock. Returns the updated record.
 
     only_open=True refuses an id that is no longer open (raises AlreadyAnswered), so two front ends racing on the
@@ -3821,9 +3928,14 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered"):
     def fn(target):
         if target.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED) or (only_open and target.get("status") != "open"):
             raise closed_error(target)
+        if checked is not None:
+            check_answer_version(target, version=decision_version(checked))
         target.update({"status": status, "answer": answer, "answeredAt": now()})
         if extra:
             target.update(extra)
+        if answer_delivery is not None:
+            queue_decision_delivery(target, *answer_delivery, askers=askers,
+                                    desk_relay=desk_relay, relayed_to=relayed_to)
     return update_decision(did, fn)
 
 
@@ -3867,13 +3979,21 @@ def closed_error(row):
     return AlreadyAnswered("%s is already %s" % (row.get("id"), row.get("status")))
 
 
+def human_caller(allow_decide=False):
+    if os.environ.get("FLEET_SIDE"):
+        return False
+    name = os.environ.get("FLEET_NAME") or ""
+    role = os.environ.get("FLEET_ROLE") or ""
+    return (not name and not role) or (allow_decide and role == "decide" and name == desk_name())
+
+
 def overtaken_fence(verb="close a call as overtaken"):
     """Only DECIDE, or the human in their own shell (no lane name, no role), closes a call as overtaken."""
     sr = side_run()
     who, role = os.environ.get("FLEET_NAME") or "", os.environ.get("FLEET_ROLE") or ""
     if sr:
         who = "side run %s" % sr[0]
-    elif role in ("", "decide") and who in ("", desk_name()):
+    elif human_caller(allow_decide=True):
         return
     raise PermissionError("%s can't %s: only %s or the human does; send %s the reason" % (
         who or "role %s" % role, verb, desk_name(), desk_name()))
@@ -3921,43 +4041,128 @@ def reports_path():
     return os.path.join(state_dir(), "decisions-reports.jsonl")
 
 
-def t_decision_answer(args):
+def answer_delivery_identity(row):
+    return [row["id"], row.get("rev") or 1, row.get("answer"), row.get("answeredAt"),
+            len(row.get("earlierAnswers") or [])]
+
+
+def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_to=(), askers=None):
+    """Capture the answer and all owed inbox writes in the caller's store transaction."""
+    identity = answer_delivery_identity(row)
+    if (row.get("answerDelivery") or {}).get("identity") == identity:
+        return
+    current = [row.get("from"), *(row.get("askers") or [])]
+    if not row.get("laneCall"):
+        current.extend(askers or ())
+    lanes = {lane: {"inbox": False, "wake": False, "result": ""} for lane in current if lane}
+    if desk_relay:
+        for lane in relayed_to:
+            if lane in lanes:
+                lanes[lane].update(inbox=True, wake=True, result="delivered manually to " + lane)
+    row["answerDelivery"] = {
+        "key": uuid.uuid4().hex, "identity": identity, "from": sender, "note": note,
+        "text": "[answer %s]%s %s" % (row["id"], " (%s)" % note if note else "", row["answer"]),
+        "lanes": lanes,
+    }
+
+
+def record_answer_delivery_log(row, delivery, extra=None):
+    receipt = row["answerDelivery"]
+    line = {"id": row["id"], "at": row["answeredAt"], "asker": row.get("from"), "by": receipt["from"],
+            "verbatim": row["answer"], "relayedTo": list(receipt["lanes"]), "delivery": delivery,
+            "kind": row.get("answerKind"), "via": row.get("via"), "frontend": row.get("answerFrontend"),
+            "answeredRev": row.get("answeredRev"), "deliveryId": receipt["key"]}
+    for field in ("shownVersion", "subjectCheck"):
+        if field in row:
+            line[field] = row[field]
+    if receipt.get("note") and "subjectCheck" not in row:
+        line["warning"] = receipt["note"]
+    line.update(extra or {})
+    append_once(decisions_log_path(), line, "deliveryId")
+
+
+def retry_decision_delivery(did, *, retry_wakes=False):
+    """Resume a committed delivery, with one stable inbox ID per answer generation."""
+    row = get_decision(did)
+    receipt = (row or {}).get("answerDelivery")
+    if not receipt or row.get("status") != "answered" or receipt["identity"] != answer_delivery_identity(row):
+        return None
+    did = row["id"]
+    lockpath = os.path.join(state_dir(), ".decision-delivery-%s.lock" % _check_name(did))
+    with open(lockpath, "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        row = get_decision(did)
+        current = (row or {}).get("answerDelivery") or {}
+        if (not row or row.get("status") != "answered" or current.get("key") != receipt["key"] or
+                current["identity"] != answer_delivery_identity(row)):
+            return None
+        receipt = current
+        results = {}
+        for lane, saved in receipt["lanes"].items():
+            result = saved["result"]
+            if not saved["inbox"] or retry_wakes and not saved["wake"]:
+                message_id = "decision-answer-" + receipt["key"]
+                try:
+                    result = deliver(receipt["from"], lane, receipt["text"], message_id=message_id, wake_duplicate=True)
+                    inbox = True
+                    wake = result.startswith(("delivered", "reopened")) and "FAILED" not in result
+                except Exception as exc:
+                    inbox = saved["inbox"]
+                    result = "FAILED %s: %s" % (lane, exc)
+                    wake = False
+                def save_lane(target):
+                    delivery = target.get("answerDelivery") or {}
+                    if delivery.get("key") == receipt["key"] and target.get("status") == "answered":
+                        delivery["lanes"][lane] = {"inbox": inbox, "wake": wake, "result": result}
+                update_decision(did, save_lane)
+            results[lane] = result
+        if retry_wakes:
+            record_answer_delivery_log(row, results)
+        return results
+
+
+def answer_fence():
     side_refuse("answer")
-    if _MCP_CALL[0]:  # issue #260: over MCP only a roster lane answers, as itself (never a `from`, never the desk)
-        _sender({"from": os.environ.get("FLEET_NAME")})
+    if not human_caller(allow_decide=True):
+        raise PermissionError("only DECIDE or the human can record a decision answer")
+
+
+def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
+    check_answer_version(row, rev, version)
+    check_send_answer(row, answer, kind)
+    try:
+        return pick_check(row, answer, kind)
+    except Refused as exc:
+        ask_refresh(row, str(exc))
+        raise
+
+
+def t_decision_answer(args):
+    answer_fence()
     did, answer = args.get("id"), args.get("answer")
     if not did or not answer:
         raise ValueError("`id` and `answer` are required")
-    answer = answer_with_text(get_decision(did), answer)  # issue #59: a bare letter relays with its text
     row = get_decision(did)
-    if row is not None and row.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED):
+    if not row:
+        raise ValueError("no such decision: %s" % did)
+    if row.get("status") != "open":
         raise closed_error(row)
-    if row is not None and row.get("status") == "open":
-        try:  # issue #140: re-check the subject / TTL before an irreversible pick is marked or relayed
-            gate_note = pick_check(row, answer, args.get("kind") or "pick")
-        except Refused as e:
-            ask_refresh(row, str(e))
-            raise
-    else:
-        gate_note = ""
-    rv = _revisions()  # issue #60: record the rev the answer was given against (`rev` arg, else the current one)
-    arev = rv.answered_rev(args.get("rev"), get_decision(did) or {})
-    target = mark_decision(did, answer, extra={"answeredRev": arev})
-    did = target.get("id") or did  # issue #58: an alias answers the one row, logged under its id
+    answer = answer_with_text(row, answer)
+    version = args.get("version")
+    note = check_explicit_answer(row, answer, args.get("rev"), version)
+    kind = "pick" if _picked_option(row, answer) else "own"
+    fields = {"answeredRev": row.get("rev") or 1, "answerKind": kind, "via": "desk", "answerFrontend": "mcp"}
+    if version:
+        fields["shownVersion"] = version
+    if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
+        fields["subjectCheck"] = note
     frm = os.environ.get("FLEET_NAME") or desk_name()
-    asker = target.get("from")
-    stale = rv.stale_note(arev, target)
-    line = {"id": did, "at": now(), "asker": asker, "verbatim": answer, "relayedTo": [asker] if asker else [], "by": frm}
-    if stale:  # issue #60: the row always records answeredRev; the log line only when it is behind
-        line.update(answeredRev=arev, warning=stale)
-    if gate_note:
-        line["check"] = gate_note
-        stale = "; ".join(x for x in (stale, gate_note) if x)
-    _append_line(decisions_log_path(), json.dumps(line))
-    if not asker:
-        return "answered %s; no asker to deliver to" % did
-    return "answered %s%s; %s" % (did, " (%s)" % stale if stale else "", deliver(
-        frm, asker, "[answer %s]%s %s" % (did, " (%s)" % stale if stale else "", answer)))
+    targets = [row.get("from"), *(row.get("askers") or [])]
+    target = mark_decision(did, answer, extra=fields, only_open=True, checked=row,
+                           answer_delivery=(frm, note), askers=targets)
+    delivery = retry_decision_delivery(target["id"]) or {}
+    record_answer_delivery_log(target, delivery, {"by": frm})
+    return "answered %s; %s" % (target["id"], "; ".join(delivery.values()) or "no asker to deliver to")
 
 
 def _revisions():
@@ -4101,6 +4306,7 @@ TOOLS = [
               "source": {"type": "string", "description": "optional: where this call came from, shown as a "
                          "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
                          "the asker"},
+              "sendApproval": {"type": "boolean", "description": "this call concerns sending a message"},
               "claims": CLAIMS_SCHEMA,
               "verified": {"type": "array", "description": "Your own refute pass over this call's claims, run before "
                            "opening (issue #62): claim is a claim id (c1) or its text, how the command or quote that "
@@ -4117,9 +4323,10 @@ TOOLS = [
               "from": _S}, ["id"]), t_decision_refresh),
     ("decision_list", "List decisions, optionally filtered by status (open|answered|overtaken); each shows its age.",
      _schema({"status": {"type": "string", "enum": ["open", "answered", "overtaken"]}}), t_decision_list),
-    ("decision_answer", "Answer a decision; delivers to the asker only and appends decisions-log.jsonl.",
-     _schema({"id": _S, "answer": _S, "rev": {"type": "integer", "description": "the rev the answer was given "
-              "against (default: the current one); an older rev is relayed with a warning"}}, ["id", "answer"]),
+    ("decision_answer", "Record the human's answer as DECIDE or from the human's shell. Delivers to the askers.",
+     _schema({"id": _S, "answer": _S,
+              "rev": {"type": "integer", "description": "the displayed revision for a revised call"},
+              "version": {"type": "string", "description": "the displayed pickVersion, required for a pinned call"}}, ["id", "answer"]),
      t_decision_answer),
     ("decision_revise", "Revise your open call: new question wording and/or options, with a reason. Keeps the old "
      "text as a revision; a different topic is refused (open a new call).",
@@ -4529,18 +4736,52 @@ def decision_cli(args):
                 return 1
             a, b = _norm(r.get("question")), _norm(args[2])
             return 0 if a and b and (a == b or a in b or b in a) else 3
-        if verb == "mark" and len(args) in (3, 4):
-            st = args[3] if len(args) == 4 else "answered"
-            if st not in ("answered", "answered-elsewhere"):
-                raise ValueError("status must be answered or answered-elsewhere")
-            try:
-                r = mark_decision(args[1], args[2], extra={"via": "desk"}, only_open=True, status=st)
-            except (Overtaken, TabledDecision):
-                raise
-            except AlreadyAnswered as e:
-                print("already %s" % e)
+        if verb in ("mark", "check") and len(args) >= 3:
+            answer_fence()
+            did, answer = args[1:3]
+            parser = argparse.ArgumentParser(prog="fleet mesh decision " + verb)
+            if verb == "mark":
+                parser.add_argument("status", choices=("answered", "answered-elsewhere"), nargs="?",
+                                    default="answered")
+            else:
+                parser.add_argument("kind", nargs="?", default="pick")
+            parser.add_argument("--rev", type=int)
+            parser.add_argument("--version")
+            parsed = parser.parse_args(args[3:])
+            row = get_decision(did)
+            if row is None:
+                raise ValueError("no such decision: %s" % did)
+            if row.get("status") != "open":
+                raise closed_error(row)
+            if verb == "check" or parsed.status == "answered":
+                note = check_explicit_answer(row, answer_with_text(row, answer), parsed.rev, parsed.version,
+                                             getattr(parsed, "kind", "pick"))
+            if verb == "check":
+                print("ok%s" % ((": " + note) if note else ""))
                 return 0
-            print(r.get("id"))
+            fields = {"via": "desk", "answeredRev": row.get("rev") or 1}
+            delivery = None
+            if parsed.status == "answered":
+                fields.update(answerKind="pick", answerFrontend="desk")
+                if parsed.version:
+                    fields["shownVersion"] = parsed.version
+                previously_relayed = json.loads(os.environ.get("FLEET_DECISION_RELAYED_TO") or "[]")
+                if not isinstance(previously_relayed, list) or not all(isinstance(x, str) for x in previously_relayed):
+                    raise ValueError("desk relay recipients must be a JSON list of lane names")
+                if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
+                    fields["subjectCheck"] = note
+                delivery = (os.environ.get("FLEET_NAME") or desk_name(), note)
+            marked = mark_decision(did, answer, extra=fields, only_open=True, status=parsed.status, checked=row,
+                                   answer_delivery=delivery, desk_relay=delivery is not None,
+                                   relayed_to=previously_relayed if delivery is not None else (),
+                                   askers=previously_relayed if delivery is not None else ())
+            if delivery is not None:
+                results = retry_decision_delivery(marked["id"]) or {}
+                record_answer_delivery_log(marked, results)
+            print(marked["id"])
+            return 0
+        if verb == "may-answer" and len(args) == 1:
+            answer_fence()
             return 0
         if verb == "may-overtake" and len(args) == 1:
             try:
@@ -4558,22 +4799,6 @@ def decision_cli(args):
                     continue
                 print("%s\t%s" % (ln, _stale().age_text(r) if r and r.get("at") else "age unknown"))
             return 0
-        if verb == "check" and len(args) in (3, 4):  # issue #140: desk.sh check <id> <answer> [kind]
-            r = get_decision(args[1])
-            if r is None:
-                sys.stderr.write("no such decision: %s\n" % args[1])
-                return 1
-            if r.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED):
-                raise closed_error(r)
-            ans = answer_with_text(r, args[2])
-            try:
-                note = pick_check(r, ans, args[3] if len(args) == 4 else "pick") if r.get("status") == "open" else ""
-            except Refused as e:
-                print("refused: %s" % e)
-                print("asker told: %s" % ask_refresh(r, str(e)))
-                return 4
-            print("ok%s" % ((": " + note) if note else ""))
-            return 0
         if verb == "append" and len(args) == 1:
             rec = json.loads(sys.stdin.read() or "{}")
             if not isinstance(rec, dict) or not rec.get("question"):
@@ -4585,6 +4810,9 @@ def decision_cli(args):
             rec.setdefault("options", [])
             print(append_decision(rec)["id"])
             return 0
+    except (AnswerVersionChanged, PermissionError, Refused) as e:
+        sys.stderr.write("refused: %s\n" % e)
+        return 4
     except ValueError as e:
         sys.stderr.write("FAIL %s\n" % e)
         return 1

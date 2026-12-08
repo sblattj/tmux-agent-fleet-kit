@@ -51,7 +51,7 @@ class NotDue(Exception):
 
 
 def human_only(verb):
-    """One guard for the page and the CLI (fleet_learn.human_only, Q695): any FLEET_ROLE is refused."""
+    """Use LEARN's operator-shell guard for the page and the CLI."""
     fl.human_only(verb)
 
 

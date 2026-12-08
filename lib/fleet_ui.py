@@ -23,8 +23,8 @@ modules (python3 lib/fleet_learn_serve.py ...) for their own tests.
 
 Security: the same rules as each page. Loopback bind only; a fresh token per launch, 403 without it; a GET takes it
 as ?t= or the X-Fleet-Token header, a POST takes the header only, checks Host and refuses a cross-origin Origin.
-The guard is LEARN's human_only (fleet_learn_serve.human_only): any FLEET_ROLE is refused (exit 4). One token opens
-every tab, DECIDE answers included, so no lane role serves it, not even decide or watch.
+The guard is LEARN's human_only (fleet_learn_serve.human_only). Only an operator shell without a fleet name or role
+can get the token or serve the hub. The token opens every tab, including DECIDE.
 
 The URL goes to $FLEET_STATE/ui.url (mode 0600) and stdout; the file is removed on exit.
 Port: --port, else $FLEET_STATE/app.json {"ports": {"ui": N}}, else 7343 (the standalone pages use 7340-7342).
@@ -78,13 +78,13 @@ PROBE_TIMEOUT = 1.5
 
 
 def human_only(verb):
-    """The one guard (LEARN's, Q695): any FLEET_ROLE is refused."""
+    """Use LEARN's operator-shell guard before exposing the shared token."""
     import fleet_learn_serve as fls
     try:
         fls.human_only(verb)
     except PermissionError:
         raise PermissionError("role %s can't %s: the fleet UI hub and its one token are the human's" % (
-            os.environ.get("FLEET_ROLE"), verb))
+            os.environ.get("FLEET_ROLE") or os.environ.get("FLEET_NAME") or "side run", verb))
 
 
 def _state(name):
@@ -528,6 +528,14 @@ def app_url(base):
     return "%s://%s/app/?t=%s" % (u.scheme, u.netloc, urllib.parse.quote(t))
 
 
+def native_app_env():
+    """Once the caller is authorized, launch the desktop app without fleet identity."""
+    env = dict(os.environ)
+    for key in ("FLEET_NAME", "FLEET_ROLE", "FLEET_SIDE"):
+        env.pop(key, None)
+    return env
+
+
 def open_ui(browser=False):
     """`fleet ui` / `fleet ui open`: the app when built (unless --browser), else <hub>/app/ in the browser."""
     human_only("open the fleet UI")
@@ -540,7 +548,8 @@ def open_ui(browser=False):
         argv = [app]
     else:
         argv = shlex.split(opener) + [app_url(url)]
-    subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    subprocess.Popen(argv, env=native_app_env() if app else None, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
     print("OK fleet ui: %s" % ("app %s" % app if app else "browser on the hub's /app/ page"))
     return 0
 

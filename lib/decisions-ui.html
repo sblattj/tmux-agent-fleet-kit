@@ -118,7 +118,7 @@ async function api(path, body) {
     method: body ? "POST" : "GET", headers: { "X-Fleet-Token": TOKEN, "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : undefined });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || ("http " + r.status));
+  if (!r.ok) throw Object.assign(new Error(j.error || ("http " + r.status)), { current: j.current });
   return j;
 }
 
@@ -162,7 +162,7 @@ function claimsBlock(c) {
 }
 
 function card(c) {
-  const allow = new Set(c.conflict ? ["snooze"] : (c.allow || []));  // an id that names two calls: desk pane only
+  const allow = new Set(c.conflict ? ["snooze"] : c.factsChanged ? ["snooze", "refuse"] : (c.allow || []));  // an id that names two calls: desk pane only
   const node = el("div", { class: "card", id: c.id });
   if (location.hash === "#" + c.id) node.classList.add("target");
   const status = el("div", { class: "status" });
@@ -173,9 +173,16 @@ function card(c) {
     if (pending[c.id]) return;          // idempotent on the client too: one click, one request
     pending[c.id] = true; lock(label);
     try {
-      const r = await api("/api/pick", Object.assign({ id: c.id, rev: c.rev }, body));
+      const r = await api("/api/pick", Object.assign({ id: c.id, rev: c.rev, pickVersion: c.pickVersion }, body));
       clear(status); status.textContent = "sent: " + r.verbatim + "  [" + r.status + "]";
     } catch (e) {
+      if (e.current) {
+        pending[c.id] = false;
+        const updated = card(e.current);
+        updated.appendChild(el("div", { class: "err", text: e.message }));
+        node.replaceWith(updated);
+        return;
+      }
       clear(status); status.appendChild(el("span", { class: "err", text: String(e.message) }));
       if (!/already/.test(e.message)) { pending[c.id] = false; buttons.forEach((b) => b.disabled = false);
         node.classList.remove("done"); }
@@ -191,6 +198,7 @@ function card(c) {
   if (c.revSummary) node.appendChild(revBlock(c));
   for (const n of claimsBlock(c)) node.appendChild(n);
   const stb = staleBlock(c); if (stb) node.appendChild(stb);
+  if (c.factsChanged) node.appendChild(el("div", { class: "err", text: "Facts changed. This call is out of date." }));
   if (c.conflict) node.appendChild(el("div", { class: "err", text: c.conflict + "; answer it in the desk pane" }));
   for (const u of c.unchecked || []) node.appendChild(el("div", { class: "unchecked",
     title: "the asker's refute pass did not check this claim (issue #62)", text: "unchecked: " + u }));

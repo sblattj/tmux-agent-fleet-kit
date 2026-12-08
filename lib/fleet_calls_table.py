@@ -15,6 +15,7 @@ than the width is the one exception for a name, which is never split; other long
 `--json` prints {"calls": [...], "closedOnDesk": [...]}; each option's `tradeoff` is its downside or null.
 A call whose store row is open but the desk goal file closed (a doctor "ghost") is left out and named in the footer.
 """
+import copy
 import fcntl
 import json
 import os
@@ -124,25 +125,29 @@ def decision_lines():
         return source.readlines()
 
 
-def display_rows(warnings):
+def display_rows(warnings, rows=None):
     """Resolve identity before reading fields used for display."""
     latest = {}
-    for position, raw in enumerate(decision_lines(), 1):
-        if not raw.strip():
-            continue
+    source = decision_lines() if rows is None else rows
+    for position, raw in enumerate(source, 1):
         label = "line %d" % position
-        line = raw.decode("utf-8", errors="surrogateescape")
         try:
-            row = json.loads(line)
+            if rows is None:
+                if not raw.strip():
+                    continue
+                line = raw.decode("utf-8", errors="surrogateescape")
+                row = json.loads(line)
+                if SURROGATES.search(line):
+                    warnings.add("Invalid UTF-8 in decision row %s (%s)" % (
+                        row.get("id") if isinstance(row, dict) else "unknown", label))
+            else:
+                row = copy.deepcopy(raw)
             if not isinstance(row, dict) or not valid_id(row.get("id")):
                 raise ValueError("invalid row ID")
         except (ValueError, RecursionError):
             warnings.add("Skipped malformed decision row " + label)
             continue
-        label = "%s (%s)" % (row["id"], label)
-        if SURROGATES.search(line):
-            warnings.add("Invalid UTF-8 in decision row " + label)
-        latest[row["id"]] = row, label
+        latest[row["id"]] = row, "%s (%s)" % (row["id"], label)
     for row, label in latest.values():
         warning = "Ignored malformed fields in decision row " + label
         clean_fields(row, warning, warnings, texts=("status", "from", "question", "source", "overtakenReason"),
@@ -169,7 +174,9 @@ def display_rows(warnings):
         for option in mesh.option_list(row):
             clean_fields(option, warning, warnings, texts=("letter", "text", "downside"))
         try:
-            stale.ttl_of(row)
+            duration = stale.parse_duration(row.get("ttl"))
+            if duration:
+                (stale.parse_iso(row.get("refreshedAt") or row.get("at")) or stale.utcnow()) + duration
             stale.due_at(row)
         except (ValueError, OverflowError):
             row.pop("ttl", None)
@@ -222,7 +229,8 @@ def call_entry(row, now=None):
     table = row.get("table") or {}
     rec = next((o["letter"] for o in opts if o["rec"]), None)
     return {"id": row.get("id"), "at": row.get("at"), "asker": row.get("from"), "sourceTag": mesh.source_tag(row),
-            "question": re.sub(r"\s+", " ", question).strip(),
+            "question": re.sub(r"\s+", " ", question).strip(), "rev": row.get("rev") or 1,
+            "pickVersion": mesh.decision_version(row),
             "options": [dict(o, tradeoff=o.get("downside") or None) for o in opts], "rec": rec,
             "age": info["age"], "ageText": info["text"], "openedAt": info["openedAt"],
             "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"], "ttl": info["ttl"],
@@ -319,6 +327,7 @@ def _option_text(o):
 
 def _block(e, width):
     out = _header(e, width)
+    out += _wrap("Version: " + e["pickVersion"], width, INDENT)
     out += _wrap(e["question"], width, INDENT)
     table = e.get("returnedFromTable")
     if table:

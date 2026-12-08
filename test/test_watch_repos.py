@@ -116,11 +116,17 @@ class Base(unittest.TestCase):
 
     def answer_as(self, who, cid, answer):
         import fleet_mesh as mesh
-        os.environ["FLEET_NAME"] = who
+        old_role = os.environ.get("FLEET_ROLE")
+        os.environ.update(FLEET_NAME=who, FLEET_ROLE="decide" if who == mesh.desk_name() else "worker")
         try:
-            return mesh.t_decision_answer({"id": cid, "answer": answer})
+            return mesh.call_tool("decision_answer", {"id": cid, "answer": answer,
+                                                       "version": mesh.decision_version(mesh.get_decision(cid))})
         finally:
             os.environ.pop("FLEET_NAME", None)
+            if old_role is None:
+                os.environ.pop("FLEET_ROLE", None)
+            else:
+                os.environ["FLEET_ROLE"] = old_role
 
     def accepted(self, account=None):
         import fleet_watch_repos as R
@@ -249,7 +255,8 @@ class AskTest(Base):
     def test_an_answer_not_given_by_the_desk_writes_nothing(self):
         A.refresh(self.st, FakeRun(), default_http())
         self.loop()
-        self.answer_as("WATCH", self.calls_from_watch()[0]["id"], "a")  # WATCH answering its own call
+        result = self.answer_as("WATCH", self.calls_from_watch()[0]["id"], "a")
+        self.assertTrue(result["isError"], result)
         self.loop()
         self.assertEqual(self.accepted(), [])
 
