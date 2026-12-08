@@ -1077,7 +1077,7 @@ class Engine:
         fresh = []
         live = {}
         for ev in r["pending"]:
-            fp = hashlib.sha256(("%s|%s|%s" % (ev.get("as"), ev.get("headSha"), ev.get("next"))).encode()).hexdigest()[:16]
+            fp = prl.pending_mark(ev)
             live[ev["key"]] = fp
             if sent.get(ev["key"]) != fp:
                 fresh.append(ev)
@@ -1092,7 +1092,7 @@ class Engine:
             return " ".join("%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in evs)
         if lanes:
             f = r["file"] if not cheap else prl.write_subset(r["file"], [ev["key"] for ev in lanes], "lanes")
-            _send(desk, "PR-SWEEP %d pending: %s file=%s" % (len(lanes), keys_of(lanes), f))
+            _send(desk, prl.pending_report(lanes, f))
         if cheap:
             _send(WATCH_NAME, "PR-BABYSIT %d pending: %s file=%s -> run `fleet pr-loop babysit %s`" % (
                 len(cheap), keys_of(cheap), r["file"], r["file"]))

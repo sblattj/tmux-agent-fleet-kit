@@ -20,7 +20,7 @@ LIB = os.path.join(HERE, "..", "lib")
 
 STUB = r'''#!/bin/sh
 # one line per start in calls; a file named like the verb says what to do: fail, hang (its child too), slow, held, srcerr
-v=$1; [ "$v" = pr-loop ] && v=poll
+v=$1; [ "$v" = pr-loop ] && v=$2
 echo "$v $$ [$*] role=${FLEET_ROLE-unset} name=${FLEET_NAME-unset}" >> "$STUB_DIR/calls"
 [ "$v" = learn ] && echo '{"sources": {}}' > "$STUB_DIR/out.$$"
 case $(cat "$STUB_DIR/$v" 2>/dev/null) in
@@ -152,6 +152,38 @@ class Schedule(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stdout)
         self.put("watch.json", {"prSweep": {}})
         self.until("a poll", lambda: self.count("poll"))
+
+    def test_new_prs_are_looked_for_every_every_min(self):
+        self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 9.0, "15 minutes")
+        for bad in (0, -5, "5", True, 10 ** 400):
+            self.put("watch.json", {"prSweep": {"lanes": True, "everyMin": bad}})
+            self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 9.0, str(bad)[:9])
+        with open(os.path.join(self.state, "watch.json"), "w") as f:
+            f.write('// mine\n{"prSweep": {"lanes": true, "everyMin": 2}}\n')
+        self.assertEqual(json.loads(self.fleet("status", "--json")[1])["jobs"]["pr-new"]["everySec"], 1.2)
+        self.run_it()
+        self.until("two runs", lambda: self.count("find-new") >= 2)
+        self.assertTrue(any("[pr-loop find-new]" in ln for ln in self.lines("calls")))
+
+    def test_no_search_for_new_prs_without_watch_json_or_after_a_stop(self):
+        os.unlink(os.path.join(self.state, "watch.json"))
+        self.run_it()
+        self.until("two upkeeps", lambda: self.count("decisions") >= 2)
+        self.assertEqual(self.count("find-new"), 0)
+        self.does("find-new", "hang")
+        self.put("watch.json", {"prSweep": {"everyMin": 1}})
+        self.until("a run", lambda: self.lines("children"))
+        code, out = self.fleet("stop")
+        self.assertEqual(code, 0, out)
+        self.assertFalse([c for c in self.lines("children") if alive(c)])
+
+    def test_a_failing_search_for_new_prs_is_told_to_route_and_decide_once(self):
+        self.put("watch.json", {"prSweep": {"everyMin": 1}})
+        self.does("find-new", "fail")
+        self.run_it()
+        self.until("four failures", lambda: self.count("find-new") >= 5)
+        for who in ("ROUTE", "DECIDE"):
+            self.assertEqual(sum("fleet pr-loop find-new has failed 3 times" in t for t in self.told(who)), 1, who)
 
     def test_interval_comes_from_the_settings_file(self):
         os.makedirs(os.path.join(self.state, "pr-poller"))

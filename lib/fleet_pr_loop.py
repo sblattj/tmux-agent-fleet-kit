@@ -38,6 +38,9 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         WATCH's sweep (issue #206): every open PR where the human is the author or a reviewer on each prSweep host
         (github, bitbucket, gitlab, ado), snapshotted into one JSONL file; one PENDING line per PR that waits on us (OWNED
         instead when a live lane opened it, issue #277), one TASK-CANDIDATE line per assigned ticket. Read-only. ROUTE starts the loops: fleet pr-loop sweep <file>.
+  fleet pr-loop find-new
+        the 1.x timer's job (part of issue #505): while PR lanes are on, one PR-SWEEP line to DECIDE for the PRs in
+        prSweep.repos that newly wait on us and have no lane. Starts no lane, posts nothing. lib/fleet_pr_finder.py.
   fleet pr-loop repos ls|accept|drop [repo...]
         issue #354: prSweep.repos, the only repos the sweep and every loop act on (missing or [] = none), and
         prSweep.suggestedRepos, the sweep's proposal; accept/drop are the human's (agent roles but DECIDE refused).
@@ -833,6 +836,17 @@ def split_pending(evs, loops=None):
     for ev in evs:
         (lanes if heavy(ev) or lane_holder(loops.get(ev.get("key"))) else cheap).append(ev)
     return cheap, lanes
+
+
+def pending_mark(ev):
+    """What makes a pending PR news: a sweep reports it again only when its role, head or next action changed."""
+    return hashlib.sha256(("%s|%s|%s" % (ev.get("as"), ev.get("headSha"), ev.get("next"))).encode()).hexdigest()[:16]
+
+
+def pending_report(evs, path):
+    """The line DECIDE's intake passes to ROUTE, for `fleet pr-loop sweep PATH`."""
+    return "PR-SWEEP %d pending: %s file=%s" % (len(evs), " ".join(
+        "%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in evs), path)
 
 
 def write_subset(src, keys, suffix):
@@ -2063,6 +2077,11 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True):
             "repoAsk": R.reconcile(state_dir(), cfg or {}, seen) if ask else None}
 
 
+def cmd_find_new(a):
+    import fleet_pr_finder  # lazy: it imports this module
+    return fleet_pr_finder.command(a)
+
+
 def cmd_discover(a):
     try:
         cfg = sweep_config(a.config)
@@ -2230,6 +2249,8 @@ def main(argv):
     p.add_argument("--json", action="store_true")
     common(p, as_=False)
     p.set_defaults(fn=cmd_discover)
+    p = sub.add_parser("find-new", help="report PRs that wait on us and have no lane (the 1.x timer runs it)")
+    p.set_defaults(fn=cmd_find_new)
     p = sub.add_parser("babysit")
     p.add_argument("file", nargs="?", default="-")
     common(p, as_=False)

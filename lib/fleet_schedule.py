@@ -10,12 +10,14 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
   pr-lanes   fleet pr-lanes sync          every pr-poller/schedule.json intervalSec (180)
   pr-poll    fleet pr-loop poll once      the same, once that sync has ended or has run for 60 s;
                                           not on a fleet without watch.json, which names the repos
+  pr-new     fleet pr-loop find-new       every prSweep.everyMin minutes (15) of watch.json, not without that file;
+                                          it does nothing while PR lanes are off
   learn      fleet learn sync --json      every 30 minutes; `fleet auto off learn` makes it do nothing
   decisions  fleet decisions upkeep       every 180 s
 
 The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
 that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.
-Three failures in a row send ROUTE one message, and DECIDE too for the two PR jobs, so the human hears that PRs are no
+Three failures in a row send ROUTE one message, and DECIDE too for the PR jobs, so the human hears that PRs are no
 longer followed. The next message comes only after a success in between.
 
 It never runs on a kit before 1.0, nor while the roster has a desk that 1.0 retires and `fleet update` has not retired yet.
@@ -51,10 +53,11 @@ GRACE = 10
 JOBS = {
     "pr-lanes": ("pr-lanes", "sync"),
     "pr-poll": ("pr-loop", "poll", "once"),
+    "pr-new": ("pr-loop", "find-new"),
     "learn": ("learn", "sync", "--json"),
     "decisions": ("decisions", "upkeep"),
 }
-PR_JOBS = ("pr-lanes", "pr-poll")
+PR_JOBS = ("pr-lanes", "pr-poll", "pr-new")
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_GH_BIN", "FLEET_SCHEDULE_SCALE")
@@ -99,11 +102,22 @@ def _sources():
     return 0
 
 
+def _every_min():
+    import fleet_pr_repos
+    try:
+        n = (fleet_pr_repos.sweep_block(mesh.state_dir()) or {}).get("everyMin")
+    except RecursionError:
+        n = None
+    return n if type(n) is int and 0 < n <= 10080 else 15
+
+
 def interval(job):
     if job == "learn":
         return scaled(1800)
     if job == "decisions":
         return scaled(INTERVAL)
+    if job == "pr-new":
+        return scaled(60 * _every_min())
     try:
         with open(os.path.join(mesh.state_dir(), "pr-poller", "schedule.json")) as f:
             sec = json.load(f).get("intervalSec")
@@ -115,7 +129,7 @@ def interval(job):
 
 def limit(job):
     """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane."""
-    return scaled({"pr-lanes": 3600, "pr-poll": 1800, "decisions": 600}.get(job) or 300 * (_sources() + 1))
+    return scaled({"pr-lanes": 3600, "pr-poll": 1800, "pr-new": 1800, "decisions": 600}.get(job) or 300 * (_sources() + 1))
 
 
 # ---------------------------------------------------------------- locks: who runs
@@ -331,7 +345,7 @@ def poll_is_set_up():
 
 
 def due(job, now):
-    if job == "pr-poll" and not poll_is_set_up():
+    if job in ("pr-poll", "pr-new") and not poll_is_set_up():
         return False
     rec = read(job + ".json")
     last = rec.get("startedAt") or 0
@@ -495,7 +509,7 @@ def main(argv):
         for n, j in st["jobs"].items():
             print("%-9s every %d s, %s, last ok %s, last result %s%s" % (
                 n, j["everySec"], "running since %s" % stamp(j["startedAt"]) if j["running"] else
-                "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else "idle",
+                "off: no watch.json" if n in ("pr-poll", "pr-new") and not poll_is_set_up() else "idle",
                 stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
         return 0 if st["ok"] else 1
     ap.print_help()
