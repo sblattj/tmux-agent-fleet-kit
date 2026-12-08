@@ -87,6 +87,7 @@ test_decisions_claims.py	0.2
 test_decisions_letters.py	4.6
 test_decisions_store.py	26.0
 test_desk_session_names.sh	17.2
+test_desk_tabs.py	8.3
 test_desk_wake_idle.sh	53.2
 test_desks_default.sh	89.5
 test_desks_inbox.sh	81.7
@@ -108,6 +109,7 @@ test_desks_restart_opencode.sh	185.1
 test_desks_restart_rearm.sh	42.0
 test_desks_restart_stale_pane.sh	73.7
 test_desks_retired.py	11.0
+test_desks_retired_set.sh	175.4
 test_doctor.sh	129.4
 test_eval_route_score.py	0.6
 test_explain.py	1.8
@@ -174,7 +176,14 @@ test_mcp_direct.sh	13.0
 test_mesh.py	13.9
 test_mesh_stale.py	5.2
 test_messages_send.py	153.7
+test_migration_desks.py	370.6
+test_migration_desks_inbox.py	667.1
+test_migration_desks_late.py	518.8
+test_migration_desks_restart.py	222.4
+test_migration_desks_restart_killed.py	370.6
+test_migration_desks_server.py	444.7
 test_migration_engine.py	35.1
+test_migration_full.py	108.0
 test_migration_readback.py	17.0
 test_migration_rehearsal.py	300.0
 test_migration_rehearsal_more.py	0.1
@@ -189,6 +198,7 @@ test_no_host_tick.py	11.3
 test_opencode_fresh.sh	56.2
 test_opencode_idle.py	13.3
 test_opencode_late_session.sh	254.3
+test_opencode_park_unknown.sh	35.4
 test_opencode_read.py	18.9
 test_opencode_resume.sh	13.9
 test_outbox.sh	386.2
