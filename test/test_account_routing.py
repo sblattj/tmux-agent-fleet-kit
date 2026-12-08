@@ -418,22 +418,25 @@ class TestCalls(RoutingBase):
         self.assertGreater(kills, 4)
 
 
+# Stops the process before its CRASH_AT'th step that changes a file. An audit hook sees every such step, whichever
+# Python function takes it.
 CRASH = """
-import os, pathlib, sys
-left = [int(os.environ["CRASH_AT"])]
-def wrap(name):
-    real = getattr(os, name)
-    def call(*a, **k):
-        if any(part in str(a[0]) for part in ("account-routing", "inbox-poll", "live-intake")):
-            left[0] -= 1
-            if left[0] == 0:
-                sys.stdout.flush()
-                os._exit(99)
-        return real(*a, **k)
-    setattr(os, name, call)
-if left[0]:
-    for name in ("replace", "unlink", "open"):
-        wrap(name)
+import os, sys
+left = int(os.environ["CRASH_AT"])
+def step(event, args):
+    global left
+    if event not in ("open", "os.rename", "os.remove"):
+        return
+    if not any(part in str(args[0]) for part in ("account-routing", "inbox-poll", "live-intake")):
+        return
+    if event == "open" and not args[2] & (os.O_WRONLY | os.O_RDWR) or event == "os.remove" and not os.path.lexists(args[0]):
+        return
+    left -= 1
+    if left == 0:
+        sys.stdout.flush()
+        os._exit(99)
+if left:
+    sys.addaudithook(step)
 """
 
 
