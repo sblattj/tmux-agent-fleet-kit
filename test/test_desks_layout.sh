@@ -384,7 +384,9 @@ def typing(client, desk, action, popup, marker):
     assert process.returncode == 0, process.communicate()
     for pane in panes:
         def count_lines():
-            return tm("capture-pane", "-p", "-S", "-1000", "-t", panes[pane]).splitlines().count(
+            # Each pair may produce both an echo and a received line.
+            # Include the pane's full history when a move takes longer.
+            return tm("capture-pane", "-p", "-S", "-", "-t", panes[pane]).splitlines().count(
                 "received " + marker)
         if pane == desk:
             poll(f"{action} {popup}: all {count} key pairs arrived in {desk}", lambda: count_lines() == count)
