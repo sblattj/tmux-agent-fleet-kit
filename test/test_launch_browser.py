@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
 import json
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -168,6 +169,35 @@ class LaunchBrowserTests(unittest.TestCase):
         self.write("alt/config.toml", '[mcp_servers.cdp-toolkit]\ncommand="fixture-cdp"\n')
         self.write("alt/fleet-worker.config.toml", '[mcp_servers.cdp-toolkit]\nenabled=false\n')
         self.assert_refused(self.launch(*flags, "--env", f"CODEX_HOME={profile.parent}"), "codex")
+
+    def test_codex_finds_toml_python_after_older_python(self):
+        system = Path("/usr/bin/python3")
+        older = system.is_file() and subprocess.run(
+            [system, "-c", "import tomllib"], capture_output=True, timeout=5,
+        ).returncode != 0
+        if older:
+            legacy = self.root / "legacy/python3"
+            legacy.parent.mkdir()
+            legacy.symlink_to(system)
+        else:
+            # Emulate the relevant missing module when CI has no pre-3.11 interpreter.
+            legacy = self.write("legacy/python3", f'''#!/bin/sh
+case "$*" in
+  *tomllib*|*fleet_browser_need.py*|*fleet_acp_codex.py*) exit 1 ;;
+esac
+exec {shlex.quote(sys.executable)} "$@"
+''')
+            legacy.chmod(0o755)
+        modern = self.root / "modern/python3"
+        modern.parent.mkdir()
+        modern.symlink_to(sys.executable)
+        self.env["PATH"] = os.pathsep.join(map(str, (legacy.parent, modern.parent, self.env["PATH"])))
+        self.write("codex/fleet-worker.config.toml", '[mcp_servers.cdp-toolkit]\ncommand="fixture-cdp"\n')
+        flags = ("--cli", "codex", "--needs", "browser")
+        self.assert_uses(self.launch(*flags), "codex")
+        self.assert_uses(self.launch(*flags, "--transport", "acp"), "codex")
+        self.write("codex/fleet-worker.config.toml", '[mcp_servers.cdp-toolkit]\nenabled=false\n')
+        self.assert_refused(self.launch(*flags), "codex")
 
     def test_codex_direct_server_and_acp_profile(self):
         self.write("fleet-config/mcp.json", {

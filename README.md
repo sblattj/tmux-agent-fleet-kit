@@ -233,6 +233,8 @@ HTTP gateway. Ordinary Claude lanes get cdp-toolkit from the kit plugin. Codex r
 and its native config, Kiro reads the selected agent and the MCP files it includes, and OpenCode reads its
 config layers and launch overlay. Antigravity reads its native home and workspace MCP config. Over ACP it
 uses the home passed via `--gemini-dir`.
+For Codex browser launches, Fleet uses a Python with TOML support from PATH or a standard install location,
+even when an older system Python appears first.
 
 Fleet reads dedicated server registrations from configuration. For an enabled Streamable HTTP gateway it
 queries the tool catalog for the namespaced cdp-toolkit `list_pages` tool with a short timeout. The catalog

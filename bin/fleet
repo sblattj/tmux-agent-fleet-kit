@@ -591,7 +591,7 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   # silently comes back sandboxed with Guardian review, probe c7).
   local rules=
   if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
-  ccfg=$(python3 "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
+  ccfg=$("${profile_python:-python3}" "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
     --mesh "$ROOT/lib/fleet_mesh.py" ${rules:+--rules "$rules"}) || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
   if [ -n "$effort" ]; then
     ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
@@ -687,6 +687,19 @@ launch_config_env() { # key: resolve the environment of the selected transport a
   printf '%s' "$value"
 }
 
+codex_toml_python() {
+  local candidate
+  # macOS's system python3 can appear before Homebrew or be the only one on PATH.
+  while IFS= read -r candidate; do
+    [ -x "$candidate" ] || continue
+    if "$candidate" -c 'import tomllib' >/dev/null 2>&1; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done < <(type -aP python3; printf '%s\n' /opt/homebrew/bin/python3 /usr/local/bin/python3)
+  return 1
+}
+
 browser_preflight() { # cmd_launch locals: inspect the profile and overrides the lane actually receives
   # The regular Claude lane gets the kit plugin on both transports. Probes have a separate tool allowlist.
   [ "$role" != probe ] || die "--needs browser: role probe does not have the browser tools"
@@ -712,7 +725,7 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
   if [ "$cli" = codex ]; then
     case ",$mcpnames," in *,cdp-toolkit,*) direct=1 ;; esac
   fi
-  why=$(printf '%s\0' "${browser_env[@]}" | python3 "$ROOT/lib/fleet_browser_need.py" \
+  why=$(printf '%s\0' "${browser_env[@]}" | "$profile_python" "$ROOT/lib/fleet_browser_need.py" \
     "$cli" "$dir" "$selected_profile" "$config_home" "$source" "$kit_agent" "$AGY_HOME" "$direct" 2>&1) \
     || die "--needs browser for $cli ($clisrc CLI, $transport): ${why:-cdp-toolkit configuration could not be verified}"
 }
@@ -1392,7 +1405,11 @@ agy_type &"
   # The wrapper exports the lane's goal path for both tmux and ACP.
   [ -z "$gpath" ] || extra="$extra FLEET_GOAL_FILE=$(printf '%q' "$gpath")"
 
-  local acpcfg= ccfg=
+  local acpcfg= ccfg= profile_python=python3
+  if [ "$browser_needed:$cli" = 1:codex ]; then
+    profile_python=$(codex_toml_python) \
+      || die "--needs browser for codex: Python 3.11+ is required to read cdp-toolkit TOML configuration"
+  fi
   [ "$transport" != acp ] || acp_config
   [ "$browser_needed" = 0 ] || browser_preflight
 
