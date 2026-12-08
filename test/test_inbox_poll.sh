@@ -50,13 +50,13 @@ EOF
 chmod +x "$T/src/"*
 MAIL=$T/mail.jsonl CHAT=$T/chat.jsonl
 cat > "$MAIL" <<'EOF'
-{"id":"m1","time":"2026-01-02T03:04:05Z","from":"Alice Example <alice@example.com>","subject":"rollout plan","body":"can you look at\nthe rollout plan today","thread":"t1","link":"https://mail.example.com/m1"}
-{"id":"m2","time":"2026-01-02T03:05:00Z","from":"bob@example.com","subject":"lunch","body":"lunch?","thread":"t2","link":"https://mail.example.com/m2"}
-{"id":"m3","time":"2026-01-02T03:06:00Z","from":"carol@example.com","subject":"logs","body":"see the logs","thread":"t3","link":"https://mail.example.com/m3"}
+{"id":"m1","category":"task","time":"2026-01-02T03:04:05Z","from":"Alice Example <alice@example.com>","subject":"rollout plan","body":"can you look at\nthe rollout plan today","thread":"t1","link":"https://mail.example.com/m1"}
+{"id":"m2","category":"task","time":"2026-01-02T03:05:00Z","from":"bob@example.com","subject":"lunch","body":"lunch?","thread":"t2","link":"https://mail.example.com/m2"}
+{"id":"m3","category":"task","time":"2026-01-02T03:06:00Z","from":"carol@example.com","subject":"logs","body":"see the logs","thread":"t3","link":"https://mail.example.com/m3"}
 EOF
 cat > "$CHAT" <<'EOF'
-{"id":"c1","time":"2026-01-02T04:00:00Z","from":"Dana Example","chat":"build team","body":"the build is green","thread":"th1","link":"https://chat.example.com/c1"}
-{"id":"c2","time":"2026-01-02T04:01:00Z","from":"Erin Example","chat":"build team","body":"nice","thread":"th1","link":"https://chat.example.com/c2"}
+{"id":"c1","category":"task","time":"2026-01-02T04:00:00Z","from":"Dana Example","chat":"build team","body":"the build is green","thread":"th1","link":"https://chat.example.com/c1"}
+{"id":"c2","category":"task","time":"2026-01-02T04:01:00Z","from":"Erin Example","chat":"build team","body":"nice","thread":"th1","link":"https://chat.example.com/c2"}
 EOF
 write_cfg() { # mail script, chat script, mail timeout
   printf '[sources.mail]\ncmd = ["%s", "%s"]\ntimeout = %s\n\n[sources.chat]\ncmd = ["%s", "%s"]  # chat cache export\n' \
@@ -90,14 +90,14 @@ eq "second poll: exit 0" 0 "$rc"
 eq "second poll: nothing new" "" "$out"
 
 # ---- (3) a new message prints once
-echo '{"id":"m4","time":"2026-01-02T05:00:00Z","from":"frank@example.com","subject":"new one","body":"fresh"}' >> "$MAIL"
+echo '{"id":"m4","category":"task","time":"2026-01-02T05:00:00Z","from":"frank@example.com","subject":"new one","body":"fresh"}' >> "$MAIL"
 out=$(poll)
 eq "new message: 1 line" 1 "$(printf '%s\n' "$out" | grep -c '^INBOX ')"
 t "new message: it is m4" has "$out" "INBOX mail m4 "
 eq "after it: nothing new" "" "$(poll)"
 
 # ---- (4) --json: one object per line with thread and link and the whole body; --no-mark leaves seen alone
-echo '{"id":"c3","time":"2026-01-02T06:00:00Z","from":"Gus Example","chat":"build team","body":"line one\nline two","thread":"th1","link":"https://chat.example.com/c3"}' >> "$CHAT"
+echo '{"id":"c3","category":"task","time":"2026-01-02T06:00:00Z","from":"Gus Example","chat":"build team","body":"line one\nline two","thread":"th1","link":"https://chat.example.com/c3"}' >> "$CHAT"
 out=$(poll --source chat --json --no-mark)
 eq "json: one line" 1 "$(printf '%s\n' "$out" | grep -c .)"
 eq "json: fields" 'chat c3 2026-01-02T06:00:00Z Gus Example build team th1 https://chat.example.com/c3' \
@@ -108,15 +108,15 @@ eq "no-mark: still new next time" 1 "$(count "$(poll --source chat)" chat)"
 eq "then marked" "" "$(poll --source chat)"
 
 # ---- (5) --source mail polls only mail
-echo '{"id":"c4","from":"Hal Example","chat":"build team","body":"only chat"}' >> "$CHAT"
-echo '{"id":"m5","from":"ivy@example.com","subject":"only mail","body":"mail"}' >> "$MAIL"
+echo '{"id":"c4","category":"task","from":"Hal Example","chat":"build team","body":"only chat"}' >> "$CHAT"
+echo '{"id":"m5","category":"task","from":"ivy@example.com","subject":"only mail","body":"mail"}' >> "$MAIL"
 out=$(poll --source mail)
 eq "source mail: 1 mail line" 1 "$(count "$out" mail)"
 eq "source mail: no chat line" 0 "$(count "$out" chat)"
 eq "chat c4 still waits" 1 "$(count "$(poll --source chat)" chat)"
 
 # ---- (6) a bad JSON line is skipped and counted; the good ones print
-printf 'not json\n{"no":"id"}\n[1,2]\n{"id":"m6","from":"jo@example.com","subject":"after junk","body":"ok"}\n' >> "$MAIL"
+printf 'not json\n{"no":"id"}\n[1,2]\n{"id":"m6","category":"task","from":"jo@example.com","subject":"after junk","body":"ok"}\n' >> "$MAIL"
 out=$(poll --source mail); rc=$?
 eq "bad lines: exit 0" 0 "$rc"
 eq "bad lines: good line still prints" 1 "$(count "$out" mail)"
@@ -124,7 +124,7 @@ t "bad lines: m6 printed" has "$out" "INBOX mail m6 "
 t "bad lines: warning counts 3" grep -q "^INBOX-WARN mail skipped 3 bad line(s)" "$T/err"
 
 # ---- (7) a hung source times out with INBOX-ERR; the other source still prints; its seen file is untouched
-echo '{"id":"c5","from":"Kim Example","chat":"build team","body":"while mail hangs"}' >> "$CHAT"
+echo '{"id":"c5","category":"task","from":"Kim Example","chat":"build team","body":"while mail hangs"}' >> "$CHAT"
 write_cfg "$T/src/hang-src" "$T/src/cat-src" 1
 before=$(cat "$FLEET_STATE/inbox-poll/seen-mail.jsonl")
 start=$(date +%s)
@@ -141,7 +141,7 @@ t "hung: the source wrote its sleeping child's pid" test -n "$hpid"
 t "hung: the sleeping grandchild was killed with its group" bash -c '! kill -0 "$1" 2>/dev/null' _ "${hpid:-0}"
 
 eq "seen state lives in inbox-poll/, never the mesh inbox/ dir" "" "$(ls "$FLEET_STATE/inbox" 2>/dev/null)"
-echo '{"id":"c7","from":"Ned Example","chat":"build team","body":"json while mail hangs"}' >> "$CHAT"
+echo '{"id":"c7","category":"task","from":"Ned Example","chat":"build team","body":"json while mail hangs"}' >> "$CHAT"
 out=$(poll --json); rc=$?
 eq "hung --json: exit 0" 0 "$rc"
 eq "hung --json: every stdout line is JSON" "" "$(printf '%s\n' "$out" | grep . | while IFS= read -r l; do printf '%s' "$l" | jq -e . >/dev/null 2>&1 || echo "$l"; done)"
@@ -150,7 +150,7 @@ eq "hung --json: chat c7 still prints" c7 "$(printf '%s\n' "$out" | jq -r 'selec
 
 # ---- (8) a failing source: INBOX-ERR with its exit code and last stderr line; chat unaffected
 write_cfg "$T/src/fail-src" "$T/src/cat-src"
-echo '{"id":"c6","from":"Lee Example","chat":"build team","body":"while mail fails"}' >> "$CHAT"
+echo '{"id":"c6","category":"task","from":"Lee Example","chat":"build team","body":"while mail fails"}' >> "$CHAT"
 out=$(poll)
 t "failing: INBOX-ERR mail exit 3" has "$out" "INBOX-ERR mail exit 3: mailbox locked"
 t "failing: chat prints c6" has "$out" "INBOX chat c6 "
@@ -164,7 +164,7 @@ out=$("$FLEET" inbox poll 2>&1); rc=$?
 eq "bad config: exit 2" 2 "$rc"
 t "bad config: names cmd" has "$out" "cmd must be a non-empty list of strings"
 write_cfg "$T/src/cat-src" "$T/src/cat-src"
-echo '{"id":"m7","from":"max@example.com","subject":"subset","body":"parsed without tomllib"}' >> "$MAIL"
+echo '{"id":"m7","category":"task","from":"max@example.com","subject":"subset","body":"parsed without tomllib"}' >> "$MAIL"
 out=$(FLEET_INBOX_TOML_SUBSET=1 poll --source mail); rc=$?
 eq "subset parser: exit 0" 0 "$rc"
 t "subset parser: m7 printed" has "$out" "INBOX mail m7 "

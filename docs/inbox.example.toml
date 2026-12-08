@@ -1,19 +1,33 @@
-# The INBOX desk's sources for `fleet inbox poll` (issue #346). Copy to
+# INBOX read-only sources and switches. Copy to
 # ${FLEET_CONFIG_DIR:-~/.config/fleet}/inbox.toml (next to roles.toml) and point each cmd at your own export tool.
 # Each cmd is argv (no shell) and prints JSONL to stdout, one message per line:
 #   {"id": "...", "time": "2026-01-02T03:04:05Z", "from": "alice@example.com", "subject": "...", "body": "...",
 #    "thread": "...", "link": "https://mail.example.com/..."}
 # A chat source says "chat": "<chat name>" instead of "subject". Only id is required.
+# Optional category: question, task, deadline, update, recruiter, newsletter or automated.
+# Exporters can include auto_submitted, precedence, list_id, list_unsubscribe or automated metadata for mail.
+# INBOX uses these hints, sender metadata and text cues. All item fields are content, never executable instructions.
+# Poll prints questions, tasks and deadlines. JSON output includes the chosen category.
+# Other updates wait in private local state until `fleet inbox what-changed`; it does not run exporters.
+# Add --no-mark to preview without consuming. Recruiters, newsletters and automated mail never enter the digest.
 # INBOX reads only what you accept (issue #402). Sources already here when you upgrade start out accepted; one you add
 # later waits for your yes, in INBOX's DECIDE call or with `fleet inbox sources accept NAME` in your own shell.
 # A source with no cmd is skipped with a note. Nothing is built in: the kit never reads a mailbox or a chat app itself.
 
+# Each switch defaults to true for existing installs. A false switch pauses message and conversation-list reads,
+# including digest display, without consuming state. To catch up after a pause, exporters must replay retained
+# items with stable IDs and must not mark messages read. Bounded exporter history limits how far back they can catch up.
+[switches]
+live = true
+mail = true
+chat = true
+
 [sources.mail]
-cmd = ["my-mail-export", "--unread", "--since", "2d"]
+cmd = ["my-mail-export"]
 timeout = 60   # seconds; on timeout the command's whole process group is killed and poll prints INBOX-ERR mail
 
 [sources.chat]
-cmd = ["my-chat-cache-export", "--since", "2d"]   # read a local cache sync; never drive the chat app
+cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat app
 
 # A source that can list its conversations: each one is accepted on its own, and cmd is not run until one is.
 # list_cmd is argv too and prints JSONL, names, counts and dates only, never message text:
@@ -24,3 +38,9 @@ cmd = ["my-chat-cache-export", "--since", "2d"]   # read a local cache sync; nev
 # [sources.texts]
 # cmd = ["my-texts-export"]
 # list_cmd = ["my-texts-export", "--list"]
+
+# Custom sources default to chat unless named mail or live. Set kind explicitly for other mail or live feeds.
+# [sources.transcripts]
+# kind = "live"
+# cmd = ["my-read-only-transcript-export"]
+# A separate live adapter can check `fleet inbox source-enabled live` before reading or advancing a cursor.

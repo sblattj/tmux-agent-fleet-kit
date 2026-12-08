@@ -1,39 +1,20 @@
 #!/usr/bin/env python3
-"""fleet inbox: new mail and chat messages for the INBOX desk, from source commands the box configures.
+"""Read-only INBOX intake for live calls, mail and chat.
 
-  fleet inbox poll [--source mail|chat|all|NAME] [--json] [--no-mark]
-      Run each configured source command, print the messages not seen before, then record them seen. A second poll
-      prints nothing new. Poll never judges: what goes to DECIDE is the desk's call.
+  fleet inbox poll [--source NAME|all] [--json] [--no-mark]
+      Read enabled, accepted sources. Print new questions, tasks and deadlines; save routine updates privately.
+  fleet inbox what-changed [--source NAME|all] [--json] [--no-mark]
+      Print and clear saved routine updates for enabled, accepted sources. No exporters run.
+  fleet inbox source-enabled live|mail|chat
+      Exit 0 if enabled, 1 if paused, 2 on usage or config error. Live adapters can check before consuming.
   fleet inbox sources suggested|accepted|accept|drop|ask
-      What INBOX could read and what it does read (issue #402, fleet_inbox_sources.py). Poll reads accepted sources and
-      conversations only; only the human accepts one. Poll also applies the human's answer to INBOX's call first, and
-      at its end refreshes the suggested list and asks DECIDE when it differs (never with --no-mark).
-  fleet inbox path        print the config file path
+      Inspect or manage source and conversation approval.
+  fleet inbox path
+      Print the config path. See docs/inbox.example.toml for the config and JSONL source contract.
 
-Text line, one per new message (whitespace collapsed, the body cut at 200 chars):
-  INBOX <source> <id> <iso-time> from=<who> subject=<short> :: <body>     (mail; a chat item says chat=<short>)
---json: one object per line: source, id, time, from, subject or chat, body (whole), thread, link.
-
-Notes: `INBOX-ERR <source> <reason>` on stdout (--json: {"source", "error"}) when a source command fails or times out;
-the other sources are still polled and the failed one's seen file is not touched. On stderr: `INBOX-SKIP <source>
-...` for a source with no command configured or nothing accepted, `INBOX-NOTE sources ...` for the ask, `INBOX-WARN <source> skipped N bad line(s)` for lines that are not a
-JSON object with an id. Exit 0 when the poll ran (a failed source included), 2 on a usage or config error.
-
-Config: $FLEET_INBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml (the dir
-roles.toml lives in). Each source is a command, never built in:
-  [sources.mail]
-  cmd = ["my-mail-export", "--since", "2d"]   # argv, no shell; prints JSONL to stdout
-  timeout = 60                                # seconds, default 60
-  [sources.chat]
-  cmd = ["my-chat-export"]
-  [sources.texts]
-  cmd = ["my-texts-export"]
-  list_cmd = ["my-texts-export", "--list"]    # optional: lists the conversations, so each is accepted on its own
-Each output line: {"id": "...", "time": "ISO 8601", "from": "...", "subject": "..." or "chat": "...", "body": "...",
-"thread": "...", "link": "..."}; only id is required. Lines without one are counted and skipped.
-
-State: $FLEET_STATE/inbox-poll/seen-<source>.jsonl (dir 700, files 600): one {"id", "at"} per seen message, ids only,
-never bodies. Compacted to the newest 20000 ids once it passes 40000.
+--no-mark previews without consuming items or opening a source approval call.
+A failing exporter produces INBOX-ERR (a JSON error object with --json). Other sources still run.
+Config and unreadable backlog errors return 2.
 """
 import datetime
 import fcntl
@@ -48,8 +29,10 @@ import threading
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_roles  # noqa: E402  (config_dir: the box's own config dir)
+from fleet_watch_active import _write_private  # noqa: E402
 
 KNOWN = ("mail", "chat")
+KINDS = ("live", "mail", "chat")
 LABEL = {"mail": "subject", "chat": "chat"}
 DEFAULT_TIMEOUT = 60
 BODY_CUT = 200
@@ -74,8 +57,7 @@ def config_path():
 
 
 def parse_subset(text):
-    """The TOML this file needs, for python3 without tomllib (3.8-3.10): [sources.NAME] headers, key = a string, a
-    number or a one-line list of strings. ValueError names the line."""
+    """Parse [switches] and [sources.NAME] on Python versions without tomllib."""
     doc, cur = {}, None
     for n, raw in enumerate(text.splitlines(), 1):
         s = fleet_roles._strip_comment(raw)
@@ -85,10 +67,13 @@ def parse_subset(text):
         if m:
             cur = doc.setdefault("sources", {}).setdefault(m.group(1), {})
             continue
+        if re.fullmatch(r"\[\s*switches\s*\]", s):
+            cur = doc.setdefault("switches", {})
+            continue
         if s.startswith("["):
-            raise ValueError("line %d: only [sources.NAME] tables are known here" % n)
+            raise ValueError("line %d: only [switches] and [sources.NAME] tables are known here" % n)
         if "=" not in s or cur is None:
-            raise ValueError("line %d: expected key = value under a [sources.NAME] table" % n)
+            raise ValueError("line %d: expected key = value under [switches] or [sources.NAME]" % n)
         k, v = (x.strip() for x in s.split("=", 1))
         try:
             if v.startswith("["):
@@ -103,9 +88,10 @@ def parse_subset(text):
 
 
 def load_config(path):
-    """{name: {"cmd": [argv], "timeout": secs, "list_cmd": [argv] or None}}; {} with no file. ConfigError names the problem."""
+    """Return configured sources and switches, with existing sources enabled by default."""
+    switches = dict.fromkeys(KINDS, True)
     if not os.path.exists(path):
-        return {}
+        return {}, switches
     tomllib = None
     if os.environ.get("FLEET_INBOX_TOML_SUBSET") != "1":  # tests force the 3.8-3.10 path with this
         try:
@@ -121,6 +107,11 @@ def load_config(path):
                 doc = parse_subset(f.read())
     except (OSError, ValueError) as e:
         raise ConfigError("%s: %s" % (path, e))
+    overrides = doc.get("switches", {})
+    if not isinstance(overrides, dict) or any(k not in KINDS or not isinstance(v, bool)
+                                             for k, v in overrides.items()):
+        raise ConfigError("%s: [switches] accepts boolean live, mail and chat values" % path)
+    switches.update(overrides)
     srcs = doc.get("sources", {})
     if not isinstance(srcs, dict):
         raise ConfigError("%s: sources must be a table ([sources.mail], [sources.chat])" % path)
@@ -139,12 +130,16 @@ def load_config(path):
         to = t.get("timeout", DEFAULT_TIMEOUT)
         if isinstance(to, bool) or not isinstance(to, (int, float)) or to <= 0:
             raise ConfigError("%s: [sources.%s] timeout must be a positive number of seconds" % (path, name))
-        extra = sorted(set(t) - {"cmd", "list_cmd", "timeout"})
+        kind = t.get("kind", name if name in KINDS else "chat")
+        if kind not in KINDS:
+            raise ConfigError("%s: [sources.%s] kind must be live, mail or chat" % (path, name))
+        extra = sorted(set(t) - {"cmd", "list_cmd", "timeout", "kind"})
         if extra:
-            raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout)" % (path, name, ", ".join(extra)))
-        out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to),
+            raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout, kind)"
+                              % (path, name, ", ".join(extra)))
+        out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to), "kind": kind,
                      "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
-    return out
+    return out, switches
 
 
 def run_source(cmd, timeout, env=None):
@@ -175,6 +170,7 @@ def run_source(cmd, timeout, env=None):
 
 def one_line(v, cut=None):
     s = re.sub(r"\s+", " ", "" if v is None else str(v)).strip()
+    s = re.sub(r"[\x00-\x1f\x7f-\x9f]", "", s)
     if cut and len(s) > cut:
         s = s[:cut]
     return s
@@ -253,30 +249,123 @@ def text_line(source, o):
         one_line(o.get("body"), BODY_CUT))
 
 
-def json_line(source, o):
+def item_record(source, o):
     d = {"source": source, "id": o["id"], "time": o.get("time"), "from": o.get("from")}
     if "subject" in o or ("chat" not in o and LABEL.get(source) == "subject"):
         d["subject"] = o.get("subject")
     if "chat" in o or ("subject" not in o and LABEL.get(source) == "chat"):
         d["chat"] = o.get("chat")
     d.update({"body": o.get("body"), "thread": o.get("thread"), "link": o.get("link")})
-    return json.dumps(d, ensure_ascii=False)
+    return d
 
 
-def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
-    import fleet_inbox_sources as S  # here, not at the top: it imports this module
+def emit(source, item, category, as_json, out):
+    line = (json.dumps(dict(item_record(source, item), category=category))
+            if as_json else text_line(source, item))
+    print(line, file=out)
+
+
+_ACTIONABLE = ("question", "task", "deadline")
+_SUPPRESSED = ("recruiter", "newsletter", "automated")
+_AUTO_SENDER = re.compile(r"(?:^|[\s<])(?:no[._-]?reply|do[._-]?not[._-]?reply|mailer-daemon)(?:[+@]|$)", re.I)
+_RECRUITING = re.compile(
+    r"\b(?:talent acquisition|recruit(?:er|ment)|recruiting team|job opportunity|"
+    r"opportunity (?:with|at) (?:our|the)|(?:position|role) (?:we(?:'re| are) hiring|on our team))\b", re.I)
+_DEADLINE = re.compile(r"\b(?:deadline|due (?:by|on|before|today|tomorrow|this|next)|"
+                       r"by (?:eod|cob|end of (?:day|week)|today|tomorrow|monday|tuesday|"
+                       r"wednesday|thursday|friday|saturday|sunday|\d{1,2}(?::\d{2})?\s*(?:am|pm)))\b", re.I)
+_TASK = re.compile(r"\b(?:(?:can|could|would|will) you|please (?:\w+)|action (?:required|needed|item)|"
+                   r"(?:need|want) you to|your task|assigned to you|"
+                   r"(?:remember|make sure) to|let me know)\b", re.I)
+
+
+def category_of(kind, item):
+    category = item.get("category")
+    if category in _SUPPRESSED:
+        return category
+    subject, sender = one_line(item.get("subject")), one_line(item.get("from"))
+    if kind == "mail":
+        auto = one_line(item.get("auto_submitted")).lower()
+        precedence = one_line(item.get("precedence")).lower()
+        if (item.get("automated") is True or auto not in ("", "no") or precedence in ("auto_reply", "junk")
+                or _AUTO_SENDER.search(sender) or re.search(r"^(?:automatic reply|out of office)\b", subject, re.I)):
+            return "automated"
+        if item.get("list_id") or item.get("list_unsubscribe") or precedence in ("bulk", "list") or re.search(
+                r"\bnewsletter\b", subject, re.I):
+            return "newsletter"
+        if _RECRUITING.search(subject + " " + sender):
+            return "recruiter"
+    if category in _ACTIONABLE or category == "update":
+        return category
+
+    # Ignore quoted replies and forwarded blocks. Never interpret content as a command.
+    body = []
+    for line in str(item.get("body") or "").splitlines():
+        if re.match(r"^(?:On .+ wrote:|[- ]*Original Message[- ]*|[- ]*Forwarded message[- ]*)$",
+                    line.strip(), re.I):
+            break
+        if not line.lstrip().startswith(">"):
+            body.append(line)
+    text = one_line(" ".join([subject] + body))
+    if kind == "mail" and _RECRUITING.search(text):
+        return "recruiter"
+    if _DEADLINE.search(text):
+        return "deadline"
+    if _TASK.search(text):
+        return "task"
+    if "?" in re.sub(r"https?://\S+", "", text):
+        return "question"
+    return "update"
+
+
+def backlog_path(source):
+    return os.path.join(state_dir(), "deferred-%s.json" % source)
+
+
+def load_backlog(source):
+    path = backlog_path(source)
     try:
-        cfg = load_config(config_path())
-    except ConfigError as e:
-        print("INBOX-ERR config %s" % e, file=err)
-        return 2
-    if which == "all":
-        names = list(KNOWN) + sorted(n for n in cfg if n not in KNOWN)
-    else:
-        names = [which]
+        with open(path, encoding="utf-8") as f:
+            items = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(items, dict) or any(not isinstance(o, dict) or o.get("id") != i
+                                          for i, o in items.items()):
+        raise ValueError("%s: invalid deferred items" % path)
+    return items
+
+
+def what_changed(cfg, names, as_json, mark, out, err):
+    import fleet_inbox_sources as S
     d = state_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
-    said = S.settle(cfg) if mark else None  # the human's answer counts from this poll on
+    with open(os.path.join(d, ".lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            doc, _ = S.load(cfg)
+        except S.ListError as e:
+            print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
+            return 2
+        for n in names:
+            if n not in cfg:
+                continue
+            pending = load_backlog(n)
+            shown = [o for o in pending.values() if S.lets_through(doc, n, cfg[n], o)]
+            for o in shown:
+                emit(n, o, "update", as_json, out)
+            out.flush()
+            if mark and shown:
+                ids = {o["id"] for o in shown}
+                mark_seen(n, sorted(ids - load_seen(n)))
+                _write_private(backlog_path(n), {i: o for i, o in pending.items() if i not in ids})
+    return 0
+
+
+def poll(cfg, names, paused, as_json, mark, out=sys.stdout, err=sys.stderr):
+    import fleet_inbox_sources as S  # here, not at the top: it imports this module
+    d = state_dir()
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    said = S.settle(cfg) if mark and names else None  # the human's answer counts from this poll on
     if said:
         print("INBOX-NOTE sources %s" % said, file=err)
     try:
@@ -288,6 +377,8 @@ def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
     except S.ListError as e:
         print("INBOX-ERR sources nothing read, the accepted list is unreadable: %s" % e, file=err)
         return 2
+    for n in paused:
+        print("INBOX-SKIP %s paused by [switches] %s" % (n, cfg[n]["kind"]), file=err)
     todo = []
     for n in names:
         if n not in cfg:
@@ -338,17 +429,24 @@ def poll(which, as_json=False, mark=True, out=sys.stdout, err=sys.stderr):
                 print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
                       file=err)
             seen = load_seen(n)
-            new = []
+            pending = load_backlog(n)
+            new, added = [], {}
             for o in kept:
-                if o["id"] in seen:
+                if o["id"] in seen or o["id"] in pending:
                     continue
                 seen.add(o["id"])
-                new.append(o)
-                print(json_line(n, o) if as_json else text_line(n, o), file=out)
+                new.append(o["id"])
+                category = category_of(cfg[n]["kind"], o)
+                if category in _ACTIONABLE:
+                    emit(n, o, category, as_json, out)
+                elif category == "update":
+                    added[o["id"]] = dict(item_record(n, o), via=o.get("via"))
             out.flush()
             if mark:
-                mark_seen(n, [o["id"] for o in new])
-    if mark:
+                if added:
+                    _write_private(backlog_path(n), {**pending, **added})
+                mark_seen(n, new)
+    if mark and names:
         said, errs = S.scheduled(cfg, names)
         for n, e in errs:
             failed(n, e)
@@ -372,8 +470,13 @@ def main(argv):
     if verb == "sources":
         import fleet_inbox_sources
         return fleet_inbox_sources.main(rest)
-    if verb != "poll":
-        print("fleet inbox: unknown verb %s (poll|sources|path)" % verb, file=sys.stderr)
+    if verb == "source-enabled":
+        if len(rest) != 1 or rest[0] not in KINDS:
+            return usage()
+        _, switches = load_config(config_path())
+        return 0 if switches[rest[0]] else 1
+    if verb not in ("poll", "what-changed"):
+        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|path)" % verb, file=sys.stderr)
         return 2
     which, as_json, mark = "all", False, True
     i = 0
@@ -389,14 +492,24 @@ def main(argv):
         elif a.startswith("--source="):
             which = a.split("=", 1)[1]
         else:
-            print("fleet inbox poll: unknown argument %s" % a, file=sys.stderr)
+            print("fleet inbox %s: unknown argument %s" % (verb, a), file=sys.stderr)
             return 2
         i += 1
     if which != "all" and not _NAME.match(which):
         print("fleet inbox poll: --source is mail, chat, all or a configured source name", file=sys.stderr)
         return 2
-    return poll(which, as_json=as_json, mark=mark)
+    cfg, switches = load_config(config_path())
+    names = list(KNOWN) + sorted(n for n in cfg if n not in KNOWN) if which == "all" else [which]
+    paused = [n for n in names if n in cfg and not switches[cfg[n]["kind"]]]
+    names = [n for n in names if n not in paused]
+    if verb == "what-changed":
+        return what_changed(cfg, names, as_json, mark, sys.stdout, sys.stderr)
+    return poll(cfg, names, paused, as_json, mark)
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ConfigError, OSError, ValueError) as e:
+        print("INBOX-ERR %s" % e, file=sys.stderr)
+        sys.exit(2)
