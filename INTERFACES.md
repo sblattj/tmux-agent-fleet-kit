@@ -98,7 +98,7 @@ desks/<DESK>.rearm.json   {desk, session_id, recordedAt, transcript, tasks: [{to
                        description, command, input}]}: the background tasks fleet desks restart found still running
                        before its stop (issue #246); desks/<DESK>.rearm-prompt.txt is the resume prompt made from it
 log/fleet.log          one line per launch/exit/delivery
-wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [due tokens last woken for]} (issue #143,
+wake.json              {"<NAME>": ISO of the last roles.toml cron wake, "_expiry_checked": ISO, "_expiry_set": [what is due and was woken for]} (issue #143,
                        lib/fleet_tick_hooks.py)
 register-renew.json    {"at": ISO, "rc": N} of the last roles.toml register_renew run; output in logs/register-renew.log
 cost-mode.json         {"on", "since", "by", "parts", "autoPrior"} of `fleet cost-mode` (issues #147, #267); cost-spend.json caches the spend source 60 s
@@ -2719,6 +2719,20 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
     expiry was not moved is asked again. A broken registry is one `FAIL keys: ...` line (stderr under `--events`):
     the token lines still print, `--events` still exits 0, plain `renew` exits 1, `doctor --json` adds `keysError`. `--events`: `auth.key-expiring` / `auth.key-expired`, `ref`
     `key:NAME`; the roles.toml expiry wake counts them as `N key(s)`. Keys never change renew's exit code.
+- AWS SSO sessions (#385, `lib/fleet_auth_sso.py`). `renew` and `doctor` read `expiresAt` of every session in
+  `~/.aws/sso/cache` (`FLEET_AUTH_SSO_CACHE`); `FLEET_AUTH_SSO=0` turns it off. A session has `accessToken`, `startUrl`
+  and `expiresAt`; client registrations and other tools' tokens are skipped. No other value is kept, and NAME is the
+  first 8 characters of the file name.
+  - Flags: `OK`; `SOON` (inside `FLEET_AUTH_SSO_LEAD_HOURS`, 2) and `EXPIRED` are due; not due are `CAPPED` (inside the
+    lead time and written inside it too: renewed already, it ends with the portal session), `OLD` (expired over
+    `FLEET_AUTH_SSO_OLD_DAYS`, 7, ago), `AUTO` (has a refresh token: the AWS CLI renews it and the cache does
+    not say when the session ends, so it is never warned about) and `UNKNOWN` (expiry can't be read).
+  - `renew` prints `aws-sso/NAME: expires ISO (Hh, lead Lh): <action>` and never starts a sign-in. Auth and unset get
+    `due, ...`; any other role files one `ask` per session, expiry and stage (`renew AWS SSO session 'NAME' (expires at|
+    expired at ISO): ...`). Unlike a key, a resolved ask is not filed again for the same expiry and stage.
+  - `--events`: `auth.sso-expiring` / `auth.sso-expired`, `ref` `aws-sso:NAME`, `eid` `REF:ISO:TYPE`, so WATCH takes
+    each once; the expiry wake counts them as `N AWS SSO session(s)`. `doctor --json` adds `awsSso`. Sessions never
+    change an exit code.
 - `claude-login [--expect-account EMAIL [--expect-org UUID]] [--ask A<n>] [--json]` (auth or unset; #77,
   `lib/fleet_auth_claude.py`): runs `claude auth login --claudeai` on a pty (API keys unset, `BROWSER` a no-op), checks
   the authorize URL host against the allowlist (`FLEET_AUTH_CLAUDE_HOSTS`), runs the browser step `whoami` and compares

@@ -122,7 +122,7 @@ t "wake event: LISTEN launch text carries the event sentence" has "$wl" "Wake\ \
 t "wake event: no live-nudge step" hasnot "$out" "live-nudge ensure"
 t "wake event: it says why" has "$out" "LISTEN wake is event (roles.toml): live-nudge watcher not started"
 t "wake cron: ROUTE launch text carries the cron sentence" has "$rl" "Wake\ \(roles.toml\):\ cron:30m.\ fleet\ tick\ sends\ you\ a\ WAKE\ message\ after\ 30m\ idle\;\ between\ wakes\ act\ on\ inbox\ messages\ only\ and\ arm\ no\ timers\ of\ your\ own."
-t "wake expiry: AUTH launch text carries the expiry sentence" has "$al" "Wake\ \(roles.toml\):\ expiry.\ fleet\ tick\ wakes\ you\ before\ a\ git-host\ token\ reaches\ its\ renew\ window\;\ otherwise\ act\ on\ inbox\ messages\ only."
+t "wake expiry: AUTH launch text carries the expiry sentence" has "$al" "Wake\ \(roles.toml\):\ expiry.\ fleet\ tick\ wakes\ you\ before\ a\ git-host\ token\,\ API\ key\ or\ AWS\ SSO\ session\ reaches\ its\ renew\ window\;\ otherwise\ act\ on\ inbox\ messages\ only."
 t "wake unset: DECIDE has no wake sentence" hasnot "$dl" "Wake"
 eq "wake: three sentences in all" 3 "$(printf '%s\n' "$out" | grep -o 'Wake\\ \\(roles.toml' | wc -l | tr -d ' ')"
 # a wake line on another desk leaves LISTEN's live-nudge alone

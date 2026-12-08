@@ -364,7 +364,7 @@ launch_desk() { # desk [extra fleet launch args...]
   case $wk in
     event) text="$text Wake ($ws): event. Act on inbox messages and wakes only; do not arm recurring timers, loops or Monitors on your own." ;;
     cron:*) text="$text Wake ($ws): $wk. fleet tick sends you a WAKE message after ${wk#cron:} idle; between wakes act on inbox messages only and arm no timers of your own." ;;
-    expiry) text="$text Wake ($ws): expiry. fleet tick wakes you before a git-host token reaches its renew window; otherwise act on inbox messages only." ;;
+    expiry) text="$text Wake ($ws): expiry. fleet tick wakes you before a git-host token, API key or AWS SSO session reaches its renew window; otherwise act on inbox messages only." ;;
   esac
   # On a real start fleet launch resolves file and kit values itself, preserving their source.
   dm=
