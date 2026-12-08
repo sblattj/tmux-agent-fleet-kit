@@ -810,9 +810,31 @@ def _control_seen_path(fleet):
     return relay_dir("seen-control", "%s.jsonl" % fleet)
 
 
+def _is_waiting(fleet, wid):
+    """True while this item is stored here and will still get its own receipt. Reads only, so a damaged record
+    stays for the code that owns it. Caller holds the peer lock."""
+    if os.path.lexists(relay_dir("retry", fleet, wid + ".json")):
+        return True
+    nxt = _read_int(relay_dir("next", fleet), 1)
+    for seq, path in _held(fleet).items():
+        if seq < nxt:
+            continue  # _drain drops these: they were already handled
+        try:
+            with open(path, "rb") as f:
+                record = json.loads(f.read())
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(record, dict) and record.get("id") == wid:
+            return True
+    return False
+
+
 def _was_delivered(fleet, wid):
+    """True when an expired copy of this item needs no refusal: it was delivered, or it is stored and waiting."""
     seen = _seen(fleet).get(wid)
     if seen and seen["status"] in ("delivered", "queued"):
+        return True
+    if _is_waiting(fleet, wid):
         return True
     try:
         return any(row["id"] == wid for row in state_rows(

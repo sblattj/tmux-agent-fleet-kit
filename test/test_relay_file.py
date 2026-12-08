@@ -246,6 +246,54 @@ class TestExpiredEnvelopes(FileBase):
         self.pump(self.b)
         self.assertEqual(self.texts(self.b, "cx"), ["still current"])
 
+    def replay_expired(self, wire):
+        """Receive `wire` again 30 hours later. Returns its status and the receipts that queued."""
+        with self.at(self.b), patch.object(time, "time", return_value=time.time() + 30 * 3600):
+            before = len(list(relay.read_items()))
+            status = relay.receive(relay.load_config(), wire)["status"]
+            return status, [item for _, item in relay.read_items()][before:]
+
+    def test_expired_replay_of_a_text_held_for_order_is_not_refused(self):
+        self.send(self.a, "alice", "cx@bravo", "first")
+        self.send(self.a, "alice", "cx@bravo", "second")
+        self.pump(self.a)
+        texts = [entry for entry in self.relay.queues["bravo"] if len(entry[1]["id"]) == 32]
+        with self.at(self.a):
+            ids = [item["id"] for _, item in relay.read_items() if item.get("kind") == "msg"]
+        wires = {entry[1]["id"]: entry[1] for entry in texts}
+        self.relay.queues["bravo"] = [entry for entry in texts if entry[1]["id"] != ids[0]]
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), [])
+        self.assertEqual(self.replay_expired(wires[ids[1]]), ("dropped", []))
+        # Control: the text that never arrived is still refused.
+        status, receipts = self.replay_expired(wires[ids[0]])
+        self.assertEqual((status, [item["of"] for item in receipts]), ("refused", [ids[0]]))
+        os.environ["FLEET_RELAY_GAP_S"] = "0"
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["second"])
+        self.pump(self.a)
+        about = [text for text in self.acks(self.a, "alice") if ids[1] in text]
+        self.assertEqual(len(about), 1, about)
+        self.assertNotIn(" refused ", about[0])
+
+    def test_expired_replay_of_a_text_waiting_for_storage_is_not_refused(self):
+        self.send(self.a, "alice", "cx@bravo", "waits for its mailbox")
+        self.pump(self.a)
+        with self.at(self.a):
+            wid, = [item["id"] for _, item in relay.read_items() if item.get("kind") == "msg"]
+        wire, = [entry[1] for entry in self.relay.queues["bravo"] if entry[1]["id"] == wid]
+        real_append = mesh._append_line
+
+        def blocked(path, line):
+            if os.path.basename(path) == "cx.jsonl":
+                raise PermissionError(errno.EACCES, "mailbox temporarily unwritable")
+            return real_append(path, line)
+
+        with patch.object(mesh, "_append_line", side_effect=blocked):
+            self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), [])
+        self.assertEqual(self.replay_expired(wire), ("dropped", []))
+
     def test_first_delivery_of_expired_envelopes_is_refused_and_logged(self):
         now, cases = self.old_traffic()
         for number, (kind, (receiver, wire, inner, _)) in enumerate(cases.items(), start=1):
