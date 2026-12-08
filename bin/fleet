@@ -244,6 +244,7 @@ done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
+. "$ROOT/lib/fleet_node_candidates.sh"  # node_candidates: PATH, fnm, nvm, Homebrew (issues #127, #473)
 . "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s (#190)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
@@ -1512,6 +1513,23 @@ export FLEET_TMUX_GUARD=0"
     local q_zd; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir")
     prpath="$prpath
 [ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }"
+  fi
+  # issue #473: a pane gets the PATH of the process that ran fleet. When that has no node (ssh -T, a scheduled job), add
+  # the dir of the node the login shell finds, else the first of node_candidates (an fnm or nvm set up only in .zshrc).
+  # It goes last, so the shim dir stays first and nothing is shadowed. Looked up again at every launch, never stored.
+  local nodedir= pathset=0
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != PATH ] || pathset=1; done
+  if [ "$pathset" = 0 ] && ! type -P node >/dev/null; then
+    if ! nodedir=$(python3 "$ROOT/lib/fleet_login_node.py" 2>/dev/null); then
+      nodedir=$(node_candidates | head -1 || true); nodedir=${nodedir%/node}
+      if [ -n "$nodedir" ]; then
+        printf 'node for %s: %s (from the list of fnm, nvm and Homebrew installs; the login shell gave none)\n' "$name" "$nodedir" >&2
+      else
+        printf 'WARN no node for %s: none on PATH, in the login shell, or in fnm, nvm or Homebrew; the lane starts without it (fix: add its dir to PATH in a login shell file, or pass --env PATH=...)\n' "$name" >&2
+      fi
+    fi
+    [ -z "$nodedir" ] || prpath="$prpath
+command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedir")"
   fi
   local body
   body=$(cat <<EOF

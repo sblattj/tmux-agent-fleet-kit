@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# Issue #473: a lane started from a bare PATH finds the node the login shell finds, or the launcher says there is none.
+# Launch, reopen and desk start; every CLI's run script. Scratch HOME, fake nodes, stub CLIs, private tmux server.
+# NODE_TEST_FLEET: run against an older tree for a red run. Exit 1 on any FAIL.
+set -u
+. "$(dirname "$0")/scrub_secret_env.sh"
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+FLEET=${NODE_TEST_FLEET:-$HERE/../bin/fleet}
+KIT=$(cd "$(dirname "$FLEET")/.." && pwd -P)
+for d in /usr/bin /bin /usr/sbin /sbin; do
+  [ ! -x "$d/node" ] || { echo "SKIP $d/node exists: no PATH without node on this host"; exit 0; }
+done
+T=$(mktemp -d "${TMPDIR:-/tmp}/nodepath.XXXXXX"); T=$(cd "$T" && pwd -P)
+SOCK=nodepath-$$
+H="$T/home dir"  # a space: the dir is quoted in the run script
+UN="$H/user node/bin"
+mkdir -p "$UN" "$T/sys" "$T/tools" "$T/work" "$T/state" "$H/.config/fleet"
+. "$(dirname "$0")/reap_run_procs.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$SOCK" || rc=1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+
+real() { type -aP "$1" | grep -v '/pr-shim/' | head -1; }  # in a lane the first tmux is the kit's guard
+for x in tmux jq python3; do
+  printf '#!/bin/sh\nexec %q "$@"\n' "$(real "$x")" > "$T/tools/$x"
+done
+printf '#!/bin/sh\necho user-local\n' > "$UN/node"
+printf '#!/bin/sh\necho system\n' > "$T/sys/node"
+cat > "$T/cli" <<'S'
+#!/bin/sh
+{ echo "node=$(command -v node)"; echo "first=${PATH%%:*}"; echo "secret=${LOGIN_ONLY:-unset}"; } > "$FLEET_STATE/$FLEET_NAME.tmp"
+mv "$FLEET_STATE/$FLEET_NAME.tmp" "$FLEET_STATE/$FLEET_NAME.seen"
+exec sleep 300
+S
+# the login shell is bash here (on every host), its profile adds the node dir, prints noise and sets a variable
+printf 'echo welcome\nexport LOGIN_ONLY=leak\nexport PATH="$HOME/user node/bin:$PATH"\n' > "$H/.bash_profile"
+printf '#!/bin/sh\necho ran >> %q\nexit 1\n' "$T/none.ran" > "$T/sh-none"
+printf '#!/bin/sh\nsleep 120\n' > "$T/sh-hang"
+printf '#!/bin/sh\necho /nonexistent/bin/node\necho node\n' > "$T/sh-bogus"
+chmod +x "$T"/tools/* "$UN/node" "$T/sys/node" "$T/cli" "$T"/sh-*
+
+BASE=$T/tools:/usr/bin:/bin:/usr/sbin:/sbin
+P=$BASE SH=/bin/bash
+fleet() {
+  env -i HOME="$H" USER="$(id -un)" TERM=xterm-256color TMPDIR="$T" PATH="$P" SHELL="$SH" \
+    FLEET_STATE="$T/state" FLEET_TMUX_SOCKET="$SOCK" FLEET_TMUX_SESSION=np FLEET_NO_DESKS=1 FLEET_STOP_WAIT=0 \
+    FLEET_SIDE_WATCH_SPAWN=0 FLEET_CDP_URL=http://127.0.0.1:1 FLEET_NODE_PROBE_TIMEOUT=2 FLEET_CDP_BREW_PREFIXES="$T/brew" \
+    FLEET_CLAUDE_BIN="$T/cli" FLEET_CODEX_BIN="$T/cli" FLEET_OPENCODE_BIN="$T/cli" FLEET_KIRO_BIN="$T/cli" FLEET_AGY_BIN="$T/cli" \
+    "$FLEET" "$@" 2>&1
+}
+FAILS=0
+eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
+t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); fi; }
+has() { case $1 in *"$2"*) return 0 ;; esac; return 1; }
+hasnt() { ! has "$1" "$2"; }
+seen() { # lane key -> the value the lane's CLI saw
+  local i; for i in $(seq 80); do [ -s "$T/state/$1.seen" ] && break; sleep 0.25; done
+  sed -n "s/^$2=//p" "$T/state/$1.seen" 2>/dev/null
+}
+echo go > "$T/p.txt"
+start() { local n=$1; shift; fleet launch --no-proof --cli opencode --dir "$T/work" "$@" "$n" prompt "$T/p.txt"; }
+WARN='WARN no node'
+
+# ---- (1) launch
+out=$(start N1)
+eq "bare PATH: the lane finds the login shell's node" "$UN/node" "$(seen N1 node)"
+eq "bare PATH: the kit's guards stay first" "$KIT/lib/pr-shim" "$(seen N1 first)"
+eq "bare PATH: no other login shell variable reaches the lane" unset "$(seen N1 secret)"
+t "bare PATH: no warning when node was found" hasnt "$out" "$WARN"
+P=$T/sys:$BASE; out=$(start N2); P=$BASE
+eq "control: node already on PATH stays the one used" "$T/sys/node" "$(seen N2 node)"
+P=$T/sys:$BASE SH=$T/sh-none; out=$(start N3); P=$BASE SH=/bin/bash
+t "control: node already on PATH asks no login shell" test ! -e "$T/none.ran"
+t "control: node already on PATH prints no warning" hasnt "$out" "$WARN"
+
+# ---- (2) none found: the launcher says so and the lane still starts
+for s in none hang bogus; do
+  SH=$T/sh-$s; out=$(start "W$s"); SH=/bin/bash
+  t "login shell $s: the launcher warns" has "$out" "$WARN"
+  t "login shell $s: the lane still starts" has "$out" "OK W$s "
+  eq "login shell $s: the lane has no node" "" "$(seen "W$s" node)"
+done
+
+# ---- (2b) other shells, and node set up only in an interactive file
+# a host whose system-wide zsh files already add a node can't show the "only in .zshrc" cases
+mkdir -p "$T/empty"; hostnode=
+if [ -x /bin/zsh ]; then
+  hostnode=$(env -i HOME="$T/empty" PATH=/usr/bin:/bin:/usr/sbin:/sbin TERM=dumb /bin/zsh -l -c 'command -v node' 2>/dev/null </dev/null)
+  printf 'echo hi; export PATH="$HOME/user node/bin:$PATH"\n' > "$H/.zprofile"
+  SH=/bin/zsh; out=$(start Z1)
+  eq "zsh: node from .zprofile, with extra startup text" "$UN/node" "$(seen Z1 node)"
+  mv "$H/.zprofile" "$H/.zshrc"
+  if [ -z "$hostnode" ]; then
+    out=$(start Z2)
+    t "zsh: node only in .zshrc and in no known place: the launcher warns" has "$out" "$WARN"
+  else echo "SKIP zsh .zshrc cases: this host's login zsh finds $hostnode"; fi
+else echo "SKIP zsh cases: no /bin/zsh"; fi
+FNM="$H/.local/share/fnm/node-versions/v22.3.0/installation/bin"
+mkdir -p "$FNM"; cp "$UN/node" "$FNM/node"
+if [ -x /bin/zsh ] && [ -z "$hostnode" ]; then
+  printf 'export PATH="%s:$PATH"\n' "$FNM" > "$H/.zshrc"
+  out=$(start Z3)
+  eq "zsh: an fnm node only .zshrc sets up is found in the list" "$FNM/node" "$(seen Z3 node)"
+fi
+# not POSIX: fish takes -l -c and command -v; tcsh refuses -l with other flags
+cat > "$T/sh-fish" <<'S'
+#!/bin/sh
+[ "$1 $2 $3" = "-l -c command -v node" ] || { echo "fish: unsupported syntax: $*"; exit 127; }
+echo "$HOME/user node/bin/node"
+S
+chmod +x "$T/sh-fish"
+SH=$T/sh-fish; out=$(start F1)
+eq "a fish-like shell is asked in words it knows" "$UN/node" "$(seen F1 node)"
+FISH=$(real fish)
+if [ -n "$FISH" ]; then
+  mkdir -p "$H/.config/fish"; printf 'set -gx PATH "$HOME/user node/bin" $PATH\n' > "$H/.config/fish/config.fish"
+  SH=$FISH; out=$(start F2); eq "real fish: the login shell's node" "$UN/node" "$(seen F2 node)"
+else echo "SKIP real fish: not installed"; fi
+for s in hang tcsh; do
+  SH=$T/sh-$s; [ "$s" != tcsh ] || SH=/bin/tcsh
+  [ -x "$SH" ] || { echo "SKIP $s: not installed"; continue; }
+  out=$(start "L$s")
+  eq "$s: falls back to the list" "$FNM/node" "$(seen "L$s" node)"
+  t "$s: the launcher names the dir and the list" has "$out" "node for L$s: $FNM (from the list"
+  t "$s: no warning" hasnt "$out" "$WARN"
+done
+SH=/bin/bash; out=$(start L1)
+eq "the login shell's node comes before the list" "$UN/node" "$(seen L1 node)"
+
+# ---- (3) an explicit --env PATH wins
+out=$(start E1 --env "PATH=$T/sys:$BASE")
+eq "--env PATH wins" "$T/sys/node" "$(seen E1 node)"
+rm -f "$T/none.ran"; SH=$T/sh-none; out=$(start E2 --env "PATH=$BASE"); SH=/bin/bash
+eq "--env PATH without node: taken as given" "" "$(seen E2 node)"
+t "--env PATH without node: asks no login shell" test ! -e "$T/none.ran"
+
+# ---- (4) reopen and desk start behave like launch
+P=$UN:$BASE; out=$(start R1); P=$BASE
+eq "R1 launched with node on PATH" "$UN/node" "$(seen R1 node)"
+fleet stop R1 >/dev/null
+jq '.R1.session_id="ses_A"' "$T/state/roster.json" > "$T/r" && mv "$T/r" "$T/state/roster.json"
+rm -f "$T/state/R1.seen"
+fleet reopen R1 --no-proof >/dev/null
+eq "reopen from a bare PATH finds the login shell's node" "$UN/node" "$(seen R1 node)"
+printf '[cli]\ndesks = "opencode"\n' > "$H/.config/fleet/roles.toml"
+fleet stop R1 >/dev/null; rm -f "$T/state/R1.seen"
+mv "$H/.local/share/fnm" "$T/fnm.off"; SH=$T/sh-none
+out=$(fleet reopen R1 --no-proof)
+t "reopen with no node anywhere: the warning is shown" has "$out" "$WARN for R1"
+eq "reopen with no node anywhere: the lane still starts" "$KIT/lib/pr-shim" "$(seen R1 first)"
+out=$(fleet desks up --only DECIDE --no-proof)
+t "desk start with no node anywhere: the warning is shown" has "$out" "$WARN for DECIDE"
+eq "desk start with no node anywhere: the desk still starts" "$KIT/lib/pr-shim" "$(seen DECIDE first)"
+mv "$T/fnm.off" "$H/.local/share/fnm"; SH=/bin/bash
+fleet desks up --only ROUTE --no-proof >/dev/null
+eq "desk start from a bare PATH finds the login shell's node" "$UN/node" "$(seen ROUTE node)"
+eq "desk start: the kit's guards stay first" "$KIT/lib/pr-shim" "$(seen ROUTE first)"
+
+# ---- (5) every CLI
+for c in claude codex kiro agy; do
+  fleet launch --no-proof --cli "$c" --dir "$T/work" "C$c" prompt "$T/p.txt" >/dev/null
+  eq "$c: the lane finds the login shell's node" "$UN/node" "$(seen "C$c" node)"
+  eq "$c: the kit's guards stay first" "$KIT/lib/pr-shim" "$(seen "C$c" first)"
+done
+
+[ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAILED"; exit 1; }
