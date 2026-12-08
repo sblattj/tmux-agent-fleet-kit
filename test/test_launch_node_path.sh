@@ -214,6 +214,8 @@ AC=/bin/bash SH=$T/no-such-shell; out=$(start A4)
 eq "a SHELL that does not exist: the account's shell is asked" "$UN/node" "$(seen A4 node)"
 got=$(env -i HOME="$H" FLEET_ACCOUNT_SHELL=/bin/bash PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
 eq "SHELL unset: the account's shell is asked" "$UN" "$got"
+got=$(env -i HOME="$H" SHELL="$T/no-such-shell" FLEET_ACCOUNT_SHELL="$T/no-such-shell" PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
+eq "neither shell can be run: /bin/sh is asked" "$(cd "$(dirname "${sysnode:?}")" && pwd -P)" "$got"
 SH=$T/sh-hang LIMIT=15; out=$(start A5); LIMIT=2
 eq "a SHELL that hangs: the account's shell still gets its turn" "$UN/node" "$(seen A5 node)"
 SH=$T/sh-none; out=$(start A6)

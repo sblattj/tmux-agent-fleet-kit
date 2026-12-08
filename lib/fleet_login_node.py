@@ -3,8 +3,9 @@
 Asks the shell itself as a separate child: `SHELL -l -c 'echo MARK; command -v node'`, with a clean env, no stdin and no
 terminal. $SHELL first, then the account's own shell when it is another one. A plain sh goes last: cron sets
 SHELL=/bin/sh without anyone choosing it, and a login sh finds a node on the system-wide PATH (Homebrew's) that the
-human's own files put behind another. One bound covers both (FLEET_NODE_PROBE_TIMEOUT seconds, default 5). Only one validated directory comes back. Nothing is sourced into
-the caller and no other variable is read. FLEET_ACCOUNT_SHELL stands in for the account's shell (tests).
+human's own files put behind another. When neither can be run, /bin/sh is asked. One bound covers both
+(FLEET_NODE_PROBE_TIMEOUT seconds, default 5). Only one validated directory comes back. Nothing is sourced into the
+caller and no other variable is read. FLEET_ACCOUNT_SHELL stands in for the account's shell (tests).
 """
 import math
 import os
