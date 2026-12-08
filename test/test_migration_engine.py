@@ -278,6 +278,84 @@ class Journal(Case):
             self.run_it()
             self.assertEqual(self.phase(), "complete")
 
+    def lost_unit(self):
+        """A finished migration with a unit whose work can be lost afterwards. Returns what that unit sees and does."""
+        seen = SimpleNamespace(lost=False, refuse=None, no=None, kill=False, applied=0, undone=0)
+
+        class Late(core.Unit):
+            __module__ = "fleet_migration_late"
+
+            def preflight(self):
+                if seen.no:
+                    raise core.Refusal(seen.no)
+
+            def apply(self):
+                seen.applied += 1
+                if seen.kill:
+                    raise Killed
+                seen.lost = False
+                self.remember(times=self.record.get("times", 0) + 1)
+
+            def unfinished(self):
+                if seen.refuse:
+                    raise core.Refusal(seen.refuse)
+                return seen.lost
+
+            def undo(self):
+                seen.undone += 1
+        self.fixture_module("fleet_migration_late", Late=Late, units=lambda ctx: [Late(ctx, "late", "late step")])
+        patch = mock.patch.object(core, "UNIT_MODULES", (*self.modules, "fleet_migration_late"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.run_it()
+        self.put("config/browser-jobs.json", {"enabled": False})  # a choice made since: the other units stay finished
+        return seen
+
+    def test_work_lost_after_the_end_is_done_again(self):
+        seen = self.lost_unit()
+        before = snapshot(self.state.parent)
+        for mode in ({"check": True}, {"dry_run": True}, {}):
+            self.assertEqual(self.run_it(**mode), "")
+        seen.lost = True
+        self.assertEqual(self.run_it(check=True), core.PENDING + "\n")
+        self.assertEqual(self.run_it(dry_run=True).splitlines()[1:], ["migration: late step"])
+        self.assertEqual((snapshot(self.state.parent), seen.applied), (before, 1))
+        self.assertIn("finished", self.run_it())
+        journal = self.get("state/migration-1.0/journal.json")
+        self.assertEqual((journal["phase"], journal["units"]["late"]), ("complete", {"state": "finished", "record": {"times": 2}}))
+        self.assertEqual((seen.applied, self.run_it(check=True), self.run_it()), (2, "", ""))
+        self.assertEqual(self.get("config/browser-jobs.json"), {"enabled": False})
+
+    def test_a_kill_while_it_is_done_again(self):
+        seen = self.lost_unit()
+        seen.lost = seen.kill = True
+        with self.assertRaises(Killed):
+            self.run_it()
+        self.assertEqual(self.phase(), "applying")
+        seen.lost = seen.kill = False  # from here on the journal says it, not the unit
+        self.assertEqual(self.run_it(check=True), core.PENDING + "\n")
+        self.run_it()
+        self.assertEqual((self.phase(), seen.applied), ("complete", 3))
+        self.assertEqual(self.get("config/browser-jobs.json"), {"enabled": False})
+
+    def test_a_refusal_there_changes_nothing_and_allows_a_rollback(self):
+        seen = self.lost_unit()
+        before = snapshot(self.state.parent)
+        for facts in ({"lost": True, "no": "not now"}, {"refuse": "cannot tell"}):
+            vars(seen).update(facts)
+            for mode in ({"dry_run": True}, {}):
+                with self.assertRaisesRegex(core.Refusal, "not now|cannot tell"):
+                    self.run_it(**mode)
+        self.assertEqual((snapshot(self.state.parent), seen.applied), (before, 1))
+        self.put("config/browser-jobs.json", before["config/browser-jobs.json"].decode())
+        self.run_it(rollback=True)
+        self.assertEqual((self.phase(), seen.undone), ("rolled-back", 1))
+
+    def test_a_later_release_without_the_module_does_not_ask(self):
+        self.lost_unit().lost = True
+        with mock.patch.object(core, "UNIT_MODULES", self.modules), mock.patch.dict(sys.modules, {"fleet_migration_late": None}):
+            self.assertEqual((self.run_it(check=True), self.run_it()), ("", ""))
+
     def test_space(self):
         with mock.patch.object(core.shutil, "disk_usage", return_value=SimpleNamespace(free=5 * 2**20)):
             for mode in ({"dry_run": True}, {}):

@@ -386,6 +386,11 @@ class Unit:
         """Look at the real state. Core refuses to go on when this is False after apply()."""
         return True
 
+    def unfinished(self):
+        """Read only. True when this unit's work was lost after the migration had finished, so that an update has to apply
+        it again. Core asks a finished migration's units in every update and `fleet ls`, so it has to be quick."""
+        return False
+
     def preflight_undo(self):
         """Read only. Core calls it for all units before the first undo(). Refuse if undo() would lose newer work."""
 
@@ -757,16 +762,29 @@ class Journal:
         self.units[unit.key] = {"state": state, "record": unit.record}
         self.write()
 
-    def load_units(self, ctx):
+    def load_units(self, ctx, rows=None):
         """The planned units, made from their rows, also in the run that planned them."""
         result = []
-        for row in self.rows:
+        for row in self.rows if rows is None else rows:
             unit = unit_from_row(ctx, row)
             unit.record = self.units.get(unit.key, {}).get("record", {})
             unit.started = self.state(unit.key) is not None
             unit.save = lambda unit=unit: self.mark(unit, self.state(unit.key))
             result.append(unit)
         return result
+
+    def unfinished(self, ctx):
+        """The units of a finished migration that have to be applied again. A module this release no longer has isn't asked."""
+        modules = {entry.partition(":")[0] for entry in UNIT_MODULES}
+        rows = [row for row in self.rows if row["module"] in modules] if self.phase == "complete" else []
+        return [unit for unit in self.load_units(ctx, rows) if unit_call(unit, "unfinished")]
+
+    def reopen(self, units):
+        """Go back to applying for these units, in one write. The others stay finished."""
+        for unit in units:
+            self.units[unit.key] = {"state": "started", "record": unit.record}
+        self.phase = "applying"
+        self.write()
 
     def left(self, units):
         return [unit for unit in units if self.state(unit.key) != "finished"]
@@ -835,6 +853,8 @@ def operate(roots, args):
         pending = migration_needed(roots)
     else:
         pending = journal.phase != "complete" or bool(journal.missing())
+        if not (pending or args.rollback):  # a unit that can't tell must not stop a rollback
+            pending = bool(journal.unfinished(Ctx(roots, args.install_root, "preview", old)))
     if args.check:
         if pending:
             say(pending_line(args.install_root))
@@ -859,6 +879,11 @@ def operate(roots, args):
         journal = Journal(roots)
         refuse_half_rollback(journal, args)
         ctx = Ctx(roots, args.install_root, "apply", old)
+        again = journal.unfinished(ctx)
+        if again:
+            validate_environment(ctx)
+            preflight_all(again)
+            journal.reopen(again)
         if journal.phase == "applying":
             validate_environment(ctx)
             journal.apply(ctx)
@@ -877,6 +902,7 @@ def preview(journal, ctx):
     units = []
     if journal.phase == "applying":
         units = journal.left(journal.load_units(ctx))
+    units += journal.unfinished(ctx)
     entries = list(UNIT_MODULES) if journal.phase in (None, "rolled-back") else journal.missing()
     fresh = planned_units(ctx, entries)
     preflight_all([*units, *fresh])
