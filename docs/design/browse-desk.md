@@ -125,15 +125,16 @@ The browser can still change documents or receive input between that check and t
 to validate the inspected document and its safety conditions in the toolkit before automatic parking can be
 enabled.
 
-A parked lane with unfinished work keeps its reservations. Before a fresh reopen or CLI move,
-Fleet records which session the launch continues. The launch publishes its identity with the assigned
-session. Fleet can then transfer the reservations even if the launch or its wrapper exits early.
-A busy reservation write can finish on the next tick or tab command. If a roster row has a new session
-but no launch identity, Fleet keeps the pending reservation protected under the original session.
-A new lane using the same name does not inherit the reservation. A confirmed stop yields the live target and keeps the saved address
-for reopen while the lane has unfinished work. A confirmed lane exit or a parked lane whose goal has
-ended retires the reservation. Reap keeps the retired target's protection even when a listing omits it.
-Lease release and reap also protect exact matches to a pending reopen's marker across endpoint spellings.
+A reservation belongs to a stable lane ID in the fleet roster. Reopening, resuming, restoring,
+moving to another CLI and restarting a desk keep the ID even when they start a new session.
+Stopping a lane keeps the target reserved and the address saved so the lane can continue with the
+same tab. A parked or stopped lane keeps its reservations while its goal can resume or its state is unknown.
+Forgetting the lane, launching a different job under its name, or confirming the lane or goal has
+ended releases the reservation on sweep. The tab stays open. The reap queue protects targets that
+were previously reserved, including when a listing omits them.
+A reservation from before lane IDs follows the first continuation only if it matches the old
+roster session. Lease release and reap also protect exact matches to a pending tab reopen's marker
+across endpoint spellings.
 
 Fleet keeps a target reserved until two `fleet tick` sweeps at least 60 seconds apart omit it from
 healthy listings of the same browser instance, or the browser is verified to have restarted.

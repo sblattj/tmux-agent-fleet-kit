@@ -1118,21 +1118,134 @@ esac
         self.assertEqual(self.list_tabs()[b]["reason"], "document changed or observation unavailable")
         self.assertIn("incomplete", self.private_records())
 
-    def test_stopped_lane_yields_tab_and_preserves_address(self):
+    def start_tab_lane_in_stub_pane(self, lane, *, session="old-session"):
+        self.edit_roster_lane(lane, pane="%88", session_id=session)
+        with (self.root / "panes").open("a") as panes:
+            print(f"%88\t0\t1\t7\tbash {self.state}/launch/{lane}.sh", file=panes)
+
+    def test_stopped_worker_resumes_existing_tab(self):
         self.continuation_fixture(OWNER, status="live")
-        opts = self.real_launch_options()
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER)
+        self.start_tab_lane_in_stub_pane(OWNER)
         self.add_tab("A", "form has unsaved input")
         key = self.command("reserve", "A")
         self.fleet("browse", "claim", "A")
-        self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
         self.assertIn("OK stopped", self.fleet("stop", OWNER))
-        self.assertEqual(self.targets(), {"A"})
-        self.assertEqual(self.private_records()[key]["state"], "parked")
+        self.fleet("tick", now=NOW + 60)
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
         self.assertEqual(self.private_records()[key]["url"], ADDRESS)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.assert_can_use_and_release(key)
+
+    def prepare_live_desk(self):
+        lane = "BROWSE"
+        session = "11111111-2222-4333-8444-555555555555"
+        self.continuation_fixture(lane, status="live")
+        opts = self.real_launch_options()
+        del opts["FLEET_NO_DESKS"]
+        home = self.root / "claude"
+        transcript = home / "projects" / "fixture" / (session + ".jsonl")
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps(dict(type="user", sessionId=session, cwd=str(self.root),
+                                             message=dict(role="user", content="fixture"))) + "\n")
+        self.start_tab_lane_in_stub_pane(lane, session=session)
+        self.add_tab("A", "form has unsaved input", label=lane)
+        key = self.command("reserve", "A", lane=lane)
+        opts.update(TAB_TEST_LAUNCH_NAME=lane, FLEET_CLAUDE_HOME=str(home), CLAUDE_CONFIG_DIR=str(home))
+        return key, opts
+
+    def test_stopped_desk_resumes_existing_tab_via_desks_up(self):
+        key, opts = self.prepare_live_desk()
+        self.fleet("stop", "BROWSE", **opts)
+        self.fleet("tick", now=NOW + 60)
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        self.fleet("desks", "up", "--only", "BROWSE", "--resume", "--no-proof", **opts)
+        self.assert_can_use_and_release(key, "BROWSE")
+
+    def test_desks_restart_resumes_existing_tab(self):
+        key, opts = self.prepare_live_desk()
+        tmux = self.root / "bin" / "tmux"
+        # The restart verifies the old pane is idle and the new pane has a different ID.
+        tmux.write_text(tmux.read_text().replace("case \"$*\" in\n", """case "$*" in
+  *capture-pane*) printf '❯ \\n' ;;
+  *cursor_x*) printf '2\\t0\\t0\\n' ;;
+""", 1).replace("%%88", "%%89"))
+        self.fleet("desks", "restart", "BROWSE", "--no-proof", "--wait", "--poll", "0.1", "--timeout", "10", **opts)
+        self.assert_can_use_and_release(key, "BROWSE")
+
+    def test_failed_launch_then_park_does_not_transfer_id_to_unrelated_launch(self):
+        self.continuation_fixture(OWNER, status="live")
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER)
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.fleet("reopen", OWNER, "--fresh", ok=False, **opts)
+        entry = json.loads(self.roster.read_text())[OWNER]
+        self.assertTrue(entry["launchPending"])
+        self.assertEqual(entry["laneId"], f"fixture-{OWNER}")
+        panes = self.root / "panes"
+        panes.write_text("".join(line for line in panes.read_text().splitlines(keepends=True)
+                                 if not line.startswith("%88\t")))
+        self.fleet("park", OWNER, "--no-compact", **opts)
+        self.fleet("launch", "--no-proof", "--dir", str(self.root), OWNER, "prompt", "Other job", **opts)
+        self.assertEqual(self.list_tabs(), {})
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", ok=False))
+        self.fleet("tick", now=NOW + 60)
+        self.assertNotIn(key, self.private_records())
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_stale_parking_marker_does_not_hold_ended_lane_tabs(self):
+        self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        marker = self.state / "parking" / OWNER
+        marker.parent.mkdir()
+        marker.write_text(str(os.getpid()) + "\n")
+        self.edit_roster_lane(OWNER, status="done")
+        self.fleet("tick")
+        self.assertIn(key, self.private_records(), "a live parking marker still protects the reservation")
+        os.utime(marker, (1, 1))
+        self.fleet("tick", now=NOW + 60)
+        self.assertNotIn(key, self.private_records())
         self.fleet("browse", "claim", "A", lane=OTHER)
-        self.edit_roster_lane(OWNER, status="parked", pane=None)
-        self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
-        self.assertEqual(self.list_tabs()[key]["state"], "parked")
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_move_back_upgrades_legacy_reservation_from_source_session(self):
+        launcher = self.continuation_fixture(OWNER, legacy=True)
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER)
+        saved = "11111111-2222-4333-8444-555555555555"
+        goal = self.root / "fixture.json"
+        goal.write_text("{}")
+        self.edit_roster_lane(OWNER, status="live", cli="codex", session_id="source-codex",
+                              goalFile=str(goal), cliMoves=[dict(cli="claude", session_id=saved)])
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.edit_roster_lane(OWNER, status="parked")
+
+        # Run the real launch and roster publication. Stub the Claude process proof and the goal reader.
+        kit = self.root / "kit"
+        (kit / "bin").mkdir(parents=True)
+        for path in ROOT.iterdir():
+            if path.is_dir() and path.name != "bin":
+                (kit / path.name).symlink_to(path)
+        for path in (ROOT / "bin").iterdir():
+            if path.name != "fleet":
+                (kit / "bin" / path.name).symlink_to(path)
+        real_fleet = kit / "bin" / "fleet"
+        proof = "  local name=$1 sid=$2 pane=$3 mode=$4 panepid="
+        source = (ROOT / "bin" / "fleet").read_text()
+        self.assertEqual(source.count(proof), 1)
+        real_fleet.write_text(source.replace(proof, "  return 0 # fixture Claude proof\n" + proof))
+        real_fleet.chmod(0o700)
+        launcher.write_text("#!/bin/sh\n[ \"$1\" != handoff ] || exit 0\nexec "
+                            + shlex.quote(str(real_fleet)) + ' "$@"\n')
+        launcher.with_name("fleet-goal").write_text("#!/bin/sh\nprintf '%s\\n' "
+                                                   + shlex.quote(f"/goal Complete {goal}, file wins, or stop after 5 turns.") + "\n")
+        cmd = self.continuation_cmd("move")[:-2] + ["--back"]
+        result = subprocess.run(cmd, env=dict(self.env, **opts), capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(self.roster.read_text())[OWNER]["session_id"], saved)
+        self.fleet("tick")
+        self.assert_can_use_and_release(key)
 
     def test_reused_pane_cannot_make_lane_ended(self):
         key = self.parked_tab()

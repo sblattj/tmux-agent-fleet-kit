@@ -709,7 +709,7 @@ def cmd_sweep(a):
         i = a.index("--lane")
         only = a[i + 1] if i + 1 < len(a) else die("--lane needs a name", 2)
     if only:
-        sweep_tabs(only=only, quiet="--quiet" in a, stopped="--stopped" in a)
+        sweep_tabs(only=only, quiet="--quiet" in a)
     sweep_leases(only=only, quiet="--quiet" in a)
 
 
@@ -1277,7 +1277,9 @@ def owns_lane(row, entry):
     return bool(legacy and row.get("session") == legacy)
 
 
-def prune_tabs(rows, only, stopped_lane, goal_state):
+def prune_tabs(rows, only, goal_state):
+    from fleet_mesh import lane_parking
+
     # An unreadable roster cannot prove a lane gone.
     with open(os.path.join(STATE, "roster.json")) as f:
         r = json.load(f)
@@ -1293,9 +1295,13 @@ def prune_tabs(rows, only, stopped_lane, goal_state):
         if only is not None and lane != only:
             continue
         entry = r.get(lane, {})
-        if not isinstance(entry, dict) or os.path.exists(os.path.join(STATE, "parking", lane)):
+        if not isinstance(entry, dict):
             continue
-        stopped = stopped_lane == lane or entry.get("browseStopped") is True
+        try:
+            if lane_parking(lane):
+                continue
+        except ValueError:
+            continue  # A malformed lane name must not obstruct other reservations.
         identity = entry.get("laneId")
         owns = owns_lane(row, entry)
         # An unstamped roster row cannot prove ownership changed. A matching
@@ -1309,7 +1315,7 @@ def prune_tabs(rows, only, stopped_lane, goal_state):
             if lane not in states:
                 states[lane] = goal_state(entry)[0] if goal_state else entry.get("goalState")
             ended = states[lane] in ("achieved", "cleared")
-        if not ended and (not stopped or row["state"] == "parked"):
+        if not ended:
             continue
         try:
             target = reservation_target(row)
@@ -1317,10 +1323,7 @@ def prune_tabs(rows, only, stopped_lane, goal_state):
             continue
         if target:
             reap.append(released_target(dict(row, target=target)))
-        if ended:
-            del rows[key]
-        else:
-            row.update(state="parked", target=None, reason="lane stopped; tab left open")
+        del rows[key]
         released.append("browse: released tab reservation %s from %s" % (key, lane))
     if released:
         append_reap(reap)
@@ -1446,7 +1449,7 @@ def park_tab(row, tab, idle, env):
     return None if live is not None and row["target"] not in live else "browser did not confirm target disappeared"
 
 
-def sweep_tabs(only=None, quiet=False, *, tick=False, goal_state=None, stopped=False):
+def sweep_tabs(only=None, quiet=False, *, tick=False, goal_state=None):
     if not os.path.exists(RESERVATIONS):
         return []
     try:
@@ -1454,7 +1457,7 @@ def sweep_tabs(only=None, quiet=False, *, tick=False, goal_state=None, stopped=F
             rows = tab_records(strict=False)
             if not rows:
                 return []
-            lines = prune_tabs(rows, only, only if stopped else None, goal_state)
+            lines = prune_tabs(rows, only, goal_state)
             active = [(key, row) for key, row in rows.items() if valid_tab_record(row) and row["state"] in ("open", "loading")
                       and row["endpoint"] == cdp_url()]
             if active and only is None:

@@ -2008,7 +2008,7 @@ cmd_park() {
   case $(roster_get "$name" role) in watch|learn|auth|browse|outbox) idp=true ;; esac
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
     --argjson night "$night" \
-    '{status:"parked",parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
+    '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   rm -f "${STATE:?}/parking/${name:?}"
   flog "$name parked pane=$pane goal=$gs"
   echo "OK parked $name goal=$gs resume=${res:-none}"
@@ -2424,7 +2424,7 @@ cmd_cleanup() {
         case $(python3 "$HERE/../lib/fleet_roles.py" get idle_park "$drole" 2>/dev/null || true) in ''|off) idp=false ;; *) idp=true ;; esac ;;
     esac
     roster_merge "$n" "$(jq -n --arg at "$(now)" --arg r "$(resume_cmd "$n")" --arg idp "$idp" \
-      '{status:"parked",parkedAt:$at,resume:$r} + (if $idp == "" then {} else {idleParked:($idp == "true")} end)')"
+      '{status:"parked",launchPending:false,parkedAt:$at,resume:$r} + (if $idp == "" then {} else {idleParked:($idp == "true")} end)')"
     flog "$n marked parked by cleanup (pane gone)"
     echo "OK marked $n parked"
   done

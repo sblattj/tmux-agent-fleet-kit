@@ -742,8 +742,14 @@ publish_lane_launch() {
       if [ "$relaunch" = 1 ] || [ "$(roster_get "$lane" launchPending)" = true ] \
           || { [ "$mode" = desk ] && [ "$role" = "$(roster_get "$lane" role)" ]; }; then
         identity=$(roster_get "$lane" laneId)
-        if [ -n "$identity" ]; then legacy=$(roster_get "$lane" legacyLaneSession)
-        else legacy=$(roster_get "$lane" session_id); fi
+        if [ -n "$identity" ]; then
+          legacy=$(roster_get "$lane" legacyLaneSession)
+        elif [ -n "${move_stage:-}" ]; then
+          # --back stages the destination session before launch; the old tab belongs to the source session.
+          legacy=$(ROSTER="$STATE/roster.json" roster_get "$lane" session_id)
+        else
+          legacy=$(roster_get "$lane" session_id)
+        fi
       fi
       ;;
   esac
@@ -2258,9 +2264,9 @@ cmd_stop() {
   left=$(stop_lane_pane "$name" "$pane") || die "could not kill pane $pane"
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
-  # issue #84: a stopped lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the stop
+  # Reap unreserved tabs as before. Keep reservations so this lane can continue on the same tabs.
   roster_merge "$name" '{"browseStopped":true,"launchPending":false}'
-  python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" --stopped || echo "WARN could not release the tab leases of $name" >&2
+  python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
 
 acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, close stdin, end the agent's process
@@ -2277,7 +2283,7 @@ acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, 
   flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
   echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"
   roster_merge "$name" '{"browseStopped":true,"launchPending":false}'
-  python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" --stopped || echo "WARN could not release the tab leases of $name" >&2
+  python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
 
 # ---- allow-passthrough (v0.8.1): on by default for the whole fleet server, so `fleet show` draws real images
