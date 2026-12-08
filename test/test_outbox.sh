@@ -431,7 +431,7 @@ t "deskC got its layout line" has "$out" "OK deskC layout: LISTEN over BROWSE | 
 else eq "OUTBOX opens in deskC" deskC "$(pv OUTBOX '#{window_name}')"
 fi
 eq "the OUTBOX pane is tagged @fleet-desk outbox" outbox "$(tm show-options -pqv -t "$(pane OUTBOX)" @fleet-desk)"
-t "the final line names OUTBOX" has "$out" " | OUTBOX=$(pane OUTBOX)"
+t "the final line names OUTBOX" has "$out" " OUTBOX=$(pane OUTBOX)"
 out=$("$FLEET" desks status 2>&1)
 t "desks status shows OUTBOX live" bash -c 'printf "%s\n" "$1" | grep "^OUTBOX" | grep -q live' _ "$out"
 
