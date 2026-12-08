@@ -1,7 +1,9 @@
 """A quiz is up and the human types `send NUMBER` or `sent NUMBER` (issues #502 and #503). Same harness as test_decide_send.py."""
 import json
+import os
 import re
 import unittest
+from unittest import mock
 
 import test.test_decide_send as desk
 
@@ -36,6 +38,11 @@ class SendDuringQuiz(desk.Base):
             args += ["--send-card"] + [str(part) for part in shown]
         return self.desk("decide", *args, "--", words, rc=rc)
 
+    def call_words(self, words):
+        import fleet_decide_lessons as lessons
+        with mock.patch.dict(os.environ, self.env, clear=True):  # it reads the open calls, so only from scratch state
+            return lessons.call_words(words)
+
     def practice(self):
         return json.loads(self.run_("human", "learn", "practice", "history"))["practice"]
 
@@ -68,6 +75,26 @@ class SendDuringQuiz(desk.Base):
         self.desk("decide", "decisions", "lessons", "pause")
         route = json.loads(self.typed("sent %d" % number))  # the control
         self.assertEqual((route["route"], route["id"]), ("sent", "d1"))
+
+    def test_other_spellings_are_no_quiz_answer_and_the_refusal_names_the_plain_one(self):
+        before = self.practice()
+        self.sending(False)
+        n = self.card()[0]
+        spellings = {"sent %d" % n: ("sent %d.", "sent %d!", "sent %d .", "sent #%d", "sent%d", "sent 0%d", "sent #%d."),
+                     "not sent %d" % n: ("not sent %d.", "not-sent %d", "not sent #%d!"),
+                     "send %d" % n: ("send %d.", "send #%d", "send%d", "send 0%d!")}
+        cases = [(form % n, plain) for plain, forms in spellings.items() for form in forms]
+        for words, plain in cases + [("sent.", "sent"), ("Not sent!", "Not sent")]:
+            with self.subTest(words=words):
+                self.assertEqual(self.call_words(words), plain)
+                self.assertIn("Answer it or type skip, then %s.\n" % plain, self.typed(words, self.screen, rc=4))
+                self.assertEqual((self.practice(), self.state_of()), (before, "copy"))
+
+    def test_an_answer_that_only_starts_with_sent_still_counts(self):
+        for words in ("sent it.", "sent 2 boxes", "sent by 2", "not sent yet", "send", "send it to 2", "sentence 2", "sent 2.5"):
+            with self.subTest(words=words):
+                self.assertFalse(self.call_words(words))
+        self.assertIn("You said: sent 2 boxes.", self.typed("sent 2 boxes.", self.screen))
 
 
 if __name__ == "__main__":

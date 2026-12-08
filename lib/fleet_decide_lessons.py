@@ -555,22 +555,26 @@ def at_lesson(text, receipt):
 
 
 def call_words(words):
-    """Text at a quiz that clearly names an open call, or is a queue command. Such text is never a quiz answer."""
+    """Text at a quiz that clearly names an open call, or is a queue command, as the human should type it after the quiz.
+    Such text is never a quiz answer. "" for any other text."""
     import fleet_calls_table as table
-    text = words.strip()
-    if re.fullmatch(r"send\s+[1-9]\d*|(not\s+)?sent(\s+[1-9]\d*)?", text, re.I) or re.fullmatch(
-            r"later(\s+Q?[1-9]\d*)?(\s+(until\s+)?(tomorrow|\d\S*))?", text, re.I):
-        return True
+    text = words.strip().rstrip(".! ")
+    sent = re.fullmatch(r"(?:(not)[\s-]+)?(sent|send(?=.*\d))(?:[\s#]*0*([1-9]\d*))?", text, re.I)
+    if sent:  # the send path takes only the plain form, so "sent #02" becomes "sent 2"
+        return " ".join(filter(None, sent.groups()))
+    if re.fullmatch(r"later(\s+Q?[1-9]\d*)?(\s+(until\s+)?(tomorrow|\d\S*))?", text, re.I):
+        return text
     opened = {row["id"]: row for row in mesh.decisions() if row.get("status") == "open"}
     asked = re.fullmatch(r"Q([1-9]\d*)\??|([1-9]\d*)\?", text, re.I)
     if asked:
-        return "Q" + (asked[1] or asked[2]) in opened
+        return text if "Q" + (asked[1] or asked[2]) in opened else ""
     one = r"Q?([1-9]\d*)\s*([a-z])"
     if not re.fullmatch(r"(?:%s\s*)+" % one, text, re.I | re.ASCII):
-        return False
-    return any("Q" + cid in opened and letter.lower() in
-               [option["letter"] for option in table.call_entry(opened["Q" + cid])["options"]]
-               for cid, letter in re.findall(one, text, re.I | re.ASCII))
+        return ""
+    named = any("Q" + cid in opened and letter.lower() in
+                [option["letter"] for option in table.call_entry(opened["Q" + cid])["options"]]
+                for cid, letter in re.findall(one, text, re.I | re.ASCII))
+    return text if named else ""
 
 
 def at_quiz(words, receipt):
@@ -582,8 +586,9 @@ def at_quiz(words, receipt):
     if not text:
         print("Type your answer, skip or bad.")
         return 4
-    if call_words(words):
-        print("A quiz is up. Answer it or type skip, then %s." % queue.plain(words))
+    command = call_words(words)
+    if command:
+        print("A quiz is up. Answer it or type skip, then %s." % queue.plain(command))
         return 4
     width = max(12, queue.table.term_width())
     try:
