@@ -34,7 +34,12 @@ def tool(verb, args):
     with (root / "calls.jsonl").open("a") as f:
         print(json.dumps([verb, args]), file=f)
     assert not any("PRIVATE-FIXTURE" in arg for arg in sys.argv)
+    if verb in ("list_pages", "evaluate_script"):
+        if "CDP_REQUIRE_LEASE" in os.environ:
+            (root / "strict-mode-exposed").touch()
     if verb == "list_pages":
+        if (root / "crash-preflight").exists():
+            sys.exit(4)
         marker = root / "fail-connect"
         if marker.exists():
             marker.unlink()
@@ -42,8 +47,19 @@ def tool(verb, args):
         return dict(pages=rows, count=len(rows))
     if verb == "evaluate_script":
         tab = next(t for t in rows if t["id"] == args["target"])
-        return tab.get("fixtureMode", "closed shadow roots or unload listeners cannot be verified")
+        if tab.get("malformedResult"):
+            print("[]", flush=True)
+            sys.exit(4)
+        result = tab.get("fixtureMode", "closed shadow roots or unload listeners cannot be verified")
+        if tab.pop("changeDuringInspection", False):
+            tab["fixtureMode"] = "form has unsaved input"
+            fixture.write_text(json.dumps(rows))
+        return result
     if verb == "new_page":
+        if (root / "refuse-create").exists():
+            raise ValueError("agent-tab cap reached")
+        if (root / "lose-before-create").exists():
+            sys.exit(4)
         target = "REOPENED"
         rows.append(dict(id=target, type="page", url=args["url"]))
         fixture.write_text(json.dumps(rows))
@@ -64,12 +80,16 @@ def tool(verb, args):
         fixture.write_text(json.dumps(rows))
         if (root / "lose-navigation-reply").exists():
             sys.exit(4)
-        return {}
+        return dict(url=args["url"])
     raise AssertionError(verb)
 
 if len(sys.argv) > 1:
     assert sys.argv[1] == "release_page"
     (root / "release-page").touch()
+    _, target, _ = sys.argv[3].split(":")
+    (origins / ("lease-chrome-" + target + ".json")).unlink()
+    if sys.argv[4:] != ["--close", "false"]:
+        fixture.write_text(json.dumps([t for t in rows if t["id"] != target]))
     print("{}")
     sys.exit(0)
 for raw in sys.stdin:
@@ -101,6 +121,10 @@ class ReservationTest(unittest.TestCase):
         self.roster = self.state / "roster.json"
         self.pages = self.root / "targets.json"
         self.instance = "browser-one"
+        self.hold_listing = False
+        self.listing_read = threading.Event()
+        self.resume_listing = threading.Event()
+        self.addCleanup(self.resume_listing.set)
         self.rows = {lane: dict(status="live", pane="%%%d" % i, session_id="session-" + lane)
                      for i, lane in enumerate((OWNER, OTHER))}
         for path in (self.art, self.state / "launch", self.root / "bin"):
@@ -124,6 +148,9 @@ class ReservationTest(unittest.TestCase):
 
             def do_GET(self):
                 if self.path == "/json/list":
+                    if test.hold_listing:
+                        test.listing_read.set()
+                        test.resume_listing.wait(5)
                     body = test.pages.read_bytes()
                 elif self.path == "/json/version":
                     body = json.dumps({"webSocketDebuggerUrl":
@@ -309,15 +336,193 @@ class ReservationTest(unittest.TestCase):
         self.command("reopen", key, ok=False)
         self.assertEqual(self.list_tabs()[key]["state"], "opening")
         (self.root / "redirect").write_text("https://example.test/redirected")
-        (self.root / "lose-navigation-reply").touch()
-        self.assertNotIn("PRIVATE-FIXTURE", self.command("reopen", key, ok=False))
-        self.assertEqual(self.list_tabs()[key]["state"], "loading")
+        self.assertEqual(self.command("reopen", key), "REOPENED")
+        self.assertEqual(json.loads(self.pages.read_text())[0]["url"], "https://example.test/redirected")
+        self.assertEqual(self.private_records()[key]["url"], ADDRESS)
+        self.assertNotIn("documentAddress", self.private_records()[key])
+        self.assertIn("landed at a different address", self.command("list"))
         self.assertEqual(self.command("reopen", key), "REOPENED")
         self.assertEqual([verb for verb, _ in self.toolkit_calls()].count("new_page"), 1)
         self.assertEqual([verb for verb, _ in self.toolkit_calls()].count("navigate_page"), 1)
         self.command("release", key)
         self.assertEqual(self.list_tabs(), {})
+        self.assertIn("no safe close proof", self.fleet("browse", "reap"))
         self.assertEqual(self.targets(), {"REOPENED"})
+
+    def parked_tab(self, target="A"):
+        self.add_tab(target)
+        key = self.command("reserve", target)
+        self.tab(target)
+        self.command("sweep")
+        return key
+
+    def test_reopen_retries_refusal_and_preflight_crash(self):
+        key = self.parked_tab()
+        for control in ("refuse-create", "crash-preflight"):
+            marker = self.root / control
+            marker.touch()
+            self.command("reopen", key, ok=False)
+            self.assertEqual(self.targets(), set())
+            self.assertFalse(self.private_records()[key]["createSent"])
+            marker.unlink()
+        self.assertEqual(self.command("reopen", key), "REOPENED")
+        self.assertEqual(self.targets(), {"REOPENED"})
+
+    def test_ambiguous_dispatch_has_discard_command_and_does_not_duplicate(self):
+        key = self.parked_tab()
+        marker = self.root / "lose-before-create"
+        marker.touch()
+        self.command("reopen", key, ok=False)
+        marker.unlink()
+        self.assertIn("fleet browse tabs release ID", self.command("reopen", key, ok=False))
+        self.assertEqual([verb for verb, _ in self.toolkit_calls()].count("new_page"), 1)
+        self.command("release", key)
+        self.assertEqual(self.targets(), set())
+        self.assertEqual(self.list_tabs(), {})
+
+    def test_reopen_does_not_adopt_unconfirmed_navigation(self):
+        key = self.parked_tab()
+        (self.root / "lose-navigation-reply").touch()
+        self.assertNotIn("PRIVATE-FIXTURE", self.command("reopen", key, ok=False))
+        self.tab("REOPENED", url="https://person.test/inbox", fixtureMode="safe to close")
+        self.assertIn("navigation could not be verified", self.command("reopen", key, ok=False))
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.private_records()[key]["url"], ADDRESS)
+        self.assertEqual(self.targets(), {"REOPENED"})
+
+    def private_records(self):
+        return json.loads(self.ledger_path().read_text())
+
+    def ledger_path(self):
+        return self.state / "browse" / "tab-reservations.json"
+
+    def test_strict_lease_mode_is_removed_from_fleet_toolkit_processes(self):
+        self.add_tab("DIRTY", "form has unsaved input")
+        self.command("reserve", "DIRTY", CDP_REQUIRE_LEASE="1")
+        key = self.parked_tab()
+        self.command("reopen", key, CDP_REQUIRE_LEASE="1")
+        self.assertFalse((self.root / "strict-mode-exposed").exists())
+        self.assertIn("DIRTY", self.targets())
+
+    def test_last_inspection_blocks_close_if_the_form_changes(self):
+        self.add_tab("A", "safe to close")
+        key = self.command("reserve", "A")
+        self.tab("A", changeDuringInspection=True)
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(self.list_tabs()[key]["reason"], "form has unsaved input")
+        self.assertNotIn("close_page", [verb for verb, _ in self.toolkit_calls()])
+
+    def test_unavailable_listing_does_not_park_or_duplicate(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        original = self.pages.read_text()
+        for malformed in ({}, {"error": "busy"}, [42], [{"type": "page", "id": "A"}]):
+            with self.subTest(malformed=malformed):
+                self.pages.write_text(json.dumps(malformed))
+                self.command("sweep")
+                self.assertEqual(self.list_tabs()[key]["state"], "open")
+                self.assertIn("unavailable", self.command("reopen", key, ok=False))
+        self.pages.write_text(original)
+        self.assertEqual(self.command("reopen", key), "A")
+        self.assertNotIn("new_page", [verb for verb, _ in self.toolkit_calls()])
+
+    def test_malformed_toolkit_and_incomplete_reservation_do_not_abort_other_rows(self):
+        self.add_tab("A", "safe to close")
+        self.add_tab("B")
+        a, b = self.command("reserve", "A"), self.command("reserve", "B")
+        self.tab("B", malformedResult=True)
+        rows = self.private_records()
+        rows["incomplete"] = dict(rows[a], target="C")
+        del rows["incomplete"]["instance"]
+        self.ledger_path().write_text(json.dumps(rows))
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.targets(), {"B"})
+        self.assertEqual(self.list_tabs()[a]["state"], "parked")
+        self.assertEqual(self.list_tabs()[b]["reason"], "document changed or observation unavailable")
+        self.assertIn("incomplete", self.private_records())
+
+    def test_stopped_lane_yields_tab_and_preserves_address(self):
+        self.add_tab("A", "form has unsaved input")
+        key = self.command("reserve", "A")
+        self.fleet("browse", "claim", "A")
+        panes = self.root / "panes"
+        launch = panes.read_text()
+        panes.write_text(launch.splitlines(keepends=True)[1])
+        self.fleet("browse", "sweep", "--lane", OWNER)
+        panes.write_text(launch)
+        self.assertEqual(self.targets(), {"A"})
+        self.assertEqual(self.list_tabs()[key]["state"], "parked")
+        self.assertEqual(self.private_records()[key]["url"], ADDRESS)
+        self.fleet("browse", "claim", "A", lane=OTHER)
+
+    def test_reused_pane_cannot_make_lane_ended(self):
+        key = self.parked_tab()
+        panes = self.root / "panes"
+        lines = panes.read_text().splitlines(keepends=True)
+        panes.write_text(lines[1].replace("%1", "%0", 1))
+        self.command("sweep")
+        self.assertIn(key, self.list_tabs())
+
+    def test_sessionless_reservation_is_never_given_to_new_lane(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        rows = self.private_records()
+        rows[key]["session"] = None
+        self.ledger_path().write_text(json.dumps(rows))
+        self.rows[OWNER]["session_id"] = "another-session"
+        self.write_roster()
+        self.assertEqual(self.list_tabs(), {})
+        self.assertIn("owned by this lane", self.command("reopen", key, ok=False))
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", ok=False))
+        self.rows[OWNER]["session_id"] = None
+        self.write_roster()
+        self.add_tab("B")
+        self.assertIn("without the lane session id", self.command("reserve", "B", ok=False))
+
+    def test_reap_refuses_damaged_queue_and_preserves_protection(self):
+        self.add_tab("A")
+        self.command("reserve", "A")
+        queue = self.state / "browse" / "reap.jsonl"
+        contents = '{"target":"A","releasedReservation":true}\n{"target":'
+        queue.write_text(contents)
+        self.assertIn("damaged or unreadable reap queue", self.fleet("browse", "reap", ok=False))
+        self.assertEqual(queue.read_text(), contents)
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_reap_honors_reservation_and_queue_locks(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        for kind in ("operations", "reap"):
+            with self.ledger_path().with_suffix(f".json.{kind}.lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertIn("browse state is busy", self.fleet("browse", "reap", ok=False))
+        self.command("release", key)
+        self.assertIn("no safe close proof", self.fleet("browse", "reap"))
+
+    def test_queue_append_waits_for_reap_and_survives_rewrite(self):
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.command("release", key)
+        self.fleet("browse", "claim", "B", lane=OTHER)
+        self.rows[OTHER]["status"] = "done"
+        self.write_roster()
+        queue = self.state / "browse" / "reap.jsonl"
+        self.hold_listing = True
+        cmd = [str(ROOT / "bin" / "fleet"), "browse"]
+        with subprocess.Popen(cmd + ["reap"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as reap:
+            self.assertTrue(self.listing_read.wait(3))
+            with subprocess.Popen(cmd + ["sweep"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as sweep:
+                try:
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        sweep.communicate(timeout=0.8)
+                finally:
+                    self.resume_listing.set()
+                self.assertEqual(sweep.communicate(timeout=5)[1], b"")
+                self.assertEqual(sweep.returncode, 0)
+            self.assertIn(b"no safe close proof", reap.communicate(timeout=5)[0])
+            self.assertEqual(reap.returncode, 0)
+        self.assertEqual({json.loads(line)["target"] for line in queue.read_text().splitlines()}, {"A", "B"})
 
     def test_corrupt_reservations_do_not_break_unrelated_claim_and_sweep(self):
         self.fleet("browse", "claim", "OLD")

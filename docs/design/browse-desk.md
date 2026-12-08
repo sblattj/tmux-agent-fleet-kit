@@ -36,10 +36,12 @@ right) by pane id, so a relaunched LEARN or BROWSE lands back in its cell; a des
 
 ## Lease cleanup
 
-The sweep (`fleet browse sweep`, run by tick, park and stop) only drops fleet records and releases tokens whose
-holder is alive. It never closes a tab and never releases a cdp-toolkit lease it did not record (a label-only
-lease is left to cdp-toolkit's own stale rules). Gone lanes' tabs are queued in `reap.jsonl`; `fleet browse reap`,
-BROWSE's job, closes the proven leftovers and keeps the rest.
+The sweep (`fleet browse sweep`, run by tick, park and stop) drops Fleet claims for ended lanes and queues
+their tabs in `reap.jsonl`. For unreserved tabs it releases recorded toolkit tokens whose holder is alive.
+The toolkit's default lease release can close an agent-created tab. An active or previously released
+reservation makes Fleet pass `close:false`, which releases the lease and leaves the target open. Label-only
+leases without a recorded token follow the toolkit's stale rules. `fleet browse reap`, BROWSE's job, closes
+proven unreserved leftovers and refuses a damaged queue or reservation ledger.
 
 Since cdp-toolkit 3.12.0 `CDP_HIDDEN_TABS=1` opens ordinary background tabs, the same as unset (#387): type `page`, in
 the tab strip, and counted by `fleet tick`. They outlive a server that is killed (a normal exit closes them).
@@ -59,7 +61,10 @@ lease, and also a lane that is live (reopened, or it claimed the tab since), bec
 
 Reap lists over HTTP and closes through cdp-toolkit, so both must mean the same browser (#379). The kit resolves one
 endpoint and refuses when cdp-toolkit's settings name another: the queued tabs may live there, and reap would call them
-closed and forget them. It reads those settings itself and does not ask `list_pages`, which closes abandoned tabs.
+closed and forget them. Fleet clears `CDP_REQUIRE_LEASE` in child toolkit calls so that inspection cannot take
+a lease and leave it behind. Strict mode can close abandoned tabs from `list_pages` or `list_leases`. Fleet
+also sets `CDP_CLOSE_ON_EXIT=0` in these calls. A separate toolkit server can still close tabs it opened under
+its own exit or strict-lease settings.
 
 ## Topic sort
 
@@ -92,8 +97,11 @@ against a stub that lists a new background tab first.
 Reserve a background, agent-created Chromium tab with `fleet browse tabs reserve TARGET`. Use the printed
 ID with `fleet browse tabs reopen ID`. Reopen returns the existing target or creates a background tab at the
 saved address with the same toolkit label. If a response is lost after opening a tab, Fleet looks for that
-specific target before continuing. `fleet browse tabs list` shows the lane's reservations and the last reason
-each open tab was kept. `fleet browse tabs release ID` gives up the reservation and leaves the tab open.
+specific target before continuing. If Fleet reports that an earlier reopen is unconfirmed, retrying looks
+for that target again. `fleet browse tabs release ID` discards the reservation and saved address and leaves
+the tab open. A successful reopen that lands at a different address keeps its target open and does not
+replace the saved address. `fleet browse tabs list` shows the lane's reservations and the last reason each open
+tab was kept.
 
 A reservation outlasts a cdp-toolkit lease and prevents another lane from claiming the target through Fleet.
 Use a background toolkit tab labelled with the lane name, or one for which the lane can prove a current lease.
@@ -108,9 +116,15 @@ target open. Fleet never replaces the saved address with an unexpected navigatio
 
 **The currently pinned toolkit cannot verify closed shadow roots or all unload listeners. Fleet therefore
 leaves tabs open at the idle deadline.** Closing at the idle deadline requires native browser inspection
-and guarded close in a later toolkit version. Disappeared targets remain reopenable using the reservation.
-A parked lane keeps its reservations. A confirmed lane exit releases its reservations and queues its
-remaining targets for the normal cleanup path, where a released target without a safe close proof stays open.
+and guarded close in a later toolkit version. Fleet repeats the checks immediately before a guarded close.
+The browser can still change documents or receive input between that check and the close. The close needs
+to validate the inspected document and its safety conditions in the toolkit before automatic parking can be
+enabled.
+
+A parked lane keeps its reservations. A confirmed stop releases the live target and keeps the saved address
+for reopen. A confirmed lane exit retires the reservation. The released targets stay open and reap preserves
+their queue entries while those targets exist. Losing an open target still leaves its saved address available
+to its owner.
 
 The reservation ledger under `$FLEET_STATE/browse/` stores the full address, including query parameters and
 fragments, in a file readable by the local account. Fleet sends these addresses to the pinned toolkit over
