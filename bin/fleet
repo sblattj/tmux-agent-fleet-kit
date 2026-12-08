@@ -740,7 +740,10 @@ publish_lane_launch() {
   case $(roster_get "$lane" status) in
     done|archived) ;;
     *)
-      if [ "$relaunch" = 1 ] || [ "$(roster_get "$lane" launchPending)" = true ] \
+      # Retrying an explicit continuation keeps its identity through relaunch.
+      # A plain launch after that failed continuation starts a different lane.
+      if [ "$relaunch" = 1 ] \
+          || { [ "$(roster_get "$lane" launchPending)" = true ] && [ "$(roster_get "$lane" launchWasContinuation)" != true ]; } \
           || { [ "$mode" = desk ] && [ "$role" = "$(roster_get "$lane" role)" ]; }; then
         identity=$(roster_get "$lane" laneId)
         if [ -n "$identity" ]; then
@@ -755,9 +758,10 @@ publish_lane_launch() {
       ;;
   esac
   [ -n "$identity" ] || identity=$(new_uuid)
-  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" '
+  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" '
     . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
-         launchPending:true, browseStopped:false, goalState:null, goalStoppedAt:null}
+         launchPending:true, launchWasContinuation:($continuation == 1),
+         browseStopped:false, goalState:null, goalStoppedAt:null}
   ' <<< "$payload")
   roster_merge "$lane" "$payload"
 }
@@ -2267,7 +2271,7 @@ trust_dialog_die() { # name pid pane suffix -> stop the half-started lane, then 
 }
 
 cmd_stop() {
-  local name= keep= pane original_argv=("$@")
+  local name= keep= pane pane_state left= original_argv=("$@")
   while [ $# -gt 0 ]; do
     case $1 in
       --keep-sides) keep=--keep-sides; shift ;;
@@ -2281,19 +2285,20 @@ cmd_stop() {
   if [ "$(roster_get "$name" transport)" = acp ]; then acp_stop "$name" "$keep"; return; fi
   pane=$(roster_get "$name" pane)
   [ -n "$pane" ] || die "no lane named $name in the roster"
-  case $(lane_pane_state "$name" "$pane") in  # issue #388: before any side effect
+  pane_state=$(lane_pane_state "$name" "$pane")
+  case $pane_state in  # issue #388: before any side effect
     own) ;;
+    gone) [ "$(roster_get "$name" launchPending)" = true ] || die "lane $name has no live pane ($pane)" ;;
     other) die "lane $name has no live pane: $pane now belongs to something else, left alone" ;;
     unknown) die "can't tell whether pane $pane is still $name's, so nothing was closed; look at it with tmux, then retry" ;;
     *) die "lane $name has no live pane ($pane)" ;;
   esac
-  # side runs follow the parent (issue #18): killed, or orphan with --keep-sides; never blocks the stop
+  # Side runs follow the parent (issue #18): killed, or orphan with --keep-sides.
   python3 "$ROOT/lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
-  # A CLI that ignores the pane's SIGHUP (Claude at its workspace-trust dialog did) outlived kill-pane, and the next
-  # launch under this name failed "already live". So capture the pane's process tree and the roster pid first, and
-  # after kill-pane end exactly those pids (still the same command line) that are left; never a pattern kill.
-  local left
-  left=$(stop_lane_pane "$name" "$pane") || die "could not kill pane $pane"
+  if [ "$pane_state" = own ]; then
+    # A CLI can outlive the pane's SIGHUP. Stop only the captured process tree.
+    left=$(stop_lane_pane "$name" "$pane") || die "could not kill pane $pane"
+  fi
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
   # Reap unreserved tabs as before. Keep reservations so this lane can continue on the same tabs.

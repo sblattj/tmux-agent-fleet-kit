@@ -1383,17 +1383,17 @@ TAB_OBSERVE = """(() => {
     if (window.onbeforeunload || document.scripts.length ||
         performance.getEntriesByType("resource").some(entry => entry.initiatorType === "script"))
         return "page scripts may hold unsaved state";
-    return "closed shadow roots or unload listeners cannot be verified";
+    return "Fleet has not verified closed shadow roots or unload listeners";
 })()"""
 
 TAB_USED = ("viewed, activated or navigated", "document changed or observation unavailable")
-# The pinned toolkit's page observer never asserts this verdict. The guarded
-# close path also requires a toolkit version that implements respectBeforeUnload.
+# Fleet's page observer never returns this verdict. Native inspection and
+# guarded close are available separately, with no check of the snapshot at close time.
 TAB_SAFE = "safe to close"
 TAB_CONSERVATIVE = (
     "document still loading", "editable or embedded content",
     "custom elements or shadow content", "media is playing", "form has unsaved input",
-    "page scripts may hold unsaved state", "closed shadow roots or unload listeners cannot be verified",
+    "page scripts may hold unsaved state", "Fleet has not verified closed shadow roots or unload listeners",
 )
 
 

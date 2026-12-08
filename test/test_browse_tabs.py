@@ -9,6 +9,7 @@ import os
 import runpy
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -53,7 +54,7 @@ def tool(verb, args):
         if tab.get("malformedResult"):
             print("[]", flush=True)
             sys.exit(4)
-        result = tab.get("fixtureMode", "closed shadow roots or unload listeners cannot be verified")
+        result = tab.get("fixtureMode", "Fleet has not verified closed shadow roots or unload listeners")
         if tab.pop("changeDuringInspection", False):
             tab["fixtureMode"] = "form has unsaved input"
             fixture.write_text(json.dumps(rows))
@@ -142,7 +143,7 @@ class ReservationTest(unittest.TestCase):
         for path in (self.art, self.state / "launch", self.root / "bin"):
             path.mkdir(parents=True)
         # Use fleet's real pane-ownership parser on private, deterministic tmux output.
-        tmux = self.root / "bin" / "tmux"
+        tmux = (self.root / "bin" / "tmux").resolve()
         tmux.write_text("#!/bin/sh\ncase \"$*\" in *list-panes*)\ncat \"$TAB_TEST_FIXTURE/panes\";; esac\n")
         tmux.chmod(0o700)
         (self.root / "panes").write_text("".join(
@@ -185,12 +186,76 @@ class ReservationTest(unittest.TestCase):
                         FLEET_TMUX_SOCKET="tabtest-private", CDP_BASE=base, FLEET_CDP_URL=base,
                         FLEET_CDP_CLI=shlex.join([sys.executable, str(toolkit)]),
                         TAB_TEST_FIXTURE=str(self.root), FLEET_TICK_NO_MESH_SCAN="1",
-                        FLEET_SIDE_WATCH_SPAWN="0", PATH=str(tmux.parent) + os.pathsep + self.env["PATH"])
+                        FLEET_SIDE_WATCH_SPAWN="0", PATH=self.stub_tmux_path(tmux, self.env["PATH"]))
+
+    def stub_tmux_path(self, tmux, inherited_path):
+        directories = [str(tmux.resolve().parent)]
+        for index, entry in enumerate(inherited_path.split(os.pathsep)):
+            source = Path(entry).resolve()
+            if os.path.lexists(source / "tmux"):
+                # Keep the other tools available without retaining a host tmux
+                # fallback, even if a late child loses the fixture directory.
+                shadow = self.root / f"path-{index}"
+                shadow.mkdir(exist_ok=True)
+                for tool in source.iterdir():
+                    if tool.name != "tmux" and tool.is_file() and os.access(tool, os.X_OK):
+                        link = shadow / tool.name
+                        if not os.path.lexists(link):
+                            link.symlink_to(tool)
+                source = shadow
+            directories.append(str(source))
+        return os.pathsep.join(directories)
+
+    @contextlib.contextmanager
+    def child(self, args, **kwargs):
+        with subprocess.Popen(args, start_new_session=True, **kwargs) as process:
+            try:
+                yield process
+            finally:
+                # The real entry point can leave descendants after its wrapper
+                # exits or times out. End only our isolated process group.
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+                # Drain the pipes after cancellation so descendants have
+                # released their inherited descriptors before fixture cleanup.
+                process.communicate(timeout=5)
+
+    def run_child(self, args, *, timeout, capture_output=False, **kwargs):
+        if capture_output:
+            kwargs.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with self.child(args, **kwargs) as process:
+            output, errors = process.communicate(timeout=timeout)
+            return subprocess.CompletedProcess(args, process.returncode, output, errors)
+
+    def test_missing_stub_cannot_fall_back_to_host_tmux(self):
+        host_bin = self.root / "host-bin"
+        host_bin.mkdir()
+        sentinel = host_bin / "tmux"
+        sentinel.write_text("#!/bin/sh\nexit 99\n")
+        sentinel.chmod(0o700)
+        tmux = self.root / "bin" / "tmux"
+        path = self.stub_tmux_path(tmux, str(host_bin) + os.pathsep + self.env["PATH"])
+        cmd = ["/bin/sh", "-c", "command -v tmux"]
+        env = dict(self.env, PATH=path)
+        self.assertEqual(self.run_child(cmd, env=env, capture_output=True, text=True,
+                                        timeout=5).stdout.strip(), str(tmux.resolve()))
+        tmux.unlink()
+        self.assertNotEqual(self.run_child(cmd, env=env, timeout=5).returncode, 0)
+
+    def test_timed_out_command_drains_its_descendants(self):
+        cmd = ["/bin/sh", "-c", "sleep 60 & printf 'ready\\n'; wait"]
+        with self.assertRaises(subprocess.TimeoutExpired) as result:
+            with self.child(cmd, env=self.env, stdout=subprocess.PIPE) as process:
+                self.assertEqual(process.stdout.readline(), b"ready\n")
+                process.communicate(timeout=0.05)
+        self.assertEqual(result.exception.timeout, 0.05)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertTrue(process.stdout.closed)
 
     def write_roster(self):
         self.roster.write_text(json.dumps(self.rows))
 
-    def add_tab(self, target, mode="closed shadow roots or unload listeners cannot be verified", *, label=OWNER, kept=False, human=False):
+    def add_tab(self, target, mode="Fleet has not verified closed shadow roots or unload listeners", *, label=OWNER, kept=False, human=False):
         rows = json.loads(self.pages.read_text())
         rows.append(dict(id=target, type="page", url=ADDRESS, fixtureMode=mode))
         self.pages.write_text(json.dumps(rows))
@@ -201,7 +266,7 @@ class ReservationTest(unittest.TestCase):
     def fleet(self, *args, lane=OWNER, now=NOW, ok=True, **settings):
         env = dict(self.env, FLEET_NAME=lane, FLEET_NOW=str(now), FLEET_BROWSE_IDLE_SECS="60")
         env.update(settings)
-        result = subprocess.run([str(ROOT / "bin" / "fleet"), *args], env=env, text=True,
+        result = self.run_child([str(ROOT / "bin" / "fleet"), *args], env=env, text=True,
                                 capture_output=True, timeout=20)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
@@ -246,7 +311,7 @@ class ReservationTest(unittest.TestCase):
         self.assertEqual(len(self.toolkit_calls()), 2)
         self.fleet("tick", now=NOW + 60)
         self.assertEqual(self.targets(), {"AGENT"})
-        self.assertIn("cannot be verified", self.command("list"))
+        self.assertIn("Fleet has not verified", self.command("list"))
         self.assertNotIn("PRIVATE-FIXTURE", self.command("list", "--json"))
         self.tab("AGENT")
         self.fleet("tick", now=NOW + 61)
@@ -283,7 +348,7 @@ class ReservationTest(unittest.TestCase):
         b = self.command("reserve", "B")
         self.tab("A", fixtureMode="viewed, activated or navigated")
         self.command("sweep", now=NOW + 59)
-        self.tab("A", fixtureMode="closed shadow roots or unload listeners cannot be verified")
+        self.tab("A", fixtureMode="Fleet has not verified closed shadow roots or unload listeners")
         self.tab("B", url=ADDRESS + "&navigated=yes")
         self.command("sweep", now=NOW + 60)
         self.assertEqual(self.targets(), {"A", "B"})
@@ -297,7 +362,7 @@ class ReservationTest(unittest.TestCase):
 
     def test_dirty_visible_and_human_tabs_stay_open(self):
         for target, mode in (("DIRTY", "form has unsaved input"), ("VISIBLE", "viewed, activated or navigated"),
-                             ("UNKNOWN", "closed shadow roots or unload listeners cannot be verified")):
+                             ("UNKNOWN", "Fleet has not verified closed shadow roots or unload listeners")):
             self.add_tab(target, mode)
             self.command("reserve", target)
         self.add_tab("PERSON", human=True)
@@ -308,7 +373,7 @@ class ReservationTest(unittest.TestCase):
         self.assertEqual(self.targets(), {"DIRTY", "VISIBLE", "UNKNOWN", "PERSON", "KEPT"})
         self.assertIn("form has unsaved input", self.command("list"))
         self.assertIn("viewed, activated or navigated", self.command("list"))
-        self.assertIn("closed shadow roots or unload listeners cannot be verified", self.command("list"))
+        self.assertIn("Fleet has not verified closed shadow roots or unload listeners", self.command("list"))
 
     def test_restart_reconciles_without_closing_restored_tab_and_gone_lane_releases(self):
         self.add_tab("RESTORED")
@@ -639,7 +704,7 @@ if os.environ.get("TAB_TEST_FAIL_AFTER_PUBLISH"):
 
     def stub_reopen(self, path, stub, **options):
         env = dict(self.env, FLEET_BIN=str(stub), FLEET_REOPEN_NO_SPEND_GUARD="1", **options)
-        return subprocess.run(self.continuation_cmd(path), env=env, capture_output=True, text=True, timeout=15)
+        return self.run_child(self.continuation_cmd(path), env=env, capture_output=True, text=True, timeout=15)
 
     def interrupted_handover(self, path="fresh", *, killed=False):
         lane = "BROWSE" if path == "desk" else OWNER
@@ -955,7 +1020,7 @@ esac
         self.assertIn(key, self.private_records())
         cmd = self.continuation_cmd("move")
         cmd[-1] = "claude"
-        result = subprocess.run(cmd, env=dict(self.env, FLEET_BIN=str(stub), CODEX_HOME=str(codex), FLEET_ROLE=""),
+        result = self.run_child(cmd, env=dict(self.env, FLEET_BIN=str(stub), CODEX_HOME=str(codex), FLEET_ROLE=""),
                                 text=True, capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         self.assert_can_use_and_release(key)
@@ -979,7 +1044,7 @@ esac
         token = self.claim_lease("U", lane=OTHER)
         ready, go = self.root / "launch-ready", self.root / "launch-go"
         env = dict(self.env, FLEET_BIN=str(stub), TAB_TEST_WAIT_LAUNCH="1", FLEET_REOPEN_NO_SPEND_GUARD="1")
-        with subprocess.Popen(self.continuation_cmd("fresh"), env=env, text=True,
+        with self.child(self.continuation_cmd("fresh"), env=env, text=True,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launch:
             try:
                 deadline = time.monotonic() + 5
@@ -1026,7 +1091,7 @@ esac
                 fcntl.flock(lock, fcntl.LOCK_EX)
             if condition == "failed":
                 env["TAB_TEST_LAUNCH_FAIL"] = "1"
-            result = subprocess.run(self.continuation_cmd(path), env=env, text=True,
+            result = self.run_child(self.continuation_cmd(path), env=env, text=True,
                                     capture_output=True, timeout=15)
         diagnostics = result.stdout + result.stderr
         row = json.loads(self.roster.read_text())[lane]
@@ -1193,6 +1258,54 @@ esac
         self.assertNotIn(key, self.private_records())
         self.assertEqual(self.targets(), {"A"})
 
+    def failed_fresh_launch_with_gone_pane(self):
+        self.continuation_fixture(OWNER, status="live")
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER)
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.fleet("reopen", OWNER, "--fresh", ok=False, **opts)
+        self.assertTrue(json.loads(self.roster.read_text())[OWNER]["launchPending"])
+        panes = self.root / "panes"
+        panes.write_text("".join(line for line in panes.read_text().splitlines(keepends=True)
+                                 if not line.startswith("%88\t")))
+        return key, opts
+
+    def test_plain_launch_after_failed_reopen_gets_a_new_identity(self):
+        key, opts = self.failed_fresh_launch_with_gone_pane()
+        self.fleet("launch", "--no-proof", "--dir", str(self.root), OWNER, "prompt", "Other job", **opts)
+        self.assertEqual(self.list_tabs(), {})
+        self.fleet("tick", now=NOW + 60)
+        self.assertNotIn(key, self.private_records())
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_failed_reopen_can_retry_without_park(self):
+        key, opts = self.failed_fresh_launch_with_gone_pane()
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.assert_can_use_and_release(key)
+
+    def test_stop_confirms_failed_launch_without_a_pane(self):
+        key, opts = self.failed_fresh_launch_with_gone_pane()
+        self.assertIn("OK stopped", self.fleet("stop", OWNER, **opts))
+        entry = json.loads(self.roster.read_text())[OWNER]
+        self.assertFalse(entry["launchPending"])
+        self.assertTrue(entry["browseStopped"])
+        self.fleet("tick", now=NOW + 60)
+        self.assertIn(key, self.private_records())
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.assert_can_use_and_release(key)
+
+    def test_impossible_parking_pid_does_not_hold_ended_lane_tabs(self):
+        self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        marker = self.state / "parking" / OWNER
+        marker.parent.mkdir()
+        marker.write_text(str(2 ** 128) + "\n")
+        self.edit_roster_lane(OWNER, status="done")
+        self.fleet("tick")
+        self.assertNotIn(key, self.private_records())
+        self.assertEqual(self.targets(), {"A"})
+
     def test_stale_parking_marker_does_not_hold_ended_lane_tabs(self):
         self.continuation_fixture(OWNER, status="live")
         self.add_tab("A")
@@ -1241,7 +1354,7 @@ esac
         launcher.with_name("fleet-goal").write_text("#!/bin/sh\nprintf '%s\\n' "
                                                    + shlex.quote(f"/goal Complete {goal}, file wins, or stop after 5 turns.") + "\n")
         cmd = self.continuation_cmd("move")[:-2] + ["--back"]
-        result = subprocess.run(cmd, env=dict(self.env, **opts), capture_output=True, text=True, timeout=20)
+        result = self.run_child(cmd, env=dict(self.env, **opts), capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(self.roster.read_text())[OWNER]["session_id"], saved)
         self.fleet("tick")
@@ -1301,9 +1414,9 @@ esac
         queue = self.state / "browse" / "reap.jsonl"
         self.hold_listing = True
         cmd = [str(ROOT / "bin" / "fleet"), "browse"]
-        with subprocess.Popen(cmd + ["reap"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as reap:
+        with self.child(cmd + ["reap"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as reap:
             self.assertTrue(self.listing_read.wait(3))
-            with subprocess.Popen(cmd + ["sweep"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as sweep:
+            with self.child(cmd + ["sweep"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as sweep:
                 try:
                     with self.assertRaises(subprocess.TimeoutExpired):
                         sweep.communicate(timeout=0.8)
@@ -1359,7 +1472,7 @@ class ObserverScriptTest(unittest.TestCase):
 const assert = require('node:assert/strict');
 const { runInNewContext } = require('node:vm');
 const [arm, read] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
-const unknown = 'closed shadow roots or unload listeners cannot be verified';
+const unknown = 'Fleet has not verified closed shadow roots or unload listeners';
 function dom() {
     const doc = Object.assign(new EventTarget(), {
         visibilityState: 'hidden', hasFocus: () => false, readyState: 'complete',
