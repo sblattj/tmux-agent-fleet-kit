@@ -289,9 +289,11 @@ def elsewhere(name, st):
     if other:
         try:
             other = not os.path.samefile(d, state_real())  # one directory can have two spellings
-        except OSError:
+        except (OSError, ValueError):  # gone, or no path at all
             pass
-    return "lane %s of %s" % (n, d or "an unknown state directory") if other or n not in (None, name) else None
+    if other:
+        return "lane %s of %s (if that state directory was moved, put a symlink to the new place at the old path)" % (n, d)
+    return "lane %s of %s" % (n, d or "an unknown state directory") if n not in (None, name) else None
 
 
 def whose(t, pid, start, latest):
@@ -594,6 +596,7 @@ class Host:
     def __init__(self, name):
         self.name = name
         self.p = paths(name)
+        self.state_dir = state_real()  # once: the link this host was launched through can go away or lead elsewhere later
         with open(self.p["config"]) as f:
             self.cfg = json.load(f)
         self.lock = threading.RLock()
@@ -666,7 +669,7 @@ class Host:
 
     def status(self):
         with self.lock:
-            return {"ok": True, "name": self.name, "stateDir": state_real(), "hostPid": os.getpid(),
+            return {"ok": True, "name": self.name, "stateDir": self.state_dir, "hostPid": os.getpid(),
                     "agentPid": self.agent.pid if self.agent else None, "hostStart": self.host_start,
                     "agentStart": self.agent_start, "stopWait": self.stop_wait, "sessionId": self.sid, "state": self.state,
                     "turn": "busy" if self.turn else "idle", "turnSince": (self.turn or {}).get("since"),

@@ -169,6 +169,27 @@ out=$(lane park d1 --no-compact); t "copied state: the original still parks" has
 rm -f "$T/copy/acp/d1.sock"; export FLEET_STATE=$T/copy; A=$T/copy/acp; L=d1; again "copied state, once the original is gone"
 export FLEET_STATE=$OWN; A=$OWN/acp
 
+# a live host whose launch link is gone or leads elsewhere now: the state directory itself never moved
+mkdir -p "$T/other"
+for how in removed re-pointed; do for verb in park stop; do
+  ln -s "$OWN" "$T/link"; export FLEET_STATE=$T/link; up "l-$how-$verb" late 10; export FLEET_STATE=$OWN
+  rm -f "$T/link"; [ "$how" = removed ] || ln -s "$T/other" "$T/link"
+  if [ "$verb" = park ]; then out=$(lane park "l-$how-$verb" --no-compact); else out=$(lane stop "l-$how-$verb"); fi; rc=$?
+  t "launch link $how: $verb is OK" [ "$rc" = 0 ]; ended "launch link $how, $verb"
+  rm -f "$T/link"
+done; done
+
+# a state directory that was moved while its lane runs: refused, and the message has the way out
+export FLEET_STATE=$T/old; A=$T/old/acp; mkdir -p "$FLEET_STATE"; up m1 late 10
+mv "$T/old" "$T/new"; export FLEET_STATE=$T/new; A=$T/new/acp
+out=$(lane park m1 --no-compact); rc=$?
+t "moved state: park is not OK" [ "$rc" != 0 ]
+t "moved state: says what helps" has "$out" "put a symlink to the new place at the old path"
+t "moved state: the host and agent run on" both
+ln -s "$T/new" "$T/old"; out=$(lane park m1 --no-compact)
+t "moved state, symlink at the old path: park says OK" has "$out" "OK parked m1"; ended "moved state"
+export FLEET_STATE=$OWN; A=$OWN/acp
+
 # ---- (4) handed off to the native TUI
 export FLEET_CLAUDE_BIN=$HERE/stubs/acp-tui FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent" STUB_ACP_STORE=$T/store-h1
 mkdir -p "$STUB_ACP_STORE"; printf 'remember N-1\n' > "$T/h1.txt"; : > "$T/in.txt"

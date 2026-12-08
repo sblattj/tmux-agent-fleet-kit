@@ -112,7 +112,7 @@ class WhoIsSignalled(Scratch):
             self.assertEqual(self.record(stateDir=os.path.realpath(self.dir)), (1, {-AGENT}))
 
     def test_a_record_copied_from_another_state_directory_is_left_alone(self):
-        for d in ("/", "/nonexistent/state"):
+        for d in ("/", "/nonexistent/state", "/a\0b"):
             self.assertEqual(self.record(stateDir=d), (1, set()), d)
 
     def test_another_lanes_record_is_left_alone(self):
