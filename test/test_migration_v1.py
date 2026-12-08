@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import signal
@@ -42,6 +43,13 @@ def copy_tree(target):
         shutil.rmtree(target / name, ignore_errors=True)
         shutil.copytree(ROOT / name, target / name, symlinks=True,
                         ignore=shutil.ignore_patterns("__pycache__"))
+
+
+def without_desks(hook):
+    """These desks are only a `sleep` in a pane, which can't be restarted. test_migration_full.py runs the whole list."""
+    source, count = re.subn(r'"fleet_migration_desks(:late_units)?",\s*', "", Path(hook).read_text())
+    assert count in (0, 2), count  # 0: a hook that hook_tree() wrote
+    return source
 
 
 def snapshot(root):
@@ -100,7 +108,7 @@ class Migration(unittest.TestCase):
         root = self.tmp / version
         copy_tree(root)
         (root / "VERSION").write_text(version + "\n")
-        source = HOOK.read_text().replace('if __name__ == "__main__":', patch + '\nif __name__ == "__main__":')
+        source = without_desks(HOOK).replace('if __name__ == "__main__":', patch + '\nif __name__ == "__main__":')
         (root / "lib/fleet_update_migration.py").write_text(source)
         return root
 
@@ -180,7 +188,7 @@ class Migration(unittest.TestCase):
             self.command("git", "clone", "-q", "-b", "fixture", f"file://{source}", install)
         (source / "VERSION").write_text("1.0.0\n")
         copy_tree(source)
-        shutil.copyfile(hook, source / "lib/fleet_update_migration.py")
+        (source / "lib/fleet_update_migration.py").write_text(without_desks(hook))
         self.git(source, "add", "VERSION", *TREE)
         self.git(source, "commit", "-qm", "fixture 1.0 destination")
         self.git(source, "tag", "v1.0.0")

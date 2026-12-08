@@ -239,8 +239,8 @@ class Step:
 # last), fleet_migration_readback.
 # The backup names the entries it was made from. An entry that a later release adds runs once on a fleet that already
 # finished, so a correction to a released unit is a new entry, for example fleet_migration_settings:second_units.
-UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migration_settings",
-                "fleet_migration_readback")
+UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migration_desks", "fleet_migration_settings",
+                "fleet_migration_desks:late_units", "fleet_migration_readback")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
 TESTED_DESK_CLIS = ("claude",)
@@ -846,7 +846,7 @@ def operate(roots, args):
             with migration_lock(roots):
                 Journal(roots).roll_back(Ctx(roots, args.install_root, "rollback", old))
             say("migration: rolled back")
-        for line in way_back(roots, args.install_root.resolve(), rolled_back=True):
+        for line in way_back(roots, args.install_root.resolve(), True, restarted_desks(roots, args, old)):
             say(line)
         return
     refuse_half_rollback(journal, args)
@@ -886,7 +886,17 @@ def preview(journal, ctx):
         say(f"migration: {unit.label}")
 
 
-def way_back(roots, root, rolled_back=False):
+def restarted_desks(roots, args, old):
+    """The desks that run now and were started with the 1.0 role texts."""
+    if not any(entry.startswith("fleet_migration_desks") for entry in Journal(roots).entries):
+        return []
+    panes = importlib.import_module("fleet_migration_panes")
+    ctx = Ctx(roots, args.install_root, "rollback", old)
+    rows = {name: row for name, row in ctx.roster().items() if isinstance(row, dict) and name in DESKS}
+    return [name for name, state in panes.desk_states(ctx, rows).items() if state == panes.RUNNING]
+
+
+def way_back(roots, root, rolled_back=False, desks=()):
     """How to go back to the earlier files. After a refusal only when the new ones are already installed, as updaters
     before 0.74.0 do it, and nothing has been migrated."""
     if not rolled_back and (version(root)[0] < 1 or (roots.work / "backup.json").exists()):
@@ -925,6 +935,7 @@ def way_back(roots, root, rolled_back=False):
         return [f"{start} The earlier version was not found there; install it again to go back."]
     return [f"{start} To go back to the earlier version, run:", *(f"  {line}" for line in commands),
             f"  {shlex.quote(str(root / 'bin/fleet'))} rules refresh",
+            *(f"  {shlex.quote(str(root / 'bin/fleet'))} desks restart {name}" for name in desks),
             *([] if rolled_back else ["Run the update again only after solving the reason above."])]
 
 
