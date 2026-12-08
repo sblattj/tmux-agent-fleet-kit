@@ -326,7 +326,7 @@ class TestCalls(RoutingBase):
         self.watch()
         self.assertEqual(len(self.questions()), 1)
         with self.at(self.a):
-            os.environ["FLEET_NAME"] = mesh.desk_name()
+            os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
             mesh.t_decision_answer({"id": question["id"], "answer": "b"})
         self.watch()
         self.watch()

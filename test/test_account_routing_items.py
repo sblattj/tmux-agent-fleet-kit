@@ -167,7 +167,7 @@ class TestItems(RoutingBase):
         question = next(q for q in self.questions() if next(
             r for r in doc["accounts"] if r["account"] == NOBODY)["ref"] in q["question"])
         with self.at(self.a):
-            os.environ["FLEET_NAME"] = mesh.desk_name()
+            os.environ.update(FLEET_NAME=mesh.desk_name(), FLEET_ROLE="decide")
             mesh.t_decision_answer({"id": question["id"], "answer": "a"})
         self.poll(self.a)
         doc = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)
