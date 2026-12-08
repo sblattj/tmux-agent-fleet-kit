@@ -58,6 +58,7 @@ import fleet_watch_contract as C  # noqa: E402
 import fleet_watch_creds as creds_mod  # noqa: E402
 import fleet_watch_rate as rate  # noqa: E402
 from fleet_kit_code import kit_fingerprint  # noqa: E402  (issue #315)
+import fleet_desks_retired  # noqa: E402  (part of issue #505)
 import fleet_auto  # noqa: E402  (issue #142: the WATCH/LEARN automation switch)
 import fleet_watch_active  # noqa: E402  (issue #149: repos from the developer's activity)
 import fleet_watch_repos  # noqa: E402  (issue #166: suggested vs accepted repos)
@@ -1186,6 +1187,10 @@ class Engine:
             # these items from watch/events.jsonl (fleet_learn._sync_watch), which _run_once already wrote.
             wlog(self.state, "learn-item hand-off skipped: LEARN %s (%d item(s) stay in events.jsonl for `fleet learn sync`)"
                  % (fleet_auto.state("learn")["text"], result[C.LEARN_ITEM]))
+        elif learn and not os.environ.get("FLEET_LEARN") and fleet_desks_retired.successor(C.LEARN):
+            # A retired LEARN's messages go to DECIDE, which has these events already. `fleet learn sync` reads the file.
+            wlog(self.state, "learn-item hand-off skipped: LEARN is retired (%d item(s) stay in events.jsonl for `fleet "
+                 "learn sync`)" % result[C.LEARN_ITEM])
         elif learn:
             for who, lines in learn.items():
                 _send(C.LEARN if not os.environ.get("FLEET_LEARN") else os.environ["FLEET_LEARN"], "\n".join(lines), who)

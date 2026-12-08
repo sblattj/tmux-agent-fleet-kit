@@ -103,6 +103,11 @@ class StateCase(unittest.TestCase):
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             f.write(raw if raw is not None else "// test config\n" + json.dumps(cfg, indent=1))
 
+    def learn_row(self):
+        """1.x delivers to LEARN only while the roster has a row for it."""
+        with open(self.p("roster.json"), "w") as f:
+            json.dump({"LEARN": {"name": "LEARN", "role": "learn"}}, f)
+
     def p(self, *parts):
         return os.path.join(self.state, *parts)
 
@@ -120,6 +125,7 @@ class TestReplay(StateCase):
         self.assertEqual(len(jsonl(EVENTS)), 50)
 
     def test_exact_counts_all_to_decide_none_to_route(self):
+        self.learn_row()
         res = self.run_replay()
         evs = jsonl(self.p("watch", "events.jsonl"))
         by = {k: sum(1 for e in evs if e["kind"] == k) for k in C.KINDS}
@@ -668,10 +674,21 @@ class TestEngine(StateCase):
     def test_learn_min_score(self):
         evs = [ev(1), ev(2, type="pr.merged"), ev(3, tags=["mention"])]
         Fake = fake_source(lambda s, c: (list(evs), None, None))
+        self.learn_row()
         res = W.Engine(self.state, self.cfg(learn={"minScore": 2}), now=Clock(), sources={"command": Fake}).run_once()
         self.assertEqual(res["learn-item"], 2)  # the merged fyi (2) and the ask (3), not the plain fyi (1)
         learn = jsonl(self.p("inbox", "LEARN.jsonl"))
         self.assertEqual(len(learn[0]["text"].split("\n")), 2)
+
+    def test_retired_learn_gets_no_learn_items_and_neither_does_decide(self):
+        with open(self.p("desks-off.json"), "w") as f:
+            json.dump({"LEARN": {"since": 1, "by": "update", "retired": True, "prior": None}}, f)
+        Fake = fake_source(lambda s, c: ([ev(1, type="pr.merged")], None, None))
+        res = W.Engine(self.state, self.cfg(learn={"minScore": 2}), now=Clock(), sources={"command": Fake}).run_once()
+        self.assertEqual(res["learn-item"], 1)
+        self.assertEqual(len(jsonl(self.p("watch", "events.jsonl"))), 1)  # what `fleet learn sync` reads
+        self.assertEqual(jsonl(self.p("inbox", "LEARN.jsonl")), [])
+        self.assertEqual([m["text"].split(":")[0] for m in jsonl(self.p("inbox", "DECIDE.jsonl"))], ["FYI 1 events"])
 
     def test_ask_decision_carries_watch_meta(self):
         Fake = fake_source(lambda s, c: ([ev(1, tags=["mention"], url="https://acme.example/browse/R-1")], None, None))
