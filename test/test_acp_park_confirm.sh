@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Issue #494: fleet park does not say OK while the lane's host or agent runs: when the lane is already marked parked, when
-# the host died before it saved its agent's pid, and while the session is handed off to the native TUI. Scratch state, a
+# the host died before it saved its agent's pid, after a reopen that came in between, and while the session is handed off to
+# the native TUI, also when that handoff is just starting or its record is damaged or gone. Scratch state, a
 # private tmux server, stub agents. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -130,7 +131,29 @@ t "unclear holder: it was left alone" runs "$BYSTANDER"
 kill "$BYSTANDER"; wait "$BYSTANDER" 2>/dev/null; BYSTANDER=
 out=$(lane park b3 --no-compact); t "unclear holder, once it is gone: OK" has "$out" "OK parked b3"
 
-# ---- (3) handed off to the native TUI
+# ---- (3) a reopen replaces the files that lead to the last start's agent, so it ends that agent first
+again() { # label: reopen the lane in $L, whose old agent is $APID, then park it
+  local old=$APID
+  out=$(lane reopen "$L" --no-proof); rc=$?
+  HPID=$(jq -r .hostPid "$A/$L.status.json"); APID=$(jq -r .agentPid "$A/$L.status.json"); PIDS="$PIDS $HPID $APID"
+  t "$1: the reopen works" [ "$rc" = 0 ]; t "$1: control, another agent runs now" bash -c '[ "$1" != "$2" ] && kill -0 "$1"' _ "$APID" "$old"
+  t "$1: the old agent is gone" gone "$old"
+  out=$(lane park "$L" --no-compact); t "$1: park says OK" has "$out" "OK parked $L"; ended "$1"
+}
+L=c1; up c1 late 10; kill -KILL "$HPID"; gone "$HPID"
+t "reopen after a killed host: control, the agent outlived it" runs "$APID"
+again "reopen after a killed host"
+L=c2; lost c2; again "reopen after a host that never saved its agent's pid"
+up c3 late 10; undate c3; kill -KILL "$HPID"; gone "$HPID"
+out=$(lane reopen c3 --no-proof); rc=$?
+t "reopen, agent can't be confirmed: refused" [ "$rc" != 0 ]; t "reopen, agent can't be confirmed: names it" has "$out" "can't confirm that agent pid $APID"
+t "reopen, agent can't be confirmed: it was left alone" runs "$APID"
+out=$(lane park c3 --no-compact); rc=$?
+t "reopen, agent can't be confirmed: park still knows it" bash -c '[ "$1" != 0 ] && printf %s "$2" | grep -qF "agent pid $3"' _ "$rc" "$out" "$APID"
+kill -KILL -- "-$APID"; gone "$APID"
+APID=none; L=c3; again "reopen, once that agent is gone"
+
+# ---- (4) handed off to the native TUI
 export FLEET_CLAUDE_BIN=$HERE/stubs/acp-tui FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent" STUB_ACP_STORE=$T/store-h1
 mkdir -p "$STUB_ACP_STORE"; printf 'remember N-1\n' > "$T/h1.txt"; : > "$T/in.txt"
 state() { jq -r .state "$A/h1.handoff.json" 2>/dev/null; }
@@ -149,12 +172,40 @@ t "handed off, --force: not OK either" [ "$rc:$(row h1)" = 1:live ]
 t "handed off: the TUI was left alone" runs "$TUI"; t "handed off: the lane's side run was left alone" runs "$BYSTANDER"
 out=$(lane stop h1); rc=$?
 t "handed off, stop: not OK, says why" bash -c '[ "$1" = 1 ] && printf %s "$2" | grep -qF "handed off to the native TUI"' _ "$rc" "$out"
+for how in damaged gone; do
+  if [ "$how" = damaged ]; then echo '{"state": "tu' > "$A/h1.handoff.json"; else rm "$A/h1.handoff.json"; fi
+  out=$(lane park h1 --no-compact); rc=$?
+  t "handoff record $how: park is not OK, says why" bash -c '[ "$1" = 1 ] && printf %s "$2" | grep -qF "handed off to the native TUI"' _ "$rc" "$out"
+  t "handoff record $how: the lane's row is still live" [ "$(row h1)" = live ]
+  t "handoff record $how: the TUI and the side run were left alone" bash -c 'kill -0 "$1" && kill -0 "$2"' _ "$TUI" "$BYSTANDER"
+  out=$(lane reopen h1 --no-proof); rc=$?
+  t "handoff record $how: no reopen next to the TUI" bash -c '[ "$1" != 0 ] && printf %s "$2" | grep -qF "handed off to the native TUI"' _ "$rc" "$out"
+done
 kill "$BYSTANDER"; wait "$BYSTANDER" 2>/dev/null; BYSTANDER=
 printf 'exit\n' >> "$T/in.txt"
 t "handed off: the host comes back after the TUI" until_state "done"
 HPID=$(jq -r .hostPid "$A/h1.status.json"); APID=$(jq -r .agentPid "$A/h1.status.json")
 t "after the handoff: control, the host runs" runs "$HPID"
 out=$(lane park h1 --no-compact); t "after the handoff: park says OK" has "$out" "OK parked h1"; ended "after the handoff"
+# a stop and a park while the handoff starts: it builds its script with $FLEET_BIN, which waits here until both are done
+lane reopen h1 --no-proof > "$T/h1.re"; rm -f "$A/h1.handoff.json"
+cat > "$T/bin/slowfleet" <<X
+#!/usr/bin/env bash
+case "\$*" in *--native-script*) : > "$T/building"; for i in \$(seq 300); do [ -e "$T/go" ] && break; sleep 0.1; done ;; esac
+exec "$FLEET" "\$@"
+X
+chmod +x "$T/bin/slowfleet"
+FLEET_BIN=$T/bin/slowfleet STUB_TUI_INPUT=$T/in2.txt "$FLEET" acp handoff h1 --stop --no-proof > "$T/h1.handoff2" 2>&1 & L=$!
+: > "$T/in2.txt"; for i in $(seq 100); do [ -e "$T/building" ] && break; sleep 0.1; done
+t "handoff starts: control, it is at its script" [ -e "$T/building" ]
+out=$(lane stop h1); rc=$?
+t "handoff starts: stop is not OK, says why" bash -c '[ "$1" != 0 ] && printf %s "$2" | grep -qF "lifecycle command in progress"' _ "$rc" "$out"
+out=$(lane park h1 --no-compact); rc=$?
+t "handoff starts: park is not OK" [ "$rc:$(row h1)" = 1:live ]
+: > "$T/go"; wait "$L"; t "handoff starts: control, the TUI opens" [ "$(state)" = tui ]
+printf 'exit\n' >> "$T/in2.txt"; t "handoff starts: the host comes back after the TUI" until_state "done"
+HPID=$(jq -r .hostPid "$A/h1.status.json"); APID=$(jq -r .agentPid "$A/h1.status.json")
+out=$(lane park h1 --no-compact); t "handoff starts: park says OK at the end" has "$out" "OK parked h1"; ended "handoff starts, at the end"
 
 echo "---"
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi

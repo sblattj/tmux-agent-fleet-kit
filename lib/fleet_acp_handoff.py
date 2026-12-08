@@ -33,6 +33,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_acp_host as H  # noqa: E402
+import fleet_move  # noqa: E402  the lane lock
 
 ROOT = os.path.dirname(HERE)
 PASS_ENV = ("PATH", "HOME", "USER", "LANG", "TERM", "TMPDIR", "CODEX_HOME", "KIRO_HOME", "CLAUDE_CONFIG_DIR",
@@ -195,6 +196,44 @@ def native_script(name, noproof):
 
 
 # ------------------------------------------------------------------ handoff (caller side)
+def take_over(name, sid, cli, stop, noproof):
+    """Stop the host if it runs, and write the handoff's script and its record, state starting -> (script, what to add to
+    a later error). Under the lane lock (issue #494): a stop or park before that record would say OK, and the TUI would
+    open after it. From the record on both see the handoff themselves (handed_off in fleet_acp_host.py)."""
+    if handoff_live(name):
+        d = read_handoff(name)
+        die("%s is already handed off (pid %s, pane %s): one writer per session" % (name, d.get("pid"), d.get("pane")))
+    live = H.alive(name)
+    if live and not stop:
+        die("%s's ACP host is live and holds the writer lock on session %s; handoff refused "
+            "(fleet acp handoff %s --stop ends the host first)" % (name, sid, name))
+    script = native_script(name, noproof)  # before anything stops: a failure here changes nothing
+    if live:
+        try:
+            H.request(name, {"verb": "stop"}, 30.0)
+        except (OSError, ValueError):
+            pass
+        # the socket closes before the host process exits: wait for the lock too (the host lets go of it on exit)
+        until = time.time() + H.secs(os.environ.get("FLEET_ACP_STOP_WAIT")) + 15
+        while (H.alive(name) or H.writer_info(sid).get("kind") == "host" and H.writer_info(sid).get("held")) \
+                and time.time() < until:
+            time.sleep(0.1)
+        if H.alive(name):
+            die("%s's ACP host did not stop; handoff refused" % name)
+    down = "; the host is down: fleet reopen %s" % name if stop else ""
+    w = H.writer_info(sid)
+    if w.get("held"):
+        die("session %s has another writer (%s pid %s, since %s); handoff refused%s"
+            % (sid, w.get("kind"), w.get("pid"), w.get("since"), down))
+    sh = os.path.join(H.acp_dir(), name + ".handoff.sh")
+    with open(sh, "w") as f:
+        f.write(script)
+    os.chmod(sh, 0o700)
+    write_handoff(name, state="starting", sessionId=sid, cli=cli, pid=None, pidStart=None, pane=None, tuiRc=None, forks=None,
+                  reopen=None, since=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    return sh, down
+
+
 def handoff(argv):
     name, stop, here, noreopen, noproof, wait = None, False, False, False, False, 20.0
     i = 0
@@ -230,37 +269,11 @@ def handoff(argv):
     sid = session_of(name, e)
     if not sid:
         die("%s has no session id yet" % name)
-    if handoff_live(name):
-        d = read_handoff(name)
-        die("%s is already handed off (pid %s, pane %s): one writer per session" % (name, d.get("pid"), d.get("pane")))
-    live = H.alive(name)
-    if live and not stop:
-        die("%s's ACP host is live and holds the writer lock on session %s; handoff refused "
-            "(fleet acp handoff %s --stop ends the host first)" % (name, sid, name))
-    script = native_script(name, noproof)  # before anything stops: a failure here changes nothing
-    if live:
-        try:
-            H.request(name, {"verb": "stop"}, 30.0)
-        except (OSError, ValueError):
-            pass
-        # the socket closes before the host process exits: wait for the lock too (the host lets go of it on exit)
-        until = time.time() + H.secs(os.environ.get("FLEET_ACP_STOP_WAIT")) + 15
-        while (H.alive(name) or H.writer_info(sid).get("kind") == "host" and H.writer_info(sid).get("held")) \
-                and time.time() < until:
-            time.sleep(0.1)
-        if H.alive(name):
-            die("%s's ACP host did not stop; handoff refused" % name)
-    down = "; the host is down: fleet reopen %s" % name if stop else ""
-    w = H.writer_info(sid)
-    if w.get("held"):
-        die("session %s has another writer (%s pid %s, since %s); handoff refused%s"
-            % (sid, w.get("kind"), w.get("pid"), w.get("since"), down))
-    sh = os.path.join(H.acp_dir(), name + ".handoff.sh")
-    with open(sh, "w") as f:
-        f.write(script)
-    os.chmod(sh, 0o700)
-    write_handoff(name, state="starting", sessionId=sid, cli=cli, pid=None, pidStart=None, pane=None, tuiRc=None, forks=None,
-                  reopen=None, since=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    try:
+        with fleet_move.lane_lock(name):
+            sh, down = take_over(name, sid, cli, stop, noproof)
+    except fleet_move.Refused as x:
+        die(str(x))
     run_argv = [sys.executable, os.path.abspath(__file__), "run", name, "--script", sh] + \
         (["--no-reopen"] if noreopen else []) + (["--no-proof"] if noproof else [])
     if here:

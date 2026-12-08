@@ -346,16 +346,40 @@ def unsaved_agent(name, t):
     return None, "pid %s, which has %s open," % (" ".join(map(str, have)), p) if have else "the process that has %s open" % p
 
 
+def tui_writer(name):
+    """(path, record) of a writer lock that NAME's native TUI holds, or None. It looks at the lock files themselves, so it
+    doesn't need the handoff record. Only a file that names this lane is probed: a probe can get in another lane's way."""
+    for f in sorted(os.listdir(acp_dir())) if os.path.isdir(acp_dir()) else []:
+        p = os.path.join(acp_dir(), f)
+        if f.endswith(".writer"):
+            w = read_json(p)
+            if w.get("kind") == "tui" and w.get("name") == name and lock_held(p):
+                return p, w
+    return None
+
+
+def inside(t, pid):
+    """Is this process a descendant of pid?"""
+    p, seen = os.getpid(), set()
+    while p in t and p not in seen:
+        seen.add(p)
+        p = t[p][0]
+        if p == pid:
+            return True
+    return False
+
+
 def handed_off(name, t):
     """What says that NAME's session is in its native TUI (fleet acp handoff), or None. The writer lock is what counts: the
     TUI inherits it. Before and after the TUI it is the handoff's own process, which opens the host again at the end."""
     h = read_json(paths(name)["handoff"])
     state, pid, at = h.get("state"), h.get("pid"), h.get("at")
-    sid = h.get("sessionId")
-    w = writer_info(sid) if sid else {}
     # failed: the handoff saw its TUI exit, and only a process the TUI left behind has the lock
-    if w.get("held") and w.get("kind") == "tui" and w.get("name") == name and state != "failed":
-        return "pid %s" % (" ".join(str(x) for x in holders(writer_path(sid)) if x in t) or w.get("pid"))
+    tui = tui_writer(name) if state != "failed" else None
+    if tui:
+        return "pid %s" % (" ".join(str(x) for x in holders(tui[0]) if x in t) or tui[1].get("pid"))
+    if state == "reopening" and inside(t, pid):
+        return None  # the TUI is gone, and this is the handoff's own reopen
     if state == "starting" and pid is None:
         from fleet_lane_view import RECORD_ERRORS
         try:

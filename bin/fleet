@@ -641,8 +641,17 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
 }
 
 acp_start() { # write the script and config, start the host detached (no pane), wait for its session, write the roster
-  local adir=$STATE/acp st= hpid wpid
+  local adir=$STATE/acp st= hpid wpid old= orc=0
   mkdir -p "$ldir" "$STATE/log" "$adir"
+  # issue #494: an agent can outlive its host. The files replaced below are what leads to it, so it is ended first
+  if [ -e "$adir/$name.config.json" ] || [ -e "$adir/$name.status.json" ] || [ -e "$adir/$name.agent" ]; then
+    old=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" end "$name") || orc=$?
+    case $orc in
+      3) ;;
+      0) flog "$name: the host or agent of its last start still ran and was ended${old:+ (pid $old)}" ;;
+      *) die "$name not started, the stop of its last start is not confirmed: $old" ;;
+    esac
+  fi
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
   printf '%s\n' "$acpcfg" > "$adir/$name.config.json"

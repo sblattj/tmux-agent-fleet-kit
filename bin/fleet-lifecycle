@@ -2156,7 +2156,8 @@ cmd_park() {
     flog "$name compacted (finished compactions: $after)"
     echo "OK compacted $name"
   fi
-  if [ "$(roster_get "$name" transport)" = acp ] && [ -f "$STATE/acp/$name.handoff.json" ]; then
+  if [ "$(roster_get "$name" transport)" = acp ] \
+     && { [ -f "$STATE/acp/$name.handoff.json" ] || grep -qsF '"kind": "tui"' "$STATE"/acp/*.writer; }; then
     # issue #494: a lane that is in its native TUI is not parked, and that has to show before its side runs are stopped
     local crc=0
     res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name" --check) || crc=$?
