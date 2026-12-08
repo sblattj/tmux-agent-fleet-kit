@@ -3241,7 +3241,38 @@ def update_decision(did, fn, *, desk_item=None):
     return _with_decisions(go, with_damage=True)
 
 
-def append_decision(rec, *, desk_item=None):
+def decision_askers(row):
+    """Original asker first, followed by each distinct lane that joined the same call."""
+    return _uniq_keep(a for a in [row.get("from")] + (row.get("askers") or []) if a)
+
+
+def decision_upkeep(row, now=None):
+    """Read-only freshness and membership for DECIDE's call selection."""
+    st = _stale()
+    info = st.age_info(row, now)
+    reasons = []
+    if info["stale"]:
+        reasons.append("ttl")
+    if st.is_open(row) and st.facts_changed(row, state_dir()):
+        reasons.append("facts-changed")
+    askers = decision_askers(row)
+    return {"state": ("stale" if reasons else "fresh") if st.is_open(row) else "closed",
+            "reasons": reasons, "dueAt": info["dueAt"], "ttl": info["ttl"],
+            "askers": askers, "askerCount": len(askers)}
+
+
+def decision_equivalence(row):
+    """Compare the proposition, choices and facts exactly. A pin timestamp is bookkeeping."""
+    subject = row.get("subject") or {}
+    source = row.get("source")
+    return (row.get("question", "").strip(), row.get("options") or [],
+            {k: v for k, v in subject.items() if k not in ("pinnedAt", "kind")},
+            row.get("claims") or [], row.get("verified") or [], row.get("allow"),
+            row.get("watch"), row.get("external"), row.get("ttl"), row.get("recheckAfter"),
+            source if source != row.get("from") else None)
+
+
+def append_decision(rec, *, desk_item=None, join=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     def go(rows, damaged):
         want = rec.get("id")
@@ -3258,6 +3289,16 @@ def append_decision(rec, *, desk_item=None):
             if (existing is not None or _find_row(occupied, want) is not None or
                     want in damaged_decision_ids(damaged) | damaged_decision_ids(damaged_log)):
                 raise ValueError("%s is already a decision id or appears in a damaged row" % want)
+        if join and not want:
+            key = decision_equivalence(rec)
+            # Only lane calls can join. Imported, proxied and desk-authored rows have their own routing.
+            candidates = (r for r in rows if r.get("status") == "open" and r.get("laneCall")
+                          and decision_equivalence(r) == key)
+            old = min(candidates, key=lambda r: _idnum(r["id"]), default=None)
+            if old is not None:
+                old["askers"] = _uniq_keep(decision_askers(old) + [rec["from"]])
+                return old
+            rec["laneCall"] = True
         if not want:
             rec["id"] = next_decision_id(rows, damaged)
         out = {"id": rec["id"]}
@@ -3948,17 +3989,35 @@ def pick_check(row, answer, kind="pick", read=None):
     info = st.age_info(row)
     did = row.get("id")
     if not irrev:
+        if st.facts_changed(row, state_dir()):
+            return "answered while STALE: tracked facts changed"
         return ("answered while %s" % info["text"]) if info["stale"] else ""
     subj = row.get("subject")
-    if isinstance(subj, dict) and subj.get("ref"):
+    ref = subj.get("ref") if isinstance(subj, dict) else None
+    if ref:
         try:
-            cur = (read or st.read_subject)(subj["ref"], subj.get("host"))
+            cur = (read or st.read_subject)(ref, subj.get("host"))
         except RuntimeError as e:
             raise Refused("%s not forwarded: subject %s could not be re-read (%s); refresh the call" % (
-                did, subj["ref"], e))
+                did, ref, e))
         moved = st.subject_moved(subj, cur)
         if moved:
+            observed = st.utcnow().isoformat()
+
+            def note_change(current):
+                if (st.is_open(current) and current.get("subject") == subj
+                        and current.get("refreshedAt") == row.get("refreshedAt")):
+                    current["subjectChangedAt"] = observed
+
+            if did:
+                try:
+                    update_decision(did, note_change)
+                except ValueError:
+                    pass  # A snapshot with no stored row can still be refused.
             raise Refused("%s not forwarded: subject moved: %s, refresh the call" % (did, "; ".join(moved)))
+    if st.facts_changed(row, state_dir()):
+        raise Refused("%s not forwarded: tracked facts changed; refresh the call" % did)
+    if ref:
         return "subject %s re-checked: unchanged" % subject_text(subj)
     if info["stale"]:
         raise Refused("%s not forwarded: the call is %s; an irreversible pick needs %s to refresh it "
@@ -3990,11 +4049,12 @@ def t_decision_refresh(args):
     row = decision_write_target(did)
     if row is None:
         raise ValueError("no such decision: %s" % did)
-    if by not in (row.get("from"), desk_name()):
+    if by not in decision_askers(row) and by != desk_name():
         raise ValueError("%s is %s's call: only its asker or the desk refreshes it" % (row.get("id"), row.get("from")))
     if row.get("status") != "open":
         raise closed_error(row)
     st = _stale()
+    at = st.utcnow().isoformat()
     pin = _clean_subject(args.get("subject"), row) if args.get("subject") else None
     if pin is None and isinstance(row.get("subject"), dict) and row["subject"].get("ref"):
         try:
@@ -4007,13 +4067,13 @@ def t_decision_refresh(args):
     ttl = _clean_ttl(args.get("ttl"), row)
     ra = _clean_recheck(args.get("recheckAfter"), row)
     note = " ".join(str(args.get("note") or "").split())[:300]
-    at = now()
 
     def fn(r):
         if r.get("status") != "open":
             raise closed_error(r)
-        askers = globals().get("decision_askers")
-        st.record_refresh(r, at, by, checked_claims=by in (askers(r) if askers else (r.get("from"),)))
+        if any(r.get(k) != row.get(k) for k in ("question", "options", "claims", "subject", "refreshedAt")):
+            raise ValueError("%s changed while it was being re-checked; retry the refresh" % r["id"])
+        st.record_refresh(r, at, by, checked_claims=by in decision_askers(r))
         if pin:
             r["subject"] = pin
         if ttl:
@@ -4032,8 +4092,9 @@ def t_decision_refresh(args):
     text = "[refreshed %s by %s] still holds%s%s%s" % (
         row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
         if row.get("subject") else "", age_suffix(row))
-    to = desk_name() if by == row.get("from") else row.get("from")
-    res = deliver(by, to, text, record_only=True) if to and to != by else "no one to tell"  # issue #244
+    recipients = _uniq_keep([desk_name()] + decision_askers(row))
+    delivery = [deliver(by, to, text, record_only=True) for to in recipients if to != by]  # issue #244
+    res = "; ".join(delivery) or "no one to tell"
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
 
 
@@ -4055,7 +4116,10 @@ def t_decision_open(args):
         rec["allow"] = allow
     if watch:
         rec["watch"] = watch
-    rec = append_decision(rec)
+    saved = append_decision(rec, join=asker not in (desk_name(), "human") and "@" not in asker)
+    if not rec.get("id"):  # joined under the existing id; the desk already has the original ask
+        return "opened %s; joined existing call" % saved["id"]
+    rec = saved
     tag = source_tag(rec)
     text = "[decision %s from %s%s] %s" % (rec["id"], asker, (" (" + tag + ")") if tag else "", q)
     if rec["options"]:

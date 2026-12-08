@@ -651,6 +651,9 @@ class TestWhichHost(HostBase):
         self.refused(cid, "Azure DevOps", "HTTP 401")
         self.code = None
         self.routes[ADO]["lastMergeSourceCommit"] = {"commitId": TT.HEAD1}
+        self.refused(cid, "tracked facts changed")
+        refreshed = self.tool("decision_refresh", {"id": cid})
+        self.assertFalse(refreshed["isError"], refreshed)
         self.passes(cid)
         self.assertEqual(self.gh_calls(), "")
 

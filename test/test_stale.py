@@ -89,6 +89,18 @@ class Match(unittest.TestCase):
         del c["claims"][0]["id"]
         self.assertEqual(S.match([c], [ev()])[0]["claim"], "c1")
 
+    def test_pinned_subject_matches_its_host_and_current_version(self):
+        pinned = call(refs=[], subject={"ref": "acme/widget#333", "host": "github"})
+        same = ev()
+        different_host = dict(same, sourceKind="gitlab")
+        old = dict(same, at="2030-01-02T09:00:00Z")
+        self.assertEqual(S.match([pinned], [different_host, old]), [])
+        self.assertEqual([h["claim"] for h in S.match([pinned], [same])], ["subject"])
+        refreshed = dict(pinned, refreshedAt="2030-01-02T11:00:00Z")
+        self.assertEqual(S.match([refreshed], [same]), [])
+        next_change = dict(same, at="2030-01-02T11:30:00Z", eid="new")
+        self.assertEqual([h["eid"] for h in S.match([refreshed], [next_change])], ["new"])
+
     def test_event_objects_work_like_dicts(self):
         class E:
             eid, ref, at, type, url = "e9", "acme/widget#333", "2030-01-02T11:00:00Z", "pr.closed", ""
@@ -148,8 +160,8 @@ class Recheck(unittest.TestCase):
 
     def test_due_only_open_and_past(self):
         calls = [call("Q1", recheckAfter="2030-01-02T11:00:00Z"), call("Q2", recheckAfter="2030-01-02T13:00:00Z"),
-                 call("Q3", recheckAfter="2030-01-02T11:00:00Z", status="answered"), call("Q4")]
-        self.assertEqual([c["id"] for c in S.recheck_due(calls, NOW)], ["Q1"])
+                 call("Q3", recheckAfter="2030-01-02T11:00:00Z", status="answered"), call("Q4", refs=[]), call("Q5")]
+        self.assertEqual([c["id"] for c in S.recheck_due(calls, NOW)], ["Q1", "Q5"])
         line = S.recheck_line(calls[0])
         self.assertEqual(line, "RECHECK Q1 from lane-a: recheckAfter 2030-01-02T11:00:00Z passed")
         self.assertEqual(S.parse_recheck_line(line)["id"], "Q1")

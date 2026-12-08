@@ -152,6 +152,7 @@ def match(calls, events, now=None):
         if not refs and not pinned:
             continue
         opened = parse_iso(call.get("at"))
+        refreshed = parse_iso(call.get("refreshedAt"))
         for ev in events:
             eid = _get(ev, "eid")
             if not eid:
@@ -344,7 +345,7 @@ def call_kind(call):
         return "local"
     if isinstance(call.get("external"), bool):
         return "external" if call["external"] else "local"
-    if call.get("subject"):
+    if call.get("subject") or claim_refs(call):
         return "external"
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
@@ -618,6 +619,29 @@ def new_stale(ledger_path, hits, now=None):
     return fresh
 
 
+def facts_changed(call, state_dir):
+    """Whether a live subject check or WATCH found a change since the current call version."""
+    opened = parse_iso(call.get("at"))
+    refreshed = parse_iso(call.get("refreshedAt"))
+    moved = parse_iso(call.get("subjectChangedAt"))
+    if moved and (not refreshed or moved > refreshed):
+        return True
+    refs = set(claim_refs(call))
+    subject = call.get("subject")
+    pin = norm_ref(subject.get("ref")) if isinstance(subject, dict) else None
+    if pin:
+        refs.add(("subject", pin))
+    if not refs:
+        return False
+    for hit in read_jsonl(ledger_paths(state_dir)["stale"]):
+        if hit.get("id") != call.get("id") or (hit.get("claim"), hit.get("ref")) not in refs:
+            continue
+        when = parse_iso(hit.get("eventAt")) or parse_iso(hit.get("at"))
+        if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
+            return True
+    return False
+
+
 def recheck_unflagged(ledger_path, calls):
     """Issue #280: due calls not yet in the recheck ledger for their due time (nothing written)."""
     seen = {recheck_key(r) for r in read_jsonl(ledger_path)}
@@ -635,7 +659,11 @@ def check_pinned(call, read=None):
     except RuntimeError as e:
         return "failed", " ".join(str(e).split())[:200]
     moved = subject_moved(subj, cur)
-    return ("moved", "; ".join(moved)) if moved else ("unchanged", cur)
+    if moved:
+        return "moved", "; ".join(moved)
+    if facts_changed(call, _mesh().state_dir()):
+        return "moved", "WATCH recorded a change to tracked facts"
+    return "unchanged", cur
 
 
 def new_recheck(ledger_path, calls, now=None, notes=None):
