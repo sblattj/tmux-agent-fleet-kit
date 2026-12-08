@@ -117,11 +117,11 @@ eq "(1) idle_park off for auth: the parked AUTH still warns" "WARN desks down: d
 tm kill-pane -t "$(rget OUTBOX pane)"
 eq "(1) no file: dead OUTBOX warns" "WARN desks down: deskA (AUTH missing); deskC (OUTBOX dead); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$NOFILE tickw)"
-wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]
+wfile "$F" 'desks = ["ROUTE", "DECIDE", "AUTH"]
 [idle_park]
 auth = "15m"'
 eq "(1) OUTBOX not in roles.toml desks and AUTH idle-parked: no warning" "" "$(tickw)"
-wfile "$T/nb.toml" 'desks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]'
+wfile "$T/nb.toml" 'desks = ["ROUTE", "DECIDE", "AUTH"]'
 eq "(1) desks list without idle_park: AUTH warns, OUTBOX does not" "WARN desks down: deskA (AUTH missing); run fleet desks up" \
   "$(FLEET_ROLES_FILE=$T/nb.toml tickw)"
 
