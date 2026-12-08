@@ -297,6 +297,8 @@ class Fleet(unittest.TestCase):
     def test_watch_flags_a_changed_claim_ref_once_and_refresh_asks_the_asker(self):
         cid = self.open_call()
         other = self.open_call(refs=["other/repo#333"], question="Unrelated call on another repo?")
+        before_event = _iso(datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=1))
+        self.mesh.update_decision(cid, lambda row: row.update(at=before_event))
         merged = self.event()
         res = self.watch_run([merged])
         self.assertEqual(res.get("stale"), 1, res)

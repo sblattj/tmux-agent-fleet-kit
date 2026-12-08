@@ -220,12 +220,20 @@ class TestOtherReaders(HostBase):
         p = self.sh([TD.DESK, "check", cid, "a"])
         self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
         self.bb()
-        p = self.fleet("pick", cid, "a")
+
+        def pick_from_card():
+            state = json.loads(self.fleet("state", "--json").stdout)
+            card = next(card for card in state["open"] if card["id"] == cid)
+            version = card.get("pickVersion")
+            binding = ["--version", version] if version else []
+            return self.fleet("pick", cid, *binding, "a")
+
+        p = pick_from_card()
         self.assertNotEqual(p.returncode, 0)
-        self.assertIn("tracked facts changed", p.stderr + p.stdout)
+        self.assertRegex(p.stderr + p.stdout, r"tracked facts changed|has changed facts")
         refreshed = self.tool("decision_refresh", {"id": cid})
         self.assertFalse(refreshed["isError"], refreshed)
-        p = self.fleet("pick", cid, "a")
+        p = pick_from_card()
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.gh_calls(), "")
 

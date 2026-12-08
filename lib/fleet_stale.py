@@ -163,6 +163,8 @@ def match(calls, events):
                 continue  # The active version of the call already accounted for this event.
             subject_host = subject.get("host") or "github"
             kind = _get(ev, "type")
+            if isinstance(kind, str) and kind.startswith("pr.comment"):
+                continue
             pin_hit = (pin in keys and subject_host in (_get(ev, "sourceKind"), _get(ev, "source"))
                        and kind in ("pr.pushed", "pr.merged", "pr.closed", "pr.reopened", "pr.approved",
                                     "pr.changes_requested", "pr.review.approved", "pr.review.changes_requested",
@@ -271,10 +273,11 @@ _COMPARED = (("headSha", "head"), ("state", "state"), ("reviewDecision", "review
 def parse_duration(value):
     """'30m', '4h', '2d' -> timedelta (None for anything else)."""
     m = _DUR.match(value) if isinstance(value, str) else None
-    if not m or int(m.group(1)) <= 0:
+    if not m or len(m.group(1)) > 9:
         return None
     n, unit = int(m.group(1)), m.group(2).lower()
-    return {"m": datetime.timedelta(minutes=n), "h": datetime.timedelta(hours=n), "d": datetime.timedelta(days=n)}[unit]
+    seconds = n * {"m": 60, "h": 3600, "d": 86400}[unit]
+    return datetime.timedelta(seconds=seconds) if 0 < seconds < 10 ** 9 * 86400 else None
 
 
 def short_dur(sec):
@@ -298,7 +301,7 @@ def _ttl_config():
         user = None
     if isinstance(user, dict):
         for k in out:
-            if parse_duration(user.get(k)):
+            if _supported_ttl(user.get(k)):
                 out[k] = user[k]
     return out
 
@@ -334,10 +337,15 @@ def call_kind(call):
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
 
+def _supported_ttl(value):
+    duration = parse_duration(value)
+    return duration if duration and duration <= datetime.timedelta(days=366) else None
+
+
 def ttl_of(call):
     """(seconds, text, source): the call's own `ttl`, else the default for its kind."""
     own = call.get("ttl") if isinstance(call, dict) else None
-    d = parse_duration(own)
+    d = _supported_ttl(own)
     if d:
         return int(d.total_seconds()), own, "asker"
     kind = call_kind(call)
@@ -585,7 +593,7 @@ def recheck_key(c):
     return "%s|%s" % (c.get("id"), c.get("recheckAfter"))
 
 
-def new_stale(ledger_path, hits, now=None):
+def new_stale(ledger_path, hits, now=None, *, notice_pending=False):
     """Hits not yet in the ledger; appends them (with their STALE line) and returns them."""
     seen = {stale_key(r) for r in read_jsonl(ledger_path)}
     at = iso(now or utcnow())
@@ -598,7 +606,7 @@ def new_stale(ledger_path, hits, now=None):
         fresh.append(h)
         recs.append({"at": at, "id": h["id"], "from": h.get("from"), "claim": h["claim"], "ref": h["ref"],
                      "eid": h["eid"], "type": h["type"], "url": h.get("url") or "", "eventAt": h.get("at"),
-                     "line": stale_line(h)})
+                     "line": stale_line(h), **({"noticePending": True} if notice_pending else {})})
     append_jsonl(ledger_path, recs)
     return fresh
 

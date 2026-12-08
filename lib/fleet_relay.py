@@ -298,9 +298,9 @@ def _next_seq(fleet):
     return n + 1
 
 
-def send(frm, to, text):
+def send(frm, to, text, *, stable_id=None):
     """deliver() for NAME@FLEET: refuse what can't go (no config, unknown fleet, a sender that isn't a local lane),
-    else append the message to the outbox and say so. Nothing is written on a refusal."""
+    else append the message to the outbox and say so. A stable ID returns the original result on repeat."""
     lane, fleet = split_address(to)
     if not isinstance(frm, str) or "@" in frm or "/" in frm:
         raise ValueError("refused: only a local lane can send to another fleet (sender %r); nothing was written"
@@ -313,11 +313,26 @@ def send(frm, to, text):
     if fleet not in cfg["peers"]:
         raise ValueError("refused: unknown fleet %r (relay.json peers: %s); nothing was written, and a NAME@FLEET "
                          "address never falls back to a local lane" % (fleet, ", ".join(cfg["peers"]) or "none"))
+    if stable_id is not None and (not isinstance(stable_id, str) or not re.fullmatch(r"[0-9a-f]{32}", stable_id)):
+        raise ValueError("stable relay ID must be 32 lowercase hexadecimal characters")
     with _Lock("outbox"):
-        seq = _next_seq(fleet)
-        item = {"kind": "msg", "id": secrets.token_hex(16), "from": cfg["self"]["name"], "to": fleet,
-                "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "text": text}
-        _append_item(item)
+        existing = None
+        if stable_id is not None:
+            existing = next((it for _, it in read_items() if isinstance(it, dict) and it.get("id") == stable_id), None)
+        if existing is None:
+            seq = _next_seq(fleet)
+            item = {"kind": "msg", "id": stable_id or secrets.token_hex(16), "from": cfg["self"]["name"], "to": fleet,
+                    "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "text": text}
+            _append_item(item)
+        else:
+            fields = ("kind", "from", "to", "from_lane", "to_lane", "text")
+            if tuple(existing.get(k) for k in fields) != ("msg", cfg["self"]["name"], fleet, frm, lane, text):
+                raise ValueError("relay ID %s is already associated with different content" % stable_id)
+            item = existing
+            seq = item["seq"]
+        if stable_id is not None:
+            with open(outbox_path(), "rb") as f:
+                os.fsync(f.fileno())
     mesh.log("relay: queued %s -> %s@%s id %s seq %d" % (frm, lane, fleet, item["id"], seq))
     return "relayed %s@%s (id %s, seq %d), ack pending" % (lane, fleet, item["id"], seq)
 
