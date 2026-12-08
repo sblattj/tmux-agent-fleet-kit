@@ -560,23 +560,50 @@ def require_layout_off():
             raise Refusal(f"adaptive desk layout is active in {session}; run fleet desks layout disable before updating")
 
 
-def legacy_state(roots):
-    roster, _ = read_object(roots.target("state", "roster.json"))
-    configs = [cfg for _, cfg in watch_configs(roots)]
-    loops_path = roots.target("state", "pr-loops.json")
-    registry, image = read_object(loops_path)
+def started_path(roots):
+    return roots.target("state", "started-on-1.json")
+
+
+def started_on_1(roots):
+    """Has this fleet's first lane been started by 1.x? record_start() wrote that down before the roster was there."""
+    path = started_path(roots)
+    record, image = read_object(path)
+    if image is not None and not re.fullmatch(r"[1-9]\d*\.\d+\.\d+", str(record.get("version"))):
+        raise Refusal(f"cannot tell from {path} whether this fleet started on 1.x; if it did, put "
+                      '{"version": "1.0.0"} in it, and if it ran 0.x before, delete it')
+    return image is not None
+
+
+def watch_ran(roots):
+    """Did the old WATCH desk leave PR work here?"""
+    path = roots.target("state", "pr-loops.json")
+    registry, image = read_object(path)
     loops = registry.get("loops", {}) if image is None else registry.get("loops")
     if not isinstance(loops, dict):
-        raise Refusal(f"invalid PR loop registry in {loops_path}")
-    old_owners = any(isinstance(row, dict) and row.get("lane") == "WATCH" for row in loops.values())
-    return bool(RETIRED_DESKS.intersection(roster) or "prSweep" in (configs or [{}])[0] or old_owners
-                or roots.target("state", "watch/pr-sweep.json").exists()
-                or any(map(command_sources, configs)))
+        raise Refusal(f"invalid PR loop registry in {path}")
+    return (any(isinstance(row, dict) and row.get("lane") == "WATCH" for row in loops.values())
+            or roots.target("state", "watch/pr-sweep.json").exists())
 
 
-def migration_needed(roots, old):
-    """For a fleet with no journal. A finished migration is known from its journal, whatever --from says."""
-    return legacy_state(roots) or bool(old and old[0] == 0 and read_object(roots.target("state", "roster.json"))[0])
+def record_start(roots, root):
+    """Called under the roster lock by the first roster write. Without a record a roster is from 0.x, so a record that
+    can't be written stops that write. Settings don't count here: they may be older than the first lane on 1.x too."""
+    if (version(root)[0] < 1 or os.path.lexists(roots.target("state", "roster.json")) or started_on_1(roots)
+            or Journal(roots).phase is not None or watch_ran(roots)
+            or any(roots.state.glob("archive/roster-*.json"))):
+        return
+    atomic_file(started_path(roots), json_bytes({"version": ".".join(map(str, version(root)))}), 0o600)
+
+
+def migration_needed(roots):
+    """For a fleet with no journal. A finished migration is known from its journal. --from doesn't count: an old updater
+    may have installed 1.x and not finished the migration, and a fleet updated by hand has none."""
+    roster, image = read_object(roots.target("state", "roster.json"))
+    if started_on_1(roots):
+        return bool(RETIRED_DESKS.intersection(roster))  # it went back to 0.x and ran there; 1.x starts none of them
+    configs = [cfg for _, cfg in watch_configs(roots)]
+    settings = "prSweep" in (configs or [{}])[0] or any(map(command_sources, configs))
+    return bool(roster or watch_ran(roots) or image is not None and settings)
 
 
 def is_desk(name, row):
@@ -799,7 +826,7 @@ def operate(roots, args):
     old = release_number(args.source)
     journal = Journal(roots)
     if journal.phase is None:
-        pending = migration_needed(roots, old)
+        pending = migration_needed(roots)
     else:
         pending = journal.phase != "complete" or bool(journal.missing())
     if args.check:
@@ -926,6 +953,13 @@ def detached(argv):
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv == ["--record-start"]:  # lib/fleet_roster.sh
+        try:
+            record_start(Roots(), MODULE.parent.parent)
+        except (Refusal, OSError, ValueError) as exc:
+            say(f"fleet: cannot record that this fleet starts on 1.x: {exc}", sys.stderr)
+            return 1
+        return 0
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--from", dest="source", required=True)
     parser.add_argument("--to", required=True)

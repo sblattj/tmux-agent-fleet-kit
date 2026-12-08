@@ -277,9 +277,7 @@ class Journal(Case):
 
     def test_which_fleets_need_it(self):
         self.put("state/roster.json", {"ROUTE": {}})
-        self.assertEqual(self.run_it("legacy", check=True), "")
-        self.assertEqual(self.run_it("v1.0.0", check=True), "")
-        for source in ("v0.70.1", "v0.74.1"):
+        for source in ("v0.70.1", "v0.74.1", "legacy", "v1.0.0"):  # the last two: 1.x files came without the migration
             self.assertEqual(self.run_it(source, check=True), core.PENDING + "\n")
         self.put("state/roster.json", {})
         self.assertEqual(self.run_it("v0.74.0", check=True), "")  # a fresh install
@@ -337,6 +335,98 @@ class Pending(unittest.TestCase):
                 self.assertEqual(core.pending_line(root), core.PENDING)
                 (root / "VERSION").unlink()
                 self.assertEqual(core.pending_line(root), core.PENDING)
+
+
+class Started(Case):
+    """A fleet that started on 1.x is never migrated, and one from 0.x always is."""
+    sweep = {"prSweep": {"repos": ["acme/widget"]}, "sources": [{"name": "mine", "kind": "command", "argv": ["true"]}]}
+
+    def setUp(self):
+        super().setUp()
+        self.path("state/roster.json").unlink()
+        self.record = self.state / "started-on-1.json"
+
+    def lane(self, name, version="1.0.0", shell=True):
+        """Write a roster row with the kit's own writer."""
+        tree = self.state.parent / ("tree-" + version)
+        if not tree.exists():
+            shutil.copytree(ROOT / "lib", tree / "lib", ignore=shutil.ignore_patterns("__pycache__"))
+            (tree / "VERSION").write_text(version + "\n")
+        script = 'STATE=$FLEET_STATE ROSTER=$STATE/roster.json; die() { echo "$*" >&2; exit 1; }; . "$0"; roster_merge "$1" "{}"'
+        command = ["bash", "-euc", script, str(tree / "lib/fleet_roster.sh"), name] if shell else [
+            sys.executable, "-B", str(tree / "lib/fleet_roster.py"), "merge", name, "{}"]
+        return subprocess.run(command, capture_output=True, text=True, timeout=60)
+
+    def start(self, *names, **how):
+        for name in names:
+            result = self.lane(name, **how)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def migrates(self, wanted):
+        for source in ("legacy", "v1.0.0", "v0.74.1"):
+            self.assertEqual(self.run_it(source, check=True), core.PENDING + "\n" if wanted else "", source)
+
+    def test_started_on_1(self):
+        for shell in (True, False):
+            for settings_first in (True, False):
+                with self.subTest(shell=shell, settings_first=settings_first):
+                    self.fresh()
+                    self.path("state/roster.json").unlink()
+                    if settings_first:
+                        self.put("state/watch.json", self.sweep)
+                        self.migrates(False)
+                    self.start("ROUTE", "DECIDE", "INBOX", shell=shell)
+                    self.put("state/watch.json", self.sweep)
+                    self.migrates(False)
+                    before = snapshot(self.state.parent)
+                    self.assertEqual(self.run_it("v1.0.0"), "")
+                    self.assertEqual(snapshot(self.state.parent), before)
+                    self.start("WATCH", shell=shell)  # it went back to 0.x and ran there
+                    self.migrates(True)
+
+    def test_0_x_without_a_finished_migration(self):
+        for extra in ({}, {"state/watch.json": self.sweep}):
+            for names in (("ROUTE",), ("ROUTE", "WATCH")):
+                with self.subTest(extra=extra, names=names):
+                    self.fresh()
+                    self.path("state/roster.json").unlink()
+                    self.start(*names, version="0.74.1")
+                    for name, value in extra.items():
+                        self.put(name, value)
+                    self.start("INBOX")  # 1.x files are there, and a lane starts before the migration has run
+                    self.assertFalse((self.state / "started-on-1.json").exists())
+                    self.migrates(True)
+                    self.assertIn("finished", self.run_it("v1.0.0"))
+                    self.migrates(False)
+
+    def test_lost_roster_of_0_x(self):
+        for name, value in (("pr-loops.json", {"version": 1, "loops": {"org/project#1": {"lane": "WATCH"}}}),
+                            ("watch/pr-sweep.json", {"sent": {}}), ("archive/roster-1.json", {"ROUTE": {}})):
+            with self.subTest(name):
+                self.fresh()
+                self.path("state/roster.json").unlink()
+                self.put("state/" + name, value)
+                self.start("ROUTE")
+                self.migrates(True)
+
+    def test_record_that_cannot_be_read_or_written(self):
+        self.start("ROUTE")
+        for text in ("", "{", "[]", "{}", '{"version": "0.74.1"}'):
+            self.record.write_text(text)
+            for mode in ({"dry_run": True}, {}):
+                with self.assertRaisesRegex(core.Refusal, "started-on-1.json"):
+                    self.run_it("v1.0.0", **mode)
+        self.path("state/roster.json").unlink()
+        self.record.unlink()
+        self.record.mkdir()
+        for shell in (True, False):
+            result = self.lane("ROUTE", shell=shell)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("started-on-1.json", result.stderr)
+            self.assertFalse((self.state / "roster.json").exists())
+        self.record.rmdir()
+        self.start("ROUTE")  # the lock is free again
+        self.migrates(False)
 
 
 class List(Case):

@@ -124,9 +124,18 @@ roster_lock_holder() { # for error text: the mkdir lock's owner pid, if any
   [ -z "$p" ] || printf ' (held by pid %s)' "$p"
 }
 
+roster_first() { # no roster yet: 1.x records that the fleet starts on 1.x, so no update takes it for one from 0.x (#505)
+  local root
+  [ ! -e "$STATE/roster.json" ] || return 0
+  root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd) || return 1
+  case $(cat "$root/VERSION" 2>/dev/null) in ''|0.*|v0.*) return 0 ;; esac
+  FLEET_STATE=$STATE python3 -B "$root/lib/fleet_update_migration.py" --record-start
+}
+
 roster_update() { # jq-args... (filter last): rewrite the roster with jq under the lock; dies on failure
   local t rc=0
   roster_lock || die "could not lock $ROSTER within ${FLEET_ROSTER_LOCK_TIMEOUT:-30}s$(roster_lock_holder); not written"
+  roster_first || { roster_unlock; die "could not write $ROSTER for the first time"; }
   [ -s "$ROSTER" ] || printf '{}\n' > "$ROSTER"
   if t=$(mktemp "$STATE/.roster.XXXXXX"); then
     if jq "$@" "$ROSTER" > "$t"; then mv "$t" "$ROSTER" || rc=1; else rm -f "$t"; rc=1; fi

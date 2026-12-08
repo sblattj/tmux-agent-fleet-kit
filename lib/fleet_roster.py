@@ -19,6 +19,7 @@ import json
 import os
 import random
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -269,12 +270,26 @@ def _write(path, data):
         raise
 
 
+def _first(state):
+    """The same as roster_first in lib/fleet_roster.sh: 1.x records that the fleet starts on 1.x (#505)."""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        with open(os.path.join(root, "VERSION")) as f:
+            old = f.read().strip().lstrip("v").startswith("0.")
+    except FileNotFoundError:
+        old = True
+    if not old and not os.path.exists(roster_path(state)):
+        subprocess.run([sys.executable, "-B", os.path.join(root, "lib", "fleet_update_migration.py"), "--record-start"],
+                       env=dict(os.environ, FLEET_STATE=state), stdin=subprocess.DEVNULL, check=True)
+
+
 def update(fn, state=None):
     """Run fn(roster_dict) -> new roster dict under the lock and write the result."""
     state = state or state_dir()
     path = roster_path(state)
     with locked(state):
         new = fn(_load(path))
+        _first(state)
         _write(path, new)
         return new
 
