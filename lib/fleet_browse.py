@@ -50,6 +50,7 @@ import json
 import math
 import os
 import re
+import select
 import shlex
 import socket
 import struct
@@ -447,7 +448,7 @@ def cmd_claim(a):
     try:
         with tab_lock():
             if backend == "chrome" and any(row["target"] == target and row["endpoint"] == cdp_url()
-                                           and row["lane"] != lane for row in tab_records().values()):
+                                           and row["lane"] != lane for row in advisory_tab_records().values()):
                 die("target is reserved by another lane")
             record_claim(lane, backend, target, token, note)
     except BlockingIOError:
@@ -572,7 +573,7 @@ def sweep_leases(only=None, quiet=False):
     `only`: sweep just this lane (fleet park NAME). Returns the lines it printed."""
     led = load_json(LEDGER, {})
     recs = cdp_leases()
-    reserved = {row["target"] for row in tab_records().values() if row["endpoint"] == cdp_url()}
+    reserved = {row["target"] for row in advisory_tab_records().values() if row["endpoint"] == cdp_url()}
     names = set(led) | set(rec.get("label") or "" for rec in recs)
     names.discard("")
     r = roster()
@@ -589,8 +590,10 @@ def sweep_leases(only=None, quiet=False):
     for lane, why in sorted(gone.items()):
         n_rel = 0
         targets = []
+        retained = []
         for x in led.pop(lane, []):
             if x["target"] in reserved and x.get("backend", "chrome") == "chrome":
+                retained.append(x)
                 continue
             targets.append(x.get("target"))
             if x.get("lease"):
@@ -598,6 +601,8 @@ def sweep_leases(only=None, quiet=False):
                 if rec and pid_alive(rec.get("pid")):
                     ok, _ = release_token(x["lease"])
                     n_rel += ok
+        if retained:
+            led[lane] = retained
         for rec in recs:  # a lease labelled with the lane: its holder died with the lane (dead-pid stale); reap its tab
             key = "%s:%s:%s" % (lane, rec.get("targetId"), rec.get("nonce"))
             if (rec.get("label") == lane and not pid_alive(rec.get("pid")) and key not in swept
@@ -625,8 +630,8 @@ def sweep_leases(only=None, quiet=False):
 
 
 def sweep(only=None, quiet=False):
-    lines = sweep_leases(only, quiet)
-    return lines + sweep_tabs(only=only, quiet=quiet)
+    lines = sweep_tabs(only=only, quiet=quiet)
+    return lines + sweep_leases(only, quiet)
 
 
 def cmd_sweep(a):
@@ -634,9 +639,9 @@ def cmd_sweep(a):
     if "--lane" in a:
         i = a.index("--lane")
         only = a[i + 1] if i + 1 < len(a) else die("--lane needs a name", 2)
-    sweep_leases(only=only, quiet="--quiet" in a)
     if only:
         sweep_tabs(only=only, quiet="--quiet" in a)
+    sweep_leases(only=only, quiet="--quiet" in a)
 
 
 def opener_gone(org, r):
@@ -711,6 +716,7 @@ def cmd_reap(a):
         reserved = {row["target"] for row in tab_records().values() if row["endpoint"] == cdp_url()}
     except (OSError, ValueError, KeyError) as e:
         die("could not verify tab reservations: %s" % e)
+    protected = {q["target"] for q in queued if q.get("target") and q.get("releasedReservation")}
     seen, keep, ready, closed, kept, never = set(), [], [], 0, 0, 0
     for q in queued:
         t = q.get("target")
@@ -719,10 +725,18 @@ def cmd_reap(a):
         seen.add(t)
         if t in reserved:
             say("kept %s (%s): has a fleet reservation" % (t, q.get("lane")))
+            keep.append(q)
             kept += 1
             continue
         if t not in live:
             say("gone %s (%s): the tab is already closed" % (t, q.get("lane")))
+            continue
+        if t in protected:
+            q["releasedReservation"] = True
+            # A retired reservation lacks the live safety proof required for a destructive reap.
+            say("kept %s (%s): released reservation has no safe close proof" % (t, q.get("lane")))
+            keep.append(q)
+            kept += 1
             continue
         org = read_record("origin", "chrome", t)
         if not org:
@@ -833,6 +847,78 @@ def cdp_json(env, tool, *, timeout=120, **args):
         raise RuntimeError("%s printed no JSON" % tool)
 
 
+class ToolkitNotDispatched(RuntimeError):
+    """The toolkit could not make a browser call."""
+
+
+def private_cdp_json(env, tool, *, timeout, **args):
+    """Keep tab addresses and page expressions in stdio, including on errors."""
+    override = os.environ.get("FLEET_CDP_CLI")
+    command = (shlex.split(override) if override else
+               [os.path.join(HERE, "..", "bin", "fleet-cdp-toolkit"), "mcp"])
+    env = dict(env, CDP_CLOSE_ON_EXIT="0", CDP_HIDDEN_TABS="never")
+    deadline = time.monotonic() + timeout
+    pending = b""
+    dispatched = False
+    try:
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as child:
+            def send(method, params, request_id=None):
+                msg = dict(jsonrpc="2.0", method=method, params=params)
+                if request_id is not None:
+                    msg["id"] = request_id
+                child.stdin.write(json.dumps(msg).encode() + b"\n")
+                child.stdin.flush()
+
+            def receive(request_id):
+                nonlocal pending
+                while True:
+                    while b"\n" in pending:
+                        line, pending = pending.split(b"\n", 1)
+                        msg = json.loads(line)
+                        if msg.get("id") == request_id:
+                            return msg.get("result") or {}
+                    left = deadline - time.monotonic()
+                    if left <= 0 or not select.select([child.stdout], [], [], left)[0]:
+                        raise TimeoutError
+                    data = os.read(child.stdout.fileno(), 65536)
+                    if not data:
+                        raise EOFError
+                    pending += data
+
+            try:
+                send("initialize", dict(protocolVersion="2024-11-05", capabilities={},
+                                        clientInfo=dict(name="fleet-browse", version="1")), 1)
+                if not receive(1).get("protocolVersion"):
+                    raise ValueError
+                send("notifications/initialized", {})
+                if tool == "new_page":
+                    # Check connectivity inside the toolkit before dispatching a mutating call.
+                    send("tools/call", dict(name="list_pages", arguments={}), 2)
+                    preflight = receive(2)
+                    if preflight.get("isError"):
+                        raise ValueError
+                    listing = json.loads(preflight["content"][0]["text"])
+                    if not isinstance(listing, dict) or not isinstance(listing.get("pages"), list):
+                        raise ValueError
+                dispatched = True
+                send("tools/call", dict(name=tool, arguments=args), 3)
+                result = receive(3)
+                if result.get("isError"):
+                    raise ValueError
+                return json.loads(result["content"][0]["text"])
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=0.5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+    except (EOFError, OSError, ValueError, KeyError, IndexError, TypeError):
+        error = RuntimeError if dispatched else ToolkitNotDispatched
+        raise error("toolkit %s could not be confirmed" % tool) from None
+
+
 def cmd_topics(a):
     if [x for x in a if x != "--dry-run"]:
         die("usage: fleet browse topics [--dry-run]", 2)
@@ -900,10 +986,18 @@ def cmd_topics(a):
 
 # ------------------------------------------------------------------ tab reservations
 @contextlib.contextmanager
-def tab_lock():
+def tab_lock(kind="claim"):
     os.makedirs(BDIR, exist_ok=True)
-    with open(RESERVATIONS + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(RESERVATIONS + "." + kind + ".lock", "a") as lock:
+        deadline = time.monotonic() + 0.35
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.025)
         yield
 
 
@@ -913,9 +1007,23 @@ def tab_records():
             rows = json.load(f)
     except FileNotFoundError:
         return {}
-    if not isinstance(rows, dict) or any(not isinstance(row, dict) for row in rows.values()):
+    if not isinstance(rows, dict) or any(
+        not isinstance(row, dict) or not {"target", "endpoint", "lane", "state"}.issubset(row)
+        or not isinstance(row["target"], (str, type(None)))
+        or not all(isinstance(row[k], str) for k in ("endpoint", "lane", "state"))
+        for row in rows.values()
+    ):
         raise ValueError("invalid tab reservation ledger")
     return rows
+
+
+def advisory_tab_records():
+    try:
+        return tab_records()
+    except (OSError, ValueError):
+        # Lease bookkeeping can continue without trusting an unreadable reservation ledger.
+        print("WARN browse tabs: could not read reservations", file=sys.stderr)
+        return {}
 
 
 def save_tabs(rows):
@@ -992,101 +1100,149 @@ def prune_tabs(rows, only):
     if not isinstance(r, dict):
         raise ValueError("invalid roster")
     names = {row["lane"] for row in rows.values() if only is None or row["lane"] == only}
-    gone = gone_lanes(sorted(names), r)
-    released = []
+    import fleet_pane_owner as po
+    snap = po.snapshot() if names else None
+    released, reap = [], []
     for key, row in list(rows.items()):
         lane = row["lane"]
         if lane not in names:
             continue
-        entry = r.get(lane) or {}
-        if entry.get("transport") == "acp" and entry.get("status") not in GONE_STATUS:
-            from fleet_acp_host import alive
-            if alive(lane):
-                gone.pop(lane, None)
-        if not owns_lane(row, entry) or (lane in gone and gone[lane] != "parked"
-                                         and not os.path.exists(os.path.join(STATE, "parking", lane))):
+        entry = r.get(lane, {})
+        if not isinstance(entry, dict):
+            continue
+        session = entry.get("session_id")
+        row_session = row.get("session")
+        if entry.get("status") == "parked" or os.path.exists(os.path.join(STATE, "parking", lane)):
+            continue
+        pane = (snap or {}).get(entry.get("pane"))
+        ended = (
+            lane not in r
+            or entry.get("status") in ("done", "archived")
+            or (session and row_session and session != row_session)
+            or (entry.get("transport") != "acp" and pane and
+                (pane.dead or po.state(lane, entry["pane"], snap, state_path=STATE) == po.OTHER))
+        )
+        if ended:
             del rows[key]
+            if row["target"] and row["endpoint"] == cdp_url():
+                reap.append(dict(lane=lane, target=row["target"], why="reservation released",
+                                 at=now_iso(), releasedReservation=True))
             released.append("browse: released tab reservation %s from %s" % (key, lane))
     if released:
+        append_reap(reap)
         save_tabs(rows)
     return released
 
 
-# Check and request a normal browser close in the same page task. Unlike Target.closeTarget,
-# window.close honors the browser's unload handling. The target must actually disappear
-# before we report it parked. Embedded/custom editors are ambiguous and stay open.
-TAB_PARK = """(() => {
-    if (document.visibilityState !== "hidden" || document.hasFocus()) return "visible";
-    if (location.href !== %s || document.readyState !== "complete") return "unverified";
-    if (document.querySelector("iframe, frame, canvas, object, embed, [contenteditable], [role=textbox]"))
+# A nonce binds the observer to this document. Never re-arm an existing reservation:
+# a missing observer after navigation or reload means we cannot account for human use.
+TAB_OBSERVE = """(() => {
+    const key = %s, arm = %s;
+    const usedNow = () => document.visibilityState !== "hidden" ||
+        document.hasFocus() || !navigator.userActivation || navigator.userActivation.hasBeenActive;
+    if (arm) {
+        let used = usedNow();
+        const flag = () => { used = true; };
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState !== "hidden") flag();
+        }, true);
+        for (const type of ["pointerdown", "keydown", "input", "wheel", "touchstart"]) {
+            document.addEventListener(type, e => { if (e.isTrusted) flag(); }, true);
+        }
+        for (const type of ["focus", "pagehide", "hashchange", "popstate"]) {
+            window.addEventListener(type, flag, true);
+        }
+        const address = location.href;
+        Object.defineProperty(window, key, { value: () => used || usedNow() || address !== location.href });
+    }
+    if (typeof window[key] !== "function") return "document changed or observation unavailable";
+    if (window[key]()) return "viewed, activated or navigated";
+    if (document.readyState !== "complete") return "document still loading";
+    if (document.designMode !== "off" ||
+        document.querySelector("iframe, frame, canvas, object, embed, [contenteditable], [role=textbox]"))
         return "editable or embedded content";
     if (Array.from(document.querySelectorAll("*")).some(e => e.shadowRoot || e.localName.includes("-")))
         return "custom elements or shadow content";
+    if (Array.from(document.querySelectorAll("audio, video")).some(e => !e.paused))
+        return "media is playing";
     for (const e of document.querySelectorAll("input, textarea, select")) {
+        if (e.validity.badInput) return "form has unsaved input";
         if (e instanceof HTMLSelectElement) {
             const options = Array.from(e.options);
             const defaults = options.filter(o => o.defaultSelected);
             if (e.multiple) {
-                if (options.some(o => o.selected !== o.defaultSelected)) return "dirty";
+                if (options.some(o => o.selected !== o.defaultSelected)) return "form has unsaved input";
             } else {
                 const initial = defaults.at(-1) || options.find(o => !o.disabled && !o.closest("optgroup[disabled]"));
-                if (e.selectedOptions[0] !== initial) return "dirty";
+                if (e.selectedOptions[0] !== initial) return "form has unsaved input";
             }
         } else if (e.type === "file" ? e.files.length
                    : e.type === "checkbox" || e.type === "radio" ? e.checked !== e.defaultChecked
                    : e.value !== e.defaultValue) {
-            return "dirty";
+            return "form has unsaved input";
         }
     }
     if (window.onbeforeunload || document.scripts.length ||
         performance.getEntriesByType("resource").some(entry => entry.initiatorType === "script"))
         return "page scripts may hold unsaved state";
-    window.close();
-    return "requested";
+    return "closed shadow roots or unload listeners cannot be verified";
 })()"""
 
+TAB_USED = ("viewed, activated or navigated", "document changed or observation unavailable")
+# The pinned toolkit's page observer never asserts this verdict. The guarded
+# close path also requires a toolkit version that implements respectBeforeUnload.
+TAB_SAFE = "safe to close"
+TAB_CONSERVATIVE = (
+    "document still loading", "editable or embedded content",
+    "custom elements or shadow content", "media is playing", "form has unsaved input",
+    "page scripts may hold unsaved state", "closed shadow roots or unload listeners cannot be verified",
+)
 
-def park_tab(rows, row, tab, idle, env):
-    target = row["target"]
-    org = tab_origin(target)
+
+def observe_tab(env, target, observer, arm=False):
+    try:
+        result = private_cdp_json(env, "evaluate_script", timeout=3, target=target,
+                                  expression=TAB_OBSERVE % (json.dumps(observer), json.dumps(arm)))
+    except RuntimeError:
+        result = None
+    return result if result in (TAB_SAFE, *TAB_USED, *TAB_CONSERVATIVE) else TAB_USED[1]
+
+
+def park_tab(row, tab, idle, env):
+    if row.get("used"):
+        return row["used"]
+    org = tab_origin(row["target"])
     if not org or org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
         return "tab origin changed or unavailable"
-    lease = tab_lease(target)
-    if lease and lease.get("label") != row["lane"] and not lease_stale(lease):
-        return "another lane holds a toolkit lease"
+    if tab.get("url") != row.get("documentAddress", row["url"]):
+        row["used"] = "tab navigated outside its reservation"
+        return row["used"]
+    observer = row.get("observer")
+    result = observe_tab(env, row["target"], observer) if observer else TAB_USED[1]
+    if result in TAB_USED:
+        row["used"] = result
+        return result
+    lease = tab_lease(row["target"])
     if lease:
         row["lastUsed"] = max(row["lastUsed"], lease["lastUsedAt"] / 1000)
-    url = tab.get("url")
-    if not restorable_url(url):
-        return "address cannot be restored"
-    if url != row["url"]:
-        row.update(url=url, lastUsed=tab_clock())
-    if tab_clock() - row["lastUsed"] < idle:
-        return "within idle timeout"
     if lease and not lease_stale(lease):
         return "toolkit lease is still live"
-    # The prior persisted address and provenance are available after an interrupted request.
-    save_tabs(rows)
-    result = cdp_json(env, "evaluate_script", timeout=3, target=target,
-                      expression=TAB_PARK % json.dumps(url))
-    if result == "visible":
-        row["lastUsed"] = tab_clock()
-        return "tab is in view"
-    if result == "dirty":
-        return "form has unsaved input"
-    if result in ("editable or embedded content", "custom elements or shadow content", "page scripts may hold unsaved state"):
+    if tab_clock() - row["lastUsed"] < idle:
+        return "within idle timeout"
+    if result != TAB_SAFE:
         return result
-    if result != "requested":
-        return "page safety check could not finish"
+    reply = private_cdp_json(env, "close_page", timeout=3, target=row["target"], respectBeforeUnload=True)
+    if not isinstance(reply, dict) or reply.get("success") is not True:
+        return "browser did not confirm guarded close"
     live = targets()
-    return None if live is not None and target not in live else "browser did not confirm close"
+    return None if live is not None and row["target"] not in live else "browser did not confirm target disappeared"
 
 
 def sweep_tabs(only=None, quiet=False):
     if not os.path.exists(RESERVATIONS):
         return []
     try:
-        with tab_lock():
+        with tab_lock("operations"):
             rows = tab_records()
             if not rows:
                 return []
@@ -1127,7 +1283,7 @@ def park_idle_tabs(rows, active):
         reason = None
         if row["instance"] == instance and target in live:
             try:
-                reason = park_tab(rows, row, live[target], idle, env)
+                reason = park_tab(row, live[target], idle, env)
             except (OSError, TypeError, ValueError, RuntimeError):
                 # The close result can be lost as the renderer exits. A later scan reconciles it.
                 reason = "browser or lease state could not be verified"
@@ -1142,7 +1298,7 @@ def park_idle_tabs(rows, active):
 
 
 def reserve_tab(rows, lane, entry, target):
-    close_env()
+    env = close_env()
     instance = browser_instance()
     tab = (targets() or {}).get(target)
     org = tab_origin(target)
@@ -1157,7 +1313,7 @@ def reserve_tab(rows, lane, entry, target):
                 raise ValueError("target is reserved by another lane")
             if org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
                 raise ValueError("the reserved target's origin could not be verified")
-            row.update(lastUsed=tab_clock(), reason="within idle timeout")
+            row.update(lastUsed=tab_clock(), reason=row.get("used") or "within idle timeout")
             save_tabs(rows)
             return key
     if org["label"] != lane and (not lease or lease_stale(lease)):
@@ -1166,7 +1322,18 @@ def reserve_tab(rows, lane, entry, target):
     rows[key] = dict(lane=lane, session=entry.get("session_id"), endpoint=cdp_url(), instance=instance,
                      target=target, url=tab["url"], label=org["label"], createdAt=org["createdAt"],
                      lastUsed=tab_clock(), state="open", reason="within idle timeout")
-    save_tabs(rows)
+    observer = "__fleet_observation_" + uuid.uuid4().hex
+    observed = observe_tab(env, target, observer, arm=True)
+    rows[key]["observer"] = observer
+    if observed in TAB_USED:
+        rows[key].update(used=observed, reason=observed)
+    with tab_lock():
+        claims = load_json(LEDGER, {})
+        if any(other != lane and any(claim.get("backend") == "chrome" and claim.get("target") == target
+                                     for claim in records)
+               for other, records in claims.items()):
+            raise ValueError("target is recorded as claimed by another lane")
+        save_tabs(rows)
     return key
 
 
@@ -1182,32 +1349,65 @@ def reopen_tab(rows, row):
         org = tab_origin(row["target"])
         if not org or org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
             raise RuntimeError("the open reservation's origin could not be verified")
-    else:
-        if row["state"] == "opening":
-            # A previous process could have opened the tab just before being interrupted.
-            # Keep the journal on an ambiguous result so a retry cannot create duplicates.
-            candidates = [t for t, tab in live.items() if tab.get("url") == row["url"]
-                          and t not in row["beforeOpen"]
-                          and (org := tab_origin(t)) and org["label"] == row["label"]
-                          and org["createdAt"] >= row["openingAt"]] if instance == row["instance"] else []
-            if len(candidates) != 1:
-                raise RuntimeError("previous reopen could not be confirmed; inspect the browser before release")
-            target = candidates[0]
-        else:
-            row.update(state="opening", instance=instance, target=None, openingAt=int(time.time() * 1000),
-                       beforeOpen=sorted(t for t in live if isinstance(t, str)))
+        row.update(lastUsed=tab_clock(), reason=row.get("used") or "within idle timeout")
+        save_tabs(rows)
+        return row["target"]
+
+    missing_known_target = row["state"] == "loading" and row["target"] not in live
+    if row["state"] not in ("opening", "loading") or row["instance"] != instance or missing_known_target:
+        row.update(state="opening", instance=instance, target=None,
+                   marker="about:blank#fleet-" + uuid.uuid4().hex, createSent=False)
+        save_tabs(rows)
+    if row["state"] == "opening":
+        marker = row["marker"]
+        candidates = [target for target, tab in live.items() if tab.get("url") == marker]
+        if len(candidates) > 1:
+            raise RuntimeError("previous reopen matched multiple browser targets")
+        if not candidates:
+            if row.get("createSent", True):
+                raise RuntimeError("previous reopen is unconfirmed in this browser; will not create a duplicate")
+            row["createSent"] = True
             save_tabs(rows)
-            opened = cdp_json(env, "new_page", timeout=15, label=row["label"], url=row["url"], focus=False)
+            try:
+                opened = private_cdp_json(env, "new_page", timeout=10, label=row["label"], url=marker, focus=False)
+            except ToolkitNotDispatched:
+                row["createSent"] = False
+                save_tabs(rows)
+                raise
             target = opened.get("targetId") if isinstance(opened, dict) else None
+        else:
+            target = candidates[0]
         org = tab_origin(target) if isinstance(target, str) else None
         if not org or org["label"] != row["label"]:
             raise RuntimeError("reopened tab provenance could not be confirmed")
-        row.update(state="open", instance=instance, target=target, createdAt=org["createdAt"])
-        row.pop("openingAt", None)
-        row.pop("beforeOpen", None)
-    row.update(lastUsed=tab_clock(), reason="within idle timeout")
+        row.update(state="loading", target=target, createdAt=org["createdAt"])
+        save_tabs(rows)
+
+    target = row["target"]
+    org = tab_origin(target)
+    if not org or org["label"] != row["label"] or org["createdAt"] != row["createdAt"]:
+        raise RuntimeError("reopened tab provenance could not be confirmed")
+    live = targets()
+    if live is None or target not in live:
+        raise RuntimeError("reopened tab is unavailable")
+    if live[target].get("url") == row["marker"]:
+        private_cdp_json(env, "navigate_page", timeout=9, target=target, url=row["url"],
+                         waitUntil="load", timeoutMs=6000)
+        live = targets()
+    current = (live or {}).get(target, {}).get("url")
+    if not restorable_url(current) or current == row["marker"]:
+        raise RuntimeError("reopened tab has not reached an address")
+    row.update(state="open", documentAddress=current, lastUsed=tab_clock(), reason="within idle timeout")
+    row.pop("marker", None)
+    row.pop("createSent", None)
+    row.pop("used", None)
+    observer = "__fleet_observation_" + uuid.uuid4().hex
+    observed = observe_tab(env, target, observer, arm=True)
+    row["observer"] = observer
+    if observed in TAB_USED:
+        row.update(used=observed, reason=observed)
     save_tabs(rows)
-    return row["target"]
+    return target
 
 
 def cmd_tabs(a):
@@ -1225,20 +1425,22 @@ def cmd_tabs(a):
     if not lane or not entry or entry.get("status") in GONE_STATUS:
         die("tab reservations require a roster lane in FLEET_NAME with live status")
     try:
-        with tab_lock():
+        if a[0] == "list":
+            owned = {key: row for key, row in tab_records().items() if row["lane"] == lane and owns_lane(row, entry)}
+            if a[1:] == ["--json"]:
+                say(json.dumps({key: {k: v for k, v in row.items() if k in ("lane", "target", "label", "state", "lastUsed", "reason")}
+                                for key, row in owned.items()}, sort_keys=True))
+            else:
+                for key, row in owned.items():
+                    say("%s %s %s %s%s" % (key, row["state"], row["label"], row["target"] or "-",
+                                           " (" + row["reason"] + ")" if row.get("reason") else ""))
+            return
+        with tab_lock("operations"):
             rows = tab_records()
             if a[0] == "reserve":
                 say(reserve_tab(rows, lane, entry, a[1]))
                 return
             owned = {key: row for key, row in rows.items() if row["lane"] == lane and owns_lane(row, entry)}
-            if a[0] == "list":
-                if a[1:] == ["--json"]:
-                    say(json.dumps(owned, sort_keys=True))
-                else:
-                    for key, row in owned.items():
-                        say("%s %s %s %s%s" % (key, row["state"], row["label"], row["target"] or "-",
-                                               " (" + row["reason"] + ")" if row.get("reason") else ""))
-                return
             if a[1] not in owned:
                 die("no tab reservation owned by this lane with that id")
             if a[0] == "reopen":

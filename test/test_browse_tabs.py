@@ -1,9 +1,12 @@
 """Fleet browser reservations through the CLI and tick, with a private CDP fixture."""
 
+import fcntl
 import http.server
 import json
 import os
+import runpy
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +20,7 @@ from test.no_host_tick import no_host_tick
 
 ROOT = Path(__file__).resolve().parents[1]
 OWNER, OTHER = "tabtest-owner", "tabtest-other"
-ADDRESS = "https://example.test/document"
+ADDRESS = "https://example.test/document?token=PRIVATE-FIXTURE"
 NOW = 1800000000
 
 TOOLKIT = r"""
@@ -27,32 +30,61 @@ root = Path(os.environ["TAB_TEST_FIXTURE"])
 origins = Path(os.environ["CDP_ARTIFACT_DIR"])
 fixture = root / "targets.json"
 rows = json.loads(fixture.read_text())
-verb, _, args = sys.argv[1:]
-args = json.loads(args)
-with (root / "calls.jsonl").open("a") as f:
-    print(json.dumps([verb, args]), file=f)
-if verb == "evaluate_script":
-    tab = next(t for t in rows if t["id"] == args["target"])
-    mode = tab.get("fixtureMode", "clean")
-    if mode == "clean":
-        fixture.write_text(json.dumps([t for t in rows if t is not tab]))
-        print(json.dumps("requested"))
-    elif mode == "blocked":
-        print(json.dumps("requested"))
-    else:
-        print(json.dumps(mode))
-elif verb == "new_page":
-    target = "REOPENED"
-    rows.append(dict(id=target, type="page", url=args["url"]))
-    fixture.write_text(json.dumps(rows))
-    origin = dict(backend="chrome", targetId=target, label=args["label"], openedBy="cli",
-                  kept=False, createdAt=int(time.time()*1000))
-    (origins / ("origin-chrome-" + target + ".json")).write_text(json.dumps(origin))
-    if (root / "lose-reopen-reply").exists():
-        sys.exit(4)
-    print(json.dumps(dict(targetId=target)))
-else:
+def tool(verb, args):
+    with (root / "calls.jsonl").open("a") as f:
+        print(json.dumps([verb, args]), file=f)
+    assert not any("PRIVATE-FIXTURE" in arg for arg in sys.argv)
+    if verb == "list_pages":
+        marker = root / "fail-connect"
+        if marker.exists():
+            marker.unlink()
+            raise ValueError("could not connect")
+        return dict(pages=rows, count=len(rows))
+    if verb == "evaluate_script":
+        tab = next(t for t in rows if t["id"] == args["target"])
+        return tab.get("fixtureMode", "closed shadow roots or unload listeners cannot be verified")
+    if verb == "new_page":
+        target = "REOPENED"
+        rows.append(dict(id=target, type="page", url=args["url"]))
+        fixture.write_text(json.dumps(rows))
+        origin = dict(backend="chrome", targetId=target, label=args["label"], openedBy="server",
+                      kept=False, createdAt=int(time.time()*1000))
+        (origins / ("origin-chrome-" + target + ".json")).write_text(json.dumps(origin))
+        if (root / "lose-reopen-reply").exists():
+            sys.exit(4)
+        return dict(targetId=target)
+    if verb == "close_page":
+        assert args["respectBeforeUnload"] is True
+        if args["target"] != "REFUSED":
+            fixture.write_text(json.dumps([t for t in rows if t["id"] != args["target"]]))
+        return dict(success=True)
+    if verb == "navigate_page":
+        target = next(t for t in rows if t["id"] == args["target"])
+        target["url"] = (root / "redirect").read_text() if (root / "redirect").exists() else args["url"]
+        fixture.write_text(json.dumps(rows))
+        if (root / "lose-navigation-reply").exists():
+            sys.exit(4)
+        return {}
     raise AssertionError(verb)
+
+if len(sys.argv) > 1:
+    assert sys.argv[1] == "release_page"
+    (root / "release-page").touch()
+    print("{}")
+    sys.exit(0)
+for raw in sys.stdin:
+    request = json.loads(raw)
+    if request["method"] == "initialize":
+        response = dict(protocolVersion="2024-11-05")
+    elif request["method"] == "tools/call":
+        try:
+            value = tool(request["params"]["name"], request["params"]["arguments"])
+            response = dict(content=[dict(type="text", text=json.dumps(value))])
+        except ValueError as exc:
+            response = dict(isError=True, content=[dict(type="text", text=str(exc))])
+    else:
+        continue
+    print(json.dumps(dict(jsonrpc="2.0", id=request["id"], result=response)), flush=True)
 """
 
 
@@ -119,7 +151,7 @@ class ReservationTest(unittest.TestCase):
     def write_roster(self):
         self.roster.write_text(json.dumps(self.rows))
 
-    def add_tab(self, target, mode="clean", *, label=OWNER, kept=False, human=False):
+    def add_tab(self, target, mode="closed shadow roots or unload listeners cannot be verified", *, label=OWNER, kept=False, human=False):
         rows = json.loads(self.pages.read_text())
         rows.append(dict(id=target, type="page", url=ADDRESS, fixtureMode=mode))
         self.pages.write_text(json.dumps(rows))
@@ -151,7 +183,15 @@ class ReservationTest(unittest.TestCase):
         path = self.root / "calls.jsonl"
         return [json.loads(s) for s in path.read_text().splitlines()] if path.exists() else []
 
-    def test_owner_parks_through_tick_and_reopens_same_url_and_label(self):
+    def tab(self, target, **update):
+        rows = json.loads(self.pages.read_text())
+        if update:
+            next(tab for tab in rows if tab["id"] == target).update(update)
+        else:
+            rows = [tab for tab in rows if tab["id"] != target]
+        self.pages.write_text(json.dumps(rows))
+
+    def test_owner_reconciles_disappearance_and_reopens_same_address_and_label(self):
         self.add_tab("AGENT", label="reference")
         lease = self.art / "lease-chrome-AGENT.json"
         lease.write_text(json.dumps(dict(label=OWNER, pid=os.getpid(), lastUsedAt=NOW * 1000, ttlMs=1000)))
@@ -164,40 +204,59 @@ class ReservationTest(unittest.TestCase):
         lease.unlink()
         self.fleet("tick", now=NOW + 59)
         self.assertEqual(self.targets(), {"AGENT"})
-        self.assertEqual(self.toolkit_calls(), [])
-        self.assertIn(f"parked tab reservation {key}", self.fleet("tick", now=NOW + 60))
-        self.assertEqual(self.targets(), set())
+        self.assertEqual(len(self.toolkit_calls()), 2)
+        self.fleet("tick", now=NOW + 60)
+        self.assertEqual(self.targets(), {"AGENT"})
+        self.assertIn("cannot be verified", self.command("list"))
+        self.assertNotIn("PRIVATE-FIXTURE", self.command("list", "--json"))
+        self.tab("AGENT")
+        self.assertIn(f"parked tab reservation {key}", self.fleet("tick", now=NOW + 61))
         self.assertEqual(self.list_tabs()[key]["state"], "parked")
         self.assertEqual(self.command("reopen", key), "REOPENED")
         self.assertEqual(self.command("reopen", key), "REOPENED")
         self.assertEqual(self.command("reserve", "REOPENED"), key)
         self.assertEqual(self.targets(), {"REOPENED"})
+        self.assertEqual(self.list_tabs()[key]["label"], "reference")
         opened = [args for verb, args in self.toolkit_calls() if verb == "new_page"]
-        self.assertEqual(opened, [{"url": ADDRESS, "label": "reference", "focus": False}])
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0]["url"].startswith("about:blank#fleet-"))
+        self.assertEqual(opened[0]["label"], "reference")
+        self.assertFalse(opened[0]["focus"])
+        navigation = [args for verb, args in self.toolkit_calls() if verb == "navigate_page"]
+        self.assertEqual([args["url"] for args in navigation], [ADDRESS])
 
-    def test_live_lease_and_navigation_extend_idle_time(self):
+    def test_positive_guard_requires_idle_and_verified_target_disappearance(self):
+        for target in ("SAFE", "REFUSED"):
+            self.add_tab(target, "safe to close")
+            self.command("reserve", target)
+        self.command("sweep", now=NOW + 59)
+        self.assertEqual(self.targets(), {"SAFE", "REFUSED"})
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.targets(), {"REFUSED"})
+        self.assertIn("browser did not confirm target disappeared", self.command("list"))
+        self.assertEqual({r["state"] for r in self.list_tabs().values()}, {"open", "parked"})
+
+    def test_activity_before_idle_and_navigation_stick_through_another_sweep(self):
         self.add_tab("A")
-        key = self.command("reserve", "A", FLEET_BROWSE_IDLE_SECS="5")
-        lease = self.art / "lease-chrome-A.json"
-        lease.write_text(json.dumps(dict(label=OWNER, pid=os.getpid(), lastUsedAt=(NOW + 70) * 1000, ttlMs=30000)))
-        self.command("sweep", now=NOW + 90, FLEET_BROWSE_IDLE_SECS="5")
-        self.assertEqual(self.toolkit_calls(), [])
-        lease.unlink()
-        new_url = ADDRESS + "?version=2"
-        rows = json.loads(self.pages.read_text())
-        rows[0]["url"] = new_url
-        self.pages.write_text(json.dumps(rows))
-        self.command("sweep", now=NOW + 95, FLEET_BROWSE_IDLE_SECS="5")
-        self.assertEqual(self.toolkit_calls(), [])
-        self.assertIn("A", self.targets())
-        self.command("sweep", now=NOW + 100, FLEET_BROWSE_IDLE_SECS="5")
-        self.assertEqual(self.targets(), set())
-        self.assertEqual(self.list_tabs()[key]["url"], new_url)
-        self.command("reopen", key)
-        self.assertEqual(self.toolkit_calls()[-1][1]["url"], new_url)
+        self.add_tab("B")
+        a = self.command("reserve", "A")
+        b = self.command("reserve", "B")
+        self.tab("A", fixtureMode="viewed, activated or navigated")
+        self.command("sweep", now=NOW + 59)
+        self.tab("A", fixtureMode="closed shadow roots or unload listeners cannot be verified")
+        self.tab("B", url=ADDRESS + "&navigated=yes")
+        self.command("sweep", now=NOW + 60)
+        self.assertEqual(self.targets(), {"A", "B"})
+        self.assertEqual(self.list_tabs()[a]["reason"], "viewed, activated or navigated")
+        self.assertEqual(self.list_tabs()[b]["reason"], "tab navigated outside its reservation")
+        self.tab("B")
+        self.command("sweep", now=NOW + 61)
+        self.command("reopen", b)
+        self.assertEqual([args["url"] for verb, args in self.toolkit_calls() if verb == "navigate_page"], [ADDRESS])
 
-    def test_dirty_visible_human_and_unconfirmed_close_stay_open(self):
-        for target, mode in (("DIRTY", "dirty"), ("VISIBLE", "visible"), ("BLOCKED", "blocked"), ("CLEAN", "clean")):
+    def test_dirty_visible_and_human_tabs_stay_open(self):
+        for target, mode in (("DIRTY", "form has unsaved input"), ("VISIBLE", "viewed, activated or navigated"),
+                             ("UNKNOWN", "closed shadow roots or unload listeners cannot be verified")):
             self.add_tab(target, mode)
             self.command("reserve", target)
         self.add_tab("PERSON", human=True)
@@ -205,16 +264,12 @@ class ReservationTest(unittest.TestCase):
         for target in ("PERSON", "KEPT"):
             self.assertIn("agent-created", self.command("reserve", target, ok=False))
         self.fleet("tick", now=NOW + 60)
-        self.assertEqual(self.targets(), {"DIRTY", "VISIBLE", "BLOCKED", "PERSON", "KEPT"})
-        self.assertEqual({r["target"] for r in self.list_tabs().values() if r["state"] == "open"},
-                         {"DIRTY", "VISIBLE", "BLOCKED"})
+        self.assertEqual(self.targets(), {"DIRTY", "VISIBLE", "UNKNOWN", "PERSON", "KEPT"})
         self.assertIn("form has unsaved input", self.command("list"))
-        self.assertIn("tab is in view", self.command("list"))
-        self.assertIn("browser did not confirm close", self.command("list"))
-        seen = {args["target"] for verb, args in self.toolkit_calls() if verb == "evaluate_script"}
-        self.assertEqual(seen, {"DIRTY", "VISIBLE", "BLOCKED", "CLEAN"})
+        self.assertIn("viewed, activated or navigated", self.command("list"))
+        self.assertIn("closed shadow roots or unload listeners cannot be verified", self.command("list"))
 
-    def test_restart_and_gone_lane_reconcile_without_closing_restored_tab(self):
+    def test_restart_reconciles_without_closing_restored_tab_and_gone_lane_releases(self):
         self.add_tab("RESTORED")
         key = self.command("reserve", "RESTORED")
         self.rows[OWNER]["status"] = "parked"
@@ -223,28 +278,140 @@ class ReservationTest(unittest.TestCase):
         self.instance = "browser-after-restart"
         self.fleet("tick", now=NOW + 61)
         self.assertEqual(self.targets(), {"RESTORED"})
-        self.assertEqual(self.toolkit_calls(), [])
         self.rows[OWNER]["status"] = "live"
         self.write_roster()
         self.assertEqual(self.list_tabs()[key]["state"], "parked")
         self.assertEqual(self.command("reopen", key), "REOPENED")
+        self.rows[OWNER]["session_id"] = None
+        self.write_roster()
+        (self.root / "panes").write_text("")
+        self.fleet("tick", now=NOW + 62)
+        self.rows[OWNER]["session_id"] = "session-" + OWNER
+        self.write_roster()
+        self.assertIn(key, self.list_tabs())
         del self.rows[OWNER]
         self.write_roster()
-        self.assertIn(f"released tab reservation {key}", self.fleet("tick", now=NOW + 62))
+        self.assertIn(f"released tab reservation {key}", self.fleet("tick", now=NOW + 63))
         self.rows[OWNER] = dict(status="live", pane="%0", session_id="different-session")
         self.write_roster()
         self.assertEqual(self.list_tabs(), {})
         self.assertEqual(self.targets(), {"RESTORED", "REOPENED"})
 
-    def test_reopen_recovers_after_the_tool_response_is_lost(self):
+    def test_reopen_retries_pre_dispatch_failure_and_recovers_lost_replies_and_redirect(self):
         self.add_tab("A")
         key = self.command("reserve", "A")
+        self.tab("A")
         self.command("sweep", now=NOW + 60)
+        (self.root / "fail-connect").touch()
+        self.assertIn("could not be confirmed", self.command("reopen", key, ok=False))
+        self.assertEqual(self.targets(), set())
         (self.root / "lose-reopen-reply").touch()
         self.command("reopen", key, ok=False)
         self.assertEqual(self.list_tabs()[key]["state"], "opening")
+        (self.root / "redirect").write_text("https://example.test/redirected")
+        (self.root / "lose-navigation-reply").touch()
+        self.assertNotIn("PRIVATE-FIXTURE", self.command("reopen", key, ok=False))
+        self.assertEqual(self.list_tabs()[key]["state"], "loading")
         self.assertEqual(self.command("reopen", key), "REOPENED")
         self.assertEqual([verb for verb, _ in self.toolkit_calls()].count("new_page"), 1)
+        self.assertEqual([verb for verb, _ in self.toolkit_calls()].count("navigate_page"), 1)
         self.command("release", key)
         self.assertEqual(self.list_tabs(), {})
         self.assertEqual(self.targets(), {"REOPENED"})
+
+    def test_corrupt_reservations_do_not_break_unrelated_claim_and_sweep(self):
+        self.fleet("browse", "claim", "OLD")
+        self.rows[OWNER]["status"] = "parked"
+        self.write_roster()
+        (self.state / "browse" / "tab-reservations.json").write_text("{")
+        self.fleet("browse", "claim", "UNRELATED", lane=OTHER)
+        self.assertIn("OLD", self.fleet("browse", "sweep", "--lane", OWNER))
+        self.assertIn("could not verify tab reservations", self.fleet("browse", "reap", ok=False))
+
+    def test_unrelated_claim_does_not_wait_for_browser_operation(self):
+        self.add_tab("A")
+        self.command("reserve", "A")
+        with (self.state / "browse" / "tab-reservations.json.operations.lock").open("a") as operation:
+            fcntl.flock(operation, fcntl.LOCK_EX)
+            self.fleet("browse", "claim", "UNRELATED", lane=OTHER)
+
+    def test_dead_lane_releases_reservation_lease_and_preserves_reap_safety(self):
+        self.add_tab("A")
+        self.command("reserve", "A")
+        token = "chrome:A:" + "a" * 24
+        (self.art / "lease-chrome-A.json").write_text(json.dumps(dict(
+            backend="chrome", targetId="A", label=OWNER, pid=os.getpid(), nonce="a" * 24,
+            lastUsedAt=NOW * 1000, ttlMs=300)))
+        self.fleet("browse", "claim", token)
+        self.fleet("browse", "sweep", "--lane", OWNER)
+        self.assertFalse((self.root / "release-page").exists())
+        self.rows[OWNER]["status"] = "done"
+        self.write_roster()
+        self.fleet("tick", now=NOW + 60)
+        self.assertTrue((self.root / "release-page").exists())
+        self.assertIn("no safe close proof", self.fleet("browse", "reap"))
+        self.assertIn("no safe close proof", self.fleet("browse", "reap"))
+        self.assertEqual(self.targets(), {"A"})
+
+
+class ObserverScriptTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("node"), "Node executes the page observer")
+    def test_actual_observer_on_dom_fixtures(self):
+        observer = runpy.run_path(str(ROOT / "lib" / "fleet_browse.py"))["TAB_OBSERVE"]
+        expressions = [observer % ('"__fleet_test"', mode) for mode in ("true", "false")]
+        js = r"""
+const assert = require('node:assert/strict');
+const { runInNewContext } = require('node:vm');
+const [arm, read] = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const unknown = 'closed shadow roots or unload listeners cannot be verified';
+function dom() {
+    const doc = Object.assign(new EventTarget(), {
+        visibilityState: 'hidden', hasFocus: () => false, readyState: 'complete',
+        designMode: 'off', scripts: [], embedded: null, elements: [], controls: [],
+        querySelector: () => doc.embedded,
+        querySelectorAll: selector => selector === '*' ? doc.elements
+            : selector === 'audio, video' ? doc.media || [] : doc.controls
+    });
+    return { document: doc, window: new EventTarget(), location: {href: 'about:blank'},
+             navigator: {userActivation: {hasBeenActive: false}},
+             performance: {getEntriesByType: () => []}, HTMLSelectElement: class {} };
+}
+const check = (fixture, expected) => assert.equal(runInNewContext(read, fixture), expected);
+const baseline = dom();
+assert.equal(runInNewContext(arm, baseline), unknown);
+check(baseline, unknown);
+baseline.document.visibilityState = 'visible';
+baseline.document.dispatchEvent(new Event('visibilitychange'));
+baseline.document.visibilityState = 'hidden';
+baseline.document.dispatchEvent(new Event('visibilitychange'));
+check(baseline, 'viewed, activated or navigated');
+
+for (const [mutate, expected] of [
+    [d => { d.navigator.userActivation.hasBeenActive = true }, 'viewed, activated or navigated'],
+    [d => { d.location.href = 'about:blank#changed' }, 'viewed, activated or navigated'],
+    [d => { d.window = new EventTarget() }, 'document changed or observation unavailable'],
+    [d => { d.document.controls = [{type:'number', value:'', defaultValue:'',
+                                    validity:{badInput:true}}] }, 'form has unsaved input'],
+    [d => { d.document.controls = [{type:'text', value:'draft', defaultValue:'',
+                                    validity:{badInput:false}}] }, 'form has unsaved input'],
+    [d => { d.document.elements = [{localName:'section', shadowRoot:null}] }, unknown],
+    [d => { d.document.elements = [{localName:'section', shadowRoot:{}}] }, 'custom elements or shadow content'],
+    [d => { d.document.embedded = {localName:'iframe'} }, 'editable or embedded content'],
+    [d => { d.document.designMode = 'on' }, 'editable or embedded content'],
+    [d => { d.document.media = [{paused:false}] }, 'media is playing'],
+    [d => { d.window.onbeforeunload = () => {} }, 'page scripts may hold unsaved state'],
+    [d => { d.window.addEventListener('beforeunload', () => {}) }, unknown],
+]) {
+    const fixture = dom();
+    runInNewContext(arm, fixture);
+    mutate(fixture);
+    check(fixture, expected);
+}
+"""
+        result = subprocess.run(["node", "-e", js], input=json.dumps(expressions),
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
