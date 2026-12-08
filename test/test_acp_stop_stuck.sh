@@ -150,6 +150,7 @@ cp "$A/u1.status.json" "$T/u1.status"; jq '.sessionId = null | .hostStart = null
 cp "$A/u1.config.json" "$T/u1.config"; jq 'del(.sessionId)' "$T/u1.config" > "$A/u1.config.json"
 out=$(lane park u1 --no-compact); rc=$?
 t "park, unconfirmed host: fails" [ "$rc" != 0 ]; t "park, unconfirmed host: no OK" lacks "$out" "OK parked"
+t "park, unconfirmed host: says how to go on" has "$out" "end it yourself, then retry"
 t "park, unconfirmed host: the row stays live" bash -c '[ "$(jq -r .u1.status "$1")" = live ]' _ "$FLEET_STATE/roster.json"
 out=$(lane stop u1); t "stop, unconfirmed host: no OK" lacks "$out" "OK stopped"
 t "unconfirmed: the host was not ended" runs "$HPID"; t "unconfirmed: the agent was not ended" runs "$APID"
@@ -190,6 +191,14 @@ late "stop, default waits" l1 stop l1; byself "stop, default waits" l1
 export FLEET_ACP_STOP_WAIT=2 FLEET_STOP_WAIT=1
 late "stop, waits 2 and 1" l2 stop l2; byself "stop, waits 2 and 1" l2
 late "park, waits 2 and 1" l3 park l3 --no-compact; byself "park, waits 2 and 1" l3
+
+# ---- (7b) waits that are empty or no number count as the default: the lane starts, and stop and park end it
+export FLEET_ACP_STOP_WAIT= FLEET_STOP_WAIT=5s
+if up w1 reads 10; then out=$(lane stop w1); t "stop, waits empty and 5s: OK" has "$out" "OK stopped w1"; ended "stop, bad waits"; fi
+export FLEET_ACP_STOP_WAIT=x FLEET_STOP_WAIT=nan
+if up w2 reads 10; then kill -STOP "$HPID"
+  out=$(lane park w2 --no-compact); t "park, waits x and nan, frozen host: OK" has "$out" "OK parked w2"; ended "park, bad waits"; fi
+unset FLEET_ACP_STOP_WAIT FLEET_STOP_WAIT
 
 # ---- (8) this test leaves nothing of its agents behind: an agent's pid is its group's id
 left() { local p; for p in $PIDS; do ps -axo pgid=,pid=,stat=,args= | awk -v g="$p" '$1 == g && $3 !~ /^Z/'; done; }
