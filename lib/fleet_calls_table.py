@@ -173,8 +173,12 @@ def display_rows(warnings, rows=None):
             warnings.add(warning)
         for option in mesh.option_list(row):
             clean_fields(option, warning, warnings, texts=("letter", "text", "downside"))
-        if row.get("ttl") is not None and stale.parse_duration(row["ttl"]) is None:
-            warnings.add("%s: malformed stored TTL, using the default TTL" % row["id"])
+        if row.get("ttl") is not None:
+            duration = stale.parse_duration(row["ttl"])
+            if duration is None:
+                warnings.add("%s: malformed stored TTL, using the default TTL" % row["id"])
+            elif stale.ttl_of(row)[2] == "asker (capped)":
+                warnings.add("%s: stored TTL capped at 366d" % row["id"])
         try:
             stale.due_at(row)
         except (ValueError, OverflowError):

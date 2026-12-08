@@ -536,8 +536,8 @@ def answer(letter, shown, target=None, targets=None):
                     for row, card in choices_for(shown, choice, cid)]
     for row, displayed, letter in selected:
         cid = row["id"]
+        mesh.check_send_answer(row)
         option = next(o for o in displayed["options"] if o["letter"] == letter)
-        mesh.check_send_answer(dict(row, question=displayed["question"]), option["text"], "pick")
         try:
             card = decisions.find_open(cid)
             verbatim, kind = decisions.resolve_answer(card, option=letter)

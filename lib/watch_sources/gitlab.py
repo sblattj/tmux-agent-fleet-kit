@@ -356,20 +356,22 @@ class GitLabSource(Source):
         if not prev_sha or not sha or sha == prev_sha:
             return sha, None
         if self.flavor == "gitlab":
-            at, actor, msg = norm_ts(c.get("committed_date")), c.get("author_name", ""), c.get("title") or c.get("message")
+            commit_at = norm_ts(c.get("committed_date"))
+            actor, msg = c.get("author_name", ""), c.get("title") or c.get("message")
             url = c.get("web_url", "")
         else:
             a = c.get("author") or {}
-            at, actor, msg = norm_ts(c.get("timestamp")), a.get("username") or a.get("name", ""), c.get("message")
+            commit_at, actor, msg = norm_ts(c.get("timestamp")), a.get("username") or a.get("name", ""), c.get("message")
             url = c.get("url", "")
         ref = "%s@%s" % (repo, branch)
-        at = at or _iso(self.clock())
+        at = _iso(self.clock())
         return sha, Event(
-            eid=make_eid(self.kind, self.instance, ref, at, "pushed:" + sha[:12]),
+            eid=make_eid(self.kind, self.instance, ref, prev_sha, "pushed:" + sha),
             source=self.cfg.get("name", ""), sourceKind=self.kind, at=at, type="branch.pushed", ref=ref,
             url=url, actor=actor, me=self._is_me(actor), title="%s %s" % (repo, branch),
             quote=cap_quote(_first_line(msg) or sha, self.quote_chars),
-            fields={"repo": repo, "branch": branch, "from": prev_sha, "to": sha, "flavor": self.flavor},
+            fields={"repo": repo, "branch": branch, "from": prev_sha, "to": sha, "flavor": self.flavor,
+                    "commitAt": commit_at},
         )
 
     # --- Source interface ----------------------------------------------------------------------------------------

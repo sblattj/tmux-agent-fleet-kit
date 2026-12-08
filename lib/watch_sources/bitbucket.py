@@ -465,9 +465,11 @@ class BitbucketSource(Source):
         href = (((tgt.get("links") or {}).get("html") or {}).get("href")) or "%s/%s/commits/%s" % (self.web, repo, tgt.get("hash"))
         return Event(
             eid=make_eid(KIND, self.instance, ref, tgt.get("hash") or "", "pushed"),
-            source=self.cfg.get("name") or KIND, sourceKind=KIND, at=iso_utc(tgt.get("date")), type="branch.pushed",
+            source=self.cfg.get("name") or KIND, sourceKind=KIND, at=self.now(), type="branch.pushed",
             ref=ref, url=href, actor=actor, me=self._is_me(user), title="%s %s" % (repo, branch),
-            quote=cap_quote((tgt.get("message") or "").strip()), fields={"repo": repo, "branch": branch, "to": tgt.get("hash") or ""},
+            quote=cap_quote((tgt.get("message") or "").strip()),
+            fields={"repo": repo, "branch": branch, "to": tgt.get("hash") or "",
+                    "commitAt": iso_utc(tgt.get("date"))},
             tags=[])
 
     # -- health ----------------------------------------------------------------------------------------------------------

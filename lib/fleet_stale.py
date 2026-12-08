@@ -137,9 +137,11 @@ def is_open(call):
     return isinstance(call, dict) and call.get("status", "open") == "open"
 
 
-def match(calls, events):
+def match(calls, events, now=None):
     """One hit per (call id, claim, ref): the latest event whose ref or url equals the claim ref and that happened at
-    or after the call opened. Calls that are not open, and events without an eid, are skipped."""
+    or after the call opened. An event without a usable source time happened when WATCH received it.
+    Calls that are not open, and events without an eid, are skipped."""
+    received = now or utcnow()
     hits = {}
     for call in calls:
         if not is_open(call) or not call.get("id"):
@@ -155,8 +157,10 @@ def match(calls, events):
             keys = event_keys(ev)
             if not keys:
                 continue
-            at = parse_iso(_get(ev, "at"))
-            if opened and at and at < opened:
+            source_at = _get(ev, "at")
+            event_time = parse_iso(source_at)
+            at = event_time or received
+            if opened and at < opened:
                 continue  # the call was asked after this change: its claims already saw it
             for k, ref in refs:
                 if ref not in keys:
@@ -164,10 +168,11 @@ def match(calls, events):
                 key = (call["id"], k, ref)
                 prev = hits.get(key)
                 previous_time = parse_iso(prev["at"]) if prev else None
-                if previous_time and (not at or previous_time > at):
+                if previous_time and previous_time > at:
                     continue
                 hits[key] = {"id": call["id"], "from": call.get("from"), "claim": k, "ref": ref, "eid": eid,
-                             "type": _get(ev, "type") or "changed", "at": _get(ev, "at"), "url": _get(ev, "url") or ""}
+                             "type": _get(ev, "type") or "changed", "at": source_at if event_time else iso(received),
+                             "url": _get(ev, "url") or ""}
     return sorted(hits.values(), key=lambda h: (_idnum(h["id"]), _idnum(h["claim"]), h["claim"], h["ref"]))
 
 

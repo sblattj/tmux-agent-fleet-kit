@@ -169,7 +169,8 @@ class TestGitLabPoll(unittest.TestCase):
         self.assertEqual(pushed.fields["from"], "1212121212121212121212121212121212121212")
         self.assertEqual(closed.actor, "alice_example")
         self.assertEqual(closed.at, "2026-11-20T10:25:00Z")
-        self.assertEqual(bp.at, "2026-11-20T10:22:00Z")  # -08:00 offset normalized to UTC
+        self.assertEqual(bp.at, fixture("gitlab_poll2.json")["clock"])
+        self.assertEqual(bp.fields["commitAt"], "2026-11-20T10:22:00Z")
         self.assertEqual(bp.quote, "Fix PROJ-1 flaky test")
         self.assertEqual(bp.fields["from"], "a" * 40)
         self.assertFalse({e.eid for e in events} & {e.eid for e in events2}, "no event repeats across polls")
@@ -249,6 +250,15 @@ class TestGiteaPoll(unittest.TestCase):
         self.assertEqual(summary(events2), [("pr.closed", "acme/widget#5")])  # 7 skipped, branch unchanged
         self.assertEqual(events2[0].at, "2026-11-20T10:20:00Z")
         self.assertEqual(cur2["repos"]["acme/widget"]["updatedAt"], "2026-11-20T10:20:00Z")
+
+    def test_branch_observation_clock_is_independent_of_commit_date(self):
+        s = make(flavor="gitea")
+        s.clock = lambda: epoch("2026-11-20T11:00:00Z")
+        s._get = lambda path: ({"commit": {"id": "b" * 40, "timestamp": "2026-11-19T10:00:00Z"}}, {})
+        sha, event = s._branch("acme/widget", "main", "a" * 40)
+        self.assertEqual(sha, "b" * 40)
+        self.assertEqual(event.at, "2026-11-20T11:00:00Z")
+        self.assertEqual(event.fields["commitAt"], "2026-11-19T10:00:00Z")
 
     def test_control_merged_flag_not_state(self):
         """Control: Gitea has no state 'merged'; with merged=false the same closed PR maps to pr.closed."""
