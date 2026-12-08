@@ -54,6 +54,19 @@ def version(root):
     return tuple(map(int, match.groups()))
 
 
+def pending_line(root):
+    """A fleet on a prerelease finishes on that one. A plain update would move it to a later release."""
+    try:
+        number = ".".join(map(str, version(root)))
+        tags = subprocess.run(["git", "-C", str(root), "tag", "--no-column", "--points-at", "HEAD", "--list", f"v{number}*"],
+                              capture_output=True, text=True, timeout=10, check=False,
+                              stdin=subprocess.DEVNULL).stdout.split() if (root / ".git").exists() else []
+    except (Refusal, OSError, ValueError, subprocess.SubprocessError):  # a check never fails
+        return PENDING
+    found = [int(tag.rpartition(".")[2]) for tag in tags if re.fullmatch(rf"v{re.escape(number)}-rc\.\d+", tag)]
+    return PENDING + (f" --to v{number}-rc.{max(found)}" if found and f"v{number}" not in tags else "")
+
+
 def data_root(override, xdg, default):
     path = os.environ.get(override)
     return (Path(path) if path else Path(os.environ.get(xdg) or Path.home() / default) / "fleet").resolve()
@@ -630,7 +643,7 @@ class Journal:
         self.known_schema(self.backup_path, backup)
         if backup.get("roots") != roots.binding():
             raise Refusal(f"{self.backup_path} belongs to another state or config directory; "
-                          "run fleet update with the FLEET_STATE and FLEET_CONFIG_DIR it names")
+                          "run the update again with the FLEET_STATE and FLEET_CONFIG_DIR it names")
         self.entries, self.rows = self.part(self.backup_path, backup, "entries", list), \
             self.part(self.backup_path, backup, "units", list)
         self.digest = hashlib.sha256(base64.b64decode(image["data"], validate=True)).hexdigest()
@@ -791,7 +804,7 @@ def operate(roots, args):
         pending = journal.phase != "complete" or bool(journal.missing())
     if args.check:
         if pending:
-            say(PENDING)
+            say(pending_line(args.install_root))
         return
     if args.rollback:
         if journal.phase is None:
@@ -946,7 +959,7 @@ def main(argv=None):
     except (Refusal, OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError, subprocess.SubprocessError) as exc:
         say(f"fleet migration: {exc}", sys.stderr)
         if args.check:  # a check reports, it doesn't refuse
-            say(PENDING)
+            say(pending_line(args.install_root))
             return 0
         if not args.rollback and not isinstance(exc, Busy):
             with suppress(Refusal, OSError, subprocess.SubprocessError):

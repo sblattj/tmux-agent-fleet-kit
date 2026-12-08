@@ -43,6 +43,7 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.fresh()
         patches = [mock.patch.object(core, "UNIT_MODULES", self.modules),
+                   mock.patch.object(core, "pending_line", lambda root: core.PENDING),  # this checkout may have a tag
                    mock.patch.object(core, "validate_environment", lambda ctx: None),
                    mock.patch.object(core, "way_back", lambda *args, **kw: [])]
         for patch in patches:
@@ -311,6 +312,31 @@ class Journal(Case):
                 code = core.main(["--from", "legacy", "--to", "v1.0.0", "--install-root", str(ROOT), "--check"])
         self.assertEqual((code, out.getvalue()), (0, core.PENDING + "\n"))
         self.assertIn(str(self.state / "roster.json"), err.getvalue())
+
+
+class Pending(unittest.TestCase):
+    def test_a_prerelease_names_its_own_tag(self):
+        with tempfile.TemporaryDirectory(prefix="fleet-pending-") as scratch:
+            root = Path(scratch)
+            (root / "VERSION").write_text("1.0.0\n")
+            env = {"PATH": os.environ["PATH"], "HOME": scratch, "GIT_CONFIG_NOSYSTEM": "1"}
+
+            def git(*args):
+                subprocess.run(["git", "-C", scratch, "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                               env=env, check=True, capture_output=True, timeout=30)
+
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(core.pending_line(root), core.PENDING)  # a copied tree
+                git("init", "-q")
+                git("commit", "-q", "--allow-empty", "-m", "one")
+                self.assertEqual(core.pending_line(root), core.PENDING)
+                for tag in ("v1.0.0-rc.9", "v1.0.0-rc.10", "v1.0.0-rc.x"):
+                    git("tag", tag)
+                self.assertEqual(core.pending_line(root), core.PENDING + " --to v1.0.0-rc.10")
+                git("tag", "v1.0.0")  # the same commit became the release
+                self.assertEqual(core.pending_line(root), core.PENDING)
+                (root / "VERSION").unlink()
+                self.assertEqual(core.pending_line(root), core.PENDING)
 
 
 class List(Case):

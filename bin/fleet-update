@@ -255,7 +255,7 @@ run_migration() {
       wait "$MIGRATION_PID" || status=$?
       trap - HUP INT TERM
       if [ "$status" != 0 ]; then
-        echo "fleet update: migration failed ($from -> $to); fix the error and rerun fleet update" >&2
+        echo "fleet update: migration failed ($from -> $to); fix the error and rerun fleet update${target:+ --to $target}" >&2
         exit 1
       fi
       ;;
@@ -265,7 +265,7 @@ run_migration() {
 stop_migration() {
   kill -TERM "$MIGRATION_PID" 2>/dev/null || true
   wait "$MIGRATION_PID" 2>/dev/null || true
-  printf 'fleet update: migration interrupted (exit %s); rerun fleet update\n' "$1" >&2
+  printf 'fleet update: migration interrupted (exit %s); rerun fleet update%s\n' "$1" "${target:+ --to $target}" >&2
   exit "$1"
 }
 
@@ -290,14 +290,15 @@ recover_migration() {
 }
 
 update_current() {
-  local check=$1 dry=$2 cur=$3 latest=$4
+  local check=$1 dry=$2 cur=$3 latest=$4 line="already at $3"
+  [ -n "$target" ] || line="$line (latest release $latest)"  # with --to, the latest release was not looked up
   if [ "$check" = 1 ]; then
-    echo "already at $cur (latest release $latest)"
+    echo "$line"
     run_migration "$ROOT" "$cur" "$cur" --check
   else
     recover_migration "$cur" "$dry"
     refresh_plugin "$dry"  # a stale marketplace is fixed even when the kit is current (#284)
-    echo "already at $cur (latest release $latest)"
+    echo "$line"
   fi
 }
 
@@ -330,7 +331,7 @@ check_tag() {
   local actual
   actual=$(git_value git "$@" rev-parse --verify "refs/tags/$tag") \
     || staging_error "can't resolve fetched tag $tag"
-  [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update"
+  [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update${target:+ --to $target}"
 }
 
 refuse_diverged() {

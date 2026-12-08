@@ -113,6 +113,8 @@ cat > "$src/lib/fleet_update_migration.py" <<'PY'
 import argparse
 import os
 from pathlib import Path
+import signal
+import time
 
 parser = argparse.ArgumentParser()
 for flag in ("--from", "--to", "--install-root"):
@@ -125,6 +127,12 @@ if args.to != "v1.0.0":
 if args.dry_run:
     print(f"migration fixture preview to {args.to}")
 log = Path(os.environ["FLEET_STATE"]) / "migrations"
+if not (args.check or args.dry_run):
+    if log.with_name("fail").exists():
+        raise SystemExit(3)
+    if log.with_name("interrupt").exists():
+        os.kill(os.getppid(), signal.SIGTERM)
+        time.sleep(30)
 if not (args.check or args.dry_run or log.exists()):
     with log.open("a") as handle:
         print(args.to, file=handle)
@@ -241,9 +249,19 @@ done
 
 install_at retry-target v1.0.0-rc.1
 assert "same-tag retry starts with migration pending" test ! -e "$tmp/state-$label/migrations"
+touch "$tmp/state-$label/fail"
+update 1 --to v1.0.0-rc.1
+assert "failed migration names the same target" has "$out" "rerun fleet update --to v1.0.0-rc.1"
+mv "$tmp/state-$label/fail" "$tmp/state-$label/interrupt"
+update 143 --to v1.0.0-rc.1
+assert "interrupted migration names the same target" has "$out" "rerun fleet update --to v1.0.0-rc.1"
+rm "$tmp/state-$label/interrupt"
+update 0 --to v1.0.0-rc.1 --check
+assert "check with a target names no latest release" lacks "$out" "latest release"
 refresh_required
 update 0 --to v1.0.0-rc.1
 assert "same-tag retry reports the installed RC" has "$out" "already at v1.0.0-rc.1"
+assert "same-tag retry names no latest release" lacks "$out" "latest release"
 assert "same-tag retry stays on rc.1 even with stable available" head_at "$rc1"
 assert_migrated_once
 assert_refreshed
