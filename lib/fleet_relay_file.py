@@ -367,10 +367,12 @@ def _sendable(meta):
     return None
 
 
-def pending():
+def pending(blocked):
     """True when a transfer has something to push right now (so the agent should not long-poll). A transfer whose
     window is full waits for the receiver's progress, which a long poll brings, so it does not count."""
     for x in _sending():
+        if x in blocked:
+            continue
         m = _scan_meta(x)
         if m and m.get("state") == "sending" and (not m["manifest_sent"] or _sendable(m) is not None):
             return True
@@ -427,17 +429,19 @@ def _finish_sender(meta, status, detail):
     return True
 
 
-def push(cfg, client, key):
+def push(cfg, client, key, blocked):
     """Push what the spooled transfers still owe: manifest first, then pending chunks, PUSH_PER_ROUND at most.
 
     Returns the number of envelopes pushed. A 4xx from the relay fails that transfer (RELAY-FILE-ACK failed); any
-    other error is raised, so the round stops and the next one retries (nothing is marked pushed)."""
+    other transport error is raised. A local storage error postpones only that transfer for this round."""
     core = _core()
     budget, pushed = PUSH_PER_ROUND, 0
     live_enabled = None
     for x in _sending():
         if budget <= 0:
             break
+        if x in blocked:
+            continue
         with core._Lock("files-out"):
             meta = _scan_meta(x)
             if not meta or meta.get("state") != "sending":
@@ -488,6 +492,7 @@ def push(cfg, client, key):
                     continue
                 raise
             except OSError as exc:
+                blocked.add(x)
                 mesh.log("relay: file transfer %s will retry local storage (%s)" % (x, type(exc).__name__))
             except core.RelayError as e:
                 _finish_sender(meta, "failed", "could not push: %s" % e)

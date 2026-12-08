@@ -911,8 +911,7 @@ def pump_once(cfg, client, wait=0):
     files = _files()
     files.advertise_live_intake(cfg)
     cfg = dict(cfg, _live_enabled=None)
-    if files.pending():  # chunks still to push: don't sit in a long poll while they wait
-        wait = 0
+    blocked_files = set()
     off_path = relay_dir("outbox.offset")
     offset = _read_int(off_path, 0)
     for end, item in read_items(offset):
@@ -931,7 +930,9 @@ def pump_once(cfg, client, wait=0):
             _refuse_unsent(cfg, item, "refused before sending: %s" % e)
             stats["refused"] += 1
         mesh._atomic_write(off_path, "%d\n" % end)  # saved only after the relay took it (or it was refused)
-    stats["pushed"] += files.push(cfg, client, key)
+    stats["pushed"] += files.push(cfg, client, key, blocked_files)
+    if files.pending(blocked_files):  # only transfers that can make progress should bypass long polling
+        wait = 0
     cur_path = relay_dir("recv.cursor")
     try:
         with open(cur_path) as f:
@@ -974,7 +975,7 @@ def pump_once(cfg, client, wait=0):
             _refuse_unsent(cfg, item, "refused before sending: %s" % e)
             stats["refused"] += 1
         mesh._atomic_write(off_path, "%d\n" % end)
-    stats["pushed"] += files.push(cfg, client, key)
+    stats["pushed"] += files.push(cfg, client, key, blocked_files)
     return stats
 
 

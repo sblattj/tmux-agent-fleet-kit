@@ -34,7 +34,7 @@ sys.path.insert(0, HERE)
 
 import fleet_relay as relay  # noqa: E402
 import fleet_relay_file as rfile  # noqa: E402
-from relay_fake import BODY_LIMIT  # noqa: E402
+from relay_fake import BODY_LIMIT, FakeClient  # noqa: E402
 from test_relay import Fleet, RelayBase, mesh  # noqa: E402
 
 MIB = 1024 * 1024
@@ -362,14 +362,18 @@ class TestOrdinaryStorageRecovery(FileBase):
                     return open_file(path, *args, **kwargs)
 
                 def write_progress(path, value):
-                    if location == "meta.json" and Path(path) == target and not hits:
+                    if location == "meta.json" and Path(path) == target:
                         hits.append(path)
                         raise OSError(errno.EIO, "metadata temporarily unwritable")
                     return write(path, value)
 
-                with patch.object(builtins, "open", open_payload), patch.object(rfile, "_write_json", write_progress):
-                    self.round(self.a, self.c, self.b)
-                self.assertTrue(hits)
+                client = FakeClient(self.relay, self.a.token)
+                with patch.object(builtins, "open", open_payload), patch.object(rfile, "_write_json", write_progress), \
+                        patch.object(client, "recv", wraps=client.recv) as recv, self.at(self.a):
+                    relay.pump_once(relay.load_config(), client, wait=25)
+                    recv.assert_called_once_with("", 25)
+                self.round(self.c, self.b)
+                self.assertEqual(hits, [str(target)])
                 self.assertIn(self.state(xfer)["state"], ("sending", "sent"))
                 self.settle_and_check(xfer, expected)
 
