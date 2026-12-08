@@ -111,6 +111,16 @@ eq "diverged: the printed steps work (exit 0)" "$rc" 0
 eq "diverged: four steps" "$(printf '%s\n' "$steps" | wc -l | tr -d ' ')" 4
 eq "diverged: the local commit is on top of v0.9.0" "$(g "$div" rev-parse HEAD^)|$(cat "$div/mine.txt")" "$(g "$div" rev-parse 'v0.9.0^{commit}')|mine"
 
+# ---- the installed version is newer than the latest release and not part of it: a release candidate without its tag
+rcdiv=$tmp/rcdiv; git clone -q "$tmp/origin.git" "$rcdiv"; g "$rcdiv" reset -q --hard v0.8.1
+printf '1.0.0\n' > "$rcdiv/VERSION"; g "$rcdiv" commit -q -am rc; dsha=$(g "$rcdiv" rev-parse HEAD)
+for mode in "" --dry-run; do
+  out=$("$rcdiv/bin/fleet" update $mode 2>&1); rc=$?
+  eq "newer than the release ${mode:-update}: exit 1, HEAD unchanged" "$rc|$(g "$rcdiv" rev-parse HEAD)" "1|$dsha"
+  t "newer than the release ${mode:-update}: says so" has "$out" "the installed v1.0.0 is newer"
+  eq "newer than the release ${mode:-update}: no steps that go back" "$(printf '%s\n' "$out" | grep -c 'reset --keep')" 0
+done
+
 mkdir -p "$HOME/.config/fleet"; printf "STALE\n" > "$HOME/.config/fleet/AGENTS.fleet.md"   # an installed rules layer, out of date
 # ---- newer: fast-forward to v0.9.0, tafk linked, foreign link left alone
 out=$("$F" update 2>&1); rc=$?
