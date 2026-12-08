@@ -629,6 +629,32 @@ class Living(unittest.TestCase):
                         self.assertEqual(self.tree(), before)
             shutil.rmtree(str(kept))
 
+    def test_a_merged_away_id_follows_the_state_of_the_draft_that_holds_its_text(self):
+        for state in ("open", "unclear", "sent", "dropped"):
+            with self.subTest(state):
+                mid, guest = state + "-m", state + "-m-2"
+                self.merged(mid)
+                if state == "unclear":
+                    self.answer_with("no answer")
+                    self.send(mid, rc=None)
+                    self.answer_with('{"sent":true,"mid":"first-mid"}')
+                elif state == "sent":
+                    self.send(mid)
+                elif state == "dropped":
+                    self.fleet("drop", mid)
+                word = {"open": "verified", "unclear": "delivery-unclear"}.get(state, state)
+                self.assertEqual(self.row(mid)["state"], word)
+                before, rc = self.tree(), 0 if state == "open" else 1
+                for verb in (lambda: self.fleet("recheck", guest, rc=rc),
+                             lambda: self.add(guest, "two", "--clear-attachments", thread=mid, chat="Other", rc=rc),
+                             lambda: self.add(guest, "two, changed", thread=mid, chat=mid, rc=rc)):
+                    out = verb()
+                    if rc:
+                        self.assertIn(word, out)
+                        self.assertEqual(self.tree(), before)
+                if not rc:  # control
+                    self.assertEqual(len(self.parts(mid)["parts"]), 2)
+
     def test_repair_leaves_settled_drafts_alone(self):
         self.ready("sent", thread="a", chat="a")
         self.approve("sent")
