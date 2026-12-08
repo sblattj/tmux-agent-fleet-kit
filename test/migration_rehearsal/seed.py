@@ -87,7 +87,7 @@ def feed_script(fleet):
 def feed(fleet):
     """A command source with its cursor in the middle. The script leaves a mark if anything runs it."""
     s = feed_script(fleet)
-    s.write_text("#!/bin/sh\necho \"cursor=$FLEET_WATCH_CURSOR\" >> '%s'\n" % (fleet.log / "feed.txt"))
+    s.write_text("#!/bin/sh\necho \"cursor=$FLEET_WATCH_CURSOR by $(ps -o command= -p $PPID)\" >> '%s'\n" % (fleet.log / "feed.txt"))
     s.chmod(0o755)
     (fleet.state / "watch.json").write_text(json.dumps(
         {"sources": [{"name": "builds", "kind": "command", "argv": [str(s)]}]}, indent=2))

@@ -34,5 +34,14 @@ fi
 printf '> '
 while IFS= read -r line; do
   jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg line "$line" '{cli:$cli,name:$name,line:$line}' >> "$log/typed.jsonl"
+  case $line in  # what a test may type: a turn of N seconds, and no reaction to C-c
+    "turn "*)
+      printf 'working (esc to interrupt)\n'
+      echo "start ${FLEET_NAME:-}" >> "$log/turns.txt"
+      sleep "${line#turn }"
+      echo "end ${FLEET_NAME:-}" >> "$log/turns.txt"
+      printf '\033[H\033[2J' ;;
+    stubborn) trap '' INT ;;
+  esac
   printf '> '
 done

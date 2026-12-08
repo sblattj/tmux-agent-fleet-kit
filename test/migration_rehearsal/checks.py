@@ -69,6 +69,27 @@ def schedule(fleet, want=True):
     return [] if up == want else ["it %s" % ("runs" if up else "doesn't run")]
 
 
+def feed(fleet):
+    """Only `fleet learn sync`, a job of the 1.0 schedule, may read the feed, and with its own position, not WATCH's."""
+    p = fleet.log / "feed.txt"
+    runs = p.read_text().splitlines() if p.exists() else []
+    return ["run with " + r[:300] for r in runs if not ("fleet_learn.py sync" in r and r.startswith("cursor= by"))]
+
+
+def restart_lines(old, fleet):
+    """What the way back adds to the old desks' inboxes: {desk: [key]}, and the problems. Only the restart's own line may."""
+    keys, bad = {}, []
+    for d in RETIRED:
+        name = "state/inbox/%s.jsonl" % d
+        was, now = old[name][1], (fleet.tmp / name).read_bytes()
+        rows = [json.loads(ln) for ln in now[len(was):].splitlines()]
+        keys[d] = ["inbox/%s.jsonl#%s" % (d, r["id"]) for r in rows]
+        if not now.startswith(was):
+            bad.append("%s's old lines changed" % d)
+        bad += ["%s has a line from %s" % (d, r.get("from")) for r in rows if r.get("from") != "desk-restart"]
+    return keys, bad
+
+
 def lanes(before, panes, fleet, names):
     """Worker lanes go on in the same pane with the same process."""
     now, after = fleet.roster(), fleet.panes()

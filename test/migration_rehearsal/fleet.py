@@ -3,6 +3,7 @@
 Nothing here reads the calling lane's environment: every process starts from Fleet.env, and Fleet.run refuses to start
 when a path in it leaves the scratch dir. The release server is a bare repo in the scratch dir.
 """
+import errno
 import hashlib
 import json
 import os
@@ -79,7 +80,7 @@ class Fleet:
         for d in (self.home, self.state, self.config, self.bin, self.log, self.work, self.tmp / "t", self.tmp / "x"):
             d.mkdir()
         self.socket = "fr-" + uuid.uuid4().hex[:10]
-        self.python = python or sys.executable
+        self.python, self.disk = python or sys.executable, False
         self._tools()
         x = self.tmp / "x"
         self.env = {
@@ -112,6 +113,56 @@ class Fleet:
         for c in OUTSIDE:
             shutil.copy(HERE / "stubs/outside", self.bin / c)
 
+    def turn_after_idle(self, desk, seconds):
+        """DESK starts a turn right after the update read it as idle for the second time."""
+        q, count, turns = shlex.quote, self.log / ("idle-%s.txt" % desk), self.log / "turns.txt"
+        (self.bin / "python3").write_text("""#!/bin/sh
+case "$*" in
+  *" restart-idle "*" %s")
+    %s "$@"
+    code=$?
+    [ $code = 0 ] && echo idle >> %s
+    if [ $code = 0 ] && [ "$(wc -l < %s)" -eq 2 ]; then
+      %s -L %s send-keys -t "$3" 'turn %d' Enter
+      n=0
+      until grep -q 'start %s' %s 2>/dev/null || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
+    fi
+    exit $code ;;
+esac
+exec %s "$@"
+""" % (desk, q(self.python), q(str(count)), q(str(count)), q(str(self.bin / "tmux")), self.socket, seconds, desk,
+            q(str(turns)), q(self.python)))
+
+    def turns(self):
+        p = self.log / "turns.txt"
+        return p.read_text().splitlines() if p.exists() else []
+
+    def closing(self, desk):
+        """Command lines of this fleet's running commands that close DESK."""
+        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, errors="replace").stdout
+        return [c for c in ps.splitlines() if str(self.tmp) in c and " park %s " % desk in c]
+
+    def small_disk(self, mb):
+        """Put the state on a disk image of its own, so that a test can fill it up. macOS only."""
+        image = self.tmp / "disk.dmg"
+        for argv in (["hdiutil", "create", "-quiet", "-size", "%dm" % mb, "-fs", "HFS+", "-volname", self.socket, str(image)],
+                     ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(self.state), str(image)]):
+            subprocess.run(argv, check=True, timeout=120, stdin=subprocess.DEVNULL)
+        self.disk = True
+
+    def fill(self):
+        """Write until nothing more fits. Returns the file to delete."""
+        p = self.state / "filler"
+        with open(p, "wb", buffering=0) as out:
+            for size in (2**20, 4096, 1):
+                try:
+                    while True:
+                        out.write(b"x" * size)
+                except OSError as e:
+                    if e.errno != errno.ENOSPC:
+                        raise
+        return p
+
     def inside(self):
         for k in ("HOME", "TMPDIR", "TMUX_TMPDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
                   "XDG_CACHE_HOME", "FLEET_STATE", "FLEET_CONFIG_DIR", "FLEET_PREFIX", "FLEET_DIR"):
@@ -139,7 +190,7 @@ class Fleet:
 
     def updating(self):
         """Command lines of this fleet's running updates and migration workers."""
-        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True).stdout
+        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, errors="replace").stdout
         return [c for c in ps.splitlines() if str(self.tmp) in c and ("fleet-update" in c or "fleet_update_migration" in c)]
 
     def kill_updates(self, p):
@@ -247,12 +298,14 @@ class Fleet:
                 kill_own_tmux(self.socket)
         finally:
             self._reap()
+            if self.disk:
+                subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(self.state)], timeout=120, check=True)
             if not os.environ.get("FLEET_REHEARSAL_KEEP"):
                 shutil.rmtree(str(self.tmp), ignore_errors=True)
 
     def _reap(self, only=("",)):
         """End processes that still name this scratch dir (its random name makes that exact)."""
-        ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout
+        ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, errors="replace").stdout
         for ln in ps.splitlines():
             pid, _, cmd = ln.strip().partition(" ")
             if str(self.tmp) in cmd and any(o in cmd for o in only) and int(pid) != os.getpid():

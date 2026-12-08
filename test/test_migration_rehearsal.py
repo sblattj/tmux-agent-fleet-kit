@@ -46,10 +46,12 @@ class Rehearsal(unittest.TestCase):
     def verdict(self):
         self.assertFalse(self.bad, "\n" + "\n".join(self.bad))
 
-    def claude_fleet(self, label, tag, python=None, held=seed.held):
+    def claude_fleet(self, label, tag, python=None, held=seed.held, disk=0):
         """Desks on Claude Code, workers on three CLIs, one of them parked, the human's own files, pending work."""
         f = Fleet(label, tag, python=python)
         self.addCleanup(f.close)
+        if disk:
+            f.small_disk(disk)
         f.build_origin()
         f.checkout()
         own = {"home/.claude/settings.json": json.dumps({"theme": "dark", "enabledPlugins": {"mine@local": True}}, indent=4),
@@ -86,7 +88,7 @@ class Rehearsal(unittest.TestCase):
         self.check(when + ": the human's files are the same", checks.same(self.user, f, checks.USER_FILES))
         self.check(when + ": the old desks' files are the same", checks.same(self.old, f, checks.OLD_FILES))
         self.check(when + ": nothing was sent, no PR touched", checks.outside(f))
-        self.check(when + ": the feed script didn't run", ["it ran"] if (f.log / "feed.txt").exists() else [])
+        self.check(when + ": nothing but learn sync read the feed", checks.feed(f))
 
     def refused(self, f, why, *words, env=None):
         """The update says no, names the words and changes nothing. It has to fetch the new release before it can look,
@@ -238,6 +240,30 @@ class Rehearsal(unittest.TestCase):
         self.after(f, roster, panes, "after both refusals")
         self.verdict()
 
+    @unittest.skipUnless(sys.platform == "darwin", "needs a disk image that a user can mount")
+    def test_a_disk_fills_up(self):
+        """The state's disk is full from the first journal on. With room again, the next update finishes the job."""
+        f = self.claude_fleet("A", "v0.73.1", disk=400)
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes, journal = f.roster(), f.panes(), f.state / "migration-1.0/journal.json"
+        p, end = f.start("update"), time.monotonic() + 300
+        while time.monotonic() < end and p.poll() is None and not journal.exists():
+            time.sleep(0.01)
+        filler = f.fill()
+        code, phase = p.wait(600), seed.read_json(journal, {}).get("phase")
+        said = (f.log / "started.txt").read_text()
+        print("disk full: exit %d, journal: %s\n%s" % (code, phase, said[-1500:]), flush=True)
+        self.check("disk full: the update stops half way", [] if code and phase == "applying" else [
+            "exit %d, journal: %s, so this test proves nothing" % (code, phase)])
+        self.check("disk full: no traceback", ["there is one"] if "Traceback" in said else [])
+        filler.unlink()
+        self.unchanged(f, "disk full")
+        f.fleet("update", timeout=600)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
+        self.after(f, roster, panes, "with room again")
+        self.verdict()
+
     def test_a_two_updates_at_once_in_the_c_locale(self):
         f = self.claude_fleet("A", "v0.73.1")
         self.to_bridge(f)
@@ -308,6 +334,90 @@ class Rehearsal(unittest.TestCase):
         self.after(f, roster, panes, "message during the update")
         self.verdict()
 
+    def test_a_turn_starts_late(self):
+        """WATCH starts a turn after the update saw it idle. The turn gets to its end, whatever the update does then."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        f.turn_after_idle("WATCH", 8)
+        r = f.fleet("update", code=None, timeout=600)
+        print("late turn: exit %d, %s\n%s" % (r.returncode, f.turns(), (r.stdout + r.stderr)[-600:]), flush=True)
+        self.check("late turn: it started", [] if "start WATCH" in f.turns() else ["it didn't, so this test proves nothing"])
+        end = time.monotonic() + 20
+        while time.monotonic() < end and "end WATCH" not in f.turns():
+            time.sleep(0.2)
+        self.check("late turn: it got to its end", [] if "end WATCH" in f.turns() else ["the update killed it"])
+        if r.returncode:
+            self.check("late turn: WATCH stays open", checks.desks(f, ("WATCH",)))
+            self.check("late turn: WATCH isn't recorded as retired",
+                       ["it is"] if "WATCH" in seed.read_json(f.state / "desks-off.json", {}) else [])
+            f.fleet("update", timeout=600)
+        self.after(f, roster, panes, "late turn")
+        self.verdict()
+
+    def killed_while_closing(self):
+        """The update dies while the command that closes WATCH waits for a CLI that ignores C-c. That command goes on."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        f.tmux("send-keys", "-t", roster["WATCH"]["pane"], "stubborn", "Enter")
+        p, end = f.start("update"), time.monotonic() + 300
+        while time.monotonic() < end and p.poll() is None and not f.closing("WATCH"):
+            time.sleep(0.05)
+        time.sleep(3)
+        f.kill_updates(p)
+        self.check("killed while closing: the close of WATCH goes on", [] if f.closing("WATCH") and "WATCH" in f.live() else [
+            "it doesn't, so this test proves nothing"])
+        return f, roster, panes
+
+    def test_a_killed_while_closing_then_undone(self):
+        f, roster, _ = self.killed_while_closing()
+        for n in range(3):
+            r = f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "0.74.0", "--to", "1.0.0",
+                      "--install-root", f.kit, "--rollback", code=None, timeout=600)
+            print("rollback %d: exit %d\n%s" % (n + 1, r.returncode, (r.stdout + r.stderr)[-600:]), flush=True)
+            if r.returncode == 0:
+                break
+        self.check("undone at once: the rollback says it is done", ["exit %d" % r.returncode] if r.returncode else [])
+        end = time.monotonic() + 90
+        while time.monotonic() < end and f.closing("WATCH"):
+            time.sleep(0.5)
+        time.sleep(1)
+        self.check("undone at once: no close is left over", f.closing("WATCH"))
+        self.check("undone at once: the old desks are back", checks.desks(f, seed.KEPT + seed.RETIRED))
+        self.check("undone at once: every desk has its session", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
+        self.check("undone at once: no desk is recorded as retired", checks.retired(f, False))
+        self.verdict()
+
+    def test_a_killed_while_closing_then_updated(self):
+        f, roster, panes = self.killed_while_closing()
+        r = f.fleet("update", code=None, timeout=600)
+        self.check("updated at once: it goes through", [
+            "exit %d: %s" % (r.returncode, (r.stdout + r.stderr)[-600:])] if r.returncode else [])
+        if r.returncode:
+            f.fleet("update", timeout=600)
+        self.after(f, roster, panes, "updated at once")
+        self.verdict()
+
+    def test_a_refused_for_a_desk_that_cannot_come_back(self):
+        """Without its session id or its transcript a closed desk can't be opened again, so the update may not close it."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        path, whole, away = f.state / "roster.json", (f.state / "roster.json").read_bytes(), f.tmp / "transcript"
+        found = list((f.home / ".claude/projects").glob("*/%s.jsonl" % f.roster()["WATCH"]["session_id"]))
+        self.assertEqual(len(found), 1, "WATCH's transcript")
+        less = json.loads(whole)
+        del less["WATCH"]["session_id"]
+        path.write_text(json.dumps(less))
+        self.refused(f, "WATCH has no session id", "WATCH")
+        path.write_bytes(whole)
+        found[0].rename(away)
+        self.refused(f, "WATCH has no transcript", "WATCH")
+        self.verdict()
+
     def test_a_undo_and_forward_again(self):
         f = self.claude_fleet("A", "v0.73.1")
         self.to_bridge(f)
@@ -323,8 +433,14 @@ class Rehearsal(unittest.TestCase):
         self.check("undone: no desk is recorded as retired", checks.retired(f, False))
         self.check("undone: the schedule is stopped", checks.schedule(f, False))
         self.check("undone: lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
+        keys, bad = checks.restart_lines(self.old, f)
+        self.check("undone: the old desks' inboxes only got the restart's line", bad)
+        self.old = {**checks.files(f, checks.OLD_FILES), **{k: v for k, v in self.old.items() if not k.endswith(".jsonl") or "/inbox/" not in k}}
         self.unchanged(f, "undone")
         self.check("undone: desks answer a message", checks.answers(f, seed.KEPT))
+        for d, new in keys.items():  # a real desk reads its line; the stub doesn't, so it counts as open work
+            for key in new:
+                seed.add(self.items, d, "message", key, "ROUTE")
         seed.save(f, self.items)
         f.fleet("update", timeout=600)
         self.check("forward again: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
@@ -461,7 +577,12 @@ class Rehearsal(unittest.TestCase):
         self.refused_for_cli(self.other_cli("C", "v0.73.0", "agy", submodule=True), "agy")
 
     def test_d_opencode_desks_are_refused(self):
-        self.refused_for_cli(self.other_cli("D", "v0.73.1", "opencode"), "opencode")
+        f = self.other_cli("D", "v0.73.1", "opencode")  # no roles.toml
+        for n in ("one", "two", "three"):  # refused_for_cli compares them with everything else
+            p = f.tmp / "x/config/opencode/plugins" / (n + ".js")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("export const Mine = async () => ({})\n")
+        self.refused_for_cli(f, "opencode")
 
     def test_f_codex_desks_are_refused(self):
         self.refused_for_cli(self.other_cli("F", "v0.73.1", "codex"), "codex")
