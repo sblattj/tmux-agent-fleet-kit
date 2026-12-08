@@ -13,7 +13,6 @@ from contextlib import contextmanager
 
 import fleet_calls_table as table
 import fleet_decisions as decisions
-import fleet_decisions_doctor as doctor
 import fleet_mesh as mesh
 import fleet_stale as stale
 
@@ -25,7 +24,8 @@ CLASSIC = "Classic DECIDE view is enabled."
 
 def blocking_calls(rows, warnings):
     """Open call IDs that a worker goal marks as blocking unfinished work."""
-    roster = mesh.load_roster()
+    roster = table.read_display_object(decisions.state_path("roster.json"), warnings,
+                                       "Could not read the roster. Work blockage is unavailable.")
     askers = {mesh.live_name(row.get("from"), roster) for row in rows if row.get("from")}
     calls = set()
     for asker in askers:
@@ -110,46 +110,86 @@ def clip(text, width, keep_end=False):
     return take(text, width - 1).rstrip() + "…"
 
 
+def option_parts(option):
+    lead = "  %s: " % plain(option["letter"])
+    text = plain(table._option_text(dict(option, rec=False)))
+    text = text if columns(text) else "(blank)"
+    rec = " (rec)" if option["rec"] else ""
+    downside = plain(option["tradeoff"])
+    return lead, text, rec, " (downside: %s)" % downside if downside else ""
+
+
 def card_lines(card, row, width):
     heading = [plain(card["id"]), "rev " + plain(row.get("rev") or 1)]
     if card.get("sourceTag"):
         heading.append(plain(card["sourceTag"]))
-    groups = [[clip("  ".join(heading), width)], wrap(card["question"], width, "  ", "  ")]
+    groups = [[clip("  ".join(heading), width)], wrap(plain(card["question"]) or "(question unavailable)", width, "  ", "  ")]
     for option in card["options"]:
-        lead = "  %s: " % plain(option["letter"])
-        text = plain(table._option_text(option))
-        rec = " (rec)" if option["rec"] and not text.endswith("(rec)") else ""
-        downside = " (downside: %s)" % plain(option["tradeoff"]) if option["tradeoff"] else ""
+        lead, text, rec, downside = option_parts(option)
         groups.append(wrap(text + rec + downside, width, lead, " " * columns(lead)))
     if not card["options"]:
         groups.append(wrap("Answer in your own words.", width, "  ", "  "))
-    return [group for group in groups if group]
+    return groups
+
+
+def differing_text(text, matches, width):
+    """Keep the first differing span, with some context when the width allows."""
+    prefix = len(os.path.commonprefix(matches))
+    suffix = len(os.path.commonprefix([value[prefix:][::-1] for value in matches]))
+    end = len(text) - suffix
+    if prefix == end:
+        return clip(text, width, keep_end=True)
+    start = max(0, prefix - max(0, width // 4))
+    fragment = ("…" if start else "") + text[start:]
+    return clip(fragment, width)
+
+
+def compact_options(options, width):
+    parts = [option_parts(option) for option in options]
+    capacities = [width - columns(lead + rec) for lead, _, rec, _ in parts]
+    texts = [text for _, text, _, _ in parts]
+    shown = [clip(text, capacity, keep_end=True) for text, capacity in zip(texts, capacities)]
+    collisions = {}
+    compare_width = min(capacities)
+    for index, text in enumerate(texts):
+        collisions.setdefault(clip(text, compare_width, keep_end=True), []).append(index)
+    for indexes in collisions.values():
+        if len(indexes) > 1:
+            matches = [texts[index] for index in indexes]
+            for index in indexes:
+                shown[index] = differing_text(texts[index], matches, capacities[index])
+    if len(set(shown)) != len(shown):
+        return None
+    lines = []
+    for index, (lead, text, rec, downside) in enumerate(parts):
+        body = shown[index]
+        if body == text and downside:
+            available = capacities[index] - columns(body)
+            if available >= len(" (downside: …"):
+                body += clip(downside, available)
+        lines.append(lead + body + rec)
+    return lines
 
 
 def render(card, row, width, budget):
     groups = card_lines(card, row, width)
-    if sum(map(len, groups)) <= budget:
+    visible_texts = [option_parts(option)[1] for option in card["options"]]
+    if sum(map(len, groups)) <= budget and len(set(visible_texts)) == len(visible_texts):
         return [line for group in groups for line in group]
-    # Start with one line per question/option, then spend spare rows on their full text.
-    if len(groups) > budget:
-        return [group[0] for group in groups[:max(0, budget - 1)]] + [
-            clip("  Type %s for full options." % plain(card["id"]), width)]
-    spare = budget - len(groups)
-    lines = []
-    for group in groups:
-        extra = min(spare, len(group) - 1)
-        if extra == len(group) - 1:
-            lines.extend(group)
-        else:
-            lines.extend(group[:extra])
-            # Preserve the ending when it can be what distinguishes two choices.
-            line = group[extra] + " " + " ".join(part.strip() for part in group[extra + 1:])
-            clipped = clip(line, width, keep_end=True)
-            if "(rec)" in line and "(rec)" not in clipped:
-                clipped = clip(line, width - len(" (rec)"), keep_end=True) + " (rec)"
-            lines.append(clipped)
-        spare -= extra
-    return lines
+    question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
+    lines = groups[0] + [question]
+    options = compact_options(card["options"], width) if card["options"] else groups[2]
+    if options is not None and len(lines) + len(options) <= budget:
+        return lines + options
+    rec = next((option for option in card["options"] if option["rec"]), None)
+    notice = "  ll for full options"
+    if rec:
+        notice = "  %s (rec), ll for full options" % plain(rec["letter"])
+        if budget >= 4:
+            lead, body, marker, _ = option_parts(rec)
+            lines.append(lead + clip(body, width - columns(lead + marker), keep_end=True) + marker)
+            notice = "  ll for full options"
+    return lines[:max(1, budget - 1)] + [clip(notice, width)]
 
 
 def overflow(cards, shown, now):
@@ -178,19 +218,17 @@ def overflow(cards, shown, now):
 
 def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), height=18, now=None):
     shown = {cid for cid in slots if cid}
-    footer = []
-    if hidden:
-        footer += wrap("Already closed on the desk: " + ", ".join(sorted(hidden)) + ". Run fleet decisions doctor.",
-                       width)
-    if legacy_open:
-        footer += wrap("Older desk-only calls are pending. Run fleet decisions desk open.", width)
+    count = overflow(cards, shown, now or stale.utcnow())
+    footer = wrap(count, width)
     for cid in slots:
         if cid and cards[cid].get("conflict"):
-            warning = "Warning: " + plain(cards[cid]["conflict"])
-            footer.append(clip(warning, width))
-    count = overflow(cards, shown, now or stale.utcnow())
-    if count:
-        footer += wrap(count, width)
+            footer.append(clip("Warning: " + plain(cards[cid]["conflict"]), width))
+    if hidden:
+        names = sorted(hidden)[:3]
+        more = " and %d more" % (len(hidden) - len(names)) if len(hidden) > len(names) else ""
+        footer += wrap("Already closed on the desk: " + ", ".join(names) + more + ". Run fleet decisions doctor.", width)
+    if legacy_open:
+        footer += wrap("Older desk-only calls are pending. Run fleet decisions desk open.", width)
     footer += [line for warning in sorted(warnings) for line in wrap(warning, width)]
     footer_limit = max(2, height // 3)
     if len(footer) > footer_limit:
@@ -211,14 +249,8 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
         lines += render(cards[cid], rows[cid], width, allowance)
         budget -= allowance
     if any("…" in line for line in lines):
-        footer.insert(0, clip("Type the call number or use ll for the full text.", width))
+        footer.insert(0, clip("Type ll for the full text.", width))
     return "\n".join(lines + footer)
-
-
-def desk_findings(store, warnings):
-    goal, key = table.read_goal(decisions.goal_path(), warnings)
-    findings = doctor.scan(store, goal, key)
-    return findings, {item.get("id"): item for item in goal.get(key, [])}
 
 
 def add_conflicts(cards, rows, desk_items):
@@ -251,17 +283,32 @@ def quiet_setting(warnings, strict=False):
 
 
 @contextmanager
-def queue_lock():
+def queue_lock(warnings=None):
     path = decisions.state_path(STATE_FILE)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path + ".lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        lock = open(path + ".lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except OSError:
+            lock.close()
+            raise
+    except OSError:
+        if warnings is None:
+            raise
+        warnings.add("Could not lock queue slots. Showing saved order without writing slots.")
+        yield None
+        return
+    with lock:
         yield path
 
 
 def mode(value):
     decisions.human_only("change the DECIDE view")
     with queue_lock() as path:
+        config_path = decisions.state_path("decisions-ui.json")
+        if os.path.islink(config_path) or os.path.islink(path):
+            raise ValueError("Cannot change the DECIDE view through a symbolic link.")
         config = quiet_setting(set(), strict=True)
         quiet = config.get("quietQueue") is not False
         changed = not quiet if value is None else value == "quiet"
@@ -271,7 +318,7 @@ def mode(value):
             state = state if isinstance(state, dict) else {}
             state["epoch"] = uuid.uuid4().hex
             mesh._atomic_write(path, json.dumps(state) + "\n")
-            mesh._atomic_write(decisions.state_path("decisions-ui.json"), json.dumps(config, indent=2) + "\n")
+            mesh._atomic_write(config_path, json.dumps(config, indent=2) + "\n")
     return main([])
 
 
@@ -286,32 +333,37 @@ def main(args):
     width = max(12, options.width or table.term_width())
     height = max(6, min(18, shutil.get_terminal_size((width, 18)).lines))
     warnings = set()
-    with queue_lock() as path:
+    with queue_lock(warnings) as writable_path:
+        path = decisions.state_path(STATE_FILE)
         if quiet_setting(warnings).get("quietQueue") is False:
             print(CLASSIC)
             return 0
-        state = mesh._read_json(path)
-        saved = state.get("slots") if isinstance(state, dict) else None
-        if os.path.exists(path) and (not isinstance(saved, list) or
-                                    any(cid is not None and not isinstance(cid, str) for cid in saved)):
-            warnings.add("Invalid saved queue slots. Rebuilt from open calls.")
+        bad_slots = "Invalid saved queue slots. Rebuilt from open calls."
+        state = table.read_display_object(path, warnings, bad_slots)
+        saved = state.get("slots", [])
+        if not isinstance(saved, list) or any(cid is not None and not isinstance(cid, str) for cid in saved):
+            warnings.add(bad_slots)
         saved = saved if isinstance(saved, list) else []
         store = table.display_rows(warnings)
-        findings, desk_items = desk_findings(store, warnings)
+        findings, desk_items = table.desk_findings(store, warnings)
         hidden = {item["id"] for item in findings["ghost"]}
         legacy_open = any(item["status"] == "open" for item in findings["unrowed"])
         rows = {row["id"]: row for row in table.open_rows(store) if row["id"] not in hidden}
         now = stale.utcnow()
         cards = {cid: table.call_entry(row, now) for cid, row in rows.items()}
         add_conflicts(cards, rows, desk_items)
-        snoozed = decisions.ui_state().get("snoozed")
+        ui_state = table.read_display_object(decisions.state_path("decisions-ui-state.json"), warnings,
+                                             "Could not read DECIDE UI state. Snoozes are unavailable.")
+        snoozed = ui_state.get("snoozed")
         snoozed = snoozed if isinstance(snoozed, dict) else {}
         eligible = {cid: card for cid, card in cards.items()
                     if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
         slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings))
-        if slots != saved and (any(slots) or saved):
-            state = state if isinstance(state, dict) else {}
+        if writable_path and slots != saved and (any(slots) or saved):
             state["slots"] = slots
-            mesh._atomic_write(path, json.dumps(state) + "\n")
+            try:
+                mesh._atomic_write(writable_path, json.dumps(state) + "\n")
+            except OSError:
+                warnings.add("Could not save queue slots.")
     print(render_view(slots, cards, rows, legacy_open, warnings, width, hidden, height, now))
     return 0

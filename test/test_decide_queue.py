@@ -128,7 +128,7 @@ class TestDecideQueue(Base):
                 Path(self.goal).write_text('{"openCalls": ["not an item"]}')
                 out = self.queue()
                 self.assertEqual(self.ids(out), ["Q10", "Q20"])
-                self.assertEqual(out.count("Skipped malformed goal file"), 2)
+                self.assertIn("Skipped malformed goal file", out)
                 compact = out.replace("\n", "")
                 self.assertIn(str(worker), compact)
                 self.assertIn(str(self.goal), compact)
@@ -136,7 +136,7 @@ class TestDecideQueue(Base):
     def test_long_cards_fit_and_keep_every_option_and_rec(self):
         for cid in ("Q10", "Q20"):
             self.opened(cid, question="A long question " * 17, options=[
-                {"letter": letter, "text": "Choose this " * 7, "downside": "Long downside " * 12,
+                {"letter": letter, "text": "Choose this " * 7 + "route " + letter, "downside": "Long downside " * 12,
                  "rec": letter == "c"} for letter in "abc"])
         self.store_rows()
         out = self.queue()
@@ -202,7 +202,7 @@ class TestDecideQueue(Base):
         out = self.queue()
         self.assertEqual(self.ids(out), [])
         self.assertIn("Already closed on the desk: Q10", out)
-        self.assertIn("Skipped malformed goal file item 2", out)
+        self.assertIn("Ignored malformed fields in goal file item 2", out)
         result = self.fleet("desk", "check", "Q10", "a")
         self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
         self.assertIn("already closed on the desk", result.stderr)
@@ -258,10 +258,11 @@ class TestDecideQueue(Base):
         self.write_roster()
         out = self.queue()
         self.assertEqual(self.ids(out), ["Q10", "Q11"])
-        self.assertIn("Skipped malformed decision row Q12", out)
+        self.assertIn("Ignored malformed fields in decision row Q12", out)
         self.assertIn("More notices", out)
         full = json.loads(self.fleet("ll", "--json").stdout)
-        self.assertEqual([call["id"] for call in full["calls"]], ["Q10", "Q11"])
+        self.assertEqual([call["id"] for call in full["calls"]],
+                         ["Q10", "Q11", "Q15", "Q16", "Q17", "Q18", "Q12", "Q13"])
         self.assertEqual(len(full["warnings"]), 10)
         self.assertIn("Skipped malformed decision row line 12", full["warnings"])
 
@@ -284,7 +285,8 @@ class TestDecideQueue(Base):
 
     def test_seven_options_and_two_long_conflicts_fit_pane(self):
         for cid in ("Q10", "Q20"):
-            self.opened(cid, options=[str(n) for n in range(7)])
+            self.opened(cid, question="Pick an option " * 40, options=[
+                {"text": "Choice %s " % n + "with shared details " * 14, "rec": n == 6} for n in range(7)])
         self.store_rows()
         goal = {"openCalls": [{"id": cid, "status": "open", "question": "My other question " * 40}
                               for cid in ("Q10", "Q20")]}
@@ -293,11 +295,14 @@ class TestDecideQueue(Base):
         self.assertLessEqual(len(out.splitlines()), 18)
         self.assertEqual(out.count("Warning:"), 2)
         self.assertIn("full options", out)
+        self.assertEqual(out.count("g: Choice 6"), 2)
+        self.assertEqual(out.count("(rec)"), 2)
+        self.assertNotIn("Type Q", out)
         self.assertTrue(all(len(line) <= 80 for line in out.splitlines()))
 
-    def test_urgent_overflow_names_call_without_moving_slots(self):
-        self.opened("Q10", ttl="1h")
-        self.opened("Q20", ttl="2h")
+    def test_urgent_overflow_within_thirty_minutes_even_if_shown_calls_are_sooner(self):
+        self.opened("Q10", ttl="12m")
+        self.opened("Q20", ttl="13m")
         self.store_rows()
         self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
         self.opened("Q30", ttl="15m")
@@ -320,6 +325,181 @@ class TestDecideQueue(Base):
         self.assertEqual(json.loads(path.read_text()), {"notify": False, "quietQueue": False})
         self.assertEqual(self.ids(self.fleet("queue", "mode").stdout), ["Q10"])
         self.assertEqual(json.loads(path.read_text()), {"notify": False, "quietQueue": True})
+
+    def test_urgent_overflow_sooner_than_shown_even_if_over_thirty_minutes(self):
+        self.opened("Q10", ttl="2h")
+        self.opened("Q20", ttl="3h")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        self.opened("Q30", ttl="1h")
+        self.store_rows()
+        self.assertIn("Due Q30 in", self.queue())
+
+    def test_closed_identity_survives_display_damage(self):
+        self.opened("Q10")
+        self.opened("Q11")
+        self.opened("Q12")
+        self.opened("Q11", status="answered", question=[], options=5)
+        self.store_rows()
+        Path(self.goal).write_text(json.dumps({"openCalls": [
+            {"id": "Q10", "status": "answered", "from": [], "aliases": "invalid"},
+        ]}))
+        self.assertEqual(self.ids(self.queue()), ["Q12"])
+        self.assertEqual(self.ids(self.fleet("ll").stdout), ["Q12"])
+        for cid in ("Q10", "Q11"):
+            result = self.fleet("desk", "check", cid, "a")
+            self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+
+    def test_closed_desk_alias_does_not_claim_an_open_store_id(self):
+        self.opened("Q10")
+        self.store_rows()
+        Path(self.goal).write_text(json.dumps({"openCalls": [
+            {"id": "Q99", "status": "answered", "aliases": ["Q10"]},
+        ]}))
+        self.assertEqual(self.ids(self.queue()), ["Q10"])
+        self.assertEqual(self.fleet("desk", "check", "Q10", "a").returncode, 0)
+
+    def test_mid_option_differences_survive_clipping(self):
+        prefix = "Update the shared release checklist and routing records for "
+        suffix = " and notify the release captain and post the result for everyone"
+        downside = "Takes longer to complete " * 30
+        self.opened("Q10", options=[
+            {"text": prefix + target + suffix, "downside": downside, "rec": i == 0}
+            for i, target in enumerate(("production-east", "production-west", "canary-one", "canary-two"))])
+        self.opened("Q20", question="Second question " * 30)
+        self.store_rows()
+        out = self.queue()
+        for target in ("production-east", "production-west", "canary-one", "canary-two"):
+            self.assertIn(target, out)
+
+    def test_identical_options_point_to_ll_with_the_recommendation(self):
+        self.opened("Q10", options=[{"text": "Same choice"}, {"text": "Same choice", "rec": True}])
+        self.store_rows()
+        out = self.queue()
+        self.assertIn("b: Same choice (rec)", out)
+        self.assertIn("ll for full options", out)
+        self.assertNotIn("a: Same choice", out)
+
+    def test_invisible_option_has_visible_placeholder(self):
+        self.opened("Q10", options=["\u200b\u2060\u0301", "visible"])
+        self.store_rows()
+        self.assertIn("a: (blank)", self.queue())
+
+    def test_shortened_question_keeps_its_ending(self):
+        for cid in ("Q10", "Q20"):
+            self.opened(cid, question="Please choose " + "from the background " * 48 + "final question " + cid)
+        self.store_rows()
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10", "Q20"])
+        self.assertIn("final question Q10", out)
+        self.assertIn("final question Q20", out)
+
+    def test_ll_and_queue_recover_unpaired_surrogate(self):
+        self.opened("Q10")
+        self.store_rows()
+        result = self.mcp("decision_open", question="half an emoji \ud800 kept", options=["one", "two"])
+        self.assertIn("opened Q11", result["content"][0]["text"])
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q11"])
+        full = self.run_ok([FLEET, "decisions", "ll"]).stdout
+        self.assertEqual(self.ids(full), ["Q10", "Q11"])
+        self.assertIn("half an emoji", full)
+        self.assertIn("decision row Q11", full)
+
+    def test_ll_and_queue_recover_invalid_refresh_timestamp(self):
+        self.opened("Q10", refreshedAt="yesterday")
+        self.opened("Q11")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q11"])
+        full = self.run_ok([FLEET, "decisions", "ll"]).stdout
+        self.assertEqual(self.ids(full), ["Q10", "Q11"])
+        self.assertIn("not refreshed", full.split("Q11", 1)[0])
+        self.assertIn("decision row Q10", full)
+
+    def test_ll_and_queue_recover_invalid_utf8_on_one_line(self):
+        self.opened("Q10")
+        self.store_rows()
+        with self.store.open("ab") as store:
+            store.write(b'{"id":"Q12","status":"open","question":"bad byte \xff here"}\n{\xff}\n')
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q12"])
+        full = self.run_ok([FLEET, "decisions", "ll"]).stdout
+        self.assertEqual(self.ids(full), ["Q12", "Q10"])
+        self.assertIn("Invalid UTF-8 in decision row Q12", full)
+        self.assertIn("decision row line 3", full)
+
+    def test_many_closed_calls_keep_overflow_and_conflict_visible(self):
+        self.opened("Q10", ttl="1h")
+        self.opened("Q20", ttl="2h")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        self.opened("Q30", ttl="15m")
+        hidden = []
+        for number in range(100, 175):
+            cid = "Q" + str(number)
+            self.opened(cid)
+            hidden.append({"id": cid, "status": "answered"})
+        self.store_rows()
+        Path(self.goal).write_text(json.dumps({"openCalls": [
+            {"id": "Q10", "status": "open", "question": "Different question"},
+            *hidden,
+        ]}))
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10", "Q20"])
+        self.assertIn("1 more open. Due Q30", out)
+        self.assertIn("Warning:", out)
+        self.assertIn("and 72 more", out)
+        self.assertNotIn("Q174", out)
+        self.assertLess(out.index("Due Q30"), out.index("Warning:"))
+
+    def test_first_mode_switch_without_slots_file_is_clean(self):
+        self.assertFalse(self.slots.exists())
+        self.assertEqual(self.fleet("queue", "mode", "classic").returncode, 0)
+        result = self.fleet("queue", "mode", "quiet")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "No open calls.")
+
+    def test_mode_does_not_replace_config_symlink(self):
+        path = Path(self.state, "decisions-ui.json")
+        target = Path(self.state, "elsewhere.json")
+        target.write_text("{}")
+        path.symlink_to(target)
+        result = self.fleet("queue", "mode", "classic")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symbolic link", result.stderr)
+        self.assertTrue(path.is_symlink())
+        self.assertEqual(target.read_text(), "{}")
+        self.assertFalse(self.slots.exists())
+
+    def test_worker_role_cannot_change_mode(self):
+        result = self.fleet("queue", "mode", "classic", env={"FLEET_ROLE": "worker"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only the human", result.stderr)
+        self.assertFalse(Path(self.state, "decisions-ui.json").exists())
+
+    def test_unreadable_support_files_warn_and_keep_calls_visible(self):
+        self.opened("Q10")
+        self.store_rows()
+        paths = {
+            "roster.json": "Could not read the roster",
+            "decisions-ui-state.json": "Could not read DECIDE UI state",
+            "decisions-queue.json.lock": "Could not lock queue slots",
+        }
+        for name, warning in paths.items():
+            with self.subTest(name=name):
+                path = Path(self.state, name)
+                backup = path.with_suffix(".previous")
+                if path.exists():
+                    path.rename(backup)
+                path.mkdir()
+                try:
+                    out = self.queue()
+                    self.assertEqual(self.ids(out), ["Q10"])
+                    self.assertIn(warning, out)
+                finally:
+                    path.rmdir()
+                    if backup.exists():
+                        backup.rename(path)
+        Path(self.state, "roster.json").write_text("[]")
+        self.assertIn("Could not read the roster", self.queue())
 
     def test_legacy_open_call_keeps_its_existing_desk_path(self):
         Path(self.goal).write_text(json.dumps({"openForHuman": [

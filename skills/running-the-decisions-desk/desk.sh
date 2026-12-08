@@ -104,14 +104,7 @@ case $cmd in
         # issue #140: a 4th column with the call's age and last refresh; without the store, the 3 columns as before
         if [ -n "$mesh_py" ]; then mesh ages <<<"$lines" || printf '%s\n' "$lines"; else printf '%s\n' "$lines"; fi ;;
   check) id=$1 a=$2
-        if [ -f "$f" ] && closed=$(jq -er --arg k "$k" --arg id "$id" '
-            first((.[$k] | arrays)[]? | select(type == "object"
-                and (.id == $id or ((.aliases | arrays) // [] | index($id)))
-                and (.status == "answered" or .status == "answered-elsewhere"
-                     or .status == "overtaken" or .status == "tabled" or .status == "table-dropped"))
-                | if .status == "overtaken" then
-                    "was closed as overtaken, not answered: " + ((.overtakenReason | strings) // "no reason kept")
-                  else "is already closed on the desk" end)' "$f"); then
+        if [ -n "$mesh_py" ] && closed=$(FLEET_STATE=$state python3 "$(dirname "$mesh_py")/fleet_calls_table.py" --desk-closed "$id" "$f"); then
           echo "refused: $id $closed" >&2
           exit 4
         fi

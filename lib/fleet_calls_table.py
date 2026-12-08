@@ -15,6 +15,7 @@ than the width is the one exception for a name, which is never split; other long
 `--json` prints {"calls": [...], "closedOnDesk": [...]}; each option's `tradeoff` is its downside or null.
 A call whose store row is open but the desk goal file closed (a doctor "ghost") is left out and named in the footer.
 """
+import fcntl
 import json
 import os
 import re
@@ -33,22 +34,56 @@ INDENT = "  "  # question and option lines
 DOWN_INDENT = INDENT + "   "  # a downside sits under its option's text
 
 
-def string_list(value):
-    return value is None or isinstance(value, list) and all(isinstance(item, str) for item in value)
+SURROGATES = re.compile(r"[\ud800-\udfff]")
+
+
+def valid_id(value):
+    return isinstance(value, str) and value.strip() and not SURROGATES.search(value)
+
+
+def clean_fields(record, warning, warnings, *, texts=(), lists=(), objects=()):
+    """Keep usable fields, including the identity and status of a damaged record."""
+    for key in texts:
+        value = record.get(key)
+        if value is None:
+            continue
+        if not isinstance(value, str):
+            record.pop(key)
+        elif SURROGATES.search(value):
+            record[key] = SURROGATES.sub("\ufffd", value)
+        else:
+            continue
+        warnings.add(warning)
+    for key, kind in [(key, list) for key in lists] + [(key, dict) for key in objects]:
+        value = record.get(key)
+        if value is not None and not isinstance(value, kind):
+            record.pop(key)
+            warnings.add(warning)
+    for key in ("aliases", "blocks", "files"):
+        if key in lists and record.get(key):
+            values = [value for value in record[key] if valid_id(value)]
+            if values != record[key]:
+                record[key] = values
+                warnings.add(warning)
+
+
+def read_display_object(path, warnings, warning):
+    try:
+        with open(path, encoding="utf-8") as source:
+            data = json.load(source)
+        if not isinstance(data, dict):
+            raise ValueError("expected an object")
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        warnings.add(warning)
+        return {}
 
 
 def read_goal(path, warnings):
-    """Keep valid desk and worker entries even when a sibling entry is corrupt."""
-    try:
-        with open(path) as source:
-            goal = json.load(source)
-        if not isinstance(goal, dict):
-            raise ValueError("goal is not an object")
-    except FileNotFoundError:
-        return {}, None
-    except (OSError, ValueError):
-        warnings.add("Skipped malformed goal file: " + path)
-        return {}, None
+    """Keep valid desk and worker identities even when display fields are corrupt."""
+    goal = read_display_object(path, warnings, "Skipped malformed goal file: " + path)
     key = next((name for name in ("openCalls", "openForHuman") if name in goal), None)
     done = goal.get("done", [])
     if not isinstance(done, list):
@@ -63,47 +98,92 @@ def read_goal(path, warnings):
         items = []
     valid = []
     for position, item in enumerate(items, 1):
-        if (isinstance(item, dict)
-                and all(item.get(field) is None or isinstance(item[field], str)
-                        for field in ("id", "from", "short", "question"))
-                and all(string_list(item.get(field)) for field in ("blocks", "aliases"))):
-            valid.append(item)
-        else:
-            warnings.add("Skipped malformed goal file item %d: %s" % (position, path))
+        label = "goal file item %d: %s" % (position, path)
+        if not isinstance(item, dict) or not valid_id(item.get("id")):
+            warnings.add("Skipped malformed " + label)
+            continue
+        clean_fields(item, "Ignored malformed fields in " + label, warnings,
+                     texts=("status", "from", "short", "question", "overtakenReason"),
+                     lists=("blocks", "aliases"))
+        valid.append(item)
     goal[key] = valid
     return goal, key
 
 
+def decision_lines():
+    """Use the store's shared flock and isolate decoding failures to a single line."""
+    try:
+        source = open(mesh._decisions_path(), "rb")
+    except FileNotFoundError:
+        return []
+    with source:
+        try:
+            fcntl.flock(source, fcntl.LOCK_SH)
+        except OSError:
+            pass  # Match the store reader's fallback on filesystems without flock.
+        return source.readlines()
+
+
 def display_rows(warnings):
-    """Read the real decision store with line-level diagnostics for the display paths."""
-    rows = []
-    for position, line in enumerate(mesh._read_lines(mesh._decisions_path()), 1):
+    """Resolve identity before reading fields used for display."""
+    latest = {}
+    for position, raw in enumerate(decision_lines(), 1):
+        if not raw.strip():
+            continue
         label = "line %d" % position
+        line = raw.decode("utf-8", errors="surrogateescape")
         try:
             row = json.loads(line)
-            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
+            if not isinstance(row, dict) or not valid_id(row.get("id")):
                 raise ValueError("invalid row ID")
-            label = "%s (line %d)" % (row["id"], position)
-            if (not string_list(row.get("aliases"))
-                    or row.get("from") is not None and not isinstance(row["from"], str)
-                    or row.get("options") is not None and not isinstance(row["options"], list)
-                    or row.get("table") is not None and not isinstance(row["table"], dict)):
-                raise ValueError("invalid row field")
-            if row.get("status") == "open":
-                entry = call_entry(row)
-                if any(opt["tradeoff"] is not None and not isinstance(opt["tradeoff"], str)
-                       for opt in entry["options"]):
-                    raise ValueError("invalid downside")
-                saved = entry.get("returnedFromTable") or {}
-                if (not string_list(saved.get("files"))
-                        or any(saved.get(field) and not isinstance(saved[field], str)
-                               for field in ("reason", "note", "next"))):
-                    raise ValueError("invalid return from table")
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, RecursionError):
             warnings.add("Skipped malformed decision row " + label)
             continue
-        rows.append(row)
-    return rows
+        label = "%s (%s)" % (row["id"], label)
+        if SURROGATES.search(line):
+            warnings.add("Invalid UTF-8 in decision row " + label)
+        latest[row["id"]] = row, label
+    for row, label in latest.values():
+        warning = "Ignored malformed fields in decision row " + label
+        clean_fields(row, warning, warnings, texts=("status", "from", "question", "source", "overtakenReason"),
+                     lists=("aliases",))
+        if row.get("status") != "open":
+            continue
+        clean_fields(row, warning, warnings, lists=("options",), objects=("table", "subject"))
+        for field in ("at", "refreshedAt", "recheckAfter"):
+            if row.get(field) and not stale.parse_iso(row[field]):
+                row.pop(field)
+                warnings.add(warning)
+        for key, fields in (("subject", ("ref", "headSha", "state")), ("table", ("reason", "note", "next"))):
+            if row.get(key):
+                clean_fields(row[key], warning, warnings, texts=fields, lists=("files",) if key == "table" else ())
+        options = []
+        for option in row.get("options") or []:
+            if isinstance(option, dict):
+                clean_fields(option, warning, warnings, texts=("letter", "text", "downside"))
+                if not option.get("text"):
+                    option["text"] = "(blank)"
+                options.append(option)
+            elif isinstance(option, str):
+                if SURROGATES.search(option):
+                    warnings.add(warning)
+                options.append(SURROGATES.sub("\ufffd", option))
+            else:
+                warnings.add(warning)
+        if "options" in row:
+            row["options"] = options
+        try:
+            stale.ttl_of(row)
+            stale.due_at(row)
+        except (ValueError, OverflowError):
+            row.pop("ttl", None)
+            warnings.add(warning)
+            try:
+                stale.due_at(row)
+            except (ValueError, OverflowError):
+                row.pop("at", None)
+                row.pop("refreshedAt", None)
+    return [row for row, _ in latest.values()]
 
 
 def open_rows(rows=None):
@@ -151,13 +231,43 @@ def call_entry(row, now=None):
             **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
 
+def desk_findings(store, warnings, goal_path=None):
+    import fleet_decisions_doctor as doctor
+    goal, key = read_goal(goal_path or doctor.goal_path(), warnings)
+    items = {}
+    for item in goal.get(key, []):
+        items.setdefault(item["id"], item)
+    return doctor.scan(store, goal, key), items
+
+
 def closed_on_desk(rows=None, warnings=None):
     """IDs whose store row is open but the desk already closed."""
-    import fleet_decisions_doctor as doctor
     warnings = warnings if warnings is not None else set()
     store = rows if rows is not None else display_rows(warnings)
-    goal, key = read_goal(doctor.goal_path(), warnings)
-    return [g["id"] for g in doctor.scan(store, goal, key)["ghost"]]
+    findings, _ = desk_findings(store, warnings)
+    return [item["id"] for item in findings["ghost"]]
+
+
+def desk_closed_reason(cid, goal_path):
+    import fleet_decisions_doctor as doctor
+    warnings = set()
+    rows = display_rows(warnings)
+    findings, items = desk_findings(rows, warnings, goal_path)
+    row = next((row for row in rows if row["id"] == cid), None)
+    if row is None:
+        row = next((row for row in rows if cid in (row.get("aliases") or [])), None)
+    canonical = row["id"] if row else cid
+    ghost = next((ghost for ghost in findings["ghost"] if ghost["id"] == canonical), None)
+    desk = items.get(ghost["desk"] if ghost else canonical, {})
+    for item in (row or {}, desk):
+        if item.get("status") == mesh.OVERTAKEN:
+            return "was closed as overtaken, not answered: " + (item.get("overtakenReason") or "no reason kept")
+        if item.get("status") in doctor.CLOSED + ("tabled", "table-dropped"):
+            if item is desk:
+                return "is already closed on the desk"
+            if item.get("status") in doctor.CLOSED:
+                return "is already closed in the store"
+    return None
 
 
 def calls(warnings=None):
@@ -193,7 +303,7 @@ def _header(e, width):
     if e["stale"]:
         parts.append("STALE")
     parts.append("ttl " + e["ttl"])
-    parts.append(("refreshed " + e["refreshedAgo"] + " ago") if e["refreshedAt"] else "not refreshed")
+    parts.append(("refreshed " + e["refreshedAgo"] + " ago") if e["refreshedAgo"] else "not refreshed")
     parts.append(("rec " + e["rec"]) if e["rec"] else "no rec")
     parts.append("by " + str(e["asker"] or "?"))
     if e.get("sourceTag"):
@@ -266,6 +376,12 @@ def term_width():
 
 def main(args):
     """ll [--json] [--width N]"""
+    if len(args) == 3 and args[0] == "--desk-closed":
+        reason = desk_closed_reason(*args[1:])
+        if reason:
+            print(reason)
+            return 0
+        return 1
     as_json, width, i = False, None, 0
     while i < len(args):
         if args[i] == "--json":
