@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fleet-update: `fleet update` / `tafk update` [--check] [--dry-run]: move this kit to the latest release tag.
+# fleet-update: `fleet update` / `tafk update` [--check] [--dry-run] [--to TAG]: move this kit to the latest release tag.
 #
 #   git checkout (ROOT is a git work tree root): the current version is the nearest vX.Y.Z tag at HEAD
 #     (VERSION as a fallback); the latest is the highest vX.Y.Z tag on the `origin` remote (git ls-remote).
@@ -21,6 +21,7 @@
 #   Already current: resume any installed migration and refresh its links and rules, then check the
 #     Claude plugin marketplace. Prints "already at vX.Y.Z" on success. An installed migration can
 #     also recover locally if the latest release cannot be checked.
+#   --to TAG: select an exact stable or vX.Y.Z-rc.N tag on origin (Git checkouts only).
 #   --check: report versions and any pending migration in the installed release; writes nothing.
 #   --dry-run: fetch or download the destination into scratch storage to preview its migration.
 #     Leaves the installed tree, Git refs, links and settings unchanged. A preview can fail while a real update works.
@@ -32,14 +33,20 @@ set -euo pipefail
 
 # The whole body is a function called on the last line: bash has parsed it before a tree swap moves this file.
 update_main() {
-  local check=0 dry=0 a
-  for a in "$@"; do
-    case $a in
+  local check=0 dry=0 target=
+  while [ "$#" -gt 0 ]; do
+    case $1 in
       --check) check=1 ;;
       --dry-run) dry=1 ;;
+      --to)
+        if ! [[ ${2:-} =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+          echo "fleet update: --to requires a vX.Y.Z or vX.Y.Z-rc.N tag" >&2; return 2
+        fi
+        target=$2; shift ;;
       -h|--help|help) sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; return 0 ;;
-      *) echo "fleet update: unknown argument $a (try --check or --dry-run)" >&2; return 2 ;;
+      *) echo "fleet update: unknown argument $1 (try --check or --dry-run)" >&2; return 2 ;;
     esac
+    shift
   done
   local self=$0 l
   while [ -L "$self" ]; do l=$(readlink "$self"); case $l in /*) self=$l ;; *) self=$(dirname "$self")/$l ;; esac; done
@@ -56,8 +63,9 @@ update_main() {
   local top
   top=$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null || true)
   if [ -n "$top" ] && [ "$(cd "$top" && pwd -P)" = "$ROOT" ]; then
-    update_git "$check" "$dry"
+    update_git "$check" "$dry" "$target"
   else
+    [ -z "$target" ] || refuse "--to requires a Git checkout"
     update_tree "$check" "$dry"
   fi
 }
@@ -137,9 +145,11 @@ bounded_preview() {
   ' "$T" "$@"
 }
 
-# ver_gt A B: A > B for X.Y.Z (a leading v ignored).
+# ver_gt A B: compare X.Y.Z, then put numbered release candidates before stable.
 ver_gt() {
   local a=${1#v} b=${2#v} i x y
+  local rc_a=${a#*-rc.} rc_b=${b#*-rc.}
+  a=${a%%-rc.*}; b=${b%%-rc.*}
   local -a A B
   IFS=. read -r -a A <<< "$a"; IFS=. read -r -a B <<< "$b"
   for i in 0 1 2; do
@@ -147,7 +157,8 @@ ver_gt() {
     [ "$x" -gt "$y" ] && return 0
     [ "$x" -lt "$y" ] && return 1
   done
-  return 1
+  [ "$rc_b" != "$b" ] || return 1
+  [ "$rc_a" = "$a" ] || [ "$rc_a" -gt "$rc_b" ]
 }
 
 semver_tag() { [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
@@ -214,7 +225,7 @@ drain_migration_output() {
 }
 
 run_migration() {
-  local tree=$1 from=$2 to=$3
+  local tree=$1 from=${2%%-rc.*} to=${3%%-rc.*}
   shift 3
   local hook=$tree/lib/fleet_update_migration.py status=0
   [ -f "$hook" ] || return 0
@@ -448,21 +459,38 @@ refresh_rules() {
 }
 
 update_git() {
-  local check=$1 dry=$2 cur latest sha out branch head short_head origin local_tag fetch_note=
+  local check=$1 dry=$2 target=$3 cur latest sha out branch head short_head origin local_tag fetch_note=
+  local version rc pattern='v*'
   cur=$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' 2>/dev/null || true)
-  [ -n "$cur" ] || { [ -f "$ROOT/VERSION" ] && cur=v$(tr -d ' \n' < "$ROOT/VERSION"); }
+  # Prefer a reachable RC for this VERSION over a stable tag from an older series.
+  if [ -f "$ROOT/VERSION" ]; then
+    version=v$(tr -d ' \n' < "$ROOT/VERSION")
+    if semver_tag "$version" && { [ -z "$cur" ] || ver_gt "$version" "$cur"; }; then
+      rc=$(git -C "$ROOT" tag --merged HEAD --no-column --list "$version-rc.*" --sort=-version:refname \
+        | awk '/-rc\.[0-9]+$/ && !seen++')
+      [ -z "$rc" ] || cur=$rc
+    fi
+    cur=${cur:-$version}
+  fi
   [ -n "$cur" ] || refuse "can't read the current version of $ROOT (no vX.Y.Z tag reachable from HEAD, no VERSION file)"
+  [ -z "$target" ] || pattern=refs/tags/$target
   origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null) \
     || refuse "$ROOT has no origin remote to update from"
-  if ! out=$(git_value bounded git -C "$ROOT" ls-remote --tags --refs origin 'v*'); then
+  if ! out=$(git_value bounded git -C "$ROOT" ls-remote --tags --refs origin "$pattern"); then
     update_offline "$check" "$dry" "$cur" "can't reach origin ($origin): offline?"
     return 0
   fi
   latest=$(printf '%s\n' "$out" | awk '{sub("refs/tags/","",$2); print $2}' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
     | awk -F'[v.]' '{printf "%d %d %d %s\n",$2,$3,$4,$0}' | sort -n -k1,1 -k2,2 -k3,3 | tail -1 | awk '{print $4}')
+  [ -z "$target" ] || latest=$target
   [ -n "$latest" ] || refuse "origin has no vX.Y.Z release tag"
   sha=$(printf '%s\n' "$out" | awk -v t="refs/tags/$latest" '$2==t {print $1}')
+  [ -n "$sha" ] || refuse "origin has no $latest release tag"
   if ! ver_gt "$latest" "$cur"; then
+    [ -z "$target" ] || refuse "$target is not newer than $cur"
+    if [[ $cur = *-rc.* ]]; then
+      echo "installed: $cur (VERSION ${cur%%-rc.*}); waiting for ${cur%%-rc.*}"
+    fi
     update_current "$check" "$dry" "$cur" "$latest"
     return 0
   fi
