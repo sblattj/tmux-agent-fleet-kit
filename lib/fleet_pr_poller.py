@@ -243,24 +243,25 @@ def signal(lane, entry, event, key):
     position = inbox_position(lane, eid)
     receipt = Path(loops.state_dir()) / "pr-poller" / "receipt" / eid
     if receipt.is_file() and receipt.read_text() == lane:
-        return True
+        return True, None
     if position is None:
         record = {"id": eid, "at": mesh.now(), "from": SENDER, "to": lane, "text": text}
         mesh._append_line(mesh._inbox_path(lane), json.dumps(record))
     elif position <= max(mesh.read_cursor(lane), mesh._woken(lane)):
-        return True
+        return True, None
     hold = mesh.hold_reason(lane, entry)
     if hold:
-        return "held" if "CLI move" not in hold else False
+        return ("held", None) if "CLI move" not in hold else (False, hold)
     if entry.get("status") in {"parked", "done"} or mesh.stopped(entry, lane):
-        prefix, entry, _ = mesh.reopen_or_heal(SENDER, lane, entry)
+        prefix, entry, detail = mesh.reopen_or_heal(SENDER, lane, entry)
         if prefix is None:
-            return False
+            return False, "reopen: %s" % detail
     mesh.maybe_rearm(SENDER, lane, text, entry)
-    _, ok, _ = mesh.wake(SENDER, lane, text, entry)
+    transport, ok, detail = mesh.wake(SENDER, lane, text, entry)
     if ok:
         mesh._atomic_write(str(receipt), lane)
-    return bool(ok)
+        return True, None
+    return False, "%s: %s" % (transport, detail)
 
 
 def registry_version(entry):
@@ -559,14 +560,21 @@ class Poller:
         bundle = {"id": ids[0] if len(ids) == 1 else "pr-poll-" + digest(ids)[:32],
                   "reasons": sorted({event.get("reason") or ("closed" if event.get("terminal") else "needs-work")
                                      for event in events})}
-        delivered = signal(lane, target, bundle, key)
+        delivered, detail = signal(lane, target, bundle, key)
         if delivered == "held":
             return 0, 0
         if not delivered:
+            reason = " ".join(detail.split())[:300]
+            print("PR poller: wake for %s to %s pending (%s)" % (key, lane, reason), file=sys.stderr)
+            with self.save_lock:
+                for event in events:
+                    event["deliveryError"] = reason
+                self.save()
             return 0, 1
         with self.save_lock:
             record["owner"] = [lane, entry.get("as") or record["owner"][1]]
             for event in events:
+                event.pop("deliveryError", None)
                 if event.get("reason") == "ready":
                     owners = record.setdefault("readyDelivered", {}).setdefault(event["head"], [])
                     if lane not in owners:

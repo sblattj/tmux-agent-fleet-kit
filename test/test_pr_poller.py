@@ -91,6 +91,7 @@ with (s / "reopens").open("a") as log:
 
 FAKE_CODEX = r'''#!/bin/sh
 if test -f "$FLEET_STATE/reject-wakes"; then
+    echo "fixture rejected wake" >&2
     exit 1
 fi
 if test -f "$FLEET_STATE/block-wake"; then
@@ -144,11 +145,14 @@ class PollerCLI(unittest.TestCase):
         file = self.state / path
         return file.read_text().splitlines() if file.exists() else []
 
-    def fleet(self, *args, rc=0):
+    def poll_command(self, *args, rc=0):
         proc = subprocess.run([str(FLEET), "pr-loop", "poll", *args], env=self.env, text=True,
                               capture_output=True, timeout=20)
         self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
-        return json.loads(proc.stdout)
+        return proc
+
+    def fleet(self, *args, rc=0):
+        return json.loads(self.poll_command(*args, rc=rc).stdout)
 
     def once(self, *snaps, rc=0):
         self.put("fixtures", snaps)
@@ -174,11 +178,15 @@ class PollerCLI(unittest.TestCase):
                 response = routes.get(path, (404, {}))
                 if callable(response):
                     response = response()
-                code, value, *size = response
+                code, value, *options = response
+                size = options[0] if options else None
+                headers = options[1] if len(options) > 1 else {}
                 body = json.dumps(value).encode()
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(size[0] if size else len(body)))
+                self.send_header("Content-Length", str(size if size is not None else len(body)))
+                for name, value in headers.items():
+                    self.send_header(name, value)
                 self.end_headers()
                 try:
                     self.wfile.write(body)
@@ -354,7 +362,7 @@ class PollerCLI(unittest.TestCase):
     def test_closed_survives_kill(self):
         self.wake_flow("closed", "kill", "state=done")
 
-    def compatibility_host(self, kind, role, *, with_bot=False, with_url=False, authorizations=None):
+    def compatibility_host(self, kind, role, *, with_bot=False, with_url=False, authorizations=None, server=None):
         """Mutable source shared by the poller, direct snapshots, and discovery."""
         repo = "example/" + kind if kind != "ado" else "example/project/ado"
         key = repo + "#1"
@@ -380,7 +388,7 @@ class PollerCLI(unittest.TestCase):
 
             return key, publish
 
-        url, routes, _hits = self.http(authorizations=authorizations)
+        url, routes, _hits = server or self.http(authorizations=authorizations)
         config = {"kind": kind, "org": "example", "project": "project", "base": url, "repos": ["ado"]} if kind == "ado" else {
             "kind": kind, "api": url, "repos": [repo]}
         self.put("watch.json", {"prSweep": {"repos": [repo], "hosts": [config]}})
@@ -1799,13 +1807,118 @@ os.replace = kill_before_registry
         self.assertTrue(all(path.rsplit("/", 1)[0] + "/" + item.rsplit("#", 1)[1] in hits for item in keys))
         self.assertEqual(self.get("pr-loops.json")["loops"][keys[-1]]["state"], "done")
 
+    def test_poller_rest_redirects_follow_same_origin_and_refuse_another(self):
+        # GitHub uses gh, so these are the three hosts using the shared urllib transport.
+        for kind in ("gitlab", "bitbucket", "ado"):
+            with self.subTest(kind=kind):
+                authorizations = []
+                server = self.http(authorizations=authorizations)
+                _url, routes, hits = server
+                away, _unused, away_hits = self.http()
+                key, publish = self.compatibility_host(kind, "author", with_url=True, server=server)
+                cfg = self.get("watch.json")
+                self.env["REDIRECT_FIXTURE_TOKEN"] = "fixture-redirect"
+                cfg["prSweep"]["hosts"][0]["auth"] = {"token": "env:REDIRECT_FIXTURE_TOKEN"}
+                self.put("watch.json", cfg)
+                self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+                publish(0)
+                path = next(path for path in routes if path.endswith("/1"))
+                routes["/redirected"] = routes[path]
+                routes[path] = (307, {}, None, {"Location": "/redirected"})
+                proc = self.poll_command("once")
+                report = json.loads(proc.stdout)
+                self.assertEqual((report["checked"], report["errors"], report["sent"]), (1, 0, 0), proc.stderr)
+                self.assertEqual(hits.count("/redirected"), 1)
+                self.assertTrue(authorizations[hits.index("/redirected")])
+                routes[path] = (302, {}, None, {"Location": away + "/redirected"})
+                report = self.fleet("once", rc=1)
+                self.assertEqual((report["checked"], report["errors"], report["sent"]), (0, 1, 0))
+                self.assertFalse(away_hits)
+                self.assertEqual(hits.count("/redirected"), 1)
+
+    def test_azure_build_behind_same_origin_redirect_wakes_once(self):
+        server = self.http()
+        _url, routes, hits = server
+        key, publish = self.compatibility_host("ado", "author", with_url=True, server=server)
+        self.tracks((key, {"host": "ado", "as": "author", "lane": "test-poll-a"}))
+        publish(0)
+        statuses = next(path for path in routes if path.endswith("/statuses"))
+        routes[statuses] = (200, {"value": []})
+        builds = "/project/_apis/build/builds"
+        routes[builds] = (200, {"value": [{"result": "succeeded"}]})
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        routes[builds] = (302, {}, None, {"Location": "/failed-build"})
+        routes["/failed-build"] = (200, {"value": [{"result": "failed"}]})
+        proc = self.poll_command("once")
+        self.assertEqual(json.loads(proc.stdout)["sent"], 1, proc.stderr)
+        self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": checks-red"))
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(hits.count("/failed-build"), 2)
+        self.assert_seen(1)
+
+    def test_slow_redirect_chain_uses_remaining_poll_deadline_at_each_hop(self):
+        url, routes, hits = self.http()
+
+        def slow_redirect(target, delay):
+            def response():
+                time.sleep(delay)
+                return (302, {}, None, {"Location": target})
+            return response
+
+        routes["/first"] = slow_redirect("/second", 0.25)
+        routes["/second"] = slow_redirect("/third", 0.25)
+        routes["/third"] = slow_redirect("/finished", 0.65)
+        routes["/finished"] = (200, {})
+        # Call the poller's HTTP read in isolation so pass teardown cannot mask a worker still following redirects.
+        code = """
+import sys
+import time
+sys.path.insert(0, sys.argv[1])
+import fleet_pr_hosts as hosts
+start = time.monotonic()
+hosts._request_deadline.at = start + 0.85
+try:
+    hosts._Http(sys.argv[2], {}).get('/first')
+except hosts.HostError as exc:
+    print(exc)
+    print(time.monotonic() - start)
+else:
+    raise AssertionError("redirect chain completed after its deadline")
+"""
+        proc = subprocess.run([sys.executable, "-c", code, str(ROOT / "lib"), url], env=self.env,
+                              capture_output=True, text=True, timeout=5)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"GET /first: (?:TimeoutError|timeout)\n")
+        self.assertLess(float(proc.stdout.splitlines()[-1]), 1.1)
+        self.assertEqual(hits, ["/first", "/second", "/third"])
+
+    def test_failed_wake_prints_reason_and_keeps_it_until_delivered(self):
+        key, _path, _url, _routes, _hits, pr = self.gitlab()
+        pr["head_pipeline"] = {"status": "failed"}
+        reject = self.state / "reject-wakes"
+        reject.touch()
+        proc = self.poll_command("once")
+        self.assertEqual(json.loads(proc.stdout)["waiting"], 1, proc.stderr)
+        reason = "codex queue: exit 1: fixture rejected wake"
+        self.assertIn(reason, proc.stderr)
+        record = self.get("pr-poller/checkpoints.json")["prs"][key]
+        self.assertEqual(record["pending"][0]["deliveryError"], reason)
+        reject.unlink()
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        record = self.get("pr-poller/checkpoints.json")["prs"][key]
+        self.assertEqual(record["pending"], [])
+        self.assertNotIn("deliveryError", record["delivered"][0])
+        self.assertEqual(len(self.lines("transport")), 1)
+        self.assert_seen(1)
+
     def test_repeated_gitlab_page_retains_known_red_check(self):
         key, path, _url, routes, hits, pr = self.gitlab()
         pr["head_pipeline"] = {"status": "failed"}
         repeated = [{"id": str(n), "notes": []} for n in range(100)]
         routes[path + "/discussions"] = (200, repeated)
-        report = self.fleet("once")
-        self.assertEqual((report["partial"], report["sent"]), (1, 1))
+        proc = self.poll_command("once")
+        report = json.loads(proc.stdout)
+        self.assertEqual((report["partial"], report["sent"]), (1, 1), proc.stderr)
         self.assertEqual(hits.count(path + "/discussions"), 2)
         self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": checks-red"))
         self.assertEqual(self.fleet("once")["sent"], 0)

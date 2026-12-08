@@ -232,11 +232,6 @@ def _auth_header(auth, creds):
     return {"Authorization": "Bearer " + creds["token"]}
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
 class _Http:
     """GET-only JSON client pinned to one API origin: a `next` link to any other origin is refused, so the token
     never leaves the configured host."""
@@ -273,9 +268,8 @@ class _Http:
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         where = "%s %s" % (method, urllib.parse.urlsplit(url).path)
         try:
-            opener = urllib.request.build_opener(NoRedirect()).open if hasattr(_request_deadline, "at") else (
-                urllib.request.urlopen)
-            with opener(req, timeout=request_timeout(HTTP_TIMEOUT)) as r:
+            req.redirect_deadline = getattr(_request_deadline, "at", None)
+            with urllib.request.urlopen(req, timeout=request_timeout(HTTP_TIMEOUT)) as r:
                 raw = r.read()
                 # a bad or expired credential can come back as a 203 (or 200) HTML sign-in page (Azure DevOps)
                 if r.status == 203 or raw[:1] == b"<" or "html" in (r.headers.get("Content-Type") or ""):

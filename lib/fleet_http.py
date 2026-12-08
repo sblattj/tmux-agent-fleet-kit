@@ -9,6 +9,7 @@ gate wraps (fleet_watch_rate).
 Import it in every module that sends a credential with urlopen; watch sources get it from fleet_watch_contract.
 """
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -39,12 +40,43 @@ def same_origin(old, new):
     return a == b or (a[1] == b[1] and (a[0], a[2], b[0], b[2]) == ("http", 80, "https", 443))
 
 
+class _DiscardRedirectBody:
+    """Avoid spending a deadline-bound request's budget draining an unused redirect body."""
+
+    def __init__(self, response):
+        self.response = response
+
+    def read(self, *args):
+        return b""
+
+    def __getattr__(self, name):
+        return getattr(self.response, name)
+
+
 class StayOnOrigin(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if any(req.has_header(h) for h in CREDENTIAL_HEADERS) and not same_origin(req.full_url, newurl):
             fp.close()
             raise RedirectRefused("refused a redirect to another origin (HTTP %d)" % code)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        deadline = getattr(req, "redirect_deadline", None)
+        if deadline is not None and redirected is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                fp.close()
+                raise TimeoutError("redirect deadline expired")
+            req.timeout = min(req.timeout, remaining)
+            redirected.redirect_deadline = deadline
+        return redirected
+
+    def http_error_302(self, req, fp, code, msg, headers):
+        if getattr(req, "redirect_deadline", None) is not None:
+            fp = _DiscardRedirectBody(fp)
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_302
+    if hasattr(urllib.request.HTTPRedirectHandler, "http_error_308"):
+        http_error_308 = http_error_302
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
