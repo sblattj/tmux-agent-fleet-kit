@@ -4,6 +4,7 @@
 #
 #   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #   fleet desks layout show|hide AUTH|INBOX|OUTBOX   request or hide an optional desk pane
+#   fleet desks layout show|hide BROWSER-JOBS   request or hide the on-demand browser pane from an unscoped shell
 #   fleet desks layout refresh   reconcile the opt-in layout (FLEET_DESK_LAYOUT=1 fleet desks up)
 #   fleet desks layout disable   restore the previous desk layout (also FLEET_DESK_LAYOUT=0 fleet desks up)
 #   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
@@ -169,6 +170,9 @@ if [ "${1:-}" = layout ]; then
   verb=${2:-}
   role=${FLEET_ROLE:-}
   if [ -z "$role" ] && [ -n "${FLEET_NAME:-}" ]; then role=worker; fi
+  case $verb:$role:${3:-} in
+    show:?*:BROWSER-JOBS|hide:?*:BROWSER-JOBS) die "role $role can't desks layout $verb BROWSER-JOBS" ;;
+  esac
   case $verb:$role:${3:-} in
     show::|hide::) usage ;;
     show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|disable::*|disable:route:*)

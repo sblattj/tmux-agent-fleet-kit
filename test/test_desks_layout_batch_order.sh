@@ -34,7 +34,7 @@ for trial in range(300):
     by_window = {wid: [pane for pane, window in locations.items() if window == wid]
                  for wid in sorted(set(locations.values()))}
     live = dict(desks)
-    for name, pane in (("LEARN", "%6"), ("LISTEN", "%7")):
+    for name, pane in (("LEARN", "%6"), ("LISTEN", "%7"), ("BROWSER-JOBS", "%8")):
         if rng.choice((False, True)):
             live[name] = pane
             locations[pane] = "@" + pane[1:]
@@ -56,7 +56,7 @@ for trial in range(300):
             return "@1 170 40 0 0 old-layout"
         if expression == "#{pane_id}":
             return by_window[target][0]
-        return {"#{window_id}": locations.get(target), "#{window_name}": "desk",
+        return {"#{window_id}": locations.get(target), "#{window_name}": "desk", "#{pane_dead}": "0",
                 "#{window_zoomed_flag}": "0"}[expression]
 
     def inspect(commands, *_):

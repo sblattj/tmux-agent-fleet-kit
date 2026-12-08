@@ -13,10 +13,12 @@ import time
 import fleet_pane_owner as owner
 
 
+BROWSER_JOBS = "BROWSER-JOBS"
 OPTIONAL_DESKS = {
     "AUTH": (("ROUTE", "DECIDE"), "deskA"),
     "INBOX": (("LEARN", "WATCH"), "deskB"),
     "OUTBOX": (("LISTEN", "BROWSE"), "deskC"),
+    BROWSER_JOBS: ((), BROWSER_JOBS),
 }
 OPTIONAL = tuple(OPTIONAL_DESKS)
 ENABLED = "@fleet-desk-layout"
@@ -71,14 +73,21 @@ def plan(width, height, desks, requested):
     left_body = cell(left, height, 0, 0, route)
     right_body = cell(right, height, x, 0, decide)
     if width >= columns and height >= MIN_HEIGHT:
-        if "AUTH" in requested:
-            auth = desks["AUTH"]
-            auth_height = (height - 1) * 2 // 5
-            order.insert(0, auth)
-            left_body = group(left, height, 0, 0, [
-                cell(left, auth_height, 0, 0, auth),
-                cell(left, height - auth_height - 1, 0, auth_height + 1, route),
-            ], vertical=True)
+        auth_height = (height - 1) * 2 // 5 if "AUTH" in requested else 0
+        left_top = auth_height + 1 if auth_height else 0
+        left_bottom = height
+        left_cells = []
+        if auth_height:
+            order.insert(0, desks["AUTH"])
+            left_cells.append(cell(left, auth_height, 0, 0, desks["AUTH"]))
+        if BROWSER_JOBS in requested and height - left_top >= 2 * (POPUP_HEIGHT + 1) - 1:
+            left_bottom -= POPUP_HEIGHT + 1
+        left_cells.append(cell(left, left_bottom - left_top, 0, left_top, route))
+        if left_bottom != height:
+            order.insert(-1, desks[BROWSER_JOBS])
+            left_cells.append(cell(left, POPUP_HEIGHT, 0, left_bottom + 1, desks[BROWSER_JOBS]))
+        if len(left_cells) > 1:
+            left_body = group(left, height, 0, 0, left_cells, vertical=True)
         top = 0
         bottom = height
         right_cells = []
@@ -294,7 +303,8 @@ def live_desks():
     return {name: entry["pane"] for name, entry in roster.items()
             if name in ("ROUTE", "DECIDE", "WATCH", "LEARN", "LISTEN", "BROWSE", *OPTIONAL)
             and isinstance(entry, dict)
-            and owner.state(name, entry.get("pane"), snapshot, no_dead=True) == owner.OWN}
+            and (name != BROWSER_JOBS or entry.get("role") == "browse")
+            and owner.state(name, entry.get("pane"), snapshot, no_dead=name != BROWSER_JOBS) == owner.OWN}
 
 
 def note(message):
@@ -321,11 +331,24 @@ def shown_desks(window, desks, zoom):
 
 
 def reconcile(target, action, desk):
-    if action in ("show", "hide"):
-        tm("set-option", "-t", target, REQUEST + desk.lower(), "1" if action == "show" else "0")
-    requested = [name for name in OPTIONAL if option(target, REQUEST + name.lower()) == "1"]
-    for _ in range(4):
+    for attempt in range(4):
         desks = live_desks()
+        browser = desks.get(BROWSER_JOBS)
+        # A retained dead browser pane still belongs to us and can be moved
+        # out of deskA, but cannot satisfy a show request.
+        browser_live = browser and fmt(browser, "#{pane_dead}") == "0"
+        if attempt == 0:
+            if action == "show" and desk == BROWSER_JOBS and not browser_live:
+                raise ValueError(f"{BROWSER_JOBS} has no live pane")
+            if action in ("show", "hide"):
+                request = REQUEST + desk.lower()
+                value = "1" if action == "show" else "0"
+                if option(target, request) != value:
+                    tm("set-option", "-t", target, request, value)
+        requested = [name for name in OPTIONAL if option(target, REQUEST + name.lower()) == "1"]
+        if not browser_live and BROWSER_JOBS in requested:
+            tm("set-option", "-t", target, REQUEST + BROWSER_JOBS.lower(), "0")
+            requested.remove(BROWSER_JOBS)
         if not {"ROUTE", "DECIDE"} <= desks.keys():
             return False
         decide, route = desks["DECIDE"], desks["ROUTE"]
@@ -354,11 +377,12 @@ def reconcile(target, action, desk):
             if pane is None or pane in wanted:
                 continue
             home = fmt(pane, "#{window_id}")
+            hidden_name = BROWSER_JOBS if name == BROWSER_JOBS else "hidden-" + name.lower()
             affected.add(home)
             if can_break(remaining, home):
                 dest = allocate(indexes, target)
                 commands.append(["break-pane", "-d", "-s", pane, "-t", dest,
-                                 "-n", "hidden-" + name.lower()])
+                                 "-n", hidden_name])
                 for session, (active_window, selected) in focus.items():
                     if (active_window, selected) != (home, pane) or session not in indexes:
                         continue
@@ -369,8 +393,8 @@ def reconcile(target, action, desk):
                     elif session != target:
                         mirror = session + ":" + dest.split(":")[1]
                     commands.append(["select-window", "-t", mirror])
-            elif fmt(pane, "#{window_name}") != "hidden-" + name.lower():
-                commands.append(["rename-window", "-t", home, "hidden-" + name.lower()])
+            elif fmt(pane, "#{window_name}") != hidden_name:
+                commands.append(["rename-window", "-t", home, hidden_name])
         followers = set()
         for pane in wanted:
             if pane in current:
@@ -382,7 +406,7 @@ def reconcile(target, action, desk):
                     continue
                 select_join_destination(commands, recovery, indexes, session, src, pane, window)
                 followers.add(session)
-            join_target = route if pane == desks.get("AUTH") else decide
+            join_target = route if pane in (desks.get("AUTH"), browser) else decide
             joins.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", join_target])
 
         occupants = {pane for session, (active_window, pane) in focus.items()
@@ -411,6 +435,8 @@ def reconcile(target, action, desk):
         note("desk layout deferred while the operator changed focus")
         return False
 
+    if not browser_live:
+        desks.pop(BROWSER_JOBS, None)
     shown = shown_desks(window, desks, fmt(window, "#{window_zoomed_flag}") == "1")
     layout_summary(target, requested, shown)
     if action == "show":
@@ -600,7 +626,8 @@ def watch(target, state, server_pid):
     # events, overridable hooks and resize bursts never queue workers.
     focus = matching_loop("S", f"#{{&&:#{{session_attached}},{DESK_WINDOW}}}", FOCUS_ROW)
     windows = matching_loop("W", DESK_WINDOW,
-                            "#{window_id}/#{window_layout}/#{window_zoomed_flag}/#{pane_id}|")
+                            "#{window_id}/#{window_layout}/#{window_zoomed_flag}/#{pane_id}"
+                            "/#{P:#{pane_dead}}|")
     # A request can arrive and unzoom before the watcher samples either
     # zoom transition. Include request options so that pass still runs.
     requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL)
