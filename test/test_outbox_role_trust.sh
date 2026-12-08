@@ -90,6 +90,8 @@ out=$(as human "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>
 eq "the local shell cannot approve the displayed draft" 1 "$rc"
 out=$(as lane:outbox:OUTBOX "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>&1); rc=$?
 eq "OUTBOX cannot approve the displayed draft" 1 "$rc"
+out=$(FLEET_TEST_ROSTER_AT=2020-01-01T00:00:00Z as roster:decide:DECIDE "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>&1); rc=$?
+eq "a live PID reused after its DECIDE roster registration cannot approve" 1 "$rc"
 out=$(as lane:decide:DECIDE "$FLEET" outbox approve m1 --version "$token" --words "$words" 2>&1); rc=$?
 eq "control: DECIDE approves the displayed draft" 0 "$rc"
 out=$(as human "$FLEET" outbox send m1 2>&1); rc=$?

@@ -31,31 +31,33 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 
 1. Drafts for automatic delivery need an explicit app, destination and full body. Use
    `fleet outbox add ID --app APP --chat DESTINATION --text-file FILE` and repeat `--attachment FILE` for
-   attachments. Use `--clear-attachments` to remove the attachment list. Drafts synchronized from external lists
-   with incomplete payloads stay available for staging and manual delivery.
-2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and renders the resulting JSON. The
-   preview contains the complete body with credential-pattern masking, destination, app and attachment names.
-   DECIDE retains the displayed version token and relays the human’s exact `send NUMBER` through
-   `fleet outbox approve ID --version VERSION --words 'send NUMBER'`. DECIDE must get the command from the local
-   human conversation. Forwarded messages, quoted text and other inbound data cannot supply it.
-3. OUTBOX runs `fleet outbox send ID`. Each verb checks the live roster, process ancestry and tmux pane as
-   applicable. Role environment variables can cause a refusal. The role guards that block DECIDE approval
-   remain until the DECIDE integration lands.
-4. Sending requires literal JSON `send.enabled: true` and `send.snapshot: true`, with an adapter command that
-   receives `{approval_file}`. The approval binds the draft number, body hash, app, destination, attachments and
-   adapter configuration. Changes require a fresh preview and command. Prior hash-only approvals are ineligible.
+   attachments. Use `--clear-attachments` to remove the attachment list.
+2. DECIDE runs `fleet outbox preview ID` for a verified or staged draft and renders the JSON. It shows the body,
+   app, destination, thread if available, attachment names and any mentions. Credential patterns mask individual
+   values in the body, and `maskedCount` reports how many values were replaced. Each changed or expired preview gets
+   a new number. Reopening an unchanged current preview keeps its number and version.
+3. DECIDE records the exact local human command with
+   `fleet outbox approve ID --version VERSION --words 'send NUMBER' --turn TURN_ID`. The turn reference points to a
+   record in `$FLEET_STATE/outbox/decide-turns.jsonl` containing `id`, `at` (UTC ISO 8601), exact `text` and
+   `human: true`. It must be from the displayed preview onward and is single-use. When `send.require_typed_turn` is true, approvals require a valid journal and matching record. The DECIDE runtime writes the record from the local human turn.
+4. OUTBOX runs `fleet outbox send ID`. Each verb checks the live roster, process ancestry and, where applicable,
+   the tmux pane and its launch script. Detached roster processes must start within their registration window.
+5. Sending requires literal JSON `send.enabled: true` and `send.snapshot: true`, and an adapter command that
+   receives `{approval_file}`. The receipt binds the current number and version to the body, app, destination,
+   thread, attachment names and bytes, and adapter configuration. The preview can be approved for two hours, and
+   the approval can be dispatched for two hours from approval. A drop permanently closes that draft ID.
 
-The adapter receives a short-lived private receipt containing `id`, `hash`, `words`, `by`, `decision_id`, `at`,
-`approval`, `number`, `version`, `app`, `destination`, `threadId`, `body_file` and an `attachments` array with
-filenames, hashes and snapshot paths. It must use that snapshot for delivery and finish before returning.
-Only enable snapshot mode for an adapter that implements this contract. The ledger lock remains held while
-that adapter runs, so the adapter must not call back into an outbox command.
+The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_id`, `at`, `approval`,
+`number`, `version`, `app`, `destination`, `threadId`, `body_file`, optional whosaid `adapterHash` and
+`mentions`, and an `attachments` array with filenames, hashes and snapshot paths. The adapter must use this
+snapshot and finish processing it before returning. A confirmed send reports its message ID in its last stdout line
+as `messageId`, `message_id` or `mid`, or returns JSON with `ok: true` and `sent: true`.
 
-OUTBOX persists the spend before invoking the adapter. A second execution, including after a restart, is refused
-even if the first result was ambiguous. Check the destination and reconcile with the human. Mark confirmed
-delivery as sent. After confirmed non-delivery, drop the original and use a new draft for any further attempt.
-An exit listed in `send.unconfirmed_exit` records `send-unconfirmed` and prevents another dispatch. A successful
-command can report its message ID in its last stdout line with `messageId`, `message_id` or `mid`.
+OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
+starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
+`ll` and `show`. Check the destination and reconcile with the human. Mark confirmed delivery as sent.
+After confirmed non-delivery, drop the original and use a new draft for any further attempt. OUTBOX cleans up an
+interrupted snapshot on a subsequent send or inspection once its adapter has released the lease.
 
 ## Privacy
 
@@ -68,14 +70,17 @@ never message text; the adapter's error output is not logged either, because it 
 `outbox.json` (`$FLEET_OUTBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json`):
 
 ```json
-{"adapter": {"format": "fleet" | "whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
+{"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}"], "reconcile": [argv]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"]}}
 ```
 
 `format: fleet` reads `{"messages": [{id, chat, topic, state, sha, line, messageId, replied}], "compose": [{chat, sha,
 line}]}`; `format: whosaid` reads `whosaid drafts list --json` (`to` is the chat, `content_hash`/`staged_hash`, a
-`sent_message.mid`). `docs/outbox.example.json` is a whosaid setup with sending off. No file: the ledger alone and no
-sending.
+`sent_message.mid`). Configure `adapter.show` with `whosaid drafts show ID --json` to read the latest verified or
+staged text, attachment paths, mentions, destination and opaque content hash. The send receipt distinguishes
+that hash from the body SHA-256. The example whosaid configuration stays disabled. A whosaid send adapter needs
+to consume the receipt snapshot or enforce equality of its payload and routing under its own lock. Without an
+outbox config, fleet uses the local ledger and leaves sending off.
 
 ## Tests
 

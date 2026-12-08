@@ -2,11 +2,14 @@
   "adapter": {
     "format": "whosaid",
     "list": ["whosaid", "drafts", "list", "--all", "--json"],
+    "show": ["whosaid", "drafts", "show", "{id}", "--json"],
     "stage": ["whosaid", "drafts", "stage", "{id}"],
     "reconcile": ["whosaid", "drafts", "mark-sent", "--check"]
   },
   "send": {
     "enabled": false,
+    "snapshot": false,
+    "require_typed_turn": true,
     "command": ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"],
     "unconfirmed_exit": [3]
   }

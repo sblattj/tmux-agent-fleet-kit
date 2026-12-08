@@ -20,6 +20,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 IDENT = ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE")
 MARK = "\n__FLEET_AS_RC__="
@@ -47,7 +48,9 @@ def parent(spec, argv, child_env):
     role, _, name = rest.partition(":")
     name = name or "as-%s-%d" % (role or "human", os.getpid())
     if kind in ("lane", "roster"):
-        roster_edit(lambda d: d.__setitem__(name, {"name": name, "role": role, "pid": os.getpid(), "cli": "test"}))
+        at = os.environ.get("FLEET_TEST_ROSTER_AT") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        roster_edit(lambda d: d.__setitem__(
+            name, {"name": name, "role": role, "pid": os.getpid(), "cli": "test", "at": at}))
     try:
         sys.stdout.flush()
         rc = subprocess.run(argv, env=child_env, stdin=subprocess.DEVNULL).returncode

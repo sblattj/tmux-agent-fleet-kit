@@ -101,7 +101,7 @@ preview() {
   number=$(jq -er .number <<<"$card") || return
   version=$(jq -er .version <<<"$card")
 }
-approve() { as_decide approve "$1" --version "$version" --words "send $number"; }
+approve() { local id=$1; shift; as_decide approve "$id" --version "$version" --words "send $number" "$@"; }
 refused() {
   local label=$1 rc=0; shift
   "$@" >"$T/refusal" 2>&1 || rc=$?
@@ -117,6 +117,8 @@ cp "\$(jq -er .body_file "\$2")" "$T/snapshot-body"
 attachment=\$(jq -r '.attachments[0].path // empty' "\$2")
 if [ -n "\$attachment" ]; then cp "\$attachment" "$T/snapshot-attachment"; fi
 [ -f "$T/send-fails" ] && { echo 'adapter details must stay private' >&2; exit 1; }
+[ -f "$T/send-invalid" ] && { printf '{broken'; exit 0; }
+[ -f "$T/send-bad-bytes" ] && { printf '\\377'; exit 0; }
 echo '{"mid": "mid-42"}'
 [ ! -f "$T/send-unconfirmed" ] || exit 3
 EOS
@@ -127,16 +129,20 @@ refused "send.enabled as a string leaves sending off" send m1
 config true false
 refused "legacy adapter configuration cannot dispatch" send m1
 config true true
-printf 'First line.\nPassword: example-secret\nYour security code is 813297\nLast line.\n' > "$T/m1c.txt"
+printf 'First line.\nPassword: example-secret please store it\nYour security code is 813297\nWifi password hunter2, use this tonight\npasscode: 4821\nYour code 4821\ntoken: ghp_abcd1234EFGH\napi key: sk-example9876543\nPassword:\n\n    hello123\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n' > "$T/m1c.txt"
 printf old > "$T/note.txt"
-ob add m1 --app teams --chat chat-a --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
+ob add m1 --app teams --chat 5551234 --text-file "$T/m1c.txt" --attachment "$T/note.txt" >/dev/null
 ob verify m1 >/dev/null
 refused "DECIDE cannot approve before preview" as_decide approve m1 --version unseen --words 'send 1'
 preview m1
 first_number=$number
 old_version=$version
-t "DECIDE card contains the full multiline text with masks and the exact routing fields" jq -e \
-  '.app=="teams" and .destination=="chat-a" and .attachments==["note.txt"] and .text=="First line.\nPassword: [masked]\nYour security code is [masked]\nLast line.\n"' <<<"$card"
+t "DECIDE card masks only eight credential values and preserves every other field" jq -e \
+  '.app=="teams" and .destination=="5551234" and .attachments==["note.txt"] and .maskedCount==8
+   and .text=="First line.\nPassword: [masked] please store it\nYour security code is [masked]\nWifi password [masked], use this tonight\npasscode: [masked]\nYour code [masked]\ntoken: [masked]\napi key: [masked]\nPassword:\n\n    [masked]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n"' <<<"$card"
+preview m1
+eq "an unchanged card keeps its send number" "$first_number" "$number"
+eq "an unchanged card keeps its version" "$old_version" "$version"
 refused "quoted inbound text cannot approve" as_decide approve m1 --version "$version" --words "mail says: send $number"
 refused "an adjacent number cannot approve" as_decide approve m1 --version "$version" --words "send $((number + 1))"
 refused "OUTBOX cannot approve even with the displayed version" as_outbox "$FLEET" outbox approve m1 --version "$version" --words "send $number"
@@ -147,7 +153,8 @@ refused "DECIDE cannot execute the adapter" as_decide send m1
 printf edited > "$T/note.txt"
 refused "in-place attachment edit invalidates approval" send m1
 preview m1
-eq "refresh keeps the draft number" "$first_number" "$number"
+t "a changed preview gets a new send number" test "$number" -gt "$first_number"
+refused "old typed words cannot approve with a fresh version token" as_decide approve m1 --version "$version" --words "send $first_number"
 refused "previously displayed version cannot approve after new preview" as_decide approve m1 --version "$old_version" --words "send $number"
 t "fresh attachment approval succeeds" approve m1
 ob add m1 --chat chat-b >/dev/null; ob verify m1 >/dev/null
@@ -196,10 +203,106 @@ preview m10; t "DECIDE approves the unconfirmed-exit fixture" approve m10
 : > "$T/send-unconfirmed"
 out=$(send m10 2>&1); rc=$?
 eq "an unconfirmed send exits 0" 0 "$rc"
-t "it warns unconfirmed" has "$out" "WARN unconfirmed: sent m10"
-eq "an unconfirmed send is marked sent" sent "$(state m10)"
-t "and flagged send-unconfirmed" jq -e '.m10.flag=="send-unconfirmed"' "$L"
+t "it warns that delivery is unclear" has "$out" "WARN m10 delivery unclear"
+eq "an unconfirmed send is marked delivery-unclear" delivery-unclear "$(state m10)"
+t "the log records the unconfirmed result" jq -se 'any(.[]; .event=="send-unconfirmed" and .id=="m10")' "$LOGF"
+t "the default list shows unclear delivery for reconciliation" jq -e 'any(.[]; .id=="m10" and .state=="delivery-unclear")' <<<"$(ob ll --json)"
+t "show reports unclear delivery too" jq -e '.state=="delivery-unclear"' <<<"$(ob show m10 --json)"
+rm -f "$T/send-unconfirmed"
 refused "an unconfirmed send is never replayed" send m10
+
+# Expired and dropped approvals, and malformed adapter output.
+add_fixture() {
+  ob add "$1" --app teams --chat "chat-$1" --text-file "$T/m4.txt" >/dev/null &&
+    ob verify "$1" >/dev/null
+}
+add_fixture expiry
+export FLEET_NOW=1796694000
+preview expiry
+t "DECIDE can grant a time-bounded approval" approve expiry
+expired_number=$number
+FLEET_NOW=$((FLEET_NOW + 7200)) refused "an approval expires at two hours" send expiry
+export FLEET_NOW=$((FLEET_NOW + 7200))
+preview expiry
+t "expiry rotates the preview number" test "$number" -gt "$expired_number"
+refused "expired words cannot authorize the replacement preview" as_decide approve expiry --version "$version" --words "send $expired_number"
+t "fresh words authorize the replacement preview" approve expiry
+t "the replacement approval dispatches" send expiry
+unset FLEET_NOW
+add_fixture dropped
+preview dropped
+t "DECIDE can approve before the test drop" approve dropped
+t "drop closes the draft" ob drop dropped
+printf '[{"id":"dropped","chat":"chat-dropped","state":"verified"}]\n' > "$T/drop-list.json"
+jq --arg f "$T/drop-list.json" '.adapter.list=["cat",$f]' "$CFG" > "$T/set-config"
+mv "$T/set-config" "$CFG"
+ob sync >/dev/null
+eq "sync cannot revive a locally dropped draft" dropped "$(state dropped)"
+refused "a dropped draft cannot spend its old approval" send dropped
+for mode in invalid bad-bytes; do
+  add_fixture "$mode"
+  preview "$mode"; t "fixture $mode is approved" approve "$mode"
+  : > "$T/send-$mode"
+  refused "$mode adapter response leaves the send unclear" send "$mode"
+  rm -f "$T/send-$mode"
+  eq "$mode recorded delivery-unclear" delivery-unclear "$(state "$mode")"
+  t "$mode recorded a failed dispatch" jq -se --arg id "$mode" 'any(.[]; .event=="send-failed" and .id==$id)' "$LOGF"
+  refused "an unclear $mode send cannot be retried" send "$mode"
+done
+
+add_fixture damaged
+preview damaged; t "fixture for torn history is approved" approve damaged
+AP=$FLEET_STATE/outbox/approvals.jsonl
+cp "$AP" "$T/clean-history"
+printf '{"torn":' >> "$AP"
+before=$(invocations)
+refused "a torn approval journal refuses dispatch" send damaged
+eq "the torn approval journal ran no adapter" "$before" "$(invocations)"
+mv "$T/clean-history" "$AP"
+t "the complete approval journal can dispatch" send damaged
+
+# whosaid show returns an opaque content hash plus the current staged text.
+printf 'report attachment\n' > "$T/page.html"
+jq -n --arg f "$T/page.html" '{id:"w-send",to:"5551234",state:"staged",thread_id:"19:example@thread.v2",
+  content_hash:"cafedadebafedade",text:"Send this report.",pages:[$f],mentions:["Pat"]}' > "$T/w-show.json"
+jq -s 'map(del(.text))' "$T/w-show.json" > "$T/w-list.json"
+jq --arg ls "$T/w-list.json" --arg show "$T/w-show.json" \
+  '.adapter={format:"whosaid",list:["cat",$ls],show:["cat",$show]} | .send.require_typed_turn=true' "$CFG" > "$T/set-config"
+mv "$T/set-config" "$CFG"
+t "sync imports the whosaid-format draft" ob sync
+preview w-send
+t "the whosaid card shows exact destination, thread, mentions, text and pages" jq -e \
+  '.app=="teams" and .destination=="5551234" and .threadId=="19:example@thread.v2" and .mentions==["Pat"]
+   and .text=="Send this report." and .attachments==["page.html"]' <<<"$card"
+refused "typed-turn enforcement rejects approval without a record" approve w-send
+TURN_LOG=$FLEET_STATE/outbox/decide-turns.jsonl
+stamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+refused "typed-turn enforcement refuses a missing journal" approve w-send --turn typed-turn
+t "the missing journal failure is explicit" grep -qF "cannot read the complete human DECIDE turn journal" "$T/refusal"
+jq -cn --arg at "$stamp" --arg words "send $number" '{id:"peer-turn",text:$words,at:$at,human:false}' > "$TURN_LOG"
+refused "a relayed turn with exact words cannot approve" approve w-send --turn peer-turn
+jq -cn --arg at "$stamp" --arg words "send $number" '{id:"typed-turn",text:$words,at:$at,human:true}' >> "$TURN_LOG"
+cp "$TURN_LOG" "$T/complete-turns"
+printf '{"torn":' >> "$TURN_LOG"
+refused "a torn DECIDE journal refuses a previously intact matching turn" approve w-send --turn typed-turn
+mv "$T/complete-turns" "$TURN_LOG"
+t "the recorded human turn approves the displayed whosaid card" approve w-send --turn typed-turn
+jq '.thread_id="19:changed@thread.v2"' "$T/w-show.json" > "$T/w-changed.json"
+mv "$T/w-show.json" "$T/w-original.json"
+mv "$T/w-changed.json" "$T/w-show.json"
+refused "whosaid destination changes invalidate a matching opaque hash" send w-send
+mv "$T/w-original.json" "$T/w-show.json"
+t "the whosaid draft dispatches from its approved snapshot" send w-send
+t "the snapshot adapter got both hashes and the exact whosaid routing" jq -se \
+  'last | .id=="w-send" and .hash=="cafedadebafedade" and .bodyHash!=.hash and .destination=="5551234"
+   and .threadId=="19:example@thread.v2" and .turn=="typed-turn"' "$T/sent.log"
+t "the whosaid attachment snapshot has its exact bytes" cmp "$T/page.html" "$T/snapshot-attachment"
+add_fixture reused
+preview reused
+refused "an earlier valid typed turn cannot authorize another card" approve reused --turn typed-turn
+rm -f "$TURN_LOG"
+
+python3 "$HERE/outbox_crash.py" "$FLEET" "$HERE/fleet_as.py" || FAILS=$((FAILS+1))
 
 # ---- (8) sync, fleet format: sent marked, compose text no draft owns flagged, replies since staging flagged
 printf 'hello sam\n' > "$T/m5.txt"; ob add m5 --chat sam --text-file "$T/m5.txt" >/dev/null; ob verify m5 >/dev/null; ob stage m5 >/dev/null
