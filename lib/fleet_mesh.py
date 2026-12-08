@@ -2993,13 +2993,18 @@ def damaged_decision_ids(damaged):
     return {match.decode("ascii") for _, raw, _ in damaged for match in _RAW_DECISION_ID.findall(raw)}
 
 
-def _decision_log():
+def read_decision_file(path, *, require_id=True):
+    """Read the valid rows and preserved damage under the decision file's shared lock."""
     try:
-        with open(decisions_log_path(), "rb") as f:
+        with open(path, "rb") as f:
             fcntl.flock(f, fcntl.LOCK_SH)
-            return _read_decision_rows(f, require_id=False)
+            return _read_decision_rows(f, require_id=require_id)
     except FileNotFoundError:
         return [], []
+
+
+def _decision_log():
+    return read_decision_file(decisions_log_path(), require_id=False)
 
 
 def decision_log_rows():
