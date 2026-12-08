@@ -17,7 +17,6 @@ from urllib.parse import quote
 
 import fleet_mesh as mesh
 import fleet_stale as stale
-from fleet_decisions import goal_items, split_inline
 from fleet_revisions import REVISABLE, changed_fields
 
 
@@ -60,8 +59,7 @@ def key_for(text):
 
 
 def verify_call_history(call):
-    # A frontend may default an unpinned answer to the current revision. Verify
-    # the grant meaning at every revision, even when the answer appears current.
+    # Keep the grant question and the meaning of the options fixed across revisions.
     error = "grant call history changed or could not be verified; open a new call"
     rev = call.get("rev", 1)
     history = call.get("revisions", [])
@@ -83,77 +81,16 @@ def verify_call_history(call):
         snapshot.update(old)
 
 
-def legacy_questions(rows):
-    """Question text the old picker could group, including earlier desk and store copies."""
-    questions = set()
-    for row in rows:
-        texts = [row.get("question")]
-        for entry in row.get("revisions") or []:
-            if isinstance(entry, dict) and isinstance(entry.get("old"), dict):
-                texts.append(entry["old"].get("question"))
-        for value in texts:
-            if isinstance(value, str):
-                questions.update((mesh._norm(value), mesh._norm(split_inline(value)[0])))
-    questions.discard("")
-    return questions
-
-
-def verify_pick_scope(call, decisions, row, log, answered):
-    """The old picker could mark and log answers for every normalized match."""
-    exact_rev = (type(row.get("answeredRev")) is int and type(call.get("answeredRev")) is int
-                 and row["answeredRev"] == call["answeredRev"])
-    if any(field in record for record in (call, row) for field in ("shownVersion", "answerDelivery", "deliveryId")):
-        # decision_version() writes the same 32-character token in both stores.
-        shown = row.get("shownVersion")
-        kind = row.get("kind")
-        if (not exact_rev or not isinstance(shown, str) or not re.fullmatch(r"[a-f0-9]{32}", shown)
-                or shown != call.get("shownVersion") or kind not in ("pick", "own") or kind != call.get("answerKind")):
-            raise Refused("decision answer is missing a matching shown version; open a fresh call and answer "
-                          "from the web or terminal UI, or pass --version with the displayed version to "
-                          "fleet decisions pick")
-        return
-    if exact_rev and (row.get("via") == "quiet-queue" or (row.get("via") == "ui" and not row.get("warning"))):
-        # The old UI picker included a revision in the log only with a warning.
-        return
-    aliases = {alias: decision["id"] for decision in decisions for alias in (decision.get("aliases") or [])}
-    variants = {}
-    # The desk can supply different punctuation, options and revision history for
-    # a canonical call. Keep both copies even when the desk still uses an alias.
-    for record in decisions + goal_items():
-        cid = record.get("id")
-        if cid:
-            variants.setdefault(aliases.get(cid, cid), []).append(record)
-    questions = legacy_questions(variants[call["id"]])
-    # DECIDE records picks to whole seconds, even when a source supplies fractions.
-    second = answered[:19]
-    neighbors = set()
-    for cid, copies in variants.items():
-        if cid == call["id"]:
-            continue
-        eligible = []
-        for other in copies:
-            opened = timestamp(other.get("at"))
-            if not opened or opened[:19] <= second:
-                eligible.append(other)
-        if questions.isdisjoint(legacy_questions(eligible)):
-            continue
-        neighbors.add(cid)
-        for other in eligible:
-            closed = timestamp(other.get("answeredAt") or other.get("overtakenAt"))
-            if other.get("status") == "open" or not closed or closed[:19] >= second:
-                raise Refused("similar decision call was open when this answer was recorded; open a fresh call")
-    if row.get("via") == "ui" and neighbors:
-        # Legacy picks copied the same relay metadata and text to each call.
-        # The individual answer timestamps can straddle a second boundary.
-        fields = ("via", "frontend", "kind", "verbatim", "relayedTo", "delivery")
-        logged_at = timestamp(row.get("at"))
-        for other in log:
-            at = timestamp(other.get("at"))
-            other_id = other.get("id")
-            if (aliases.get(other_id, other_id) in neighbors and at and logged_at
-                    and abs((datetime.fromisoformat(at) - datetime.fromisoformat(logged_at)).total_seconds()) <= 1
-                    and all(other.get(field) == row.get(field) for field in fields)):
-                raise Refused("answer may have been copied from another call in the same pick; open a fresh call")
+def verify_pick_binding(call, row):
+    shown = call.get("shownVersion")
+    rev = call.get("answeredRev")
+    if (not isinstance(shown, str) or not re.fullmatch(r"[a-f0-9]{32}", shown)
+            or shown != row.get("shownVersion") or type(rev) is not int
+            or type(row.get("answeredRev")) is not int or rev != row["answeredRev"]
+            or call.get("answerKind") != "pick" or row.get("kind") != "pick"):
+        raise Refused("decision answer is missing a matching shown version, revision or option pick; "
+                      "open a fresh call and pick Yes from the web or terminal UI, or pass --version "
+                      "with the displayed version to fleet decisions pick")
 
 
 def verify_notes(call, row, answered):
@@ -176,8 +113,7 @@ def verify_notes(call, row, answered):
 def decision(key, cid):
     if not re.fullmatch(r"Q[1-9][0-9]*", cid):
         raise Refused("expected DECIDE call Q<number>")
-    decisions = mesh.decisions()
-    matches = [row for row in decisions if row.get("id") == cid]
+    matches = [row for row in mesh.decisions() if row.get("id") == cid]
     if len(matches) > 1:
         raise Refused("multiple records for the grant call; open a fresh call")
     call = matches[0] if matches else None
@@ -187,38 +123,25 @@ def decision(key, cid):
     if call.get("answeredRev", call.get("rev", 1)) != call.get("rev", 1):
         raise Refused("grant answer was for a previous call revision")
     verify_call_history(call)
-    log = mesh._parse_lines(mesh.decisions_log_path())
-    rows = [r for r in log if r.get("id") == cid]
+    rows = [r for r in mesh._parse_lines(mesh.decisions_log_path()) if r.get("id") == cid]
     row = rows[-1] if rows else {}
+    verify_pick_binding(call, row)
+    via, frontend = row.get("via"), row.get("frontend")
+    delivery = call.get("answerDelivery")
+    allowed_frontends = {"ui": ("web", "cli", "tui"), "quiet-queue": ("cli",)}
     words = row.get("verbatim", "")
     picks = {f"{o['letter']}: {YES}".lower(): o["letter"] for o in mesh.option_list(call) if o["text"] == YES}
     expanded = mesh.answer_with_text(call, words)
     answered = timestamp(call.get("answeredAt"))
-    # A desk answer can have two log rows. The desk script preserves what the operator typed,
-    # while the mesh row names the sender and may expand a bare option letter.
-    via_desk = row.get("via") not in ("ui", "quiet-queue") and (
-        row.get("by") == mesh.desk_name() or (
-            set(row) == {"id", "at", "asker", "verbatim", "relayedTo"}
-            and any(r.get("by") == mesh.desk_name() and r.get("verbatim") == expanded
-                    and r.get("human") is not False for r in rows[:-1])))
-    via_ui_pick = (row.get("via") == "ui" and row.get("frontend") in ("web", "cli", "tui")
-                   and row.get("kind") in ("pick", "own"))
-    via_queue_pick = (row.get("via") == "quiet-queue" and row.get("frontend") == "cli"
-                      and row.get("kind") == "pick" and type(row.get("answeredRev")) is int
-                      and row["answeredRev"] == call.get("answeredRev") == call.get("rev", 1))
-    via_pick = row.get("by") in (None, "", mesh.desk_name()) and (via_ui_pick or via_queue_pick)
-    if (not (via_desk or via_pick) or row.get("human") is False or not answered
-            or expanded != call.get("answer") or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
-        raise Refused("missing an explicit current grant answer from DECIDE")
-    verify_pick_scope(call, decisions, row, log, answered)
+    if (frontend not in allowed_frontends.get(via, ()) or via != call.get("via")
+            or frontend != call.get("answerFrontend") or not isinstance(delivery, dict)
+            or not delivery.get("key") or row.get("deliveryId") != delivery["key"]
+            or row.get("by") != delivery.get("from") or row.get("by") != mesh.desk_name()
+            or row.get("human") is False or not answered or words != call.get("answer")
+            or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
+        raise Refused("missing an explicit current grant answer from DECIDE; open a fresh call")
     verify_notes(call, row, answered)
-    if via_desk and not row.get("by"):
-        desk_row = next(r for r in reversed(rows[:-1]) if r.get("by") == mesh.desk_name()
-                        and r.get("verbatim") == expanded and r.get("human") is not False)
-        verify_notes(call, desk_row, answered)
-    if via_pick and row.get("kind") == "pick":
-        words = picks.get(words.strip().lower(), words)
-    return words, call["answeredAt"], answered
+    return picks.get(words.strip().lower(), words), call["answeredAt"], answered
 
 
 SCHEMA = """
@@ -273,6 +196,13 @@ def receipt_path():
     return Path(mesh.state_dir()) / "pr-grants.sqlite3"
 
 
+def database_busy(exc):
+    return isinstance(exc, sqlite3.OperationalError) and (
+        getattr(exc, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
+        or str(exc) in ("database is locked", "database table is locked", "database schema is locked")
+    )
+
+
 def connect():
     db = None
     try:
@@ -287,9 +217,7 @@ def connect():
     except (sqlite3.Error, Refused) as exc:
         if db is not None:
             db.close()
-        if isinstance(exc, sqlite3.OperationalError) and (
-                getattr(exc, "sqlite_errorname", "").startswith(("SQLITE_BUSY", "SQLITE_LOCKED"))
-                or str(exc) in ("database is locked", "database table is locked", "database schema is locked")):
+        if database_busy(exc):
             raise Refused("PR grant receipts are busy; try again") from exc
         raise Refused(f"PR grant receipts are damaged or unreadable: {exc}. "
                       "Do not delete it. Preserve the file and restore it from a trusted backup.") from exc
@@ -300,6 +228,7 @@ def connect():
     return db
 
 
+AUTHORITY_BUSY = "PR grant authority is busy; try again"
 AUTHORITY_RECOVERY = (
     "PR grant authority is damaged or unreadable. Do not delete it. Preserve the file and "
     "restore it from a trusted backup before opening a fresh call."
@@ -313,7 +242,7 @@ def connect_authority():
     db = None
     try:
         db = open_database(path, AUTHORITY_SCHEMA, seed)
-        with db:
+        with write(db):
             if db.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise Refused(AUTHORITY_RECOVERY)
             db.execute("SELECT call, pr, stopped_at FROM used_calls LIMIT 0")
@@ -322,16 +251,23 @@ def connect_authority():
     except (sqlite3.Error, OSError, Refused) as exc:
         if db is not None:
             db.close()
+        if database_busy(exc):
+            raise Refused(AUTHORITY_BUSY) from exc
         raise Refused(AUTHORITY_RECOVERY) from exc
     with closing(db):
         yield db
 
 
 @contextmanager
-def write(db):
-    with db:
-        db.execute("BEGIN IMMEDIATE")
-        yield
+def write(db, *, busy_message=None):
+    try:
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            yield
+    except sqlite3.Error as exc:
+        if busy_message and database_busy(exc):
+            raise Refused(busy_message) from exc
+        raise
 
 
 def grant_status(row, authority):
@@ -362,7 +298,7 @@ def grant(db, authority, key, cid, host):
     _, _, pr_id = host.open_pr(key, answered)
     # Commit the one-use record first. A crash can consume a yes without
     # activating it, but never activates a yes whose consumption was lost.
-    with write(db), write(authority):
+    with write(db), write(authority, busy_message=AUTHORITY_BUSY):
         recovered = authority.execute("SELECT max(after) FROM recovery").fetchone()[0]
         if recovered and answered <= recovered:
             raise Refused("PR grant authority was missing when receipts existed. Do not delete it. "
@@ -393,7 +329,7 @@ def stop(key):
     if ((lane and lane != mesh.desk_name())
             or os.environ.get("FLEET_ROLE", "").lower() not in ("", "decide")):
         raise Refused("stop is for the operator or DECIDE")
-    with connect_authority() as authority, write(authority):
+    with connect_authority() as authority, write(authority, busy_message=AUTHORITY_BUSY):
         at = now()
         authority.execute("INSERT OR REPLACE INTO stops VALUES (?, ?)", (key, at))
         authority.execute("UPDATE used_calls SET stopped_at = ? WHERE pr = ? AND stopped_at IS NULL", (at, key))
@@ -755,7 +691,7 @@ def run(db, authority, key, options, host):
     marker = uuid4().hex if action not in WRITES_BASE else None
     event = "APPROVE" if action == "approve" else options.event
     # Reserve the attempt before sending. The final grant check and reservation share the stop lock.
-    with write(db), write(authority):
+    with write(db), write(authority, busy_message=AUTHORITY_BUSY):
         if active(db, authority, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
         current = latest_request(db, key, options.request_id)
