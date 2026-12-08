@@ -17,6 +17,7 @@ from unittest.mock import patch
 FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
 sys.path.insert(0, str(FLEET.parents[1] / "lib"))
 from fleet_pr_grant import GitHub, HostError
+from fleet_revisions import apply_revision
 
 
 PR = "example-lab/fixture#12"
@@ -33,8 +34,9 @@ import json, os, sys, time
 from pathlib import Path
 
 cfg = json.loads(Path(os.environ["FIXTURE"]).read_text())
+assert os.environ["GH_HOST"] == "github.com"
 if sys.argv[1:3] == ["pr", "view"]:
-    assert sys.argv[3:7] == ["12", "--repo", "example-lab/fixture", "--json"]
+    assert sys.argv[3:7] == ["12", "--repo", "github.com/example-lab/fixture", "--json"]
     print(json.dumps(cfg["merge_view"]))
     sys.exit(0)
 if sys.argv[1:3] == ["pr", "checks"]:
@@ -91,7 +93,7 @@ class GrantCLI(unittest.TestCase):
         self.body.write_text("Please add an assertion for the empty response.")
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "GH_"))}
         self.env.update(PATH=f"{self.root}:{os.environ['PATH']}", FLEET_STATE=str(self.state),
-                        FIXTURE=str(self.fixture), REQUESTS=str(self.requests), READY=str(self.ready),
+                        GH_HOST="elsewhere.invalid", FIXTURE=str(self.fixture), REQUESTS=str(self.requests), READY=str(self.ready),
                         RELEASE=str(self.release))
         self.responses = {}
         self.failures = {}
@@ -188,12 +190,47 @@ class GrantCLI(unittest.TestCase):
         self.cli("grant", PR, "--call", "Q1", env={"FLEET_NAME": "fixture-lane", "FLEET_ROLE": "worker"})
         self.assertEqual(self.cli("status", PR)["words"], "a")
 
+    def test_revision_cannot_change_the_authorization_shown_to_the_human(self):
+        path = self.state / "decisions.jsonl"
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        options = [YES, "Decline the grant"]
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        base = {"id": "Q1", "from": "fixture-lane", "at": at, "status": "open",
+                "question": question, "options": options}
+        for initial, malformed in (
+            ({"options": list(reversed(options))}, None),
+            ({"question": f"Authorize one comment on {PR} until stopped or closed?"}, None),
+            ({}, "missing"),
+            ({}, "truncated"),
+            ({}, None),
+        ):
+            with self.subTest(initial=initial, malformed=malformed):
+                call = dict(base, **initial)
+                change = {key: base[key] for key in initial} or {"claims": ["Head refreshed"]}
+                apply_revision(call, change, "refresh", "fixture-lane")
+                if malformed == "missing":
+                    del call["revisions"]
+                elif malformed == "truncated":
+                    del call["revisions"][0]["old"]
+                path.write_text(json.dumps(call) + "\n")
+                result = subprocess.run([str(FLEET), "decisions", "pick", "Q1", "a"],
+                                        env=self.env, capture_output=True, text=True, timeout=8)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if initial or malformed:
+                    self.cli("grant", PR, "--call", "Q1", error="open a new call")
+                else:
+                    self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+        self.assertEqual(self.mutations(), [])
+
     def test_quiet_queue_requires_the_exact_human_pick_revision(self):
         decision_file = self.state / "decisions.jsonl"
         log_file = self.state / "decisions-log.jsonl"
         call = {"id": "Q1", "status": "answered", "question": f"Authorize standing PR actions for {PR} until stopped or closed?",
                 "options": [YES, "Decline the grant"], "answer": f"a: {YES}", "answeredAt": THEN,
                 "rev": 2, "answeredRev": 2, "answerKind": "pick", "via": "quiet-queue"}
+        initial = dict(call, status="open", rev=1)
+        apply_revision(initial, {"claims": ["Head refreshed"]}, "facts only", "fixture-lane")
+        call.update(claims=initial["claims"], revisions=initial["revisions"])
         row = {"id": "Q1", "at": THEN, "asker": "fixture-lane", "verbatim": call["answer"],
                "relayedTo": ["fixture-lane"], "via": "quiet-queue", "frontend": "cli", "kind": "pick",
                "answeredRev": 2, "copiedTo": [], "delivery": {}}
@@ -215,6 +252,11 @@ class GrantCLI(unittest.TestCase):
 
         decision_file.write_text(json.dumps(call) + "\n")
         recorded(row)
+        changed = dict(call, status="open", rev=1, options=list(reversed(call["options"])), revisions=[])
+        apply_revision(changed, {"options": call["options"]}, "switch options", "fixture-lane")
+        decision_file.write_text(json.dumps(dict(changed, status="answered")) + "\n")
+        self.cli("grant", PR, "--call", "Q1", error="open a new call")
+        decision_file.write_text(json.dumps(call) + "\n")
         self.cli("grant", PR, "--call", "Q1")
         self.assertEqual(self.cli("status", PR)["words"], "a")
 
@@ -446,7 +488,7 @@ class GrantCLI(unittest.TestCase):
         self.responses[f"GET {path}?per_page=100"] = [[{"id": 94, "body": self.body.read_text()}]]
         self.set_pr(NEXT)
         self.cli(*args, error="no matching GitHub confirmation")
-        self.responses[f"GET {path}?per_page=100"][0].append({"id": 95, "body": posted})
+        self.responses[f"GET {path}?per_page=100"][0].append({"id": 95, "body": "Edited on GitHub.\r\n" + posted.splitlines()[-1]})
         reused = self.cli(*args)
         self.assertEqual(reused, self.cli(*args))
         receipt, = self.cli("log", PR)
@@ -503,23 +545,28 @@ class GrantCLI(unittest.TestCase):
         self.responses[f"POST {path}"] = {"id": 94}
         args = ("run", PR, "comment", "--body-file", str(self.body))
         blocked = (
+            "- run `foo\n- @octocat wrote `bar`",
+            "| a | b |\n|---|---|\n| `x | @octocat ` |",
+            "<!--\n\n```\n-->\n@octocat\n```",
+            "```\n@octocat", "Use `@types/\nnode`.",
+            "See https://www.npmjs.com/package/@types/node.",
             "_@octocat_ please look", "&#64;octocat please look", "` @octocat", "&#96;@octocat&#96;",
             "a `x\n` @octocat `y`", "@@octocat", "<summary>`@octocat` notes</summary>",
             "a <!-- `x @octocat ` -->", 'a <i title="`tag @octocat`">x</i>',
             "a <https://example.invalid/`@octocat`>",
             "a <i title='> `@octocat`'>x</i>", "<!-- start\n\n`@octocat`\n-->",
         )
-        for body in blocked:
+        for index, body in enumerate(blocked):
             with self.subTest(body=body):
                 self.body.write_text(body)
-                self.cli(*args, error="mention notifications")
+                error = self.cli(*args, "--request-id", f"blocked-{index}", error="mention notifications")
+                self.assertRegex(error, r"line [1-9]")
         self.assertEqual(self.mutations(), [])
-        for index, body in enumerate(("Use `@types/\nnode`.", "```python\n@dataclass\n```",
-                                      "```suggestion\n@decorator\n```",
-                                      "See https://www.npmjs.com/package/@types/node.")):
+        for index, body in enumerate(("Use `@types/node`.", "```python\n@dataclass\n```",
+                                      "```suggestion\n@decorator\n```")):
             self.body.write_text(body)
             self.cli(*args, "--request-id", f"markup-{index}")
-        self.assertEqual(len(self.mutations()), 4)
+        self.assertEqual(len(self.mutations()), 3)
 
     def test_merge_queue_applies_from_ruleset_or_branch(self):
         self.grant()
@@ -641,6 +688,52 @@ class GrantCLI(unittest.TestCase):
         self.assertEqual(posted["outcome"], "succeeded")
         self.assertEqual(self.cli(*later), posted)
         self.assertEqual(len(self.mutations()), 3)
+
+    def test_receipt_initialization_publishes_only_a_complete_database(self):
+        import fleet_pr_grant as module
+        link = os.link
+
+        def crash_before_publish(src, dest):
+            if Path(dest).name == "pr-grants.sqlite3":
+                raise OSError("simulated crash")
+            link(src, dest)
+
+        with patch.dict(os.environ, self.env), patch.object(module.os, "link", crash_before_publish):
+            with self.assertRaisesRegex(OSError, "simulated crash"):
+                module.connect()
+        self.assertFalse(self.state.joinpath("pr-grants.sqlite3").exists())
+        command = [str(FLEET), "pr-grant", "status", PR]
+        pending = [subprocess.Popen(command, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                   for _ in range(2)]
+        for process in pending:
+            _, err = process.communicate(timeout=8)
+            self.assertEqual(process.returncode, 0, err)
+        self.cli("stop", PR)
+
+    def test_stop_survives_damaged_and_deleted_receipts(self):
+        self.grant()
+        db = self.state / "pr-grants.sqlite3"
+        db.write_bytes(b"")
+        self.cli("stop", PR)
+        db.unlink()
+        self.answer("Q2")
+        for call in ("Q1", "Q2"):
+            self.cli("grant", PR, "--call", call, error="predates the stop")
+        self.answer("Q3", at="2099-01-01T00:00:00Z")
+        self.cli("grant", PR, "--call", "Q3")
+        db.unlink()
+        self.cli("grant", PR, "--call", "Q3", error="already been used")
+        self.assertEqual(self.mutations(), [])
+
+    def test_pr_view_and_checks_use_the_pr_host(self):
+        gh = GitHub()
+        view = dict(self.merge_view, mergeStateStatus="UNSTABLE")
+        with patch.dict(os.environ, {"GH_HOST": "elsewhere.invalid"}), \
+                patch.object(gh, "gh", side_effect=[json.dumps(view), "[]"]) as command:
+            gh.require_clean_merge(PR, HEAD, BASE)
+        for call in command.call_args_list:
+            args = call.args[0]
+            self.assertEqual(args[args.index("--repo") + 1], "github.com/example-lab/fixture")
 
     def test_empty_existing_receipt_database_refuses_replay(self):
         self.grant()

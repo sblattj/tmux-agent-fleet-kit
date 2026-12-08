@@ -11,10 +11,12 @@ import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from uuid import uuid4
 from urllib.parse import quote
 
 import fleet_mesh as mesh
+from fleet_revisions import REVISABLE, changed_fields
 
 
 REPO = r"[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+"
@@ -55,6 +57,30 @@ def key_for(text):
     return text.lower()
 
 
+def verify_call_history(call):
+    # A frontend may default an unpinned answer to the current revision. Verify
+    # the grant meaning at every revision, even when the answer appears current.
+    error = "grant call history changed or could not be verified; open a new call"
+    rev = call.get("rev", 1)
+    history = call.get("revisions", [])
+    if type(rev) is not int or rev < 1 or not isinstance(history, list) or len(history) != rev - 1:
+        raise Refused(error)
+    snapshot = {field: call.get(field) for field in REVISABLE}
+    for number, entry in zip(range(rev, 1, -1), reversed(history)):
+        if not isinstance(entry, dict) or type(entry.get("rev")) is not int or entry["rev"] != number:
+            raise Refused(error)
+        old, new = entry.get("old"), entry.get("new")
+        if (not isinstance(old, dict) or not isinstance(new, dict) or not new
+                or old.keys() != new.keys() or new.keys() - snapshot.keys()
+                or any(value != snapshot[field] for field, value in new.items())
+                or any(old[field] != new[field] for field in ("question", "options") if field in new)
+                or not all(value is None or isinstance(value, list)
+                           for value in (old.get("claims"), new.get("claims")))
+                or entry.get("changed") != changed_fields(old, new)):
+            raise Refused(error)
+        snapshot.update(old)
+
+
 def decision(key, cid):
     if not re.fullmatch(r"Q[1-9][0-9]*", cid):
         raise Refused("expected DECIDE call Q<number>")
@@ -64,6 +90,7 @@ def decision(key, cid):
         raise Refused("no answered standing grant call for this PR")
     if call.get("answeredRev", call.get("rev", 1)) != call.get("rev", 1):
         raise Refused("grant answer was for a previous call revision")
+    verify_call_history(call)
     rows = [r for r in mesh._parse_lines(mesh.decisions_log_path()) if r.get("id") == cid]
     row = rows[-1] if rows else {}
     words = row.get("verbatim", "")
@@ -96,36 +123,63 @@ CREATE TABLE IF NOT EXISTS grants (
     recorded_at TEXT NOT NULL, state TEXT NOT NULL, ended_at TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS active_grant ON grants(pr) WHERE state = 'active';
-CREATE TABLE IF NOT EXISTS stops (pr TEXT PRIMARY KEY, at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS actions (
     id INTEGER PRIMARY KEY, pr TEXT NOT NULL, call TEXT NOT NULL REFERENCES grants(call),
     action TEXT NOT NULL, head TEXT NOT NULL, rulesets TEXT, at TEXT NOT NULL,
-    outcome TEXT NOT NULL, finished_at TEXT, host_id TEXT, detail TEXT
+    outcome TEXT NOT NULL, finished_at TEXT, host_id TEXT, detail TEXT,
+    request_key TEXT, intent_hash TEXT, body_hash TEXT, event TEXT, marker TEXT, classic_protection TEXT, base TEXT
 );
+CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key);
 """
 
 
-def connect():
-    state = Path(mesh.state_dir())
-    state.mkdir(mode=0o700, parents=True, exist_ok=True)
-    path = state / "pr-grants.sqlite3"
-    # The database includes the operator's words. Set the mode on creation, before SQLite opens it.
-    try:
-        os.close(os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
-    except FileExistsError:
-        if path.stat().st_size == 0:
-            raise Refused("PR grant receipt database is empty")
-    db = sqlite3.connect(path, timeout=5)
+AUTHORITY_SCHEMA = """
+CREATE TABLE used_calls (call TEXT PRIMARY KEY, pr TEXT NOT NULL, stopped_at TEXT);
+CREATE INDEX used_calls_pr ON used_calls(pr);
+CREATE TABLE stops (pr TEXT PRIMARY KEY, at TEXT NOT NULL);
+"""
+
+
+def open_database(path, schema):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not path.exists():
+        fd, scratch = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+        os.close(fd)
+        try:
+            with closing(sqlite3.connect(scratch)) as db:
+                db.executescript(schema)
+            try:
+                os.link(scratch, path)
+            except FileExistsError:
+                pass  # Another process published its complete database first.
+        finally:
+            os.unlink(scratch)
+    if path.stat().st_size == 0:
+        raise Refused(f"PR grant database is empty ({path.name})")
+    db = sqlite3.connect(f"file:{quote(str(path.absolute()))}?mode=rw", timeout=5, uri=True)
     db.row_factory = sqlite3.Row
-    db.execute("PRAGMA foreign_keys = ON")
-    db.executescript(SCHEMA)
-    with write(db):
-        columns = {row["name"] for row in db.execute("PRAGMA table_info(actions)")}
-        for name in ("request_key", "intent_hash", "body_hash", "event", "marker", "classic_protection", "base"):
-            if name not in columns:
-                db.execute(f"ALTER TABLE actions ADD COLUMN {name} TEXT")
-        db.execute("CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key)")
     return db
+
+
+def connect():
+    db = open_database(Path(mesh.state_dir()) / "pr-grants.sqlite3", SCHEMA)
+    try:
+        db.execute("PRAGMA foreign_keys = ON")
+        with write(db):
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(actions)")}
+            for name in ("request_key", "intent_hash", "body_hash", "event", "marker", "classic_protection", "base"):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE actions ADD COLUMN {name} TEXT")
+            db.execute("CREATE INDEX IF NOT EXISTS action_requests ON actions(pr, request_key)")
+    except (sqlite3.Error, OSError):
+        db.close()
+        raise
+    return db
+
+
+def connect_authority():
+    path = Path(mesh.decisions_log_path()).with_name("pr-grant-authority.sqlite3")
+    return open_database(path, AUTHORITY_SCHEMA)
 
 
 @contextmanager
@@ -135,40 +189,65 @@ def write(db):
         yield
 
 
-def active(db, key):
-    row = db.execute("SELECT * FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone()
+def grant_status(row, authority):
     if row is None:
+        return None
+    row = dict(row)
+    record = authority.execute("SELECT * FROM used_calls WHERE call = ? AND pr = ?",
+                               (row["call"], row["pr"])).fetchone()
+    if record is None:
+        raise Refused("grant authority is missing for this PR; open a new call")
+    if record["stopped_at"] and row["state"] == "active":
+        row.update(state="stopped", ended_at=record["stopped_at"])
+    return row
+
+
+def active(db, authority, key):
+    row = db.execute("SELECT * FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone()
+    row = grant_status(row, authority)
+    if row is None or row["state"] != "active":
         raise Refused("no active PR grant")
     return row
 
 
-def grant(db, key, cid, host):
+def grant(db, authority, key, cid, host):
     if os.environ.get("FLEET_NAME") and not os.environ.get("FLEET_ROLE"):
         raise Refused("named fleet callers must have a role to record a grant")
     words, raw_time, answered = decision(key, cid)
     _, _, pr_id = host.open_pr(key, answered)
-    with write(db):
-        stopped = db.execute("SELECT at FROM stops WHERE pr = ?", (key,)).fetchone()
+    # Commit the one-use record first. A crash can consume a yes without
+    # activating it, but never activates a yes whose consumption was lost.
+    with write(db), write(authority):
+        stopped = authority.execute("SELECT at FROM stops WHERE pr = ?", (key,)).fetchone()
         if stopped and answered <= stopped["at"]:
             raise Refused("grant predates the stop")
-        if db.execute("SELECT 1 FROM grants WHERE call = ?", (cid,)).fetchone():
+        if (authority.execute("SELECT 1 FROM used_calls WHERE call = ?", (cid,)).fetchone()
+                or db.execute("SELECT 1 FROM grants WHERE call = ?", (cid,)).fetchone()):
             raise Refused("grant call has already been used")
-        if db.execute("SELECT 1 FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone():
-            raise Refused("PR already has an active grant")
+        row = db.execute("SELECT * FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone()
+        if row:
+            # A fresh answer can replace a pre-authority prototype grant.
+            record = authority.execute("SELECT stopped_at FROM used_calls WHERE call = ? AND pr = ?",
+                                       (row["call"], key)).fetchone()
+            if record and not record["stopped_at"]:
+                raise Refused("PR already has an active grant")
+            db.execute("UPDATE grants SET state = 'stopped', ended_at = ? WHERE call = ?",
+                       (record["stopped_at"] if record else now(), row["call"]))
+        authority.execute("INSERT INTO used_calls VALUES (?, ?, NULL)", (cid, key))
         db.execute("INSERT INTO grants VALUES (?, ?, ?, ?, ?, ?, 'active', NULL)",
                    (cid, key, pr_id, words, raw_time, now()))
     return {"pr": key, "call": cid, "state": "active"}
 
 
-def stop(db, key):
+def stop(key):
     lane = os.environ.get("FLEET_NAME")
     if ((lane and lane != mesh.desk_name())
             or os.environ.get("FLEET_ROLE", "").lower() not in ("", "decide")):
         raise Refused("stop is for the operator or DECIDE")
-    with write(db):
+    with closing(connect_authority()) as authority, write(authority):
         at = now()
-        db.execute("INSERT OR REPLACE INTO stops VALUES (?, ?)", (key, at))
-        db.execute("UPDATE grants SET state = 'stopped', ended_at = ? WHERE pr = ? AND state = 'active'", (at, key))
+        authority.execute("INSERT OR REPLACE INTO stops VALUES (?, ?)", (key, at))
+        authority.execute("UPDATE used_calls SET stopped_at = ? WHERE pr = ? AND stopped_at IS NULL", (at, key))
     return {"pr": key, "state": "stopped"}
 
 
@@ -180,7 +259,7 @@ class GitHub:
     hostname = "github.com"
 
     def gh(self, cmd, data=None, *, cwd=None, checks=False):
-        env = dict(os.environ, GH_DEBUG="", GH_PROMPT_DISABLED="1")
+        env = dict(os.environ, GH_DEBUG="", GH_PROMPT_DISABLED="1", GH_HOST=self.hostname)
         try:
             result = subprocess.run(["gh", *cmd], input=json.dumps(data) if data is not None else "",
                                     capture_output=True, text=True, timeout=20, env=env, cwd=cwd)
@@ -323,7 +402,7 @@ class GitHub:
 
     def require_clean_merge(self, key, head, base):
         repo, number = key.split("#")
-        opts = ["--repo", repo]
+        opts = ["--repo", f"{self.hostname}/{repo}"]
         result = json.loads(self.gh(["pr", "view", number, *opts, "--json",
                                     "headRefOid,baseRefName,mergeStateStatus,reviewDecision,isDraft,state"]))
         if (result.get("headRefOid") != head or result.get("baseRefName") != base or result.get("state") != "OPEN"):
@@ -366,7 +445,7 @@ class GitHub:
         if not receipt["marker"]:
             # A matching base ref, or a closed PR, alone cannot identify who wrote it.
             return None
-        body = marked_body(options.body, receipt["marker"])
+        marker = marked_body(None, receipt["marker"])
         if action in ("review", "approve"):
             rows = self.api(f"{path}/reviews?per_page=100", pages=True)
             expected = {"APPROVE": "APPROVED", "COMMENT": "COMMENTED",
@@ -377,7 +456,7 @@ class GitHub:
             rows = [row for row in rows if row.get("in_reply_to_id") == options.comment_id]
         else:
             rows = self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
-        ids = [row["id"] for row in rows if row.get("body") == body and type(row.get("id")) is int]
+        ids = [row["id"] for row in rows if marker in (row.get("body") or "") and type(row.get("id")) is int]
         return ids[0] if len(ids) == 1 else None
 
     def submit(self, key, action, head, base, options, marker):
@@ -466,7 +545,7 @@ def resolve(db, key, options):
         return receipt_result(db.execute("SELECT * FROM actions WHERE id = ?", (row["id"],)).fetchone())
 
 
-def run(db, key, options, host):
+def run(db, authority, key, options, host):
     intent, body_hash = request_intent(options)
     previous = latest_request(db, key, options.request_id)
     retry_head = None
@@ -492,7 +571,7 @@ def run(db, key, options, host):
                     raise Refused(f"action {previous['id']} {previous['outcome']}: no matching GitHub confirmation")
                 return finish(db, previous["id"], host_id)
 
-    original = active(db, key)
+    original = active(db, authority, key)
     action = options.action
     since = timestamp(original["answered_at"])
     try:
@@ -527,8 +606,8 @@ def run(db, key, options, host):
     marker = uuid4().hex if action not in WRITES_BASE else None
     event = "APPROVE" if action == "approve" else options.event
     # Reserve the attempt before sending. The final grant check and reservation share the stop lock.
-    with write(db):
-        if active(db, key)["call"] != original["call"]:
+    with write(db), write(authority):
+        if active(db, authority, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
         current = latest_request(db, key, options.request_id)
         if (current and current["id"]) != (previous and previous["id"]):
@@ -578,68 +657,37 @@ def parser():
     return parser
 
 
-# Recognize only contexts that prevent GitHub mention expansion. Leave raw HTML and
-# uncertain Markdown structure visible to the mention check.
-FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-HTML_START = re.compile(r"^ {0,3}(?:<!--|<\?|<![A-Z]|</?[a-zA-Z][\w-]*(?:\s|/?>|$))")
-INLINE_TOKEN = re.compile(r"""<!--.*?(?:-->|$)|<(?:[^<>"']|"[^"]*"|'[^']*')*>|(?<![\\`])`+""", re.DOTALL)
-CODE_DELIMITER = re.compile(r"`+")
-PACKAGE_URL = re.compile(r"https://(?:www\.)?npmjs\.com/package/@[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+")
-MENTION = re.compile(r"(?<![a-zA-Z0-9])@+[a-zA-Z0-9_-]")
+# Exempt only code whose boundaries are clear without a Markdown parser.
+FENCE = re.compile(r"^(`{3,}|~{3,})([^<]*)$")
+INLINE_CODE = re.compile(r"([^`]*)(`+)([^`]+)\2([^`]*)")
+MENTION = re.compile(r"@[\w-]")
 
 
-def inline_text(paragraph):
-    visible = []
-    cursor = 0
-    for token in INLINE_TOKEN.finditer(paragraph):
-        if token.start() < cursor:
-            continue
-        if not token[0].startswith("`"):
-            continue
-        closing = next((hit for hit in CODE_DELIMITER.finditer(paragraph, token.end())
-                        if hit[0] == token[0]), None)
-        if closing:
-            visible.append(paragraph[cursor:token.start()])
-            cursor = closing.end()
-    visible.append(paragraph[cursor:])
-    return " ".join(visible)
+def mention_line(body):
+    lines = body.split("\n")
+    start = next((i for i, line in enumerate(lines) if line.strip()), len(lines))
+    if start == len(lines):
+        return None
+    visible = lines[:]
+    fence = FENCE.fullmatch(lines[start])
+    if fence and not (fence[1][0] == "`" and "`" in fence[2]):
+        close = re.compile(rf"{fence[1][0]}{{{len(fence[1])},}}[ \t]*")
+        end = next((i for i in range(start + 1, len(lines)) if close.fullmatch(lines[i])), None)
+        if end is not None:
+            visible[start:end + 1] = [""] * (end + 1 - start)
+    elif (not any(line.strip() for line in lines[start + 1:])
+          and not re.search(r"[\\<>|\[\]\t]", lines[start])
+          and not lines[start].startswith("    ")):
+        # A single text line without links, HTML or escaping cannot carry a
+        # backtick span into a different block or an HTML attribute.
+        span = INLINE_CODE.fullmatch(lines[start])
+        if span:
+            visible[start] = f"{span[1]} {span[4]}"
+    return next((i for i, line in enumerate(visible, 1) if MENTION.search(unescape(line))), None)
 
 
 def contains_mention(body):
-    lines = body.splitlines()
-    visible = []
-    paragraph = []
-    html = False
-    comment = False
-    index = 0
-    while index < len(lines):
-        line = lines[index]
-        fence = FENCE.fullmatch(line)
-        if fence and not html and not (fence[1][0] == "`" and "`" in fence[2]):
-            visible.append(inline_text("\n".join(paragraph)))
-            paragraph.clear()
-            marker = fence[1][0]
-            close = re.compile(rf" {{0,3}}{marker}{{{len(fence[1])},}}[ \t]*")
-            index += 1
-            while index < len(lines) and not close.fullmatch(lines[index]):
-                index += 1
-        elif HTML_START.match(line) or html or comment:
-            visible.append(inline_text("\n".join(paragraph)))
-            paragraph.clear()
-            visible.append(line)
-            html = bool(line.strip())
-            if "-->" in line:
-                comment = False
-            elif "<!--" in line:
-                comment = True
-        elif line.strip():
-            paragraph.append(line)
-        else:
-            visible.append(inline_text("\n".join(paragraph)))
-            paragraph.clear()
-        index += 1
-    visible.append(inline_text("\n".join(paragraph)))
-    return bool(MENTION.search(PACKAGE_URL.sub(" ", unescape("\n".join(visible)))))
+    return mention_line(body) is not None
 
 
 def validate_run(args):
@@ -661,8 +709,11 @@ def validate_run(args):
         raise Refused("--body-file applies to comments, replies and reviews")
     if action in ("comment", "reply", "review") and not (args.body or "").strip():
         raise Refused("this action requires a nonempty --body-file")
-    if args.body and contains_mention(args.body):
-        raise Refused("PR grant actions do not send mention notifications")
+    line = mention_line(args.body) if args.body else None
+    if line:
+        raise Refused(f"line {line} could send mention notifications. Remove the @ or use a closed top-level "
+                      "code fence at the start of the body for code.")
+
 
 
 def main(argv=None):
@@ -672,18 +723,19 @@ def main(argv=None):
     try:
         if args.cmd == "run":
             validate_run(args)
-        with closing(connect()) as db:
+        if args.cmd == "stop":
+            print(json.dumps(stop(key)))
+            return 0
+        with closing(connect()) as db, closing(connect_authority()) as authority:
             if args.cmd == "grant":
-                result = grant(db, key, args.call, host)
-            elif args.cmd == "stop":
-                result = stop(db, key)
+                result = grant(db, authority, key, args.call, host)
             elif args.cmd == "run":
-                result = run(db, key, args, host)
+                result = run(db, authority, key, args, host)
             elif args.cmd == "resolve":
                 result = resolve(db, key, args)
             elif args.cmd == "status":
                 row = db.execute("SELECT * FROM grants WHERE pr = ? ORDER BY rowid DESC LIMIT 1", (key,)).fetchone()
-                result = dict(row) if row else None
+                result = grant_status(row, authority)
             else:
                 rows = db.execute("SELECT * FROM actions WHERE pr = ? ORDER BY id", (key,))
                 result = [dict(row, rulesets=json.loads(row["rulesets"]),
