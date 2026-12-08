@@ -11,10 +11,11 @@ import sys
 import time
 import unittest
 import uuid
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_mesh import FAKE_TMUX, keys  # noqa: E402
-from test_relay import Fleet, calls  # noqa: E402
+from test_relay import Fleet, calls, relay  # noqa: E402
 from test_relay_file import FileBase, ROOT, rfile  # noqa: E402
 
 COMMAND = [str(Path(ROOT) / "bin" / "fleet"), "watch", "live-nudge"]
@@ -48,12 +49,32 @@ class TestLiveIntake(FileBase):
             'test ! -f "$FLEET_STATE/test-switch" || exit "$(cat "$FLEET_STATE/test-switch")"\n',
             encoding="utf-8")
         self.switch.chmod(0o755)
+        self.clock = None
+        self.clock_path = Path(self.src, "sitecustomize.py")
+        self.clock_path.write_text(
+            'import os, time\nif "LIVE_TEST_CLOCK" in os.environ:\n'
+            '    time.time = lambda: float(os.environ["LIVE_TEST_CLOCK"])\n',
+            encoding="utf-8")
+
+    def set_clock(self, offset=0):
+        self.clock = STARTED + 30 + offset
+
+    def pump(self, fleet, token=None):
+        extra = {"fleet_bin": str(self.switch)}
+        with patch.multiple(fleet, **extra):
+            if self.clock is None:
+                return super().pump(fleet, token)
+            with patch.object(time, "time", return_value=self.clock):
+                return super().pump(fleet, token)
 
     def cli_env(self, fleet):
         with self.at(fleet):
             source = self.source if fleet is self.a else Path(fleet.root, "no-local-call.jsonl")
             fleet_bin = str(self.switch) if self.switch else COMMAND[0]
-            return dict(os.environ, FLEET_BIN=fleet_bin, FLEET_LIVE_GLOB=str(source), FLEET_LIVE_RENUDGE_SECS="600")
+            env = dict(os.environ, FLEET_BIN=fleet_bin, FLEET_LIVE_GLOB=str(source), FLEET_LIVE_RENUDGE_SECS="600")
+            if self.clock is not None:
+                env.update(PYTHONPATH=self.src, LIVE_TEST_CLOCK=str(self.clock))
+            return env
 
     def run_cli(self, *args, fleet=None, want=0):
         result = subprocess.run(COMMAND + list(args), env=self.cli_env(fleet or self.a),
@@ -88,9 +109,12 @@ class TestLiveIntake(FileBase):
 
     def write_source(self, *turns, ended=False, started=STARTED, stale=False):
         tmp = self.source.with_suffix(".tmp")
-        records = [{"meta": {"started": started, "updated": time.time(), "ended": ended, "stale": stale}}, *turns]
+        updated = time.time() if self.clock is None else self.clock
+        records = [{"meta": {"started": started, "updated": updated, "ended": ended, "stale": stale}}, *turns]
         tmp.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
         tmp.replace(self.source)
+        if self.clock is not None:
+            os.utime(self.source, (self.clock, self.clock))
 
     def calls_dir(self, fleet=None):
         return Path((fleet or self.a).state, "live-intake", "calls")
@@ -301,7 +325,7 @@ class TestLiveIntake(FileBase):
         payload = Path(self.src, "live-transcript.jsonl")
 
         for bad, target, rc in (
-            ([original[0], dict(original[1], seq=2)], "LIVE-INTAKE", 1),
+            ([original[0], dict(original[1], seq=2)], "LIVE-INTAKE", 0),
             ([original[0], dict(original[1], text="Conflicting text")], "LIVE-INTAKE", 1),
             ([original[0], original[1], dict(original[1], seq=2)], "DECIDE", 0),
         ):
@@ -344,12 +368,12 @@ class TestLiveIntake(FileBase):
         self.assertEqual(set(self.sending()), {first, refused})
 
     def test_bad_relay_and_damaged_state_leave_shared_watcher_alive(self):
-        malformed = Path(self.src, "live-transcript.jsonl")
-        malformed.write_text("[" * 200000, encoding="utf-8")
-        bad = self.send_file([str(malformed)], to="LIVE-INTAKE@bravo")["xfer"]
+        other = str(uuid.uuid4())
+        bad = self.send_snapshot([dict(version=1, call_id=other, event="start", seq=0, time=stamp(STARTED))])
         self.write_source()
         cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
         self.round_trip()
+        (self.live_drop(bad) / "live-transcript.jsonl").write_text("[" * 200000, encoding="utf-8")
         cfg = Path(self.b.state, "live-nudge.json")
         cfg.write_text('{"inbox": true}', encoding="utf-8")
         paused = Path(self.b.state, "live-intake", "paused.json")
@@ -553,6 +577,289 @@ class TestLiveIntake(FileBase):
         self.round_trip()
         self.cli("intake", "--once", want=1)
         self.assertEqual(self.following(local), rows)
+
+    def assert_forwarded(self, cid):
+        self.round_trip()
+        self.cli("intake", "--relay-only", "--once", fleet=self.b)
+        source = self.following(cid)
+        self.assertEqual(source[-1]["event"], "end")
+        self.assertEqual(self.following(cid, fleet=self.b), source)
+
+    def test_two_hour_outage_retries_current_transcript_and_end(self):
+        self.set_clock()
+        self.write_source(turn(0, 10, "First"))
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        xfer, = self.sending()
+        self.pump(self.a)
+        self.set_clock(1)
+        self.write_source(turn(0, 10, "First"), turn(1, 20, "Last"), ended=True)
+        self.cli("ingest", str(self.source), "--to", "bravo")
+        for offset in range(301, 7200, 301):
+            self.set_clock(offset)
+            self.pump(self.a)
+        self.assertEqual(self.state(xfer)["state"], "failed")
+        self.set_clock(7200)
+        self.cli("intake", "--relay-only", "--once")
+        self.cli("intake", "--relay-only", "--once")
+        self.assertEqual(self.sending(), [xfer])
+        self.set_clock(7231)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(cid)
+
+    def test_relay_switch_off_rejects_bytes_until_source_is_enabled(self):
+        self.set_clock()
+        (Path(self.b.state) / "test-switch").write_text("1")
+        self.write_source(turn(0, 10, "First"), ended=True)
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        xfer, = self.sending()
+        self.round_trip()
+        receipt = self.state(xfer)
+        self.assertEqual(receipt["state"], "failed")
+        self.assertIn("paused", receipt["detail"])
+        self.assertFalse(self.live_drop(xfer).exists())
+        part = Path(self.b.state, "relay", "incoming", "alpha", xfer)
+        self.assertFalse(part.exists())
+        self.cli("intake", "--relay-only", "--once")
+        self.set_clock(31)
+        (Path(self.b.state) / "test-switch").unlink()
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(cid)
+
+    def test_receiver_refuses_live_bytes_without_a_clear_affirmative_switch(self):
+        now = STARTED + 2
+        cid = str(uuid.uuid4())
+        start = dict(version=1, call_id=cid, seq=0, event="start", time=stamp(STARTED))
+        rows = [start, dict(start, seq=1, event="line", time=stamp(now),
+                            speaker="Speaker A", text="Only synthetic text")]
+        normal = self.switch.read_text()
+        for response in ('exit 127', 'printf "yes"; exit 0', 'printf "\\377" >&2; exit 0',
+                         'exit 2', 'printf " "; exit 0'):
+            with self.subTest(response=response):
+                self.switch.write_text(normal + 'case "$FLEET_STATE" in */bravo/state) '
+                                       + response + ';; esac\n')
+                xfer = self.send_snapshot(rows)
+                self.round_trip()
+                self.assertEqual(self.state(xfer)["state"], "failed")
+                self.assertFalse(self.live_drop(xfer).exists())
+                self.assertFalse(Path(self.b.state, "relay", "incoming", "alpha", xfer).exists())
+        self.switch.write_text(normal)
+        accepted = self.send_snapshot(rows)
+        self.round_trip()
+        self.assertEqual(self.state(accepted)["state"], "delivered")
+        self.assertTrue(self.live_drop(accepted).exists())
+
+    def test_relay_busy_and_full_backlog_retry_current_snapshot(self):
+        self.set_clock()
+        self.write_source(turn(0, 10, "First"), ended=True)
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        with patch.object(rfile, "MAX_PARTIALS", 0):
+            self.round_trip()
+        first, = self.sending()
+        self.assertIn("in flight", self.state(first)["detail"])
+        self.cli("intake", "--relay-only", "--once")
+        self.set_clock(31)
+        self.cli("intake", "--relay-only", "--once")
+        with patch.object(rfile, "LIVE_MAX_DROPS", 0):
+            self.round_trip()
+        second, = set(self.sending()) - {first}
+        self.assertIn("backlog is full", self.state(second)["detail"])
+        self.cli("intake", "--relay-only", "--once")
+        self.set_clock(92)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(cid)
+
+    def test_sender_asleep_for_day_recovers_after_relay_tidies_receipt(self):
+        self.set_clock()
+        self.write_source(turn(0, 2, "First"))
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        first, = self.sending()
+        self.round_trip()
+        self.assertEqual(self.state(first)["state"], "delivered")
+        self.cli("intake", "--once", fleet=self.b)
+        self.set_clock(86400)
+        self.pump(self.a)
+        # Simulate a sender from before delivery receipts outlived the standard relay expiry.
+        receipt = Path(self.a.state, "relay", "sending", first, "meta.json")
+        receipt.unlink(missing_ok=True)
+        self.assertIsNone(self.state(first))
+        self.write_source(turn(0, 2, "First"), turn(1, 5, "End after sleep"), ended=True)
+        self.cli("ingest", str(self.source), "--to", "bravo")
+        self.set_clock(86431)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(cid)
+
+    def test_delivered_end_receipt_survives_sleep_without_retransmission(self):
+        self.set_clock()
+        self.write_source(turn(0, 2, "Complete"), ended=True)
+        self.cli("ingest", str(self.source), "--to", "bravo")
+        first, = self.sending()
+        self.round_trip()
+        self.assertEqual(self.state(first)["state"], "delivered")
+        self.set_clock(86400)
+        self.pump(self.a)
+        self.cli("intake", "--relay-only", "--once")
+        self.set_clock(86431)
+        self.cli("intake", "--relay-only", "--once")
+        self.assertEqual(self.sending(), [first])
+        self.assertFalse(Path(self.a.state, "relay", "sending", first, "payload").exists())
+
+    def test_old_relay_protocol_refusal_only_reopens_on_advertised_upgrade(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "Across the upgrade"), ended=True)
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        first, = self.sending()
+        self.pump(self.a)
+        # Before the file relay, an authenticated manifest was refused as
+        # a malformed message. Run that path through the fake relay.
+        with patch.object(rfile, "KINDS", ()), patch.object(rfile, "advertise_live_intake", create=True):
+            self.pump(self.b)
+        self.pump(self.a)
+        self.assertEqual(self.state(first)["state"], "failed")
+        self.assertIn("malformed message", self.state(first)["detail"])
+        self.cli("intake", "--relay-only", "--once", want=1)
+        self.set_clock(86400)
+        self.cli("intake", "--relay-only", "--once")
+        self.assertEqual(self.sending(), [first])
+        self.pump(self.b)
+        self.pump(self.a)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(cid)
+
+    def test_changed_allowlist_reenables_permanently_refused_call(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE"]}})
+        self.write_source(turn(0, 3, "Now authorized"), ended=True)
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        self.cli("intake", "--relay-only", "--once", want=1)
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE", "LIVE-INTAKE"]}})
+        self.pump(self.b)
+        self.pump(self.a)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(cid)
+
+    def test_newer_unread_snapshot_replaces_one_backlog_slot(self):
+        self.write_source(turn(0, 2, "First"))
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        self.write_source(turn(0, 2, "First"), turn(1, 5, "Second"), ended=True)
+        self.cli("ingest", str(self.source), "--to", "bravo")
+        with patch.object(rfile, "LIVE_MAX_DROPS", 1):
+            self.round_trip()
+        first, second = sorted(self.sending(), key=lambda x: self.state(x)["created"])
+        self.assertEqual(self.state(second)["state"], "delivered")
+        self.assertFalse(self.live_drop(first).exists())
+        self.assertTrue(self.live_drop(second).exists())
+        self.assert_forwarded(cid)
+
+    def test_receiver_lost_end_exits_and_new_snapshot_resumes_same_checkpoint(self):
+        self.set_clock()
+        self.write_source(turn(0, 8, "Initial text"))
+        cid = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        self.set_clock(6 * 3600 - 1)
+        self.cli("intake", "--once", fleet=self.b)
+        self.assertEqual(self.following(cid, "--after", "1", fleet=self.b), [])
+        self.set_clock(6 * 3600)
+        self.cli("intake", "--once", fleet=self.b)
+        records = self.following(cid, "--after", "1", fleet=self.b)
+        self.assertEqual(len(records), 1)
+        lost, = records
+        result = self.cli("follow", cid, "--after", "1", fleet=self.b)
+        self.assertEqual(json.loads(result), lost)
+        self.assertEqual((lost["seq"], lost["reason"]), (2, "lost"))
+        self.set_clock(6 * 3600 + 1)
+        self.write_source(turn(0, 8, "Revised text"), turn(1, 9, "Through the end"), ended=True)
+        self.cli("ingest", str(self.source), "--to", "bravo")
+        self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        rows = self.following(cid, "--after", "2", fleet=self.b)
+        self.assertEqual([r["event"] for r in rows], ["resume", "revision", "line", "end"])
+        self.assertEqual([r["seq"] for r in rows], [3, 4, 5, 6])
+        self.assertEqual(rows[1]["revises"], 1)
+        self.assertEqual(rows[-1]["time"], self.following(cid)[-1]["time"])
+
+    def test_restarted_whosaid_withdraws_trailing_line_and_ends_normally(self):
+        self.write_source(turn(0, 1, "A"), turn(1, 2, "B"), turn(2, 3, "C"))
+        cid = self.cli("ingest", str(self.source)).strip()
+        # On restart the live follower can briefly rebuild a short prefix.
+        self.write_source(turn(0, 1, "A"))
+        self.cli("intake", "--once")
+        self.assertEqual(self.following(cid, "--after", "3"), [])
+        self.write_source(turn(0, 1, "A B"), turn(1, 3, "C"), ended=True)
+        self.cli("intake", "--once")
+        tail = self.following(cid, "--after", "3")
+        self.assertEqual([r["event"] for r in tail], ["revision", "revision", "withdraw", "end"])
+        self.assertEqual([r["revises"] for r in tail[:-1]], [1, 2, 3])
+        self.assertEqual([r["text"] for r in tail[:2]], ["A B", "C"])
+        self.assertNotIn("reason", tail[-1])
+
+    def test_ended_call_correction_and_late_line_yield_one_update_notice(self):
+        self.write_source(turn(0, 1, "Before"))
+        cid = self.cli("ingest", str(self.source)).strip()
+        self.write_source(turn(0, 1, "Before"), ended=True)
+        self.cli("intake", "--once")
+        self.write_source(turn(0, 1, "Corrected"), turn(1, 2, "Late"), ended=True)
+        self.cli("intake", "--once")
+        self.cli("intake", "--once")
+        updates = [t for t in self.texts(self.a, "INBOX") if t.startswith("LIVE-CALL update")]
+        self.assertEqual(len(updates), 1)
+        self.assertIn(cid + " --after SEQ", updates[0])
+        tail = self.following(cid, "--after", "2")
+        self.assertEqual([r["event"] for r in tail], ["resume", "revision", "line", "end"])
+
+    def test_damaged_calls_expire_by_file_age(self):
+        self.write_source(ended=True)
+        cid = self.cli("ingest", str(self.source)).strip()
+        snapshot = self.calls_dir() / (cid + ".jsonl")
+        snapshot.write_text("invalid")
+        self.meta_file(cid).write_text("invalid")
+        self.cli("intake", "--relay-only", "--once", want=1)
+        aged = time.time() - 15 * 86400
+        for path in (snapshot, self.meta_file(cid)):
+            os.utime(path, (aged, aged))
+        self.cli("intake", "--relay-only", "--once", want=1)
+        self.assertFalse(snapshot.exists())
+        self.assertFalse(self.meta_file(cid).exists())
+
+    def test_namespace_damage_preserves_known_call_and_allows_new_calls(self):
+        self.write_source(turn(0, 1, "Known"))
+        known = self.cli("ingest", str(self.source)).strip()
+        namespace = self.calls_dir().parent / "namespace"
+        namespace.write_text("invalid")
+        self.write_source(turn(0, 1, "Known"), turn(1, 2, "Known after recovery"))
+        self.assertEqual(self.cli("ingest", str(self.source)).strip(), known)
+        self.write_source(turn(0, 1, "New"), started=STARTED + 1)
+        new = self.cli("ingest", str(self.source)).strip()
+        self.assertNotEqual(new, known)
+        self.assertEqual(self.following(known)[-1]["text"], "Known after recovery")
+        self.assertEqual(len(list(namespace.parent.glob("namespace-damaged-*"))), 1)
+
+    def test_same_filename_and_start_in_two_directories_are_distinct(self):
+        self.write_source(turn(0, 1, "First source"))
+        first = self.cli("ingest", str(self.source)).strip()
+        self.source = Path(self.src, "second", self.source.name)
+        self.source.parent.mkdir()
+        self.write_source(turn(0, 1, "Second source"))
+        second = self.cli("ingest", str(self.source)).strip()
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.following(first)[-1]["text"], "First source")
+        self.assertEqual(self.following(second)[-1]["text"], "Second source")
+
+    def test_fractional_relay_timestamp_and_old_end_get_full_retention(self):
+        self.set_clock()
+        cid = str(uuid.uuid4())
+        old = dt.datetime.fromtimestamp(self.clock - 20 * 86400, dt.timezone.utc)
+        at = old.strftime("%Y-%m-%dT%H:%M:%S.1Z")
+        rows = [dict(version=1, call_id=cid, event=event, seq=seq, time=at)
+                for seq, event in enumerate(("start", "end"))]
+        self.send_snapshot(rows)
+        self.round_trip()
+        self.cli("intake", "--once", fleet=self.b)
+        self.assertEqual(self.following(cid, fleet=self.b), rows)
+        self.assertEqual(self.starts(self.b), [])
+        from listen_sources.live_intake import timestamp
+        self.assertAlmostEqual(timestamp(rows[0]), old.timestamp() + 0.1, places=5)
 
     def test_reserved_mailboxes_reject_text_delivery(self):
         for lane in ("LIVE-INTAKE", "live-intake"):

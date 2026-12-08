@@ -16,6 +16,7 @@ Run: python3 -m unittest test/test_relay_file.py
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tracemalloc
@@ -134,6 +135,24 @@ class TestOneMiB(FileBase):
         self.assertIn("%s delivered cx@bravo" % meta["xfer"], acks[0])
         self.assertFalse(os.path.exists(os.path.join(self.a.state, "relay", "sending", meta["xfer"], "payload")))
         self.assertEqual(os.listdir(os.path.join(self.b.state, "relay", "incoming", "alpha")), ["done.jsonl"])
+
+    def test_received_tree_is_private_under_standard_umask(self):
+        expected = make_tree(self.src, 640)
+        original = os.umask(0o022)
+        try:
+            transfer = self.send_file([os.path.join(self.src, "call-0001")])
+            xfer = transfer["xfer"]
+            self.assertEqual(self.run_rounds(xfer)["state"], "delivered")
+        finally:
+            os.umask(original)
+        self.assertEqual(self.dropped(xfer), expected)
+        fleet_drop = os.path.join(self.drop_root(), "alpha")
+        self.assertEqual(stat.S_IMODE(os.stat(fleet_drop).st_mode), 0o700)
+        for directory, _, names in os.walk(os.path.join(fleet_drop, xfer)):
+            self.assertEqual(stat.S_IMODE(os.stat(directory).st_mode), 0o700, directory)
+            for name in names:
+                path = os.path.join(directory, name)
+                self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600, path)
 
     def test_relay_sees_ciphertext_only(self):
         want = make_tree(self.src, total=100000)

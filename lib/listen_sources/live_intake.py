@@ -24,6 +24,8 @@ RELAY_TARGET = relay_file.LIVE_INTAKE
 RELAY_FILE = relay_file.LIVE_TRANSCRIPT
 FOLLOW = "fleet watch live-nudge follow"
 STALE_SECONDS = 900  # whosaid live.STALE_SECONDS
+FORWARD_MAX_WAIT = 3600
+RELAY_STALE_SECONDS = 6 * 3600
 STATE_MAX_BYTES = 1 << 20
 UTC = dt.timezone.utc
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z\Z")
@@ -85,12 +87,18 @@ def read_snapshot(path):
 
 
 def timestamp(record):
-    return dt.datetime.fromisoformat(record["time"][:-1] + "+00:00").timestamp()
+    when = record["time"]
+    seconds, dot, fraction = when[:-1].partition(".")
+    if dot:
+        # Python 3.9 accepts six fractional digits, while RFC 3339 allows fewer.
+        seconds += "." + fraction.ljust(6, "0")
+    return dt.datetime.fromisoformat(seconds + "+00:00").timestamp()
 
 
 def validate(rows):
     call_id = str(as_uuid(rows[0].get("call_id")))
     ended = False
+    active_lines = set()
     for seq, r in enumerate(rows):
         event = r.get("event")
         base = {"version", "call_id", "seq", "event", "time"}
@@ -100,8 +108,7 @@ def validate(rows):
                 or not isinstance(when, str) or not STAMP.fullmatch(when)):
             raise ValueError("invalid version, identity, sequence or timestamp at row %d" % seq)
         try:
-            fmt = "%Y-%m-%dT%H:%M:%S.%fZ" if "." in when else "%Y-%m-%dT%H:%M:%SZ"
-            dt.datetime.strptime(when, fmt)
+            timestamp(r)
         except ValueError:
             raise ValueError("invalid transcript timestamp at row %d" % seq) from None
         if seq == 0 and event == "start" and r.keys() == base:
@@ -113,26 +120,31 @@ def validate(rows):
         if ended and event == "resume" and r.keys() == base:
             ended = False
             continue
+        if seq and not ended and event == "withdraw" and r.keys() == base | {"revises"}:
+            ref = r["revises"]
+            if type(ref) is int and ref in active_lines:
+                active_lines.remove(ref)
+                continue
         if seq and not ended and event in ("line", "revision"):
             keys = base | {"speaker", "text"}
             if event == "revision":
                 keys.add("revises")
                 ref = r.get("revises")
-                if type(ref) is not int or not 0 < ref < seq or rows[ref]["event"] != "line":
-                    raise ValueError("revision must reference an earlier line")
+                if type(ref) is not int or ref not in active_lines:
+                    raise ValueError("revision must reference an active line")
             if r.keys() == keys and all(isinstance(r[k], str) and r[k].strip() for k in ("speaker", "text")):
+                if event == "line":
+                    active_lines.add(seq)
                 continue
         raise ValueError("invalid transcript event at row %d" % seq)
     return call_id
 
 
-def whosaid_rows(raw, namespace, path, previous, mtime):
+def whosaid_rows(raw, call_id, previous, mtime):
     meta = raw[0].get("meta")
     if not isinstance(meta, dict) or type(meta.get("ended")) is not bool:
         raise ValueError("missing whosaid lifecycle metadata")
     started = meta.get("started")
-    start_time = stamp(started)
-    call_id = str(uuid.uuid5(namespace, path.name + ":" + start_time))
     prior, prior_mtime = previous(call_id)
     entries = raw[1:]
     if all("n" not in entry for entry in entries):
@@ -141,7 +153,8 @@ def whosaid_rows(raw, namespace, path, previous, mtime):
         entries = [dict(entry, n=i) for i, entry in enumerate(entries)]
     if any(type(entry.get("n")) is not int for entry in entries):
         raise ValueError("invalid whosaid source sequence")
-    base = [r for r in prior if r["event"] == "line"]
+    withdrawn = {r["revises"] for r in prior if r["event"] == "withdraw"}
+    base = [r for r in prior if r["event"] == "line" and r["seq"] not in withdrawn]
     revisions = {r["revises"]: r for r in prior if r["event"] == "revision"}
     rows = list(prior) or [row(call_id, 0, "start", started)]
     changes = []
@@ -161,13 +174,17 @@ def whosaid_rows(raw, namespace, path, previous, mtime):
             if (current["text"], current["time"]) != (body, stamp(at)):
                 changes.append(("revision", at, {"speaker": current["speaker"], "text": body,
                                                  "revises": original["seq"]}))
+    explicit_end = meta["ended"]
+    stale = meta.get("stale") is True
+    # A restarted follower can rebuild a short prefix before its later turns arrive.
+    if explicit_end and not stale:
+        for original in base[len(entries):]:
+            changes.append(("withdraw", mtime, {"revises": original["seq"]}))
     if mtime < prior_mtime:
         return rows
     ended = rows[-1]["event"] == "end"
     recovered = (ended and rows[-1].get("reason") == "lost" and not meta["ended"]
-                 and mtime > prior_mtime and len(entries) >= len(base))
-    explicit_end = meta["ended"] and len(entries) >= len(base)
-    stale = meta.get("stale") is True
+                 and mtime > prior_mtime)
     finalized = explicit_end and not stale and rows[-1].get("reason") == "lost"
     if ended and (changes or recovered or finalized):
         rows.append(row(call_id, len(rows), "resume", mtime))
@@ -249,11 +266,34 @@ class Intake:
     def _namespace(self):
         path = self.root / "namespace"
         try:
-            return as_uuid(path.read_text(encoding="ascii").strip())
+            with path.open("rb") as stream:
+                return as_uuid(stream.read(38).decode("ascii").strip())
         except FileNotFoundError:
-            seed = uuid.uuid4()
-            self._write(path, str(seed) + "\n")
-            return seed
+            pass
+        except (ValueError, UnicodeError):
+            os.replace(path, path.with_name("namespace-damaged-" + uuid.uuid4().hex))
+            mesh.log("live-intake: damaged namespace set aside; saved source identities retained")
+        seed = uuid.uuid4()
+        self._write(path, str(seed) + "\n")
+        return seed
+
+    def _source_id(self, path, started):
+        identity = str(path.resolve()) + ":" + stamp(started)
+        index = self.root / "source-ids" / hashlib.sha256(os.fsencode(identity)).hexdigest()
+        known = self._json(index, None)
+        if known is not None:
+            return str(as_uuid(known))
+        namespace = self._namespace()
+        call_id = str(uuid.uuid5(namespace, identity))
+        legacy = str(uuid.uuid5(namespace, path.name + ":" + stamp(started)))
+        if self._meta_path(legacy).exists():
+            old = self._meta(legacy)
+            if old.get("source_key", index.name) == index.name:
+                old["source_key"] = index.name
+                self._save(legacy, old)
+                call_id = legacy
+        self._write(index, json.dumps(call_id) + "\n")
+        return call_id
 
     def _store(self, rows, origin, destination=None):
         call_id = validate(rows)
@@ -271,7 +311,10 @@ class Intake:
             content = encode(rows)
             if len(content) > relay_file.LIVE_MAX_BYTES:
                 raise ValueError("canonical transcript exceeds the 16 MiB limit")
-            self._write(self._call_path(call_id), content)
+            path = self._call_path(call_id)
+            self._write(path, content)
+            stored_at = time.time()
+            os.utime(path, (stored_at, stored_at))
         return call_id
 
     def _local(self, path, destination=None, retain_route=False):
@@ -282,13 +325,15 @@ class Intake:
                 raise ValueError("unknown destination fleet")
         mtime = path.stat().st_mtime
         raw = read_snapshot(path)
-        namespace = self._namespace()
+        header = raw[0].get("meta")
+        if not isinstance(header, dict):
+            raise ValueError("missing whosaid lifecycle metadata")
+        call_id = self._source_id(path, header.get("started"))
 
         def previous(call_id):
             return self._rows(call_id), self._meta(call_id).get("source_mtime", 0)
 
-        rows = whosaid_rows(raw, namespace, path, previous, mtime)
-        call_id = rows[0]["call_id"]
+        rows = whosaid_rows(raw, call_id, previous, mtime)
         meta = self._meta(call_id)
         if retain_route and meta:
             destination = meta["destination"]
@@ -296,6 +341,8 @@ class Intake:
         if mtime > meta.get("source_mtime", 0):
             meta = self._meta(call_id)
             meta["source_mtime"] = mtime
+            identity = str(path.resolve()) + ":" + stamp(header["started"])
+            meta["source_key"] = hashlib.sha256(os.fsencode(identity)).hexdigest()
             self._save(call_id, meta)
         return call_id
 
@@ -306,90 +353,154 @@ class Intake:
             return call_id
 
     def _forward(self, call_id, meta, rows, now):
-        if meta.get("forward_failed"):
-            return
+        destination = meta["destination"]
+        capability = relay_file.peer_live_capability(destination)
+        if meta.get("forward_failed") or "refused_capability" in meta:
+            if not (capability and capability["permitted"] and capability != meta.get("refused_capability")):
+                return
+            meta.pop("forward_failed", None)
+            meta.pop("refused_capability", None)
+            self._save(call_id, meta)
         xfer = meta.get("transfer")
         if xfer:
-            state = (relay_file.transfer_state(xfer) or {}).get("state")
+            receipt = relay_file.transfer_state(xfer) or {}
+            state = receipt.get("state")
             if state in ("sending", "sent"):
                 return
             if state == "delivered":
-                meta["delivered_seq"] = meta.pop("transfer_seq")
-                meta.pop("transfer")
-                meta.pop("transfer_at", None)
-                meta.pop("queue_attempts", None)
+                meta["delivered_seq"] = meta["transfer_seq"]
+                self._clear_transfer(meta)
+                meta.pop("retry_count", None)
+                meta.pop("queue_after", None)
                 self._save(call_id, meta)
                 xfer = None
             elif state == "failed" or now - meta.get("transfer_at", now) >= relay_file.expire_s():
-                return self._forward_failed(call_id, meta)
-        if rows[-1]["seq"] <= meta.get("delivered_seq", -1):
+                self._clear_transfer(meta)
+                detail = receipt.get("detail", "")
+                if self._permanent_refusal(detail):
+                    meta["refused_capability"] = capability
+                    self._save(call_id, meta)
+                    raise ForwardStopped("forwarding stopped: %s" % detail)
+                self._forward_later(call_id, meta, now)
+                return
+        if rows[-1]["seq"] <= meta.get("delivered_seq", -1) or now < meta.get("queue_after", 0):
             return
         if not xfer:
             # Persist the selected prefix and transfer id before publishing the spool.
-            # A crash on either side of the spool rename recovers that same transfer.
             xfer = uuid.uuid4().hex
             meta.update(transfer=xfer, transfer_seq=rows[-1]["seq"], transfer_at=now)
             self._save(call_id, meta)
-        attempts = meta.get("queue_attempts", 0)
-        if now < meta.get("queue_after", 0):
-            return
-        if attempts >= 3:
-            return self._forward_failed(call_id, meta)
         try:
             with tempfile.TemporaryDirectory(dir=self.root) as stage:
                 path = Path(stage) / RELAY_FILE
                 self._write(path, encode(rows[:meta["transfer_seq"] + 1]))
-                relay_file.send_file(SENDER, RELAY_TARGET + "@" + meta["destination"], [str(path)], xfer=xfer)
+                relay_file.send_file(SENDER, RELAY_TARGET + "@" + destination, [str(path)], xfer=xfer)
         except (ValueError, OSError):
-            meta.update(queue_attempts=attempts + 1, queue_after=now + 30 * 2 ** attempts)
-            self._save(call_id, meta)
+            self._forward_later(call_id, meta, now)
 
-    def _forward_failed(self, call_id, meta):
-        meta["forward_failed"] = True
+    @staticmethod
+    def _permanent_refusal(detail):
+        return any(part in detail for part in ("allowlist", "does not take files", "malformed message",
+                                               "invalid live transcript", "transcript conflicts",
+                                               "invalid version", "invalid transcript"))
+
+    @staticmethod
+    def _clear_transfer(meta):
+        for field in ("transfer", "transfer_seq", "transfer_at", "queue_attempts"):
+            meta.pop(field, None)
+
+    def _forward_later(self, call_id, meta, now):
+        attempt = meta.get("retry_count", 0)
+        meta.update(retry_count=min(8, attempt + 1), queue_after=now + min(FORWARD_MAX_WAIT, 30 * 2 ** attempt))
         self._save(call_id, meta)
-        raise ForwardStopped("forwarding stopped after a refused or expired transfer, or repeated queue failures")
+        if attempt == 0:
+            mesh.log("live-intake: call %s forwarding deferred; will retry" % call_id)
+
+    @staticmethod
+    def _view(rows, meta):
+        gaps = dict(meta.get("relay_gaps", []))
+        if not gaps:
+            return rows
+        projected, seqs = [], {}
+        for record in rows:
+            source_seq = record["seq"]
+            if source_seq in gaps:
+                at = gaps[source_seq]
+                projected.append(row(record["call_id"], len(projected), "end", at, reason="lost"))
+                projected.append(row(record["call_id"], len(projected), "resume", at))
+            seqs[source_seq] = len(projected)
+            item = dict(record, seq=len(projected))
+            if "revises" in item:
+                item["revises"] = seqs[item["revises"]]
+            projected.append(item)
+        if len(rows) in gaps:
+            projected.append(row(rows[0]["call_id"], len(projected), "end", gaps[len(rows)], reason="lost"))
+        return projected
+
+    def _delete_call(self, call_id, meta=None):
+        self._call_path(call_id).unlink(missing_ok=True)
+        self._heartbeat(call_id).unlink(missing_ok=True)
+        self._meta_path(call_id).unlink(missing_ok=True)
+        source_key = (meta or {}).get("source_key")
+        if source_key and relay_file.SHA.fullmatch(source_key):
+            (self.root / "source-ids" / source_key).unlink(missing_ok=True)
 
     def _dispatch(self, call_id, enabled=True):
         as_uuid(call_id)
         meta = self._meta(call_id)
-        rows = self._rows(call_id)
-        if not rows:
-            return  # Crash after saving the route and before storing its first snapshot.
-        now = time.time()
-        end = rows[-1]["event"] == "end"
-        if end and now - min(timestamp(rows[-1]), self._call_path(call_id).stat().st_mtime) > self.retention:
-            self._call_path(call_id).unlink(missing_ok=True)
-            self._heartbeat(call_id).unlink(missing_ok=True)
-            self._meta_path(call_id).unlink(missing_ok=True)
+        source_rows = self._rows(call_id)
+        if not source_rows:
+            # A crash can leave the route without its first snapshot. Give it the same retention as damage.
+            if meta and time.time() - self._meta_path(call_id).stat().st_mtime > self.retention:
+                self._delete_call(call_id, meta)
             return
+        if not meta or validate(source_rows) != call_id:
+            raise ValueError("call state does not match its identity")
+        now = time.time()
+        rows = self._view(source_rows, meta)
+        activity = meta.get("source_mtime", max(timestamp(r) for r in source_rows))
+        snapshot_at = self._call_path(call_id).stat().st_mtime
+        end = rows[-1]["event"] == "end"
+        if end:
+            retained_at = max(snapshot_at, timestamp(rows[-1])) if len(rows) != len(source_rows) else snapshot_at
+            if now - retained_at > self.retention:
+                self._delete_call(call_id, meta)
+                return
         if not enabled:
             return
-        latest = max(timestamp(r) for r in rows)
-        activity = meta.get("source_mtime", latest)
         if not end and meta["origin"] == "whosaid" and now - activity >= STALE_SECONDS:
-            rows.append(row(call_id, len(rows), "end", activity + STALE_SECONDS, reason="lost"))
-            self._store(rows, meta["origin"], meta["destination"])
+            source_rows.append(row(call_id, len(source_rows), "end", activity + STALE_SECONDS, reason="lost"))
+            self._store(source_rows, meta["origin"], meta["destination"])
+            rows = source_rows
             end = True
+        elif not end and meta["origin"].startswith("relay:"):
+            received = max(meta.get("relay_received", snapshot_at), snapshot_at)
+            if now - received >= RELAY_STALE_SECONDS:
+                meta.setdefault("relay_gaps", []).append([len(source_rows), received + RELAY_STALE_SECONDS])
+                self._save(call_id, meta)
+                rows = self._view(source_rows, meta)
+                end = True
         if meta["destination"]:
-            self._forward(call_id, meta, rows, now)
+            self._forward(call_id, meta, source_rows, now)
             return
-        if end or now - activity >= STALE_SECONDS or not self.target_live(TARGET):
-            return
-        # Require recent canonical data as well as a recently copied source file.
-        if now - latest >= STALE_SECONDS:
+        announced = meta.get("announced") is not None
+        resumed = next((r["seq"] for r in reversed(rows) if r["event"] == "resume"), 0)
+        noticed = meta.get("announced_seq", 0)
+        latest = max(timestamp(r) for r in source_rows)
+        fresh = not end and now - activity < STALE_SECONDS and now - latest < STALE_SECONDS
+        if (not fresh and not (announced and resumed > noticed)) or not self.target_live(TARGET):
             return
         cli = mesh.load_roster().get(TARGET, {}).get("cli")
         command = "%s %s" % (FOLLOW, call_id)
-        resumed = next((r["seq"] for r in reversed(rows) if r["event"] == "resume"), 0)
-        noticed = meta.get("announced_seq", 0)
-        if meta.get("announced") and resumed <= noticed:
+        if announced and resumed <= noticed:
             if cli == "claude":
                 self._rearm(call_id, meta, command)
             return
         how = "Run this in Monitor" if cli == "claude" else "Run this poller"
         prefix = "LIVE-CALL start %s." % call_id
-        if resumed and meta.get("announced"):
-            prefix = "LIVE-CALL resume %s at %d." % (call_id, resumed)
+        if announced:
+            kind = "update" if end else "resume"
+            prefix = "LIVE-CALL %s %s at %d." % (kind, call_id, resumed)
             command += " --after SEQ (use your last applied sequence, or omit --after to replay)"
         notice = "%s %s: %s" % (prefix, how, command)
         # A recorded notice may survive a crash before the wake or metadata write.
@@ -442,7 +553,14 @@ class Intake:
         data = limited_read(path)
         if len(data) != entry["size"] or hashlib.sha256(data).hexdigest() != entry["sha256"]:
             raise ValueError("relay transcript does not match manifest")
-        self._store(decode_bytes(data), "relay:" + fleet)
+        rows = decode_bytes(data)
+        call_id = validate(rows)
+        previous = len(self._rows(call_id))
+        self._store(rows, "relay:" + fleet)
+        if len(rows) > previous:
+            meta = self._meta(call_id)
+            meta["relay_received"] = time.time()
+            self._save(call_id, meta)
 
     def _scan_time(self, path, default, errors):
         try:
@@ -524,20 +642,28 @@ class Intake:
                     self._scan_relay(errors)
                 except Exception as exc:
                     errors.append("relay scan: %s" % type(exc).__name__)
-            for path in (self.root / "meta").glob("*.json"):
+            call_ids = {path.stem for path in (self.root / "meta").glob("*.json")}
+            call_ids.update(path.stem for path in (self.root / "calls").glob("*.jsonl"))
+            for call_id in sorted(call_ids):
+                path = self._meta_path(call_id)
+                snapshot = self._call_path(call_id)
                 marker = self.root / "rejected-state" / path.name
-                key = [self._file_key(path), self._file_key(self._call_path(path.stem))]
+                key = [self._file_key(path), self._file_key(snapshot)]
                 try:
-                    if self._json(marker, None) == key:
+                    if self._json(marker, None) != key:
+                        self._dispatch(call_id, enabled)
+                        marker.unlink(missing_ok=True)
                         continue
-                    self._dispatch(path.stem, enabled)
-                    marker.unlink(missing_ok=True)
+                except ForwardStopped as exc:
+                    errors.append("call %s: %s" % (call_id, exc))
+                    continue
                 except Exception as exc:
-                    reason = str(exc) if isinstance(exc, ForwardStopped) else type(exc).__name__
-                    errors.append("call %s: %s" % (path.stem, reason))
-                    # Use the pre-scan version so a transient write that did change
-                    # state is retried; unchanged damaged state is reported once.
+                    errors.append("call %s: %s" % (call_id, type(exc).__name__))
                     self._write(marker, json.dumps(key))
+                newest = max((entry[3] / 1e9 for entry in key if entry), default=now)
+                if now - newest > self.retention:
+                    self._delete_call(call_id)
+                    marker.unlink(missing_ok=True)
             for directory in ("rejected-local", "rejected-state"):
                 for marker in (self.root / directory).glob("*"):
                     if now - marker.stat().st_mtime > self.retention:
@@ -558,9 +684,13 @@ class Intake:
                     return
                 time.sleep(poll)
                 continue
-            rows = self._rows(call_id)
-            if not rows:
-                raise ValueError("unknown call id")
+            # Read the projection with the same lock the scanner uses. Its
+            # sequence will still mean the same thing on a later invocation.
+            with self.locked():
+                rows = self._rows(call_id)
+                if not rows:
+                    raise ValueError("unknown call id")
+                rows = self._view(rows, self._meta(call_id))
             for record in rows[after + 1:]:
                 print(json.dumps(record), flush=True)
                 after = record["seq"]

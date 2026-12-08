@@ -37,10 +37,12 @@ import base64
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import shutil
 import sys
+import subprocess
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,13 +60,26 @@ LIVE_INTAKE = "LIVE-INTAKE"
 LIVE_TRANSCRIPT = "live-transcript.jsonl"
 LIVE_MAX_BYTES = 16 * 1024 * 1024
 LIVE_MAX_DROPS = 16
+LIVE_RETENTION_DAYS = 14
 XFER = re.compile(r"^[0-9a-f]{32}$")
 SHA = re.compile(r"^[0-9a-f]{64}$")
 NAME_PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
 DETAIL_CAP = 300
-KINDS = ("file-manifest", "file-chunk", "file-nack", "file-ack", "file-progress")
+KINDS = ("file-manifest", "file-chunk", "file-nack", "file-ack", "file-progress", "live-intake-capability")
+LIVE_CAPABILITY = 1
+LIVE_PAUSED = "live transcript source is paused"
 PROGRESS_EVERY = 256          # the receiver reports its count every this many new chunks (8 MiB)
 NACK_LIST_MAX = 3000          # missing indexes per nack, so a nack stays far under the 64 KiB message cap
+
+
+def inbox_enabled():
+    fleet = os.environ.get("FLEET_BIN") or os.path.join(HERE, "..", "bin", "fleet")
+    try:
+        result = subprocess.run([fleet, "inbox", "source-enabled", "live"], capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    # The source-enabled exit-status contract is 0 for enabled and 1 for off.
+    return result.returncode == 0 and not result.stdout and not result.stderr
 
 
 def _env_num(name, default):
@@ -128,12 +143,12 @@ def _read_json(path, default=None):
 
 
 def _write_json(path, obj):
-    mesh._atomic_write(path, json.dumps(obj, sort_keys=True))
+    _write_bytes(path, json.dumps(obj, sort_keys=True).encode("utf-8"))
 
 
 def _write_bytes(path, data):
     d = os.path.dirname(path)
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d, mode=0o700, exist_ok=True)
     tmp = os.path.join(d, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
@@ -330,8 +345,10 @@ def _chunk_inner(meta, i, f):
     """Chunk i read from the open spool file f (a seek and one read: never the whole payload in memory)."""
     c = meta["manifest"]["chunk"]
     f.seek(i * c)
-    return {"kind": "file-chunk", "xfer": meta["xfer"], "i": i, "n": meta["manifest"]["chunks"],
-            "data": base64.b64encode(f.read(c)).decode("ascii")}
+    inner = {"kind": "file-chunk", "xfer": meta["xfer"], "i": i, "n": meta["manifest"]["chunks"],
+             "data": base64.b64encode(f.read(c)).decode("ascii")}
+    inner["live"] = meta["to_lane"] == LIVE_INTAKE
+    return inner
 
 
 def _finish_sender(meta, status, detail):
@@ -423,7 +440,13 @@ def _sender_tick():
             if not meta:
                 continue
             if meta.get("state") in ("delivered", "failed"):
-                if now - meta.get("finished", now) > expire_s():
+                expiry = expire_s()
+                if meta["state"] == "delivered" and meta["to_lane"] == LIVE_INTAKE:
+                    settings = _read_json(os.path.join(mesh.state_dir(), "live-nudge.json"), {})
+                    days = settings.get("inboxRetentionDays") if isinstance(settings, dict) else None
+                    days = days if type(days) is int and days > 0 else LIVE_RETENTION_DAYS
+                    expiry = max(expiry, 86400 * days)
+                if now - meta.get("finished", now) > expiry:
                     shutil.rmtree(sending_dir(x), ignore_errors=True)
                 continue
             stuck = meta.get("state") == "sending" and meta["manifest_sent"] and _sendable(meta) is None
@@ -594,6 +617,63 @@ def _read_chunk(fleet, x, i):
     return data
 
 
+def peer_live_capability(fleet):
+    return _read_json(_core().relay_dir("live-capabilities", fleet))
+
+
+def advertise_live_intake(cfg):
+    # Send control metadata once per policy or protocol change, without a transcript.
+    core = _core()
+    for fleet, peer in cfg["peers"].items():
+        path = core.relay_dir("live-advertised", fleet)
+        previous = _read_json(path)
+        permitted = peer["files"] and LIVE_INTAKE in peer["allow"]
+        if not permitted and previous is None:
+            continue
+        current = {"version": LIVE_CAPABILITY, "permitted": permitted, "key": peer["pub"].hex()}
+        with core._Lock("live-advertise-%s" % fleet):
+            if current != _read_json(path):
+                _queue(cfg, fleet, {"kind": "live-intake-capability", "version": LIVE_CAPABILITY,
+                                    "permitted": permitted, "generation": secrets.token_hex(16)})
+                _write_json(path, current)
+
+
+def _live_enabled(cfg, refresh=False):
+    if "_live_enabled" not in cfg:
+        return inbox_enabled()
+    if refresh or cfg["_live_enabled"] is None:
+        cfg["_live_enabled"] = inbox_enabled()
+    return cfg["_live_enabled"]
+
+
+def _live_replacement(cfg, fleet, path, final):
+    from listen_sources.live_intake import read_snapshot, validate
+
+    rows = read_snapshot(Path(path))
+    call_id = validate(rows)
+    replaced = []
+    drops = list(live_drops(cfg, fleet))
+    for folder in drops:
+        if folder == final:
+            continue
+        try:
+            old = read_snapshot(Path(folder) / LIVE_TRANSCRIPT)
+            if old[0].get("call_id") != call_id:
+                continue
+            validate(old)
+        except (OSError, ValueError, RecursionError):
+            continue
+        prefix = min(len(old), len(rows))
+        if rows[:prefix] != old[:prefix]:
+            raise ValueError("live transcript conflicts with unread snapshot")
+        if len(rows) <= len(old):
+            return False, []
+        replaced.append(folder)
+    if not replaced and final not in drops and len(drops) >= LIVE_MAX_DROPS:
+        raise OverflowError("live transcript backlog is full")
+    return True, replaced
+
+
 def live_drop_root(cfg, fleet):
     return os.path.join(drop_dir(cfg), ".live-intake", fleet)
 
@@ -627,17 +707,22 @@ def _complete(cfg, fleet, x):
     target_dir = live_drop_root(cfg, fleet) if private else os.path.join(root, fleet)
     final = os.path.join(target_dir, x)
     shutil.rmtree(stage, ignore_errors=True)
-    if private and not os.path.isdir(final) and sum(1 for _ in live_drops(cfg, fleet)) >= LIVE_MAX_DROPS:
-        return _refuse(cfg, fleet, x, "live transcript backlog is full")
-    os.makedirs(stage, mode=0o700)
+    if private and not _live_enabled(cfg, refresh=True):
+        return _refuse(cfg, fleet, x, LIVE_PAUSED)
+    for directory in (root, os.path.join(root, ".staging"), os.path.dirname(stage), stage):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
     # Stream the chunks into the staged files, one chunk in memory at a time, hashing each file and the whole.
     # The staging dir is outside <drop>/<fleet>/, so a mismatch found here never shows a lane anything.
     whole, size, bad = hashlib.sha256(), 0, None
     chunks = (_read_chunk(fleet, x, i) for i in range(m["chunks"]))
     buf = b""
     for f in m["files"]:
-        path = os.path.join(stage, *f["name"].split("/"))
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        parent = stage
+        parts = f["name"].split("/")
+        for component in parts[:-1]:
+            parent = os.path.join(parent, component)
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        path = os.path.join(parent, parts[-1])
         h, need = hashlib.sha256(), f["size"]
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "wb") as out:
@@ -668,17 +753,23 @@ def _complete(cfg, fleet, x):
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
     manifest_path = os.path.join(stage, ".relay-manifest.json")
-    if private:
-        _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
-    else:
-        _write_json(manifest_path, info)
+    _write_bytes(manifest_path, json.dumps(info, sort_keys=True).encode("utf-8"))
     if private:
         os.makedirs(os.path.dirname(target_dir), mode=0o700, exist_ok=True)
     os.makedirs(target_dir, mode=0o700, exist_ok=True)
-    if os.path.exists(final):  # a crash after the rename: the drop is whole, only the bookkeeping is missing
+    keep, replaced = True, []
+    if private:
+        try:
+            keep, replaced = _live_replacement(cfg, fleet, os.path.join(stage, LIVE_TRANSCRIPT), final)
+        except (ValueError, OverflowError) as exc:
+            shutil.rmtree(stage, ignore_errors=True)
+            return _refuse(cfg, fleet, x, str(exc))
+    if not keep or os.path.exists(final):
         shutil.rmtree(stage, ignore_errors=True)
     else:
         os.rename(stage, final)
+    for folder in replaced:
+        shutil.rmtree(folder)
     if not private:
         mesh._append_line(os.path.join(root, "index.jsonl"), json.dumps(dict(info, path=final)))
     shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
@@ -719,6 +810,8 @@ def _on_manifest(cfg, fleet, inner):
     if lane not in peer["allow"]:
         return _refuse(cfg, fleet, x, "%s is not on fleet %s's allowlist for fleet %s" % (
             lane, cfg["self"]["name"], fleet))
+    if lane == LIVE_INTAKE and not _live_enabled(cfg):
+        return _refuse(cfg, fleet, x, LIVE_PAUSED)
     path = incoming_dir(fleet, x, "meta.json")
     rec = _read_json(path)
     if rec is None:
@@ -733,6 +826,7 @@ def _on_manifest(cfg, fleet, inner):
             have.discard(i)
         rec = {"xfer": x, "from_lane": from_lane, "to_lane": lane, "manifest": inner["manifest"],
                "progress": now, "nacked": 0, "got": len(have)}
+        _make_private_incoming(fleet, x)
         _write_json(path, rec)
     else:
         # the sender went quiet and sent the manifest again: tell it what is missing right away
@@ -748,6 +842,11 @@ def _on_manifest(cfg, fleet, inner):
     return "partial", "manifest for %d chunks" % rec["manifest"]["chunks"]
 
 
+def _make_private_incoming(fleet, x):
+    for directory in (_core().relay_dir("incoming"), incoming_dir(fleet), incoming_dir(fleet, x)):
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+
+
 def _on_chunk(cfg, fleet, inner):
     x, i, n, data = inner.get("xfer"), inner.get("i"), inner.get("n"), inner.get("data")
     if type(i) is not int or type(n) is not int or not 0 <= i < n or not isinstance(data, str):
@@ -755,6 +854,13 @@ def _on_chunk(cfg, fleet, inner):
     if _done_record(fleet, x):
         return "dup", "transfer already finished"
     rec = _read_json(incoming_dir(fleet, x, "meta.json"))
+    if (inner.get("live") is True or (rec and rec["to_lane"] == LIVE_INTAKE)) and not _live_enabled(cfg):
+        return _refuse(cfg, fleet, x, LIVE_PAUSED)
+    if (rec is None and "live" not in inner and LIVE_INTAKE in cfg["peers"][fleet]["allow"]
+            and not _live_enabled(cfg)):
+        # An older sender did not label its chunks. Wait for a manifest before accepting any bytes.
+        _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": [], "manifest": True})
+        return "partial", "waiting for manifest to classify transfer"
     if rec is None:
         if not cfg["peers"][fleet].get("files", True):
             return "dropped", "files are off for fleet %s" % fleet
@@ -772,6 +878,7 @@ def _on_chunk(cfg, fleet, inner):
     path = incoming_dir(fleet, x, "c", str(i))
     if os.path.exists(path):
         return "dup", "chunk %d already here" % i
+    _make_private_incoming(fleet, x)
     _write_bytes(path, raw)
     if rec is not None:
         rec["progress"] = time.time()
@@ -792,6 +899,18 @@ def on_item(cfg, fleet, wid, inner):
     """Handle one opened file-* item from `fleet`. Returns (status, detail); never raises on peer input."""
     core = _core()
     kind = inner.get("kind")
+    if kind == "live-intake-capability":
+        version, permitted = inner.get("version"), inner.get("permitted")
+        generation = inner.get("generation")
+        if (type(version) is not int or version < 1 or type(permitted) is not bool
+                or not isinstance(generation, str) or not XFER.fullmatch(generation)):
+            return "dropped", "malformed live intake capability"
+        with core._Lock("live-capability-%s" % fleet):
+            path = core.relay_dir("live-capabilities", fleet)
+            value = {"version": version, "permitted": permitted, "generation": generation}
+            if value != _read_json(path):
+                _write_json(path, value)
+        return "acked", "live intake capability recorded"
     if kind == "file-nack":
         return on_nack(cfg, fleet, inner)
     if kind == "file-ack":
@@ -818,7 +937,7 @@ def _receiver_tick(cfg):
         with core._Lock("files-in-%s" % fleet):
             for path in live_drops(cfg, fleet):
                 try:
-                    if now - os.stat(path).st_mtime > 14 * 86400:
+                    if now - os.stat(path).st_mtime > LIVE_RETENTION_DAYS * 86400:
                         shutil.rmtree(path)
                 except FileNotFoundError:
                     pass
@@ -836,6 +955,9 @@ def _receiver_tick(cfg):
                     elif age > nack_s() and not os.path.exists(incoming_dir(fleet, x, "asked")):
                         _write_json(incoming_dir(fleet, x, "asked"), {"at": now})
                         _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": [], "manifest": True})
+                    continue
+                if rec["to_lane"] == LIVE_INTAKE and not _live_enabled(cfg):
+                    _refuse(cfg, fleet, x, LIVE_PAUSED)
                     continue
                 quiet = now - max(rec.get("progress", now), rec.get("nacked", 0))
                 if now - rec.get("progress", now) > expire_s():

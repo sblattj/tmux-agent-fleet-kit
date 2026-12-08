@@ -55,6 +55,7 @@ _spec.loader.exec_module(mesh)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_auto  # noqa: E402  (issue #142: the automation switch; LISTEN's since #208)
+from fleet_relay_file import inbox_enabled  # noqa: E402
 from listen_sources.live_intake import Intake  # noqa: E402
 
 FROM = "live-nudge"
@@ -315,17 +316,6 @@ def run(once=False, poll=POLL):
         if once:
             return 0
         time.sleep(poll)
-
-
-def inbox_enabled():
-    fleet = os.environ.get("FLEET_BIN") or os.path.join(HERE, "..", "bin", "fleet")
-    try:
-        result = subprocess.run([fleet, "inbox", "source-enabled", "live"], capture_output=True,
-                                text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return False
-    # The source-enabled exit-status contract is 0 for enabled and 1 for off.
-    return result.returncode == 0 and not result.stdout.strip() and not result.stderr.strip()
 
 
 def live_intake():

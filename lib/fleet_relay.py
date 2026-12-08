@@ -397,16 +397,19 @@ def _gap_bound():
 def _process(cfg, fleet, msg_id, inner):
     """Deliver one in-order message (or refuse it), record it as seen, then ack it. Caller holds the peer lock."""
     lane, from_lane, text = inner["to_lane"], inner["from_lane"], inner["text"]
-    if not allowed(cfg, fleet, lane):
-        status, detail = "refused", "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"],
-                                                                                     fleet)
-        mesh.log("relay: refused %s from %s@%s to %s: not on the allowlist" % (msg_id, from_lane, fleet, lane))
-    else:
-        to = mesh.orch_name() if lane == DOOR else lane  # the door reaches this fleet's own ROUTE desk name
-        res = mesh.deliver("%s@%s" % (from_lane, fleet), to, text)
-        status = "queued" if res.startswith("queued") else "delivered"
-        detail = res
-        mesh.log("relay: %s %s from %s@%s to %s" % (status, msg_id, from_lane, fleet, lane))
+    try:
+        if not allowed(cfg, fleet, lane):
+            status = "refused"
+            detail = "%s is not on fleet %s's allowlist for fleet %s" % (lane, cfg["self"]["name"], fleet)
+        elif lane == _files().LIVE_INTAKE:
+            status, detail = "refused", "LIVE-INTAKE accepts transcript files only"
+        else:
+            to = mesh.orch_name() if lane == DOOR else lane
+            detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, text)
+            status = "queued" if detail.startswith("queued") else "delivered"
+    except Exception as exc:
+        status, detail = "refused", "local delivery failed (%s)" % type(exc).__name__
+    mesh.log("relay: %s %s from %s@%s to %s: %s" % (status, msg_id, from_lane, fleet, lane, detail))
     mesh._append_line(relay_dir("seen", "%s.jsonl" % fleet),
                       json.dumps({"id": msg_id, "seq": inner["seq"], "status": status, "detail": detail[:DETAIL_CAP],
                                   "at": mesh.now()}))
@@ -519,13 +522,19 @@ def receive(cfg, wire, key=None):
     if kind == fleet_accounts.KIND:
         st, detail = fleet_accounts.accept(cfg, fleet, inner, key, wid)
         return {"id": wid, "status": st, "detail": detail}
-    if kind in _files().KINDS:  # chunked file transfers (#335): kept out of the per-pair message order
-        st, detail = _files().on_item(cfg, fleet, wid, inner)
-        return {"id": wid, "status": st, "detail": detail}
-    if kind == "ack":
-        if fleet_accounts.acknowledge(cfg, fleet, inner, key):
-            return {"id": wid, "status": "acked", "detail": "account claim snapshot receipt"}
-        st, detail = _on_ack(cfg, fleet, inner)
+    if kind in _files().KINDS or kind == "ack":
+        try:
+            if kind == "ack":
+                if fleet_accounts.acknowledge(cfg, fleet, inner, key):
+                    return {"id": wid, "status": "acked", "detail": "account claim snapshot receipt"}
+                st, detail = _on_ack(cfg, fleet, inner)
+            else:
+                st, detail = _files().on_item(cfg, fleet, wid, inner)
+        except Exception as exc:
+            st, detail = "refused", "local relay handling failed (%s)" % type(exc).__name__
+            mesh.log("relay: refused %s from %s: %s" % (wid, fleet, detail))
+            if kind in ("file-manifest", "file-chunk"):
+                _ack(cfg, fleet, wid, st, detail)
         return {"id": wid, "status": st, "detail": detail}
     if kind != "msg" or not _valid_msg(inner):
         detail = "refused by fleet %s: malformed message" % me
@@ -578,6 +587,8 @@ def pump_once(cfg, client, wait=0):
     key = relay_key(cfg)
     stats = {"pushed": 0, "refused": 0, "received": []}
     files = _files()
+    files.advertise_live_intake(cfg)
+    cfg = dict(cfg, _live_enabled=None)
     if files.pending():  # chunks still to push: don't sit in a long poll while they wait
         wait = 0
     off_path = relay_dir("outbox.offset")
@@ -612,11 +623,17 @@ def pump_once(cfg, client, wait=0):
         stats["recv_error"] = e.status
         return stats
     last = None
+    recording_failed = False
     for w in got.get("messages") or []:
         body = {k: v for k, v in w.items() if k != "cursor"}
-        stats["received"].append(receive(cfg, body, key))
-        last = w.get("cursor")
-        mesh._atomic_write(cur_path, "%s\n" % last)  # saved only after receive() wrote everything locally
+        try:
+            stats["received"].append(receive(cfg, body, key))
+        except Exception as exc:
+            mesh.log("relay: could not record envelope %s: %s" % (body.get("id"), type(exc).__name__))
+            recording_failed = True
+        if not recording_failed:
+            last = w.get("cursor")
+            mesh._atomic_write(cur_path, "%s\n" % last)
     if last is not None:
         client.ack(last)
     flush_gaps(cfg)

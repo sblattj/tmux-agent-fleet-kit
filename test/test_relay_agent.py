@@ -442,6 +442,42 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(texts.count(second), 1)
         self.assertLess(texts.index(first), texts.index(second))
 
+    def test_restart_refuses_reserved_text_and_delivery_error_then_delivers_next(self):
+        self.b.configure([(self.a, ["ROUTE", "LIVE-INTAKE", "worker-1"])])
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+        self.b.stop()
+        self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20))
+
+        broken = "synthetic delivery error"
+        control = "ordinary message after refused items"
+        with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as hook:
+            hook.write(
+                "import fleet_mesh\n"
+                "deliver = fleet_mesh.deliver\n"
+                "def inject(sender, recipient, text, *args, **kwargs):\n"
+                "    if text == %r:\n"
+                "        raise RuntimeError('synthetic')\n"
+                "    return deliver(sender, recipient, text, *args, **kwargs)\n"
+                "fleet_mesh.deliver = inject\n" % broken
+            )
+        self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
+        for lane, message in (("LIVE-INTAKE", "reserved target"), ("ROUTE", broken), ("ROUTE", control)):
+            result = self.a.send("ROUTE", lane + "@b", message)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(wait_for(lambda: self.a.pushed()))
+        self.assert_started(self.b, self.b.start())
+        got = wait_for(lambda: self.delivered(self.b, "ROUTE", control))
+        self.assertTrue(got, self.b.log())
+        self.assertEqual(len(got), 1)
+        self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 3))
+        self.assertEqual(self.b.inbox("LIVE-INTAKE"), [])
+        self.assertEqual(self.delivered(self.b, "ROUTE", broken), [])
+        seen = _lines(os.path.join(self.b.state, "relay", "seen", "a.jsonl"))
+        self.assertEqual([row["status"] for row in seen], ["refused", "refused", "delivered"])
+        self.assertEqual(sum("refused" in msg["text"] for msg in self.a.acks("ROUTE")), 2)
+        self.assertIn("local delivery failed (RuntimeError)", self.b.log())
+
     def test_admit_cli_registers_fleet_from_relay_json(self):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
         self.addCleanup(c.stop)
