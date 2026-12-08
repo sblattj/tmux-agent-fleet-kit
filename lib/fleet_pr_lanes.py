@@ -1354,6 +1354,9 @@ def boss_only(verb):
 def write_setting(fn):
     try:
         repos.edit_block(None, fn)
+    except FileNotFoundError as e:
+        raise Refused("watch.json doesn't exist, so no repo is listed for PR lanes; create it with a prSweep block "
+                      "that lists them in prSweep.repos, then run this again") from e
     except OSError as e:
         raise Refused("watch.json can't be changed: %s" % e) from e
     except ValueError as e:
@@ -1371,8 +1374,13 @@ def cmd_on(a):
     if s.state == "on":
         block.update(author=s.author, reviewer=s.reviewer, rebuildAfter=s.rebuildAfter)
     block.update((r, getattr(a, r)) for r in SHARED if getattr(a, r))
-    edit(lambda doc: doc.update(lanesUsed=True))  # before the setting: an unreadable watch.json then keeps the checks
-    write_setting(lambda ps: ps.update(lanes=block))
+    had = edit(lambda doc: (doc.get("lanesUsed"), doc.update(lanesUsed=True))[0])
+    try:  # the mark comes before the setting: an unreadable watch.json then keeps the checks
+        write_setting(lambda ps: ps.update(lanes=block))
+    except Refused:
+        if not had:
+            edit(lambda doc: doc.pop("lanesUsed", None))
+        raise
     print("OK pr-lanes is on: author=%s reviewer=%s. Nothing moved; `fleet pr-lanes adopt` shows the plan." % (
         block["author"], block["reviewer"]))
 

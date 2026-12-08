@@ -58,6 +58,32 @@ class Setting(Box, unittest.TestCase):
         self.lanes("on", env=self.as_route())
         self.assertIn("lanes", self.get("watch.json")["prSweep"])
 
+    def test_on_that_cannot_write_the_setting_leaves_nothing_behind(self):
+        self.start(ONE)
+        good = self.get("watch.json")
+        path = self.state / "watch.json"
+        cases = (("missing", None, "doesn't exist"), ("no prSweep", '{"sources": []}', "no prSweep block"),
+                 ("comments", "// mine\n" + json.dumps(good), "has comments"))
+        for name, text, why in cases:
+            with self.subTest(name):
+                loops = self.get("pr-loops.json")
+                path.unlink() if text is None else path.write_text(text)
+                for _ in range(2):  # the second try is refused for the same reason, not for a broken setting
+                    r = self.lanes("on", rc=1)
+                    self.assertIn(why, r.stdout + r.stderr)
+                self.assertEqual(path.read_text() if path.exists() else None, text)
+                self.assertEqual(self.get("pr-loops.json"), loops)
+                self.assertIn("pr-lanes is off", self.lanes("status").stdout)
+                self.update("someone-else", ONE)
+                self.put("watch.json", good)
+        # Control: with the file back it turns on, and a file that is lost later keeps the owner checks.
+        self.on()
+        path.unlink()
+        self.assertIn("broken", self.lanes("status").stdout)
+        self.lanes("on", rc=1)
+        self.assertTrue(self.get("pr-loops.json")["lanesUsed"])
+        self.update("someone-else", ONE, rc=3)
+
     def test_a_bad_setting_moves_nothing_and_keeps_the_owner_checks(self):
         self.on()
         self.start()
