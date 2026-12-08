@@ -4775,7 +4775,6 @@ def current_answer_amendment(row, entries=None):
     # have appended the original answer after the amendment, so check its generation.
     ids = tuple(_decision_identities(row))
     stamp = _stale().parse_iso(row.get("answeredAt"))
-    key = (row.get("answerDelivery") or {}).get("key")
     if entries is None:
         try:
             entries = _cached_answer_amendments()
@@ -4788,6 +4787,9 @@ def current_answer_amendment(row, entries=None):
                 not isinstance(line.get("verbatim"), str)):
             continue
         if "amendsIdentity" in line:
+            history = row.get("earlierAnswers")
+            if history is not None and not isinstance(history, list):
+                raise OSError("%s: cannot check amendment against damaged answer history" % row["id"])
             if line["amendsIdentity"] == answer_delivery_identity(row):
                 return line
             continue
@@ -4795,6 +4797,10 @@ def current_answer_amendment(row, entries=None):
             break
         if line.get("amendmentId"):
             # A durable entry for another generation also bounds older unkeyed entries.
+            receipt = row.get("answerDelivery")
+            if receipt is not None and not isinstance(receipt, dict):
+                raise OSError("%s: cannot check amendment against damaged delivery receipt" % row["id"])
+            key = (receipt or {}).get("key")
             return line if key and line.get("amendsDeliveryId") == key else None
         at = _stale().parse_iso(line.get("at"))
         if at and (not stamp or at >= stamp):
@@ -4826,7 +4832,7 @@ def _save_amendment(row, line):
 
 
 def effective_answer_row(row, amendments=None):
-    """Return the current answer snapshot. An unreadable log raises OSError."""
+    """Return the current answer snapshot or raise OSError if it cannot be verified."""
     if row is None or row.get("status") not in ("answered", "answered-elsewhere"):
         return row
     if amendments is None:
