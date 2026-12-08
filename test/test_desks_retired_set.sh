@@ -230,13 +230,21 @@ i=0; while [ ! -s "$T/jobs.log" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1));
 t "1.x: it runs jobs" test -s "$T/jobs.log"
 out=$(up --only ROUTE)
 t "1.x: a second run starts no second one" hasnot "$out" "schedule: started"
-"$FLEET" schedule stop >/dev/null 2>&1
+t "schedule stop succeeds" "$FLEET" schedule stop
 t "after a stop it is gone" bash -c '! "$1" schedule status' _ "$FLEET"
 out=$(up --only ROUTE)
 t "a stopped timer process stays down" hasnot "$out" "schedule: started"
-left() { ps -axww -o command= | grep -F "$T/kit-1.0.0/lib/fleet_schedule.py" | grep -v grep; }
-i=0; while [ -n "$(left)" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done # its restart loop pauses 2 s before it ends
-eq "nothing of it is left running" "" "$(left)"
+schedule_procs() {
+  ps -axww -o command= | SCHEDULE_SCRIPT="$T/kit-1.0.0/lib/fleet_schedule.py" \
+    awk 'index($0, ENVIRON["SCHEDULE_SCRIPT"])'
+}
+# stop waits for the supervisor and job locks. The tmux wrapper still has to reap the supervisor.
+i=0
+while [ "$i" -lt 50 ] && [ -n "$(schedule_procs)" ]; do
+  sleep 0.1
+  i=$((i + 1))
+done
+eq "nothing of it is left running" "" "$(schedule_procs)"
 
 # =========================================================== 8. a 1.x kit whose VERSION can't be read
 kit 1.0.0; V=$T/kit-1.0.0/VERSION
