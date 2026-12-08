@@ -2027,9 +2027,13 @@ cmd_park() {
   # after the cost mode goes off or idle_park leaves roles.toml (desks up, restore and tick key on it). Workers: none
   local idp=false
   case $(roster_get "$name" role) in watch|learn|auth|browse|outbox) idp=true ;; esac
+  if [ "$gs" = achieved ]; then
+    FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_learn.py" _capture-goal "$name" parked \
+      || echo "WARN could not save the completed goal of $name" >&2
+  fi
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
     --argjson night "$night" \
-    '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
+    '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,goalSnapshot:($gs == "achieved"),lastActive:$last} + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
   rm -f "${STATE:?}/parking/${name:?}"
   flog "$name parked pane=$pane goal=$gs"
   echo "OK parked $name goal=$gs resume=${res:-none}"

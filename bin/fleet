@@ -736,7 +736,7 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
 # A lane can have several agent sessions. Publish its identity with the roster row
 # under the same lifecycle lock, before any post-launch proofs can fail.
 publish_lane_launch() {
-  local lane=$1 payload=$2 identity= legacy= completed_goal=
+  local lane=$1 payload=$2 identity= legacy=
   case $(roster_get "$lane" status) in
     done|archived) ;;
     *)
@@ -754,22 +754,14 @@ publish_lane_launch() {
         else
           legacy=$(roster_get "$lane" session_id)
         fi
-        # LEARN still needs the achieved goal after the new session clears goalState.
-        completed_goal=$(roster_get "$lane" completedGoalFile)
-        if [ -z "$completed_goal" ] && [ "$(roster_get "$lane" goalState)" = achieved ]; then
-          completed_goal=$(roster_get "$lane" goalFile)
-          completed_goal=${completed_goal:-$previous_goal}
-        fi
       fi
       ;;
   esac
   [ -n "$identity" ] || identity=$(new_uuid)
-  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" \
-    --arg completed "$completed_goal" '
+  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" --argjson continuation "$relaunch" '
     . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
          launchPending:true, launchWasContinuation:($continuation == 1),
-         browseStopped:false, goalState:null, goalStoppedAt:null,
-         completedGoalFile:(if $completed=="" then null else $completed end)}
+         browseStopped:false, goalState:null, goalStoppedAt:null, goalSnapshot:false}
   ' <<< "$payload")
   roster_merge "$lane" "$payload"
 }
@@ -1604,6 +1596,11 @@ EOF
     return 0
   fi
 
+  # Migrate a pre-snapshot completion before the launch can replace its input.
+  if [ "$(roster_get "$name" goalState)" = achieved ] && [ "$(roster_get "$name" goalSnapshot)" != true ]; then
+    FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_learn.py" _capture-goal "$name" legacy \
+      || echo "WARN could not save the completed goal of $name" >&2
+  fi
   if [ "$transport" = acp ]; then acp_start; return; fi
   need tmux
   mkdir -p "$ldir" "$STATE/log"

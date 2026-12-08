@@ -1306,46 +1306,203 @@ esac
         self.assertNotIn(key, self.private_records())
         self.assertEqual(self.targets(), {"A"})
 
-    def test_learn_syncs_completed_goal_after_fresh_reopen(self):
-        self.continuation_fixture(OWNER, status="live")
+    def learn_goal_fixture(self, *, legacy=False):
+        self.continuation_fixture(OWNER, status="live", legacy=legacy)
         codex = self.root / "codex"
         codex.mkdir()
         with contextlib.closing(sqlite3.connect(codex / "goals_1.sqlite")) as db:
             db.execute("create table thread_goals(thread_id, status, updated_at)")
-            db.execute("insert into thread_goals values('old-session', 'complete', ?)", (NOW,))
             db.commit()
+        self.edit_roster_lane(OWNER, cli="codex", mode="goal")
+        self.start_tab_lane_in_stub_pane(OWNER)
         goal = self.root / "widget-retry.goal.json"
-        goal.write_text(json.dumps({
-            "goal": "Ship PROJ-1",
-            "learn": "teach",
-            "done": ["PROJ-1: uploads now retry 3 times on a 503"],
-        }))
-        self.edit_roster_lane(OWNER, cli="codex", mode="goal", goalFile=str(goal), pane="%88")
-        with (self.root / "panes").open("a") as panes:
-            print(f"%88\t0\t1\t7\tbash {self.state}/launch/{OWNER}.sh", file=panes)
-        (self.state / "launch" / f"{OWNER}.txt").write_text(f"/goal follow {goal}; the file wins\n")
         opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=OWNER, CODEX_HOME=str(codex),
                     FLEET_CODEX_BIN=str(ROOT / "test" / "stubs" / "codex"),
-                    FLEET_PARK_WAIT="0", FLEET_PARK_CC_GAP="0")
-        self.fleet("park", OWNER, "--no-compact", **opts)
-        self.assertEqual(json.loads(self.roster.read_text())[OWNER]["goalState"], "achieved")
+                    FLEET_PARK_WAIT="0", FLEET_PARK_CC_GAP="0", FLEET_LEARN_NOW="2026-01-04T00:00:00Z")
+        return goal, opts
+
+    def write_learn_goal(self, goal, text, items, *, created="2026-01-02T00:00:00Z"):
+        goal.write_text(json.dumps({"goal": text, "createdAt": created, "learn": "teach", "done": items}))
+
+    def park_learn_goal(self, goal, opts, *, status="complete"):
+        self.edit_roster_lane(OWNER, goalFile=str(goal), mode="goal")
+        session = json.loads(self.roster.read_text())[OWNER]["session_id"]
+        if not session:
+            # The --no-proof Codex stub creates a pane without publishing a CLI session.
+            session = "stub-codex-session"
+            self.edit_roster_lane(OWNER, session_id=session)
+        with contextlib.closing(sqlite3.connect(Path(opts["CODEX_HOME"]) / "goals_1.sqlite")) as db:
+            db.execute("delete from thread_goals where thread_id = ?", (session,))
+            db.execute("insert into thread_goals values(?, ?, ?)", (session, status, NOW))
+            db.commit()
+        (self.state / "launch" / f"{OWNER}.txt").write_text(f"/goal follow {goal}; the file wins\n")
+        return self.fleet("park", OWNER, "--no-compact", **opts)
+
+    def learn_sync(self, opts):
+        return json.loads(self.fleet("learn", "sync", "--force", "--json", **opts))
+
+    def learned_goals(self, opts):
+        return [row for row in json.loads(self.fleet("learn", "list", "--json", **opts))
+                if row["source"]["type"] == "goal"]
+
+    def test_learn_syncs_completed_goal_after_fresh_reopen(self):
+        goal, opts = self.learn_goal_fixture()
+        item = "PROJ-1: uploads now retry 3 times on a 503"
+        self.write_learn_goal(goal, "Ship PROJ-1", [item])
+        self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
         self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
         current = json.loads(self.roster.read_text())[OWNER]
         self.assertIsNone(current["goalState"])
         self.assertEqual(current["mode"], "prompt")
         self.assertEqual(current["laneId"], f"fixture-{OWNER}")
-        result = json.loads(self.fleet("learn", "sync", "--force", "--json", **opts))
-        self.assertEqual(len(result["added"]), 1)
-        rows = json.loads(self.fleet("learn", "list", "--json", **opts))
-        self.assertEqual(rows[0]["source"]["path"], str(goal))
-        result = json.loads(self.fleet("learn", "sync", "--force", "--json", **opts))
-        self.assertEqual(result["added"], [])
 
-        self.fleet("stop", OWNER, **opts)
-        self.fleet("launch", "--no-proof", "--dir", str(self.root), OWNER, "prompt", "Other job", **opts)
+        self.write_learn_goal(goal, "Ship PROJ-9", ["PROJ-9: unfinished revision"])
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        rows = self.learned_goals(opts)
+        self.assertEqual([row["quote"] for row in rows], [item])
+        self.assertEqual(rows[0]["source"]["path"], str(goal))
+        goal.unlink()
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+
+    def test_learn_midway_sync_does_not_import_unfinished_items(self):
+        goal, opts = self.learn_goal_fixture()
+        first, next_item, last = (
+            "PROJ-1: uploads now retry 3 times on a 503",
+            "PROJ-1: timeout reduced to 20 seconds",
+            "PROJ-1: a regression check covers the timeout",
+        )
+        self.write_learn_goal(goal, "Ship PROJ-1", [first])
+        self.park_learn_goal(goal, opts)
+        self.fleet("reopen", OWNER, "--no-proof", **opts)
+        self.write_learn_goal(goal, "Ship PROJ-1", [first, next_item])
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        self.assertEqual([row["quote"] for row in self.learned_goals(opts)], [first])
+        self.assertIn("goal=active", self.park_learn_goal(goal, opts, status="active"))
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.write_learn_goal(goal, "Ship PROJ-1", [next_item, first, last])
+        self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 2)
+        self.assertCountEqual([row["quote"] for row in self.learned_goals(opts)], [first, next_item, last])
+
+    def check_two_learn_goals(self, sync_between):
+        goal, opts = self.learn_goal_fixture()
+        first, second = "PROJ-1: uploads now retry 3 times on a 503", "PROJ-2: timeout reduced to 20 seconds"
+        self.write_learn_goal(goal, "Ship PROJ-1", [first])
+        self.park_learn_goal(goal, opts)
+        if sync_between:
+            self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        other = goal.with_name("second.goal.json")
+        self.write_learn_goal(other, "Ship PROJ-2", [second], created="2026-01-03T00:00:00Z")
+        self.assertIn("goal=achieved", self.park_learn_goal(other, opts))
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1 if sync_between else 2)
+        ledger = self.state / "learn" / "ledger.jsonl"
+        rows = [json.loads(line) for line in ledger.read_text().splitlines()]
+        self.assertEqual([r["quote"] for r in rows], [first, second])
+        self.assertTrue(all(r["source"]["ref"].startswith(f"fixture-{OWNER}:") for r in rows))
+        self.assertNotEqual(rows[0]["source"]["ref"], rows[1]["source"]["ref"])
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+        self.assertEqual(list((self.state / "learn" / "pending-goals").glob("*.json")), [])
+
+    def test_learn_queues_two_goals_in_order(self):
+        self.check_two_learn_goals(sync_between=False)
+
+    def test_learn_accepts_a_second_goal_after_sync(self):
+        self.check_two_learn_goals(sync_between=True)
+
+    def test_learn_repark_is_idempotent_and_rebuild_keeps_imported_items(self):
+        goal, opts = self.learn_goal_fixture()
+        item = "PROJ-1: uploads now retry 3 times on a 503"
+        self.write_learn_goal(goal, "Ship PROJ-1", [item])
+        self.park_learn_goal(goal, opts)
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        original = self.learned_goals(opts)[0]
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.park_learn_goal(goal, opts)
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+        goal.unlink()
+        result = self.run_child([sys.executable, "-c",
+                                 "import fleet_learn as f; f.rebuild(source_events={'events': []})"],
+                                env=dict(self.env, PYTHONPATH=str(ROOT / "lib"), **opts),
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        rows = self.learned_goals(opts)
+        self.assertEqual([(row["lid"], row["quote"]) for row in rows], [(original["lid"], item)])
+
+    def test_learn_skips_one_broken_saved_goal_and_retries_it(self):
+        goal, opts = self.learn_goal_fixture()
+        first, second = "PROJ-1: uploads now retry 3 times on a 503", "PROJ-2: timeout reduced to 20 seconds"
+        self.write_learn_goal(goal, "Ship PROJ-1", [first])
+        self.park_learn_goal(goal, opts)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        pending = list((self.state / "learn" / "pending-goals").glob("*.json"))
+        saved = pending[0] if pending else goal
+        original = saved.read_text()
+        saved.write_text("[]")
+        other = goal.with_name("other.goal.json")
+        self.write_learn_goal(other, "Ship PROJ-2", [second])
+        self.edit_roster_lane(OTHER, status="parked", goalState="achieved", goalFile=str(other))
+        result = self.learn_sync(opts)
+        self.assertEqual([err["lane"] for err in result["goalErrors"]], [OWNER])
+        self.assertEqual([row["quote"] for row in self.learned_goals(opts)], [second])
+        saved.write_text(original)
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        self.assertCountEqual([row["quote"] for row in self.learned_goals(opts)], [first, second])
+
+    def test_learn_migrates_a_legacy_achieved_row_and_cursor_before_reopen(self):
+        goal, opts = self.learn_goal_fixture(legacy=True)
+        first, next_item = "PROJ-1: uploads now retry 3 times on a 503", "PROJ-1: timeout reduced to 20 seconds"
+        self.write_learn_goal(goal, "Ship PROJ-1", [first, next_item])
+        self.fleet("learn", "add", "--kind", "done", "--origin", "fleet", "--quote", first, "--teach",
+                   "--source", f"goal:{OWNER}:done[0]", **opts)
+        ledger = self.state / "learn" / "ledger.jsonl"
+        row = json.loads(ledger.read_text())
+        row["source"].update(path=str(goal), lane=OWNER)
+        ledger.write_text(json.dumps(row) + "\n")
+        cursor = self.state / "learn" / "cursors.json"
+        cursor.write_text(json.dumps({"goals": {OWNER: "achieved"}}))
+        # Model a completed row written by the old fleet after some items had already synced.
+        (self.root / "panes").write_text("")
+        self.edit_roster_lane(OWNER, status="parked", goalState="achieved", goalFile=str(goal), pane=None)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        goal.rename(goal.with_name("moved.goal.json"))
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        self.assertCountEqual([row["quote"] for row in self.learned_goals(opts)], [first, next_item])
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+
+    def test_learn_keeps_goals_from_two_lane_ids_with_the_same_name(self):
+        goal, opts = self.learn_goal_fixture()
+        item = "PROJ-1: uploads now retry 3 times on a 503"
+        self.write_learn_goal(goal, "Ship PROJ-1", [item])
+        self.park_learn_goal(goal, opts)
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        self.fleet("launch", "--cli", "codex", "--no-proof", "--dir", str(self.root),
+                   OWNER, "prompt", "Other job", **opts)
         replacement = json.loads(self.roster.read_text())[OWNER]
-        self.assertNotEqual(replacement["laneId"], current["laneId"])
-        self.assertIsNone(replacement["completedGoalFile"])
+        self.assertNotEqual(replacement["laneId"], f"fixture-{OWNER}")
+        self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        self.assertEqual({row["source"]["ref"].split(":", 1)[0] for row in self.learned_goals(opts)},
+                         {f"fixture-{OWNER}", replacement["laneId"]})
+
+    def test_learn_failed_capture_warns_and_park_completes(self):
+        goal, opts = self.learn_goal_fixture()
+        goal.write_text("[]")
+        # The successful command reports on stdout, the save failure on stderr.
+        settings = dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW), **opts)
+        self.edit_roster_lane(OWNER, goalFile=str(goal))
+        with contextlib.closing(sqlite3.connect(Path(opts["CODEX_HOME"]) / "goals_1.sqlite")) as db:
+            db.execute("insert into thread_goals values('old-session', 'complete', ?)", (NOW,))
+            db.commit()
+        result = self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
+                                env=settings, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("goal=achieved", result.stdout)
+        self.assertIn(f"WARN could not save the completed goal of {OWNER}", result.stderr)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", **opts)
+        self.write_learn_goal(goal, "Ship PROJ-9", ["PROJ-9: unfinished revision"])
+        self.assertEqual(self.learn_sync(opts)["added"], [])
 
     def test_stale_parking_marker_does_not_hold_ended_lane_tabs(self):
         self.continuation_fixture(OWNER, status="live")

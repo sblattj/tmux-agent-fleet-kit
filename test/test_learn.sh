@@ -442,7 +442,14 @@ printf '/goal follow %s\n' "$tmp/kit-pane-slots.goal.json" > "$S20/launch/kit-pa
 printf '/goal follow %s\n' "$tmp/widget-retry-lane.goal.json" > "$S20/launch/widget-retry-lane.txt"
 out=$(jqs "$S20" sync 2>&1); rc=$?
 rc_is "#24 sync on the meeting fixture exits 0" $rc 0
-expect "#24 sync keeps only the work rows (Q21, Q906, the PR fact and the retry-cap decision)" bash -c 'FLEET_STATE=$2 "$1" list --json | jq -e "map(.source.type+\":\"+(.source.ref|tostring))|sort == [\"decisions-log:Q21\",\"decisions-log:Q906\",\"goal:widget-retry-lane:decisions[0]\",\"goal:widget-retry-lane:done[2]\"]"' _ "$FL" "$S20"
+jqs "$S20" list --json > "$tmp/meeting-rows.json"
+expect "#24 sync keeps only the work rows (Q21, Q906, the PR fact and the retry-cap decision)" jq -e '
+  length == 4
+    and ([.[] | select(.source.type == "decisions-log") | .source.ref] | sort == ["Q21", "Q906"])
+    and ([.[] | select(.source.type == "goal" and .source.lane == "widget-retry-lane")
+          | .quote] | sort == ["PROJ-7 retry cap is 3, jittered",
+                                 "acme/widget#9 head 4ae28fc: the retry cap lives in upload.ts and the PR needs one more approval"])
+' "$tmp/meeting-rows.json"
 expect "#23 no row from a plumbing lane, a desk instruction, or a process step" bash -c 'FLEET_STATE=$2 "$1" list --all --json | jq -e "[.[]|select((.source.ref|tostring)|test(\"kit-pane|Q902|Q905|Q23\$|done\\\\[0\\\\]|done\\\\[3\\\\]\"))]|length==0"' _ "$FL" "$S20"
 expect "#24 no answerless row (bare letters, recs = a, step names)" bash -c 'FLEET_STATE=$2 "$1" list --all --json | jq -e "[.[]|select(.quote|test(\"^(a|17-a|yours recs on all = a|issues filed)\$\"))]|length==0"' _ "$FL" "$S20"
 expect "#24 the bare answer Q901 folds into Q21 (link kept), the repeat Q22 folds too" bash -c 'FLEET_STATE=$2 "$1" sync --json | jq -e "true" >/dev/null && FLEET_STATE=$2 "$1" list --json | jq -e "[.[]|select(.source.ref==\"Q21\")][0].links|map(.ref)|sort==[\"Q22\",\"Q901\"]"' _ "$FL" "$S20"
