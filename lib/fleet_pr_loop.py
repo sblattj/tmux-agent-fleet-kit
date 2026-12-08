@@ -1854,6 +1854,27 @@ def require_same_server(entry, pr, *, allowed_origins=None):
             raise ServerMismatch("registered PR server URL cannot change")
 
 
+def rebound_goal(a, row):
+    """The lane's living goal with the new server's instructions and its evidence kept. ValueError when it is damaged."""
+    try:
+        with open(row["goal"]) as f:
+            goal = json.load(f)
+        phases = goal.get("phases") if isinstance(goal, dict) else None
+        if not (isinstance(goal, dict) and (goal.get("prLanes") or (
+                isinstance(phases, list) and phases and all(isinstance(p, dict) for p in phases)
+                and isinstance(goal.get("mustNot") or [], list)))):
+            raise ValueError("it is not a goal file")
+    except (OSError, ValueError, RecursionError) as error:
+        raise ValueError("can't use the goal file %s (%s); nothing was changed, so repair it and run rebind again"
+                         % (row["goal"], error)) from error
+    if not _lanes().rebind_goal(goal, a.key, row):
+        doc = goal_doc(a.key, row["as"], row["lane"], a.url, a.host, a.host_name)
+        goal["prLoop"] = doc["prLoop"]
+        goal["phases"][0] = doc["phases"][0]
+        goal["nextAction"] = doc["nextAction"]
+    return json.dumps(goal, indent=2) + chr(10)
+
+
 def cmd_rebind(a):
     """Explicit ROUTE operation for relocating a registry entry to a configured server."""
     import uuid
@@ -1866,32 +1887,32 @@ def cmd_rebind(a):
         source = H.TrackedSnapshots(cfg, state_dir(), {}, lambda: None)
         selected = source.config_for(a.key, proposed, name=a.host_name)
         proposed.update(H.server_binding(selected))
+        name = proposed.get("hostName")
+        if name in SNAPSHOT_HOSTS and name != a.host:
+            raise ValueError("the %s entry in prSweep.hosts is named %s, which is another kind of host; rename it, then "
+                             "rebind" % (a.host, name))
+        text = None
 
         def replace(registry):
+            nonlocal text
             entry = registry["loops"].get(a.key)
             if not isinstance(entry, dict):
                 raise ValueError("no pr-loop for " + a.key)
+            entry.pop("hostName", None)  # an unnamed entry has none
             entry.update(proposed, bindingRevision=uuid.uuid4().hex, state=WAITING,
                          updated=now_iso(), reasons=[], actions=[],
                          next="refresh the snapshot on the registered server")
             for field in ("headSha", "seenFingerprint", "seenPollFingerprint", "seenPollObservation",
                           "seenWakeEvents", "recheckedVote", "closedAt", "acked", "ackedChecks", "calls"):
                 entry.pop(field, None)
+            if entry.get("goal"):
+                text = rebound_goal(a, entry)  # before the row is written: a damaged goal changes nothing
             return entry
 
         rebound = edit_registry(replace, strict=True)
-        if rebound.get("goal"):
-            # Preserve the living goal's evidence and regenerate its server-specific instructions.
-            target = rebound["goal"]
-            doc = goal_doc(a.key, rebound["as"], rebound["lane"], a.url, a.host, a.host_name)
-            with open(target) as f:
-                goal = json.load(f)
-            if not _lanes().rebind_goal(goal, a.key, rebound):
-                goal["prLoop"] = doc["prLoop"]
-                goal["phases"][0] = doc["phases"][0]
-                goal["nextAction"] = doc["nextAction"]
+        if text:
             from fleet_mesh import _atomic_write
-            _atomic_write(target, json.dumps(goal, indent=2) + chr(10))
+            _atomic_write(rebound["goal"], text)
         print("OK rebound %s host=%s" % (a.key, a.host_name))
     except (OSError, ValueError, RuntimeError, _hosts().HostError) as error:
         _die("rebind: %s" % error)

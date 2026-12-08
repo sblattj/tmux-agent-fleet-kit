@@ -83,11 +83,16 @@ def repo_here():
 
     `gh repo set-default` writes remote.NAME.gh-resolved: "base" is that remote's own repo, "owner/repo" another one, which
     needs no remote. The last value of a remote counts. gh cuts a remote's name at its first dot here, so with a dotted
-    name nothing is certain."""
+    name nothing is certain. A remote's own repo is the one it fetches from, also when it pushes to another. Without a
+    host in that address (a path, owner/repo) gh takes the one it pushes to, which is only a guess here."""
     if os.environ.get("GH_REPO"):
         return repo_name(os.environ["GH_REPO"]), None
-    urls = {f[0]: f[1] for f in (ln.split("\t") for ln in git("remote", "-v").splitlines()) if len(f) == 2}
-    names = {n: repo_name(re.sub(r" \([a-z]+\)( \[.*\])?$", "", u)) for n, u in urls.items()}
+    names, pushes = {}, {}
+    for ln in git("remote", "-v").splitlines():
+        m = re.fullmatch(r"([^\t]+)\t(.*) \((fetch|push)\)(?: \[.*\])?", ln)
+        if m:
+            hosted = re.match(r"[a-z]+://|[^/@:]+@", m.group(2))
+            (names if m.group(3) == "fetch" else pushes)[m.group(1)] = repo_name(m.group(2)) if hosted else None
     chosen = {}
     for entry in git("config", "-z", "--get-regexp", r"^remote\..*\.gh-resolved$").split("\0"):
         key, _, value = entry.partition("\n")
@@ -97,7 +102,8 @@ def repo_here():
     names.update({n: repo_name(v) for n, v in chosen.items() if v != "base"})
     found = {(n or "").casefold() for n in names.values()}
     first = sorted(chosen, key=lambda n: -{"upstream": 3, "github": 2, "origin": 1}.get(n.lower(), 0))  # gh's own order
-    guess = names.get(first[0] if first else "origin")
+    main = first[0] if first else "origin"
+    guess = names.get(main) or pushes.get(main)
     return (next(iter(names.values())), None) if len(found) == 1 and found != {""} and not dots else (None, guess)
 
 

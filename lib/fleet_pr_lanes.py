@@ -492,9 +492,11 @@ def call_ids(r):
 
 def call_host(row):
     """The host a call about this PR names: the registered one, by its name when it has one. Every GitHub entry is
-    github.com, and its name is only an account."""
-    host = row.get("host") or "github"
-    return "github" if host in ("github", "github.com") else row.get("hostName") or host
+    github.com, and its name is only an account. A name that is also a kind of host would be read as that kind."""
+    host, name = row.get("host") or "github", row.get("hostName")
+    if host in ("github", "github.com"):
+        return "github"
+    return name if name and name not in loops().SNAPSHOT_HOSTS else host
 
 
 def about(r, key, row):
@@ -634,7 +636,7 @@ def rebind_goal(goal, key, row):
     for p in goal["phases"]:
         if p.get("id") in ("P1-snapshot", "P4-decide"):
             p["title"] = phases[p["id"]]
-    goal.update(prLoop=new["prLoop"], nextAction=new["nextAction"])
+    goal.update(goal=new["goal"], prLoop=new["prLoop"], nextAction=new["nextAction"])
     return True
 
 
