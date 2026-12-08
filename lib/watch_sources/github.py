@@ -413,12 +413,13 @@ class GitHubSource(Source):
             commits = p.get("commits") or []
             msg = (commits[-1].get("message") if commits else "") or ""
             commit_at = (p.get("head_commit") or {}).get("timestamp")
-            occurrence = p.get("push_id") or e.get("id") or p.get("before") or head
+            occurrence = p.get("push_id") or e.get("id") or at
             return self._event(repo, "%s@%s" % (repo, branch), at, "push", actor, occurrence,
                                "push:%s:%s" % (branch, head),
                                url="%s/commit/%s" % (html, head) if head else html, title=branch,
                                quote=msg or "pushed %s to %s" % (head[:12], branch),
-                               fields={"branch": branch, "head": head, "before": p.get("before"), "commitAt": commit_at})
+                               fields={"branch": branch, "head": head, "before": p.get("before"),
+                                       "pushId": p.get("push_id"), "commitAt": commit_at})
 
         if t in ("CreateEvent", "DeleteEvent"):
             rt, name = p.get("ref_type") or "", p.get("ref") or ""

@@ -423,7 +423,7 @@ class Webhook(unittest.TestCase):
         self.assertEqual([e.type for e in created], ["pr.opened", "pr.review_requested"])
         self.assertIn(created[1].eid, self.poll_eids)
         observed = next(e for e in self.poll_eids.values() if e.type == "pr.opened")
-        self.assertNotEqual(created[0].eid, observed.eid)
+        self.assertEqual(created[0].eid, observed.eid)
         self.assertEqual(created[0].at, observed.at)
         self.assertEqual(observed.fields["changeAt"], "2026-11-20T10:15:00Z")
 
@@ -453,6 +453,50 @@ class Webhook(unittest.TestCase):
                 replay = []
                 src._poll_repo("acme/widget", cursor, replay)
                 self.assertEqual(replay, [])
+
+    def test_push_hook_and_poll_are_stored_as_one_change(self):
+        import datetime
+        import fleet_watch as engine
+        hook, = make_source().accept_webhook({"x-event-key": "repo:push", "x-request-uuid": "hook-delivery"},
+                                             fx("webhook/repo-push.json"))
+        poll = next(e for e in self.poll_eids.values() if e.type == "branch.pushed")
+        self.assertNotEqual(hook.eid, poll.eid)
+        self.assertEqual((hook.fields["from"], hook.fields["to"]), (poll.fields["from"], poll.fields["to"]))
+        now = engine.parse_iso(poll.at)
+        source = {"name": poll.source, "kind": "bitbucket"}
+        route = {"name": "hook", "kind": "webhook"}
+        for order in ((source, poll, route, hook), (route, hook, source, poll)):
+            with self.subTest(first=order[0]["kind"]), tempfile.TemporaryDirectory() as state:
+                watch = engine.Engine(state, {"sources": [source, route]})
+                first_src, first_event, second_src, second_event = order
+                seen = engine.Seen(os.path.join(state, "seen.db"))
+                settings = W.source_settings(watch.cfg, first_src)
+                result = {"dropped": {}}
+                watch._pipeline([first_event], first_src, settings, seen, [], 1, now, result, {})
+                self.assertEqual(result.get("_stale_pool"), [first_event], result)
+                seen.add(first_event.eid, now.timestamp())
+                seen.close()
+                seen = engine.Seen(os.path.join(state, "seen.db"))
+                try:
+                    result = {"dropped": {}}
+                    later = now + datetime.timedelta(minutes=5)
+                    settings = W.source_settings(watch.cfg, second_src)
+                    self.assertEqual(watch._pipeline([second_event], second_src, settings, seen, [], 1, later, result, {}), [])
+                    self.assertEqual(result["dropped"], {"duplicate": 1})
+                    self.assertEqual(result.get("_stale_pool", []), [])
+                    moved = W.Event.from_dict(second_event.to_dict())
+                    moved.eid += "-forced-back"
+                    moved.fields["from"] = "2a2a2a2a2a2a"
+                    result = {"dropped": {}}
+                    watch._pipeline([moved], second_src, settings, seen, [], 1, later, result, {})
+                    self.assertEqual(result.get("_stale_pool"), [moved], result)
+                    returned = W.Event.from_dict(first_event.to_dict())
+                    returned.eid += "-returned-to-original-transition"
+                    result = {"dropped": {}}
+                    watch._pipeline([returned], first_src, settings, seen, [], 1, later, result, {})
+                    self.assertEqual(result.get("_stale_pool"), [returned], result)
+                finally:
+                    seen.close()
 
     def test_repeated_branch_destination_is_a_new_push(self):
         src = make_source()

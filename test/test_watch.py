@@ -456,6 +456,50 @@ class TestEngine(StateCase):
         c.update(kw)
         return c
 
+    def test_github_push_seen_by_hook_and_poll_does_not_reinvalidate_a_call(self):
+        from watch_sources.github import GitHubSource
+        for hook_first in (True, False):
+            with self.subTest(hook_first=hook_first):
+                clock = Clock(W.utcnow())
+                branch = "hook-first" if hook_first else "poll-first"
+                repo = "acme/widget"
+                ref = repo + "@" + branch
+                cfg = self.cfg(sources=[{"name": "oss", "kind": "github", "repos": [repo]},
+                                        {"name": "hook", "kind": "webhook", "for": "oss",
+                                         "auth": {"type": "hmac", "secret": "env:TEST_HOOK_SECRET"}}])
+                host = GitHubSource({"name": "oss", "repos": [repo]}, {}, {})
+                host.clock = lambda: clock().timestamp()
+                body = {"repository": {"full_name": repo}, "ref": "refs/heads/" + branch,
+                        "before": "a" * 40, "after": "b" * 40}
+                hook_headers = {"x-github-event": "push", "x-github-delivery": branch}
+                pushed_at = W.iso(clock())
+                hook, = host.accept_webhook(hook_headers, json.dumps(body))
+                poll = host.map_event({"type": "PushEvent", "created_at": pushed_at, "id": branch + "-poll",
+                                       "repo": {"name": repo}, "payload": dict(body, push_id=branch + "-push")})
+                row = W.mesh.append_decision({"from": "lane-a", "question": "Accept this branch?", "status": "open",
+                                              "at": W.iso(clock() - datetime.timedelta(minutes=10)),
+                                              "claims": [{"id": "c1", "text": "Branch", "refs": [ref]}]})
+                def run(ingress, event):
+                    watch = W.Engine(self.state, cfg, now=clock)
+                    watch._poll_one = lambda *_: [event]
+                    return watch.run_once(only={ingress}, force=True)
+                first, second = (("hook", hook), ("oss", poll)) if hook_first else (("oss", poll), ("hook", hook))
+                self.assertEqual(run(*first)["stale"], 1)
+                clock.add(10)
+                W.mesh.update_decision(row["id"], lambda r: r.update(factsRefreshedAt=W.iso(clock())))
+                clock.add(10)
+                result = run(*second)
+                self.assertEqual(result.get("stale", 0), 0, result)
+                self.assertEqual(result["dropped"], {"duplicate": 1})
+                W.mesh.check_answer_facts(W.mesh.get_decision(row["id"]))
+
+                moved, = host.accept_webhook(dict(hook_headers, **{"x-github-delivery": branch + "-return"}),
+                                             json.dumps(dict(body, before="c" * 40)))
+                self.assertEqual(run("hook", moved)["stale"], 1)
+                with self.assertRaisesRegex(W.mesh.Refused, "fleet decisions refresh-call " + row["id"]):
+                    W.mesh.check_answer_facts(W.mesh.get_decision(row["id"]))
+                self.assertEqual(run("hook", moved).get("stale", 0), 0)
+
     def test_next_poll_sec_is_a_floor(self):
         clock = Clock()
         Fake = fake_source(lambda s, c: ([], "c1", 1200))

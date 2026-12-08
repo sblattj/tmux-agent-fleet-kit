@@ -308,17 +308,22 @@ class GitLabSource(Source):
             tags=sorted(set(tags)),
         )
 
+    def _opened(self, pr, actor, *, ingress):
+        opened = self._event(pr, "opened", pr["createdAt"], actor, pr["body"] or pr["title"])
+        if not pr["createdAt"] or pr["updatedAt"] != pr["createdAt"]:
+            observed = pr["updatedAt"] if pr["createdAt"] and pr["updatedAt"] > pr["createdAt"] else ""
+            opened.fields["changeAt"] = observed
+            head = pr["sha"]
+            change = "opened:" + (head if observed and head else ingress + ":" + head)
+            opened.eid = make_eid(self.kind, self.instance, pr["ref"], observed or pr["createdAt"], change)
+        return opened
+
     def _changes(self, pr, prev, since):
         """Events for one request given its remembered state (`prev`, None when first seen)."""
         evs = []
         new = prev is None and pr["createdAt"] >= since
         if new:
-            opened = self._event(pr, "opened", pr["createdAt"], pr["author"], pr["body"] or pr["title"])
-            if pr["updatedAt"] != pr["createdAt"]:
-                observed = pr["updatedAt"] if pr["updatedAt"] > pr["createdAt"] else ""
-                opened.fields["changeAt"] = observed
-                opened.eid = make_eid(self.kind, self.instance, pr["ref"], observed or opened.at, "first-observed")
-            evs.append(opened)
+            evs.append(self._opened(pr, pr["author"], ingress="poll"))
         was_merged = prev is not None and prev.get("state") == "merged"
         was_closed = prev is not None and prev.get("state") == "closed"
         if pr["merged"] and not was_merged and (prev is not None or pr["mergedAt"] >= since):
@@ -472,7 +477,7 @@ class GitLabSource(Source):
             changes = p.get("changes") or {}
             pr = self._norm(repo, a)
             if action == "open":
-                return [self._event(pr, "opened", pr["createdAt"], actor, pr["body"] or pr["title"])]
+                return [self._opened(pr, actor, ingress="hook")]
             if action == "merge":
                 return [self._event(pr, "merged", pr["mergedAt"] or pr["updatedAt"], actor,
                                     "Merged into %s: %s" % (pr["target"], pr["title"]),
@@ -504,7 +509,7 @@ class GitLabSource(Source):
         action, actor = p.get("action", ""), (p.get("sender") or {}).get("login", "")
         pr = self._norm(repo, p["pull_request"])
         if action == "opened":
-            return [self._event(pr, "opened", pr["createdAt"], actor, pr["body"] or pr["title"])]
+            return [self._opened(pr, actor, ingress="hook")]
         if action == "closed" and pr["merged"]:
             return [self._event(pr, "merged", pr["mergedAt"] or pr["updatedAt"], actor,
                                 "Merged into %s: %s" % (pr["target"], pr["title"]), {"from": "open", "to": "merged"})]
