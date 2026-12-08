@@ -215,12 +215,21 @@ class TestOtherReaders(HostBase):
     def test_desk_check_and_fleet_decisions_pick(self):
         cid = self.open_call(headSha=H1, state="open")
         self.run_ok([TD.DESK, "take", cid, ASKER])
-        self.assertIn("re-checked: unchanged", self.run_ok([TD.DESK, "check", cid, "a"]).stdout)
+        p = self.fleet("ll", "--json")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        shown = next(card for card in json.loads(p.stdout)["calls"] if card["id"] == cid)
+        version = shown["pickVersion"]
+        check = [TD.DESK, "check", cid, "a", "--version", version]
+        missing = self.sh([TD.DESK, "check", cid, "a"])
+        self.assertEqual(missing.returncode, 4, missing.stdout + missing.stderr)
+        self.assertIn("requires the displayed pickVersion", missing.stderr)
+        self.assertIn("re-checked: unchanged", self.run_ok(check).stdout)
         self.bb(head=H2)
-        p = self.sh([TD.DESK, "check", cid, "a"])
+        p = self.sh(check)
         self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+        self.assertIn("subject moved: head", p.stderr)
         self.bb()
-        p = self.fleet("pick", cid, "a")
+        p = self.fleet("pick", cid, "--version", version, "a")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.gh_calls(), "")
 
