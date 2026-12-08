@@ -806,9 +806,11 @@ if [ "$layout_active" = disabling ] || { [ -n "$layout_saved" ] && [ "${FLEET_DE
     adaptive=1
     layout_rollback_pending=1
   fi
+elif [ -n "$layout_saved" ]; then
+  adaptive=1
 elif [ "$layout_active" = 0 ] && [ "${FLEET_DESK_LAYOUT:-}" = 1 ] && [ -n "${TMUX:-}" ]; then
   echo "WARN run FLEET_DESK_LAYOUT=1 fleet desks up from outside tmux to re-enable the layout"
-elif [ -n "$layout_saved" ] || [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
+elif [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
   adaptive=1
 fi
 

@@ -379,8 +379,10 @@ def place(target, window, index):
     raise ValueError("focus changed while placing desk windows; retry")
 
 
-def restore_panes(target):
+def plan_restore(target):
     desks = live_desks()
+    if not {"ROUTE", "DECIDE"} <= desks.keys():
+        raise ValueError("cannot verify ROUTE and DECIDE panes; retry disable when both are readable")
     # Journal rollback only after checking conflicts, in the same guarded
     # command list as the pane moves. A rejected batch changes nothing.
     commands = [["set-option", "-t", target, ENABLED, "disabling"]]
@@ -437,9 +439,7 @@ def restore_panes(target):
                 elif session != target:
                     mirror = session + ":" + destination.split(":")[1]
                 commands.append(["select-window", "-t", mirror])
-    if not batch(commands, target, snapshot, affected):
-        raise ValueError("focus changed while restoring the previous layout; retry")
-    return desks
+    return desks, commands, snapshot, affected
 
 
 def restore_deska(target, desks):
@@ -485,14 +485,35 @@ def disable(target):
     prior = option(target, SAVED)
     if not prior:
         return
-    desks = restore_panes(target)
+    prior = json.loads(prior)
+    enabled = option(target, ENABLED)
+    desks, commands, snapshot, affected = plan_restore(target)
+    try:
+        if batch(commands, target, snapshot, affected):
+            finish_disable(target, desks, prior)
+            return
+    except (OSError, ValueError, subprocess.SubprocessError):
+        if option(target, ENABLED) == "disabling":
+            # A failed rollback leaves manual controls usable. A killed
+            # process still leaves the journal for the next up.
+            if enabled in ("1", "disabling"):
+                tm("set-option", "-t", target, ENABLED, "1")
+                ensure_watcher(target)
+            elif enabled:
+                tm("set-option", "-t", target, ENABLED, enabled)
+            else:
+                tm("set-option", "-u", "-t", target, ENABLED)
+        raise
+    raise ValueError("focus changed while restoring the previous layout; retry")
+
+
+def finish_disable(target, desks, prior):
     restore_deska(target, desks)
     for index, hosts in enumerate((("ROUTE", "DECIDE", "AUTH"), ("WATCH", "LEARN", "INBOX"),
                                    ("LISTEN", "BROWSE", "OUTBOX"))):
         desk = next((name for name in hosts if name in desks), None)
         if desk:
             place(target, fmt(desks[desk], "#{window_id}"), index)
-    prior = json.loads(prior)
     commands = []
     for name in STATUS_OPTIONS:
         if name in prior:
@@ -513,7 +534,10 @@ def watch(target, state, server_pid):
     focus = matching_loop("S", f"#{{&&:#{{session_attached}},{DESK_WINDOW}}}", FOCUS_ROW)
     windows = matching_loop("W", DESK_WINDOW,
                             "#{window_id}/#{window_layout}/#{window_zoomed_flag}/#{pane_id}|")
-    template = "#{pid}/#{" + ENABLED + "}\t" + focus + windows
+    # A request can arrive and unzoom before the watcher samples either
+    # zoom transition. Include request options so that pass still runs.
+    requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL)
+    template = "#{pid}/#{" + ENABLED + "}\t" + requests + "/" + focus + windows
     with open(os.path.join(state, "desk-layout.watch.lock"), "a") as watcher:
         try:
             fcntl.flock(watcher, fcntl.LOCK_EX | fcntl.LOCK_NB)

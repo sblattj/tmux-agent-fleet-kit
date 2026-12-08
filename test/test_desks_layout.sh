@@ -21,6 +21,7 @@ mkdir -p "$FLEET_CONFIG_DIR" "$FLEET_CLAUDE_HOME/projects/slug" "$W" "$T/bin"
 . "$(dirname "$0")/reap_run_procs.sh"  # issue #110: reap lane wrappers and stub CLIs that outlive the tmux server
 cleanup() {
   local rc=$?
+  [ -z "${paused_watcher:-}" ] || kill -CONT "$paused_watcher" 2>/dev/null || true
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1  # #305: a refused kill fails the test, never leaks silently
   reap_run_procs "$T"; rm -rf "${T:?}"
   exit "$rc"
@@ -149,12 +150,33 @@ t "ROUTE can refresh layout" env FLEET_ROLE=route "$FLEET" desks layout refresh
 
 tm select-window -t "$(pane DECIDE)"
 tm select-pane -t "$(pane DECIDE)"
+# Freeze sampling, but leave the command lock available. Zoom, request
+# and unzoom all happen between watcher passes.
+server_pid=$(tm display-message -p -t "$FLEET_TMUX_SESSION:" '#{pid}')
+watcher_pid() {
+  ps -axo pid=,command= | awk -v server="$server_pid"     '$NF == server && $(NF-3) ~ /\/fleet_desk_layout.py$/ && $(NF-2) == "watch" {print $1; exit}'
+}
+sleep 2
+paused_watcher=$(watcher_pid)
+[ -n "$paused_watcher" ] || { echo "FAIL no watcher for the zoom control"; exit 1; }
+python3 - "$FLEET_STATE/desk-layout.lock" "$paused_watcher" <<'PYPAUSE' || exit 1
+import fcntl
+import os
+import signal
+import sys
+
+with open(sys.argv[1], "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.kill(int(sys.argv[2]), signal.SIGSTOP)
+PYPAUSE
 tm resize-pane -t "$(pane DECIDE)" -Z
 layout hide INBOX || exit 1
 t "request preserves zoom" test "$(geo DECIDE window_zoomed_flag)" = 1
 t "hide while zoomed leaves INBOX in its working window" visible INBOX
 tm resize-pane -t "$(pane DECIDE)" -Z
-t "unzoom applies the queued hide" await_geometry hidden INBOX
+kill -CONT "$paused_watcher" || exit 1
+paused_watcher=
+t "unzoom applies the queued hide even between watcher passes" await_geometry hidden INBOX
 layout show INBOX || exit 1
 
 extra=$(tm split-window -d -P -F '#{pane_id}' -t "$(pane DECIDE)" 'sleep 90')
@@ -762,4 +784,40 @@ for desks in '' WATCH LEARN INBOX WATCH,LEARN WATCH,INBOX LEARN,INBOX WATCH,LEAR
     printf 'Expected deskB bounds:\n%s\nActual deskB bounds:\n%s\n' "$before" "$after"
   fi
 done
+# Follow-up cutover regressions. Requests and status stay recoverable
+# when tmux or the roster makes a turn-off unsafe.
+FLEET_DESK_LAYOUT=1 up || exit 1
+layout show INBOX || exit 1
+before=$(tm show-options -t "$FLEET_TMUX_SESSION")
+mv "$FLEET_STATE/roster.json" "$T/roster.held"
+unreadable=$(layout disable 2>&1)
+unreadable_rc=$?
+mv "$T/roster.held" "$FLEET_STATE/roster.json"
+eq "disable with unreadable roster refuses" 1 "$unreadable_rc"
+t "unreadable roster refusal explains the retry" has "$unreadable" "cannot verify ROUTE and DECIDE"
+eq "unreadable roster refusal preserves adaptive state" "$before" "$(tm show-options -t "$FLEET_TMUX_SESSION")"
+layout disable || exit 1
+
+# A restart from inside tmux may finish an install that was already
+# authorized and started from outside, even when the persisted flag is off.
+if PATH="$T/shim:$PATH" LAYOUT_SHIM_MODE=install-crash FLEET_DESK_LAYOUT=1 up; then
+  echo "FAIL cutover install crash did not trigger"
+  exit 1
+fi
+: > "$T/inherited.rc"
+tm new-window -d -t "=$FLEET_TMUX_SESSION:21" "$inherited" || exit 1
+t "inside tmux resumes the interrupted install" await_geometry test -s "$T/inherited.rc"
+eq "resumed install activates adaptive layout" "0 1" "$(cat "$T/inherited.rc") $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
+# Restore the setup on the old head so the late-failure control also runs.
+FLEET_DESK_LAYOUT=1 up || exit 1
+layout show INBOX || exit 1
+tm move-window -d -s "=$FLEET_TMUX_SESSION:1" -t "=$FLEET_TMUX_SESSION:25" || exit 1
+late=$(PATH="$T/shim:$PATH" LAYOUT_SHIM_MODE=place-conflict layout disable 2>&1)
+late_rc=$?
+eq "placement failure during disable returns failure" 1 "$late_rc"
+t "placement failure during disable reaches window placement" has "$late" "focus changed while placing desk windows"
+eq "failed rollback leaves adaptive mode available" 1 "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
+t "manual refresh survives a failed rollback" layout refresh
+layout disable || exit 1
+
 exit "$((FAILS != 0))"
