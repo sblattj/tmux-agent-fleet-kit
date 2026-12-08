@@ -599,21 +599,22 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
 
 
 def confirm(lid, source, quote, by="manual", now=None, record=True):
-    r = item(lid)
-    if r.get("status") != "heard":
-        raise Refused("%s is %s; only a heard row can be confirmed" % (lid, r.get("status")))
-    _check_source(source)
-    _need(quote, "quote (verbatim from the confirming source)")
-    own = (r.get("source") or {})
-    if (str(source.get("type")), str(source.get("ref"))) == (str(own.get("type")), str(own.get("ref"))):
-        raise Refused("the confirming source must differ from the row's own heard source")
-    row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="confirmed", by=by,
-                                       confirmedBy={"source": source, "quote": quote}))
-    if record and skey(r) in add_records():
-        _append("adds.jsonl", _add_record(row, row["at"]))  # a kept row comes back confirmed (issue #235)
-    elif record and by != "sync":  # sync re-derives its own joins; a hand confirm is kept (issue #243)
-        _append("edits.jsonl", _edit_record(row, "confirm", row["at"], confirmedBy=row["confirmedBy"], by=by))
-    return row
+    with _Lock():
+        r = item(lid)
+        if r.get("status") != "heard":
+            raise Refused("%s is %s; only a heard row can be confirmed" % (lid, r.get("status")))
+        _check_source(source)
+        _need(quote, "quote (verbatim from the confirming source)")
+        own = (r.get("source") or {})
+        if (str(source.get("type")), str(source.get("ref"))) == (str(own.get("type")), str(own.get("ref"))):
+            raise Refused("the confirming source must differ from the row's own heard source")
+        row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="confirmed", by=by,
+                                           confirmedBy={"source": source, "quote": quote}))
+        if record and skey(r) in add_records():
+            _append("adds.jsonl", _add_record(row, row["at"]))  # a kept row comes back confirmed (issue #235)
+        elif record and by != "sync":  # sync re-derives its own joins; a hand confirm is kept (issue #243)
+            _append("edits.jsonl", _edit_record(row, "confirm", row["at"], confirmedBy=row["confirmedBy"], by=by))
+        return row
 
 
 def _retire_cards(lid):
@@ -674,16 +675,17 @@ def _replay_drops(now, spare=()):
 
 
 def drop(lid, reason, now=None):
-    r = item(lid)
-    _need(reason, "reason")
-    if r.get("status") not in LIVE:
-        raise Refused("%s is already %s" % (lid, r.get("status")))
-    row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=reason, by="manual"))
-    _append("drops.jsonl", _drop_record(r, reason, row["at"]))
-    if stack_of(r) == "manual":
-        _append("manual.jsonl", _manual_record(r, "dropped", row["at"]))
-    _retire_cards(lid)
-    return row
+    with _Lock():
+        r = item(lid)
+        _need(reason, "reason")
+        if r.get("status") not in LIVE:
+            raise Refused("%s is already %s" % (lid, r.get("status")))
+        row = _append("ledger.jsonl", dict(r, at=_iso(_now(now)), status="dropped", dropReason=reason, by="manual"))
+        _append("drops.jsonl", _drop_record(r, reason, row["at"]))
+        if stack_of(r) == "manual":
+            _append("manual.jsonl", _manual_record(r, "dropped", row["at"]))
+        _retire_cards(lid)
+        return row
 
 
 TEACH_PICKS = fleet_learn_taught.PICKS + ("yes", "no", "auto")
@@ -1796,9 +1798,9 @@ def sync_goal(path, lane, now=None, res=None):
     with _goal_lock("import"):
         entry = mesh.load_roster().get(lane)
         record = _goal_record(lane, entry or {}, g, path)
-        if entry is None and g.get("createdAt"):
-            # An explicit import can outlive its roster row. Reuse the identity only if
-            # the ledger identifies one lane for this path and creation time.
+        if g.get("createdAt"):
+            # The named goal file can outlive or predate a roster row. Keep its prior
+            # identity when the same name, absolute path and creation time are unambiguous.
             goal_id = record["identity"].rpartition(":")[2]
             identities = set()
             for (kind, ref), row in _by_source().items():
@@ -1809,7 +1811,7 @@ def sync_goal(path, lane, now=None, res=None):
                         and os.path.abspath(old_path) == os.path.abspath(path)
                         and slot.startswith("item[") and identity.endswith(":" + goal_id)):
                     identities.add(identity)
-            if len(identities) == 1:
+            if record["identity"] not in identities and len(identities) == 1:
                 record["identity"] = identities.pop()
         return _import_goal(record, lane, now, res, add_records())
 
@@ -1836,6 +1838,7 @@ def _import_goal(record, lane, now, res, kept):
     original_bindings = dict(bindings)
     legacy_session = record.get("legacySession")
     older_identity = _goal_identity(lane, {"session_id": legacy_session}, g) if legacy_session else None
+    unrostered_identity = _goal_identity(lane, {}, g) if g.get("createdAt") else None
     created = _parse_ts(g.get("createdAt"))
     lane_ov = _goal_override(g)
     gsubj = subjects(g.get("goal") if isinstance(g.get("goal"), str) else "")
@@ -1849,6 +1852,11 @@ def _import_goal(record, lane, now, res, kept):
             previous = have.get(("goal", ref))
             if not previous and older_identity:
                 previous = have.get(("goal", "%s:%s" % (older_identity, slot)))
+            if not previous and unrostered_identity:
+                candidate = have.get(("goal", "%s:%s" % (unrostered_identity, slot)))
+                source_path = (candidate or {}).get("source", {}).get("path")
+                if isinstance(source_path, str) and os.path.abspath(source_path) == os.path.abspath(path):
+                    previous = candidate
             if not previous:
                 for old in legacy_items.get(text, ()):
                     key = skey(old)
@@ -3477,18 +3485,81 @@ class _RebuildRollbackFailed(Refused):
     pass
 
 
-def _rebuild_files(root):
-    """Record changes to store files without following links or copying unrelated directories."""
-    def fingerprint(path):
-        st = os.lstat(path)
-        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
-            raise Refused("rebuild cannot copy this type of file: %s" % path)
-        children = (tuple(sorted((name, fingerprint(os.path.join(path, name))) for name in os.listdir(path)))
-                    if stat.S_ISDIR(st.st_mode) else ())
-        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, children
+class _RebuildStoreChanged(Refused):
+    pass
 
-    return {entry.name: fingerprint(entry.path) for entry in os.scandir(root)
-            if not entry.name.startswith(".") and (entry.is_file() or entry.name in _REBUILD_DIRS)}
+
+def _rebuild_files(root):
+    """Fingerprint files and link targets without copying unrelated directories."""
+    def identity(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def fingerprint(path, allow_link=False):
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode) and allow_link:
+            try:
+                target = os.stat(path)
+            except OSError as e:
+                raise Refused("rebuild cannot read symbolic link: %s" % path) from e
+            if stat.S_ISREG(target.st_mode):
+                return identity(st), os.path.realpath(path), identity(target)
+        if stat.S_ISDIR(st.st_mode):
+            return identity(st), tuple(sorted((name, fingerprint(os.path.join(path, name)))
+                                              for name in os.listdir(path)))
+        if stat.S_ISREG(st.st_mode):
+            return identity(st)
+        raise Refused("rebuild cannot copy this type of file: %s" % path)
+
+    with os.scandir(root) as entries:
+        return {entry.name: fingerprint(entry.path, allow_link=True) for entry in entries
+                if not entry.name.startswith(".")
+                and (not entry.is_dir(follow_symlinks=False) or entry.name in _REBUILD_DIRS)}
+
+
+def _replace_link_target(source, target):
+    # Use the target's filesystem for the atomic replace, even if Learn is on another volume.
+    fd, temp = tempfile.mkstemp(prefix=".fleet-learn-rebuild-", dir=os.path.dirname(target))
+    os.close(fd)
+    try:
+        if os.path.exists(source):
+            shutil.copy2(source, temp)
+        else:
+            shutil.copymode(target, temp)
+        os.replace(temp, target)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+@contextlib.contextmanager
+def _rebuild_workspace(root):
+    with _Lock():
+        for entry in os.scandir(root):
+            if not entry.name.startswith(".rebuild-") or not entry.is_dir(follow_symlinks=False):
+                continue
+            try:
+                with open(os.path.join(entry.path, "lease"), "rb") as lease:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    backup = os.path.join(entry.path, "backup")
+                    if not os.path.lexists(backup) or (not os.path.islink(backup) and
+                                                       os.path.isdir(backup) and not os.listdir(backup)):
+                        shutil.rmtree(entry.path)
+            except OSError:
+                continue
+
+        workspace = tempfile.mkdtemp(prefix=".rebuild-", dir=root)
+        lease = open(os.path.join(workspace, "lease"), "xb")
+        fcntl.flock(lease, fcntl.LOCK_EX)
+    with lease:
+        keep_backup = False
+        try:
+            yield workspace
+        except _RebuildRollbackFailed:
+            keep_backup = True
+            raise
+        finally:
+            if not keep_backup:
+                shutil.rmtree(workspace, ignore_errors=True)
 
 
 def _install_rebuild(root, work, backup, changed, original):
@@ -3496,15 +3567,21 @@ def _install_rebuild(root, work, backup, changed, original):
     # the rebuild was staged, it wins and the caller can retry from the newer state.
     with _goal_lock("import"), _goal_lock("queue"), _Lock():
         if _rebuild_files(root) != original:
-            raise Refused("Learn state changed during rebuild; retry")
+            raise _RebuildStoreChanged("Learn state changed during rebuild; retry")
         replaced = []
         # Keep receipts and queue cleanup behind the ledger they describe.
-        goal_files = {_GOAL_CURSOR, "pending-goals"}
+        receipts = {_GOAL_CURSOR: 1, "pending-goals": 2, "cursors.json": 3}
         try:
-            for name in sorted(changed, key=lambda name: (name in goal_files, name)):
+            for name in sorted(changed, key=lambda name: (receipts.get(name, 0), name)):
                 live, staged = os.path.join(root, name), os.path.join(work, name)
                 saved = os.path.join(backup, name)
-                replaced.append((live, staged, saved))
+                if os.path.islink(live):
+                    target = os.path.realpath(live)
+                    shutil.copy2(target, saved)
+                    replaced.append((target, staged, saved, True))
+                    _replace_link_target(staged, target)
+                    continue
+                replaced.append((live, staged, saved, False))
                 if name in original:
                     if os.path.isfile(live):
                         os.link(live, saved)
@@ -3516,9 +3593,11 @@ def _install_rebuild(root, work, backup, changed, original):
                     os.unlink(live)
         except BaseException:
             rollback_error = None
-            for live, staged, saved in reversed(replaced):
+            for live, staged, saved, linked in reversed(replaced):
                 try:
-                    if os.path.exists(saved):
+                    if linked:
+                        _replace_link_target(saved, live)
+                    elif os.path.exists(saved):
                         if os.path.isfile(live) and os.path.isfile(saved) and os.path.samefile(live, saved):
                             continue  # The replacement failed before the old file changed.
                         if os.path.isdir(live):
@@ -3552,10 +3631,17 @@ def rebuild(now=None, source_events=None):
         source_events = _sources_mod().poll_all(full=True)  # raises SourceFailed before anything moves
     root = learn_dir()
     os.makedirs(root, exist_ok=True)
+    for attempt in range(3):
+        try:
+            return _stage_rebuild(root, now, source_events)
+        except _RebuildStoreChanged:
+            if attempt == 2:
+                raise
+
+
+def _stage_rebuild(root, now, source_events):
     # All replay and queue consumption happen on a private copy on the same filesystem.
-    workspace = tempfile.mkdtemp(prefix=".rebuild-", dir=root)
-    keep_backup = False
-    try:
+    with _rebuild_workspace(root) as workspace:
         work, backup = (os.path.join(workspace, name) for name in ("work", "backup"))
         os.mkdir(work)
         os.mkdir(backup)
@@ -3573,12 +3659,6 @@ def rebuild(now=None, source_events=None):
         after = _rebuild_files(work)
         changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
         _install_rebuild(root, work, backup, changed, original)
-    except _RebuildRollbackFailed:
-        keep_backup = True
-        raise
-    finally:
-        if not keep_backup:
-            shutil.rmtree(workspace, ignore_errors=True)
     res["prev"] = os.path.join(root, "rebuild-prev")
     return res
 
@@ -3610,6 +3690,11 @@ def _rebuild(now, source_events):
                 os.replace(_guard(_p(f)), _guard(os.path.join(prev, f)))
             elif os.path.exists(os.path.join(prev, f)):
                 os.remove(_guard(os.path.join(prev, f)))
+        # Legacy goal drops need their original path and quote to match future
+        # imports, even if the next goal version uses a different item ref.
+        for row in rows:
+            if row.get("status") == "dropped" and (row.get("source") or {}).get("type") == "goal":
+                _append("ledger.jsonl", row)
     res = {"added": [], "superseded": [], "confirmed": [], "cards": []}
     source_events = dict(source_events or {}, kept=list(sourced_records().values()))
     global _OUTCOME_HOLD

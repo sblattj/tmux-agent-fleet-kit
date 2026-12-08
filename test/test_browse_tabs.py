@@ -1423,13 +1423,14 @@ esac
     def test_learn_accepts_a_second_goal_after_sync(self):
         self.check_two_learn_goals(sync_between=True)
 
-    def check_rebuild_goal_sequence(self, old_root, *, rewrite, with_teach):
+    def check_rebuild_goal_sequence(self, old_root, *, rewrite, with_teach, drop_after):
         global ROOT
         goal, opts = self.learn_goal_fixture(legacy=bool(old_root and old_root.name == "8c88dba"))
         (self.state / "learn").mkdir()
         (self.state / "learn" / "learn.json").write_text('{"scheduler":"fixed"}')
         first = "PROJ-1: uploads now retry 3 times on a 503"
         dropped = "PROJ-1: downloads now time out after 30 seconds"
+        inserted = "PROJ-1: the export button now sends CSV with a header"
         second = "PROJ-2: exports now include a CSV header"
         unfinished = "PROJ-3: the unfinished export still omits labels"
 
@@ -1463,17 +1464,31 @@ esac
                 cursor = json.loads((self.state / "learn" / "cursors.json").read_text())
                 self.assertEqual(cursor["goals"][OWNER], "achieved")
             lid = next(row["lid"] for row in self.learned_goals(opts) if row["quote"] == dropped)
-            self.fleet("learn", "drop", lid, "--reason", "fixture drop", **opts)
-            check([first])
+            if not drop_after:
+                self.fleet("learn", "drop", lid, "--reason", "fixture drop", **opts)
+                check([first])
         finally:
             ROOT = current_root
 
+        if drop_after:
+            check([first, dropped])
+            self.fleet("learn", "drop", lid, "--reason", "after update", **opts)
         check([first])
         if rewrite:
             self.write_learn_goal(goal, "Draft PROJ-3", [unfinished], created="2026-01-05T00:00:00Z")
             check([first])
         # Run the old installation's first rebuild directly, without a migration sync.
         rebuild_twice([first])
+        def manual_same_goal(items, expected):
+            self.write_learn_goal(goal, "Ship PROJ-1", items)
+            manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+            self.assertEqual(json.loads(manual)["added"], [])
+            check(expected)
+            rebuild_twice(expected)
+
+        if drop_after:
+            manual_same_goal([dropped, first], [first])
+
         self.fleet("reopen", OWNER, "--no-proof", **opts)
         check([first])
         self.write_learn_goal(goal, "Draft PROJ-3", [unfinished], created="2026-01-05T00:00:00Z")
@@ -1484,19 +1499,28 @@ esac
         check([first])
         self.fleet("reopen", OWNER, "--no-proof", **opts)
         check([first])
+        self.write_learn_goal(goal, "Ship PROJ-1", [dropped, inserted, first])
+        self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        check([first, inserted])
+        rebuild_twice([first, inserted])
+        if not drop_after:
+            manual_same_goal([first, dropped, inserted], [first, inserted])
+        self.fleet("reopen", OWNER, "--no-proof", **opts)
+        check([first, inserted])
         self.write_learn_goal(goal, "Ship PROJ-2", [second], created="2026-01-06T00:00:00Z")
         self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
-        check([first])
+        check([first, inserted])
         self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
-        check([first, second])
-        rebuild_twice([first, second])
+        check([first, inserted, second])
+        rebuild_twice([first, inserted, second])
 
         # After forget, explicit sync of the same identifiable goal is still idempotent.
         self.fleet("forget", OWNER, **opts)
-        check([first, second])
+        check([first, inserted, second])
         manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
         self.assertEqual(json.loads(manual)["added"], [])
-        check([first, second])
+        check([first, inserted, second])
 
     def test_learn_rebuild_sequences_from_fresh_and_old_state(self):
         trees = {}
@@ -1506,14 +1530,16 @@ esac
             archive = subprocess.run(["git", "archive", revision], cwd=ROOT, check=True, capture_output=True)
             subprocess.run(["tar", "-xf", "-", "-C", str(tree)], input=archive.stdout, check=True)
             trees[revision] = tree
-        variants = ((None, True, True), ("8c88dba", False, True), ("8c88dba", True, False),
-                    ("10c3414", False, False), ("10c3414", True, True))
-        for revision, rewrite, with_teach in variants:
-            with self.subTest(revision=revision, rewrite=rewrite, teach=with_teach):
+        variants = ((None, True, True, False), (None, True, True, True),
+                    ("8c88dba", False, True, False), ("8c88dba", True, False, True),
+                    ("10c3414", False, False, False), ("10c3414", True, True, True))
+        for revision, rewrite, with_teach, drop_after in variants:
+            with self.subTest(revision=revision, rewrite=rewrite, teach=with_teach, drop_after=drop_after):
                 case = ReservationTest()
                 try:
                     case.setUp()
-                    case.check_rebuild_goal_sequence(trees.get(revision), rewrite=rewrite, with_teach=with_teach)
+                    case.check_rebuild_goal_sequence(trees.get(revision), rewrite=rewrite,
+                                                     with_teach=with_teach, drop_after=drop_after)
                 finally:
                     case.doCleanups()
 
