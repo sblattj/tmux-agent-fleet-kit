@@ -9,8 +9,10 @@ import threading
 import unittest
 from unittest import mock
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.path.join(HERE, "..", "lib"), HERE]
 import fleet_desk_tabs as tabs
+import loopback_httpd
 
 PANE, SERVER, OTHER = 100, 102, 200
 
@@ -32,7 +34,7 @@ class DeskTabs(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.dir = os.path.join(tmp.name, "records")
         os.mkdir(self.dir)
-        self.web = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Browser)
+        self.web = loopback_httpd.ThreadingServer(("127.0.0.1", 0), Browser)
         self.web.asked = []
         threading.Thread(target=self.web.serve_forever, daemon=True).start()
         self.addCleanup(self.web.server_close)
