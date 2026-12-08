@@ -23,12 +23,15 @@ sys.path.insert(0, str(ROOT / "lib"))
 sys.dont_write_bytecode = True
 import fleet_browser_job  # noqa: E402
 import fleet_call_probes  # noqa: E402
+import fleet_desk_tabs  # noqa: E402
 import fleet_inbox  # noqa: E402
 import fleet_live_nudge  # noqa: E402
 import fleet_migration_install  # noqa: E402
+import fleet_migration_panes  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
 import fleet_pr_lanes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
+WAY_BACK = core.way_back  # Case replaces it
 
 
 class Killed(BaseException):
@@ -359,6 +362,27 @@ class Pending(unittest.TestCase):
                 self.assertEqual(core.pending_line(root), core.PENDING)
                 (root / "VERSION").unlink()
                 self.assertEqual(core.pending_line(root), core.PENDING)
+
+
+class WayBack(Case):
+    def test_restarts_name_open_tabs(self):
+        """The earlier kit restarts a desk without looking at its browser tabs."""
+        kit = self.state.parent / "kit"
+        for tree, number in ((kit, "1.0.0"), (kit.with_name("kit.prev-v0.74.1"), "0.74.1")):
+            tree.mkdir()
+            (tree / "VERSION").write_text(number + "\n")
+        self.put("state/roster.json", {"ROUTE": {"pane": "%1"}, "AUTH": {"pane": "%2"}, "DECIDE": {"pane": "%3"}})
+        states = {"ROUTE": fleet_migration_panes.RUNNING, "AUTH": fleet_migration_panes.RUNNING, "DECIDE": "stopped"}
+        with mock.patch.object(core, "Journal", lambda roots: SimpleNamespace(entries=["fleet_migration_desks"])), \
+                mock.patch.object(fleet_migration_panes, "desk_states", lambda ctx, rows: states), \
+                mock.patch.object(core.Ctx, "tmux", lambda ctx, *argv: {"%1": "11\n", "%2": "22\n"}[argv[3]]), \
+                mock.patch.object(fleet_desk_tabs, "refusal", lambda desk, pid: f"{desk} {pid} has a tab" if pid == "22" else None):
+            desks = core.restarted_desks(core.Roots(), SimpleNamespace(install_root=kit), (0, 74, 1))
+        lines = WAY_BACK(core.Roots(), kit, True, desks)
+        self.assertEqual([line for line in lines if "tab" in line], ["Before you restart AUTH: AUTH 22 has a tab"])
+        self.assertEqual([line.split()[-1] for line in lines if " desks restart " in line], ["ROUTE", "AUTH"])
+        self.assertLess(lines.index("Before you restart AUTH: AUTH 22 has a tab"), min(
+            i for i, line in enumerate(lines) if line.startswith("  ")))
 
 
 class Started(Case):
