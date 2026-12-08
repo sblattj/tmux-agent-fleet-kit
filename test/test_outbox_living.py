@@ -1343,6 +1343,70 @@ class Living(unittest.TestCase):
             time.sleep(.05)
         self.assertEqual(self.alive(self.lines("pids")), [])
 
+    # ---- drafts the chat app owns
+
+    def whosaid(self, *rows):
+        """The adapter lists these drafts; `show` finds each by its id."""
+        run = [sys.executable, "-c", "import json,sys; d=json.load(open(sys.argv[1])); "
+               "print(json.dumps(next(x for x in d if x['id']==sys.argv[2]) if sys.argv[2:] else d))", str(self.root / "list.json")]
+        self.configure(adapter={"format": "whosaid", "list": run, "show": run + ["{id}"]})
+        (self.root / "list.json").write_text(json.dumps([
+            dict({"state": "staged", "to": "Pat Doe", "thread_id": "t-1", "text": "Text of %s." % x["id"], "content_hash": x["id"] * 8,
+                  "pages": [], "mentions": []}, **x) for x in rows]))
+        self.fleet("sync")
+
+    def dup(self):
+        return sorted(m["id"] for m in json.loads(self.fleet("ll", "--json")) if "dup-chat" in m["flags"])
+
+    def test_one_thread_is_one_chat_however_the_name_is_spelled(self):
+        self.whosaid({"id": "w1"}, {"id": "w2", "to": "doe, pat"}, {"id": "w3", "thread_id": "t-3"})
+        self.assertEqual(self.dup(), ["w1", "w2"])  # w3 has w1's name and another thread
+        self.assertEqual([self.preview(x).get("sameChat") for x in ("w1", "w2", "w3")], [["w2"], ["w1"], None])
+        # The label decides only while a thread id is missing.
+        self.whosaid({"id": "w1"}, {"id": "w2", "to": "doe, pat", "thread_id": None}, {"id": "w3", "thread_id": None})
+        self.assertEqual(self.dup(), ["w1", "w3"])
+
+    def test_another_app_or_another_thread_is_another_chat(self):
+        self.add("d1", "one", app=None, thread="t-1")
+        self.add("d2", "two", app=None, thread="t-2")  # the same name: no question, no flag
+        self.add("d3", "three", app="messages", thread="t-3")
+        self.add("d4", "four", app="teams", thread="t-3")
+        self.assertEqual(self.dup(), [])
+        out = self.add("d5", "five", app=None, thread="t-1", chat="P. Doe", rc=3)
+        self.assertIn("already holds open draft d1", out)
+        self.assertIn("Both have the same thread id", out)
+        self.assertNotIn("d5", self.ledger())
+
+    def test_a_fleet_draft_for_a_thread_the_chat_app_has_a_draft_for_is_asked_about(self):
+        self.whosaid({"id": "w1"})
+        out = self.add("d1", "one", chat="P. Doe", rc=3)
+        self.assertIn("already holds open draft w1", out)
+        self.assertIn("which the chat app owns", out)
+        self.assertNotIn("--join", out)
+        self.assertIn("the chat app owns that draft", self.add("d1", "one", "--join", "w1", chat="P. Doe", rc=1))
+        self.assertEqual({k: m["state"] for k, m in self.ledger().items()}, {"w1": "staged"})
+        self.add("m1", "other app", app="messages", chat="Pat Doe")
+        self.add("d1", "one", "--separate", chat="P. Doe")
+        self.assertEqual(self.dup(), ["d1", "w1"])
+
+    def test_a_superseded_draft_is_not_unsent(self):
+        self.whosaid({"id": "w1"})
+        self.approve("w1")
+        self.whosaid({"id": "w1", "state": "superseded"}, {"id": "w2", "supersedes": "w1"})
+        self.assertEqual([self.row(x)["state"] for x in ("w1", "w2")], ["dropped", "staged"])
+        self.assertEqual(self.dup(), [])
+        t = int(time.time())
+        for hours in (5, 30, 60):
+            self.tick(t + hours * HOUR)
+        reminders = self.inbox("DECIDE", "reminder")
+        self.assertTrue(reminders and all("w2" in x and "w1" not in x for x in reminders), reminders)
+        self.assertIn("w1 is dropped", self.send("w1", rc=1))
+        self.preview("w1", rc=1)
+        self.assertEqual(self.sent(), [])
+        self.approve("w2")
+        self.send("w2")
+        self.assertEqual([x["text"] for x in self.sent()], ["Text of w2."])
+
     # ---- one bad item never stops the others
 
     def test_an_odd_adapter_answer_means_the_chat_could_not_be_checked(self):

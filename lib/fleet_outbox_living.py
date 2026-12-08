@@ -266,11 +266,19 @@ def twins(d, mid, app, thread):
     return [x for x in d.values() if x["id"] != mid and app and thread and merge_key(x) == (app, thread)]
 
 
-def may_match(o, app, thread):
-    """False when two drafts with one chat label certainly go to different places: another app or another thread."""
-    if app and o.get("app") and o["app"] != app:
+def app_of(m):
+    """whosaid rows carry no app; only they have a thread from an adapter, and whosaid only knows Teams."""
+    return m.get("app") or ("teams" if m.get("source") == "adapter" and m.get("threadId") else None)
+
+
+def same_chat(o, app, thread, chat):
+    """Two drafts go to one chat: the same app and exact thread id, whatever the label. The label decides only when a
+    thread id is missing. An app nobody named rules nothing out."""
+    if app and app_of(o) and app_of(o) != app:
         return False
-    return not (app and o.get("app") == app and thread and o.get("threadId") and o["threadId"] != thread)
+    if thread and o.get("threadId"):
+        return o["threadId"] == thread
+    return o.get("chat") == chat
 
 
 def check_body_name(d, mid):

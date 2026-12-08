@@ -738,7 +738,7 @@ def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,)
 
 WHOSAID_STATE = {"drafting": "drafted", "verified": "verified", "staged": "staged",
                  "verified, changed since staged": "stale", "stale, edited after verify": "stale",
-                 "dropped": "dropped", "merged": "dropped", "sent": "sent"}
+                 "dropped": "dropped", "merged": "dropped", "superseded": "dropped", "sent": "sent"}
 
 
 def normalize(fmt, raw):
@@ -795,9 +795,9 @@ def normalize(fmt, raw):
 
 # ---- verbs --------------------------------------------------------------------------------------------------
 
-def open_in_chat(d, chat, but=None):
-    return sorted((x for x in d.values() if x.get("chat") == chat and x.get("state") in OPEN + (UNCLEAR,) and x["id"] != but
-                   and not x.get("orphan")), key=lambda x: x.get("createdAt") or "")
+def open_in_chat(d, app, thread, chat, but=None):
+    return sorted((x for x in d.values() if x["id"] != but and x.get("state") in OPEN + (UNCLEAR,) and not x.get("orphan")
+                   and living.same_chat(x, app, thread, chat)), key=lambda x: x.get("createdAt") or "")
 
 
 def cmd_add(a):
@@ -840,7 +840,7 @@ def cmd_add(a):
                        % (a.join, twins[0], app))
         if text is not None:
             living.check_body_name(d, a.id)
-        others = [o for o in open_in_chat(d, a.chat, but=a.id) if living.may_match(o, app, thread)]
+        others = open_in_chat(d, app, thread, a.chat, but=a.id)
         if twins:
             a.join = None  # the same app and thread: merged below, where no text is dropped
         elif a.join:
@@ -849,16 +849,26 @@ def cmd_add(a):
                     raise Fail("--join: %s holds merged texts; give both drafts the same --app and --thread" % m["id"])
             if a.join not in [o["id"] for o in others if o["state"] in OPEN]:
                 raise Fail("--join %s: not an open draft in chat %s" % (a.join, a.chat))
+            if not living.local(d[a.join]):
+                raise Fail("--join %s: the chat app owns that draft and would keep it; change its text there, or add this one "
+                           "with --separate" % a.join)
         elif others and not a.separate and not cur:
             o = others[0]
             if o["state"] == UNCLEAR:
                 print("ASK chat %s has delivery unclear for %s: reconcile it or keep the new draft separate "
                       "(--separate); nothing was written" % (a.chat, o["id"]))
                 return 3
+            if not living.local(o):
+                print("ASK chat %s already holds open draft %s (%s), which the chat app owns: ask the human whether this text "
+                      "goes into that draft in the app or stays separate (--separate); nothing was written"
+                      % (a.chat, o["id"], o["state"]))
+                return 3
             print("ASK chat %s already holds open draft %s (%s, %s, %s): ask the human whether this one joins it "
-                  "(--join %s) or stays separate (--separate); nothing was written. It isn't certain that both go to the "
-                  "same place: only drafts with the same --app and --thread are merged"
-                  % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"]))
+                  "(--join %s) or stays separate (--separate); nothing was written. %s: only drafts with the same --app and "
+                  "--thread and a text here are merged"
+                  % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"],
+                     "Both have the same thread id" if thread and o.get("threadId") == thread else
+                     "It isn't certain that both go to the same place"))
             return 3
         if text is not None:
             living.write_private(body_path(a.id), text.encode())
@@ -945,8 +955,7 @@ def flags(m, d):
     out = []
     if m.get("orphan"):
         out.append("orphan-compose")
-    if m.get("state") in OPEN and any(living.may_match(o, m.get("app"), m.get("threadId"))
-                                      for o in open_in_chat(d, m.get("chat"), but=m["id"])):
+    if m.get("state") in OPEN and open_in_chat(d, living.app_of(m), m.get("threadId"), m.get("chat"), but=m["id"]):
         out.append("dup-chat")
     if m.get("state") == "staged" and m.get("stagedSha") and m.get("sha") and m["stagedSha"] != m["sha"]:
         out.append("changed-since-staged")
@@ -1564,6 +1573,9 @@ def cmd_preview(a):
         result["copiedAt"] = m["copiedAt"]
     if m.get("sentOutside"):
         result["earlierTextSent"] = sorted(m["sentOutside"])
+    same = open_in_chat(ledger, binding["app"], binding["threadId"], binding["destination"], but=a.id)
+    if same:
+        result["sameChat"] = [o["id"] for o in same]
     print(desk.card(result, m, way, reason) if a.card else json.dumps(result))
     return 0
 

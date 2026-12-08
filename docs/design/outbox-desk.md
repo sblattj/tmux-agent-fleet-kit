@@ -15,14 +15,16 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
   `AUTH over ROUTE | DECIDE over OUTBOX`.
   Note (#208): since #208 it sits in `deskC` instead, as the whole right column (LISTEN over BROWSE | OUTBOX), and the kit default `desks` list is the seven desks without it.
 - **One list, one state per message** (`fleet outbox ll`): `drafted`, `verified`, `staged`, `sent` (with the chat's
-  message id), `dropped`, `stale` (new text after staging). Flags on top: `dup-chat` (two open drafts in one chat),
+  message id), `dropped`, `stale` (new text after staging). Flags on top: `dup-chat` (two open drafts in one chat:
+  the same app and thread id, or the same label when a thread id is missing; the preview names them in `sameChat`),
   `orphan-compose` (text in a compose box no draft owns, a row `compose:<chat>`), `changed-since-staged`,
   `replied-since-staged`.
 - **Lanes hand drafts to OUTBOX, not DECIDE**: `fleet outbox add ID --chat C --topic T --text-file F` plus a
   `peer_send` to OUTBOX. Questions about a draft's wording or recipient stay DECIDE calls.
 - **One open draft per chat.** A second `add` for a chat that already holds an open draft prints
   `ASK chat C already holds open draft OLD ...` and exits 3 without touching anything; the caller asks and reruns with
-  `--join OLD` (OLD is dropped into the new one) or `--separate` (both kept, flagged `dup-chat`). An unclear
+  `--join OLD` (OLD is dropped into the new one) or `--separate` (both kept, flagged `dup-chat`). A draft the chat app
+  owns can't be joined from here: change its text in the app, or use `--separate`. An unclear
   delivery in the same chat also produces an ASK. Reconcile it or keep the new draft separate.
 - **Reconcile** (`fleet outbox sync`) runs the adapter's `reconcile` then `list` command and maps the result onto the
   ledger: sent messages get their message id, compose boxes no draft owns become orphan rows, and replies since staging
