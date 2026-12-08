@@ -13,7 +13,9 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -280,6 +282,38 @@ class TestCase3Order(RelayBase):
         os.environ["FLEET_RELAY_GAP_S"] = "0"
         self.pump(self.b)
         self.assertEqual(self.texts(self.b, "cx"), ["g2", "g3"])
+
+    def test_mailbox_storage_retries_back_off_expire_and_refuse_when_full(self):
+        for text in ("first held", "refused at capacity"):
+            self.send(self.a, "alice", "cx@bravo", text)
+        write = mesh._append_line
+        attempts = []
+
+        def fail_mailbox(path, line):
+            if path.endswith("/inbox/cx.jsonl"):
+                attempts.append(line)
+                raise PermissionError("synthetic mailbox storage outage")
+            return write(path, line)
+
+        now = time.time()
+        with patch.object(relay, "RETRY_MAX_ITEMS", 1, create=True), patch.object(relay, "RETRY_EXPIRE_S", 5, create=True):
+            with patch.object(mesh, "_append_line", fail_mailbox), patch.object(time, "time", return_value=now):
+                self.round_trip()
+                self.pump(self.b)
+                self.assertEqual(len(attempts), 1)
+                self.assertEqual(len(self.acks(self.a, "alice")), 1)
+                self.assertIn("retry queue is full", self.acks(self.a, "alice")[0])
+            with patch.object(mesh, "_append_line", fail_mailbox), patch.object(time, "time", return_value=now + 3):
+                self.pump(self.b)
+                self.assertEqual(len(attempts), 2)
+            with patch.object(mesh, "_append_line", fail_mailbox), patch.object(time, "time", return_value=now + 6):
+                self.pump(self.b)
+                self.pump(self.a)
+                self.assertEqual(len(attempts), 2)
+        self.assertIn("storage retry expired", self.acks(self.a, "alice")[-1])
+        self.send(self.a, "alice", "cx@bravo", "after bounded expiry")
+        self.round_trip()
+        self.assertEqual(self.texts(self.b, "cx"), ["after bounded expiry"])
 
     def test_per_sender_seq_is_per_pair(self):
         self.send(self.a, "alice", "cx@bravo", "x")

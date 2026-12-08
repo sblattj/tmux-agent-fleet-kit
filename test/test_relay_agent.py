@@ -337,6 +337,7 @@ class RelayAgentBase(BoundedCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="tafk-relay-agent-")
         self.relay = self.RELAY(self.root)
+        self.additional_peers = []
         self.a = Fleet(self.root, "a", self.relay, {"ROUTE": "live"})
         self.b = Fleet(self.root, "b", self.relay, {"ROUTE": "live", "worker-1": "parked"})
         self.a.configure([(self.b, ["ROUTE"])])
@@ -345,7 +346,7 @@ class RelayAgentBase(BoundedCase):
         self.relay.admit(self.b)
 
     def tearDown(self):
-        for f in (self.a, self.b):
+        for f in (self.a, self.b, *self.additional_peers):
             f.stop()
         self.relay.stop()
         shutil.rmtree(self.root, ignore_errors=True)
@@ -522,6 +523,68 @@ class TestRelayAgent(RelayAgentBase):
         self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 2))
         self.assertEqual(len(self.delivered(self.b, "ROUTE", second)), 1)
         self.assertEqual(len(_lines(seen)), 2)
+
+    def test_held_mailbox_survives_restart_and_other_destinations_keep_moving(self):
+        peer = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.additional_peers.append(peer)
+        self.relay.admit(peer)
+        peer.configure([(self.b, ["ROUTE"])])
+        self.b.configure([(self.a, ["ROUTE", "worker-1"]), (peer, ["ROUTE"])])
+        for fleet in (self.a, self.b, peer):
+            self.assert_started(fleet, fleet.start())
+        inbox = os.path.join(self.b.state, "inbox", "worker-1.jsonl")
+        with open(inbox, "w"):
+            pass
+        os.chmod(inbox, 0o400)
+
+        held = ["held first", "held second"]
+        for text in held:
+            self.assertEqual(self.a.send("ROUTE", "worker-1@b", text).returncode, 0)
+        self.assertTrue(wait_for(lambda: "for storage retry (PermissionError)" in self.b.log(), 8), self.b.log())
+        self.b.stop()
+        self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20))
+        self.assert_started(self.b, self.b.start())
+        for sender, message in ((self.a, "healthy lane"), (peer, "healthy peer")):
+            self.assertEqual(sender.send("ROUTE", "ROUTE@b", message).returncode, 0)
+            self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", message), 8), self.b.log())
+        self.assertEqual(self.b.inbox("worker-1"), [])
+        self.assertFalse(any("worker-1@b" in item["text"] for item in self.a.acks("ROUTE")))
+        seen = _lines(os.path.join(self.b.state, "relay", "seen", "a.jsonl"))
+        self.assertEqual([row["seq"] for row in seen], [3])
+        os.chmod(inbox, 0o600)
+        self.assertTrue(wait_for(lambda: len(self.b.inbox("worker-1")) == 2, 15), self.b.log())
+        self.assertEqual([item["text"] for item in self.b.inbox("worker-1")], held)
+        self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 3))
+        self.assertFalse(any(" refused " in item["text"] for item in self.a.acks("ROUTE")))
+
+    def test_restart_after_failed_seen_append_does_not_deliver_text_twice(self):
+        flag = os.path.join(self.root, "block-seen-append")
+        with open(flag, "w"):
+            pass
+        with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as hook:
+            hook.write(
+                "import os, fleet_mesh\n"
+                "append = fleet_mesh._append_line\n"
+                "def inject(path, line):\n"
+                "    if '/seen/' in path and os.path.exists(%r):\n"
+                "        raise PermissionError('synthetic after delivery')\n"
+                "    return append(path, line)\n"
+                "fleet_mesh._append_line = inject\n" % flag
+            )
+        self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+        text = "once even without seen record"
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", text).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.b.status().startswith("stalled (1:"), 8), self.b.log())
+        self.b.stop()
+        self.assertTrue(wait_for(lambda: self.b.status() == "stopped", 20))
+        self.assertEqual(len(self.delivered(self.b, "ROUTE", text)), 1)
+        self.assertEqual(self.a.acks("ROUTE"), [])
+        os.unlink(flag)
+        self.assert_started(self.b, self.b.start())
+        self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 1), self.a.log())
+        self.assertEqual(len(self.delivered(self.b, "ROUTE", text)), 1)
 
     def test_admit_cli_registers_fleet_from_relay_json(self):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
@@ -818,6 +881,59 @@ class TestRelayAgentFiles(RelayAgentBase):
     def start_both(self):
         self.assert_started(self.a, self.a.start())
         self.assert_started(self.b, self.b.start())
+
+    def test_permanent_file_storage_error_refuses_one_transfer_and_delivers_text(self):
+        src, _ = self.tree(total=1024)
+        with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as hook:
+            hook.write(
+                "import errno, os\n"
+                "real_open = os.open\n"
+                "def inject(path, *args, **kwargs):\n"
+                "    if '/.staging/' in str(path) and str(path).endswith('/transcript.md'):\n"
+                "        raise OSError(errno.ENAMETOOLONG, 'File name too long')\n"
+                "    return real_open(path, *args, **kwargs)\n"
+                "os.open = inject\n"
+            )
+        self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
+        self.start_both()
+        _, xfer = self.send_file(src, wait="0")
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", "text after impossible file").returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", "text after impossible file"), 8), self.b.log())
+        self.assertTrue(wait_for(lambda: any(xfer in m["text"] and "File name too long" in m["text"]
+                                            for m in self.a.inbox("ROUTE")), 8), self.a.log())
+        self.assertEqual(self.dropped(xfer), {})
+
+    def test_read_only_file_drop_retries_without_blocking_text_or_losing_chunks(self):
+        src, want = self.tree(total=65536)
+        drop = os.path.join(self.b.state, "relay", "files")
+        os.makedirs(drop, mode=0o500)
+        self.addCleanup(lambda: os.path.exists(drop) and os.chmod(drop, 0o700))
+        self.start_both()
+        _, xfer = self.send_file(src, wait="0")
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", "text during read-only drop").returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", "text during read-only drop"), 8), self.b.log())
+        self.assertTrue(wait_for(lambda: "held file transfer " + xfer in self.b.log(), 8), self.b.log())
+        self.assertEqual(self.dropped(xfer), {})
+        self.assertFalse(any(xfer in m["text"] for m in self.a.inbox("ROUTE")))
+        os.chmod(drop, 0o700)
+        self.assertTrue(wait_for(lambda: any(xfer in m["text"] and " delivered " in m["text"]
+                                            for m in self.a.inbox("ROUTE")), 15), self.b.log())
+        self.assertEqual(self.dropped(xfer), want)
+
+    def test_read_only_file_drop_expires_without_stalling_receiver_timer(self):
+        src, _ = self.tree(total=1024)
+        drop = os.path.join(self.b.state, "relay", "files")
+        os.makedirs(drop, mode=0o500)
+        self.b.env["FLEET_RELAY_FILE_EXPIRE_S"] = "5"
+        self.start_both()
+        _, xfer = self.send_file(src, wait="0")
+        held = wait_for(lambda: "held file transfer " + xfer in self.b.log(), 8)
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", "text while expiry runs").returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "ROUTE", "text while expiry runs"), 8), self.b.log())
+        self.assertTrue(held, self.b.log())
+        self.assertTrue(wait_for(lambda: any(xfer in m["text"] and "partial transfer dropped" in m["text"]
+                                            for m in self.a.inbox("ROUTE")), 15), self.b.log())
+        self.assertFalse(os.path.exists(os.path.join(self.b.state, "relay", "incoming", "a", xfer)))
 
     def test_1mib_crosses_through_both_agents(self):
         src, want = self.tree()

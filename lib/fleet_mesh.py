@@ -1989,8 +1989,10 @@ def hold_reason(to, entry):
     return None
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
+
+    An authenticated relay replay can supply its stable message_id to avoid appending the same inbox row twice.
 
     native_ok (or an MCP tools/call in progress: peer_send, decision_open, decision_answer): the result goes back to
     the calling agent, so a Claude -> Claude send may ask it to follow up with SendMessage instead of typing into the
@@ -2019,16 +2021,21 @@ def deliver(frm, to, text, native_ok=False, record_only=False):
         log("deliver %s -> %s mapped to %s (retired desk name)" % (frm, to, mapped))
         to = mapped
     ts = now()
-    msg_id = "%s-%s-%d" % (ts, to, len(_read_lines(_inbox_path(to))) + 1)
-    rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
+    path = _inbox_path(to)
     roster = load_roster()
+    if message_id is None:
+        message_id = "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
+    elif any(isinstance(row, dict) and row.get("id") == message_id for row in _parse_lines(path)):
+        status = "delivered" if to in roster else "queued"
+        return "%s %s -> %s (inbox already written)" % (status, frm, to)
+    rec = {"id": message_id, "at": ts, "from": frm, "to": to, "text": text}
     entry = roster.get(to)
     is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
     native = (native_ok or _MCP_CALL[0]) and not is_stopped and not held and native_route(frm, to, entry, roster)
     if native:
         rec["native"] = "pending"
-    _append_line(_inbox_path(to), json.dumps(rec))
+    _append_line(path, json.dumps(rec))
     if frm != to and not move_pending(to):
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
     if held and "CLI move in progress" in held and not move_pending(to):

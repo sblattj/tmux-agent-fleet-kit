@@ -879,6 +879,78 @@ class TestLiveIntake(FileBase):
         from listen_sources.live_intake import timestamp
         self.assertAlmostEqual(timestamp(rows[0]), old.timestamp() + 0.1, places=5)
 
+    def test_quiet_source_rewrites_keep_call_alive_until_writes_stop(self):
+        self.set_clock()
+        spoken = turn(0, 4, "First and only turn")
+        self.write_source(spoken)
+        call_id = self.cli("ingest", str(self.source)).strip()
+        for minute in (10, 20, 30, 40, 50, 60):
+            self.set_clock(minute * 60)
+            self.write_source(spoken)
+            self.cli("intake", "--once")
+            self.assertEqual([r["event"] for r in self.following(call_id)], ["start", "line"])
+        self.set_clock(76 * 60)
+        self.cli("intake", "--once")
+        self.assertEqual(self.following(call_id)[-1]["reason"], "lost")
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_old_open_local_ingest_has_full_retention_from_arrival(self):
+        self.set_clock()
+        self.write_source(turn(0, 4, "An old open transcript"))
+        old = self.clock - 20 * 86400
+        os.utime(self.source, (old, old))
+        call_id = self.cli("ingest", str(self.source)).strip()
+        snapshot = self.calls_dir() / (call_id + ".jsonl")
+        self.assertTrue(snapshot.exists(), "arrival returns a readable call")
+        self.assertEqual(self.following(call_id)[1]["text"], "An old open transcript")
+        self.assertEqual(self.starts(), [])
+        Path(self.a.state, "test-switch").write_text("1")
+        self.set_clock(13 * 86400)
+        self.cli("intake", "--once")
+        self.assertTrue(snapshot.exists())
+        self.set_clock(15 * 86400)
+        self.cli("intake", "--once")
+        self.assertFalse(snapshot.exists())
+
+    def test_future_dated_stored_snapshot_expires_from_arrival(self):
+        self.set_clock()
+        self.write_source(turn(0, 4, "Finished transcript"), ended=True)
+        call_id = self.cli("ingest", str(self.source)).strip()
+        snapshot = self.calls_dir() / (call_id + ".jsonl")
+        future = self.clock + 300 * 86400
+        os.utime(snapshot, (future, future))
+        self.set_clock(15 * 86400)
+        self.cli("intake", "--once")
+        self.assertFalse(snapshot.exists())
+
+    def test_lost_live_permission_advertisement_retries_a_bounded_number(self):
+        self.set_clock()
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE"]}})
+        self.write_source(turn(0, 4, "Send after policy repair"), ended=True)
+        call_id = self.cli("ingest", str(self.source), "--to", "bravo").strip()
+        self.round_trip()
+        self.cli("intake", "--relay-only", "--once", want=1)
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE", "LIVE-INTAKE"]}})
+        with self.at(self.a), patch.object(rfile, "on_item", return_value=("dropped", "synthetic loss")):
+            self.pump(self.b)
+            self.pump(self.a)
+        self.assertEqual(len(self.sending()), 1)
+        self.set_clock(61)
+        self.pump(self.b)
+        self.pump(self.a)
+        self.cli("intake", "--relay-only", "--once")
+        self.assert_forwarded(call_id)
+        for epoch in (662, 1323, 24 * 3600):
+            self.set_clock(epoch)
+            self.pump(self.b)
+            self.pump(self.a)
+        with self.at(self.b):
+            import fleet_relay
+            ads = [item for _, item in fleet_relay.read_items()
+                   if item["kind"] == "live-intake-capability"]
+        self.assertEqual(len(ads), 3)
+        self.assertEqual(len({ad["generation"] for ad in ads}), 1)
+
     def test_open_calls_expire_even_with_the_source_paused(self):
         self.set_clock()
         self.write_source(turn(0, 4, "Still open"))
@@ -972,10 +1044,10 @@ class TestLiveIntake(FileBase):
 
         self.pump(self.a)
         with patch.object(rfile, "_write_bytes", write_manifest):
-            with self.assertRaisesRegex(Exception, "could not record incoming relay state"):
-                self.pump(self.b)
+            self.pump(self.b)
         self.assertEqual(self.state(xfer)["state"], "sent")
         self.assertFalse(self.live_drop(xfer).exists())
+        self.set_clock(3)
         self.assert_forwarded(call_id)
         self.round_trip()
         self.assertEqual(self.state(xfer)["state"], "delivered")

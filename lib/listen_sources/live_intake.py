@@ -316,6 +316,12 @@ class Intake:
             self._write(path, content)
             stored_at = time.time()
             os.utime(path, (stored_at, stored_at))
+        if len(rows) >= len(previous) and meta.get("stored_seq") != rows[-1]["seq"]:
+            # Retry the metadata checkpoint if the snapshot write succeeded on an earlier scan.
+            stored = self._call_path(call_id).stat().st_mtime
+            meta = self._meta(call_id)
+            meta.update(stored_at=min(stored, time.time()), stored_seq=rows[-1]["seq"])
+            self._save(call_id, meta)
         return call_id
 
     def _local(self, path, destination=None, retain_route=False):
@@ -342,6 +348,7 @@ class Intake:
         if mtime > meta.get("source_mtime", 0):
             meta = self._meta(call_id)
             meta["source_mtime"] = mtime
+            meta["source_observed_at"] = time.time()
             identity = str(path.resolve()) + ":" + stamp(header["started"])
             meta["source_key"] = hashlib.sha256(os.fsencode(identity)).hexdigest()
             self._save(call_id, meta)
@@ -453,19 +460,22 @@ class Intake:
         source_rows = self._rows(call_id)
         if not source_rows:
             # A crash can leave the route without its first snapshot. Give it the same retention as damage.
-            if meta and time.time() - self._meta_path(call_id).stat().st_mtime > self.retention:
-                self._delete_call(call_id, meta)
+            if meta:
+                state = self._meta_path(call_id).stat()
+                if time.time() - min(state.st_mtime, state.st_ctime) > self.retention:
+                    self._delete_call(call_id, meta)
             return
         if not meta or validate(source_rows) != call_id:
             raise ValueError("call state does not match its identity")
         now = time.time()
         rows = self._view(source_rows, meta)
-        snapshot_at = self._call_path(call_id).stat().st_mtime
-        activity = min(meta.get("source_mtime", snapshot_at), snapshot_at)
+        snapshot = self._call_path(call_id).stat()
+        snapshot_at = min(snapshot.st_mtime, meta.get("stored_at", snapshot.st_ctime))
+        activity = min(meta.get("source_mtime", snapshot_at), meta.get("source_observed_at", now))
         end = rows[-1]["event"] == "end"
         # Use local storage time for received snapshots, even if the sender's
         # clock disagrees. A locally projected end has a local timestamp too.
-        retained_at = activity
+        retained_at = max(snapshot_at, activity)
         if end:
             retained_at = max(snapshot_at, dict(meta.get("relay_gaps", [])).get(len(source_rows), 0))
         if now - retained_at > self.retention:
@@ -688,13 +698,14 @@ class Intake:
                 except Exception as exc:
                     errors.append("call %s retry: %s" % (call_id, type(exc).__name__))
                     continue
-                newest = max((entry[3] / 1e9 for entry in key if entry), default=now)
+                newest = max((min(entry[3], entry[4]) / 1e9 for entry in key if entry), default=now)
                 if now - newest > self.retention:
                     self._delete_call(call_id)
                     marker.unlink(missing_ok=True)
             for directory in ("rejected-local", "rejected-state"):
                 for marker in (self.root / directory).glob("*"):
-                    if now - marker.stat().st_mtime > self.retention:
+                    modified = marker.stat()
+                    if now - min(modified.st_mtime, modified.st_ctime) > self.retention:
                         marker.unlink(missing_ok=True)
             if enabled and local_files and since is not None:
                 paused.unlink(missing_ok=True)

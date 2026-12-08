@@ -67,6 +67,7 @@ NAME_PART = re.compile(r"^[^\x00-\x1f\x7f/\\]{1,255}$")
 DETAIL_CAP = 300
 KINDS = ("file-manifest", "file-chunk", "file-nack", "file-ack", "file-progress", "live-intake-capability")
 LIVE_CAPABILITY = 1
+LIVE_ADVERTISE_RETRIES_S = (60, 600)
 LIVE_PAUSED = "live transcript source is paused"
 PROGRESS_EVERY = 256          # the receiver reports its count every this many new chunks (8 MiB)
 NACK_LIST_MAX = 3000          # missing indexes per nack, so a nack stays far under the 64 KiB message cap
@@ -607,21 +608,34 @@ def _missing(fleet, x, upto):
 
 
 def _refuse(cfg, fleet, x, detail):
-    shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     _record_done(fleet, x, "refused", detail)
+    shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+    shutil.rmtree(os.path.join(drop_dir(cfg), ".staging", fleet, x), ignore_errors=True)
     _ack_file(cfg, fleet, x, "refused", detail)
     mesh.log("relay: refused file transfer %s from %s: %s" % (x, fleet, detail))
     return "refused", detail
 
 
-def _read_chunk(fleet, x, i, keep=False):
-    """Keep live chunks until the staged snapshot is durable, so a failed write can retry."""
-    path = incoming_dir(fleet, x, "c", str(i))
-    with open(path, "rb") as f:
-        data = f.read()
-    if not keep:
-        os.unlink(path)
-    return data
+def refuse_storage(cfg, fleet, x, detail):
+    """Report a terminal storage error even when the transfer directory is unwritable."""
+    if not isinstance(x, str) or not XFER.fullmatch(x):
+        return False
+    with _core()._Lock("files-in-%s" % fleet):
+        try:
+            done = _done_record(fleet, x)
+            if not done:
+                _record_done(fleet, x, "refused", detail)
+        except OSError:
+            done = None
+        _ack_file(cfg, fleet, x, done["status"] if done else "refused", done["detail"] if done else detail)
+        shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+    return True
+
+
+def _read_chunk(fleet, x, i):
+    # Keep all chunks until the assembled transfer and receipt are durable.
+    with open(incoming_dir(fleet, x, "c", str(i)), "rb") as f:
+        return f.read()
 
 
 def peer_live_capability(fleet):
@@ -629,20 +643,33 @@ def peer_live_capability(fleet):
 
 
 def advertise_live_intake(cfg):
-    # Send control metadata once per policy or protocol change, without a transcript.
     core = _core()
+    now = time.time()
     for fleet, peer in cfg["peers"].items():
         path = core.relay_dir("live-advertised", fleet)
-        previous = _read_json(path)
         permitted = peer["files"] and LIVE_INTAKE in peer["allow"]
+        policy = {"version": LIVE_CAPABILITY, "permitted": permitted, "key": peer["pub"].hex()}
+        previous = _read_json(path)
         if not permitted and previous is None:
             continue
-        current = {"version": LIVE_CAPABILITY, "permitted": permitted, "key": peer["pub"].hex()}
+        if previous and previous.get("policy") == policy:
+            if now < previous["next_at"] or previous["attempts"] > len(LIVE_ADVERTISE_RETRIES_S):
+                continue
         with core._Lock("live-advertise-%s" % fleet):
-            if current != _read_json(path):
-                _queue(cfg, fleet, {"kind": "live-intake-capability", "version": LIVE_CAPABILITY,
-                                    "permitted": permitted, "generation": secrets.token_hex(16)})
-                _write_json(path, current)
+            previous = _read_json(path) or {}
+            if previous.get("policy") != policy:
+                previous = {"policy": policy, "generation": secrets.token_hex(16), "attempts": 0,
+                            "revision": max(time.time_ns(), previous.get("revision", 0) + 1), "next_at": now}
+            attempts = previous["attempts"]
+            if now < previous["next_at"] or attempts > len(LIVE_ADVERTISE_RETRIES_S):
+                continue
+            _queue(cfg, fleet, {"kind": "live-intake-capability", "version": LIVE_CAPABILITY,
+                                "permitted": permitted, "generation": previous["generation"],
+                                "revision": previous["revision"]})
+            previous["attempts"] += 1
+            if attempts < len(LIVE_ADVERTISE_RETRIES_S):
+                previous["next_at"] = now + LIVE_ADVERTISE_RETRIES_S[attempts]
+            _write_json(path, previous)
 
 
 def _live_enabled(cfg, refresh=False):
@@ -713,6 +740,30 @@ def _staged_live(cfg, fleet, x):
     return os.path.isdir(os.path.join(live_drop_root(cfg, fleet), x))
 
 
+def _try_complete(cfg, fleet, x):
+    """Retry one transfer's completion independently on the receiver timer."""
+    path = incoming_dir(fleet, x, "meta.json")
+    rec = _read_json(path)
+    if not rec or time.time() < rec.get("retry_at", 0):
+        return None
+    core = _core()
+    try:
+        return _complete(cfg, fleet, x)
+    except OSError as exc:
+        done = _done_record(fleet, x)
+        if done:
+            # A failed receipt write can be recovered via the next manifest.
+            shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+            return done["status"], done["detail"]
+        if core.permanent_storage_error(exc):
+            return _refuse(cfg, fleet, x, "local file cannot be stored (%s)" % exc.strerror)
+        if not rec.get("failures"):
+            mesh.log("relay: held file transfer %s from %s for storage retry (%s)" % (x, fleet, type(exc).__name__))
+        core.storage_backoff(rec, time.time())
+        _write_json(path, rec)
+        return "partial", "waiting for local file storage"
+
+
 def _complete(cfg, fleet, x):
     """Assemble, verify and drop a transfer whose manifest and chunks are all here. Caller holds the lock."""
     rec = _read_json(incoming_dir(fleet, x, "meta.json"))
@@ -730,9 +781,13 @@ def _complete(cfg, fleet, x):
     private = rec["to_lane"] == LIVE_INTAKE
     target_dir = live_drop_root(cfg, fleet) if private else os.path.join(root, fleet)
     final = os.path.join(target_dir, x)
-    if private and os.path.isdir(final):
-        shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
-        return "partial", "waiting for live intake"
+    if os.path.isdir(final):
+        if private:
+            shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+            return "partial", "waiting for live intake"
+        info = _read_json(os.path.join(final, ".relay-manifest.json"))
+        if info:
+            return _finish_ordinary_drop(cfg, fleet, x, rec, root, final, info, replay=True)
     shutil.rmtree(stage, ignore_errors=True)
     if private and not _live_enabled(cfg, refresh=True):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
@@ -741,7 +796,7 @@ def _complete(cfg, fleet, x):
     # Stream the chunks into the staged files, one chunk in memory at a time, hashing each file and the whole.
     # The staging dir is outside <drop>/<fleet>/, so a mismatch found here never shows a lane anything.
     whole, size, bad = hashlib.sha256(), 0, None
-    chunks = (_read_chunk(fleet, x, i, keep=private) for i in range(m["chunks"]))
+    chunks = (_read_chunk(fleet, x, i) for i in range(m["chunks"]))
     buf = b""
     for f in m["files"]:
         parent = stage
@@ -776,7 +831,6 @@ def _complete(cfg, fleet, x):
     if bad:
         shutil.rmtree(stage, ignore_errors=True)
         return _refuse(cfg, fleet, x, bad)
-    files = m["files"]
     info = {"xfer": x, "from": fleet, "from_lane": rec["from_lane"], "to_lane": rec["to_lane"],
             "files": m["files"], "size": m["size"], "sha256": m["sha256"], "at": mesh.now()}
     manifest_path = os.path.join(stage, ".relay-manifest.json")
@@ -804,10 +858,16 @@ def _complete(cfg, fleet, x):
     if private:
         shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
         return "partial", "waiting for live intake"
-    mesh._append_line(os.path.join(root, "index.jsonl"), json.dumps(dict(info, path=final)))
-    shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
-    detail = "%d files, %d bytes, sha256 %s" % (len(files), m["size"], m["sha256"][:16])
+    return _finish_ordinary_drop(cfg, fleet, x, rec, root, final, info)
+
+
+def _finish_ordinary_drop(cfg, fleet, x, rec, root, final, info, replay=False):
+    index = os.path.join(root, "index.jsonl")
+    if not replay or not any(row.get("path") == final for row in mesh._parse_lines(index) if isinstance(row, dict)):
+        mesh._append_line(index, json.dumps(dict(info, path=final)))
+    detail = "%d files, %d bytes, sha256 %s" % (len(info["files"]), info["size"], info["sha256"][:16])
     _record_done(fleet, x, "delivered", detail)
+    shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
     note = "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet, detail, final)
     try:
         res = mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note)
@@ -871,7 +931,7 @@ def _on_manifest(cfg, fleet, inner):
             rec["nacked"] = time.time()
             _write_json(path, rec)
             _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
-    done = _complete(cfg, fleet, x) if rec["got"] >= rec["manifest"]["chunks"] else None
+    done = _try_complete(cfg, fleet, x) if rec["got"] >= rec["manifest"]["chunks"] else None
     if done:
         return done
     return "partial", "manifest for %d chunks" % rec["manifest"]["chunks"]
@@ -918,8 +978,8 @@ def _on_chunk(cfg, fleet, inner):
         return "dropped", "chunk is over the chunk size"
     path = incoming_dir(fleet, x, "c", str(i))
     if os.path.exists(path):
-        if rec and rec["to_lane"] == LIVE_INTAKE:
-            result = _complete(cfg, fleet, x)
+        if rec:
+            result = _try_complete(cfg, fleet, x)
             if result:
                 return result
         return "dup", "chunk %d already here" % i
@@ -930,7 +990,7 @@ def _on_chunk(cfg, fleet, inner):
         rec["got"] = rec.get("got", 0) + 1
         _write_json(incoming_dir(fleet, x, "meta.json"), rec)
         if rec["got"] >= n:
-            done = _complete(cfg, fleet, x)
+            done = _try_complete(cfg, fleet, x)
             if done:
                 return done
         elif rec["got"] % _report_every(rec["manifest"]) == 0:
@@ -947,13 +1007,18 @@ def on_item(cfg, fleet, wid, inner):
     if kind == "live-intake-capability":
         version, permitted = inner.get("version"), inner.get("permitted")
         generation = inner.get("generation")
+        revision = inner.get("revision", 0)
         if (type(version) is not int or version < 1 or type(permitted) is not bool
-                or not isinstance(generation, str) or not XFER.fullmatch(generation)):
+                or not isinstance(generation, str) or not XFER.fullmatch(generation)
+                or type(revision) is not int or revision < 0):
             return "dropped", "malformed live intake capability"
         with core._Lock("live-capability-%s" % fleet):
             path = core.relay_dir("live-capabilities", fleet)
             value = {"version": version, "permitted": permitted, "generation": generation}
-            if value != _read_json(path):
+            if revision:
+                value["revision"] = revision
+            previous = _read_json(path) or {}
+            if value != previous and revision >= previous.get("revision", 0):
                 _write_json(path, value)
         return "acked", "live intake capability recorded"
     if kind == "file-nack":
@@ -966,10 +1031,50 @@ def on_item(cfg, fleet, wid, inner):
     if not isinstance(x, str) or not XFER.match(x):
         return "dropped", "malformed transfer id"
     with core._Lock("files-in-%s" % fleet):
-        # Storage errors leave the relay cursor and sender receipt pending.
+        # An early storage error is held by the relay; completion has its own timer.
         if kind == "file-manifest":
             return _on_manifest(cfg, fleet, inner)
         return _on_chunk(cfg, fleet, inner)
+
+
+def _tick_partial(cfg, fleet, x, now):
+    path = incoming_dir(fleet, x, "meta.json")
+    rec = _read_json(path)
+    if rec is None:  # chunks with no manifest yet
+        try:
+            age = now - os.stat(incoming_dir(fleet, x)).st_mtime
+        except FileNotFoundError:
+            return
+        if age > expire_s():
+            shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
+        elif age > nack_s() and not os.path.exists(incoming_dir(fleet, x, "asked")):
+            _write_json(incoming_dir(fleet, x, "asked"), {"at": now})
+            _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": [], "manifest": True})
+        return
+    if rec["to_lane"] == LIVE_INTAKE and not _live_enabled(cfg):
+        _refuse(cfg, fleet, x, LIVE_PAUSED)
+        return
+    quiet = now - max(rec.get("progress", now), rec.get("nacked", 0))
+    if now - rec.get("progress", now) > expire_s():
+        _refuse(cfg, fleet, x, "no progress for %ds; partial transfer dropped" % int(expire_s()))
+        return
+    if not rec.get("failures") and quiet < nack_s():
+        return
+    if now < rec.get("retry_at", 0):
+        return
+    n = rec["manifest"]["chunks"]
+    # every index not here, the tail included (a lost last chunk has nothing after it to show the gap);
+    # the sender drops the ones it has not sent yet, and with nothing left it takes this as a count report
+    missing, got = _missing(fleet, x, n)
+    rec["got"] = got
+    if got >= n:
+        _try_complete(cfg, fleet, x)
+        return
+    rec["nacked"] = now
+    _write_json(path, rec)
+    _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
+    mesh.log("relay: file transfer %s from %s: quiet, asked for chunks not yet here (%d held of %d)" % (
+        x, fleet, got, n))
 
 
 def _receiver_tick(cfg):
@@ -977,49 +1082,26 @@ def _receiver_tick(cfg):
     now = time.time()
     for fleet in cfg["peers"]:
         with core._Lock("files-in-%s" % fleet):
-            for path in live_drops(cfg, fleet):
-                try:
-                    if now - os.stat(path).st_mtime > LIVE_RETENTION_DAYS * 86400:
-                        shutil.rmtree(path)
-                except FileNotFoundError:
-                    pass
-        for x in _partials(fleet):
-            with core._Lock("files-in-%s" % fleet):
-                path = incoming_dir(fleet, x, "meta.json")
-                rec = _read_json(path)
-                if rec is None:  # chunks with no manifest yet
+            try:
+                for path in live_drops(cfg, fleet):
                     try:
-                        age = now - os.stat(incoming_dir(fleet, x)).st_mtime
+                        st = os.stat(path)
+                        if now - min(st.st_mtime, st.st_ctime) > LIVE_RETENTION_DAYS * 86400:
+                            shutil.rmtree(path)
                     except FileNotFoundError:
-                        continue
-                    if age > expire_s():
-                        shutil.rmtree(incoming_dir(fleet, x), ignore_errors=True)
-                    elif age > nack_s() and not os.path.exists(incoming_dir(fleet, x, "asked")):
-                        _write_json(incoming_dir(fleet, x, "asked"), {"at": now})
-                        _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": [], "manifest": True})
-                    continue
-                if rec["to_lane"] == LIVE_INTAKE and not _live_enabled(cfg):
-                    _refuse(cfg, fleet, x, LIVE_PAUSED)
-                    continue
-                quiet = now - max(rec.get("progress", now), rec.get("nacked", 0))
-                if now - rec.get("progress", now) > expire_s():
-                    _refuse(cfg, fleet, x, "no progress for %ds; partial transfer dropped" % int(expire_s()))
-                    continue
-                if quiet < nack_s():
-                    continue
-                n = rec["manifest"]["chunks"]
-                # every index not here, the tail included (a lost last chunk has nothing after it to show the gap);
-                # the sender drops the ones it has not sent yet, and with nothing left it takes this as a count report
-                missing, got = _missing(fleet, x, n)
-                rec["got"] = got
-                if got >= n:
-                    _complete(cfg, fleet, x)
-                    continue
-                rec["nacked"] = now
-                _write_json(path, rec)
-                _queue(cfg, fleet, {"kind": "file-nack", "xfer": x, "missing": missing, "got": got})
-                mesh.log("relay: file transfer %s from %s: quiet, asked for chunks not yet here (%d held of %d)" % (
-                    x, fleet, got, n))
+                        pass
+            except OSError as exc:
+                mesh.log("relay: could not expire live drops from %s (%s)" % (fleet, type(exc).__name__))
+            try:
+                partials = _partials(fleet)
+            except OSError as exc:
+                mesh.log("relay: could not scan partial transfers from %s (%s)" % (fleet, type(exc).__name__))
+                continue
+            for x in partials:
+                try:
+                    _tick_partial(cfg, fleet, x, now)
+                except OSError as exc:
+                    mesh.log("relay: could not maintain file transfer %s from %s (%s)" % (x, fleet, type(exc).__name__))
 
 
 def tick(cfg):
