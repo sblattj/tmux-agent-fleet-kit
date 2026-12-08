@@ -340,11 +340,11 @@ refuse_diverged() {
     || refuse "$label has diverged from $tag, and the two share no history; fast-forward only, so move it yourself"
   count=$(git "$@" rev-list --count "$sha^{commit}..$head" 2>/dev/null) || count=some
   kit=$(printf '%q' "$ROOT")
-  refuse "$label has diverged from $tag: $ROOT has local commits that are not in it ($count).
+  refuse "$label has diverged from $tag (fast-forward only): $ROOT has local commits that are not in it ($count).
 To keep them, run these one by one and stop if one fails:
   git -C $kit branch my-fleet-changes
   git -C $kit reset --keep $base
-  fleet update
+  fleet update${target:+ --to $target}
   git -C $kit cherry-pick $base..my-fleet-changes
 If the last one reports a conflict, your commits are still on my-fleet-changes"
 }

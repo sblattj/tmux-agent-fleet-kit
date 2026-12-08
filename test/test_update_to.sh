@@ -187,6 +187,7 @@ for scenario in same later; do
   g push -q "$origin" "$side_patch:refs/tags/v1.0.0-rc.8"
   update 1 --to v1.0.0-rc.8
   assert "explicit target still requires a fast-forward" has "$out" "fast-forward only"
+  assert "the steps that keep local commits name the same target" has "$out" "fleet update --to v1.0.0-rc.8"
   assert "divergent target leaves HEAD on rc.1" head_at "$rc1"
   assert "divergent target leaves tracked kit files unchanged" isolated git -C "$kit" diff --quiet HEAD
   assert "divergent target changes no links, rules or state" test "$(snapshot)" = "$before"
