@@ -61,8 +61,12 @@ TOKEN = re.compile(
     r'eyJ[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{8,})(?![\w-])',
     re.I,
 )
+# Keep a query or fragment assignment after the authority. Otherwise
+# allow raw ? or # in passwords, except after a host with a numeric port.
 USERINFO = re.compile(
-    r'((?<![\w+.-])[a-z][a-z0-9+.-]*://[^\s/@:]*:)([^\s/?#]+)(?=@)'
+    r'((?<![\w+.-])[a-z][a-z0-9+.-]*://'
+    r'(?!(?:\[[^\]\s]+\]|[^\s/@:?#]+):[0-9]+[?#])[^\s/@:?#]*:)'
+    r'([^\s/?#]+(?=@[^\s/@?#]+[?#][\w.~%-]+=)|[^\s/]+)(?=@)'
     r'|((?<!\S)(?:-u|--user)\s+[^\s:@]*:)(\S+)', re.I,
 )
 AUTH = re.compile(
@@ -125,6 +129,8 @@ def mask_credentials(text):
         if key.start() < end or not (KEY_END.search(name) or SHORT_KEY.search(name)):
             continue
         separator = (key["sep"] or "").strip()
+        if separator != "=" and key.start() and text[key.start() - 1] in "/:@?":
+            continue
         start = key.end()
         quote = text[start:start + 1]
         if quote in ('"', "'"):
@@ -293,15 +299,17 @@ def process_matches(pid, recorded, *, allow_undated=False):
     if recorded is None:
         return True if allow_undated else None
     try:
-        written = calendar.timegm(time.strptime(recorded, "%Y-%m-%dT%H:%M:%SZ"))
+        written = (int(recorded) if type(recorded) in (int, float)
+                   else calendar.timegm(time.strptime(recorded, "%Y-%m-%dT%H:%M:%SZ")))
         result = subprocess.run(
             ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
             timeout=0.5, check=True, env=dict(os.environ, LC_ALL="C", TZ="UTC"),
         )
         started = calendar.timegm(time.strptime(result.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
-    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, OverflowError, subprocess.SubprocessError):
         return None
-    return started <= written
+    # On Linux a wall clock step can move the lstart reported by ps.
+    return started <= written + 2
 
 
 def probe_acp(name, root):

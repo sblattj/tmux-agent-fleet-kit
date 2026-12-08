@@ -504,12 +504,12 @@ esac
             self.assertTrue(all(row["attention"] for row in rows.values()))
 
             (self.root / "acp/OUTBOX.status.json").write_text("{")
-            self.write("acp/ROUTE.status.json", {"hostPid": os.getpid(), "startedAt": "2000-01-01T00:00:00Z"})
+            self.write("acp/ROUTE.status.json", {"hostPid": os.getpid(), "startedAt": time.time() - 86400})
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
             self.assertTrue(all(row["attention"] for row in rows.values()))
 
             self.write("acp/ROUTE.status.json", {
-                "hostPid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "hostPid": os.getpid(), "startedAt": time.time(),
             })
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
             self.assertEqual(rows["ROUTE"]["state"], "unknown")
@@ -529,6 +529,19 @@ esac
             "state": "tui", "pid": os.getpid(), "at": "2000-01-01T00:00:00Z",
         })
         self.assertTrue(json.loads(self.view("--json").stdout)[0]["attention"])
+
+    def test_handoff_process_matches_across_small_clock_step(self):
+        self.acp_roster({"OUTBOX": {}, "ROUTE": {}})
+        self.write("acp/OUTBOX.handoff.json", {"state": "tui", "pid": os.getpid(), "at": "2000-01-01T00:00:00Z"})
+        self.write("acp/ROUTE.handoff.json", {"state": "tui", "pid": os.getpid(), "at": "1999-12-31T23:59:59Z"})
+        fake_ps = self.root / "ps"
+        fake_ps.write_text("#!/bin/sh\nprintf '%s\\n' 'Sat Jan 1 00:00:02 2000'\n")
+        fake_ps.chmod(0o755)
+        self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
+        rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+        self.assertTrue(rows["OUTBOX"]["live"])
+        self.assertFalse(rows["OUTBOX"]["attention"])
+        self.assertTrue(rows["ROUTE"]["attention"])
 
     def test_future_handoffs_with_live_matching_pids_stay_alive(self):
         self.acp_roster({"OUTBOX": {}, "ROUTE": {}})
@@ -625,6 +638,10 @@ esac
             ("?password=canary", "?password=[redacted]"),
             ('password="canary word"', 'password="[redacted]"'),
             ("https://u:abc@def@host/x", "https://u:[redacted]@host/x"),
+            ("https://u:ab?cd99@host/x", "https://u:[redacted]@host/x"),
+            ("https://u:ab#cd99@host/x", "https://u:[redacted]@host/x"),
+            ("https://u:ab@cd?ef#gh99@host/x", "https://u:[redacted]@host/x"),
+            ("https://u:abcd@host?to=me@x.com", "https://u:[redacted]@host?to=me@x.com"),
         ]
         for task, expected in assignments:
             cases.extend(((task, expected), (task + " then run", expected + " then run")))
@@ -638,6 +655,9 @@ esac
             "Add --token flag to the CLI", "Remove --api-key support",
             "Fix Bearer authentication.", "Use --password",
             "Use --password --verbose", "Document code 2026-12-07 parsing",
+            "https://h:8080?to=me@x.com", "https://h:8080#to=me@x.com",
+            "Fix /api/token 401 errors", "docs/password: how-to guide",
+            "Add @token/v2 package", "Review auth:token refresh-flow",
             "The password is wrong", "reset the password yesterday?",
             'a passphrase is "several plain words"', "Call 555-555-0142 on 2026-12-07 about $1234",
         ]
