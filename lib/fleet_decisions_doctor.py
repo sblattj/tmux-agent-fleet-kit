@@ -226,7 +226,11 @@ def apply():
                 desk[sl["desk"]].update(_overtaken_fields(row), status=mesh.OVERTAKEN)
                 actions.append("stale %s closed as overtaken on the desk" % sl["id"])
                 continue
-            amendment = mesh.current_answer_amendment(row)
+            try:
+                amendment = mesh.current_answer_amendment(row)
+            except mesh.UnverifiedDecisionAnswer as exc:
+                actions.append("stale %s left for repair: %s" % (sl["id"], exc))
+                continue
             if amendment:
                 desk[sl["desk"]].update(status=row["status"], answer=amendment["verbatim"],
                                         answeredAt=row.get("answeredAt"))
