@@ -253,6 +253,15 @@ def result_for(verdict, options):
     return {"outcome": {"outcome": "cancelled"}}, None, verdict == "allow"
 
 
+def row_lost(p, e):
+    """Say so on stderr, which for a host is a file on the same disk. Never raises: that would change the answer in
+    handle(), and end the host's reader in unasked_row()."""
+    try:
+        print("fleet_acp_perm: row not written to %s: %s" % (p, e), file=sys.stderr)
+    except (OSError, ValueError):
+        pass
+
+
 def handle(cfg, name, params, decider=None, state=None):
     """Answer one session/request_permission: decide within the timeout (else reject), log the row, return the result.
     decider defaults to decide(); tests pass a slow one to prove the timeout."""
@@ -286,7 +295,7 @@ def handle(cfg, name, params, decider=None, state=None):
         with open(p, "a") as f:
             f.write(json.dumps(row) + "\n")
     except OSError as e:
-        print("fleet_acp_perm: row not written to %s: %s" % (p, e), file=sys.stderr)
+        row_lost(p, e)
     return res
 
 
@@ -302,7 +311,7 @@ def unasked_row(cfg, name, sid, tc, state=None):
         with open(p, "a") as f:
             f.write(json.dumps(row) + "\n")
     except OSError as e:
-        print("fleet_acp_perm: row not written to %s: %s" % (p, e), file=sys.stderr)
+        row_lost(p, e)
     return row
 
 
