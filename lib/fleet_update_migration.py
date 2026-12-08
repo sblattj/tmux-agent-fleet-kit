@@ -619,22 +619,22 @@ def is_desk(name, row):
 
 def check_live_desks(ctx):
     """A desk that is off or parked doesn't count. The desks module checks those it starts."""
+    reasons = {}
+    for name, row in ctx.roster().items():
+        if isinstance(row, dict) and is_desk(name, row):
+            try:
+                require_tested_cli(name, row.get("cli") or "claude", ctx.old)
+            except Refusal as exc:
+                reasons[name] = str(exc)
+    if not reasons:
+        return  # desk_states can take seconds, and a preview has 20
     panes = importlib.import_module("fleet_migration_panes")
-    rows = {name: row for name, row in ctx.roster().items() if isinstance(row, dict) and is_desk(name, row)}
-    reasons, unsure = [], False
-    for name, state in panes.desk_states(ctx, rows).items():
-        if state == panes.STOPPED:
-            continue
-        try:
-            require_tested_cli(name, rows[name].get("cli") or "claude", ctx.old)
-        except Refusal as exc:
-            reasons.append(str(exc))
-            unsure = unsure or state == panes.CANT_TELL and rows[name].get("transport") != "acp"
-    if unsure:
-        reasons.insert(0, "tmux does not show this fleet's panes, so a desk that is not parked may be running; "
-                          "check PATH and FLEET_TMUX_SOCKET")
-    if reasons:
-        raise Refusal("\n".join(reasons))
+    states = panes.desk_states(ctx, list(reasons))
+    unclear = [name for name in reasons if states[name] == panes.CANT_TELL]
+    lines = [f"{', '.join(unclear)} may be running ({panes.UNCLEAR})"] if unclear else []
+    lines += [reason for name, reason in reasons.items() if states[name] != panes.STOPPED]
+    if lines:
+        raise Refusal("\n".join(lines))
 
 
 def validate_environment(ctx):
