@@ -663,11 +663,16 @@ def opencode_turn(key):
         return True
 
 
+def opencode_key(e):
+    """(port, session id) of an OpenCode row, None when it has none or the row is damaged."""
+    port, sid = e.get("port"), e.get("session_id")
+    return (port, sid) if type(port) is int and port and isinstance(sid, str) and sid else None
+
+
 def read_opencode_turns(r):
     """Every OpenCode lane's turn, four at a time: one read takes over a second, so one after another would slow each tick.
     Not more: each read scans OpenCode's whole log, and one that takes too long reads as working."""
-    keys = list({(e["port"], e["session_id"]) for e in r.values()
-                 if isinstance(e, dict) and e.get("cli") == "opencode" and e.get("port") and e.get("session_id")})
+    keys = list({opencode_key(e) for e in r.values() if isinstance(e, dict) and e.get("cli") == "opencode"} - {None})
     if keys:
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(4) as pool:
@@ -675,13 +680,15 @@ def read_opencode_turns(r):
 
 
 def opencode_activity(e):
-    port, sid = e.get("port"), e.get("session_id")
-    if not port or not sid:
+    if not e.get("port") or not e.get("session_id"):
         return 0, None
-    s = opencode_session(port, sid) or {}
-    if (port, sid) not in OPENCODE_TURNS:
-        OPENCODE_TURNS[port, sid] = opencode_turn((port, sid))
-    return to_epoch((s.get("time") or {}).get("updated")), OPENCODE_TURNS[port, sid]
+    key = opencode_key(e)
+    if not key:
+        return 0, True  # a damaged row: nothing can be read, and a guess of idle could park a working lane
+    if key not in OPENCODE_TURNS:
+        OPENCODE_TURNS[key] = opencode_turn(key)
+    t = (opencode_session(*key) or {}).get("time")
+    return to_epoch(t.get("updated") if isinstance(t, dict) else None), OPENCODE_TURNS[key]
 
 
 def kiro_turn(sid, launched):
@@ -2076,7 +2083,7 @@ cmd_tick() {
   local a adopt= rest=()
   for a in "$@"; do case $a in --adopt) adopt=--apply ;; *) rest+=("$a") ;; esac; done
   # issue #479: OpenCode lanes launched without finding their session; on stderr, so --json stays JSON
-  for a in $(jq -r 'to_entries[] | select(.value.cli=="opencode" and .value.status=="live" and .value.sidSince and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null); do
+  for a in $(jq -r 'to_entries[] | select((.value|type)=="object") | select(.value.cli=="opencode" and .value.status=="live" and .value.sidSince and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null); do
     "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$a" >&2 || true
   done
   pyh tick ${rest[@]+"${rest[@]}"}

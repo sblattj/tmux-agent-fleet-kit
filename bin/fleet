@@ -1956,7 +1956,7 @@ live_sid_holders() { # self sid -> names (one per line) of OTHER roster rows hol
   [ -s "$ROSTER" ] && [ -n "$2" ] || return 0
   lanes=$(lanes_alive)
   jq -r --arg me "$1" --arg s "$2" --arg p "$lanes" '($p|split("\n")|map(select(.!=""))) as $live
-    | to_entries[] | select(.key!=$me and (.value.session_id // "")==$s and (.key as $q | $live | any(.==$q))) | .key' \
+    | to_entries[] | select((.value|type)=="object") | select(.key!=$me and (.value.session_id // "")==$s and (.key as $q | $live | any(.==$q))) | .key' \
     "$ROSTER" 2>/dev/null || true
 }
 
@@ -1965,7 +1965,7 @@ live_held_sids() { # self -> JSON array of the session ids OTHER roster rows wit
   [ -s "$ROSTER" ] || { printf '[]\n'; return 0; }
   lanes=$(lanes_alive)
   jq -c --arg me "$1" --arg p "$lanes" '($p|split("\n")|map(select(.!=""))) as $live
-    | [to_entries[] | select(.key!=$me and (.value.session_id // "")!="" and (.key as $q | $live | any(.==$q))) | .value.session_id]' \
+    | [to_entries[] | select((.value|type)=="object") | select(.key!=$me and (.value.session_id // "")!="" and (.key as $q | $live | any(.==$q))) | .value.session_id]' \
     "$ROSTER" 2>/dev/null || printf '[]\n'
 }
 
@@ -1980,7 +1980,7 @@ opencode_prompt_sids() { # name port dir session-ids... -> JSON array of the ids
   while IFS= read -r other; do
     [ -n "$other" ] || continue
     if printf '%s\n' "$lanes" | grep -qxF -- "$other" && [ "$(cat "$STATE/launch/$other.txt" 2>/dev/null)" = "$want" ]; then printf '[]\n'; return 0; fi
-  done <<< "$(jq -r --arg me "$name" --arg d "$dir" 'to_entries[] | select(.key!=$me and .value.cli=="opencode" and .value.dir==$d and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null || true)"
+  done <<< "$(jq -r --arg me "$name" --arg d "$dir" 'to_entries[] | select((.value|type)=="object") | select(.key!=$me and .value.cli=="opencode" and .value.dir==$d and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null || true)"
   for id in "$@"; do
     # a /goal prompt may reach the session as the goal plugin's own text, "New active goal: <arguments>" and more lines,
     # without the quotes around a quoted phrase: the arguments must be there as whole lines ("issue 1" is not "issue 12")

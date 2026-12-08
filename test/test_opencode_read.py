@@ -457,12 +457,38 @@ class OpenCodeRead(MeshBase):
         self.oc.extra["/session/status"] = {}
         self.assertEqual(self.tick("ACTION"), "park", "control: the turn is over")
 
-    def tick(self, col="UNREAD"):
+    def test_a_damaged_row_costs_only_its_own_lane(self):
+        good = dict(self.roster["oc"], role="worker")
+        live = {"cli": "opencode", "status": "live", "role": "worker"}
+        for bad in ("junk", None, [1], dict(live, port=[1], session_id="s"), dict(live, port=1, session_id={"a": 1}),
+                    dict(live, port={"a": 1}, session_id=["s"]), dict(live, port="x y", session_id="s"),
+                    dict(live, port=1, session_id=7), dict(live, port=1, sidSince={"a": 1}), dict(live, port=[1], sidSince=5, dir=3)):
+            with open(os.path.join(self.state, "roster.json"), "w") as f:
+                json.dump({"BAD": bad, "oc": good}, f)
+            with self.subTest(bad=bad):
+                self.assertEqual(self.tick(), "0/0")
+                p = self.fleet("cleanup")
+                self.assertEqual(p.returncode, 0, p.stdout)
+                self.assertNotIn("Traceback", p.stdout)
+
+    def test_tick_finds_a_late_session_beside_a_damaged_row(self):
+        """The lane that still needs its session id is asked about even when another row is no object."""
+        late = dict(self.roster["oc"], role="worker", session_id=None, sidSince=5, pane="%999999")
+        for rows in ({"oc": late}, {"AAA": "junk", "oc": late}):
+            with open(os.path.join(self.state, "roster.json"), "w") as f:
+                json.dump(rows, f)
+            with self.subTest(rows=sorted(rows)):
+                self.assertIn("oc has no session id", self.fleet("tick", "--no-hooks").stdout)
+
+    def fleet(self, *args):
         env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") or k in self.env}
         env = no_host_tick(env, self.tmp)
         env.update(FLEET_NAME="", FLEET_TICK_NO_MESH_SCAN="1", FLEET_NO_DESKS="1")
-        p = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "tick", "--no-hooks"], env=env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+        return subprocess.run([os.path.join(ROOT, "bin", "fleet")] + list(args), env=env, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+
+    def tick(self, col="UNREAD"):
+        p = self.fleet("tick", "--no-hooks")
         rows = [ln.split() for ln in p.stdout.splitlines()]
         head = [r for r in rows if r[:1] == ["NAME"]]
         row = [r for r in rows if r[:1] == ["oc"]]
