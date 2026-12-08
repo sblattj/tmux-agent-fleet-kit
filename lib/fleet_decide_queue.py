@@ -315,12 +315,12 @@ def quiet_setting(warnings, strict=False):
     path = decisions.state_path("decisions-ui.json")
     try:
         with open(path) as source:
-            config = json.load(source)
+            config = mesh.decode_json(source.read())
         if not isinstance(config, dict):
             raise ValueError("expected a JSON object")
     except FileNotFoundError:
         config = {}
-    except (OSError, ValueError, RecursionError) as exc:
+    except (OSError, ValueError) as exc:
         if strict:
             raise ValueError("Could not read %s: %s" % (path, exc)) from exc
         warnings.add("Invalid quietQueue settings. Using the quiet view.")
@@ -390,8 +390,10 @@ def saved_slots(state):
 
 def receipt_for(slots, rows, cards, state, meta=None):
     meta = decisions.calls_meta() if meta is None else meta
+    display_rows = {cid: {key: value for key, value in rows[cid].items() if key != "pendingNotices"}
+                    for cid in slots if cid is not None}
     data = [state.get("epoch"), state.get("displayed"),
-            [(rows.get(cid), meta.get(cid), cards.get(cid, {}).get("conflict")) for cid in slots]]
+            [(display_rows.get(cid), meta.get(cid), cards.get(cid, {}).get("conflict")) for cid in slots]]
     return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
@@ -517,7 +519,7 @@ def choices_for(shown, letter, target=None):
     for row, _ in matching:
         if not state["displayed"].get(row["id"], {}).get("complete"):
             cid = row["id"]
-            raise ValueError("Open %s in full (type %s or use ll) before answering it." % (cid, cid))
+            raise ValueError("Open %s in full (type %s), then use the versioned pick command shown there." % (cid, cid))
     return matching
 
 
@@ -570,7 +572,7 @@ def answer(letter, shown, target=None, targets=None):
                 marked = {}
                 for card, verbatim, fields, note in prepared:
                     row = mesh._find_row(store, card["id"])
-                    row.update(status="answered", answer=verbatim, answeredAt=mesh.now(), **fields)
+                    mesh.set_decision_answer(row, verbatim, fields)
                     decisions.queue_pick_delivery(row, note, card["relayTo"])
                     marked[card["id"]] = row
                 return meta, marked
@@ -597,7 +599,22 @@ def background(cid):
     row = mesh.get_decision(cid) or decisions._goal_item(cid)
     if not row:
         raise ValueError("No call %s." % cid)
-    print("\n".join(table._block(table.call_entry(row), max(40, table.term_width()))))
+    entry = table.call_entry(row)
+    card = None
+    if row.get("status") == "open":
+        try:
+            card = decisions.find_open(row["id"])
+        except (decisions.AlreadyAnswered, decisions.NotFound):
+            pass
+        if card:
+            options = [dict(opt, tradeoff=opt.get("downside")) for opt in card["options"]]
+            entry = dict(entry, question=card["question"], options=options, pickVersion=card["pickVersion"],
+                         rec=next((opt["letter"] for opt in options if opt.get("rec")), None))
+    print("\n".join(table._block(entry, max(40, table.term_width()))))
+    if card and card["options"]:
+        print("Answer with the shown version: fleet decisions pick %s --version %s LETTER" %
+              (card["id"], entry["pickVersion"]))
+        print("Replace LETTER with the option letter.")
     recheck = getattr(mesh, "decision_recheck", None)
     if recheck and row.get("status") == "open":
         status = recheck(row)

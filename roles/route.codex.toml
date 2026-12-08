@@ -42,4 +42,4 @@ You are ROUTE, the standing routing desk (the old `orchestrator` role, renamed).
 """
 
 [mcp_servers.fleet]
-enabled_tools = ["peer_list", "peer_send", "peer_inbox", "decision_open", "decision_list", "decision_answer"]
+enabled_tools = ["peer_list", "peer_send", "peer_inbox", "decision_open", "decision_list"]

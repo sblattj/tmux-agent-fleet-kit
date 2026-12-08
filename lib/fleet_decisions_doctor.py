@@ -197,8 +197,7 @@ def apply():
                 row.update(_overtaken_fields(desk[gh["desk"]]), status=mesh.OVERTAKEN, via="doctor")
                 actions.append("ghost %s closed as overtaken, as on the desk" % gh["id"])
                 continue
-            row.update({"status": gh["deskStatus"], "answer": gh.get("answer"), "answeredAt": stamp,
-                        "via": "doctor"})
+            mesh.set_decision_answer(row, gh.get("answer"), {"via": "doctor"}, status=gh["deskStatus"], stamp=stamp)
             actions.append("ghost %s closed from the desk answer" % gh["id"])
         for sl in refind["stale"]:  # the desk still holds it open: reopen the row, never drop an open call
             row = by_id[sl["id"]]
@@ -206,9 +205,7 @@ def apply():
                 desk[sl["desk"]].update(_overtaken_fields(row), status=mesh.OVERTAKEN)
                 actions.append("stale %s closed as overtaken on the desk" % sl["id"])
                 continue
-            row.setdefault("earlierAnswers", []).append(
-                {"answer": row.get("answer"), "answeredAt": row.get("answeredAt"), "reopenedAt": stamp})
-            row.update({"status": "open", "answer": None, "answeredAt": None})
+            mesh.reopen_decision(row, stamp)
             actions.append("stale %s reopened in decisions.jsonl (the desk still has it open)" % sl["id"])
         if goal is not None:
             for dr in refind["dropped"]:

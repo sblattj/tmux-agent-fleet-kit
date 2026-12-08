@@ -302,8 +302,12 @@ def _finish(item_id, action, expected=None):
             def save(row):
                 if row["status"] != mesh.TABLED:
                     raise mesh.closed_error(row)
-                row.update(status="open" if action == "returned" else mesh.TABLE_DROPPED,
-                           table=dict(row["table"], state=action, resolvedAt=mesh.now()))
+                stamp = mesh.now()
+                if action == "returned":
+                    mesh.reopen_decision(row, stamp)
+                else:
+                    row["status"] = mesh.TABLE_DROPPED
+                row["table"].update(state=action, resolvedAt=stamp)
             mesh.update_decision(item_id, save)
         else:
             item.update(state=action, resolvedAt=mesh.now())

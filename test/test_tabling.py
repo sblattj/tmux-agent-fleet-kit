@@ -82,9 +82,9 @@ class TableTest(unittest.TestCase):
             "from": "example-lane", "question": "Which example?", "options": options,
         })).strip()
         self.assertIn(cid, self.fleet("decisions", "ll"))
-        until = stamp(4)
         self.fleet("decisions", "snooze", cid, "30")
         self.assertEqual(json.loads(self.fleet("decisions", "state", "--json"))["snoozed"], 1)
+        until = stamp(15)
         self.fleet("table", "call", cid, "--until", until, "--reason", "Waiting on a quota",
                    "--note", "Keep the two options", "--next", "Review both options")
         self.assertNotIn(cid, self.fleet("decisions", "ll"))
@@ -92,7 +92,7 @@ class TableTest(unittest.TestCase):
         self.fleet("decisions", "pick", cid, "a", expected=3)
         self.decision("mark", cid, "Keep", expected=1)
         kill_own_tmux(self.socket)
-        self.poll(lambda: stamp() >= until)
+        self.poll(lambda: stamp() >= until, limit=18)
         self.assertEqual(self.items()[0]["status"], "ready")
         self.assertFalse(self.inbox("DECIDE"))
         self.fleet("account-dialog", "ensure")

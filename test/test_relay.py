@@ -309,6 +309,25 @@ class TestCase2ExactlyOnce(RelayBase):
                 self.assertEqual(len(self.acks(self.a, "alice")), 2)
                 self.assertEqual([p.read_bytes() for p in path.with_name("damaged").iterdir()], [invalid])
 
+    def test_decisions_retry_keeps_one_remote_answer_handoff(self):
+        import fleet_decisions as decisions
+
+        with self.at(self.a):
+            os.environ.update(FLEET_NAME="DECIDE", FLEET_ROLE="decide")
+            mesh._with_decisions(lambda rows: rows.append(
+                {"id": "Q10", "status": "open", "at": mesh.now(), "from": "cx@bravo",
+                 "question": "Choose a plan", "options": ["Start", "Hold"]}))
+            picked = decisions.pick("Q10", option="a")
+            for _ in range(2):
+                decisions.retry("Q10")
+            outbox = mesh._parse_lines(relay.outbox_path())
+            self.assertEqual([row["text"] for row in outbox], ["[answer Q10] a: Start"])
+            self.assertEqual(picked["status"], "queued")
+            delivery = mesh.get_decision("Q10")["answerDelivery"]["lanes"]["cx@bravo"]
+            self.assertTrue(delivery["handoff"])
+            self.assertFalse(delivery["inbox"])
+            self.assertFalse(delivery["wake"])
+
     def test_relay_redelivery_reaches_inbox_once(self):
         self.send(self.a, "alice", "cx@bravo", "once only")
         self.pump(self.a)

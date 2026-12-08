@@ -262,7 +262,7 @@ t "route.md: fleet tick restarts a stopped relay agent (#338)" bash -c 'printf "
 # ---- codex.toml: developer_instructions == md, enabled_tools exact
 for r in $ROLES; do
   case $r in
-    route) tl='peer_list peer_send peer_inbox decision_open decision_list decision_answer' ;;
+    route) tl='peer_list peer_send peer_inbox decision_open decision_list' ;;
     decide) tl='peer_list peer_send peer_inbox decision_list decision_answer' ;;
     watch|listen|inbox) tl='peer_list peer_send decision_open' ;;
     learn) tl='peer_list peer_send peer_inbox' ;;
@@ -536,10 +536,12 @@ for d in AUTH ROUTE; do
 done
 out=$(env -u FLEET_ROLE FLEET_STATE=$PK FLEET_TMUX_SOCKET=park-$$ "$FLEET" park WK 2>&1)
 t "control: park of a worker is not refused as a standing desk" hasnot "$out" "standing desk"
-t "human_only accepts decide and the human, refuses desk (retired DECISIONS) and watch" python3 -c '
+t "human_only accepts DECIDE and the human, refuses desk (retired DECISIONS) and watch" env -u FLEET_NAME -u FLEET_SIDE python3 -c '
 import os, sys; sys.path.insert(0, sys.argv[1]); import fleet_decisions as d
-for r in ("decide", ""):
-    os.environ["FLEET_ROLE"] = r; d.human_only("pick")
+os.environ.pop("FLEET_ROLE", None)
+d.human_only("pick")
+os.environ.update(FLEET_NAME=d.mesh.desk_name(), FLEET_ROLE="decide")
+d.human_only("pick")
 for r in ("desk", "watch"):
     os.environ["FLEET_ROLE"] = r
     try:
