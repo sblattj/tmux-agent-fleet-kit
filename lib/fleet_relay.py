@@ -21,6 +21,7 @@ import base64
 import errno
 import fcntl
 import json
+import math
 import os
 import re
 import secrets
@@ -467,8 +468,26 @@ def _retry_items(fleet):
         if not name.endswith(".json") or not fleet_seal.MESSAGE_ID.fullmatch(name[:-5]):
             continue
         path = os.path.join(root, name)
-        with open(path) as f:
-            result.append((path, json.load(f)))
+        try:
+            with open(path) as f:
+                record = json.load(f)
+            if (not isinstance(record, dict) or record.get("id") != name[:-5]
+                    or not all(type(record.get(k)) in (int, float) and math.isfinite(record[k])
+                               for k in ("first", "retry_at"))
+                    or type(record.get("failures", 0)) is not int
+                    or ("message" in record and (not isinstance(record["message"], dict)
+                                                  or not _valid_msg(record["message"])))
+                    or ("message" not in record and (not isinstance(record.get("wire"), dict)
+                                                      or record["wire"].get("id") != record["id"]))):
+                raise ValueError("invalid retry record")
+        except (OSError, ValueError, OverflowError, RecursionError) as exc:
+            try:
+                os.replace(path, path + ".damaged")
+            except OSError:
+                pass
+            mesh.log("relay: skipped damaged retry %s from %s (%s)" % (name[:-5], fleet, type(exc).__name__))
+            continue
+        result.append((path, record))
     return result
 
 
@@ -477,14 +496,14 @@ def _retry_lane(inner):
     return mesh.live_name(mesh.orch_name() if lane == DOOR else lane)
 
 
-def _defer(fleet, msg_id, items, *, inner=None, wire=None, error=None):
+def _defer(fleet, msg_id, items, *, inner=None, wire=None, error=None, receipt=False):
     path = relay_dir("retry", fleet, msg_id + ".json")
     if any(existing == path for existing, _ in items):
         return True
-    if len(items) >= RETRY_MAX_ITEMS:
+    if not receipt and sum(not rec.get("receipt") for _, rec in items) >= RETRY_MAX_ITEMS:
         return False
     now = time.time()
-    rec = {"id": msg_id, "first": now, "retry_at": now}
+    rec = {"id": msg_id, "first": now, "retry_at": now, "receipt": receipt}
     if inner is not None:
         rec["message"] = inner
     else:
@@ -529,7 +548,7 @@ def _flush_retries(cfg, key):
             items.sort(key=lambda item: item[1].get("message", {}).get("seq", 0))
             for path, rec in items:
                 msg_id = rec["id"]
-                expired = now - rec["first"] >= RETRY_EXPIRE_S
+                expired = not rec.get("receipt") and now - rec["first"] >= RETRY_EXPIRE_S
                 if fleet not in cfg["peers"]:
                     if expired:
                         mesh.log("relay: dropped held %s from %s: storage retry expired after peer removal"
@@ -649,7 +668,9 @@ def _on_ack(cfg, fleet, inner):
         frm_lane = sent["from_lane"]
         rec = {"id": "relay-ack-%s-%s" % (of, status), "at": mesh.now(), "from": "RELAY", "to": frm_lane,
                "text": text}
-        mesh._append_line(mesh._inbox_path(frm_lane), json.dumps(rec))  # record only: an ack never wakes or reopens
+        path = mesh._inbox_path(frm_lane)
+        if not any(isinstance(row, dict) and row.get("id") == rec["id"] for row in mesh._parse_lines(path)):
+            mesh._append_line(path, json.dumps(rec))  # an ack never wakes or reopens
         mesh._append_line(acked, json.dumps({"key": key, "at": mesh.now()}))
     mesh.log("relay: ack %s %s from %s for %s" % (status, of, fleet, frm_lane))
     return "acked", status
@@ -692,7 +713,7 @@ def _retry_control(cfg, fleet, wire, key, expired):
     try:
         _handle_control(cfg, fleet, wid, inner, key)
     except OSError as exc:
-        if not permanent_storage_error(exc):
+        if inner["kind"] in ("ack", "file-ack") or not permanent_storage_error(exc):
             return False
         _refuse_control(cfg, fleet, wid, inner, "local storage cannot accept item (%s)" % exc.strerror,
                         storage=True)
@@ -730,10 +751,11 @@ def receive(cfg, wire, key=None):
             st, detail = _handle_control(cfg, fleet, wid, inner, key)
         except OSError as exc:
             with _Lock("peer-%s" % fleet):
-                if permanent_storage_error(exc):
+                receipt = kind in ("ack", "file-ack")
+                if not receipt and permanent_storage_error(exc):
                     detail = "local storage cannot accept item (%s)" % exc.strerror
                     st, detail = _refuse_control(cfg, fleet, wid, inner, detail, storage=True)
-                elif _defer(fleet, wid, _retry_items(fleet), wire=wire, error=exc):
+                elif _defer(fleet, wid, _retry_items(fleet), wire=wire, error=exc, receipt=receipt):
                     st, detail = "held", "waiting for local storage"
                 else:
                     st, detail = _refuse_control(cfg, fleet, wid, inner, "local storage retry queue is full", storage=True)

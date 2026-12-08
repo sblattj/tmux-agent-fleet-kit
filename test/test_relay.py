@@ -6,6 +6,7 @@ inbox; no listening socket), 7 (bare NAME unchanged). Case 5 (agent down, then s
 """
 import base64
 import contextlib
+import errno
 import json
 import os
 import shutil
@@ -168,6 +169,45 @@ class RelayBase(unittest.TestCase):
     def acks(self, fleet, lane):
         return [m["text"] for m in fleet.inbox(lane) if m.get("text", "").startswith("RELAY-ACK")]
 
+
+
+class TestReceiptRecovery(RelayBase):
+    def test_receipts_survive_retry_capacity_and_expiry_until_mailbox_recovers(self):
+        for i in range(5):
+            self.send(self.a, "alice", "DECIDE@bravo", "message %d" % i)
+        self.pump(self.a)
+        self.pump(self.b)
+        path = os.path.join(self.a.state, "inbox", "alice.jsonl")
+        append = mesh._append_line
+
+        def blocked(candidate, line):
+            if candidate == path:
+                raise OSError(errno.EACCES, "fixture mailbox is temporarily unwritable")
+            append(candidate, line)
+
+        with patch.object(relay, "RETRY_MAX_ITEMS", 2), patch.object(mesh, "_append_line", blocked):
+            self.pump(self.a)
+        clock = time.time() + 7 * 3600
+        with patch.object(time, "time", return_value=clock):
+            self.pump(self.a)
+            self.pump(self.a)
+        receipts = self.acks(self.a, "alice")
+        self.assertEqual(len(receipts), 5, receipts)
+        self.assertTrue(all(" queued " in text for text in receipts), receipts)
+        self.assertEqual(self.texts(self.b, "DECIDE"), ["message %d" % i for i in range(5)])
+
+    def test_bad_held_record_does_not_block_subsequent_messages(self):
+        with self.at(self.b):
+            path = relay.relay_dir("retry", "alpha", "a" * 32 + ".json")
+            os.makedirs(os.path.dirname(path))
+            with open(path, "w") as out:
+                out.write("[1]")
+        self.send(self.a, "alice", "DECIDE@bravo", "ordinary message")
+        self.pump(self.a)
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "DECIDE"), ["ordinary message"])
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(path + ".damaged"))
 
 class TestCase1Main(RelayBase):
     def test_parked_lane_reached_reopened_and_acked(self):

@@ -13,14 +13,18 @@ The fake relay refuses any body over 64 KiB with 413, like both real relays, and
 
 Run: python3 -m unittest test/test_relay_file.py
 """
+import errno
 import hashlib
 import json
 import os
 import stat
 import subprocess
 import sys
+import time
 import tracemalloc
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -30,7 +34,7 @@ sys.path.insert(0, HERE)
 import fleet_relay as relay  # noqa: E402
 import fleet_relay_file as rfile  # noqa: E402
 from relay_fake import BODY_LIMIT  # noqa: E402
-from test_relay import RelayBase  # noqa: E402
+from test_relay import Fleet, RelayBase, mesh  # noqa: E402
 
 MIB = 1024 * 1024
 
@@ -96,6 +100,181 @@ class FileBase(RelayBase):
             if (self.state(xfer) or {}).get("state") in ("delivered", "failed"):
                 return self.state(xfer)
         return self.state(xfer)
+
+
+class SimulatedStop(BaseException):
+    pass
+
+
+class TestOrdinaryStorageRecovery(FileBase):
+    def setUp(self):
+        super().setUp()
+        self.clock = time.time()
+        self.c = Fleet(self.tmp, "charlie", bytes(range(65, 97)), "test-charlie-token")
+        self.relay.admit(self.c.name, self.c.token)
+        self.c.configure({"bravo": {"pub": self.b.pub(), "allow": ["bob"]}})
+        self.b.configure({fleet.name: {"pub": fleet.pub(), "allow": ["cx", "bob"]}
+                          for fleet in (self.a, self.c)})
+
+    def round(self, *fleets):
+        with patch.object(time, "time", return_value=self.clock):
+            for fleet in fleets:
+                self.pump(fleet)
+
+    def send_fixture(self):
+        expected = make_tree(self.src, 68000)
+        xfer = self.send_file([os.path.join(self.src, "call-0001")])["xfer"]
+        self.send(self.a, "alice", "bob@bravo", "alpha text")
+        self.send(self.c, "alice", "bob@bravo", "charlie text")
+        self.round(self.a, self.c)
+        return xfer, expected
+
+    def settle_and_check(self, xfer, expected):
+        for _ in range(9):
+            self.clock += 60
+            self.round(self.a, self.c, self.b)
+        self.round(self.a, self.c)
+        self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+        self.assertEqual(self.dropped(xfer), expected)
+        notes = [text for text in self.texts(self.b, "cx") if text.startswith("RELAY-FILE ")]
+        self.assertEqual(len(notes), 1, notes)
+        for fleet in (self.a, self.c):
+            self.assertEqual(len(self.acks(fleet, "alice")), 1)
+            self.assertIn("delivered", self.acks(fleet, "alice")[0])
+        acks = [text for text in self.texts(self.a, "alice") if text.startswith("RELAY-FILE-ACK")]
+        self.assertEqual(len(acks), 1, acks)
+        self.assertIn("%s delivered" % xfer, acks[0])
+
+    def test_advertisement_storage_error_cannot_block_ordinary_traffic(self):
+        self.b.configure({fleet.name: {"pub": fleet.pub(), "allow": ["cx", "bob", "LIVE-INTAKE"]}
+                          for fleet in (self.a, self.c)})
+        write_json = rfile._write_json
+
+        def blocked(path, obj):
+            if "/live-advertised/" in path:
+                raise OSError(errno.EACCES, "fixture advertisement state is unwritable")
+            write_json(path, obj)
+
+        for fleet in (self.a, self.c):
+            self.send(fleet, "alice", "bob@bravo", "%s text" % fleet.name)
+        self.round(self.a, self.c)
+        with patch.object(rfile, "_write_json", blocked):
+            for _ in range(3):
+                self.round(self.b)
+        self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+        with self.at(self.b):
+            count = lambda: sum(item["kind"] == "live-intake-capability" for _, item in relay.read_items())
+            self.assertEqual(count(), 0)
+        self.round(self.b)
+        with self.at(self.b):
+            self.assertEqual(count(), 2)
+
+    def test_file_receipt_survives_blocked_notices_at_both_ends(self):
+        xfer, expected = self.send_fixture()
+        receive = Path(self.b.state, "inbox", "cx.jsonl")
+        send = Path(self.a.state, "inbox", "alice.jsonl")
+        append = mesh._append_line
+
+        def blocked(path, line):
+            if Path(path) in (receive, send):
+                raise OSError(errno.EACCES, "fixture mailbox is temporarily unwritable")
+            append(path, line)
+
+        with patch.object(mesh, "_append_line", blocked):
+            self.round(self.b, self.a)
+            self.assertEqual(self.state(xfer)["state"], "delivered")
+            self.clock += 7 * 3600
+            self.round(self.a, self.b)
+            self.assertEqual(self.state(xfer)["state"], "delivered")
+        self.settle_and_check(xfer, expected)
+
+    def test_ordinary_storage_faults_recover_after_repair(self):
+        for fault in ("stage-full", "drop", "mailbox", "seen", "cursor", "notice", "notice-path", "done"):
+            with self.subTest(fault=fault):
+                self.tearDown()
+                self.setUp()
+                xfer, expected = self.send_fixture()
+                original_open, append, atomic = os.open, mesh._append_line, mesh._atomic_write
+                hit = []
+
+                def opened(path, flags, *args, **kwargs):
+                    path = os.fspath(path)
+                    if fault == "stage-full" and "/.staging/" in path and path.endswith("/transcript.md"):
+                        hit.append(path)
+                        raise OSError(errno.ENOSPC, "fixture disk full")
+                    return original_open(path, flags, *args, **kwargs)
+
+                def append_line(path, line):
+                    suffix = {"seen": "/seen/alpha.jsonl", "mailbox": "/inbox/bob.jsonl",
+                              "notice": "/inbox/cx.jsonl", "notice-path": "/inbox/cx.jsonl",
+                              "done": "/incoming/alpha/done.jsonl"}.get(fault)
+                    if suffix and path.endswith(suffix):
+                        hit.append(path)
+                        code = errno.ENAMETOOLONG if fault == "notice-path" else errno.EACCES
+                        raise OSError(code, os.strerror(code))
+                    return append(path, line)
+
+                def atomic_write(path, line):
+                    if fault == "cursor" and path.endswith("/recv.cursor"):
+                        hit.append(path)
+                        raise OSError(errno.EACCES, "fixture unwritable")
+                    return atomic(path, line)
+
+                drop = Path(self.drop_root())
+                if fault == "drop":
+                    drop.mkdir(parents=True)
+                    drop.chmod(0o500)
+                try:
+                    with patch.object(os, "open", opened), patch.object(mesh, "_append_line", append_line), \
+                         patch.object(mesh, "_atomic_write", atomic_write):
+                        try:
+                            self.round(self.b)
+                        except (OSError, getattr(relay, "RelayReceiveError", OSError)):
+                            pass
+                finally:
+                    if fault == "drop":
+                        drop.chmod(0o700)
+                if fault != "drop":
+                    self.assertTrue(hit, fault)
+                if fault == "stage-full":
+                    self.assertFalse((drop / ".staging" / "alpha" / xfer).exists())
+                    self.assertEqual(sorted(self.texts(self.b, "bob")), ["alpha text", "charlie text"])
+                self.settle_and_check(xfer, expected)
+
+    def test_file_drop_recovers_from_stop_around_each_completion_write(self):
+        points = ("move", "index", "notice", "done", "receipt", "cleanup")
+        for point in points:
+            for after in (False, True):
+                with self.subTest(point=point, after=after):
+                    self.tearDown()
+                    self.setUp()
+                    xfer, expected = self.send_fixture()
+                    hit = []
+
+                    def interrupt(function, checkpoint, matches):
+                        def run(*args, **kwargs):
+                            if point != checkpoint or hit or not matches(*args):
+                                return function(*args, **kwargs)
+                            hit.append(point)
+                            if after:
+                                function(*args, **kwargs)
+                            raise SimulatedStop()
+                        return run
+
+                    append = mesh._append_line
+                    for checkpoint, suffix in (("index", "/files/index.jsonl"), ("notice", "/inbox/cx.jsonl"),
+                                               ("done", "/incoming/alpha/done.jsonl")):
+                        append = interrupt(append, checkpoint, lambda path, _, s=suffix: path.endswith(s))
+                    cleanup = interrupt(rfile.shutil.rmtree, "cleanup",
+                                        lambda path: os.fspath(path).endswith("/incoming/alpha/" + xfer))
+                    move = interrupt(os.rename, "move", lambda _src, dest: dest.endswith("/files/alpha/" + xfer))
+                    receipt = interrupt(rfile._ack_file, "receipt", lambda *_: True)
+                    with patch.object(mesh, "_append_line", append), patch.object(rfile.shutil, "rmtree", cleanup), \
+                         patch.object(os, "rename", move), patch.object(rfile, "_ack_file", receipt):
+                        with self.assertRaises(SimulatedStop):
+                            self.round(self.b)
+                    self.assertEqual(hit, [point])
+                    self.settle_and_check(xfer, expected)
 
 
 class TestRed(FileBase):
