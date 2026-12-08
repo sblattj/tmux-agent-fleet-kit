@@ -499,7 +499,8 @@ def receive(cfg, wire, key=None):
         mesh.log("relay: dropped envelope %s: %s" % (wid, e))
         return {"id": wid, "status": "dropped", "detail": str(e)}
     try:
-        inner = fleet_seal.open_item(key or relay_key(cfg), me, roster, wire)
+        key = key or relay_key(cfg)
+        inner = fleet_seal.open_item(key, me, roster, wire)
     except ValueError as e:  # tampered, wrong key or stale: nothing is written and no seq is used up
         detail = "refused by fleet %s: the message failed authentication (%s)" % (me, e)
         mesh.log("relay: refused envelope %s from %s: %s" % (wid, fleet, e))
@@ -507,6 +508,10 @@ def receive(cfg, wire, key=None):
             _ack(cfg, fleet, wid, "refused", detail)
         return {"id": wid, "status": "refused", "detail": detail}
     kind = inner.get("kind")
+    import fleet_accounts
+    if kind == fleet_accounts.KIND:
+        st, detail = fleet_accounts.accept(cfg, fleet, inner, key)
+        return {"id": wid, "status": st, "detail": detail}
     if kind in _files().KINDS:  # chunked file transfers (#335): kept out of the per-pair message order
         st, detail = _files().on_item(cfg, fleet, wid, inner)
         return {"id": wid, "status": st, "detail": detail}

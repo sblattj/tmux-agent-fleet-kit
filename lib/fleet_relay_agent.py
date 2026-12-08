@@ -333,6 +333,8 @@ class Agent:
     def __init__(self, d, cfg, client, wait=DEFAULT_WAIT, sleep=time.sleep):
         self.d, self.cfg, self.wait, self.sleep = d, cfg, wait, sleep
         self.client = _StoppableRecv(client)
+        from fleet_accounts import Publisher
+        self.accounts = Publisher()
         self.status = None
         self.fails = 0
 
@@ -352,6 +354,7 @@ class Agent:
         rerr = (stats or {}).get("recv_error")
         if rerr is not None:  # pump_once swallows a recv refusal (nothing was written); the agent still acts on it
             raise core.RelayHTTPError(rerr)
+        self.accounts.publish(self.cfg, self.client)
         return stats
 
     def run(self):
@@ -1191,13 +1194,16 @@ USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]]
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | tick | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
          "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
-         "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check\n")
+         "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["_run"]:
         return run_main(argv[1:])
+    if argv[:1] == ["account-owner"]:
+        from fleet_accounts import cli
+        return cli(argv[1:])
     if argv[:1] == ["send-file"]:  # chunked file transfer to LANE@FLEET (#335); the running agent carries it
         _core()
         import fleet_relay_file
