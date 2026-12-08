@@ -96,12 +96,16 @@ class Match(unittest.TestCase):
         old = dict(same, at="2030-01-02T09:00:00Z")
         comment = dict(same, type="pr.comment", eid="comment")
         touched = dict(same, type="pr.updated", eid="updated")
-        self.assertEqual(S.match([pinned], [different_host, old, comment, touched]), [])
+        self.assertEqual(S.match([pinned], [different_host, old, touched]), [])
         self.assertEqual([h["claim"] for h in S.match([pinned], [same])], ["subject"])
-        refreshed = dict(pinned, refreshedAt="2030-01-02T11:00:00Z")
-        self.assertEqual(S.match([refreshed], [same]), [])
+        self.assertEqual([h["eid"] for h in S.match([pinned], [comment])], ["comment"])
+        refreshed = dict(pinned, factsRefreshedAt="2030-01-02T11:00:00Z")
+        prior_hit = S.match([refreshed], [same])
+        self.assertEqual(len(prior_hit), 1)
+        self.assertEqual(S.current_fact_changes(refreshed, prior_hit), [])
         next_change = dict(same, at="2030-01-02T11:30:00Z", eid="new")
-        self.assertEqual([h["eid"] for h in S.match([refreshed], [next_change])], ["new"])
+        latest = S.match([refreshed], [same, next_change])
+        self.assertEqual([h["eid"] for h in S.current_fact_changes(refreshed, latest)], ["new"])
 
     def test_event_objects_work_like_dicts(self):
         class E:

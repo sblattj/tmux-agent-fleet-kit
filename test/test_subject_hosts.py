@@ -274,6 +274,27 @@ class TestHostFromTheShellAndUnreadRevise(HostBase):
         self.passes(cid)
         self.assertEqual(self.gh_calls(), "")
 
+    def test_refresh_call_backfills_host_on_shared_pin_but_refuses_a_host_switch(self):
+        for neighbors in ([], ["lane-b"]):
+            with self.subTest(askers=len(neighbors) + 1):
+                cid = self.open_call(headSha=H1, state="open")
+                self.set_row(cid, askers=neighbors)
+                self.assertNotIn("host", self.rows()[cid]["subject"])
+                result = self.cli("refresh-call", cid, "--host", "bitbucket", "--note", "still holds")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(self.rows()[cid]["subject"]["host"], "bitbucket")
+                self.assertEqual(self.rows()[cid]["askers"], neighbors)
+                before = self.rows()[cid]
+                self.pr(H1)
+                result = self.cli("refresh-call", cid, "--host", "github", "--note", "still holds")
+                if neighbors:
+                    self.assertIn("other askers", result.stderr)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(self.rows()[cid], before)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.rows()[cid]["subject"]["host"], "github")
+
     def test_refresh_call_host_errors(self):
         cid = self.open_call(headSha=H1, state="open")
         self.assertIn("svn", self.cli("refresh-call", cid, "--host", "svn").stderr)

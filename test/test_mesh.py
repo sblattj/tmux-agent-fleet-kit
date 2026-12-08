@@ -895,6 +895,8 @@ class TestDecisions(MeshBase):
         self.assertEqual(rows[0]["by"], mesh.desk_name())
         self.assertEqual(sorted(rows[0]), ["answeredRev", "asker", "at", "by", "delivery", "deliveryId",
                                           "frontend", "id", "kind", "relayedTo", "verbatim", "via"])
+        self.assertEqual({field: rows[0][field] for field in ("answeredRev", "frontend", "kind", "via")},
+                         {"answeredRev": 1, "frontend": "mcp", "kind": "own", "via": "desk"})
         receipt = mesh.get_decision("Q2")["answerDelivery"]
         self.assertEqual(rows[0]["deliveryId"], receipt["key"])
         self.assertEqual(rows[0]["delivery"], {"oc": receipt["lanes"]["oc"]["result"]})

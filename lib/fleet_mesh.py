@@ -2024,18 +2024,21 @@ def hold_reason(to, entry):
     return None
 
 
+def _decision_inbox_rows(to, limit=None):
+    """Read one inbox without blocking unrelated decision deliveries on its lock."""
+    try:
+        stream = open(_inbox_path(to), "rb")
+    except FileNotFoundError:
+        return []
+    with stream:
+        fcntl.flock(stream.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+        rows = _read_decision_rows(stream, require_id=False, limit=limit)[0]
+    return rows
+
+
 def _inbox_message_read(to, message_key):
     cursor = read_cursor(to)
-    if cursor <= 0:
-        return False
-    for line in _read_lines(_inbox_path(to))[:cursor]:
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(entry, dict) and entry.get("id") == message_key:
-            return True
-    return False
+    return cursor > 0 and any(row.get("id") == message_key for row in _decision_inbox_rows(to, cursor))
 
 
 def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None):
@@ -2081,13 +2084,13 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     ts = now()
     path = _inbox_path(to)
     roster = load_roster()
-    relay_replay = message_id is not None and wake_duplicate is None
+    relay_replay = message_key is None and message_id is not None and wake_duplicate is None
     if relay_replay:
         from fleet_relay import state_rows
         if any(row.get("id") == message_id for row in state_rows(path)):
             status = "delivered" if to in roster else "queued"
             return "%s %s -> %s (inbox already written)" % (status, frm, to)
-    msg_id = message_id if message_id is not None else "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
+    msg_id = message_key or message_id or "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
     rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
     entry = roster.get(to)
     is_stopped = stopped(entry, to)
@@ -2100,15 +2103,9 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     path = _inbox_path(to)
     def write_inbox():
         nonlocal native
-        if message_key:
-            _ensure_write_dir(path)
-            with open(path, "a+") as f:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                if any(row.get("id") == msg_id for row in _locked_rows(f)):
-                    return False
-                f.write(json.dumps(rec) + "\n")
-                f.flush()
-                os.fsync(f.fileno())
+        if message_key is not None or (message_id is not None and not relay_replay):
+            if not append_once(path, rec, "id", blocking=message_key is None):
+                return False
         else:
             _append_line(path, json.dumps(rec))
         native = native_requested
@@ -2117,7 +2114,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         return True
 
     if steps is None:
-        if not write_inbox() and not wake_existing:
+        if not write_inbox() and not (wake_existing or wake_duplicate):
             return "delivered %s -> %s (inbox already written)" % (frm, to)
     elif not steps["commit_inbox"](write_inbox):
         steps["skipped"] = True
@@ -3051,7 +3048,9 @@ _RAW_PRIMARY_ID = re.compile(rb'"id"\s*:\s*"(Q[0-9]{1,18})"')
 def _valid_recovery(row):
     delivery = row.get("answerDelivery")
     if delivery is not None:
-        if not all(isinstance(delivery.get(k), str) for k in ("key", "from", "text")):
+        if (not all(isinstance(delivery.get(k), str) for k in ("key", "from", "text"))
+                or not isinstance(delivery.get("note", ""), str)
+                or not isinstance(delivery.get("logged", False), bool)):
             return False
         if "identity" in delivery:
             identity, lanes = delivery["identity"], delivery.get("lanes")
@@ -3060,13 +3059,16 @@ def _valid_recovery(row):
                     or not isinstance(identity[2], str) or not isinstance(identity[3], str)
                     or type(identity[4]) is not int):
                 return False
-            for step in lanes.values():
-                if (not isinstance(step, dict) or not isinstance(step.get("inbox"), bool)
+            for lane, step in lanes.items():
+                if (not isinstance(lane, str) or not lane or not isinstance(step, dict) or not isinstance(step.get("inbox"), bool)
                         or not isinstance(step.get("wake"), bool) or not isinstance(step.get("result"), str)
+                        or any(not isinstance(step.get(key, False), bool)
+                               for key in ("handoff", "interrupted", "wakeStopped"))
                         or type(step.get("wakeAttempts", 0)) is not int
                         or any(type(step.get(k, 0)) not in (int, float) for k in ("wakeAfter", "nativeAfter"))):
                     return False
         elif (not isinstance(delivery.get("pending"), list)
+              or not all(isinstance(lane, str) for lane in delivery["pending"])
               or not isinstance(delivery.get("results", {}), dict)
               or not all(isinstance(result, str) for result in delivery.get("results", {}).values())):
             return False
@@ -3182,12 +3184,16 @@ def _locked_rows(f):
     return rows
 
 
-def _read_decision_rows(stream, *, require_id=True):
-    rows, damaged = [], []
+def _read_decision_rows(stream, *, require_id=True, path=None, limit=None):
+    rows, damaged, entries = [], [], []
     stream.seek(0)
     for number, raw in enumerate(stream, 1):
         if not raw.strip():
             continue
+        if limit is not None and len(entries) >= limit:
+            break
+        issue = None
+        row = None
         try:
             row = json.loads(raw.decode("utf-8"))
         except UnicodeDecodeError:
@@ -3201,10 +3207,33 @@ def _read_decision_rows(stream, *, require_id=True):
                 issue = "not a JSON object"
             elif require_id and not (isinstance(row.get("id"), str) and row["id"].strip()):
                 issue = "missing or invalid decision ID"
-            else:
-                rows.append(row)
-                continue
-        damaged.append((len(rows), raw, {"line": number, "issue": issue}))
+            elif require_id and ((row.get("laneCall") and not isinstance(row.get("question"), str)) or any(
+                    row.get(key) is not None and not isinstance(row[key], kind)
+                    for key, kind in (("question", str), ("subject", dict), ("askers", list), ("aliases", list),
+                                      ("at", str), ("options", list), ("revisions", list), ("earlierAnswers", list),
+                                      ("answerDelivery", dict), ("pendingNotices", list), ("factParents", list)))
+                    or any(not isinstance(lane, str) for lane in row.get("askers") or [])
+                    or not _valid_recovery(row)):
+                issue = "invalid decision or recovery fields"
+        entries.append((number, raw, row, issue))
+    if require_id:
+        known = {row["id"] for _, _, row, issue in entries if issue is None}
+    for number, raw, row, issue in entries:
+        if require_id and issue is None and any(
+                "relayTo" in item and item["relayTo"] not in known for item in row.get("pendingNotices") or []):
+            issue = "missing split notice target"
+        if issue:
+            damaged.append((len(rows), raw, {"line": number, "issue": issue}))
+            if require_id:
+                stderr_write("fleet-mesh: decisions.jsonl: skipped malformed line %d\n" % number)
+            continue
+        if require_id:
+            warning_key = (os.fspath(path), row["id"]) if path is not None else (stream.name, row["id"])
+            if (warning_key not in _warned_decision_ttls and row.get("ttl") is not None
+                    and _stale().parse_duration(row["ttl"]) is None):
+                _warned_decision_ttls.add(warning_key)
+                stderr_write("fleet-mesh: %s: %s; using the default TTL\n" % (row["id"], _stale()._MALFORMED_TTL))
+        rows.append(row)
     return rows, damaged
 
 
@@ -3240,43 +3269,49 @@ def _notify_decision_damage(damaged):
                 pass
 
 
-def _with_decisions(fn, write=True, *, with_damage=False):
-    """Run fn(rows) under the decisions.jsonl lock, optionally passing scan details."""
-    path = _decisions_path()
-    if write:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-    try:
-        stream = open(path, "a+b" if write else "rb")
-    except FileNotFoundError:
-        if write:
-            raise
+def _with_decisions(fn, write=True, *, with_damage=False, path=None):
+    """Take the stable lock first, then the inode lock used by older servers."""
+    path = os.fspath(_decisions_path() if path is None else path)
+    if not write and not os.path.exists(path):
         return fn([], []) if with_damage else fn([])
     damaged = []
     try:
-        with stream as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            rows, damaged = _read_decision_rows(f)
-            out = fn(rows, damaged) if with_damage else fn(rows)
+        if write:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path + ".lock", "a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
             if write:
+                stream = os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+b")
+            else:
                 try:
-                    data = _decision_store_text(rows, damaged)
-                except (RecursionError, ValueError, TypeError) as exc:
-                    raise Refused("could not serialize decisions.jsonl. Store left unchanged: %s" % exc) from exc
-                f.seek(0)
-                f.truncate()
-                f.write(data)
-                f.flush()
-            return out
+                    stream = open(path, "rb")
+                except FileNotFoundError:
+                    return fn([], []) if with_damage else fn([])
+            with stream:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+                rows, damaged = _read_decision_rows(stream, path=path)
+                out = fn(rows, damaged) if with_damage else fn(rows)
+                if write:
+                    try:
+                        data = _decision_store_text(rows, damaged)
+                    except (RecursionError, ValueError, TypeError) as exc:
+                        raise Refused("could not serialize decisions.jsonl. Store left unchanged: %s" % exc) from exc
+                    stream.seek(0)
+                    stream.write(data)
+                    stream.truncate()
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                return out
     finally:
         if write and damaged:
             _notify_decision_damage(damaged)
 
 
-def append_once(path, row, key):
+def append_once(path, row, key, *, blocking=True):
     """Append one durable record under the target file's existing append lock."""
     _ensure_write_dir(path)
     with open(path, "a+b") as stream:
-        fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(stream.fileno(), fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB)
         stream.seek(0)
         for raw in stream:
             try:
@@ -3321,7 +3356,7 @@ def update_decision(did, fn, *, desk_item=None):
             raise ValueError("no such decision: %s" % did)
         prior = dict(r)
         fn(r)
-        return r, _split_revised_call(rows, prior, r)
+        return r, _split_revised_call(rows, damaged, prior, r)
     row, split = _with_decisions(go, with_damage=True)
     if split:
         try:
@@ -3374,7 +3409,8 @@ def _sync_split_notice(did, item):
         if any(isinstance(goal, dict) and goal.get("id") == relay_to for goal in goal_items()):
             current = get_decision(relay_to)
             if current:
-                fields = {"relayTo": decision_askers(current)}
+                fields = {key: current[key] for key in ("question", "options", "claims", "rev", "revisions",
+                                                        "factsRefreshedAt") if current.get(key) is not None}
                 ok, detail = _desk_sh(["_revised", relay_to, json.dumps(fields)])
                 if not ok:
                     raise OSError(detail)
@@ -3470,13 +3506,14 @@ def decision_equivalence(row):
             {k: v for k, v in subject.items() if k not in ("pinnedAt", "updatedAt", "kind")},
             row.get("claims") or [], row.get("verified") or [], row.get("allow"),
             row.get("watch"), row.get("external"), row.get("ttl"), row.get("recheckAfter"),
-            source if source != row.get("from") else None, bool(row.get("sendApproval")))
+            source if source != row.get("from") else None, bool(row.get("sendApproval")),
+            is_send_call(row), row.get("outboxDraftId"))
 
 
 def _decision_identified(row):
     st = _stale()
     subject = row.get("subject") or {}
-    if "sendApproval" in row and not isinstance(row["sendApproval"], bool):
+    if row.get("outboxDraftId") or ("sendApproval" in row and not isinstance(row["sendApproval"], bool)):
         return False
     if st.parse_pr_ref(subject.get("ref")) and (subject.get("headSha") or subject.get("state")):
         return True
@@ -3528,6 +3565,15 @@ def _joinable(rows, rec):
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     identified = join and not rec.get("id") and _decision_identified(rec)
+    checked_at = None
+    checked = []
+    st = _stale()
+    if identified and rec.get("subject") and not st.claim_refs(rec):
+        stale = [row for row in _joinable(decisions(), rec) if decision_upkeep(row)["state"] == "stale"]
+        if stale:
+            checked_at = st.utcnow().isoformat()
+            if decision_recheck(rec)["subjectCheck"] == "unchanged":
+                checked = stale
 
     def go(rows, damaged):
         want = rec.get("id")
@@ -3549,9 +3595,11 @@ def append_decision(rec, *, desk_item=None, join=False, notice=False):
             for old in candidates:
                 info = decision_upkeep(old)
                 if info["state"] == "stale":
-                    if old not in checked or _stale().facts_changed(dict(old, refreshedAt=checked_at), state_dir()):
+                    proposed = dict(old, subject=rec["subject"])
+                    st.record_refresh(proposed, checked_at, rec["from"], checked_claims=True)
+                    if old not in checked or st.facts_changed(proposed, state_dir()):
                         continue
-                    old.update(refreshedAt=checked_at, refreshedBy=rec["from"], subject=rec["subject"])
+                    old.update(proposed)
                     if notice:
                         _queue_decision_notice(old, rec["from"], desk_name(),
                                                "[refreshed %s by %s] Still holds as of %s" %
@@ -4462,7 +4510,7 @@ def clear_decision_answer_fields(row):
 
 
 def check_answer_facts(row, kind="pick"):
-    if kind != "refuse" and _stale().current_fact_changes(row):
+    if kind != "refuse" and _stale().facts_changed(row, state_dir()):
         did = row["id"]
         raise Refused("%s has changed facts. The asker must recheck the claims, then run "
                       "`fleet decisions refresh-call %s` if they still hold, or "
@@ -4488,7 +4536,7 @@ def reopen_decision(row, stamp=None):
     row.update(status="open", answer=None, answeredAt=None)
 
 
-def _delivery_identity(row):
+def answer_delivery_identity(row):
     return [row["id"], _revisions().current_rev(row), row.get("answer"), row.get("answeredAt"),
             len(row.get("earlierAnswers") or [])]
 
@@ -4496,7 +4544,7 @@ def _delivery_identity(row):
 def _current_delivery(row):
     if row and row.get("status") == "answered":
         delivery = row.get("answerDelivery") or {}
-        if delivery.get("identity") == _delivery_identity(row):
+        if delivery.get("identity") == answer_delivery_identity(row):
             return delivery
 
 
@@ -4508,10 +4556,16 @@ def _desk_answer_lines(row, sender, askers):
     prefixes = tuple("[answer %s] " % cid for cid in aliases)
     revs = row.get("revisions") or []
     earlier = row.get("earlierAnswers") or []
-    since = max([row.get("at") or ""] + [r.get("at") or "" for r in revs]
-                + [r.get("reopenedAt") or "" for r in earlier])
+    since = max([row.get("at") or ""] + [str(r.get("at") or "") for r in revs if isinstance(r, dict)]
+                + [str(r.get("reopenedAt") or "") for r in earlier if isinstance(r, dict)])
     for lane in askers:
-        for item in reversed(_parse_lines_locked(_inbox_path(lane))):
+        if "@" in lane:
+            continue
+        try:
+            items = _decision_inbox_rows(_check_name(lane))
+        except (OSError, ValueError):
+            continue
+        for item in reversed(items):
             if not isinstance(item, dict):
                 continue
             text = item.get("text") or ""
@@ -4529,13 +4583,12 @@ def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_t
     recipients = decision_askers(row)
     if not row.get("laneCall"):
         recipients = _uniq_keep(recipients + list(askers or []))
-    if not recipients or _current_delivery(row):
+    if _current_delivery(row):
         return
-    suffix = " (%s)" % note if note else ""
     known = (set(relayed_to).union(_desk_answer_lines(row, sender, recipients))) if desk_relay else set()
     row["answerDelivery"] = {
-        "key": uuid.uuid4().hex, "identity": _delivery_identity(row), "from": sender, "note": note,
-        "text": "[answer %s]%s %s" % (row["id"], suffix, answer_with_text(row, row["answer"])),
+        "key": uuid.uuid4().hex, "identity": answer_delivery_identity(row), "from": sender, "note": note,
+        "text": decision_answer_line(row["id"], answer_with_text(row, row["answer"]), note, row.get("answerKind")),
         "lanes": {lane: {"inbox": lane in known, "wake": lane in known,
                          "result": "delivered %s (desk relay recorded)" % lane if lane in known else ""}
                   for lane in recipients},
@@ -4549,8 +4602,13 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered", c
         if target.get("status") in (OVERTAKEN, TABLED, TABLE_DROPPED) or (only_open and target.get("status") != "open"):
             raise closed_error(target)
         if checked is not None:
-            check_answer_version(target, version=decision_version(checked))
-        set_decision_answer(target, answer, extra, status=status)
+            if already_relayed:
+                fields = ("status", "question", "options", "rev", "earlierAnswers")
+                if any(target.get(field) != checked.get(field) for field in fields):
+                    raise AnswerVersionChanged("%s changed while the desk was answering" % target["id"])
+            else:
+                check_answer_version(target, version=decision_version(checked))
+        set_decision_answer(target, answer, extra, status=status, recorded=already_relayed)
         if answer_delivery is not None:
             queue_decision_delivery(target, *answer_delivery, askers=askers,
                                     desk_relay=desk_relay, relayed_to=relayed_to)
@@ -4569,7 +4627,7 @@ def _resume_legacy_delivery(row):
         result = old.get("results", {}).get(lane, "")
         woken = "inbox + wake via " in result
         records[lane] = {"inbox": woken, "wake": woken, "result": result}
-    row["answerDelivery"] = {"key": old["key"], "identity": _delivery_identity(row), "text": old["text"],
+    row["answerDelivery"] = {"key": old["key"], "identity": answer_delivery_identity(row), "text": old["text"],
                              "from": old["from"], "lanes": records}
 
 
@@ -4585,8 +4643,8 @@ def _answer_log_line(row, delivery, results):
         line["frontend"] = row["answerFrontend"]
     if row.get("subjectCheck"):
         line["subjectCheck"] = row["subjectCheck"]
-    if delivery.get("note"):
-        line["check"] = delivery["note"]
+    elif delivery.get("note"):
+        line["warning"] = delivery["note"]
 
     return line
 
@@ -4596,7 +4654,7 @@ def _delivery_results(delivery):
             for lane, step in delivery["lanes"].items()}
 
 
-def _recover_answer_logs(rows, results=None):
+def _recover_answer_logs(rows, results=None, extra=None):
     pending = {}
     for row in rows:
         delivery = _current_delivery(row)
@@ -4608,10 +4666,10 @@ def _recover_answer_logs(rows, results=None):
     def append_current(rows):
         path = decisions_log_path()
         _ensure_write_dir(path)
-        with open(path, "a+") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        with open(path, "a+b") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             keys, legacy = set(), {}
-            for line in _locked_rows(f):
+            for line in _read_decision_rows(f, require_id=False)[0]:
                 if isinstance(line.get("deliveryId"), str):
                     keys.add(line["deliveryId"])
                 elif isinstance(line.get("id"), str) and isinstance(line.get("verbatim"), str):
@@ -4627,8 +4685,9 @@ def _recover_answer_logs(rows, results=None):
                 if delivery["key"] not in keys and not any(
                         str(line.get("at") or "") >= row["answeredAt"] and line.get("answeredRev", rev) == rev
                         for line in existing):
-                    f.write(json.dumps(_answer_log_line(row, delivery, results if results is not None
-                                                        else _delivery_results(delivery))) + "\n")
+                    line = _answer_log_line(row, delivery, results if results is not None else _delivery_results(delivery))
+                    line.update(extra or {})
+                    _append_record(f, json.dumps(line))
                 delivery["logged"] = True
             # The log must survive before we persist the receipts marking its entries complete.
             f.flush()
@@ -4638,7 +4697,7 @@ def _recover_answer_logs(rows, results=None):
 
 
 def _record_answer_log(row, delivery, results):
-    _recover_answer_logs([row], results)
+    record_answer_delivery_log(row, results)
 
 
 _DECISION_WAKE_BACKOFF = (60, 300, 1800)
@@ -4882,237 +4941,19 @@ def reports_path():
     return os.path.join(state_dir(), "decisions-reports.jsonl")
 
 
-def answer_delivery_identity(row):
-    return [row["id"], row.get("rev") or 1, row.get("answer"), row.get("answeredAt"),
-            len(row.get("earlierAnswers") or [])]
-
-
 def decision_answer_line(cid, answer, note="", kind=None):
     labels = (["refused"] if kind == "refuse" else []) + ([note] if note else [])
     suffix = " (%s)" % "; ".join(labels) if labels else ""
     return "[answer %s]%s %s" % (cid, suffix, answer)
 
 
-def queue_decision_delivery(row, sender, note="", *, desk_relay=False, relayed_to=(), askers=None):
-    """Capture the answer and all owed inbox writes in the caller's store transaction."""
-    identity = answer_delivery_identity(row)
-    if (row.get("answerDelivery") or {}).get("identity") == identity:
-        return
-    current = [row.get("from"), *(row.get("askers") or [])]
-    if not row.get("laneCall"):
-        current.extend(askers or ())
-    lanes = {lane: {"inbox": False, "wake": False, "result": ""} for lane in current if lane}
-    if desk_relay:
-        for lane in relayed_to:
-            if lane in lanes:
-                lanes[lane].update(inbox=True, wake=True, result="delivered manually to " + lane)
-    row["answerDelivery"] = {
-        "key": uuid.uuid4().hex, "identity": identity, "from": sender, "note": note,
-        "text": decision_answer_line(row["id"], row["answer"], note, row.get("answerKind")),
-        "lanes": lanes,
-    }
+def record_answer_delivery_log(row, delivery, extra=None):
+    try:
+        _recover_answer_logs([row], delivery, extra)
+    except OSError as exc:
+        log("decision %s: answer log is pending (%s)" % (row["id"], type(exc).__name__))
 
 
-@contextmanager
-def decision_delivery_lock(did):
-    """Serialize relay attempts and amendments for the canonical call ID."""
-    path = os.path.join(state_dir(), ".decision-delivery-%s.lock" % _check_name(did))
-    _ensure_write_dir(path)
-    with open(path, "a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield
-
-
-def current_answer_amendment(row, entries=None):
-    if row.get("status") not in ("answered", "answered-elsewhere"):
-        return None
-    if isinstance(row.get("answerAmendment"), dict):
-        return row["answerAmendment"]
-    # Older desks only recorded amendments in the log. A delayed answer logger can
-    # have appended the original answer after the amendment, so check its generation.
-    ids = set(_decision_identities(row))
-    stamp = row.get("answeredAt")
-    key = (row.get("answerDelivery") or {}).get("key")
-    for line in reversed(decision_log_rows() if entries is None else entries):
-        if (line.get("id") not in ids or not line.get("amend") or
-                not isinstance(line.get("verbatim"), str)):
-            continue
-        if line.get("amendmentId"):
-            # A durable entry for another generation also bounds older unkeyed entries.
-            return line if key and line.get("amendsDeliveryId") == key else None
-        at = line.get("at")
-        if isinstance(at, str) and (not isinstance(stamp, str) or at >= stamp):
-            return line
-    return None
-
-
-def decision_answer_history(rows=None):
-    """Show a committed amendment even during recovery of its append-only log."""
-    entries = decision_log_rows()
-    amendments = [line for line in entries if line.get("amend")]
-    latest = {line.get("id"): line for line in entries if isinstance(line.get("id"), str) and not line.get("action")}
-    for row in decisions() if rows is None else rows:
-        amendment = current_answer_amendment(row, amendments)
-        if amendment and latest.get(row["id"]) != amendment:
-            entries.append(amendment)
-    return entries
-
-
-def latest_decision_answers(rows=None):
-    entries = decision_answer_history(rows)
-    return {line["id"]: line for line in entries
-            if isinstance(line.get("id"), str) and line["id"] and not line.get("action")}
-
-
-def _save_amendment(row, line):
-    clear_decision_answer_fields(row)
-    row.update(answer=line["verbatim"], answerAmendment=line)
-
-
-def _flush_amendment(line):
-    append_once(decisions_log_path(), line, "amendmentId")
-
-
-def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None):
-    """Commit the replacement and cancel the old receipt before returning to the desk."""
-    row = decision_write_target(did, require_row=True)
-    cid = row["id"]
-    with decision_delivery_lock(cid):
-        row = decision_write_target(cid, require_row=True)
-        if row.get("status") not in ("answered", "answered-elsewhere"):
-            raise Refused("%s is %s: amend adds to an answer already given" % (cid, row.get("status")))
-        entries = decision_log_rows()
-        previous = current_answer_amendment(row, entries)
-        if previous is None:
-            previous = next((line for line in reversed(entries)
-                             if line.get("id") == cid and not line.get("action")
-                             and line.get("verbatim") == row.get("answer")), {})
-        receipt = row.get("answerDelivery") or {}
-        original = previous.get("verbatim") or row.get("answer") or ""
-        line = {field: previous[field] for field in ("by", "kind", "via") if field in previous}
-        for field, value in (("by", receipt.get("from")), ("kind", row.get("answerKind")), ("via", row.get("via"))):
-            if value:
-                line.setdefault(field, value)
-        extra = decode_json(os.environ.get("FLEET_DECISION_EXTRA") or "{}")
-        if not isinstance(extra, dict):
-            raise ValueError("amendment log metadata must be an object")
-        # An addendum does not inherit the original pick's grant or delivery proof.
-        unsafe = {"shownVersion", "subjectCheck", "answeredRev", "deliveryId", "frontend", "delivery", "action"}
-        line.update({k: v for k, v in extra.items() if k not in unsafe})
-        line.update(id=cid, at=now(), asker=row.get("from") or "", amend=True, amended=addendum,
-                    verbatim=original + " | amended: " + addendum, amendmentId=uuid.uuid4().hex,
-                    amendsDeliveryId=receipt.get("key"),
-                    relayedTo=recipients or previous.get("relayedTo") or list(receipt.get("lanes") or ())
-                    or ([row["from"]] if row.get("from") else []))
-        if legacy is not None:
-            line.update({k: legacy[k] for k in ("by", "kind", "via") if k in legacy})
-
-        def commit(target):
-            if answer_delivery_identity(target) != answer_delivery_identity(row) or target.get("status") != row.get("status"):
-                raise Refused("%s changed before the amendment could be saved" % cid)
-            _save_amendment(target, line)
-        try:
-            update_decision(cid, commit)
-        except (OSError, Refused) as exc:
-            raise Refused("%s amendment could not be saved: %s" % (cid, exc)) from exc
-        try:
-            _flush_amendment(line)
-            if desk_script is not None:
-                subprocess.run(["bash", desk_script, "_record-amend", did, line["verbatim"], row["status"],
-                                row.get("answeredAt") or line["at"]], check=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise Refused("%s amendment saved in the store, but finishing the log or desk copy failed: %s" %
-                          (cid, exc)) from exc
-
-
-def record_answer_delivery_log(row, delivery, extra=None, *, locked=False):
-    if not locked:
-        with decision_delivery_lock(row["id"]):
-            return record_answer_delivery_log(row, delivery, extra, locked=True)
-    current = get_decision(row["id"]) or {}
-    receipt = row["answerDelivery"]
-    if ((current.get("answerDelivery") or {}).get("key") != receipt["key"]
-            or current.get("status") != "answered" or current_answer_amendment(current)):
-        return False
-    line = {"id": row["id"], "at": row["answeredAt"], "asker": row.get("from"), "by": receipt["from"],
-            "verbatim": row["answer"], "relayedTo": list(receipt["lanes"]), "delivery": delivery,
-            "kind": row.get("answerKind"), "via": row.get("via"), "frontend": row.get("answerFrontend"),
-            "answeredRev": row.get("answeredRev"), "deliveryId": receipt["key"]}
-    for field in ("shownVersion", "subjectCheck"):
-        if field in row:
-            line[field] = row[field]
-    if receipt.get("note") and "subjectCheck" not in row:
-        line["warning"] = receipt["note"]
-    line.update(extra or {})
-    append_once(decisions_log_path(), line, "deliveryId")
-
-
-def retry_decision_delivery(did, *, retry_wakes=False, expected_key=None, locked=False):
-    """Resume a committed delivery, with one stable inbox ID per answer generation."""
-    if not locked:
-        row = get_decision(did)
-        if row is None:
-            return None
-        with decision_delivery_lock(row["id"]):
-            return retry_decision_delivery(row["id"], retry_wakes=retry_wakes, expected_key=expected_key, locked=True)
-    row = get_decision(did)
-    if not row:
-        return {} if expected_key else None
-    did = row["id"]
-    amendment = current_answer_amendment(row)
-    if amendment:
-        if not row.get("answerAmendment"):
-            amendment = dict(amendment, id=did, amendmentId=uuid.uuid4().hex,
-                             amendsDeliveryId=(row.get("answerDelivery") or {}).get("key"))
-            def adopt(target):
-                if target == row:
-                    _save_amendment(target, amendment)
-            updated = update_decision(did, adopt)
-            if updated.get("answerAmendment") != amendment:
-                return {}
-        try:
-            _flush_amendment(amendment)
-        except OSError as exc:
-            if retry_wakes:
-                raise Refused("%s is amended; its log entry could not be recovered: %s" % (did, exc)) from exc
-            log("%s amendment log recovery failed: %s" % (did, exc))
-        return {}
-    receipt = row.get("answerDelivery") or {}
-    if expected_key and receipt.get("key") != expected_key:
-        return {}
-    if not receipt or row.get("status") != "answered" or receipt["identity"] != answer_delivery_identity(row):
-        return {} if expected_key else None
-    results = {}
-    for lane, saved in receipt["lanes"].items():
-        result = saved["result"]
-        if not saved.get("handoff") and (not saved["inbox"] or retry_wakes and not saved["wake"]):
-            message_id = "decision-answer-" + receipt["key"]
-            handoff = False
-            try:
-                # A caller-side SendMessage would run after this lock was released.
-                result = deliver(receipt["from"], lane, receipt["text"], message_id=message_id,
-                                 wake_duplicate=True, allow_native=False)
-                handoff = "@" in lane and result.startswith("relayed ") and result.endswith(", ack pending")
-                inbox = "@" not in lane
-                wake = result.startswith(("delivered", "reopened")) and "FAILED" not in result
-            except Exception as exc:
-                inbox = saved["inbox"]
-                result = "FAILED %s: %s" % (lane, exc)
-                wake = False
-            def save_lane(target):
-                delivery = target.get("answerDelivery") or {}
-                if delivery.get("key") == receipt["key"] and target.get("status") == "answered":
-                    delivery["lanes"][lane] = {"inbox": inbox, "wake": wake, "result": result}
-                    if handoff:
-                        delivery["lanes"][lane]["handoff"] = True
-            update_decision(did, save_lane)
-        results[lane] = result
-    if retry_wakes:
-        record_answer_delivery_log(row, results, locked=True)
-    return results
-
-
-def answer_fence(*, roster_fallback=False):
 def _check_desk_closed(row):
     """Preserve desk closures that expressly prohibit answering."""
     if not row or row.get("status") != "open":
@@ -5131,7 +4972,7 @@ def _check_desk_closed(row):
             raise Refused("%s is already %s in the desk record" % (row["id"], status))
 
 
-def t_decision_answer(args):
+def answer_fence(*, roster_fallback=False):
     side_refuse("answer")
     if not human_caller(allow_decide=True, roster_fallback=roster_fallback):
         raise PermissionError("only DECIDE or the human can record a decision answer")
@@ -5158,9 +4999,42 @@ def t_decision_answer(args):
     row = decision_write_target(did)
     if not row:
         raise ValueError("no such decision: %s" % did)
+    _check_desk_closed(row)
+    answer = answer_with_text(row, answer)
+    frm = os.environ.get("FLEET_NAME") or desk_name()
+    if row.get("status") == "answered":
+        same = answer == answer_with_text(row, row.get("answer"))
+        current_rev = _revisions().current_rev(row)
+        if args.get("rev") is not None and str(args["rev"]) != str(current_rev):
+            check_answer_version(row, args["rev"])
+        receipt = row.get("answerDelivery") or {}
+        if same and (_current_delivery(row) or "pending" in receipt):
+            delivery = retry_decision_delivery(row["id"], retry_wakes=True, native_ok=_MCP_CALL[0])
+            if delivery is not None:
+                return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
+        if not receipt and (row.get("via") in ("desk", "doctor") or (same and not row.get("laneCall"))):
+            check_send_answer(row)
+            note = row.get("subjectCheck") or ""
+            if not note:
+                try:
+                    note = pick_check(row, answer)
+                except Refused as exc:
+                    note = "recorded after relay; facts moved or could not be confirmed: %s" % exc
+
+            def adopt(current):
+                if decision_version(current) != decision_version(row):
+                    raise AnswerVersionChanged("%s changed while recovering delivery" % current["id"])
+                if not same:
+                    reopen_decision(current)
+                    set_decision_answer(current, answer, {"via": "desk", "answerFrontend": "mcp",
+                                        "answerKind": "pick" if _picked_option(current, answer) else "own",
+                                        "answeredRev": current_rev}, recorded=True)
+                queue_decision_delivery(current, frm, note, desk_relay=True)
+            update_decision(row["id"], adopt)
+            delivery = retry_decision_delivery(row["id"], record_log=True, native_ok=_MCP_CALL[0]) or {}
+            return "answered %s; %s" % (row["id"], "; ".join(delivery.values()) or "no asker to deliver to")
     if row.get("status") != "open":
         raise closed_error(row)
-    answer = answer_with_text(row, answer)
     version = args.get("version")
     note = check_explicit_answer(row, answer, args.get("rev"), version)
     kind = "pick" if _picked_option(row, answer) else "own"
@@ -5173,10 +5047,7 @@ def t_decision_answer(args):
     targets = [row.get("from"), *(row.get("askers") or [])]
     target = mark_decision(row["id"], answer, extra=fields, only_open=True, checked=row,
                            answer_delivery=(frm, note), askers=targets)
-    with decision_delivery_lock(target["id"]):
-        delivery = retry_decision_delivery(target["id"], expected_key=target["answerDelivery"]["key"], locked=True) or {}
-        if record_answer_delivery_log(target, delivery, {"by": frm}, locked=True) is False:
-            return "answer to %s superseded before relay" % target["id"]
+    delivery = retry_decision_delivery(target["id"], record_log=True, native_ok=_MCP_CALL[0]) or {}
     return "answered %s; %s" % (target["id"], "; ".join(delivery.values()) or "no asker to deliver to")
 
 
@@ -5188,7 +5059,7 @@ def _revisions():
     return fleet_revisions
 
 
-def _split_revised_call(rows, prior, current):
+def _split_revised_call(rows, damaged, prior, current):
     """Keep unchanged asks under a new ID when one lane revises the joined call."""
     askers = decision_askers(prior)
     revisions = current.get("revisions") or []
@@ -5197,7 +5068,7 @@ def _split_revised_call(rows, prior, current):
     by = revisions[-1]["by"]
     actor = by if by in askers else prior["from"]
     remaining = [lane for lane in askers if lane != actor]
-    split = dict(prior, id=next_decision_id(rows), askers=remaining)
+    split = dict(prior, id=next_decision_id(rows, damaged), askers=remaining)
     split["from"] = remaining[0]
     for key in ("aliases", "answerDelivery", "pendingNotices"):
         split.pop(key, None)
@@ -5837,9 +5708,32 @@ def decision_cli(args):
                 raise ValueError("no such decision: %s" % did)
             if row.get("status") != "open":
                 raise closed_error(row)
+            note, previously_relayed, already_relayed = "", [], False
+            sender = os.environ.get("FLEET_NAME") or desk_name()
+            normalized = answer_with_text(row, answer)
+            if verb == "mark" and parsed.status == "answered":
+                previously_relayed = json.loads(os.environ.get("FLEET_DECISION_RELAYED_TO") or "[]")
+                if not isinstance(previously_relayed, list) or not all(isinstance(x, str) for x in previously_relayed):
+                    raise ValueError("desk relay recipients must be a JSON list of lane names")
+                previously_relayed = _uniq_keep(previously_relayed + list(
+                    _desk_answer_lines(dict(row, answer=normalized), sender, decision_askers(row))))
+                already_relayed = bool(previously_relayed)
             if verb == "check" or parsed.status == "answered":
-                note = check_explicit_answer(row, answer_with_text(row, answer), parsed.rev, parsed.version,
-                                             getattr(parsed, "kind", "pick"))
+                kind = getattr(parsed, "kind", "pick")
+                if already_relayed:
+                    shown = dict(row)
+                    shown.pop("subjectChangedAt", None)
+                    if parsed.version is None or parsed.version != decision_version(shown):
+                        shown = row
+                    check_answer_version(shown, parsed.rev, parsed.version)
+                    check_send_answer(row, kind)
+                    try:
+                        check_answer_facts(row, kind)
+                        note = pick_check(row, normalized, kind)
+                    except Refused as exc:
+                        note = "recorded after relay; facts moved or could not be confirmed: %s" % exc
+                else:
+                    note = check_explicit_answer(row, normalized, parsed.rev, parsed.version, kind)
             if verb == "check":
                 print("ok%s" % ((": " + note) if note else ""))
                 return 0
@@ -5849,30 +5743,16 @@ def decision_cli(args):
                 fields.update(answerKind="pick", answerFrontend="desk")
                 if parsed.version:
                     fields["shownVersion"] = parsed.version
-                previously_relayed = json.loads(os.environ.get("FLEET_DECISION_RELAYED_TO") or "[]")
-                if not isinstance(previously_relayed, list) or not all(isinstance(x, str) for x in previously_relayed):
-                    raise ValueError("desk relay recipients must be a JSON list of lane names")
                 if note.startswith("subject ") and note.endswith("re-checked: unchanged"):
                     fields["subjectCheck"] = note
-                delivery = (os.environ.get("FLEET_NAME") or desk_name(), note)
-            with decision_delivery_lock(row["id"]):
-                marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
-                                       answer_delivery=delivery, desk_relay=delivery is not None,
-                                       relayed_to=previously_relayed if delivery is not None else (),
-                                       askers=previously_relayed if delivery is not None else ())
-                if delivery is not None:
-                    results = retry_decision_delivery(marked["id"], expected_key=marked["answerDelivery"]["key"],
-                                                      locked=True) or {}
-                    record_answer_delivery_log(marked, results, locked=True)
-                desk_script = os.environ.get("FLEET_DECISION_DESK_SCRIPT")
-                if desk_script:
-                    command = "_record-answer" if delivery is not None else "_record-elsewhere"
-                    args = [did, answer] + (previously_relayed if delivery is not None else [])
-                    try:
-                        subprocess.run(["bash", desk_script, command, *args], check=True, timeout=60)
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        raise Refused("%s answer saved in the store, but the desk copy failed: %s" %
-                                      (row["id"], exc)) from exc
+                delivery = (sender, note)
+            marked = mark_decision(row["id"], answer, extra=fields, only_open=True, status=parsed.status, checked=row,
+                                   answer_delivery=delivery, desk_relay=delivery is not None,
+                                   relayed_to=previously_relayed, already_relayed=already_relayed,
+                                   askers=previously_relayed)
+            if delivery is not None:
+                results = retry_decision_delivery(marked["id"]) or {}
+                record_answer_delivery_log(marked, results)
             print(marked["id"])
             return 0
         if verb == "may-answer" and len(args) == 1:

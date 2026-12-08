@@ -657,6 +657,7 @@ class Engine:
                   C.KIND_ASK: 0, C.KIND_TASK: 0, C.KIND_FYI: 0, C.LEARN_ITEM: 0, "held": 0, "dropped": {},
                   "purged": purged}
         routed, secret_sources, fail_notes = [], {}, []
+        poll_state = {}
         gate = {"watch": fleet_auto.is_on("watch"), "listen": fleet_auto.is_on("listen")} if scheduled else None
         try:
             for src in self.cfg.get("sources") or []:
@@ -675,29 +676,48 @@ class Engine:
                 if not force and nxt and nxt > now:
                     result["skipped"].append(name)
                     continue
+                prior = {key: cur[key] for key in ("cursor", "state") if key in cur}
                 evs = self._poll_one(src, settings, cur, now, result, fail_notes)
                 if evs is None:
                     continue
                 result["polled"].append(name)
+                poll_state[name] = prior
                 batch = self._pipeline(evs, src, settings, seen, filters, min_score, now, result, secret_sources)
                 routed.extend(batch)
             # Persist stale facts before marking their events seen so a restart can retry the fact check.
             pool = result.pop("_stale_pool", [])
-            hits = self._record_stale(pool, now) if gate is None or gate["watch"] else []
+            hits = []
+            stale_saved = True
+            if gate is None or gate["watch"]:
+                try:
+                    hits = self._record_stale(pool, now)
+                except Exception as e:
+                    stale_saved = False
+                    for name, prior in poll_state.items():
+                        cur = cursors[name]
+                        for key in ("cursor", "state"):
+                            cur.pop(key, None)
+                        cur.update(prior)
+                    wlog(self.state, "stale ledger write failed: %s" % type(e).__name__, now)
             # Persist events, then seen, then route (a crash after write but before route re-routes nothing,
             # because the eids are already seen: lost delivery beats a duplicate ask)
-            lines = [ev.to_json() for ev in routed]
-            _append(self.p["events"], lines)
+            retry_ids = {ev.eid for ev in pool} if not stale_saved else set()
+            routed = [ev for ev in routed if ev.eid not in retry_ids]
+            _append(self.p["events"], [ev.to_json() for ev in routed])
             for ev in routed:
                 seen.add(ev.eid, now.timestamp())
             for eid in result.pop("_seen_extra", []):
-                seen.add(eid, now.timestamp())
+                if eid not in retry_ids:
+                    seen.add(eid, now.timestamp())
             result.pop("_batch_eids", None)
         finally:
             seen.close()
         self._route(routed, min_score, hold, result)
         if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
-            self._stale(pool, now, result, hits=hits)
+            try:
+                self._stale(pool, now, result, hits=hits)
+            except Exception as e:
+                wlog(self.state, "stale notice recovery failed: %s" % type(e).__name__, now)
             try:
                 mesh.retry_pending_decision_deliveries()
             except Exception as e:
@@ -908,17 +928,18 @@ class Engine:
         return out
 
     def _record_stale(self, pool, now):
-        return stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(mesh.decisions(), pool), now,
-                               notice_pending=True)
+        if not pool:
+            return []
+        ledger = os.path.join(self.p["dir"], "stale.jsonl")
+        return mesh._with_decisions(
+            lambda rows: stale.new_stale(ledger, stale.match(rows, pool, now), now, notice_pending=True),
+            write=False)
 
     def _stale(self, pool, now, result, hits=None):
-        """#63: open calls whose claim refs match an event of this run, and calls past their recheckAfter, go to
-        DECIDE as STALE / RECHECK lines, each once (ledgers in watch/). Exact ref or url match only."""
-        def record_changes(rows):
-            calls = [row for row in rows if stale.is_open(row)]
-            ledger = os.path.join(self.p["dir"], "stale.jsonl")
-            return calls, stale.new_stale(ledger, stale.match(calls, pool, now), now)
-        calls, hits = mesh._with_decisions(record_changes, write=False)
+        """Send pending STALE notices and check the TTL of open calls."""
+        if hits is None:
+            hits = self._record_stale(pool, now)
+        calls = [row for row in mesh.decisions() if stale.is_open(row)]
         ledger = os.path.join(self.p["dir"], "recheck.jsonl")
         send, notes, refreshed = [], {}, 0
         for c in stale.recheck_unflagged(ledger, stale.recheck_due(calls, now)):
@@ -937,9 +958,9 @@ class Engine:
         due = stale.new_recheck(ledger, send, now, notes)
         pending = os.path.join(self.p["dir"], "stale.jsonl")
         receipts = os.path.join(self.p["dir"], "stale-notified.jsonl")
-        notified = {row["key"] for row in stale.read_jsonl(receipts) if "key" in row}
+        notified = {row["key"] for row in stale.read_jsonl(receipts) if isinstance(row.get("key"), str)}
         notices = {stale.stale_key(row): row["line"] for row in stale.read_jsonl(pending)
-                   if row.get("noticePending") and stale.stale_key(row) not in notified}
+                   if row.get("noticePending") and isinstance(row.get("line"), str) and stale.stale_key(row) not in notified}
         lines = list(notices.values()) + [stale.recheck_line(c, notes.get(c["id"])) for c in due]
         result["stale"], result["recheck"] = len(hits), len(due)
         if refreshed:

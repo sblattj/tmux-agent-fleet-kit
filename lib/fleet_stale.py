@@ -152,7 +152,6 @@ def match(calls, events, now=None):
         if not refs and not pinned:
             continue
         opened = parse_iso(call.get("at"))
-        refreshed = parse_iso(call.get("refreshedAt"))
         for ev in events:
             eid = _get(ev, "eid")
             if not eid:
@@ -172,8 +171,15 @@ def match(calls, events, now=None):
                 matched_refs = [(claim, ref) for claim, ref in refs if ref != pinned]
             pin_activity = event_type == "pr.review" or event_type.startswith(
                 ("pr.comment", "pr.review.", "pr.approved", "pr.changes_requested"))
-            if pinned in keys and pin_activity and not any(ref == pinned for _, ref in refs):
+            if pinned and pinned in keys and pin_activity and not any(ref == pinned for _, ref in refs):
                 matched_refs = refs + [("subject", pinned)]
+            if event_type.startswith("pr.comment"):
+                matched_refs = [(claim, ref) for claim, ref in matched_refs if pinned and ref == pinned]
+            pin_change = event_type in ("pr.pushed", "pr.merged", "pr.closed", "pr.reopened",
+                                        "issue.transition", "issue.closed", "issue.reopened")
+            host = (subject.get("host") or "github") if isinstance(subject, dict) else "github"
+            if pinned and pinned in keys and pin_change and host in (_get(ev, "sourceKind"), _get(ev, "source")):
+                matched_refs = matched_refs + [("subject", pinned)]
             for k, ref in matched_refs:
                 if ref not in keys:
                     continue
@@ -583,13 +589,13 @@ def subject_moved(pin, now):
 def read_jsonl(path):
     out = []
     try:
-        with open(path) as f:
+        with open(path, "rb") as f:
             for ln in f:
                 ln = ln.strip()
                 if not ln:
                     continue
                 try:
-                    rec = _mesh().decode_json(ln)
+                    rec = _mesh().decode_json(ln.decode("utf-8"))
                 except ValueError:
                     continue
                 if isinstance(rec, dict):
@@ -603,10 +609,9 @@ def append_jsonl(path, recs):
     if not recs:
         return
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as f:
+    with open(path, "a+b") as f:
         for r in recs:
-            f.write(json.dumps(r, sort_keys=True) + "\n")
-        f.flush()
+            _mesh()._append_record(f, json.dumps(r, sort_keys=True))
         os.fsync(f.fileno())
 
 
@@ -638,27 +643,14 @@ def new_stale(ledger_path, hits, now=None, *, notice_pending=False):
 
 
 def facts_changed(call, state_dir):
-    """Whether a live subject check or WATCH found a change since the current call version."""
-    opened = parse_iso(call.get("at"))
-    refreshed = parse_iso(call.get("refreshedAt"))
+    """Whether a live pin check or WATCH found a change since the facts were checked."""
+    refreshed = parse_iso(facts_refreshed_at(call))
     moved = parse_iso(call.get("subjectChangedAt"))
     if moved and (not refreshed or moved > refreshed):
         return True
-    refs = set(claim_refs(call))
-    subject = call.get("subject")
-    pin = norm_ref(subject.get("ref")) if isinstance(subject, dict) else None
-    if pin:
-        refs.add(("subject", pin))
-    if not refs:
-        return False
-    tracked_ids = [call.get("id")] + (call.get("factParents") or [])
-    for hit in read_jsonl(ledger_paths(state_dir)["stale"]):
-        if hit.get("id") not in tracked_ids or (hit.get("claim"), hit.get("ref")) not in refs:
-            continue
-        when = parse_iso(hit.get("eventAt")) or parse_iso(hit.get("at"))
-        if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
-            return True
-    return False
+    ids = {call.get("id"), *(cid for cid in call.get("factParents") or [] if isinstance(cid, str))}
+    hits = stale_by_call(ledger_paths(state_dir)["stale"], ids)
+    return bool(current_fact_changes(call, [hit for group in hits.values() for hit in group]))
 
 
 def recheck_unflagged(ledger_path, calls):

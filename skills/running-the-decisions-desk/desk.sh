@@ -199,7 +199,9 @@ case $cmd in
         row=$(mesh get "$id") || exit $?
         filter='{question,options,claims,rev,revisions,factsRefreshedAt} | with_entries(select(.value != null))'
         [ "$(jq -cS "$filter" <<<"$row")" = "$(jq -cS "$filter" <<<"$fields")" ] || exit 4
-        fields=$(jq -c '{question,options,claims,rev,revisions,factsRefreshedAt} | with_entries(select(.value != null))' <<<"$row")
+        fields=$(jq -c '(if .laneCall then {relayTo: ([.from] + (.askers // []) | map(select(. != null)) | unique)}
+                         else {} end) + ({question,options,claims,rev,revisions,factsRefreshedAt}
+                         | with_entries(select(.value != null)))' <<<"$row")
         apply --arg id "$id" --argjson x "$fields" --arg chg "Revised $id" --arg why "rev $(jq -r '.rev' <<<"$fields"): $(jq -r '.revisions[-1].why // "?"' <<<"$fields")" \
           "(.[\$k][]|select(.id==\$id)) |= (. + \$x) $log" ;;
   overtaken) kit_fleet  # any open call, on the desk or not; the role check and both stores are in the CLI
