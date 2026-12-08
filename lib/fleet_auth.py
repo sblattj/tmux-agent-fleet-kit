@@ -141,6 +141,9 @@ def _load(name):
 
 
 mesh = _load("fleet_mesh")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import fleet_owed  # noqa: E402  (part of issue #505: an answer that can't be delivered while desks-off.json is damaged)
 githost = _load("fleet_auth_githost")
 githost.bind(sys.modules[__name__])  # it uses this module's log, lock, begin/end and guards
 claude = _load("fleet_auth_claude")
@@ -518,7 +521,7 @@ def end(rid, result, note=""):
     if lane and lane not in ("human", me()):
         try:
             mesh._check_name(lane)
-            res = mesh.deliver(me(), lane, "AUTH %s %s: %s%s" % (
+            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s %s: %s%s" % (
                 rid, result, st.get("what"), (" (%s)" % note) if note else ""))
         except (OSError, ValueError):
             res = None
@@ -559,7 +562,7 @@ def resolve(rid, note):
     if lane and lane not in ("human", me()):
         try:
             mesh._check_name(lane)
-            res = mesh.deliver(me(), lane, "AUTH %s resolved: %s (%s)" % (rid, a.get("what"), note))
+            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s resolved: %s (%s)" % (rid, a.get("what"), note))
         except (OSError, ValueError):
             res = None
     return row, res
@@ -617,8 +620,9 @@ def wrong_account(rid, text):
     if lane and lane not in ("human", me()):
         try:
             mesh._check_name(lane)
-            res = mesh.deliver(me(), lane, "AUTH %s wrong-account: %s landed on the wrong account (%s); do not use "
-                                           "what it gave you, AUTH signs in again" % (rid, st.get("what"), text))
+            res = fleet_owed.send(mesh.deliver, me(), lane,
+                                  "AUTH %s wrong-account: %s landed on the wrong account (%s); do not use what it gave "
+                                  "you, AUTH signs in again" % (rid, st.get("what"), text))
         except (OSError, ValueError):
             res = None
     return row, res

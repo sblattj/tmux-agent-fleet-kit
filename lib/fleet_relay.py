@@ -677,6 +677,10 @@ def _flush_retries(cfg, key):
                     continue
                 inner = rec.get("message")
                 lane = _retry_lane(inner) if inner is not None else None
+                # the name it was sent to: after the repair `lane` is the successor
+                old_desk = inner is not None and inner["to_lane"].upper() in fleet_desks_retired.RETIRED
+                if expired and old_desk and fleet_desks_retired.damage():
+                    expired = False  # part of issue #505: it waits for the repair, however long that takes
                 # The destination of an unreadable record is unknown. Keep this peer's texts
                 # in order while still retrying readable control records and other peers.
                 if lane is not None and unreadable:
@@ -701,13 +705,17 @@ def _flush_retries(cfg, key):
                         else:
                             refusal = "local mailbox storage retry expired" if expired else None
                             try:
-                                _process(cfg, fleet, msg_id, inner, refusal)
+                                # one more try for an old desk: it may have waited all that time for the repair
+                                _process(cfg, fleet, msg_id, inner, None if old_desk else refusal)
                             except DeliveryStorageError as exc:
                                 error = exc.__cause__
-                                if not permanent_storage_error(error):
+                                if expired and old_desk and not isinstance(error, fleet_desks_retired.Unreadable):
+                                    _process(cfg, fleet, msg_id, inner, refusal)
+                                elif not permanent_storage_error(error):
                                     raise error
-                                _process(cfg, fleet, msg_id, inner,
-                                         "local mailbox cannot be stored (%s)" % error.strerror)
+                                else:
+                                    _process(cfg, fleet, msg_id, inner,
+                                             "local mailbox cannot be stored (%s)" % error.strerror)
                     except OSError:
                         blocked.add(lane)
                         storage_backoff(rec, now)
@@ -1014,7 +1022,30 @@ def _refuse_unsent(cfg, item, detail):
         mesh.log("relay: dropped ack %s for %s: %s" % (item.get("id"), item.get("to"), detail))
         return
     fake = {"kind": "ack", "of": item["id"], "status": "refused", "detail": detail}
-    _on_ack(cfg, item["to"], fake)
+    try:
+        _on_ack(cfg, item["to"], fake)
+    except fleet_desks_retired.Unreadable as e:  # the sender may be a retired desk: one such line never stops the round
+        mesh._atomic_write(relay_dir("unsent", item["id"] + ".json"), json.dumps({"to": item["to"], "ack": fake}))
+        mesh.log("relay: the refusal of %s waits: %s" % (item["id"], e))
+
+
+def _flush_unsent(cfg):
+    """Part of issue #505: the refusals that waited for a damaged desks-off.json. Never stops the round."""
+    try:
+        names = sorted(n for n in os.listdir(relay_dir("unsent")) if n.endswith(".json"))
+    except FileNotFoundError:
+        return
+    if not names or fleet_desks_retired.damage():
+        return
+    for name in names:
+        path = relay_dir("unsent", name)
+        try:
+            with open(path) as f:
+                rec = json.load(f)
+            _on_ack(cfg, rec["to"], rec["ack"])
+            os.unlink(path)
+        except Exception as e:  # noqa: BLE001
+            mesh.log("relay: refusal %s not written yet (%s: %s)" % (name, type(e).__name__, e))
 
 
 def pump_once(cfg, client, wait=0, *, sender_retries=None):
@@ -1033,6 +1064,7 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None):
     cfg = dict(cfg, _live_enabled=None)
     if sender_retries is None:
         sender_retries = {}
+    _flush_unsent(cfg)
     off_path = relay_dir("outbox.offset")
     for end, item in read_items(checkpoint=off_path):
         try:

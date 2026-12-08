@@ -23,6 +23,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import fleet_mesh as mesh  # noqa: E402
+import fleet_owed  # noqa: E402
 import fleet_side_usage as usage_mod  # noqa: E402
 import fleet_probe as probe  # noqa: E402
 
@@ -202,7 +203,8 @@ def finish(id, status, max_children, ident=None):
 
 def notify(id):
     """Send the parent one message. notifiedAt is claimed under the store lock first, then the message is delivered,
-    so a second watcher, a restart or `fleet side end` can never send a second one. Returns the deliver result or
+    so a second watcher, a restart or `fleet side end` can never send a second one. One that can't be delivered while
+    desks-off.json is damaged is kept by fleet_owed and sent after the repair. Returns the deliver result or
     None when already notified."""
     side = _side()
     claimed = []
@@ -217,7 +219,7 @@ def notify(id):
     if not claimed:
         return None
     r = claimed[0]
-    res = mesh.deliver("side:%s" % id, r["parent"], message(r))
+    res = fleet_owed.send(mesh.deliver, "side:%s" % id, r["parent"], message(r))
     mesh.log("side watch %s: notified %s: %s" % (id, r["parent"], res))
     return res
 

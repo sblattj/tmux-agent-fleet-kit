@@ -150,6 +150,10 @@ has_lane() { [ -s "$ROSTER" ] && jq -e --arg n "$1" 'has($n)' "$ROSTER" >/dev/nu
 desk_is_off() { # name -> 0 when `fleet desks off` turned this desk off (issue #268, $FLEET_STATE/desks-off.json)
   [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
 }
+maybe_off_why() { # name -> the WARN text when desks-off.json can't be read and this desk may be off or retired (issue #505)
+  case $1 in AUTH|OUTBOX|INBOX|WATCH|LEARN|LISTEN|BROWSE) ;; *) return 0 ;; esac
+  FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_desks_retired.py" start | sed -n '2s/^WARN //p'
+}
 
 role_guard() { # verb
   if [ -n "${FLEET_ROLE:-}" ] && [ "$FLEET_ROLE" != route ]; then die "role $FLEET_ROLE can't $1"; fi
@@ -927,7 +931,8 @@ def desk_idle_park_secs(role):
 
 def retired_desks(r):
     """Part of issue #505: (the old desks no command may start any more, whether only the 1.x desks are left), by the
-    rule fleet desks uses (lib/fleet_desks_retired.py gone). Any error: none is gone."""
+    rule fleet desks uses (lib/fleet_desks_retired.py gone). With a damaged desks-off.json only the desks without a
+    roster row on 1.x are. Any other error: none is gone."""
     lib = os.environ.get("FLEET_KIT_LIB")
     if not lib:
         return set(), False
@@ -935,10 +940,26 @@ def retired_desks(r):
         sys.path.insert(0, lib)
     try:
         import fleet_desks_retired as retired
-        out = set(d for d in retired.RETIRED if retired.gone(d, r))
+        off = {} if retired.damage() else None
+        out = set(d for d in retired.RETIRED if retired.gone(d, r, off))
         return out, len(out) == len(retired.RETIRED)
     except Exception:
         return set(), False
+
+
+def off_damage():
+    """Part of issue #505: (the WARN line, the desks that may be off) while desks-off.json can't be read, else ("", ())."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return "", ()
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_desks_retired as retired
+        why = retired.damage()
+        return (retired.warning(why), retired.MAYBE_OFF) if why else ("", ())
+    except Exception:
+        return "", ()
 
 
 def roles_file_desks(only_new=False):
@@ -1176,18 +1197,20 @@ def print_chrome_tabs():
 def desks_line(r):
     """'WARN desks down: ...' when window deskA (AUTH over ROUTE | DECIDE), deskB (WATCH | LEARN, INBOX under LEARN once opted in, issue #345) or deskC (LISTEN over BROWSE |
     OUTBOX, issue #208) has a dead or missing desk pane
-    (issue #9: lanes report to ROUTE and ask DECIDE, so a fleet without them runs unanswered), else ''."""
+    (issue #9: lanes report to ROUTE and ask DECIDE, so a fleet without them runs unanswered), else ''. While
+    desks-off.json can't be read, only ROUTE and DECIDE count, as in fleet desks up, and a WARN line says so."""
     act = pane_activity()
     bad = []
     gone, only_new = retired_desks(r)
     fdesks = roles_file_desks(only_new)
+    damaged, unsure = off_damage()
     for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "INBOX")),
                        ("deskC", ("LISTEN", "BROWSE", "OUTBOX"))):
         why = []
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
             # issue #143: a desk roles.toml leaves out of desks, or one idle-parked by roles.toml idle_park, is down on purpose
-            if d in gone or (fdesks is not None and d not in fdesks) or desk_off(d) or desk_parked_by_design(e):
+            if d in gone or d in unsure or (fdesks is not None and d not in fdesks) or desk_off(d) or desk_parked_by_design(e):
                 continue
             if d == "INBOX" and e is None and fdesks is None and not only_new:  # issue #345: opt-in on 0.x; never run here is not down
                 continue
@@ -1198,7 +1221,8 @@ def desks_line(r):
                 why.append("%s dead" % d)
         if why:
             bad.append("%s (%s)" % (win, ", ".join(why)))
-    return ("WARN desks down: %s; run fleet desks up" % "; ".join(bad)) if bad else ""
+    down = ("WARN desks down: %s; run fleet desks up" % "; ".join(bad)) if bad else ""
+    return "\n".join(ln for ln in (damaged, down) if ln)
 
 
 def tick_hooks(args):
@@ -1974,6 +1998,7 @@ def cmd_restoreplan(args):
     ends = last_exit_lines()
     gone, only_new = retired_desks(r)
     fdesks = roles_file_desks(only_new)
+    unsure = off_damage()[1]
     for name in sorted(r):
         e = r[name] or {}
         pane = e.get("pane") or ""
@@ -1993,6 +2018,8 @@ def cmd_restoreplan(args):
                 action, why = "skip", "desk live"
             elif name in gone:  # part of issue #505
                 action, why = "skip", "desk retired by the move to 1.0"
+            elif name.upper() in unsure:  # part of issue #505
+                action, why = "skip", "desks-off.json can't be read, so %s may be off or retired" % name
             elif fdesks is not None and name.upper() not in fdesks:  # issue #143: the file runs fewer desks
                 action, why = "skip", "not in roles.toml desks"
             elif desk_off(name):  # issue #268: off until fleet desks on
@@ -2368,7 +2395,7 @@ goal_active() { # name -> 0 when the lane's goal is active now: the state park a
 
 cmd_reopen() {
   local original_argv=("$@")
-  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout natv=0 v
+  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout why natv=0 v
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
@@ -2402,6 +2429,7 @@ cmd_reopen() {
       && v=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_desks_retired.py" describe "$name") && die "$v"
     die "$name is off (fleet desks off): fleet desks on $name brings it back"  # issue #268
   fi
+  why=$(maybe_off_why "$name"); [ -z "$why" ] || die "$name left as it is: it may be off or retired. $why"
   status=$(roster_get "$name" status)
   # issue #129: fleet stop kills the pane but leaves the row live; a live row whose pane is gone is a stopped lane
   # (--native-script reopens nothing, so a live lane may print its script: the handoff checks the writer itself)

@@ -243,6 +243,9 @@ def cmd_off(noproof=False):
     cur = read()
     if cur.get("on") is not True:
         return 0, ["OK night mode is not on: nothing to do"]
+    why = fleet_desks_off.unreadable() if cur.get("desks") else None
+    if why:  # part of issue #505: going on would forget which desks night mode turned off
+        return 1, ["FAIL night mode stays on: %s" % why]
     by = os.environ.get("FLEET_NAME") or "human"
     lines, rc, back, left = [], 0, [], []
     off = fleet_desks_off.read()

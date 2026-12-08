@@ -300,6 +300,14 @@ def main(argv):
         print(describe(args[0].upper(), e))
         return 0
     if cmd in ("off-list", "ls"):
+        why = unreadable()
+        if why and "--json" in args:
+            print("FAIL %s" % why, file=sys.stderr)
+            return 1
+        if why:
+            import fleet_desks_retired  # unreadable() put this directory on the path
+            print(fleet_desks_retired.warning(why))
+            return 0
         cur = read()
         if "--json" in args:
             print(json.dumps(cur, indent=1, sort_keys=True))

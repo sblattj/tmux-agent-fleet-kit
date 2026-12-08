@@ -336,6 +336,7 @@ def run(facts_fn, emit):
     """Run the due hooks. facts_fn() returns the tick's lane facts (only called once a hook is configured); emit(line)
     prints one result line. Never raises: a broken hook is one line, not a failed tick."""
     _browser_jobs(emit)
+    _owed(emit)
     try:
         settings = fleet_roles.load()[0]
         mode = fleet_roles.cost_mode()  # issue #147: the cost-mode preset's wakes count as configured
@@ -361,6 +362,16 @@ def run(facts_fn, emit):
             lock.close()  # closing the fd drops the flock
     except Exception as e:  # noqa: BLE001
         emit("WARN tick hooks: %s: %s" % (type(e).__name__, e))
+
+
+def _owed(emit):
+    """Part of issue #505: messages that waited for a damaged desks-off.json go out once it is repaired."""
+    try:
+        import fleet_owed
+        for line in fleet_owed.flush():
+            emit(line)
+    except Exception as e:  # noqa: BLE001
+        emit("WARN owed messages: %s: %s" % (type(e).__name__, e))
 
 
 def _browser_jobs(emit):

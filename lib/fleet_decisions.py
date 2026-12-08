@@ -74,6 +74,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fleet_desks_retired  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
+import fleet_owed  # noqa: E402
 import fleet_httpd  # noqa: E402
 import fleet_stale as stale  # noqa: E402  issue #63: claim refs that changed, recheck times
 import fleet_watch_contract as WC  # noqa: E402  issue #193: the TASK-CANDIDATE form WATCH sends
@@ -840,7 +841,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     opts = mesh.option_list(row)
     if opts:
         text += " options: " + " | ".join(mesh.option_text(o) for o in opts)
-    deliveries = {to: mesh.deliver(by, to, text, record_only=True) for to in recipients if to != by}
+    deliveries = {to: fleet_owed.send(mesh.deliver, by, to, text, record_only=True) for to in recipients if to != by}
     delivery = next(iter(deliveries.values()), None) if len(deliveries) <= 1 else deliveries
     mesh.log("decisions revise %s rev=%d by=%s changed=%s" % (row.get("id") or cid, entry["rev"], by,
                                                                ",".join(entry["changed"])))
@@ -1333,7 +1334,7 @@ def _stale_intake(line, out, desk):
         _skip(out, "%s (already pinged)" % line[:80], "already pinged")
         return True
     asker = next(iter(mesh.current_askers(row, [row.get("from")])), None)
-    res = mesh.deliver(desk, asker, stale.recheck_text(row, r.get("note"))) if asker else "no asker"
+    res = fleet_owed.send(mesh.deliver, desk, asker, stale.recheck_text(row, r.get("note"))) if asker else "no asker"
     stale.append_jsonl(lp, [{"at": mesh.now(), "id": r["id"], "recheckAfter": r["recheckAfter"], "to": asker,
                              "result": res}])
     out.setdefault("recheck", []).append({"id": r["id"], "to": asker, "result": res})

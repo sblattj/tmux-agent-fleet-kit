@@ -332,6 +332,9 @@ def blocked():
         return "off: this kit is older than 1.0"
     roster = mesh.load_roster()
     left = [d for d in retired.RETIRED if d in roster and not retired.entry(d)]
+    why = retired.damage() if left else None
+    if why:
+        return "waits: %s" % why
     if left:
         return "waits: fleet update has not retired %s yet" % ", ".join(left)
     if os.path.exists(path("hold")):

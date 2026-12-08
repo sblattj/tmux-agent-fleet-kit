@@ -560,7 +560,8 @@ def _forbidden():
 def _send(to, text, sender=WATCH_NAME):
     if to in _forbidden():
         raise RouteRefused("%s never addresses %s" % (sender, to))
-    return mesh.deliver(sender, to, text)
+    import fleet_owed  # part of issue #505: a wake for an old desk waits while desks-off.json is damaged
+    return fleet_owed.send(mesh.deliver, sender, to, text)
 
 
 def _open_decision(question, ev=None, options=None):
@@ -941,7 +942,8 @@ class Engine:
     def _call_upkeep(self, now, result, hits):
         errors = []
         for task, run in (("stale notice recovery", lambda: self._stale([], now, result, hits=hits)),
-                          ("decision recovery", mesh.retry_pending_decision_deliveries)):
+                          ("decision recovery", mesh.retry_pending_decision_deliveries),
+                          ("owed messages", self._owed)):
             try:
                 run()
             except Exception as e:
@@ -950,6 +952,12 @@ class Engine:
             result["upkeepErrors"] = errors
             for message in errors:
                 wlog(self.state, message, now)
+
+    def _owed(self):
+        """Part of issue #505: messages that waited for a damaged desks-off.json."""
+        import fleet_owed
+        for line in fleet_owed.flush():
+            wlog(self.state, line, utcnow())
 
     def _stale(self, pool, now, result, hits=None):
         """Send pending STALE notices and check the TTL of open calls."""

@@ -44,6 +44,9 @@
 #           it down, and so does a desks line that names neither INBOX nor WATCH or LISTEN, whose work it took over. The
 #           live-nudge watcher then runs for INBOX, when live-nudge.json has "inbox": true. An old desk that has a
 #           roster row and is not retired works as on 0.x, so an update or its rollback can still restart it.
+#           While desks-off.json can't be read, `up` starts ROUTE and DECIDE only, with one WARN: any other desk may be off
+#           or retired. --only AUTH, OUTBOX or INBOX starts that one. restart D and --reopen D refuse for all but ROUTE
+#           and DECIDE, and nothing starts an old desk.
 #   INBOX   (issue #345, role inbox) the human's mail, chat and live-call watcher, OPT-IN on 0.x: it opens only when a
 #           roles.toml desks line or --only names it, so a default run is unchanged and says nothing about it. It joins deskB under
 #           LEARN (LEARN 60% over INBOX 40% in the right column; WATCH and its status pane keep the left). With LEARN
@@ -164,13 +167,24 @@ desk_off() { # desk -> 0 when `fleet desks off` turned it off (issue #268, $FLEE
   [ -s "$STATE/desks-off.json" ] && jq -e --arg d "$1" 'has($d)' "$STATE/desks-off.json" >/dev/null 2>&1
 }
 RETIRED_PY=$BINDIR/../lib/fleet_desks_retired.py
-GONE=$(FLEET_STATE="$STATE" python3 "$RETIRED_PY" gone) || die "could not read which desks are retired"
+GONE=$(FLEET_STATE="$STATE" python3 "$RETIRED_PY" start) || die "could not read which desks are retired"
+DAMAGED=; case $GONE in *$'\n'*) DAMAGED=${GONE#*$'\n'}; GONE=${GONE%%$'\n'*} ;; esac  # the WARN when desks-off.json can't be read
+only= only_set= reopen=
+old_desk() { case $1 in WATCH|LEARN|LISTEN|BROWSE) return 0 ;; *) return 1 ;; esac; }
+unsure() { # desk -> 0 when desks-off.json can't be read, so this desk may be off or retired, and --only doesn't name it
+  # (--only is the human's word for a desk that 1.x keeps, never for an old one, and --reopen is not their word)
+  [ -n "$DAMAGED" ] || return 1
+  case $1 in ROUTE|DECIDE) return 1 ;; esac
+  if [ -n "$only" ] && [ "$reopen" != "$1" ] && ! old_desk "$1"; then case $only_set in *" $1 "*) return 1 ;; esac; fi
+  return 0
+}
+unsure_die() { die "$1 left as it is: it may be off or retired. ${DAMAGED#WARN }"; }
 gone() { case " $GONE " in *" $1 "*) return 0 ;; *) return 1 ;; esac; } # desk -> 0 when 1.0 retired it (issue #505)
 gone_msg() { FLEET_STATE="$STATE" python3 "$RETIRED_PY" describe "$1"; }
 still_here() { local d; for d in "$@"; do gone "$d" || printf '%s ' "$d"; done; } # desks -> those that are not gone
 new_set() { [ -z "$(still_here WATCH LEARN LISTEN BROWSE)" ]; } # 0 when this fleet has the 1.x desks only
 inbox_takes_over() { # roles.toml desks -> 0 when the line leaves INBOX out and it runs anyway (inbox_runs has the rule)
-  [ -n "$1" ] && new_set || return 1
+  [ -n "$1" ] && [ -z "$DAMAGED" ] && new_set || return 1
   case " $1 " in *" INBOX "*) return 1 ;; esac
   FLEET_STATE="$STATE" python3 "$RETIRED_PY" inbox $1
 }
@@ -215,6 +229,7 @@ case ${1:-} in off|on|off-list) exec env FLEET_STATE="$STATE" python3 "$DESKS_OF
 if [ "${1:-}" = restart ]; then  # issue #161; an off desk (#268) comes back only with fleet desks on
   for a in "${@:2}"; do
     ad=$(printf '%s' "$a" | tr a-z A-Z); ! gone "$ad" || die "$(gone_msg "$ad")"
+    case $ad in AUTH|WATCH|LEARN|BROWSE|LISTEN|OUTBOX|INBOX) ! unsure "$ad" || unsure_die "$ad" ;; esac
   done
   for a in "${@:2}"; do
     case $a in -*) ;; *) ad=$(printf '%s' "$a" | tr a-z A-Z); ! desk_off "$ad" || die "$ad is off (fleet desks off): fleet desks on $ad brings it back"; break ;; esac
@@ -222,6 +237,7 @@ if [ "${1:-}" = restart ]; then  # issue #161; an off desk (#268) comes back onl
   shift; exec bash "$BINDIR/fleet-desks-restart" "$@"
 fi
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/LISTEN automation state
+  [ -z "$DAMAGED" ] || echo "$DAMAGED"
   fdesks=$(file_desks)
   file_gone_msg "$fdesks"
   ! inbox_takes_over "$fdesks" || fdesks="$fdesks INBOX"
@@ -231,6 +247,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
     ipr=; case $d in AUTH|WATCH|LEARN|BROWSE|OUTBOX|INBOX) ipr=$(python3 "$ROLES_PY" get idle_park "$(printf %s "$d" | tr A-Z a-z)" --source 2>/dev/null || true) ;; esac
     ipv=${ipr%%$'\t'*}; ips=; case $ipr in *$'\t'*) ips=${ipr#*$'\t'} ;; esac
     if live "$d"; then st="live (pane $p)"
+    elif unsure "$d"; then st="not live, and it isn't known whether it is off"
     elif desk_off "$d"; then st=$(FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" describe "$d")  # issue #268
     elif parked_by_design "$d" "$ipv"; then st="parked ($(park_label "$d" "$ipv" "$ips")): a message reopens it"  # issue #143/#147
     elif [ -n "$p" ]; then st="down"
@@ -272,6 +289,7 @@ command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 # issue #279: --reopen never brings back a desk fleet desks off turned off (as fleet reopen refuses it); desks on
 # clears the record before it reopens, so it is not refused here
 [ -z "$reopen" ] || ! gone "$reopen" || die "$(gone_msg "$reopen")"
+[ -z "$reopen" ] || ! unsure "$reopen" || unsure_die "$reopen"
 [ -z "$reopen" ] || ! desk_off "$reopen" || die "$reopen is off (fleet desks off): fleet desks on $reopen brings it back"
 [ -z "$rprompt" ] || { [ "$resume" = 1 ] && [ -n "$reopen" ]; } || die "--resume-prompt needs --resume and --reopen D (it goes to D's resume only)"
 [ -z "$rprompt" ] || [ -s "$rprompt" ] || die "--resume-prompt $rprompt: no such file, or empty"
@@ -286,17 +304,22 @@ if [ -n "$only" ]; then
   [ -n "$only_set" ] || die "--only: no desk named"
   # gone desks stay in only_set (an empty one means every desk); wanted() refuses them
   for d in $only_set; do ! gone "$d" || gone_msg "$d"; done
-  [ -n "$(still_here $only_set)" ] || die "--only: nothing to start"
+  for d in $(still_here $only_set); do ! unsure "$d" || echo "$d left down: it may be retired"; done
+  left=; for d in $(still_here $only_set); do unsure "$d" || left=1; done
+  [ -n "$left" ] || die "--only: nothing to start${DAMAGED:+. ${DAMAGED#WARN }}"
 fi
+[ -z "$DAMAGED" ] || echo "$DAMAGED" >&2
 only_src=--only
 wanted() { # desk -> 0 when this run may launch it (every desk, OUTBOX too since issue #230, unless --only or roles.toml desks
   # narrows it; INBOX, issue #345, is opt-in: only a set that names it, or with no set an INBOX row in the roster, so a
   # box that once ran `--only INBOX` gets it back from a plain desks up or fleet restore; with the 1.x desks it is a default desk)
-  ! gone "$1" || return 1
+  ! gone "$1" && ! unsure "$1" || return 1
   if [ -z "$only_set" ]; then [ "$1" != INBOX ] || new_set || [ "$(roster_get INBOX role)" = inbox ]; else case $only_set in *" $1 "*) return 0 ;; *) return 1 ;; esac; fi
 }
 left_down() { # desk -> the line for a desk this run may not launch
   ! gone "$1" || return 0  # a run says nothing about it, unless --only or roles.toml names it
+  ! unsure "$1" || [ -n "$only" ] || return 0  # the WARN says it
+  ! unsure "$1" || case $only_set in *" $1 "*) return 0 ;; esac
   local how=
   if [ "$1" = INBOX ] && new_set && [ "$only_src" != --only ]; then how=" (add INBOX to that line to start it)"; fi
   echo "$1 not in $only_src: left down$how"
@@ -359,9 +382,11 @@ src_word() { case $1 in cost-mode) printf 'cost mode' ;; kit) printf 'kit defaul
 idle_parked() { # desk -> 0 when it was idle-parked on purpose (issue #143/#147, parked_by_design: the roster idleParked
   # stamp, or for a row without one, idle_park set now); never the desk --reopen names (fleet reopen is bringing it back)
   [ "$1" != "$reopen" ] || return 1
+  [ -z "$DAMAGED" ] || return 1  # no message reopens a parked desk now, so wanted() decides
   ! desk_off "$1" || return 0  # issue #268: off until fleet desks on
   parked_by_design "$1" "$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)"
 }
+shown() { ! unsure "$1" || live "$1"; } # desk -> 0 unless this run leaves it alone because of the damaged file
 up_ok() { wanted "$1" && ! idle_parked "$1"; } # desk -> 0 when this run may bring it up
 parked_msg() {
   ! gone "$1" || return 0
@@ -487,6 +512,7 @@ watch_column() { # WATCH reopened beside a WATCH status pane that outlived it: m
 pair() { # window left right [above-left]: one split window, left desk | right desk (a live above-left desk keeps the column)
   local w=$1 l=$2 r=$3 changed=0 lup=0 d
   [ -n "$(still_here "$l" "$r")" ] || return 0
+  shown "$l" || shown "$r" || { left_down "$l"; left_down "$r"; return 0; }
   [ "$dry" = 0 ] || echo "window $w: $l (left) | $r (right)"
   if live "$l"; then echo "$l already live (pane $(roster_get "$l" pane))"; lup=1
   elif idle_parked "$l"; then parked_msg "$l"
@@ -559,6 +585,7 @@ inbox_desk() { # issue #345: INBOX (opt-in) joins deskB under LEARN; beside WATC
 
 above() { # window top bottom: the top desk split above the bottom one (AUTH above ROUTE, 40% of the column)
   local w=$1 t=$2 b=$3
+  shown "$t" || { left_down "$t"; return 0; }
   [ "$dry" = 0 ] || echo "window $w: $t (above $b)"
   if live "$t"; then echo "$t already live (pane $(roster_get "$t" pane))"; return 0; fi
   if idle_parked "$t"; then parked_msg "$t"; return 0; fi
@@ -686,7 +713,7 @@ move_to_deskc() { # desk: a live desk still in deskA or deskB moves into deskC, 
 deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then BROWSE under LISTEN, then OUTBOX right
   local home changed=0
   if [ "$dry" = 1 ]; then
-    if new_set; then [ "${adaptive:-0}" = 1 ] || echo "window deskC: OUTBOX"
+    if new_set || ! shown LISTEN; then [ "${adaptive:-0}" = 1 ] || ! shown OUTBOX || echo "window deskC: OUTBOX"
     else echo "window deskC: LISTEN over BROWSE (left) | OUTBOX (right)"; fi
   fi
   if live LISTEN; then echo "LISTEN already live (pane $(roster_get LISTEN pane))"
@@ -719,7 +746,7 @@ deskc() { # window deskC: LISTEN, then the moves from a fleet before deskC, then
   elif ! wanted OUTBOX; then left_down OUTBOX
   else
     home=$(deskc_home)
-    if [ -n "$home" ] || { [ "$dry" = 1 ] && ! new_set; }; then launch_desk OUTBOX --split-right-of "${home:-LISTEN}"  # tidy_deskc makes it full height
+    if [ -n "$home" ] || { [ "$dry" = 1 ] && ! new_set && shown LISTEN; }; then launch_desk OUTBOX --split-right-of "${home:-LISTEN}"  # tidy_deskc makes it full height
     else launch_desk OUTBOX
     fi
     changed=1
@@ -937,7 +964,7 @@ fi
 if [ "$adaptive" = 1 ] && [ "$dry" = 0 ] && [ "$layout_rollback_pending" = 0 ]; then
   desk_layout enable
 fi
-pn() { if idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
+pn() { if unsure "$1" && ! live "$1"; then printf 'left down'; elif idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
 ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" | OUTBOX=$(pn OUTBOX)"; fi  # shown once it runs (a desks line may leave it out)
 ib=; if live INBOX || idle_parked INBOX; then ib=" / INBOX=$(pn INBOX)"; fi  # issue #345: opt-in, shown once it runs
 if [ "$dry" = 0 ]; then

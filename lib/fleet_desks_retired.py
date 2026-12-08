@@ -7,14 +7,21 @@ down (desks up, restore, reopen, tick wakes, message delivery) leaves a retired 
 
 Messages to a retired desk, and answers to calls it asked, go to its successor.
 
-With a desks-off.json that is there but can't be read, nobody knows which desks are retired. Then a message to one of
-the four names is refused (its sender keeps it, and a stored answer stays owed), none of them is started, and no
-command writes the file, so the marks in it aren't lost (Unreadable).
+With a desks-off.json that is there but can't be read, nobody knows which desks are off or retired (Unreadable). Until
+it is repaired:
+  - No command writes the file, so the marks in it aren't lost.
+  - `fleet desks up`, restore and a lane launch start only ROUTE and DECIDE, with one WARN. `fleet desks up --only AUTH`
+    (or OUTBOX, INBOX) is the human's own word and starts that desk. Nothing starts one of the four old desks.
+  - A message to one of the four names is refused. The sender keeps it, a stored answer stays owed, and lib/fleet_owed.py
+    keeps what has no other place to wait.
+  - A message to a desk that is down and may be off waits in its inbox. It isn't reopened.
 
 On a 1.x kit a desk is also gone when the roster has no row for it (a fleet that never ran it). One with a row and no
 record is still in use: the update has not retired it yet, or took that back. Python 3.9+.
 
   python3 lib/fleet_desks_retired.py gone            the names of the desks that are gone, on one line
+  python3 lib/fleet_desks_retired.py start           the same, and with a damaged file a second line, the WARN. The first
+                                                     line then has only the desks that are gone without a record
   python3 lib/fleet_desks_retired.py describe DESK   who does its work now
   python3 lib/fleet_desks_retired.py inbox [DESK...]  exit 0 when INBOX runs, given the names in the roles.toml desks line
 """
@@ -27,6 +34,9 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 RETIRED = ("WATCH", "LEARN", "LISTEN", "BROWSE")
+MAYBE_OFF = RETIRED + ("AUTH", "OUTBOX", "INBOX")  # not started by itself while the file can't be read
+EXAMPLE = ('{"INBOX": {"since": "2026-01-01T00:00:00Z", "by": "human", "why": null}, "WATCH": {"since": '
+           '"2026-01-01T00:00:00Z", "by": "fleet update", "why": null, "retired": true, "prior": null}}')
 
 
 class Unreadable(OSError, ValueError):
@@ -57,6 +67,22 @@ def check():
     if why:
         raise Unreadable("%s can't be read (%s), so it isn't known which desks are off or retired. Repair the file, "
                          "don't delete it: deleting it brings retired desks back" % (path, why))
+
+
+def damage():
+    """Why desks-off.json can't be read, or None. For a caller that goes on without it."""
+    try:
+        check()
+    except Unreadable as e:
+        return str(e)
+    return None
+
+
+def warning(why):
+    """The one WARN line for WHY (damage())."""
+    return ("WARN %s. Until then only ROUTE and DECIDE start by themselves; fleet desks up --only AUTH (or OUTBOX, INBOX) "
+            "starts that one. Valid content is one JSON object with a key per desk that is off or retired, like %s"
+            % (why, EXAMPLE))
 
 
 def entry(desk, off=None):
@@ -165,12 +191,18 @@ def main(argv):
             print("FAIL %s" % e, file=sys.stderr)
             return 1
         return 0
+    if argv == ["start"]:
+        why = damage()
+        print(" ".join(d for d in RETIRED if gone(d, off={} if why else None)))
+        if why:
+            print(warning(why))
+        return 0
     if len(argv) == 2 and argv[0] == "describe" and argv[1] in RETIRED:
         print(describe(argv[1]))
         return 0
     if argv[:1] == ["inbox"]:
         return 0 if inbox_runs(argv[1:]) else 1
-    print("usage: fleet_desks_retired.py gone | describe DESK | inbox [DESK...]", file=sys.stderr)
+    print("usage: fleet_desks_retired.py gone | start | describe DESK | inbox [DESK...]", file=sys.stderr)
     return 2
 
 

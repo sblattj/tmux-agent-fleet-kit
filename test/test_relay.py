@@ -217,6 +217,60 @@ class TestReceiptRecovery(RelayBase):
         receipt, = self.acks(self.a, "ROUTE")
         self.assertIn("[sent to WATCH: ", receipt)
 
+    def test_a_refused_push_from_an_old_desk_does_not_stop_the_relay(self):
+        path = os.path.join(self.a.state, "desks-off.json")
+        with open(path, "w") as f:
+            f.write("{")
+        self.send(self.a, "WATCH", "DECIDE@bravo", "too big")
+        self.send(self.a, "alice", "DECIDE@bravo", "after it")
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx", "DECIDE"]}})
+        self.send(self.b, "bob", "DECIDE@alpha", "inbound")
+        self.pump(self.b)
+        real, first = FakeClient.send, []
+
+        def send(client, body):
+            first.append(body["id"])
+            if body["id"] == first[0]:
+                raise relay.RelayHTTPError(413, "too big")
+            return real(client, body)
+
+        with patch.object(FakeClient, "send", send):
+            self.pump(self.a)
+            self.pump(self.a)
+        self.pump(self.b)
+        with patch.object(time, "time", return_value=time.time() + 3600):  # past the gap the refused message left
+            self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "DECIDE"), ["after it"])
+        self.assertEqual(len([t for t in self.texts(self.a, "DECIDE") if "inbound" in t]), 1, "receiving goes on")
+        self.assertEqual(self.acks(self.a, "WATCH") + self.acks(self.a, "ROUTE"), [], "held while nobody knows")
+        with open(path, "w") as f:
+            json.dump({"WATCH": {"retired": True}}, f)
+        self.pump(self.a)
+        self.pump(self.a)
+        refusal, = self.acks(self.a, "ROUTE")
+        self.assertIn(" refused ", refusal)
+        self.assertEqual(self.acks(self.a, "WATCH"), [])
+
+    def test_a_message_to_an_old_desk_does_not_expire_while_the_file_is_damaged(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["DECIDE", "WATCH"]}})
+        path = os.path.join(self.b.state, "desks-off.json")
+        with open(path, "w") as f:
+            f.write("{")
+        self.send(self.a, "alice", "WATCH@bravo", "for watch")
+        self.send(self.a, "alice", "DECIDE@bravo", "for decide")
+        self.pump(self.a)
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "DECIDE"), ["for decide"])
+        clock = time.time() + 48 * 3600
+        with patch.object(time, "time", return_value=clock):
+            self.pump(self.b)
+        with open(path, "w") as f:
+            json.dump({"WATCH": {"retired": True}}, f)
+        with patch.object(time, "time", return_value=clock + 3600):
+            self.pump(self.b)
+            self.pump(self.b)
+        self.assertEqual(len([t for t in self.texts(self.b, "ROUTE") if "for watch" in t]), 1)
+
     def test_bad_held_record_does_not_block_subsequent_messages(self):
         with self.at(self.b):
             path = relay.relay_dir("retry", "alpha", "a" * 32 + ".json")

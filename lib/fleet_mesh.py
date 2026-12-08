@@ -2034,6 +2034,40 @@ def move_pending(to):
     return os.path.isfile(os.path.join(state_dir(), "moves", _check_name(to), "transaction.json"))
 
 
+MAYBE_OFF = "may be off (desks-off.json can't be read)"  # in hold_reason's text
+
+
+def _maybe_off(to, entry):
+    """Part of issue #505: desk TO is down, and desks-off.json can't be read. A message must not bring back a desk the
+    human turned off. ROUTE and DECIDE, a desk with a live pane and every other lane are reached as usual."""
+    if not isinstance(entry, dict):
+        return False
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_desks_retired
+    return (str(to).upper() in fleet_desks_retired.MAYBE_OFF and bool(fleet_desks_retired.damage())
+            and (entry.get("status") in ("parked", "done") or stopped(entry, to)))
+
+
+def _wake_after_repair(to, held, record_only):
+    if held and MAYBE_OFF in held and not record_only:
+        import fleet_owed  # _maybe_off put this directory on the path
+        try:
+            fleet_owed.wake_later(to)
+        except OSError as e:  # the message itself is in the inbox
+            log("no wake recorded for %s (%s)" % (to, e))
+
+
+def _deliver_or_owe(frm, to, text, **how):
+    """deliver(), for a line whose call is already changed: one that a damaged desks-off.json refuses goes out later."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_owed
+    return fleet_owed.send(deliver, frm, to, text, **how)
+
+
 def hold_reason(to, entry):
     """Why a message to <to> is held in its inbox with no reopen and no wake, or None. Issue #268: a desk turned off
     with `fleet desks off` stays off until `fleet desks on`. Issue #269: a lane `fleet night on` parked (roster
@@ -2042,6 +2076,8 @@ def hold_reason(to, entry):
         return "%s has a CLI move in progress; queued in the lane inbox" % to
     if str(to).upper() in _read_state_json("desks-off.json"):
         return "%s is off (fleet desks off): queued, no reopen; fleet desks on %s brings it back" % (to, to)
+    if _maybe_off(to, entry):
+        return "%s %s: queued, no reopen until the file is repaired" % (to, MAYBE_OFF)
     if isinstance(entry, dict) and entry.get("nightParked") is True and entry.get("status") == "parked" \
             and _read_state_json("night.json").get("on") is True:
         return "%s is parked for night mode: held for the night, no reopen; fleet night off brings it back" % to
@@ -2154,6 +2190,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             return "delivered %s -> %s (inbox already read or native wake confirmed)" % (frm, to)
         if not entry or (held and "CLI move in progress" not in held):
             steps["wakeStopped"] = True
+            _wake_after_repair(to, held, record_only)
             return "queued (inbox written; %s): %s -> %s" % (held or "no live lane", frm, to)
     if frm != to and not move_pending(to):
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
@@ -2163,6 +2200,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         is_stopped = stopped(entry, to)
         held = hold_reason(to, entry)
     if held:
+        _wake_after_repair(to, held, record_only)
         log("deliver %s -> %s held: %s" % (frm, to, held))
         return "delivered %s -> %s (inbox written; %s)" % (frm, to, held)
     if no_type(entry) and frm != to:  # issue #119: ROUTE hears when this ask sits unread past the limit
@@ -4454,7 +4492,7 @@ def ask_refresh(row, why, frm=None):
     results = []
     for asker in current_askers(row or {}):
         try:
-            results.append(deliver(sender, asker, text))
+            results.append(_deliver_or_owe(sender, asker, text))
         except (OSError, ValueError, RuntimeError) as exc:
             log("decision %s: refresh delivery to %s: %s" % (did, asker, type(exc).__name__))
     return "; ".join(results) or "no asker reached"
@@ -4526,7 +4564,7 @@ def t_decision_refresh(args):
         row["id"], by, (": " + note) if note else "", ("; subject " + subject_text(row.get("subject")))
         if row.get("subject") else "", age_suffix(row))
     recipients = _uniq_keep([desk_name()] + current_askers(row))
-    delivery = [deliver(by, to, text, record_only=True) for to in recipients if to != by]  # issue #244
+    delivery = [_deliver_or_owe(by, to, text, record_only=True) for to in recipients if to != by]  # issue #244
     res = "; ".join(delivery) or "no one to tell"
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
 
