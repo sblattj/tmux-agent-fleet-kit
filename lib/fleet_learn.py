@@ -95,6 +95,8 @@ Python 3.8+ stdlib only. Writes only under $FLEET_STATE/learn/ (export --to DIR 
                                                    --tag/--lid/--cid repeat: AND across kinds, OR within one;
                                                    --include-not-due adds the focused cards not due yet (a row's
                                                    lesson must still be seen first)
+  fleet learn practice next | history | act TOKEN ACTION [--answer TEXT] [--rating R] [--grade G]
+                                                   one scheduled lesson or quiz, its history, or an action (JSON)
   fleet learn quiz [--topic T] [--tag T ...] [--lid L ...] [--cid C ...] [--include-not-due] [--max N]
                                                    terminal quiz over due cards (reads answers on stdin; q quits)
   fleet learn review <cid> [--answer TEXT] [--rating again|hard|good|easy] [--grade pass|fail] [--human-words W]
@@ -2708,24 +2710,9 @@ def _choice_pick(c, answer):
     return a
 
 
-def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None,
-           human_words=None):
-    """Grade one answer, append reviews.jsonl, reschedule the card, refresh proof.json. Returns the review row.
-    The human's shell, or LEARN with the human's typed words (human_words, attested against LEARN's turn log; one
-    turn backs one review of a card; the answer defaults to those words), issue #275."""
-    now = _now(now)
-    c = card(cid)
-    used = {rv.get("turnAt") for rv in mesh._parse_lines(_p("reviews.jsonl"))
-            if rv.get("cid") == cid and rv.get("turnAt")}
-    turn = attest("review a card", human_words, now, skip=lambda t: t["at"] in used)
-    learn = turn is not None
-    if learn and not (answer or "").strip():
-        answer = " ".join(human_words.split())
-    if c.get("retired"):
-        raise Refused("%s is retired" % cid)
-    r = item(c["lid"])
-    if r.get("status") != "confirmed":
-        raise Refused("%s belongs to %s, which is %s" % (cid, r["lid"], r.get("status")))
+def _grade_review(c, r, answer, rating, now, grade=None, gradedBy=None, latencyMs=None, learn=False):
+    """Build the shared review record without scheduling or writing it."""
+    cid = c["cid"]
     fmt, quote = c.get("format"), (c.get("grounding") or {}).get("quote")
     checked = False
     if fmt in SELF_RATED:
@@ -2753,6 +2740,28 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
     row = {"cid": cid, "lid": c["lid"], "at": _iso(now), "format": fmt, "answer": answer or "", "grade": g,
            "rating": rating, "gradedBy": by, "latencyMs": latencyMs, "quoteChecked": checked, "origin": c.get("origin"),
            "skey": c.get("skey") or skey(r), "ckey": ckey(c, r)}
+    return row
+
+
+def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail=None, latencyMs=None,
+           human_words=None):
+    """Grade one answer, append reviews.jsonl, reschedule the card, refresh proof.json. Returns the review row.
+    The human's shell, or LEARN with the human's typed words (human_words, attested against LEARN's turn log; one
+    turn backs one review of a card; the answer defaults to those words), issue #275."""
+    now = _now(now)
+    c = card(cid)
+    used = {rv.get("turnAt") for rv in mesh._parse_lines(_p("reviews.jsonl"))
+            if rv.get("cid") == cid and rv.get("turnAt")}
+    turn = attest("review a card", human_words, now, skip=lambda t: t["at"] in used)
+    learn = turn is not None
+    if learn and not (answer or "").strip():
+        answer = " ".join(human_words.split())
+    if c.get("retired"):
+        raise Refused("%s is retired" % cid)
+    r = item(c["lid"])
+    if r.get("status") != "confirmed":
+        raise Refused("%s belongs to %s, which is %s" % (cid, r["lid"], r.get("status")))
+    row = _grade_review(c, r, answer, rating, now, grade, gradedBy, latencyMs, learn)
     if detail is not None:
         row["detail"] = detail
     if learn:
@@ -2763,7 +2772,7 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
         cs = _cards()
         for x in cs:
             if x.get("cid") == cid:
-                x["sched"] = sched_fn(x.get("sched") or {}, rating, now)
+                x["sched"] = sched_fn(x.get("sched") or {}, row["rating"], now)
         _save_cards(cs)
     write_proof()
     return row
@@ -3596,6 +3605,15 @@ def _parser():
     rb.add_argument("--json", action="store_true")
     so = sp.add_parser("sources")
     so.add_argument("--resolve", action="store_true")
+    practice = sp.add_parser("practice").add_subparsers(dest="practice")
+    practice.add_parser("next", help="show the next due practice card")
+    practice.add_parser("history", help="show lesson events and quiz results")
+    pa = practice.add_parser("act", help="record an action for the displayed card")
+    pa.add_argument("token")
+    pa.add_argument("action", choices=("seen", "answer", "skip", "bad", "bad-similar"))
+    pa.add_argument("--answer")
+    pa.add_argument("--rating", choices=RATINGS)
+    pa.add_argument("--grade", choices=("pass", "fail"))
     return p
 
 
@@ -3622,7 +3640,18 @@ def main(argv=None):
     if args.cmd in ("lesson", "lessons", "session", "digest", "brief", "entity"):
         import fleet_learn_lesson as les
     try:
-        if args.cmd == "add":
+        if args.cmd == "practice":
+            import fleet_learn_practice as practice
+            if args.practice == "next":
+                result = practice.next_card()
+            elif args.practice == "history":
+                result = practice.history()
+            elif args.practice == "act":
+                result = practice.act(args.token, args.action, answer=args.answer, rating=args.rating, grade=args.grade)
+            else:
+                raise Refused("practice needs next, history or act")
+            print(json.dumps(result, sort_keys=True))
+        elif args.cmd == "add":
             args.quote = read_quote(args.quote, args.quote_file)
             if args.status not in LIVE:
                 raise Refused("status must be confirmed or heard, got %r" % args.status)
