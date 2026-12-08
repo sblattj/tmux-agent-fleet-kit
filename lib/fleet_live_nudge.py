@@ -29,13 +29,20 @@ Config: $FLEET_LIVE_GLOB, else "glob" in $FLEET_STATE/live-nudge.json, else ~/Re
 State: $FLEET_STATE/live-nudge/{seen.json, nudged.json, heartbeat, run.pid, run.lock}; log lines go to the mesh log.
 While LISTEN is stopped or parked (an account swap in progress) a new file stays pending and is announced once LISTEN
 is live again: the watcher never reopens a desk. Python 3.8+ stdlib only.
+
+Opt in to versioned INBOX intake with "inbox": true in live-nudge.json, or run
+`fleet watch live-nudge intake` as a separate poller. "inboxLocal": false
+(or intake --relay-only) delegates local source selection to the account router.
+Use ingest for one whosaid snapshot and follow for one canonical call stream.
 """
 import argparse
 import fcntl
 import glob
 import importlib.util
 import json
+import math
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -48,6 +55,7 @@ _spec.loader.exec_module(mesh)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_auto  # noqa: E402  (issue #142: the automation switch; LISTEN's since #208)
+from listen_sources.live_intake import Intake  # noqa: E402
 
 FROM = "live-nudge"
 DEFAULT_GLOB = "~/Recordings/.live/*.jsonl"
@@ -298,9 +306,40 @@ def run(once=False, poll=POLL):
                 sys.stdout.flush()
         except Exception as e:  # a bad file or a roster race must not end the watcher
             mesh.log("live-nudge: scan failed: %s" % e)
+        cfg = _cfg()
+        if cfg.get("inbox") is True:
+            scan_intake(cfg.get("inboxLocal") is False)
         if once:
             return 0
         time.sleep(poll)
+
+
+def inbox_enabled():
+    fleet = os.environ.get("FLEET_BIN") or os.path.join(HERE, "..", "bin", "fleet")
+    try:
+        result = subprocess.run([fleet, "inbox", "source-enabled", "live"], capture_output=True,
+                                text=True, timeout=5)
+    except subprocess.TimeoutExpired:
+        raise ValueError("INBOX live switch check timed out") from None
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1:
+        return False
+    # Before the INBOX switches ship, this exact response means the verb is absent.
+    if result.returncode == 2 and result.stderr.strip() == "fleet inbox: unknown verb source-enabled (poll|sources|path)":
+        return True
+    raise ValueError("INBOX live switch is unreadable (fleet inbox source-enabled live)")
+
+
+def scan_intake(relay_only):
+    try:
+        local_files = None if relay_only else fresh_files
+        errors = Intake(target_live, renudge_secs()).scan(local_files, inbox_enabled())
+    except (ValueError, OSError) as exc:
+        errors = [str(exc)]
+    for error in errors:
+        print("live-intake: %s" % error, file=sys.stderr, flush=True)
+    return bool(errors)
 
 
 def _pid():
@@ -386,7 +425,40 @@ def main(argv):
     sp.add_parser("status")
     sp.add_parser("ack")
     sp.add_parser("tee")
+    intake = sp.add_parser("intake", help="scan local whosaid and authenticated relay drops for INBOX")
+    intake.add_argument("--once", action="store_true")
+    intake.add_argument("--poll", type=float, default=POLL)
+    intake.add_argument("--relay-only", action="store_true")
+    ingest = sp.add_parser("ingest", help="import one whosaid snapshot, optionally forwarding to a peer fleet")
+    ingest.add_argument("whosaid_path", type=Path)
+    ingest.add_argument("--to", metavar="FLEET")
+    follow = sp.add_parser("follow", help="stream versioned transcript JSONL through the call end")
+    follow.add_argument("call_id")
+    follow.add_argument("--after", type=int, default=-1, metavar="SEQ")
+    follow.add_argument("--once", action="store_true")
+    follow.add_argument("--poll", type=float, default=1)
     a = ap.parse_args(argv)
+    try:
+        if a.cmd == "intake":
+            if not math.isfinite(a.poll) or a.poll <= 0:
+                raise ValueError("expected a positive --poll")
+            while True:
+                failed = scan_intake(a.relay_only)
+                if a.once:
+                    return int(failed)
+                time.sleep(a.poll)
+        if a.cmd == "ingest":
+            if not inbox_enabled():
+                print("live-intake: INBOX live source is paused", file=sys.stderr)
+                return 1
+            print(Intake(target_live, renudge_secs()).ingest(a.whosaid_path, a.to))
+            return 0
+        if a.cmd == "follow":
+            Intake(target_live, renudge_secs()).follow(a.call_id, a.after, a.once, a.poll, inbox_enabled)
+            return 0
+    except (ValueError, OSError) as exc:
+        print("live-intake: %s" % exc, file=sys.stderr)
+        return 1
     if a.cmd == "run":
         return run(a.once, a.poll)
     if a.cmd == "ensure":
