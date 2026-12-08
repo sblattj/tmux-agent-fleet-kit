@@ -17,6 +17,7 @@ from urllib.parse import quote
 
 import fleet_mesh as mesh
 import fleet_pr_loop as pr_loop
+import fleet_pr_lanes as pr_lanes
 import fleet_stale as stale
 import fleet_subject_host as subject_host
 import fleet_watch_repos as watch_repos
@@ -774,6 +775,16 @@ def resolve(db, key, options):
         return receipt_result(db.execute("SELECT * FROM actions WHERE id = ?", (row["id"],)).fetchone())
 
 
+@contextmanager
+def owner_only(key):
+    """Issue #496: while pr-lanes is on, only the lane that owns the PR reserves a write, and the PR can't move meanwhile."""
+    try:
+        with pr_lanes.writing(key):
+            yield
+    except pr_lanes.NotOwner as exc:
+        raise Refused(str(exc)) from exc
+
+
 def run(db, authority, key, options, host):
     intent, body_hash = request_intent(options)
     previous = latest_request(db, key, options.request_id)
@@ -847,7 +858,7 @@ def run(db, authority, key, options, host):
     event = "APPROVE" if action == "approve" else options.event
     # Reopen under the receipt lock. A connection from before preflight can still write after chmod.
     with write(db, busy_message=RECEIPTS_BUSY), connect_authority() as current_authority, \
-         write(current_authority, busy_message=AUTHORITY_BUSY):
+         write(current_authority, busy_message=AUTHORITY_BUSY), owner_only(key):
         if active(db, current_authority, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
         # SQLite can take the lock on a read-only file. Check that stops are writable.
