@@ -5,6 +5,7 @@ writer (fleet send, the mesh wake, fleet stop, a human) goes through the lane's 
     fleet_acp_host.py serve NAME            run the host for lane NAME (fleet launch --transport acp starts it detached)
     fleet_acp_host.py ctl NAME VERB [ARGS]  one request to a running host, its JSON answer on stdout
     fleet_acp_host.py alive NAME            exit 0 when NAME's host answers status, else 1
+    fleet_acp_host.py end NAME [--check] [--tree]   end NAME's host and agent, see end() (stop and park use it, #494)
     fleet_acp_host.py agent-argv CLI        the default ACP agent command for a CLI, one argv item per line
 
 Files, all under $FLEET_STATE/acp/:
@@ -17,7 +18,7 @@ Files, all under $FLEET_STATE/acp/:
   NAME.sock          the control socket (a symlink to a short /tmp path when the real path is too long for AF_UNIX)
   NAME.frames.jsonl  every JSON-RPC frame both ways: {"t", "dir": ">"|"<"|"<raw", "msg"}
   NAME.perm.jsonl    every session/request_permission and the answer the host gave
-  NAME.status.json   hostPid, agentPid, sessionId, state, turn, queue, lastStop, startedAt, configErrors
+  NAME.status.json   hostPid, agentPid (hostStart, agentStart: when each started, see proc_table), sessionId, state, turn, queue, lastStop, startedAt, configErrors
   NAME.host.log      the host's own lines; NAME.stderr the agent's stderr
   <sid>.writer       the one-writer lock (design 2.4, #298): flock held by the host for as long as it owns the session,
                      or by a `fleet acp handoff` TUI; JSON {pid, kind: host|tui, name, sessionId, since}
@@ -41,11 +42,13 @@ allow_always; probe rejects; outbox rejects `outbox approve|send`; config perm.d
 row each. On an agy lane (perm.watchUnasked) a guarded tool call that runs with no request is an `unasked` row too. Every other agent-to-client request is refused (-32601): the host
 declares no fs or terminal capability.
 """
+import calendar
 import fcntl
 import hashlib
 import json
 import os
 import queue
+import select
 import shlex
 import signal
 import socket
@@ -195,6 +198,190 @@ def alive(name, timeout=3.0):
         return False
 
 
+# ---------------------------------------------------------------- ending a lane's processes (issue #494)
+
+HOST_GRACE = 7.0  # what Host.shutdown may take beyond FLEET_ACP_STOP_WAIT: cancel 1, stdin 1, TERM 3, KILL 1, reap 1
+
+
+def proc_table():
+    """{pid: (ppid, pgid, start)} of every process that is not a zombie. A pid plus its start names one process, also
+    after the pid is reused. start is in clock ticks since boot on Linux (a clock step moves what ps prints there),
+    else ps's start time as an epoch. Raises when ps fails: no table, no verdict."""
+    out = subprocess.run(["ps", "-axo", "pid=,ppid=,pgid=,stat=,lstart="], stdout=subprocess.PIPE, text=True, timeout=10,
+                         check=True, env=dict(os.environ, LC_ALL="C", TZ="UTC")).stdout
+    linux, t = os.path.exists("/proc/self/stat"), {}
+    for f in (line.split() for line in out.splitlines()):
+        if len(f) < 9 or f[3].startswith("Z"):
+            continue
+        try:
+            if linux:
+                with open("/proc/%s/stat" % f[0]) as fh:
+                    start = int(fh.read().rsplit(")", 1)[1].split()[19])
+            else:
+                start = calendar.timegm(time.strptime(" ".join(f[4:9]), "%a %b %d %H:%M:%S %Y"))
+        except OSError:
+            continue  # it ended since ps ran
+        t[int(f[0])] = (int(f[1]), int(f[2]), start)
+    return t
+
+
+def proc_start(pid):
+    try:
+        return proc_table()[pid][2]
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def roster_row(name):
+    return read_json(os.path.join(os.path.dirname(acp_dir()), "roster.json")).get(name) or {}
+
+
+def whose(t, pid, start, latest):
+    """Is this saved pid still the process that was saved? True, False (gone, or another process now) or None (can't
+    tell). A record without a start (a host from before #494) only rules out a process that started after `latest`."""
+    if type(pid) is not int or pid <= 1 or pid not in t:
+        return False
+    if start is not None:
+        return t[pid][2] == start
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False  # gone, or another user's
+    from fleet_lane_view import process_matches
+    return False if process_matches(pid, latest) is False else None
+
+
+def find_procs(name):
+    """(table, status, host pid, agent pid, doubt). A pid is returned only when it is confirmed as this lane's: the host
+    by its answer on the socket, the session's writer lock or its start; the agent as the host's child or by its start.
+    doubt names a running process that could be the lane's but is not confirmed."""
+    row, host, agent, st = roster_row(name), None, None, {}
+    try:
+        st = request(name, {"verb": "status"}, 3.0)
+        host = st.get("hostPid") if st.get("ok") else None
+    except (OSError, ValueError):
+        pass
+    if not host:
+        st = read_json(paths(name)["status"])
+    t = proc_table()
+    if host not in t:
+        host = None
+        for sid in (st.get("sessionId"), read_json(paths(name)["config"]).get("sessionId")):
+            w = writer_info(sid) if sid else {}
+            if w.get("held") and w.get("kind") == "host" and w.get("name") == name and w.get("pid") in t:
+                host = w["pid"]
+                break
+    began = st.get("startedAt")
+    if not host:
+        saved = st.get("hostPid") or row.get("pid")
+        mine = st.get("state") != "stopped" and whose(t, saved, st.get("hostStart"), began or row.get("at"))
+        if mine is None:
+            return t, st, None, None, "host pid %s" % saved
+        host = saved if mine else None
+    saved = st.get("agentPid")
+    if host:
+        if st.get("hostPid") != host or not saved:
+            saved = next((p for p, (pp, pg, _) in t.items() if pp == host and pg == p), None)
+        # a leader that is gone or a zombie leaves its group to the host, which still runs
+        if saved and (saved not in t or t[saved][0] == host):
+            agent = saved
+    else:
+        mine = whose(t, saved, st.get("agentStart"), began + 60 if type(began) in (int, float) else row.get("at"))
+        if mine is None and st.get("state") != "stopped":
+            return t, st, None, None, "agent pid %s" % saved
+        agent = saved if mine else None
+    return t, st, host, agent, None
+
+
+def end(name, check=False, tree=False):
+    """End NAME's host, its agent and the agent's process group -> (code, text). 0: none of them runs any more (text:
+    the pids that had to be ended from here), 3: none was running, 1: text says what still runs or can't be confirmed.
+    The host gets the stop verb (TERM when it does not answer) and the time its own shutdown needs; only then is the
+    group ended from here, and after it the host. Every signal goes to a process that is confirmed right before it.
+    check: only say which of the three it is (0: something to end). tree: also end what is left of the host's
+    descendants and its wrapper script."""
+    t, st, host, agent, doubt = find_procs(name)
+    if doubt:
+        return 1, "can't confirm that %s still belongs to %s, so nothing was ended; look at it with ps, then retry" % (doubt, name)
+    if not host and not agent:
+        return 3, ""
+    if check:
+        return 0, ""
+    hstart = t[host][2] if host else None
+    astart = t[agent][2] if agent in t else None
+    snap, forced = {}, []
+    if tree and host:
+        wrapper = t[host][0]
+        todo = [wrapper if wrapper in t and wrapper == roster_row(name).get("wrapperPid") else host]
+        while todo:
+            p = todo.pop()
+            snap[p] = t[p][2]
+            todo += [c for c in t if t[c][0] == p and c not in snap]
+
+    def hosts(t):
+        return [host] if host in t and t[host][2] == hstart else []
+
+    def group(t):  # by group id, so a child started during the stop counts too
+        if not agent or (agent in t and t[agent][2] != astart):
+            return []
+        return [p for p in t if t[p][1] == agent]
+
+    def rest(t):
+        return [p for p in snap if p in t and t[p][2] == snap[p]]
+
+    def wait_gone(which, secs):
+        until = time.time() + secs
+        while which(proc_table()):
+            if time.time() > until:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def force(which, steps):
+        for sig, secs in steps:
+            for p in which(proc_table()):
+                try:
+                    os.kill(p, sig)
+                except OSError:
+                    continue
+                if p not in forced:
+                    forced.append(p)
+            if wait_gone(which, secs):
+                return
+
+    own = float(os.environ.get("FLEET_STOP_WAIT") or 5)
+    if host:
+        try:
+            took = request(name, {"verb": "stop"}, 5.0).get("ok")
+        except (OSError, ValueError):
+            took = False
+        if not took and hosts(proc_table()):
+            try:
+                os.kill(host, signal.SIGTERM)  # a host that is only busy shuts down on this as on the verb
+            except OSError:
+                pass
+        agent_wait = max(float(st.get("stopWait") or 0), float(os.environ.get("FLEET_ACP_STOP_WAIT") or 5))
+        wait_gone(hosts, agent_wait + HOST_GRACE + own)
+    force(group, ((signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)))  # before the host: while it runs the group id is its agent's
+    force(hosts, ((signal.SIGKILL, 2.0),))
+    if not wait_gone(rest, own if snap else 0):
+        force(rest, ((signal.SIGTERM, 2.0), (signal.SIGKILL, 2.0)))
+    t = proc_table()
+    left = sorted(set(hosts(t) + group(t) + rest(t)))
+    if left:
+        return 1, "%s still runs: pid %s" % (name, " ".join(map(str, left)))
+    return 0, " ".join(map(str, forced))
+
+
 def parse_words(line):
     """'prompt --now some text' -> {"verb": "prompt", "now": True, "text": "some text"}."""
     line = line.strip()
@@ -223,6 +410,9 @@ class Host:
         self.subs = []
         self.queue = []  # (text, from) pairs waiting for the turn to end; one prompter, so turns never interleave
         self.qcond = threading.Condition(self.lock)
+        # issue #494: held while a frame goes to the agent's stdin, which blocks for as long as the agent doesn't read.
+        # Never take self.lock under it: status and stop need that one
+        self.wlock = threading.Lock()
         self.turn = None  # {"id", "text", "since"} while a session/prompt is out
         self.wf = None  # kiro goal workflow (#294): {"id", "done": Event, "status"} from invoke to run_complete
         self.sid = None
@@ -240,6 +430,9 @@ class Host:
         self.unasked = set()
         self.stopping = False
         self.agent = None
+        self.agent_start = None
+        self.host_start = proc_start(os.getpid())
+        self.stop_wait = float(os.environ.get("FLEET_ACP_STOP_WAIT", "5"))
         self.writer_fd = None
         self.started = now()
         self.framef = open(self.p["frames"], "a")
@@ -274,7 +467,8 @@ class Host:
     def status(self):
         with self.lock:
             return {"ok": True, "name": self.name, "hostPid": os.getpid(),
-                    "agentPid": self.agent.pid if self.agent else None, "sessionId": self.sid, "state": self.state,
+                    "agentPid": self.agent.pid if self.agent else None, "hostStart": self.host_start,
+                    "agentStart": self.agent_start, "stopWait": self.stop_wait, "sessionId": self.sid, "state": self.state,
                     "turn": "busy" if self.turn else "idle", "turnSince": (self.turn or {}).get("since"),
                     "turnFrom": (self.turn or {}).get("from"),
                     "queue": len(self.queue), "prompts": self.prompts, "lastStop": self.last_stop,
@@ -295,13 +489,22 @@ class Host:
                 self.log("status not written: %s" % e)
 
     # ------------------------------------------------------------ JSON-RPC to the agent
-    def send(self, m, frm=None):
+    def send(self, m, frm=None, timeout=None):
+        """timeout: give up with an OSError after that many seconds when the agent isn't reading (short frames only: a
+        pipe that select calls writable takes PIPE_BUF bytes, 512 or more, without blocking)."""
         self.frame(">", m, frm)
-        with self.lock:
+        until = time.time() + (timeout or 0)
+        if not self.wlock.acquire(timeout=-1 if timeout is None else timeout):
+            raise OSError("the agent is not reading its stdin")
+        try:
             if not self.agent or self.agent.stdin.closed:
                 raise OSError("agent stdin closed")
+            if timeout is not None and not select.select([], [self.agent.stdin], [], max(0, until - time.time()))[1]:
+                raise OSError("the agent is not reading its stdin")
             self.agent.stdin.write(json.dumps(m) + "\n")
             self.agent.stdin.flush()
+        finally:
+            self.wlock.release()
 
     def call(self, method, params, timeout=120.0, frm=None):
         with self.lock:
@@ -317,8 +520,8 @@ class Host:
                 self.pending.pop(i, None)
             return {"error": {"code": -32000, "message": "timeout after %ss" % timeout}}
 
-    def notify(self, method, params):
-        self.send({"jsonrpc": "2.0", "method": method, "params": params})
+    def cancel(self):
+        self.send({"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": self.sid}}, timeout=1.0)
 
     def answer_permission(self, m):
         """Issue #292: the role policy (lib/fleet_acp_perm.py) answers and logs to NAME.perm.jsonl; a decision that
@@ -522,7 +725,7 @@ class Host:
                 self.queue.insert(0, (text, frm))
                 if self.turn:
                     try:
-                        self.notify("session/cancel", {"sessionId": self.sid})
+                        self.cancel()
                     except OSError:
                         pass
             else:
@@ -632,7 +835,7 @@ class Host:
                 with self.lock:
                     busy = bool(self.turn)
                 if busy:
-                    self.notify("session/cancel", {"sessionId": self.sid})
+                    self.cancel()
                 ans = {"ok": True, "cancelled": busy}
             elif verb == "status":
                 ans = self.status()
@@ -681,14 +884,16 @@ class Host:
         a = self.agent
         if not a:
             return
+        if self.wlock.acquire(timeout=1.0):  # a write that is stuck holds it, and close() would wait for that write
+            try:
+                if a.stdin and not a.stdin.closed:
+                    a.stdin.close()
+            except OSError:
+                pass
+            finally:
+                self.wlock.release()
         try:
-            if a.stdin and not a.stdin.closed:
-                a.stdin.close()
-        except OSError:
-            pass
-        wait = float(os.environ.get("FLEET_ACP_STOP_WAIT", "5"))
-        try:
-            a.wait(wait)
+            a.wait(self.stop_wait)
         except subprocess.TimeoutExpired:
             pass
         # the agent leads its own process group (start_new_session): adapters spawn the real CLI, so end the group
@@ -699,6 +904,7 @@ class Host:
                 break
             end = time.time() + grace
             while time.time() < end:
+                a.poll()  # reap it: on Linux a zombie leader still answers the killpg below
                 try:
                     os.killpg(a.pid, 0)
                 except (ProcessLookupError, PermissionError):
@@ -722,7 +928,7 @@ class Host:
         self.log("stopping: %s" % why)
         if busy and self.sid:
             try:
-                self.notify("session/cancel", {"sessionId": self.sid})
+                self.cancel()
             except OSError:
                 pass
         self.kill_agent()
@@ -767,6 +973,7 @@ class Host:
         self.agent = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=open(self.p["stderr"], "a"), cwd=self.cfg.get("cwd") or None, env=env,
                                       text=True, bufsize=1, start_new_session=True)
+        self.agent_start = proc_start(self.agent.pid)
         threading.Thread(target=self.reader, daemon=True).start()
         self.write_status()
         try:
@@ -885,6 +1092,14 @@ def main(argv):
         return 0 if ans.get("ok") else 1
     elif cmd == "alive":
         return 0 if alive(argv[1]) else 1
+    elif cmd == "end":
+        try:
+            rc, text = end(argv[1], "--check" in argv[2:], "--tree" in argv[2:])
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            rc, text = 1, "could not tell whether %s still runs: %s" % (argv[1], e)
+        if text:
+            print(text)
+        return rc
     elif cmd == "spawn":  # spawn NAME SCRIPT: run the lane's script detached (own session, no tty), print its pid
         os.makedirs(acp_dir(), exist_ok=True)
         out = open(os.path.join(acp_dir(), argv[1] + ".wrapper.log"), "a")

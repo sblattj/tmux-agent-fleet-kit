@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""The stub ACP agent (test/stubs/acp-agent) made hard to end (issue #494). STUBBORN picks how:
+  reads  the plain stub
+  stuck  stops reading stdin once the session has started (after session/set_mode), so a large prompt blocks its writer
+  late   ignores TERM and a closed stdin, and 1 s after stdin closes starts a child that ignores TERM too; the child
+         writes its pid to $STUB_ACP_STORE/late.pid"""
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+MODE = os.environ.get("STUBBORN", "reads")
+STUB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acp-agent")
+CHILD = """import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(sys.argv[1], "w").write(str(os.getpid()))
+time.sleep(120)"""
+with open(STUB) as f:
+    src = f.read()
+
+if MODE == "stuck":
+    exec(compile(src.split("for line in sys.stdin:")[0], STUB, "exec"))
+    while True:
+        line = b""
+        while not line.endswith(b"\n"):
+            c = os.read(0, 1)  # unbuffered: nothing past the last request it answers leaves the pipe
+            if not c:
+                sys.exit(0)
+            line += c
+        m = json.loads(line)
+        handle(m)  # noqa: F821 - defined by the stub
+        if m.get("method") == "session/set_mode":
+            break
+    time.sleep(120)
+elif MODE == "late":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    try:
+        exec(compile(src, STUB, "exec"))
+    except SystemExit:
+        pass
+    time.sleep(1)
+    subprocess.Popen([sys.executable, "-c", CHILD, os.path.join(os.environ["STUB_ACP_STORE"], "late.pid")])
+    time.sleep(120)
+else:
+    exec(compile(src, STUB, "exec"))
