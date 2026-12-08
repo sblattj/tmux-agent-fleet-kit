@@ -2958,9 +2958,10 @@ def _with_decisions(fn, write=True):
             rows = _locked_rows(f)
             out = fn(rows)
             if write:
+                text = "".join(json.dumps(r) + "\n" for r in rows)  # before truncate: a row may fail to serialize (#472)
                 f.seek(0)
                 f.truncate()
-                f.write("".join(json.dumps(r) + "\n" for r in rows))
+                f.write(text)
                 f.flush()
             return out
         finally:

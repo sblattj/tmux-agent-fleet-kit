@@ -19,7 +19,8 @@ One line per kit file the installers place, with a verdict:
   invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed), or a desk goal file
             the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
   hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
-            that were open when the plugin was turned on (issue #95)
+            that were open when the plugin was turned on (issue #95), or the call store is busy, so its open calls were
+            not checked (issue #472)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories), or CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
@@ -701,6 +702,26 @@ def no_access(path):
     return None, "cannot read: no permission on %s, which another user owns; look at its owner and mode" % blocker
 
 
+LOCK_WAIT = 5  # seconds to wait for the call store's lock
+SETTLE = 2  # seconds between the two looks at a missing call: desk.sh writes the store first, then the desk file
+BUSY = "another command has held its lock for %d seconds" % LOCK_WAIT
+
+
+def shared_lock(f):
+    """True once f has the shared lock (or its filesystem has none), False when a writer still holds it after LOCK_WAIT."""
+    end = time.monotonic() + LOCK_WAIT
+    while True:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+        except OSError:
+            return True
+
+
 def read_calls():
     """(rows, why, fix) of decisions.jsonl. `why` is set when any of it can't be read: a line nobody can parse may be an
     open call, and `fleet decisions doctor --apply` rewrites the store without such lines, so it is no fix then."""
@@ -715,10 +736,8 @@ def read_calls():
         if not stat.S_ISREG(os.stat(p).st_mode):  # never open a named pipe
             return [], "not a regular file", None
         with open(p, "rb") as f:
-            try:
-                fcntl.flock(f.fileno(), fcntl.LOCK_SH)  # writers rewrite it in place under LOCK_EX (issue #307)
-            except OSError:
-                pass
+            if not shared_lock(f):  # writers rewrite it in place under LOCK_EX (issue #307)
+                return [], BUSY, None
             data = f.read()
     except PermissionError:
         fix, why = no_access(p)
@@ -731,6 +750,7 @@ def read_calls():
             continue
         try:
             r = json.loads(ln.decode("utf-8"))
+            json.dumps(r)  # Python can read deeper JSON than it can write back, and --apply writes every row
         except UnicodeDecodeError:
             return rows, "line %d is not valid UTF-8" % n, None
         except ValueError:
@@ -797,8 +817,51 @@ def read_desk_goal(g):
     return "ok", None, None, goal
 
 
+def off_desk(rows, goal):
+    """(ids, why): the open calls that are not in the desk file, or what in either file can't be compared."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_decisions_doctor as dd
+    key = next((k for k in dd.KEYS if k in goal), dd.KEYS[0])
+
+    def fails(some_rows, items):
+        try:
+            dd.scan(some_rows, {key: items}, key)
+        except Exception as e:  # a hand-edited field of any type
+            return "%s: %s" % (type(e).__name__, e)
+
+    try:
+        return set(d["id"] for d in dd.scan(rows, goal, key)["dropped"]), None
+    except Exception as e:
+        why = "%s: %s" % (type(e).__name__, e)
+    for r in rows:
+        err = fails([r], [])
+        if err:
+            return set(), "call %s in decisions.jsonl has a field of the wrong type (%s)" % (r["id"], err)
+    items = goal.get(key)
+    for n, it in enumerate(items if isinstance(items, list) else []):
+        err = fails(rows, [it])
+        if err:
+            label = it.get("id") if isinstance(it, dict) else None
+            return set(), "%s[%d] (id %s) in this file, or the call it names, has a field of the wrong type (%s)" % (
+                key, n, json.dumps(label)[:80], err)
+    return set(), "%s in this file can't be compared with decisions.jsonl (%s)" % (key, why)
+
+
 def check_desk_goal():
-    """Issue #472: no installer makes this file and the page, `ll` and picks work without it; only desk.sh's write verbs
+    """A call is missing from the desk file only when two looks at both files, SETTLE apart, say so: `fleet decisions
+    desk add` may be between its two writes."""
+    items, gone = look_at_desk_goal()
+    if gone:
+        time.sleep(SETTLE)
+        items, _ = look_at_desk_goal(gone)
+    return items
+
+
+def look_at_desk_goal(only=None):
+    """([item], ids of open desk calls missing from a good desk file); `only` limits those ids to an earlier look's.
+
+    Issue #472: no installer makes this file and the page, `ll` and picks work without it; only desk.sh's write verbs
     need it, and they print the command that makes it. So absent is a finding only when something here needs the file.
     A file that is there must be one desk.sh can use, and hold every open call desk.sh wrote (origin "desk"). A lane's
     call has no origin, taken or not, so one that is not on the desk is normal. Every fix runs as printed."""
@@ -809,6 +872,14 @@ def check_desk_goal():
     retake = "fleet decisions doctor --apply"  # puts the store's open calls back on the desk
     state, why, fix, goal = read_desk_goal(g)
     rows, lost, store_fix = read_calls()
+    if lost == BUSY:  # nothing is known to be wrong with the store; print no command that writes it
+        detail = "the call store %s is busy: %s, so its open calls were not checked. Run this again" % (
+            os.path.join(state_dir(), "decisions.jsonl"), lost)
+        if state == "absent" and named:
+            return [item("desk-goal", name, g, "missing", None, "FLEET_DESK_GOAL names this file; %s" % detail)], []
+        if state in ("absent", "ok"):
+            return [item("desk-goal", name, g, "hint", None, detail)], []
+        return [item("desk-goal", name, g, "invalid", fix, "%s; %s" % (why, detail))], []
     if lost:
         detail = "the call store %s can't be read: %s. Its open calls are unknown, so repair that file first, by hand " \
                  "and on a copy; don't replace or delete it" % (os.path.join(state_dir(), "decisions.jsonl"), lost)
@@ -816,7 +887,7 @@ def check_desk_goal():
             detail = "the call store %s can't be read: %s" % (os.path.join(state_dir(), "decisions.jsonl"), lost)
         if why:
             detail += ". The desk goal file has a problem too: %s" % why
-        return [item("desk-goal", name, g, "invalid", store_fix, detail)]
+        return [item("desk-goal", name, g, "invalid", store_fix, detail)], []
     calls = [r for r in rows if r.get("status") == "open"]
     desk = [r["id"] for r in calls if r.get("origin") == "desk"]
     if state == "absent":
@@ -824,27 +895,25 @@ def check_desk_goal():
         if desk:
             return [item("desk-goal", name, g, "missing", make,
                          "%s is open on the desk, and `fleet decisions desk` can't answer it without this file"
-                         % desk[0])]
+                         % desk[0])], []
         if named:
-            return [item("desk-goal", name, g, "missing", make, "FLEET_DESK_GOAL names this file")]
+            return [item("desk-goal", name, g, "missing", make, "FLEET_DESK_GOAL names this file")], []
         return [item("desk-goal", name, g, "optional", None,
-                     "absent: only `fleet decisions desk` needs it, to take calls onto the desk. To make it: %s" % make)]
+                     "absent: only `fleet decisions desk` needs it, to take calls onto the desk. To make it: %s" % make)], []
     if state == "replace":
         fix = "mv %s %s && %s && %s" % (q, shlex.quote("%s.broken.%s" % (g, RUN_TS)), new, retake)
     if state != "ok":
-        return [item("desk-goal", name, g, "invalid", fix, why)]
+        return [item("desk-goal", name, g, "invalid", fix, why)], []
     if desk:
-        if HERE not in sys.path:
-            sys.path.insert(0, HERE)
-        import fleet_decisions_doctor as dd
-        key = next((k for k in dd.KEYS if k in goal), dd.KEYS[0])
-        off = set(d["id"] for d in dd.scan(rows, goal, key)["dropped"])
-        gone = [i for i in desk if i in off]
+        off, why = off_desk(rows, goal)
+        if why:
+            return [item("desk-goal", name, g, "invalid", None, "%s. Fix it by hand, on a copy first" % why)], []
+        gone = [i for i in desk if i in off and (only is None or i in only)]
         if gone:
             return [item("desk-goal", name, g, "invalid", retake,
                          "open desk calls are not in this file, so `fleet decisions desk` can't answer them: %s"
-                         % ", ".join(gone))]
-    return [item("desk-goal", name, g, "ok")]
+                         % ", ".join(gone))], gone
+    return [item("desk-goal", name, g, "ok")], []
 
 
 def check_roles():

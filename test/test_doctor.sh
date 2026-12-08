@@ -164,6 +164,61 @@ for c in pipe directory utf8 deepline cutline; do
   done
 done
 
+# calls added while the doctor runs: desk.sh writes the store, then the desk file, so one look can land between them.
+# The slow jq holds every add between its two writes for a moment; a call that is really missing is still reported.
+fresh adding; "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+mkdir -p "$tmp/slowjq"; realjq=$(command -v jq)
+printf '#!/bin/sh\nsleep 0.1\nexec "%s" "$@"\n' "$realjq" > "$tmp/slowjq/jq"; chmod +x "$tmp/slowjq/jq"
+: > "$tmp/adding"
+( while [ -e "$tmp/adding" ]; do PATH="$tmp/slowjq:$PATH" "$KIT/bin/fleet" decisions desk add - lane-a "Keep log $RANDOM?" lane-a; done > "$tmp/adds.log" 2>&1 ) &
+adder=$!
+bad=0; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do doc; [ "$(G verdict) $(rc)" = "ok 0" ] || { bad=$((bad + 1)); G detail; }; done > "$tmp/adding.log"
+rm -f "$tmp/adding"; wait "$adder"
+eq "12 doctor runs while calls are added: none is a finding ($(head -1 "$tmp/adding.log"))" "$bad" 0
+n=$(grep -c '^Q' "$tmp/adds.log"); [ "$n" -ge 3 ] && pass "calls were added meanwhile" || fail "calls were added meanwhile (got $n: $(tail -1 "$tmp/adds.log"))"
+row '{"from":"lane-a","question":"Really missing?","origin":"desk"}' >/dev/null
+doc; eq "control: a call that stays missing is a finding" "$(G verdict) $(rc)" "invalid 1"
+
+# a writer that never lets go of the store's lock: say so and print the rest of the report
+fresh locked; "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+row '{"from":"lane-a","question":"Retry?"}' >/dev/null
+python3 -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(120)' "$FLEET_STATE/decisions.jsonl" "$tmp/held" &
+holder=$!
+for i in $(seq 100); do [ -e "$tmp/held" ] && break; sleep 0.1; done
+doc; eq "a held store lock: a hint, not a finding and not a hang" "$(G verdict) $(rc) [$(G fix)]" "hint 0 []"
+case $(G detail) in *"is busy"*) pass "its detail says the store is busy" ;; *) fail "its detail says the store is busy (got: $(G detail))" ;; esac
+eq "and the rest of the report is there" "$(v bin fleet)" linked
+kill "$holder"; wait "$holder" 2>/dev/null
+doc; eq "control: once the lock is free it is ok" "$(G verdict) $(rc)" "ok 0"
+
+# a hand-edited field of the wrong type: one finding that names it, and the rest of the report
+odd() { # <label> <jq filter for the store's rows> <jq filter for the desk file> <text the detail must hold>
+  fresh "odd $1"; "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+  "$KIT/bin/fleet" decisions desk add - lane-a "Delete the old logs?" lane-a >/dev/null 2>&1
+  "$KIT/bin/fleet" decisions desk add - lane-a "Retry the upload?" lane-a >/dev/null 2>&1
+  jq -c "$2" "$FLEET_STATE/decisions.jsonl" > "$tmp/odd.rows" && cat "$tmp/odd.rows" > "$FLEET_STATE/decisions.jsonl"
+  jq "$3" "$dg" > "$tmp/odd.goal" && cat "$tmp/odd.goal" > "$dg"
+  doc; eq "odd field ($1): one finding, and the rest of the report" "$(G verdict) $(rc) $(v bin fleet)" "invalid 1 linked"
+  case $(G detail) in *"$4"*) pass "odd field ($1): it is named" ;; *) fail "odd field ($1): it is named (got: $(G detail))" ;; esac
+}
+odd "row aliases number" 'if .id == "Q2" then .aliases = 5 else . end' . "call Q2 in decisions.jsonl"
+odd "row aliases object" 'if .id == "Q2" then .aliases = [{}] else . end' . "call Q2 in decisions.jsonl"
+odd "item id list" . '.openCalls[1].id = ["Q2"]' "openCalls[1]"
+odd "item question list" . '.openCalls[1] |= (.id = "Q77" | .question = ["x"])' "openCalls[1]"
+odd "item from number" . '.openCalls[0].id = "Q1" | .openCalls[1] |= (.id = "Q77" | .question = "mesh Q2: again" | .from = 5)' "openCalls[1]"
+
+# a row Python can read but not write back: whatever the doctor prints, the calls stay in the store
+for n in 970 980 985 989 992 80000 110000; do
+  fresh "unwritable-$n"; "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+  row '{"from":"lane-a","question":"Retry?","origin":"desk"}' >/dev/null
+  python3 -c 'import sys; n = int(sys.argv[1]); print("{\"id\": \"Q9\", \"x\": " + "{\"a\":" * n + "1" + "}" * n + "}")' "$n" >> "$FLEET_STATE/decisions.jsonl"
+  size=$(wc -c < "$FLEET_STATE/decisions.jsonl")
+  doc; fix=$(G fix); [ -z "$fix" ] || bash -c "$fix" > "$tmp/fix.log" 2>&1
+  bash -c "fleet decisions doctor --apply" > "$tmp/fix.log" 2>&1
+  [ "$(wc -c < "$FLEET_STATE/decisions.jsonl")" -ge "$size" ] && grep -q '"Q1"' "$FLEET_STATE/decisions.jsonl" && pass "a row $n levels deep: no call is lost" || fail "a row $n levels deep: no call is lost (store is now $(wc -c < "$FLEET_STATE/decisions.jsonl") bytes)"
+done
+
 # JSON depth: the parser, fleet-goal check and jq each stop at their own depth, and none of them may read as ok
 for n in 900 5000 200000; do
   fresh "deep-$n"

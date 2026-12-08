@@ -241,6 +241,36 @@ class Store(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertNotIn("twin Q", p.stdout)
 
+    def test_a_row_that_cannot_be_written_leaves_the_store_as_it_was(self):
+        """Issue #472: the store was truncated before the new text was built, so a failure left 0 bytes."""
+        self.open_call("Keep me?")
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path, "rb") as f:
+            before = f.read()
+        self.assertTrue(before)
+        code = ("import sys; sys.path.insert(0, %r); import fleet_mesh as m\n"
+                "m._with_decisions(lambda rows: rows.append({'id': 'Q2', 'x': object()}))" % os.path.dirname(MESH))
+        p = self.run_(["python3", "-c", code])
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("not JSON serializable", p.stderr)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_backups_in_the_same_second_get_their_own_directories(self):
+        """Issue #472: the second --apply in one second overwrote the first one's backup."""
+        self.open_call("First?")
+        code = ("import sys, os, datetime as real; sys.path.insert(0, %r); import fleet_decisions_doctor as d\n"
+                "class T(real.datetime):\n"
+                "    @classmethod\n"
+                "    def now(cls, tz=None): return cls(2026, 1, 2, 3, 4, 5, tzinfo=tz)\n"
+                "class M: datetime = T; timezone = real.timezone\n"
+                "d.datetime = M\n"
+                "a = d.backup(); open(d.mesh._decisions_path(), 'w').close(); b = d.backup(); c = d.backup()\n"
+                "print(len({a, b, c}), *[os.path.getsize(os.path.join(x, 'decisions.jsonl')) > 0 for x in (a, b, c)])"
+                % os.path.dirname(MESH))
+        p = self.run_(["python3", "-c", code])
+        self.assertEqual(p.stdout.strip(), "3 True False False", p.stderr)
+
     def test_ui_sees_one_call_after_migration(self):
         self.legacy()
         self.doctor("--apply")

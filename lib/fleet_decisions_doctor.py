@@ -132,8 +132,16 @@ def clean(find):
 def backup():
     st = mesh.state_dir()
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    dst = os.path.join(st, "archive", "doctor-%s" % ts)
-    os.makedirs(dst, exist_ok=True)
+    base = dst = os.path.join(st, "archive", "doctor-%s" % ts)
+    os.makedirs(os.path.dirname(base), exist_ok=True)
+    n = 1
+    while True:  # a second run in the same second gets its own directory (issue #472)
+        try:
+            os.mkdir(dst)
+            break
+        except FileExistsError:
+            n += 1
+            dst = "%s-%d" % (base, n)
     for p in (mesh._decisions_path(), goal_path(), mesh.decisions_log_path()):
         if os.path.exists(p):
             shutil.copy2(p, os.path.join(dst, os.path.basename(p)))
