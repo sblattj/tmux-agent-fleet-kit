@@ -451,14 +451,163 @@ class CallUpkeep(TtlBase):
             with self.subTest(error=error), patch.object(mesh._stale(), "read_subject", side_effect=error):
                 self.assertEqual(mesh.decision_recheck(row)["subjectCheck"], "unavailable")
 
-    def test_excessive_ttl_uses_the_default_for_new_and_existing_calls(self):
+    def test_excessive_ttl_is_refused_and_bad_row_does_not_reserve_the_queue(self):
+        good = self.ask("Which icon fits?", "lane-a", "round,line")
         result = self.rpc("decision_open", "lane-b", question="Which icon?", options=["round", "line"], ttl="9999999d")
-        self.assertFalse(result["isError"], result)
-        cid = self.text(result).split()[1].rstrip(";")
-        self.assertEqual(self.read_upkeep(cid)["ttl"], "24h")
-        cid = self.pin_ask("lane-b")
-        self.set_row(cid, ttl="9999999d")
-        self.assertEqual(self.read_upkeep(cid)["ttl"], "2h")
+        self.assertTrue(result["isError"], result)
+        self.assertIn("366d", self.text(result))
+        self.set_row(good, ttl="9999999d")
+        self.assertIsNone(mesh.get_decision(good))
+        self.assertEqual(self.ask("Which icon fits?", "lane-a", "round,line"), f"Q{int(good[1:]) + 1}")
+
+    def test_send_approval_calls_cannot_join_ordinary_calls(self):
+        row = {"from": "lane-a", "at": mesh.now(), "status": "open", "question": "Which icon fits?",
+               "subject": {"ref": "acme/widget#12", "headSha": HEAD1, "state": "open"},
+               "options": ["round", "line"]}
+        ordinary = mesh.append_decision(dict(row), join=True)["id"]
+        send = mesh.append_decision(dict(row, **{"from": "lane-b", "sendApproval": True}), join=True)["id"]
+        self.assertNotEqual(send, ordinary)
+        self.assertEqual(mesh.append_decision(dict(row, **{"from": "lane-c", "sendApproval": False}),
+                                              join=True)["id"], ordinary)
+        self.assertNotIn(mesh.append_decision(dict(row, sendApproval="unknown"), join=True)["id"], (ordinary, send))
+
+    def test_legacy_receipt_keeps_primary_and_explicit_targets(self):
+        cid = self.ask("Which icon fits?", "lane-a", "round,line")
+        mesh.update_decision(cid, lambda row: row.pop("laneCall"))
+        mesh.mark_decision(cid, "a: round", answer_delivery=("DECISIONS", ""), askers=["lane-b"])
+        self.assertEqual(set(mesh.retry_decision_delivery(cid, retry_wakes=True)), {"lane-a", "lane-b"})
+        self.assertFalse(self.answer(cid, "a")["isError"])
+        mesh.retry_pending_decision_deliveries()
+        for lane in ("lane-a", "lane-b"):
+            self.assertEqual(self.answers_in(lane), [f"[answer {cid}] a: round"])
+        self.assertEqual(self.answers_in("lane-c"), [])
+
+    def test_damaged_recovery_rows_do_not_block_ask_answer_or_watch(self):
+        def receipt(cid, step):
+            return {"key": cid, "from": "DECISIONS", "text": "[answer %s] a" % cid,
+                    "identity": [cid, 1, "a", "2030-01-01T00:00:00Z", 0], "lanes": {"lane-b": step}}
+
+        cases = [
+            {"answerDelivery": receipt("Q90", {"inbox": True})},
+            {"answerDelivery": {k: v for k, v in receipt("Q91", {}).items() if k != "lanes"}},
+            {"pendingNotices": [{}]},
+            {"pendingNotices": [{"key": "lost", "from": "lane-b", "to": "DECISIONS", "text": "t", "relayTo": "Q99"}]},
+            {"answerDelivery": receipt("Q94", "yes")},
+        ]
+        good = self.ask("Which color?", "lane-a", "green,blue")
+        for n, fields in enumerate(cases, start=90):
+            mesh._append_line(mesh._decisions_path(), json.dumps(
+                dict(id=f"Q{n}", at=mesh.now(), status="answered", question="Damaged", answer="a",
+                     answeredAt="2030-01-01T00:00:00Z", **fields)))
+        self.assertNotIn("Damaged", [row["question"] for row in mesh.decisions()])
+        self.assertEqual(self.ask("Which icon?", "lane-b", "round,line"), "Q95")
+        self.assertFalse(self.answer(good, "a")["isError"])
+        self.configure_watch("acme/widget#12")
+        self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"])
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+
+    def test_ask_succeeds_if_notice_recovery_throws_after_the_write(self):
+        with patch.dict(os.environ, {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"}), \
+                patch.object(mesh, "flush_decision_notices", side_effect=OSError("transport unavailable")):
+            output = mesh.t_decision_open({"question": "Which icon?", "options": ["round", "line"]})
+        cid = output.split()[1]
+        self.assertTrue(output.startswith("opened "))
+        self.assertTrue(mesh.get_decision(cid)["pendingNotices"])
+        mesh.flush_decision_notices()
+        self.assertTrue(any(m["text"].startswith(f"[decision {cid} from lane-a")
+                            for m in self.inbox("DECISIONS")))
+
+    def test_watch_keeps_running_other_tasks_if_decision_recovery_throws(self):
+        self.configure_watch("acme/widget#12")
+        result = self.crash(
+            "import fleet_watch as w\n"
+            "def broken(): raise OSError('decision store unavailable')\n"
+            "def loops(*a, **k): print('loops checked')\n"
+            "def sweep(*a, **k): print('PR sweep checked')\n"
+            "def held(*a, **k): print('held calls checked'); return []\n"
+            "m.retry_pending_decision_deliveries=broken\n"
+            "w.Engine._wake_pr_loops=loops\n"
+            "w.Engine._pr_sweep=sweep\n"
+            "w.release_held=held\n"
+            "w.main(['run','--once','--force','--json'])")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for marker in ("loops checked", "PR sweep checked", "held calls checked"):
+            self.assertIn(marker, result.stdout)
+
+    def test_watch_wake_backoff_survives_each_pass_and_warns_once(self):
+        cid = self.ask("Which icon?", "lane-a", "round,line")
+        outcomes = [("stub", False, "failed"), ("stub", True, "deferred (busy)"),
+                    RuntimeError("pane gone"), ("stub", False, "failed")]
+        with patch.object(mesh.time, "time", return_value=10000) as clock, \
+                patch.object(mesh, "wake", side_effect=outcomes) as wake, patch.object(mesh, "log", wraps=mesh.log) as log:
+            self.assertFalse(self.answer(cid, "a")["isError"])
+            for gap in (60, 300, 1800):
+                same_count = wake.call_count
+                clock.return_value += gap - 1
+                mesh.retry_pending_decision_deliveries()
+                self.assertEqual(wake.call_count, same_count)
+                clock.return_value += 1
+                mesh.retry_pending_decision_deliveries()
+                self.assertEqual(wake.call_count, same_count + 1)
+            clock.return_value += 86400
+            mesh.retry_pending_decision_deliveries()
+            mesh.retry_pending_decision_deliveries()
+            self.assertEqual(wake.call_count, len(outcomes))
+            self.assertEqual(sum("wake retries exhausted" in c.args[0] for c in log.call_args_list), 1)
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+
+    def test_watch_does_not_reopen_a_lane_that_already_read_its_answer(self):
+        cid = self.ask("Which icon?", "lane-a", "round,line")
+        with patch.object(mesh, "wake", return_value=("stub", True, "deferred (busy)")):
+            self.assertFalse(self.answer(cid, "a")["isError"])
+        mesh.read_inbox("lane-a")
+        self.roster["lane-a"]["status"] = "parked"
+        self.write_roster()
+        with patch.object(mesh.time, "time", return_value=time.time() + 7200), \
+                patch.object(mesh, "reopen_or_heal") as reopen:
+            for _ in range(3):
+                mesh.retry_pending_decision_deliveries()
+        reopen.assert_not_called()
+        self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"]["lane-a"]["wake"])
+        self.assertEqual(len(self.answers_in("lane-a")), 1)
+
+    def test_watch_finishes_skipped_missing_and_night_wakes(self):
+        for case, lane in (("skipped", "lane-a"), ("missing", "lane-b"), ("night", "lane-c")):
+            with self.subTest(case=case):
+                cid = self.ask(f"Which icon for the {case} fixture?", lane, "round,line")
+                if case == "missing":
+                    self.roster.pop(lane)
+                if case == "night":
+                    self.roster[lane].update(status="parked", nightParked=True)
+                    with open(os.path.join(self.state, "night.json"), "w") as f:
+                        json.dump({"on": True}, f)
+                self.write_roster()
+                with patch.object(mesh, "wake", return_value=("stub", True, "skipped (nothing unread)")) as wake, \
+                        patch.object(mesh, "reopen_or_heal") as reopen:
+                    self.assertFalse(self.answer(cid, "a")["isError"])
+                    for _ in range(3):
+                        mesh.retry_pending_decision_deliveries()
+                    self.assertEqual(wake.call_count, 1 if case == "skipped" else 0)
+                    reopen.assert_not_called()
+                step = self.rows()[cid]["answerDelivery"]["lanes"][lane]
+                self.assertTrue(step.get("wake") or step.get("wakeStopped"))
+                self.assertEqual(step.get("wakeAttempts", 0), 0)
+                self.assertEqual(len(self.answers_in(lane)), 1)
+
+    def test_watch_reads_log_once_for_missing_logs_then_skips_finished_rows(self):
+        for i in range(15):
+            cid = mesh.append_decision(dict(at=mesh.now(), question=f"Icon {i}?", status="open",
+                                            **{"from": "lane-a"}), join=True)["id"]
+            mesh.mark_decision(cid, "round", answer_delivery=("DECISIONS", ""), desk_relay=True, relayed_to=["lane-a"])
+        with patch.object(mesh, "_with_decisions", wraps=mesh._with_decisions) as writes, \
+                patch.object(mesh, "_locked_rows", wraps=mesh._locked_rows) as scans:
+            mesh.retry_pending_decision_deliveries()
+            self.assertEqual((writes.call_count, scans.call_count), (2, 1))
+            writes.reset_mock()
+            scans.reset_mock()
+            mesh.retry_pending_decision_deliveries()
+            self.assertEqual((writes.call_count, scans.call_count), (1, 0))
+        self.assertEqual(len(self.log_lines()), 15)
 
     def test_comment_on_pr_in_claims_only_does_not_stale(self):
         cid = self.pin_ask("lane-b")

@@ -301,7 +301,7 @@ def _ttl_config():
         user = None
     if isinstance(user, dict):
         for k in out:
-            if _supported_ttl(user.get(k)):
+            if supported_ttl(user.get(k)):
                 out[k] = user[k]
     return out
 
@@ -337,7 +337,7 @@ def call_kind(call):
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
 
-def _supported_ttl(value):
+def supported_ttl(value):
     duration = parse_duration(value)
     return duration if duration and duration <= datetime.timedelta(days=366) else None
 
@@ -345,7 +345,7 @@ def _supported_ttl(value):
 def ttl_of(call):
     """(seconds, text, source): the call's own `ttl`, else the default for its kind."""
     own = call.get("ttl") if isinstance(call, dict) else None
-    d = _supported_ttl(own)
+    d = supported_ttl(own)
     if d:
         return int(d.total_seconds()), own, "asker"
     kind = call_kind(call)
