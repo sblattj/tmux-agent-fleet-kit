@@ -52,6 +52,14 @@ class Base(unittest.TestCase):
                     "FLEET_LIVE_GLOB": os.path.join(self.tmp, "live", "*.jsonl"),
                     # #327: a `whosaid live serve` running on this machine must not turn these probes off
                     "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-probehear-%d-zq" % os.getpid()}  # #348: unique
+        # No serve runs here. The host's own pgrep can fail on another process's arguments, and that
+        # counts as a serve.
+        fake = os.path.join(self.tmp, "bin", "pgrep")
+        os.makedirs(os.path.dirname(fake))
+        with open(fake, "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")
+        os.chmod(fake, 0o755)
+        self.env["PATH"] = os.path.dirname(fake) + os.pathsep + os.environ.get("PATH", os.defpath)
         self._saved = {k: os.environ.get(k) for k in self.env}
         os.environ.update(self.env)
         with open(os.path.join(self.state, "listener.json"), "w") as f:  # #327: the invented orgs are work owners
