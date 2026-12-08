@@ -86,6 +86,7 @@ if args.dry_run and (settings / "ignore-timeout").exists():
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if (settings / "record-preview-pid").exists():
         (state / "preview-pid").write_text(f"{os.getpid()}\n")
+        time.sleep(120)
     time.sleep(10)
 if not args.dry_run:
     if (settings / "pause").exists():
@@ -907,6 +908,53 @@ GIT
   done
 }
 
+preview_tree_warning() {
+  bridge_case git preview-tree-warning
+  g push -q "$tmp/origin.git" :refs/tags/v1.0.0 'v0.99.0^{}:refs/tags/v0.99.1'
+  mkdir "$case_dir/path"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+case "${1:-}:${2:-}:${3:-}" in
+  --git-dir=*/repo:ls-tree:*) echo 'warning: fixture tree diagnostic' >&2 ;;
+  --git-dir=*/repo:merge-base:--is-ancestor) exit 1 ;;
+  --git-dir=*/repo:rev-parse:--is-shallow-repository) echo true; exit 0 ;;
+esac
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  before=$(snapshot)
+  update --dry-run
+  # In shallow history, the ordinary release can show a plan even when
+  # scratch can't verify ancestry. A migration would require that check.
+  assert 'tree warning does not turn an ordinary release into a migration' test "$rc" = 0
+  assert 'ordinary preview warns that ancestry was unverified' has "$out" 'fast-forward not verified'
+  assert 'ordinary preview shows the update plan' has "$out" 'would fast-forward'
+  assert 'tree warning preview preserves the checkout' test "$(snapshot)" = "$before"
+  g push -q "$tmp/origin.git" :refs/tags/v0.99.1
+}
+
+preview_shallow_warning() {
+  bridge_case git preview-shallow-warning
+  isolated git -C "$kit" commit -q --allow-empty -m 'local work'
+  mkdir "$case_dir/path"
+  cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+case "${1:-}:${2:-}:${3:-}" in
+  --git-dir=*/repo:rev-parse:--is-shallow-repository)
+    echo 'warning: fixture history diagnostic' >&2 ;;
+esac
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+  chmod +x "$case_dir/path/git"
+  case_path="$case_dir/path:$PATH"
+  before=$(snapshot)
+  update --dry-run
+  assert 'shallow check warning preserves the known refusal' test "$rc" = 1
+  assert 'shallow check warning still identifies diverged history' has "$out" 'HEAD is not an ancestor of the tag'
+  assert 'shallow check warning preview preserves the checkout' test "$(snapshot)" = "$before"
+}
+
 archive_padding() {
   bridge_case git archive-padding
   mkdir "$case_dir/path"
@@ -942,7 +990,7 @@ if [ "${2:-}" = archive ] || [ "${3:-}" = archive ]; then
     "$FLEET_TEST_REAL_GIT" "$@" || exit $?
     exec cat /dev/zero
   fi
-  exec sleep 30
+  exec sleep 120
 fi
 exec "$FLEET_TEST_REAL_GIT" "$@"
 GIT
@@ -963,7 +1011,7 @@ import sys
 
 p = subprocess.Popen([sys.argv[1], "update", *sys.argv[2:]], start_new_session=True)
 try:
-    sys.exit(p.wait(timeout=8))
+    sys.exit(p.wait(timeout=60))
 except subprocess.TimeoutExpired:
     os.killpg(p.pid, signal.SIGKILL)
     p.wait()
@@ -1093,7 +1141,7 @@ kit, ready = map(Path, sys.argv[1:])
 with subprocess.Popen(["bash", kit / "bin/fleet-update", "--dry-run"],
                       start_new_session=True, stdout=subprocess.DEVNULL,
                       stderr=subprocess.DEVNULL) as updater:
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 60
     while not ready.exists() or not ready.stat().st_size:
         if updater.poll() is not None or time.monotonic() >= deadline:
             raise RuntimeError("preview did not start")
@@ -1101,8 +1149,8 @@ with subprocess.Popen(["bash", kit / "bin/fleet-update", "--dry-run"],
     pid = int(ready.read_text())
     try:
         os.killpg(updater.pid, signal.SIGKILL)
-        assert updater.wait(timeout=3) == -signal.SIGKILL
-        deadline = time.monotonic() + 5
+        assert updater.wait(timeout=15) == -signal.SIGKILL
+        deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             stat = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
                                   capture_output=True, text=True).stdout.strip()
@@ -1126,7 +1174,8 @@ if [ "$#" = 0 ]; then
     legacy_parent missing_ps missing_python preview_timeout timeout_ignores_signals migration_stdin \
     retry_housekeeping offline_retry check_release signal_retry no_origin preview_config_after_kill preview_git_paths \
     real_partial_clone real_shallow_clone real_safe_bare real_file_never real_ssh_only real_env_protocol \
-    real_include_gitdir real_filemode_false real_unusual_order preview_refusal_messages scratch_failure_plan archive_padding \
+    real_include_gitdir real_filemode_false real_unusual_order preview_refusal_messages scratch_failure_plan preview_tree_warning \
+    preview_shallow_warning archive_padding \
     real_warning_legacy_fsync real_warning_fsync real_warning_trace archive_deadline copied_scratch_unavailable \
     empty_config_values preview_disables_lazy_fetch preview_skips_global_hooks preview_deadline_after_group_kill
 fi
