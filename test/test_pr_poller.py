@@ -2,17 +2,21 @@
 """Run the real fleet CLI against an isolated registry, snapshot fixtures and fake host/CLI."""
 
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 import json
 import os
 import re
 import shutil
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from loopback_httpd import ThreadingServer  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -172,7 +176,7 @@ class PollerCLI(unittest.TestCase):
                 except (BrokenPipeError, ConnectionResetError):
                     pass
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        server = ThreadingServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -216,7 +220,6 @@ class PollerCLI(unittest.TestCase):
         import inspect
         import re
         import shlex
-        import sys
         sys.path.insert(0, str(ROOT / "lib"))
         import fleet_pr_loop
         named = {"host_name": host_name} if "host_name" in inspect.signature(fleet_pr_loop.goal_doc).parameters else {}
