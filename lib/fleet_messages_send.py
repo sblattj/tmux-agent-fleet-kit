@@ -16,7 +16,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -25,6 +24,7 @@ import unicodedata
 import urllib.parse
 
 BUILTIN = "builtin:messages"  # stands for this file in the settings an approval is bound to, so a moved kit changes nothing
+OSASCRIPT = "/usr/bin/osascript"  # never from PATH; the tests run a copy of the kit with another path here
 NOT_SENT, UNCLEAR = 3, 4
 ANSWER_TIMEOUT, PRESS_TIMEOUT, PROOF_WAIT = 25, 30, 20  # seconds; together below the outbox's 120
 EPOCH_2001 = 978307200
@@ -36,6 +36,8 @@ REASONS = {
     "no-chat": "Messages has no chat with exactly that id",
     "several-chats": "that number or address has more than one chat; use the chat id",
     "no-automation": "macOS doesn't let the fleet control Messages (System Settings, Privacy & Security, Automation)",
+    "no-database": "the fleet can't read the Messages database, so it couldn't tell whether a message arrived; give the app "
+                   "that runs the fleet Full Disk Access (System Settings, Privacy & Security)",
     "no-answer": "Messages didn't answer",
     "failed": "the Messages sender failed before it pressed send",
 }
@@ -93,19 +95,24 @@ def target(thread):
 
 
 def refusal(m=None):
-    """Why this Mac or this draft can't use the sender, or None. Starts no process."""
+    """Why this Mac or this draft can't use the sender, or None. Starts no process; reads the Messages database."""
     if sys.platform != "darwin":
         return "Messages can only send on a Mac"
-    if not shutil.which("osascript"):
+    if not os.access(OSASCRIPT, os.X_OK):
         return "osascript isn't there, so Messages can't be used"
     if m is None:
-        return None
+        return REASONS["no-database"] if newest() is None else None
     if m.get("source") == "adapter":
         return "this draft lives in the chat adapter, and the Messages sender can't send it"
     if m.get("attachments"):
         return "the Messages sender can't send attachments"
-    if not target(m.get("threadId")):
+    where = target(m.get("threadId"))
+    if not where:
         return "%s; add the draft with the exact --thread" % REASONS["target"]
+    try:
+        look(where[2])
+    except NotSent as e:
+        return REASONS[str(e)]
     return None
 
 
@@ -115,6 +122,19 @@ def reason_of(out):
         return REASONS.get(json.loads(out.splitlines()[-1]).get("reason"))
     except (ValueError, IndexError, AttributeError, TypeError, RecursionError):
         return None
+
+
+def inherited(lease):
+    """The outbox's own open lease, passed on to this process. osascript gets it too: as long as a press may still run, the
+    attempt counts as running, also when the outbox and this process are gone."""
+    want = os.fstat(lease.fileno())
+    for name in os.listdir("/dev/fd"):
+        with contextlib.suppress(OSError, ValueError):
+            fd = int(name)
+            if fd != lease.fileno() and os.path.samestat(os.fstat(fd), want):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # works only on the open file that holds the lock
+                return fd
+    raise NotSent("not-approved")
 
 
 def load(path):
@@ -128,7 +148,7 @@ def load(path):
                 fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 raise NotSent("not-approved")  # nobody holds it
             except BlockingIOError:
-                pass
+                held = inherited(lease)
         last = None
         with open(os.path.join(os.path.dirname(folder), "approvals.jsonl"), "rb") as f:
             for line in f:
@@ -140,7 +160,8 @@ def load(path):
             body = f.read()
         if not (last and last.get("used") is True and not last.get("outcome") and last.get("id") == ap["id"]
                 and last.get("fingerprint") == ap["fingerprint"] and ap["app"] == "messages"
-                and last.get("threadId") == ap["threadId"] and last.get("bodyHash") == ap["bodyHash"]
+                and last.get("threadId") == ap["threadId"] and last.get("chatId") == ap["chatId"]
+                and last.get("bodyHash") == ap["bodyHash"]
                 and hashlib.sha256(body).hexdigest() == ap["bodyHash"]):
             raise NotSent("not-approved")
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -153,12 +174,15 @@ def load(path):
         raise NotSent("text")
     if not text.strip() or any(unicodedata.category(c) == "Cc" and c not in "\n\r\t" for c in text):
         raise NotSent("text")
-    return folder, text, ap["threadId"]
+    where = target(ap["threadId"])
+    if not where or ap["chatId"] not in where[2]:
+        raise NotSent("target")
+    return folder, text, ap["chatId"], held
 
 
-def osascript(script, files, timeout):
-    return subprocess.run(["osascript", "-"] + files, input=script.encode("utf-8"), stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE, timeout=timeout)
+def osascript(script, files, timeout, lease):
+    return subprocess.run([OSASCRIPT, "-"] + files, input=script.encode("utf-8"), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout, pass_fds=(lease,))
 
 
 def write(folder, name, text):
@@ -168,21 +192,18 @@ def write(folder, name, text):
     return path
 
 
-def find_chat(folder, ids):
+def find_chat(folder, chat, lease):
+    """Asks Messages itself for the approved chat, which also shows that the fleet may control it."""
     try:
-        p = osascript(FIND_SCRIPT, [write(folder, "wanted", "\n".join(ids))], ANSWER_TIMEOUT)
+        p = osascript(FIND_SCRIPT, [write(folder, "chat", chat)], ANSWER_TIMEOUT, lease)
     except subprocess.TimeoutExpired:
         raise NotSent("no-answer")
     if p.returncode:
         code = re.search(rb"\((-?[0-9]+)\)\s*\Z", p.stderr)
         raise NotSent("no-automation" if code and code[1] == b"-1743" else "no-answer")
-    found = p.stdout.decode("ascii", "replace").strip()
-    if not re.fullmatch("[01]{%d}" % len(ids), found):
-        raise NotSent("no-answer")
-    hits = [x for x, hit in zip(ids, found) if hit == "1"]
-    if len(hits) != 1:
-        raise NotSent("several-chats" if hits else "no-chat")
-    return hits[0]
+    found = p.stdout.strip()
+    if found != b"1":
+        raise NotSent("no-chat" if found == b"0" else "no-answer")
 
 
 # ---- proof ----------------------------------------------------------------------------------------------------
@@ -218,16 +239,41 @@ def newest():
     return rows[0][0] if rows else None
 
 
-def proof(mark, since, kind, identifier, text):
-    """The id of the one new outgoing message with this text in this chat, once Messages marked it sent.
+def new_rows(mark, since, chat):
+    """Outgoing messages in exactly this chat after the mark, or None when the database can't be read.
 
     An old message that syncs in late gets a new row too, so its own date counts as well (nanoseconds since 2001)."""
-    rows = query("SELECT DISTINCT m.guid, m.text, m.attributedBody, m.is_sent, m.error FROM message m "
+    return query("SELECT DISTINCT m.guid, m.text, m.attributedBody, m.is_sent, m.error FROM message m "
                  "JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat c ON c.ROWID = j.chat_id "
-                 "WHERE m.ROWID > ? AND m.date >= ? AND m.is_from_me = 1 AND c.chat_identifier = ? AND c.style = ?",
-                 (mark, int((since - 1 - EPOCH_2001) * 10 ** 9), identifier, 45 if kind == "person" else 43))
+                 "WHERE m.ROWID > ? AND m.date >= ? AND m.is_from_me = 1 AND c.guid = ?",
+                 (mark, int((since - 1 - EPOCH_2001) * 10 ** 9), chat))
+
+
+def look(ids):
+    """(the one chat that has one of these ids, the newest message row). Read-only and starts no process."""
+    mark = newest()
+    chats = query("SELECT DISTINCT guid FROM chat WHERE guid IN (%s)" % ",".join("?" * len(ids)), ids)
+    if mark is None or chats is None or new_rows(mark, time.time(), ids[0]) is None:
+        raise NotSent("no-database")  # there could be no proof, so nothing may be pressed
+    if len(chats) != 1:
+        raise NotSent("several-chats" if chats else "no-chat")
+    return chats[0][0], mark
+
+
+def chat_of(thread):
+    """The chat a send to this thread id goes to now, or None."""
+    where = target(thread)
+    try:
+        return look(where[2])[0] if where else None
+    except NotSent:
+        return None
+
+
+def proof(mark, since, chat, text):
+    """The id of the one new outgoing message with this text in this chat, once Messages marked it sent."""
     # Whether Messages keeps the newline at the end of a text isn't known, so it doesn't count.
-    same = [r for r in rows or [] if (r[1] or blob_text(r[2]) or "").rstrip("\n") == text.rstrip("\n")]
+    same = [r for r in new_rows(mark, since, chat) or []
+            if (r[1] or blob_text(r[2]) or "").rstrip("\n") == text.rstrip("\n")]
     if len(same) == 1 and same[0][3] == 1 and same[0][4] == 0:
         return same[0][0]
     return None
@@ -240,16 +286,15 @@ def proof_wait():
         return PROOF_WAIT
 
 
-def press(folder, chat, kind, identifier, text):
-    """Presses once. From the marker on, only proof counts: whatever osascript says, the message may be out."""
-    chat_file, mark, since = write(folder, "chat", chat), newest(), time.time()
-    write(folder, "pressed", "")
+def press(folder, chat, text, lease):
+    """Presses once. From then on only proof counts: whatever osascript says, the message may be out."""
+    mark, since = look([chat])[1], time.time()
     try:
         with contextlib.suppress(subprocess.TimeoutExpired):
-            osascript(PRESS_SCRIPT, [os.path.join(folder, "body"), chat_file], PRESS_TIMEOUT)
+            osascript(PRESS_SCRIPT, [os.path.join(folder, "body"), os.path.join(folder, "chat")], PRESS_TIMEOUT, lease)
         due = time.monotonic() + proof_wait()
-        while mark is not None:
-            guid = proof(mark, since, kind, identifier, text)
+        while True:
+            guid = proof(mark, since, chat, text)
             if guid:
                 print(json.dumps({"ok": True, "messageId": guid}))
                 return 0
@@ -265,17 +310,16 @@ def main(argv):
     try:
         if len(argv) != 1:
             raise NotSent("not-approved")
-        folder, text, thread = load(argv[0])
-        where = target(thread)
-        if not where:
-            raise NotSent("target")
-        kind, identifier, ids = where
-        if os.path.exists(os.path.join(folder, "pressed")):
-            return UNCLEAR  # an earlier run of this very snapshot pressed; only the human can say what came of it
-        return press(folder, find_chat(folder, ids), kind, identifier, text)
+        folder, text, chat, lease = load(argv[0])
+        try:
+            write(folder, "started", "")
+        except FileExistsError:
+            return UNCLEAR  # another run of this very snapshot may have pressed; only the human can say what came of it
+        find_chat(folder, chat, lease)
+        return press(folder, chat, text, lease)
     except NotSent as e:
         code = str(e)
-    except Exception:  # press() lets nothing else out once the marker is there
+    except Exception:  # press() lets nothing out once osascript may have started
         code = "failed"
     print(json.dumps({"ok": False, "sent": False, "reason": code}))
     return NOT_SENT

@@ -1248,6 +1248,7 @@ def send_payload(m, cfg, verb):
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
         **content(app, chat, thread, digest, files), **extra,
+        **(living.bound_chat(cfg, app, m) if verb in ("preview", "approve", "send") else {}),
     }
     encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
     return binding, text, files, hashlib.sha256(encoded).hexdigest()
@@ -1567,6 +1568,8 @@ def cmd_preview(a):
     }
     if masked:
         result["fullTextCommand"], result["maskNotice"] = mask_notice(a.id, shown["version"], masked)
+    if binding.get("chatId"):
+        result["chatId"] = binding["chatId"]
     if "mentions" in binding:
         result["mentions"] = binding["mentions"]
     result["delivery"] = {"way": way, "reason": reason}

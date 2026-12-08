@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """The outbox's own sender for the Messages app (issue #512).
 
-Everything runs through bin/fleet with scratch state. osascript is always a fake, first on PATH, and HOME is a scratch folder
-with a made-up Messages database, so neither the real app nor the real database can be reached. Names and numbers are made up.
+Everything runs through a scratch copy of the kit in which the sender's one osascript path is a fake, so the code under test
+doesn't have the real path at all. HOME is a scratch folder with a made-up Messages database. Names and numbers are made up.
 usage: test_messages_send.py [unittest args]
 """
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -19,17 +22,38 @@ import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
-sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
+SCRATCH = tempfile.TemporaryDirectory(prefix="messages kit ")  # the space is on purpose
+KIT, FAKE = Path(SCRATCH.name).resolve() / "kit", Path(SCRATCH.name).resolve() / "osascript"
+
+
+def copy_kit():
+    KIT.mkdir()
+    for part in HERE.parent.iterdir():
+        if part.name in ("bin", "lib"):
+            shutil.copytree(str(part), str(KIT / part.name), symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
+        elif part.name != ".git":
+            (KIT / part.name).symlink_to(part)
+    path = KIT / "lib" / "fleet_messages_send.py"
+    code, real = path.read_text(encoding="utf-8"), '"/usr/bin/osascript"'
+    if code.count("osascript\"") != 1 or "OSASCRIPT = " + real not in code:
+        sys.exit("the sender must name osascript exactly once, or these tests could start the real one")
+    path.write_text(code.replace(real, repr(str(FAKE))), encoding="utf-8")
+
+
+copy_kit()
+sys.path[:0] = [str(HERE), str(KIT / "lib")]
 import fleet_messages_send as sender  # noqa: E402
 import outbox_living_base as living  # noqa: E402
+living.FLEET = str(KIT / "bin" / "fleet")
 from no_host_tick import no_host_tick  # noqa: E402
 
 PERSON, GROUP, HANDLE = "iMessage;-;+15555550100", "iMessage;+;chat5550101", "+15555550100"
+SMS = "SMS;-;" + HANDLE
 TRICKY = 'Say "hi" \\ it\'s $HOME `x`\n\nline two \U0001F44D\U0001F3FD é\n'
 
 # The fake app. mode.json steers it; finds and presses are logged, with argv and environment-free copies of what it was given.
-OSASCRIPT = r'''#!%s
-import json, os, signal, sqlite3, sys, time
+OSASCRIPT = r'''
+import json, os, signal, sqlite3, subprocess, sys, time
 from pathlib import Path
 root = Path(os.environ["FIXTURE"])
 mode = json.loads((root / "mode.json").read_text())
@@ -48,17 +72,17 @@ with (root / ("presses" if pressing else "finds")).open("a") as f:
     f.write(json.dumps(files) + "\n")
 if not pressing:
     die("find")
+    if mode.get("break-database"):
+        (Path(os.environ["HOME"]) / "Library/Messages/chat.db").chmod(0)
     if mode.get("find-slow"):
         time.sleep(60)
     if mode.get("find-error"):
-        sys.stderr.write("execution error: private +15555550100 (%%s)\n" %% mode["find-error"])
+        sys.stderr.write("execution error: private +15555550100 (%s)\n" % mode["find-error"])
         sys.exit(1)
     print("".join("1" if x in mode["chats"] else "0" for x in files[0].split("\n")))
     sys.exit(0)
 text, chat = files
 die("press")
-if mode.get("unlock"):
-    (Path(os.environ["HOME"]) / "Library/Messages/chat.db").chmod(0o600)
 if mode.get("rows", 1):
     db = sqlite3.connect(str(Path(os.environ["HOME"]) / "Library/Messages/chat.db"))
     where = db.execute("SELECT ROWID FROM chat WHERE guid = ?", (mode.get("lands-in", chat),)).fetchone()[0]
@@ -69,13 +93,15 @@ if mode.get("rows", 1):
         b"\x92\x84\x84\x84\x08NSString\x01\x94\x84\x01+" + size + raw + b"\x86\x84\x02iI\x01"
     for n in range(mode.get("rows", 1)):
         row = db.execute("INSERT INTO message (guid, text, attributedBody, is_from_me, is_sent, error, date) VALUES (?,?,?,?,?,?,?)",
-                         ("AAAA0000-NEW-%%d" %% n, None if mode.get("blob") else body, blob if mode.get("blob") else None,
+                         ("AAAA0000-NEW-%d" % n, None if mode.get("blob") else body, blob if mode.get("blob") else None,
                           mode.get("from-me", 1), mode.get("is-sent", 1), mode.get("error", 0),
                           int((time.time() - 978307200 - mode.get("age", 0)) * 10 ** 9))).lastrowid
         db.execute("INSERT INTO chat_message_join VALUES (?, ?)", (where, row))
     db.commit()
     db.close()
 die("after the row")
+outbox = subprocess.run(["ps", "-o", "ppid=", "-p", str(os.getppid())], stdout=subprocess.PIPE).stdout
+(root / "pids").write_text(json.dumps([int(outbox), os.getppid(), os.getpid()]))
 (root / "pressed").touch()
 while (root / "hold").exists():
     time.sleep(.02)
@@ -98,6 +124,14 @@ if os.environ.get("KILL_AT") == "spawn":
             os.kill(os.getpid(), signal.SIGKILL)
         start(self, argv, *a, **k)
     subprocess.Popen.__init__ = started
+if os.environ.get("NEW_CONFIG"):  # the settings change right after the outbox read them, before it has the draft's text
+    import pathlib
+    read = pathlib.Path.read_bytes
+    def read_bytes(self):
+        if self.name == "m1.md" and os.path.exists(os.environ["NEW_CONFIG"]):
+            os.replace(os.environ["NEW_CONFIG"], os.environ["FLEET_OUTBOX_CONFIG"])
+        return read(self)
+    pathlib.Path.read_bytes = read_bytes
 '''
 
 
@@ -118,9 +152,12 @@ class Scratch(unittest.TestCase):
             d.mkdir(parents=True)
         (self.root / "adapter.py").write_text(living.ADAPTER)
         (self.root / "site" / "sitecustomize.py").write_text(SITE)
-        fake = self.root / "bin" / "osascript"
-        fake.write_text(OSASCRIPT % sys.executable)
-        fake.chmod(0o755)
+        (self.root / "app.py").write_text(OSASCRIPT, encoding="utf-8")
+        self.fake('exec %s "$FIXTURE/app.py" "$@"' % shlex.quote(sys.executable))
+        guard = self.root / "bin" / "osascript"  # on PATH, where the sender must never look
+        guard.write_text('#!/bin/sh\necho "$@" >> "$FIXTURE/guard"\nexit 1\n')
+        guard.chmod(0o755)
+        self.addCleanup(lambda root: self.assertFalse((root / "guard").exists(), "osascript was taken from PATH"), self.root)
         self.env = no_host_tick({k: v for k, v in os.environ.items() if k not in (
             "FLEET_ROLE", "FLEET_NAME", "FLEET_BIN", "FLEET_NOW", "FLEET_DECIDE", "FLEET_ROUTE", "TMUX", "TMUX_PANE")},
             str(self.root))
@@ -146,6 +183,21 @@ class Scratch(unittest.TestCase):
         (self.root / "list.json").write_text("[]")
         self.mode()
         self.configure()
+
+    def fake(self, line, shell="/bin/sh"):
+        FAKE.write_text("#!%s\n%s\n" % (shell, line))
+        FAKE.chmod(0o755)
+
+    def chats(self, *ids):
+        """The chats Messages has from now on."""
+        db = sqlite3.connect(str(self.db))
+        db.execute("DELETE FROM chat")
+        for guid in ids:
+            db.execute("INSERT INTO chat (guid, style, chat_identifier) VALUES (?,?,?)",
+                       (guid, 43 if ";+;" in guid else 45, guid.split(";")[2]))
+        db.commit()
+        db.close()
+        self.mode(chats=list(ids))
 
     def mode(self, **kw):
         (self.root / "mode.json").write_text(json.dumps({"chats": [PERSON, GROUP, "iMessage;-;+15555550199"], **kw}))
@@ -269,10 +321,26 @@ class Messages(Scratch):
     def test_a_handle_needs_exactly_one_chat(self):
         self.go("m1", thread=HANDLE)
         self.assertEqual(self.presses(), [["Lunch at one?", PERSON]])
-        self.mode(chats=[PERSON, "SMS;-;" + HANDLE])
-        out = self.go("m2", thread=HANDLE, rc=1)
-        self.assertIn(sender.REASONS["several-chats"], out)
-        self.assertEqual((len(self.presses()), self.state_of("m2")), (1, "verified"))
+        self.ready("m2", thread=HANDLE)
+        for ids, code in (((PERSON, SMS), "several-chats"), ((GROUP,), "no-chat")):
+            self.chats(*ids)
+            self.assertEqual(self.preview("m2")["delivery"], {"way": "copy", "reason": sender.REASONS[code]})
+        self.assertEqual(len(self.presses()), 1)
+
+    def test_a_handle_that_means_another_chat_than_on_the_card_is_refused(self):
+        self.ready("m1", thread=HANDLE)
+        card, _ = self.approve("m1")
+        self.assertEqual(card["chatId"], PERSON)
+        self.chats(SMS)
+        self.assertIn("show a fresh preview", self.send("m1", rc=1))
+        self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
+        card = self.preview("m1")  # the same change between the card and the typed send
+        self.chats(PERSON)
+        self.fleet("approve", "m1", "--version", card["version"], "--words", "send %d" % card["number"], desk="decide", rc=4)
+        self.chats(SMS)
+        self.approve("m1")
+        self.send("m1")
+        self.assertEqual(self.presses(), [["Lunch at one?", SMS]])
 
     def test_a_missing_chat_sends_nothing(self):
         self.mode(chats=[GROUP])
@@ -360,8 +428,23 @@ class Messages(Scratch):
         del cfg["send"]["builtin"]
         cfg["send"]["apps"] = ["teams", "messages"]
         self.config.write_text(json.dumps(cfg))
-        self.go()
+        for mid, thread in (("m1", "1234"), ("m2", HANDLE)):  # ids of that command; what they stand for isn't known here
+            self.ready(mid, thread=thread)
+            self.assertNotIn("Goes to", self.card(mid)[0])
+        self.approve("m1")
+        self.send("m1")
         self.assertEqual((len(self.sent()), self.lines("argv")), (1, []))
+
+    def test_settings_that_change_while_a_send_starts_stop_it(self):
+        self.two_apps()
+        self.ready("m1")
+        self.approve("m1")
+        cfg = json.loads(self.config.read_text())
+        cfg["send"].update(apps=["teams", "messages"], builtin=[])  # still a send, but with the box's own command
+        (self.root / "new.json").write_text(json.dumps(cfg))
+        self.assertIn("changed just now", self.send("m1", rc=1, NEW_CONFIG=str(self.root / "new.json")))
+        self.assertFalse((self.root / "new.json").exists())
+        self.assertEqual((self.lines("argv"), self.sent(), self.state_of()), ([], [], "verified"))
 
     def test_a_config_that_names_two_senders_or_another_app_is_refused(self):
         for send in ({"apps": ["messages"], "command": ["x"]}, {"builtin": ["teams"]}, {"builtin": "messages"}):
@@ -391,12 +474,25 @@ class Messages(Scratch):
         self.assertNotIn("the chat was checked", q["question"])
         self.assertEqual(len(self.presses()), 1)
 
+    def test_the_question_claims_no_check_that_did_not_run(self):
+        self.two_apps()
+        self.unclear(rows=0)
+        cfg = json.loads(self.config.read_text())
+        del cfg["send"]["builtin"]
+        self.config.write_text(json.dumps(cfg))
+        self.tick()
+        q, = self.questions()
+        self.assertIn("list", self.lines("calls"))  # the Teams adapter was asked, and it knows nothing about this draft
+        self.assertIn("the fleet can't check this chat", q["question"])
+        self.assertNotIn("the chat was checked", q["question"])
+
     def test_a_row_that_proves_nothing_is_unclear(self):
         other = "iMessage;-;+15555550199"
         for mode in ({"is-sent": 0}, {"error": 22}, {"from-me": 0}, {"text": "Something else"}, {"lands-in": other},
-                     {"lands-in": GROUP}, {"rows": 2}, {"age": 3600}):
+                     {"lands-in": GROUP}, {"lands-in": SMS}, {"rows": 2}, {"age": 3600}):
             with self.subTest(mode):
                 self.setUp()
+                self.chats(PERSON, GROUP, other, SMS)  # SMS: the same number, but not the chat that was pressed
                 self.unclear(**mode)
 
     def test_a_press_error_with_a_row_is_sent_and_without_one_is_unclear(self):
@@ -420,25 +516,57 @@ class Messages(Scratch):
         folder = self.root / "snap"
         folder.mkdir()
         (folder / "body").write_text("hi")
-        real = sender.osascript
-        self.addCleanup(setattr, sender, "osascript", real)
+        calls = []
 
-        def hangs(script, files, timeout):
+        def hangs(script, files, timeout, lease):
+            calls.append(script)
             raise subprocess.TimeoutExpired("osascript", timeout)
-        sender.osascript = hangs
+        for name, fake in (("osascript", hangs), ("look", lambda ids: (ids[0], 1)), ("proof_wait", lambda: 0),
+                           ("query", lambda *a: None)):  # never the real database in this process
+            self.addCleanup(setattr, sender, name, getattr(sender, name))
+            setattr(sender, name, fake)
         with self.assertRaisesRegex(sender.NotSent, "no-answer"):
-            sender.find_chat(str(folder), [PERSON])
-        self.assertFalse((folder / "pressed").exists())
-        query, sender.query = sender.query, lambda *a: None  # never the real database in this process
-        self.addCleanup(setattr, sender, "query", query)
-        self.assertEqual(sender.press(str(folder), PERSON, "person", HANDLE, "hi"), sender.UNCLEAR)
-        self.assertTrue((folder / "pressed").exists())
+            sender.find_chat(str(folder), PERSON, 0)
+        self.assertEqual(sender.press(str(folder), PERSON, "hi", 0), sender.UNCLEAR)
+        self.assertEqual(calls, [sender.FIND_SCRIPT, sender.PRESS_SCRIPT])
 
-    def test_no_access_to_the_database_is_unclear(self):
-        # The fake app can still write its row, and that row would be proof if the sender had seen the database before it.
-        self.db.chmod(0)
-        self.unclear(unlock=True)
-        self.assertEqual(self.db.stat().st_mode & 0o777, 0o600)
+    def break_database(self, how):
+        if how == "locked out":
+            self.db.chmod(0)
+        elif how == "missing":
+            self.db.unlink()
+        elif how == "garbage":
+            self.db.write_bytes(b"not a database " * 100)
+        else:
+            db = sqlite3.connect(str(self.db))
+            db.execute("DROP TABLE chat_message_join")
+            db.commit()
+            db.close()
+
+    def test_an_unreadable_database_is_refused_before_the_press(self):
+        for how in ("locked out", "missing", "garbage", "another layout"):
+            with self.subTest(how):
+                self.setUp()
+                self.ready("m1")
+                self.approve("m1")
+                self.break_database(how)
+                out = self.send("m1", rc=4)
+                self.assertIn("Full Disk Access", out)
+                self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
+                self.assertEqual(self.preview("m1")["delivery"], {"way": "copy", "reason": sender.REASONS["no-database"]})
+                self.fleet("copy", "m1")
+                self.assertEqual((self.root / "clipboard").read_text(), "Lunch at one?")
+
+    def test_a_database_that_goes_away_during_the_lookup_is_refused_before_the_press(self):
+        self.mode(**{"break-database": True})
+        self.assert_not_sent(self.go(rc=1), "no-database")
+        self.assertEqual(len(self.lines("finds")), 1)
+
+    def test_an_osascript_that_cannot_start_is_never_replaced_by_another(self):
+        self.ready("m1")
+        self.approve("m1")
+        self.fake("", shell="/no such/shell")
+        self.assert_not_sent(self.send("m1", rc=1), "failed")  # the guard on PATH is checked after every test
 
     # ---- permission, crashes, timeouts
 
@@ -473,24 +601,36 @@ class Messages(Scratch):
             self.send("m1", rc=1)
             self.assertEqual(len(self.presses()), count)
 
-    def test_an_outbox_killed_during_the_press_never_presses_again(self):
-        self.ready("m1")
-        self.approve("m1")
-        (self.root / "hold").touch()
-        p = subprocess.Popen(self.argv("send", "m1", desk="outbox"), env=self.env, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-        try:
-            due = time.monotonic() + 20
-            while not (self.root / "pressed").exists() and time.monotonic() < due:
-                time.sleep(.02)
-            self.assertTrue((self.root / "pressed").exists())
-            os.killpg(p.pid, signal.SIGKILL)
-        finally:
-            (self.root / "hold").unlink()
-            p.wait(20)
-        self.assertEqual(self.state_of(), "delivery-unclear")
-        self.send("m1", rc=1)
-        self.assertEqual(len(self.presses()), 1)
+    def test_a_press_that_outlives_the_outbox_still_counts_as_running(self):
+        for count in (1, 2):  # the outbox alone, then the outbox and the sender
+            with self.subTest(count):
+                self.setUp()
+                self.mode(rows=0)
+                self.ready("m1")
+                self.approve("m1")
+                hold = self.root / "hold"
+                hold.touch()
+                self.addCleanup(lambda path=hold: path.exists() and path.unlink())
+                p = living.LivingBase.start(self, "send", "m1", desk="outbox", signal="pressed")
+                pids = json.loads((self.root / "pids").read_text())
+                for pid in pids[:count]:
+                    os.kill(pid, signal.SIGKILL)
+                p.communicate(timeout=30)
+                os.kill(pids[2], 0)  # osascript still runs
+                this = self.row("m1")["approval"]
+                answer = ("answer", "m1", "not-sent", "--attempt", this)
+                self.assertIn("is being sent right now", self.fleet(*answer, desk="decide", rc=1))
+                self.tick()
+                self.assertEqual(self.questions(), [])
+                self.send("m1", rc=1)
+                self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", 1))
+                hold.unlink()
+                due = time.monotonic() + 20
+                while time.monotonic() < due and subprocess.run(["ps", "-p", ",".join(map(str, pids))],
+                                                                stdout=subprocess.DEVNULL).returncode == 0:
+                    time.sleep(.05)
+                self.fleet(*answer, desk="decide")  # the control: nothing runs any more
+                self.assertEqual((self.state_of(), len(self.presses())), ("verified", 1))
 
     def test_a_timeout_during_the_press_is_unclear_and_one_before_it_is_stopped(self):
         self.env["FLEET_OUTBOX_TIMEOUT"] = "10"
@@ -509,17 +649,18 @@ class Messages(Scratch):
         odir = self.root / "by-hand"
         snap = odir / "send-abcdefgh"
         snap.mkdir(parents=True)
-        ap = {"id": "m1", "approval": "ap-1", "fingerprint": "f", "app": "messages", "threadId": PERSON, "attachments": [],
+        ap = {"id": "m1", "approval": "ap-1", "fingerprint": "f", "app": "messages", "threadId": PERSON, "chatId": PERSON,
+              "attachments": [],
               "bodyHash": hashlib.sha256(b"hi").hexdigest(), "used": False}
         (snap / "body").write_text("hi")
         (snap / "approval.json").write_text(json.dumps(ap))
         (snap / ".lease").touch()
 
-        def run(used, body=b"hi"):
+        def run(used, body=b"hi", fds=()):
             ap["bodyHash"] = hashlib.sha256(body).hexdigest()
             (snap / "approval.json").write_text(json.dumps(ap))
             (odir / "approvals.jsonl").write_text(json.dumps(dict(ap, used=used)) + "\n")
-            p = subprocess.run([sys.executable, sender.__file__, str(snap / "approval.json")], env=self.env,
+            p = subprocess.run([sys.executable, sender.__file__, str(snap / "approval.json")], env=self.env, pass_fds=fds,
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", timeout=60)
             return p.returncode, p.stdout
 
@@ -527,17 +668,32 @@ class Messages(Scratch):
         self.assertEqual(run(True), refused)  # nobody holds the lease
         with (snap / ".lease").open("rb") as lease:
             fcntl.flock(lease, fcntl.LOCK_EX)
-            self.assertEqual(run(False), refused)  # not spent
+            mine = (lease.fileno(),)
+            self.assertEqual(run(True), refused)  # held, but not handed to this process
+            self.assertEqual(run(False, fds=mine), refused)  # not spent
             (snap / "body").write_text("changed")
-            self.assertEqual(run(True), refused)
+            self.assertEqual(run(True, fds=mine), refused)
             surrogate = b"hi \xed\xa0\xbd there"  # approved and unchanged, but not UTF-8
             (snap / "body").write_bytes(surrogate)
-            self.assertEqual(run(True, surrogate), (3, refused[1].replace("not-approved", "text")))
+            self.assertEqual(run(True, surrogate, mine), (3, refused[1].replace("not-approved", "text")))
             self.assertEqual(self.lines("argv"), [])
             (snap / "body").write_text("hi")
-            self.assertEqual(run(True)[0], 0)  # the control: all facts hold
-            self.assertEqual(run(True)[0], 4)  # the same snapshot never presses twice
-        self.assertEqual(len(self.presses()), 1)
+            self.assertEqual(run(True, fds=mine)[0], 0)  # the control: all facts hold
+            self.assertEqual(run(True, fds=mine)[0], 4)  # the same snapshot never presses twice
+            (snap / "started").unlink()
+            (snap / "chat").unlink()
+            (self.root / "hold").touch()
+            (self.root / "pressed").unlink()
+            with ThreadPoolExecutor() as pool:
+                first = pool.submit(run, True, b"hi", mine)
+                due = time.monotonic() + 20
+                while not (self.root / "pressed").exists() and time.monotonic() < due:
+                    time.sleep(.02)
+                second = run(True, fds=mine)
+                (self.root / "hold").unlink()
+                first.result()
+            self.assertEqual(second, (4, ""))  # while another one presses, "nothing was sent" would be untrue
+        self.assertEqual(len(self.presses()), 2)
 
 
 class OtherSystem(Scratch):

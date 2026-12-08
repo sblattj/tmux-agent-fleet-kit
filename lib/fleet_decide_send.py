@@ -131,7 +131,7 @@ def card(result, m, how, why, unclear=None):
     field("To", result["destination"])
     field("Thread", result["threadId"] or "none")
     chat_kind = later_piece("chat_kind")
-    kind = chat_kind and chat_kind(result["app"], result["threadId"])
+    kind = chat_kind and chat_kind(result.get("chatId"))
     if kind:
         field("Goes to", kind)
     if result.get("mentions"):
@@ -193,7 +193,7 @@ def unclear_card(a, cfg):
         pass  # the recipient and the number are enough to answer
     result = {"id": a.id, "number": number, "version": version, "app": row.get("app") or m.get("app") or "unknown",
               "destination": row.get("destination") or m.get("chat") or "unknown",
-              "threadId": row.get("threadId") or m.get("threadId"), "mentions": row.get("mentions"),
+              "threadId": row.get("threadId") or m.get("threadId"), "chatId": row.get("chatId"), "mentions": row.get("mentions"),
               "attachments": [x["name"] for x in row["attachments"]] if row.get("attachments") is not None
               else [Path(path).name for path in m.get("attachments") or []],
               "text": text, "maskedCount": masked}

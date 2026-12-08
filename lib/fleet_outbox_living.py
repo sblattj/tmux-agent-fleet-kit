@@ -644,9 +644,17 @@ def for_app(cfg, app):
         "unconfirmed_exit": [messages.UNCLEAR]}}
 
 
-def chat_kind(app, thread):
-    """"one person" or "a group" when the id of a Messages chat says so, else None."""
-    where = messages.target(thread) if app == "messages" else None
+def bound_chat(cfg, app, m):
+    """The exact chat the kit's own sender would use now. It is part of the approval, so another chat needs a new card.
+    Empty for every other sender and while the app is off."""
+    if app not in cfg["sendBuiltin"] or not cfg["switches"][app] or not cfg["send"]["enabled"] or sys.platform != "darwin":
+        return {}
+    return {"chatId": messages.chat_of(m.get("threadId"))}
+
+
+def chat_kind(chat):
+    """"one person" or "a group" for a chat id of the kit's own sender. Another sender's ids say nothing about that."""
+    where = messages.target(chat)
     return where and {"person": "one person", "group": "a group"}[where[0]]
 
 
@@ -691,7 +699,7 @@ def way(cfg, app, m=None):
         if why:
             return "copy", why
         return "send", "the switch is on and the kit sends it through Messages%s" % (
-            ", to " + chat_kind(app, m["threadId"]) if m is not None else "")
+            ", to " + chat_kind(m["threadId"]) if m is not None else "")
     missing = missing_settings(cfg)
     if missing:
         return "copy", "the send adapter isn't ready for approved snapshots: %s in %s" % (", ".join(missing), path)
@@ -1183,6 +1191,7 @@ def ask_unclear(st, waiting, t):
         st["questions"][this]["first"] = min(st["questions"][this]["first"], t)
     save_state(st)
     checked, seen, odd_rows, unknown, own = "no adapter can check the chat", True, set(), set(), []
+    listed = None
     try:
         cfg = ob.load_config()
         own = cfg["sendBuiltin"]
@@ -1193,6 +1202,7 @@ def ask_unclear(st, waiting, t):
                     print("WARN %s: %s" % (mid, what))
             checked = "the chat was checked and doesn't confirm it"
             odd_rows = {r["id"] for r in msgs if r["odd"]}
+            listed = {r["id"] for r in msgs}
             waiting, unknown = unclear_rows(read_ledger())
     except Exception as e:  # whatever the adapter answered, it only means that this check didn't work
         seen = False
@@ -1205,7 +1215,9 @@ def ask_unclear(st, waiting, t):
         if not m:
             q["done"] = True  # the check found the message
             continue
-        unchecked = m.get("app") in own  # the adapter doesn't look at these chats, so there is nothing to wait for
+        # The adapter doesn't look at these chats, so there is nothing to wait for. send.builtin may have changed since the
+        # send, so a Messages draft the adapter didn't list wasn't checked either.
+        unchecked = m.get("app") in own or (listed is not None and m.get("app") == "messages" and m["id"] not in listed)
         known = unchecked or (seen and m["id"] not in odd_rows)
         if not known and t - q["first"] < CHECK_GRACE:
             continue  # it may work at the next tick
