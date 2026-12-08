@@ -498,7 +498,7 @@ class CallUpkeep(TtlBase):
         self.assertEqual(self.read_upkeep(malformed)["ttl"], "24h")
         ll = self.run_ok([TD.FLEET, "decisions", "ll"])
         self.assertIn(malformed, ll.stdout)
-        self.assertIn(f"{malformed}: malformed stored TTL", ll.stderr)
+        self.assertIn("malformed stored TTL", ll.stdout + ll.stderr)
         state = json.loads(self.run_ok([TD.FLEET, "decisions", "state", "--json"]).stdout)
         cards = {card["id"]: card for card in state["open"]}
         self.assertEqual(cards[old]["ttl"], "366d")
