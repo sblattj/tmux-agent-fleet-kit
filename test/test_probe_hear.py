@@ -319,10 +319,20 @@ class ProblemInjectionTest(Base):
 class IntakeTest(Base):
     """DECIDE: `fleet decisions intake` turns a PROBE-ASK into a queued read-only probe; ROUTE gets PROBE-REQUEST."""
 
-    def intake(self, text):
-        e = dict(os.environ)
-        e["FLEET_ROLE"] = "decide"
-        return subprocess.run([FLEET, "decisions", "intake", text], capture_output=True, text=True, timeout=60, env=e)
+    def decide_env(self, name=None):
+        return dict(os.environ, FLEET_ROLE="decide", FLEET_NAME=name or self.env["FLEET_DECIDE"])
+
+    def intake(self, text, *, name=None):
+        return subprocess.run([FLEET, "decisions", "intake", text], capture_output=True, text=True, timeout=60,
+                              env=self.decide_env(name))
+
+    def test_listen_claiming_decide_role_cannot_intake(self):
+        line = 'PROBE-ASK acme/widget "acme/widget#12" (A, 09:00:00)'
+        r = self.intake(line, name=self.env["FLEET_NAME"])
+        self.assertEqual(r.returncode, 4, r.stderr)
+        self.assertIn("LISTEN (role decide) can't take in WATCH items", r.stderr)
+        self.assertEqual(self.probe_rows(), [])
+        self.assertEqual(self.route_msgs(), [])
 
     def test_probe_ask_starts_a_probe(self):
         line = 'PROBE-ASK acme/widget "the flaky test is in acme/widget#12" (Bob_Example, 09:01:10)'
@@ -342,9 +352,9 @@ class IntakeTest(Base):
         self.assertIn("BUSY", json.loads(r.stdout)["probes"][0]["result"])
 
     def test_nuked_target_is_not_probed(self):
-        e = dict(os.environ)
-        e["FLEET_ROLE"] = "decide"
-        subprocess.run([FLEET, "probe", "nuke", "acme/widget"], capture_output=True, text=True, timeout=60, env=e)
+        nuke = subprocess.run([FLEET, "probe", "nuke", "acme/widget"], capture_output=True, text=True, timeout=60,
+                              env=self.decide_env())
+        self.assertEqual(nuke.returncode, 0, nuke.stderr)
         r = self.intake('PROBE-ASK acme/widget "acme/widget#12 again" (A, 09:00:00)')
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("NUKED", json.loads(r.stdout)["probes"][0]["result"])
