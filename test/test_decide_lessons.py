@@ -653,8 +653,10 @@ class TestDecideLessons(Base):
         for number, name in ((10, "ledger.jsonl"), (11, "cards.jsonl"), (12, "practice.jsonl")):
             path = self.learn / name
             before = path.read_bytes() if path.exists() else b""
-            path.write_bytes(before + b"[" * 100000 + b"]" * 100000 + b"\n")
-            self.assertIn("Lesson:", self.type("learn"), name)
+            deep = b"[" * 100000 + b"]" * 100000  # a list on Python 3.14, too deep to parse before it
+            for row in (b"[1]", b"5", b"null", b'{"deep": ' + deep + b"}", deep):
+                path.write_bytes(before + row + b"\n")
+                self.assertIn("Lesson:", self.type("learn"), (name, row[:12]))
             self.assert_calls_work(number)
         self.assertEqual(self.route(), [])
 

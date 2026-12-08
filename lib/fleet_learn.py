@@ -196,7 +196,7 @@ def human_turns(now=None):
     first."""
     now = _now(now)
     out = []
-    for t in mesh._parse_lines(_p("turns.jsonl")):
+    for t in _objects(_p("turns.jsonl")):
         ts = _parse_ts(t.get("at"))
         if t.get("human") and ts and ts <= now and now - ts <= _turn_max_age() and isinstance(t.get("text"), str):
             out.append(t)
@@ -294,6 +294,12 @@ def _write(name, text):
     os.replace(tmp, p)
 
 
+def _objects(path):
+    """The log's JSON objects. Any other row is skipped: how deep a row may nest before it fails to parse differs by
+    Python version, so a damaged row can come back as a list."""
+    return [r for r in mesh._parse_lines(path) if isinstance(r, dict)]
+
+
 def _read_json(name, default):
     try:
         with open(_p(name)) as f:
@@ -386,7 +392,7 @@ def scheduler():
 # ---------------------------------------------------------------- ledger
 
 def _rows():
-    return mesh._parse_lines(_p("ledger.jsonl"))
+    return _objects(_p("ledger.jsonl"))
 
 
 def items(origin=None, status=None, include_retired=False):
@@ -488,7 +494,7 @@ def _ids_state():
     if sig is not None and _ids_cache["sig"] == sig:
         return _ids_cache["state"]
     state = {k: ({}, 0) for k in ID_KINDS}
-    for rec in (mesh._parse_lines(p) if sig is not None else []):
+    for rec in (_objects(p) if sig is not None else []):
         kind = rec.get("kind")
         if kind not in ID_KINDS:
             continue
@@ -671,7 +677,7 @@ def _drop_record(r, reason, at):
 
 def drop_records():
     """skey -> the latest drops.jsonl tombstone for it."""
-    return {d["skey"]: d for d in mesh._parse_lines(_p("drops.jsonl")) if isinstance(d, dict) and d.get("skey")}
+    return {d["skey"]: d for d in _objects(_p("drops.jsonl")) if isinstance(d, dict) and d.get("skey")}
 
 
 def _replay_drops(now, spare=()):
@@ -867,7 +873,7 @@ def _manual_record(r, stack, at):
 def manual_records():
     """skey -> the latest manual.jsonl record for it (stack manual, auto or dropped)."""
     out = {}
-    for rec in mesh._parse_lines(_p("manual.jsonl")):
+    for rec in _objects(_p("manual.jsonl")):
         if isinstance(rec, dict) and rec.get("skey"):
             out[rec["skey"]] = rec
     return out
@@ -1044,7 +1050,7 @@ def _add_record(r, at):
 def add_records():
     """skey -> the latest adds.jsonl record for it."""
     out = {}
-    for rec in mesh._parse_lines(_p("adds.jsonl")):
+    for rec in _objects(_p("adds.jsonl")):
         if isinstance(rec, dict) and rec.get("skey") and isinstance(rec.get("row"), dict):
             out[rec["skey"]] = rec
     return out
@@ -1092,7 +1098,7 @@ def _replay_adds(now, synced):
 def sourced_records():
     """eid -> the sourced.jsonl record for it ({at, eid, event})."""
     out = {}
-    for rec in mesh._parse_lines(_p("sourced.jsonl")):
+    for rec in _objects(_p("sourced.jsonl")):
         if isinstance(rec, dict) and rec.get("eid") and isinstance(rec.get("event"), dict):
             out.setdefault(str(rec["eid"]), rec)
     return out
@@ -1106,7 +1112,7 @@ def _edit_record(r, op, at, **f):
 
 def edit_records():
     """edits.jsonl records, oldest first."""
-    recs = [x for x in mesh._parse_lines(_p("edits.jsonl")) if isinstance(x, dict) and x.get("skey") and x.get("op")]
+    recs = [x for x in _objects(_p("edits.jsonl")) if isinstance(x, dict) and x.get("skey") and x.get("op")]
     return sorted(recs, key=lambda x: x.get("at") or "")
 
 
@@ -2171,7 +2177,7 @@ def sync(now=None, source_events=None):
 # ---------------------------------------------------------------- cards
 
 def _cards():
-    return mesh._parse_lines(_p("cards.jsonl"))
+    return _objects(_p("cards.jsonl"))
 
 
 def _save_cards(cs):
@@ -2786,7 +2792,7 @@ def _outcome_summary_cfg():
 def outcome_summaries():
     """outcomes.jsonl (kept): the newest summary per (item key, members hash)."""
     out = {}
-    for rec in mesh._parse_lines(_p("outcomes.jsonl")):
+    for rec in _objects(_p("outcomes.jsonl")):
         if rec.get("key") and rec.get("members"):
             out[(rec["key"], rec["members"])] = rec
     return out
@@ -3106,7 +3112,7 @@ def review(cid, answer, rating=None, now=None, grade=None, gradedBy=None, detail
     turn backs one review of a card; the answer defaults to those words), issue #275."""
     now = _now(now)
     c = card(cid)
-    used = {rv.get("turnAt") for rv in mesh._parse_lines(_p("reviews.jsonl"))
+    used = {rv.get("turnAt") for rv in _objects(_p("reviews.jsonl"))
             if rv.get("cid") == cid and rv.get("turnAt")}
     turn = attest("review a card", human_words, now, skip=lambda t: t["at"] in used)
     learn = turn is not None
@@ -3173,7 +3179,7 @@ def _resolve(rows, keyfield="skey", cards=None):
 
 def reviews(lid=None, include_orphans=False):
     """reviews.jsonl rows (the record), oldest first, with lid/cid resolved by source key (see _resolve)."""
-    out = _resolve(mesh._parse_lines(_p("reviews.jsonl")))
+    out = _resolve(_objects(_p("reviews.jsonl")))
     return [r for r in out if (include_orphans or r.get("lid")) and (lid is None or r.get("lid") == lid)]
 
 
@@ -3229,7 +3235,7 @@ def reattach_review(cid, at, key=None, unrecoverable=False, reason="", now=None)
 # ---------------------------------------------------------------- seen (the lesson half of the tuple, Q695)
 
 def seen_rows(include_orphans=False):
-    out = _resolve([r for r in mesh._parse_lines(_p("seen.jsonl")) if r.get("skey")])
+    out = _resolve([r for r in _objects(_p("seen.jsonl")) if r.get("skey")])
     return [r for r in out if include_orphans or r.get("lid")]
 
 
@@ -3261,7 +3267,7 @@ def mark_seen(lids, via="lesson", now=None, human_words=None, cursor=None):
 
 
 def digest_cursor():
-    ts = [r.get("at") for r in mesh._parse_lines(_p("seen.jsonl")) if r.get("via") == "digest-cursor"]
+    ts = [r.get("at") for r in _objects(_p("seen.jsonl")) if r.get("via") == "digest-cursor"]
     return max(ts) if ts else None
 
 
@@ -3467,7 +3473,7 @@ def entities():
     except OSError:
         return {}
     if _ENT_CACHE[0] != key:
-        _ENT_CACHE[0], _ENT_CACHE[1] = key, {e["id"]: e for e in mesh._parse_lines(p) if e.get("id")}
+        _ENT_CACHE[0], _ENT_CACHE[1] = key, {e["id"]: e for e in _objects(p) if e.get("id")}
     return _ENT_CACHE[1]
 
 
@@ -3740,7 +3746,7 @@ def _rebuild(now, source_events):
             if c.get("format") == OUTCOME and not c.get("retired"):
                 for k in c.get("keys") or []:
                     by_ck.setdefault("outcome:%s/%s" % (k, OUTCOME), c)
-        for rv in mesh._parse_lines(_p("reviews.jsonl")):
+        for rv in _objects(_p("reviews.jsonl")):
             c = by_ck.get(rv.get("ckey") or "")
             at = _parse_ts(rv.get("at"))
             if c is None or at is None or rv.get("rating") not in RATINGS:

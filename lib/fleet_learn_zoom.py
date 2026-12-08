@@ -190,7 +190,7 @@ def undo_replace(lid, now=None):
         for c in cs:
             if c["cid"] not in fresh:
                 continue
-            for rv in fl.mesh._parse_lines(fl._p("reviews.jsonl")):
+            for rv in fl._objects(fl._p("reviews.jsonl")):
                 at = fl._parse_ts(rv.get("at"))
                 if rv.get("ckey") == fl.ckey(c) and at and rv.get("rating") in fl.RATINGS:
                     c["sched"] = run(c.get("sched") or {}, rv["rating"], at)
