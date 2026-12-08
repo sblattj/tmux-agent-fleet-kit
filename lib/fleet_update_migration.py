@@ -1016,12 +1016,19 @@ def main(argv=None):
     parser.add_argument("--to", required=True)
     parser.add_argument("--install-root", required=True, type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--limit", type=float, default=0, help="stop after this many seconds (for --check)")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true")
     modes.add_argument("--check", action="store_true")
     modes.add_argument("--rollback", action="store_true")
     args = parser.parse_args(argv)
+
+    def expired(number, _frame):
+        raise Interrupted(number)
     try:
+        if args.limit:
+            signal.signal(signal.SIGALRM, expired)
+            signal.setitimer(signal.ITIMER_REAL, args.limit, 1)  # again each second, in case something caught the first
         candidate = version(MODULE.parent.parent)
         if candidate[0] < 1:
             return 0

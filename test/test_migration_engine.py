@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 from types import ModuleType, SimpleNamespace
 import unittest
 from unittest import mock
@@ -636,6 +637,24 @@ class List(Case):
         self.assertNotIn("migration", self.ls(False))
         self.run_it()
         self.assertNotIn("migration", self.ls(True))
+
+    def test_a_unit_that_fails_or_hangs_does_not_keep_the_lanes(self):
+        kind = type("Late", (core.Unit,), {"__module__": "fleet_migration_late"})
+        self.fixture_module("fleet_migration_late", Late=kind, units=lambda ctx: [kind(ctx, "late", "late")])
+        self.modules = (*self.modules, "fleet_migration_late")
+        with mock.patch.object(core, "UNIT_MODULES", self.modules):
+            self.run_it()
+        self.ls(False)  # makes the tree
+        for body, lines in (("raise ValueError", 1), ("self.ctx.run(['sleep', '40'], 60)", 0), ("return True", 1), ("return False", 0)):
+            self.path("tree/lib/fleet_migration_late.py").write_text(
+                f"import fleet_update_migration as core\n\n\nclass Late(core.Unit):\n    def unfinished(self):\n        {body}\n")
+            with self.subTest(body):
+                start = time.monotonic()
+                text = self.ls(True)
+                self.assertLess(time.monotonic() - start, 30)
+                self.assertIn("ROUTE cli=", text)
+                self.assertEqual((text.count(core.PENDING), "Traceback" in text), (lines, False))
+                self.assertLess(text.index("ROUTE cli="), text.find(core.PENDING) if lines else len(text))
 
 
 class Refresh(Case):

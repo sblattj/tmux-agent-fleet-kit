@@ -2302,7 +2302,7 @@ proof_agy() { # name pane mode resume-sid log
 migration_line() { # only for a person at a terminal: scripts and agents read `fleet ls` too
   [ -t 1 ] && [ -t 2 ] || return 0
   FLEET_STATE=$STATE python3 -B "$ROOT/lib/fleet_update_migration.py" --from legacy --to "$(cat "$ROOT/VERSION")" --install-root "$ROOT" \
-    --check 3>&2 2>/dev/null >&3 || true
+    --check --limit 5 3>&2 2>/dev/null >&3 || true
 }
 
 cmd_ls() {
@@ -2536,7 +2536,7 @@ case $sub in
       || die "move-stop is internal to CLI move recovery"
     ROSTER=$FLEET_MOVE_STAGE
     stop_lane_pane "$1" "$2" ;;
-  ls) migration_line; cmd_ls ;;
+  ls) cmd_ls; migration_line ;;  # the lanes never wait for it
   lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
   attach) cmd_attach ;;
   layout) cmd_layout ;;
