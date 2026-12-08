@@ -469,7 +469,7 @@ import fleet_decisions as decisions
 def die_in_delivery(*args, **kwargs):
     os._exit(77)
 
-with patch.object(decisions, "retry_store_delivery", side_effect=die_in_delivery):
+with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_delivery):
     decisions.pick("Q1", option="a", version=sys.argv[1], frontend="cli")
 """
         log = self.state / "decisions-log.jsonl"
