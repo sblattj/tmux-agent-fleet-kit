@@ -1849,6 +1849,7 @@ esac
         transcript.parent.mkdir(parents=True)
         shutil.copyfile(ROOT / "test" / "fixtures" / "lifecycle" / f"{cli}-goal-achieved.jsonl", transcript)
         opts[home_var] = str(home)
+        opts[f"FLEET_{cli.upper()}_BIN"] = str(ROOT / "test" / "stubs" / cli)
         self.edit_roster_lane(OWNER, cli=cli, goalFile=str(goal), session_id=session)
         self.write_learn_goal(goal, "Ship PROJ-1", [a], created="2026-01-01T10:00:00Z")
         self.assertIn("goal=achieved", self.fleet("park", OWNER, "--no-compact", **opts))
