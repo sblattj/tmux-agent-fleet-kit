@@ -28,6 +28,7 @@ import sys
 import threading
 import time
 import unicodedata
+from contextlib import suppress
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -346,13 +347,18 @@ _TASK = re.compile(r"\b(?:(?:can|could|would|will) you|please (?:\w+)|action (?:
                    r"(?:remember|make sure) to|let me know)\b", re.I)
 
 
+def without_accents(text):
+    letters = "".join(ch for ch in unicodedata.normalize("NFD", text) if not unicodedata.combining(ch))
+    return unicodedata.normalize("NFC", letters)
+
+
 def personal_list_sender(item):
     """Recognize a person in a list's From field using more than the display name."""
     name, address = email.utils.parseaddr(one_line(item.get("from")))
     local, sep, host = address.lower().partition("@")
     mailbox = local.split("+", 1)[0]
     person, via, _ = name.casefold().partition(" via ")
-    person = "".join(ch for ch in unicodedata.normalize("NFD", person) if not unicodedata.combining(ch))
+    person = without_accents(person)
     words = re.findall(r"[^\W\d_]+", person)
     if not (sep and mailbox and host and len(words) >= 2) or words[0] == "the":
         return False
@@ -362,6 +368,7 @@ def personal_list_sender(item):
     list_name = re.split(r"[.@]", list_id, maxsplit=1)[0]
     if mailbox == list_name:
         return False
+    mailbox = without_accents(mailbox.casefold())
     given = words[-1] if "," in person else words[0]
     compact = re.sub(r"[._-]", "", mailbox)
     return mailbox == given or compact in ("".join(words), "".join(reversed(words)))
@@ -445,6 +452,27 @@ def load_backlog(source, recover=False):
 
 def save_backlog(source, items, expired):
     _write_private(backlog_path(source), {"items": items, "expired": expired})
+
+
+def queue_outage_changed(source, error):
+    """Remember a marking poll's I/O error. The shared inbox lock is already held."""
+    marker = backlog_path(source) + ".outage"
+    if error is None:
+        with suppress(OSError):
+            os.unlink(marker)
+        return False
+    try:
+        with open(marker, encoding="utf-8") as f:
+            if json.load(f) == error:
+                return False
+    except (OSError, ValueError, RecursionError):
+        pass
+    try:
+        _write_private(marker, error)
+    except OSError:
+        with suppress(OSError):
+            os.unlink("%s.tmp.%d" % (marker, os.getpid()))
+    return True
 
 
 def counted_preview(item):
@@ -777,9 +805,13 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     report_error(n, "%s; recovered readable previews" % e, as_json, out)
                     repaired = True
             except ValueError as e:
-                report_error(n, str(e), as_json, out)
+                if not mark or queue_outage_changed(n, str(e)):
+                    report_error(n, str(e), as_json, out)
                 pending, expired = {}, 0
                 queue_available = False
+            else:
+                if mark:
+                    queue_outage_changed(n, None)
             new, added = [], {}
             for o in kept:
                 if o["id"] in seen:

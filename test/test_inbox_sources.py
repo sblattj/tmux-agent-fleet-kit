@@ -786,6 +786,85 @@ class FilterTest(Base):
         self.assertEqual([i for _, i, _ in self.records(self.poll("--json"))], ["given", "accented", "reversed"])
         self.assertEqual(self.digest(), [("mail", "unrelated", "newsletter")])
 
+    def test_list_sender_matches_unicode_mailboxes(self):
+        self.config(texts=False, plain=["mail"])
+        headers = {"list_id": "<team.example.com>", "list_unsubscribe": "<mailto:team@example.com>"}
+        senders = {
+            "full": "José García <josé.garcía@example.com>",
+            "given": "José García <josé@example.com>",
+            "korean": "김 철수 <김철수@example.com>",
+            "japanese": "がく たろう <がく@example.com>",
+            "cyrillic": "Йордан Пример <йордан@example.com>",
+        }
+        self.jsonl("mail.jsonl", [
+            {"id": i, "from": sender, "body": "Can you sign?", **headers}
+            for i, sender in senders.items()
+        ])
+        self.assertEqual([i for _, i, _ in self.records(self.poll("--json"))], list(senders))
+        self.assertEqual(self.digest(), [])
+
+    def test_poll_reports_unreadable_queue_once_per_outage(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        os.mkdir(path)
+
+        def errors(result):
+            return [row["error"] for row in map(json.loads, result.stdout.splitlines()) if "error" in row]
+
+        # Read-only commands can report the error, but only a marking poll remembers it.
+        self.assertEqual(len(errors(self.poll("--json", "--no-mark"))), 1)
+        self.assertEqual(len(errors(self.fleet("what-changed", "--json"))), 1)
+        for i, count in enumerate((1, 0, 0)):
+            self.jsonl("mail.jsonl", [{"id": str(i), "body": "Please sign today"}])
+            result = self.poll("--json")
+            self.assertEqual(self.records(result), [("mail", str(i), "attention")])
+            self.assertEqual(len(errors(result)), count)
+        self.assertEqual(len(errors(self.poll("--json", "--no-mark"))), 1)
+        self.assertEqual(len(errors(self.fleet("what-changed", "--json"))), 1)
+
+        # Seeing a repaired queue through either command must not clear the marker.
+        os.rmdir(path)
+        self.assertEqual(errors(self.poll("--json", "--no-mark")), [])
+        self.assertEqual(errors(self.fleet("what-changed", "--json")), [])
+        os.mkdir(path)
+        self.assertEqual(errors(self.poll("--json")), [])
+
+        # After a marking poll observes a repair, the same error is a new outage.
+        os.rmdir(path)
+        self.assertEqual(errors(self.poll("--json")), [])
+        os.mkdir(path)
+        second = errors(self.poll("--json"))
+        self.assertEqual(len(second), 1)
+        self.assertIn(path, second[0])
+        self.assertEqual(errors(self.poll("--json")), [])
+
+        # A different I/O error reports once even without a successful poll between them.
+        os.rmdir(path)
+        os.symlink(path, path)
+        different = errors(self.poll("--json"))
+        self.assertEqual(len(different), 1)
+        self.assertNotEqual(different, second)
+        self.assertEqual(errors(self.poll("--json")), [])
+
+    def test_poll_reports_each_time_when_queue_outage_marker_cannot_be_written(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        marker = path + ".outage"
+        os.mkdir(path)
+        os.mkdir(marker)
+        for _ in range(2):
+            result = self.poll("--json")
+            errors = [row["error"] for row in map(json.loads, result.stdout.splitlines()) if "error" in row]
+            self.assertEqual(len(errors), 1)
+            self.assertIn(path, errors[0])
+        self.assertTrue(os.path.isdir(marker))
+        self.assertFalse(any(name.startswith("deferred-mail.json.outage.tmp.") for name in os.listdir(self.lists)))
+        os.rmdir(marker)
+        self.assertIn(path, self.poll("--json").stdout)
+        self.assertNotIn(path, self.poll("--json").stdout)
+
     def test_unreadable_queue_raises_requests_and_retries_deferred_items(self):
         self.config(texts=False, plain=["mail", "chat"])
         path = os.path.join(self.lists, "deferred-mail.json")
