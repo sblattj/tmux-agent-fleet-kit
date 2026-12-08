@@ -323,7 +323,8 @@ cat > "$T/bin/fakefleet" <<'STUB'
 set -eu
 last=("${@: -3}")
 test "${last[1]}" = prompt
-python3 "$FLEET_TEST_LIB/fleet_roster.py" merge "${last[0]}" '{"session_id":"fresh-session","status":"live"}'
+python3 "$FLEET_TEST_LIB/fleet_roster.py" merge "${last[0]}" "$(jq -nc --arg id "${FLEET_BROWSE_HANDOVER:-}" \
+    '{session_id:"fresh-session",status:"live",browseHandover:{id:$id,session:"fresh-session"}}')"
 STUB
 export FLEET_TEST_LIB=$HERE/../lib
 for mode in automatic explicit; do

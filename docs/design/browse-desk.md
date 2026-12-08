@@ -125,17 +125,18 @@ The browser can still change documents or receive input between that check and t
 to validate the inspected document and its safety conditions in the toolkit before automatic parking can be
 enabled.
 
-A parked lane keeps its reservations. A fresh reopen or CLI move transfers the previous session's
-reservations to the verified new session. A new lane using the same name starts without those reservations.
-Fleet writes the handoff after a successful launch. A busy or unreadable handoff warns and leaves the
-existing reservation in place. A session mismatch alone leaves the target protected under its previous
-session. A confirmed stop yields the live target and keeps the saved address for reopen. A confirmed lane
-exit retires the reservation. Reap keeps the retired target's protection even when a listing omits it.
-Reap also protects targets matching a pending reopen's marker when the browser address uses another spelling.
+A parked lane with unfinished work keeps its reservations. Before a fresh reopen or CLI move,
+Fleet records which session the launch continues. The launch publishes its identity with the assigned
+session. Fleet can then transfer the reservations even if the launch or its wrapper exits early.
+A busy reservation write can finish on the next tick or tab command. A new lane using the same name
+does not inherit the reservation. A confirmed stop yields the live target and keeps the saved address
+for reopen while the lane has unfinished work. A confirmed lane exit or a parked lane whose goal has
+ended retires the reservation. Reap keeps the retired target's protection even when a listing omits it.
+Lease release and reap also protect exact matches to a pending reopen's marker across endpoint spellings.
 
-Fleet keeps a target reserved after the first healthy listing that omits it. It makes the saved address
-available for reopen after a second tab sweep with a healthy listing from the same browser instance,
-or after a verified browser restart. Listings taken by the reopen command do not count as tab sweeps.
+Fleet keeps a target reserved until two `fleet tick` sweeps at least 60 seconds apart omit it from
+healthy listings of the same browser instance, or the browser is verified to have restarted.
+Manual sweeps and reopen listings do not count toward the two ticks.
 The private reservation ledger under `$FLEET_STATE/browse/` is mode `0600` and stores the full address,
 including query parameters and fragments. Fleet sends addresses to the pinned toolkit over stdio.
 The tab listing omits the address.

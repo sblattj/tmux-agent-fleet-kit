@@ -1048,7 +1048,7 @@ def browse_sweep():
     if not fb:
         return
     try:
-        fb.sweep()
+        fb.sweep(tick=True, goal_state=goal_state)
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN browse sweep: %s" % e)
 
