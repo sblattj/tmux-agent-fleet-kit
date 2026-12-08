@@ -113,11 +113,12 @@ lane_pid=$(tmux -L "$SOCK" display-message -p -t obt:lane1 '#{pane_pid}')
 jq -n --argjson p "$lane_pid" '{lane1: {name: "lane1", role: "worker", pid: $p, cli: "test"}}' > "$FLEET_STATE/roster.json"
 pane_try() { # MSG ROLE|- ENV... : run approve MSG in a new pane of the server (ENV words go before it); with a ROLE,
   # the new pane is first registered with tmux pane identity, optionally plus its live PID, and runs that lane's
-  # launch script, or the one of lane $RUNS (issue #388). Prints "rc output"
-  local msg=$1 role=$2 id script pid=0; shift 2
+  # launch script, or the one of lane $RUNS (issue #388). VERB=mark-sent runs that instead of approve. Prints "rc output"
+  local msg=$1 role=$2 id script pid=0 words="--words '$pane_words'"; shift 2
+  [ "${VERB:-approve}" = approve ] || words=
   rm -f "$T/pane.out" "$T/pane.rc" "$T/go" "$T/cli.pid"
   script=$FLEET_STATE/launch/${RUNS:-p-$role}.sh; mkdir -p "$FLEET_STATE/launch"
-  local run="while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox approve $msg --version '$pane_token' --words '$pane_words' > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'"
+  local run="while [ ! -e '$T/go' ]; do sleep 0.1; done; $* '$FLEET' outbox ${VERB:-approve} $msg --version '$pane_token' $words > '$T/pane.out' 2>&1; echo \$? > '$T/pane.rc'"
   if [ -n "${PANE_AT:-}" ]; then
     printf '%s\n' "echo \$\$ > '$T/cli.pid'" "$run" > "$script.child"
     printf '%s\n' "bash '$script.child'; exit \$?" > "$script"
@@ -171,6 +172,29 @@ pane_token=$(jq -er .version <<<"$card")
 pane_words="send $(jq -er .number <<<"$card")"
 out=$(PANE_AT=now pane_try m11 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
 eq "control: a desk with both pane and a live registered pid approves" 0 "${out%% *}"
+
+# issue #503: Codex has no rule for approve and mark-sent, so for a Codex lane this check is the only layer
+card=$(preview m8)
+pane_token=$(jq -er .version <<<"$card")
+pane_words="send $(jq -er .number <<<"$card")"
+rows=$(napprovals)
+for r in worker route watch; do
+  for v in approve mark-sent; do
+    for e in "FLEET_ROLE=$r" "-u FLEET_ROLE" "FLEET_ROLE=decide FLEET_NAME=DECIDE"; do
+      # shellcheck disable=SC2086
+      out=$(VERB=$v pane_try m8 "$r" env $e)
+      eq "#503 a pane-only $r lane, env $e: $v refused (exit 1)" 1 "${out%% *}"
+      # a lane that states its own role is refused by that alone; a hidden or claimed one only by its pane
+      [ "$e" = "FLEET_ROLE=$r" ] || t "#503 $v, env $e: it names the lane p-$r" has "$out" "runs under lane p-$r"
+    done
+  done
+done
+eq "#503 nothing was approved" "$rows" "$(napprovals)"
+eq "#503 the draft is still open" verified "$(jq -r .m8.state "$FLEET_STATE/outbox/ledger.json")"
+out=$(pane_try m8 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
+eq "#503 control: the pane-only DECIDE approves that same card" 0 "${out%% *}"
+out=$(VERB=mark-sent pane_try m8 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
+eq "#503 control: and marks it sent" 0 "${out%% *}"
 
 echo '{}' > "$FLEET_STATE/roster.json"
 out=$(pane_try m11 worker env -u FLEET_ROLE)

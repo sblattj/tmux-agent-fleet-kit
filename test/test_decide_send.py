@@ -23,10 +23,13 @@ ROOT = Path(__file__).resolve().parent.parent
 FLEET = str(ROOT / "bin/fleet")
 AS = str(ROOT / "test/fleet_as.py")
 sys.path.insert(0, str(ROOT / "lib"))
-import fleet_acp_perm as perm  # noqa: E402
-import fleet_decide_send as decide_send  # noqa: E402
-import fleet_outbox as outbox  # noqa: E402
-import fleet_role_guard as guard  # noqa: E402
+# fleet_outbox takes its state path from the environment at import, so it never sees this machine's fleet.
+with tempfile.TemporaryDirectory(prefix="decide-send-import-") as scratch, \
+        mock.patch.dict(os.environ, FLEET_STATE=scratch, FLEET_CONFIG_DIR=scratch):
+    import fleet_acp_perm as perm  # noqa: E402
+    import fleet_decide_send as decide_send  # noqa: E402
+    import fleet_outbox as outbox  # noqa: E402
+    import fleet_role_guard as guard  # noqa: E402
 
 WHO = {"decide": ("lane:decide:DECIDE", "decide", "DECIDE"), "outbox": ("lane:outbox:OUTBOX", "outbox", "OUTBOX"),
        "route": ("lane:route:ROUTE", "route", "ROUTE"), "watch": ("lane:watch:WATCH", "watch", "WATCH"),
@@ -436,11 +439,11 @@ class Desks(Base):
         for who in ("worker", "route", "watch", "outbox", "human"):
             for args in (("preview", "d1", "--card"), approve):
                 self.run_(who, "outbox", *args, rc=1)
-        # Codex has no rule for these two, so the live desk check is the only layer there.
+        # A claimed role changes nothing. test_outbox_role_trust.sh has the lanes known by pane only, as Codex ones are.
         for who in ("worker", "route", "watch"):
             for env in ({}, {"FLEET_ROLE": "decide"}, {"FLEET_ROLE": "decide", "FLEET_NAME": "DECIDE"}, {"FLEET_ROLE": ""}):
-                self.run_(who, "outbox", *approve, rc=1, FLEET_CLI="codex", **env)
-                self.run_(who, "outbox", "mark-sent", "d1", "--version", version, rc=1, FLEET_CLI="codex", **env)
+                self.run_(who, "outbox", *approve, rc=1, **env)
+                self.run_(who, "outbox", "mark-sent", "d1", "--version", version, rc=1, **env)
         self.assertEqual((self.approvals(), self.ledger()), ([], before))
         self.type_send(number, version)
         for who in ("worker", "route", "watch", "decide", "human"):
@@ -448,6 +451,24 @@ class Desks(Base):
         self.assertEqual(self.sent(), [])
         self.send()  # control
         self.assertEqual(len(self.sent()), 1)
+
+    def test_an_approval_from_before_the_update_sends_nothing(self):
+        self.draft()
+        number, version, _ = self.card()
+        self.type_send(number, version)
+
+        def older(rows):
+            for key in ("way", "what"):
+                del rows["d1"]["sendPreview"][key]
+        self.edit_ledger(older)
+        self.send(rc=4)
+        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version, rc=4)
+        self.assertEqual((self.sent(), [row["used"] for row in self.approvals()]), ([], [False]))
+        number, version, _ = self.card()  # control: a new card and a new send NUMBER go out
+        self.send(rc=1)
+        self.type_send(number, version)
+        self.send()
+        self.assertEqual([row["version"] for row in self.sent()], [version])
 
     def test_messages_approve_nothing(self):
         self.draft()
