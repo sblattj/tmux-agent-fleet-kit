@@ -14,8 +14,10 @@ One line per kit file the installers place, with a verdict:
   missing   not installed
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
   ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
-  optional  not installed and not required (the fleet MCP entry: install --mesh), or a CLI the kit is not in use for
-  invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed)
+  optional  not installed and not required (the fleet MCP entry: install --mesh; a desk goal file nothing needs yet,
+            issue #472), or a CLI the kit is not in use for
+  invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed), or a desk goal file
+            that can't be read or fails `fleet-goal check` (issue #472)
   hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
@@ -675,14 +677,67 @@ def check_rm_timeout():
     return out or [item("rm-timeout", name, "environment", "ok")]
 
 
+def open_desk_call():
+    """The id of an open decisions.jsonl call that desk.sh wrote (origin "desk"), else None. desk.sh writes one only with
+    its goal file in place, and `desk.sh answer` needs the file to close it."""
+    try:
+        with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
+            lines = f.readlines()
+    except (OSError, ValueError):
+        return None
+    for ln in lines:
+        try:
+            r = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(r, dict) and r.get("origin") == "desk" and r.get("status") == "open":
+            return r.get("id")
+    return None
+
+
 def check_desk_goal():
-    g = os.environ.get("FLEET_DESK_GOAL") or os.path.join(state_dir(), "desk.goal.json")
-    if os.path.isfile(g):
-        return [item("desk-goal", "desk goal file", g, "ok")]
-    return [item("desk-goal", "desk goal file", g, "missing",
-                 'fleet-goal new %s --goal "Run the decisions desk" --report-to ROUTE' % g,
-                 "the DECISIONS page and `fleet decisions desk` use this file; a desk on another goal file is "
-                 "invisible to the page")]
+    """Issue #472: no installer makes this file and the page, `ll` and picks work without it; only desk.sh's write verbs
+    need it, and they print the command that makes it. So absent is a finding only when something here needs the file.
+    A file that is there must be one desk.sh can use: readable and passing `fleet-goal check`."""
+    named = os.environ.get("FLEET_DESK_GOAL")
+    g = named or os.path.join(state_dir(), "desk.goal.json")
+    name, q = "desk goal file", shlex.quote(g)
+    new = 'fleet-goal new %s --goal "Run the decisions desk" --report-to ROUTE' % q
+    retake = "fleet decisions doctor --apply"  # puts the store's open calls back on the desk
+    try:
+        os.lstat(g)
+    except (FileNotFoundError, NotADirectoryError):
+        call = open_desk_call()
+        if call:
+            return [item("desk-goal", name, g, "missing", "%s && %s" % (new, retake),
+                         "%s is open on the desk, and `fleet decisions desk` can't answer it without this file" % call)]
+        if named:
+            return [item("desk-goal", name, g, "missing", new, "FLEET_DESK_GOAL names this file")]
+        return [item("desk-goal", name, g, "optional", None,
+                     "absent: only `fleet decisions desk` needs it, to take calls onto the desk. To make it: %s" % new)]
+    except OSError as e:
+        return [item("desk-goal", name, g, "invalid", "ls -ld %s  (then make that directory readable)"
+                     % shlex.quote(os.path.dirname(g) or "."), "cannot read: %s" % e.strerror)]
+    old = shlex.quote("%s.broken.%s" % (g, RUN_TS))
+    replace = "mv %s %s && %s && %s" % (q, old, new, retake)
+    try:
+        with open(g) as f:
+            whole = isinstance(json.load(f), dict)
+        why = None if whole else "top level must be an object"
+    except PermissionError as e:
+        return [item("desk-goal", name, g, "invalid", "chmod u+rw %s" % q, "cannot read: %s" % e.strerror)]
+    except OSError as e:
+        why = "cannot read: %s" % e.strerror
+    except ValueError as e:
+        why = "not valid JSON: %s" % e
+    if why:
+        return [item("desk-goal", name, g, "invalid", replace, why)]
+    p = subprocess.run([os.path.join(ROOT, "bin", "fleet-goal"), "check", g], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    if p.returncode:
+        return [item("desk-goal", name, g, "invalid", "fleet-goal check %s  (then fix the field it names)" % q,
+                     (p.stdout.strip().splitlines() or ["fleet-goal check failed"])[0])]
+    return [item("desk-goal", name, g, "ok")]
 
 
 def check_roles():

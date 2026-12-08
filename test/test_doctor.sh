@@ -31,7 +31,7 @@ stubs=$tmp/stubs; mkdir -p "$stubs"
 cp "$SRC/test/stubs/claude-plugin" "$stubs/claude"
 export HOME=$H PATH="$stubs:$PATH" FLEET_STATE=$tmp/state XDG_CONFIG_HOME=$H/.config FLEET_PREFIX=$H/.local
 export FLEET_CDP_INSTALL=0 FLEET_AGY_HOME=$H/.gemini FLEET_AGY_BIN=/nonexistent
-unset CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR
+unset CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR FLEET_ROLE FLEET_NAME FLEET_GOAL_BIN FLEET_MESH_PY
 mkdir -p "$FLEET_STATE"
 bash "$KIT/install/claude.sh" --prefix "$H/.local" --no-desks > "$tmp/install.log" 2>&1 \
   && pass "install/claude.sh ran in the scratch HOME" || { fail "install/claude.sh ran (see below)"; cat "$tmp/install.log"; }
@@ -42,7 +42,7 @@ doc() { "$KIT/bin/fleet" doctor install --json > "$tmp/doc.json" 2> "$tmp/doc.er
 v() { jq -r --arg k "$1" --arg n "$2" '[.items[] | select(.kind == $k and .name == $n) | .verdict] | join(",")' "$tmp/doc.json"; }
 rc() { cat "$tmp/doc.rc"; }
 
-# ---- a fresh install is clean, except the desk goal file the installer does not make
+# ---- a fresh install is clean: the installer makes no desk goal file and nothing needs one yet (issue #472)
 doc
 eq "fresh install: the claude plugin is ok (settings keys point at this kit)" "$(v plugin 'claude plugin fleet@fleet-kit')" ok
 eq "fresh install: no claude skill item (the plugin serves them)" "$(jq -r '[.items[] | select(.kind == "skill" and (.name | startswith("claude ")))] | length' "$tmp/doc.json")" 0
@@ -51,13 +51,78 @@ eq "fresh install: rules copied (doctor re-render == fc_render_rules)" "$(v rule
 eq "fresh install: CLAUDE.md import ok" "$(v import 'CLAUDE.md fleet rules import')" ok
 eq "fresh install: bin fleet linked" "$(v bin fleet)" linked
 eq "fresh install: bin tafk linked" "$(v bin tafk)" linked
-eq "fresh install: desk goal file missing" "$(v desk-goal 'desk goal file')" missing
-eq "fresh install: exit 1 on the missing goal file" "$(rc)" 1
+eq "fresh install: no desk goal file is optional, not a finding" "$(v desk-goal 'desk goal file')" optional
+eq "fresh install: exit 0 (clean)" "$(rc)" 0
+eq "clean: findings 0" "$(jq -r .findings "$tmp/doc.json")" 0
+
+# ---- issue #472: a missing desk goal file is a finding only when something needs it; a broken one always is. Each
+# printed fix is run as printed, on a state dir with a space in it.
+G() { jq -r --arg f "$1" '.items[] | select(.kind == "desk-goal") | .[$f] // ""' "$tmp/doc.json"; }
+keep_state=$FLEET_STATE keep_path=$PATH
+export PATH="$KIT/bin:$PATH" FLEET_TMUX_SOCKET=fleet-test-doctor-none
+runfix() { # <label>: run the printed fix, then doctor must be ok and the file must pass its check
+  local fix; fix=$(G fix)
+  bash -c "$fix" > "$tmp/fix.log" 2>&1 || { fail "$1: the printed fix runs ($fix: $(tail -1 "$tmp/fix.log"))"; return; }
+  doc; eq "$1: the printed fix, run as printed, makes it ok" "$(G verdict) $(rc)" "ok 0"
+}
+fresh() { export FLEET_STATE="$tmp/state $1"; mkdir -p "$FLEET_STATE"; dg=$FLEET_STATE/desk.goal.json; }
+row() { printf '%s\n' "$1" | python3 "$KIT/lib/fleet_mesh.py" decision append; }
+
+fresh lane-call
+q=$(row '{"from":"lane-a","question":"Retry the upload?","options":["yes","no"]}')
+doc; eq "an open call from a lane does not need the file: optional" "$(G verdict) $(rc)" "optional 0"
+"$KIT/bin/fleet" decisions pick "$q" a > "$tmp/pick.log" 2>&1
+eq "and that call is answered without the file" "$? $(jq -r .status "$FLEET_STATE/decisions.jsonl")" "0 answered"
+
+fresh named; export FLEET_DESK_GOAL="$tmp/state named/my desk.json"
+doc; eq "FLEET_DESK_GOAL names a missing file: missing" "$(G verdict) $(rc)" "missing 1"
+runfix "FLEET_DESK_GOAL"
+unset FLEET_DESK_GOAL
+
+fresh desk-call
+"$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+q=$("$KIT/bin/fleet" decisions desk add - lane-a "Retry the upload?" lane-a 2>/dev/null)
+doc; eq "a call on the desk, file present: ok" "$(G verdict) $(rc)" "ok 0"
+rm -f "$dg"
+doc; eq "a call the desk helper wrote is open and the file is gone: missing" "$(G verdict) $(rc)" "missing 1"
+runfix "lost desk file"
+"$KIT/bin/fleet" decisions desk answer "$q" "yes" lane-a > "$tmp/ans.log" 2>&1
+eq "after the fix the desk can answer that call" "$? $(jq -r .status "$FLEET_STATE/decisions.jsonl")" "0 answered"
+
+for c in truncated array directory dangling; do
+  fresh "$c"
+  case $c in
+    truncated) printf '{"goal": "x", ' > "$dg" ;;
+    array) echo '[]' > "$dg" ;;
+    directory) mkdir "$dg" ;;
+    dangling) ln -s "$tmp/gone.json" "$dg" ;;
+  esac
+  doc; eq "$c desk goal file: invalid" "$(G verdict) $(rc)" "invalid 1"
+  runfix "$c"
+  eq "$c: the fix keeps the old one" "$(find "$FLEET_STATE" -name 'desk.goal.json.broken.*' | wc -l | tr -d ' ')" 1
+done
+
+fresh badfield
+"$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+jq 'del(.nextAction)' "$dg" > "$tmp/bad.json"; cp "$tmp/bad.json" "$dg"
+doc; eq "a file that fails fleet-goal check: invalid" "$(G verdict) $(rc)" "invalid 1"
+case $(G detail) in *nextAction*) pass "its detail names the field" ;; *) fail "its detail names the field (got: $(G detail))" ;; esac
+
+fresh legacy
+"$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+jq 'del(.openCalls) | .openForHuman = []' "$dg" > "$tmp/legacy.json"; cp "$tmp/legacy.json" "$dg"
+doc; eq "control: a legacy openForHuman file is ok" "$(G verdict) $(rc)" "ok 0"
+
+chmod 000 "$dg"
+if [ -r "$dg" ]; then echo "SKIP unreadable desk goal file (this user reads everything)"
+else
+  doc; eq "unreadable desk goal file: invalid" "$(G verdict) $(rc)" "invalid 1"
+  runfix "unreadable"
+fi
+export FLEET_STATE=$keep_state PATH=$keep_path
 "$KIT/bin/fleet-goal" new "$FLEET_STATE/desk.goal.json" --goal "Run the decisions desk" --report-to ROUTE >/dev/null 2>&1
 doc
-eq "with the goal file (the fix it printed): goal ok" "$(v desk-goal 'desk goal file')" ok
-eq "fresh install plus goal file: exit 0 (clean)" "$(rc)" 0
-eq "clean: findings 0" "$(jq -r .findings "$tmp/doc.json")" 0
+eq "with the goal file: goal ok" "$(v desk-goal 'desk goal file')" ok
 
 # ---- issue #83's own case: a desk.sh that drifted from the kit, and a forked desk skill with its own desk.sh
 # (agy still copies the skills, so the release-history verdicts are checked there; issue #79)
