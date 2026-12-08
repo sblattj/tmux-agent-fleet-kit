@@ -180,6 +180,22 @@ def restart(ctx, desk, *args, env=()):
     return code, (err.strip() or out.strip()).split("\n")[-1]
 
 
+def wait_restart(ctx, desk):
+    """Wait for a restart of DESK that a killed update left running: it may stop the desk at any moment. A queued one (_run)
+    waits for this process itself as long as the desk is still open."""
+    end = time.monotonic() + lane_limit()
+    while True:
+        pid = None
+        with suppress(OSError, ValueError):
+            pid = int((ctx.roots.state / f"locks/desk-restart-{desk}/pid").read_text())
+        command = processes().get(pid, (0, ""))[1]
+        if not re.search("desks?-restart", command) or (" _run " in command and is_live(ctx, desk)):
+            return
+        if time.monotonic() >= end:
+            raise core.Refusal(f"a restart of {desk} is still running (pid {pid}); wait for it, then run the rollback again")
+        time.sleep(0.5)
+
+
 def same_session(ctx, desk, session):
     return pane_state(ctx, desk) == owner.OWN and row(ctx, desk).get("session_id") == session
 
@@ -273,6 +289,25 @@ class Restart(core.Unit):
     def done(self):
         """`fleet desks restart` has checked the pane and the session. Later the human may turn the desk off."""
         return bool(self.record.get("back"))
+
+    def preflight_undo(self):
+        if not stays_down(self.ctx, self.plan["desk"]):
+            is_live(self.ctx, self.plan["desk"])
+
+    def undo(self):
+        """A live desk stays as it is. One that is down, maybe from a restart that was cut off, comes back."""
+        desk = self.plan["desk"]
+        wait_restart(self.ctx, desk)
+        with lane(desk, "then run the rollback again"):
+            if self.undone():
+                return
+        code, why = restart(self.ctx, desk, "--wait")
+        if code and not self.undone():
+            raise core.Refusal(f"{desk} is down and did not come back: {why}; run fleet desks up --only {desk}, or fleet desks "
+                               f"off {desk} if it should stay down, then run the rollback again")
+
+    def undone(self):
+        return stays_down(self.ctx, self.plan["desk"]) or is_live(self.ctx, self.plan["desk"])
 
 
 def restart_now(ctx, desk):
