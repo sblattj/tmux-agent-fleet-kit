@@ -188,13 +188,14 @@ def age_text(path, now=None):
     return "call started just now" if mins < 1 else "call started %d min ago" % mins
 
 
-def fresh_files(now=None):
+def fresh_files(now=None, *, bound_future=False):
     """[(mtime, path)] of live transcripts modified within FRESH seconds, oldest first."""
     now = time.time() if now is None else now
     out = []
     for p in glob.glob(live_glob()):
         try:
-            m = os.path.getmtime(p)
+            st = os.stat(p)
+            m = min(st.st_ctime, st.st_mtime) if bound_future else st.st_mtime
         except OSError:
             continue
         if os.path.isfile(p) and now - m <= fresh_secs():
@@ -327,7 +328,7 @@ def live_intake():
 
 def scan_intake(relay_only):
     try:
-        local_files = None if relay_only else fresh_files
+        local_files = None if relay_only else lambda now: fresh_files(now, bound_future=True)
         errors = live_intake().scan(local_files, inbox_enabled())
     except Exception as exc:
         errors = [str(exc)]

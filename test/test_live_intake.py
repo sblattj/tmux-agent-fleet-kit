@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import stat
 import subprocess
 import sys
@@ -52,10 +53,26 @@ class TestLiveIntake(FileBase):
             encoding="utf-8")
         self.switch.chmod(0o755)
         self.clock = None
+        self.source_changed = None
         self.clock_path = Path(self.src, "sitecustomize.py")
         self.clock_path.write_text(
             'import os, time\nif "LIVE_TEST_CLOCK" in os.environ:\n'
-            '    time.time = lambda: float(os.environ["LIVE_TEST_CLOCK"])\n',
+            '    time.time = lambda: float(os.environ["LIVE_TEST_CLOCK"])\n'
+            'if "LIVE_TEST_SOURCE_CTIME" in os.environ:\n'
+            '    real_stat = os.stat\n'
+            '    class SourceStat:\n'
+            '        def __init__(self, original):\n'
+            '            self.original = original\n'
+            '            self.st_ctime = float(os.environ["LIVE_TEST_SOURCE_CTIME"])\n'
+            '            self.st_ctime_ns = int(self.st_ctime * 1e9)\n'
+            '        def __getattr__(self, name):\n'
+            '            return getattr(self.original, name)\n'
+            '    def stat(path, *args, **kwargs):\n'
+            '        original = real_stat(path, *args, **kwargs)\n'
+            '        if not isinstance(path, int) and os.fspath(path) == os.environ["FLEET_LIVE_GLOB"]:\n'
+            '            return SourceStat(original)\n'
+            '        return original\n'
+            '    os.stat = stat\n',
             encoding="utf-8")
 
     def set_clock(self, offset=0):
@@ -76,6 +93,8 @@ class TestLiveIntake(FileBase):
             env = dict(os.environ, FLEET_BIN=fleet_bin, FLEET_LIVE_GLOB=str(source), FLEET_LIVE_RENUDGE_SECS="600")
             if self.clock is not None:
                 env.update(PYTHONPATH=self.src, LIVE_TEST_CLOCK=str(self.clock))
+                if self.source_changed is not None and fleet is self.a:
+                    env["LIVE_TEST_SOURCE_CTIME"] = str(self.source_changed)
             return env
 
     def run_cli(self, *args, fleet=None, want=0):
@@ -117,6 +136,7 @@ class TestLiveIntake(FileBase):
         tmp.replace(self.source)
         if self.clock is not None:
             os.utime(self.source, (self.clock, self.clock))
+            self.source_changed = self.clock
 
     def calls_dir(self, fleet=None):
         return Path((fleet or self.a).state, "live-intake", "calls")
@@ -181,6 +201,110 @@ class TestLiveIntake(FileBase):
         line, end = self.following(cid, "--after", "1")
         self.assertEqual((line["seq"], line["event"], end["seq"], end["event"]), (2, "line", 3, "end"))
         self.assertEqual(len(self.starts()), 1)
+
+    def seed_replay_call(self, *, old=False):
+        self.set_clock()
+        started = STARTED - 7200 if old else STARTED
+        self.write_source(turn(0, 3, "First synthetic line"), started=started)
+        if old:
+            os.utime(self.source, (started + 4, started + 4))
+        self.cli("intake", "--once")
+        return started
+
+    def test_first_scan_does_not_replay_old_transcript(self):
+        self.seed_replay_call(old=True)
+        self.assertEqual(self.starts(), [])
+        self.assertEqual(list(self.calls_dir().glob("*.jsonl")), [])
+
+    def test_long_restart_publishes_only_new_line_and_end(self):
+        started = self.seed_replay_call()
+        cid = self.new_id()
+        original = self.following(cid)
+        self.cli("intake", "--once")
+        self.assertEqual(self.following(cid), original)
+        self.assertEqual(len(self.starts()), 1)
+        self.set_clock(60)
+        self.write_source(turn(0, 3, "First synthetic line"), turn(1, 63, "Arrived offline"),
+                          started=started, ended=True)
+        self.set_clock(7200)
+        self.cli("intake", "--once")
+        delta = self.following(cid, "--after", "1")
+        self.assertEqual([(r["event"], r.get("text")) for r in delta],
+                         [("line", "Arrived offline"), ("end", None)])
+        self.cli("intake", "--once")
+        self.assertEqual(self.following(cid, "--after", "1"), delta)
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_source_file_operations_do_not_replay_known_turns(self):
+        started = self.seed_replay_call()
+        cid = self.new_id()
+        original = self.following(cid)
+        source = self.source
+        for operation in ("touch", "rewrite", "resync", "copy", "rename"):
+            with self.subTest(operation=operation):
+                self.clock += 4
+                at = self.clock
+                if operation == "touch":
+                    os.utime(self.source, (at, at))
+                elif operation == "rewrite":
+                    self.write_source(turn(0, 3, "First synthetic line"), started=started)
+                elif operation == "resync":
+                    tmp = self.source.with_suffix(".sync")
+                    shutil.copyfile(self.source, tmp)
+                    tmp.replace(self.source)
+                    os.utime(self.source, (at, at))
+                else:
+                    new = self.source.with_name(operation + ".jsonl")
+                    if operation == "copy":
+                        shutil.copyfile(self.source, new)
+                    else:
+                        self.source.rename(new)
+                    self.source = new
+                    os.utime(new, (at, at))
+                self.cli("intake", "--once")
+                self.assertEqual(self.following(cid), original)
+                self.assertEqual(len(self.starts()), 1)
+                self.assertEqual(self.new_id(), cid)
+                if operation == "copy":
+                    self.source.unlink()
+                    self.source = source
+        self.clock += 4
+        self.write_source(turn(0, 3, "First synthetic line"), turn(1, 51, "After the rename"),
+                          started=started)
+        self.cli("intake", "--once")
+        line, = self.following(cid, "--after", "1")
+        self.assertEqual((line["event"], line["text"]), ("line", "After the rename"))
+        self.assertEqual(len(self.starts()), 1)
+
+    def test_missing_and_corrupt_scan_state_do_not_replay_known_turns(self):
+        started = self.seed_replay_call()
+        cid = self.new_id()
+        original = self.following(cid)
+        cursor = Path(self.a.state, "live-intake", "local-scan.json")
+        for invalid in (None, "{bad"):
+            with self.subTest(cursor=invalid):
+                if invalid is None:
+                    cursor.unlink()
+                else:
+                    cursor.write_text(invalid)
+                self.clock += 10
+                self.write_source(turn(0, 3, "First synthetic line"), started=started)
+                result = self.run_cli("intake", "--once", want=0 if invalid is None else 1)
+                if invalid is not None:
+                    self.assertIn("local-scan.json: damaged scan state reset", result.stderr)
+                self.assertEqual(self.following(cid), original)
+                self.assertEqual(len(self.starts()), 1)
+
+    def test_long_restart_recovers_new_line_without_scan_state(self):
+        self.seed_replay_call()
+        cid = self.new_id()
+        Path(self.a.state, "live-intake", "local-scan.json").unlink()
+        self.set_clock(60)
+        self.write_source(turn(0, 3, "First synthetic line"), turn(1, 63, "Arrived offline"), ended=True)
+        self.set_clock(7200)
+        self.cli("intake", "--once")
+        delta = self.following(cid, "--after", "1")
+        self.assertIn("Arrived offline", [r.get("text") for r in delta])
 
     def test_paused_switch_preserves_calls_and_cursor_across_restart(self):
         self.switch = Path(self.a.bin, "inbox-switch")
@@ -893,6 +1017,34 @@ class TestLiveIntake(FileBase):
         self.cli("intake", "--once")
         self.assertEqual(self.following(call_id)[-1]["reason"], "lost")
         self.assertEqual(len(self.starts()), 1)
+
+    def test_future_source_mtime_keeps_new_turns_and_call_alive(self):
+        self.set_clock()
+        turns = [turn(0, 3, "First line")]
+        future = self.clock + 3600
+        for step in range(1, 5):
+            self.write_source(*turns)
+            os.utime(self.source, (future, future))
+            self.cli("intake", "--once")
+            cid = self.new_id()
+            rows = self.following(cid)
+            self.assertEqual([r["text"] for r in rows[1:]], [t["text"] for t in turns])
+            self.set_clock(step * 720)
+            turns.append(turn(step, step * 720 + 3, "Line %d" % step))
+
+    def test_future_source_mtime_does_not_reimport_retained_end(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "A finished call"), ended=True)
+        future = self.clock + 300 * 86400
+        os.utime(self.source, (future, future))
+        self.cli("intake", "--once")
+        cid = self.new_id()
+        self.assertEqual(self.following(cid)[-1]["event"], "end")
+        for day in (15, 40, 300, 301):
+            self.set_clock(day * 86400)
+            self.cli("intake", "--once")
+            self.assertEqual(list(self.calls_dir().glob("*.jsonl")), [])
+        self.assertEqual(self.starts(), [])
 
     def test_old_open_local_ingest_has_full_retention_from_arrival(self):
         self.set_clock()

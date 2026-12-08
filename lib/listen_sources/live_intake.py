@@ -278,9 +278,35 @@ class Intake:
         self._write(path, str(seed) + "\n")
         return seed
 
-    def _source_id(self, path, started):
-        identity = str(path.resolve()) + ":" + stamp(started)
-        index = self.root / "source-ids" / hashlib.sha256(os.fsencode(identity)).hexdigest()
+    def _source_alias(self, path, raw, mtime):
+        """Match a renamed source or a copy of a known transcript in the same directory."""
+        started = stamp(raw[0]["meta"]["started"])
+        match = None
+        for state in (self.root / "meta").glob("*.json"):
+            try:
+                old_path = self._meta(state.stem).get("source_path")
+                if not isinstance(old_path, str) or Path(old_path).parent != path.parent:
+                    continue
+                rows = self._rows(state.stem)
+                if not rows or rows[0]["time"] != started:
+                    continue
+                proposed = whosaid_rows(raw, state.stem, lambda _: (rows, 0), mtime)
+                # Skip the lifecycle rows. A copy with the same turns must not
+                # reopen the original call or change its end.
+                changes = [r["event"] for r in proposed[len(rows):]
+                           if r["event"] not in ("start", "end", "resume")]
+                if not any(r["event"] == "line" for r in rows):
+                    continue
+                if not changes:
+                    return state.stem, Path(old_path).exists()
+                if (not Path(old_path).exists() and len(raw) > 1
+                        and len(changes) < len(raw) - 1 and set(changes) == {"line"}):
+                    match = (state.stem, False) if match is None else (None, False)
+            except CONTENT_ERRORS:
+                continue
+        return match or (None, False)
+
+    def _source_id(self, path, started, identity, index):
         known = self._json(index, None)
         if known is not None:
             return str(as_uuid(known))
@@ -330,28 +356,50 @@ class Intake:
                 raise ValueError("invalid destination fleet")
             if destination not in relay.load_config()["peers"]:
                 raise ValueError("unknown destination fleet")
-        mtime = path.stat().st_mtime
+        st = path.stat()
+        now = time.time()
+        raw_mtime = st.st_mtime
+        file_version = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+        mtime = min(raw_mtime, now)
         raw = read_snapshot(path)
         header = raw[0].get("meta")
         if not isinstance(header, dict):
             raise ValueError("missing whosaid lifecycle metadata")
-        call_id = self._source_id(path, header.get("started"))
+        path = path.resolve()
+        identity = str(path) + ":" + stamp(header.get("started"))
+        index = self.root / "source-ids" / hashlib.sha256(os.fsencode(identity)).hexdigest()
+        if retain_route and not index.exists():
+            alias, duplicate = self._source_alias(path, raw, mtime)
+            if alias:
+                if duplicate:
+                    return alias
+                self._write(index, json.dumps(alias) + "\n")
+        call_id = self._source_id(path, header["started"], identity, index)
 
         def previous(call_id):
-            return self._rows(call_id), self._meta(call_id).get("source_mtime", 0)
+            return self._rows(call_id), min(self._meta(call_id).get("source_mtime", 0), now)
 
-        rows = whosaid_rows(raw, call_id, previous, mtime)
         meta = self._meta(call_id)
+        changed = meta.get("source_version") != file_version
+        if (not changed and meta.get("source_path") == str(path) and self._call_path(call_id).exists()
+                and (retain_route or meta.get("destination") == destination)):
+            return call_id
+        # Honor older ordinary snapshots, but a regenerated future-dated file
+        # advances from our local observation rather than its foreign clock.
+        if raw_mtime > now or meta.get("source_mtime", 0) > now:
+            mtime = now
+        rows = whosaid_rows(raw, call_id, previous, mtime)
         if retain_route and meta:
             destination = meta["destination"]
         call_id = self._store(rows, "whosaid", destination)
-        if mtime > meta.get("source_mtime", 0):
+        if mtime >= min(meta.get("source_mtime", 0), now):
             meta = self._meta(call_id)
-            meta["source_mtime"] = mtime
-            meta["source_observed_at"] = time.time()
-            identity = str(path.resolve()) + ":" + stamp(header["started"])
-            meta["source_key"] = hashlib.sha256(os.fsencode(identity)).hexdigest()
+            meta.update(source_mtime=mtime, source_observed_at=now, source_version=file_version)
+            old_key = meta.get("source_key")
+            meta.update(source_key=index.name, source_path=str(path))
             self._save(call_id, meta)
+            if isinstance(old_key, str) and old_key != index.name and relay_file.SHA.fullmatch(old_key):
+                (index.parent / old_key).unlink(missing_ok=True)
         return call_id
 
     def ingest(self, path, destination=None):
@@ -577,6 +625,20 @@ class Intake:
             meta["relay_received"] = time.time()
             self._save(call_id, meta)
 
+    def _local_scan_checkpoint(self, now):
+        """Recover a conservative scan window from calls already in the store."""
+        checkpoint = now
+        for state in (self.root / "meta").glob("*.json"):
+            try:
+                meta = self._meta(state.stem)
+            except CONTENT_ERRORS:
+                continue
+            if meta.get("origin") == "whosaid":
+                observed = meta.get("source_mtime")
+                if type(observed) in (int, float) and math.isfinite(observed):
+                    checkpoint = min(checkpoint, max(now - self.retention, observed))
+        return checkpoint
+
     def _scan_time(self, path, default, errors):
         try:
             value = self._json(path, default)
@@ -670,7 +732,9 @@ class Intake:
             if enabled:
                 if local_files:
                     local_scan = self.root / "local-scan.json"
-                    previous = self._scan_time(local_scan, now, errors)
+                    previous = self._scan_time(local_scan, None, errors)
+                    if previous is None:
+                        previous = self._local_scan_checkpoint(now)
                     self._scan_local(local_files, min(previous, since) if since is not None else previous, errors)
                     self._write(local_scan, json.dumps(now) + "\n")
                 try:
