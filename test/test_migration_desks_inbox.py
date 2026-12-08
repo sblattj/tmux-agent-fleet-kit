@@ -5,33 +5,17 @@ The scratch fleet is in migration_desks_base.py."""
 import json
 import os
 from pathlib import Path
-import shlex
-import shutil
 import sys
 import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from migration_desks_base import Case  # noqa: E402
+from migration_desks_base import end_all  # noqa: E402
+from migration_desks_inbox_base import InboxCase  # noqa: E402
+from own_tmux import kill_own_tmux  # noqa: E402
 
 
-class Inbox(Case):
-    modules = "fleet_migration_save fleet_migration_desks:late_units fleet_migration_readback"
-    desks = "route,decide,watch"
-
-    def setUp(self):
-        super().setUp()
-        self.save({"desk": "WATCH", "id": "w1", "kind": "task", "source": "session", "what": "a feed", "next": "read it",
-                   "to": "INBOX"})
-
-    def told(self, desk):
-        path = self.state / f"inbox/{desk}.jsonl"
-        rows = map(json.loads, path.read_text().splitlines()) if path.exists() else ()
-        return [row["id"] for row in rows if row["id"].startswith("saved-work-")]
-
-    def inbox_starts(self):
-        return [ln for ln in (self.tmp / "starts").read_text().splitlines() if ln.startswith("INBOX ")]
-
+class Inbox(InboxCase):
     def roles(self, text):
         Path(self.env.get("FLEET_ROLES_FILE") or self.tmp / "config/roles.toml").write_text(text)
 
@@ -81,48 +65,38 @@ at("_idle INBOX", lambda: setattr(desks, "running_work", lambda *_: "INBOX has o
         self.assertEqual((self.inbox_starts(), self.told("INBOX"), self.phase()), ([], [], "complete"))
         self.assertEqual(len(self.told("DECIDE")), 1)
 
-    def at_the_pane(self, then):
-        """The environment with a tmux that does THEN right after it opened INBOX's pane, before the roster row is written."""
-        shim = self.tmp / "shim/tmux"
-        shim.parent.mkdir(exist_ok=True)
-        shim.write_text(f"""#!/bin/bash
-{shlex.quote(shutil.which("tmux", path=self.env["PATH"]))} "$@"; rc=$?
-case " $* " in *" new-window "*launch/INBOX.sh*|*" split-window "*launch/INBOX.sh*) {then} ;; esac
-exit $rc
-""")
-        shim.chmod(0o755)
-        return {"PATH": f"{shim.parent}:{self.env['PATH']}"}
+    def test_the_human_started_it_after_a_kill(self):
+        """Without a stray: the update keeps that one, and the rollback closes it once it is idle."""
+        self.assertEqual(self.run_it(hook='at("desks up --only INBOX", die)')[0], 9)
+        code, out = self.fleet("desks", "up", "--no-proof", "--dir", self.tmp / "work", "--only", "inbox")
+        self.assertEqual(code, 0, out)
+        own = self.roster()["INBOX"]
+        self.finishes()
+        self.assertEqual((self.roster()["INBOX"]["pane"], len(self.inbox_starts())), (own["pane"], 1))
+        self.status("INBOX", "busy")
+        self.refused("INBOX is still busy", "rollback", FLEET_MIGRATION_IDLE_WAIT="3")
+        self.assertEqual((self.inbox_panes(), self.roster()["INBOX"]["session_id"]), ([own["pane"]], own["session_id"]))
+        self.status("INBOX", "idle")
+        self.finishes("rollback")
 
-    def killed_launch(self):
-        return self.at_the_pane("kill -9 -- \"-$(ps -o pgid= -p $$ | tr -d ' ')\"")
-
-    def inbox_panes(self):
-        out = self.sh("tmux", "-L", self.sock, "list-panes", "-a", "-F", "#{pane_id} #{pane_start_command}")[1]
-        return [ln.split()[0] for ln in out.splitlines() if "launch/INBOX.sh" in ln]
-
-    def one_inbox(self):
-        self.assertEqual((self.phase(), self.inbox_panes()), ("complete", [self.roster().get("INBOX", {}).get("pane")]))
-        self.assertEqual((len(self.told("INBOX")), self.told("DECIDE")), (1, []))
-
-    def test_launch_killed_between_the_pane_and_its_row(self):
-        self.refused("INBOX did not start", **self.killed_launch())
-        first = self.inbox_panes()
-        self.assertEqual((len(first), "INBOX" in self.roster(), self.told("INBOX")), (1, False, []))
-        # killed again, after that pane got a row and before it was closed
-        self.assertEqual(self.run_it(hook='at("stop INBOX", die)')[0], 9)
-        self.assertEqual((self.inbox_panes(), self.live("INBOX")), (first, True))
+    def test_rollback_with_a_tab_of_inbox_open(self):
+        self.fake_tabs()
         self.ok()
-        self.one_inbox()
-        self.assertNotEqual(self.inbox_panes(), first)
-        self.assertTrue(self.roster()["INBOX"]["session_id"])
+        before, tab = self.roster(), self.tmp / "tabs/INBOX"
+        tab.write_text("INBOX has 1 open tab")
+        self.refused("INBOX has 1 open tab, then run the rollback again", "rollback")
+        self.assertEqual((self.phase(), self.roster(), self.live("INBOX")), ("complete", before, True))
+        tab.unlink()
+        self.finishes("rollback")
 
-    def test_rollback_after_a_launch_killed_before_the_row(self):
-        self.refused("INBOX did not start", **self.killed_launch())
-        self.assertEqual(len(self.inbox_panes()), 1)
+    def test_rollback_on_another_server_while_the_fleet_is_down(self):
+        """No desk runs that the shared check could miss, so the recorded socket is what stops it."""
+        self.assertEqual(self.run_it(hook='at("desks up --only INBOX", die)')[0], 9)
+        self.addCleanup(kill_own_tmux, self.sock + "-other")
+        kill_own_tmux(self.sock)
+        end_all(self.tmp)
         self.refused("INBOX was started with FLEET_TMUX_SOCKET=", "rollback", FLEET_TMUX_SOCKET=self.sock + "-other")
-        self.assertEqual(len(self.inbox_panes()), 1)
-        self.ok("rollback")
-        self.assertEqual((self.inbox_panes(), sorted(self.roster())), ([], ["DECIDE", "ROUTE", "WATCH"]))
+        self.assertEqual(self.sh("tmux", "-L", self.sock + "-other", "list-panes", "-a")[0], 1)  # nothing was started there
 
     def test_update_killed_while_the_launch_goes_on(self):
         pid = self.tmp / "update.pid"

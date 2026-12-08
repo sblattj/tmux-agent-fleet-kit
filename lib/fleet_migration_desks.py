@@ -11,6 +11,7 @@ import glob
 import json
 import os
 import re
+import shlex
 import subprocess
 import time
 from contextlib import ExitStack, contextmanager, suppress
@@ -616,35 +617,76 @@ class StartInbox(core.Unit):
         """Not on a fleet that is down: there the next `fleet desks up` starts it."""
         return inbox_runs(self.ctx.roles().get("desks"), off_entries(self.ctx)[0]) and not fleet_is_down(self.ctx)
 
+    def marked(self):
+        """INBOX's row names a stray: clear() is closing it or was killed there. With the pid, because pane ids come again."""
+        found = row(self.ctx, "INBOX")
+        return bool(self.record.get("stray")) and self.record["stray"] == [found.get("pane"), found.get("pid")]
+
     def strays(self, again):
-        """Panes that run INBOX without its roster row. A launch that is killed after tmux opened the pane and before it wrote
-        the row leaves one. No fleet command sees it, and the next start would open a second INBOX or refuse."""
+        """{pane: pid} of the panes that run INBOX without its roster row. A launch that is killed after tmux opened the pane
+        and before it wrote the row leaves one. No fleet command sees it, and the next start would open a second or refuse.
+        Refuses when INBOX also runs in the pane of its row: somebody started that one, and only they know which to keep."""
         snap = owner.snapshot()
         if snap is None:
             raise core.Refusal(f"tmux can't show whether INBOX runs; look at it, {again}")
-        return [pane for pane in snap if owner.state("INBOX", pane, snap, str(self.ctx.roots.state), no_dead=True) == owner.OWN
-                and (pane != row(self.ctx, "INBOX").get("pane") or pane == self.record.get("stray"))]
+        found = {pane: snap[pane].pid for pane in snap
+                 if owner.state("INBOX", pane, snap, str(self.ctx.roots.state), no_dead=True) == owner.OWN}
+        mine = None if self.marked() else row(self.ctx, "INBOX").get("pane")
+        others = {pane: pid for pane, pid in found.items() if pane != mine}
+        if others and mine in found and "started" in self.record:
+            raise core.Refusal(f"INBOX runs twice: in pane {mine}, which the roster has, and in {', '.join(others)}, left by a "
+                               f"start that was cut off. Nothing was closed. {self.by_hand(others)}, {again}")
+        return others
 
-    def put_row_back(self):
+    def by_hand(self, strays):
+        tmux = f"tmux -L {shlex.quote(self.ctx.socket)}" if self.ctx.socket else "tmux"
+        return "Once nothing in it is needed, run " + " and ".join(f"{tmux} kill-pane -t {pane}" for pane in strays)
+
+    def put_row_back(self, before):
         def change(roster):
             roster.pop("INBOX", None)
-            if self.record["row"] is not None:
-                roster["INBOX"] = self.record["row"]
+            if before is not None:
+                roster["INBOX"] = before
             return roster
         fleet_roster.update(change, str(self.ctx.roots.state))
 
     def clear(self, fd, again):
-        """Close what a killed start left. Only once this unit has begun to start INBOX, and under its lane lock."""
-        for pane in self.strays(again):
-            # The mark comes first: after a kill, this row must not pass for a started INBOX. The stop command needs the row,
-            # and an old pid in it could be another process by now.
-            self.remember(stray=pane)
-            fleet_roster.merge("INBOX", {"pane": pane, "pid": None}, str(self.ctx.roots.state))
-            end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=again)
+        """Close what a killed start left, as carefully as undo() closes INBOX. Only once this unit has begun to start INBOX,
+        and under its lane lock. The checks and the stop command read the roster, so the stray has INBOX's row for that time."""
+        self.unmark()  # what a kill in here left
+        for pane, pid in self.strays(again).items():
+            # The mark comes first: after a kill, this row must not pass for a started INBOX.
+            self.remember(stray=[pane, pid], under=self.ctx.roster().get("INBOX"))
+            fleet_roster.merge("INBOX", {"pane": pane, "pid": pid, "session_id": None}, str(self.ctx.roots.state))
+            try:
+                self.close_stray(fd, again)
+            except core.Refusal as exc:
+                raise core.Refusal(f"INBOX runs in pane {pane}, left by a start that was cut off, and was not closed: {exc}. "
+                                   f"Or close it yourself. {self.by_hand([pane])}, {again}") from exc
+            finally:
+                self.unmark()
+
+    def close_stray(self, fd, again):
+        if started_here(self.ctx, "INBOX"):
+            raise core.Refusal("this command runs in it; use a plain shell or ROUTE")
+        sessions = pane_sessions(self.ctx, "INBOX", claude_home(self.ctx))
+        if len(sessions) != 1:
+            raise core.Refusal("can't tell whether it is busy, because Claude's files don't name one session for it")
+        fleet_roster.merge("INBOX", {"session_id": sessions.pop()}, str(self.ctx.roots.state))
+        self.close(fd, again)
+
+    def unmark(self):
+        if self.marked():
+            self.put_row_back(self.record["under"])
         if self.record.get("stray"):
-            if row(self.ctx, "INBOX").get("pane") == self.record["stray"]:
-                self.put_row_back()
-            self.remember(stray=None)
+            self.remember(stray=None, under=None)
+
+    def close(self, fd, again):
+        if not is_live(self.ctx, "INBOX"):
+            return
+        wait_idle(self.ctx, "INBOX", again)
+        self.check_work(again)  # also after preflight_undo(): it may have begun something since
+        end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=again)  # park refuses a standing desk
 
     def after_a_kill(self, again):
         """The same tmux server as before, and no `fleet desks up` still at work that a killed update left running."""
@@ -665,9 +707,9 @@ class StartInbox(core.Unit):
 
     def preflight(self):
         if self.wanted():
-            found = "started" not in self.record and self.strays(AGAIN)
-            if found:
-                raise core.Refusal(f"INBOX runs in pane {found[0]}, which the roster doesn't have; close it, {AGAIN}")
+            found = self.strays(AGAIN)
+            if found and "started" not in self.record:
+                raise core.Refusal(f"INBOX runs in pane {next(iter(found))}, which the roster doesn't have; close it, {AGAIN}")
             cli = row(self.ctx, "INBOX").get("cli") or fleet_roles.resolve("cli", "desks", settings=self.ctx.roles())[0]
             core.require_tested_cli("INBOX", cli, self.ctx.old)
 
@@ -692,16 +734,19 @@ class StartInbox(core.Unit):
         return bool(self.record.get("up"))
 
     def preflight_undo(self):
-        if not self.record.get("started") or not is_live(self.ctx, "INBOX"):
+        if not self.record.get("started"):
+            return
+        self.strays(self.BACK)
+        if not is_live(self.ctx, "INBOX"):
             return
         if started_here(self.ctx, "INBOX"):
             raise core.Refusal("the rollback closes INBOX and was started in its pane; start it in a plain shell or in ROUTE")
-        self.check_work()
+        self.check_work(self.BACK)
 
-    def check_work(self):
+    def check_work(self, again):
         why = running_work(self.ctx, "INBOX")
         if why:
-            raise core.Refusal(f"{why}, {self.BACK}")
+            raise core.Refusal(f"{why}, {again}")
 
     def undo(self):
         """Close it and put its row back as it was. Without a row before, it goes: `fleet desks up` of 0.x would start INBOX
@@ -711,11 +756,8 @@ class StartInbox(core.Unit):
         self.after_a_kill(self.BACK)
         with lane("INBOX", self.BACK) as fd:
             self.clear(fd, self.BACK)
-            if is_live(self.ctx, "INBOX"):
-                wait_idle(self.ctx, "INBOX", self.BACK)
-                self.check_work()  # again: it may have begun something since preflight_undo()
-                end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=self.BACK)  # park refuses a standing desk
-            self.put_row_back()
+            self.close(fd, self.BACK)
+            self.put_row_back(self.record["row"])
 
     def undone(self):
         return not self.record.get("started") or (not is_live(self.ctx, "INBOX") and not self.strays(self.BACK)
