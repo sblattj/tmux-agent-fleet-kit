@@ -2,7 +2,7 @@
 # Issue #167: the launch liveness check (a `claude ... -n NAME` in argv, or a live pid's sessions/<pid>.json named
 # NAME) matched any process on the machine. Now:
 #   * `-n NAME` must be two whole argv elements after the claude CLI element, so a lane whose prompt only mentions
-#     "claude -n WATCH" does not hold WATCH;
+#     "claude -n OUTBOX" does not hold OUTBOX;
 #   * a holder is skipped when it provably belongs to another fleet: its FLEET_STATE env, or an ancestor lane
 #     wrapper <state>/launch/<lane>.sh under another state dir. A holder we can't attribute still counts.
 # Two private tmux servers, scratch state dirs (A = the caller, B = "another fleet", like a parallel test run),
@@ -57,16 +57,16 @@ wrap() { # STATE LANE NAME [unset] : a lane wrapper <STATE>/launch/<LANE>.sh run
   waitp "claude --dangerously-skip-permissions -n $3 --stub"
 }
 
-# ---- (1) the issue's failure case: fleet B (another FLEET_STATE, its own tmux server) runs the stub as WATCH
+# ---- (1) the issue's failure case: fleet B (another FLEET_STATE, its own tmux server) runs the stub as OUTBOX
 FLEET_STATE=$B FLEET_TMUX_SOCKET=$BSOCK FLEET_TMUX_SESSION=bsess \
-  "$FLEET" launch --no-proof --cli claude --dir "$T" WATCH prompt "$T/prompt.txt" >/dev/null 2>&1
-t "setup: fleet B's stub claude -n WATCH is live" waitp "stubs/claude .*-n WATCH "
-out=$(launchA WATCH)
-t "#167: fleet B's WATCH does not refuse WATCH in fleet A" hasnt "$out" "already live" || printf '    launcher said: %s\n' "$out"
+  "$FLEET" launch --no-proof --cli claude --dir "$T" OUTBOX prompt "$T/prompt.txt" >/dev/null 2>&1
+t "setup: fleet B's stub claude -n OUTBOX is live" waitp "stubs/claude .*-n OUTBOX "
+out=$(launchA OUTBOX)
+t "#167: fleet B's OUTBOX does not refuse OUTBOX in fleet A" hasnt "$out" "already live" || printf '    launcher said: %s\n' "$out"
 # a caller on the default state dir (scratch XDG_STATE_HOME), on its own scratch socket
-out=$(env -u FLEET_STATE XDG_STATE_HOME="$T/xdg" FLEET_TMUX_SOCKET=fleetlcx-$$ "$FLEET" launch --cli claude --dir "$T" WATCH prompt "$T/prompt.txt" 2>&1)
+out=$(env -u FLEET_STATE XDG_STATE_HOME="$T/xdg" FLEET_TMUX_SOCKET=fleetlcx-$$ "$FLEET" launch --cli claude --dir "$T" OUTBOX prompt "$T/prompt.txt" 2>&1)
 tmux -L "fleetlcx-$$" kill-server >/dev/null 2>&1
-t "#167: fleet B's WATCH does not refuse WATCH on the default state dir" hasnt "$out" "already live" \
+t "#167: fleet B's OUTBOX does not refuse OUTBOX on the default state dir" hasnt "$out" "already live" \
   || printf '    launcher said: %s\n' "$out"
 
 # ---- (2) ROUTE's repro: a lane whose prompt (one argv element) mentions "claude -n LCPROMPT" does not hold LCPROMPT

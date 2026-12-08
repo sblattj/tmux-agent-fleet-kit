@@ -130,6 +130,11 @@ t "restart WATCH: retired" has "$out" "retired"
 out=$("$FLEET" desks on WATCH 2>&1); rc=$?
 eq "desks on WATCH: exit 1" 1 "$rc"
 t "desks on WATCH: retired" has "$out" "retired"
+for d in WATCH LEARN LISTEN BROWSE; do
+  out=$("$FLEET" launch --no-proof --dir "$W" "$d" prompt "wait" 2>&1); rc=$?
+  eq "launch $d: exit 1" 1 "$rc"
+  t "launch $d: retired" has "$out" "retired"
+done
 eq "none of them started a desk" "AUTH DECIDE INBOX OUTBOX ROUTE" "$(rows)"
 fresh mixed
 out=$(up --only WATCH,ROUTE); rc=$?

@@ -87,23 +87,23 @@ block a 30
 tm send-keys -t "$(pane lim-goal)" -l "next item"; tm send-keys -t "$(pane lim-goal)" Enter  # its next turn hits the limit
 lane lim-plain >/dev/null
 touch "$LIM_STUB/lim-nodlg.nodialog"; lane lim-nodlg >/dev/null
-printf 'work on it\n' > "$T/lim-desk.txt"; "$FLEET" launch --dir "$W" --role watch WATCH prompt "$T/lim-desk.txt" >/dev/null 2>&1
-for n in lim-goal lim-plain WATCH; do t "B: $n stops at the dialog" until_ok 40 at_limit "$n"; done
+printf 'work on it\n' > "$T/lim-desk.txt"; "$FLEET" launch --dir "$W" --role auth AUTH prompt "$T/lim-desk.txt" >/dev/null 2>&1
+for n in lim-goal lim-plain AUTH; do t "B: $n stops at the dialog" until_ok 40 at_limit "$n"; done
 t "B: fleet launch started the watcher" until_ok 20 running
 # Claude Code goes on by itself about a minute after a reset, every lane at once and without the check-first text
 own_off() { local f=$FLEET_STATE/launch/$1.settings.json
   jq -e --slurpfile role "$HERE/../roles/$2.claude.json" '.autoContinueAtUsageLimit == false and del(.autoContinueAtUsageLimit) == $role[0]' "$f" >/dev/null \
     && grep -qF -- "--settings $f " "$FLEET_STATE/launch/$1.sh"; }
 t "B: Claude's own continue is off in a lane, its role settings stay" own_off lim-plain worker
-t "B: and in a desk" own_off WATCH watch
+t "B: and in a desk" own_off AUTH auth
 settle 3
-t "B: nothing is sent while the limit is on" bash -c '[ -z "$1" ]' _ "$(keys lim-goal)$(keys lim-plain)$(keys WATCH)$(turns lim-nodlg)"
+t "B: nothing is sent while the limit is on" bash -c '[ -z "$1" ]' _ "$(keys lim-goal)$(keys lim-plain)$(keys AUTH)$(turns lim-nodlg)"
 unblock a
-for n in lim-goal lim-plain lim-nodlg WATCH; do t "C: $n goes on by itself" until_ok 240 nturns "$n" 1; done
-for n in lim-goal lim-plain WATCH; do t "C: $n: one Esc, nothing picked, nothing lost" test "$(keys "$n")" = "esc "; done
-for n in lim-goal lim-plain lim-nodlg WATCH; do t "C: $n is told to check the real state first" checks_first "$n" || turns "$n"; done
+for n in lim-goal lim-plain lim-nodlg AUTH; do t "C: $n goes on by itself" until_ok 240 nturns "$n" 1; done
+for n in lim-goal lim-plain AUTH; do t "C: $n: one Esc, nothing picked, nothing lost" test "$(keys "$n")" = "esc "; done
+for n in lim-goal lim-plain lim-nodlg AUTH; do t "C: $n is told to check the real state first" checks_first "$n" || turns "$n"; done
 settle 6
-for n in lim-goal lim-plain lim-nodlg WATCH; do t "C: $n was woken once" nturns "$n" 1; done
+for n in lim-goal lim-plain lim-nodlg AUTH; do t "C: $n was woken once" nturns "$n" 1; done
 t "C: the goal goes on after the limit" python3 - "$FLEET_CLAUDE_HOME/projects/slug/$(jq -r '."lim-goal".session_id' "$R").jsonl" <<'PY'
 import json, sys
 rows = [json.loads(l) for l in open(sys.argv[1])]
@@ -116,7 +116,7 @@ ts = sorted(float(l.split()[0]) for f in glob.glob(sys.argv[1] + "/*.turns") for
 assert len(ts) == 4 and all(b - a >= 1.5 for a, b in zip(ts, ts[1:])), ts
 PY
 t "C: one log line per wake" bash -c '[ "$(cat "$1"/log/*.log "$1"/*.log 2>/dev/null | grep -c "limit-resume lim-plain: woke")" = 1 ]' _ "$FLEET_STATE"
-stop_lanes lim-goal lim-plain lim-nodlg WATCH
+stop_lanes lim-goal lim-plain lim-nodlg AUTH
 
 # --- (E)
 block a 8; echo "half a thought" > "$LIM_STUB/lim-draft.draft"
