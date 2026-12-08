@@ -5,6 +5,7 @@ hears of it and the next update does it again.
 The scratch fleet is in migration_desks_base.py."""
 from pathlib import Path
 import sys
+import threading
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -57,6 +58,20 @@ at("desks restart ROUTE", lambda: Path({str(busy)!r}).write_text(Path({str(busy)
         (self.tmp / "bin/away").rename(stub)
         self.until(lambda: not (self.state / "locks/desk-restart-ROUTE").exists(), 20)
         self.again(before)
+
+    def test_a_restart_by_hand_that_still_waits(self):
+        before, panes = self.sessions(), self.panes_of()
+        self.status("DECIDE", "busy")
+        code, out = self.fleet("desks", "restart", "DECIDE")
+        self.assertEqual(code, 0, out)
+        self.refused("a restart of DECIDE is still running", FLEET_MIGRATION_LANE_WAIT="2")
+        self.assertEqual(self.panes_of()["DECIDE"], panes["DECIDE"])
+        timer = threading.Timer(8, self.status, ("DECIDE", "idle"))
+        timer.start()
+        self.addCleanup(timer.join)
+        self.ok()
+        self.assertEqual((self.sessions(), self.live("DECIDE"), self.phase()), (before, True, "complete"))
+        self.assertNotEqual(self.panes_of()["DECIDE"], panes["DECIDE"])
 
 
 if __name__ == "__main__":

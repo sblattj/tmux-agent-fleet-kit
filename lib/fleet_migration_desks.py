@@ -217,16 +217,16 @@ def restarting(ctx, desk):
     return (pid, command) if re.search("desks?-restart", command) else None
 
 
-def wait_restart(ctx, desk):
-    """Wait for a restart of DESK that a killed update left running: it may stop the desk at any moment. A queued one (_run)
-    waits for this process itself as long as the desk is still open."""
+def wait_restart(ctx, desk, pending=False):
+    """Wait for a restart of DESK that something else left running: it may stop the desk at any moment. One that still waits
+    for the desk to go idle (_run) only with PENDING."""
     end = time.monotonic() + lane_limit()
     while True:
         found = restarting(ctx, desk)
-        if not found or (" _run " in found[1] and is_live(ctx, desk)):
+        if not found or (" _run " in found[1] and not pending and is_live(ctx, desk)):
             return
         if time.monotonic() >= end:
-            raise core.Refusal(f"a restart of {desk} is still running (pid {found[0]}); wait for it, then run the rollback again")
+            raise core.Refusal(f"a restart of {desk} is still running (pid {found[0]}); wait for it, {again(ctx)}")
         time.sleep(0.5)
 
 
@@ -387,6 +387,7 @@ class Restart(core.Unit):
 
 
 def restart_now(ctx, desk):
+    wait_restart(ctx, desk, pending=True)
     if is_live(ctx, desk, strays=False):
         check_session(ctx, desk)
     why = running_work(ctx, desk)
