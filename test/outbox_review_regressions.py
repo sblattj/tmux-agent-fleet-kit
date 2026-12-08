@@ -903,6 +903,21 @@ class FleetTests(unittest.TestCase):
                     (self.root / (draft + ".json")).write_text(json.dumps(row))
                 self.run_fleet(*command[2:], rc=1)
 
+    def test_deeply_nested_turn_journal_line_approves_nothing(self):
+        self.draft("nested")
+        card = json.loads(self.run_fleet("preview", "nested", desk="decide"))
+        words = "send %d" % card["number"]
+        turn = json.dumps({"id": "typed", "text": words, "human": True, "at": OUTBOX.iso()}) + "\n"
+        journal = self.odir / "decide-turns.jsonl"
+        command = ("approve", "nested", "--version", card["version"], "--words", words, "--turn", "typed")
+        journal.write_text("[" * 200000 + "]" * 200000 + "\n" + turn)
+        self.assertEqual(self.run_fleet(*command, desk="decide", rc=1),
+                         "FAIL approve: cannot read the complete human DECIDE turn journal\n")
+        self.assertFalse(self.history.exists())
+        journal.write_text(turn)  # control: the same turn approves once the damaged line is gone
+        self.run_fleet(*command, desk="decide")
+        self.assertEqual(len(self.history.read_text().splitlines()), 1)
+
     def test_full_body_escapes_control_characters_only_on_a_terminal(self):
         draft = "terminal"
         body = "Token: ghp_fixtureabc123\nEsc \x1b[2J NUL \x00 TAB \t BIDI \u202e café"

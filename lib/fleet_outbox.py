@@ -1435,7 +1435,7 @@ def verify_typed_turn(turn_id, words, shown, approvals, required):
                     raise ValueError("invalid turn record")
                 if row["id"] == turn_id:
                     turns.append(row)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise Fail("approve: cannot read the complete human DECIDE turn journal")
     if len(turns) == 1:
         turn = turns[0]
