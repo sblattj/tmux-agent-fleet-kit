@@ -346,13 +346,22 @@ _TASK = re.compile(r"\b(?:(?:can|could|would|will) you|please (?:\w+)|action (?:
 
 
 def personal_list_sender(item):
-    """Identify a named mailbox distinct from the list's own address."""
+    """Recognize a person in a list's From field using more than the display name."""
     name, address = email.utils.parseaddr(one_line(item.get("from")))
     local, sep, host = address.lower().partition("@")
+    mailbox = local.split("+", 1)[0]
+    person, via, _ = name.casefold().partition(" via ")
+    words = re.findall(r"[^\W\d_]+", person)
+    if not (sep and mailbox and host and len(words) >= 2) or words[0] == "the":
+        return False
+    if via:
+        return True
     list_id = item["list_id"].lower().rsplit("<", 1)[-1].strip(" >")
     list_name = re.split(r"[.@]", list_id, maxsplit=1)[0]
-    return bool(sep and local and host and local.split("+", 1)[0] != list_name
-                and len(name.split()) >= 2)
+    if mailbox == list_name:
+        return False
+    given = words[-1] if "," in person else words[0]
+    return mailbox == given or re.sub(r"[._-]", "", mailbox) == "".join(words)
 
 
 def category_of(kind, item):
@@ -435,8 +444,18 @@ def save_backlog(source, items, expired):
     _write_private(backlog_path(source), {"items": items, "expired": expired})
 
 
+def counted_preview(item):
+    return item.get("suppressed", item["category"] == "recruiter") is True
+
+
 def prune_backlog(items):
-    keep = sorted(items, key=lambda i: (items[i]["priority"], items[i]["queued"]))
+    def eviction_order(i):
+        item = items[i]
+        if counted_preview(item):
+            return 0, item["priority"], item["queued"]
+        return 1, 0, item["queued"]
+
+    keep = sorted(items, key=eviction_order)
     remaining = {i: items[i] for i in keep[-BACKLOG_MAX:]}
     return remaining, set(items) - set(remaining)
 
@@ -447,28 +466,54 @@ def expiry_tick():
     return int(time.clock_gettime(clock) if clock is not None else time.monotonic())
 
 
-def confirm_expiry(item, now, tick):
-    """Require a day of consistent wall and monotonic time after first seeing an expired item."""
+def expiry_boot():
+    """Identify a boot session independently of the adjustable wall clock."""
+    try:
+        if sys.platform == "darwin":
+            return subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"],
+                                           text=True, timeout=1, stderr=subprocess.DEVNULL).strip()
+        if sys.platform.startswith("linux"):
+            with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+                return f.read().strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def confirm_expiry(item, now, tick, boot):
+    """Confirm wall-clock age with a later observation. Compare uptime within the same boot."""
     previous = item.get("expiryObserved")
     if now - item["queued"] < BACKLOG_SECONDS:
         item.pop("expiryObserved", None)
-    elif (isinstance(previous, list) and len(previous) == 2 and all(type(v) is int for v in previous)
-          and tick >= previous[1] and abs((now - previous[0]) - (tick - previous[1])) <= 300):
-        return tick - previous[1] >= EXPIRY_CONFIRM_SECONDS
-    else:
-        item["expiryObserved"] = [now, tick]
+        return False
+    if (isinstance(previous, list) and len(previous) == 3
+            and type(previous[0]) is int and type(previous[1]) is int):
+        wall_delta = now - previous[0]
+        tick_delta = tick - previous[1]
+        same_boot = boot == previous[2] and tick_delta >= 0
+        if same_boot:
+            consistent = abs(wall_delta - tick_delta) <= 300
+        else:
+            # No uptime comparison across reboot. Require a bounded wall interval, so a large jump
+            # at boot starts a new observation even if there was a pending expiry.
+            consistent = wall_delta <= 2 * EXPIRY_CONFIRM_SECONDS + 300
+        if wall_delta >= 0 and consistent:
+            return wall_delta >= EXPIRY_CONFIRM_SECONDS
+    item["expiryObserved"] = [now, tick, boot]
     return False
 
 
 def backlog_item(source, item, category, priority, queued):
     record = item_record(source, item)
-    for k in ("from", "subject", "chat", "time"):
+    record["truncated"] = False
+    for k in ("from", "subject", "chat", "time", "body"):
         if k in record:
-            record[k] = one_line(record[k], SHORT_CUT)
+            value = one_line(record[k])
+            cut = BODY_CUT if k == "body" else SHORT_CUT
+            record[k] = value[:cut]
+            if k in ("body", "subject") and len(value) > cut:
+                record["truncated"] = True
     record.pop("source")
-    body = one_line(record["body"])
-    record["body"] = body[:BODY_CUT]
-    record["truncated"] = len(body) > BODY_CUT
     link = record.pop("link")
     if record["truncated"] and isinstance(link, str) and len(link) <= 1024 and re.fullmatch(r"https?://[^\s\x00-\x1f]+", link):
         record["link"] = link
@@ -511,7 +556,7 @@ def purge_backlog(cfg, doc, name, lets_through, is_read):
 
 def expire_backlogs(now):
     """Clean interrupted writes and age previews even for exporters that no longer run."""
-    tick = expiry_tick()
+    tick, boot = expiry_tick(), expiry_boot()
     for filename in os.listdir(state_dir()):
         temporary = backlog_temp_source(filename)
         if temporary:
@@ -529,7 +574,7 @@ def expire_backlogs(now):
         except ValueError:
             continue  # active sources report the named file; a damaged file remains available for repair
         pending = {i: dict(o) for i, o in saved.items()}
-        evicted = {i for i, o in pending.items() if confirm_expiry(o, now, tick)}
+        evicted = {i for i, o in pending.items() if confirm_expiry(o, now, tick, boot)}
         for i in evicted:
             del pending[i]
         if evicted:
@@ -591,7 +636,7 @@ def what_changed(names, as_json, mark, include_suppressed, out, err):
             remaining, ids = {}, evicted
             for i, o in pending.items():
                 allowed = S.lets_through(doc, n, cfg[n], o)
-                suppressed = o.get("suppressed", o["category"] == "recruiter") is True
+                suppressed = counted_preview(o)
                 if allowed and (include_suppressed or not suppressed):
                     shown.append((n, o))
                     ids.add(i)
@@ -708,9 +753,15 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if len(kept) < len(items):
                 print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
                       file=err)
+            repaired = False
             try:
                 seen = load_seen(n, err)
-                pending, expired = load_backlog(n)
+                try:
+                    pending, expired = load_backlog(n)
+                except ValueError as e:
+                    pending, expired = load_backlog(n, recover=True)
+                    report_error(n, "%s; recovered readable previews" % e, as_json, out)
+                    repaired = True
             except ValueError as e:
                 report_error(n, str(e), as_json, out)
                 failed.add(n)
@@ -732,7 +783,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if mark:
                 try:
                     remaining, evicted = prune_backlog({**pending, **added})
-                    if added or evicted:
+                    if repaired or added or evicted:
                         save_backlog(n, remaining, expired + len(evicted))
                     mark_seen(n, new + sorted(evicted - seen))
                 except OSError as e:

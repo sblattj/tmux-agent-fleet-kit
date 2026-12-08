@@ -15,10 +15,12 @@
 # and ambiguous mailing-list items are listed there. Deadline and request cues affect the order.
 # Explicit recruiter, newsletter and automated categories are counted. Add --include-suppressed to show
 # their previews. Add --no-mark to preview without consuming.
-# The private backlog keeps up to 1,000 previews per source. Body excerpts are limited to 200 characters.
-# A cut excerpt is marked and includes the existing ID and, when available, a short HTTP(S) message link.
-# Marking polls and digests confirm age expiry with two clock readings at least a day apart once a preview
-# reaches 30 days. Expired or capacity-evicted entries leave a count. Dropping approval purges its previews.
+# The private backlog keeps up to 1,000 previews per source and evicts counted entries before listed ones.
+# Subjects are limited to 80 characters and body excerpts to 200. A cut is marked with the existing ID
+# and a short HTTP(S) message link when supplied. Poll can recover readable previews from a damaged queue.
+# Marking polls and digests confirm expiry at least a day after first observing that an item reached
+# 30 days. Regular reboots preserve the observation. Expiry and eviction leave a count.
+# Dropping approval purges its previews.
 # INBOX reads only what you accept (issue #402). Sources already here when you upgrade start out accepted; one you add
 # later waits for your yes, in INBOX's DECIDE call or with `fleet inbox sources accept NAME` in your own shell.
 # A source with no cmd is skipped with a note. Nothing is built in: the kit never reads a mailbox or a chat app itself.
