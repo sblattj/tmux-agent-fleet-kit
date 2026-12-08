@@ -2023,7 +2023,7 @@ def hold_reason(to, entry):
     return None
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     A stable message_id suppresses a duplicate inbox append. The default keeps relay replay's damage
@@ -2032,6 +2032,9 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     native_ok (or an MCP tools/call in progress: peer_send, decision_open, decision_answer): the result goes back to
     the calling agent, so a Claude -> Claude send may ask it to follow up with SendMessage instead of typing into the
     target (native_route). CLI sends and the WATCH, probe and DECISIONS engines never do.
+
+    A caller may supply a stable message key to deduplicate writes across retries. wake_existing repeats the wake
+    for that same inbox message when a prior attempt reported a failed or queued wake.
 
     A parked or done target, or a stopped one (live row, pane gone, issue #131), is reopened first
     (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
@@ -4278,29 +4281,39 @@ def mark_decision(did, answer, extra=None, only_open=False, status="answered",
     return update_decision(did, fn)
 
 
-def retry_decision_delivery(did):
-    """Deliver what is still owed. An inbox receipt survives interruption before the decision receipt."""
+def retry_decision_delivery(did, *, retry_wakes=False):
+    """Deliver answers still owed, and on explicit retry, re-wake failed or queued inbox deliveries."""
     row = get_decision(did)
     pending = (row or {}).get("answerDelivery")
     if not isinstance(pending, dict):
         return None
     results = dict(pending["results"])
     key = pending["key"]
-    for asker in pending["pending"]:
+    owed = list(pending["pending"])
+    if retry_wakes:
+        owed.extend(asker for asker, result in results.items() if "FAILED" in result or result.startswith("queued"))
+    for asker in owed:
+        previous = results.get(asker)
         try:
-            result = deliver(pending["from"], asker, pending["text"], message_key="decision-answer-" + key)
+            result = deliver(pending["from"], asker, pending["text"], message_key="decision-answer-" + key,
+                             wake_existing=previous is not None)
         except OSError as e:
-            results[asker] = "failed %s (answer still owed: %s)" % (asker, type(e).__name__)
+            if previous is None:
+                results[asker] = "failed %s (answer still owed: %s)" % (asker, type(e).__name__)
             continue
 
         def receipt(current):
             delivery = current.get("answerDelivery") or {}
-            if delivery.get("key") == key and asker in delivery["pending"]:
+            if delivery.get("key") != key:
+                return
+            if asker in delivery["pending"]:
                 delivery["pending"].remove(asker)
-                delivery["results"][asker] = result
+            elif previous is None or delivery["results"].get(asker) != previous:
+                return
+            delivery["results"][asker] = result
 
-        update_decision(row["id"], receipt)
-        results[asker] = result
+        record = update_decision(row["id"], receipt)
+        results[asker] = (record.get("answerDelivery") or {}).get("results", {}).get(asker, result)
     return results
 
 
