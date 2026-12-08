@@ -215,9 +215,12 @@ class TestOtherReaders(HostBase):
     def test_desk_check_and_fleet_decisions_pick(self):
         cid = self.open_call(headSha=H1, state="open")
         self.run_ok([TD.DESK, "take", cid, ASKER])
-        self.assertIn("re-checked: unchanged", self.run_ok([TD.DESK, "check", cid, "a"]).stdout)
+        check = [TD.DESK, "check", cid, "a"]
+        if hasattr(mesh, "decision_version"):
+            check.extend(("--version", mesh.decision_version(mesh.get_decision(cid))))
+        self.assertIn("re-checked: unchanged", self.run_ok(check).stdout)
         self.bb(head=H2)
-        p = self.sh([TD.DESK, "check", cid, "a"])
+        p = self.sh(check)
         self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
         self.bb()
 
