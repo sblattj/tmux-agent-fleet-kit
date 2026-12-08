@@ -323,25 +323,26 @@ cat > "$T/bin/fakefleet" <<'STUB'
 set -eu
 last=("${@: -3}")
 test "${last[1]}" = prompt
-python3 "$FLEET_TEST_LIB/fleet_roster.py" merge "${last[0]}" "$(jq -nc --arg id "${FLEET_BROWSE_HANDOVER:-}" \
-    '{session_id:"fresh-session",status:"live",browseHandover:{id:$id,session:"fresh-session"}}')"
+python3 "$FLEET_TEST_LIB/fleet_roster.py" merge "${last[0]}" '{"session_id":"fresh-session","status":"live"}'
 STUB
 export FLEET_TEST_LIB=$HERE/../lib
 for mode in automatic explicit; do
-  rset F1 "{\"session_id\":\"$S1\",\"status\":\"parked\"}"
-  jq -n --arg session "$S1" '
-    {keep:{lane:"F1",session:$session,endpoint:"fixture",instance:"fixture",label:"F1",state:"parked",
+  rset F1 "{\"session_id\":\"$S1\",\"status\":\"parked\",\"laneId\":\"fixture-f1\"}"
+  jq -n '
+    {keep:{lane:"F1",laneId:"fixture-f1",endpoint:"fixture",instance:"fixture",label:"F1",state:"parked",
            target:null,createdAt:1,lastUsed:1,url:"https://example.test/saved"}}
-    | .unrelated = (.keep | .session = "retired-session")' > "$BP"
+    | .unrelated = (.keep | .laneId = "retired-lane")' > "$BP"
   if [ "$mode" = explicit ]; then
     out=$(reopen F1 --fresh)
   else
     out=$(reopen F1)
   fi
-  eq "(3) $mode fresh reopen transfers its saved tab" 'fresh-session https://example.test/saved' \
-    "$(jq -r '.keep | [.session, .url] | join(" ")' "$BP")"
-  eq "(3) $mode fresh reopen cannot inherit a different session's tab" retired-session \
-    "$(jq -r '.unrelated.session' "$BP")"
+  eq "(3) $mode fresh reopen publishes the replacement session" fresh-session \
+    "$(jq -r .F1.session_id "$FLEET_STATE/roster.json")"
+  eq "(3) $mode fresh reopen keeps only its own saved tab" 'keep' \
+    "$(FLEET_NAME=F1 "$FLEET" browse tabs list --json | jq -r 'keys | join(" ")')"
+  eq "(3) $mode fresh reopen retains the saved address" 'https://example.test/saved' \
+    "$(jq -r '.keep.url' "$BP")"
 done
 mv "$T/bin/fakefleet.saved" "$T/bin/fakefleet"
 rm "$BP"

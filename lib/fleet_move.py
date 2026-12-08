@@ -228,11 +228,6 @@ def perform(name, path, args, fd):
             if value:
                 flags.extend([flag, value])
         env = dict(locked_env(name, fd), FLEET_MOVE_STAGE=str(stage), FLEET_MOVE_RESUME=saved.get("session_id", ""))
-        handover = {}
-        if (state() / "browse" / "tab-reservations.json").exists():
-            from fleet_browse import begin_handover, finish_handover
-            handover = begin_handover(name, old["session_id"])
-            env.update(handover)
         subprocess.run([BIN / "fleet", "launch", *flags, name, "goal", goal_condition], env=env, pass_fds=(fd,),
                        check=True, stdout=subprocess.DEVNULL)
         new = read(stage)[name]
@@ -256,8 +251,6 @@ def perform(name, path, args, fd):
             return current
 
         roster.update(publish)
-        if handover:
-            finish_handover(name)
     finally:
         recover(name, path, fd)
     print(f"OK moved {name} from={prev} to={cli} session={new['session_id']} goal=active handoff={handoff}")

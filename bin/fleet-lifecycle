@@ -253,7 +253,7 @@ def claude_file(sid):
     return fs[0] if fs else None
 
 
-def claude_goal(sid):
+def claude_goal(sid, *, preserve_resume_state=False):
     f = claude_file(sid)
     if not f:
         return None
@@ -281,8 +281,9 @@ def claude_goal(sid):
                 continue
             if txt.startswith("Goal set:"):
                 state = "active"
-            elif re.match(r"Goal (cleared|paused)", txt) and state != "none":
-                state, since = "stopped", (ts or mt)
+            elif (marker := re.match(r"Goal (cleared|paused)", txt)) and state != "none":
+                state = marker[1] if preserve_resume_state else "stopped"
+                since = ts or mt
     return state, since or mt
 
 
@@ -299,7 +300,7 @@ def claude_marker(r):
     return None
 
 
-def codex_goal(sid):
+def codex_goal(sid, *, preserve_resume_state=False):
     db = os.path.join(CODEX_HOME, "goals_1.sqlite")
     if not sid or not os.path.exists(db):
         return None
@@ -314,7 +315,7 @@ def codex_goal(sid):
     if not row:
         return "none", 0
     st = row[0]
-    state = "active" if st == "active" else ("achieved" if st == "complete" else "stopped")
+    state = "active" if st == "active" else ("achieved" if st == "complete" else st if preserve_resume_state else "stopped")
     return state, to_epoch(row[1]) or os.path.getmtime(db)
 
 
@@ -517,13 +518,13 @@ def agy_activity(sid):
     return os.path.getmtime(f) if f else 0
 
 
-def goal_state(e):
+def goal_state(e, *, preserve_resume_state=False):
     cli, sid = e.get("cli"), e.get("session_id")
     r = None
     if cli == "claude":
-        r = claude_goal(sid)
+        r = claude_goal(sid, preserve_resume_state=preserve_resume_state)
     elif cli == "codex":
-        r = codex_goal(sid)
+        r = codex_goal(sid, preserve_resume_state=preserve_resume_state)
     elif cli == "opencode":
         r = opencode_goal(e)
     elif cli == "kiro":
@@ -1048,7 +1049,7 @@ def browse_sweep():
     if not fb:
         return
     try:
-        fb.sweep(tick=True, goal_state=goal_state)
+        fb.sweep(tick=True, goal_state=lambda entry: goal_state(entry, preserve_resume_state=True))
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN browse sweep: %s" % e)
 
@@ -2048,8 +2049,6 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
   # launched`), falls back with a WARN.
   local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0 was=0
-  shift 8  # remaining arguments optionally wrap the fresh launch's reservation handoff
-  local continuation=("$@")
   case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox) ;; *) return 1 ;; esac
   old=$(roster_get "$name" pane)
   ! lane_alive "$name" "$old" || was=1  # issue #388: a gone pane's id can come back as the new pane's
@@ -2064,7 +2063,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
     set -- "$@" --resume
   fi
   [ -z "$np" ] || set -- "$@" "$np"
-  FLEET_ROLE= ${continuation[@]+"${continuation[@]}"} "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
+  FLEET_ROLE= "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
   new=$(roster_get "$name" pane)
   if [ -n "$new" ] && { [ "$new" != "$old" ] || [ "$was" = 0 ]; } && lane_alive "$name" "$new"; then
     # it launched: a failure after that (the launch proof) fails the reopen as a failed plain launch would
@@ -2227,11 +2226,7 @@ cmd_reopen() {
   fi
   local live='{"status":"live","parkedAt":null,"nightParked":false}'  # issue #269: a reopen ends a night park
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
-  local continuation=()
-  if [ "$fresh" = 1 ] && [ -e "$STATE/browse/tab-reservations.json" ]; then
-    continuation=(python3 "$HERE/../lib/fleet_browse.py" _continue-lane "$name" "$sid")
-  fi
-  if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb" ${continuation[@]+"${continuation[@]}"}; then
+  if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
     return 0
@@ -2240,8 +2235,8 @@ cmd_reopen() {
     file=$STATE/handoff/$name.md
     [ -s "$file" ] || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
-    if [ "$withgoal" = 1 ]; then FLEET_ROLE= ${continuation[@]+"${continuation[@]}"} "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
-    else FLEET_ROLE= ${continuation[@]+"${continuation[@]}"} "$fb" launch "$@" "$name" prompt "$file"; fi  # the reopen guard above already passed
+    if [ "$withgoal" = 1 ]; then FLEET_ROLE= "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
+    else FLEET_ROLE= "$fb" launch "$@" "$name" prompt "$file"; fi  # the reopen guard above already passed
   else
     [ -n "$sid" ] || die "lane $name has no session id; use: fleet reopen $name --fresh"
     FLEET_ROLE= "$fb" launch "$@" "$name" resume "$sid"

@@ -72,7 +72,6 @@ LEDGER = os.path.join(BDIR, "leases.json")
 REAP = os.path.join(BDIR, "reap.jsonl")
 SWEPT = os.path.join(BDIR, "swept.json")  # lane:target:nonce of dead-holder leases already handed to the reap list
 RESERVATIONS = os.path.join(BDIR, "tab-reservations.json")
-HANDOVERS = os.path.join(BDIR, "tab-handovers.json")
 MISSING_TICK_GAP = 60
 TOKEN_RE = re.compile(r"^(chrome@[A-Za-z0-9_]+|chrome|firefox):(.+):([0-9a-f]{24})$")
 GONE_STATUS = ("parked", "done", "archived")
@@ -483,8 +482,7 @@ def cmd_claim(a):
                     if row["lane"] != lane:
                         die("target is reserved by another lane")
                     entry = roster().get(lane, {})
-                    if not owns_lane(row, entry) and row["session"] not in handover_sources(
-                            load_handovers(), lane, entry):
+                    if not owns_lane(row, entry):
                         die("target is reserved by another lane")
             record_claim(lane, backend, target, token, note)
     except BlockingIOError:
@@ -1116,7 +1114,7 @@ def tab_lock(kind="claim", timeout=0.35):
 def valid_tab_record(row):
     return (isinstance(row, dict)
             and all(isinstance(row.get(k), str) and row[k] for k in ("endpoint", "lane", "instance", "label"))
-            and isinstance(row.get("session"), (str, type(None)))
+            and all(isinstance(row.get(k), (str, type(None))) for k in ("session", "laneId"))
             and isinstance(row.get("lastUsed"), (int, float)) and math.isfinite(row["lastUsed"])
             and isinstance(row.get("createdAt"), (int, float)) and math.isfinite(row["createdAt"])
             and isinstance(row.get("url"), str)
@@ -1136,6 +1134,8 @@ def tab_records(*, strict=True):
             rows = json.load(f)
     except FileNotFoundError:
         return {}
+    except RecursionError as exc:
+        raise ValueError("invalid tab reservation ledger") from exc
     if not isinstance(rows, dict):
         raise ValueError("invalid tab reservation ledger")
     if any(not valid_tab_record(row) for row in rows.values()):
@@ -1154,7 +1154,7 @@ def advisory_tab_records():
         return {}
 
 
-def save_tabs(rows, path=RESERVATIONS):
+def save_tabs(rows):
     # mkstemp gives the ledger mode 0600. Addresses can contain private data.
     fd, tmp = tempfile.mkstemp(dir=BDIR)
     try:
@@ -1162,7 +1162,7 @@ def save_tabs(rows, path=RESERVATIONS):
             json.dump(rows, f, sort_keys=True)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        os.replace(tmp, RESERVATIONS)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)
@@ -1268,108 +1268,13 @@ def released_target(row):
 
 
 def owns_lane(row, entry):
-    session = row.get("session")
-    return bool(session and entry and entry.get("session_id") == session)
-
-
-def load_handovers():
-    try:
-        with open(HANDOVERS) as f:
-            records = json.load(f)
-    except FileNotFoundError:
-        return {}
-    if not isinstance(records, dict) or any(
-            not isinstance(attempts, list) or any(
-                not isinstance(attempt, dict) or not isinstance(attempt.get("id"), str)
-                or not isinstance(attempt.get("sources"), list)
-                or any(not isinstance(source, str) for source in attempt["sources"])
-                for attempt in attempts)
-            for attempts in records.values()):
-        raise ValueError("invalid tab handover state")
-    return records
-
-
-def published_handover(attempts, entry):
-    if not isinstance(entry, dict):
-        return None
-    stamp = entry.get("browseHandover")
-    session = entry.get("session_id") or ""
-    if not isinstance(stamp, dict) or stamp.get("session") != session:
-        return None
-    for attempt in attempts:
-        if attempt["id"] == stamp.get("id"):
-            return attempt
-    return None
-
-
-def handover_sources(records, lane, entry):
-    attempt = published_handover(records.get(lane, ()), entry)
-    return attempt["sources"] if attempt and entry.get("session_id") else ()
-
-
-def begin_handover(lane, previous_session):
-    """Record the launch before spawning it, separately from browser operations."""
-    if not os.path.exists(RESERVATIONS):
-        return {}
-    try:
-        with tab_lock("handover"):
-            rows = tab_records()
-            if not any(row["lane"] == lane for row in rows.values()):
-                return {}
-            records = load_handovers()
-            entry = roster().get(lane, {})
-            prior = published_handover(records.get(lane, ()), entry)
-            current = entry.get("session_id") or ""
-            sources = set(prior["sources"]) if prior else set()
-            if current != previous_session and previous_session not in sources:
-                raise ValueError("lane session changed before launch")
-            if current:
-                sources.add(current)
-            if not sources:
-                return {}
-            token = uuid.uuid4().hex
-            attempt = {"id": token, "sources": sorted(sources)}
-            # Tick may still see the old published launch while the next one is starting.
-            records[lane] = [prior, attempt] if prior else [attempt]
-            save_tabs(records, HANDOVERS)
-            return {"FLEET_BROWSE_HANDOVER": token, "FLEET_BROWSE_HANDOVER_LANE": lane}
-    except (OSError, ValueError):
-        print("WARN browser tab reservations could not start handover; continuing lane", file=sys.stderr)
-        return {}
-
-
-def adopt_handover(rows, lane, entry, records):
-    sources = handover_sources(records, lane, entry)
-    session = entry.get("session_id")
-    changed = False
-    for row in rows.values():
-        if (valid_tab_record(row) and row["lane"] == lane and row["session"] != session
-                and row["session"] in sources):
-            row["session"] = session
-            changed = True
-    return changed
-
-
-def finish_handover(lane):
-    try:
-        with tab_lock("operations"):
-            rows = tab_records()
-            entry = roster().get(lane, {})
-            if adopt_handover(rows, lane, entry, load_handovers()):
-                save_tabs(rows)
-    except (OSError, ValueError):
-        print("WARN browser tab reservations will finish handover on a later sweep or tab command", file=sys.stderr)
-
-
-def continue_lane(a):
-    lane, session, *command = a
-    handover = begin_handover(lane, session)
-    # The launcher inherits the lifecycle lock descriptor from the shell.
-    result = subprocess.run(command, env=dict(os.environ, **handover), close_fds=False)
-    if result.returncode:
-        raise SystemExit(result.returncode)
-    if handover:
-        finish_handover(lane)
+    identity = entry.get("laneId")
+    if row.get("laneId"):
+        return row["laneId"] == identity
+    # An old reservation can follow only the exact session the new identity
+    # continued. A fresh, unrelated launch publishes no legacy session.
+    legacy = entry.get("legacyLaneSession") if identity else entry.get("session_id")
+    return bool(legacy and row.get("session") == legacy)
 
 
 def prune_tabs(rows, only, stopped_lane, goal_state):
@@ -1378,49 +1283,32 @@ def prune_tabs(rows, only, stopped_lane, goal_state):
         r = json.load(f)
     if not isinstance(r, dict):
         raise ValueError("invalid roster")
-    names = {row["lane"] for row in rows.values() if valid_tab_record(row) and (only is None or row["lane"] == only)}
-    import fleet_pane_owner as po
-    snap = po.snapshot() if names else None
-    handovers = load_handovers()
     changed = False
-    for lane in names:
-        if isinstance(r.get(lane), dict):
-            changed |= adopt_handover(rows, lane, r[lane], handovers)
+    states = {}
     released, reap = [], []
     for key, row in list(rows.items()):
         if not valid_tab_record(row):
             continue
         lane = row["lane"]
-        if lane not in names:
+        if only is not None and lane != only:
             continue
         entry = r.get(lane, {})
-        if not isinstance(entry, dict):
+        if not isinstance(entry, dict) or os.path.exists(os.path.join(STATE, "parking", lane)):
             continue
-        if os.path.exists(os.path.join(STATE, "parking", lane)):
-            continue
-        status = entry.get("status")
-        pane_id = entry.get("pane")
-        pane = (snap or {}).get(pane_id)
-        stopped = stopped_lane == lane
-        if not stopped and status != "parked" and entry.get("session_id"):
-            if entry.get("transport") == "acp":
-                pid = entry.get("pid")
-                stopped = only == lane and isinstance(pid, int) and pid > 0 and not pid_alive(pid)
-            elif pane_id:
-                stopped = bool((only == lane and snap and pane is None)
-                               or (pane and pane.dead and po.state(lane, pane_id, snap, state_path=STATE) == po.OWN))
-        goal_ended = False
-        if status == "parked" or stopped:
-            state = goal_state(entry)[0] if goal_state else entry.get("goalState")
-            goal_ended = state in ("stopped", "achieved")
-        pending = handovers.get(lane, ())
-        # An old launcher can publish a session without a stamp. A pending source must stay
-        # protected until there is proof of continuity, a different launch, or a confirmed end.
-        unverified = not entry.get("browseHandover") and any(
-            row["session"] in attempt["sources"] for attempt in pending)
-        unrelated = bool(entry.get("session_id") and row["session"] and not owns_lane(row, entry)
-                         and not unverified)
-        ended = lane not in r or status in ("done", "archived") or goal_ended or unrelated
+        stopped = stopped_lane == lane or entry.get("browseStopped") is True
+        identity = entry.get("laneId")
+        owns = owns_lane(row, entry)
+        # An unstamped roster row cannot prove ownership changed. A matching
+        # legacy session can be upgraded as soon as the roster has an identity.
+        unrelated = bool(identity and not owns and (row.get("laneId") or not entry.get("legacyLaneSession")))
+        if identity and owns and not row.get("laneId"):
+            row["laneId"] = identity
+            changed = True
+        ended = lane not in r or entry.get("status") in ("done", "archived") or unrelated
+        if not ended:
+            if lane not in states:
+                states[lane] = goal_state(entry)[0] if goal_state else entry.get("goalState")
+            ended = states[lane] in ("achieved", "cleared")
         if not ended and (not stopped or row["state"] == "parked"):
             continue
         try:
@@ -1646,8 +1534,9 @@ def park_idle_tabs(rows, active, tick):
 
 
 def reserve_tab(rows, lane, entry, target):
-    if not entry.get("session_id") or not isinstance(entry["session_id"], str):
-        raise ValueError("cannot reserve a tab without the lane session id")
+    identity, session = entry.get("laneId"), entry.get("session_id")
+    if not any(isinstance(value, str) and value for value in (identity, session)):
+        raise ValueError("cannot reserve a tab without the lane identity or session id")
     env = close_env()
     instance = browser_instance()
     tab = (targets() or {}).get(target)
@@ -1675,7 +1564,7 @@ def reserve_tab(rows, lane, entry, target):
     if org["label"] != lane and (not lease or lease_stale(lease)):
         raise ValueError("target does not belong to this lane")
     key = uuid.uuid4().hex
-    rows[key] = dict(lane=lane, session=entry.get("session_id"), endpoint=cdp_url(), instance=instance,
+    rows[key] = dict(lane=lane, laneId=identity, session=session, endpoint=cdp_url(), instance=instance,
                      target=target, url=tab["url"], label=org["label"], createdAt=org["createdAt"],
                      lastUsed=tab_clock(), state="open", reason="within idle timeout")
     observer = "__fleet_observation_" + uuid.uuid4().hex
@@ -1827,13 +1716,9 @@ def cmd_tabs(a):
     try:
         with contextlib.nullcontext() if listing else tab_lock("operations"):
             entry = roster().get(lane)
-            if not lane or not isinstance(entry, dict) or entry.get("status") in GONE_STATUS:
+            if not lane or not isinstance(entry, dict) or entry.get("status") in GONE_STATUS or entry.get("browseStopped") is True:
                 die("tab reservations require a roster lane in FLEET_NAME with live status")
             rows = tab_records(strict=False)
-            if entry.get("browseHandover"):
-                changed = adopt_handover(rows, lane, entry, load_handovers())
-                if changed and not listing:
-                    save_tabs(rows)
             if listing:
                 owned = {key: row for key, row in rows.items()
                          if valid_tab_record(row) and row["lane"] == lane and owns_lane(row, entry)}
@@ -2062,6 +1947,4 @@ def main(argv):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["_continue-lane"]:
-        sys.exit(continue_lane(sys.argv[2:]))
     sys.exit(main(sys.argv[1:]))

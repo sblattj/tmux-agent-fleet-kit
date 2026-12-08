@@ -8,6 +8,7 @@ import os
 import runpy
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -580,11 +581,13 @@ class ReservationTest(unittest.TestCase):
         self.command("reserve", "A", ok=False)
         self.assertEqual(self.targets(), {"A"})
 
-    def continuation_fixture(self, lane, *, status="parked"):
+    def continuation_fixture(self, lane, *, status="parked", legacy=False):
         # Fake only the seat launcher and tmux; lifecycle, roster publication and handoff run normally.
         state = self.state
         row = dict(name=lane, role="browse" if lane == "BROWSE" else "worker", cli="claude", pane=None,
                    dir=str(self.root), status=status, session_id="old-session", goalFile="fixture.json")
+        if not legacy:
+            row["laneId"] = f"fixture-{lane}"
         self.rows[lane] = row
         self.write_roster()
         (self.root / "panes").write_text(f"%2\t0\t1\t{NOW}\tbash {state}/launch/{OTHER}.sh\n")
@@ -617,8 +620,6 @@ stage = Path(os.environ.get("FLEET_MOVE_STAGE", state / "roster.json"))
 rows = json.loads(stage.read_text())
 session = os.environ.get("TAB_TEST_SESSION", "fresh-session")
 rows[lane].update(session_id=session or None, status="live", pane="%88")
-if os.environ.get("FLEET_BROWSE_HANDOVER_LANE") == lane:
-    rows[lane]["browseHandover"] = dict(id=os.environ["FLEET_BROWSE_HANDOVER"], session=session)
 stage.write_text(json.dumps(rows))
 with (Path(os.environ["TAB_TEST_FIXTURE"]) / "panes").open("a") as handle:
     print(f"%88\t0\t1\t7\tbash {state}/launch/{lane}.sh", file=handle)
@@ -648,7 +649,7 @@ if os.environ.get("TAB_TEST_FAIL_AFTER_PUBLISH"):
         result = self.stub_reopen(path, stub, **{flag: "1"})
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(self.roster.read_text())[lane]["session_id"], "fresh-session")
-        self.assertEqual(self.private_records()[key]["session"], "old-session")
+        self.assertEqual(self.private_records()[key]["laneId"], f"fixture-{lane}")
         return stub, key
 
     def edit_roster_lane(self, lane, **values):
@@ -666,37 +667,110 @@ if os.environ.get("TAB_TEST_FAIL_AFTER_PUBLISH"):
         self.assertEqual(self.list_tabs(lane=lane), {})
         self.assertEqual(self.targets(), {"A"})
 
-    def test_real_launch_binds_the_handover_to_its_assigned_session(self):
-        self.continuation_fixture(OWNER, status="live")
-        self.add_tab("A")
-        key = self.command("reserve", "A")
+    def real_launch_options(self):
         tmux = self.root / "bin" / "tmux"
         tmux.write_text("""#!/bin/sh
 case "$*" in
   *list-panes*) cat "$TAB_TEST_FIXTURE/panes" ;;
-  *new-window*) printf '%%88\n' ;;
+  *new-window*|*new-session*|*split-window*)
+    [ "${TAB_TEST_LAUNCH_REFUSE:-}" != 1 ] || { echo 'fixture refused pane creation' >&2; exit 1; }
+    printf '%%88\n'
+    printf '%%88\t0\t1\t7\tbash %s/launch/%s.sh\n' "$FLEET_STATE" "$TAB_TEST_LAUNCH_NAME" >> "$TAB_TEST_FIXTURE/panes" ;;
+  *kill-pane*) sed '/^%88[[:space:]]/d' "$TAB_TEST_FIXTURE/panes" > "$TAB_TEST_FIXTURE/after-stop"
+               mv "$TAB_TEST_FIXTURE/after-stop" "$TAB_TEST_FIXTURE/panes" ;;
 esac
 """)
-        self.fleet("reopen", OWNER, "--fresh", "--no-proof", FLEET_ROLE="", FLEET_NO_DESKS="1",
-                   FLEET_REOPEN_NO_SPEND_GUARD="1", FLEET_BIN=str(ROOT / "bin" / "fleet"),
-                   FLEET_CLAUDE_BIN=str(ROOT / "test" / "stubs" / "claude"))
+        return dict(FLEET_ROLE="", FLEET_NO_DESKS="1", FLEET_REOPEN_NO_SPEND_GUARD="1",
+                    FLEET_BIN=str(ROOT / "bin" / "fleet"), FLEET_PROOF_TIMEOUT="1", FLEET_PANE_RETRY="0",
+                    FLEET_CLAUDE_BIN=str(ROOT / "test" / "stubs" / "claude"))
+
+    def test_real_fresh_launch_preserves_identity_when_proof_fails(self):
+        self.continuation_fixture(OWNER, status="live")
+        opts = self.real_launch_options()
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.fleet("reopen", OWNER, "--fresh", ok=False, TAB_TEST_LAUNCH_NAME=OWNER, **opts)
         entry = json.loads(self.roster.read_text())[OWNER]
-        session = entry["session_id"]
-        self.assertTrue(session)
-        self.assertNotEqual(session, "old-session")
-        self.assertEqual(entry.get("browseHandover", {}).get("session"), session)
-        journal = json.loads((self.state / "browse/tab-handovers.json").read_text())
-        self.assertEqual(entry["browseHandover"]["id"], journal[OWNER][-1]["id"])
-        self.assertEqual(self.private_records()[key]["session"], session)
-        self.assertEqual(self.command("reopen", key), "A")
-        self.assertEqual(self.private_records()[key]["url"], ADDRESS)
-        self.assertNotIn("FLEET_BROWSE_HANDOVER", (self.state / "launch" / f"{OWNER}.sh").read_text())
+        self.assertNotEqual(entry["session_id"], "old-session")
+        self.assertTrue(entry["launchPending"])
+        self.assertEqual(entry["laneId"], f"fixture-{OWNER}")
+        self.fleet("tick")
+        self.assert_can_use_and_release(key)
+
+    def assert_real_reopen_survives_roster_write_interruption(self, point):
+        self.continuation_fixture(OWNER, status="live")
+        opts = self.real_launch_options()
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        move = self.root / "bin" / "mv"
+        move.write_text("#!" + sys.executable + "\n" + """
+import json, os, signal, sys
+from pathlib import Path
+args = sys.argv[1:]
+hit = (len(args) == 2 and Path(args[1]) == Path(os.environ["FLEET_STATE"]) / "roster.json"
+       and any(row.get("launchPending") for row in json.loads(Path(args[0]).read_text()).values()))
+if not hit:
+    os.execv(os.environ["TAB_TEST_MV"], [os.environ["TAB_TEST_MV"], *args])
+if os.environ["TAB_TEST_INTERRUPT"] == "after":
+    os.replace(*args)
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+        move.chmod(0o700)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", ok=False, TAB_TEST_LAUNCH_NAME=OWNER,
+                   TAB_TEST_MV=shutil.which("mv"), TAB_TEST_INTERRUPT=point, **opts)
+        move.unlink()
+        entry = json.loads(self.roster.read_text())[OWNER]
+        self.assertEqual(entry["session_id"] == "old-session", point == "before")
+        self.fleet("tick")
+        self.assertIn(key, self.list_tabs())
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        (self.root / "panes").write_text("")
+        self.edit_roster_lane(OWNER, status="parked", pane=None)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
+        self.assert_can_use_and_release(key)
+
+    def test_real_reopen_killed_before_roster_publish(self):
+        self.assert_real_reopen_survives_roster_write_interruption("before")
+
+    def test_real_reopen_killed_after_roster_publish(self):
+        self.assert_real_reopen_survives_roster_write_interruption("after")
+
+    def test_real_desk_resume_without_a_transcript_preserves_identity(self):
+        self.continuation_fixture("BROWSE", status="live")
+        opts = self.real_launch_options()
+        self.add_tab("A", label="BROWSE")
+        key = self.command("reserve", "A", lane="BROWSE")
+        self.edit_roster_lane("BROWSE", status="parked")
+        self.fleet("reopen", "BROWSE", "--no-proof", TAB_TEST_LAUNCH_NAME="BROWSE", **opts)
+        entry = json.loads(self.roster.read_text())["BROWSE"]
+        self.assertNotEqual(entry["session_id"], "old-session")
+        self.assertEqual(entry["laneId"], "fixture-BROWSE")
+        self.fleet("tick")
+        self.assert_can_use_and_release(key, "BROWSE")
+
+    def test_real_legacy_row_upgrades_and_survives_two_fresh_reopens(self):
+        self.continuation_fixture(OWNER, status="live", legacy=True)
+        opts = self.real_launch_options()
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.assertIn(OWNER, self.fleet("ls"))
+        self.assertEqual(self.command("reserve", "A"), key)
+        for _ in range(2):
+            self.edit_roster_lane(OWNER, status="parked", pane=None)
+            (self.root / "panes").write_text("")
+            self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
+            self.assertIn(key, self.list_tabs())
+        self.fleet("tick")
+        entry = json.loads(self.roster.read_text())[OWNER]
+        self.assertTrue(entry["laneId"])
+        self.assertEqual(entry["laneId"], self.private_records()[key]["laneId"])
+        self.assert_can_use_and_release(key)
 
     def test_failed_launch_is_adopted_on_tick(self):
         _, key = self.interrupted_handover()
         self.fleet("tick", now=NOW + 60)
         row = self.private_records().get(key, {})
-        self.assertEqual((row.get("target"), row.get("url"), row.get("session")), ("A", ADDRESS, "fresh-session"))
+        self.assertEqual((row.get("target"), row.get("url"), row.get("laneId")), ("A", ADDRESS, f"fixture-{OWNER}"))
         self.assert_can_use_and_release(key)
 
     def test_killed_handover_wrapper_is_adopted_by_tab_command(self):
@@ -707,14 +781,14 @@ esac
         stub, key = self.interrupted_handover()
         self.edit_roster_lane(OWNER, status="parked", pane=None, goalState="active")
         self.assertEqual(self.stub_reopen("fresh", stub, TAB_TEST_SESSION="next-session").returncode, 0)
-        self.assertEqual(self.private_records()[key]["session"], "next-session")
+        self.assertEqual(self.private_records()[key]["laneId"], f"fixture-{OWNER}")
         self.assert_can_use_and_release(key)
 
     def test_second_reopen_can_finish_an_interrupted_desk_handover(self):
         stub, key = self.interrupted_handover("desk")
         self.edit_roster_lane("BROWSE", status="parked", pane=None)
         self.assertEqual(self.stub_reopen("desk", stub, TAB_TEST_SESSION="next-session").returncode, 0)
-        self.assertEqual(self.private_records()[key]["session"], "next-session")
+        self.assertEqual(self.private_records()[key]["laneId"], "fixture-BROWSE")
         self.assert_can_use_and_release(key, "BROWSE")
 
     def test_second_reopen_can_finish_before_the_first_launch_proved_a_session(self):
@@ -730,7 +804,7 @@ esac
         self.edit_roster_lane(OWNER, status="parked", pane=None)
         result = self.stub_reopen("fresh", stub, TAB_TEST_SESSION="next-session")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.private_records()[key]["session"], "next-session")
+        self.assertEqual(self.private_records()[key]["laneId"], f"fixture-{OWNER}")
         self.assert_can_use_and_release(key)
 
     def test_stop_retires_reservation_after_interrupted_handover(self):
@@ -775,34 +849,123 @@ esac
         self.fleet("browse", "claim", "A", lane=OTHER)
         self.assertEqual(self.targets(), {"A"})
 
-    def test_legacy_roster_without_a_stamp_cannot_adopt_or_drop_a_pending_reservation(self):
-        _, key = self.interrupted_handover()
-        rows = json.loads(self.roster.read_text())
-        entry = rows[OWNER]
-        entry.pop("browseHandover", None)
-        entry["session_id"] = "old-session"
-        self.roster.write_text(json.dumps(rows))
-        self.fleet("tick")
-        self.assertEqual(self.list_tabs()[key]["target"], "A")
-        self.assertEqual(self.command("reserve", "A"), key)
-        self.assertIn(OWNER, self.fleet("ls"))
-
-        # A launcher without the stamp has no proof it continued the reservation.
+    def test_legacy_roster_mismatch_holds_until_explicit_end(self):
+        self.continuation_fixture(OWNER, status="live", legacy=True)
+        self.add_tab("A")
+        key = self.command("reserve", "A")
         self.edit_roster_lane(OWNER, session_id="legacy-next-session")
-        self.fleet("tick", now=NOW + 60)
+        self.fleet("tick")
         self.assertEqual(self.list_tabs(), {})
-        self.assertIn(key, self.private_records(), "an unstamped roster row must preserve the pending reservation")
-        self.assertEqual(self.private_records()[key]["session"], "old-session")
+        self.assertIn(key, self.private_records())
         self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        opts = self.real_launch_options()
+        self.edit_roster_lane(OWNER, status="parked", pane=None)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
+        self.fleet("tick")
+        self.assertEqual(self.list_tabs(), {})
+        self.assertIn(key, self.private_records())
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        self.edit_roster_lane(OWNER, status="done")
+        self.fleet("tick")
+        self.assertNotIn(key, self.private_records())
+        self.fleet("browse", "claim", "A", lane=OTHER)
         self.assertEqual(self.targets(), {"A"})
 
-    def test_unrelated_name_reuse_releases_without_adopting_old_launch_stamp(self):
-        _, key = self.interrupted_handover("desk")
-        # A new launch can replace the session before tick sees the prior owner finish.
-        self.edit_roster_lane("BROWSE", session_id="unrelated-session", status="live")
-        self.assertEqual(self.list_tabs(lane="BROWSE"), {})
-        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane="BROWSE", ok=False))
+    def assert_unrelated_launch_after_forget(self, lane, *, fail_after_publish):
+        self.continuation_fixture(lane, status="live")
+        opts = dict(self.real_launch_options(), TAB_TEST_LAUNCH_NAME=lane)
+        self.add_tab("A", label=lane)
+        key = self.command("reserve", "A", lane=lane)
+        launch_flags = [] if fail_after_publish else ["--no-proof"]
+        self.fleet("reopen", lane, "--fresh", *launch_flags, ok=False,
+                   TAB_TEST_LAUNCH_REFUSE="0" if fail_after_publish else "1", **opts)
+        entry = json.loads(self.roster.read_text())[lane]
+        self.assertEqual(entry["session_id"] != "old-session", fail_after_publish)
+        self.edit_roster_lane(lane, pane=None)
+        self.fleet("forget", lane)
+        (self.root / "panes").write_text("")
+        self.fleet("launch", "--no-proof", "--dir", str(self.root), lane, "prompt", "Fixture", **opts)
+        self.assertEqual(self.list_tabs(lane=lane), {})
+        self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=lane, ok=False))
         self.fleet("tick", now=NOW + 60)
+        self.assertNotIn(key, self.private_records())
+        self.fleet("browse", "claim", "A", lane=OTHER)
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_real_worker_name_reuse_after_failed_launch(self):
+        self.assert_unrelated_launch_after_forget(OWNER, fail_after_publish=False)
+
+    def test_real_desk_name_reuse_after_interrupted_launch(self):
+        self.assert_unrelated_launch_after_forget("BROWSE", fail_after_publish=True)
+
+    def test_resumable_codex_goal_states_keep_tabs(self):
+        self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.edit_roster_lane(OWNER, status="parked", goalState="stopped", cli="codex")
+        codex = self.root / "codex"
+        codex.mkdir()
+        with contextlib.closing(sqlite3.connect(codex / "goals_1.sqlite")) as db:
+            db.execute("create table thread_goals(thread_id, status, updated_at)")
+            db.execute("insert into thread_goals values('old-session', 'active', ?)", (NOW,))
+            for goal in ("active", "paused", "blocked", "usage_limited", "budget_limited", "unknown", "complete"):
+                with self.subTest(goal=goal):
+                    db.execute("update thread_goals set status=?", (goal,))
+                    db.commit()
+                    self.fleet("tick", CODEX_HOME=str(codex))
+                    self.assertEqual(key in self.private_records(), goal != "complete")
+        self.fleet("browse", "claim", "A", lane=OTHER)
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_claude_pause_keeps_live_and_parked_tabs_then_clear_releases(self):
+        self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        claude = self.root / "claude"
+        transcript = claude / "projects" / "fixture" / "old-session.jsonl"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        for status in ("live", "parked"):
+            self.edit_roster_lane(OWNER, status=status)
+            transcript.write_text("".join(json.dumps(dict(type="system", content=marker)) + "\n"
+                                          for marker in ("Goal set: fixture", "Goal paused")))
+            self.fleet("tick", FLEET_CLAUDE_HOME=str(claude))
+            self.assertIn(key, self.private_records())
+            self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
+        with transcript.open("a") as f:
+            print(json.dumps(dict(type="system", content="Goal cleared")), file=f)
+        self.fleet("tick", FLEET_CLAUDE_HOME=str(claude))
+        self.assertNotIn(key, self.private_records())
+        self.fleet("browse", "claim", "A", lane=OTHER)
+        self.assertEqual(self.targets(), {"A"})
+
+    def test_usage_limited_codex_lane_keeps_tab_through_real_park_and_move(self):
+        stub = self.continuation_fixture(OWNER, status="live")
+        opts = self.real_launch_options()
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        self.edit_roster_lane(OWNER, cli="codex", pane=None)
+        codex = self.root / "codex"
+        codex.mkdir()
+        with contextlib.closing(sqlite3.connect(codex / "goals_1.sqlite")) as db:
+            db.execute("create table thread_goals(thread_id, status, updated_at)")
+            db.execute("insert into thread_goals values('old-session', 'usage_limited', ?)", (NOW,))
+            db.commit()
+        self.fleet("park", OWNER, "--no-compact", CODEX_HOME=str(codex), **opts)
+        self.assertIn(key, self.private_records())
+        cmd = self.continuation_cmd("move")
+        cmd[-1] = "claude"
+        result = subprocess.run(cmd, env=dict(self.env, FLEET_BIN=str(stub), CODEX_HOME=str(codex), FLEET_ROLE=""),
+                                text=True, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        self.assert_can_use_and_release(key)
+
+    def test_obsolete_damaged_handover_cannot_prevent_release(self):
+        self.continuation_fixture(OWNER, status="live")
+        self.add_tab("A")
+        key = self.command("reserve", "A")
+        (self.state / "browse/tab-handovers.json").write_text("{")
+        self.edit_roster_lane(OWNER, status="done")
+        self.fleet("tick")
         self.assertNotIn(key, self.private_records())
         self.fleet("browse", "claim", "A", lane=OTHER)
         self.assertEqual(self.targets(), {"A"})
@@ -830,7 +993,7 @@ esac
                 go.touch()
                 stdout, stderr = launch.communicate(timeout=10)
             self.assertEqual(launch.returncode, 0, stdout + stderr)
-        self.assertEqual(self.private_records()[key]["session"], "fresh-session")
+        self.assertEqual(self.private_records()[key]["laneId"], f"fixture-{OWNER}")
 
     def continuation_cmd(self, path):
         if path != "move":
@@ -847,13 +1010,16 @@ esac
         env = dict(self.env, FLEET_BIN=str(stub), FLEET_REOPEN_NO_SPEND_GUARD="1")
         ledger = self.ledger_path()
         ledger.parent.mkdir(exist_ok=True)
-        lockfile = ledger.with_suffix(".json.operations.lock")
-        records = {"keep": dict(lane=lane, session="old-session", url=ADDRESS, target=None,
+        lockfile = ledger.with_suffix(".json.handover.lock")
+        records = {"keep": dict(lane=lane, laneId=f"fixture-{lane}", session="old-session", url=ADDRESS, target=None,
                                 state="parked", instance="fixture", endpoint="fixture", label=lane,
                                 createdAt=1, lastUsed=1)}
+        if condition == "incomplete":
+            records["unrelated"] = {"lane": OTHER}
+        raw = {"damaged": "{", "deep": "[" * 20000 + "0" + "]" * 20000}.get(condition, json.dumps(records))
         with contextlib.ExitStack() as cleanup:
             if condition != "absent":
-                ledger.write_text("{" if condition == "damaged" else json.dumps(records))
+                ledger.write_text(raw)
             if condition == "busy":
                 lock = cleanup.enter_context(lockfile.open("a"))
                 fcntl.flock(lock, fcntl.LOCK_EX)
@@ -870,37 +1036,32 @@ esac
         else:
             self.assertEqual(result.returncode, 0, diagnostics)
             self.assertEqual(row["session_id"], "fresh-session")
-            if condition in ("damaged", "busy"):
-                self.assertIn("WARN browser tab reservations", result.stderr)
-                self.assertEqual(ledger.read_text(), "{" if condition == "damaged" else json.dumps(records))
-                if condition == "busy":
-                    self.fleet("tick")
-                    self.assertEqual(self.private_records()["keep"]["session"], "fresh-session")
-                    self.assertEqual(self.private_records()["keep"]["url"], ADDRESS)
+            self.assertNotIn("browser tab reservations", diagnostics)
+            if condition == "absent":
+                self.assertFalse(ledger.exists())
+                self.assertFalse(lockfile.exists())
             else:
-                self.assertNotIn("browser tab reservations", diagnostics)
-                if condition == "absent":
-                    self.assertFalse(ledger.exists())
-                    self.assertFalse(lockfile.exists())
-                else:
-                    self.assertEqual(self.private_records()["keep"]["session"], "fresh-session")
+                self.assertEqual(ledger.read_text(), raw)
+                if condition not in ("damaged", "deep"):
+                    self.fleet("tick")
+                    self.assertIn("keep", self.list_tabs(lane=lane))
                     self.assertEqual(self.private_records()["keep"]["url"], ADDRESS)
         self.assertNotIn("PRIVATE-FIXTURE", diagnostics)
         ledger.unlink(missing_ok=True)
         lockfile.unlink(missing_ok=True)
 
     def test_fresh_reopen_handoff_with_stub_tmux(self):
-        for condition in ("success", "failed", "absent", "damaged", "busy"):
+        for condition in ("success", "failed", "absent", "damaged", "busy", "deep", "incomplete"):
             with self.subTest(condition=condition):
                 self.assert_continuation("fresh", condition)
 
     def test_desk_reopen_handoff_with_stub_tmux(self):
-        for condition in ("success", "failed", "absent", "damaged", "busy"):
+        for condition in ("success", "failed", "absent", "damaged", "busy", "deep", "incomplete"):
             with self.subTest(condition=condition):
                 self.assert_continuation("desk", condition)
 
     def test_move_handoff_with_stub_tmux(self):
-        for condition in ("success", "failed", "absent", "damaged", "busy"):
+        for condition in ("success", "failed", "absent", "damaged", "busy", "deep", "incomplete"):
             with self.subTest(condition=condition):
                 self.assert_continuation("move", condition)
 
@@ -957,18 +1118,20 @@ esac
         self.assertIn("incomplete", self.private_records())
 
     def test_stopped_lane_yields_tab_and_preserves_address(self):
+        self.continuation_fixture(OWNER, status="live")
+        opts = self.real_launch_options()
         self.add_tab("A", "form has unsaved input")
         key = self.command("reserve", "A")
         self.fleet("browse", "claim", "A")
-        panes = self.root / "panes"
-        launch = panes.read_text()
-        panes.write_text(launch.splitlines(keepends=True)[1])
-        self.fleet("browse", "sweep", "--lane", OWNER)
-        panes.write_text(launch)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
+        self.assertIn("OK stopped", self.fleet("stop", OWNER))
         self.assertEqual(self.targets(), {"A"})
-        self.assertEqual(self.list_tabs()[key]["state"], "parked")
+        self.assertEqual(self.private_records()[key]["state"], "parked")
         self.assertEqual(self.private_records()[key]["url"], ADDRESS)
         self.fleet("browse", "claim", "A", lane=OTHER)
+        self.edit_roster_lane(OWNER, status="parked", pane=None)
+        self.fleet("reopen", OWNER, "--fresh", "--no-proof", TAB_TEST_LAUNCH_NAME=OWNER, **opts)
+        self.assertEqual(self.list_tabs()[key]["state"], "parked")
 
     def test_reused_pane_cannot_make_lane_ended(self):
         key = self.parked_tab()
@@ -992,7 +1155,7 @@ esac
         self.rows[OWNER]["session_id"] = None
         self.write_roster()
         self.add_tab("B")
-        self.assertIn("without the lane session id", self.command("reserve", "B", ok=False))
+        self.assertIn("without the lane identity or session id", self.command("reserve", "B", ok=False))
 
     def test_reap_refuses_damaged_queue_and_preserves_protection(self):
         self.add_tab("A")

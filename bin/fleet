@@ -616,7 +616,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   fi
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
   local at rmode=${resumed_mode:-$mode}; at=$(now)
-  launch_roster_merge "$name" "$sid" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" \
+  publish_lane_launch "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
     --arg kept "$kept" --arg blocked "$blocked" \
@@ -659,6 +659,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   # mode the agent reports, no unexpected permission requests (lib/fleet_acp_check.py). Never the tmux env_check: its
   # SKIPVAR test is a false green under ACP. The session id it reports is the claude and kiro proof (no pane, no dialogs).
   [ "$noproof" = 1 ] || proof_acp "$name"
+  roster_merge "$name" '{"launchPending":false}'
   printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate"
 }
 
@@ -731,13 +732,26 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
     || die "--needs browser for $cli ($clisrc CLI, $transport): ${why:-cdp-toolkit configuration could not be verified}"
 }
 
-# Bind the continuation to the session published by this launch, including late session proof.
-launch_roster_merge() {
-  local lane=$1 session=$2 payload=$3
-  if [ "$lane" = "${browse_handover_lane:-}" ] && [ -n "${browse_handover:-}" ]; then
-    payload=$(jq -c --arg id "$browse_handover" --arg sid "$session" \
-      '. + {browseHandover:{id:$id,session:$sid}}' <<< "$payload")
-  fi
+# A lane can have several agent sessions. Publish its identity with the roster row
+# under the same lifecycle lock, before any post-launch proofs can fail.
+publish_lane_launch() {
+  local lane=$1 payload=$2 identity= legacy=
+  case $(roster_get "$lane" status) in
+    done|archived) ;;
+    *)
+      if [ "$relaunch" = 1 ] || [ "$(roster_get "$lane" launchPending)" = true ] \
+          || { [ "$mode" = desk ] && [ "$role" = "$(roster_get "$lane" role)" ]; }; then
+        identity=$(roster_get "$lane" laneId)
+        if [ -n "$identity" ]; then legacy=$(roster_get "$lane" legacyLaneSession)
+        else legacy=$(roster_get "$lane" session_id); fi
+      fi
+      ;;
+  esac
+  [ -n "$identity" ] || identity=$(new_uuid)
+  payload=$(jq -c --arg id "$identity" --arg legacy "$legacy" '
+    . + {laneId:$id, legacyLaneSession:(if $legacy=="" then null else $legacy end),
+         launchPending:true, browseStopped:false, goalState:null, goalStoppedAt:null}
+  ' <<< "$payload")
   roster_merge "$lane" "$payload"
 }
 
@@ -863,8 +877,6 @@ cmd_launch() {
   fi
 
   [ "$dry" = 1 ] || lock_lane_command "$name" "$SELF" launch "${original_argv[@]}"
-  local browse_handover=${FLEET_BROWSE_HANDOVER:-} browse_handover_lane=${FLEET_BROWSE_HANDOVER_LANE:-}
-  unset FLEET_BROWSE_HANDOVER FLEET_BROWSE_HANDOVER_LANE
   local move_stage= move_resume=
   if [ "${FLEET_MOVE_STAGE:-}" -ef "$STATE/moves/$name/roster.json" ] && lane_lock_inherited "$name"; then
     move_stage=$FLEET_MOVE_STAGE move_resume=${FLEET_MOVE_RESUME:-}
@@ -1593,7 +1605,7 @@ EOF
   # Issue #337: the row is live now. fleet desks up relaunches a desk cleanup parked through here, not fleet reopen,
   # so a merge without a status left it parked over a live pane and every message then failed a reopen.
   local rmode=${resumed_mode:-$mode}
-  launch_roster_merge "$name" "$sid" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
+  publish_lane_launch "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
@@ -1629,6 +1641,7 @@ EOF
     [ "$mode" != goal ] || goal=active
     sid=$(roster_get "$name" session_id)
   fi
+  roster_merge "$name" '{"launchPending":false}'
   printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal"
 }
 
@@ -1810,7 +1823,7 @@ proof_codex() { # name pane dir mode requested-session condition-file
       printf 'WARN codex session for %s could not be proved from pane %s (session pending)\n' "$name" "$pane" >&2
     fi
   fi
-  if [ -n "$sid" ]; then launch_roster_merge "$name" "$sid" "$(jq -n --arg s "$sid" '{session_id:$s}')"; fi
+  if [ -n "$sid" ]; then roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"; fi
 }
 
 live_sid_holders() { # self sid -> names (one per line) of OTHER roster rows holding sid whose pane is live
@@ -1882,7 +1895,7 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
     roster_merge "$name" '{"session_id":null}'
     die "opencode session $sid for $name is already held by live lane $holders; refusing to share it"
   fi
-  launch_roster_merge "$name" "$sid" "$(jq -n --arg s "$sid" '{session_id:$s}')"
+  roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = goal ]; then
     poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
       || die "opencode goal for $name not active after ${PROOF_T}s"
@@ -1989,7 +2002,7 @@ proof_kiro() { # name pane pane_pid mode resume-sid
   if [ -n "$want" ] && [ "$sid" != "$want" ]; then
     die "kiro lane $name resumed session $sid, not the requested $want; look at pane $pane"
   fi
-  launch_roster_merge "$name" "$sid" "$(jq -n --arg s "$sid" '{session_id:$s}')"
+  roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" != resume ]; then
     rc=0
     poll 'kiro_trust_dialog "$pane" && return 2; kiro_probe user "$kh" "$sid"' "$PROOF_T" || rc=$?
@@ -2079,7 +2092,7 @@ proof_agy() { # name pane mode resume-sid log
     *) if [ "$mode" = resume ]; then die "agy lane $name did not open conversation $want after ${t}s (no 'found conversation $want' in $log); look at pane $pane"
        else die "no agy conversation for $name after ${t}s (no 'Created conversation <uuid>' in $log); look at pane $pane"; fi ;;
   esac
-  launch_roster_merge "$name" "$sid" "$(jq -n --arg s "$sid" '{session_id:$s}')"
+  roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = resume ]; then
     # the log names the conversation before the TUI takes input; a wake typed earlier is lost, so wait for the idle prompt
     poll 'ready=$(python3 "$ROOT/lib/fleet_mesh.py" agy-ready "$pane" 2>&1)' "$t" \
@@ -2246,6 +2259,7 @@ cmd_stop() {
   flog "$name stopped pane=$pane${left:+ leftover=$left}"
   echo "OK stopped $name pane=$pane${left:+ (ended leftover pid $left)}"
   # issue #84: a stopped lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the stop
+  roster_merge "$name" '{"browseStopped":true,"launchPending":false}'
   python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" --stopped || echo "WARN could not release the tab leases of $name" >&2
 }
 
@@ -2262,6 +2276,7 @@ acp_stop() { # issue #291: name [--keep-sides] -> the host's stop verb (cancel, 
   FLEET_STOP_WAIT=$(( ${FLEET_ACP_STOP_WAIT:-5} + ${FLEET_STOP_WAIT:-5} )) left=$(reap_procs "$procs" || true)
   flog "$name stopped transport=acp host=$hpid${left:+ leftover=$left}"
   echo "OK stopped $name transport=acp host=$hpid${left:+ (ended leftover pid $left)}"
+  roster_merge "$name" '{"browseStopped":true,"launchPending":false}'
   python3 "$ROOT/lib/fleet_browse.py" sweep --lane "$name" --stopped || echo "WARN could not release the tab leases of $name" >&2
 }
 
