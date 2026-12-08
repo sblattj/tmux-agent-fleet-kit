@@ -127,7 +127,9 @@ conditions as part of the close.
 A reservation belongs to a stable lane ID in the fleet roster. Reopening, resuming, restoring,
 moving to another CLI and restarting a desk keep the ID even when they start a new session.
 Stopping a lane keeps the target reserved and the address saved so the lane can continue with the
-same tab. A parked or stopped lane keeps its reservations while its goal can resume or its state is unknown.
+same tab. If the toolkit server that opened the tab ends with the lane, it closes the tab by default
+(`CDP_CLOSE_ON_EXIT=0` turns that off), and `reopen` opens the saved address.
+A parked or stopped lane keeps its reservations while its goal can resume or its state is unknown.
 Forgetting the lane, launching a different job under its name, or confirming the lane or goal has
 ended releases the reservation on sweep. The tab stays open. The reap queue protects targets that
 were previously reserved, including when a listing omits them.

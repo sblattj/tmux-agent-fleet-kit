@@ -943,7 +943,8 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
 - `fleet browse sweep [--lane N]` (run by `fleet tick`, `fleet park` and `fleet stop`): a lane that is parked, done,
   archived, gone from the roster or whose pane is dead loses its fleet records (`browse: LANE (why) lost N
   lease(s): ...`); a token with a live holder is released through `release_page`; a dead holder's lease is left to
-  cdp-toolkit's dead-pid rule. Label-only cdp leases are never released by the sweep. It never closes a tab.
+  cdp-toolkit's dead-pid rule. Label-only cdp leases are never released by the sweep.
+  Releasing a lease can close an unreserved tab the toolkit opened; a reserved tab stays open.
 - `fleet browse reap [--dry-run]` (BROWSE): closes proven leftovers (#391) among the queued tabs, the tabs labelled with a gone
   lane and the open tabs whose opener is gone, by target id (`close_page --target`, no lease token). Proven: the origin record
   has `openedBy: "server"`, `kept: false` and a `group`, and `list_tab_groups` has the tab in a group with that title now. The
