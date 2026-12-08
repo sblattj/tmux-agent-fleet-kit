@@ -3,13 +3,15 @@
 
 import json
 import os
+from pathlib import Path
 import sys
 import unittest
 from unittest import mock
 
-from test_migration_save import Case, ROOT, SECRET, save
-import fleet_migration_readback as readback
-import fleet_update_migration as core
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_migration_save import Case, SECRET, save  # noqa: E402 (it also puts lib/ on the path)
+import fleet_migration_readback as readback  # noqa: E402
+import fleet_update_migration as core  # noqa: E402
 
 
 class ReadBack(Case):
