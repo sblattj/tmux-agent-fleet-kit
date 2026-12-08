@@ -558,7 +558,7 @@ def call_words(words):
     """Text at a quiz that clearly names an open call, or is a queue command. Such text is never a quiz answer."""
     import fleet_calls_table as table
     text = words.strip()
-    if re.fullmatch(r"send\s+[1-9]\d*", text, re.I) or re.fullmatch(
+    if re.fullmatch(r"send\s+[1-9]\d*|(not\s+)?sent(\s+[1-9]\d*)?", text, re.I) or re.fullmatch(
             r"later(\s+Q?[1-9]\d*)?(\s+(until\s+)?(tomorrow|\d\S*))?", text, re.I):
         return True
     opened = {row["id"]: row for row in mesh.decisions() if row.get("status") == "open"}
