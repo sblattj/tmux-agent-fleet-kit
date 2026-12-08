@@ -168,6 +168,18 @@ class Case(unittest.TestCase):
         self.assertEqual(code, 1, out)
         self.assertRegex(out, "REFUSED (?s:.)*" + text)
 
+    def files(self):
+        """What the update could change. Not the locks, and not what the running desks and the schedule write themselves."""
+        names = ("roster.json", "desks-off.json", "roles.toml", "watch.json")
+        found = [p for p in self.state.rglob("*") if p.is_file() and (p.name in names or {"migration-1.0", "inbox", "launch"}
+                                                                      & set(p.relative_to(self.state).parts))]
+        return {str(p): p.read_bytes() for p in [*found, *(self.tmp / "config").rglob("*")] if p.is_file() and p.name != "lock"}
+
+    def other(self):
+        other = "mdesks-" + uuid.uuid4().hex[:8]
+        self.addCleanup(kill_own_tmux, other)
+        return other
+
     def fake_tabs(self):
         """Open tabs as files: tabs/<DESK> has what fleet_desk_tabs.refusal says. The real one has its own test."""
         (self.tmp / "tabs").mkdir()

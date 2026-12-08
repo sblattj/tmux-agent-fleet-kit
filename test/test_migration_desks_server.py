@@ -23,18 +23,6 @@ def move(desk, pane, old, new, script):
     subprocess.run(["tmux", "-L", new, "new-session", "-d", "bash " + script], check=True)
 """
 
-    def files(self):
-        """What the update could change. Not the locks, and not what the running desks and the schedule write themselves."""
-        names = ("roster.json", "desks-off.json", "roles.toml", "watch.json")
-        found = [p for p in self.state.rglob("*") if p.is_file() and (p.name in names or {"migration-1.0", "inbox", "launch"}
-                                                                      & set(p.relative_to(self.state).parts))]
-        return {str(p): p.read_bytes() for p in [*found, *(self.tmp / "config").rglob("*")] if p.is_file() and p.name != "lock"}
-
-    def other(self):
-        other = "mdesks-" + uuid.uuid4().hex[:8]
-        self.addCleanup(kill_own_tmux, other)
-        return other
-
     def moves(self, desk, other):
         return f"move{(desk, self.roster()[desk]['pane'], self.sock, other, f'{self.state}/launch/{desk}.sh')!r}"
 

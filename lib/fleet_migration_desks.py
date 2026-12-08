@@ -68,24 +68,30 @@ def lane(desk, again=AGAIN):
         yield fd
 
 
+def again(ctx):
+    return "then run the rollback again" if ctx.mode == "rollback" else AGAIN
+
+
 def row(ctx, desk):
     found = ctx.roster().get(desk, {})
     if not isinstance(found, dict):
-        raise core.Refusal(f"{desk}'s row in {ctx.roots.state / 'roster.json'} is damaged; correct it, {AGAIN}")
+        raise core.Refusal(f"{desk}'s row in {ctx.roots.state / 'roster.json'} is damaged; correct it, {again(ctx)}")
     return found
 
 
-def pane_state(ctx, desk):
-    """own: DESK runs in the pane its row names. gone: it doesn't run, on any tmux server. unknown: it runs somewhere else."""
+def pane_state(ctx, desk, strays=True):
+    """own: DESK runs in the pane its row names. gone: it doesn't run, on any tmux server. unknown: it runs somewhere else.
+    An INBOX in another pane of this server is gone too, for StartInbox.strays(), which refuses or closes it. Without STRAYS it
+    is unknown, like any other desk: before a restart, which would open a second one."""
     for wait in panes.WAITS:  # a restart writes the row a moment after it opened the pane
         pane = row(ctx, desk).get("pane")
-        state = panes.desk_states(ctx, [desk])[desk]
+        state = panes.desk_states(ctx, {desk, *KEPT, *RETIRED})[desk]  # all of them, so that they share one wait
         if state != panes.RUNNING:
             return owner.GONE if state == panes.STOPPED else owner.UNKNOWN
         if pane and owner.state(desk, pane, owner.snapshot(), str(ctx.roots.state), no_dead=True) == owner.OWN:
             return owner.OWN
-        if desk == "INBOX":
-            return owner.GONE  # StartInbox.strays() finds that pane, and refuses or closes it
+        if desk == "INBOX" and strays:
+            return owner.GONE
         time.sleep(wait)
     return owner.UNKNOWN
 
@@ -132,12 +138,15 @@ def running_work(ctx, desk):
     return None
 
 
-def is_live(ctx, desk):
+def is_live(ctx, desk, strays=True):
     """True when DESK runs in its own pane, False when it doesn't run. Refuses when it runs and this can't reach it."""
-    state = pane_state(ctx, desk)
+    state = pane_state(ctx, desk, strays)
     if state == owner.UNKNOWN:
         reach(ctx, [desk])
-        raise core.Refusal(f"{desk} runs, but not in the pane its roster row names; close it, {AGAIN}")
+        snap = owner.snapshot() or {}
+        found = [pane for pane in snap if owner.state(desk, pane, snap, str(ctx.roots.state), no_dead=True) == owner.OWN]
+        raise core.Refusal(f"{desk} runs, but not in the pane its roster row names; close "
+                           f"{'pane ' + ', '.join(found) if found else 'it'}, {again(ctx)}")
     return state == owner.OWN
 
 
@@ -145,7 +154,7 @@ def reach(ctx, desks):
     """Refuse when one of DESKS runs and the tmux server that answers here doesn't show it, whatever the roster says."""
     lost = [desk for desk, state in panes.desk_states(ctx, desks).items() if state == panes.CANT_TELL]
     if lost:
-        raise core.Refusal(f"can't reach {', '.join(lost)}: {panes.UNCLEAR}; {AGAIN}")
+        raise core.Refusal(f"can't reach {', '.join(lost)}: {panes.UNCLEAR}; {again(ctx)}")
 
 
 def no_proof():
@@ -193,7 +202,7 @@ def restart(ctx, desk, *args, env=()):
     session is back. A desk that is down is only started."""
     limit = int(idle_limit())
     # a restart that has to start the tmux server would leave these in that server's environment
-    keep = [] if pane_state(ctx, desk) == owner.GONE else ["FLEET_BROWSE_KEEP_TABS=1", "FLEET_RESTART_CHECK_TABS=1"]
+    keep = [] if not is_live(ctx, desk, strays=False) else ["FLEET_BROWSE_KEEP_TABS=1", "FLEET_RESTART_CHECK_TABS=1"]
     code, out, err = ctx.run(["env", "-u", "FLEET_UPDATE_MIGRATION_HANDLED", *keep, *env, ctx.install_root / "bin/fleet", "desks",
                               "restart", desk, "--timeout", max(1, limit), *no_proof(), *args], limit + 600)
     return code, (err.strip() or out.strip()).split("\n")[-1]
@@ -305,7 +314,7 @@ class Restart(core.Unit):
 
     def preflight(self):
         desk, found = self.plan["desk"], row(self.ctx, self.plan["desk"])
-        live = is_live(self.ctx, desk)  # first: a row can say parked while the desk runs on another tmux server
+        live = is_live(self.ctx, desk, strays=False)  # first: a row can say parked while the desk runs on another tmux server
         if stays_down(self.ctx, desk):
             return
         core.require_tested_cli(desk, found.get("cli") or "claude", self.ctx.old)
@@ -337,7 +346,7 @@ class Restart(core.Unit):
         found = row(self.ctx, desk)
         if not session or (found.get("cli") or "claude") == "claude" and not has_transcript(self.ctx, session):
             return None
-        runs = pane_sessions(self.ctx, desk, claude_home(self.ctx)) if is_live(self.ctx, desk) else set()
+        runs = pane_sessions(self.ctx, desk, claude_home(self.ctx)) if is_live(self.ctx, desk, strays=False) else set()
         if found.get("session_id") == session and (not runs or session in runs):
             return None
         return (f"{desk} is on another session than its own, {session}; run fleet stop {desk}, put that session_id in its row "
@@ -346,7 +355,7 @@ class Restart(core.Unit):
     def preflight_undo(self):
         desk = self.plan["desk"]
         down = stays_down(self.ctx, desk)  # first: it reads desks-off.json, and refuses when that can't be read
-        is_live(self.ctx, desk)
+        is_live(self.ctx, desk, strays=False)
         why = not down and self.other_session()
         if why:
             raise core.Refusal(why)
@@ -361,11 +370,11 @@ class Restart(core.Unit):
             why = self.other_session()
             if why:
                 raise core.Refusal(why)
-            if is_live(self.ctx, desk):
+            if is_live(self.ctx, desk, strays=False):
                 return
             self.remember(undo_session=self.record.get("undo_session") or row(self.ctx, desk).get("session_id"))
         code, why = restart(self.ctx, desk, "--wait")
-        if code and is_live(self.ctx, desk):
+        if code and is_live(self.ctx, desk, strays=False):
             raise core.Refusal(f"{desk} has a pane again, but its restart failed: {why}; look at the pane (fleet attach {desk}), "
                                "then run the rollback again")
         if code and not stays_down(self.ctx, desk):
@@ -374,11 +383,11 @@ class Restart(core.Unit):
 
     def undone(self):
         desk = self.plan["desk"]
-        return stays_down(self.ctx, desk) or (is_live(self.ctx, desk) and not self.other_session())
+        return stays_down(self.ctx, desk) or (is_live(self.ctx, desk, strays=False) and not self.other_session())
 
 
 def restart_now(ctx, desk):
-    if is_live(ctx, desk):
+    if is_live(ctx, desk, strays=False):
         check_session(ctx, desk)
     why = running_work(ctx, desk)
     if why:
@@ -552,10 +561,14 @@ class Close(core.Unit):
 
 def fleet_is_down(ctx):
     """No lane runs, on any tmux server. Refuses when lanes run and the server that answers here shows none of them."""
-    states = panes.desk_states(ctx, ctx.roster()).values()
-    if panes.CANT_TELL in states and panes.RUNNING not in states:
-        raise core.Refusal(f"can't tell whether the fleet is up: a lane can't be reached; {panes.UNCLEAR}; {AGAIN}")
-    return panes.RUNNING not in states
+    roster = ctx.roster()
+    states = panes.desk_states(ctx, roster)
+    # a lane without a pane says nothing about the tmux server
+    shown = any(state == panes.RUNNING and not (isinstance(roster[name], dict) and roster[name].get("transport") == "acp")
+                for name, state in states.items())
+    if panes.CANT_TELL in states.values() and not shown:
+        raise core.Refusal(f"can't tell whether the fleet is up: a lane can't be reached; {panes.UNCLEAR}; {again(ctx)}")
+    return panes.RUNNING not in states.values()
 
 
 class Schedule(core.Unit):
