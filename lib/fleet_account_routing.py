@@ -71,6 +71,7 @@ REASONS = (
 )
 NO_REASON = "not delivered yet"
 ASIDE = ".damaged"
+STATE_FILES = ("questions.json", "holds.json", "told.json", "owners.json")
 DAMAGE = (ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError)
 TIME_MAX = 32503680000  # the year 3000
 DEPTH_MAX = 8  # nested values in a field of an item
@@ -357,7 +358,7 @@ def _troubles():
     look("")
     if "" in found:
         return found  # everything below it fails for the same reason
-    for name in ("questions.json", "holds.json", "told.json", "owners.json"):
+    for name in STATE_FILES:
         look(name, folder=False)
     for name in ("out", "in", "kept", "damaged"):
         look(name)
@@ -526,13 +527,14 @@ def _tick_question(where):
 
 
 def _tidy():
-    """Set aside what stands where a folder should be. Needs locked()."""
+    """Set aside what is damaged or of the wrong kind, whether or not an item needs it now. Needs locked()."""
     def check(path):
         if os.path.lexists(str(path)) and not os.path.isdir(str(path)):
             _set_aside(path)
 
     _each("folder(s)", [root() / name for name in ("damaged", "out", "in", "kept")], check)
     _each("folder(s)", [root() / "in" / name for name in _peers()], check)
+    _each("state file(s)", STATE_FILES, _load)
 
 
 def _set_aside_files():
@@ -636,7 +638,8 @@ def tick():
         if not on and not damage and not os.path.lexists(str(root())) and not _forwarded_call_waits():
             return
         # With the switch off again, what was already sent on can still be waiting, so that is still reported.
-        todo = [_tick_troubles, _tick_faults, _tick_waiting]
+        # What _tick_faults can set aside is no trouble any more, so ROUTE hears of it once.
+        todo = [_tick_faults, _tick_troubles, _tick_waiting]
         if on:
             todo.insert(2, _tick_questions)
         with _talking() as mine:
@@ -883,7 +886,7 @@ def send_waiting():
     with locked():
         owners = _load("owners.json")
         before = json.dumps(owners, sort_keys=True)
-        ready, flying, failed = {}, {}, set()
+        ready, flying, failed = {}, {}, {}
 
         def look(path):
             doc = _read(path, _valid_out)
@@ -914,8 +917,7 @@ def send_waiting():
                     doc["reason"] = reason
                     _later(doc, "tries", now)
                 else:
-                    owner["reason"] = reason
-                    failed.add(fleet)
+                    failed[fleet] = reason
                 write_private(path, json.dumps(doc) + "\n")
             if _due(doc, now):
                 ready.setdefault(fleet, []).append((len(doc["xfers"]), doc["at"], path, doc))
@@ -933,7 +935,8 @@ def send_waiting():
                 write_private(path, json.dumps(doc) + "\n")
 
         _each("outgoing item(s)", _paths("out"), look)
-        for fleet in failed:
+        for fleet, reason in failed.items():  # after the loop, so a receipt in the same pass doesn't hide it
+            owners[fleet]["reason"] = reason
             _later(owners[fleet], "attempts", now)
         for fleet, rows in ready.items():
             if on and _due(owners[fleet], now):
