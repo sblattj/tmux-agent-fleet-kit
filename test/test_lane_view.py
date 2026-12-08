@@ -492,6 +492,58 @@ esac
             self.assertEqual([(row["name"], row["state"], row["attention"]) for row in rows],
                              [("OUTBOX", "stuck", True)])
 
+    def test_refusing_acp_checks_status_and_process_identity(self):
+        self.acp_roster({name: {} for name in ("OUTBOX", "ROUTE")})
+        with tempfile.TemporaryDirectory(dir="/tmp") as sockdir:
+            address = Path(sockdir) / "status.sock"
+            with socket.socket(socket.AF_UNIX) as server:
+                server.bind(str(address))
+            for name in ("OUTBOX", "ROUTE"):
+                (self.root / "acp" / (name + ".sock")).symlink_to(address)
+            rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+            self.assertTrue(all(row["attention"] for row in rows.values()))
+
+            (self.root / "acp/OUTBOX.status.json").write_text("{")
+            self.write("acp/ROUTE.status.json", {"hostPid": os.getpid(), "startedAt": "2000-01-01T00:00:00Z"})
+            rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+            self.assertTrue(all(row["attention"] for row in rows.values()))
+
+            self.write("acp/ROUTE.status.json", {
+                "hostPid": os.getpid(), "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+            self.assertEqual(rows["ROUTE"]["state"], "unknown")
+            self.assertFalse(rows["ROUTE"]["attention"])
+
+            fake_ps = self.root / "ps"
+            fake_ps.write_text("#!/bin/sh\nexit 1\n")
+            fake_ps.chmod(0o755)
+            self.env["PATH"] = f'{self.root}:{self.env["PATH"]}'
+            rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+            self.assertEqual(rows["ROUTE"]["state"], "unknown")
+            self.assertTrue(rows["OUTBOX"]["attention"])
+
+    def test_reused_handoff_pid_does_not_hide_attention(self):
+        self.acp_roster({"OUTBOX": {}})
+        self.write("acp/OUTBOX.handoff.json", {
+            "state": "tui", "pid": os.getpid(), "at": "2000-01-01T00:00:00Z",
+        })
+        self.assertTrue(json.loads(self.view("--json").stdout)[0]["attention"])
+
+    def test_future_handoffs_with_live_matching_pids_stay_alive(self):
+        self.acp_roster({"OUTBOX": {}, "ROUTE": {}})
+        future = time.time() + 86400
+        for name, state in (("OUTBOX", "tui"), ("ROUTE", "reopening")):
+            self.write(f"acp/{name}.handoff.json", {
+                "state": state, "pid": os.getpid(),
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            })
+            os.utime(self.root / f"acp/{name}.handoff.json", (future, future))
+        rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+        self.assertEqual(rows["OUTBOX"]["state"], "unknown")
+        self.assertEqual(rows["ROUTE"]["state"], "starting")
+        self.assertTrue(all(row["live"] and not row["attention"] for row in rows.values()))
+
     def test_dead_desks_keep_attention_with_unreadable_details(self):
         route = self.pane("ROUTE")
         worker = self.pane("worker")
@@ -555,11 +607,36 @@ esac
             ("1234 PIN required", "[redacted] PIN required"),
             ("OTP: 12345678", "OTP: [redacted]"),
         ]
+        assignments = [
+            ("password=hunter", "password=[redacted]"),
+            ("PASSWORD=hunter", "PASSWORD=[redacted]"),
+            ("TOKEN=word", "TOKEN=[redacted]"),
+            ("--password=word", "--password=[redacted]"),
+            ("--token=word", "--token=[redacted]"),
+            ("DB_PASSWORD = word", "DB_PASSWORD = [redacted]"),
+            ("password={canary99}", "password=[redacted]"),
+            ("DB_PASSWORD={canary99}", "DB_PASSWORD=[redacted]"),
+            ('password="{canary99"', 'password="[redacted]"'),
+            ('password=ab"cd99', "password=[redacted]"),
+            ("password=p4ss{w}ord9", "password=[redacted]"),
+            ("https://h/password=canary99", "https://h/password=[redacted]"),
+            ("note:password=canary", "note:password=[redacted]"),
+            ("at@password=canary", "at@password=[redacted]"),
+            ("?password=canary", "?password=[redacted]"),
+            ('password="canary word"', 'password="[redacted]"'),
+            ("https://u:abc@def@host/x", "https://u:[redacted]@host/x"),
+        ]
+        for task, expected in assignments:
+            cases.extend(((task, expected), (task + " then run", expected + " then run")))
+        cases.extend((
+            ("Reset password = link flow", "Reset password = [redacted] flow"),
+            ("Support next_token= paging", "Support next_token= [redacted]"),
+        ))
         ordinary = [
-            "Fix token: refresh on 401", "Secret: rotation docs", "Reset password = link flow",
+            "Fix token: refresh on 401", "Secret: rotation docs",
             "Document API key: where it lives", "Document the --password option",
             "Add --token flag to the CLI", "Remove --api-key support",
-            "Fix Bearer authentication.", "Support next_token= paging", "Use --password",
+            "Fix Bearer authentication.", "Use --password",
             "Use --password --verbose", "Document code 2026-12-07 parsing",
             "The password is wrong", "reset the password yesterday?",
             'a passphrase is "several plain words"', "Call 555-555-0142 on 2026-12-07 about $1234",
@@ -610,6 +687,44 @@ esac
         result = self.view(check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Review -> publish", result.stdout)
+
+    def test_lane_names_are_preserved_in_all_views(self):
+        names = ("npm_publish_fix", "sk-loading-fix", "4610-code-review")
+        self.acp_roster({name: {"goal": "Review"} for name in names})
+        for name in names:
+            self.write(f"acp/{name}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        self.assertEqual({row["name"] for row in json.loads(self.view("--json").stdout)}, set(names))
+        for args in ([], ["--full"]):
+            output = self.view(*args).stdout
+            for name in names:
+                self.assertIn(name, output)
+
+    def test_ascii_full_view_replaces_unprintable_characters(self):
+        self.acp_roster({"a": {"goal": "Review 界"}, "b": {"goal": "Another task"}})
+        for name in ("a", "b"):
+            self.write(f"acp/{name}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        self.env["PYTHONIOENCODING"] = "ascii"
+        result = self.view("--full", check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Review ?", result.stdout)
+        self.assertIn("Another task", result.stdout)
+
+    def test_goal_launch_condition_reads_a_bounded_prefix(self):
+        names = ("long", "control")
+        self.acp_roster({name: {"mode": "goal"} for name in names})
+        for name in names:
+            self.write(f"acp/{name}.handoff.json", {"state": "tui", "pid": os.getpid()})
+        self.write("work.json", {"goal": "Resolved a short launch condition"})
+        (self.root / "launch/control.txt").write_text(f'Read {self.root / "work.json"}')
+        (self.root / "launch/long.txt").write_text("/" * 80000)
+        start = time.monotonic()
+        try:
+            rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
+        except subprocess.TimeoutExpired:
+            self.fail("long goal condition exceeded the five-second command bound")
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(rows["control"]["task"], "Resolved a short launch condition")
+        self.assertEqual(rows["long"]["task"], "Task unavailable")
 
     def test_hung_snapshot_has_a_short_deadline(self):
         fake = self.root / "tmux"

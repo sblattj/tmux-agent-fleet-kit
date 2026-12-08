@@ -1,6 +1,7 @@
 """Read-only lane overview for ROUTE and desk attention records for DECIDE."""
 
 import argparse
+import calendar
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -41,10 +42,11 @@ LANE_NAME = re.compile(r"[A-Za-z0-9_.-]+\Z")
 RECORD_ERRORS = (OSError, ValueError, TypeError, AttributeError, KeyError, OverflowError, RecursionError)
 REDACTED = "[redacted]"
 PROMPT_WIDTH = 160
+GOAL_LAUNCH_LIMIT = 8 * 1024
 PROMPT_READ_LIMIT = 1024 * 1024
 TEXT_LIMIT = 16 * 1024
 CREDENTIAL = re.compile(
-    r'(?<![\w:/@-])(?P<flag>--)?(?P<quote>["\']?)'
+    r'(?<![\w-])(?P<flag>--)?(?P<quote>["\']?)'
     r'(?P<key>api[ _-]key|[A-Za-z][\w-]*)(?P=quote)'
     r'(?P<sep>\s*[:=]\s*|\s+is\s+|\s+)?',
     re.I,
@@ -60,7 +62,7 @@ TOKEN = re.compile(
     re.I,
 )
 USERINFO = re.compile(
-    r'((?<![\w+.-])[a-z][a-z0-9+.-]*://[^\s/@:]*:)([^\s/@]+)(?=@)'
+    r'((?<![\w+.-])[a-z][a-z0-9+.-]*://[^\s/@:]*:)([^\s/?#]+)(?=@)'
     r'|((?<!\S)(?:-u|--user)\s+[^\s:@]*:)(\S+)', re.I,
 )
 AUTH = re.compile(
@@ -127,24 +129,31 @@ def mask_credentials(text):
         quote = text[start:start + 1]
         if quote in ('"', "'"):
             start += 1
-        value = VALUE.match(text, start)
-        if not value or value[0] == REDACTED or (key["flag"] and value[0].startswith("--")):
-            continue
-        stop = value.end()
-        # JSON delimiters and prose punctuation following a quoted value
-        # remain in place. Multi-word passphrases have no reliable boundary.
-        quoted = quote in ('"', "'")
-        if quoted and not text.startswith(quote, stop) and name.lower().endswith("passphrase"):
-            continue
-        explicit = separator in (":", "=")
-        prefixed = name.lower() not in ("password", "passwd", "pwd", "passphrase",
-                                        "secret", "token", "api key", "apikey")
-        spaced_equals = separator == "=" and key["sep"].endswith(" ")
-        assigned = explicit and (
-            key["quote"] or quoted or (not spaced_equals and (prefixed or stop == len(text)))
-        )
-        bare_flag = key["flag"] and key.start() == 0 and stop == len(text)
-        if not (strong_value(value[0]) or assigned or bare_flag):
+        if separator == "=":
+            # Assignments have an explicit boundary. Internal quotes and
+            # braces are data unless the value opens with a quote.
+            stop = text.find(quote, start) if quote in ('"', "'") else -1
+            if stop < 0:
+                stop = text.find(" ", start)
+                if stop < 0:
+                    stop = len(text)
+            if start == stop:
+                continue
+        else:
+            value = VALUE.match(text, start)
+            if not value or (key["flag"] and value[0].startswith("--")):
+                continue
+            stop = value.end()
+            quoted = quote in ('"', "'")
+            if quoted and not text.startswith(quote, stop) and name.lower().endswith("passphrase"):
+                continue
+            prefixed = name.lower() not in ("password", "passwd", "pwd", "passphrase",
+                                            "secret", "token", "api key", "apikey")
+            assigned = separator == ":" and (key["quote"] or quoted or prefixed or stop == len(text))
+            bare_flag = key["flag"] and key.start() == 0 and stop == len(text)
+            if not (strong_value(value[0]) or assigned or bare_flag):
+                continue
+        if text[start:stop] == REDACTED:
             continue
         pieces.extend((text[end:start], REDACTED))
         end = stop
@@ -162,19 +171,19 @@ def clean(value):
     value = " ".join("".join(
         " " if unicodedata.category(c).startswith("C") else c for c in prefix
     ).split())
-    value = mask_credentials(value)
     value = USERINFO.sub(lambda m: (m[1] or m[3]) + REDACTED, value)
+    value = mask_credentials(value)
     value = AUTH.sub(lambda m: m[1] + REDACTED if ":" in m[1] or strong_value(m[2]) else m[0], value)
     value = TOKEN.sub(REDACTED, value)
     value = CODE.sub(lambda m: m[0].replace(m["after"] or m["before"], REDACTED, 1), value)
     return value + ("…" if truncated else "")
 
 
-def launch_text(root, name):
+def launch_text(root, name, limit):
     try:
         directory = os.open(root / "launch", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
-            return read_text(name + ".txt", PROMPT_READ_LIMIT, nofollow=True, dir_fd=directory)
+            return read_text(name + ".txt", limit, nofollow=True, dir_fd=directory)
         finally:
             os.close(directory)
     except RECORD_ERRORS:
@@ -227,9 +236,9 @@ def goal_details(name, row, root):
     mode = row.get("mode")
     brief = ""
     if not path and mode == "goal":
-        path = condition_goal(launch_text(root, name))
+        path = condition_goal(launch_text(root, name, GOAL_LAUNCH_LIMIT))
     elif not path and mode == "prompt" and name not in DESK_TASKS:
-        brief = prompt_task(launch_text(root, name))
+        brief = prompt_task(launch_text(root, name, PROMPT_READ_LIMIT))
     goal = read_object(path) if path else {}
     task = goal.get("goal")
     if path and not isinstance(task, (str, dict)):
@@ -271,8 +280,31 @@ def acp_status(address):
     return None
 
 
+def process_matches(pid, recorded, *, allow_undated=False):
+    """Check whether a running PID could be the process that wrote the record."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except (ProcessLookupError, OverflowError):
+        return False
+    except OSError:
+        return None
+    if recorded is None:
+        return True if allow_undated else None
+    try:
+        written = calendar.timegm(time.strptime(recorded, "%Y-%m-%dT%H:%M:%SZ"))
+        result = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+            timeout=0.5, check=True, env=dict(os.environ, LC_ALL="C", TZ="UTC"),
+        )
+        started = calendar.timegm(time.strptime(result.stdout.strip(), "%a %b %d %H:%M:%S %Y"))
+    except (OSError, ValueError, TypeError, subprocess.SubprocessError):
+        return None
+    return started <= written
+
+
 def probe_acp(name, root):
-    from fleet_acp_handoff import pid_alive
     from fleet_acp_host import paths
 
     handoff_path = root / "acp" / (name + ".handoff.json")
@@ -280,14 +312,16 @@ def probe_acp(name, root):
         handoff = read_object(handoff_path)
         age = time.time() - handoff_path.stat().st_mtime
         transition, pid = handoff.get("state"), handoff.get("pid")
-        if 0 <= age:
-            if transition == "starting" and pid is None and age < 180:
-                return True, "starting", "ACP handoff starting"
-            if type(pid) is int and pid > 0 and pid_alive(pid):
+        if transition == "starting" and pid is None and 0 <= age < 180:
+            return True, "starting", "ACP handoff starting"
+        if transition in ("starting", "tui", "reopening") and pid is not None:
+            matches = process_matches(pid, handoff.get("at"), allow_undated=True)
+            if matches is None:
+                return None, "unknown", "ACP handoff liveness unverified"
+            if matches:
                 if transition == "tui":
                     return True, "unknown", None
-                if transition in ("starting", "reopening"):
-                    return True, "starting", "ACP handoff " + transition
+                return True, "starting", "ACP handoff " + transition
     except RECORD_ERRORS:
         pass  # An unreadable handoff cannot establish liveness.
 
@@ -302,16 +336,11 @@ def probe_acp(name, root):
     try:
         reply = acp_status(address)
     except ConnectionRefusedError:
-        # A full listen queue can also refuse connections on macOS. Only
-        # a missing recorded host process establishes that the host exited.
-        pid = optional_object(root / "acp" / (name + ".status.json")).get("hostPid")
-        if type(pid) is int and pid > 0:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return False, "stuck", "ACP host exited"
-            except (OSError, OverflowError):
-                pass
+        # A full queue can also refuse connections on macOS. A missing
+        # process, or a PID reused since the status was written, is dead.
+        status = optional_object(root / "acp" / (name + ".status.json"))
+        if process_matches(status.get("hostPid"), status.get("startedAt")) is False:
+            return False, "stuck", "ACP host exited"
         return None, "unknown", "ACP status unverified"
     except RECORD_ERRORS:
         return None, "unknown", "ACP status unverified"
@@ -408,7 +437,7 @@ def lane_record(name, row, snapshot, root):
         else:
             state, reason = "unknown", "record unreadable"
     return {
-        "name": clean(name), "state": state, "task": task, "nextAction": action or None,
+        "name": "".join(c for c in name if unicodedata.category(c) != "Cc"), "state": state, "task": task, "nextAction": action or None,
         "reason": reason, "live": live,
         "attention": name in ATTENTION_DESKS and state == "stuck",
         "cli": clean(row.get("cli")) or None if isinstance(row, dict) else None,
@@ -560,9 +589,11 @@ def main():
         parser.exit(1, f"FAIL cannot read roster: {error}\n")
 
     rows = records(roster, root)
+    encoding = sys.stdout.encoding or "utf-8"
     if args.json:
         print(json.dumps(list(rows.values())))
     elif args.full:
+        sys.stdout.reconfigure(errors="replace")
         sides = lane_sides(root, roster)
         for name, row in rows.items():
             print(full(row))
@@ -570,7 +601,6 @@ def main():
                 print("  " + side)
     else:
         width = args.width or max(24, shutil.get_terminal_size(fallback=(80, 24)).columns)
-        encoding = sys.stdout.encoding or "utf-8"
         try:
             "→…".encode(encoding)
         except UnicodeEncodeError:
