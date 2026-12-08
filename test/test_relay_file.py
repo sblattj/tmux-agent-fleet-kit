@@ -167,7 +167,7 @@ class TestExpiredEnvelopes(FileBase):
         self.assertEqual(self.texts(self.b, "cx").count("old text"), 1)
         return now, by_kind
 
-    def test_control_ledger_write_retry_does_not_repeat_a_file_request(self):
+    def test_skipped_control_record_does_not_repeat_a_file_request(self):
         data = Path(self.src, "retry.txt")
         data.write_bytes(b"one request")
         xfer = self.send_file([str(data)])["xfer"]
@@ -189,17 +189,62 @@ class TestExpiredEnvelopes(FileBase):
 
         with patch.object(mesh, "_append_line", side_effect=blocked_ledger):
             received, = self.pump(self.a)["received"]
-            self.assertEqual(received["status"], "held")
+            self.assertEqual(received["status"], "resend")
             with patch.object(time, "time", return_value=now + 60):
                 self.pump(self.a)
             self.assertEqual(self.state(xfer)["rounds"], 1)
-        with patch.object(time, "time", return_value=now + 120):
-            self.pump(self.a)
+        # Its record was skipped, so a replay after the window is refused like any unknown item.
+        with self.at(self.a), patch.object(time, "time", return_value=now + 30 * 3600):
+            self.assertEqual(relay.receive(relay.load_config(), request)["status"], "refused")
         self.assertEqual(self.state(xfer)["rounds"], 1)
-        with self.at(self.a), patch.object(time, "time", return_value=now + 30 * 3600), \
-                patch.object(mesh, "log") as log:
-            self.assertEqual(relay.receive(relay.load_config(), request)["status"], "dropped")
-            log.assert_not_called()
+
+    def break_control_ledger(self):
+        """A directory in the ledger's place: no user can append to it or read it, root included."""
+        path = Path(self.b.state, "relay", "seen-control", "alpha.jsonl")
+        path.mkdir(parents=True)
+        return path
+
+    def test_unwritable_control_ledger_does_not_stop_intake(self):
+        self.break_control_ledger()
+        data = Path(self.src, "large.bin")
+        data.write_bytes(b"x" * (6 * rfile.CHUNK))
+        with patch.object(relay, "RETRY_MAX_ITEMS", 2), patch.object(mesh, "log") as log:
+            xfer = self.send_file([str(data)])["xfer"]
+            self.send(self.a, "alice", "cx@bravo", "text behind the file")
+            self.assertEqual(self.run_rounds(xfer)["state"], "delivered")
+        self.assertEqual(self.dropped(xfer), {data.name: data.read_bytes()})
+        self.assertEqual(self.texts(self.b, "cx").count("text behind the file"), 1)
+        with self.at(self.b):
+            self.assertEqual(relay._retry_items("alpha"), ([], set()))
+        skipped = [call.args[0] for call in log.call_args_list if "control record" in call.args[0]]
+        wires = {wire["id"] for wire in self.relay.sent if wire["from"] == "alpha"}
+        self.assertTrue(skipped)
+        self.assertEqual(len(skipped), len({wid for wid in wires for line in skipped if wid in line}))
+
+    def test_control_held_by_an_earlier_version_is_settled_with_an_unwritable_ledger(self):
+        self.break_control_ledger()
+        wid = "c" * 32
+        with self.at(self.b):
+            path = Path(relay.relay_dir("retry", "alpha", wid + ".json"))
+            path.parent.mkdir(parents=True)
+            path.write_text(json.dumps({"id": wid, "first": time.time(), "retry_at": 0, "receipt": False,
+                                        "accepted": True, "wire": {"id": wid, "from": "alpha", "ts": 1}}))
+        self.pump(self.b)
+        self.assertFalse(path.exists())
+
+    def test_expired_envelope_with_an_unreadable_control_ledger_does_not_stop_intake(self):
+        now = int(time.time())
+        with patch.object(time, "time", return_value=now - 30 * 3600):
+            self.send(self.a, "alice", "cx@bravo", "too old")
+            self.pump(self.a)
+        self.break_control_ledger()
+        self.send(self.a, "alice", "cx@bravo", "still current")
+        self.pump(self.a)
+        statuses = [result["status"] for result in self.pump(self.b)["received"]]
+        self.assertEqual(statuses, ["refused", "held"])  # the current text waits for the old one's place in the order
+        os.environ["FLEET_RELAY_GAP_S"] = "0"
+        self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["still current"])
 
     def test_first_delivery_of_expired_envelopes_is_refused_and_logged(self):
         now, cases = self.old_traffic()

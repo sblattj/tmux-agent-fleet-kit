@@ -62,10 +62,6 @@ class LocalStateError(OSError):
     """A local state operation failed. The incoming item may still be valid."""
 
 
-class ControlRecordError(LocalStateError):
-    """The control was handled, but its wire ID could not be recorded."""
-
-
 class DeliveryStorageError(Exception):
     """A single mailbox could not store a message."""
 
@@ -613,8 +609,6 @@ def _defer(fleet, msg_id, items, *, inner=None, wire=None, error=None, receipt=F
         rec["message"] = inner
     else:
         rec["wire"] = wire
-        if isinstance(error, ControlRecordError):
-            rec["accepted"] = True
     if error is not None:
         storage_backoff(rec, now)
     _files()._write_json(path, rec)
@@ -820,17 +814,23 @@ def _was_delivered(fleet, wid):
     seen = _seen(fleet).get(wid)
     if seen and seen["status"] in ("delivered", "queued"):
         return True
-    return any(row["id"] == wid for row in state_rows(
-        _control_seen_path(fleet), lambda row: isinstance(row.get("id"), str)
-        and fleet_seal.MESSAGE_ID.fullmatch(row["id"])))
+    try:
+        return any(row["id"] == wid for row in state_rows(
+            _control_seen_path(fleet), lambda row: isinstance(row.get("id"), str)
+            and fleet_seal.MESSAGE_ID.fullmatch(row["id"])))
+    except LocalStateError as exc:
+        mesh.log("relay: could not check the control record of %s from %s (%s)" % (
+            wid, fleet, type(exc.__cause__).__name__))
+        return False
 
 
 def _record_control_delivery(fleet, wid):
-    # Other ledgers identify logical transfers or receipts, rather than wire IDs.
+    # Other ledgers identify logical transfers or receipts, rather than wire IDs. This one only keeps an
+    # expired replay quiet, so a failed write must not hold up an item that was already handled.
     try:
         mesh._append_line(_control_seen_path(fleet), json.dumps({"id": wid}))
     except OSError as exc:
-        raise ControlRecordError("could not record control delivery") from exc
+        mesh.log("relay: skipped the control record of %s from %s (%s)" % (wid, fleet, type(exc).__name__))
 
 
 def _handle_control(cfg, fleet, wid, inner, key):
@@ -858,11 +858,8 @@ def _handle_control(cfg, fleet, wid, inner, key):
 def _retry_control(cfg, fleet, rec, key, expired):
     wire = rec["wire"]
     wid = wire["id"]
-    if rec.get("accepted"):
-        try:
-            _record_control_delivery(fleet, wid)
-        except ControlRecordError:
-            return False
+    if rec.get("accepted"):  # handled by an earlier version that then waited to record it
+        _record_control_delivery(fleet, wid)
         return True
     try:
         # A previously authenticated envelope can be retried after an agent outage.
@@ -872,9 +869,6 @@ def _retry_control(cfg, fleet, rec, key, expired):
         return True
     try:
         _handle_control(cfg, fleet, wid, inner, key)
-    except ControlRecordError:
-        rec["accepted"] = True
-        return False
     except LocalStateError:
         return False
     except OSError as exc:
