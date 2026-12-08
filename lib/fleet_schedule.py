@@ -9,7 +9,7 @@
 Jobs (JOBS below), each in its own process with its own time limit, never two of the same job at once:
   pr-lanes   fleet pr-lanes sync          every pr-poller/schedule.json intervalSec (180)
   pr-poll    fleet pr-loop poll once      the same, once that sync has ended or has run for 60 s;
-                                          not on a fleet with neither watch.json nor a tracked PR
+                                          not on a fleet without watch.json, which names the repos
   learn      fleet learn sync --json      every 30 minutes; `fleet auto off learn` makes it do nothing
   decisions  fleet decisions upkeep       every 180 s
 
@@ -318,21 +318,13 @@ def blocked():
     return None
 
 
-def nothing_to_poll():
-    """No watch.json and no tracked PR: `poll once` would fail on the missing file. With a tracked PR it must say so."""
-    if os.path.exists(os.path.join(mesh.state_dir(), "watch.json")):
-        return False
-    try:
-        with open(os.path.join(mesh.state_dir(), "pr-loops.json")) as f:
-            return json.load(f)["loops"] == {}
-    except FileNotFoundError:
-        return True
-    except (OSError, ValueError, KeyError, TypeError):
-        return False
+def poll_is_set_up():
+    """The repos it may read are in watch.json; without that file `poll once` only fails."""
+    return os.path.exists(os.path.join(mesh.state_dir(), "watch.json"))
 
 
 def due(job, now):
-    if job == "pr-poll" and nothing_to_poll():
+    if job == "pr-poll" and not poll_is_set_up():
         return False
     rec = read(job + ".json")
     last = rec.get("startedAt") or 0
@@ -492,7 +484,8 @@ def main(argv):
         print("schedule %s" % ("running" if st["running"] else "not running" + (" (%s)" % st["why"] if st["why"] else "")))
         for n, j in st["jobs"].items():
             print("%-9s every %d s, %s, last ok %s, last result %s%s" % (
-                n, j["everySec"], "running since %s" % stamp(j["startedAt"]) if j["running"] else "idle",
+                n, j["everySec"], "running since %s" % stamp(j["startedAt"]) if j["running"] else
+                "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else "idle",
                 stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
         return 0 if st["ok"] else 1
     ap.print_help()

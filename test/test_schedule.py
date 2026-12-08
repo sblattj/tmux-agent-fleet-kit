@@ -136,13 +136,17 @@ class Schedule(unittest.TestCase):
         self.assertEqual(order[:2], ["pr-lanes", "poll"])
         self.assertTrue(any("[pr-loop poll once]" in ln for ln in self.lines("calls")))
 
-    def test_no_poll_without_settings_and_prs_but_one_for_a_tracked_pr(self):
+    def test_no_poll_without_watch_json(self):
         os.unlink(os.path.join(self.state, "watch.json"))
+        self.put("pr-loops.json", {"loops": {"o/r#1": {"lane": "w"}}})
         self.run_it()
         self.until("three upkeeps", lambda: self.count("decisions") >= 3)
         self.assertEqual(self.count("poll"), 0)
-        self.put("pr-loops.json", {"loops": {"o/r#1": {"lane": "w"}}})
-        self.until("a poll, which reports the missing settings", lambda: self.count("poll"))
+        out = subprocess.run([sys.executable, self.py, "status"], env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertIn("off: no watch.json", out.stdout)
+        self.assertEqual(out.returncode, 0, out.stdout)
+        self.put("watch.json", {"prSweep": {}})
+        self.until("a poll", lambda: self.count("poll"))
 
     def test_interval_comes_from_the_settings_file(self):
         os.makedirs(os.path.join(self.state, "pr-poller"))
