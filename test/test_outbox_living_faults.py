@@ -111,6 +111,7 @@ class Living(LivingBase):
         self.assertEqual([p.name for p in self.odir.iterdir() if "tmp" in p.name or p.name.startswith(".new")], [])
         self.add("d2", "two", thread="b", chat="B")  # control: with space again
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
     def test_an_unreadable_ledger_is_told_once(self):
         self.add("d1", "one")
         ledger = self.odir / "ledger.json"
@@ -298,15 +299,18 @@ class Living(LivingBase):
 
     def test_a_lease_that_is_a_named_pipe_stops_only_its_own_draft(self):
         self.unclear("d1", thread="a", chat="A")
-        self.add("d2", "two", thread="b", chat="B")
+        self.ready("d2", "two", thread="b", chat="B")
+        self.fleet("copy", "d2")
+        _, number = self.card("d2")
         odd = self.odir / "send-aaaaaaaa"
         odd.mkdir()
         os.mkfifo(odd / ".lease")
         self.edit("d1", sendSnapshot=odd.name)
-        for args in (("ll",), ("show", "d1"), ("show", "d2"), ("tick",)):
+        for args in (("ll",), ("show", "d1"), ("show", "d2"), ("tick",), ("status",)):
             with self.subTest(args):
                 p = subprocess.run(self.argv(*args), env=self.env, capture_output=True, text=True, timeout=20)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.typed("not sent %d" % number)["id"], "d2")
         self.assertIn("cannot check the active send snapshot", self.fleet("drop", "d1", "--reason", "test", rc=1))
         self.fleet("drop", "d2", "--reason", "test")
         self.assertTrue(odd.exists())

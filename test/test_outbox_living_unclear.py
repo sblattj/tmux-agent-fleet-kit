@@ -540,6 +540,29 @@ class Living(LivingBase):
         self.typed("sent")
         self.assertEqual((self.row("d1")["state"], self.row("d1")["sentBy"], self.sent()), ("sent", "decide", []))
 
+    def test_a_bare_sent_with_a_damaged_card_number_closes_nothing(self):
+        numbers = {}
+        for mid in ("d1", "d2"):
+            self.ready(mid, thread=mid, chat=mid)
+            self.fleet("copy", mid)
+            numbers[mid] = self.card(mid)[1]
+        shown = self.row("d1")["sendPreview"]
+        for bad in ("x", None, [1], True, float(numbers["d2"])):
+            with self.subTest(bad=bad):
+                self.edit("d1", sendPreview={**shown, "number": bad})
+                for words in ("sent", "not sent"):
+                    out = self.typed(words, rc=1)
+                    self.assertIn("The card number of d1 is damaged, so nothing was recorded.", out)
+                    self.assertIn("type the number: %s %d (d2)." % (words, numbers["d2"]), out)
+                self.typed("sent %d" % numbers["d1"], rc=1)
+                self.assertEqual(self.typed("not sent %d" % numbers["d2"])["id"], "d2")
+        self.assertEqual([self.row(mid)["state"] for mid in numbers], ["verified", "verified"])
+        self.typed("sent %d" % numbers["d2"])
+        self.assertIn("The card number of d1 is damaged", self.typed("sent", rc=1))  # also when it's the only one
+        self.edit("d1", sendPreview=shown)  # control: the same draft with its number back
+        self.typed("sent")
+        self.assertEqual([self.row(mid)["state"] for mid in numbers], ["sent", "sent"])
+
     def test_the_built_in_copy_makes_rich_text(self):
         fake = self.root / "bin"
         fake.mkdir()

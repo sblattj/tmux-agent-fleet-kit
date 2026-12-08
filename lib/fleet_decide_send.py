@@ -333,10 +333,10 @@ def sending(m):
     if not ob.SNAPSHOT_NAME.fullmatch(name):
         return False
     try:
-        fd = os.open(Path(ob.ODIR) / name / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
+        opened = ob.open_lease(Path(ob.ODIR) / name)
     except OSError:
         return False
-    with os.fdopen(fd, "rb") as lease:
+    with opened as lease:
         try:
             fcntl.flock(lease.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -475,16 +475,23 @@ def sent_route(words, state_dir, call_showing):
     # A draft that could be sent from here may have been copied and sent by hand all the same.
     asked = [d for d in found["drafts"] if d["state"] in ("copy", "unclear") and d.get("card") == d["state"]
              or d["state"] in ("copy", "waiting", "expired") and d.get("copied") and d.get("card")]
+    numbered = [d for d in asked if type(d["number"]) is int]
     if number is None:
         if not asked:
             return None
+        # A draft with a damaged number still counts here, or the bare word could close the other one.
+        damaged = [d["id"] for d in asked if d not in numbered]
+        if damaged:
+            raise ValueError("The card number of %s is damaged, so nothing was recorded.%s" % (
+                ", ".join(damaged), numbered and " For another draft, type the number: %s." % ", ".join(
+                    "%s %d (%s)" % ("sent" if arrived else "not sent", d["number"], d["id"]) for d in numbered) or ""))
         # The bare word answers a card that said copied or unclear. A copy made after the card needs the number.
         told = asked[0].get("card") == asked[0]["state"] or asked[0].get("cardCopied")
         if len(asked) > 1 or not told or call_showing():
             raise ValueError("Which draft? Type the number: %s." % ", ".join(
                 "%s %d (%s)" % ("sent" if arrived else "not sent", d["number"], d["id"]) for d in asked))
     else:
-        asked = [d for d in asked if d["number"] == number]
+        asked = [d for d in numbered if d["number"] == number]
         if not asked:
             raise ValueError("No copied or unclear draft is shown as %d, so nothing was recorded. Run fleet outbox "
                              "status, then show its card." % number)
