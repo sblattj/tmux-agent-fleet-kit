@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -677,22 +678,23 @@ def check_rm_timeout():
     return out or [item("rm-timeout", name, "environment", "ok")]
 
 
-def open_desk_call():
-    """The id of an open decisions.jsonl call that desk.sh wrote (origin "desk"), else None. desk.sh writes one only with
-    its goal file in place, and `desk.sh answer` needs the file to close it."""
+def open_calls():
+    """The open decisions.jsonl calls as (id, origin). Origin "desk" is a call desk.sh wrote: it writes one only with its
+    goal file in place, and `desk.sh answer` needs the file to close it. A lane's call has no origin, taken or not."""
     try:
         with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
             lines = f.readlines()
     except (OSError, ValueError):
-        return None
+        return []
+    out = []
     for ln in lines:
         try:
             r = json.loads(ln)
-        except ValueError:
+        except (ValueError, RecursionError):
             continue
-        if isinstance(r, dict) and r.get("origin") == "desk" and r.get("status") == "open":
-            return r.get("id")
-    return None
+        if isinstance(r, dict) and r.get("status") == "open":
+            out.append((r.get("id"), r.get("origin")))
+    return out
 
 
 def check_desk_goal():
@@ -707,29 +709,35 @@ def check_desk_goal():
     try:
         os.lstat(g)
     except (FileNotFoundError, NotADirectoryError):
-        call = open_desk_call()
+        calls = open_calls()
+        make = "%s && %s" % (new, retake) if calls else new
+        call = next((i for i, origin in calls if origin == "desk"), None)
         if call:
-            return [item("desk-goal", name, g, "missing", "%s && %s" % (new, retake),
+            return [item("desk-goal", name, g, "missing", make,
                          "%s is open on the desk, and `fleet decisions desk` can't answer it without this file" % call)]
         if named:
-            return [item("desk-goal", name, g, "missing", new, "FLEET_DESK_GOAL names this file")]
+            return [item("desk-goal", name, g, "missing", make, "FLEET_DESK_GOAL names this file")]
         return [item("desk-goal", name, g, "optional", None,
-                     "absent: only `fleet decisions desk` needs it, to take calls onto the desk. To make it: %s" % new)]
+                     "absent: only `fleet decisions desk` needs it, to take calls onto the desk. To make it: %s" % make)]
     except OSError as e:
         return [item("desk-goal", name, g, "invalid", "ls -ld %s  (then make that directory readable)"
                      % shlex.quote(os.path.dirname(g) or "."), "cannot read: %s" % e.strerror)]
     old = shlex.quote("%s.broken.%s" % (g, RUN_TS))
     replace = "mv %s %s && %s && %s" % (q, old, new, retake)
     try:
-        with open(g) as f:
-            whole = isinstance(json.load(f), dict)
-        why = None if whole else "top level must be an object"
+        if not stat.S_ISREG(os.stat(g).st_mode):  # never open a named pipe: that waits for a writer
+            why = "not a regular file"
+        else:
+            with open(g) as f:
+                why = None if isinstance(json.load(f), dict) else "top level must be an object"
     except PermissionError as e:
         return [item("desk-goal", name, g, "invalid", "chmod u+rw %s" % q, "cannot read: %s" % e.strerror)]
     except OSError as e:
         why = "cannot read: %s" % e.strerror
     except ValueError as e:
         why = "not valid JSON: %s" % e
+    except RecursionError:
+        why = "JSON nested too deeply"
     if why:
         return [item("desk-goal", name, g, "invalid", replace, why)]
     p = subprocess.run([os.path.join(ROOT, "bin", "fleet-goal"), "check", g], stdout=subprocess.PIPE,

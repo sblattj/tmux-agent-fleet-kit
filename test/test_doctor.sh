@@ -38,7 +38,7 @@ bash "$KIT/install/claude.sh" --prefix "$H/.local" --no-desks > "$tmp/install.lo
 bash "$KIT/install/agy.sh" --prefix "$H/.local" --no-desks > "$tmp/install-agy.log" 2>&1 \
   && pass "install/agy.sh ran in the scratch HOME" || { fail "install/agy.sh ran (see below)"; cat "$tmp/install-agy.log"; }
 
-doc() { "$KIT/bin/fleet" doctor install --json > "$tmp/doc.json" 2> "$tmp/doc.err"; echo $? > "$tmp/doc.rc"; }
+doc() { perl -e 'alarm 60; exec @ARGV' "$KIT/bin/fleet" doctor install --json > "$tmp/doc.json" 2> "$tmp/doc.err"; echo $? > "$tmp/doc.rc"; }
 v() { jq -r --arg k "$1" --arg n "$2" '[.items[] | select(.kind == $k and .name == $n) | .verdict] | join(",")' "$tmp/doc.json"; }
 rc() { cat "$tmp/doc.rc"; }
 
@@ -71,6 +71,7 @@ row() { printf '%s\n' "$1" | python3 "$KIT/lib/fleet_mesh.py" decision append; }
 fresh lane-call
 q=$(row '{"from":"lane-a","question":"Retry the upload?","options":["yes","no"]}')
 doc; eq "an open call from a lane does not need the file: optional" "$(G verdict) $(rc)" "optional 0"
+case $(G detail) in *"&& fleet decisions doctor --apply") pass "its hint puts open calls on the desk" ;; *) fail "its hint puts open calls on the desk (got: $(G detail))" ;; esac
 "$KIT/bin/fleet" decisions pick "$q" a > "$tmp/pick.log" 2>&1
 eq "and that call is answered without the file" "$? $(jq -r .status "$FLEET_STATE/decisions.jsonl")" "0 answered"
 
@@ -89,12 +90,31 @@ runfix "lost desk file"
 "$KIT/bin/fleet" decisions desk answer "$q" "yes" lane-a > "$tmp/ans.log" 2>&1
 eq "after the fix the desk can answer that call" "$? $(jq -r .status "$FLEET_STATE/decisions.jsonl")" "0 answered"
 
-for c in truncated array directory dangling; do
+fresh taken-call
+"$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+q=$(row '{"from":"lane-a","question":"Retry the upload?","options":["yes","no"]}')
+"$KIT/bin/fleet" decisions desk take "$q" lane-a > "$tmp/take.log" 2>&1
+eq "the desk takes a lane's call" "$?" 0
+rm -f "$dg"
+doc; eq "a taken lane call is open and the file is gone: optional" "$(G verdict) $(rc)" "optional 0"
+hint=$(G detail); hint=${hint#*To make it: }
+bash -c "$hint" > "$tmp/fix.log" 2>&1
+eq "the command in the hint runs as printed" "$?" 0
+"$KIT/bin/fleet" decisions desk answer "$q" "yes" lane-a > "$tmp/ans.log" 2>&1
+eq "after it the desk can answer the taken call" "$? $(jq -r .status "$FLEET_STATE/decisions.jsonl")" "0 answered"
+
+fresh no-calls
+doc; case $(G detail) in *"decisions doctor"*) fail "control: no open call, so the hint is only the create command (got: $(G detail))" ;; *"fleet-goal new"*) pass "control: no open call, so the hint is only the create command" ;; *) fail "control: the hint has the create command (got: $(G detail))" ;; esac
+
+for c in truncated array deep directory dangling pipe pipelink; do
   fresh "$c"
   case $c in
     truncated) printf '{"goal": "x", ' > "$dg" ;;
     array) echo '[]' > "$dg" ;;
+    deep) python3 -c 'print("{\"goal\": " + "[" * 200000 + "]" * 200000 + "}")' > "$dg" ;;
     directory) mkdir "$dg" ;;
+    pipe) mkfifo "$dg" ;;
+    pipelink) mkfifo "$tmp/a.pipe"; ln -s "$tmp/a.pipe" "$dg" ;;
     dangling) ln -s "$tmp/gone.json" "$dg" ;;
   esac
   doc; eq "$c desk goal file: invalid" "$(G verdict) $(rc)" "invalid 1"
