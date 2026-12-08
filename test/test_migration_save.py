@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -49,6 +50,9 @@ class Case(unittest.TestCase):
         (self.tmp / "config").mkdir()
         self.put("roster.json", {})
         self.panes = ""
+        waits = mock.patch.object(panes, "WAITS", (0,))
+        waits.start()
+        self.addCleanup(waits.stop)
 
     def put(self, name, value):
         path = self.state / name
@@ -347,7 +351,7 @@ class SaveFile(Case):
         self.addCleanup(kill_own_tmux, name)
         rows = {}
         for n, lane in enumerate(lanes):
-            (launch / f"{lane}.sh").write_text("exec sleep 60\n")
+            (launch / f"{lane}.sh").write_text("sleep 60\n:\n")  # bash stays, as in a real one
             start = ["-f", "/dev/null", "new-session", "-s", "fixture"] if n == 0 else ["new-window", "-t", "fixture:"]
             pane = subprocess.run(["tmux", "-L", name, *start, "-d", "-P", "-F", "#{pane_id}",
                                    f"bash {launch / lane}.sh"], check=True, capture_output=True, text=True, timeout=20)
@@ -364,6 +368,7 @@ class SaveFile(Case):
             "ROUTE": panes.RUNNING, "WATCH": panes.RUNNING, "BROWSE": panes.RUNNING,
             "LEARN": panes.STOPPED, "LISTEN": panes.STOPPED})
         self.assertEqual(list(save.live_desks(ctx)), ["WATCH", "BROWSE"])
+        (self.tmp / "ps").symlink_to(shutil.which("ps"))
         with mock.patch.dict(os.environ, {"PATH": str(self.tmp)}):
             code, out, err = self.cli("check")
         self.assertEqual((code, out), (1, ""))
@@ -386,7 +391,7 @@ class SaveFile(Case):
                 (self.state / save.SAVE).unlink(missing_ok=True)
                 code, _, err = self.cli("check")
                 self.assertEqual(code, 1)
-                self.assertIn("WATCH may be running (tmux does not show this fleet", err)
+                self.assertIn("WATCH may be running (its launch script runs, but", err)
                 self.assertIn("FLEET_TMUX_SOCKET", err)
                 self.saved(at=stamp(hours=5))
                 code, _, err = self.cli("check")
@@ -402,28 +407,93 @@ class SaveFile(Case):
         subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
         self.assertEqual(self.cli("check")[0], 0)
 
-    def test_what_tmux_cannot_tell(self):
-        rows = {"HUB": {"pane": "%1"}, "WATCH": {"pane": "%2"}, "AUTH": {"pane": None, "transport": "acp"}}
+    def script(self, name, state=None):
+        """A launch script that runs without a pane on the server that answers."""
+        path = (state or self.state) / "launch" / f"{name}.sh"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("sleep 60\n:\n")
+        child = subprocess.Popen(["bash", str(path)], start_new_session=True)
+
+        def end():
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, 9)
+            child.wait()
+        self.addCleanup(end)
+        return end
+
+    def test_a_lane_on_the_wrong_server_proves_nothing(self):
+        """ROUTE and WATCH run on the fleet's server, one lane of the same fleet on another one."""
+        own, other = self.env["FLEET_TMUX_SOCKET"], "other-" + uuid.uuid4().hex[:10]
+        rows = {**self.server(own, "ROUTE", "WATCH"), **self.server(other, "stray")}
+        pane = rows["WATCH"]["pane"]
+        self.saved(at=stamp(hours=5))
+        damaged = "text", None, {"status": "live"}, {"pane": 1}, {"pane": [pane]}, {"pane": {}}, {"pane": f" {pane} "}
+        for row in (rows["WATCH"], {"pane": pane, "status": "parked"}, {"pane": pane, "parked": True}, *damaged):
+            self.put("roster.json", {"first": {"pane": []}, **rows, "WATCH": row})
+            for socket, text in ((other, "WATCH may be running"), (own, "WATCH still running")):
+                with self.subTest(row=row, socket=socket), mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": socket}):
+                    code, _, err = self.cli("check")
+                    self.assertEqual(code, 1, err)
+                    self.assertIn(text, err)
         self.put("roster.json", rows)
-        ctx = self.ctx()
+        subprocess.run(["tmux", "-L", own, "kill-pane", "-t", pane], check=True, timeout=20)
+        with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
+            for socket in (own, other):  # really stopped
+                with mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": socket}):
+                    self.assertEqual(self.cli("check")[0], 0)
+
+    def test_what_tmux_cannot_tell(self):
+        self.put("roster.json", {"HUB": {"pane": "%1"}, "WATCH": {"pane": "%2"}})
         self.panes = f"%1\t0\t1\t1\tbash {self.state}/launch/HUB.sh\n%2"  # WATCH's start command is missing
-        self.assertEqual(panes.desk_states(ctx, rows),
-                         {"HUB": panes.RUNNING, "WATCH": panes.CANT_TELL, "AUTH": panes.CANT_TELL})
+        ctx, names = self.ctx(), ("HUB", "WATCH")
+        self.assertEqual(panes.desk_states(ctx, names), {"HUB": panes.RUNNING, "WATCH": panes.STOPPED})
+        for name, state in (("WATCH-2", None), ("desk-restart-WATCH", None), ("WATCH", self.tmp / "other")):
+            self.script(name, state)  # not this desk's
+        self.assertEqual(panes.desk_states(ctx, names)["WATCH"], panes.STOPPED)
+        self.assertEqual(panes.running_scripts(ctx), {"WATCH-2", "desk-restart-WATCH"})
+        self.script("WATCH")
+        self.assertEqual(panes.desk_states(ctx, names)["WATCH"], panes.CANT_TELL)
         ctx.tmux = mock.Mock(side_effect=core.Refusal("tmux list-panes failed: permission denied"))
-        self.assertEqual(set(panes.desk_states(ctx, rows).values()), {panes.CANT_TELL})
+        self.assertEqual(panes.desk_states(ctx, names), {"HUB": panes.STOPPED, "WATCH": panes.CANT_TELL})
+
+    def test_a_script_that_ends_after_its_pane(self):
+        end = self.script("WATCH")
+        with mock.patch.object(panes, "WAITS", (0, 0)), mock.patch.object(panes.time, "sleep", lambda _: end()):
+            self.assertEqual(panes.desk_states(self.ctx(), ["WATCH"]), {"WATCH": panes.STOPPED})
+
+    def test_process_list_that_cannot_be_read(self):
+        self.live("WATCH")
+        self.saved()
+        for broken in (mock.Mock(return_value={}), mock.Mock(side_effect=FileNotFoundError("ps"))):
+            with mock.patch.object(panes.procs, "ppid_table", broken):
+                self.refused("the process list can't be read")
+                self.assertEqual(panes.desk_states(self.ctx(), ["WATCH"]), {"WATCH": panes.RUNNING})  # tmux is enough
+        self.accepted()
+
+    def test_a_desk_without_a_pane_answers_from_its_own_records(self):
+        import fleet_acp_host
+        for row in ({"transport": "acp", "pane": None}, {"transport": "acp", "status": "parked"}):
+            self.put("roster.json", {"WATCH": row})
+            self.accepted()  # no host
+            for answer in ((0, ""), (1, "handed off")):
+                with mock.patch.object(fleet_acp_host, "end", return_value=answer) as end:
+                    text = self.refused("WATCH still running")
+                end.assert_called_once_with("WATCH", check=True)
+                self.assertNotIn("tmux", text)
 
     def test_tmux_shows_no_server(self):
         self.live("WATCH")
         self.panes = None
-        self.refused("saved-work.json does not exist", "FLEET_TMUX_SOCKET")
+        self.accepted()  # the whole fleet is down, and the row still says that WATCH runs
+        end = self.script("WATCH")
+        self.refused("saved-work.json does not exist", "FLEET_TMUX_SOCKET", "end the process that runs its script")
         self.saved(at=stamp(hours=3))
         self.refused("more than 2 hours old")
         self.saved()
         self.accepted()
         (self.state / save.SAVE).unlink()
-        for row in ({"pane": "%1", "parked": True}, {"pane": "%1", "status": "parked"}, {"status": "live"}):
-            self.put("roster.json", {"WATCH": row})
-            self.accepted()
+        end()
+        self.accepted()
 
 
 class Keeping(Case):

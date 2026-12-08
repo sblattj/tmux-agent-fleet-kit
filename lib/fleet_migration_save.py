@@ -341,9 +341,7 @@ def not_saved(path, desk, keys):
 
 def live_desks(ctx):
     """{desk: state} of the old desks that run, or that may run because tmux can't tell."""
-    roster = ctx.roster()
-    rows = {desk: roster[desk] for desk in DESKS if isinstance(roster.get(desk), dict)}
-    live = {desk: state for desk, state in panes.desk_states(ctx, rows).items() if state != panes.STOPPED} if rows else {}
+    live = {desk: state for desk, state in panes.desk_states(ctx, DESKS).items() if state != panes.STOPPED}
     if live and not shutil.which("tmux", path=ctx.env.get("PATH")):
         raise core.Refusal(f"cannot tell whether {', '.join(live)} still running: tmux is not on PATH; add it {AGAIN}")
     return live
@@ -354,8 +352,7 @@ def who_runs(live):
     running = [desk for desk in live if live[desk] == panes.RUNNING]
     unclear = [desk for desk in live if live[desk] != panes.RUNNING]
     return " and ".join(([f"{', '.join(running)} still running"] if running else [])
-                        + ([f"{', '.join(unclear)} may be running (tmux does not show this fleet; check that "
-                            "FLEET_TMUX_SOCKET names the fleet's own server)"] if unclear else []))
+                        + ([f"{', '.join(unclear)} may be running ({panes.UNCLEAR})"] if unclear else []))
 
 
 def check(ctx, *, age=True):
