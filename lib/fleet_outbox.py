@@ -1965,7 +1965,7 @@ def cmd_send(a):
         with Locked():
             cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
         settings = cfg["send"]
-    if not (settings["snapshot"] and any("{approval_file}" in arg for arg in settings["command"] or [])):
+    if not living.takes_snapshot(settings):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
     timeout = adapter_timeout()

@@ -658,8 +658,24 @@ def why_not_sent(command, out):
     return (command[0] == messages.BUILTIN and messages.reason_of(out)) or "the adapter proved that nothing went out"
 
 
+def takes_snapshot(send):
+    return bool(send["snapshot"] and any("{approval_file}" in arg for arg in send["command"] or []))
+
+
+def missing_settings(cfg):
+    """What outbox.json still needs before its own send command can send. A 0.74 config has none of it."""
+    out = []
+    if not cfg["send"]["snapshot"]:
+        out.append("set send.snapshot to true")
+    if not takes_snapshot({**cfg["send"], "snapshot": True}):
+        out.append("pass {approval_file} in send.command")
+    if cfg["adapter"]["format"] == "whosaid" and not cfg["adapter"]["show"]:
+        out.append("set adapter.show")
+    return out
+
+
 def way(cfg, app, m=None):
-    """("send" | "copy", why). A send needs the app's switch, send.enabled and an adapter for the app."""
+    """("send" | "copy", why). A send needs the app's switch, send.enabled and an adapter that is ready."""
     path = cfg["path"]
     if app not in SWITCHED_APPS:
         return "copy", "the fleet doesn't send %s" % (app or "a draft with no --app")
@@ -676,6 +692,9 @@ def way(cfg, app, m=None):
             return "copy", why
         return "send", "the switch is on and the kit sends it through Messages%s" % (
             ", to " + chat_kind(app, m["threadId"]) if m is not None else "")
+    missing = missing_settings(cfg)
+    if missing:
+        return "copy", "the send adapter isn't ready for approved snapshots: %s in %s" % (", ".join(missing), path)
     if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("source") != "adapter":
         return "copy", "this draft isn't in whosaid, so its adapter can't send it"
     return "send", "the switch is on and the adapter is set"
@@ -686,8 +705,9 @@ def cmd_switches(a):
     out = []
     for app in SWITCHED_APPS + ("email", "slack"):
         how, why = way(cfg, app)
+        ready = app in cfg["sendBuiltin"] or app in cfg["sendApps"] and not missing_settings(cfg)
         out.append({"app": app, "switch": cfg["switches"].get(app),
-                    "adapter": app in SWITCHED_APPS and app in cfg["sendApps"] + cfg["sendBuiltin"] and cfg["send"]["enabled"],
+                    "adapter": app in SWITCHED_APPS and ready and cfg["send"]["enabled"],
                     "way": how, "reason": why})
     if a.json:
         print(json.dumps(out, indent=1))

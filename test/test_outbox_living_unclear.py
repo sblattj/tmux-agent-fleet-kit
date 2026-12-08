@@ -425,6 +425,31 @@ class Living(LivingBase):
         self.approve("d1")
         self.assertEqual(self.sent(), [])  # a switch sends nothing
 
+    def test_a_send_command_without_the_snapshot_settings_means_copy(self):
+        run = [sys.executable, str(self.root / "adapter.py"), "send", "{id}"]
+        both, snapshot, file = ["send.snapshot", "{approval_file}"], ["send.snapshot"], ["{approval_file}"]
+        self.ready("d1")
+        for send, names in (({"snapshot": False, "command": run}, both), ({"snapshot": False}, snapshot),
+                            ({"snapshot": "true"}, snapshot), ({"command": run}, file)):
+            with self.subTest(send=send):
+                self.configure(send=send)
+                teams = json.loads(self.fleet("switches", "--json"))[0]
+                self.assertEqual((teams["switch"], teams["way"], teams["adapter"]), (True, "copy", False))
+                self.assertEqual([x for x in both if x in teams["reason"]], names)
+                card = self.card("d1")[0]
+                self.assertIn(teams["reason"], card)
+                self.assertIn(teams["reason"], self.approve("d1", rc=1)[1])
+                self.send("d1", rc=1)
+        self.configure(adapter={"format": "whosaid"})
+        teams = json.loads(self.fleet("switches", "--json"))[0]
+        self.assertEqual((teams["way"], "adapter.show" in teams["reason"]), ("copy", True))
+        self.assertEqual(self.sent(), [])
+        self.configure()  # control: the same draft with everything set
+        self.assertIs(json.loads(self.fleet("switches", "--json"))[0]["adapter"], True)
+        self.approve("d1")
+        self.send("d1")
+        self.assertEqual(len(self.sent()), 1)
+
     def test_a_switch_turned_off_between_approval_and_send(self):
         self.ready("d1")
         self.approve("d1")
