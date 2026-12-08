@@ -76,7 +76,7 @@ def read_display_object(path, warnings, warning):
         return data
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         warnings.add(warning)
         return {}
 
@@ -151,27 +151,23 @@ def display_rows(warnings):
             continue
         clean_fields(row, warning, warnings, lists=("options",), objects=("table", "subject"))
         for field in ("at", "refreshedAt", "recheckAfter"):
-            if row.get(field) and not stale.parse_iso(row[field]):
-                row.pop(field)
-                warnings.add(warning)
+            if row.get(field):
+                timestamp = stale.parse_iso(row[field])
+                try:
+                    if timestamp is None:
+                        raise ValueError("invalid timestamp")
+                    stale.iso(timestamp)
+                except (ValueError, OverflowError):
+                    row.pop(field)
+                    warnings.add(warning)
         for key, fields in (("subject", ("ref", "headSha", "state")), ("table", ("reason", "note", "next"))):
             if row.get(key):
                 clean_fields(row[key], warning, warnings, texts=fields, lists=("files",) if key == "table" else ())
-        options = []
-        for option in row.get("options") or []:
-            if isinstance(option, dict):
-                clean_fields(option, warning, warnings, texts=("letter", "text", "downside"))
-                if not option.get("text"):
-                    option["text"] = "(blank)"
-                options.append(option)
-            elif isinstance(option, str):
-                if SURROGATES.search(option):
-                    warnings.add(warning)
-                options.append(SURROGATES.sub("\ufffd", option))
-            else:
-                warnings.add(warning)
-        if "options" in row:
-            row["options"] = options
+        raw_options = row.get("options") or []
+        if any(not isinstance(option, (dict, str)) for option in raw_options):
+            warnings.add(warning)
+        for option in mesh.option_list(row):
+            clean_fields(option, warning, warnings, texts=("letter", "text", "downside"))
         try:
             stale.ttl_of(row)
             stale.due_at(row)
@@ -209,6 +205,9 @@ def _options(row):
     rec flag on any option, has that option counted as the rec (the live store has calls written that way)."""
     import fleet_ui_calls
     question, opts = fleet_ui_calls._options(row)
+    for option in opts:
+        clean_fields(option, "", set(), texts=("letter", "text", "downside"))
+        option.setdefault("downside", None)
     if not any(o["rec"] for o in opts):
         marked = [o for o in opts if REC_WORDS.search(o["text"] or "")]
         if len(marked) == 1:

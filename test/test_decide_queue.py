@@ -372,6 +372,131 @@ class TestDecideQueue(Base):
         for target in ("production-east", "production-west", "canary-one", "canary-two"):
             self.assertIn(target, out)
 
+    def test_compact_cards_disclose_omitted_downsides(self):
+        choices = [
+            "Merge the fix into the release branch tonight and restart both workers",
+            "Keep the release as it is and ship the fix with the next weekly train",
+            "Roll the release back to the last good build and reopen the ticket",
+            "Turn the feature off for everyone until the owner is back on Monday",
+        ]
+        for cid in ("Q10", "Q20"):
+            self.opened(cid, options=[{"text": choice, "downside": "needs a new test window"} for choice in choices])
+        self.store_rows()
+        out = self.queue()
+        self.assertLessEqual(len(out.splitlines()), 18)
+        self.assertTrue("Type ll for the full text." in out or out.count("needs a new test window") == 8, out)
+
+    def test_compact_options_distinguish_both_changed_words_with_recommendation(self):
+        middle = " and then wait for the owner on call to confirm the full rollout on the "
+        ending = " control node and publish the final rollout report for the entire team"
+        self.opened("Q10", options=[
+            {"text": "Update " + region + middle + target + ending, "downside": "a separate check " * 12, "rec": i == 0}
+            for i, (region, target) in enumerate((("east", "primary"), ("east", "standby"), ("west", "primary")))
+        ])
+        self.opened("Q20", question="Second question " * 35)
+        self.store_rows()
+        for width in (60, 80):
+            with self.subTest(width=width):
+                out = self.queue(width)
+                if "ll for full options" not in out:
+                    lines = [line for line in out.splitlines() if re.match(r"  [abc]: Update|  [abc]: …", line)]
+                    self.assertEqual(len(lines), 3, out)
+                    for line, words in zip(lines, (("east", "primary"), ("east", "standby"), ("west", "primary"))):
+                        self.assertTrue(all(re.search(r"\b" + word + r"\b", line) for word in words), out)
+
+    def test_compact_options_share_width_and_use_space_for_downsides(self):
+        prefix = "Prepare the separate release record and notify the owner on call to "
+        self.opened("Q10", options=[
+            {"text": prefix + "start staging", "rec": True, "downside": "takes another hour " * 14},
+            {"text": prefix + "start production", "downside": "needs a watcher " * 14},
+            {"text": "Pause for sign-off", "downside": "keeps the fleet waiting " * 14},
+        ])
+        self.opened("Q20", question="A separate call")
+        self.store_rows()
+        out = self.queue(80)
+        self.assertIn("staging (rec)", out)
+        self.assertIn("production", out)
+        self.assertIn("Pause for sign-off (downside: keeps the fleet waiting", out)
+        self.assertTrue(all(len(line) <= 80 for line in out.splitlines()), out)
+
+    def test_legacy_option_letters_match_real_pick(self):
+        cases = [([{"text": ""}, "ship", "hold"], "hold"),
+                 ([None, "ship", "hold"], "ship"),
+                 (["ship", 5, "hold"], "5")]
+        for i, (options, expected) in enumerate(cases):
+            cid = "Q%d" % (10 + i)
+            self.opened(cid, options=options)
+            self.store_rows()
+            with self.subTest(cid=cid):
+                self.assertIn("b: " + expected, self.queue())
+                full = json.loads(self.fleet("ll", "--json").stdout)
+                selected = next(call for call in full["calls"] if call["id"] == cid)
+                self.assertEqual(next(o["text"] for o in selected["options"] if o["letter"] == "b"), expected)
+                self.run_ok([FLEET, "decisions", "pick", cid, "b"])
+                self.assertIn("[answer %s] b: %s" % (cid, expected), self.answers_in("lane-a"))
+            self.rows_to_write = list(self.rows().values())
+
+    def test_extreme_recheck_warns_and_keeps_calls(self):
+        self.opened("Q10", recheckAfter="9999-12-31T23:59:59-12:00")
+        self.opened("Q20")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        full = json.loads(self.fleet("ll", "--json").stdout)
+        self.assertEqual([call["id"] for call in full["calls"]], ["Q10", "Q20"])
+        self.assertTrue(any("Ignored malformed fields in decision row Q10" in warning for warning in full["warnings"]))
+
+    def test_over_nested_goals_warn_and_keep_calls(self):
+        self.opened("Q10")
+        self.store_rows()
+        worker = Path(self.state, "worker-depth.json")
+        nested = '{"nested":' + "[" * 2500 + "0" + "]" * 2500 + "}"
+        try:
+            json.loads(nested)
+        except RecursionError:
+            pass
+        else:
+            self.skipTest("This JSON parser accepts deeply nested arrays")
+        for path in (worker, Path(self.goal)):
+            path.write_text(nested)
+        self.roster["lane-a"]["goalFile"] = str(worker)
+        self.write_roster()
+        self.assertEqual(self.ids(self.queue()), ["Q10"])
+        out = self.queue()
+        self.assertIn("Skipped malformed goal file:", out)
+        self.assertIn("worker-depth.json", out.replace("\n", ""))
+        self.assertIn("Skipped malformed goal file: " + self.goal,
+                      json.loads(self.fleet("ll", "--json").stdout)["warnings"])
+
+    def test_roles_preserve_existing_classic_numbers_and_example(self):
+        for filename in ("decide.md", "decide.codex.toml"):
+            role = Path(ROOT, "roles", filename).read_text()
+            with self.subTest(filename=filename):
+                self.assertIn("A number already shown never changes", role)
+                self.assertIn("In classic mode, map `1a 2b`", role)
+
+    def test_queue_does_not_follow_slots_symlink(self):
+        self.opened("Q10")
+        self.store_rows()
+        target = Path(self.state, "slots-target")
+        target.write_text('{"slots":[null,"Q10"]}')
+        self.slots.symlink_to(target)
+        out = self.queue()
+        self.assertNotIn("First slot empty.", out)
+        self.assertIn("Q10", out)
+        denied = self.fleet("queue", "mode", "classic")
+        self.assertNotEqual(denied.returncode, 0, denied.stdout)
+        self.assertTrue(self.slots.is_symlink())
+        self.assertEqual(target.read_text(), '{"slots":[null,"Q10"]}')
+
+    def test_desk_check_refuses_tabled_item_and_resolves_a_store_alias(self):
+        self.opened("Q10", aliases=["Q9"])
+        self.store_rows()
+        Path(self.goal).write_text(json.dumps({"openCalls": [{"id": "Q10", "status": "tabled"}]}))
+        for cid in ("Q10", "Q9"):
+            with self.subTest(cid=cid):
+                result = self.fleet("desk", "check", cid, "a")
+                self.assertEqual(result.returncode, 4, result.stdout + result.stderr)
+
     def test_identical_options_point_to_ll_with_the_recommendation(self):
         self.opened("Q10", options=[{"text": "Same choice"}, {"text": "Same choice", "rec": True}])
         self.store_rows()

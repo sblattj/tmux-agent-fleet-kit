@@ -10,6 +10,8 @@ import shutil
 import unicodedata
 import uuid
 from contextlib import contextmanager
+from difflib import SequenceMatcher
+from itertools import combinations
 
 import fleet_calls_table as table
 import fleet_decisions as decisions
@@ -144,43 +146,66 @@ def differing_text(text, matches, width):
     return clip(fragment, width)
 
 
+def distinguishable(texts, shown):
+    if len(set(shown)) != len(shown):
+        return False
+    words = [re.findall(r"\w+(?:-\w+)*", text) for text in texts]
+    visible = [set(re.findall(r"\w+(?:-\w+)*", text)) for text in shown]
+    for i, j in combinations(range(len(texts)), 2):
+        match = SequenceMatcher(None, words[i], words[j], autojunk=False)
+        # Distinct short summaries suffice for options that share little wording.
+        if match.ratio() < 0.5:
+            continue
+        for change, a, b, c, d in match.get_opcodes():
+            if change != "equal" and (not visible[i].issuperset(words[i][a:b])
+                                      or not visible[j].issuperset(words[j][c:d])):
+                return False
+    return True
+
+
 def compact_options(options, width):
     parts = [option_parts(option) for option in options]
     capacities = [width - columns(lead + rec) for lead, _, rec, _ in parts]
-    texts = [text for _, text, _, _ in parts]
-    shown = [clip(text, capacity, keep_end=True) for text, capacity in zip(texts, capacities)]
-    collisions = {}
     compare_width = min(capacities)
-    for index, text in enumerate(texts):
-        collisions.setdefault(clip(text, compare_width, keep_end=True), []).append(index)
+    texts = [text for _, text, _, _ in parts]
+    shown = [clip(text, compare_width, keep_end=True) for text in texts]
+    collisions = {}
+    for index, body in enumerate(shown):
+        collisions.setdefault(body, []).append(index)
     for indexes in collisions.values():
         if len(indexes) > 1:
             matches = [texts[index] for index in indexes]
             for index in indexes:
-                shown[index] = differing_text(texts[index], matches, capacities[index])
-    if len(set(shown)) != len(shown):
-        return None
-    lines = []
-    for index, (lead, text, rec, downside) in enumerate(parts):
+                shown[index] = differing_text(texts[index], matches, compare_width)
+    if not distinguishable(texts, shown):
+        return None, True
+    lines, omitted = [], False
+    for index, (lead, _, rec, downside) in enumerate(parts):
         body = shown[index]
-        if body == text and downside:
+        if downside:
             available = capacities[index] - columns(body)
             if available >= len(" (downside: …"):
                 body += clip(downside, available)
+            else:
+                omitted = True
         lines.append(lead + body + rec)
-    return lines
+    return lines, omitted
 
 
 def render(card, row, width, budget):
     groups = card_lines(card, row, width)
     visible_texts = [option_parts(option)[1] for option in card["options"]]
     if sum(map(len, groups)) <= budget and len(set(visible_texts)) == len(visible_texts):
-        return [line for group in groups for line in group]
+        return [line for group in groups for line in group], False
     question = clip("  " + plain(card["question"] or "(question unavailable)"), width, keep_end=True)
     lines = groups[0] + [question]
-    options = compact_options(card["options"], width) if card["options"] else groups[2]
+    options, omitted = None, False
+    if not card["options"]:
+        options = groups[2]
+    elif len(card["options"]) <= budget - len(lines):
+        options, omitted = compact_options(card["options"], width)
     if options is not None and len(lines) + len(options) <= budget:
-        return lines + options
+        return lines + options, omitted
     rec = next((option for option in card["options"] if option["rec"]), None)
     notice = "  ll for full options"
     if rec:
@@ -189,7 +214,7 @@ def render(card, row, width, budget):
             lead, body, marker, _ = option_parts(rec)
             lines.append(lead + clip(body, width - columns(lead + marker), keep_end=True) + marker)
             notice = "  ll for full options"
-    return lines[:max(1, budget - 1)] + [clip(notice, width)]
+    return lines[:max(1, budget - 1)] + [clip(notice, width)], False
 
 
 def overflow(cards, shown, now):
@@ -241,14 +266,16 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
     separator = len(shown) - 1
     budget = max(len(shown) * 2, height - len(footer) - separator - len(prefix) - 1)
     full = [sum(map(len, card_lines(cards[cid], rows[cid], width))) for cid in slots if cid]
-    lines = prefix
+    lines, omitted = prefix, False
     for index, cid in enumerate(cid for cid in slots if cid):
         if index:
             lines.append("")
         allowance = min(full[index], max(budget // (len(full) - index), budget - sum(full[index + 1:])))
-        lines += render(cards[cid], rows[cid], width, allowance)
+        card_output, downside_omitted = render(cards[cid], rows[cid], width, allowance)
+        omitted |= downside_omitted
+        lines += card_output
         budget -= allowance
-    if any("…" in line for line in lines):
+    if omitted or any("…" in line for line in lines):
         footer.insert(0, clip("Type ll for the full text.", width))
     return "\n".join(lines + footer)
 
@@ -339,7 +366,11 @@ def main(args):
             print(CLASSIC)
             return 0
         bad_slots = "Invalid saved queue slots. Rebuilt from open calls."
-        state = table.read_display_object(path, warnings, bad_slots)
+        if os.path.islink(path):
+            warnings.add(bad_slots)
+            state, writable_path = {}, None
+        else:
+            state = table.read_display_object(path, warnings, bad_slots)
         saved = state.get("slots", [])
         if not isinstance(saved, list) or any(cid is not None and not isinstance(cid, str) for cid in saved):
             warnings.add(bad_slots)
