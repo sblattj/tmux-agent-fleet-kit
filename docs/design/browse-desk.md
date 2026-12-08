@@ -117,15 +117,22 @@ and the fleet roster.
 
 `fleet tick` and `fleet browse tabs sweep` reconcile reservations. The idle timeout is
 `FLEET_BROWSE_IDLE_SECS` (1800 seconds by default). Toolkit lease activity and an owner's repeated reserve or
-reopen refresh the timer. Viewing, typing, clicking, activation or unexpected navigation can mark a tab
-as used, even between sweeps. That mark stays with the open target. A lost document observer also keeps the
-target open. Fleet never replaces the saved address with an unexpected navigation.
+reopen refresh the timer. Fleet never replaces the saved address with an unexpected navigation, and a
+reserved tab seen at another address stays open.
 
-**Fleet leaves tabs open at the idle deadline.** The pinned toolkit can inspect closed shadow roots
-and unload listeners and can respect a beforeunload warning during a guarded close. The inspection and the
-close are separate calls. The browser can still change documents or receive input between the last check
-and the close. Automatic parking requires the toolkit to validate the inspected document and its safety
-conditions as part of the close.
+**At the idle deadline Fleet closes a reserved tab only if nothing in it can be lost (#451).** It passes the
+inspected document to `close_page` as `ifUntouched`. cdp-toolkit checks again inside that call and closes the tab only
+if it opened it in the background, no tool that may change a page has run on it, and nobody has looked at it or
+typed in it. The lane gets it back with `reopen`. Any other tab stays open, with the reason in `tabs list`,
+until the lane closes it, and Fleet asks again after another idle period. That includes a tab that was
+navigated or ran a script, a tab whose lease was released with `close:false`, and a reopened tab, because reopening
+navigates it. Fleet runs no script in the page, because that would count as use. With a toolkit that
+lacks `ifUntouched` nothing is parked.
+
+Use that the toolkit doesn't see can't protect a tab: an older cdp-toolkit process, one with another
+`CDP_ARTIFACT_DIR`, another debugger client, or another tab of the same site that changes this one. An older
+process that drives a tab doesn't delete the proof that the tab is unused, so restart the desks and lanes
+after the toolkit is updated.
 
 A reservation belongs to a stable lane ID in the fleet roster. Reopening, resuming, restoring,
 moving to another CLI and restarting a desk keep the ID even when they start a new session.

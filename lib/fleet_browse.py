@@ -281,10 +281,10 @@ def toolkit_env(env):
     return env
 
 
-def run_cdp(*args, env=None):
+def run_cdp(*args, env=None, timeout=120):
     try:
         p = subprocess.run(cdp_cli() + list(args), env=toolkit_env(env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           universal_newlines=True, timeout=120)
+                           universal_newlines=True, timeout=timeout)
         return p.returncode, p.stdout.strip()
     except (OSError, subprocess.SubprocessError) as e:
         return 1, str(e)
@@ -758,20 +758,21 @@ def in_view(target):
         return True
 
 
-def knows_untouched_close(env):
+def knows_untouched_close(env, timeout=120):
     """Does this cdp-toolkit's close_page take ifUntouched? Asked before any close: 3.13.0 ignores an argument it does not
     know and closes the tab anyway. --help reads the tool's own schema and never reaches the browser."""
-    rc, out = run_cdp("close_page", "--help", env=env)
+    rc, out = run_cdp("close_page", "--help", env=env, timeout=timeout)
     return rc == 0 and re.search(r"^\s*--ifUntouched\s", out, re.M) is not None
 
 
-def close_untouched(env, target):
+def close_untouched(env, target, call=None, timeout=120):
     """(closed, kept, why): cdp-toolkit checks the page again inside the close. kept means it left the tab open on purpose."""
+    call = call or cdp_json
     try:
-        doc = cdp_json(env, "inspect_page_close_state", target=target).get("documentId")
+        doc = call(env, "inspect_page_close_state", timeout=timeout, target=target).get("documentId")
         if not isinstance(doc, str) or not doc:
             return False, True, "its page could not be inspected"
-        reply = cdp_json(env, "close_page", target=target, ifUntouched=doc)
+        reply = call(env, "close_page", timeout=timeout, target=target, ifUntouched=doc)
         return reply.get("success") is True, reply.get("status") == "kept", reply.get("reason") or "the browser did not close it"
     except (RuntimeError, AttributeError) as e:
         return False, False, str(e)
@@ -891,6 +892,7 @@ def reap_tabs(dry):
             say("closed %s (%s, group '%s')" % (t, q.get("lane"), group))
         else:
             keep.append(q)
+            kept += left_open
             say("%s %s (%s): %s" % ("kept" if left_open else "WARN could not close", t, q.get("lane"), why))
     if not dry:
         os.makedirs(BDIR, exist_ok=True)
@@ -1355,119 +1357,33 @@ def prune_tabs(rows, only, goal_state):
     return released
 
 
-# A nonce binds the observer to this document. Never re-arm an existing reservation:
-# a missing observer after navigation or reload means we cannot account for human use.
-TAB_OBSERVE = """(() => {
-    const key = %s, arm = %s;
-    const usedNow = () => document.visibilityState !== "hidden" ||
-        document.hasFocus() || !navigator.userActivation || navigator.userActivation.hasBeenActive;
-    if (arm) {
-        let used = usedNow();
-        const flag = () => { used = true; };
-        document.addEventListener("visibilitychange", () => {
-            if (document.visibilityState !== "hidden") flag();
-        }, true);
-        for (const type of ["pointerdown", "keydown", "input", "wheel", "touchstart"]) {
-            document.addEventListener(type, e => { if (e.isTrusted) flag(); }, true);
-        }
-        for (const type of ["focus", "pagehide", "hashchange", "popstate"]) {
-            window.addEventListener(type, flag, true);
-        }
-        const address = location.href;
-        Object.defineProperty(window, key, { value: () => used || usedNow() || address !== location.href });
-    }
-    if (typeof window[key] !== "function") return "document changed or observation unavailable";
-    if (window[key]()) return "viewed, activated or navigated";
-    if (document.readyState !== "complete") return "document still loading";
-    if (document.designMode !== "off" ||
-        document.querySelector("iframe, frame, canvas, object, embed, [contenteditable], [role=textbox]"))
-        return "editable or embedded content";
-    if (Array.from(document.querySelectorAll("*")).some(e => e.shadowRoot || e.localName.includes("-")))
-        return "custom elements or shadow content";
-    if (Array.from(document.querySelectorAll("audio, video")).some(e => !e.paused))
-        return "media is playing";
-    for (const e of document.querySelectorAll("input, textarea, select")) {
-        if (e.validity.badInput) return "form has unsaved input";
-        if (e instanceof HTMLSelectElement) {
-            const options = Array.from(e.options);
-            const defaults = options.filter(o => o.defaultSelected);
-            if (e.multiple) {
-                if (options.some(o => o.selected !== o.defaultSelected)) return "form has unsaved input";
-            } else {
-                const initial = defaults.at(-1) || options.find(o => !o.disabled && !o.closest("optgroup[disabled]"));
-                if (e.selectedOptions[0] !== initial) return "form has unsaved input";
-            }
-        } else if (e.type === "file" ? e.files.length
-                   : e.type === "checkbox" || e.type === "radio" ? e.checked !== e.defaultChecked
-                   : e.value !== e.defaultValue) {
-            return "form has unsaved input";
-        }
-    }
-    if (window.onbeforeunload || document.scripts.length ||
-        performance.getEntriesByType("resource").some(entry => entry.initiatorType === "script"))
-        return "page scripts may hold unsaved state";
-    return "Fleet has not verified closed shadow roots or unload listeners";
-})()"""
-
-TAB_USED = ("viewed, activated or navigated", "document changed or observation unavailable")
-# Fleet's page observer never returns this verdict. Native inspection and
-# guarded close are available separately, with no check of the snapshot at close time.
-TAB_SAFE = "safe to close"
-TAB_CONSERVATIVE = (
-    "document still loading", "editable or embedded content",
-    "custom elements or shadow content", "media is playing", "form has unsaved input",
-    "page scripts may hold unsaved state", "Fleet has not verified closed shadow roots or unload listeners",
-)
-
-
-def observe_tab(env, target, observer, arm=False):
-    try:
-        result = private_cdp_json(env, "evaluate_script", timeout=3, target=target,
-                                  expression=TAB_OBSERVE % (json.dumps(observer), json.dumps(arm)))
-    except RuntimeError:
-        result = None
-    return result if result in (TAB_SAFE, *TAB_USED, *TAB_CONSERVATIVE) else TAB_USED[1]
-
-
 def park_tab(row, tab, idle, env):
+    """None once cdp-toolkit closed the tab, else why it stays open. Fleet runs nothing in the page: that would count as use."""
     if row.get("used"):
         return row["used"]
     org = tab_origin(row["target"])
     if not org or org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
         return "tab origin changed or unavailable"
-    if tab.get("url") != row.get("documentAddress", row["url"]):
+    if tab.get("url") != row["url"]:
         row["used"] = "tab navigated outside its reservation"
         return row["used"]
-    observer = row.get("observer")
-    result = observe_tab(env, row["target"], observer) if observer else TAB_USED[1]
-    if result in TAB_USED:
-        row["used"] = result
-        return result
     lease = tab_lease(row["target"])
     if lease:
         row["lastUsed"] = max(row["lastUsed"], lease["lastUsedAt"] / 1000)
     if lease and not lease_stale(lease):
         return "toolkit lease is still live"
-    if tab_clock() - row["lastUsed"] < idle:
+    now = tab_clock()
+    if now - row["lastUsed"] < idle:
         return "within idle timeout"
-    if result != TAB_SAFE:
-        return result
-    live = targets()
-    if live is None or row["target"] not in live or browser_instance() != row["instance"]:
-        return "target changed before guarded close"
-    if live[row["target"]]["url"] != tab["url"]:
-        row["used"] = "tab navigated outside its reservation"
-        return row["used"]
-    if tab_lease(row["target"]) != lease:
-        return "toolkit lease changed before guarded close"
-    result = observe_tab(env, row["target"], observer)
-    if result in TAB_USED:
-        row["used"] = result
-    if result != TAB_SAFE:
-        return result
-    reply = private_cdp_json(env, "close_page", timeout=3, target=row["target"], respectBeforeUnload=True)
-    if not isinstance(reply, dict) or reply.get("success") is not True:
-        return "browser did not confirm guarded close"
+    # Most tabs were used and stay open. Ask again only after another idle period, not on every tick.
+    if now - row.get("triedAt", 0) < idle:
+        return row.get("reason") or "kept at the last try"
+    row["triedAt"] = now
+    if not knows_untouched_close(env, timeout=5):
+        return "this cdp-toolkit can't check a tab inside the close"
+    done, _, why = close_untouched(env, row["target"], call=private_cdp_json, timeout=8)
+    if not done:
+        return why
     live = targets()
     return None if live is not None and row["target"] not in live else "browser did not confirm target disappeared"
 
@@ -1551,7 +1467,7 @@ def park_idle_tabs(rows, active, tick):
             if disappeared and (row["instance"] == instance or target in live):
                 append_reap([released_target(row)])
             row.update(state="parked", target=None)
-            for field in ("reason", "missingSince", "missingOnSweepAt", "missingOnTickAt", "releasedByFleet", "navigateSent", "createSent", "marker"):
+            for field in ("reason", "triedAt", "missingSince", "missingOnSweepAt", "missingOnTickAt", "releasedByFleet", "navigateSent", "createSent", "marker"):
                 row.pop(field, None)
             save_tabs(rows)
             lines.append("browse: parked tab reservation %s for %s" % (key, row["lane"]))
@@ -1563,7 +1479,7 @@ def reserve_tab(rows, lane, entry, target):
     identity, session = entry.get("laneId"), entry.get("session_id")
     if not any(isinstance(value, str) and value for value in (identity, session)):
         raise ValueError("cannot reserve a tab without the lane identity or session id")
-    env = close_env()
+    close_env()  # refuses a browser that Fleet can't park in
     instance = browser_instance()
     tab = (targets() or {}).get(target)
     org = tab_origin(target)
@@ -1593,11 +1509,6 @@ def reserve_tab(rows, lane, entry, target):
     rows[key] = dict(lane=lane, laneId=identity, session=session, endpoint=cdp_url(), instance=instance,
                      target=target, url=tab["url"], label=org["label"], createdAt=org["createdAt"],
                      lastUsed=tab_clock(), state="open", reason="within idle timeout")
-    observer = "__fleet_observation_" + uuid.uuid4().hex
-    observed = observe_tab(env, target, observer, arm=True)
-    rows[key]["observer"] = observer
-    if observed in TAB_USED:
-        rows[key].update(used=observed, reason=observed)
     with tab_lock():
         claims = load_json(LEDGER, {})
         if any(other != lane and any(claim.get("backend") == "chrome" and claim.get("target") == target
@@ -1682,7 +1593,7 @@ def reopen_tab(rows, row):
             append_reap([released_target(row)])
         row.update(state="opening", instance=instance, target=None,
                    marker="about:blank#fleet-" + uuid.uuid4().hex, createSent=False)
-        for field in ("used", "missingSince", "missingOnSweepAt", "missingOnTickAt", "releasedByFleet", "navigateSent"):
+        for field in ("used", "triedAt", "missingSince", "missingOnSweepAt", "missingOnTickAt", "releasedByFleet", "navigateSent"):
             row.pop(field, None)
         save_tabs(rows)
     if row["state"] == "opening":
@@ -1755,11 +1666,6 @@ def reopen_tab(rows, row):
                    reason="reopen landed at a different address; tab left open")
         save_tabs(rows)
         return target
-    observer = "__fleet_observation_" + uuid.uuid4().hex
-    observed = observe_tab(env, target, observer, arm=True)
-    row["observer"] = observer
-    if observed in TAB_USED:
-        row.update(used=observed, reason=observed)
     save_tabs(rows)
     return target
 
