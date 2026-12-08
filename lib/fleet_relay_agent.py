@@ -376,9 +376,10 @@ class Agent:
                 self.sleep(backoff)
                 backoff = min(BACKOFF_MAX, backoff * 2)
                 continue
-            except core.RelayReceiveError as e:
+            except (core.RelayReceiveError, OSError) as e:
                 self.fails += 1
-                self.set_status("stalled (%d: %s)" % (self.fails, e))
+                detail = str(e) if isinstance(e, core.RelayReceiveError) else "local relay state (%s)" % type(e).__name__
+                self.set_status("stalled (%d: %s)" % (self.fails, detail))
                 self.sleep(backoff)
                 backoff = min(BACKOFF_MAX, backoff * 2)
                 continue

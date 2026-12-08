@@ -490,12 +490,13 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(len(self.delivered(self.b, "worker-1", control)), 1)
         self.assertEqual(sum(" refused " in msg["text"] for msg in self.a.acks("ROUTE")), 1)
 
-    def test_agent_backs_off_until_seen_ledger_can_be_read_and_written(self):
+    def test_agent_backs_off_until_relay_state_can_be_read_and_written(self):
         self.assert_started(self.a, self.a.start())
         seen = os.path.join(self.b.state, "relay", "seen", "a.jsonl")
         os.makedirs(os.path.dirname(seen), exist_ok=True)
         with open(seen, "w"):
             pass
+        outbox = os.path.join(self.b.state, "relay", "outbox.jsonl")
         with open(os.path.join(self.b.bin, "sitecustomize.py"), "w") as f:
             f.write(
                 "import builtins, errno, os\n"
@@ -506,8 +507,11 @@ class TestRelayAgent(RelayAgentBase):
                 "            raise OSError(errno.EIO, 'synthetic seen read failure')\n"
                 "        if 'a' in mode and os.path.exists(%r):\n"
                 "            raise PermissionError('synthetic seen write failure')\n"
+                "    if path == %r and 'r' in mode and os.path.exists(%r):\n"
+                "        raise OSError(errno.EMFILE, 'synthetic outbox read failure')\n"
                 "    return real_open(path, mode, *args, **kwargs)\n"
-                "builtins.open = guarded\n" % (seen, seen + ".unreadable", seen + ".unwritable")
+                "builtins.open = guarded\n"
+                % (seen, seen + ".unreadable", seen + ".unwritable", outbox, outbox + ".unreadable")
             )
         self.b.env["PYTHONPATH"] = os.pathsep.join((self.b.bin, LIB))
         with open(seen + ".unreadable", "w"):
@@ -533,6 +537,17 @@ class TestRelayAgent(RelayAgentBase):
         self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 2))
         self.assertEqual(len(self.delivered(self.b, "ROUTE", second)), 1)
         self.assertEqual(len(_lines(seen)), 2)
+
+        self.assertTrue(wait_for(lambda: self.b.status() == "ok"))
+        with open(outbox + ".unreadable", "w"):
+            pass
+        self.assertTrue(wait_for(lambda: self.b.status().startswith("stalled (1:"), 5), self.b.log())
+        third = "wait for readable relay outbox"
+        self.assertEqual(self.a.send("ROUTE", "ROUTE@b", third).returncode, 0)
+        self.assertEqual(self.delivered(self.b, "ROUTE", third), [])
+        os.unlink(outbox + ".unreadable")
+        self.assertTrue(wait_for(lambda: len(self.a.acks("ROUTE")) == 3), self.b.log())
+        self.assertEqual(len(self.delivered(self.b, "ROUTE", third)), 1)
 
     def test_held_mailbox_survives_restart_and_other_destinations_keep_moving(self):
         peer = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
