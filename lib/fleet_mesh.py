@@ -70,10 +70,15 @@ RETIRED_DESKS = {"DECISIONS": "DECIDE", "ORCHESTRATOR": "ROUTE"}
 
 def live_name(to, roster=None):
     """The lane a message to `to` should reach: a retired desk name maps to its successor when the roster has the
-    successor and not the old name; any other name is returned as is."""
+    successor and not the old name; a desk that 1.0 retired maps to the desk that took over its work; any other name
+    is returned as is."""
     new = RETIRED_DESKS.get(to)
     if not new:
-        return to
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import fleet_desks_retired  # lazy: it imports this module
+        return fleet_desks_retired.successor(to, roster) or to
     roster = load_roster() if roster is None else roster
     if to in roster or new not in roster:
         return to
@@ -2097,6 +2102,9 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     mapped = live_name(to)
     if mapped != to:
         log("deliver %s -> %s mapped to %s (retired desk name)" % (frm, to, mapped))
+        if to not in RETIRED_DESKS:
+            import fleet_desks_retired  # live_name put this directory on the path
+            return fleet_desks_retired.forward(frm, to, mapped, text, record_only, message_id)
         to = mapped
     ts = now()
     path = _inbox_path(to)
