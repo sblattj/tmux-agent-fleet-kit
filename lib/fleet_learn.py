@@ -597,11 +597,12 @@ def ids_summary():
 
 def add_item(kind, origin, quote, source, title="", what="", why="", status="confirmed", links=None, tags=None,
              topic=None, by="manual", supersedes=None, now=None, edges=None, stack="auto", record=True, priority=0,
-             priority_until=None, keep=False, teach=None):
+             priority_until=None, keep=False, teach=None, locked=False):
     """Append a new ledger row and return it. Refuses a row with no quote, no source, or a bad origin/kind/status.
     stack "manual" marks a card the human asked for (served first); every other row is "auto". priority (default 0)
     sorts the row ahead of lower ones inside its stack (see bump()). keep=True (`fleet learn add`, DECIDE's learn
-    this) also records an auto row in adds.jsonl, so a rebuild re-adds it (issue #235); sync never sets it."""
+    this) also records an auto row in adds.jsonl, so a rebuild re-adds it (issue #235); sync never sets it.
+    locked=True: the caller holds the learning lock, which can't be taken twice."""
     priority, priority_until = _check_priority(priority, priority_until)
     _need(quote, "quote (verbatim from the source)")
     _check_source(source)
@@ -616,7 +617,7 @@ def add_item(kind, origin, quote, source, title="", what="", why="", status="con
     if stack not in STACKS:
         raise Refused("stack must be auto or manual, got %r" % (stack,))
     tags = [str(t) for t in (tags or [])]
-    with _Lock():
+    with contextlib.nullcontext() if locked else _Lock():
         rows = _rows()
         lid = _assign_id("lid", skey({"source": source, "quote": quote}), {r.get("lid") for r in rows},
                          _max_id("L", rows, "lid"), now)
@@ -676,19 +677,20 @@ def _retire_cards(lid):
 
 
 def supersede(lid, quote, source, by="sync", now=None):
-    old = item(lid)
-    if old.get("status") not in LIVE:
-        raise Refused("%s is %s and cannot be superseded" % (lid, old.get("status")))
-    new = add_item(old["kind"], old["origin"], quote, source, title=old.get("title"), what=old.get("what"),
-                   why=old.get("why"), status="confirmed" if old.get("status") == "confirmed" else "heard",
-                   links=old.get("links"), tags=old.get("tags"), topic=old.get("topic"), by=by, supersedes=lid,
-                   now=now, stack=stack_of(old), priority=old.get("priority") or 0,
-                   priority_until=old.get("priorityUntil"), teach=old.get("teach"))
-    if old.get("teach") and old["teach"] != "lane":  # a pick is kept by source key, and the new words have a new one
-        _append("edits.jsonl", _edit_record(new, "curate", new["at"], teach=old["teach"]))
-    _append("ledger.jsonl", dict(old, at=_iso(_now(now)), status="superseded", supersededBy=new["lid"], by=by))
-    _retire_cards(lid)
-    return new
+    with _Lock():  # one step: a change made in between would be lost when the cards are saved
+        old = item(lid)
+        if old.get("status") not in LIVE:
+            raise Refused("%s is %s and cannot be superseded" % (lid, old.get("status")))
+        new = add_item(old["kind"], old["origin"], quote, source, title=old.get("title"), what=old.get("what"),
+                       why=old.get("why"), status="confirmed" if old.get("status") == "confirmed" else "heard",
+                       links=old.get("links"), tags=old.get("tags"), topic=old.get("topic"), by=by, supersedes=lid,
+                       now=now, stack=stack_of(old), priority=old.get("priority") or 0,
+                       priority_until=old.get("priorityUntil"), teach=old.get("teach"), locked=True)
+        if old.get("teach") and old["teach"] != "lane":  # a pick is kept by source key, and the new words have a new one
+            _append("edits.jsonl", _edit_record(new, "curate", new["at"], teach=old["teach"]))
+        _append("ledger.jsonl", dict(old, at=_iso(_now(now)), status="superseded", supersededBy=new["lid"], by=by))
+        _retire_cards(lid)
+        return new
 
 
 def _drop_record(r, reason, at):
