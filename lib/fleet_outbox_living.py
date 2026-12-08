@@ -738,7 +738,7 @@ def copy_text(text, command):
 
 
 def cmd_copy(a):
-    end_on_signal(signal.SIGTERM, signal.SIGHUP)  # the draft's text is in a temp folder while the copy runs
+    end_on_signal()  # the draft's text is in a temp folder while the copy runs
     cfg = ob.load_config()
     with ob.checked_payload(a.id, cfg, "copy") as (d, m, (binding, text, files, _)):
         # Once it is on the clipboard the human may send it by hand, so an approval that wasn't used is void first.
@@ -1256,9 +1256,12 @@ def reason(e):
     return (e.strerror if isinstance(e, OSError) else None) or type(e).__name__
 
 
-def end_on_signal(*signals):
-    """End through every `finally` instead of on the spot, so that run_group ends what it started and temp folders go."""
-    signals = [x for x in signals if signal.getsignal(x) != signal.SIG_IGN]  # nohup stays nohup
+def end_on_signal():
+    """End through every `finally` instead of on the spot, so that run_group ends what it started and temp folders go.
+    SIGTERM always ends it, also when the caller ignored it: fleet tick stops a slow tick that way."""
+    signals = [signal.SIGTERM]
+    if signal.getsignal(signal.SIGHUP) != signal.SIG_IGN:  # nohup stays nohup
+        signals.append(signal.SIGHUP)
 
     def stop(number, _):
         for x in signals:
@@ -1282,7 +1285,7 @@ def cmd_tick(a):
     """Safe to run at any time and by anybody: two at once do the work once, and a tick that dies is finished by the next."""
     if not os.path.exists(ob.LEDGER):
         return 0
-    end_on_signal(signal.SIGTERM)
+    end_on_signal()
     ob._mkdirs()
     with open(os.path.join(ob.ODIR, ".tick.lock"), "a") as f:
         try:

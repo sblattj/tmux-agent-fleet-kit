@@ -91,6 +91,10 @@ if part:
 '''
 
 
+# A command that hangs with a child of its own, and writes down both pids.
+HANG = 'sleep 300 &\necho $! >> "$FIXTURE/pids"\necho $$ >> "$FIXTURE/pids"\nwait\n'
+
+
 class Living(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="outbox-living-")
@@ -1519,6 +1523,21 @@ class Living(unittest.TestCase):
         self.fleet("drop", "d2", "--reason", "test")
         self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("delivery-unclear", "dropped"))
 
+    def test_a_lease_that_is_a_named_pipe_stops_only_its_own_draft(self):
+        self.unclear("d1", thread="a", chat="A")
+        self.add("d2", "two", thread="b", chat="B")
+        odd = self.odir / "send-aaaaaaaa"
+        odd.mkdir()
+        os.mkfifo(odd / ".lease")
+        self.edit("d1", sendSnapshot=odd.name)
+        for args in (("ll",), ("show", "d1"), ("show", "d2"), ("tick",)):
+            with self.subTest(args):
+                p = subprocess.run(self.argv(*args), env=self.env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("cannot check the active send snapshot", self.fleet("drop", "d1", "--reason", "test", rc=1))
+        self.fleet("drop", "d2", "--reason", "test")
+        self.assertTrue(odd.exists())
+
     def test_a_list_with_odd_rows_shows_every_row(self):
         for mid in ("good", "line", "flag", "flags", "half", "chat"):
             self.add(mid, "text of " + mid, thread=mid, chat=mid)
@@ -1665,31 +1684,89 @@ class Living(unittest.TestCase):
                 self.assertIn("doesn't confirm it", self.questions()[-1]["question"])
         self.assertEqual(len(self.questions()), 4)
 
+    def stopped(self, argv, *sent, ignored=(), **env):
+        """Start it, wait until its hanging command runs, send the signals, and give its exit code and the pids left."""
+        before = len(self.lines("pids"))
+        p = subprocess.Popen(argv, env=dict(self.env, **env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             preexec_fn=lambda: [signal.signal(x, signal.SIG_IGN) for x in ignored])
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        due = time.monotonic() + 20
+        while len(self.lines("pids")) < before + 2 and time.monotonic() < due:
+            time.sleep(.05)
+        self.assertEqual(len(self.alive(self.lines("pids"))), 2)  # control: until the signal both run
+        self.while_it_runs()
+        for x in sent:
+            p.send_signal(x)
+        rc = p.wait(timeout=10)
+        due = time.monotonic() + 5
+        while self.alive(self.lines("pids")) and time.monotonic() < due:
+            time.sleep(.05)
+        return rc, self.alive(self.lines("pids"))
+
+    def while_it_runs(self):
+        pass
+
+    def hook(self, code):
+        """Code that every Python under this `fleet` runs first, to send a signal at one exact moment."""
+        folder = self.root / "hook"
+        folder.mkdir(exist_ok=True)
+        (folder / "sitecustomize.py").write_text("import json, os, signal, time\n" + code)
+        return {"PYTHONPATH": str(folder)}
+
+    # The second signal arrives when the cleanup is about to end the command's process group.
+    SECOND = ("real = os.killpg\n"
+              "def killpg(*a):\n"
+              "    open(os.environ['FIXTURE'] + '/second', 'a').write('x\\n')\n"
+              "    os.kill(os.getpid(), signal.SIGTERM)\n"
+              "    time.sleep(.05)\n"
+              "    real(*a)\n"
+              "os.killpg = killpg\n")
+
+    def stop_cases(self, argv, **env):
+        hup, term = signal.SIGHUP, signal.SIGTERM
+        return (("SIGTERM", 143, lambda: self.stopped(argv, term, **env)),
+                ("SIGHUP", 129, lambda: self.stopped(argv, hup, **env)),
+                ("SIGTERM, ignored by the caller", 143, lambda: self.stopped(argv, term, ignored=(term,), **env)),
+                # nohup: the SIGHUP does nothing, so the exit code is that of the SIGTERM after it
+                ("nohup", 143, lambda: self.stopped(argv, hup, term, ignored=(hup,), **env)),
+                ("a second signal", 129, lambda: self.stopped(argv, hup, **dict(env, **self.hook(self.SECOND)))))
+
     def test_a_stopped_copy_leaves_no_process_and_no_text_behind(self):
         self.addCleanup(lambda: [os.kill(int(pid), signal.SIGKILL) for pid in self.alive(self.lines("pids"))])
         temp = self.root / "temp"
         temp.mkdir()
-        self.configure(copy={"command": [self.script("copy.sh", 'sleep 300 &\necho $! >> "$FIXTURE/pids"\n'
-                                                     'echo $$ >> "$FIXTURE/pids"\nwait\n'), "{body_file}"]})
+        self.configure(copy={"command": [self.script("copy.sh", HANG), "{body_file}"]})
         self.ready("d1")
-        for n, sent in enumerate(((signal.SIGTERM,), (signal.SIGHUP,), (signal.SIGHUP, signal.SIGTERM)), 1):
-            with self.subTest(sent=sent):
-                p = subprocess.Popen(self.argv("copy", "d1"), env=dict(self.env, TMPDIR=str(temp)),
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                self.addCleanup(lambda p=p: p.poll() is None and p.kill())
-                due = time.monotonic() + 20
-                while len(self.lines("pids")) < 2 * n and time.monotonic() < due:
-                    time.sleep(.05)
-                # control: until the signal both run, and the text is in the folder
-                self.assertEqual(len(self.alive(self.lines("pids"))), 2)
-                self.assertEqual(len(list(temp.glob("fleet-copy-*/draft.md"))), 1)
-                for x in sent:
-                    p.send_signal(x)
-                self.assertIn(p.wait(timeout=10), [128 + x for x in sent])
-                due = time.monotonic() + 5
-                while self.alive(self.lines("pids")) and time.monotonic() < due:
-                    time.sleep(.05)
-                self.assertEqual((self.alive(self.lines("pids")), list(temp.iterdir())), ([], []))
+        self.while_it_runs = lambda: self.assertEqual(len(list(temp.glob("fleet-copy-*/draft.md"))), 1)
+        for name, rc, run in self.stop_cases(self.argv("copy", "d1"), TMPDIR=str(temp)):
+            with self.subTest(name):
+                self.assertEqual((run(), list(temp.iterdir())), ((rc, []), []))
+        self.assertEqual(len(self.lines("second")), 1)  # control: the second signal was sent
+
+    def test_a_stopped_tick_leaves_no_process_behind(self):
+        self.addCleanup(lambda: [os.kill(int(pid), signal.SIGKILL) for pid in self.alive(self.lines("pids"))])
+        self.unclear("d1")
+        self.configure(adapter={"list": [self.script("hang.sh", HANG)]})
+        for name, rc, run in self.stop_cases(self.argv("tick"), FLEET_OUTBOX_TIMEOUT="60"):
+            with self.subTest(name):
+                self.assertEqual(run(), (rc, []))
+        self.assertEqual(len(self.lines("second")), 1)
+
+    def test_a_stop_while_the_ledger_is_written_leaves_no_half_file(self):
+        self.ready("d1")
+        self.configure(copy={"command": ["true", "{body_file}"]})
+        before = self.ledger()
+        env = self.hook("real = json.dump\n"
+                        "def dump(d, f, **kw):\n"
+                        "    real(d, f, **kw)\n"
+                        "    if '/ledger.json.tmp.' in str(f.name):\n"
+                        "        open(os.environ['FIXTURE'] + '/second', 'a').write('x\\n')\n"
+                        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+                        "        time.sleep(.05)\n"
+                        "json.dump = dump\n")
+        p = subprocess.run(self.argv("copy", "d1"), env=dict(self.env, **env), capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, len(self.lines("second"))), (143, 1), p.stderr)
+        self.assertEqual((list(self.odir.glob("ledger.json.tmp.*")), self.ledger()), ([], before))
 
     def test_an_adapter_that_ends_by_itself_leaves_no_process_behind(self):
         self.addCleanup(lambda: [os.kill(int(pid), signal.SIGKILL) for pid in self.alive(self.lines("pids"))])

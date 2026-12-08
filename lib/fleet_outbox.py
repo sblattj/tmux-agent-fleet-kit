@@ -290,7 +290,7 @@ def save_ledger(d):
         with open(tmp, "w") as f:
             json.dump({**d, **d.damaged}, f, indent=1, sort_keys=True)
         os.replace(tmp, LEDGER)
-    except OSError:
+    except BaseException:  # a stop too
         Path(tmp).unlink(missing_ok=True)
         raise
 
@@ -1784,8 +1784,10 @@ SNAPSHOT_NAME = re.compile(r"send-[a-z0-9_]{8}")
 
 def open_lease(snapshot):
     """A lease that isn't a file is an OSError here, like any other lease nobody can open."""
-    fd = os.open(snapshot / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
+    fd = os.open(snapshot / ".lease", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)  # a named pipe would wait for a writer
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("the lease isn't a regular file")
         return os.fdopen(fd, "rb")
     except OSError:
         os.close(fd)
