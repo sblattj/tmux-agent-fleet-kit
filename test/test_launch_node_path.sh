@@ -177,14 +177,48 @@ for s in SIGINT SIGTERM SIGHUP; do
 done
 VIA=; LIMIT=2
 
-# ---- (2d) cron sets SHELL=/bin/sh: the account's own shell is asked too, within one time limit
-mv "$T/bash_profile.off" "$H/.bash_profile"
-SH=/bin/sh AC=/bin/bash; out=$(start A1)
-eq "SHELL=/bin/sh: the account's shell is asked" "$UN/node" "$(seen A1 node)"
-SH=$T/no-such-shell; out=$(start A2)
-eq "a SHELL that does not exist: the account's shell is asked" "$UN/node" "$(seen A2 node)"
-SH=$T/sh-hang LIMIT=6; out=$(start A3)
-eq "a SHELL that hangs: the account's shell still gets its turn" "$UN/node" "$(seen A3 node)"
+# ---- (2d) $SHELL is asked first, then the account's shell; a plain sh goes last (cron sets SHELL=/bin/sh). One limit
+mv "$T/bash_profile.off" "$H/.bash_profile"; cp "$H/.bash_profile" "$T/bash_profile.keep"
+ZN="$H/zsh node/bin"; mkdir -p "$ZN"; cp "$UN/node" "$ZN/node"
+for sys in with without; do
+  # each shell reads its own file. "with": a node on the system-wide PATH (Homebrew's on a Mac), behind the user's own
+  add=; [ "$sys" = without ] || add=:$T/sys
+  printf 'export PATH="$PATH%s"\n' "$add" > "$H/.profile"
+  printf 'export PATH="$HOME/user node/bin:$PATH%s"\n' "$add" > "$H/.bash_profile"
+  printf 'export PATH="$HOME/zsh node/bin:$PATH%s"\n' "$add" > "$H/.zprofile"
+  if [ "$sys" = with ]; then
+    sysnode=$(env -i HOME="$H" PATH="$BASE" /bin/sh -l -c 'command -v node' 2>/dev/null)
+    t "control: a login sh finds a node that is not the user's ($sysnode)" test -n "$sysnode" -a "$sysnode" != "$UN/node"
+  fi
+  SH=/bin/sh AC=/bin/bash; out=$(start "Ab$sys")
+  eq "SHELL=/bin/sh, a bash account, $sys a system node: the account's node" "$UN/node" "$(seen "Ab$sys" node)"
+  [ -x /bin/zsh ] || { echo "SKIP zsh account cases: no /bin/zsh"; continue; }
+  SH=/bin/sh AC=/bin/zsh; out=$(start "Az$sys")
+  eq "SHELL=/bin/sh, a zsh account, $sys a system node: the account's node" "$ZN/node" "$(seen "Az$sys" node)"
+  SH=/bin/bash AC=/bin/zsh; out=$(start "Sb$sys")
+  eq "SHELL=bash, a zsh account, $sys a system node: SHELL's node" "$UN/node" "$(seen "Sb$sys" node)"
+  SH=/bin/zsh AC=/bin/bash; out=$(start "Sz$sys")
+  eq "SHELL=zsh, a bash account, $sys a system node: SHELL's node" "$ZN/node" "$(seen "Sz$sys" node)"
+done
+rm -f "$H/.zprofile"; mv "$T/bash_profile.keep" "$H/.bash_profile"
+printf 'PATH="$PATH:%s"; export PATH\n' "$T/sys" > "$H/.profile"
+printf '#!/bin/sh\nsleep 3\nexec /bin/bash "$@"\n' > "$T/sh-slow"; chmod +x "$T/sh-slow"
+printf '#!/bin/sh\nexec /bin/sh "$@"\n' > "$T/dash"; chmod +x "$T/dash"  # not a symlink: sh acts on the name it is run by
+SH=$T/dash AC=/bin/bash; out=$(start A1)
+eq "SHELL is dash: the account's node" "$UN/node" "$(seen A1 node)"
+SH=/bin/sh AC=$T/sh-slow LIMIT=5; out=$(start A2); LIMIT=2
+eq "SHELL=/bin/sh: an account's shell that takes 3 of 5 s still wins" "$UN/node" "$(seen A2 node)"
+AC=$T/sh-none; out=$(start A3)
+eq "SHELL=/bin/sh: asked last, when the account's shell finds none" "$sysnode" "$(seen A3 node)"
+AC=/bin/bash SH=$T/no-such-shell; out=$(start A4)
+eq "a SHELL that does not exist: the account's shell is asked" "$UN/node" "$(seen A4 node)"
+got=$(env -i HOME="$H" FLEET_ACCOUNT_SHELL=/bin/bash PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
+eq "SHELL unset: the account's shell is asked" "$UN" "$got"
+SH=$T/sh-hang LIMIT=15; out=$(start A5); LIMIT=2
+eq "a SHELL that hangs: the account's shell still gets its turn" "$UN/node" "$(seen A5 node)"
+SH=$T/sh-none; out=$(start A6)
+eq "a SHELL that finds none: the account's shell is asked" "$UN/node" "$(seen A6 node)"
+SH=$T/sh-hang
 probe_s() { # seconds the lookup takes
   SHELL=$SH FLEET_ACCOUNT_SHELL=$AC FLEET_NODE_PROBE_TIMEOUT=$LIMIT HOME=$H python3 - "$KIT/lib/fleet_login_node.py" <<'S'
 import subprocess, sys, time
@@ -216,7 +250,7 @@ case $ash in
     eq "the account's shell comes from the account ($ash)" "$UN" "$got"; rm -f "$H/.zprofile" ;;
   *) echo "SKIP the account's own shell is $ash" ;;
 esac
-SH=/bin/bash AC= LIMIT=2
+rm -f "$H/.profile"; SH=/bin/bash AC= LIMIT=2
 
 # ---- (2e) the list skips what can't be used
 mkdir -p "$T/dirnode/node" "$T/co:lon/fnm/node-versions/v22.0.0/installation/bin"

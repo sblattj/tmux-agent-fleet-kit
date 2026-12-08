@@ -1,8 +1,9 @@
 """fleet_login_node.py: print the dir of the node the human's login shell finds; exit 1 when there is none (issue #473).
 
 Asks the shell itself as a separate child: `SHELL -l -c 'echo MARK; command -v node'`, with a clean env, no stdin and no
-terminal. $SHELL first, then the account's own shell when it is another one: cron sets SHELL=/bin/sh. One bound covers
-both (FLEET_NODE_PROBE_TIMEOUT seconds, default 5). Only one validated directory comes back. Nothing is sourced into
+terminal. $SHELL first, then the account's own shell when it is another one. A plain sh goes last: cron sets
+SHELL=/bin/sh without anyone choosing it, and a login sh finds a node on the system-wide PATH (Homebrew's) that the
+human's own files put behind another. One bound covers both (FLEET_NODE_PROBE_TIMEOUT seconds, default 5). Only one validated directory comes back. Nothing is sourced into
 the caller and no other variable is read. FLEET_ACCOUNT_SHELL stands in for the account's shell (tests).
 """
 import math
@@ -67,17 +68,20 @@ def ask(shell, me, until):
         return node_dir(out.read().decode("utf-8", "surrogateescape"), mark)
 
 
+def shells_to_ask(shell, account):
+    """$SHELL, then the account's shell; a plain sh after the other one, and no path that can't be run."""
+    usable = [s for s in (shell, account) if s and os.path.isfile(s) and os.access(s, os.X_OK)]
+    usable.sort(key=lambda s: os.path.basename(s) in ("sh", "dash"))  # a stable sort: else the order stays
+    return list(dict.fromkeys(usable)) or ["/bin/sh"]
+
+
 def probe(timeout):
     me = pwd.getpwuid(os.getuid())
-    shells = []
-    for s in (os.environ.get("SHELL"), os.environ.get("FLEET_ACCOUNT_SHELL") or me.pw_shell or "/bin/sh"):
-        if s and s not in shells:
-            shells.append(s)
+    shells = shells_to_ask(os.environ.get("SHELL"), os.environ.get("FLEET_ACCOUNT_SHELL") or me.pw_shell)
     end = time.monotonic() + timeout
-    for i, s in enumerate(shells):
-        now = time.monotonic()
-        # a first shell that hangs leaves half the time for the second
-        d = ask(s, me, now + (end - now) / (len(shells) - i))
+    for s in shells:
+        # a first shell that hangs leaves a fifth of the time for the second; one that is only slow should still win
+        d = ask(s, me, end if s == shells[-1] else end - timeout / 5)
         if d or STOP:
             return d
     return None
