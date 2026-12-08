@@ -24,7 +24,7 @@
 #   --check: report versions and any pending migration in the installed release; writes nothing.
 #   --dry-run: fetch or download the destination into scratch storage to preview its migration.
 #     Leaves the installed tree, Git refs, links and settings unchanged. A preview can fail while a real update works.
-# env: FLEET_UPDATE_TIMEOUT (20 s per Git network call or read-only migration hook)  FLEET_UPDATE_REPO (sblattj/tmux-agent-fleet-kit)
+# env: FLEET_UPDATE_TIMEOUT (20 s per Git network call, Git archive extraction, or read-only migration hook)  FLEET_UPDATE_REPO (sblattj/tmux-agent-fleet-kit)
 #      FLEET_UPDATE_API (https://api.github.com/repos/$FLEET_UPDATE_REPO)
 #      FLEET_UPDATE_TARBALLS (https://github.com/$FLEET_UPDATE_REPO/archive/refs/tags)  FLEET_PREFIX (~/.local)
 # ---
@@ -80,13 +80,23 @@ staging_error() {
 
 bounded() { perl -e 'alarm shift; exec @ARGV or exit 127' "$T" "$@"; }  # macOS has no timeout(1)
 
-# Enforce a deadline even if the hook ignores TERM or starts other processes.
-bounded_migration() {
+# Keep warnings separate from Git values without saving either stream to disk.
+git_value() {
+  local error status=0
+  { error=$("$@" 2>&1 >&3) || status=$?; } 3>&1
+  if [ "$status" != 0 ] && [ -n "$error" ]; then
+    printf '%s\n' "$error" >&2
+  fi
+  return "$status"
+}
+
+# Enforce a deadline even if the preview ignores TERM or starts other processes.
+bounded_preview() {
   perl -MPOSIX=setpgid,setsid -e '
     my $limit = shift;
     # Keep the deadline owner alive if the updater process group is killed.
     my $supervisor = fork();
-    defined $supervisor or die "cannot start migration supervisor: $!";
+    defined $supervisor or die "cannot start preview supervisor: $!";
     if ($supervisor) {
       for my $sig (qw(HUP INT TERM)) {
         $SIG{$sig} = sub { kill $sig, $supervisor };
@@ -95,11 +105,11 @@ bounded_migration() {
       my $result = $?;
       exit(($result & 127) ? 128 + ($result & 127) : $result >> 8);
     }
-    setsid() != -1 or die "cannot isolate migration supervisor: $!";
+    setsid() != -1 or die "cannot isolate preview supervisor: $!";
     my $pid = fork();
-    defined $pid or die "cannot start migration: $!";
+    defined $pid or die "cannot start preview: $!";
     if (!$pid) {
-      setpgid(0, 0) == 0 or die "cannot isolate migration: $!";
+      setpgid(0, 0) == 0 or die "cannot isolate preview: $!";
       exec @ARGV or exit 127;
     }
     setpgid($pid, $pid);
@@ -203,7 +213,7 @@ run_migration() {
       local operation=check
       [ "$1" = --check ] || operation=preview
       command -v python3 >/dev/null || refuse "migration $operation failed ($from -> $to): python3 is required"
-      bounded_migration python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" </dev/null || status=$?
+      bounded_preview python3 -B "$hook" --from "$from" --to "$to" --install-root "$ROOT" "$@" </dev/null || status=$?
       [ "$status" = 0 ] && return 0
       [ "$status" != 124 ] || refuse "migration $operation timed out after $T seconds ($from -> $to)"
       refuse "migration $operation failed ($from -> $to, exit $status)"
@@ -282,8 +292,8 @@ check_tag() {
   local tag=$1 expected=$2
   shift 2
   local actual
-  actual=$(git "$@" rev-parse --verify "refs/tags/$tag" 2>&1) \
-    || staging_error "can't resolve fetched tag $tag: ${actual:-Git did not report a reason}"
+  actual=$(git_value git "$@" rev-parse --verify "refs/tags/$tag") \
+    || staging_error "can't resolve fetched tag $tag"
   [ "$actual" = "$expected" ] || refuse "tag $tag moved during the update; rerun fleet update"
 }
 
@@ -369,14 +379,16 @@ stage_git_preview() {
 }
 
 check_preview_ancestor() {
-  local repo=$1 head=$2 sha=$3 tag=$4 label=$5 out commits status=0
+  local repo=$1 head=$2 sha=$3 tag=$4 label=$5 out commits shallow status=0
   out=$(git --git-dir="$repo" merge-base --is-ancestor "$head" "$sha^{commit}" 2>&1) || status=$?
   [ "$status" = 0 ] && return 0
-  if [ "$status" = 1 ] && [ "$(git --git-dir="$repo" rev-parse --is-shallow-repository)" = false ]; then
+  shallow=$(git_value git --git-dir="$repo" rev-parse --is-shallow-repository) \
+    || staging_error "can't inspect scratch history for $tag"
+  if [ "$status" = 1 ] && [ "$shallow" = false ]; then
     refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
   fi
-  if [ "$(git --git-dir="$repo" rev-parse --is-shallow-repository)" = false ]; then
-    commits=$(git --git-dir="$repo" rev-list "$sha^{commit}" 2>&1) || staging_error "can't read release ancestry: $commits"
+  if [ "$shallow" = false ]; then
+    commits=$(git_value git --git-dir="$repo" rev-list "$sha^{commit}") || staging_error "can't read release ancestry"
     if ! grep -Fxq "$head" <<< "$commits"; then
       refuse "$label has diverged from $tag (HEAD is not an ancestor of the tag); fast-forward only, so rebase or reset it yourself"
     fi
@@ -390,22 +402,23 @@ check_preview_ancestor() {
 }
 
 preview_git_migration() {
-  local cur=$1 latest=$2 sha=$3 hook_entry out
+  local cur=$1 latest=$2 sha=$3 hook_entry out status=0
   local hook=lib/fleet_update_migration.py
   shift 3
-  hook_entry=$(git "$@" ls-tree "$sha^{commit}" -- "$hook" 2>&1) \
-    || staging_error "can't inspect $latest for a migration hook: $hook_entry"
+  hook_entry=$(git_value git "$@" ls-tree "$sha^{commit}" -- "$hook") \
+    || staging_error "can't inspect $latest for a migration hook"
   [ -n "$hook_entry" ] || return 0
   [ -n "${STAGE:-}" ] || new_stage "${TMPDIR:-/tmp}"
   mkdir "$STAGE/tree" || staging_error "can't prepare a migration staging directory for $latest"
   # Some tar readers stop at the end marker before Git writes all its padding.
-  if ! out=$(
-    {
-      git "$@" archive "$sha^{commit}" 2>&3 | {
-        tar -xf - -C "$STAGE/tree" 2>&3 && cat >/dev/null
-      }
-    } 3>&1
-  ); then
+  out=$(bounded_preview bash -o pipefail -c '
+    tree=$1 sha=$2
+    shift 2
+    git "$@" archive "$sha^{commit}" | { tar -xf - -C "$tree" && cat >/dev/null; }
+  ' fleet-update-archive "$STAGE/tree" "$sha" "$@" 2>&1) || status=$?
+  if [ "$status" = 124 ]; then
+    staging_error "extracting $latest for the migration preview timed out after ${T}s"
+  elif [ "$status" != 0 ]; then
     staging_error "can't extract $latest for the migration preview: ${out:-Git and tar did not report a reason}"
   fi
   [ -f "$STAGE/tree/$hook" ] || staging_error "can't find the migration module in the staged $latest tree"
@@ -419,14 +432,14 @@ refresh_rules() {
 }
 
 update_git() {
-  local check=$1 dry=$2 cur latest sha out branch head origin local_tag fetch_note=
+  local check=$1 dry=$2 cur latest sha out branch head short_head origin local_tag fetch_note=
   cur=$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' 2>/dev/null || true)
   [ -n "$cur" ] || { [ -f "$ROOT/VERSION" ] && cur=v$(tr -d ' \n' < "$ROOT/VERSION"); }
   [ -n "$cur" ] || refuse "can't read the current version of $ROOT (no vX.Y.Z tag reachable from HEAD, no VERSION file)"
   origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null) \
     || refuse "$ROOT has no origin remote to update from"
-  if ! out=$(bounded git -C "$ROOT" ls-remote --tags --refs origin 'v*' 2>&1); then
-    update_offline "$check" "$dry" "$cur" "can't reach origin ($origin): offline? $(printf '%s' "$out" | tail -1)"
+  if ! out=$(git_value bounded git -C "$ROOT" ls-remote --tags --refs origin 'v*'); then
+    update_offline "$check" "$dry" "$cur" "can't reach origin ($origin): offline?"
     return 0
   fi
   latest=$(printf '%s\n' "$out" | awk '{sub("refs/tags/","",$2); print $2}' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
@@ -442,11 +455,11 @@ update_git() {
     run_migration "$ROOT" "$cur" "$cur" --check
     return 0
   fi
-  out=$(GIT_OPTIONAL_LOCKS=0 git -C "$ROOT" status --porcelain) || refuse "can't check whether $ROOT is clean"
+  out=$(GIT_OPTIONAL_LOCKS=0 git_value git -C "$ROOT" status --porcelain) || refuse "can't check whether $ROOT is clean"
   [ -z "$out" ] \
     || refuse "$ROOT has uncommitted or untracked changes (git status --porcelain); commit or move them, then rerun"
-  branch=$(git -C "$ROOT" symbolic-ref -q --short HEAD || true)
-  head=$(git -C "$ROOT" rev-parse HEAD)
+  branch=$(git -C "$ROOT" symbolic-ref -q --short HEAD 2>/dev/null || true)
+  head=$(git_value git -C "$ROOT" rev-parse HEAD) || refuse "can't read HEAD in $ROOT"
   if local_tag=$(git -C "$ROOT" rev-parse --verify "refs/tags/$latest" 2>/dev/null) && [ "$local_tag" != "$sha" ]; then
     refuse "local tag $latest differs from origin (would clobber existing tag)"
   fi
@@ -459,8 +472,8 @@ update_git() {
       # Inspect the release tree before the ancestry check so an ordinary
       # release can still show its base plan when scratch history is shallow.
       local hook_entry
-      hook_entry=$(with_scratch_git_env git --git-dir="$SCRATCH" ls-tree "$sha^{commit}" -- lib/fleet_update_migration.py 2>&1) \
-        || staging_error "can't inspect $latest for a migration hook: $hook_entry"
+      hook_entry=$(with_scratch_git_env git_value git --git-dir="$SCRATCH" ls-tree "$sha^{commit}" -- lib/fleet_update_migration.py) \
+        || staging_error "can't inspect $latest for a migration hook"
       if [ -z "$hook_entry" ]; then
         with_scratch_git_env check_preview_ancestor "$SCRATCH" "$head" "$sha" "$latest" "${branch:-HEAD}" ordinary || exit $?
       else
@@ -473,7 +486,8 @@ update_git() {
       echo "update plan (if real preflight succeeds):"
     fi
     echo "would fetch: tag $latest from origin ($sha)"
-    echo "would fast-forward: ${branch:-detached HEAD} $(git -C "$ROOT" rev-parse --short "$head") -> $latest"
+    short_head=$(git -C "$ROOT" rev-parse --short "$head" 2>/dev/null) || short_head=$head
+    echo "would fast-forward: ${branch:-detached HEAD} $short_head -> $latest"
     relink 1
     refresh_rules 1
     refresh_plugin 1
@@ -499,8 +513,25 @@ update_git() {
   echo "updated: $cur -> $latest ($ROOT)"
 }
 
+stage_copied_release() {
+  local stage_parent=$1 tarball=$2 latest=$3 out newv
+  new_stage "$stage_parent"
+  if ! out=$(curl -fsSL --max-time "$((T * 6))" -o "$STAGE/kit.tar.gz" "$tarball" 2>&1); then
+    staging_error "download of $tarball failed: offline? $out"
+  fi
+  mkdir "$STAGE/x" || staging_error "can't prepare a directory for the $latest tarball"
+  if ! out=$(tar -xzf "$STAGE/kit.tar.gz" -C "$STAGE/x" 2>&1); then
+    staging_error "the $latest tarball did not unpack: $out"
+  fi
+  dir=$(find "$STAGE/x" -mindepth 1 -maxdepth 1 -type d | head -1) \
+    || staging_error "can't read the staged $latest tree"
+  [ -n "$dir" ] && [ -f "$dir/bin/fleet" ] && [ -f "$dir/VERSION" ] || refuse "the $latest tarball has no bin/fleet or VERSION"
+  newv=v$(tr -d ' \n' < "$dir/VERSION") || staging_error "can't read VERSION from the staged $latest tree"
+  [ "$newv" = "$latest" ] || refuse "the $latest tarball's VERSION says $newv"
+}
+
 update_tree() {
-  local check=$1 dry=$2 cur latest json parent stage_parent dir newv prev api tarball
+  local check=$1 dry=$2 cur latest json parent dir prev api tarball
   [ -f "$ROOT/VERSION" ] || refuse "$ROOT is not a git checkout and has no VERSION file; reinstall: git clone https://github.com/$REPO, then run its install/<cli>.sh"
   cur=v$(tr -d ' \n' < "$ROOT/VERSION")
   semver_tag "$cur" || refuse "$ROOT/VERSION holds '$cur', not X.Y.Z"
@@ -525,27 +556,25 @@ update_tree() {
   prev=$ROOT.prev-$cur
   [ ! -e "$prev" ] || prev=$ROOT.prev-$cur.$$
   tarball=${FLEET_UPDATE_TARBALLS:-https://github.com/$REPO/archive/refs/tags}/$latest.tar.gz
-  stage_parent=$parent
-  [ "$dry" = 0 ] || stage_parent=${TMPDIR:-/tmp}
-  new_stage "$stage_parent"
-  curl -fsSL --max-time "$((T * 6))" -o "$STAGE/kit.tar.gz" "$tarball" 2>"$STAGE/err" \
-    || refuse "download of $tarball failed: offline? $(tail -1 "$STAGE/err")"
-  mkdir "$STAGE/x"
-  tar -xzf "$STAGE/kit.tar.gz" -C "$STAGE/x" 2>"$STAGE/err" || refuse "the $latest tarball did not unpack: $(tail -1 "$STAGE/err")"
-  dir=$(find "$STAGE/x" -mindepth 1 -maxdepth 1 -type d | head -1)
-  [ -n "$dir" ] && [ -f "$dir/bin/fleet" ] && [ -f "$dir/VERSION" ] || refuse "the $latest tarball has no bin/fleet or VERSION"
-  newv=v$(tr -d ' \n' < "$dir/VERSION")
-  [ "$newv" = "$latest" ] || refuse "the $latest tarball's VERSION says $newv"
   if [ "$dry" = 1 ]; then
+    local preview_status=0
+    (
+      stage_copied_release "${TMPDIR:-/tmp}" "$tarball" "$latest"
+      run_migration "$dir" "$cur" "$latest" --dry-run
+    ) || preview_status=$?
+    [ "$preview_status" != 1 ] || return 1
+    if [ "$preview_status" != 0 ]; then
+      echo "update plan (if real preflight succeeds):"
+    fi
     echo "would download: $tarball"
     echo "would swap: $ROOT -> $prev (kept), new $latest tree -> $ROOT"
-    run_migration "$dir" "$cur" "$latest" --dry-run
     relink 1
     refresh_rules 1
     refresh_plugin 1
     echo "dry run: $cur -> $latest, nothing changed"
-    return 0
+    return "$preview_status"
   fi
+  stage_copied_release "$parent" "$tarball" "$latest"
   run_migration "$dir" "$cur" "$latest" --dry-run
   mv "$ROOT" "$prev" || refuse "can't move $ROOT aside"
   if ! mv "$dir" "$ROOT"; then mv "$prev" "$ROOT"; refuse "can't move the new tree into $ROOT (rolled back)"; fi

@@ -117,6 +117,8 @@ case_env() {
     FLEET_UPDATE_API="file://$case_dir/api" FLEET_UPDATE_TARBALLS="file://$tmp/tarballs" \
     FLEET_UPDATE_TIMEOUT="${case_timeout:-20}" LC_ALL=C \
     ${case_allow_protocol:+GIT_ALLOW_PROTOCOL="$case_allow_protocol"} \
+    ${case_git_trace:+GIT_TRACE="$case_git_trace"} \
+    FLEET_TEST_REAL_TAR="$(command -v tar)" \
     FLEET_TEST_ORIGIN="$tmp/origin.git" FLEET_TEST_MOVED="${moved_tag:-}" \
     FLEET_TEST_REAL_GIT="$(command -v git)" "$@"
 }
@@ -135,6 +137,7 @@ setup_case() {
   case_path=
   case_timeout=
   case_allow_protocol=
+  case_git_trace=
   mkdir -p "$case_dir"/{api/releases,config,home,prefix/bin,state,tmp}
   if [ "$kind" = git ]; then
     # Keep origin's ref-race fixture from refreshing a hardlinked object's mtime in the checkout.
@@ -710,6 +713,9 @@ SSH
     isolated git -C "$kit" config ssh.variant simple
     case $setting in
       partial_clone) isolated git -C "$kit" remote set-url origin "file://$tmp/origin.git" ;;
+      warning_legacy_fsync) isolated git -C "$kit" config core.fsyncObjectFiles true ;;
+      warning_fsync) isolated git -C "$kit" config core.fsync fixture-unknown-component ;;
+      warning_trace) case_git_trace=1 ;;
       shallow_clone) printf '[clone]\n  rejectShallow = true\n' > "$case_dir/home/.gitconfig" ;;
       safe_bare) printf '[safe]\n  bareRepository = explicit\n' > "$case_dir/home/.gitconfig" ;;
       file_never) printf '[protocol "file"]\n  allow = never\n' > "$case_dir/home/.gitconfig" ;;
@@ -754,6 +760,12 @@ GIT
       assert "$setting ordinary preview gives the base plan" test "$rc" = 0
       assert "$setting ordinary preview shows the proposed move" has "$out" 'would fast-forward'
     fi
+    case "$setting:$release" in
+      warning_*:migration)
+        assert "$setting migration preview exits zero" test "$rc" = 0
+        assert "$setting preview runs the staged migration" has "$out" '(staged)'
+        ;;
+    esac
     preview_rc=$rc
     preview_out=$out
     : > "$case_dir/state/git-operations"
@@ -917,6 +929,87 @@ GIT
   assert 'real preflight still applies the migration module' has "$out" '(installed)'
 }
 
+archive_deadline() {
+  local mode action expected before
+  for mode in stall stream; do
+    bridge_case git "archive-deadline-$mode"
+    mkdir "$case_dir/path"
+    touch "$case_dir/config/$mode"
+    cat > "$case_dir/path/git" <<'GIT'
+#!/usr/bin/env bash
+if [ "${2:-}" = archive ] || [ "${3:-}" = archive ]; then
+  if [ -e "$FLEET_CONFIG_DIR/stream" ]; then
+    "$FLEET_TEST_REAL_GIT" "$@" || exit $?
+    exec cat /dev/zero
+  fi
+  exec sleep 30
+fi
+exec "$FLEET_TEST_REAL_GIT" "$@"
+GIT
+    chmod +x "$case_dir/path/git"
+    case_path="$case_dir/path:$PATH"
+    case_timeout=3
+    for action in dry real; do
+      expected=2
+      set -- --dry-run
+      if [ "$action" = real ]; then expected=1; set --; fi
+      before=$(snapshot kit-state)
+      rc=0
+      out=$(case_env python3 -B - "$case_dir/prefix/bin/fleet" "$@" 2>&1 <<'PY_ARCHIVE'
+import os
+import signal
+import subprocess
+import sys
+
+p = subprocess.Popen([sys.argv[1], "update", *sys.argv[2:]], start_new_session=True)
+try:
+    sys.exit(p.wait(timeout=8))
+except subprocess.TimeoutExpired:
+    os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
+    print("fixture deadline expired")
+    sys.exit(99)
+PY_ARCHIVE
+      ) || rc=$?
+      assert "$mode $action archive exits before the fixture deadline" test "$rc" = "$expected"
+      assert "$mode $action archive reports its timeout" has "$out" 'migration preview timed out after 3s'
+      assert "$mode $action archive leaves the kit and state unchanged" test "$(snapshot kit-state)" = "$before"
+    done
+  done
+}
+
+copied_scratch_unavailable() {
+  local mode before
+  for mode in missing full; do
+    bridge_case tree "copied-scratch-$mode"
+    if [ "$mode" = missing ]; then
+      rmdir "$case_dir/tmp"
+    else
+      mkdir "$case_dir/path"
+      cat > "$case_dir/path/tar" <<'TAR'
+#!/usr/bin/env bash
+case "$*" in
+  *"$TMPDIR/"*) echo 'tar: No space left on device' >&2; exit 1 ;;
+esac
+exec "$FLEET_TEST_REAL_TAR" "$@"
+TAR
+      chmod +x "$case_dir/path/tar"
+      case_path="$case_dir/path:$PATH"
+    fi
+    before=$(snapshot)
+    update --dry-run
+    assert "$mode copied scratch fails only the preview" test "$rc" = 2
+    assert "$mode copied scratch explains the uncertainty" has "$out" 'the real update may still work'
+    assert "$mode copied scratch does not claim refusal" lacks "$out" 'real update would refuse'
+    assert "$mode copied scratch still prints the download" has "$out" 'would download:'
+    assert "$mode copied scratch still prints the swap" has "$out" 'would swap:'
+    assert "$mode copied scratch leaves the install unchanged" test "$(snapshot)" = "$before"
+    mkdir -p "$case_dir/tmp"
+    update
+    assert "$mode copied scratch real update works" test "$rc" = 0 -a -f "$case_dir/state/migrated"
+  done
+}
+
 empty_config_values() {
   local kind
   for kind in modern legacy; do
@@ -1034,6 +1127,7 @@ if [ "$#" = 0 ]; then
     retry_housekeeping offline_retry check_release signal_retry no_origin preview_config_after_kill preview_git_paths \
     real_partial_clone real_shallow_clone real_safe_bare real_file_never real_ssh_only real_env_protocol \
     real_include_gitdir real_filemode_false real_unusual_order preview_refusal_messages scratch_failure_plan archive_padding \
+    real_warning_legacy_fsync real_warning_fsync real_warning_trace archive_deadline copied_scratch_unavailable \
     empty_config_values preview_disables_lazy_fetch preview_skips_global_hooks preview_deadline_after_group_kill
 fi
 for scenario in "$@"; do
