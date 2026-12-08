@@ -27,6 +27,8 @@ BOTH = "both@example.com"
 class RoutingBase(live.TestLiveIntake):
     """Alpha reads the sources; bravo owns THEIRS. The inherited tests are dropped below."""
 
+    damages = False  # a test that damages stored state sets this
+
     def setUp(self):
         super().setUp()
         for name in ("FLEET_NAME", "FLEET_ROLE"):  # the suite may run inside a lane
@@ -48,6 +50,13 @@ class RoutingBase(live.TestLiveIntake):
             self.routing(fleet)
         self.accounts(self.a, OURS, BOTH)
         self.accounts(self.b, THEIRS, BOTH)
+
+    def tearDown(self):
+        # What the code itself wrote must never look damaged to it.
+        for fleet in (self.a, self.b):
+            found = [p.name for p in Path(fleet.state, "account-routing", "damaged").glob("*")]
+            self.assertTrue(self.damages or not found, found)
+        super().tearDown()
 
     def routing(self, fleet, text='{"enabled": true}'):
         path = Path(fleet.state, "account-routing.json")
@@ -396,6 +405,12 @@ class TestCalls(RoutingBase):
         for _ in range(2):
             self.watch()
         self.assertIn("many-0", " ".join(self.texts(self.a, "LISTEN")))
+        told = len(self.texts(self.a, "LISTEN"))
+        bad.chmod(0)  # one that LISTEN already heard of is not announced again
+        self.watch()
+        bad.chmod(0o600)
+        self.watch()
+        self.assertEqual((told, len(self.texts(self.a, "LISTEN"))), (3, 3))
         self.assertEqual(self.stored(), [None] * 3)
 
     def test_half_a_character_in_a_call_sent_on_stops_nothing(self):
@@ -408,6 +423,7 @@ class TestCalls(RoutingBase):
         self.assertEqual((len(self.starts(self.b)), self.texts(self.a, "LISTEN")), (2, []))
 
     def test_one_bad_question_is_set_aside_and_the_next_is_asked(self):
+        self.damages = True
         self.claim()
         self.write_call(NOBODY, live.turn(0, 1, "First"), name="first")
         self.watch()
@@ -775,6 +791,7 @@ class TestItems(RoutingBase):
         self.assertEqual(list(Path(self.a.state, "account-routing", "kept").glob("*")), [])
 
     def test_damaged_item_is_set_aside_and_the_others_go_on(self):
+        self.damages = True
         self.claim()
         self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
         self.poll(self.a)
@@ -803,6 +820,36 @@ class TestItems(RoutingBase):
         shown = sorted(r["id"].split("~")[0] for r in self.poll(self.b))
         self.assertEqual(shown, ["m-1", "m-x\\ud800"])
         self.assertEqual((self.poll(self.a), self.poll(self.b), self.outgoing()), ([], [], []))
+
+    def test_an_item_that_fails_in_the_middle_is_held_and_shown_once(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(0, NOBODY))
+        self.poll(self.a)
+        questions = Path(self.a.state, "account-routing", "questions.json")
+        self.unreadable(questions)
+        self.export(self.a, "mail", self.mail(1, OURS), self.mail(2, NOBODY), self.mail(3, OURS), self.mail(4, THEIRS))
+        for shown in (["m-1", "m-3"], []):
+            rows = [json.loads(line) for line in self.inbox(self.a, "poll", "--json").stdout.splitlines()]
+            self.assertEqual([r["id"] for r in rows if "error" not in r], shown)
+            self.assertEqual(len([r for r in rows if "error" in r]), 1)
+        self.assertEqual(len(self.outgoing()), 1)
+        questions.chmod(0o600)
+        self.assertEqual([r["id"] for r in self.poll(self.a)], ["m-2"])
+        self.assertEqual((self.poll(self.a), len(self.questions())), ([], 1))
+
+    def test_keep_here_takes_back_what_it_can_read(self):
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
+        self.poll(self.a)
+        bad = next(Path(self.a.state, "account-routing", "out").glob("*.json"))
+        self.unreadable(bad)
+        out = self.inbox(self.a, "routing", "keep-here", "bravo").stdout
+        self.assertIn("items=1", out)
+        self.assertIn("1 stored item(s) or call(s) can't be read", out)
+        self.inbox(self.a, "routing", "keep-here", "bravo", want=1)
+        bad.chmod(0o600)
+        self.assertIn("items=1", self.inbox(self.a, "routing", "keep-here", "bravo").stdout)
+        self.assertEqual((len(self.poll(self.a)), self.poll(self.a)), (2, []))
 
     def test_one_unreadable_outgoing_item_waits_and_the_others_go(self):
         self.claim()
@@ -836,6 +883,7 @@ class TestItems(RoutingBase):
         self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
 
     def test_stored_values_out_of_range_are_set_aside_and_status_prints(self):
+        self.damages = True
         self.claim()
         self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, THEIRS))
         self.poll(self.a)
@@ -851,6 +899,7 @@ class TestItems(RoutingBase):
         self.assertEqual(len(self.poll(self.b)), 1)
 
     def test_a_stored_item_without_a_field_is_set_aside(self):
+        self.damages = True
         self.claim()
         for side, fleet, folder in (("out", self.a, "out"), ("in", self.b, "in/alpha")):
             with self.subTest(side=side):

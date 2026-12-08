@@ -485,10 +485,10 @@ def _read(path, check=_valid_item):
     return None
 
 
-def _unreadable():
-    """How many stored items can't be read right now."""
+def _unreadable(paths):
+    """How many of these stored items can't be read right now."""
     count = 0
-    for path in _paths("out") + sorted(root().glob("in/*/*.json")) + _paths("kept"):
+    for path in paths:
         try:
             path.open("rb").close()
         except FileNotFoundError:
@@ -809,7 +809,7 @@ def _tick_waiting():
                 owner["told"] = None
                 _save("owners.json", owners)
 
-        held = _unreadable()  # one of these may still wait for a fleet, so nothing is called complete meanwhile
+        held = _unreadable(_paths("out"))  # one of these may still wait for a fleet, so nothing is called complete meanwhile
         _each("waiting line(s)", sorted({*owners, *now_waiting}), tell)
 
 
@@ -838,7 +838,7 @@ def keep_here(fleet):
         counts["maybe"] += bool(doc.get("maybe"))
 
     with locked():
-        held += _each("item(s)", [row for row in _out() if row[1]["to"] == fleet], keep) + _unreadable()
+        held += _each("item(s)", [row for row in _out() if row[1]["to"] == fleet], keep) + _unreadable(_paths("out"))
         with contextlib.suppress(OSError):  # only tidies up: what was taken back is already safe
             owners = _load("owners.json")
             if owners.pop(fleet, None) is not None:
@@ -880,7 +880,7 @@ def status():
         doc["waiting"] = part("what waits for other fleets", lambda: see_waiting(owners))
         doc["received"] = len(list(root().glob("in/*/*.json")))
         doc["kept"] = len(_paths("kept"))
-        doc["unreadable"] = _unreadable()
+        doc["unreadable"] = _unreadable(_paths("out") + sorted(root().glob("in/*/*.json")) + _paths("kept"))
         for row in part("questions.json", lambda: load("questions.json")).values():
             part("account %s" % row["ref"], lambda: see_account(row))
     for row in doc["waiting"].values():
