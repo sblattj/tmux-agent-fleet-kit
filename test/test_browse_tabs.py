@@ -1,3 +1,4 @@
+# own-tmux: tmux here is a stub script on PATH, no real server
 """Fleet browser reservations through the CLI and tick, with a private CDP fixture."""
 
 import contextlib
