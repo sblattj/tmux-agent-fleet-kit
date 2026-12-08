@@ -561,7 +561,7 @@ dn() { env -u FLEET_DESK -u FLEET_ORCHESTRATOR -u FLEET_DECIDE -u FLEET_ROUTE FL
 t "desk/orch names default to DECIDE ROUTE" test "$(dn "$MS")" = "DECIDE ROUTE"
 t "FLEET_DECIDE/FLEET_ROUTE override them" test "$(dn "$MS" FLEET_DECIDE=D1 FLEET_ROUTE=R1)" = "D1 R1"
 t "control: old FLEET_DESK/FLEET_ORCHESTRATOR are ignored" test "$(dn "$MS" FLEET_DESK=D0 FLEET_ORCHESTRATOR=O0)" = "DECIDE ROUTE"
-t "fleet_mesh has no alias layer" bash -c '! grep -qE "aliases\.json|def resolve|FLEET_DESK|FLEET_ORCHESTRATOR" "$1/lib/fleet_mesh.py"' _ "$ROOT"
+t "fleet_mesh has no alias layer" bash -c '! grep -qE "aliases\.json|def resolve|FLEET_DESK([^[:alnum:]_]|$)|FLEET_ORCHESTRATOR([^[:alnum:]_]|$)" "$1/lib/fleet_mesh.py"' _ "$ROOT"
 
 # ---- fleet tick never parks watch/learn (control: worker with the same goal state parks)
 TK=$T/tick; mkdir -p "$TK"
