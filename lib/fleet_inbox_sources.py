@@ -192,6 +192,9 @@ def _change(cfg, rows, by, how, call_id=None, answer=None):
         if NEW in log["added"]:  # it is for conversations that start later, so what is listed now stays out
             acc, no = doc["conversations"][name], doc["declined"][name]
             no += [c["id"] for c in suggested(name) if c["id"] != NEW and c["id"] not in acc and c["id"] not in no]
+    dropped = {r["source"] for r in rows if r["op"] == "-"}
+    if dropped:
+        I.purge_backlog(cfg, doc, dropped, lets_through)
     doc.update(at=at, by=by)
     A._write_private(paths()["accepted"], doc)
     for name, log in done.items():

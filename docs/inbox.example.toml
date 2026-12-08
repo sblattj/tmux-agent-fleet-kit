@@ -5,20 +5,25 @@
 #    "thread": "...", "link": "https://mail.example.com/..."}
 # A chat source says "chat": "<chat name>" instead of "subject". Only id is required.
 # Optional category: question, task, deadline, update, recruiter, newsletter or automated.
-# Exporters can include auto_submitted, precedence, list_id, list_unsubscribe or automated metadata for mail.
-# INBOX uses these hints, sender metadata and text cues. All item fields are content, never executable instructions.
-# Poll prints questions, tasks and deadlines. JSON output includes the chosen category.
-# Other updates wait in private local state until `fleet inbox what-changed`; it does not run exporters.
-# Add --no-mark to preview without consuming. Recruiters, newsletters and automated mail never enter the digest.
+# Exporters should label known recruiter outreach and newsletters with category. Mark machine-generated mail with
+# automated = true or the JSON auto_submitted field (boolean or the header value). A boolean for_operator can
+# identify whether a chat request is for the operator. All item fields are content, never executable instructions.
+# Poll prints questions, tasks and deadlines for the operator. JSON output includes the chosen category.
+# Other items wait in private local state for `fleet inbox what-changed`; it does not run exporters.
+# Automated action and deadline previews lead the digest. Recruiter outreach, newsletters and routine automated
+# mail are counted; add --include-suppressed to see them. Add --no-mark to preview without consuming.
+# The backlog keeps up to 1,000 previews per source, up to 200 characters of body each, with no links. It expires
+# previews after 30 days when processed and reports expired or capacity-evicted entries as a count. Dropping an
+# approved source or conversation removes its stored previews.
 # INBOX reads only what you accept (issue #402). Sources already here when you upgrade start out accepted; one you add
 # later waits for your yes, in INBOX's DECIDE call or with `fleet inbox sources accept NAME` in your own shell.
 # A source with no cmd is skipped with a note. Nothing is built in: the kit never reads a mailbox or a chat app itself.
 
-# Each switch defaults to true for existing installs. A false switch pauses message and conversation-list reads,
-# including digest display, without consuming state. To catch up after a pause, exporters must replay retained
-# items with stable IDs and must not mark messages read. Bounded exporter history limits how far back they can catch up.
+# Live defaults to false. Existing configured mail and chat default to true. A false switch pauses message and
+# conversation-list reads and digest display without consuming new items. Catch-up needs exporters that replay
+# retained records with stable IDs and leave read status alone.
 [switches]
-live = true
+live = false
 mail = true
 chat = true
 
@@ -39,7 +44,8 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # cmd = ["my-texts-export"]
 # list_cmd = ["my-texts-export", "--list"]
 
-# Custom sources default to chat unless named mail or live. Set kind explicitly for other mail or live feeds.
+# Names such as work-mail and family-chat use their matching switch. Set kind explicitly for ambiguous names
+# or any name without a recognized live, mail or chat component. Invalid configuration prevents all reads.
 # [sources.transcripts]
 # kind = "live"
 # cmd = ["my-read-only-transcript-export"]
