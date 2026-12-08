@@ -3,11 +3,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from own_tmux import kill_own_tmux
+
 FLEET = HERE.parent / "bin/fleet"
 CLIS = ("claude", "codex", "kiro", "opencode", "agy")
 ENTRY = {"cdp-toolkit": {"command": "fixture-cdp"}}
@@ -184,10 +189,15 @@ class LaunchBrowserTests(unittest.TestCase):
             binary = self.root / f"{cli}-stub"
             binary.chmod(0o755)
             self.env[f"FLEET_{cli.upper()}_BIN"] = str(binary)
+        # An interactive default shell can write its history after tmux kill-server returns.
         subprocess.run([*self.tmux, "-f", "/dev/null", "new-session", "-d",
-                        "-s", self.env["FLEET_TMUX_SESSION"]], env=self.env, check=True, timeout=10)
-        self.addCleanup(subprocess.run, [*self.tmux, "kill-server"], env=self.env,
-                        check=False, timeout=10, capture_output=True)
+                        "-s", self.env["FLEET_TMUX_SESSION"], "/bin/sleep", "120"],
+                       env=self.env, check=True, timeout=10)
+        def stop_tmux():
+            with patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
+                kill_own_tmux(self.env["FLEET_TMUX_SOCKET"])
+
+        self.addCleanup(stop_tmux)
 
         cases = (
             ("codex", "codex/fleet-worker.config.toml", '[mcp_servers.cdp-toolkit]\ncommand="fixture-cdp"\n', "-p"),
@@ -203,11 +213,15 @@ class LaunchBrowserTests(unittest.TestCase):
                 live = self.launch(*flags, dry=False, name=f"present-{cli}")
                 self.assertEqual(live.returncode, 0, live.stdout + live.stderr)
                 self.assertIn(f"OK present-{cli} cli={cli}", live.stdout)
-                argv_path = self.state / f"present-{cli}.argv"
-                deadline = time.monotonic() + 5
-                while not argv_path.is_file() and time.monotonic() < deadline:
+                # The wrapper writes its exit record after the stub has closed argv.
+                # Observe that record before reading argv or removing the scratch state.
+                log = self.state / "log/fleet.log"
+                exit_record = f"present-{cli} exited rc=0"
+                deadline = time.monotonic() + 10
+                while exit_record not in log.read_text() and time.monotonic() < deadline:
                     time.sleep(0.05)
-                args = argv_path.read_text().splitlines()
+                self.assertIn(exit_record, log.read_text())
+                args = (self.state / f"present-{cli}.argv").read_text().splitlines()
                 self.assertEqual(args[args.index(profile_flag) + 1], "fleet-worker")
                 roster = json.loads((self.state / "roster.json").read_text())
                 self.assertEqual(roster[f"present-{cli}"]["needs"], "browser")
