@@ -188,6 +188,12 @@ def recover(stream, path, *, repair, report, required=False):
     try:
         journal = _load(pending)
     except ValueError as exc:
+        if getattr(exc.__cause__, "errno", None) == errno.EIO and _torn(current):
+            # A disk read error can pass, and a good copy is the only whole version of a torn store.
+            if required:
+                raise OSError(errno.EIO, "decisions.jsonl was not changed: it has an unfinished write and its recovery "
+                              "copy can't be read now (%s)" % exc, pending) from exc
+            return current
         if repair:
             _set_aside(path, current, exc, report, required)
         return current

@@ -400,6 +400,43 @@ mesh.decisions()
         self.assertEqual(self.aside(), [])
         self.assertEqual(self.read()[0]["answer"], "x" * (1024 * 1024))
 
+    def test_a_disk_read_error_leaves_the_copy_of_a_torn_store_in_place(self):
+        fail = """
+import errno, os
+real = os.open
+def bad_disk(path, *args, **kwargs):
+    if str(path).endswith(".pending") and not args[0] & os.O_CREAT:
+        raise OSError(errno.EIO, "test disk read error")
+    return real(path, *args, **kwargs)
+os.open = bad_disk
+"""
+        run = self.write("commit-kill")
+        self.assertEqual(run.returncode, -signal.SIGKILL, run.stderr)
+        pending = self.store.with_suffix(".jsonl.pending")
+        torn, good = self.store.read_bytes(), pending.read_bytes()
+        run = self.python(fail + "mesh.decisions()")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        run = self.answer(fail)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn(str(pending), run.stderr)
+        self.assertEqual((self.store.read_bytes(), pending.read_bytes()), (torn, good))
+        self.assertEqual((self.aside(), self.aside("torn")), ([], []))
+
+        pending.write_bytes(good[:-9])  # control: damaged rows are no read error
+        self.read()
+        self.assertEqual([path.read_bytes() for path in self.aside()], [good[:-9]])
+
+        self.store.write_bytes(torn)
+        pending.write_bytes(good)
+        rows = self.read()
+        self.assertEqual([row["id"] for row in rows], ["Q1", "Q2"])
+        self.assertEqual(rows[0]["answer"], "x" * (1024 * 1024))
+
+        pending.write_bytes(self.journal())  # a whole store loses nothing without its copy
+        run = self.answer(fail)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(len(self.aside()), 2)
+
     def test_success_replaces_every_row(self):
         run = self.write("success")
         self.assertEqual(run.returncode, 0, run.stderr)
