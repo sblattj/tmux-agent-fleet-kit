@@ -1738,6 +1738,8 @@ def cmd_approve(a):
         if ("maskedCount" not in shown or shown["version"] != a.version
                 or not fresh((earlier[-1] if earlier else shown).get("at"))):
             raise Changed("approve: show the current preview in DECIDE first")
+        if type(shown.get("number")) is not int:
+            raise Fail("approve: the card number of %s is damaged, so nothing was approved" % a.id)
         desk.require_way(cfg, binding["app"], m, shown, "approve")
         if shown["fingerprint"] != fingerprint:
             raise Changed("approve: draft changed; show a fresh preview in DECIDE")

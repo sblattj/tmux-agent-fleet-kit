@@ -802,7 +802,8 @@ def cmd_copy(a):
     shown = m.get("sendPreview") or {}
     print("OK %s is on the clipboard for %s %s. Paste it, send it, then type %s"
           % (a.id, binding["app"] or "the chat app", binding["destination"],
-             "sent %d in DECIDE" % shown["number"] if shown.get("card") and shown.get("what") == ob.desk.what(m)
+             "sent %d in DECIDE" % shown["number"]
+             if shown.get("card") and shown.get("what") == ob.desk.what(m) and type(shown.get("number")) is int
              else "sent NUMBER in DECIDE, with the number of the card it shows for this draft"))
     for name, _ in files:
         print("attach by hand: %s" % name)

@@ -563,6 +563,49 @@ class Living(LivingBase):
         self.typed("sent")
         self.assertEqual([self.row(mid)["state"] for mid in numbers], ["sent", "sent"])
 
+    def test_a_number_two_drafts_have_closes_neither(self):
+        numbers = {}
+        for mid in ("d1", "d2", "d3"):
+            self.ready(mid, thread=mid, chat=mid)
+            if mid != "d3":
+                self.fleet("copy", mid)
+            numbers[mid] = self.card(mid)[1]
+        shown = self.row("d1")["sendPreview"]
+        for other in ("d2", "d3"):  # d3 was shown but never copied
+            with self.subTest(other=other):
+                self.edit("d1", sendPreview={**shown, "number": numbers[other]})
+                for words in ("sent", "not sent"):
+                    out = self.typed("%s %d" % (words, numbers[other]), rc=1)
+                    self.assertIn("d1 and %s have the same card number %d, so nothing was recorded."
+                                  % (other, numbers[other]), out)
+                self.assertEqual([self.row(mid)["state"] for mid in numbers], ["verified"] * 3)
+        self.edit("d1", sendPreview=shown)  # control: each has its own number again
+        self.typed("sent %d" % numbers["d2"])
+        self.assertEqual([self.row(mid)["state"] for mid in numbers], ["verified", "sent", "verified"])
+
+    def test_a_damaged_card_number_is_refused_by_approve_and_left_out_by_copy(self):
+        self.ready("d1")
+        _, number = self.card("d1")
+        shown = self.row("d1")["sendPreview"]
+        approve = ("approve", "d1", "--version", shown["version"], "--words", "send %d" % number)
+        for bad in ("x", None, [1], True, float(number)):
+            with self.subTest(bad=bad):
+                self.edit("d1", sendPreview={**shown, "number": bad})
+                # Any other value than None makes the whole row damaged, which is said first.
+                self.assertTrue(self.fleet(*approve, desk="decide", rc=1).startswith(
+                    "FAIL approve: the card number of d1 is damaged, so nothing was approved" if bad is None
+                    else "FAIL the ledger row of d1 is damaged"))
+                self.send("d1", rc=1)
+        self.assertEqual(self.sent(), [])
+        self.edit("d1", sendPreview=shown)  # control: the same card with its number back
+        self.fleet(*approve, desk="decide")
+        self.send("d1")
+        self.assertEqual([x["id"] for x in self.sent()], ["d1"])
+        self.ready("d2", thread="t-2", chat="Sam")
+        self.card("d2")
+        self.edit("d2", sendPreview={**self.row("d2")["sendPreview"], "number": None})
+        self.assertIn("type sent NUMBER in DECIDE", self.fleet("copy", "d2"))
+
     def test_the_built_in_copy_makes_rich_text(self):
         fake = self.root / "bin"
         fake.mkdir()
