@@ -1235,7 +1235,7 @@ def lane_activity():
         data = json.loads(p.stdout or "[]")
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return {}
-    return {f.get("name"): f for f in data if isinstance(f, dict)}
+    return {f.get("name"): f for f in data if isinstance(f, dict)} if isinstance(data, list) else {}
 
 
 def idle_for(r, act, t):
@@ -1252,9 +1252,10 @@ def stalled(apply=False):
     act = lane_activity()
     t = now_epoch()
     out = []
-    for r in rows():
-        if r.get("status") not in ("queued", "running"):
-            continue
+    rs = [r for r in rows() if r.get("status") in ("queued", "running")]
+    if rs and not act:  # the last tool call alone can't tell a working probe from a stuck one
+        raise RuntimeError("fleet tick gave no lanes, so no probe is judged: run it again")
+    for r in rs:
         f = act.get(r.get("lane")) or {}
         idle = idle_for(r, act, t)
         if idle is None or idle <= C.STALL_SEC:

@@ -75,5 +75,36 @@ ok "$(jq -r '."probe-1".status' "$FLEET_STATE/roster.json")" parked "cleanup --a
 ok "$(jq -r .status "$FLEET_STATE/decide/probes.jsonl")" stalled "its row is stalled"
 FLEET_NOW=$((act + 1300)) FLEET_PROBE_NOW=$((act + 1300)) "$ROOT/bin/fleet" probe stalled --apply > /dev/null 2>&1
 ok "$(stops)" 1 "DECIDE got one stopped line"
+# #493: cleanup lists a stalled probe, and then the second tick, which `fleet probe stalled --apply` runs, fails
+for n in probe-3 probe-4; do
+  tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n "$n" "$(lane_cmd "$FLEET_STATE" "$n")"
+done
+pane3=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "$FLEET_TMUX_SESSION:probe-3" '#{pane_id}')
+pane4=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "$FLEET_TMUX_SESSION:probe-4" '#{pane_id}')
+act=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "$pane4" '#{window_activity}')
+sid3=4c952b2a-4452-4bcf-ac2f-f42157967724
+: > "$FLEET_CLAUDE_HOME/projects/p/$sid3.jsonl"
+python3 -c 'import os, sys; os.utime(sys.argv[1], (int(sys.argv[2]),) * 2)' "$FLEET_CLAUDE_HOME/projects/p/$sid3.jsonl" $((act + 655))
+echo '{"sessionId": "'$sid3'", "status": "busy", "statusUpdatedAt": '$((act + 655))'000}' > "$FLEET_CLAUDE_HOME/sessions/3.json"
+jq --arg p3 "$pane3" --arg p4 "$pane4" --arg s "$sid3" \
+  '."probe-3" = {cli: "claude", role: "probe", status: "live", pane: $p3, session_id: $s} | ."probe-4" = {cli: "opencode", role: "probe", status: "live", pane: $p4}' \
+  "$FLEET_STATE/roster.json" > "$FLEET_STATE/roster.tmp" && mv "$FLEET_STATE/roster.tmp" "$FLEET_STATE/roster.json"
+for n in probe-3 probe-4; do
+  echo '{"id": "'$n'", "lane": "'$n'", "target": "acme/'$n'", "cli": "claude", "status": "running", "startedAt": "2026-01-01T00:00:00Z", "lastSeenAt": null}'
+done > "$FLEET_STATE/decide/probes.jsonl"
+cat > "$FLEET_STATE/no-tick" <<EOF_SH
+#!/bin/sh
+case "\$*" in "tick --json --no-hooks") echo no >> "$FLEET_STATE/no-tick.log"; exit 1 ;; esac
+exec "$ROOT/bin/fleet" "\$@"
+EOF_SH
+chmod +x "$FLEET_STATE/no-tick"
+row() { jq -r "select(.id == \"$1\") | .status" "$FLEET_STATE/decide/probes.jsonl"; }
+out=$(FLEET_BIN=$FLEET_STATE/no-tick FLEET_NOW=$((act + 660)) FLEET_PROBE_NOW=$((act + 660)) "$ROOT/bin/fleet" cleanup --apply 2>&1)
+ok "$(printf '%s\n' "$out" | grep '^  STALLED-PROBE' | tr -s ' ' | cut -d' ' -f3)" probe-4 "cleanup listed only the silent probe"
+ok "$(wc -l < "$FLEET_STATE/no-tick.log" | tr -d ' ')" 1 "the second tick ran and failed"
+ok "$(row probe-3)" running "the working probe goes on when the second tick fails"
+ok "$(printf '%s\n' "$out" | grep -c 'WARN fleet probe stalled --apply failed')" 1 "cleanup says the second tick failed"
+FLEET_NOW=$((act + 660)) FLEET_PROBE_NOW=$((act + 660)) "$ROOT/bin/fleet" probe stalled --apply > /dev/null 2>&1
+ok "$(row probe-3) $(row probe-4)" "running stalled" "control: with an answer only the silent one is stopped"
 echo "probe stall park: $pass passed, $fail failed"
 [ "$fail" = 0 ]

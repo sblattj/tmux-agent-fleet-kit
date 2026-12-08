@@ -559,6 +559,19 @@ class TestStall(Base):
         self.at(15 * 60 + 1)  # control: 10 min after that output it is stalled
         self.assertEqual(len(P.stalled()), 1)
 
+    def test_no_answer_from_fleet_tick_judges_nothing(self):
+        pid, _ = P.start("acme/widget")
+        self.at(3600)
+        self.as_role("route")
+        for said in ("", "[]", "{}", "null"):
+            mesh._atomic_write(os.path.join(self.state, "tick.json"), said)
+            with self.assertRaisesRegex(RuntimeError, "no probe is judged"):
+                P.stalled(apply=True)
+            self.assertEqual(P.row(pid)["status"], "queued")
+        self.tick(pid, T0)
+        P.stalled(apply=True)  # control: with an answer it is stopped
+        self.assertEqual(P.row(pid)["status"], "stalled")
+
     def test_done_probe_never_stalls(self):
         pid, _ = self.probe(found=False)
         self.tick(pid, T0)
