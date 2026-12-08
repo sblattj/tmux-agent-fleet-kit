@@ -109,7 +109,15 @@ def clock(iso):
     return t.strftime("%H:%M") if t.date() == today else t.strftime("%m-%d %H:%M")
 
 
+def retired_text(d):
+    sys.path.insert(0, HERE)
+    import fleet_desks_retired
+    return fleet_desks_retired.describe(d)
+
+
 def describe(d, e):
+    if e.get("retired") is True:
+        return retired_text(d)
     return "off since %s (by %s%s): fleet desks on %s brings it back" % (
         clock(e.get("since")), e.get("by") or "?", (", " + e["why"]) if e.get("why") else "", d)
 
@@ -169,6 +177,8 @@ def off(desk, why=None, yes=False, compact=True, by=None):
     cur = read()
     if d in cur:
         e = cur[d]
+        if e.get("retired") is True:
+            return 0, ["OK %s" % retired_text(d)]
         return 0, ["OK %s already off since %s (by %s): fleet desks on %s brings it back" % (
             d, clock(e.get("since")), e.get("by") or "?", d)]
     if d in SWITCHBOARD and not yes:
@@ -212,6 +222,8 @@ def on(desk, noproof=False, by=None):
     cur = read()
     if d not in cur:
         return 0, ["OK %s is not off: nothing to do" % d]
+    if cur[d].get("retired") is True:
+        return 1, ["FAIL %s" % retired_text(d)]
     prior = cur.pop(d)
     write(cur)  # first: fleet reopen refuses a desk that is off
     lines = []
