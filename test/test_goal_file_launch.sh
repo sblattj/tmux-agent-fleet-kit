@@ -45,7 +45,11 @@ if os.environ['FLEET_NAME'] == 'gf-codex' and 'goals' in sys.argv[1:] and 'resum
 mode = termios.tcgetattr(sys.stdin)
 mode[3] &= ~termios.ICANON
 termios.tcsetattr(sys.stdin, termios.TCSANOW, mode)
-print('? for shortcuts', flush=True)
+if os.environ["FLEET_NAME"] == "gf-agy":
+    rule = "\u2500" * 40
+    print(f"{rule}\n> \n{rule}\n? for shortcuts\x1b[2A\r\x1b[2C", end="", flush=True)
+else:
+    print("? for shortcuts", flush=True)
 for line in sys.stdin:
     record.with_suffix('.input').write_text(line)
 PY

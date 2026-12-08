@@ -869,20 +869,26 @@ def pane_busy(pane):
 
 
 def agy_ready(pane):
-    """(ready, why): does agy's prompt take input? Its own footer says so, but a custom statusLine in agy's settings
-    replaces that footer, so an empty input box counts too. Fails closed on an unreadable pane or a first-run screen."""
-    text = _pane_text(pane)
-    if text is None:
-        return False, "could not read pane %s" % pane
-    if "? for shortcuts" in text:
-        return True, "idle footer"
-    hit = next((m for m in AGY_BLOCKING_SCREENS if m in text), None)
-    if hit:
-        return False, "%r screen" % hit
+    """(ready, why): the cursor is in agy's empty input box, with either status line."""
     got = _read_screen(pane)
     if got is None or got[0] is None:
         return False, "could not read pane %s" % pane
-    state, why = input_state(*got[:3])
+    screen, cx, cy, in_mode = got
+    if in_mode:
+        return False, "pane is in copy mode"
+    rows = [_plain(screen_cells(row)).strip() for row in screen.splitlines()]
+    hit = next((m for m in AGY_BLOCKING_SCREENS if any(m in row for row in rows)), None)
+    if hit:
+        return False, "%r screen" % hit
+    # A shortcut hint can come from the conversation, and a bare prompt glyph can come from a menu.
+    if not (0 < cy < len(rows) - 1 and _is_rule(rows[cy - 1]) and _is_rule(rows[cy + 1])):
+        return False, "cursor is outside the agy input box"
+    # The composer can stay visible while agy is running. Its cancel hint is next to the box.
+    chrome = rows[max(0, cy - 2):cy - 1] + rows[cy + 2:cy + 3]
+    if any(row.lower().endswith(("esc to cancel", "(esc to cancel)", "press esc to interrupt generation."))
+           for row in chrome):
+        return False, "agy shows a cancel hint"
+    state, why = input_state(screen, cx, cy)
     return state == "empty", why
 
 

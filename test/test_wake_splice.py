@@ -356,6 +356,31 @@ class InputStateTest(unittest.TestCase):
             v = screens[cli + "_empty"]
             self.assertEqual(mesh.input_text(v["screen"], v["cy"]), "", cli)
 
+    def test_agy_ready_requires_idle_input_box(self):
+        with open(os.path.join(ROOT, "test", "fixtures", "wake_screens.json")) as f:
+            screens = json.load(f)
+        v = screens["agy_empty"]
+        rows = v["screen"].splitlines()
+        default = "\n".join(rows[:-1] + ["? for shortcuts"])
+        typed = screens["agy_typed"]
+        draft = "\n".join(typed["screen"].splitlines()[:-1] + ["? for shortcuts"])
+        for label, screen, cx, cy, in_mode, ready in [
+            ("recorded empty prompt", v["screen"], v["cx"], v["cy"], False, True),
+            ("default footer", default, v["cx"], v["cy"], False, True),
+            ("unrelated shortcut text", "Working...\nEarlier output says ? for shortcuts", 0, 0, False, False),
+            ("trust dialog", "? for shortcuts\nDo you trust the contents?\n> Yes", 2, 2, False, False),
+            ("draft with footer", draft, typed["cx"], typed["cy"], False, False),
+            ("stray prompt glyph", "> ", 2, 0, False, False),
+            ("active generation", v["screen"].replace(rows[0], "Thinking... (esc to cancel)"),
+             v["cx"], v["cy"], False, False),
+            ("copy mode", default, v["cx"], v["cy"], True, False),
+            ("unreadable pane", None, 0, 0, False, False),
+        ]:
+            with self.subTest(label=label):
+                with mock.patch.object(mesh, "_read_screen", return_value=(screen, cx, cy, in_mode)):
+                    ok, why = mesh.agy_ready("%0")
+                self.assertEqual(ok, ready, why)
+
     def test_kiro_compact_menu(self):
         # issue #316: real Kiro 3.8.1 after `/compact` was typed: the cursor sits on the menu row under the prompt row
         with open(os.path.join(ROOT, "test", "fixtures", "wake_screens.json")) as f:
