@@ -1016,7 +1016,7 @@ preview_refusal_messages() {
       dirty) touch "$kit/dirty"; reason='uncommitted or untracked changes' ;;
       diverged)
         isolated git -C "$kit" commit -q --allow-empty -m 'local work'
-        reason='HEAD is not an ancestor of the tag' ;;
+        reason="reset --keep $(isolated git -C "$kit" rev-parse HEAD^)" ;;
       clash) git -C "$kit" tag v1.0.0 HEAD; reason='differs from origin' ;;
       no-origin) git -C "$kit" remote remove origin; reason='has no origin remote' ;;
       hook) touch "$case_dir/config/reject-preview"; reason='migration preview failed' ;;
@@ -1108,7 +1108,7 @@ GIT
   before=$(snapshot)
   update --dry-run
   assert 'shallow check warning preserves the known refusal' test "$rc" = 1
-  assert 'shallow check warning still identifies diverged history' has "$out" 'HEAD is not an ancestor of the tag'
+  assert 'shallow check warning still identifies diverged history' has "$out" 'has diverged from v1.0.0'
   assert 'shallow check warning preview preserves the checkout' test "$(snapshot)" = "$before"
 }
 

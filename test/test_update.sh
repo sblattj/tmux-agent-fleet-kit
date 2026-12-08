@@ -98,11 +98,18 @@ printf 'mine\n' > "$div/mine.txt"; g "$div" add mine.txt; g "$div" commit -q -m 
 dsha=$(g "$div" rev-parse HEAD)
 out=$("$div/bin/fleet" update 2>&1); rc=$?
 eq "diverged: exit 1" "$rc" 1
-t "diverged: says diverged, fast-forward only, nothing changed" bash -c 'case $1 in *diverged*"fast-forward only"*"nothing changed"*) exit 0;; esac; exit 1' _ "$out"
+t "diverged: says diverged, names the local commits, nothing changed" bash -c 'case $1 in *"has diverged from v0.9.0"*"local commits that are not in it (1)"*"nothing changed"*) exit 0;; esac; exit 1' _ "$out"
+steps=$(printf '%s\n' "$out" | sed -n 's/^  //p')
 eq "diverged: HEAD unchanged" "$(g "$div" rev-parse HEAD)" "$dsha"
 eq "diverged: tree clean, still on main" "$(g "$div" status --porcelain)|$(g "$div" symbolic-ref --short HEAD)" "|main"
 out=$("$div/bin/fleet" update --dry-run 2>&1); rc=$?
 eq "diverged --dry-run: refused too once the tag is local (exit 1)" "$rc" 1
+# the printed steps, run as printed: the release is in and the local commit is on top of it
+mkdir -p "$tmp/divhome"
+out=$(HOME=$tmp/divhome PATH=$div/bin:$PATH FLEET_PREFIX=$tmp/divhome bash -ec "$steps" 2>&1); rc=$?
+eq "diverged: the printed steps work (exit 0)" "$rc" 0
+eq "diverged: four steps" "$(printf '%s\n' "$steps" | wc -l | tr -d ' ')" 4
+eq "diverged: the local commit is on top of v0.9.0" "$(g "$div" rev-parse HEAD^)|$(cat "$div/mine.txt")" "$(g "$div" rev-parse 'v0.9.0^{commit}')|mine"
 
 mkdir -p "$HOME/.config/fleet"; printf "STALE\n" > "$HOME/.config/fleet/AGENTS.fleet.md"   # an installed rules layer, out of date
 # ---- newer: fast-forward to v0.9.0, tafk linked, foreign link left alone
