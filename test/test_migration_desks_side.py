@@ -18,6 +18,11 @@ class SideRun(RestartCase):
     desks = "route,decide,watch"
     LATE = {"FLEET_RESTART_CHECK_TABS": "1"}  # what the update passes
 
+    def side(self, desk):
+        code, out = self.fleet("side", "run", "--parent", desk, "--host", "test", "--bound", "10m", "--", "sleep", "500")
+        self.assertEqual(code, 0, out)
+        return out.split()[0]
+
     def sides(self):
         rows = [json.loads(ln) for ln in (self.state / "sides.jsonl").read_text().splitlines()]
         return {row["id"]: row["status"] for row in rows}
@@ -61,6 +66,19 @@ def refusal(desk, pane_pid):
         code, out = self.restart(60, **self.LATE)
         self.assertEqual((code, self.live("DECIDE")), (0, True), out)
         self.assertNotEqual(self.panes_of()["DECIDE"], pane)
+
+    def test_a_park_that_gives_up_leaves_the_side_run(self):
+        (self.state / "desks-off.json").write_text(json.dumps({"WATCH": {"why": "test", "at": "2026-12-08T10:00:00Z"}}))
+        side = self.side("WATCH")
+        park = lambda: self.fleet("park", "WATCH", "--no-compact", "--force", FLEET_PARK_IF_IDLE="1")
+        for status, says in (("busy", "busy"), ("idle", "a side run is still running")):
+            self.status("WATCH", status)
+            code, out = park()
+            self.assertEqual((code, self.live("WATCH"), self.sides()), (75, True, {side: "running"}), out)
+            self.assertIn(says, out)
+        self.assertEqual(self.fleet("side", "stop-parent", "WATCH")[0], 0)
+        code, out = park()
+        self.assertEqual((code, self.live("WATCH")), (0, False), out)
 
 
 class Relay(RestartCase):

@@ -2078,6 +2078,10 @@ cmd_handoff() {
   echo "OK handoff $name $out"
 }
 
+park_sides() { # name [--keep-sides]
+  python3 "$HERE/../lib/fleet_side.py" stop-parent "$@" || echo "WARN could not stop side runs of $1" >&2
+}
+
 cmd_park() {
   local original_argv=("$@")
   local name= compact=1 keep= force=0 night=false v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
@@ -2190,7 +2194,8 @@ cmd_park() {
     case $crc in 0|3) ;; *) rm -f "${STATE:?}/parking/${name:?}"; die "$name not parked: $res" ;; esac
   fi
   # side runs follow the parent (issue #18); a failure here warns and never blocks the park
-  python3 "$HERE/../lib/fleet_side.py" stop-parent "$name" $keep || echo "WARN could not stop side runs of $name" >&2
+  # issue #505: the move to 1.0 may give up below because the lane is busy, so there they end after the pane
+  [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] || park_sides "$name" $keep
   if [ "$(roster_get "$name" transport)" = acp ]; then  # issue #291: no pane (and no /compact to type); the host ends it
     local arc=0  # issue #494: 0 ended, 3 nothing was running, else something still runs or can't be confirmed
     res=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" end "$name") || arc=$?
@@ -2203,7 +2208,7 @@ cmd_park() {
     panepid=$(live_pane_pid "$pane")  # none for a dead pane: its pid and the row's can be any process by now
     procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # before the C-c: an orphan can't be traced back later
     if [ -n "$panepid" ] && [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
-    # issue #505: the move to 1.0 must not cut off a turn. Right before the C-c, because all of the above takes seconds
+    # issue #505: the move to 1.0 must not cut off a turn or a side run. Right before the C-c, because all of the above takes seconds
     if [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] && ! v=$("$HERE/fleet-desks-restart" _idle "$name"); then
       rm -f "${STATE:?}/parking/${name:?}"
       echo "FAIL $name is busy (${v:-no reason given}); not parked" >&2
@@ -2225,6 +2230,7 @@ cmd_park() {
   elif lane_alive "$name" "$pane"; then
     die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
   fi
+  [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] || park_sides "$name" $keep
   procs=$(printf '%s\n' "$procs" | awk -F '\t' -v me="$$" '$1 != "" && $1 != me && !seen[$0]++')  # never this park itself
   if [ -n "$procs" ]; then
     ended=$(reap_procs "$procs" || true)
