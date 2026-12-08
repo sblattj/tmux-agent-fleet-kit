@@ -1324,6 +1324,8 @@ def stalled(apply=False):
         raise RuntimeError("fleet tick gave no lanes, so no probe is judged: run it again")
     for r in rs:
         f = act.get(r.get("lane")) or {}
+        if f and f.get("role") != "probe":  # another lane has the name of this old probe now
+            continue
         idle = idle_for(r, act, t)
         if idle is None or idle <= C.STALL_SEC:
             continue

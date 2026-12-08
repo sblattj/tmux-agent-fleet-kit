@@ -113,7 +113,8 @@ class Base(live.TestLiveIntake):
 
     def lanes(self, active, fleet=None):
         """What `fleet tick` says: {lane: lastActive}. ROUTE is always there."""
-        rows = [{"name": "ROUTE", "lastActive": 0}] + [{"name": k, "status": "live", "lastActive": v} for k, v in active.items()]
+        rows = [{"name": "ROUTE", "lastActive": 0}] + [
+            {"name": k, "role": "probe", "status": "live", "lastActive": v} for k, v in active.items()]
         Path((fleet or self.a).state, "lanes.json").write_text(json.dumps(rows), encoding="utf-8")
 
     def serving(self, yes, fleet=None):

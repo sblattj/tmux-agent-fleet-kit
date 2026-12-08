@@ -626,9 +626,9 @@ class TestNukeCase(Base):
 
 
 class TestStall(Base):
-    def tick(self, lane, last):
+    def tick(self, lane, last, role="probe"):
         mesh._atomic_write(os.path.join(self.state, "tick.json"),
-                           json.dumps([{"name": lane, "status": "live", "lastActive": last}]))
+                           json.dumps([{"name": lane, "role": role, "status": "live", "lastActive": last}]))
 
     def test_stalled_after_10_minutes_and_parked(self):
         pid, _ = P.start("acme/widget")
@@ -669,6 +669,18 @@ class TestStall(Base):
         self.tick(pid, T0)
         P.stalled(apply=True)  # control: with an answer it is stopped
         self.assertEqual(P.row(pid)["status"], "stalled")
+
+    def test_a_silent_worker_with_an_old_probes_name_is_left_alone(self):
+        pid, _ = P.start("acme/widget")
+        self.at(3600)
+        self.as_role("route")
+        self.tick(pid, T0, role="worker")
+        self.assertEqual(P.stalled(apply=True), [])
+        self.assertEqual(P.row(pid)["status"], "queued")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "park.log")))
+        self.tick(pid, T0)  # control: the probe itself
+        self.assertEqual([x["id"] for x in P.stalled(apply=True)], [pid])
+        self.assertTrue(os.path.exists(os.path.join(self.state, "park.log")))
 
     def test_done_probe_never_stalls(self):
         pid, _ = self.probe(found=False)

@@ -120,5 +120,17 @@ ok "$(row probe-3) $(row probe-4)" "running stalled" "the next cleanup closes th
 ok "$(clean 690 | grep -c 'OPEN-PROBE')" 0 "then nothing is left to close"
 ok "$(start4)" PROBE-REQUEST "a new probe on that repo starts"
 ok "$(jq -r '."probe-3".status' "$FLEET_STATE/roster.json") $(row probe-3)" "live running" "the working probe is still open"
+# a silent worker that has the name of an old open probe is no probe: closing another probe's row leaves it alone
+tmux -L "$FLEET_TMUX_SOCKET" new-window -t "$FLEET_TMUX_SESSION" -n worker-4 "$(lane_cmd "$FLEET_STATE" probe-4)"
+pane4=$(tmux -L "$FLEET_TMUX_SOCKET" display -p -t "$FLEET_TMUX_SESSION:worker-4" '#{pane_id}')
+jq --arg p "$pane4" '."probe-4" = {cli: "opencode", role: "worker", status: "live", pane: $p}
+  | ."probe-9" = {cli: "opencode", role: "probe", status: "parked", lastActive: 1}' \
+  "$FLEET_STATE/roster.json" > "$FLEET_STATE/roster.tmp" && mv "$FLEET_STATE/roster.tmp" "$FLEET_STATE/roster.json"
+for n in probe-4 probe-9; do
+  echo '{"id": "'$n'", "lane": "'$n'", "target": "acme/'$n'", "cli": "claude", "status": "running", "startedAt": "2026-01-01T00:00:00Z", "lastSeenAt": null}'
+done > "$FLEET_STATE/decide/probes.jsonl"
+clean 1500 --apply > /dev/null
+ok "$(row probe-9)" stalled "control: the open row of the parked probe is closed"
+ok "$(jq -r '."probe-4".status' "$FLEET_STATE/roster.json") $(row probe-4)" "live running" "the silent worker named probe-4 is not parked"
 echo "probe stall park: $pass passed, $fail failed"
 [ "$fail" = 0 ]
