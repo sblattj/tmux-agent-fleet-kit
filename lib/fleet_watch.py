@@ -1096,7 +1096,9 @@ class Engine:
         # its own inbox as one PR-BABYSIT line; only heavy PRs (code work) and PRs a worker lane already holds go to
         # DECIDE as PR-SWEEP, with a snapshot file of just those, so ROUTE's `fleet pr-loop sweep` starts lanes only
         # for them. Off: every pending PR in one PR-SWEEP line, one lane per PR, as before.
-        cheap, lanes = (prl.split_pending(fresh) if babysits(ps) else ([], fresh))
+        # A retired WATCH can't babysit, and no other desk may (part of issue #505): then every PR goes out as with Off.
+        sits = babysits(ps) and not fleet_desks_retired.successor(WATCH_NAME)
+        cheap, lanes = (prl.split_pending(fresh) if sits else ([], fresh))
 
         def keys_of(evs):
             return " ".join("%s(as=%s,host=%s)" % (ev["key"], ev["as"], ev.get("host") or "github") for ev in evs)

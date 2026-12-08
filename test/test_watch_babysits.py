@@ -305,6 +305,12 @@ class TestWatchRunFlagOn(S.SweepCase):
         with open(os.path.join(self.state, "watch.json"), "w") as f:
             json.dump({"me": {"names": ["Human_Example"]}, "prSweep": ps}, f)
 
+    def watch_row(self, **rows):
+        """A roster with WATCH in it: the desk still works, also on a 1.x kit."""
+        rows["WATCH"] = {"name": "WATCH", "cli": "claude", "role": "watch", "status": "parked"}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(rows, f)
+
     def test_empty_repo_list_babysits_nothing(self):
         """#354 with the flag on: no listed repo, so no PR-BABYSIT and no PR-SWEEP."""
         self.write_on(repos=[])
@@ -316,6 +322,7 @@ class TestWatchRunFlagOn(S.SweepCase):
         self.assertNotIn("PR-SWEEP", self.texts("DECIDE"))
 
     def test_cheap_prs_go_to_watch_not_decide(self):
+        self.watch_row()
         self.write_on()
         r = self.run_watch()
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
@@ -336,10 +343,25 @@ class TestWatchRunFlagOn(S.SweepCase):
         self.assertEqual(self.texts("WATCH"), "")
         self.assertRegex(self.texts("DECIDE"), r"(?m)^PR-SWEEP 2 pending: ")
 
+    def test_retired_watch_gets_no_babysit_line_and_decide_gets_every_pr(self):
+        """Part of #505: ROUTE gets the messages of a retired WATCH but may not run `pr-loop babysit`."""
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            json.dump({"WATCH": {"since": 1, "by": "update", "retired": True, "prior": None}}, f)
+        self.write_on()
+        r = self.run_watch()
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        sweep = json.loads(r.stdout)["prSweep"]
+        self.assertEqual((sweep["pending"], sweep["sent"], sweep.get("babysit", 0)), (2, 2, 0), sweep)
+        line = [ln for ln in self.texts("DECIDE").splitlines() if ln.startswith("PR-SWEEP ")]
+        self.assertEqual(len(line), 1, self.texts("DECIDE"))
+        self.assertIn("acme/widget#12(as=reviewer,host=github)", line[0])
+        self.assertIn("ws/app#7(as=author,host=bitbucket)", line[0])
+        self.assertTrue(line[0].endswith("file=%s" % sweep["file"]), line[0])
+        self.assertEqual((self.inbox("ROUTE"), self.texts("WATCH")), ([], ""))
+
     def test_a_lane_held_pr_goes_to_decide_with_only_its_snapshot(self):
-        with open(os.path.join(self.state, "roster.json"), "w") as f:
-            json.dump({"prl-widget-12": {"name": "prl-widget-12", "cli": "claude", "role": "worker",
-                                         "status": "parked"}}, f)
+        self.watch_row(**{"prl-widget-12": {"name": "prl-widget-12", "cli": "claude", "role": "worker",
+                                            "status": "parked"}})
         with open(os.path.join(self.state, "pr-loops.json"), "w") as f:
             json.dump({"version": 1, "loops": {KEY: {"key": KEY, "as": "reviewer", "lane": "prl-widget-12",
                                                      "state": "waiting-on-us"}}}, f)
@@ -356,6 +378,7 @@ class TestWatchRunFlagOn(S.SweepCase):
         self.assertIn("PR-BABYSIT 1 pending: ws/app#7(as=author,host=bitbucket)", self.texts("WATCH"))
 
     def test_run_line_counts_babysat_prs(self):
+        self.watch_row()
         self.write_on()
         out = plain_run(self)
         self.assertRegex(out, r"pr-sweep .* pending=2 sent=0 babysit=2 tickets=")
