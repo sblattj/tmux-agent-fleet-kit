@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import traceback
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -176,6 +177,12 @@ def is_text(v):
         return isinstance(v, str) and v.encode("utf-8") is not None
     except UnicodeEncodeError:
         return False
+
+
+def plain_url(row):
+    """The PR's address for a goal text, or "" when it holds anything an address doesn't need."""
+    url = row.get("url") or ""
+    return url if re.fullmatch(r"https?://[A-Za-z0-9.:-]+/[A-Za-z0-9._~/%#?=&+-]*", url) else ""
 
 
 def is_name(v):
@@ -381,12 +388,29 @@ def require_owner(doc, key):
 
 
 @contextlib.contextmanager
+def registry_soon(key, wait=2):
+    """The registry lock, or NotOwner after WAIT seconds. The grant's authority is locked meanwhile, and `pr-grant stop`
+    gives up on that after 5 seconds."""
+    with open(os.path.join(state_dir(), "pr-loops.json.lock"), "a+") as f:
+        end = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise NotOwner("the PR registry is busy, so the owner of %s is unknown; try again" % key) from None
+                time.sleep(0.02)
+        yield
+
+
+@contextlib.contextmanager
 def writing(key):
     """Hold the registry lock while a PR write is reserved, so the owner can't change in between. No effect while off."""
     if not checks_on():
         yield
         return
-    with loops()._locked():
+    with registry_soon(key):
         try:
             rows = loops().load_registry(strict=True)["loops"]
         except (OSError, ValueError, RecursionError) as e:
@@ -438,8 +462,9 @@ def target_for(s, role, key, rows):
 # ---------------------------------------------------------------- calls
 
 def decision_rows():
+    """The calls, each line on its own: one that can't be read is skipped, and a field of the wrong type is empty."""
     try:
-        with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
+        with open(os.path.join(state_dir(), "decisions.jsonl"), "rb") as f:
             lines = f.read().splitlines()
     except FileNotFoundError:
         return []
@@ -447,10 +472,12 @@ def decision_rows():
         raise Held("the decisions store can't be read: %s" % e) from e
     out = []
     for ln in lines:
-        with contextlib.suppress(ValueError):
-            r = json.loads(ln)
-            if isinstance(r, dict):
-                out.append(r)
+        with contextlib.suppress(ValueError, RecursionError):
+            r = json.loads(ln.decode("utf-8"))
+            if isinstance(r, dict) and is_text(r.get("id")):
+                lists = {k: [v for v in r[k] if is_text(v)] if isinstance(r.get(k), list) else [] for k in ("aliases", "askers")}
+                texts = {k: r[k] if is_text(r.get(k)) else "" for k in ("from", "status", "at", "answeredAt")}
+                out.append(dict(r, **lists, **texts))
     return out
 
 
@@ -581,7 +608,7 @@ def goal_path(lane):
 
 def dedicated_doc(key, row, lane):
     """Today's loop goal, with the owner check, grants and the way back."""
-    doc = loops().goal_doc(key, row["as"], lane, row.get("url") or "", row.get("host") or "github", row.get("hostName"))
+    doc = loops().goal_doc(key, row["as"], lane, plain_url(row), row.get("host") or "github", row.get("hostName"))
     doc["phases"][0]["title"] = (
         "Run `fleet pr-lanes brief %s` first, on every wake. If it says the PR is not yours, do nothing to it and run "
         "`fleet-goal wait` on this file. Use your own worktree, never another lane's. Recheck each answered call against "
@@ -731,7 +758,7 @@ def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False)
     L = loops()
     with working("lane " + to):
         role = shared_role(to)
-        goal, cond = L._write_goal(key, row["as"], to, row.get("url") or "", row.get("host") or "github",
+        goal, cond = L._write_goal(key, row["as"], to, plain_url(row), row.get("host") or "github",
                                    row.get("hostName"), doc=shared_doc(role) if role else dedicated_doc(key, row, to))
         entry = roster().get(to)
         if entry is not None:
@@ -1116,7 +1143,8 @@ def lines(f):
     if f["code"]:
         c = f["code"]
         out.append("  code: branch=%s remote=%s unpushed=%s uncommitted=%s; the earlier owner's worktree is %s (don't work "
-                   "in it)" % tuple(c.get(x) for x in ("branch", "remoteHead", "unpushed", "uncommitted", "worktree")))
+                   "in it)" % tuple(json.dumps(c.get(x)) if x in ("branch", "worktree") else c.get(x)
+                                    for x in ("branch", "remoteHead", "unpushed", "uncommitted", "worktree")))
     for c in f["calls"]:
         out.append("  call %s %s%s" % (c["id"], c["status"], ": %s (recheck, act, then settle)" % json.dumps(c["answer"])
                                      if c["status"] == "answered" else ""))

@@ -2,9 +2,11 @@
 """A PR grant across a handoff between PR lanes (issue #496), with the real commands and a stand-in for GitHub."""
 from contextlib import closing, contextmanager
 from pathlib import Path
+import fcntl
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -168,6 +170,28 @@ class GrantAcrossLanes(Box, unittest.TestCase):
         self.assertNotEqual(own, AUTHORED)
         self.post(own, error="no active PR grant")
         self.assertEqual(self.cli("status", PR)["state"], "stopped")
+        self.assertEqual(self.mutations(), [])
+
+    def test_stop_is_not_held_up_by_a_post_that_waits_for_the_registry(self):
+        self.grant()
+        with open(self.state / "pr-loops.json.lock", "a+") as lock, self.holding(self.events_path, AUTHORED) as p:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.release.touch()
+            path, end = self.state / "pr-grant-authority.sqlite3", time.monotonic() + 10
+            while True:  # until the post holds the authority and waits for the registry
+                with closing(sqlite3.connect(str(path), timeout=0, isolation_level=None)) as db:
+                    try:
+                        db.execute("BEGIN IMMEDIATE")
+                        db.execute("ROLLBACK")
+                    except sqlite3.OperationalError:
+                        break
+                self.assertLess(time.monotonic(), end, "the post never took the authority")
+                time.sleep(0.01)
+            self.assertEqual(self.cli("stop", PR)["state"], "stopped")
+            _out, err = p.communicate(timeout=10)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("registry is busy", err)
+        self.post(AUTHORED, "r2", error="no active PR grant")
         self.assertEqual(self.mutations(), [])
 
     def test_a_grant_call_open_across_the_handoff_still_imports(self):
