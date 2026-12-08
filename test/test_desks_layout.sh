@@ -40,7 +40,7 @@ export FLEET_STATE=$T/state
 mkdir -p "$FLEET_STATE" "$T/config"
 cat > "$T/bin/claude" <<'STUB'
 #!/usr/bin/env bash
-printf 'layout-test> '
+printf '> '
 while read -r line; do printf 'received %s\n' "$line"; done
 STUB
 chmod +x "$T/bin/claude"
@@ -178,7 +178,21 @@ export LAYOUT_REAL_TMUX=$(command -v tmux)
 export LAYOUT_SHIM_STATE=$T
 cat > "$T/shim/tmux" <<'SHIM'
 #!/usr/bin/env bash
-if [ "${3:-}" = if-shell ] && [ "${5:-}" = 1 ]; then
+if [ "${3:-}" = set-option ] && [ "${4:-}" = -t ] && [ "${6:-}" = status-right ] &&
+   [ "${LAYOUT_SHIM_MODE:-}" = install-crash ]; then
+  "$LAYOUT_REAL_TMUX" "$@" || exit
+  kill -KILL "$PPID"
+  exit 0
+fi
+if [ "${LAYOUT_SHIM_MODE:-}" = disable-crash ] &&
+   { { [ "${3:-}" = set-environment ] && [ "${5:-}" = FLEET_DESK_LAYOUT ]; } ||
+     { [ "${3:-}" = set-option ] && [ "${4:-}" = -u ] && [ "${7:-}" = @fleet-desk-layout ]; }; }; then
+  "$LAYOUT_REAL_TMUX" "$@" || exit
+  kill -KILL "$PPID"
+  exit 0
+fi
+if { [ "${3:-}" = source-file ] && [ "${4:-}" = - ]; } ||
+   { [ "${3:-}" = if-shell ] && [ "${5:-}" = 1 ]; }; then
   case ${LAYOUT_SHIM_MODE:-} in
     crash)
       "$LAYOUT_REAL_TMUX" "$@" || exit
@@ -229,7 +243,7 @@ layout show OUTBOX & c=$!
 wait "$a" && wait "$b" && wait "$c" || exit 1
 t "parallel requests preserve all three shown panes" all_visible
 
-python3 - "$FLEET" "$(pane ROUTE)" "$(pane DECIDE)" "$(pane AUTH)" "$(pane INBOX)" "$(pane OUTBOX)" <<'PYCLIENT'
+python3 - "$FLEET" "$W" "$(pane ROUTE)" "$(pane DECIDE)" "$(pane AUTH)" "$(pane INBOX)" "$(pane OUTBOX)" <<'PYCLIENT'
 import fcntl
 import os
 import pty
@@ -240,7 +254,7 @@ import sys
 import termios
 import time
 
-fleet, *ids = sys.argv[1:]
+fleet, work, *ids = sys.argv[1:]
 panes = dict(zip(("ROUTE", "DECIDE", "AUTH", "INBOX", "OUTBOX"), ids))
 session = os.environ["FLEET_TMUX_SESSION"]
 tmux = ["tmux", "-L", os.environ["FLEET_TMUX_SOCKET"]]
@@ -265,7 +279,9 @@ def poll(label, predicate):
             print("PASS", label, flush=True)
             return
         time.sleep(.15)
-    raise AssertionError(label)
+    state = tm("list-panes", "-s", "-t", session, "-F",
+               "#{window_name} #{pane_id} #{pane_width}x#{pane_height} of #{window_width}x#{window_height}")
+    raise AssertionError(f"{label}\n{state}\n{tm('show-options', '-t', session)}")
 
 
 class Client:
@@ -312,8 +328,10 @@ def layout(*args):
 
 
 def typing(client, desk, action, popup, marker):
-    process = subprocess.Popen([fleet, "desks", "layout", action, popup],
-                               stdout=subprocess.PIPE, text=True)
+    command = [fleet, "desks", "layout", action]
+    if popup:
+        command.append(popup)
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     count = 0
     while process.poll() is None or count < 20:
         client.key(marker.encode() + bytes([13]))
@@ -376,6 +394,120 @@ try:
     tm("select-pane", "-t", panes["DECIDE"])
     mirror.resize(73, 17)
     poll("mirror resize updates shared deskA", lambda: not shown("OUTBOX") and geo("DECIDE", "pane_width") == "73")
+    mirror.close()
+    mirror = None
+    tm("kill-session", "-t", "layout-mirror")
+
+    first = Client(session, 170, 40)
+    window = geo("DECIDE", "window_id")
+    tm("select-window", "-t", session + ":" + window)
+    tm("select-pane", "-t", panes["DECIDE"])
+    # An unrelated session count must not affect the parser or resize recovery.
+    for index in range(8):
+        tm("new-session", "-d", "-s", f"unrelated-{index}", "sleep 90")
+    assert layout("hide", "AUTH") == "AUTH: hidden"
+    assert layout("show", "AUTH") == "AUTH: visible"
+    first.resize(110, 27)
+    poll("nine sessions allow show, hide and resize reconciliation",
+         lambda: int(geo("DECIDE", "pane_width")) >= 80 and not shown("OUTBOX"))
+    layout("disable")
+    assert tm("show-options", "-qv", "-t", session, "@fleet-desk-layout") == "0"
+    print("PASS nine sessions allow rollback")
+    for index in range(8):
+        tm("kill-session", "-t", f"unrelated-{index}")
+    subprocess.run([fleet, "desks", "up", "--no-proof", "--dir", work, "--only", ",".join(panes)],
+                   check=True, env={**os.environ, "FLEET_DESK_LAYOUT": "1"}, stdout=subprocess.DEVNULL)
+    for popup in ("AUTH", "INBOX", "OUTBOX"):
+        layout("show", popup)
+
+    first.resize(170, 40)
+    poll("wide window has all popups for recovery controls", lambda: all(shown(d) for d in ("AUTH", "INBOX", "OUTBOX")))
+    tm("new-session", "-d", "-s", "linked", "sleep 90")
+    tm("link-window", "-d", "-s", session + ":" + window, "-t", "linked:7")
+    tm("select-window", "-t", "linked:7")
+    mirror = Client("linked", 170, 40)
+    before = tm("list-windows", "-t", session, "-F", "#{window_index}:#{window_id}")
+    mirror_before = tm("list-windows", "-t", "linked", "-F", "#{window_index}:#{window_id}")
+    subprocess.run([fleet, "desks", "up", "--no-proof", "--dir", work,
+                    "--only", ",".join(panes)], check=True, stdout=subprocess.DEVNULL)
+    assert tm("list-windows", "-t", session, "-F", "#{window_index}:#{window_id}") == before
+    assert tm("list-windows", "-t", "linked", "-F", "#{window_index}:#{window_id}") == mirror_before
+    assert tm("display-message", "-p", "-t", "linked:", "#{pane_id}") == panes["DECIDE"]
+    print("PASS linked mirror with a different index leaves both window orders and focus intact")
+    mirror.close()
+    mirror = None
+
+    # Leave a detached linked mirror on the hidden pane while the human
+    # asks to show it from deskA. That dormant focus must not veto resizing.
+    layout("hide", "OUTBOX")
+    hidden = geo("OUTBOX", "window_id")
+    tm("link-window", "-d", "-s", session + ":" + hidden, "-t", "linked:8")
+    tm("select-window", "-t", "linked:8")
+    assert layout("show", "OUTBOX") == "OUTBOX: visible"
+    first.resize(110, 34)
+    poll("clientless linked mirror does not veto DECIDE size repair",
+         lambda: geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+    tm("kill-session", "-t", "linked")
+
+    first.resize(170, 40)
+    poll("wide window restores popups", lambda: shown("OUTBOX"))
+    layout("hide", "INBOX")
+    tm("resize-pane", "-Z", "-t", panes["DECIDE"])
+    assert layout("show", "INBOX") == "INBOX: deferred"
+    first.key(b"\x02o")
+    poll("prefix-o unzooms and shows the waiting pane", lambda: shown("INBOX"))
+    tm("select-pane", "-t", panes["DECIDE"])
+
+    first.resize(170, 26)
+    poll("26-row client initially has INBOX", lambda: shown("INBOX") and geo("DECIDE", "window_height") == "25")
+    tm("set-option", "-t", session, "status", "3")
+    poll("status height changes defer INBOX and keep DECIDE at least 18 rows",
+         lambda: int(geo("DECIDE", "pane_height")) >= 18 and not shown("INBOX")
+         and "Waiting: INBOX, OUTBOX" in tm("show-options", "-qv", "-t", session, "@fleet-desk-layout-summary"))
+    tm("set-option", "-t", session, "status", "on")
+    tm("set-hook", "-t", "=" + session + ":", "client-resized", "set-option -g @test-resized yes")
+    first.resize(110, 32)
+    poll("session's own resize handler and DECIDE repair both run",
+         lambda: tm("show-options", "-gqv", "@test-resized") == "yes"
+         and geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+    tm("set-option", "-w", "-t", panes["DECIDE"], "window-size", "manual")
+    tm("resize-window", "-t", panes["DECIDE"], "-x", "170", "-y", "40")
+    poll("manual window size shows OUTBOX", lambda: shown("OUTBOX"))
+    tm("set-option", "-w", "-t", panes["DECIDE"], "window-size", "latest")
+    poll("window-size option change alone restores terminal geometry", lambda: not shown("OUTBOX")
+         and geo("DECIDE", "window_width") == "110" and int(geo("DECIDE", "pane_width")) >= 80)
+
+    first.resize(170, 40)
+    poll("large client restores OUTBOX before ignore-size test", lambda: shown("OUTBOX"))
+    second = Client(session, 110, 32)
+    second.key(b"\x0d")
+    poll("second client is initially counted for sizing", lambda: geo("DECIDE", "window_width") == "110")
+    clients = dict(line.split(" ", 1) for line in tm("list-clients", "-F", "#{client_pid} #{client_name}").splitlines())
+    tm("refresh-client", "-t", clients[str(second.pid)], "-f", "ignore-size")
+    poll("ignoring the small client restores the requested popup", lambda: shown("OUTBOX"))
+    second.close()
+    second = None
+
+    first.resize(83, 19)
+    poll("83 by 18 window can give DECIDE 80 by 18",
+         lambda: geo("DECIDE", "window_width") == "83" and geo("DECIDE", "pane_width") == "80"
+         and geo("DECIDE", "pane_height") == "18")
+    # Stress the event path without using process-name polling or the live server.
+    for index in range(45):
+        first.resize(100 + index, 38 + index % 5)
+        time.sleep(.015)
+    first.resize(170, 40)
+    poll("resize burst converges without queued global hooks", lambda: shown("OUTBOX")
+         and "fleet_desk_layout" not in tm("show-hooks", "-g"))
+
+    for desk, marker in (("INBOX", "w"), ("OUTBOX", "x")):
+        tm("select-pane", "-t", panes[desk])
+        typing(first, desk, "disable", None, marker)
+        assert tm("display-message", "-p", "-t", session + ":", "#{pane_id}") == panes[desk]
+        subprocess.run([fleet, "desks", "up", "--no-proof", "--dir", work, "--only", ",".join(panes)],
+                       check=True, env={**os.environ, "FLEET_DESK_LAYOUT": "1"}, stdout=subprocess.DEVNULL)
+        for popup in ("AUTH", "INBOX", "OUTBOX"):
+            layout("show", popup)
 finally:
     for client in (mirror, second, first):
         if client is not None:
@@ -405,7 +537,30 @@ tm kill-pane -t "$(pane DECIDE)"
 t "DECIDE relaunches on an 83-column terminal" test "$(geo DECIDE pane_dead)" = 0
 t "relaunched DECIDE remains in ROUTE's window" visible ROUTE
 layout disable || exit 1
-t "explicit disable clears adaptive session setting" test -z "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
+t "explicit disable persists the off setting" test "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = 0
+
+prior_status=" | person's status #S | ; "
+tm source-file - <<'STATUS'
+set-option -t dls status-right " | person's status #S | ; "
+set-option -t dls status-position top
+set-option -t dls status-right-length 44
+STATUS
+if PATH="$T/shim:$PATH" LAYOUT_SHIM_MODE=install-crash FLEET_DESK_LAYOUT=1 up; then
+  echo "FAIL install crash injection did not trigger"
+  exit 1
+fi
+FLEET_DESK_LAYOUT=1 up || exit 1
+layout show INBOX || exit 1
+focus_before=$(focus)
+if PATH="$T/shim:$PATH" LAYOUT_SHIM_MODE=disable-crash layout disable; then
+  echo "FAIL disable crash injection did not trigger"
+  exit 1
+fi
+t "interrupted rollback keeps the current pane" test "$(focus)" = "$focus_before"
+layout disable || exit 1
+t "install and disable crashes preserve original status text exactly" test "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" status-right)" = "$prior_status"
+t "repeated disable clears stale status and request metadata" test -z "$(tm show-options -t "$FLEET_TMUX_SESSION" | grep -E '^@fleet-desk-layout-(request|summary|saved)')"
+t "rollback restores status position and length after crash" test "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" status-position) $(tm show-options -qv -t "$FLEET_TMUX_SESSION" status-right-length)" = 'top 44'
 
 kill_own_tmux "$FLEET_TMUX_SOCKET" || exit 1
 export FLEET_STATE=$T/fresh-state
@@ -417,4 +572,20 @@ inbox_brief() {
     grep -q 'fleet inbox what-changed' "$FLEET_STATE/launch/INBOX.txt"
 }
 t "fresh opt-in: INBOX launch brief describes filtered updates" inbox_brief
+t "fresh opt-in selects deskA instead of hidden OUTBOX" test "$(tm display-message -p -t "=$FLEET_TMUX_SESSION:" '#{window_name}')" = deskA
+
+# Model both a fresh pane and a pane whose shell already inherited the flag.
+layout disable || exit 1
+t "disable removes the startup flag from the tmux environment" bash -c '! tmux -L "$1" show-environment -g FLEET_DESK_LAYOUT' _ "$FLEET_TMUX_SOCKET"
+printf -v inherited 'FLEET_DESK_LAYOUT=1 %q desks up --no-proof --dir %q --only ROUTE,DECIDE,AUTH,INBOX,OUTBOX >%q 2>&1; echo $? >%q' "$FLEET" "$W" "$T/inherited.log" "$T/inherited.rc"
+tm new-window -d -t "=$FLEET_TMUX_SESSION:20" "$inherited"
+t "an already running pane with the inherited flag can run desks up" await_geometry test -s "$T/inherited.rc"
+t "the inherited pane flag does not re-enable the layout" test "$(cat "$T/inherited.rc") $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = '0 0'
+
+decide_before=$(pane DECIDE)
+sid=$(jq -r '.DECIDE.session_id' "$FLEET_STATE/roster.json")
+printf '{"type":"user","timestamp":"2026-01-01T10:00:00Z","message":{"role":"user","content":"desk work"}}\n' > "$FLEET_CLAUDE_HOME/projects/slug/$sid.jsonl"
+"$FLEET" desks restart DECIDE --wait --no-proof --poll .5 --timeout 30 || exit 1
+t "DECIDE restarted into the ordinary desk layout" test "$(pane DECIDE)" != "$decide_before"
+t "the restart runner did not reactivate the startup flag" test "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = 0
 exit "$((FAILS != 0))"

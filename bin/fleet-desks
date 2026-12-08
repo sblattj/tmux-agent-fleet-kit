@@ -129,6 +129,13 @@ tsoft() {
   return 1
 }
 . "$BINDIR/../lib/fleet_desks_lock.sh"  # needs STATE (issue #228)
+lock_desk_setup() {
+  local lh
+  if ! lh=$(desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-900}"); then
+    die "another fleet desks up or desks restart (pid $lh) still holds the desks layout lock $DESKS_LOCK after ${FLEET_DESKS_LOCK_WAIT:-900}s; run it again once that one is done"
+  fi
+  trap 'desks_lock_drop $$' EXIT
+}
 ROLES_PY=$BINDIR/../lib/fleet_roles.py
 file_desks() { # roles.toml desks list (upper case, space-joined) when the file sets one, else nothing
   local out v src
@@ -168,13 +175,7 @@ if [ "${1:-}" = layout ]; then
       shift
       if [ "$verb" = disable ]; then
         [ "$#" -eq 1 ] || usage
-        active_desks=
-        for desk in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
-          if live "$desk"; then active_desks="${active_desks:+$active_desks,}$desk"; fi
-        done
-        if [ -n "$active_desks" ]; then
-          exec env FLEET_DESK_LAYOUT=0 bash "$0" up --only "$active_desks"
-        fi
+        lock_desk_setup
       fi
       desk_layout "$@"
       exit ;;
@@ -270,10 +271,7 @@ fi
 # issue #228: one desks up (or desks restart's stop + desks up) arranges the desk windows at a time; a restart runner
 # that already holds the lock passes its pid in FLEET_DESKS_LOCK_HOLDER
 if [ "$dry" = 0 ] && [ "$(desks_lock_holder)" != "${FLEET_DESKS_LOCK_HOLDER:-none}" ]; then
-  if ! lh=$(desks_lock_take $$ "${FLEET_DESKS_LOCK_WAIT:-900}"); then
-    die "another fleet desks up or desks restart (pid $lh) still holds the desks layout lock $DESKS_LOCK after ${FLEET_DESKS_LOCK_WAIT:-900}s; run it again once that one is done"
-  fi
-  trap 'desks_lock_drop $$' EXIT
+  lock_desk_setup
 fi
 
 # Read roles.toml before choosing the desk CLI and its per-role defaults.
@@ -749,15 +747,16 @@ slot() { # window index desk...: move the window of the first live desk named to
   for x in "$@"; do if live "$x"; then d=$x; break; fi; done
   [ -n "$d" ] || { echo "no live $*: window $w not placed"; return 0; }
   wid=$(tm display-message -p -t "$(roster_get "$d" pane)" '#{window_id}' 2>/dev/null) \
-    && cur=$(tm display-message -p -t "$wid" '#{window_index}' 2>/dev/null) \
+    || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
+  if [ "${adaptive:-0}" = 1 ] || [ -n "${layout_saved:-}" ]; then
+    desk_layout place "$wid" "$idx"
+    return
+  fi
+  cur=$(tm display-message -p -t "$wid" '#{window_index}' 2>/dev/null) \
     || { echo "WARN window $w: $d's pane changed under this run; not placed"; return 0; }
   [ "$cur" != "$idx" ] || { echo "window $w already at index $idx"; return 0; }
   occ=$(tm list-windows -t "=$SESSION" -F '#{window_index} #{window_id}' 2>/dev/null | awk -v i="$idx" '$1==i {print $2; exit}' || true)
   src=$wid; dst=$occ
-  if [ "${adaptive:-0}" = 1 ] || [ "${layout_active:-0}" = 1 ]; then
-    # A window id may resolve through a mirror, which makes tmux refuse a cross-session move.
-    src="=$SESSION:$cur"; dst="=$SESSION:$idx"
-  fi
   if [ -n "$occ" ]; then tsoft "window $w" swap-window -d -s "$src" -t "$dst" || return 0  # the window that sat there takes the desk's old index
   else tsoft "window $w" move-window -d -s "$src" -t "=$SESSION:$idx" || return 0
   fi
@@ -795,14 +794,17 @@ done
 
 adaptive=0
 layout_active=
-[ "$dry" = 1 ] || layout_active=$(tm show-options -qv -t "$SESSION" @fleet-desk-layout 2>/dev/null || true)
-if [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
-  adaptive=1
-elif [ "$layout_active" = 1 ]; then
+layout_saved=
+if [ "$dry" = 0 ]; then
+  layout_active=$(tm show-options -qv -t "=$SESSION:" @fleet-desk-layout 2>/dev/null || true)
+  layout_saved=$(tm show-options -qv -t "=$SESSION:" @fleet-desk-layout-saved-status 2>/dev/null || true)
+fi
+if [ "$layout_active" = disabling ] || { [ -n "$layout_saved" ] && [ "${FLEET_DESK_LAYOUT:-}" = 0 ]; }; then
   desk_layout disable
-  deska_moved=1
-  deskb_moved=1
-  deskc_moved=1
+# Inside tmux a shell may still carry the original opt-in after disable.
+elif [ -n "$layout_saved" ] ||
+     { [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ] && { [ "$layout_active" != 0 ] || [ -z "${TMUX:-}" ]; }; }; then
+  adaptive=1
 fi
 
 optional_desk() {
@@ -852,7 +854,11 @@ else
 fi
 # deskC: only a deskC desk in a window of its own kind, never a BROWSE that could not move (that would move deskB)
 if [ "$dry" = 1 ]; then slot deskC 2 LISTEN; else slot deskC 2 $(deskc_home); fi
-[ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
+if [ "$adaptive" = 0 ] && [ -z "$layout_saved" ]; then
+  [ -z "$active" ] || tm select-window -t "$active" 2>/dev/null || true
+elif [ "$created" = 1 ] && [ "$dry" = 0 ]; then
+  tm select-window -t "=$SESSION:0" 2>/dev/null || true
+fi
 if [ "$adaptive" = 1 ] && [ "$dry" = 0 ]; then
   desk_layout enable
 fi
