@@ -397,6 +397,69 @@ class More(cases.Rehearsal):
     def test_a_inbox_follows_watch_in_the_desks_line(self):
         self.inbox_rule("the line has WATCH", True, ["ROUTE", "DECIDE", "AUTH", "OUTBOX", "WATCH"])
 
+    def bare_fleet(self, tag):
+        """Only ROUTE and DECIDE, no watch.json, no PR work and no old desk's inbox: nothing but the roster says it is 0.x."""
+        f = cases.Fleet("G", tag)
+        self.addCleanup(f.close)
+        f.build_origin()
+        f.checkout()
+        f.run("bash", f.kit / "install/claude.sh", "--prefix", f.tmp / "prefix", "--no-desks")
+        f.fleet("desks", "up", "--no-proof", "--dir", f.work, "--cli", "claude", "--only", "ROUTE,DECIDE", timeout=300)
+        self.check("%s: ROUTE and DECIDE are up" % tag, checks.desks(f, ("ROUTE", "DECIDE")))
+        loops = seed.read_json(f.state / "pr-loops.json", {}).get("loops") or {}
+        traces = [str(p.relative_to(f.tmp)) for p in [f.state / "watch.json", f.config / "watch.json", f.state / "watch/pr-sweep.json",
+                                                      f.state / "started-on-1.json"] + [f.state / ("inbox/%s.jsonl" % d) for d in seed.RETIRED]
+                  if p.exists()] + ["a WATCH PR loop" for row in loops.values() if isinstance(row, dict) and row.get("lane") == "WATCH"]
+        roster = sorted(f.roster())
+        self.check("before: the roster is ROUTE and DECIDE only", [] if roster == ["DECIDE", "ROUTE"] else ["it is %s" % roster])
+        self.check("before: no other sign of 0.x", traces)
+        self.assertFalse(self.bad, "the fleet isn't the bare case, so the run would prove nothing:\n" + "\n".join(self.bad))
+        return f
+
+    def migrated(self, f, said, when):
+        """The whole migration ran: never trust the old updater's exit code or its 'updated:' line."""
+        journal = seed.read_json(f.state / "migration-1.0/journal.json", {})
+        self.check(when + ": the kit is the candidate", [] if f.git(f.kit, "rev-parse", "HEAD") == self.target else ["it isn't"])
+        self.check(when + ": the journal says complete",
+                   [] if journal.get("phase") == "complete" else ["phase %r; output: %s" % (journal.get("phase"), said.strip()[-1500:])])
+        self.check(when + ": browser jobs are on", [] if (f.config / "browser-jobs.json").exists() else ["no browser-jobs.json"])
+        self.check(when + ": no failure text", ["it says migration failed"] if "migration failed" in said else [])
+        r = f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "v1.0.0", "--to", "v1.0.0", "--install-root", f.kit,
+                  "--check", code=None)
+        self.check(when + ": --check says nothing is pending", [] if not r.stdout.strip() and r.returncode == 0 else
+                   ["exit %d: %s" % (r.returncode, (r.stdout + r.stderr).strip()[-300:])])
+        mine = ("state/migration-1.0/journal.json", "state/migration-1.0/backup.json", "config/browser-jobs.json")
+        before = checks.files(f, mine)
+        r = f.fleet("update", code=None, timeout=300)
+        self.check(when + ": a second update runs no step", checks.same(before, f, mine) +
+                   (["it says: " + (r.stdout + r.stderr).strip()[-600:]] if "migration failed" in r.stdout + r.stderr else []))
+
+    def test_g_legacy_updater_with_only_route_and_decide(self):
+        """review-engine-9097668: v0.73.1's updater runs the migration with --from legacy. With only ROUTE and DECIDE in
+        the roster 90976688 took that for 'nothing to migrate' and left a 1.0 kit without browser jobs or desk restarts."""
+        f = self.bare_fleet("v0.73.1")
+        self.target = f.publish_candidate()
+        r = f.fleet("update", code=None, timeout=600)
+        said = r.stdout + r.stderr
+        print("legacy update: exit %d\n%s" % (r.returncode, said[-3000:]), flush=True)
+        self.migrated(f, said, "legacy update")
+        self.check("legacy update: INBOX runs once", checks.processes(f, "INBOX", 1))
+        self.verdict()
+
+    def test_g_files_moved_before_the_migration_ran(self):
+        """The kit files are 1.0 but the migration never started (an updater killed in between, or a move by hand).
+        A plain fleet update on the 1.0 kit has to run it, whatever --from it passes."""
+        f = self.bare_fleet("v0.73.1")
+        self.target = f.publish_candidate()
+        f.git(f.kit, "fetch", "-q", "origin", "--tags")
+        f.git(f.kit, "reset", "-q", "--keep", self.target)
+        self.check("moved: no journal yet", [] if not (f.state / "migration-1.0/journal.json").exists() else ["there is one"])
+        r = f.fleet("update", code=None, timeout=600)
+        said = r.stdout + r.stderr
+        print("update after the move: exit %d\n%s" % (r.returncode, said[-3000:]), flush=True)
+        self.migrated(f, said, "after the move")
+        self.verdict()
+
     def test_a_direct_jump(self):
         """0.73.1 straight to 1.0: its updater moves the kit first, the new kit does the rest."""
         f = self.claude_fleet("A", "v0.73.1")
