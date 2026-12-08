@@ -81,6 +81,16 @@ def move(desk, pane, old, new, script):
         self.assertFalse(any(self.live(desk) for desk in OLD))
         self.assertTrue(self.live("ROUTE"))
 
+    def test_a_desk_that_was_unclear_at_first(self):
+        """Its script outlasted one full wait. When it is closed later in the same run, its script gets time to end again."""
+        self.ok(hook="""
+import time, fleet_migration_panes as panes
+panes.WAITED.add((str(core.Roots().state), "WATCH"))
+real, end = panes.running_scripts, []
+at(" park WATCH", lambda: end.append(time.monotonic() + 1), after=True)
+panes.running_scripts = lambda ctx: real(ctx) | ({"WATCH"} if end and time.monotonic() < end[0] else set())""")
+        self.assertFalse(self.live("WATCH"))
+
     def test_a_row_with_the_pane_of_another_desk(self):
         roster = self.state / "roster.json"
         good, pane = roster.read_text(), self.roster()["WATCH"]["pane"]
