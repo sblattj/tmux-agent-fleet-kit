@@ -1358,6 +1358,19 @@ class Living(unittest.TestCase):
                 self.tick(t + 1801)
                 self.assertEqual([words in q["question"] for q in self.questions()], [True, True])
 
+    def test_odd_values_from_an_adapter_never_reach_the_ledger(self):
+        (self.root / "list.json").write_text(json.dumps([
+            {"id": "a\0b", "state": "drafted"}, {"id": "two words", "state": "drafted"}, {"id": "half \ud83d", "state": "drafted"},
+            {"id": ["x"], "state": "drafted"},
+            {"id": "odd", "state": "drafted", "chat": ["x"], "line": {}, "topic": [1], "from": {}, "sha": 5.5, "messageId": {}},
+            {"id": "good", "state": "drafted", "chat": "Pat", "line": "text", "topic": "t", "from": "lane-a", "sha": "ab"}]))
+        self.fleet("sync")
+        self.assertEqual(sorted(self.ledger()), ["good", "odd"])
+        self.assertEqual([self.row("odd").get(k) for k in ("chat", "line", "topic", "from", "messageId", "sha")],
+                         [None] * 5 + ["5.5"])
+        self.assertEqual([self.row("good")[k] for k in ("chat", "line", "topic", "from", "sha")],
+                         ["Pat", "text", "t", "lane-a", "ab"])
+
     def test_an_odd_row_for_one_draft_leaves_the_question_about_the_other(self):
         for mid in ("d1", "d2"):
             self.unclear(mid, thread=mid, chat=mid)
@@ -1448,6 +1461,9 @@ class Living(unittest.TestCase):
         self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
         box.rmdir()
         away.rename(box)
+        box.chmod(0o200)  # a new line could be written, but whether the last one is there can't be seen
+        self.tick(t + 6 * HOUR + 60)
+        box.chmod(0o600)
         self.assertEqual(self.inbox("DECIDE", "reminder"), [])
         for hours in (7, 8):
             self.tick(t + hours * HOUR)
@@ -1531,7 +1547,7 @@ class Living(unittest.TestCase):
         t = int(time.time())
         for mid in ("d1", "d2", "d3", "d4"):
             self.old(mid, t)
-        self.edit("d2", **{"from": "half \ud83d", "app": "half \ud83d", "chat": "two\nlines \ud83d"})
+        self.edit("d2", **{"from": "half \ud83d", "app": "two\nlines \ud83d", "chat": "two\nlines \ud83d"})
         self.edit("d4", rechecks=5)  # a damaged row is set aside: no reminder, and ROUTE hears about it
         self.tick(t + 5 * HOUR)
         said = self.inbox("DECIDE", "reminder")
