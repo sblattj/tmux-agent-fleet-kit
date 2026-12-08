@@ -338,8 +338,8 @@ refuse_diverged() {
   local head=$1 sha=$2 tag=$3 label=$4 base count kit installed=
   shift 4
   [ ! -r "$ROOT/VERSION" ] || installed=v$(tr -d ' \n' < "$ROOT/VERSION")
-  # The steps below would take a newer install back to $tag.
-  if semver_tag "$installed" && ver_gt "$installed" "$tag"; then
+  # The steps below would take a newer install back to $tag. The VERSION of a release candidate has no -rc part.
+  if semver_tag "$installed" && ver_gt "$installed" "${tag%%-*}"; then
     refuse "$label has diverged from $tag (fast-forward only), and the installed $installed is newer; run fleet update again when a release after $tag is out"
   fi
   base=$(git "$@" merge-base "$head" "$sha^{commit}" 2>/dev/null) \
