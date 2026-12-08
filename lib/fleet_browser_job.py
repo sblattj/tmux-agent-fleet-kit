@@ -26,17 +26,26 @@ States: queued -> running -> done | failed; running <-> waiting; queued -> cance
 A job that was running when its session went away may have changed something on a page: it is unclear, and never
 runs again by itself. A queued job never ran, so the next session takes it.
 
-Files in $FLEET_STATE/browser-jobs: jobs.json {"jobs": [...], "session": {...}}, jobs.lock, supervise.lock,
-supervise.log. Exit: 0 ok, 1 failed, 2 bad use or not allowed, 3 not enabled.
-Test seams (env): FLEET_BROWSER_JOBS_POLL, _WAKE_GAP, _NUDGE, _WAIT (seconds), _PANE (a command run as `CMD show|hide NAME`,
-replaces `fleet desks layout`), _NO_PROOF=1 (launch a stub CLI). Python 3.8+, stdlib only.
+Every lane can read every job's text and result (list, show): no secrets in a job.
+
+Files in $FLEET_STATE/browser-jobs: jobs.json {"jobs": [...], "session": {...}, "tells": [lines still to send to ROUTE or
+DECIDE], "damaged": [rows set aside]}, jobs.lock, supervise.lock, supervise.log, jobs.damaged-<hash>.json.
+Damage: a row that isn't a job moves to "damaged" and never runs; a file that isn't a store is kept as jobs.damaged-*.json
+and a new store starts. ROUTE is told once. A busy lock, a read error or a full disk is not damage: nothing moves, and the
+command or the supervisor's next round tries again.
+Exit: 0 ok, 1 failed, 2 bad use or not allowed, 3 not enabled.
+Test seams (env): FLEET_BROWSER_JOBS_POLL, _WAKE_GAP, _NUDGE, _WAIT, _PANE_GAP, _NO_ROW, _UNKNOWN (seconds),
+_PANE (a command run as `CMD show|hide NAME`, replaces `fleet desks layout`), _NO_PROOF=1 (launch a stub CLI).
+Python 3.8+, stdlib only.
 """
 import argparse
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -55,12 +64,14 @@ import fleet_roster  # noqa: E402
 SESSION = "BROWSER-JOBS"
 PROMPT = os.path.join(HERE, "browser_jobs_prompt.md")
 FLEET = os.path.join(ROOT, "bin", "fleet")
-OPEN = ("queued", "running", "waiting")
+STATES = ("queued", "running", "waiting", "done", "failed", "cancelled", "unclear")
+HOLDS = ("human", "auth", "decide")
+LOCK_WAIT = 5.0  # seconds a command waits for jobs.lock
 IDLE = 180.0
 MAX_TEXT = 16000
 MAX_STARTS = 2   # starts in a row without one `next`, then the queued jobs fail
 MAX_WAKES = 5    # wakes in a row without one `next`, then the session is stopped and started again
-MAX_SENDS = 20
+MAX_SENDS = 20   # tries for one report or line, each counted before it is sent
 MAX_NUDGES = 3   # reminders about a job that stays running, then ROUTE is told once
 WAKE = "BROWSER-JOB-WAKE: a browser job is queued; run fleet browser-job next"
 # what the asking lane's env must not decide for the session
@@ -110,16 +121,132 @@ def base():
     return os.path.join(fleet_mesh.state_dir(), "browser-jobs")
 
 
-def _load():
-    """The store. A missing file is empty; a broken one raises, so it is never written over."""
+def _num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < 1e12  # not NaN, not infinite
+
+
+def _str(v):
+    if not isinstance(v, str):
+        return False
     try:
-        with open(os.path.join(base(), "jobs.json")) as f:
-            d = json.load(f)
-    except FileNotFoundError:
-        return {"jobs": [], "session": {}}
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+JOB_TEXT = ("notice", "why", "result", "run", "session", "takenAt", "closedAt", "reportedAt", "reportFailedAt", "waitOn")
+JOB_NUM = ("sends", "nudges", "nudgedAt", "runAt")
+SESSION_OK = {"state": lambda v: v in ("none", "starting", "live", "stopping"), "error": _str,
+              "shown": lambda v: v in ("yes", "no"), "paneVerb": lambda v: v in ("show", "hide"),
+              "starts": _num, "wakes": _num, "idleSince": _num, "lastWake": _num, "paneAt": _num, "noRowSince": _num,
+              "unknownSince": _num, "unknownTold": lambda v: isinstance(v, bool)}
+
+
+def job_ok(j):
+    """Every field the code below reads has the type it expects."""
+    if not isinstance(j, dict) or not all(_str(j.get(k)) and j[k] for k in ("id", "from", "text", "at")) \
+            or not isinstance(j.get("state"), str) or j["state"] not in STATES or not _num(j.get("t")):
+        return False
+    if any(j.get(k) is not None and not _str(j[k]) for k in JOB_TEXT) or any(k in j and not _num(j[k]) for k in JOB_NUM):
+        return False
+    if j["state"] == "running":
+        return "runAt" in j
+    return j["state"] != "waiting" or (j.get("waitOn") in HOLDS and bool(j.get("why")))
+
+
+def tell_ok(t):
+    return isinstance(t, dict) and all(_str(t.get(k)) and t[k] for k in ("id", "to", "text")) and _num(t.get("sends"))
+
+
+def tell(doc, to, text):
+    """A line for ROUTE or DECIDE, saved with the change it is about and sent by send_notices."""
+    doc["tells"].append({"id": uuid.uuid4().hex[:10], "to": to, "text": text, "sends": 0})
+
+
+def _new():
+    return {"jobs": [], "session": {}, "tells": [], "damaged": []}
+
+
+def _parse(raw):
+    """(store, what was set aside), or (None, None) when this is not a job store."""
+    try:
+        d = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return None, None
     if not isinstance(d, dict) or not isinstance(d.get("jobs"), list) or not isinstance(d.get("session"), dict):
-        raise ValueError("%s is not a job store" % os.path.join(base(), "jobs.json"))
-    return d
+        return None, None
+    ids = [j["id"] for j in d["jobs"] if isinstance(j, dict) and isinstance(j.get("id"), str)]
+    twice = set() if len(set(ids)) == len(ids) else {i for i in ids if ids.count(i) > 1}
+    # two rows with one id: one may have run, so neither is handed out
+    good = [j for j in d["jobs"] if job_ok(j) and j["id"] not in twice]
+    bad = [] if len(good) == len(d["jobs"]) else [j for j in d["jobs"] if not job_ok(j) or j["id"] in twice]
+    d["jobs"] = good
+    d["session"] = {k: v for k, v in d["session"].items() if v is not None}  # null is the same as not there
+    odd = {k: v for k, v in d["session"].items() if k in SESSION_OK and not _ok(SESSION_OK[k], v)}
+    if odd:
+        d["session"] = {k: v for k, v in d["session"].items() if k not in odd}
+        bad.append({"session": odd})
+    tells = d.get("tells", [])
+    if not isinstance(tells, list) or not all(tell_ok(t) for t in tells):
+        bad.append({"tells": tells})
+        tells = [t for t in tells if tell_ok(t)] if isinstance(tells, list) else []
+    d["tells"] = tells
+    old = d.get("damaged", [])
+    d["damaged"] = (old if isinstance(old, list) else [old]) + bad
+    return d, bad
+
+
+def _ok(check, v):
+    try:
+        return bool(check(v))
+    except TypeError:
+        return False
+
+
+def _read():
+    """(store, damage: None, or the bytes of a file that is not a store, or the parts set aside). Writes nothing. A read
+    error is raised: the file may be fine."""
+    try:
+        with open(os.path.join(base(), "jobs.json"), "rb") as f:
+            raw = f.read()
+    except FileNotFoundError:
+        return _new(), None
+    doc, bad = _parse(raw)
+    return (_new(), raw) if doc is None else (doc, bad or None)
+
+
+def _set_aside(doc, hurt):
+    """Keep the damage, put the line to ROUTE in the store, save. Under jobs.lock. A crash or a full disk on the way leaves
+    jobs.json as it was."""
+    path = os.path.join(base(), "jobs.json")
+    if isinstance(hurt, bytes):
+        kept = os.path.join(base(), "jobs.damaged-%s.json" % hashlib.sha256(hurt).hexdigest()[:12])  # one copy per content
+        try:
+            os.link(path, kept)
+        except FileExistsError:
+            pass
+        except OSError:
+            shutil.copyfile(path, kept + ".part")  # no hard links here; half a copy must not count as kept
+            os.replace(kept + ".part", kept)
+        tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB: the job store could not be read. It is kept as %s and a new one was "
+             "started. The jobs in it won't run and their lanes were not told. One may have been running, so check the page "
+             "before anyone asks for it again." % kept)
+    else:
+        ids = [j["id"] for j in hurt if isinstance(j, dict) and _str(j.get("id"))]
+        tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB: %d damaged part(s) of the job store were set aside under \"damaged\" "
+             "in %s%s. They won't run and their lanes were not told. One may have been running, so check the page before "
+             "anyone asks for it again. The other jobs go on." % (len(hurt), path, " (%s)" % ", ".join(ids)[:300] if ids else ""))
+    _save(doc)
+
+
+def _load():
+    """The store for reading. Takes the lock only to set damage aside."""
+    doc, hurt = _read()
+    if hurt is not None:
+        with store() as doc:
+            pass
+    return doc
 
 
 def _save(doc):
@@ -138,16 +265,30 @@ def _save(doc):
 
 
 @contextlib.contextmanager
-def store():
-    """The store under jobs.lock, saved when the block ends without an exception."""
+def store(after=None):
+    """The store under jobs.lock, saved when the block ends without an exception. after() runs once it is saved, with the
+    lock still held."""
     os.makedirs(base(), mode=0o700, exist_ok=True)
     with open(os.path.join(base(), "jobs.lock"), "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        doc = _load()
+        end = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise Refused("the browser job store is busy (jobs.lock was held for %d seconds). Nothing was saved; run "
+                                  "the command again" % LOCK_WAIT, 1)
+                time.sleep(0.02)
+        doc, hurt = _read()
+        if hurt is not None:
+            _set_aside(doc, hurt)
         before = json.dumps(doc)
         yield doc
         if json.dumps(doc) != before:
             _save(doc)
+        if after:
+            after()
 
 
 def find(doc, jid):
@@ -168,7 +309,8 @@ def close(job, state, notice, **more):
 
 # ---------------------------------------------------------------- the session's roster row
 def row():
-    return fleet_mesh.load_roster().get(SESSION) or {}
+    r = fleet_mesh.load_roster().get(SESSION)
+    return r if isinstance(r, dict) else {}
 
 
 def token(r):
@@ -176,8 +318,19 @@ def token(r):
     return "|".join(str(r.get(k) or "") for k in ("pane", "at", "resumedAt"))
 
 
-def pane_state(r):
-    return fleet_pane_owner.entry_state(SESSION, r, no_dead=True)
+GONE = (fleet_pane_owner.GONE, fleet_pane_owner.OTHER)
+
+
+def look():
+    """(the row, the state of its pane), from one question to tmux. Without a row (the roster can be empty for a moment) a
+    pane that runs this session's launch script still means it is up, so the answer is unknown, not gone."""
+    r, snap = row(), fleet_pane_owner.snapshot()
+
+    def state(pane):
+        return fleet_pane_owner.state(SESSION, pane, snap, no_dead=True)
+    if not r.get("pane") and (snap is None or any(state(p) == fleet_pane_owner.OWN for p in snap)):
+        return r, fleet_pane_owner.UNKNOWN
+    return r, state(r.get("pane"))
 
 
 def reconcile(doc, r, ps):
@@ -210,7 +363,8 @@ def spawn_supervisor():
 
 
 def say(text):
-    print("%s %s" % (_iso(), text), flush=True)
+    with contextlib.suppress(OSError):  # a full disk must not end the supervisor
+        print("%s %s" % (_iso(), text), flush=True)
 
 
 def launch_dir():
@@ -230,7 +384,7 @@ def launch_argv():
 def run_fleet(argv, timeout=300):
     """(ok, the last lines of its output). FLEET_ROLE is gone from the env, as in fleet-lifecycle's own launches."""
     # output goes to a file: a tmux server started by the launch would keep a pipe open
-    with tempfile.TemporaryFile("w+") as out:
+    with tempfile.TemporaryFile("w+", encoding="utf-8", errors="replace") as out:
         try:
             rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=out, timeout=timeout,
                                 env=child_env()).returncode
@@ -255,33 +409,77 @@ def send(to, text):
         return False
 
 
+def unsent(doc):
+    return [j for j in doc["jobs"] if j.get("notice")] + doc["tells"]
+
+
 def send_notices():
-    for j in [j for j in _load()["jobs"] if j.get("notice")]:
-        text = "BROWSER-JOB %s %s: %s" % (j["id"], j["state"], j["notice"])
-        ok = send(j["from"], text)
-        with store() as doc:
-            cur = find(doc, j["id"])
-            if cur.get("notice") != j["notice"] or cur["state"] != j["state"]:
-                continue  # it moved on while this was sent: the newer notice goes next
-            cur["sends"] = cur.get("sends", 0) + 1
-            if ok or cur["sends"] >= MAX_SENDS:
+    for was in unsent(_load()):
+        def same(doc):
+            """The same report or line in the store now; None when it moved on (a newer notice goes next round)."""
+            return next((x for x in unsent(doc) if all(x.get(k) == was.get(k) for k in ("id", "state", "notice", "text"))), None)
+
+        def settle(doc, cur, stamp):
+            if "to" in cur:
+                doc["tells"].remove(cur)
+            else:
                 cur["notice"] = None
-                cur["reportedAt" if ok else "reportFailedAt"] = _iso()
+                cur[stamp] = _iso()
+        with store() as doc:  # counted first: while the store can't be written, nothing is sent
+            cur = same(doc)
+            go = bool(cur) and cur.get("sends", 0) < MAX_SENDS
+            if go:
+                cur["sends"] = cur.get("sends", 0) + 1
+            elif cur:
+                settle(doc, cur, "reportFailedAt")
+        if go and send(was["to"] if "to" in was else was["from"],
+                       was["text"] if "to" in was else "BROWSER-JOB %s %s: %s" % (was["id"], was["state"], was["notice"])):
+            with store() as doc:
+                cur = same(doc)
+                if cur:
+                    settle(doc, cur, "reportedAt")
+
+
+def on_human(doc):
+    return [j for j in having(doc, "waiting") if j["waitOn"] == "human"]
+
+
+def tell_human(doc, text):
+    """One line to DECIDE about the jobs that wait on the human and that DECIDE has not heard about."""
+    new = [j for j in on_human(doc) if not j.get("told")]
+    if new:
+        tell(doc, fleet_mesh.desk_name(), "BROWSER-JOB needs the human, %s %s"
+             % (text, "; ".join("%s: %s" % (j["id"], j["why"]) for j in new)))
+    for j in new:
+        j["told"] = True
 
 
 def plan(doc, r, ps, now):
-    """What to do next: start, stop, wake, nudge, stuck, show, hide, unseen, exit or None. Runs under the store lock."""
+    """What to do next: start, stop, wake, nudge, show, hide, exit or None. Runs under the store lock."""
     s = doc["session"]
+    if r:
+        s["noRowSince"] = None
+    elif having(doc, "running", "waiting"):
+        # an empty or half-written roster is not a lost session: look again before any job is called unclear
+        if not s.get("noRowSince"):
+            s["noRowSince"] = now
+        if now - s["noRowSince"] < _secs("NO_ROW", 30):
+            return None
     reconcile(doc, r, ps)
     queued, running, waiting = having(doc, "queued"), having(doc, "running"), having(doc, "waiting")
     if ps == fleet_pane_owner.UNKNOWN:
+        if not s.get("unknownSince"):
+            s["unknownSince"] = now
+        if (queued or running or waiting) and not s.get("unknownTold") and now - s["unknownSince"] >= _secs("UNKNOWN", 300):
+            s["unknownTold"] = True
+            tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB: the jobs are on hold, because the kit can't tell whether lane %s is "
+                 "up. Either tmux doesn't answer, or the lane's pane is there and its roster row is not." % SESSION)
         return None
-    human = [j for j in waiting if j.get("waitOn") == "human"]
+    s.update(unknownSince=None, unknownTold=None)
+    human = on_human(doc)
     if ps != fleet_pane_owner.OWN:
-        unseen = human and s.get("shown") is not None
-        s.update(state="none", shown=None, idleSince=None)
-        if unseen:
-            return "unseen"  # parked with a job that needs the human: its pane is gone
+        s.update(state="none", shown=None, paneVerb=None, idleSince=None)
+        tell_human(doc, "and its session was parked. A message to %s reopens it." % SESSION)
         if queued and s.get("starts", 0) >= MAX_STARTS:
             for j in queued:
                 close(j, "failed", "The browser session did not start, so this job never ran. Last error: %s"
@@ -297,11 +495,14 @@ def plan(doc, r, ps, now):
                 return "wake"
             s.update(state="starting", starts=s.get("starts", 0) + 1, wakes=0, lastWake=now)
             return "start"
-        return None if any(j.get("notice") for j in doc["jobs"]) else "exit"
+        return None if unsent(doc) else "exit"
     s["state"] = "live"
-    if human and not s.get("shown"):
+    verb = "show" if human else "hide"
+    again = s.get("paneVerb") != verb or now - s.get("paneAt", 0) >= _secs("PANE_GAP", 60)
+    # each new hold asks again, also while the pane is up: the layout may have no room for it any more
+    if human and (any(not j.get("paned") for j in human) or (s.get("shown") != "yes" and again)):
         return "show"
-    if not human and s.get("shown"):
+    if not human and s.get("shown") and again:
         return "hide"
     if queued and not running:
         s["idleSince"] = None
@@ -316,8 +517,12 @@ def plan(doc, r, ps, now):
     for j in running:  # a session that ended its turn without closing the job would block the queue in silence
         if j.get("nudges", 0) <= MAX_NUDGES and now - j.get("nudgedAt", j["runAt"]) >= _secs("NUDGE", 900):
             j.update(nudges=j.get("nudges", 0) + 1, nudgedAt=now)
-            return "nudge" if j["nudges"] <= MAX_NUDGES else "stuck"
-    if queued or running or waiting or fleet_mesh.unread_asks(SESSION) or any(j.get("notice") for j in doc["jobs"]):
+            if j["nudges"] <= MAX_NUDGES:
+                return "nudge"
+            tell(doc, fleet_mesh.orch_name(), "BROWSER-JOB %s is still running after %d reminders, and later jobs wait behind "
+                 "it. Look at lane %s; stopping that lane reports the job as unclear and lets the others run."
+                 % (j["id"], MAX_NUDGES, SESSION))
+    if queued or running or waiting or fleet_mesh.unread_asks(SESSION) or unsent(doc):
         s["idleSince"] = None
         return None
     if not s.get("idleSince"):
@@ -328,16 +533,10 @@ def plan(doc, r, ps, now):
     return "stop"
 
 
-def dead(r):
-    """The row says live, its pane is gone."""
-    return bool(r) and r.get("status") in (None, "", "live") and pane_state(r) in (fleet_pane_owner.GONE, fleet_pane_owner.OTHER)
-
-
-def park_row():
-    """A stopped or crashed session's row: the state fleet restore and desks up leave alone. It keeps the laneId, so the
-    next session has the same reserved tabs."""
-    r = row()
-    if not dead(r):
+def park_row(r, ps):
+    """A stopped or crashed session's row (live, its pane gone) gets the state fleet restore and desks up leave alone. It
+    keeps the laneId, so the next session has the same reserved tabs."""
+    if not r or r.get("status") not in (None, "", "live") or ps not in GONE:
         return
 
     def park(doc):
@@ -347,62 +546,55 @@ def park_row():
     fleet_roster.update(park)
 
 
-def human_why(doc):
-    return "; ".join("%s: %s" % (j["id"], j.get("why")) for j in having(doc, "waiting") if j.get("waitOn") == "human")
-
-
 def act(what):
+    """False when it failed and the next round should wait a moment."""
     if what == "start":
-        argv = launch_argv()
-        ok, out = run_fleet(argv)
+        ok, out = run_fleet(launch_argv())
         say("start ok=%s %s" % (ok, out))
         with store() as doc:
             doc["session"]["error"] = None if ok else out
-    elif what == "stop":
+        return ok
+    if what == "stop":
         ok, out = run_fleet([FLEET, "stop", SESSION], timeout=120)
         say("stop ok=%s %s" % (ok, out))
-        park_row()
-    elif what == "wake":
-        send(SESSION, WAKE)
-    elif what in ("nudge", "stuck"):
-        ids = ", ".join(j["id"] for j in having(_load(), "running"))
-        if what == "nudge":
-            send(SESSION, "BROWSER-JOB-CHECK: %s is still running. Go on with it, or close it with done, fail or wait." % ids)
-        else:
-            send(fleet_mesh.orch_name(), "BROWSER-JOB %s is still running after %d reminders, and later jobs wait behind it. "
-                 "Look at lane %s; stopping that lane reports the job as unclear and lets the others run."
-                 % (ids, MAX_NUDGES, SESSION))
-    elif what == "unseen":
-        send(fleet_mesh.desk_name(), "BROWSER-JOB needs the human, and its session was parked. A message to %s reopens it. %s"
-             % (SESSION, human_why(_load())))
-    elif what in ("show", "hide"):
-        ok, out = pane(what)
-        say("pane %s ok=%s %s" % (what, ok, out))
-        with store() as doc:
-            doc["session"]["shown"] = what == "show"
-            why = human_why(doc)
-        if what == "show" and (not ok or "deferred" in out):  # deferred: the layout has no room for it yet
-            send(fleet_mesh.desk_name(), "BROWSER-JOB needs the human, and its pane is not on the desk screen. Look at tmux "
-                 "window %s. %s" % (SESSION, why))
+        park_row(*look())
+        return ok
+    if what == "wake":
+        return send(SESSION, WAKE)
+    if what == "nudge":
+        return send(SESSION, "BROWSER-JOB-CHECK: %s is still running. Go on with it, or close it with done, fail or wait."
+                    % ", ".join(j["id"] for j in having(_load(), "running")))
+    ok, out = pane(what)
+    say("pane %s ok=%s %s" % (what, ok, out))
+    ok = ok and "deferred" not in out  # deferred: the layout can't do it right now
+    with store() as doc:
+        s = doc["session"]
+        s.update(paneVerb=what, paneAt=time.time())
+        if what == "hide":
+            s["shown"] = None if ok else s.get("shown")
+            return ok
+        s["shown"] = "yes" if ok else "no"
+        for j in on_human(doc):
+            j["paned"] = True
+        if not ok:
+            tell_human(doc, "and its pane is not on the desk screen. Look at tmux window %s." % SESSION)
+    return ok
 
 
 def decide(lk):
     """One round of plan(). A missing pane is judged under the lane lock that launch, park, stop and reopen hold: park
     kills the pane before it marks the row, and a reopen has no pane yet."""
-    r = row()
-    ps = pane_state(r)
-    gone = ps in (fleet_pane_owner.GONE, fleet_pane_owner.OTHER)
+    r, ps = look()
+    what = None
     try:
-        with (fleet_move.lane_lock(SESSION) if gone else contextlib.nullcontext()):
-            if gone:
-                r = row()
-                ps = pane_state(r)
-            with store() as doc:
-                what = plan(doc, r, ps, time.time())  # first the jobs, then the row: a held job outlives a park, not a crash
-                if ps in (fleet_pane_owner.GONE, fleet_pane_owner.OTHER):
-                    park_row()
-                if what == "exit":
-                    lk.close()  # while jobs.lock is held: a job written after this finds supervise.lock free
+        with (fleet_move.lane_lock(SESSION) if ps in GONE else contextlib.nullcontext()) as held:
+            if held is not None:
+                r, ps = look()
+            # supervise.lock goes while jobs.lock is held and after the save: a job written after this finds it free
+            with store(lambda: lk.close() if what == "exit" else None) as doc:
+                what = plan(doc, r, ps, time.time())
+            if held is not None:
+                park_row(r, ps)  # first the jobs, then the row: a held job outlives a park, not a crash
             return what
     except fleet_move.Refused:
         return None  # a lane command is at work on the session; look again next round
@@ -425,27 +617,29 @@ def supervise():
             if what == "exit":
                 say("supervisor %d done" % os.getpid())
                 return 0
-            if what:
-                act(what)
+            if what and act(what) is False:
+                what = None  # the pause below
             errors = 0
         except Exception as e:  # noqa: BLE001  one bad round must not drop the jobs; the bound ends a hopeless one
             errors += 1
             say("WARN round failed (%d): %s: %s" % (errors, type(e).__name__, e))
-            if errors >= 20:
+            if errors >= 20 or lk.closed:  # without its lock it must not go on; fleet tick starts another
                 return 1
             what = None
         if what not in ("stop", "start"):
-            time.sleep(_secs("POLL", 3))
+            time.sleep(min(30.0, _secs("POLL", 3) * max(1, errors)))
 
 
 def recover():
-    """fleet tick: bring the supervisor back after a reboot or a kill, when a job is open or unreported, or the session
-    is up or left a live row behind. Without a job store this reads one path and does nothing."""
+    """fleet tick: bring the supervisor back after a reboot or a kill, when a job is open or unreported, the store is
+    damaged, or the session's row says live. It never asks tmux: the supervisor does that. Without a job store this reads
+    one path and does nothing."""
     if not os.path.isfile(os.path.join(base(), "jobs.json")):
         return
-    doc = _load()
-    if having(doc, "queued", "running") or any(j.get("notice") for j in doc["jobs"]) \
-            or dead(row()) or (row() and pane_state(row()) == fleet_pane_owner.OWN):
+    doc, hurt = _read()
+    r = row()
+    if hurt is not None or having(doc, "queued", "running") or unsent(doc) or any(not j.get("told") for j in on_human(doc)) \
+            or (r and r.get("status") in (None, "", "live")):
         spawn_supervisor()
 
 
@@ -458,6 +652,8 @@ def text_arg(text, path, what):
         except (OSError, UnicodeDecodeError) as e:
             raise Refused("can't read %s: %s" % (path, e))
     text = (text or "").strip()
+    if not _str(text):
+        raise Refused("%s is not valid UTF-8" % what)
     if not text:
         raise Refused("%s is empty" % what)
     if len(text) > MAX_TEXT:
@@ -492,13 +688,15 @@ def cmd_request(a):
     except OSError as e:
         print("WARN the job is recorded, but its supervisor did not start (%s); fleet tick tries again" % e, file=sys.stderr)
     end = time.time() + _secs("WAIT", 30)
+    state, st = "queued", "starting"
     while True:
-        doc = _load()
-        job, st = find(doc, jid), doc["session"].get("state") or "starting"
-        if job["state"] != "queued" or st == "live" or time.time() >= end:
+        with contextlib.suppress(OSError, Refused):  # the job is saved: a failed look must not make the lane ask twice
+            doc = _read()[0]
+            state, st = find(doc, jid)["state"], doc["session"].get("state") or "starting"
+        if state != "queued" or st == "live" or time.time() >= end:
             break
         time.sleep(0.2)
-    print("OK %s state=%s session=%s" % (jid, job["state"], "failed" if job["state"] == "failed" else st))
+    print("OK %s state=%s session=%s" % (jid, state, "failed" if state == "failed" else st))
 
 
 def cmd_list(a):
@@ -590,7 +788,7 @@ def cmd_fail(a):
 def cmd_wait(a):
     text = text_arg(a.why, None, "--why")
     move(a.id, ("running",), lambda d, j, r: j.update(
-        state="waiting", waitOn=a.on, why=text, notice="on hold for %s: %s" % (a.on, text), sends=0))
+        state="waiting", waitOn=a.on, why=text, told=False, paned=False, notice="on hold for %s: %s" % (a.on, text), sends=0))
 
 
 def cmd_resume(a):
@@ -598,7 +796,8 @@ def cmd_resume(a):
         busy = having(doc, "running")
         if busy:
             raise Refused("%s is still running; close it or put it on hold first" % busy[0]["id"])
-        j.update(state="running", waitOn=None, notice=None, runAt=time.time(), nudges=0, nudgedAt=time.time(), run=token(r), session=r.get("session_id"))
+        j.update(state="running", waitOn=None, notice=None, runAt=time.time(), nudges=0, nudgedAt=time.time(),
+                 run=token(r), session=r.get("session_id"))
     move(a.id, ("waiting",), change)
 
 
@@ -626,11 +825,13 @@ def main(argv):
     g.add_argument("--result-file")
     verb("fail", cmd_fail, "id").add_argument("--why", required=True)
     q = verb("wait", cmd_wait, "id")
-    q.add_argument("--on", required=True, choices=("human", "auth", "decide"))
+    q.add_argument("--on", required=True, choices=HOLDS)
     q.add_argument("--why", required=True)
     verb("resume", cmd_resume, "id")
     verb("supervise", lambda a: supervise())
     verb("recover", lambda a: recover())
+    for f in (sys.stdout, sys.stderr):  # `next` marks the job running before it prints: no locale may break the print
+        f.reconfigure(encoding="utf-8", errors="backslashreplace")
     a = p.parse_args(argv)
     try:
         return a.fn(a) or 0
