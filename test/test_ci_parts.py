@@ -259,7 +259,7 @@ class Workflow(unittest.TestCase):
                 ("tags removed", "    tags: ['v*']\n", "", "triggers"),
                 ("pull_request removed", "\n  pull_request:\n", "\n", "triggers"),
                 ("result not passed", ' --result "$RESULT"', "", "job result"),
-                ("part dropped", "          - {os: macos-latest, part: 2/4, id: 2}\n", "", "parts")):
+                ("part dropped", "          - {os: macos-latest, part: 2/5, id: 2}\n", "", "parts")):
             with self.subTest(name):
                 self.assertEqual(self.text.count(old), 1, "the text to break is not there exactly once")
                 found = workflow_problems(self.text.replace(old, new))
