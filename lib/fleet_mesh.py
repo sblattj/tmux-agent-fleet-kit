@@ -2092,15 +2092,43 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     entry = roster.get(to)
     is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
-    native = (steps is None and (native_ok or _MCP_CALL[0]) and not is_stopped and not held
-              and native_route(frm, to, entry, roster))
-    if native:
+    native_requested = ((native_ok or (steps is None and _MCP_CALL[0])) and not is_stopped and not held
+                        and native_route(frm, to, entry, roster))
+    native = False
+    if native_requested:
         rec["native"] = "pending"
-    if message_id is None or relay_replay:
-        _append_line(path, json.dumps(rec))
-    elif not append_once(path, rec, "id") and not wake_duplicate:
-        status = "delivered" if to in roster else "queued"
-        return "%s %s -> %s (inbox already written)" % (status, frm, to)
+    path = _inbox_path(to)
+    def write_inbox():
+        nonlocal native
+        if message_key:
+            _ensure_write_dir(path)
+            with open(path, "a+") as f:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+                if any(row.get("id") == msg_id for row in _locked_rows(f)):
+                    return False
+                f.write(json.dumps(rec) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        else:
+            _append_line(path, json.dumps(rec))
+        native = native_requested
+        if native and steps is not None:
+            steps["nativeAfter"] = time.time() + _env_float("FLEET_NATIVE_GRACE", NATIVE_GRACE)
+        return True
+
+    if steps is None:
+        if not write_inbox() and not wake_existing:
+            return "delivered %s -> %s (inbox already written)" % (frm, to)
+    elif not steps["commit_inbox"](write_inbox):
+        steps["skipped"] = True
+        return "queued (answer delivery already handled or changed): %s -> %s" % (frm, to)
+    if steps is not None:
+        if _inbox_message_read(to, msg_id) or (not native and msg_id in _native_confirmed(to)):
+            steps["wake"] = True
+            return "delivered %s -> %s (inbox already read or native wake confirmed)" % (frm, to)
+        if not entry or (held and "CLI move in progress" not in held):
+            steps["wakeStopped"] = True
+            return "queued (inbox written; %s): %s -> %s" % (held or "no live lane", frm, to)
     if frm != to and not move_pending(to):
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
     if held and "CLI move in progress" in held and not move_pending(to):
@@ -2998,8 +3026,8 @@ def _decisions_path():
     return os.path.join(state_dir(), "decisions.jsonl")
 
 
-def decisions():
-    return _with_decisions(lambda rows: rows, write=False)
+def decisions(*, path=None):
+    return _with_decisions(lambda rows: rows, write=False, path=path)
 
 
 def _idnum(did):
@@ -3036,7 +3064,7 @@ def _valid_recovery(row):
                 if (not isinstance(step, dict) or not isinstance(step.get("inbox"), bool)
                         or not isinstance(step.get("wake"), bool) or not isinstance(step.get("result"), str)
                         or type(step.get("wakeAttempts", 0)) is not int
-                        or type(step.get("wakeAfter", 0)) not in (int, float)):
+                        or any(type(step.get(k, 0)) not in (int, float) for k in ("wakeAfter", "nativeAfter"))):
                     return False
         elif (not isinstance(delivery.get("pending"), list)
               or not isinstance(delivery.get("results", {}), dict)
@@ -3044,6 +3072,9 @@ def _valid_recovery(row):
             return False
     return all(isinstance(item, dict) and all(isinstance(item.get(k), str) for k in ("key", "from", "to", "text"))
                and ("relayTo" not in item or isinstance(item["relayTo"], str))
+               and type(item.get("relayAttempts", 0)) is int
+               and type(item.get("relayAfter", 0)) in (int, float)
+               and all(isinstance(item.get(k, False), bool) for k in ("sent", "relayDone"))
                for item in row.get("pendingNotices") or [])
 
 
@@ -3306,6 +3337,51 @@ def _queue_decision_notice(row, sender, to, text, *, relay_to=None):
     row.setdefault("pendingNotices", []).append(notice)
 
 
+def _sync_split_notice(did, item):
+    """Claim one bounded attempt to mirror a split to the desk goal."""
+    # The same backoff as a wake, with one initial attempt in addition to the retries.
+    backoff = _DECISION_WAKE_BACKOFF
+    limit = len(backoff) + 1
+    when = time.time()
+    if item.get("relayDone") or item.get("relayAttempts", 0) >= limit:
+        return True
+    if when < item.get("relayAfter", 0):
+        return False
+
+    def reserve(rows):
+        row = _find_row(rows, did)
+        for pending in (row or {}).get("pendingNotices") or []:
+            if pending["key"] != item["key"]:
+                continue
+            attempts = pending.get("relayAttempts", 0)
+            if pending.get("relayDone") or attempts >= limit:
+                return True, None
+            if when < pending.get("relayAfter", 0):
+                return False, None
+            pending.update(relayAttempts=attempts + 1, relayAfter=when + backoff[min(attempts, len(backoff) - 1)])
+            return False, attempts + 1
+        return True, None
+
+    done, attempt = _with_decisions(reserve)
+    if attempt is None:
+        return done
+    try:
+        from fleet_decisions import _desk_sh, goal_items
+        relay_to = item["relayTo"]
+        if any(isinstance(goal, dict) and goal.get("id") == relay_to for goal in goal_items()):
+            current = get_decision(relay_to)
+            if current:
+                fields = {"relayTo": decision_askers(current)}
+                ok, detail = _desk_sh(["_revised", relay_to, json.dumps(fields)])
+                if not ok:
+                    raise OSError(detail)
+    except Exception as e:
+        if attempt == limit:
+            log("decision %s: split desk mirror retries exhausted (%s)" % (did, type(e).__name__))
+        return attempt == limit
+    return True
+
+
 def flush_decision_notices(*, recover_answers=True, rows=None):
     """Finish split and open notices recorded in the store before the transport runs."""
     results = {}
@@ -3318,36 +3394,48 @@ def flush_decision_notices(*, recover_answers=True, rows=None):
             log("decision log recovery: %s" % type(e).__name__)
     for row in rows:
         notices = row.get("pendingNotices") or []
-        sent = set()
+        progress = {}
         for item in notices:
-            try:
-                if "relayTo" in item:
-                    from fleet_decisions import _desk_sh, goal_items
-                    if any(isinstance(goal, dict) and goal.get("id") == item["relayTo"] for goal in goal_items()):
-                        current = get_decision(item["relayTo"])
-                        if current:
-                            fields = {"relayTo": decision_askers(current)}
-                            ok, detail = _desk_sh(["_revised", current["id"], json.dumps(fields)])
-                            if not ok:
-                                raise OSError(detail)
-                result = deliver(item["from"], item["to"], item["text"],
-                                 message_key=item["key"], wake_existing=True)
-            except Exception as e:
-                log("decision notice %s: %s" % (item["key"], type(e).__name__))
-                continue
-            sent.add(item["key"])
-            results[(row["id"], item["from"])] = result
-        if sent:
-            def clear(rows):
+            relay_done = "relayTo" not in item
+            if not relay_done:
+                try:
+                    relay_done = _sync_split_notice(row["id"], item)
+                except Exception as e:
+                    log("decision %s: split desk mirror recovery: %s" % (row["id"], type(e).__name__))
+            sent = item.get("sent", False)
+            if not sent:
+                try:
+                    result = deliver(item["from"], item["to"], item["text"],
+                                     message_key=item["key"], wake_existing=True)
+                except Exception as e:
+                    log("decision notice %s: %s" % (item["key"], type(e).__name__))
+                else:
+                    sent = True
+                    results[(row["id"], item["from"])] = result
+            if (sent and not item.get("sent")) or ("relayTo" in item and relay_done and not item.get("relayDone")):
+                progress[item["key"]] = sent, relay_done
+        if progress:
+            def save(rows):
                 current = _find_row(rows, row["id"])
                 if current is None:
                     return
-                pending = [item for item in current.get("pendingNotices") or [] if item["key"] not in sent]
+                pending = []
+                for item in current.get("pendingNotices") or []:
+                    sent, relay_done = progress.get(item["key"], (False, False))
+                    sent = sent or item.get("sent", False)
+                    relay_done = relay_done or item.get("relayDone", False)
+                    if sent and relay_done:
+                        continue
+                    if sent:
+                        item["sent"] = True
+                    if relay_done:
+                        item["relayDone"] = True
+                    pending.append(item)
                 if pending:
                     current["pendingNotices"] = pending
                 else:
                     current.pop("pendingNotices", None)
-            _with_decisions(clear)
+            _with_decisions(save)
     return results
 
 
@@ -3385,11 +3473,13 @@ def decision_equivalence(row):
 def _decision_identified(row):
     st = _stale()
     subject = row.get("subject") or {}
-    ref_pattern = (r"(?:[a-z0-9_.-]+/[a-z0-9_./-]+#\d+|[a-z][a-z0-9]+-\d+|[0-9a-f]{12,64}"
-                   r"|https?://\S+/(?:commit|releases/tag)/\S+)")
     if "sendApproval" in row and not isinstance(row["sendApproval"], bool):
         return False
-    return bool(subject.get("ref") or any(re.fullmatch(ref_pattern, ref, re.I) for _, ref in st.claim_refs(row)))
+    if st.parse_pr_ref(subject.get("ref")) and (subject.get("headSha") or subject.get("state")):
+        return True
+    repo_url = (r"https?://[^/\s]+/(?:[a-z0-9_.-]+/){2,}(?:-/)?"
+                r"(?:commit|commits|releases/tag|pull|pull-requests|merge_requests|issues)/[^\s]+")
+    return any(st.parse_pr_ref(ref) or re.fullmatch(repo_url, ref, re.I) for _, ref in st.claim_refs(row))
 
 
 def decision_recheck(row, read=None):
@@ -3417,8 +3507,14 @@ def decision_recheck(row, read=None):
 
 def _joinable(rows, rec):
     key = decision_equivalence(rec)
+    words = [rec["question"]] + [option["text"] for option in option_list(rec)]
+    words += [str(claim.get("text") or "") for claim in _stale().claims_of(rec)]
+    lane_relative = any(re.search(r"\b(?:I|me|my|mine|myself|you|your|yours|yourself|"
+                                  r"this (?:branch|lane|session|worktree))\b", text, re.I) for text in words)
     return [r for r in rows if r.get("status") == "open" and r.get("laneCall")
-            and _decision_identified(r) and decision_equivalence(r) == key and _revisions().current_rev(r) == _revisions().current_rev(rec)]
+            and (not lane_relative or decision_askers(r) == [rec["from"]])
+            and _decision_identified(r) and decision_equivalence(r) == key
+            and _revisions().current_rev(r) == _revisions().current_rev(rec)]
 
 
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
@@ -3448,6 +3544,10 @@ def append_decision(rec, *, desk_item=None, join=False, notice=False):
                     if old not in checked or _stale().facts_changed(dict(old, refreshedAt=checked_at), state_dir()):
                         continue
                     old.update(refreshedAt=checked_at, refreshedBy=rec["from"], subject=rec["subject"])
+                    if notice:
+                        _queue_decision_notice(old, rec["from"], desk_name(),
+                                               "[refreshed %s by %s] Still holds as of %s" %
+                                               (old["id"], rec["from"], checked_at))
                 prior_askers = decision_askers(old)
                 if rec["from"] not in prior_askers:
                     old["askers"] = prior_askers + [rec["from"]]
@@ -4537,10 +4637,13 @@ _DECISION_WAKE_BACKOFF = (60, 300, 1800)
 def _delivery_due(step, when=None):
     if step.get("handoff") or step.get("wake") or step.get("wakeStopped"):
         return False
+    if step.get("nativeAfter", 0) > (time.time() if when is None else when):
+        return False
     return not step["inbox"] or when is None or when >= step.get("wakeAfter", 0)
 
 
-def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover_notices=True, automatic=False):
+def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover_notices=True, automatic=False,
+                            native_ok=False):
     """Finish missing inbox writes and wakes for the current answer."""
     if recover_notices:
         flush_decision_notices(recover_answers=False)
@@ -4553,6 +4656,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
         return None
     key = delivery["key"]
     when = time.time() if automatic else None
+    native_instructions = {}
     for lane, received in delivery["lanes"].items():
         if not _delivery_due(received, when):
             continue
@@ -4570,6 +4674,8 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
                 if not entry["inbox"]:
                     write_inbox()
                     entry["inbox"] = True
+                    if "nativeAfter" in steps:
+                        entry.update(nativeAfter=steps["nativeAfter"], result="queued (native wake pending): %s" % lane)
                 return True
             return _with_decisions(commit)
 
@@ -4587,11 +4693,17 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
         steps = {"commit_inbox": commit_inbox, "commit_relay": commit_relay}
         try:
             result = deliver(delivery["from"], lane, delivery["text"], message_key="decision-answer-" + key,
-                             wake_existing=True, steps=steps)
+                             wake_existing=True, steps=steps, native_ok=native_ok)
         except Exception as e:
             result = "failed %s (answer still owed: %s)" % (lane, type(e).__name__)
             # A repeat answer also retries an interrupted wake.
             steps["interrupted"] = True
+
+        if steps.get("skipped"):
+            continue
+        if "nativeAfter" in steps and not steps.get("interrupted"):
+            native_instructions[lane] = result
+            continue
 
         def receipt(current):
             current_delivery = _current_delivery(current)
@@ -4600,6 +4712,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
             entry = current_delivery["lanes"][lane]
             if entry["wake"] or entry.get("handoff") or (entry.get("wakeStopped") and not steps.get("wake")):
                 return
+            entry.pop("nativeAfter", None)
             entry.update(wake=steps.get("wake", False), result=result,
                          interrupted=steps.get("interrupted", False))
             if steps.get("wakeStopped"):
@@ -4616,11 +4729,14 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
         row = update_decision(row["id"], receipt)
         if not (current_delivery := _current_delivery(row)) or current_delivery["key"] != key:
             return {}
+    row = get_decision(row["id"]) if native_instructions else row
     delivery = _current_delivery(row)
+    if not delivery or delivery["key"] != key:
+        return {}
     results = _delivery_results(delivery)
     if record_log or (retry_wakes and not automatic):
         _record_answer_log(row, delivery, results)
-    return results
+    return {**results, **native_instructions}
 
 
 def retry_pending_decision_deliveries():

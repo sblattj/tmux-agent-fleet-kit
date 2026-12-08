@@ -21,16 +21,6 @@ def _api():
     return fleet_ui_api
 
 
-def _read_jsonl(path):
-    """The dict rows of a jsonl store, read under its shared lock (issue #307: decisions.jsonl is rewritten in place,
-    and an unlocked read mid-rewrite drops open calls)."""
-    import fleet_mesh
-    try:
-        return fleet_mesh.read_decision_file(path)[0]
-    except NotADirectoryError:
-        return []
-
-
 def _read_roster(ctx):
     try:
         with open(ctx.path("roster.json"), encoding="utf-8") as f:
@@ -86,18 +76,9 @@ def _card(row):
 
 def open_rows(ctx):
     """The open decisions.jsonl rows, oldest first (by at, then file order). A later row for the same id wins."""
-    latest = {}
-    order = []
-    for r in _read_jsonl(ctx.path("decisions.jsonl")):
-        cid = r.get("id")
-        if not cid:
-            continue
-        if cid not in latest:
-            order.append(cid)
-        latest[cid] = r
-    rows = [latest[c] for c in order if latest[c].get("status") == "open"]
-    idx = {id(r): i for i, r in enumerate(rows)}
-    return sorted(rows, key=lambda r: (str(r.get("at") or ""), idx[id(r)]))
+    latest = {row["id"]: row for row in ctx.mesh.decisions(path=ctx.path("decisions.jsonl"))}
+    rows = [row for row in latest.values() if row.get("status") == "open"]
+    return sorted(rows, key=lambda row: row.get("at") or "")
 
 
 def calls(ctx):

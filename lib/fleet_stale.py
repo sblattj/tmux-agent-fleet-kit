@@ -350,9 +350,13 @@ def call_kind(call):
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
 
+_MAX_TTL = datetime.timedelta(days=366)
+_MALFORMED_TTL = "malformed stored TTL"
+
+
 def supported_ttl(value):
     duration = parse_duration(value)
-    return duration if duration and duration <= datetime.timedelta(days=366) else None
+    return duration if duration and duration <= _MAX_TTL else None
 
 
 def ttl_of(call):
@@ -365,7 +369,10 @@ def ttl_of(call):
         return int(duration.total_seconds()), own, "asker"
     kind = call_kind(call)
     txt = _ttl_config()[kind]
-    return int(parse_duration(txt).total_seconds()), txt, "default %s" % kind
+    source = "default %s" % kind
+    if own is not None:
+        source += " (%s)" % _MALFORMED_TTL
+    return int(parse_duration(txt).total_seconds()), txt, source
 
 
 def due_at(call):
@@ -403,6 +410,8 @@ def age_info(call, now=None):
     if stale:
         text = "STALE: %s, %s" % (text, ("ttl " + ttl) if not parse_iso(call.get("recheckAfter")) else
                                   "recheck time " + call["recheckAfter"] + " passed")
+    if _MALFORMED_TTL in src:
+        text += "; %s, using %s" % (_MALFORMED_TTL, ttl)
     return {"openedAt": call.get("at"), "refreshedAt": call.get("refreshedAt"), "ageSec": sec,
             "age": short_dur(sec) if sec is not None else "", "refreshedAgo": short_dur(rsec) if rsec is not None
             else None, "ttl": ttl, "ttlSource": src, "kind": call_kind(call), "dueAt": iso(due) if due else None,

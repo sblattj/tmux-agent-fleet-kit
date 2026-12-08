@@ -132,6 +132,28 @@ class TestCalls(UiCase):
         self.assertIn("> Q902: mint, but darker", lines)
         self.assertEqual(self._files(), before)
 
+    def test_hub_lists_legacy_and_malformed_ttls_with_other_cards(self):
+        path = os.path.join(self.state, "decisions.jsonl")
+        rows = [
+            {"id": "Q903", "status": "open", "at": "2025-01-01T00:00:00Z",
+             "from": "lane-a", "question": "Keep it for a year?", "ttl": "400d"},
+            {"id": "Q904", "status": "open", "at": "2025-01-01T00:00:00Z",
+             "from": "lane-b", "question": "Which icon fits?", "ttl": "soon"},
+            {"id": "Q905", "status": "open", "at": "2025-01-01T00:00:00Z", "question": 1},
+        ]
+        with open(path, "a", encoding="utf-8") as f:
+            for row in rows:
+                f.write(json.dumps(row) + "\n")
+        with self.hub() as h:
+            code, body, _ = h.get("/api/v1/calls")
+        self.assertEqual(code, 200, body)
+        cards = {card["id"]: card for card in body["calls"]}
+        self.assertEqual(set(cards), {"Q901", "Q902", "Q903", "Q904"})
+        self.assertEqual(cards["Q903"]["ttl"], "366d")
+        self.assertEqual(cards["Q903"]["dueAt"], "2026-01-02T00:00:00Z")
+        self.assertEqual(cards["Q904"]["ttl"], "24h")
+        self.assertIn("malformed stored TTL", cards["Q904"]["ageText"])
+
     def test_hub_serves_calls(self):
         with self.hub() as h:
             code, body, headers = h.get("/api/v1/calls")
