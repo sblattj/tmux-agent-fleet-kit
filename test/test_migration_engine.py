@@ -32,6 +32,8 @@ import fleet_migration_panes  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
 import fleet_pr_lanes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
+sys.path.insert(0, str(ROOT / "test"))
+from own_tmux import kill_own_tmux  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
 
 
@@ -444,33 +446,165 @@ class Pending(unittest.TestCase):
 
 
 class WayBack(Case):
-    def test_restarts_name_open_tabs(self):
-        """The earlier kit restarts a desk without looking at its browser tabs."""
-        kit = self.state.parent / "kit"
-        for tree, number in ((kit, "1.0.0"), (kit.with_name("kit.prev-v0.74.1"), "0.74.1")):
+    """What a finished rollback prints, through main, with real panes on a tmux server of its own."""
+    TABS = "look at the browser tabs it opened first"
+
+    def setUp(self):
+        super().setUp()
+        self.kit, self.phase, self.tabs = self.state.parent / "kit", "complete", {}
+        for tree, number in ((self.kit, "1.0.0"), (self.kit.with_name("kit.prev-v0.74.1"), "0.74.1")):
             tree.mkdir()
             (tree / "VERSION").write_text(number + "\n")
-        self.put("state/roster.json", {"ROUTE": {"pane": "%1"}, "AUTH": {"pane": "%2"}, "DECIDE": {"pane": "%3"},
-                                       "OUTBOX": {"pane": "%9"}, "INBOX": {}})
-        states = {**dict.fromkeys(("ROUTE", "AUTH", "OUTBOX", "INBOX"), fleet_migration_panes.RUNNING), "DECIDE": "stopped"}
+        (self.state / "launch").mkdir()
+        self.bin = self.state.parent / "bin"
+        self.bin.mkdir()
+        self.socket = f"fleet-engine-{os.getpid()}"
+        os.environ.update(FLEET_TMUX_SOCKET=self.socket, PATH=f"{self.bin}:{os.environ['PATH']}")
+        self.addCleanup(kill_own_tmux, self.socket)
+        self.rows = {name: self.desk(name) for name in ("ROUTE", "AUTH")}
+        self.rows["DECIDE"] = {"pane": "%77"}  # stopped
 
-        def tmux(ctx, *argv):
-            if argv[3] not in ("%1", "%2"):
-                raise core.Refusal("tmux display-message failed: can't find pane")
-            return {"%1": "11", "%2": "22"}[argv[3]]
+        def roll_back(ctx):
+            self.phase = "rolled-back"
 
-        with mock.patch.object(core, "Journal", lambda roots: SimpleNamespace(entries=["fleet_migration_desks"])), \
-                mock.patch.object(fleet_migration_panes, "desk_states", lambda ctx, rows: states), \
-                mock.patch.object(core.Ctx, "tmux", tmux), \
-                mock.patch.object(fleet_desk_tabs, "refusal", lambda desk, pid: {"11": None, "22": "AUTH has a tab"}.get(pid, "can't tell")):
-            desks = core.restarted_desks(core.Roots(), SimpleNamespace(install_root=kit), (0, 74, 1))
-        lines = WAY_BACK(core.Roots(), kit, True, desks)
-        self.assertEqual([line for line in lines if "tab" in line], ["Before you restart AUTH: AUTH has a tab"])
-        self.assertEqual([line.split()[-1] for line in lines if " desks restart " in line], ["ROUTE", "AUTH", "OUTBOX", "INBOX"])
-        for name in ("OUTBOX", "INBOX"):  # the row's pane is wrong or missing
-            self.assertIn(f"Before you restart {name}: can't tell", lines)
-        self.assertLess(lines.index("Before you restart AUTH: AUTH has a tab"), min(
-            i for i, line in enumerate(lines) if line.startswith("  ")))
+        def refusal(desk, pid):
+            found = self.tabs.get(desk)
+            if callable(found):
+                return found()
+            return found if pid == self.pids[desk] else f"wrong process for {desk}"
+        self.roll_back = roll_back
+        for target, name, value in (
+                (core, "Journal", lambda roots: SimpleNamespace(phase=self.phase, entries=["fleet_migration_desks"], missing=list,
+                                                                roll_back=self.roll_back)),
+                (core, "way_back", WAY_BACK), (core, "migration_lock", lambda roots: redirect_stderr(sys.stderr)),
+                (fleet_migration_panes, "WAITS", (0,)), (fleet_desk_tabs, "refusal", refusal)):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def desk(self, name):
+        script = self.state / f"launch/{name}.sh"
+        script.write_text("sleep 300\n:\n")
+        start = ["new-window", "-d"] if hasattr(self, "pids") else ["-f", "/dev/null", "new-session", "-d", "-s", "desks"]
+        pane, pid = subprocess.run(["tmux", "-L", self.socket, *start, "-P", "-F", "#{pane_id} #{pane_pid}", f"bash {script}"],
+                                   capture_output=True, text=True, check=True, timeout=20).stdout.split()
+        self.pids = {**getattr(self, "pids", {}), name: int(pid)}
+        return {"pane": pane}
+
+    def stub(self, name, text):
+        (self.bin / name).write_text(f"#!/bin/sh\n{text}\n")
+        (self.bin / name).chmod(0o755)
+
+    def printed(self, roster=None, code=0, files=True):
+        """{desk: the text before its restart or None}"""
+        self.phase = "complete"
+        self.put("state/roster.json", self.rows if roster is None else roster)
+        out, err = io.StringIO(), io.StringIO()
+        handlers = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT)}
+        try:
+            with mock.patch.object(core, "version", lambda root: (1, 0, 0)), redirect_stdout(out), redirect_stderr(err):
+                got = core.main(["--from", "v0.74.1", "--to", "v1.0.0", "--install-root", str(self.kit), "--rollback", "--worker"])
+        finally:
+            for number, handler in handlers.items():
+                signal.signal(number, handler)
+        self.out = out.getvalue()
+        self.assertEqual(got, code, self.out + err.getvalue())
+        self.assertEqual("  mv " in self.out, files and not code, self.out)
+        self.assertEqual("rules refresh" in self.out, not code, self.out)
+        before = dict(re.findall(r"^Before you restart (\w+): (.*)$", self.out, re.M))
+        desks = re.findall(r" desks restart (\w+)$", self.out, re.M)
+        self.assertLessEqual(set(before), set(desks))
+        return {desk: before.get(desk) for desk in desks}
+
+    def test_names_open_tabs_and_leaves_out_a_stopped_desk(self):
+        self.tabs["AUTH"] = "AUTH has a tab"
+        self.assertEqual(self.printed(), {"ROUTE": None, "AUTH": "AUTH has a tab"})
+        self.assertLess(self.out.index("Before you restart AUTH"), self.out.index("  mv "))
+        for row in ({"pane": self.rows["ROUTE"]["pane"]}, {"pane": ""}, {}, None, "text"):  # the desk's own pane counts
+            with self.subTest(row=row):
+                self.assertEqual(self.printed({**self.rows, "AUTH": row}), {"ROUTE": None, "AUTH": "AUTH has a tab"})
+
+    def test_a_roster_that_cannot_be_read(self):
+        for text in ("{", "[]"):
+            found = self.printed(text)
+            self.assertEqual(list(found), ["DESK"])
+            self.assertRegex(found["DESK"], f"can't be read.*ROUTE, DECIDE and every other desk that runs.*{self.TABS}")
+
+    def test_one_desk_that_cannot_be_checked(self):
+        def fail(error):
+            raise error
+        for error in (OSError("too many open files"), ValueError("bad"), RuntimeError("new"), core.Refusal("no")):
+            with self.subTest(error=error):
+                self.tabs["ROUTE"] = lambda: fail(error)
+                self.tabs["AUTH"] = "AUTH has a tab"
+                found = self.printed()
+                self.assertEqual((list(found), found["AUTH"]), (["ROUTE", "AUTH"], "AUTH has a tab"))
+                self.assertIn(self.TABS, found["ROUTE"])
+
+    def test_ps_fails_is_missing_or_hangs(self):
+        with mock.patch.object(core, "DESK_CHECK", 6):
+            for text in ("exit 1", "exec sleep 60"):
+                with self.subTest(ps=text):
+                    self.stub("ps", text)
+                    start = time.monotonic()
+                    found = self.printed()
+                    self.assertLess(time.monotonic() - start, 30)
+                    self.assertEqual((found["ROUTE"], found["AUTH"]), (None, None))  # tmux shows them
+                    self.assertRegex(found["DECIDE"], f"can't tell whether it runs.*{self.TABS}")
+            (self.bin / "ps").unlink()
+            for name in ("tmux", "git", "bash"):
+                (self.bin / name).symlink_to(shutil.which(name))
+            with mock.patch.dict(os.environ, PATH=str(self.bin)):
+                self.assertIn("can't tell whether it runs", self.printed()["DECIDE"])
+
+    def test_the_desk_check_has_one_limit(self):
+        def hang():
+            end = time.monotonic() + 60
+            while time.monotonic() < end:
+                try:
+                    time.sleep(60)
+                except Exception:  # as the tab check does around the browser
+                    pass
+        self.tabs.update(ROUTE=hang, AUTH="AUTH has a tab")
+        with mock.patch.object(core, "DESK_CHECK", 6):
+            start = time.monotonic()
+            found = self.printed()
+            self.assertLess(time.monotonic() - start, 30)
+            self.assertIn(self.TABS, found["ROUTE"])
+            self.assertEqual(found["AUTH"], "AUTH has a tab")
+            self.tabs["AUTH"] = hang
+            start = time.monotonic()
+            self.assertEqual(list(self.printed()), ["ROUTE", "AUTH"])
+            self.assertLess(time.monotonic() - start, 30)
+        self.assertEqual(signal.getitimer(signal.ITIMER_REAL), (0.0, 0.0))
+
+    def test_no_earlier_version_and_a_git_that_hangs(self):
+        self.tabs["AUTH"] = "AUTH has a tab"
+        shutil.rmtree(self.kit.with_name("kit.prev-v0.74.1"))
+        self.assertEqual(self.printed(files=False), {"ROUTE": None, "AUTH": "AUTH has a tab"})
+        self.assertIn("install it again to go back", self.out)
+        (self.kit / ".git").mkdir()
+        run = subprocess.run
+
+        def slow(argv, **kw):
+            if argv[0] == "git":
+                raise subprocess.TimeoutExpired(argv, 10)
+            return run(argv, **kw)
+        with mock.patch.object(subprocess, "run", slow):
+            self.assertEqual(self.printed(files=False), {"ROUTE": None, "AUTH": "AUTH has a tab"})
+
+    def test_a_rollback_that_fails_or_is_stopped(self):
+        def fail(ctx):
+            raise core.Refusal("a step can't be undone")
+        self.roll_back = fail
+        self.assertEqual(self.printed(code=1), {})
+        self.assertNotIn("rolled back", self.out)
+
+        def stop(ctx):
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(5)
+        self.roll_back = stop
+        self.assertEqual(self.printed(code=143), {})
 
 
 class Started(Case):
@@ -703,12 +837,12 @@ class LiveDesks(unittest.TestCase):
         """The server that answers has pane %0 of another lane of this fleet, and every pane up to %2 that a row names."""
         roster = {"lane": {"cli": "claude", "pane": "%0"}, **roster}
         lines = [f"{row['pane']}\t0\t1\t1\tbash {self.state}/launch/{name}.sh" for name, row in roster.items()
-                 if row.get("pane") in ("%0", "%1", "%2")]
+                 if isinstance(row, dict) and row.get("pane") in ("%0", "%1", "%2")]
         core.check_live_desks(SimpleNamespace(roster=lambda: roster, roots=SimpleNamespace(state=self.state), old=old,
                                               tmux=lambda *args: "\n".join(lines) if server else None))
 
     def test_only_live_desks_count(self):
-        self.check({"ROUTE": {"cli": "claude", "pane": "%1"}, "DECIDE": {"pane": "%2"},
+        self.check({"ROUTE": {"cli": "claude", "pane": "%1"}, "DECIDE": {"pane": "%9"},
                     "WATCH": {"cli": "codex", "pane": "%8", "parked": True}, "LEARN": {"cli": "codex", "pane": "%9"},
                     "worker": {"cli": "kiro", "pane": "%1"}})
         with self.assertRaisesRegex(core.Refusal, "WATCH runs on codex"):  # its row is wrong: the pane is there
@@ -738,6 +872,22 @@ class LiveDesks(unittest.TestCase):
                     self.check({"ROUTE": {"cli": "claude", "pane": "%9"}})
             finally:
                 desk.kill()
+
+    def test_a_running_desk_whose_row_does_not_name_its_cli(self):
+        damaged = "text", None, [], {}, {"cli": None}, {"cli": ""}
+        for row in damaged:
+            self.check({"ROUTE": row})  # the control: it doesn't run
+        script = self.state / "launch/ROUTE.sh"
+        script.write_text("read -r _\n:\n")
+        with subprocess.Popen(["bash", str(script)], stdin=subprocess.PIPE) as desk:
+            try:
+                for row in damaged:
+                    with self.subTest(row=row), self.assertRaisesRegex(core.Refusal, "can't tell which CLI desk ROUTE runs on"):
+                        self.check({"ROUTE": row})
+            finally:
+                desk.kill()
+        with self.assertRaisesRegex(core.Refusal, "can't tell which CLI desk ROUTE runs on"):
+            self.check({"ROUTE": {"pane": "%1"}})
 
     def test_a_desk_with_another_name_counts(self):
         for name, role in (("HUB", "route"), ("CALLS", "decide"), ("ORCHESTRATOR", None), ("DECISIONS", None)):

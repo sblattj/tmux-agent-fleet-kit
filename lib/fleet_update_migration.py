@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 # The updater runs this file as a script. Unit modules import it by name and must get these same classes,
@@ -626,9 +627,13 @@ def check_live_desks(ctx):
     """A desk that is off or parked doesn't count. The desks module checks those it starts."""
     reasons = {}
     for name, row in ctx.roster().items():
-        if isinstance(row, dict) and is_desk(name, row):
+        row = row if isinstance(row, dict) else {}
+        if is_desk(name, row):
             try:
-                require_tested_cli(name, row.get("cli") or "claude", ctx.old)
+                if not row.get("cli"):  # every release writes it
+                    raise Refusal(f"can't tell which CLI desk {name} runs on: its row in {ctx.roots.state / 'roster.json'} is "
+                                  "damaged; correct its \"cli\", then run the update again")
+                require_tested_cli(name, row["cli"], ctx.old)
             except Refusal as exc:
                 reasons[name] = str(exc)
     if not reasons:
@@ -912,21 +917,70 @@ def preview(journal, ctx):
         say(f"migration: {unit.label}")
 
 
+class Expired(BaseException):
+    """Not an Exception: code that expects a failure must not take it for one and go on."""
+
+
+def within(seconds, work):
+    """Run WORK in the main thread and stop it after SECONDS. Raises Expired then."""
+    def expired(_number, _frame):
+        raise Expired
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, max(seconds, 0.01), 1)  # again each second, in case something caught the first
+        work()
+    finally:
+        signal.signal(signal.SIGALRM, signal.SIG_IGN)
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+LOOK = "look at the browser tabs it opened first, because the restart can close them"
+DESK_CHECK = 20  # seconds, for all desks together
+
+
 def restarted_desks(roots, args, old):
-    """The desks that run now and were started with the 1.0 role texts, each with what its restart would close, if anything."""
-    if not any(entry.startswith("fleet_migration_desks") for entry in Journal(roots).entries):
-        return {}
-    panes, tabs = map(importlib.import_module, ("fleet_migration_panes", "fleet_desk_tabs"))
-    ctx = Ctx(roots, args.install_root, "rollback", old)
-    rows = {name: row for name, row in ctx.roster().items() if isinstance(row, dict) and name in DESKS}
+    """The desks that were started with the 1.0 role texts, each with what to know before its restart, if anything.
 
-    def pid(name):
-        try:
-            return (ctx.tmux("display-message", "-p", "-t", str(rows[name].get("pane")), "#{pane_pid}") or "").strip()
-        except Refusal:
-            return ""  # a running desk can have a wrong pane in its row; refusal() then says that it can't tell
+    The rollback is finished by now, so nothing here may fail or hang. A desk is left out only when it is known to be
+    stopped. DESK stands for all of them when the roster can't be read.
+    """
+    try:
+        if not any(entry.startswith("fleet_migration_desks") for entry in Journal(roots).entries):
+            return {}
+        panes, tabs, owner = map(importlib.import_module, ("fleet_migration_panes", "fleet_desk_tabs", "fleet_pane_owner"))
+        ctx = Ctx(roots, args.install_root, "rollback", old)
+        names = [name for name in ctx.roster() if name in DESKS]
+    except Interrupted:
+        raise
+    except Exception as exc:
+        return {"DESK": f"the desks can't be read ({exc}). Solve that, then restart ROUTE, DECIDE and every other desk that runs, "
+                        f"each with its own name instead of DESK. For each one, {LOOK}"}
+    found = dict.fromkeys(names, f"can't tell whether it runs. If it does, {LOOK}; if not, leave its restart out")
 
-    return {name: tabs.refusal(name, pid(name)) for name, state in panes.desk_states(ctx, rows).items() if state == panes.RUNNING}
+    def check(name):
+        state = panes.desk_states(ctx, [name])[name]
+        if state == panes.STOPPED:
+            del found[name]
+        elif state == panes.CANT_TELL:
+            found[name] = f"it may be running ({panes.UNCLEAR}); {LOOK}"
+        else:
+            found[name] = f"can't tell whether it has open browser tabs; {LOOK}"
+            snap = owner.parse(ctx.tmux("list-panes", "-a", "-F", owner.FORMAT))  # the row can name a wrong pane
+            pids = [pane.pid for key, pane in snap.items()
+                    if owner.state(name, key, snap, str(roots.state), no_dead=True) == owner.OWN]
+            reasons = [tabs.refusal(name, pid) for pid in pids or [None]]
+            found[name] = "; ".join(filter(None, reasons)) or None
+
+    end = time.monotonic() + DESK_CHECK
+    for number, name in enumerate(names):
+        try:  # what one desk doesn't use of its share is there for the next ones
+            within((end - time.monotonic()) / (len(names) - number), lambda: check(name))
+        except Interrupted:
+            raise
+        except (Exception, Expired):
+            pass  # found has the text for a desk that can't be checked
+    return found
 
 
 def way_back(roots, root, rolled_back=False, desks={}):
@@ -936,8 +990,11 @@ def way_back(roots, root, rolled_back=False, desks={}):
         return []
 
     def git(*argv):
-        result = subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True, timeout=10, check=False,
-                                stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        try:
+            result = subprocess.run(["git", "-C", str(root), *argv], capture_output=True, text=True, timeout=10, check=False,
+                                    stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        except (OSError, subprocess.SubprocessError):  # for example an origin that doesn't answer
+            return ""
         return result.stdout.strip() if result.returncode == 0 else ""
 
     commands = []
@@ -964,12 +1021,13 @@ def way_back(roots, root, rolled_back=False, desks={}):
             commands = [f"mv {here} {aside} && mv {shlex.quote(str(last))} {here}"]
     start = f"The {'.'.join(map(str, version(root)))} files are installed in {root}, but the fleet's state is " \
             f"{'the earlier one again' if rolled_back else 'unchanged'}."
+    fleet = shlex.quote(str(root / "bin/fleet"))
+    after = [f"  {fleet} rules refresh", *(f"  {fleet} desks restart {name}" for name in desks)]
+    before = [f"Before you restart {name}: {why}" for name, why in desks.items() if why]  # 0.x restarts it without asking
     if not commands:
-        return [f"{start} The earlier version was not found there; install it again to go back."]
-    return [*(f"Before you restart {name}: {why}" for name, why in desks.items() if why),  # 0.x restarts it without asking
-            f"{start} To go back to the earlier version, run:", *(f"  {line}" for line in commands),
-            f"  {shlex.quote(str(root / 'bin/fleet'))} rules refresh",
-            *(f"  {shlex.quote(str(root / 'bin/fleet'))} desks restart {name}" for name in desks),
+        missing = f"{start} The earlier version was not found there; install it again to go back."
+        return [*before, missing, "After that, run:", *after] if rolled_back else [missing]
+    return [*before, f"{start} To go back to the earlier version, run:", *(f"  {line}" for line in commands), *after,
             *([] if rolled_back else ["Run the update again only after solving the reason above."])]
 
 
