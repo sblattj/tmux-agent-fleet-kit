@@ -120,6 +120,8 @@ def decision(key, cid):
     question = f"Authorize standing PR actions for {key} until stopped or closed?"
     if not call or call.get("id") != cid or call.get("question") != question or call.get("status") != "answered":
         raise Refused("no answered standing grant call for this PR")
+    if "earlierAnswers" in call:
+        raise Refused("grant call was reopened after an answer; open a fresh call")
     if call.get("answeredRev", call.get("rev", 1)) != call.get("rev", 1):
         raise Refused("grant answer was for a previous call revision")
     verify_call_history(call)
@@ -203,6 +205,9 @@ def database_busy(exc):
     )
 
 
+RECEIPTS_BUSY = "PR grant receipts are busy; try again"
+
+
 def connect():
     db = None
     try:
@@ -218,7 +223,7 @@ def connect():
         if db is not None:
             db.close()
         if database_busy(exc):
-            raise Refused("PR grant receipts are busy; try again") from exc
+            raise Refused(RECEIPTS_BUSY) from exc
         raise Refused(f"PR grant receipts are damaged or unreadable: {exc}. "
                       "Do not delete it. Preserve the file and restore it from a trusted backup.") from exc
     except OSError:
@@ -298,7 +303,7 @@ def grant(db, authority, key, cid, host):
     _, _, pr_id = host.open_pr(key, answered)
     # Commit the one-use record first. A crash can consume a yes without
     # activating it, but never activates a yes whose consumption was lost.
-    with write(db), write(authority, busy_message=AUTHORITY_BUSY):
+    with write(db, busy_message=RECEIPTS_BUSY), write(authority, busy_message=AUTHORITY_BUSY):
         recovered = authority.execute("SELECT max(after) FROM recovery").fetchone()[0]
         if recovered and answered <= recovered:
             raise Refused("PR grant authority was missing when receipts existed. Do not delete it. "
@@ -308,7 +313,7 @@ def grant(db, authority, key, cid, host):
             raise Refused("grant predates the stop")
         if (authority.execute("SELECT 1 FROM used_calls WHERE call = ?", (cid,)).fetchone()
                 or db.execute("SELECT 1 FROM grants WHERE call = ?", (cid,)).fetchone()):
-            raise Refused("grant call has already been used")
+            raise Refused("grant call has already been used; open a fresh call")
         row = db.execute("SELECT * FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone()
         if row:
             # A fresh answer can replace a pre-authority prototype grant.
@@ -601,7 +606,7 @@ def receipt_result(row):
 
 
 def finish(db, receipt, host_id, detail=None):
-    with write(db):
+    with write(db, busy_message=RECEIPTS_BUSY):
         at = now()
         db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ?, detail = ? WHERE id = ?",
                    (at, str(host_id) if host_id is not None else None, detail, receipt))
@@ -616,7 +621,7 @@ def resolve(db, key, options):
     name, role = os.environ.get("FLEET_NAME"), os.environ.get("FLEET_ROLE", "").lower()
     if (name and (name != mesh.desk_name() or role != "decide")) or role not in ("", "decide"):
         raise Refused("resolve is for the operator or DECIDE")
-    with write(db):
+    with write(db, busy_message=RECEIPTS_BUSY):
         row = db.execute("SELECT * FROM actions WHERE pr = ? AND id = ?", (key, options.receipt)).fetchone()
         if row is None or row["outcome"] not in ("started", "unknown") or still_sending(row):
             raise Refused("receipt does not have an unresolved outcome")
@@ -683,7 +688,7 @@ def run(db, authority, key, options, host):
             if (after_head, after_base) != (head, base):
                 raise Refused("PR head or base changed while checking the rules")
     except Closed:
-        with write(db):
+        with write(db, busy_message=RECEIPTS_BUSY):
             db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
                        (now(), original["call"]))
         raise
@@ -691,9 +696,17 @@ def run(db, authority, key, options, host):
     marker = uuid4().hex if action not in WRITES_BASE else None
     event = "APPROVE" if action == "approve" else options.event
     # Reserve the attempt before sending. The final grant check and reservation share the stop lock.
-    with write(db), write(authority, busy_message=AUTHORITY_BUSY):
+    with write(db, busy_message=RECEIPTS_BUSY), write(authority, busy_message=AUTHORITY_BUSY):
         if active(db, authority, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
+        # SQLite can take the lock on a read-only file. Check that stops are writable.
+        try:
+            authority.execute("UPDATE stops SET at = at WHERE 0")
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorname", "").startswith("SQLITE_READONLY")
+                    or str(exc) == "attempt to write a readonly database"):
+                raise Refused("PR grant authority is read-only; cannot record a stop") from exc
+            raise
         current = latest_request(db, key, options.request_id)
         if (current and current["id"]) != (previous and previous["id"]):
             raise Refused("request already reserved by another invocation")
@@ -715,7 +728,7 @@ def run(db, authority, key, options, host):
     except (HostError, AttributeError, KeyError, TypeError) as exc:
         outcome = "refused" if isinstance(exc, HostError) and exc.rejected else "unknown"
         detail = str(exc) if isinstance(exc, HostError) else "GitHub did not confirm the action"
-        with write(db):
+        with write(db, busy_message=RECEIPTS_BUSY):
             db.execute("UPDATE actions SET outcome = ?, finished_at = ?, detail = ? WHERE id = ? AND outcome = 'started'",
                        (outcome, now(), detail, receipt))
         raise Refused(f"action {receipt} {outcome}: {detail}") from exc

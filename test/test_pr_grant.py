@@ -1,4 +1,5 @@
 """Exercise the real fleet dispatch with isolated state and a fake gh executable."""
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
@@ -22,6 +23,7 @@ FLEET = Path(__file__).resolve().parents[1] / "bin" / "fleet"
 sys.path.insert(0, str(FLEET.parents[1] / "lib"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fleet_mesh as mesh
+import fleet_pr_grant as pr_grant
 from fleet_pr_grant import GitHub, HostError
 from fleet_revisions import apply_revision
 from loopback_httpd import Server
@@ -248,6 +250,57 @@ class GrantCLI(unittest.TestCase):
                 self.cli("grant", PR, "--call", "Q1", env={"FLEET_NAME": "fixture-lane", "FLEET_ROLE": "worker"})
                 self.assertEqual(self.cli("status", PR)["words"], "a")
         self.assertEqual(self.mutations(), [])
+
+    def test_real_doctor_reopened_call_needs_a_fresh_call(self):
+        if not hasattr(mesh, "decision_version"):
+            self.skipTest("requires the #470 producer")
+        root = FLEET.parents[1]
+        goal = self.state / "desk.goal.json"
+        path = self.state / "decisions.jsonl"
+        shown = {"id": "Q1", "from": "fixture-lane", "at": datetime.now(timezone.utc).isoformat(),
+                 "status": "open", "question": f"Authorize standing PR actions for {PR} until stopped or closed?",
+                 "options": [YES, "Decline the grant"]}
+        path.write_text(json.dumps(shown) + "\n")
+        subprocess.run([str(root / "bin/fleet-goal"), "new", str(goal), "--goal", "Run the decisions desk"],
+                       env=self.env, capture_output=True, text=True, timeout=8, check=True)
+        subprocess.run(["bash", str(root / "skills/running-the-decisions-desk/desk.sh"), "take", "Q1"],
+                       env=dict(self.env, FLEET_GOAL_BIN=str(root / "bin/fleet-goal")),
+                       capture_output=True, text=True, timeout=8, check=True)
+
+        def token():
+            result = subprocess.run(
+                [sys.executable, "-c", "import fleet_decisions as d; print(d.find_open('Q1')['pickVersion'])"],
+                env=dict(self.env, PYTHONPATH=str(root / "lib")),
+                capture_output=True, text=True, timeout=8, check=True)
+            return result.stdout.strip()
+
+        def reopen():
+            # Simulate a desk write failing after the store committed the answer.
+            desk = json.loads(goal.read_text())
+            row, = desk["openCalls"]
+            row["status"] = "open"
+            for name in ("answer", "answeredAt"):
+                row.pop(name, None)
+            goal.write_text(json.dumps(desk))
+            self.assertIn("stale Q1 reopened", self.decisions("doctor", "--apply"))
+            reopened = json.loads(path.read_text())
+            self.assertEqual(reopened["status"], "open")
+            self.assertTrue(reopened["earlierAnswers"])
+
+        self.decisions("pick", "Q1", "--version", token(), "b")
+        reopen()
+        try:
+            self.decisions("pick", "Q1", "a")
+        except subprocess.CalledProcessError:
+            # A newer producer can refuse the unversioned pick before import.
+            self.assertEqual(json.loads(path.read_text())["status"], "open")
+        else:
+            self.cli("grant", PR, "--call", "Q1", error="reopened after an answer; open a fresh call")
+            reopen()
+        self.decisions("pick", "Q1", "--version", token(), "a")
+        self.cli("grant", PR, "--call", "Q1", error="reopened after an answer; open a fresh call")
+        self.assertIsNone(self.cli("status", PR))
+        self.assertFalse(self.requests.exists())
 
     def test_revision_cannot_change_the_authorization_shown_to_the_human(self):
         path = self.state / "decisions.jsonl"
@@ -1018,10 +1071,11 @@ class GrantCLI(unittest.TestCase):
         self.assertEqual(self.cli("stop", PR)["state"], "stopped")
         self.assertEqual(self.mutations(), [])
 
-    def test_authority_lock_after_host_read_reports_retry_from_write(self):
-        self.grant()
-        self.configure(hold=self.events_path)
-        cmd = [str(FLEET), "pr-grant", "run", PR, "approve", "--head", HEAD, "--request-id", "locked"]
+    def cli_with_late_lock(self, args, endpoint, database, *, read_only=False):
+        self.configure(hold=endpoint)
+        cmd = [str(FLEET), "pr-grant", *args]
+        self.ready.unlink(missing_ok=True)
+        self.release.unlink(missing_ok=True)
         with subprocess.Popen(cmd, env=self.env, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE) as pending:
             try:
@@ -1029,16 +1083,94 @@ class GrantCLI(unittest.TestCase):
                 while not self.ready.exists() and pending.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(self.ready.exists())
-                with sqlite3.connect(self.state / "pr-grant-authority.sqlite3") as locker:
-                    locker.execute("BEGIN IMMEDIATE")
+                with closing(sqlite3.connect(self.state / database)) as locker:
+                    if read_only:
+                        locker.execute("BEGIN")
+                        locker.execute("SELECT 1 FROM grants").fetchall()
+                    else:
+                        locker.execute("BEGIN IMMEDIATE")
                     self.release.touch()
                     out, err = pending.communicate(timeout=8)
                     self.assertNotEqual(pending.returncode, 0, out)
-                    self.assertIn("PR grant authority is busy; try again", err)
             finally:
                 self.release.touch()
+        return err
+
+    def test_authority_lock_after_host_read_reports_retry_from_write(self):
+        self.grant()
+        args = ("run", PR, "approve", "--head", HEAD, "--request-id", "locked")
+        err = self.cli_with_late_lock(args, self.events_path, "pr-grant-authority.sqlite3")
+        self.assertIn("PR grant authority is busy; try again", err)
         self.assertEqual(self.cli("log", PR), [])
         self.assertEqual(self.mutations(), [])
+
+    def test_receipt_read_lock_consumes_yes_and_retry_asks_for_fresh_call(self):
+        self.answer()
+        err = self.cli_with_late_lock(("grant", PR, "--call", "Q1"), self.events_path,
+                                      "pr-grants.sqlite3", read_only=True)
+        with self.subTest("initial lock"):
+            self.assertIn("PR grant receipts are busy; try again", err)
+        self.assertIsNone(self.cli("status", PR))
+        with self.subTest("retry with a consumed yes"):
+            self.cli("grant", PR, "--call", "Q1", error="has already been used; open a fresh call")
+        self.answer("Q2")
+        self.assertEqual(self.cli("grant", PR, "--call", "Q2")["call"], "Q2")
+        self.assertEqual(self.mutations(), [])
+
+    def test_late_receipt_lock_prevents_send_or_reconciles_one_post(self):
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id", "locked")
+        self.responses["POST " + endpoint] = {"id": 7}
+        with self.subTest("before host write"):
+            err = self.cli_with_late_lock(args, self.events_path, "pr-grants.sqlite3")
+            self.assertEqual(self.cli("log", PR), [])
+            self.assertEqual(self.mutations(), [])
+            self.assertIn("PR grant receipts are busy; try again", err)
+        with self.subTest("after host write"):
+            err = self.cli_with_late_lock(args, endpoint, "pr-grants.sqlite3")
+            self.assertEqual(self.cli("log", PR)[0]["outcome"], "started")
+            self.assertIn("PR grant receipts are busy; try again", err)
+        (_, _, posted), = self.mutations()
+        self.responses[f"GET {endpoint}?per_page=100"] = [[{"id": 7, "body": posted["body"]}]]
+        self.assertEqual(self.cli(*args)["outcome"], "succeeded")
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_late_receipt_lock_reports_retry_in_resolve(self):
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        self.failures["POST " + endpoint] = 502
+        self.cli("run", PR, "comment", "--body-file", str(self.body), error="unknown")
+        self.assertEqual(self.cli("log", PR)[0]["outcome"], "unknown")
+        args = pr_grant.parser().parse_args(["resolve", PR, "1", "--outcome", "not-posted"])
+        path = self.state / "pr-grants.sqlite3"
+        with patch.dict(os.environ, self.env, clear=True), closing(pr_grant.connect()) as db:
+            db.execute("PRAGMA busy_timeout = 0")
+            with closing(sqlite3.connect(path)) as locker:
+                locker.execute("BEGIN IMMEDIATE")
+                with self.assertRaisesRegex(pr_grant.Refused, "PR grant receipts are busy; try again"):
+                    pr_grant.resolve(db, PR, args)
+        self.assertEqual(self.cli("resolve", PR, "1", "--outcome", "not-posted")["outcome"], "not-posted")
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_read_only_authority_prevents_host_write(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write a chmod 400 file")
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        self.responses["POST " + endpoint] = {"id": 7}
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id", "readonly")
+        path = self.state / "pr-grant-authority.sqlite3"
+        path.chmod(0o400)
+        try:
+            self.cli("stop", PR, error="readonly database")
+            self.cli(*args, error="read-only; cannot record a stop")
+            self.assertEqual(self.mutations(), [])
+            self.assertEqual(self.cli("log", PR), [])
+        finally:
+            path.chmod(0o600)
+        self.assertEqual(self.cli(*args)["outcome"], "succeeded")
+        self.assertEqual(len(self.mutations()), 1)
 
     def test_run_help_discloses_withdrawn_review_gap(self):
         result = subprocess.run([str(FLEET), "pr-grant", "run", "--help"], env=self.env,
