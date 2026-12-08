@@ -25,6 +25,7 @@ for that exact message: off by default, and a peer message or a stage request ne
   fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID]
                                     DECIDE relays the human's exact "send NUMBER" for the displayed version
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
+  fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
   fleet outbox config               the resolved config (send on or off, adapter commands)
 
@@ -41,7 +42,7 @@ FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
 """
 import argparse
 import calendar
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
 import json
@@ -181,8 +182,12 @@ def load_ledger():
     if not isinstance(d, dict) or any(not isinstance(row, dict) for row in d.values()):
         raise Fail("cannot read the outbox ledger")
     # A crash can land between the durable spend and the ledger write.
-    for row in read_jsonl(APPROVALS):
-        if not isinstance(row, dict) or row.get("used") is not True or not row.get("version"):
+    try:
+        approvals, _ = approval_history()
+    except Fail:
+        approvals = []
+    for row in approvals:
+        if row.get("used") is not True or not row.get("version"):
             continue
         m = d.get(row.get("id"))
         if m and m.get("state") in OPEN:
@@ -197,13 +202,10 @@ def save_ledger(d):
     os.replace(tmp, LEDGER)
 
 
-def append(path, row, *, durable=False):
+def append(path, row):
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     with os.fdopen(fd, "a") as f:
         f.write(json.dumps(row, sort_keys=True) + "\n")
-        if durable:
-            f.flush()
-            os.fsync(f.fileno())
 
 
 def read_jsonl(path):
@@ -217,7 +219,7 @@ def read_jsonl(path):
                         out.append(json.loads(line))
                     except ValueError:
                         pass
-    except OSError:
+    except (OSError, UnicodeError):
         pass
     return out
 
@@ -244,7 +246,7 @@ def first_line(mid, m):
             for line in f:
                 if line.strip():
                     return line.strip()[:80]
-    except OSError:
+    except (OSError, UnicodeError):
         pass
     return ""
 
@@ -273,7 +275,8 @@ def set_state(m, st):
 #      recorded pid (codex, opencode, kiro, agy) is named by its roster "pane": the tmux pane id of the chain's pane
 #      process, asked of the tmux server itself (/proc TMUX_PANE on Linux, lsof's socket + list-panes elsewhere; macOS
 #      ps -E can't read a /bin/sh pane's env), and that process must be the lane's own launch script (a pane id can be
-#      another lane's after a tmux restart, issue #388). the roster role decides which send operation the lane may perform;
+#      another lane's after a tmux restart, issue #388). A desk row with a PID must match its registration time
+#      and its pane and launch script when it has one. The roster role decides which send operation it may perform;
 #   3. every ancestor's launch env (ps -E): a FLEET_ROLE there is fleet evidence. It can only refuse, never grant, so
 #      `env -u FLEET_ROLE` (the parent lane still has it) and `FLEET_ROLE=outbox` (no outbox lane above) both fail;
 #   4. a pane of the fleet's tmux server (a server that also hosts a live roster lane) that is no lane is not the
@@ -423,11 +426,6 @@ def _pane_id(pane_pid, server_pid):
 
 
 def _pid_matches_registration(pid, entry, table):
-    # On tmux the pane and its launch script are the identity proof, even
-    # when the roster also names a later-starting CLI process.
-    pane = entry.get("pane")
-    if isinstance(pane, str) and PANE_ID.fullmatch(pane):
-        return False
     at = parse_iso(entry.get("at"))
     if at is None or pid not in table:
         return False
@@ -441,14 +439,13 @@ def _pid_matches_registration(pid, entry, table):
 
 
 def _live_lanes(table):
-    """({pid: (name, role)}, {pane: [(name, role)]}) for roster entries that are not parked: by CLI pid when that
-    process is alive (claude lanes record it), and by tmux pane id (every lane records it)."""
+    """Live roster identities and the verified desk PIDs with their expected panes."""
     try:
         with open(os.path.join(STATE, "roster.json")) as f:
             roster = json.load(f)
     except (OSError, ValueError):
-        return {}, {}, set()
-    by_pid, by_pane, desk_pids = {}, {}, set()
+        return {}, {}, {}
+    by_pid, by_pane, desk_pids = {}, {}, {}
     for name, e in (roster.items() if isinstance(roster, dict) else ()):
         if not isinstance(e, dict) or e.get("status") in GONE:
             continue
@@ -457,8 +454,8 @@ def _live_lanes(table):
         if isinstance(pid, int) and pid > 1 and pid in table:
             by_pid[pid] = who
             if who[1] in ("decide", "outbox") and _pid_matches_registration(pid, e, table):
-                desk_pids.add(pid)
-        if isinstance(e.get("pane"), str) and PANE_ID.match(e["pane"]):
+                desk_pids[pid] = e.get("pane")
+        if (not pid and isinstance(e.get("pane"), str) and PANE_ID.fullmatch(e["pane"])):
             by_pane.setdefault(e["pane"], []).append(who)
     return by_pid, by_pane, desk_pids
 
@@ -490,6 +487,10 @@ def resolve_caller():
     fleet_servers.discard(None)
     lane = next((p for p in chain if p in by_pid), None)
     who, top = (by_pid[lane], lane) if lane else (None, None)
+    if who and who[1] in ("decide", "outbox") and top in desk_pids and desk_pids[top]:
+        pane = _pane_proc(chain, table)
+        if not pane or _pane_id(pane, server) != desk_pids[top] or _pane_lane(pane, [who]) != who:
+            return "lane", "the live desk pid is outside its registered launch pane"
     if not who or (who[1] in ("decide", "outbox") and top not in desk_pids):
         who, top = None, None
         # Lanes without a recorded CLI pid (codex, opencode, kiro, agy) are named by their roster pane: the tmux pane id
@@ -594,7 +595,7 @@ def normalize(fmt, raw):
 # ---- verbs --------------------------------------------------------------------------------------------------
 
 def open_in_chat(d, chat, but=None):
-    return sorted((x for x in d.values() if x.get("chat") == chat and x.get("state") in OPEN and x["id"] != but
+    return sorted((x for x in d.values() if x.get("chat") == chat and x.get("state") in OPEN + (UNCLEAR,) and x["id"] != but
                    and not x.get("orphan")), key=lambda x: x.get("createdAt") or "")
 
 
@@ -613,6 +614,8 @@ def cmd_add(a):
         metadata["app"] = a.app
     if a.attachment is not None or a.clear_attachments:
         metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
+        for path in metadata["attachments"]:
+            check_attachment(path)
     with Locked():
         d = load_ledger()
         cur = d.get(a.id)
@@ -620,10 +623,14 @@ def cmd_add(a):
             raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
         others = open_in_chat(d, a.chat, but=a.id)
         if a.join:
-            if a.join not in [o["id"] for o in others]:
+            if a.join not in [o["id"] for o in others if o["state"] in OPEN]:
                 raise Fail("--join %s: not an open draft in chat %s" % (a.join, a.chat))
         elif others and not a.separate and not cur:
             o = others[0]
+            if o["state"] == UNCLEAR:
+                print("ASK chat %s has delivery unclear for %s: reconcile it or keep the new draft separate "
+                      "(--separate); nothing was written" % (a.chat, o["id"]))
+                return 3
             print("ASK chat %s already holds open draft %s (%s, %s, %s): ask the human whether this one joins it "
                   "(--join %s) or stays separate (--separate); nothing was written"
                   % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"]))
@@ -663,9 +670,13 @@ def _transition(a, to, allowed, **extra):
     with Locked():
         d = load_ledger()
         m = get(d, a.id)
+        if to == "dropped" and snapshot_active(m):
+            raise Fail("%s is being sent; wait for delivery confirmation before dropping it" % a.id)
         if m["state"] not in allowed:
             raise Fail("%s is %s; %s needs %s" % (a.id, m["state"], to, " or ".join(allowed)))
         set_state(m, to)
+        if to == "dropped":
+            m.pop("composeCleared", None)
         m.update({k: v for k, v in extra.items() if v is not None})
         save_ledger(d)
         log(to, m, **{k: v for k, v in extra.items() if k in ("reason", "messageId")})
@@ -767,9 +778,19 @@ def cmd_sync(a):
     changes = []
     with Locked():
         d = load_ledger()
+        whosaid = ad["format"] == "whosaid"
+        if whosaid:
+            adapter_ids = {r["id"] for r in msgs}
+            for mid, m in d.items():
+                if mid not in adapter_ids and m.pop("whosaidCollision", None):
+                    m["sendRevision"] = uuid.uuid4().hex
         for r in msgs:
             m = d.get(r["id"])
-            if m and (m["state"] == "dropped" or (m["state"] == UNCLEAR and not (r["state"] == "sent" and r.get("messageId")))):
+            if m and m["state"] in ("dropped", UNCLEAR, "sent") and r["state"] != "sent":
+                continue
+            if whosaid and m and m.get("source") != "adapter" and r["state"] != "sent":
+                if not m.get("whosaidCollision"):
+                    m.update(whosaidCollision=True, sendRevision=uuid.uuid4().hex)
                 continue
             if not m:
                 m = {"id": r["id"], "createdAt": r.get("updatedAt") or iso(), "state": r["state"], "source": "adapter"}
@@ -783,8 +804,13 @@ def cmd_sync(a):
                 if r["state"] == "sent":
                     m.setdefault("sentAt", iso())
                     m.setdefault("sentBy", "reconciled")
-            if any(r.get(k) is not None and r[k] != m.get(k) for k in ("chat", "sha", "threadId")):
+            thread_changed = whosaid and r.get("threadId") != m.get("threadId")
+            if thread_changed or any(r.get(k) is not None and r[k] != m.get(k) for k in ("chat", "sha", "threadId")):
                 m["sendRevision"] = uuid.uuid4().hex
+            if thread_changed:
+                m["threadId"] = r.get("threadId")
+            if r["state"] == "sent":
+                m.pop("droppedReason", None)
             for k in ("chat", "topic", "sha", "stagedSha", "stagedAt", "threadId", "line", "messageId", "from",
                       "replied", "flag"):
                 if r.get(k) is not None:
@@ -800,7 +826,7 @@ def cmd_sync(a):
                 continue
             oid = "compose:%s" % re.sub(r"[^A-Za-z0-9._@-]", "_", c["chat"])[:100]
             live.add(oid)
-            if oid not in d or d[oid].get("state") not in OPEN:
+            if oid not in d or d[oid].get("composeCleared"):
                 d[oid] = {"id": oid, "chat": c["chat"], "state": "staged", "orphan": True, "sha": c.get("sha"),
                           "line": (c.get("line") or "")[:80], "createdAt": iso(), "updatedAt": iso(),
                           "source": "compose"}
@@ -810,6 +836,7 @@ def cmd_sync(a):
             if m.get("orphan") and m.get("state") in OPEN and oid not in live:
                 set_state(m, "dropped")
                 m["droppedReason"] = "compose box empty at sync"
+                m["composeCleared"] = True
                 log("drop", m, reason=m["droppedReason"])
         save_ledger(d)
     if a.json:
@@ -835,6 +862,8 @@ def whosaid_payload(m, adapter):
     if row.get("state") not in ("verified", "staged"):
         raise Fail("whosaid draft must be verified or staged")
     chat, thread = row.get("to"), row.get("thread_id")
+    if not isinstance(thread, str) or not thread.strip():
+        raise Fail("whosaid draft has no thread; set it to the intended chat in whosaid, then sync and preview again")
     if (chat, thread, row.get("content_hash")) != (m.get("chat"), m.get("threadId"), m.get("sha")):
         raise Fail("whosaid draft changed; sync it and show a fresh preview in DECIDE")
     text, paths, mentions = row.get("text"), row.get("pages", []), row.get("mentions", [])
@@ -845,10 +874,31 @@ def whosaid_payload(m, adapter):
     return "teams", chat, thread, text, paths, {"adapterHash": row["content_hash"], "mentions": mentions}
 
 
+def check_attachment(path):
+    try:
+        if stat.S_ISREG(os.stat(path).st_mode):
+            return
+    except OSError:
+        raise Fail("cannot read the draft attachment")
+    raise Fail("outbox attachments must be regular files")
+
+
+def read_attachment(path):
+    check_attachment(path)
+    # Nonblocking open also handles a symlink retargeted to a FIFO between stat and open.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Fail("outbox attachments must be regular files")
+        return f.read()
+
+
 def send_payload(m, cfg):
+    adapter = cfg["adapter"]
+    if adapter["format"] == "whosaid" and m.get("whosaidCollision"):
+        raise Fail("this ID belongs to a local draft and also exists in whosaid; use a new ID in whosaid, then sync")
     if m["state"] not in ("verified", "staged") or m.get("orphan"):
         raise Fail("send requires a verified or staged draft")
-    adapter = cfg["adapter"]
     extra = {}
     try:
         if m.get("source") == "adapter" and adapter["format"] == "whosaid":
@@ -859,7 +909,7 @@ def send_payload(m, cfg):
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
             paths = m.get("attachments", [])
-        files = [(Path(path).name, Path(path).read_bytes()) for path in paths]
+        files = [(Path(path).name, read_attachment(path)) for path in paths]
     except (OSError, UnicodeError):
         raise Fail("cannot read the full draft and its attachments")
     if not (isinstance(app, str) and app and isinstance(chat, str) and chat
@@ -877,31 +927,105 @@ def send_payload(m, cfg):
     return binding, text, files, hashlib.sha256(encoded).hexdigest()
 
 
-# Names and routing fields are shown whole. In the body, use explicit
-# credential context instead of treating ordinary numbers as secrets.
-SECRET_PATTERNS = (
-    re.compile(r"(?i)\b(?:password|passphrase|api[ _-]key|(?:access[ _-])?token)\b"
-               r"(?:[ \t]*(?:[:=]|\bis\b)[ \t]*(?:\r?\n[ \t]*)*|[ \t]+)"
-               r"(?P<secret>\"[^\"\r\n]+\"|'[^'\r\n]+'|[A-Za-z0-9_@~+/=$!?-]*"
-               r"(?:[0-9_@~+/=$!?-]|-(?=[A-Za-z]))[A-Za-z0-9_@~+/=$!?-]*)(?=$|[\s,.;:)])"),
-    re.compile(r"(?i)\b(?:password|passphrase|api[ _-]key|(?:access[ _-])?token)\b"
-               r"[ \t]*(?:[:=]|\bis\b)[ \t]*(?:\r?\n[ \t]*)*(?P<secret>[A-Za-z][A-Za-z0-9_@~+/=$!?-]*)"
-               r"(?=$|[\s,.;:)])"),
-    re.compile(r"(?i)\b(?:passcode|pin|otp|(?:your |verification |security |one[- ]time |access )code)\b"
-               r"[ \t]*(?:[:=]|\bis\b)?[ \t]*(?:\r?\n[ \t]*)*(?P<secret>[0-9]{4,10})\b"),
-    re.compile(r"\b(?P<secret>(?:gh[pousr]_|github_pat_|sk-(?:proj-)?)[A-Za-z0-9_-]{8,})\b"),
-)
+# Context identifies a credential, but the redaction span is always one
+# whitespace-free value. Quoted prose is left intact.
+CREDENTIAL = re.compile(
+    r"(?i)\b(?:[a-z0-9]+_)*(?P<kind>password|passwd|pwd|passphrase|secret|token|api[ _-]?key)"
+    r"(?:_[a-z0-9]+)*\b(?:[ \t]*(?P<assign>[:=])\s*|[ \t]+(?:is[ \t]+)?)")
+CODE = re.compile(r"(?i)\b(?P<kind>passcode|code|pin|otp)\b")
+NUMBER = r"(?<![\w@+./-])[0-9]{4,8}(?!\w|[./-][0-9]|[ \t][0-9])"
+CODE_AFTER = re.compile(r"(?i)(?:[ \t]*[:=][ \t]*|,?[ \t]+(?:you(?:'ll| will) need[ \t]+|"
+                        r"for (?:today|this login)[ \t]+)?(?:(?:is|use)[ \t]+)?)(" + NUMBER + r")")
+CODE_BEFORE = re.compile(
+    r"(?i)(" + NUMBER + r")[ \t]+(?:(?:is|as|for)[ \t]+)?(?:(?:your|the|my|one-time|login|security|"
+    r"verification|access)[ \t]+)*$")
+AMOUNT_UNIT = re.compile(r"(?i)[ \t]+(?:dollars?|euros?|pounds?|cents?|usd|eur|gbp|cad|aud)\b")
+ORDINARY_NUMBER = re.compile(r"(?:[€£$]?[0-9]+[.,][0-9]{2,3}|[€£$][0-9]+|"
+                             r"[0-9]{1,4}[-/][0-9]{1,2}[-/][0-9]{1,4}|"
+                             r"(?:\+?[0-9]{1,3}[-.])?(?:[0-9]{2,4}[-.]){1,2}[0-9]{4}|\+?[0-9]{10,15})")
+TOKENS = re.compile(
+    r"(?<![\w-])(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|"
+    r"sk-(?:proj-)?[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(?![\w-])")
+URL_AUTH = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?P<value>[^\s/@:]+:[^\s/@]+)@")
+
+
+def credential_spans(text):
+    for match in CREDENTIAL.finditer(text):
+        start = match.end()
+        if start == len(text):
+            continue
+        quote = text[start] if text[start] in ("'", '"', "`") else ""
+        value = re.match(r"\S+", text[start + bool(quote):])
+        if not value:
+            continue
+        start += bool(quote)
+        token = value[0]
+        if quote:
+            end = token.rfind(quote)
+            if end <= 0:
+                continue
+            token = token[:end]
+        core = token.rstrip("?!.,;:)]}")
+        if not match["assign"] and not any(c.isdigit() or not c.isalpha() for c in core):
+            continue
+        end = start + len(token)
+        if (not match["assign"] and ORDINARY_NUMBER.fullmatch(core)
+                or core.isdecimal() and AMOUNT_UNIT.match(text, end)):
+            continue
+        kind = match["kind"].lower()
+        if kind == "passphrase" and not quote and re.match(r"[ \t]+\S", text[end:]):
+            continue
+        kind = {"pwd": "password", "passwd": "password", "apikey": "api key"}.get(kind, kind.replace("_", " ").replace("-", " "))
+        yield start, end, kind
+
+    for match in CODE.finditer(text):
+        kind = match["kind"].lower()
+        after = CODE_AFTER.match(text, match.end())
+        before = CODE_BEFORE.search(text, max(0, match.start() - 100), match.start())
+        for value in (after, before):
+            if value and not AMOUNT_UNIT.match(text, value.end(1)):
+                yield *value.span(1), kind
+    for match in TOKENS.finditer(text):
+        yield *match.span(), "token"
+    for match in URL_AUTH.finditer(text):
+        yield *match.span("value"), "URL credentials"
 
 
 def mask_preview(value):
-    count = 0
-    for pattern in SECRET_PATTERNS:
-        def redact(match):
-            start, end = match.span("secret")
-            return value[match.start():start] + "[masked]" + value[end:match.end()]
-        value, masked = pattern.subn(redact, value)
-        count += masked
-    return value, count
+    parts, cursor, count = [], 0, 0
+    for start, end, kind in sorted(credential_spans(value), key=lambda span: (span[0], -span[1])):
+        secret = value[start:end]
+        if start < cursor or not secret or any(char.isspace() for char in secret):
+            continue
+        parts.extend((value[cursor:start], "[masked %s, %d characters]" % (kind, len(secret))))
+        cursor = end
+        count += 1
+    parts.append(value[cursor:])
+    return "".join(parts), count
+
+
+# Recheck the ledger version after slow reads. Preview metadata and the latest
+# approval history are read only after reacquiring the lock.
+PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat", "threadId",
+                  "sha", "attachments", "sendRevision")
+
+
+@contextmanager
+def checked_payload(mid, cfg, verb):
+    with Locked():
+        ledger = load_ledger()
+        before = get(ledger, mid)
+        read_send_approvals(mid)
+        if verb == "send" and before["state"] == UNCLEAR:
+            raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
+    payload = send_payload(before, cfg)
+    with Locked():
+        ledger = load_ledger()
+        current = get(ledger, mid)
+        if any(before.get(field) != current.get(field) for field in PAYLOAD_FIELDS):
+            raise Fail("%s: draft changed while reading it; show a fresh preview in DECIDE" % verb)
+        yield ledger, current, payload
 
 
 def fresh(at):
@@ -912,11 +1036,8 @@ def fresh(at):
 def cmd_preview(a):
     require_sender("preview")
     cfg = load_config()
-    with Locked():
-        ledger = load_ledger()
-        m = get(ledger, a.id)
-        binding, text, _, fingerprint = send_payload(m, cfg)
-        approvals = read_send_approvals()
+    with checked_payload(a.id, cfg, "preview") as (ledger, m, (binding, text, _, fingerprint)):
+        approvals = read_send_approvals(a.id)
         shown = m.get("sendPreview") or {}
         approved = next((r for r in reversed(approvals)
                          if r.get("id") == a.id and r.get("version") == shown.get("version")), None)
@@ -929,33 +1050,135 @@ def cmd_preview(a):
             shown = {"number": latest + 1, "fingerprint": fingerprint, "version": uuid.uuid4().hex, "at": iso()}
             m["sendPreview"] = shown
             save_ledger(ledger)
-        text, masked = mask_preview(text)
-        result = {
-            "id": a.id, "number": shown["number"], "version": shown["version"],
-            "app": binding["app"], "destination": binding["destination"], "threadId": binding["threadId"],
-            "text": text, "maskedCount": masked,
-            "attachments": [item["name"] for item in binding["attachments"]],
-        }
-        if "mentions" in binding:
-            result["mentions"] = binding["mentions"]
-        print(json.dumps(result))
+    text, masked = mask_preview(text)
+    result = {
+        "id": a.id, "number": shown["number"], "version": shown["version"],
+        "app": binding["app"], "destination": binding["destination"], "threadId": binding["threadId"],
+        "text": text, "maskedCount": masked,
+        "attachments": [item["name"] for item in binding["attachments"]],
+    }
+    if "mentions" in binding:
+        result["mentions"] = binding["mentions"]
+    print(json.dumps(result))
     return 0
 
 
-def read_send_approvals():
+def approval_prefix_id(raw):
+    # Read complete top-level fields from the prefix. An "id" inside a
+    # nested value or quoted text cannot localize a damaged record.
+    line = raw.decode("utf-8", errors="replace").lstrip()
+    if not line.startswith("{"):
+        return None
+    decoder = json.JSONDecoder()
+    pos = 1
+    while True:
+        try:
+            key_text = line[pos:].lstrip()
+            key, end = decoder.raw_decode(key_text)
+            rest = key_text[end:].lstrip()
+            if not rest.startswith(":"):
+                return None
+            value_text = rest[1:].lstrip()
+            value, end = decoder.raw_decode(value_text)
+        except ValueError:
+            return None
+        if key == "id":
+            return value if isinstance(value, str) and ID_RE.fullmatch(value) else None
+        rest = value_text[end:].lstrip()
+        if not rest.startswith(","):
+            return None
+        pos = len(line) - len(rest) + 1
+
+
+def approval_history():
+    rows, damaged = [], []
     try:
-        with open(APPROVALS) as f:
-            rows = []
-            for line in f:
-                row = json.loads(line)
-                if not line.endswith("\n") or not isinstance(row, dict):
-                    raise ValueError("invalid approval record")
-                rows.append(row)
-            return rows
+        with open(APPROVALS, "rb") as f:
+            for number, raw in enumerate(f, 1):
+                try:
+                    row = json.loads(raw)
+                    if not (raw.endswith(b"\n") and isinstance(row, dict)
+                            and isinstance(row.get("id"), str) and ID_RE.fullmatch(row["id"])
+                            and isinstance(row.get("approval"), str) and type(row.get("used")) is bool):
+                        raise ValueError("invalid approval row")
+                    if "version" in row and not (
+                            isinstance(row["version"], str) and isinstance(row.get("fingerprint"), str)
+                            and type(row.get("number")) is int and row["number"] > 0):
+                        raise ValueError("invalid numbered approval row")
+                    rows.append(row)
+                except ValueError:
+                    damaged.append((number, approval_prefix_id(raw)))
     except FileNotFoundError:
-        return []
-    except (OSError, ValueError):
-        raise Fail("cannot read the complete approval history; reconcile delivery before sending")
+        return [], []
+    except OSError:
+        raise Fail("cannot read %s; reconcile delivery before sending" % APPROVALS)
+    return rows, damaged
+
+
+def read_send_approvals(mid):
+    rows, damaged = approval_history()
+    for number, owner in damaged:
+        if owner is None or owner == mid:
+            raise Fail("%s line %d is damaged; run fleet outbox repair-approvals and reconcile delivery"
+                       % (APPROVALS, number))
+    return rows
+
+
+def approval_record(row):
+    # Keep the draft ID first so a torn append can normally be localized.
+    return (json.dumps({"id": row["id"], **row}) + "\n").encode("utf-8")
+
+
+def record_approval(row):
+    try:
+        fd = os.open(APPROVALS, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a+b") as f:
+            if f.seek(0, os.SEEK_END):
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    # A newline alone could validate an unterminated row.
+                    f.write(b"!\n")
+            f.write(approval_record(row))
+            f.flush()
+            os.fsync(f.fileno())
+    except OSError:
+        raise Fail("could not durably write %s; reconcile delivery before sending" % APPROVALS)
+
+
+def cmd_repair_approvals(a):
+    with Locked():
+        rows, damaged = approval_history()
+        if not damaged:
+            print("OK approval history has no damaged records")
+            return 0
+        affected = {owner for _, owner in damaged}
+        if None in affected:
+            affected.update(row["id"] for row in rows)
+        d = load_ledger()
+        for mid in affected:
+            m = d.get(mid)
+            if m and m["state"] in OPEN:
+                set_state(m, UNCLEAR)
+        for row in rows:
+            if row["id"] in affected and not row["used"]:
+                row["voided"] = True
+        # Save the conservative ledger first. A crash before the replace
+        # leaves the damaged journal blocking each affected draft.
+        save_ledger(d)
+        try:
+            with tempfile.NamedTemporaryFile(dir=ODIR, prefix=".approval-repair-", delete=False) as tmp:
+                try:
+                    for row in rows:
+                        tmp.write(approval_record(row))
+                    tmp.flush()
+                    os.fsync(tmp.fileno())
+                    os.replace(tmp.name, APPROVALS)
+                finally:
+                    Path(tmp.name).unlink(missing_ok=True)
+        except OSError:
+            raise Fail("cannot replace the damaged approval history %s" % APPROVALS)
+    print("OK removed %d damaged approval record(s); reconcile affected drafts before sending again" % len(damaged))
+    return 0
 
 
 def verify_typed_turn(turn_id, words, shown, approvals, required):
@@ -989,18 +1212,16 @@ def verify_typed_turn(turn_id, words, shown, approvals, required):
 def cmd_approve(a):
     require_sender("approve")
     cfg = load_config()
-    with Locked():
-        m = get(load_ledger(), a.id)
+    with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
         shown = m.get("sendPreview")
         if not shown or shown["version"] != a.version or not fresh(shown.get("at")):
             raise Fail("approve: show the current preview in DECIDE first")
-        binding, _, _, fingerprint = send_payload(m, cfg)
         if shown["fingerprint"] != fingerprint:
             raise Fail("approve: draft changed; show a fresh preview in DECIDE")
         words = "send %d" % shown["number"]
         if a.words != words:
             raise Fail("approve: expected %s from the human in DECIDE" % words)
-        approvals = read_send_approvals()
+        approvals = read_send_approvals(a.id)
         if any(r.get("id") == a.id and r.get("version") == a.version for r in approvals):
             raise Fail("approve: this version already has an approval")
         verify_typed_turn(a.turn, words, shown, approvals, cfg["send"]["require_typed_turn"])
@@ -1010,18 +1231,18 @@ def cmd_approve(a):
                "at": iso(), "used": False}
         if a.turn:
             row["turn"] = a.turn
-        append(APPROVALS, row, durable=True)
+        record_approval(row)
         log("approve", m, approval=aid, words=words, approvedBy=row["by"])
     print("OK approval %s for %s: %s" % (aid, a.id, words))
     return 0
 
 
 def live_approval(mid, shown, fingerprint, require_typed_turn):
-    rows = [r for r in read_send_approvals() if r.get("id") == mid and r.get("version")]
+    rows = [r for r in read_send_approvals(mid) if r.get("id") == mid and r.get("version")]
     if any(r.get("used") for r in rows):
         raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
     for row in reversed(rows):
-        if row["version"] == shown["version"] and row["fingerprint"] == fingerprint:
+        if not row.get("voided") and row["version"] == shown["version"] and row["fingerprint"] == fingerprint:
             if not fresh(row.get("at")):
                 raise Fail("send: approval expired; obtain a new preview and approval in DECIDE")
             if require_typed_turn and not row.get("turn"):
@@ -1030,11 +1251,32 @@ def live_approval(mid, shown, fingerprint, require_typed_turn):
     raise Fail("send: no current approval; show the current preview and obtain send in DECIDE")
 
 
+SNAPSHOT_NAME = re.compile(r"send-[a-z0-9_]{8}")
+
+
+def snapshot_active(m):
+    name = m.get("sendSnapshot") or ""
+    if not SNAPSHOT_NAME.fullmatch(name):
+        return False
+    try:
+        fd = os.open(Path(ODIR) / name / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        raise Fail("cannot check the active send snapshot")
+    with os.fdopen(fd, "rb") as f:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+
+
 def clean_snapshots():
     # Called under the ledger lock, which also covers snapshot creation. A
     # live adapter inherits the lease even if the dispatching process dies.
     for path in Path(ODIR).glob("send-*"):
-        if not re.fullmatch(r"send-[a-z0-9_]{8}", path.name) or path.is_symlink() or not path.is_dir():
+        if not SNAPSHOT_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_dir():
             continue
         try:
             lease = os.open(path / ".lease", os.O_RDONLY | os.O_NOFOLLOW)
@@ -1078,13 +1320,18 @@ def confirmed_message(out):
     try:
         result = json.loads(last)
     except ValueError:
-        if re.fullmatch(r"[\w:@.#/-]{1,200}", last):
+        if re.fullmatch(r"[A-Za-z0-9:@.#/_-]{1,200}", last) and any(c.isdigit() for c in last):
             return last
     else:
+        if type(result) is int and result >= 0:
+            return last
         if isinstance(result, dict) and result.get("ok") is not False and result.get("sent") is not False:
-            mid = result.get("messageId") or result.get("message_id") or result.get("mid")
-            if isinstance(mid, str) and mid.strip():
-                return mid
+            for key in ("messageId", "message_id", "mid"):
+                mid = result.get(key)
+                if isinstance(mid, str) and mid.strip():
+                    return mid
+                if type(mid) is int and mid >= 0:
+                    return str(mid)
             if result.get("ok") is True and result.get("sent") is True:
                 return None
     raise Fail("send adapter did not confirm delivery")
@@ -1100,23 +1347,19 @@ def cmd_send(a):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
     with ExitStack() as snapshot:
-        with Locked():
+        with checked_payload(a.id, cfg, "send") as (d, m, (_, text, files, fingerprint)):
             clean_snapshots()
-            d = load_ledger()
-            m = get(d, a.id)
-            if m["state"] == UNCLEAR:
-                raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
             shown = m.get("sendPreview")
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
-            _, text, files, fingerprint = send_payload(m, cfg)
             if shown["fingerprint"] != fingerprint:
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
             ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
-            append(APPROVALS, {**ap, "used": True}, durable=True)
+            record_approval({**ap, "used": True})
             set_state(m, UNCLEAR)
             m["approval"] = ap["approval"]
+            m["sendSnapshot"] = receipt.parent.name
             save_ledger(d)
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         try:
@@ -1128,17 +1371,18 @@ def cmd_send(a):
             with Locked():
                 log("send-failed", get(load_ledger(), a.id), approval=ap["approval"])
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived.")
-    with Locked():
-        d = load_ledger()
-        m = get(d, a.id)
-        if rc == 0 and m["state"] == UNCLEAR:
-            set_state(m, "sent")
-            m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
-            m.pop("flag", None)
-            save_ledger(d)
-            log("sent", m, approval=ap["approval"], words=ap["words"], messageId=mid)
-        elif rc != 0:
-            log("send-unconfirmed", m, approval=ap["approval"])
+        with Locked():
+            d = load_ledger()
+            m = get(d, a.id)
+            if rc == 0:
+                set_state(m, "sent")
+                m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
+                m.pop("flag", None)
+                m.pop("droppedReason", None)
+                save_ledger(d)
+                log("sent", m, approval=ap["approval"], words=ap["words"], messageId=m.get("messageId"))
+            else:
+                log("send-unconfirmed", m, approval=ap["approval"])
     if rc == 0:
         print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
     else:
@@ -1205,6 +1449,7 @@ def main(argv=None):
     x.add_argument("--decision", help="optional local decision reference")
     x.add_argument("--turn", help="reference to a recorded human DECIDE turn")
     sp.add_parser("send").add_argument("id")
+    sp.add_parser("repair-approvals")
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")
     a = p.parse_args(argv)
@@ -1213,7 +1458,7 @@ def main(argv=None):
         return 2
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
-          "log": cmd_log, "config": cmd_config}[a.verb]
+          "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config}[a.verb]
     try:
         return fn(a)
     except Fail as e:

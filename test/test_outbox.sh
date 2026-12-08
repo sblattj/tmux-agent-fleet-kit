@@ -139,7 +139,7 @@ first_number=$number
 old_version=$version
 t "DECIDE card masks only eight credential values and preserves every other field" jq -e \
   '.app=="teams" and .destination=="5551234" and .attachments==["note.txt"] and .maskedCount==8
-   and .text=="First line.\nPassword: [masked] please store it\nYour security code is [masked]\nWifi password [masked], use this tonight\npasscode: [masked]\nYour code [masked]\ntoken: [masked]\napi key: [masked]\nPassword:\n\n    [masked]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n"' <<<"$card"
+   and .text=="First line.\nPassword: [masked password, 14 characters] please store it\nYour security code is [masked code, 6 characters]\nWifi password [masked password, 8 characters] use this tonight\npasscode: [masked passcode, 4 characters]\nYour code [masked code, 4 characters]\ntoken: [masked token, 16 characters]\napi key: [masked api key, 17 characters]\nPassword:\n\n    [masked password, 8 characters]\nThe code is garbage and so is your team.\nBudget is 1500000 dollars. Call 5551234.\nLast line.\n"' <<<"$card"
 preview m1
 eq "an unchanged card keeps its send number" "$first_number" "$number"
 eq "an unchanged card keeps its version" "$old_version" "$version"
@@ -303,6 +303,7 @@ refused "an earlier valid typed turn cannot authorize another card" approve reus
 rm -f "$TURN_LOG"
 
 python3 "$HERE/outbox_crash.py" "$FLEET" "$HERE/fleet_as.py" || FAILS=$((FAILS+1))
+python3 "$HERE/outbox_review_regressions.py" "$FLEET" || FAILS=$((FAILS+1))
 
 # ---- (8) sync, fleet format: sent marked, compose text no draft owns flagged, replies since staging flagged
 printf 'hello sam\n' > "$T/m5.txt"; ob add m5 --chat sam --text-file "$T/m5.txt" >/dev/null; ob verify m5 >/dev/null; ob stage m5 >/dev/null
