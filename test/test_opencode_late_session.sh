@@ -132,9 +132,10 @@ for flag in "" --night; do
   t "and leaves the lane running" bash -c '[ "$1" = live ] && printf "%s\n" "$2" | grep -qxF -- "$3"' _ "$(row STALL status)" "$(tm list-panes -a -F '#{pane_id}')" "$(row STALL pane)"
 done
 t "control: LATE has its id" test -n "$(row LATE session_id)"
-# the wait holds only its own lane's lock: a tick and another lane's park finish while it runs
+# the wait holds only its own lane's lock: a tick and another lane's park finish while it runs. It ends when the stall does;
+# its limit only has to be longer than the commands in between take on a busy machine
 rm -f "$FLEET_STATE/parking/STALL"
-FLEET_OPENCODE_SID_WAIT=90 "$FLEET" park STALL --no-compact > "$T/wait.out" 2>&1 & waiter=$!
+FLEET_OPENCODE_SID_WAIT=600 "$FLEET" park STALL --no-compact > "$T/wait.out" 2>&1 & waiter=$!
 for i in $(seq 1 50); do [ -e "$FLEET_STATE/parking/STALL" ] && break; sleep 0.2; done
 "$FLEET" tick >/dev/null 2>&1; rc=$?
 t "a tick finishes while that park waits" bash -c '[ "$1" = 0 ] && kill -0 "$2"' _ "$rc" "$waiter"
@@ -164,10 +165,15 @@ printf 'launched twice\n' > "$T/AGAIN.txt"
 "$FLEET" launch --cli opencode --no-proof --dir "$W" AGAIN prompt "$T/AGAIN.txt" >/dev/null 2>&1
 t "control: AGAIN's session is there" made AGAIN
 tick_locked() { # jq-filter: a tick finds the id while the roster is locked, the filter changes the row, the lock goes
-  local i
+  local i asked=1
   mkdir "$FLEET_STATE/roster.lock.d"; printf '%s\n' "$$" > "$FLEET_STATE/roster.lock.d/pid"
-  FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=60 "$FLEET" tick >/dev/null 2>"$T/tick.err" & waiter=$!
-  for i in $(seq 1 100); do grep -q "/session/ses_MINE$(row AGAIN port)/message" "$FLEET_STATE/oc-gets" 2>/dev/null && break; sleep 0.2; done
+  FLEET_ROSTER_LOCK=mkdir FLEET_ROSTER_LOCK_TIMEOUT=180 "$FLEET" tick >/dev/null 2>"$T/tick.err" & waiter=$!
+  for i in $(seq 1 600); do
+    if grep -q "/session/ses_MINE$(row AGAIN port)/message" "$FLEET_STATE/oc-gets" 2>/dev/null; then asked=0; break; fi
+    kill -0 "$waiter" 2>/dev/null || break
+    sleep 0.2
+  done
+  t "control: the tick read the row and asked the server before the row changes" test "$asked" = 0
   sleep 2
   jq "$1" "$R" > "$R.t" && mv "$R.t" "$R"
   rm -f "$FLEET_STATE/roster.lock.d/pid"; rmdir "$FLEET_STATE/roster.lock.d"
