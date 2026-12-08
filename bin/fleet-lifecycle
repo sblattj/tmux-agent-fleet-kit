@@ -360,16 +360,19 @@ def opencode_goal(e):
     s = opencode_session(port, sid)
     if s is None:
         return None
-    since = to_epoch((s.get("time") or {}).get("updated"))
+    clock = s.get("time") if isinstance(s.get("time"), dict) else {}
     title = s.get("title") if isinstance(s.get("title"), str) else ""
-    for icon, state in OC_TITLE_ICONS:
-        if title.startswith(icon):
-            return state, since
-    g = (((s.get("metadata") or {}).get("goal") or {}) if isinstance(s.get("metadata"), dict) else {}).get("state")
-    if not g:
-        return "none", 0
-    state = "active" if g == "active" else ("achieved" if g in ("complete", "completed", "achieved") else "stopped")
-    return state, since
+    state = next((state for icon, state in OC_TITLE_ICONS if title.startswith(icon)), None)
+    if state is None:
+        g = (((s.get("metadata") or {}).get("goal") or {}) if isinstance(s.get("metadata"), dict) else {}).get("state")
+        if not g:
+            return "none", 0
+        state = "active" if g == "active" else ("achieved" if g in ("complete", "completed", "achieved") else "stopped")
+    if state == "achieved":
+        # Creation is a lower bound on completion for a new session. Updated is
+        # session-wide and can advance without any goal transition.
+        return state, 0 if e.get("resumedAt") else to_epoch(clock.get("created"))
+    return state, to_epoch(clock.get("updated"))
 
 
 _KIRO_HOMES = None
@@ -975,7 +978,7 @@ def facts(name, e, act):
     status = e.get("status") or "live"
     role = e.get("role") or "worker"
     gs, since = goal_state(e)
-    completed = since if gs == "achieved" and e.get("cli") in ("claude", "codex", "kiro", "agy") else 0
+    completed = since if gs == "achieved" and e.get("cli") in ("claude", "codex", "opencode", "kiro", "agy") else 0
     launched = max(to_epoch(e.get("at")), to_epoch(e.get("resumedAt")))
     un, young = inbox(name, e)  # before the turn: a line read by now has its turn open, or done, by the next line
     own, turn = own_activity(name, e, launched)

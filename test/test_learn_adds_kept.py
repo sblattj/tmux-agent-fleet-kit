@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -122,6 +124,83 @@ class TestAddsSurviveRebuild(Tmp):
         os.replace(os.path.join(self.state, "learn", "ledger.jsonl"), os.path.join(self.tmp, "old-ledger"))
         res = fl._replay_adds(fl._now(None), {("goal", "lane-a:done[0]")})
         self.assertEqual((res["added"], res["skipped"]), ([], 1))
+
+    def test_replay_accepts_persisted_lane_teach_value(self):
+        source = {"type": "goal", "ref": "fixture:item[1]"}
+        row = fl.add_item("done", "fleet", DONE, source, teach="lane", keep=True)
+        result = fl._replay_adds(fl._now(None), {("goal", source["ref"])})
+        self.assertEqual((result["added"], result["skipped"]), ([], 1))
+        self.assertEqual(fl.item(row["lid"])["teach"], "lane")
+        with self.assertRaises(fl.Refused):
+            fl.curate(row["lid"], teach="lane")
+
+    def test_rebuild_failure_keeps_manual_drops_edits_and_pending_goals(self):
+        manual = self.add("route-done:lane-a", DONE, "--manual")
+        dropped = self.add("route-auth-fix:helper", FIX)
+        self.cli("drop", dropped, "--reason", "fixture drop")
+        self.cli("curate", manual, "--title", "Which rows retain their header?")
+        self.rebuild()  # A failed rebuild must also preserve its predecessor's backup.
+        root = Path(fl.learn_dir())
+        goal = Path(self.tmp) / "fixture.goal.json"
+        goal.write_text(json.dumps({"goal": "Ship PROJ-9", "createdAt": "2026-02-01T00:00:00Z",
+                                    "done": ["PROJ-9: exports now include a CSV header"]}))
+        entry = {"goalFile": str(goal), "goalLaunchAt": 1, "laneId": "lane-c"}
+        self.assertTrue(fl._capture_parked_goal("lane-c", entry, 2)["goalSnapshot"])
+
+        def snapshot():
+            return {path.relative_to(root): path.read_bytes() for path in root.rglob("*")
+                    if path.is_file() and not any(part.startswith(".") for part in path.relative_to(root).parts)}
+
+        before = snapshot()
+        for step in ("_replay_manual", "_replay_edits", "write_proof"):
+            with self.subTest(step=step), mock.patch.object(fl, step, side_effect=OSError("fixture failure")):
+                with self.assertRaisesRegex(OSError, "fixture failure"):
+                    self.rebuild()
+                self.assertEqual(snapshot(), before)
+
+        replace = os.replace
+        failed = False
+
+        def fail_install(src, dst):
+            nonlocal failed
+            if not failed and Path(dst) == root / "ledger.jsonl":
+                failed = True
+                raise OSError("fixture publish failure")
+            return replace(src, dst)
+
+        with mock.patch.object(fl.os, "replace", fail_install):
+            with self.assertRaisesRegex(OSError, "fixture publish failure"):
+                self.rebuild()
+        self.assertTrue(failed)
+        self.assertEqual(snapshot(), before)
+
+        self.rebuild()
+        self.assertEqual(fl.item(manual)["title"], "Which rows retain their header?")
+        self.assertEqual(fl.stack_of(fl.item(manual)), "manual")
+        self.assertEqual(self.quotes(), sorted([DONE, "PROJ-9: exports now include a CSV header"]))
+        self.assertNotIn(dropped, [row["lid"] for row in fl.items()])
+        self.assertEqual(list((root / "pending-goals").glob("*.json")), [])
+
+    def test_rebuild_refuses_to_replace_a_goal_queued_during_replay(self):
+        lid = self.add("route-done:lane-a", DONE)
+        goal = Path(self.tmp) / "fixture.goal.json"
+        goal.write_text(json.dumps({"goal": "Ship PROJ-9", "createdAt": "2026-02-01T00:00:00Z",
+                                    "done": ["PROJ-9: exports now include a CSV header"]}))
+        entry = {"goalFile": str(goal), "goalLaunchAt": 1, "laneId": "lane-c"}
+        install = fl._install_rebuild
+
+        def queue_then_install(*args):
+            self.assertTrue(fl._capture_parked_goal("lane-c", entry, 2)["goalSnapshot"])
+            return install(*args)
+
+        with mock.patch.object(fl, "_install_rebuild", queue_then_install):
+            with self.assertRaisesRegex(fl.Refused, "Learn state changed during rebuild"):
+                self.rebuild()
+        self.assertEqual(self.quotes(), [DONE])
+        self.assertEqual(len(list((Path(fl.learn_dir()) / "pending-goals").glob("*.json"))), 1)
+        self.rebuild()
+        self.assertEqual(self.quotes(), sorted([DONE, "PROJ-9: exports now include a CSV header"]))
+        self.assertEqual(fl.item(lid)["quote"], DONE)
 
     def test_sync_rows_are_not_recorded(self):
         fl.add_item("done", "fleet", "a synced line", {"type": "goal", "ref": "lane-a:done[0]"}, by="sync")

@@ -1423,6 +1423,100 @@ esac
     def test_learn_accepts_a_second_goal_after_sync(self):
         self.check_two_learn_goals(sync_between=True)
 
+    def check_rebuild_goal_sequence(self, old_root, *, rewrite, with_teach):
+        global ROOT
+        goal, opts = self.learn_goal_fixture(legacy=bool(old_root and old_root.name == "8c88dba"))
+        (self.state / "learn").mkdir()
+        (self.state / "learn" / "learn.json").write_text('{"scheduler":"fixed"}')
+        first = "PROJ-1: uploads now retry 3 times on a 503"
+        dropped = "PROJ-1: downloads now time out after 30 seconds"
+        second = "PROJ-2: exports now include a CSV header"
+        unfinished = "PROJ-3: the unfinished export still omits labels"
+
+        def check(expected):
+            self.assertCountEqual([r["quote"] for r in self.learned_goals(opts)], expected)
+
+        def rebuild_twice(expected):
+            for _ in range(2):
+                self.fleet("learn", "rebuild", **opts)
+                check(expected)
+                self.assertEqual(self.learn_sync(opts)["added"], [])
+                check(expected)
+
+        self.write_learn_goal(goal, "Ship PROJ-1", [first, dropped])
+        if not with_teach:
+            data = json.loads(goal.read_text())
+            del data["learn"]
+            goal.write_text(json.dumps(data))
+        current_root = ROOT
+        if old_root:
+            ROOT = old_root
+        try:
+            check([])
+            self.assertEqual(self.learn_sync(opts)["added"], [])
+            check([])
+            self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
+            check([])
+            self.assertEqual(len(self.learn_sync(opts)["added"]), 2)
+            check([first, dropped])
+            if old_root:
+                cursor = json.loads((self.state / "learn" / "cursors.json").read_text())
+                self.assertEqual(cursor["goals"][OWNER], "achieved")
+            lid = next(row["lid"] for row in self.learned_goals(opts) if row["quote"] == dropped)
+            self.fleet("learn", "drop", lid, "--reason", "fixture drop", **opts)
+            check([first])
+        finally:
+            ROOT = current_root
+
+        check([first])
+        if rewrite:
+            self.write_learn_goal(goal, "Draft PROJ-3", [unfinished], created="2026-01-05T00:00:00Z")
+            check([first])
+        # Run the old installation's first rebuild directly, without a migration sync.
+        rebuild_twice([first])
+        self.fleet("reopen", OWNER, "--no-proof", **opts)
+        check([first])
+        self.write_learn_goal(goal, "Draft PROJ-3", [unfinished], created="2026-01-05T00:00:00Z")
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+        check([first])
+        self.assertIn("goal=achieved", self.park_learn_goal(goal, opts, update_completion=False))
+        self.assertEqual(self.learn_sync(opts)["added"], [])
+        check([first])
+        self.fleet("reopen", OWNER, "--no-proof", **opts)
+        check([first])
+        self.write_learn_goal(goal, "Ship PROJ-2", [second], created="2026-01-06T00:00:00Z")
+        self.assertIn("goal=achieved", self.park_learn_goal(goal, opts))
+        check([first])
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        check([first, second])
+        rebuild_twice([first, second])
+
+        # After forget, explicit sync of the same identifiable goal is still idempotent.
+        self.fleet("forget", OWNER, **opts)
+        check([first, second])
+        manual = self.fleet("learn", "sync", "--goal", str(goal), "--lane", OWNER, "--json", **opts)
+        self.assertEqual(json.loads(manual)["added"], [])
+        check([first, second])
+
+    def test_learn_rebuild_sequences_from_fresh_and_old_state(self):
+        trees = {}
+        for revision in ("8c88dba", "10c3414"):
+            tree = self.root / revision
+            tree.mkdir()
+            archive = subprocess.run(["git", "archive", revision], cwd=ROOT, check=True, capture_output=True)
+            subprocess.run(["tar", "-xf", "-", "-C", str(tree)], input=archive.stdout, check=True)
+            trees[revision] = tree
+        variants = ((None, True, True), ("8c88dba", False, True), ("8c88dba", True, False),
+                    ("10c3414", False, False), ("10c3414", True, True))
+        for revision, rewrite, with_teach in variants:
+            with self.subTest(revision=revision, rewrite=rewrite, teach=with_teach):
+                case = ReservationTest()
+                try:
+                    case.setUp()
+                    case.check_rebuild_goal_sequence(trees.get(revision), rewrite=rewrite, with_teach=with_teach)
+                finally:
+                    case.doCleanups()
+
     def test_learn_repark_is_idempotent_and_rebuild_keeps_imported_items(self):
         goal, opts = self.learn_goal_fixture()
         item = "PROJ-1: uploads now retry 3 times on a 503"
@@ -1672,6 +1766,52 @@ esac
         self.assertIn("goal=achieved", self.fleet("park", OWNER, "--no-compact", **opts))
         self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
         self.assertCountEqual([r["quote"] for r in self.learned_goals(opts)], [a, b])
+
+    def test_learn_checks_opencode_session_creation(self):
+        goal, opts = self.learn_goal_fixture()
+        opts["FLEET_OPENCODE_BIN"] = str(ROOT / "test" / "stubs" / "opencode")
+        sid = "ses_fixture"
+        launch = time.time() - 10
+        session = {"id": sid, "metadata": {"goal": {"state": "complete"}},
+                   "time": {"created": int((launch + 2) * 1000), "updated": int(time.time() * 1000)}}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path != "/session/" + sid:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(session).encode())
+
+        server = ThreadingServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        first, unsafe = "PROJ-1: uploads now retry 3 times on a 503", "PROJ-2: drafts now use async export"
+        for mode in ("fresh", "resume", "old-session"):
+            with self.subTest(mode=mode):
+                self.start_tab_lane_in_stub_pane(OWNER)
+                self.edit_roster_lane(OWNER, cli="opencode", goalFile=str(goal), session_id=sid,
+                                      goalLaunchAt=launch, status="live", pane="%88",
+                                      resumedAt="2026-01-01T00:00:00Z" if mode == "resume" else None,
+                                      port=server.server_port)
+                if mode == "old-session":
+                    session["time"]["created"] = int((launch - 2) * 1000)
+                self.write_learn_goal(goal, mode, [first if mode == "fresh" else unsafe],
+                                      created="2026-01-02T00:00:00Z" if mode == "fresh" else "2026-01-03T00:00:00Z")
+                result = self.run_child([str(ROOT / "bin" / "fleet"), "park", OWNER, "--no-compact"],
+                                        env=dict(self.env, FLEET_NAME=OWNER, FLEET_NOW=str(NOW), **opts),
+                                        capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("goal=achieved", result.stdout)
+                self.assertEqual(result.stderr.count("completion newer than launch could not be verified"),
+                                 0 if mode == "fresh" else 1)
+                self.assertEqual(len(self.learn_sync(opts)["added"]), 1 if mode == "fresh" else 0)
+                self.assertEqual([r["quote"] for r in self.learned_goals(opts)], [first])
 
     def check_learn_completion_transcript(self, cli, layout, home_var):
         goal, opts = self.learn_goal_fixture()

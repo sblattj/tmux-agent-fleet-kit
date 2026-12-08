@@ -122,6 +122,7 @@ with attested words) exits 4.
 """
 import argparse
 import contextlib
+import contextvars
 import datetime
 import fcntl
 import hashlib
@@ -129,6 +130,8 @@ import json
 import os
 import random
 import re
+import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -248,8 +251,11 @@ def _iso(dt):
 
 # ---------------------------------------------------------------- paths and store
 
+_learn_workspace = contextvars.ContextVar("learn_workspace", default=None)
+
+
 def learn_dir():
-    return os.path.join(mesh.state_dir(), "learn")
+    return _learn_workspace.get() or os.path.join(mesh.state_dir(), "learn")
 
 
 def _p(name):
@@ -694,7 +700,7 @@ def curate(lid, what=None, why=None, part_of=None, now=None, record=True, title=
         raise Refused("%s is %s; only a live row can be curated" % (lid, r.get("status")))
     if what is None and why is None and not part_of and title is None and answer is None and teach is None:
         raise Refused("curate needs --title, --what, --why, --answer, --teach or --part-of")
-    if teach is not None and teach not in TEACH_PICKS:
+    if record and teach is not None and teach not in TEACH_PICKS:
         raise Refused("--teach must be one of %s, got %r" % ("|".join(TEACH_PICKS), teach))
     if title is not None:
         title = " ".join(title.split())
@@ -1787,9 +1793,25 @@ def sync_goal(path, lane, now=None, res=None):
         g = _read_goal(path)
     except (OSError, ValueError, RecursionError) as e:
         raise Refused("cannot read goal file %s: %s" % (path, e))
-    e = mesh.load_roster().get(lane) or {}
     with _goal_lock("import"):
-        return _import_goal(_goal_record(lane, e, g, path), lane, now, res, add_records())
+        entry = mesh.load_roster().get(lane)
+        record = _goal_record(lane, entry or {}, g, path)
+        if entry is None and g.get("createdAt"):
+            # An explicit import can outlive its roster row. Reuse the identity only if
+            # the ledger identifies one lane for this path and creation time.
+            goal_id = record["identity"].rpartition(":")[2]
+            identities = set()
+            for (kind, ref), row in _by_source().items():
+                source = row.get("source") or {}
+                old_path = source.get("path")
+                identity, _, slot = ref.rpartition(":")
+                if (kind == "goal" and source.get("lane") == lane and isinstance(old_path, str)
+                        and os.path.abspath(old_path) == os.path.abspath(path)
+                        and slot.startswith("item[") and identity.endswith(":" + goal_id)):
+                    identities.add(identity)
+            if len(identities) == 1:
+                record["identity"] = identities.pop()
+        return _import_goal(record, lane, now, res, add_records())
 
 
 def _legacy_goal_items(have, lane, path):
@@ -1894,7 +1916,7 @@ def _goal_cursor():
         return {}
     except (OSError, ValueError, RecursionError) as e:
         raise Refused("cannot read %s; restore a valid copy or rename the damaged file and retry"
-                      % _p(_GOAL_CURSOR)) from e
+                      % os.path.join(mesh.state_dir(), "learn", _GOAL_CURSOR)) from e
 
 
 def _pending_goals():
@@ -1972,13 +1994,13 @@ def _capture_legacy_goal(name, entry, replacing=False):
                               any(not isinstance(retry.get(k), str) or not retry[k]
                                   for k in ("path", "key", "digest"))):
         raise Refused("invalid completed-goal retry record")
-    if not retry:
-        old = _read_json("cursors.json", {})
-        old_goals = old.get("goals") if isinstance(old, dict) else None
-        if "goalSnapshot" in entry or (isinstance(old_goals, dict) and old_goals.get(name) == "achieved"):
-            return
-    path = retry["path"] if retry else entry.get("goalFile") or _lane_goal_file(name)
-    if not path:
+    if not retry and "goalSnapshot" in entry:
+        return
+    old = _read_json("cursors.json", {}) if not retry else {}
+    old_goals = old.get("goals") if isinstance(old, dict) else None
+    already_learned = isinstance(old_goals, dict) and old_goals.get(name) == "achieved"
+    path = None if already_learned else (retry["path"] if retry else entry.get("goalFile") or _lane_goal_file(name))
+    if not (path or already_learned):
         return
     mesh._check_name(name)
     with _goal_lock("queue"):
@@ -1986,6 +2008,11 @@ def _capture_legacy_goal(name, entry, replacing=False):
         stamps = cur.setdefault("legacy", {})
         stamp = _goal_hash([name, entry.get("laneId"), entry.get("session_id"), entry.get("parkedAt")])
         if stamp in stamps:
+            return
+        if already_learned:
+            # Rebuild replaces cursors.json, so persist its achieved verdict before it disappears.
+            stamps[stamp] = True
+            _write(_GOAL_CURSOR, json.dumps(cur, sort_keys=True) + "\n")
             return
         try:
             if retry:
@@ -3443,6 +3470,70 @@ KEPT_FILES = ("reviews.jsonl", "seen.jsonl", "manual.jsonl", "drops.jsonl", "add
 # dropped row back; adds.jsonl the auto rows added by hand, which no source re-derives (issue #235)
 
 
+_REBUILD_DIRS = {"pending-goals", "rebuild-prev"}
+
+
+class _RebuildRollbackFailed(Refused):
+    pass
+
+
+def _rebuild_files(root):
+    """Record changes to store files without following links or copying unrelated directories."""
+    def fingerprint(path):
+        st = os.lstat(path)
+        if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+            raise Refused("rebuild cannot copy this type of file: %s" % path)
+        children = (tuple(sorted((name, fingerprint(os.path.join(path, name))) for name in os.listdir(path)))
+                    if stat.S_ISDIR(st.st_mode) else ())
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, children
+
+    return {entry.name: fingerprint(entry.path) for entry in os.scandir(root)
+            if not entry.name.startswith(".") and (entry.is_file() or entry.name in _REBUILD_DIRS)}
+
+
+def _install_rebuild(root, work, backup, changed, original):
+    # Take the store locks in the same order as a goal import. If a writer ran while
+    # the rebuild was staged, it wins and the caller can retry from the newer state.
+    with _goal_lock("import"), _goal_lock("queue"), _Lock():
+        if _rebuild_files(root) != original:
+            raise Refused("Learn state changed during rebuild; retry")
+        replaced = []
+        # Keep receipts and queue cleanup behind the ledger they describe.
+        goal_files = {_GOAL_CURSOR, "pending-goals"}
+        try:
+            for name in sorted(changed, key=lambda name: (name in goal_files, name)):
+                live, staged = os.path.join(root, name), os.path.join(work, name)
+                saved = os.path.join(backup, name)
+                replaced.append((live, staged, saved))
+                if name in original:
+                    if os.path.isfile(live):
+                        os.link(live, saved)
+                    else:
+                        os.replace(live, saved)
+                if os.path.exists(staged):
+                    os.replace(staged, live)
+                elif os.path.isfile(live):
+                    os.unlink(live)
+        except BaseException:
+            rollback_error = None
+            for live, staged, saved in reversed(replaced):
+                try:
+                    if os.path.exists(saved):
+                        if os.path.isfile(live) and os.path.isfile(saved) and os.path.samefile(live, saved):
+                            continue  # The replacement failed before the old file changed.
+                        if os.path.isdir(live):
+                            os.replace(live, staged)
+                        os.replace(saved, live)
+                    elif os.path.basename(live) not in original and os.path.exists(live):
+                        os.replace(live, staged)
+                except OSError as e:
+                    rollback_error = e
+            if rollback_error:
+                raise _RebuildRollbackFailed("Learn rebuild could not restore all files; backups kept at %s"
+                                             % backup) from rollback_error
+            raise
+
+
 def rebuild(now=None, source_events=None):
     """Regenerate every derived LEARN file from the sources: the decisions log, WATCH events, achieved goal files
     and the configured sources (sources.json, Q702). Keeps only the human's own results (reviews.jsonl,
@@ -3459,6 +3550,40 @@ def rebuild(now=None, source_events=None):
     now = _now(now)
     if source_events is None:
         source_events = _sources_mod().poll_all(full=True)  # raises SourceFailed before anything moves
+    root = learn_dir()
+    os.makedirs(root, exist_ok=True)
+    # All replay and queue consumption happen on a private copy on the same filesystem.
+    workspace = tempfile.mkdtemp(prefix=".rebuild-", dir=root)
+    keep_backup = False
+    try:
+        work, backup = (os.path.join(workspace, name) for name in ("work", "backup"))
+        os.mkdir(work)
+        os.mkdir(backup)
+        with _goal_lock("import"), _goal_lock("queue"), _Lock():
+            original = _rebuild_files(root)
+            for name in original:
+                src, dst = os.path.join(root, name), os.path.join(work, name)
+                (shutil.copytree if os.path.isdir(src) else shutil.copy2)(src, dst)
+        before = _rebuild_files(work)
+        token = _learn_workspace.set(work)
+        try:
+            res = _rebuild(now, source_events)
+        finally:
+            _learn_workspace.reset(token)
+        after = _rebuild_files(work)
+        changed = {name for name in before.keys() | after.keys() if before.get(name) != after.get(name)}
+        _install_rebuild(root, work, backup, changed, original)
+    except _RebuildRollbackFailed:
+        keep_backup = True
+        raise
+    finally:
+        if not keep_backup:
+            shutil.rmtree(workspace, ignore_errors=True)
+    res["prev"] = os.path.join(root, "rebuild-prev")
+    return res
+
+
+def _rebuild(now, source_events):
     sched_fn = scheduler()
     # Migrate pre-snapshot goals while their old item refs are still available.
     _sync_goals({"added": []}, now)
@@ -3539,7 +3664,6 @@ def rebuild(now=None, source_events=None):
                   "gone": sorted((v for k, v in before.items() if k not in after), key=_idnum),
                   "cardsKept": sum(1 for k, v in after_c.items() if before_c.get(k) == v),
                   "cardsMoved": sum(1 for k, v in after_c.items() if k in before_c and before_c[k] != v)}
-    res["prev"] = prev
     return res
 
 
