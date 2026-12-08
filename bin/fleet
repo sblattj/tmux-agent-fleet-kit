@@ -2304,8 +2304,12 @@ migration_line() { # only for a person at a terminal: scripts and agents read `f
 
 cmd_ls() {
   [ -s "$ROSTER" ] || { echo "(no lanes)"; cost_ls_line; return 0; }
-  local names n pane alive meshes mesh sides itags itag lanes
-  names=$(jq -r 'keys[]' "$ROSTER")
+  local rows n acp_alive= lanes meshes sides itags
+  # One pass over the roster: one jq call emits every lane's fields (keys sorted, \037 between fields), one awk joins
+  # them with the per-fleet lookups below. Per-row jq/awk forks made fleet ls take over a minute at 900 lanes.
+  rows=$(jq -r 'def f($v): ($v // empty | if type == "string" then . else tojson end) // "";
+    keys[] as $k | .[$k] as $r
+    | [$k, f($r.cli), f($r.mode), f($r.pane), f($r.transport), f($r.session_id)] | join("\u001f")' "$ROSTER")
   lanes=$(lanes_alive)  # one tmux call: the lanes whose recorded pane is still theirs
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
@@ -2313,18 +2317,32 @@ cmd_ls() {
   meshes=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_mesh.py" mesh 2>/dev/null || true)
   # side runs (issue #17): "<parent>\t  -> S1 ..." per running run, printed under the parent's line
   sides=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster 2>/dev/null || true)
-  for n in $names; do
-    pane=$(roster_get "$n" pane)
-    if [ "$(roster_get "$n" transport)" = acp ]; then  # issue #291: no pane; alive means its host answers
-      pane=acp
-      if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then alive=alive; else alive=dead; fi
-    elif printf '%s\n' "$lanes" | grep -qxF -- "$n"; then alive=alive; else alive=dead; fi
-    mesh=$(printf '%s\n' "$meshes" | awk -v n="$n" '$1 == n {print $2; exit}')
-    itag=$(printf '%s\n' "$itags" | awk -F '\t' -v n="$n" '$1 == n {print $2; exit}')
-    printf '%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s\n' "$n" "$(roster_get "$n" cli)" "$(roster_get "$n" mode)" \
-      "${pane:--}" "$alive" "${mesh:-?}" "$(roster_get "$n" session_id)" "${itag:+ $itag}"
-    printf '%s\n' "$sides" | awk -F '\t' -v n="$n" '$1 == n {print $2}'
+  # issue #291: an acp lane has no pane; alive means its host answers (one check per acp lane, silent, exit code only)
+  for n in $(printf '%s\n' "$rows" | awk -F '\037' '$5 == "acp" {print $1}'); do
+    if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then acp_alive="$acp_alive$n"$'\n'; fi
   done
+  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_SIDES=$sides \
+    awk -F '\037' '
+    BEGIN {
+      n = split(ENVIRON["LS_LANES"], a, "\n"); for (i = 1; i <= n; i++) live[a[i]] = 1
+      n = split(ENVIRON["LS_ACP"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") acp[a[i]] = 1
+      n = split(ENVIRON["LS_MESH"], a, "\n")  # first match wins; fields split on blanks like awk does by default
+      for (i = 1; i <= n; i++) { split(a[i], w, " "); if (w[1] != "" && !(w[1] in mesh)) mesh[w[1]] = w[2] }
+      n = split(ENVIRON["LS_ITAGS"], a, "\n")
+      for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "" && !(w[1] in itag)) itag[w[1]] = w[2] }
+      n = split(ENVIRON["LS_SIDES"], a, "\n")  # every match, in order, under its parent
+      for (i = 1; i <= n; i++) { split(a[i], w, "\t"); if (w[1] != "") side[w[1]] = side[w[1]] w[2] "\n" }
+    }
+    {
+      name = $1; pane = $4
+      if ($5 == "acp") { pane = "acp"; alive = (name in acp) ? "alive" : "dead" }
+      else alive = (name in live) ? "alive" : "dead"
+      if (pane == "") pane = "-"
+      m = (name in mesh) ? mesh[name] : ""; if (m == "") m = "?"
+      t = (name in itag) ? itag[name] : ""
+      printf "%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s\n", name, $2, $3, pane, alive, m, $6, (t != "" ? " " t : "")
+      printf "%s", side[name]
+    }'
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster --gone 2>/dev/null || true
   cost_ls_line
 }

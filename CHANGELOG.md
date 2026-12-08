@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet ls` reads the roster in one pass. It used to run `jq` four times per lane over the whole roster, plus `awk` and `grep` per lane, so 900 lanes took over a minute; now it is one `jq` call and one join, a few seconds at 900 lanes, with the same output. An acp lane still checks its host on its own (#517).
+
 ## v0.74.1 (2026-12-08)
 
 ### Added
