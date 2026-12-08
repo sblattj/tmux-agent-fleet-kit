@@ -50,6 +50,7 @@ SYNC_HEAD_START = 60
 TELL_AFTER = 3
 CODE_CHECK = 30
 GRACE = 10
+ROSTER_UNAVAILABLE = "cannot read roster.json"
 JOBS = {
     "pr-lanes": ("pr-lanes", "sync"),
     "pr-poll": ("pr-loop", "poll", "once"),
@@ -85,7 +86,15 @@ def scaled(seconds):
     return seconds * mesh._env_float("FLEET_SCHEDULE_SCALE", 1.0)
 
 
+def timestamp(value):
+    """Epoch seconds for a usable scheduler stamp, bounded at year 9999."""
+    if type(value) in (float, int) and 0 < value <= 253402300799:
+        return value
+    return 0
+
+
 def stamp(t):
+    t = timestamp(t)
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t)) if t else "never"
 
 
@@ -141,7 +150,7 @@ def holding(name):
     try:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             yield None
             return
         f.seek(0)
@@ -149,9 +158,13 @@ def holding(name):
             before = json.loads(f.read() or "{}")
         except ValueError:
             before = {}
-        note(f, pid=os.getpid())
-        yield f, before
-        note(f)
+        pid = os.getpid()
+        identity = {"pid": pid, "processBorn": born(pid)}
+        note(f, **identity)
+        try:
+            yield f, before if isinstance(before, dict) else {}, identity
+        finally:
+            note(f)
     finally:
         f.close()
 
@@ -163,21 +176,33 @@ def note(f, **facts):
     f.flush()
 
 
-def holder(name):
-    """The pid that holds lock NAME now, 0 when it has not written its pid yet, None when nobody holds it."""
+def holder(name, *, create=False, verified=False):
+    """Return None for a free lock or 0 for a held lock without a usable owner."""
     try:
-        f = open(path(name), "r+")
-    except OSError:
+        f = open(path(name), "a+" if create else "r+")
+    except FileNotFoundError:
+        if create:
+            raise
         return None
+    except OSError:
+        if create:
+            raise
+        return 0
     with f:
         try:
             fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        except BlockingIOError:
             f.seek(0)
             try:
-                return int(json.loads(f.read()).get("pid") or 0)
+                owner = json.loads(f.read())
+                pid = owner.get("pid")
             except (ValueError, AttributeError):
                 return 0
+            if type(pid) is not int or pid <= 1:
+                return 0
+            if verified and (not owner.get("processBorn") or born(pid) != owner["processBorn"]):
+                return 0
+            return pid
     return None
 
 
@@ -237,8 +262,23 @@ def verdict(job, rc, out):
         except (ValueError, AttributeError):
             return "no JSON result"
         if isinstance(src, dict) and src.get("error"):
-            return "a source failed: %s" % " ".join(str(src["error"]).split())[:200]
+            error = str(src["error"])
+            if not _unconfigured_learn_source(error):
+                return "a source failed: %s" % " ".join(error.split())[:200]
     return "ok"
+
+
+def _unconfigured_learn_source(error):
+    prefix = "source config failed: "
+    missing = {"prSweep needs hosts or tickets", "sources must be a non-empty list"}
+    if not error.startswith(prefix) or not set(error[len(prefix):].split("; ")) <= missing:
+        return False
+    from fleet_learn_sources import load_config
+    try:
+        cfg = load_config()
+    except (OSError, ValueError, RecursionError):
+        return False
+    return cfg is not None and cfg.get("sources", []) == []
 
 
 def run_job(job):
@@ -250,11 +290,11 @@ def run_job(job):
         if not held:
             print("schedule: %s is already running" % job)
             return 1
-        f, before = held
+        f, before, identity = held
         child = before.get("child")
         if child and before.get("born") and born(child) == before["born"]:  # its `job` process was killed, it was not
             if time.time() < before.get("until", 0):
-                note(f, pid=os.getpid(), **{k: before[k] for k in ("child", "born", "until")})
+                note(f, **identity, **{k: before[k] for k in ("child", "born", "until")})
                 try:
                     while born(child) == before["born"] and time.time() < before["until"]:
                         time.sleep(0.5)
@@ -268,14 +308,16 @@ def run_job(job):
         rec.update(startedAt=began, endedAt=None)
         mesh._atomic_write(path(job + ".json"), json.dumps(rec))
         why, p = None, None
-        with open(path(job + ".out"), "w+") as out, open(path(job + ".err"), "w+") as err:
+        with open(path(job + ".out"), "w+b") as out, open(path(job + ".err"), "wb") as err:
             try:
                 p = subprocess.Popen(command(job), stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                      start_new_session=True)
-                note(f, pid=os.getpid(), child=p.pid, born=born(p.pid), until=began + most)
+                note(f, **identity, child=p.pid, born=born(p.pid), until=began + most)
                 rc = p.wait(timeout=most)
                 out.seek(0)
-                why = verdict(job, rc, out.read())
+                why = verdict(job, rc, out.read().decode("utf-8"))
+            except UnicodeDecodeError:
+                why = "invalid UTF-8 in job output (exit %s)" % rc
             except subprocess.TimeoutExpired:
                 end_group(p.pid, scaled(GRACE))
                 why = "no end after %d s, so it was stopped" % most
@@ -330,7 +372,15 @@ def blocked():
     """Why it must not run now, or None."""
     if version() < 1:
         return "off: this kit is older than 1.0"
-    roster = mesh.load_roster()
+    try:
+        with open(os.path.join(mesh.state_dir(), "roster.json"), encoding="utf-8") as f:
+            roster = json.load(f)
+        if not isinstance(roster, dict) or any(not isinstance(row, dict) for row in roster.values()):
+            raise ValueError("expected an object of lane records")
+    except FileNotFoundError:
+        roster = {}
+    except (OSError, ValueError, RecursionError) as e:
+        return "%s: %s" % (ROSTER_UNAVAILABLE, e)
     left = [d for d in retired.RETIRED if d in roster and not retired.entry(d)]
     why = retired.damage() if left else None
     if why:
@@ -351,12 +401,12 @@ def due(job, now):
     if job in ("pr-poll", "pr-new") and not poll_is_set_up():
         return False
     rec = read(job + ".json")
-    last = rec.get("startedAt") or 0
+    last = timestamp(rec.get("startedAt"))
     if 0 <= now - last < interval(job):
         return False
     if job == "pr-poll":  # after this round's sync, but never more than SYNC_HEAD_START later
         sync = read("pr-lanes.json")
-        at = sync.get("startedAt") or 0
+        at = timestamp(sync.get("startedAt"))
         if at > last and not sync.get("endedAt") and 0 <= now - at < scaled(SYNC_HEAD_START):
             return False
     return True
@@ -402,7 +452,7 @@ def run():
 
 def _wait_started(job, p):
     began, end = time.time(), time.monotonic() + 5
-    while time.monotonic() < end and p.poll() is None and (read(job + ".json").get("startedAt") or 0) < began - 1:
+    while time.monotonic() < end and p.poll() is None and timestamp(read(job + ".json").get("startedAt")) < began - 1:
         time.sleep(0.05)
 
 
@@ -413,9 +463,13 @@ def running():
 def ensure():
     why = blocked()
     if why:
-        return "schedule: %s" % why
-    if running():
-        return "schedule: already running"
+        prefix = "WARN schedule: " if why.startswith(ROSTER_UNAVAILABLE) else "schedule: "
+        return prefix + why
+    try:
+        if holder("run.lock", create=True) is not None:
+            return "schedule: already running"
+    except OSError as e:
+        return "WARN schedule: cannot check run.lock: %s" % e
     bg = (os.environ.get("FLEET_TMUX_SESSION") or "fleet") + "-bg"
     env = ["FLEET_STATE=%s" % shlex.quote(mesh.state_dir())]
     env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
@@ -458,7 +512,7 @@ def stop(wait=60):
         if not live:
             return True, "OK schedule %s" % ("stopped" if was else "is not running")
         for n, pid in live.items():
-            if pid and (n, pid) not in asked:
+            if pid and (n, pid) not in asked and holder(n + ".lock", verified=True) == pid:
                 asked.add((n, pid))
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGTERM)

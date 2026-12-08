@@ -93,7 +93,7 @@ class HostBase(unittest.TestCase):
 
 class TestShield(HostBase):
     def test_control_an_unshielded_tick_reads_the_host(self):
-        out = self.tick(dict(self.host, **self.own()))
+        out = self.tick(dict(self.host, FLEET_SCHEDULE_SPAWN="0", **self.own()))
         self.assertEqual(set(self.asked), {"/json/list"}, out)
         self.assertIn("chrome tabs: 1", out)
         self.assertIn("pr-ledger: backfill +1 row(s)", out)

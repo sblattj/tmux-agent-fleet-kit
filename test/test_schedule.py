@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Part of #505: the timer jobs of a 1.x fleet (lib/fleet_schedule.py), run for real against a stub `fleet`.
 Temp state, a copied kit with its own VERSION and a private tmux server. FLEET_SCHEDULE_SCALE=0.01: 180 s is 1.8 s."""
+import fcntl
 import json
 import os
 import shutil
@@ -26,6 +27,7 @@ echo "$v $$ [$*] role=${FLEET_ROLE-unset} name=${FLEET_NAME-unset}" >> "$STUB_DI
 case $(cat "$STUB_DIR/$v" 2>/dev/null) in
   fail) echo broken >&2; exit 1 ;;
   held) exit 75 ;;
+  badutf8) printf '\377\376'; exit 1 ;;
   hang) trap '' TERM; sleep 300 & echo $! >> "$STUB_DIR/children"; wait; sleep 300 ;;
   slow) sleep 4 ;;
   srcerr) echo '{"sources": {"error": "feed x is down"}}'; exit 0 ;;
@@ -187,6 +189,82 @@ class Schedule(unittest.TestCase):
         for who in ("ROUTE", "DECIDE"):
             self.assertEqual(sum("fleet pr-loop find-new has failed 3 times" in t for t in self.told(who)), 1, who)
 
+    def test_bad_started_at_does_not_stop_other_jobs(self):
+        os.makedirs(os.path.join(self.state, "schedule"))
+        for job in ("pr-lanes", "learn"):
+            self.put("schedule/" + job + ".json", {"startedAt": "not a timestamp"})
+        p = self.run_it()
+        self.until("poll and upkeep, or supervisor exit",
+                   lambda: (self.count("poll") and self.count("decisions")) or p.poll() is not None, 12)
+        self.assertIsNone(p.poll())
+        self.assertGreater(self.count("decisions"), 0)
+        self.assertGreater(self.count("poll"), 0)
+
+    def test_invalid_utf8_is_recorded_and_alarms_once(self):
+        self.does("decisions", "badutf8")
+        for _ in range(4):
+            rc, out = self.fleet("job", "decisions")
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(self.rec("decisions")["fails"], 4)
+        self.assertIn("invalid UTF-8", self.rec("decisions")["result"])
+        self.assertEqual(len(self.told()), 1)
+
+    def test_learn_ignores_lanes_only_config_but_reports_bad_sources(self):
+        fleet = os.path.join(HERE, "..", "bin", "fleet")
+        for cfg in ({"prSweep": {}}, {"sources": []}):
+            with self.subTest(config=cfg):
+                self.put("watch.json", cfg)
+                for _ in range(3):
+                    self.assertEqual(self.fleet("job", "learn", FLEET_BIN=fleet)[0], 0)
+                self.assertEqual(self.rec("learn")["result"], "ok")
+                self.assertEqual(self.told(), [])
+        self.put("watch.json", {"sources": [{"kind": "no-such-source", "name": "fixture"}]})
+        for _ in range(3):
+            self.assertEqual(self.fleet("job", "learn", FLEET_BIN=fleet)[0], 0)
+        self.assertEqual(self.rec("learn")["fails"], 3)
+        self.assertEqual(len(self.told()), 1)
+        self.assertIn("fixture", self.told()[0])
+
+    def test_unopenable_run_lock_never_starts_a_pane(self):
+        os.makedirs(os.path.join(self.state, "schedule", "run.lock"))
+        try:
+            p = subprocess.run([sys.executable, self.py, "ensure"], env=self.env,
+                               text=True, capture_output=True, timeout=5)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("cannot check run.lock", p.stdout)
+            tmux = subprocess.run(["tmux", "-L", self.sock, "has-session", "-t", "=t-bg"],
+                                  env=self.env, capture_output=True, timeout=5)
+            self.assertNotEqual(tmux.returncode, 0)
+        finally:
+            kill_own_tmux(self.sock)
+            os.rmdir(os.path.join(self.state, "schedule", "run.lock"))
+
+    def test_unreadable_roster_blocks_supervisor_before_start(self):
+        for damaged in ('{"WATCH":', '[]', '{"WATCH": false}'):
+            with self.subTest(roster=damaged):
+                self.roster({"WATCH": {"status": "live"}})
+                with open(os.path.join(self.state, "roster.json"), "w") as f:
+                    f.write(damaged)
+                rc, out = self.fleet("ensure")
+                self.assertEqual(rc, 1, out)
+                self.assertIn("WARN schedule: cannot read roster.json", out)
+                self.assertFalse(os.path.exists(os.path.join(self.state, "schedule", "run.lock")))
+                self.assertEqual(self.lines("calls"), [])
+
+    def test_stop_does_not_signal_a_stale_pid_in_a_held_lock(self):
+        os.makedirs(os.path.join(self.state, "schedule"))
+        child = subprocess.Popen(["sleep", "30"], env=self.env, start_new_session=True)
+        self.procs.append(child)
+        with open(os.path.join(self.state, "schedule", "run.lock"), "w") as lock:
+            json.dump({"pid": child.pid}, lock)
+            lock.flush()
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            stop = "import fleet_schedule as s; print(s.stop(wait=0.5))"
+            p = subprocess.run([sys.executable, "-c", stop], capture_output=True, text=True, timeout=10,
+                               env=dict(self.env, PYTHONPATH=os.path.dirname(self.py)))
+            self.assertIn("still running", p.stdout, p.stderr)
+            self.assertIsNone(child.poll(), "stop signalled an unrelated process")
+
     def test_interval_comes_from_the_settings_file(self):
         os.makedirs(os.path.join(self.state, "pr-poller"))
         with open(os.path.join(self.state, "pr-poller", "schedule.json"), "w") as f:
@@ -314,6 +392,10 @@ class Schedule(unittest.TestCase):
         self.assertNotIn("schedule", tick())
         self.assertEqual(self.fleet("status")[0], 1, "not running: the environment said no")
         del self.env["FLEET_SCHEDULE_SPAWN"]
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            f.write('{"WATCH":')
+        self.assertIn("WARN schedule: cannot read roster.json", tick())
+        self.roster({"ROUTE": {"cli": "claude", "status": "live"}})
         self.assertIn("schedule: started in tmux session t-bg", tick())
         self.until("a call", lambda: self.count("decisions"))
         self.assertNotIn("schedule", tick(), "nothing to say while it runs")
