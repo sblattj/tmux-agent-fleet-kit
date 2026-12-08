@@ -53,6 +53,9 @@ KEEP_TOOLS = ('Workflow', 'ScheduleWakeup', 'ReportFindings', 'all')
 OPEN_KEYS = ('openCalls', 'openForHuman')
 
 
+TOO_DEEP = 'JSON nested too deeply'
+
+
 def open_key(d):
     """The open-calls key this file uses (first of OPEN_KEYS present), else openCalls."""
     for k in OPEN_KEYS:
@@ -87,6 +90,13 @@ def parse_flags(rest, allowed):
 
 def validate(path):
     """Return None when valid, else a one-line reason."""
+    try:
+        return _validate(path)
+    except RecursionError:  # from the parser or from walk(), depending on the Python version
+        return TOO_DEEP
+
+
+def _validate(path):
     try:
         with open(path) as fh:
             d = json.load(fh)

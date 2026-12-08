@@ -106,12 +106,85 @@ eq "after it the desk can answer the taken call" "$? $(jq -r .status "$FLEET_STA
 fresh no-calls
 doc; case $(G detail) in *"decisions doctor"*) fail "control: no open call, so the hint is only the create command (got: $(G detail))" ;; *"fleet-goal new"*) pass "control: no open call, so the hint is only the create command" ;; *) fail "control: the hint has the create command (got: $(G detail))" ;; esac
 
-for c in truncated array deep directory dangling pipe pipelink; do
+# a desk file made anew, without its calls: Q1 taken from a lane, Q2 added on the desk, the file lost and recreated empty
+answer_both() { # <label> <id> <id>
+  local i
+  for i in "$2" "$3"; do
+    "$KIT/bin/fleet" decisions desk answer "$i" "yes" lane-a > "$tmp/ans.log" 2>&1
+    eq "$1: the desk can answer $i" "$? $(jq -r --arg i "$i" 'select(.id == $i) | .status' "$FLEET_STATE/decisions.jsonl")" "0 answered"
+  done
+}
+two_calls() { # -> q1 (a lane's, taken) and q2 (the desk's own), then the file is gone
+  "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+  q1=$(row '{"from":"lane-a","question":"Retry the upload?","options":["yes","no"]}')
+  "$KIT/bin/fleet" decisions desk take "$q1" lane-a > "$tmp/take.log" 2>&1
+  q2=$("$KIT/bin/fleet" decisions desk add - lane-a "Delete the old logs?" lane-a 2>/dev/null)
+  rm -f "$dg"
+}
+fresh recreated; two_calls
+"$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+doc; eq "recreated empty with a desk call open: invalid" "$(G verdict) $(rc)" "invalid 1"
+eq "its fix puts the calls back" "$(G fix)" "fleet decisions doctor --apply"
+case $(G detail) in *": $q2") pass "its detail names the desk call and not the lane's" ;; *) fail "its detail names the desk call and not the lane's (got: $(G detail))" ;; esac
+runfix "recreated empty"
+answer_both "recreated empty" "$q1" "$q2"
+
+fresh desk-message; two_calls
+msg=$("$KIT/bin/fleet" decisions desk answer "$q1" "yes" lane-a 2>&1 >/dev/null)
+bash -c "${msg#*create it with  }" > "$tmp/fix.log" 2>&1
+eq "desk.sh: the command in its missing-file message runs as printed" "$?" 0
+answer_both "desk.sh message" "$q1" "$q2"
+
+fresh untaken
+"$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+row '{"from":"lane-a","question":"Retry the upload?","options":["yes","no"]}' >/dev/null
+doc; eq "control: a lane call the desk never took is normal: ok" "$(G verdict) $(rc)" "ok 0"
+
+# a call store nobody can read: never optional, never ok, no command that rewrites it, and its bytes stay as they were
+deepjson() { python3 -c 'import sys; n = int(sys.argv[1]); print("{\"id\": \"Q9\", \"goal\": " + "[" * n + "]" * n + "}")' "$1"; }
+for c in pipe directory utf8 deepline cutline; do
+  for have in absent present; do
+    fresh "store-$c-$have"; st=$FLEET_STATE/decisions.jsonl
+    [ "$have" = absent ] || "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+    case $c in
+      pipe) mkfifo "$st" ;;
+      directory) mkdir "$st" ;;
+      utf8) row '{"from":"lane-a","question":"Retry?"}' >/dev/null; printf '{"id":"Q2","question":"\377\376"}\n' >> "$st" ;;
+      deepline) row '{"from":"lane-a","question":"Retry?"}' >/dev/null; deepjson 200000 >> "$st" ;;
+      cutline) row '{"from":"lane-a","question":"Retry?"}' >/dev/null; printf '{"id":"Q2","quest\n' >> "$st" ;;
+    esac
+    [ ! -f "$st" ] || cp "$st" "$tmp/store.before"
+    doc; eq "call store is bad ($c), desk file $have: invalid, no fix that rewrites it" "$(G verdict) $(rc) [$(G fix)]" "invalid 1 []"
+    case $(G detail) in
+      *"fleet-goal new"*) fail "bad store ($c, $have): no create command (got: $(G detail))" ;;
+      *"$st can't be read"*) pass "bad store ($c, $have): its detail names the file" ;;
+      *) fail "bad store ($c, $have): its detail names the file (got: $(G detail))" ;;
+    esac
+    [ ! -f "$st" ] || { cmp -s "$st" "$tmp/store.before" && pass "bad store ($c, $have): unchanged" || fail "bad store ($c, $have): unchanged"; }
+  done
+done
+
+# JSON depth: the parser, fleet-goal check and jq each stop at their own depth, and none of them may read as ok
+for n in 900 5000 200000; do
+  fresh "deep-$n"
+  "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
+  python3 - "$dg" "$n" <<'PY'
+import sys
+p, n = sys.argv[1], int(sys.argv[2])
+s = open(p).read().rstrip()
+open(p, "w").write(s[:-1].rstrip() + ', "note": ' + "[" * n + "]" * n + "}\n")
+PY
+  if jq . "$dg" >/dev/null 2>&1 && "$KIT/bin/fleet-goal" check "$dg" >/dev/null 2>&1; then echo "SKIP $n levels (this jq and Python take them)"; continue; fi
+  doc; eq "$n levels of JSON: invalid" "$(G verdict) $(rc)" "invalid 1"
+  case $(G detail) in *Traceback*|"") fail "$n levels: a plain reason (got: $(G detail))" ;; *) pass "$n levels: a plain reason" ;; esac
+  runfix "$n levels"
+done
+
+for c in truncated array directory dangling pipe pipelink; do
   fresh "$c"
   case $c in
     truncated) printf '{"goal": "x", ' > "$dg" ;;
     array) echo '[]' > "$dg" ;;
-    deep) python3 -c 'print("{\"goal\": " + "[" * 200000 + "]" * 200000 + "}")' > "$dg" ;;
     directory) mkdir "$dg" ;;
     pipe) mkfifo "$dg" ;;
     pipelink) mkfifo "$tmp/a.pipe"; ln -s "$tmp/a.pipe" "$dg" ;;
@@ -127,6 +200,7 @@ fresh badfield
 jq 'del(.nextAction)' "$dg" > "$tmp/bad.json"; cp "$tmp/bad.json" "$dg"
 doc; eq "a file that fails fleet-goal check: invalid" "$(G verdict) $(rc)" "invalid 1"
 case $(G detail) in *nextAction*) pass "its detail names the field" ;; *) fail "its detail names the field (got: $(G detail))" ;; esac
+bash -nc "$(G fix)" 2>/dev/null && bash -c "$(G fix)" 2>&1 | grep -q nextAction && pass "its fix command runs and names the field" || fail "its fix command runs and names the field (got: $(G fix))"
 
 fresh legacy
 "$KIT/bin/fleet-goal" new "$dg" --goal "Run the decisions desk" >/dev/null 2>&1
@@ -138,6 +212,19 @@ if [ -r "$dg" ]; then echo "SKIP unreadable desk goal file (this user reads ever
 else
   doc; eq "unreadable desk goal file: invalid" "$(G verdict) $(rc)" "invalid 1"
   runfix "unreadable"
+
+  fresh linkdir; mkdir "$tmp/closed dir"
+  "$KIT/bin/fleet-goal" new "$tmp/closed dir/desk.json" --goal "Run the decisions desk" >/dev/null 2>&1
+  ln -s "$tmp/closed dir/desk.json" "$dg"; chmod 000 "$tmp/closed dir"
+  doc; eq "a link into an unreadable directory: invalid" "$(G verdict) $(rc)" "invalid 1"
+  runfix "link into an unreadable directory"
+  chmod 700 "$tmp/closed dir"
+
+  fresh closedstore
+  q=$(row '{"from":"lane-a","question":"Retry?"}'); chmod 000 "$FLEET_STATE/decisions.jsonl"
+  doc; eq "an unreadable call store: invalid" "$(G verdict) $(rc)" "invalid 1"
+  bash -c "$(G fix)" 2>/dev/null; doc
+  eq "its fix makes it readable and keeps the call" "$(G verdict) $(rc) $(jq -r .id "$FLEET_STATE/decisions.jsonl")" "optional 0 $q"
 fi
 export FLEET_STATE=$keep_state PATH=$keep_path
 "$KIT/bin/fleet-goal" new "$FLEET_STATE/desk.goal.json" --goal "Run the decisions desk" --report-to ROUTE >/dev/null 2>&1

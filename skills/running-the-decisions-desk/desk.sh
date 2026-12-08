@@ -50,7 +50,8 @@ cmd=${1:-open}; shift || true
 if [ ! -f "$f" ]; then
   case $cmd in
     open|check|-h|--help|help) ;;
-    *) echo "no desk goal file at $f: create it with  fleet-goal new $f --goal \"Run the decisions desk\"" >&2; exit 2 ;;
+    *) # the second command puts the store's open calls back on the desk (issue #472)
+       echo "no desk goal file at $f: create it with  fleet-goal new $(printf %q "$f") --goal \"Run the decisions desk\" && fleet decisions doctor --apply" >&2; exit 2 ;;
   esac
 fi
 

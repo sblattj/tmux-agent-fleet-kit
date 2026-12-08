@@ -25,6 +25,12 @@ out=$("$GOAL" new "$g" --goal "Ship the thing" --report-to ORCHESTRATOR 2>&1); r
 [ -f "$g" ] && pass "new wrote the goal file" || fail "new wrote the goal file"
 out=$("$GOAL" check "$g" 2>&1); rc=$?
 [ "$out" = "OK" ] && [ $rc -eq 0 ] && pass "check on new file prints OK, exit 0" || fail "check on new file prints OK, exit 0 (rc=$rc out=$out)"
+# JSON nested past what the parser or the checker's own walk can follow: one plain FAIL line, on every Python (issue #472)
+for n in 5000 200000; do
+  python3 -c 'import json, sys; d = json.dumps(json.load(open(sys.argv[1]))); n = int(sys.argv[2]); print(d[:-1] + ", \"note\": " + "[" * n + "]" * n + "}")' "$g" "$n" > "$tmp/deep.json"
+  out=$("$GOAL" check "$tmp/deep.json" 2>&1); rc=$?
+  [ "$out" = "FAIL $tmp/deep.json: JSON nested too deeply" ] && [ $rc -eq 1 ] && pass "check on $n levels of JSON: one FAIL line, exit 1" || fail "check on $n levels of JSON: one FAIL line, exit 1 (rc=$rc out=$(printf %s "$out" | tail -1 | cut -c1-200))"
+done
 expect_not "new refuses to overwrite an existing file" "$GOAL" new "$g" --goal "again"
 expect "new records reportTo" jq -e '.reportTo == "ORCHESTRATOR"' "$g"
 expect "new has all required keys" jq -e 'has("goal") and has("phases") and has("nextAction") and has("done") and has("openCalls") and (has("openForHuman")|not) and has("decisions") and has("gates") and has("mustNot") and has("changelog")' "$g"

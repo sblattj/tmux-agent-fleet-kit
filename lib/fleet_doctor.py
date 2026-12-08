@@ -17,7 +17,7 @@ One line per kit file the installers place, with a verdict:
   optional  not installed and not required (the fleet MCP entry: install --mesh; a desk goal file nothing needs yet,
             issue #472), or a CLI the kit is not in use for
   invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed), or a desk goal file
-            that can't be read or fails `fleet-goal check` (issue #472)
+            the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
   hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
@@ -37,6 +37,7 @@ with that cli, or the kit's own files in its config. Any other CLI with a config
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
      FLEET_CLIS
 """
+import fcntl
 import glob
 import json
 import os
@@ -678,73 +679,171 @@ def check_rm_timeout():
     return out or [item("rm-timeout", name, "environment", "ok")]
 
 
-def open_calls():
-    """The open decisions.jsonl calls as (id, origin). Origin "desk" is a call desk.sh wrote: it writes one only with its
-    goal file in place, and `desk.sh answer` needs the file to close it. A lane's call has no origin, taken or not."""
+def no_access(path):
+    """(fix, what) for a path this user may not read: the directory that blocks it, else the file. The fix is None when
+    the blocker belongs to someone else, since chmod would fail."""
+    real = os.path.realpath(path)  # a link: chmod on the link's own path fails when the target's directory is closed
+    up, d = [], os.path.dirname(real)
+    while d not in up:
+        up.append(d)
+        d = os.path.dirname(d)
+    blocker, mode = real, "u+rw"
+    for d in reversed(up):
+        if os.path.isdir(d) and not os.access(d, os.X_OK):
+            blocker, mode = d, "u+rwx"
+            break
     try:
-        with open(os.path.join(state_dir(), "decisions.jsonl")) as f:
-            lines = f.readlines()
-    except (OSError, ValueError):
-        return []
-    out = []
-    for ln in lines:
-        try:
-            r = json.loads(ln)
-        except (ValueError, RecursionError):
+        mine = os.stat(blocker).st_uid == os.geteuid()
+    except OSError:
+        mine = False
+    if mine:
+        return "chmod %s %s" % (mode, shlex.quote(blocker)), "cannot read: no permission on %s" % blocker
+    return None, "cannot read: no permission on %s, which another user owns; look at its owner and mode" % blocker
+
+
+def read_calls():
+    """(rows, why, fix) of decisions.jsonl. `why` is set when any of it can't be read: a line nobody can parse may be an
+    open call, and `fleet decisions doctor --apply` rewrites the store without such lines, so it is no fix then."""
+    p = os.path.join(state_dir(), "decisions.jsonl")
+    try:
+        os.lstat(p)
+    except (FileNotFoundError, NotADirectoryError):
+        return [], None, None
+    except OSError:
+        pass  # os.stat below says why
+    try:
+        if not stat.S_ISREG(os.stat(p).st_mode):  # never open a named pipe
+            return [], "not a regular file", None
+        with open(p, "rb") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_SH)  # writers rewrite it in place under LOCK_EX (issue #307)
+            except OSError:
+                pass
+            data = f.read()
+    except PermissionError:
+        fix, why = no_access(p)
+        return [], why, fix
+    except OSError as e:
+        return [], "cannot read: %s" % e.strerror, None
+    rows = []
+    for n, ln in enumerate(data.split(b"\n"), 1):
+        if not ln.strip():
             continue
-        if isinstance(r, dict) and r.get("status") == "open":
-            out.append((r.get("id"), r.get("origin")))
-    return out
+        try:
+            r = json.loads(ln.decode("utf-8"))
+        except UnicodeDecodeError:
+            return rows, "line %d is not valid UTF-8" % n, None
+        except ValueError:
+            return rows, "line %d is not valid JSON" % n, None
+        except RecursionError:
+            return rows, "line %d is JSON nested too deeply" % n, None
+        if not isinstance(r, dict) or not isinstance(r.get("id"), str):
+            return rows, "line %d is not a call" % n, None
+        rows.append(r)
+    return rows, None, None
+
+
+def jq_refuses(path):
+    """Why desk.sh's own tool can't rewrite this file, else None. Its depth limit differs per jq version, so ask jq."""
+    try:
+        p = subprocess.run(["jq", ".", path], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError:
+        return None  # no jq: desk.sh says so itself
+    if p.returncode:
+        err = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        return "the desk can't use it: %s" % (err[0] if err else "jq exit %d" % p.returncode)
+    try:
+        json.loads(p.stdout.decode("utf-8"))
+    except (ValueError, RecursionError):  # a jq that reads deeper than it prints
+        return "the desk can't use it: jq does not write it back as JSON"
+    return None
+
+
+def read_desk_goal(g):
+    """(state, why, fix, goal): state is absent, ok, replace (nothing can use the file), field (fails fleet-goal check on
+    a field) or access (permission)."""
+    try:
+        os.lstat(g)
+    except (FileNotFoundError, NotADirectoryError):
+        return "absent", None, None, None
+    except OSError:
+        pass  # os.stat below says why
+    try:
+        if not stat.S_ISREG(os.stat(g).st_mode):  # never open a named pipe: that waits for a writer
+            return "replace", "not a regular file", None, None
+        with open(g) as f:
+            goal = json.load(f)
+    except PermissionError:
+        fix, why = no_access(g)
+        return "access", why, fix, None
+    except OSError as e:
+        return "replace", "cannot read: %s" % e.strerror, None, None
+    except ValueError as e:
+        return "replace", "not valid JSON: %s" % e, None, None
+    except RecursionError:
+        return "replace", "JSON nested too deeply", None, None
+    if not isinstance(goal, dict):
+        return "replace", "top level must be an object", None, None
+    why = jq_refuses(g)
+    if why:
+        return "replace", why, None, None
+    p = subprocess.run([os.path.join(ROOT, "bin", "fleet-goal"), "check", g], stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, universal_newlines=True)
+    if p.returncode:
+        why = (p.stdout.strip().splitlines() or ["fleet-goal check failed"])[0]
+        if why.endswith("JSON nested too deeply"):
+            return "replace", why, None, None
+        return "field", "%s. Fix that field in the file" % why, "fleet-goal check %s" % shlex.quote(g), None
+    return "ok", None, None, goal
 
 
 def check_desk_goal():
     """Issue #472: no installer makes this file and the page, `ll` and picks work without it; only desk.sh's write verbs
     need it, and they print the command that makes it. So absent is a finding only when something here needs the file.
-    A file that is there must be one desk.sh can use: readable and passing `fleet-goal check`."""
+    A file that is there must be one desk.sh can use, and hold every open call desk.sh wrote (origin "desk"). A lane's
+    call has no origin, taken or not, so one that is not on the desk is normal. Every fix runs as printed."""
     named = os.environ.get("FLEET_DESK_GOAL")
     g = named or os.path.join(state_dir(), "desk.goal.json")
     name, q = "desk goal file", shlex.quote(g)
     new = 'fleet-goal new %s --goal "Run the decisions desk" --report-to ROUTE' % q
     retake = "fleet decisions doctor --apply"  # puts the store's open calls back on the desk
-    try:
-        os.lstat(g)
-    except (FileNotFoundError, NotADirectoryError):
-        calls = open_calls()
+    state, why, fix, goal = read_desk_goal(g)
+    rows, lost, store_fix = read_calls()
+    if lost:
+        detail = "the call store %s can't be read: %s. Its open calls are unknown, so repair that file first, by hand " \
+                 "and on a copy; don't replace or delete it" % (os.path.join(state_dir(), "decisions.jsonl"), lost)
+        if store_fix:
+            detail = "the call store %s can't be read: %s" % (os.path.join(state_dir(), "decisions.jsonl"), lost)
+        if why:
+            detail += ". The desk goal file has a problem too: %s" % why
+        return [item("desk-goal", name, g, "invalid", store_fix, detail)]
+    calls = [r for r in rows if r.get("status") == "open"]
+    desk = [r["id"] for r in calls if r.get("origin") == "desk"]
+    if state == "absent":
         make = "%s && %s" % (new, retake) if calls else new
-        call = next((i for i, origin in calls if origin == "desk"), None)
-        if call:
+        if desk:
             return [item("desk-goal", name, g, "missing", make,
-                         "%s is open on the desk, and `fleet decisions desk` can't answer it without this file" % call)]
+                         "%s is open on the desk, and `fleet decisions desk` can't answer it without this file"
+                         % desk[0])]
         if named:
             return [item("desk-goal", name, g, "missing", make, "FLEET_DESK_GOAL names this file")]
         return [item("desk-goal", name, g, "optional", None,
                      "absent: only `fleet decisions desk` needs it, to take calls onto the desk. To make it: %s" % make)]
-    except OSError as e:
-        return [item("desk-goal", name, g, "invalid", "ls -ld %s  (then make that directory readable)"
-                     % shlex.quote(os.path.dirname(g) or "."), "cannot read: %s" % e.strerror)]
-    old = shlex.quote("%s.broken.%s" % (g, RUN_TS))
-    replace = "mv %s %s && %s && %s" % (q, old, new, retake)
-    try:
-        if not stat.S_ISREG(os.stat(g).st_mode):  # never open a named pipe: that waits for a writer
-            why = "not a regular file"
-        else:
-            with open(g) as f:
-                why = None if isinstance(json.load(f), dict) else "top level must be an object"
-    except PermissionError as e:
-        return [item("desk-goal", name, g, "invalid", "chmod u+rw %s" % q, "cannot read: %s" % e.strerror)]
-    except OSError as e:
-        why = "cannot read: %s" % e.strerror
-    except ValueError as e:
-        why = "not valid JSON: %s" % e
-    except RecursionError:
-        why = "JSON nested too deeply"
-    if why:
-        return [item("desk-goal", name, g, "invalid", replace, why)]
-    p = subprocess.run([os.path.join(ROOT, "bin", "fleet-goal"), "check", g], stdout=subprocess.PIPE,
-                       stderr=subprocess.STDOUT, universal_newlines=True)
-    if p.returncode:
-        return [item("desk-goal", name, g, "invalid", "fleet-goal check %s  (then fix the field it names)" % q,
-                     (p.stdout.strip().splitlines() or ["fleet-goal check failed"])[0])]
+    if state == "replace":
+        fix = "mv %s %s && %s && %s" % (q, shlex.quote("%s.broken.%s" % (g, RUN_TS)), new, retake)
+    if state != "ok":
+        return [item("desk-goal", name, g, "invalid", fix, why)]
+    if desk:
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import fleet_decisions_doctor as dd
+        key = next((k for k in dd.KEYS if k in goal), dd.KEYS[0])
+        off = set(d["id"] for d in dd.scan(rows, goal, key)["dropped"])
+        gone = [i for i in desk if i in off]
+        if gone:
+            return [item("desk-goal", name, g, "invalid", retake,
+                         "open desk calls are not in this file, so `fleet decisions desk` can't answer them: %s"
+                         % ", ".join(gone))]
     return [item("desk-goal", name, g, "ok")]
 
 
@@ -759,7 +858,7 @@ def check_roles():
         return [item("roles", "roles.toml", p, "ok", detail="absent: the kit defaults apply")]
     if ok:
         return [item("roles", "roles.toml", p, "ok")]
-    return [item("roles", "roles.toml", p, "invalid", "fleet roles check  (then fix the line it names)", lines[0])]
+    return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix that line in the file" % lines[0])]
 
 
 def doctor():
