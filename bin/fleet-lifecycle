@@ -925,9 +925,26 @@ def desk_idle_park_secs(role):
         return None
 
 
-def roles_file_desks():
+def retired_desks(r):
+    """Part of issue #505: (the old desks no command may start any more, whether only the 1.x desks are left), by the
+    rule fleet desks uses (lib/fleet_desks_retired.py gone). Any error: none is gone."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return set(), False
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_desks_retired as retired
+        out = set(d for d in retired.RETIRED if retired.gone(d, r))
+        return out, len(out) == len(retired.RETIRED)
+    except Exception:
+        return set(), False
+
+
+def roles_file_desks(only_new=False):
     """Issue #143: the roles.toml desks list (upper-case names) when the file sets one, else None (no file, no
-    desks line, a file that fails its check, any error: every desk counts, today's behavior)."""
+    desks line, a file that fails its check, any error: every desk counts, today's behavior). ONLY_NEW: the fleet has
+    the 1.x desks only, where INBOX also runs for a line that names WATCH or LISTEN (inbox_runs)."""
     lib = os.environ.get("FLEET_KIT_LIB")
     if not lib:
         return None
@@ -936,7 +953,12 @@ def roles_file_desks():
     try:
         import fleet_roles
         v, src = fleet_roles.resolve("desks")
-        return set(str(d).upper() for d in v) if src == "file" and v else None
+        desks = set(str(d).upper() for d in v) if src == "file" and v else None
+        if desks and only_new:
+            import fleet_desks_retired
+            if fleet_desks_retired.inbox_runs(desks, {}):  # {}: the callers check desk_off themselves
+                desks.add("INBOX")
+        return desks
     except Exception:
         return None
 
@@ -1157,16 +1179,17 @@ def desks_line(r):
     (issue #9: lanes report to ROUTE and ask DECIDE, so a fleet without them runs unanswered), else ''."""
     act = pane_activity()
     bad = []
-    fdesks = roles_file_desks()
+    gone, only_new = retired_desks(r)
+    fdesks = roles_file_desks(only_new)
     for win, desks in (("deskA", ("ROUTE", "DECIDE", "AUTH")), ("deskB", ("WATCH", "LEARN", "INBOX")),
                        ("deskC", ("LISTEN", "BROWSE", "OUTBOX"))):
         why = []
         for d in desks:
             e = r.get(d) if isinstance(r.get(d), dict) else None
             # issue #143: a desk roles.toml leaves out of desks, or one idle-parked by roles.toml idle_park, is down on purpose
-            if (fdesks is not None and d not in fdesks) or desk_off(d) or desk_parked_by_design(e):
+            if d in gone or (fdesks is not None and d not in fdesks) or desk_off(d) or desk_parked_by_design(e):
                 continue
-            if d == "INBOX" and e is None and fdesks is None:  # issue #345: opt-in; never run here is not down
+            if d == "INBOX" and e is None and fdesks is None and not only_new:  # issue #345: opt-in on 0.x; never run here is not down
                 continue
             pane = (e or {}).get("pane") or ""
             if not pane or (e or {}).get("status") in ("parked", "done"):
@@ -1949,7 +1972,8 @@ def cmd_restoreplan(args):
     r = load_roster()
     act = pane_activity()
     ends = last_exit_lines()
-    fdesks = roles_file_desks()
+    gone, only_new = retired_desks(r)
+    fdesks = roles_file_desks(only_new)
     for name in sorted(r):
         e = r[name] or {}
         pane = e.get("pane") or ""
@@ -1967,6 +1991,8 @@ def cmd_restoreplan(args):
         elif role in DESK_ROLES:
             if alive:
                 action, why = "skip", "desk live"
+            elif name in gone:  # part of issue #505
+                action, why = "skip", "desk retired by the move to 1.0"
             elif fdesks is not None and name.upper() not in fdesks:  # issue #143: the file runs fewer desks
                 action, why = "skip", "not in roles.toml desks"
             elif desk_off(name):  # issue #268: off until fleet desks on

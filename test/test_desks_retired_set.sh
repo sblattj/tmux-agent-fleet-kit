@@ -72,6 +72,9 @@ status() { "$FLEET" desks status 2>&1; }
 rows() { jq -r 'keys | join(" ")' "$FLEET_STATE/roster.json" 2>/dev/null; }
 wins() { tm list-windows -t "=$FLEET_TMUX_SESSION" -F '#{window_name}' 2>/dev/null | LC_ALL=C sort | tr '\n' ' '; }
 panes() { tm list-panes -s -t "=$FLEET_TMUX_SESSION" -F '#{window_name} #{pane_id} #{pane_left} #{pane_top}' | LC_ALL=C sort; }
+down() { FLEET_TICK_NO_UNREAD=1 "$FLEET" tick --no-hooks 2>/dev/null | grep '^WARN desks down' || true; }
+plan() { "$FLEET" restore --dry-run --no-proof 2>&1; }
+drop() { tm kill-pane -t "$(jq -r --arg d "$1" '.[$d].pane' "$FLEET_STATE/roster.json")"; }
 retire() { # desks: the mark `fleet update` writes
   local d f=$FLEET_STATE/desks-off.json
   [ -s "$f" ] || echo '{}' > "$f"
@@ -102,6 +105,11 @@ t "1.x: status has INBOX live" bash -c 'grep -q "^INBOX *live (pane %" <<< "$1"'
 t "INBOX's start text says what to do with a live call" grep -qF "fleet watch live-nudge follow" "$FLEET_STATE/launch/INBOX.txt"
 before=$(panes); out=$(up)
 eq "1.x: a second run moves no pane" "$before" "$(panes)"
+eq "1.x: tick has no desks-down line" "" "$(down)"
+drop INBOX
+eq "1.x: a closed INBOX is the only desk down" "WARN desks down: deskB (INBOX dead); run fleet desks up" "$(down)"
+jq 'del(.INBOX)' "$FLEET_STATE/roster.json" > "$T/r" && cp "$T/r" "$FLEET_STATE/roster.json"
+eq "1.x: so is one that never ran" "WARN desks down: deskB (INBOX missing); run fleet desks up" "$(down)"
 
 # =========================================================== 1b. every CLI starts the same set
 for c in codex opencode kiro agy; do
@@ -148,10 +156,15 @@ out=$(up); rc=$?
 eq "old desks line: exit 0, INBOX in place of WATCH" "0 DECIDE INBOX ROUTE" "$rc $(rows)"
 eq "old desks line: one line about it" 1 "$(grep -c "roles.toml desks names WATCH, LEARN: retired" <<< "$out")"
 t "old desks line: the file is not changed" cmp "$RF" "$T/rf.before"
+eq "old desks line: tick has no desks-down line" "" "$(down)"
+drop INBOX
+eq "old desks line: tick misses a closed INBOX" "WARN desks down: deskB (INBOX dead); run fleet desks up" "$(down)"
+t "old desks line: restore brings INBOX back" bash -c 'grep -w INBOX <<< "$1" | grep -q "desk pane dead"' _ "$(plan)"
 fresh noinbox
 echo 'desks = ["ROUTE", "DECIDE"]' > "$RF"
 out=$(up)
 eq "a desks line without WATCH, LISTEN or INBOX: INBOX stays down" "DECIDE ROUTE" "$(rows)"
+eq "and tick doesn't miss it" "" "$(down)"
 t "and the run says how to start it" has "$out" "INBOX not in roles.toml desks: left down (add INBOX to that line"
 
 # =========================================================== 4. a desk the human turned off
@@ -170,7 +183,9 @@ before=$(panes); out=$(up)
 eq "1.x code, old desks live and unmarked: no pane moves" "$before" "$(panes)"
 t "and INBOX is not started yet" hasnot "$(rows)" INBOX
 t "and status still shows WATCH live" bash -c 'grep -q "^WATCH *live" <<< "$1"' _ "$(status)"
+eq "and tick has no desks-down line" "" "$(down)"
 p=$(jq -r .WATCH.pane "$FLEET_STATE/roster.json"); tm kill-pane -t "$p"
+eq "an unmarked WATCH that is closed is down" "WARN desks down: deskB (WATCH dead); run fleet desks up" "$(down)"
 out=$(up --only WATCH)
 t "an unmarked WATCH with a row can still be started" bash -c 'grep -q "^WATCH *live" <<< "$1"' _ "$(status)"
 for d in WATCH LEARN LISTEN BROWSE; do tm kill-pane -t "$(jq -r --arg d "$d" '.[$d].pane' "$FLEET_STATE/roster.json")"; done
@@ -178,6 +193,8 @@ retire WATCH LEARN LISTEN BROWSE
 out=$(up)
 t "marked: INBOX starts" bash -c 'grep -q "^INBOX *live" <<< "$1"' _ "$(status)"
 eq "marked: status names no old desk" "" "$(old_names "$(status)")"
+eq "marked: tick has no desks-down line" "" "$(down)"
+t "marked: restore says WATCH is retired, not how to turn it on" bash -c 'grep -w WATCH <<< "$1" | grep retired | grep -qv "desks on"' _ "$(plan)"
 t "marked: the rows stay for a rollback" has "$(rows)" WATCH
 out=$(up --only WATCH --reopen WATCH --resume); rc=$?
 eq "marked: a reopen of WATCH is refused" 1 "$rc"
