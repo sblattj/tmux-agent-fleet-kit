@@ -1326,6 +1326,245 @@ class Living(unittest.TestCase):
             time.sleep(.05)
         self.assertEqual(self.alive(self.lines("pids")), [])
 
+    # ---- one bad item never stops the others
+
+    def test_an_odd_adapter_answer_means_the_chat_could_not_be_checked(self):
+        for mid in ("d1", "d2"):
+            self.unclear(mid, thread=mid, chat=mid)
+        t = int(time.time())
+        run = {"list": [sys.executable, str(self.root / "adapter.py"), "list"]}
+        fine, unchecked = "doesn't confirm it", "couldn't be checked"
+        other = {"id": "other", "state": "drafted", "chat": "X", "line": 5, "topic": [1], "updatedAt": {}, "replied": []}
+        cases = {
+            "compose-chat": ({"compose": [{"chat": 5, "sha": "a"}]}, run, fine),
+            "compose-line": ({"compose": [{"chat": "X", "line": 5}]}, run, fine),
+            "compose-sha": ({"compose": [{"chat": "X", "sha": ["a"]}, 7, {"chat": {}}]}, run, fine),
+            "compose-shape": ({"compose": 5}, run, fine),
+            "rows": ([5, None, other, {"id": []}, {"id": "a\0b"}, {"id": "half \ud83d"}], run, fine),
+            "owner": ([{"id": "w1", "to": "X", "owner": "lane-a"}], dict(run, format="whosaid"), fine),
+            "shape": (5, run, unchecked),
+            "nested": ("[" * 200000, run, unchecked),
+            "command": ([], {"list": [run["list"][0], "a\0b"]}, unchecked),
+        }
+        for name, (answer, adapter, words) in cases.items():
+            with self.subTest(name):
+                for path in (self.state / "decisions.jsonl", self.odir / "living.json"):
+                    if path.exists():
+                        path.unlink()
+                self.configure(adapter=adapter)
+                (self.root / "list.json").write_text(answer if isinstance(answer, str) else json.dumps(answer))
+                self.tick(t)
+                self.assertEqual(len(self.questions()), 2 if words == fine else 0)
+                self.tick(t + 1801)
+                self.assertEqual([words in q["question"] for q in self.questions()], [True, True])
+
+    def test_an_odd_row_for_one_draft_leaves_the_question_about_the_other(self):
+        for mid in ("d1", "d2"):
+            self.unclear(mid, thread=mid, chat=mid)
+        t = int(time.time())
+        (self.root / "list.json").write_text(json.dumps([{"id": "d1", "state": ["sent"], "messageId": {}},
+                                                         {"id": "d2", "state": "staged"}]))
+        self.tick(t)
+        self.assertEqual([q["question"].split()[1] for q in self.questions()], ["d2"])
+        self.assertIn("doesn't confirm it", self.questions()[0]["question"])
+        self.tick(t + 1801)
+        self.assertEqual([q["question"].split()[1] for q in self.questions()], ["d2", "d1"])
+        self.assertIn("couldn't be checked", self.questions()[1]["question"])
+
+    def test_a_draft_whose_send_cannot_be_looked_at_is_not_called_settled(self):
+        for mid in ("d1", "d2"):
+            self.unclear(mid, thread=mid, chat=mid)
+        self.tick()
+        asked = {q["question"].split()[1]: q["id"] for q in self.questions()}
+        self.assertEqual(sorted(asked), ["d1", "d2"])
+        snapshot = self.odir / "send-aaaaaaaa"
+        snapshot.mkdir()
+        (snapshot / ".lease").symlink_to("nowhere")
+        self.edit("d1", sendSnapshot=snapshot.name)
+        self.decide(asked["d2"], "a")
+        self.assertIn("WARN d1: cannot check the active send snapshot", self.tick())
+        self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("delivery-unclear", "sent"))
+        self.assertEqual(self.inbox("DECIDE", "settled"), [])
+        self.edit("d1", sendSnapshot=None)
+        self.decide(asked["d1"], "a")
+        self.tick()
+        self.assertEqual((self.row("d1")["state"], len(self.questions())), ("sent", 2))
+
+    def test_a_list_with_odd_rows_shows_every_row(self):
+        for mid in ("good", "line", "flag", "flags", "half", "chat"):
+            self.add(mid, "text of " + mid, thread=mid, chat=mid)
+        self.edit("line", line=5)
+        self.edit("flag", flag=["x"])
+        self.edit("flags", flag={"a": 1}, line={"a": 1})
+        self.edit("half", line="half \ud83d of it")
+        self.edit("chat", chat="half \ud83d")
+        d = self.ledger()
+        d["n\0l"] = dict(d["good"], id="n\0l", chat="two\nlines")
+        d["bad \ud83d"] = "not a row"
+        (self.odir / "ledger.json").write_text(json.dumps(d))
+        out = self.fleet("ll")
+        for mid in ("good", "line", "flag", "flags", "half", "chat", r"n\\x00l", "bad"):
+            self.assertRegex(out, r"(?m)^%s\s" % mid)
+        self.assertNotIn("\0", out)
+        self.assertIn("text of good", out)
+        self.assertEqual(sorted(m["id"] for m in json.loads(self.fleet("ll", "--json"))), sorted(d))
+        for mid in ("good", "line", "flag", "flags", "half", "chat"):
+            with self.subTest(show=mid):
+                self.fleet("show", mid)
+                self.fleet("show", mid, "--json")
+        with (self.odir / "log.jsonl").open("a") as f:
+            f.write('5\n{"id": ["x"], "sha": 5, "chat": "\\ud83d", "event": {}}\n')
+        self.assertIn("good", self.fleet("log"))
+
+    def test_words_that_are_not_utf8_are_refused_before_anything_is_saved(self):
+        self.add("d1", "one")
+        before = {p: p.read_bytes() for p in self.odir.rglob("*") if p.is_file()}
+        args = ["add", "d2", "--chat", "Sam", "--app", "teams", "--thread", "t-2", "--topic", "x", "--from", "y"]
+        for word in ("--chat", "--topic", "--from"):
+            with self.subTest(word):
+                at = args.index(word) + 1
+                out = self.fleet(*args[:at], b"caf\xe9", *args[at + 1:], "--text-file", "-", text="two", rc=1)
+                self.assertIn("%s isn't UTF-8; nothing was written" % word, out)
+                self.assertEqual(len(out.splitlines()), 1, out)
+                self.assertEqual({p: p.read_bytes() for p in self.odir.rglob("*") if p.is_file()}, before)
+        self.fleet(*args, "--text-file", "-", text="two")  # control
+        self.assertIn("2 unsent", self.fleet("ll"))
+
+    def test_an_inbox_nobody_can_read_holds_only_its_own_lines(self):
+        t = int(time.time())
+        self.unclear("d1", thread="a", chat="A")
+        self.tick(t)
+        self.old("d2", t)
+        box, away = self.state / "inbox" / "DECIDE.jsonl", self.root / "away"
+        box.rename(away)
+        box.mkdir()
+        self.tick(t + 5 * HOUR)  # the reminder is outgoing now, and nobody knows whether it arrived
+        self.assertEqual([x["to"] for x in json.loads((self.odir / "living.json").read_text())["out"].values()], ["DECIDE"])
+        self.decide(self.questions()[0]["id"], "a")
+        d = dict(self.ledger(), bad="not a row")
+        (self.odir / "ledger.json").write_text(json.dumps(d))
+        self.assertIn("the inbox of DECIDE can't be read", self.tick(t + 6 * HOUR))
+        self.assertEqual(self.row("d1")["state"], "sent")
+        self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
+        box.rmdir()
+        away.rename(box)
+        self.assertEqual(self.inbox("DECIDE", "reminder"), [])
+        for hours in (7, 8):
+            self.tick(t + hours * HOUR)
+            self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)
+        self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
+
+    def test_an_adapter_that_ends_by_itself_leaves_no_process_behind(self):
+        self.addCleanup(lambda: [os.kill(int(pid), signal.SIGKILL) for pid in self.alive(self.lines("pids"))])
+        for name, where in (("quiet", ">/dev/null 2>&1 "), ("holds-the-output", "")):
+            for end in (0, 7):
+                with self.subTest(name, exit=end):
+                    self.configure(adapter={"list": [self.script("leave.sh", 'sleep 300 %s&\necho $! >> "$FIXTURE/pids"\n'
+                                                                 "echo '[]'\nexit %d\n" % (where, end))]})
+                    start = time.monotonic()
+                    self.fleet("sync", rc=1 if end else 0)
+                    self.assertLess(time.monotonic() - start, 15)  # the adapter's own limit is 20 s
+                    due = time.monotonic() + 5
+                    while self.alive(self.lines("pids")) and time.monotonic() < due:
+                        time.sleep(.05)
+                    self.assertEqual(self.alive(self.lines("pids")), [])
+        self.assertEqual(len(self.lines("pids")), 4)
+        # control: a copy tool may stay to serve the clipboard
+        self.configure(copy={"command": [self.script("copy.sh", 'sleep 300 >/dev/null 2>&1 &\necho $! >> "$FIXTURE/pids"\n'),
+                                   "{body_file}"]})
+        self.ready("d1")
+        self.fleet("copy", "d1")
+        self.assertEqual(self.alive(self.lines("pids")), self.lines("pids")[4:])
+
+    def test_the_adapters_own_words_stay_out_of_the_log(self):
+        marker = "MARKER"
+        self.add("local", "text", thread=None, chat="Robin")
+        self.assertIn("Robin", (self.odir / "log.jsonl").read_text())  # control: a label typed here is logged
+        (self.root / "list.json").write_text(json.dumps({
+            "messages": [{"id": "theirs", "state": "drafted", "chat": marker + " chat", "sha": marker + " sha"},
+                         {"id": "token", "state": "drafted", "chat": marker, "sha": "ab12-token"},
+                         {"id": "local", "state": "drafted", "chat": marker + " relabel"}],
+            "compose": [{"chat": marker + " box", "sha": marker + " box sha", "line": marker}]}))
+        self.fleet("sync")
+        box = "compose:%s_box" % marker
+        self.assertEqual((self.row("theirs").get("sha"), self.row("token")["sha"], self.row(box)["sha"]),
+                         (None, "ab12-token", None))
+        self.assertEqual(self.row("theirs")["chat"], marker + " chat")  # the list still shows it
+        for mid in ("theirs", "local"):
+            self.fleet("drop", mid, "--reason", "test")
+        (self.root / "list.json").write_text("[]")
+        self.fleet("sync")
+        self.assertEqual(self.row(box)["state"], "dropped")
+        log = [json.loads(x) for x in (self.odir / "log.jsonl").read_text().splitlines()]
+        self.assertNotIn(marker, json.dumps(log))
+        self.assertIn("ab12-token", [x.get("sha") for x in log])
+        boxes = [x for x in log if str(x["id"]).startswith("compose:")]
+        self.assertEqual(([x["event"] for x in boxes], len({x["id"] for x in boxes})), (["sync-orphan", "drop"], 1))
+
+    def test_a_hash_an_older_kit_stored_stays_out_of_the_log(self):
+        for mid in ("d1", "d2"):
+            self.add(mid, "text", thread=None, chat=mid)
+        self.edit("d1", sha="MARKER of the text")
+        (self.root / "list.json").write_text(json.dumps([{"id": "d1", "state": "staged", "sha": "MARKER again"}]))
+        self.fleet("sync")
+        for mid in ("d1", "d2"):
+            self.fleet("drop", mid, "--reason", "test")
+        self.assertNotIn("MARKER", (self.odir / "log.jsonl").read_text())
+        drops = {x["id"]: x["sha"] for x in map(json.loads, (self.odir / "log.jsonl").read_text().splitlines())
+                 if x["event"] == "dropped"}
+        self.assertEqual(drops, {"d1": None, "d2": self.row("d2")["sha"]})
+
+    def test_a_compose_box_nobody_can_read_is_not_an_empty_one(self):
+        def sync(compose):
+            (self.root / "list.json").write_text(json.dumps({"messages": [], "compose": compose}))
+            self.fleet("sync")
+            return self.row("compose:Pat")["state"]
+
+        box = {"chat": "Pat", "sha": "a1", "line": "x"}
+        self.assertEqual(sync([box]), "staged")
+        for odd in ({}, 0, "", False, 5, [7], [{"chat": []}], [{"sha": "a1"}], [{"chat": "Sam", "sha": "b"}, None]):
+            with self.subTest(odd=odd):
+                self.assertEqual(sync(odd), "staged")
+        self.assertEqual(sync([{"chat": "Sam", "sha": "b"}]), "dropped")  # control: this list says Pat's box is empty
+
+    def test_odd_names_in_one_draft_leave_the_reminder_for_the_others(self):
+        t = int(time.time())
+        for mid in ("d1", "d2", "d3", "d4"):
+            self.old(mid, t)
+        self.edit("d2", **{"from": "half \ud83d", "app": "half \ud83d", "chat": "two\nlines \ud83d"})
+        self.edit("d4", rechecks=5)  # a damaged row is set aside: no reminder, and ROUTE hears about it
+        self.tick(t + 5 * HOUR)
+        said = self.inbox("DECIDE", "reminder")
+        self.assertEqual([[mid + " (" in x for mid in ("d1", "d2", "d3", "d4")] for x in said], [[True, True, True, False]])
+        self.assertEqual(len(said[0].splitlines()), 1)
+        said[0].encode("utf-8")
+        self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
+
+    def test_the_newest_label_counts_when_a_draft_comes_back(self):
+        self.unclear("d1", thread="t", chat="Old")
+        self.add("d2", "two", thread="t", chat="New")
+        self.tick()
+        self.decide(self.questions()[0]["id"], "b")
+        self.tick()
+        self.assertEqual((self.row("d1")["state"], self.row("d1")["chat"], self.row("d2")["state"]),
+                         ("drafted", "New", "dropped"))
+        self.assertEqual({p["id"]: p["chat"] for p in self.parts("d1")["parts"]}, {"d1": "Old", "d2": "New"})
+
+    def test_the_newest_label_counts_when_a_draft_moves_in(self):
+        for n, stamps in enumerate((("2026-01-01T00:00:00Z",) * 2, ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
+                                    ("2026-01-02T00:00:00Z", "2026-01-01T00:00:00Z"))):
+            with self.subTest(stamps=stamps):
+                a, b = "a%d" % n, "b%d" % n
+                self.add(a, "one", thread=a, chat="Old %d" % n)
+                self.add(b, "two", thread=b, chat="Other %d" % n)
+                for mid, stamp in zip((a, b), stamps):
+                    self.edit(mid, createdAt=stamp)
+                self.add(b, "two", thread=a, chat="New %d" % n)
+                host = b if stamps[1] < stamps[0] else a
+                self.assertEqual((self.row(host)["chat"], self.row(b if host == a else a)["state"]), ("New %d" % n, "dropped"))
+                self.assertEqual({p["id"]: p["chat"] for p in self.parts(host)["parts"]},
+                                 {a: "Old %d" % n, b: "New %d" % n})
+
     def test_a_busy_lock_holds_the_line_for_the_next_tick(self):
         t = int(time.time())
         self.old("d1", t)

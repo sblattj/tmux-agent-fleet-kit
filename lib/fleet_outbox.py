@@ -194,12 +194,14 @@ def load_config():
         try:
             with open(p) as f:
                 cfg = json.load(f)
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RecursionError) as e:
             raise Fail("outbox config %s: %s" % (p, e))
         if not isinstance(cfg, dict):
             raise Fail("outbox config %s: not a JSON object" % p)
     ad = cfg.get("adapter") or {}
     sd = cfg.get("send") or {}
+    if not isinstance(ad, dict) or not isinstance(sd, dict):
+        raise Fail("outbox config %s: adapter and send must be objects" % p)
     for k in ("list", "show", "stage", "reconcile"):
         v = ad.get(k)
         if v is not None and not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
@@ -264,7 +266,7 @@ def load_ledger():
             d = json.load(f)
     except FileNotFoundError:
         return living.Ledger()
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise Unreadable("cannot read the outbox ledger")
     if not isinstance(d, dict):
         raise Unreadable("cannot read the outbox ledger")
@@ -308,7 +310,7 @@ def read_jsonl(path):
                 if line:
                     try:
                         out.append(json.loads(line))
-                    except ValueError:
+                    except (ValueError, RecursionError):
                         pass
     except (OSError, UnicodeError):
         pass
@@ -320,7 +322,8 @@ def who():
 
 
 def log(event, m, **kw):
-    row = {"at": iso(), "event": event, "id": m.get("id"), "chat": m.get("chat"), "sha": m.get("sha"), "by": who()}
+    mid, chat, sha = living.log_names(m)
+    row = {"at": iso(), "event": event, "id": mid, "chat": chat, "sha": sha, "by": who()}
     row.update({k: v for k, v in kw.items() if v is not None})
     append(LOG, row)
 
@@ -331,13 +334,13 @@ def body_path(mid):
 
 def first_line(mid, m):
     if m.get("line"):
-        return m["line"]
+        return living.plain(m["line"]) or ""
     try:
         with open(body_path(mid)) as f:
             for line in f:
                 if line.strip():
                     return line.strip()[:80]
-    except (OSError, UnicodeError):
+    except (OSError, ValueError):  # not UTF-8, or an id no file can have
         pass
     return ""
 
@@ -567,7 +570,7 @@ def _live_lanes(table):
     try:
         with open(os.path.join(STATE, "roster.json")) as f:
             roster = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}, {}, {}
     by_pid, by_pane, desk_pids = {}, {}, {}
     for name, e in (roster.items() if isinstance(roster, dict) else ()):
@@ -672,23 +675,38 @@ def adapter_timeout():
     raise Fail("FLEET_OUTBOX_TIMEOUT must be a positive number of seconds below the adapter polling limit")
 
 
-def run_group(argv, timeout, input=None, **kw):
-    """subprocess.run in an own process group. When the wait ends early (a timeout, Ctrl-C, a stopped tick), everything the
-    command started ends with it, not only the command itself. A child that starts its own session escapes this."""
+def run_group(argv, timeout, input=None, keep=False, **kw):
+    """subprocess.run in an own process group. However the command ends (by itself, a timeout, Ctrl-C, a stopped tick),
+    everything it started ends with it. keep: what a command that worked leaves running may stay. A child that starts its
+    own session escapes this."""
     p = subprocess.Popen(argv, stdin=None if input is None else subprocess.PIPE, encoding="utf-8",
                          start_new_session=True, **kw)
+
+    def end_group():
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # nothing is left, or only the ended command itself
+
+    due, worked = time.monotonic() + timeout, False
     try:
-        out, err = p.communicate(input, timeout=timeout)
-    except BaseException:
-        if p.returncode is None:
+        while True:
             try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass  # only the ended command itself is left
+                out, err = p.communicate(input, timeout=max(0, min(.25, due - time.monotonic())))
+                break
+            except subprocess.TimeoutExpired:
+                input = None  # it is on its way; communicate() takes it only once
+                if time.monotonic() >= due:
+                    raise
+                if p.poll() is not None and not keep:
+                    end_group()  # the command is done, and something it left running holds its output open
+        worked = p.returncode == 0
+    finally:
+        if not (keep and worked):
+            end_group()
+        if p.returncode is None:
             p.kill()
             p.wait()
-        raise
-    finally:
         for pipe in (p.stdin, p.stdout, p.stderr):
             if pipe and not pipe.closed:
                 try:
@@ -707,8 +725,10 @@ def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,)
         p = run_group(argv, timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
     except subprocess.TimeoutExpired:
         raise AdapterFail("%s took more than %g s and was stopped" % (what, timeout))
-    except UnicodeError:
+    except UnicodeDecodeError:
         raise AdapterFail("%s printed something that isn't UTF-8" % what)
+    except ValueError:
+        raise AdapterFail("%s can't be run: a character in it isn't allowed" % what)
     except OSError as e:
         raise AdapterFail("%s can't be run: %s" % (what, e.strerror))
     if p.returncode not in ok:
@@ -722,20 +742,23 @@ WHOSAID_STATE = {"drafting": "drafted", "verified": "verified", "staged": "stage
 
 
 def normalize(fmt, raw):
-    """adapter list output -> (messages, compose). fleet format: a list of messages or {messages, compose}."""
+    """adapter list output -> (messages, compose). fleet format: a list of messages or {messages, compose}. The one place
+    where an adapter's values are checked: after it, every field has its type, and a row that can't be used is gone."""
     try:
         data = json.loads(raw or "[]")
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise Fail("adapter list did not print JSON: %s" % e)
     compose = []
     if isinstance(data, dict):
-        compose = data.get("compose") or []
+        compose = [] if data.get("compose") is None else data["compose"]
         data = data.get("messages") or []
+    if not isinstance(compose, list):
+        compose = None  # nobody knows what is in the compose boxes, which isn't the same as empty
     if not isinstance(data, list):
         raise Fail("adapter list: expected a JSON list")
     out = []
     for r in data:
-        if not isinstance(r, dict) or not r.get("id"):
+        if not isinstance(r, dict):
             continue
         if fmt == "whosaid":
             st = str(r.get("state") or "")
@@ -743,12 +766,13 @@ def normalize(fmt, raw):
             mid = sm.get("mid") if isinstance(sm, dict) else sm
             if isinstance(sm, dict) and receipt_message_id(mid) is None:
                 mid = sm.get("message_id")
+            owner = r["owner"] if isinstance(r.get("owner"), dict) else {}
             # whosaid's hashes are opaque strings (a sha256 prefix over the draft, claims, pages and mentions)
-            m = {"id": str(r["id"]), "chat": r.get("to"), "topic": r.get("topic"), "sha": r.get("content_hash"),
+            m = {"id": r.get("id"), "chat": r.get("to"), "topic": r.get("topic"), "sha": r.get("content_hash"),
                  "stagedSha": r.get("staged_hash"), "stagedAt": r.get("staged_at"), "threadId": r.get("thread_id"),
                  "state": "sent" if st.startswith("sent") or st.startswith("edit") else WHOSAID_STATE.get(st, "drafted"),
                  "messageId": mid,
-                 "from": (r.get("owner") or {}).get("lane") or (r.get("owner") or {}).get("sessionId"),
+                 "from": owner.get("lane") or owner.get("sessionId"),
                  "updatedAt": r.get("updated_at"), "replied": r.get("replied_since_staged")}
             if st == "verified, changed since staged":
                 m["flag"] = "changed-since-staged"
@@ -757,9 +781,14 @@ def normalize(fmt, raw):
                                        "updatedAt", "replied")}
             if m["state"] not in STATES:
                 m["state"] = "drafted"
+        m["odd"] = living.odd(dict(m, state=r.get("state")))
         if living.clean_row(m)["id"]:
             out.append(m)
-    return out, [c for c in compose if isinstance(c, dict) and c.get("chat")]
+    if compose is not None:
+        # A row without a usable chat stays, as a box nobody can name: sync_once then clears no box.
+        compose = [living.clean_row({k: c.get(k) if isinstance(c, dict) else None for k in ("chat", "sha", "line")})
+                   for c in compose]
+    return out, compose
 
 
 # ---- verbs --------------------------------------------------------------------------------------------------
@@ -834,6 +863,7 @@ def cmd_add(a):
         if cur:
             living.touch(cur, a.from_ or who())
             before = living.facts(cur)
+            cur.pop("chatFrom", None)
             cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), sha=sha or cur.get("sha"), **metadata)
             if living.facts(cur) != before:
                 living.void(cur)
@@ -918,8 +948,8 @@ def flags(m, d):
         out.append("dup-chat")
     if m.get("state") == "staged" and m.get("stagedSha") and m.get("sha") and m["stagedSha"] != m["sha"]:
         out.append("changed-since-staged")
-    if m.get("flag"):
-        out.append(m["flag"])
+    if living.plain(m.get("flag")):
+        out.append(living.plain(m["flag"]))
     if m.get("replied") and m.get("state") in OPEN:
         out.append("replied-since-staged")
     return sorted(set(out + living.flags(m)))
@@ -935,10 +965,9 @@ def cmd_ll(a):
         clean_snapshots()
         d = load_ledger()
     rs = rows(d, a.all)
+    more = [living.listed(m, d) for m in rs]
     if a.json:
-        print(json.dumps([dict(m, flags=flags(m, d), line=first_line(m["id"], m), age=age(m.get("createdAt")
-                                                                                        or m.get("updatedAt")))
-                          for m in rs]
+        print(json.dumps([dict(m, **x) for m, x in zip(rs, more)]
                          + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?"}
                             for mid in sorted(d.damaged)], indent=1))
         return 0
@@ -946,12 +975,12 @@ def cmd_ll(a):
         print("outbox: nothing unsent" if not a.all else "outbox: empty")
         return 0
     print("%-22s %-20s %-9s %5s  %-24s %s" % ("ID", "CHAT", "STATE", "AGE", "FLAGS", "TEXT"))
-    for m in rs:
-        print("%-22s %-20s %-9s %5s  %-24s %s" % (m["id"][:22], (m.get("chat") or "?")[:20], m["state"],
-                                                 age(m.get("createdAt") or m.get("updatedAt")),
-                                                 ",".join(flags(m, d)) or "-", first_line(m["id"], m)[:60]))
+    cell = living.cell
+    for m, x in zip(rs, more):
+        print("%-22s %-20s %-9s %5s  %-24s %s" % (cell(m["id"], 22), cell(m.get("chat"), 20) or "?", m["state"], x["age"],
+                                                 cell(",".join(x["flags"])) or "-", cell(x["line"], 60)))
     for mid in sorted(d.damaged):
-        print("%-22s %-20s %-9s %5s  %-24s %s" % (mid[:22], "?", "damaged", "?", "damaged", "set aside, fleet outbox show ID says where"))
+        print("%-22s %-20s %-9s %5s  %-24s %s" % (cell(mid, 22), "?", "damaged", "?", "damaged", "set aside, fleet outbox show ID says where"))
     print("%d unsent; walk them one by one: send, drop or edit" % sum(1 for m in rs if m["state"] in OPEN))
     if d.damaged:
         print("%d damaged: the ledger row can't be read, so it can't be sent or changed" % len(d.damaged))
@@ -1054,7 +1083,7 @@ def sync_once(cfg, timeout=None, wait=None):
                 m = {"id": r["id"], "createdAt": r.get("updatedAt") or iso(), "state": r["state"], "source": "adapter"}
                 d[r["id"]] = m
                 changes.append(("new", m["id"], r["state"]))
-                log("sync-new", dict(m, chat=r.get("chat"), sha=r.get("sha")), state=r["state"])
+                log("sync-new", dict(m, sha=r.get("sha")), state=r["state"])
             elif m["state"] != r["state"] and m["state"] != "sent":
                 changes.append(("state", m["id"], "%s -> %s" % (m["state"], r["state"])))
                 valid = receipt_message_id(r.get("messageId")) is not None  # anything else could be message text
@@ -1068,6 +1097,8 @@ def sync_once(cfg, timeout=None, wait=None):
                 m["sendRevision"] = uuid.uuid4().hex
             if thread_changed:
                 m["threadId"] = r.get("threadId")
+            if r.get("chat") is not None and r["chat"] != m.get("chat"):
+                m["chatFrom"] = "adapter"  # its own words, so they stay out of the log
             if r["state"] == "sent":
                 m.pop("droppedReason", None)
             for k in ("chat", "topic", "sha", "stagedSha", "stagedAt", "threadId", "line", "messageId", "from",
@@ -1081,7 +1112,10 @@ def sync_once(cfg, timeout=None, wait=None):
                  if m.get("state") == "staged" and not m.get("orphan")}
         staged_chats = {chat for chat, _ in owned}
         live = set()
-        for c in compose:
+        known = compose is not None and all(c["chat"] for c in compose)
+        for c in compose or []:
+            if not c["chat"]:
+                continue
             if ((c["chat"], c.get("sha")) in owned
                     or (not c.get("sha") and c["chat"] in staged_chats)):
                 continue
@@ -1101,7 +1135,7 @@ def sync_once(cfg, timeout=None, wait=None):
                 changes.append(("orphan", oid, c["chat"]))
                 log("sync-orphan", d[oid])
         for oid, m in d.items():
-            if m.get("orphan") and m.get("state") in OPEN and oid not in live:
+            if known and m.get("orphan") and m.get("state") in OPEN and oid not in live:
                 set_state(m, "dropped")
                 m["droppedReason"] = "compose box empty at sync"
                 m["composeCleared"] = True
@@ -1117,7 +1151,7 @@ def whosaid_payload(m, adapter, verb):
         raise Fail("whosaid preview requires adapter.show to read the current draft")
     try:
         row = json.loads(run_adapter("show", adapter["show"], mid=m["id"]))
-    except (ValueError, Fail):
+    except (ValueError, RecursionError, Fail):
         raise Fail("cannot read the whosaid draft for preview")
     if not isinstance(row, dict) or row.get("id") != m["id"]:
         raise Fail("whosaid adapter.show returned the wrong draft")
@@ -1573,7 +1607,7 @@ def approval_history():
                             and type(row.get("number")) is int and row["number"] > 0):
                         raise ValueError("invalid numbered approval row")
                     rows.append(row)
-                except ValueError:
+                except (ValueError, RecursionError):
                     damaged.append((number, approval_prefix_id(raw)))
     except FileNotFoundError:
         return [], []
@@ -1997,10 +2031,10 @@ def cmd_log(a):
     if a.json:
         print(json.dumps(rs, indent=1))
     else:
-        for r in rs:
+        for r in (x for x in rs if isinstance(x, dict)):
             extra = " ".join("%s=%s" % (k, r[k]) for k in ("reason", "approval", "words", "messageId") if r.get(k))
             print("%s %-12s %-22s %-16s %s %s" % (r.get("at"), r.get("event"), r.get("id"), r.get("chat") or "-",
-                                                (r.get("sha") or "-")[:12], extra))
+                                                str(r.get("sha") or "-")[:12], extra))
     return 0
 
 
@@ -2065,6 +2099,9 @@ def main(argv=None):
     sp.add_parser("config")
     more = living.add_parsers(sp)
     a = p.parse_args(argv)
+    for out in (sys.stdout, sys.stderr):
+        if hasattr(out, "reconfigure"):
+            out.reconfigure(errors="backslashreplace")  # half an emoji in one row must not end a whole list
     if not a.verb:
         print(__doc__)
         return 2
@@ -2073,6 +2110,7 @@ def main(argv=None):
           "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
           "status": desk.cmd_status, **more}[a.verb]
     try:
+        living.check_words(a)
         return fn(a)
     except Fail as e:
         detail = getattr(e, "detail", "") if a.verb != "tick" else ""

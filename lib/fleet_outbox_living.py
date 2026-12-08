@@ -138,12 +138,77 @@ def row_ok(mid, m):
             and all(isinstance(x, str) for x in m.get("sentOutside", {}).values()))
 
 
+def plain(value):
+    """A text or a number as text that can be written as UTF-8 (half an emoji can't). None for anything else."""
+    if type(value) in (int, float):
+        return str(value)
+    return value.encode("utf-8", "replace").decode("utf-8") if isinstance(value, str) else None
+
+
+def cell(value, width=None):
+    """One value on one line of a list."""
+    text = "".join(ascii(c)[1:-1] if unicodedata.category(c) in ("Cc", "Cs") else c
+                   for c in " ".join((plain(value) or "").split()))
+    return text[:width]
+
+
+def odd(r):
+    """The adapter's row says something about this delivery that can't be read, so the chat wasn't checked for it."""
+    return any(r.get(k) is not None and type(r[k]) not in (str, int, float)
+               for k in ("state", "messageId", "sha", "threadId"))
+
+
 def clean_row(r):
-    """An adapter's own row types must not make a ledger row that then reads as damaged."""
-    for k in ("id", "chat", "topic", "sha", "threadId", "from", "updatedAt"):
-        if r.get(k) is not None and not isinstance(r[k], str):
-            r[k] = str(r[k]) if type(r[k]) in (int, float) else None
+    """Give every field an adapter filled its type, so that it can't damage a ledger row or stop the others."""
+    for k in r:
+        if k in ("state", "odd"):
+            continue
+        if k == "replied":
+            r[k] = None if r[k] is None else bool(r[k])
+        elif k == "messageId":
+            r[k] = r[k] if ob.receipt_message_id(r[k]) is not None else None
+        else:
+            text = plain(r[k])
+            if (k == "id" and text and not (re.fullmatch(r"\S{1,128}", text) and text.isprintable())
+                    or k in ("sha", "stagedSha") and not is_hash(text)
+                    or k in ("id", "threadId") and isinstance(r[k], str) and text != r[k]
+                    or k == "updatedAt" and ob.parse_iso(text) is None):
+                text = None
+            r[k] = text
     return r
+
+
+def adapter_label(m):
+    return m.get("source") in ("adapter", "compose") or m.get("chatFrom") == "adapter"
+
+
+def is_hash(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[A-Za-z0-9._:+/=-]{1,128}", value))
+
+
+def log_names(m):
+    """(id, chat, sha) for the log. A label the adapter gave could be message text, so it stays out, and so does the id of
+    compose-box text, which is made of that label. A row from an older kit can hold a hash that isn't one."""
+    mid = m.get("id")
+    if m.get("orphan"):
+        mid = "compose:" + hashlib.sha256(mid.encode("utf-8", "replace")).hexdigest()[:12]
+    return mid, None if adapter_label(m) else m.get("chat"), m["sha"] if is_hash(m.get("sha")) else None
+
+
+def listed(m, d):
+    """What `ll` adds to a row. A row that can't be described is still listed, and so are the others."""
+    try:
+        return {"flags": ob.flags(m, d), "line": ob.first_line(m["id"], m), "age": ob.age(m.get("createdAt") or m.get("updatedAt"))}
+    except Exception:
+        return {"flags": ["unreadable"], "line": "", "age": "?"}
+
+
+def check_words(a):
+    """Bytes in an argument that aren't UTF-8 would be saved and then break every place that shows them. File names may
+    have them."""
+    for k, value in vars(a).items():
+        if isinstance(value, str) and k not in ("text_file", "attachment") and plain(value) != value:
+            raise ob.Fail("%s isn't UTF-8; nothing was written" % ("the id" if k == "id" else "--" + k.strip("_")))
 
 
 def split_damaged(rows):
@@ -263,14 +328,20 @@ def wait_for_text(host, parts):
     ob.set_state(host, "drafted")
 
 
-def fold(d, m, new=False):
-    """Merge every open draft with m's app and thread into the one that waited longest. Returns it, or None."""
+def fold(d, m, new=False, back=False):
+    """Merge every open draft with m's app and thread into the one that waited longest. Returns it, or None. The newest
+    chat label counts for all of it: m's, unless m came back from a send, because the others were added after that."""
     key = merge_key(m)
     group = sorted((x for x in d.values() if key and merge_key(x) == key),
                    key=lambda x: (new and x is m, x.get("createdAt") or "", x["id"]))
     if len(group) < 2:
         return None
     host = group[0]
+    newest = max((x for x in group if x is not m), key=lambda x: x.get("updatedAt") or "") if back else m
+    if newest is not host:
+        host["merge"] = host.get("merge") or {"at": ob.iso(), "parts": [part_of(host)]}  # with the label it had
+        host["chat"] = newest.get("chat")
+        host["chatFrom"] = "adapter" if adapter_label(newest) else None
     for o in group[1:]:
         wait_for_text(host, o["merge"]["parts"] if o.get("merge") else [part_of(o)])
         if o.get("mergedFrom"):
@@ -327,6 +398,7 @@ def add_part(d, a, cur, text, sha, metadata):
     files = metadata.get("attachments", list(mine.get("attachments") or []))
     if a.chat != label:
         host["chat"] = a.chat  # the newest change of the label counts for the whole draft
+        host.pop("chatFrom", None)
     if text is not None:
         save_part(text.encode())  # also when it is unchanged: that repairs a lost file
     if mine and (text is None or sha == mine["sha"] or (cur is host and not host.get("merge") and sha == host.get("sha"))):
@@ -342,7 +414,7 @@ def add_part(d, a, cur, text, sha, metadata):
                 void(host)
         ob.save_ledger(d)
         if changed:
-            ob.log("update", dict(cur, chat=a.chat), into=host["id"])
+            ob.log("update", dict(cur, chat=a.chat, chatFrom=None), into=host["id"])
         print("OK %s is %s part of %s (%s)" % (a.id, "changed as" if changed else "unchanged and already", host["id"],
                                              host["state"]))
         return 0
@@ -644,10 +716,10 @@ def copy_text(text, command):
         try:
             # Files, not pipes: a clipboard tool that stays alive to serve the text would hold a pipe open.
             with open(os.path.join(folder, "err"), "w+b") as err:
-                p = ob.run_group(argv, 30, input=script, stdout=subprocess.DEVNULL, stderr=err)
+                p = ob.run_group(argv, 30, input=script, keep=True, stdout=subprocess.DEVNULL, stderr=err)
                 err.seek(0)
                 why = err.read(300).decode("utf-8", "replace").strip()
-        except (OSError, subprocess.SubprocessError) as e:
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
             raise ob.Fail("the copy failed, nothing to paste: %s" % e)
         if p.returncode:
             raise ob.Fail("the copy failed, nothing to paste: %s exited %d: %s" % (argv[0], p.returncode, why))
@@ -717,7 +789,7 @@ def not_sent(d, m, by):
     reopen(m, this, by, ob.iso(), uuid.uuid4().hex)
     m["waitingSince"] = ob.iso(now())
     ob.log("not-sent", m, attempt=this, settledBy=by)
-    return fold(d, m)
+    return fold(d, m, back=True)
 
 
 def settle(mid, this, answer, by, wait=None):
@@ -791,7 +863,7 @@ def mesh():
 
 
 def marker(mid, this):
-    return "[outbox %s %s]" % (mid, this)
+    return plain("[outbox %s %s]" % (mid, this))
 
 
 def find_question(mid, this):
@@ -921,23 +993,27 @@ def finish_line(st, key):
 def say(st, to, kind, text, **apply):
     """One line to one lane, exactly once: saved as outgoing, delivered, then marked said. A tick that died in between
     looks the key up in the lane's inbox (settle_outgoing)."""
+    if any(x["to"] == to for x in st["out"].values()):
+        raise ob.Fail("nobody knows yet whether the last line to %s arrived, so the next one waits" % to)
     key = uuid.uuid4().hex[:10]
     st["out"][key] = {"to": to, "apply": apply}
     save_state(st)
-    mesh().deliver(SENDER, to, "[outbox %s %s] %s" % (kind, key, text))
+    mesh().deliver(SENDER, to, plain("[outbox %s %s] %s" % (kind, key, text)))
     finish_line(st, key)
 
 
 def settle_outgoing(st):
+    """A line stays outgoing while its inbox can't be read: it could come twice otherwise. Only that lane's lines wait."""
     for key, out in list(st["out"].items()):
         try:
             with open(mesh()._inbox_path(mesh().live_name(out["to"])), encoding="utf-8", errors="replace") as f:
                 arrived = any(key in line for line in f)
         except FileNotFoundError:
             arrived = False
-        except OSError:
+        except Exception as e:
             if set(out["apply"]) != {"asked"}:
-                raise  # not known whether it arrived: wait, or the line could come twice
+                print("WARN the inbox of %s can't be read, so lines to it wait: %s" % (out["to"], reason(e)))
+                continue
             arrived = True  # an owner whose inbox can't be read doesn't hold the reminders back
         if arrived:
             finish_line(st, key)
@@ -964,7 +1040,10 @@ def damage(st, d):
     found = {mid: (raw, "the ledger row of draft %s can't be read. It is set aside: it can't be changed or sent, and the "
                         "other drafts go on. Its raw value is still in %s" % (mid, ob.LEDGER))
              for mid, raw in d.damaged.items()}
-    _, bad = ob.approval_history()
+    try:
+        _, bad = ob.approval_history()
+    except ob.Fail as e:
+        bad, found["approvals"] = None, ("unreadable", str(e))
     if bad:
         found["approvals"] = ([list(x) for x in bad], "%s has %d damaged line(s); run fleet outbox repair-approvals"
                               % (ob.APPROVALS, len(bad)))
@@ -972,17 +1051,18 @@ def damage(st, d):
 
 
 def unclear_rows(d):
-    """{attempt: row} for unclear deliveries whose send isn't running anymore."""
+    """{attempt: row} for unclear deliveries whose send isn't running anymore, and the ids nobody can say that about now."""
     rows, _ = ob.approval_history()
-    out = {}
+    out, unknown = {}, set()
     for m in d.values():
         if m["state"] == ob.UNCLEAR:
             try:
                 if not ob.snapshot_active(m):
                     out[attempt(m, rows)] = m
-            except ob.Fail as e:
-                print("WARN %s: %s" % (m["id"], e))
-    return out
+            except Exception as e:
+                unknown.add(m["id"])
+                print("WARN %s: %s" % (m["id"], reason(e)))
+    return out, unknown
 
 
 def read_ledger():
@@ -990,35 +1070,38 @@ def read_ledger():
         return ob.load_ledger()
 
 
-def apply_answers(st, waiting):
+def apply_answers(st, waiting, unknown):
     for this, q in list(st["questions"].items()):
-        if q.get("done") or not q.get("asked"):
+        if q.get("done") or not q.get("asked") or q["id"] in unknown:
             continue
-        row = find_question(q["id"], this)
-        status = (row or {}).get("status")
-        if this not in waiting:
-            if status == "open":  # sync, a drop or mark-sent settled it while the question was open
-                say(st, mesh().desk_name(), "settled", "%s is settled: draft %s isn't unclear anymore. Close that call as "
-                    "overtaken; an answer to it changes nothing" % (row["id"], q["id"]), done=[this])
-            q["done"] = True
-        elif row is None:
-            q["asked"] = False  # the call is gone from the decisions file: ask it again
-        elif status == "answered":
-            answer = plain_answer(row)
-            if answer:
-                try:
-                    print("outbox: " + settle(q["id"], this, answer, "human", TICK_LOCK_WAIT))
-                except ob.Fail as e:
-                    print("WARN the answer for %s is applied at a later tick: %s" % (q["id"], e))
-                    continue
-                del waiting[this]
-            else:
-                print("WARN %s was answered with something else than sent or not sent; %s stays unclear"
-                      % (row["id"], q["id"]))
-            q["done"] = True
-        elif status not in ("open", "tabled"):
-            q["done"] = True
+        try:
+            apply_answer(st, waiting, this, q)
+        except Exception as e:
+            print("WARN the question about %s is looked at again at a later tick: %s" % (q["id"], reason(e)))
     save_state(st)
+
+
+def apply_answer(st, waiting, this, q):
+    row = find_question(q["id"], this)
+    status = (row or {}).get("status")
+    if this not in waiting:
+        if status == "open":  # sync, a drop or mark-sent settled it while the question was open
+            say(st, mesh().desk_name(), "settled", "%s is settled: draft %s isn't unclear anymore. Close that call as "
+                "overtaken; an answer to it changes nothing" % (row["id"], q["id"]), done=[this])
+        q["done"] = True
+    elif row is None:
+        q["asked"] = False  # the call is gone from the decisions file: ask it again
+    elif status == "answered":
+        answer = plain_answer(row)
+        if answer:
+            print("outbox: " + settle(q["id"], this, answer, "human", TICK_LOCK_WAIT))
+            del waiting[this]
+        else:
+            print("WARN %s was answered with something else than sent or not sent; %s stays unclear"
+                  % (row["id"], q["id"]))
+        q["done"] = True
+    elif status not in ("open", "tabled"):
+        q["done"] = True
 
 
 def ask_unclear(st, waiting, t):
@@ -1029,34 +1112,41 @@ def ask_unclear(st, waiting, t):
         st["questions"].setdefault(this, {"id": waiting[this]["id"], "first": t, "asked": False})
         st["questions"][this]["first"] = min(st["questions"][this]["first"], t)
     save_state(st)
-    checked, seen = "no adapter can check the chat", True
+    checked, seen, odd_rows, unknown = "no adapter can check the chat", True, set(), set()
     try:
         cfg = ob.load_config()
         if cfg["adapter"]["list"]:
-            changes, _ = ob.sync_once(cfg, TICK_ADAPTER_TIMEOUT, TICK_LOCK_WAIT)
+            changes, msgs = ob.sync_once(cfg, TICK_ADAPTER_TIMEOUT, TICK_LOCK_WAIT)
             for kind, mid, what in changes:
                 if kind == "WARN":
                     print("WARN %s: %s" % (mid, what))
             checked = "the chat was checked and doesn't confirm it"
-            waiting = unclear_rows(read_ledger())
-    except ob.Fail as e:
-        checked, seen = "the chat couldn't be checked", False
-        print("WARN outbox check: %s" % e)
+            odd_rows = {r["id"] for r in msgs if r["odd"]}
+            waiting, unknown = unclear_rows(read_ledger())
+    except Exception as e:  # whatever the adapter answered, it only means that this check didn't work
+        seen = False
+        print("WARN outbox check: %s" % reason(e))
     for this in todo:
         q = st["questions"][this]
         m = waiting.get(this)
+        if q["id"] in unknown:
+            continue
         if not m:
             q["done"] = True  # the check found the message
             continue
-        if not seen and t - q["first"] < CHECK_GRACE:
+        known = seen and m["id"] not in odd_rows
+        if not known and t - q["first"] < CHECK_GRACE:
             continue  # it may work at the next tick
-        if not find_question(m["id"], this):
-            mesh().t_decision_open({"from": SENDER, "options": ["sent", "not sent"], "question":
-                "%s Did this message arrive? Draft %s for %s in %s was being sent and nothing confirms it; %s. It is "
-                "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new send."
-                % (marker(m["id"], this), m["id"], m.get("chat") or "?", m.get("app") or "the chat app", checked)})
-        q["asked"] = True
-        save_state(st)
+        try:
+            if not find_question(m["id"], this):
+                mesh().t_decision_open({"from": SENDER, "options": ["sent", "not sent"], "question": plain(
+                    "%s Did this message arrive? Draft %s for %s in %s was being sent and nothing confirms it; %s. It is "
+                    "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new "
+                    "send." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",
+                               checked if known else "the chat couldn't be checked"))})
+            q["asked"] = True
+        except Exception as e:
+            print("WARN the question about %s is asked at a later tick: %s" % (m["id"], reason(e)))
     save_state(st)
 
 
@@ -1068,8 +1158,11 @@ def owners(m):
 def reachable(name, roster):
     """A live lane. A parked one isn't asked: the message would reopen it."""
     entry = roster.get(name)
-    return (isinstance(entry, dict) and entry.get("status") in (None, "", "live")
-            and not mesh().stopped(entry, name) and not mesh().hold_reason(name, entry))
+    try:
+        return (isinstance(entry, dict) and entry.get("status") in (None, "", "live")
+                and not mesh().stopped(entry, name) and not mesh().hold_reason(name, entry))
+    except Exception:
+        return False  # an odd roster row: the reminder says the draft wasn't rechecked
 
 
 def waited(seconds):
@@ -1078,13 +1171,40 @@ def waited(seconds):
 
 
 def describe(m, t):
-    return "%s (%s, %s, waiting %s, %s)" % (m["id"], m.get("app") or "no app", m.get("chat") or "?",
+    return "%s (%s, %s, waiting %s, %s)" % (cell(m["id"]), cell(m.get("app")) or "no app", cell(m.get("chat"), 80) or "?",
                                              waited(t - waiting_since(m, t)),
                                              "texts not combined yet" if m.get("merge") else m["state"])
 
 
 def waiting_since(m, default):
     return ob.parse_iso(m.get("waitingSince") or m.get("createdAt")) or default
+
+
+def check_draft(st, m, t, roster, ask, due):
+    """Put one draft on the list of its owners (ask) or on the line to DECIDE (due) when its time has come."""
+    mid = m["id"]
+    rec = st["drafts"].get(mid)
+    since = waiting_since(m, rec["since"] if rec else t)
+    if not rec or rec["since"] != since:
+        rec = st["drafts"][mid] = {"since": since, "next": since + FIRST_REMINDER, "count": 0, "asked": {}}
+    # A clock that moved back must not push a line out of reach, and never causes one.
+    rec["next"] = min(rec["next"], t + (REPEAT_REMINDER if rec["count"] else FIRST_REMINDER))
+    rec["asked"] = {who: min(at, t) for who, at in rec["asked"].items()}
+    if t < rec["next"] - OWNER_GRACE:
+        return
+    names, text = owners(m), describe(m, t)
+    live = [x for x in names if reachable(x, roster)]
+    unasked = [x for x in live if x not in rec["asked"]]
+    if unasked:
+        for who in unasked:
+            ask.setdefault(who, []).append((mid, text))
+        return
+    missing = [x for x in names if x not in rec["asked"]
+               or (ob.parse_iso(m.get("rechecks", {}).get(x)) or 0) < int(rec["asked"][x])]
+    if t < rec["next"] or any(x in live and t - rec["asked"][x] < OWNER_GRACE for x in missing):
+        return
+    due.append((mid, "%s, %s" % (text, "not rechecked by %s" % cell(", ".join(missing)) if missing else
+                                 "rechecked" if names else "not rechecked, no owner")))
 
 
 def remind(st, d, t):
@@ -1094,46 +1214,26 @@ def remind(st, d, t):
     roster = mesh().load_roster()
     ask, due = {}, []
     for mid, m in drafts.items():
-        rec = st["drafts"].get(mid)
-        since = waiting_since(m, rec["since"] if rec else t)
-        if not rec or rec["since"] != since:
-            rec = st["drafts"][mid] = {"since": since, "next": since + FIRST_REMINDER, "count": 0, "asked": {}}
-        # A clock that moved back must not push a line out of reach, and never causes one.
-        rec["next"] = min(rec["next"], t + (REPEAT_REMINDER if rec["count"] else FIRST_REMINDER))
-        rec["asked"] = {who: min(at, t) for who, at in rec["asked"].items()}
-        if t < rec["next"] - OWNER_GRACE:
-            continue
-        names = owners(m)
-        live = [x for x in names if reachable(x, roster)]
-        unasked = [x for x in live if x not in rec["asked"]]
-        if unasked:
-            for who in unasked:
-                ask.setdefault(who, []).append(m)
-            continue
-        missing = [x for x in names if x not in rec["asked"]
-                   or (ob.parse_iso(m.get("rechecks", {}).get(x)) or 0) < int(rec["asked"][x])]
-        if t < rec["next"] or any(x in live and t - rec["asked"][x] < OWNER_GRACE for x in missing):
-            continue
-        due.append((m, missing))
+        try:
+            check_draft(st, m, t, roster, ask, due)
+        except Exception as e:
+            print("WARN no reminder for %s, tried again next time: %s" % (cell(mid), reason(e)))
     save_state(st)
     for who, rows in ask.items():
         try:
             say(st, who, "refresh", "still unsent: %s. Check the facts in each: fleet outbox add ID with the new text, or "
-                "fleet outbox recheck ID when nothing changed" % "; ".join(describe(m, t) for m in rows),
-                asked={m["id"]: {who: t} for m in rows})
-        except (OSError, ValueError) as e:
+                "fleet outbox recheck ID when nothing changed" % "; ".join(text for _, text in rows),
+                asked={mid: {who: t} for mid, _ in rows})
+        except Exception as e:
             # An owner nobody can reach doesn't hold the line back: it says the draft wasn't rechecked.
             print("WARN %s couldn't be asked: %s" % (who, reason(e)))
-            for m in rows:
-                st["drafts"][m["id"]]["asked"][who] = t
+            for mid, _ in rows:
+                st["drafts"][mid]["asked"][who] = t
             save_state(st)
     if due:
-        say(st, mesh().desk_name(), "reminder", "%d unsent: %s" % (len(due), "; ".join(
-            "%s, %s" % (describe(m, t), "not rechecked by %s" % ", ".join(missing) if missing else
-                         "rechecked" if owners(m) else "not rechecked, no owner")
-            for m, missing in due)),
-            remind={m["id"]: dict(st["drafts"][m["id"]], next=t + REPEAT_REMINDER, asked={},
-                                  count=st["drafts"][m["id"]]["count"] + 1) for m, _ in due})
+        say(st, mesh().desk_name(), "reminder", "%d unsent: %s" % (len(due), "; ".join(text for _, text in due)),
+            remind={mid: dict(st["drafts"][mid], next=t + REPEAT_REMINDER, asked={},
+                              count=st["drafts"][mid]["count"] + 1) for mid, _ in due})
 
 
 def reason(e):
@@ -1193,8 +1293,8 @@ def cmd_tick(a):
 
 
 def unclear_jobs(st, d, t):
-    waiting = unclear_rows(d)
-    apply_answers(st, waiting)
+    waiting, unknown = unclear_rows(d)
+    apply_answers(st, waiting, unknown)
     ask_unclear(st, waiting, t)
     for this in [x for x, q in st["questions"].items() if q.get("done") and x not in waiting]:
         del st["questions"][this]
