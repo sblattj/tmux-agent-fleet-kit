@@ -336,6 +336,9 @@ def _state_dir():
 
 def _jsonl(path):
     """Read a complete decisions snapshot under the shared inode lock."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:  # this module is also loaded by its path alone
+        sys.path.insert(0, here)
     from fleet_decision_store import recover
 
     out = []
