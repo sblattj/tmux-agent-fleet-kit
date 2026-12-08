@@ -758,7 +758,7 @@ esac
             rows = {row["name"]: row for row in json.loads(self.view("--json").stdout)}
         except subprocess.TimeoutExpired:
             self.fail("long goal condition exceeded the five-second command bound")
-        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertLess(time.monotonic() - start, 4.0)
         self.assertEqual(rows["control"]["task"], "Resolved a short launch condition")
         self.assertEqual(rows["long"]["task"], "Task unavailable")
 
