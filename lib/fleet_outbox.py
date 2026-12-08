@@ -46,6 +46,7 @@ import calendar
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -825,6 +826,12 @@ def cmd_sync(a):
             for mid, m in d.items():
                 if mid not in adapter_ids and m.pop("whosaidCollision", None):
                     m["sendRevision"] = uuid.uuid4().hex
+        # Consider the entire list and prior claims before applying adapter rows.
+        drafts_by_message = {}
+        for draft_id, row in chain(d.items(), ((row["id"], row) for row in msgs)):
+            message_id = receipt_message_id(row.get("messageId"))
+            if message_id is not None:
+                drafts_by_message.setdefault(message_id, set()).add(draft_id)
         for r in msgs:
             m = d.get(r["id"])
             if whosaid and m and m.get("source") != "adapter" and not m.get("whosaidCollision"):
@@ -835,9 +842,7 @@ def cmd_sync(a):
                 # whosaid also lists an unconfirmed press as sent, without a message ID.
                 if whosaid and (m.get("whosaidCollision") or message_id is None):
                     continue
-                if message_id is not None and any(
-                        other_id != r["id"] and receipt_message_id(other.get("messageId")) == message_id
-                        for other_id, other in d.items()):
+                if message_id is not None and len(drafts_by_message[message_id]) > 1:
                     continue
             if m and r["state"] != "sent" and (
                     m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):

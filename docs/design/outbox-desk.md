@@ -59,7 +59,9 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    A confirmed adapter receipt records delivery. After the human confirms delivery, OUTBOX runs
    `fleet outbox mark-sent ID`. That command currently accepts any caller.
    A whosaid list row can resolve an unclear attempt only when it includes a valid message ID,
-   no other draft has that ID, and the draft ID has no collision between Fleet and whosaid.
+   no other draft has that ID in the ledger or the same adapter list, and the draft ID has no
+   collision between Fleet and whosaid. A shared ID leaves unclear drafts unclear in either row
+   order and preserves any draft already recorded as sent.
    Whosaid also lists unconfirmed presses as sent without an ID.
 
 The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_id`, `at`, `approval`,

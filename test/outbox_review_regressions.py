@@ -632,8 +632,17 @@ class FleetTests(unittest.TestCase):
 
         observed_first = {**first, "state": "sent", "sent_message": {"mid": 1234}}
         observed_second = {**second, "state": "sent", "sent_message": {"mid": "1234"}}
-        self.list_rows(observed_first, observed_second)
+        for rows in ((observed_first, observed_second), (observed_second, observed_first)):
+            self.list_rows(*rows)
+            for row in (observed_first, observed_second):
+                self.assertEqual(self.row(row["id"])["state"], "delivery-unclear")
+                self.assertIsNone(self.row(row["id"]).get("messageId"))
+                self.assertFalse(self.log_has("sync-sent", row["id"], row["sent_message"]["mid"]))
+
+        self.list_rows(observed_first)
         self.assertEqual(self.row(first["id"])["state"], "sent")
+        self.list_rows(observed_second)
+        self.assertEqual(self.row(first["id"])["messageId"], 1234)
         self.assertEqual(self.row(second["id"])["state"], "delivery-unclear")
         self.assertIsNone(self.row(second["id"]).get("messageId"))
         self.assertFalse(self.log_has("sync-sent", second["id"], "1234"))
@@ -644,6 +653,57 @@ class FleetTests(unittest.TestCase):
         for row in (first, second):
             self.run_fleet("send", row["id"], desk="outbox", rc=1)
         self.assertEqual((self.root / "dispatches").read_text().splitlines(), [first["id"], second["id"]])
+
+    def test_sync_shared_message_id_keeps_only_confirmed_replacement_sent(self):
+        for adapter_format in ("fleet", "whosaid"):
+            for reversed_order in (False, True):
+                for manual in (False, True):
+                    with self.subTest(adapter_format=adapter_format, reversed_order=reversed_order, manual=manual):
+                        self.mode(adapter_format)
+                        first = f"unclear-{adapter_format}-{reversed_order}-{manual}"
+                        replacement = "replacement-" + first
+                        mid = "shared-" + first
+                        if adapter_format == "whosaid":
+                            first_row = self.whosaid(first)
+                            replacement_row = self.whosaid(replacement)
+                            self.list_rows(first_row, replacement_row)
+                            rows = [{**r, "state": "sent", "sent_message": {"mid": mid}}
+                                    for r in (first_row, replacement_row)]
+                        else:
+                            for draft in (first, replacement):
+                                self.draft(draft, "chat", "--separate")
+                            rows = [{"id": draft, "chat": "chat", "state": "sent", "messageId": mid}
+                                    for draft in (first, replacement)]
+
+                        self.approve(first)
+                        receipt_file = self.root / "receipt-output"
+                        receipt_file.write_text('{"result":"unconfirmed"}')
+                        self.run_fleet("send", first, desk="outbox", rc=1)
+                        self.assertEqual(self.row(first)["state"], "delivery-unclear")
+
+                        if manual:
+                            self.run_fleet("mark-sent", replacement)
+                        else:
+                            card = self.approve(replacement, "--decision", "replacement")
+                            receipt = {"sent": True, "mid": "receipt-" + first}
+                            if adapter_format == "whosaid":
+                                receipt.update(
+                                    id=replacement, chat=replacement_row["to"], thread_id=replacement_row["thread_id"],
+                                    hash=replacement_row["content_hash"], target="fake-target", title="Fixture Chat",
+                                    ok=True, result="sent", box_emptied=True, message_shown=True, mid=None,
+                                    attempt_at="2026-01-01T00:00:00.000Z", exit=0,
+                                    approval={"by": "human", "words": f"send {card['number']}",
+                                              "decision_id": "replacement"},
+                                )
+                            receipt_file.write_text(json.dumps(receipt))
+                            self.run_fleet("send", replacement, desk="outbox")
+
+                        self.assertEqual(self.row(replacement)["state"], "sent")
+                        self.list_rows(*(reversed(rows) if reversed_order else rows))
+                        self.assertEqual(self.row(replacement)["state"], "sent")
+                        self.assertEqual(self.row(first)["state"], "delivery-unclear")
+                        self.assertIsNone(self.row(first).get("messageId"))
+                        self.assertFalse(self.log_has("sync-sent", first, mid))
 
     def test_whosaid_id_collision_cannot_confirm_unclear_local_draft(self):
         draft = "shared-unclear"
