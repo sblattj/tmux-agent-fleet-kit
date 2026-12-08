@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# issue #479: fleet park ends the lane's own process tree, also a command the CLI started in its own process group that
+# ignores HUP and TERM (OpenCode's shell tool does the first), and says OK only once it is gone. Never a process outside
+# that tree, even one with the same command line. PPT_TEST_LC runs the checks against another tree's fleet-lifecycle.
+# Private tmux server and temp state; never touches a live lane. Exit 1 on any FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd -P)
+LC=${PPT_TEST_LC:-$HERE/../bin/fleet-lifecycle}
+T=$(mktemp -d "${TMPDIR:-/tmp}/ppt.XXXXXX")
+export FLEET_TMUX_SOCKET=ppt-$$ FLEET_TMUX_SESSION=ppt FLEET_STATE=$T/state FLEET_SIDE_WATCH_SPAWN=0
+export FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy
+export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex FLEET_OPENCODE_BIN=$HERE/stubs/opencode
+export FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp
+export FLEET_PARK_CC_GAP=0.1 FLEET_PARK_WAIT=5 FLEET_STOP_WAIT=1
+unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN
+mkdir -p "$FLEET_STATE/launch" "$FLEET_CLAUDE_HOME/projects" "$CODEX_HOME" "$KIRO_HOME" "$T/work"
+R=$FLEET_STATE/roster.json; printf '{}\n' > "$R"
+. "$(dirname "$0")/reap_run_procs.sh"
+. "$HERE/lane_pane.sh"
+cleanup() {
+  local rc=$?
+  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
+  reap_run_procs "$T"; rm -rf "${T:?}"
+  exit "$rc"
+}
+trap cleanup EXIT
+tm() { tmux -L "$FLEET_TMUX_SOCKET" "$@"; }
+FAILS=0
+t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo "FAIL $l"; FAILS=$((FAILS+1)); fi; }
+eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
+has() { printf '%s' "$1" | grep -qF -- "$2"; }
+gone() { ! kill -0 "$1" 2>/dev/null; }
+row() { jq -r --arg n "$1" --arg f "$2" '.[$n][$f] // empty' "$R"; }
+
+cat > "$T/tool.py" <<'PY'
+import os, signal, sys, time
+if sys.argv[1] == "stubborn":
+    for s in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+        signal.signal(s, signal.SIG_IGN)
+with open(sys.argv[2] + ".tmp", "w") as f:
+    f.write(str(os.getpid()))
+os.rename(sys.argv[2] + ".tmp", sys.argv[2])
+time.sleep(300)
+PY
+cat > "$T/cli.py" <<'PY'
+# a CLI that runs one tool command in its own process group and exits on C-c without ending it
+import subprocess, sys, time
+subprocess.Popen([sys.executable] + sys.argv[1:], start_new_session=True)
+try:
+    time.sleep(300)
+except KeyboardInterrupt:
+    pass
+PY
+tm -f /dev/null new-session -d -s "$FLEET_TMUX_SESSION" -n home -c "$T" || { echo "FAIL could not start private tmux"; exit 1; }
+waitpid() { local i; for i in $(seq 1 100); do [ -s "$1" ] && { cat "$1"; return 0; }; sleep 0.1; done; return 1; }
+lane() { # name cli plain|stubborn -> a live lane whose CLI runs a tool command; sets $tool to that command's pid
+  local pane
+  pane=$(tm new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n "$1" "$(lane_cmd "$FLEET_STATE" "$1" "exec python3 $T/cli.py $T/tool.py $3 $T/$1.pid")")
+  jq --arg n "$1" --arg c "$2" --arg p "$pane" --arg d "$T/work" \
+    '.[$n] = {name:$n,cli:$c,role:"worker",mode:"prompt",status:"live",pane:$p,session_id:null,port:null,dir:$d,pid:null,at:"2026-01-01T00:00:00Z"}' "$R" > "$R.t" && mv "$R.t" "$R"
+  tool=$(waitpid "$T/$1.pid") || { echo "FAIL setup: $1's command did not start"; exit 1; }
+}
+
+# ---- (1) the command the CLI started is gone when park says OK; a neighbour lane and a look-alike stay up
+lane NEXT opencode stubborn; next=$tool
+for kind in plain stubborn; do
+  for cli in opencode codex; do
+    n=$cli-$kind
+    lane "$n" "$cli" "$kind"
+    # same command line, not in the lane's tree
+    rm -f "$T/$n.pid"; python3 "$T/tool.py" "$kind" "$T/$n.pid" & twin=$!
+    waitpid "$T/$n.pid" >/dev/null
+    out=$("$LC" park "$n" --no-compact 2>&1); rc=$?
+    eq "$n: park exits 0" 0 "$rc"
+    t "$n: park says OK" has "$out" "OK parked $n"
+    t "$n: the lane's command is gone" gone "$tool"
+    t "$n: it names the process it ended" has "$out" "$tool"
+    eq "$n: the row is parked" parked "$(row "$n" status)"
+    t "$n: control: a process with the same command line outside the lane still runs" kill -0 "$twin"
+    kill -KILL "$twin" 2>/dev/null; wait "$twin" 2>/dev/null
+  done
+done
+t "control: the neighbour lane's command still runs" kill -0 "$next"
+t "control: the neighbour lane's pane is open" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$(row NEXT pane)"
+
+# ---- (2) a process that can't be ended: no OK, it is named, the row is not parked, and a second park checks it again
+lane STUCK opencode stubborn
+export STUCK_PID=$tool
+kill() { case "$*" in "-TERM $STUCK_PID"|"-KILL $STUCK_PID") return 0 ;; esac; builtin kill "$@"; }
+export -f kill
+out=$("$LC" park STUCK --no-compact 2>&1); rc=$?
+t "survivor: park exits non-zero" test "$rc" -ne 0
+t "survivor: no OK parked" bash -c '! printf "%s" "$1" | grep -q "OK parked"' _ "$out"
+t "survivor: park names the pid" has "$out" "pid $STUCK_PID"
+t "survivor: the row is not parked" test "$(row STUCK status)" != parked
+out=$("$LC" park STUCK --no-compact 2>&1); rc=$?
+t "survivor: a second park still refuses, with the pane gone" test "$rc" -ne 0
+unset -f kill
+out=$("$LC" park STUCK --no-compact 2>&1); rc=$?
+eq "survivor: once it can be ended, park finishes" "0 parked" "$rc $(row STUCK status)"
+t "survivor: and it is gone" gone "$STUCK_PID"
+eq "survivor: the leftover note is cleared" "" "$(row STUCK parkLeft)"
+
+echo "---"
+[ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }

@@ -111,6 +111,7 @@ PARK_CC_GAP=${FLEET_PARK_CC_GAP:-1}    # issue #290: seconds between park's two 
 export FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION FLEET_TMUX_SOCKET=$SOCKET
 export FLEET_CLAUDE_HOME=${FLEET_CLAUDE_HOME:-$HOME/.claude} CODEX_HOME=${CODEX_HOME:-$HOME/.codex}
 HERE=$(cd "$(dirname "$0")" && pwd -P)
+. "$HERE/../lib/fleet_procs.sh"  # issue #479: stop_procs / reap_procs, the lane's own process tree
 . "$HERE/../lib/fleet_cli_bin.sh"  # issue #125: FLEET_<CLI>_BIN, PATH, then the standard install dirs
 # the python helpers run `opencode export`: hand them the resolved binary, so a shell without it on PATH still works
 if [ -z "${FLEET_OPENCODE_BIN:-}" ] && _ocb=$(fleet_cli_bin opencode); then export FLEET_OPENCODE_BIN=$_ocb; fi
@@ -2085,8 +2086,11 @@ cmd_park() {
     case $arc in 0|3) ;; *) die "$name not parked: $res" ;; esac
   fi
   if [ "$name" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
+  local procs left= ended=  # issue #479: the lane's own processes; what an earlier park could not end is checked again
+  procs=$(roster_get "$name" parkLeft)
   if lane_owns_pane "$name" "$pane"; then
     panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
+    procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # before the C-c: an orphan can't be traced back later
     if [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     sleep "$PARK_CC_GAP"
@@ -2096,10 +2100,25 @@ cmd_park() {
       args=$(ps -p "$clipid" -o args= 2>/dev/null || true)
       case $args in *"$cli"*|*"$name"*|*launch/*) kill "$clipid" 2>/dev/null || true; sleep 1 ;; esac
     fi
-    if lane_owns_pane "$name" "$pane"; then tm kill-pane -t "$pane" 2>/dev/null || true; fi
+    if lane_owns_pane "$name" "$pane"; then
+      procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # and what it started since
+      tm kill-pane -t "$pane" 2>/dev/null || true
+    fi
     lane_alive "$name" "$pane" && die "could not close pane $pane of $name"
   elif lane_alive "$name" "$pane"; then
     die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
+  fi
+  procs=$(printf '%s\n' "$procs" | awk -F '\t' -v me="$$" '$1 != "" && $1 != me && !seen[$0]++')  # never this park itself
+  if [ -n "$procs" ]; then
+    ended=$(reap_procs "$procs" || true)
+    poll 'reap_left "$procs"; [ -z "$left" ]' 2 || true
+    if [ -n "$left" ]; then
+      procs=$(printf '%s\n' "$procs" | awk -F '\t' -v l=" $left " 'index(l, " " $1 " ")')
+      roster_merge "$name" "$(jq -n --arg l "$procs" '{parkLeft:$l}')"
+      flog "$name not parked, still running:$left"
+      die "$name's pane is closed but these processes of it are still running; not parked (end them, then run fleet park $name again):
+$(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($2, 1, 160) }')"
+    fi
   fi
   res=$(resume_cmd "$name")
   # issue #147: a standing desk only gets this far with idle_park set, so it is parked by design; the stamp keeps it so
@@ -2115,9 +2134,10 @@ cmd_park() {
   roster_merge "$name" "$(jq -n --arg at "$(now)" --arg r "$res" --arg gs "$gs" --argjson last "${last:-0}" --argjson c "$cjson" --argjson idp "$idp" \
     --argjson night "$night" --argjson capture "$capture" \
     '{status:"parked",launchPending:false,parkedAt:$at,resume:$r,goalState:$gs,lastActive:$last} + $capture + (if $c then {compactedAt:$c} else {} end) + (if $idp then {idleParked:true} else {} end) + (if $night then {nightParked:true} else {} end)')"
+  [ -z "$(roster_get "$name" parkLeft)" ] || roster_merge "$name" '{"parkLeft":null}'
   rm -f "${STATE:?}/parking/${name:?}"
-  flog "$name parked pane=$pane goal=$gs"
-  echo "OK parked $name goal=$gs resume=${res:-none}"
+  flog "$name parked pane=$pane goal=$gs${ended:+ leftover=$ended}"
+  echo "OK parked $name goal=$gs resume=${res:-none}${ended:+ (ended leftover pid $ended)}"
   # issue #84: a parked lane loses its tab leases; BROWSE reaps its agent tabs. Never blocks the park
   python3 "$HERE/../lib/fleet_browse.py" sweep --lane "$name" || echo "WARN could not release the tab leases of $name" >&2
 }
