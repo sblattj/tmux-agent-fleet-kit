@@ -23,6 +23,7 @@ import stat
 import sys
 import time
 
+import fleet_migration_panes as panes
 import fleet_update_migration as core
 
 DESKS = ("WATCH", "LEARN", "LISTEN", "BROWSE")
@@ -332,19 +333,22 @@ def not_saved(path, desk, keys):
 # ---------------------------------------------------------------- the migration
 
 def live_desks(ctx):
-    """The old desks that run, or that may run because tmux can't tell."""
+    """{desk: state} of the old desks that run, or that may run because tmux can't tell."""
     roster = ctx.roster()
-    rows = {desk: roster[desk] for desk in DESKS if isinstance(roster.get(desk), dict) and roster[desk].get("pane")}
-    if not rows:
-        return []
-    panes = ctx.tmux("list-panes", "-a", "-F", "#{pane_id}")
-    if panes is not None:
-        return [desk for desk in rows if rows[desk]["pane"] in panes.split()]
-    # No tmux program, no server, or the server has another socket name. A desk that was parked is not running.
-    rows = [desk for desk in rows if not rows[desk].get("parked") and rows[desk].get("status") in (None, "", "live")]
-    if rows and not shutil.which("tmux", path=ctx.env.get("PATH")):
-        raise core.Refusal(f"cannot tell whether {', '.join(rows)} still running: tmux is not on PATH; add it {AGAIN}")
-    return rows
+    rows = {desk: roster[desk] for desk in DESKS if isinstance(roster.get(desk), dict)}
+    live = {desk: state for desk, state in panes.desk_states(ctx, rows).items() if state != panes.STOPPED} if rows else {}
+    if live and not shutil.which("tmux", path=ctx.env.get("PATH")):
+        raise core.Refusal(f"cannot tell whether {', '.join(live)} still running: tmux is not on PATH; add it {AGAIN}")
+    return live
+
+
+def who_runs(live):
+    """One text for the refusals, from live_desks()."""
+    running = [desk for desk in live if live[desk] == panes.RUNNING]
+    unclear = [desk for desk in live if live[desk] != panes.RUNNING]
+    return " and ".join(([f"{', '.join(running)} still running"] if running else [])
+                        + ([f"{', '.join(unclear)} may be running (tmux does not show this fleet; check that "
+                            "FLEET_TMUX_SOCKET names the fleet's own server)"] if unclear else []))
 
 
 def check(ctx, *, age=True):
@@ -362,8 +366,7 @@ def check(ctx, *, age=True):
             if work[desk]:
                 reasons.append(not_saved(path, desk, [key for _, key in work[desk]]))
         if live and not any(work.values()):
-            reasons.append(f"{', '.join(live)} still running, or tmux does not show it (check FLEET_TMUX_SOCKET), and "
-                           f"{path} does not exist; have each old desk save its work there {AGAIN}")
+            reasons.append(f"{who_runs(live)}, and {path} does not exist; have each old desk save its work there {AGAIN}")
     else:
         for desk in DESKS:
             keys = missing(doc, desk, work[desk])
@@ -375,8 +378,8 @@ def check(ctx, *, age=True):
             if saved - now > MAX_AHEAD:
                 reasons.append(f"{path}: savedAt is in the future; correct it {AGAIN}")
             elif now - saved > MAX_AGE:
-                reasons.append(f"{path} is more than 2 hours old and {', '.join(live)} still running; have each old "
-                               f"desk compare its work, set savedAt {AGAIN}")
+                reasons.append(f"{path} is more than 2 hours old and {who_runs(live)}; have each old desk compare its "
+                               f"work, set savedAt {AGAIN}")
     if reasons:
         raise core.Refusal("\n".join(reasons))
     return data

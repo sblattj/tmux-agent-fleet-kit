@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 sys.path.insert(0, str(ROOT / "test"))
 sys.dont_write_bytecode = True
+import fleet_migration_panes as panes  # noqa: E402
 import fleet_migration_save as save  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
@@ -78,8 +80,11 @@ class Case(unittest.TestCase):
         return path
 
     def live(self, *desks):
-        self.put("roster.json", {desk: {"pane": f"%{n}"} for n, desk in enumerate(desks, 1)})
-        self.panes = "\n".join(f"%{n}" for n in range(1, len(desks) + 1))
+        """ROUTE and these desks run on the fleet's own server."""
+        rows = {desk: {"pane": f"%{n}"} for n, desk in enumerate(("ROUTE", *desks))}
+        self.put("roster.json", rows)
+        self.panes = "\n".join(f"{row['pane']}\t0\t1\t1\tbash {self.state}/launch/{desk}.sh"
+                               for desk, row in rows.items())
 
     def ctx(self, mode="apply"):
         ctx = core.Ctx(core.Roots(), ROOT, mode)
@@ -268,7 +273,7 @@ class SaveFile(Case):
         self.saved()
         self.accepted()
         (self.state / save.SAVE).unlink()
-        self.panes = "%9"  # the row still names a pane that is gone
+        self.panes = self.panes.splitlines()[0]  # only ROUTE's: the row still names a pane that is gone
         self.accepted()
 
     def test_age_counts_only_with_a_live_desk(self):
@@ -335,17 +340,77 @@ class SaveFile(Case):
         self.saved(at=stamp(hours=3))
         self.refused("inbox/WATCH.jsonl#m1", "inbox/LEARN.jsonl#m2", "more than 2 hours old")
 
+    def server(self, name, *lanes, state=None):
+        """A real tmux server with one pane for each lane, started as the launcher does. Returns their roster rows."""
+        launch = (state or self.state) / "launch"
+        launch.mkdir(parents=True, exist_ok=True)
+        self.addCleanup(kill_own_tmux, name)
+        rows = {}
+        for n, lane in enumerate(lanes):
+            (launch / f"{lane}.sh").write_text("exec sleep 60\n")
+            start = ["-f", "/dev/null", "new-session", "-s", "fixture"] if n == 0 else ["new-window", "-t", "fixture:"]
+            pane = subprocess.run(["tmux", "-L", name, *start, "-d", "-P", "-F", "#{pane_id}",
+                                   f"bash {launch / lane}.sh"], check=True, capture_output=True, text=True, timeout=20)
+            rows[lane] = {"pane": pane.stdout.strip(), "status": "live"}
+        return rows
+
     def test_real_tmux_decides_who_is_live(self):
+        rows = self.server(self.env["FLEET_TMUX_SOCKET"], "ROUTE", "WATCH", "BROWSE")
+        rows.update(LEARN={"pane": "%77"}, LISTEN={"pane": rows["ROUTE"]["pane"]})  # gone, and now another lane's
+        rows["BROWSE"]["status"] = "parked"  # its pane is still open
+        self.put("roster.json", rows)
         ctx = core.Ctx(core.Roots(), ROOT, "preview")
-        self.put("roster.json", {"WATCH": {"pane": "%0"}, "LEARN": {"pane": "%77"}, "worker": {"pane": "%0"}})
-        self.assertEqual(save.live_desks(ctx), ["WATCH", "LEARN"])  # no server on this socket: they may be on another
-        self.addCleanup(kill_own_tmux, self.env["FLEET_TMUX_SOCKET"])
-        ctx.tmux("-f", "/dev/null", "new-session", "-d", "-s", "fixture", "sleep 60")
-        self.assertEqual(save.live_desks(ctx), ["WATCH"])
+        self.assertEqual(panes.desk_states(ctx, rows), {
+            "ROUTE": panes.RUNNING, "WATCH": panes.RUNNING, "BROWSE": panes.RUNNING,
+            "LEARN": panes.STOPPED, "LISTEN": panes.STOPPED})
+        self.assertEqual(list(save.live_desks(ctx)), ["WATCH", "BROWSE"])
         with mock.patch.dict(os.environ, {"PATH": str(self.tmp)}):
             code, out, err = self.cli("check")
         self.assertEqual((code, out), (1, ""))
-        self.assertIn("cannot tell whether WATCH, LEARN still running: tmux is not on PATH", err)
+        self.assertIn("still running: tmux is not on PATH", err)
+
+    def test_another_tmux_server_proves_nothing(self):
+        own, other = self.env["FLEET_TMUX_SOCKET"], "other-" + uuid.uuid4().hex[:10]
+        rows = self.server(own, "ROUTE", "LEARN", "WATCH")
+        # The other fleet's server has the pane ids of ROUTE and LEARN, with the same names, and not WATCH's.
+        self.server(other, "ROUTE", "LEARN", state=self.tmp / "other")
+        rows["LEARN"]["status"] = "parked"
+        subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["LEARN"]["pane"]], check=True, timeout=20)
+        self.put("roster.json", rows)
+        self.server("default", "shell", state=self.tmp / "third")  # TMUX_TMPDIR is the test's own
+        for socket in (other, "", "none-" + other):
+            with self.subTest(socket=socket), mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": socket}):
+                ctx = core.Ctx(core.Roots(), ROOT, "preview")
+                self.assertEqual(panes.desk_states(ctx, rows), {
+                    "ROUTE": panes.CANT_TELL, "LEARN": panes.STOPPED, "WATCH": panes.CANT_TELL})
+                (self.state / save.SAVE).unlink(missing_ok=True)
+                code, _, err = self.cli("check")
+                self.assertEqual(code, 1)
+                self.assertIn("WATCH may be running (tmux does not show this fleet", err)
+                self.assertIn("FLEET_TMUX_SOCKET", err)
+                self.saved(at=stamp(hours=5))
+                code, _, err = self.cli("check")
+                self.assertEqual(code, 1)
+                self.assertIn("more than 2 hours old and WATCH may be running", err)
+                self.saved()
+                self.assertEqual(self.cli("check")[0], 0)
+        # Controls on the fleet's own server: WATCH runs, then its pane is closed.
+        self.saved(at=stamp(hours=5))
+        code, _, err = self.cli("check")
+        self.assertEqual(code, 1)
+        self.assertIn("more than 2 hours old and WATCH still running", err)
+        subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
+        self.assertEqual(self.cli("check")[0], 0)
+
+    def test_what_tmux_cannot_tell(self):
+        rows = {"HUB": {"pane": "%1"}, "WATCH": {"pane": "%2"}, "AUTH": {"pane": None, "transport": "acp"}}
+        self.put("roster.json", rows)
+        ctx = self.ctx()
+        self.panes = f"%1\t0\t1\t1\tbash {self.state}/launch/HUB.sh\n%2"  # WATCH's start command is missing
+        self.assertEqual(panes.desk_states(ctx, rows),
+                         {"HUB": panes.RUNNING, "WATCH": panes.CANT_TELL, "AUTH": panes.CANT_TELL})
+        ctx.tmux = mock.Mock(side_effect=core.Refusal("tmux list-panes failed: permission denied"))
+        self.assertEqual(set(panes.desk_states(ctx, rows).values()), {panes.CANT_TELL})
 
     def test_tmux_shows_no_server(self):
         self.live("WATCH")
