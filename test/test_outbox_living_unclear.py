@@ -429,7 +429,7 @@ class Living(LivingBase):
         self.ready("d1")
         self.approve("d1")
         self.configure(switches={"teams": False, "messages": True})
-        self.assertIn("switches.teams", self.send("d1", rc=1))
+        self.assertIn("switches.teams", self.send("d1", rc=4))  # 4: the card showed another way
         self.assertEqual((self.sent(), self.row("d1")["state"]), ([], "verified"))
         self.configure()
         self.assertEqual(self.sent(), [])
@@ -449,7 +449,7 @@ class Living(LivingBase):
                     self.configure(switches={"teams": False, "messages": True})
                 (self.root / "pause").unlink()
                 out, _ = p.communicate(timeout=40)
-                self.assertEqual(p.returncode, 1 if off else 0, out)
+                self.assertEqual(p.returncode, 4 if off else 0, out)
                 self.assertEqual([x["id"] for x in self.sent()], [] if off else [mid])
                 if off:
                     self.assertIn("switches.teams", out)

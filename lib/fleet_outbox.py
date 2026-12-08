@@ -1968,13 +1968,13 @@ def cmd_send(a):
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
             current = load_config()
-            if current != cfg:
-                raise Fail("send: %s changed just now; run it again" % cfg["path"])
             clean_snapshots()
             shown = m.get("sendPreview")
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
-            desk.require_way(cfg, binding["app"], m, shown, "send")
+            desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
+            if current != cfg:
+                raise Fail("send: %s changed just now; run it again" % cfg["path"])
             if shown["fingerprint"] != fingerprint:
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
             ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
