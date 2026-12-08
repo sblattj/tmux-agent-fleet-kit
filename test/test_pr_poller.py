@@ -152,6 +152,34 @@ class PollerCLI(unittest.TestCase):
         self.assertEqual(self.inbox("test-poll-a"), first)
         self.assertEqual(len(self.lines("transport")), 1)
 
+    def test_pending_event_follows_new_owner_without_an_extra_wake(self):
+        quiet = [snapshot(SECOND), snapshot(THIRD)]
+        current = snapshot(FIRST, build="failing")
+        (self.state / "reject-wakes").touch()
+        self.assertEqual(self.once(current, *quiet)["waiting"], 1)
+        original, = self.inbox("test-poll-a")
+        registry = self.get("pr-loops.json")
+        registry["loops"][FIRST]["lane"] = "test-poll-b"
+        self.put("pr-loops.json", registry)
+        (self.state / "reject-wakes").unlink()
+        self.assertEqual(self.once(current, *quiet)["sent"], 1)
+        received, = self.inbox("test-poll-b")
+        self.assertEqual(received["id"], original["id"])
+        self.assertIn("--thread test-poll-b", self.lines("transport")[0])
+
+    def test_external_close_discards_undelivered_work(self):
+        quiet = [snapshot(SECOND), snapshot(THIRD)]
+        current = snapshot(FIRST, build="failing")
+        (self.state / "reject-wakes").touch()
+        self.assertEqual(self.once(current, *quiet)["waiting"], 1)
+        registry = self.get("pr-loops.json")
+        registry["loops"][FIRST]["state"] = "done"
+        self.put("pr-loops.json", registry)
+        (self.state / "reject-wakes").unlink()
+        self.assertEqual(self.once(current, *quiet)["sent"], 0)
+        self.assertEqual(self.lines("transport"), [])
+        self.assertEqual(self.get("pr-poller/checkpoints.json")["prs"][FIRST]["pending"], [])
+
     def test_parked_owner_is_reopened_once_other_parked_lane_stays_parked(self):
         roster = self.get("roster.json")
         roster["test-poll-a"]["status"] = roster["test-poll-b"]["status"] = "parked"

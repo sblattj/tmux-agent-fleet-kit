@@ -147,9 +147,11 @@ class Poller:
             current = action_inputs(snap, ev)
             old = self.records.get(key)
             owner = [entry.get("lane"), ev["as"]]
-            prior = (old or {}).get("actions", {}) if old and old.get("owner") == owner else {}
+            prior = (old or {}).get("actions", {})
             pending = list((old or {}).get("pending", []))
             novel = any(prior.get(k) != v for k, v in current.items())
+            if old and old.get("owner") != owner and current and not pending:
+                novel = True  # a new owner needs the existing work, unless an intent already covers it
             if old is None and entry.get("seenFingerprint") == loops.fingerprint(snapshot):
                 novel = False
             if terminal:
@@ -200,23 +202,29 @@ class Poller:
             for event in list(record["pending"]):
                 # Resolve ownership again after the host reads, including after a restart.
                 entry = loops.load_registry()["loops"].get(key) or {}
+                terminal = event.get("terminal")
+                if entry.get("state") == "done" and not terminal:
+                    self.retire(record, event)
+                    continue
                 lane = entry.get("lane")
                 target = loops._roster().get(lane)
                 if not lane or not isinstance(target, dict) or not repos.is_allowed(cfg, key):
                     waiting += 1
                     break
-                if event.get("terminal") and entry.get("state") != "done":
+                if terminal and entry.get("state") != "done":
                     waiting += 1
                     break
                 if not signal(lane, target, event, key):
                     waiting += 1
                     break
-                record["pending"].remove(event)
-                self.save()
-                receipt = self.directory / "receipt" / event["id"]
-                receipt.unlink(missing_ok=True)
+                self.retire(record, event)
                 sent += 1
         return sent, waiting
+
+    def retire(self, record, event):
+        record["pending"].remove(event)
+        self.save()
+        (self.directory / "receipt" / event["id"]).unlink(missing_ok=True)
 
     def heartbeat(self, data):
         mesh._atomic_write(str(self.directory / "heartbeat.json"), json.dumps(data, sort_keys=True) + "\n")
