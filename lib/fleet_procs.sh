@@ -2,6 +2,12 @@
 # closed, and the end of whatever outlives the pane. Only recorded pids that still run the same command line are ever
 # signalled, never a process found by name. A CLI can start commands in their own process group (OpenCode does), so
 # closing the pane does not reach them, and once their parent is gone nothing ties them to the lane any more (#479).
+live_pane_pid() { # pane -> the pid of its process, nothing once that has exited. With remain-on-exit tmux keeps the pane and
+  # still reports the old pid, which can be any process by now. Dead flag and pid come from one answer. Uses the caller's tm
+  local dead pid
+  read -r dead pid <<< "$(tm display-message -p -t "$1" 'dead=#{pane_dead} #{pane_pid}' 2>/dev/null || true)"
+  [ "$dead" != dead=0 ] || printf '%s\n' "$pid"
+}
 stop_procs() { # pane-pid [roster-pid] -> "pid<TAB>args" for the pane process, its descendants and the roster pid
   local root=$1 extra=${2:-} all pids p
   all=$(ps -ax -o pid= -o ppid= 2>/dev/null || true)

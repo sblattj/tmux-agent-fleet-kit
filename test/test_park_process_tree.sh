@@ -101,5 +101,34 @@ eq "survivor: once it can be ended, park finishes" "0 parked" "$rc $(row STUCK s
 t "survivor: and it is gone" gone "$STUCK_PID"
 eq "survivor: the leftover note is cleared" "" "$(row STUCK parkLeft)"
 
+# ---- (3) remain-on-exit keeps a dead pane, and tmux goes on naming its old pid. That pid is another process by now: a tmux
+# in front of the real one names a bystander's. A request that also asks for pane_dead gets the true dead flag
+mkdir "$T/shim"
+cat > "$T/shim/tmux" <<SH
+#!/usr/bin/env bash
+out=\$("$(command -v tmux)" "\$@"); rc=\$?
+case "\$*" in *pane_pid*) [ -z "\${OLD_PID:-}" ] || out=\$(sed -E "s/[0-9]+\$/\$OLD_PID/" <<< "\$out") ;; esac
+[ -z "\$out" ] || printf '%s\n' "\$out"
+exit "\$rc"
+SH
+chmod +x "$T/shim/tmux"
+tm set -g remain-on-exit on
+for verb in park stop; do
+  lane "dead-$verb" codex plain; pane=$(row "dead-$verb" pane)
+  builtin kill -KILL "$tool" "$(tm display-message -p -t "$pane" '#{pane_pid}')"
+  for i in $(seq 1 50); do [ "$(tm display-message -p -t "$pane" '#{pane_dead}')" = 1 ] && break; sleep 0.1; done
+  eq "dead pane, $verb: setup: the pane is dead and kept" 1 "$(tm display-message -p -t "$pane" '#{pane_dead}')"
+  rm -f "$T/by.pid"; python3 "$T/tool.py" plain "$T/by.pid" launch/codex & by=$!
+  waitpid "$T/by.pid" >/dev/null
+  jq --arg n "dead-$verb" --argjson p "$by" '.[$n].pid = $p' "$R" > "$R.t" && mv "$R.t" "$R"  # the row's pid is as old
+  case $verb in park) set -- "$LC" park "dead-$verb" --no-compact ;; stop) set -- "$(dirname "$LC")/fleet" stop "dead-$verb" ;; esac
+  out=$(OLD_PID=$by PATH=$T/shim:$PATH "$@" 2>&1); rc=$?
+  eq "dead pane, $verb: exits 0" 0 "$rc"
+  t "dead pane, $verb: the process that has the old pid now still runs" kill -0 "$by"
+  t "dead pane, $verb: the pane is closed" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+  kill -KILL "$by" 2>/dev/null; wait "$by" 2>/dev/null
+done
+tm set -g remain-on-exit off
+
 echo "---"
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }

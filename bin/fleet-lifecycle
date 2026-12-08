@@ -2126,19 +2126,19 @@ cmd_park() {
   local procs left= ended=  # issue #479: the lane's own processes; what an earlier park could not end is checked again
   procs=$(roster_get "$name" parkLeft)
   if lane_owns_pane "$name" "$pane"; then
-    panepid=$(tm display-message -p -t "$pane" '#{pane_pid}' 2>/dev/null || true)
+    panepid=$(live_pane_pid "$pane")  # none for a dead pane: its pid and the row's can be any process by now
     procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # before the C-c: an orphan can't be traced back later
-    if [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
+    if [ -n "$panepid" ] && [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     sleep "$PARK_CC_GAP"
     tm send-keys -t "$pane" C-c 2>/dev/null || true
     poll '! lane_alive "$name" "$pane" || { [ -n "$clipid" ] && ! kill -0 "$clipid" 2>/dev/null; }' "$PARK_WAIT" || true
-    if [ -n "$clipid" ] && kill -0 "$clipid" 2>/dev/null; then
+    if [ -n "$clipid" ] && cut -f1 <<< "$procs" | grep -qx "$clipid" && kill -0 "$clipid" 2>/dev/null; then
       args=$(ps -p "$clipid" -o args= 2>/dev/null || true)
       case $args in *"$cli"*|*"$name"*|*launch/*) kill "$clipid" 2>/dev/null || true; sleep 1 ;; esac
     fi
     if lane_owns_pane "$name" "$pane"; then
-      procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # and what it started since
+      procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$(live_pane_pid "$pane")")")  # and what it started since
       tm kill-pane -t "$pane" 2>/dev/null || true
     fi
     lane_alive "$name" "$pane" && die "could not close pane $pane of $name"
