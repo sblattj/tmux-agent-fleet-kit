@@ -719,7 +719,24 @@ def claude_bg_shell(sid):
     return st == "shell"
 
 
-def inbox(name):
+def opencode_read(name, e):
+    """Issue #476: the `read:<id>` rows of the lines an OpenCode lane's own log shows its model got in full
+    (fleet_mesh.opencode_confirm); empty for another CLI, without FLEET_KIT_LIB, or on any error (then unread)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or e.get("cli") != "opencode":
+        return set()
+    try:
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
+        import fleet_mesh
+        fleet_mesh.opencode_confirm(name)
+        return fleet_mesh._native_confirmed(name)
+    except Exception:
+        return set()
+
+
+def inbox(name, e):
+    read = opencode_read(name, e)
     p = os.path.join(STATE, "inbox", name + ".jsonl")
     cp = os.path.join(STATE, "inbox", name + ".cursor")
     try:
@@ -732,16 +749,19 @@ def inbox(name):
             cur = int(f.read().strip() or 0)
     except (OSError, ValueError):
         cur = 0
-    unread = lines[cur:]
-    young = 0
-    for l in unread:
+    unread = young = 0
+    for l in lines[cur:]:
         try:
-            at = to_epoch(json.loads(l).get("at"))
+            rec = json.loads(l)
+            if "read:%s" % rec.get("id") in read:
+                continue
+            at = to_epoch(rec.get("at"))
         except ValueError:
             at = 0
+        unread += 1
         if not at or NOW - at < YOUNG:
             young += 1
-    return len(unread), young
+    return unread, young
 
 
 def side_roster():
@@ -960,7 +980,7 @@ def facts(name, e, act):
             last = max(last, NOW)
         elif turn is None:                      # can't tell from its records: the window's time, which errs to active
             last = max(last, act[pane].activity if pane in (act or {}) else 0)
-    un, young = inbox(name)
+    un, young = inbox(name, e)
     # issue #390: workers only. A desk's standing Monitor is status shell too, and a desk is parked with it on purpose
     shell = bool(alive and role == "worker" and e.get("cli") == "claude" and claude_bg_shell(e.get("session_id")))
     action = "-"

@@ -279,11 +279,116 @@ def read_cursor(name):
 
 def _delivered(rec, done):
     """Issue #70: a line that already reached the lane by native SendMessage (a mirrored copy, or a peer_send line
-    the mirror hook linked) is read: it never counts as unread, needs no wake and leaves no notice."""
-    return rec.get("via") == "native" or (rec.get("native") == "pending" and rec.get("id") in done)
+    the mirror hook linked) is read: it never counts as unread, needs no wake and leaves no notice. Issue #476: so is
+    a line whose full text an OpenCode session's log shows reached the model (opencode_confirm, a `read:<id>` row)."""
+    return (rec.get("via") == "native" or (rec.get("native") == "pending" and rec.get("id") in done)
+            or "read:%s" % rec.get("id") in done)
+
+
+def _opencode_log(entry, limit):
+    """The newest `limit` messages of the lane's OpenCode session, oldest first; None when they can't be read."""
+    url = "http://127.0.0.1:%s/session/%s/message?limit=%d" % (entry["port"], entry["session_id"], limit)
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            doc = json.loads(r.read().decode("utf-8"))
+    except Exception:
+        return None
+    ok = isinstance(doc, list) and all(isinstance(m, dict) and isinstance(m.get("info"), dict) for m in doc)
+    return doc if ok else None
+
+
+def _opencode_prompts(log):
+    """[{texts, at (epoch s), state}] per user message of an OpenCode log. state: `seen` = a reply to it or to a later
+    prompt holds model output, so a request with this text reached the model; `queued` = it waits behind a reply that
+    is still running, whose next request will carry it; else `unseen` (no reply, or only a failed one)."""
+    prompts, where, floor, running = [], {}, 0, False
+    for m in log:
+        info, parts = m["info"], [p for p in m.get("parts") or [] if isinstance(p, dict)]
+        times = info.get("time") if isinstance(info.get("time"), dict) else {}
+        if info.get("role") == "user":
+            where[info.get("id")] = len(prompts)
+            prompts.append({"texts": [p.get("text") for p in parts if p.get("type") == "text"],
+                            "at": (times.get("created") or 0) / 1000.0, "state": "queued" if running else "unseen"})
+            continue
+        if info.get("summary") is True:  # a compaction: later requests hold the summary, not the texts before it
+            floor, running = len(prompts), False
+            continue
+        running = not times.get("completed") and not info.get("error")
+        last = where.get(info.get("parentID"))
+        if last is not None and any(p.get("type") == "tool" or (p.get("type") in ("text", "reasoning") and p.get("text"))
+                                    for p in parts):
+            for q in prompts[floor:last + 1]:
+                q["state"] = "seen"
+    if not running:
+        for q in prompts:
+            if q["state"] == "queued":
+                q["state"] = "unseen"
+    return prompts
+
+
+def opencode_confirm(name):
+    """Issue #476: an OpenCode wake carries the full text, so its inbox line is read once that text reached the model.
+    The proof is the session's own log, never the accepted POST. Writes `read:<id>` per proven line to inbox/<name>.native
+    and returns the indexes of unread lines whose prompt is still queued in a running turn. Does nothing for another
+    CLI, an ACP lane or a lane with nothing unread; when the log can't be read, every line stays as it is."""
+    try:
+        return _opencode_confirm(name)
+    except Exception as e:  # peer_inbox and the counts must work whatever the log holds; the lines stay unread
+        log("opencode_confirm %s: %s: %s" % (name, type(e).__name__, e))
+        return set()
+
+
+def _opencode_confirm(name):
+    entry = load_roster().get(name) or {}
+    if (entry.get("cli") != "opencode" or entry.get("transport") == "acp" or not entry.get("port")
+            or not entry.get("session_id")):
+        return set()
+    recs, done, cur = [], _native_confirmed(name), read_cursor(name)
+    for ln in _read_lines(_inbox_path(name)):
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            rec = {}
+        recs.append(rec if isinstance(rec, dict) else {})
+    waiting = [r for r in recs[cur:] if r.get("id") and not _delivered(r, done)]
+    if not waiting:
+        return set()
+    oldest = min(_parse_ts(r.get("at")) for r in waiting)
+    for limit in (100, 1000):  # the second read only when a long turn pushed the prompt out of the first
+        log_ = _opencode_log(entry, limit)
+        if log_ is None:
+            return set()
+        prompts = _opencode_prompts(log_)
+        if len(log_) < limit or (prompts and prompts[0]["at"] < oldest):
+            break
+    state, free = {}, list(prompts)
+    for i in range(len(recs) - 1, -1, -1):  # newest first, one prompt per line: a repeated text needs its own prompt
+        rec, at = recs[i], _parse_ts(recs[i].get("at"))
+        if at < oldest and i < cur:
+            break
+        want = "[fleet message from %s] %s" % (rec.get("from"), rec.get("text"))
+        hit = next((q for q in reversed(free) if want in q["texts"] and q["at"] >= at), None)
+        if hit:
+            free.remove(hit)
+        state[i] = hit["state"] if hit else "unseen"
+    by_id = {}
+    for i in range(len(recs)):  # two sends in one second can share an id: all its lines must be proven
+        by_id.setdefault(recs[i].get("id"), []).append(state.get(i, "unseen"))
+    held = set()
+    for i in range(cur, len(recs)):
+        rid = recs[i].get("id")
+        if not rid or _delivered(recs[i], done):
+            continue
+        if all(s == "seen" for s in by_id[rid]):
+            _append_line(_native_path(name), "read:%s" % rid)
+            done.add("read:%s" % rid)
+        elif by_id[rid] == ["queued"]:
+            held.add(i)
+    return held
 
 
 def unread_count(name):
+    opencode_confirm(name)
     done, n = _native_confirmed(name), 0
     for ln in _read_lines(_inbox_path(name))[read_cursor(name):]:
         try:
@@ -296,21 +401,29 @@ def unread_count(name):
 
 
 def read_inbox(name, all_msgs=False):
+    """The unread lines (all_msgs: every line), moving the cursor past them. Issue #476: a line an OpenCode lane already
+    got in full as a prompt is not repeated, and one still queued as a prompt is left unread until it arrives."""
     _check_name(name)
     path = _inbox_path(name)
+    held = set() if all_msgs else opencode_confirm(name)
     lines = _read_lines(path)
     if all_msgs:
         start = 0
     else:
         start = read_cursor(name)
-    msgs = []
-    for ln in lines[start:]:
+    msgs, done, upto = [], _native_confirmed(name), min(held) if held else len(lines)
+    for i, ln in enumerate(lines[start:], start):
         try:
-            msgs.append(json.loads(ln))
+            rec = json.loads(ln)
         except ValueError:
-            msgs.append({"text": ln})
+            rec = {"text": ln}
+        if i in held or (not all_msgs and isinstance(rec, dict) and "read:%s" % rec.get("id") in done):
+            continue
+        msgs.append(rec)
+        if i > upto and isinstance(rec, dict) and rec.get("id"):  # shown now, but the cursor stops at a queued line
+            _append_line(_native_path(name), "read:%s" % rec["id"])
     if not all_msgs:
-        _atomic_write(_cursor_path(name), "%d\n" % len(lines))
+        _atomic_write(_cursor_path(name), "%d\n" % upto)
     return msgs
 
 
@@ -1331,9 +1444,13 @@ def spawn_waker(to):
         return False
 
 
+def _native_path(to):
+    return os.path.join(state_dir(), "inbox", "%s.native" % to)
+
+
 def _native_confirmed(to):
     try:
-        with open(os.path.join(state_dir(), "inbox", "%s.native" % to)) as f:
+        with open(_native_path(to)) as f:
             return set(ln.strip() for ln in f if ln.strip())
     except OSError:
         return set()
@@ -1578,6 +1695,7 @@ def rewake(to):
 
 def unread_asks(to):
     """Unread inbox records of `to` that are asks: not read (cursor), not delivered natively, not self-sent."""
+    opencode_confirm(to)
     done, out = _native_confirmed(to), []
     for ln in _read_lines(_inbox_path(to))[read_cursor(to):]:
         try:
@@ -1631,8 +1749,12 @@ def alert_unread(to, st=None):
         return None
     os.makedirs(os.path.dirname(_alerted_path(to)), exist_ok=True)
     _atomic_write(_alerted_path(to), oid + "\n")
-    text = ("DECIDE-UNREAD %s; it has not run peer_inbox. Tell the human to look at %s, or resume %s so it loads the"
-            " inbox doorbell hook (issue #119)." % (unread_line(to, st)[len("WARN unread: "):], to, to))
+    if (load_roster().get(to) or {}).get("cli") == "opencode":  # issue #476: the doorbell hook is Claude's
+        todo = "its session has not answered the message and it has not run peer_inbox. Tell the human to look at %s." % to
+    else:
+        todo = ("it has not run peer_inbox. Tell the human to look at %s, or resume %s so it loads the"
+                " inbox doorbell hook (issue #119)." % (to, to))
+    text = "DECIDE-UNREAD %s; %s" % (unread_line(to, st)[len("WARN unread: "):], todo)
     log("alert_unread %s -> %s: %s" % (to, route, oid))
     return deliver("fleet", route, text)
 
@@ -2928,6 +3050,8 @@ def t_peer_inbox(args):
     msgs = read_inbox(name, bool(args.get("all")))
     clear_notice(name)
     if not msgs:
+        if (load_roster().get(name) or {}).get("cli") == "opencode" and not args.get("all"):
+            return "no unread messages (one that came as a [fleet message from ...] prompt is not repeated; all=true lists it)"
         return "no unread messages"
     return "\n".join("[%s] from %s%s: %s" % (m.get("at", ""), m.get("from", "?"),
                                           " (native copy)" if m.get("via") == "native" else "", m.get("text", ""))
