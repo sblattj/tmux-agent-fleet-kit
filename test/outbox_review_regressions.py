@@ -406,9 +406,10 @@ class FleetTests(unittest.TestCase):
                 self.config.write_text(json.dumps(config))
                 self.list_rows({"id": draft, "chat": draft, "state": "verified"})
                 self.assertEqual(self.row(draft)["state"], "dropped")
-                self.list_rows({"id": draft, "chat": draft, "state": "sent", "messageId": "sync-123"})
+                message_id = "sync-" + draft
+                self.list_rows({"id": draft, "chat": draft, "state": "sent", "messageId": message_id})
                 self.assertEqual(self.row(draft)["state"], "sent")
-                self.assertTrue(self.log_has("sync-sent", draft, "sync-123"))
+                self.assertTrue(self.log_has("sync-sent", draft, message_id))
                 self.mode()
 
     def whosaid(self, draft, thread="19:fake@thread.v2"):
@@ -619,6 +620,48 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.row(draft)["state"], "sent")
         self.assertEqual([json.loads(line)["decision_id"] for line in self.history.read_text().splitlines()],
                          ["fixture decision", "fixture decision"])
+
+    def test_sync_cannot_confirm_two_unclear_drafts_with_one_message_id(self):
+        first, second = self.whosaid("first-unclear"), self.whosaid("second-unclear")
+        self.list_rows(first, second)
+        (self.root / "receipt-output").write_text('{"result":"unconfirmed"}')
+        for row in (first, second):
+            self.approve(row["id"])
+            self.run_fleet("send", row["id"], desk="outbox", rc=1)
+            self.assertEqual(self.row(row["id"])["state"], "delivery-unclear")
+
+        observed_first = {**first, "state": "sent", "sent_message": {"mid": 1234}}
+        observed_second = {**second, "state": "sent", "sent_message": {"mid": "1234"}}
+        self.list_rows(observed_first, observed_second)
+        self.assertEqual(self.row(first["id"])["state"], "sent")
+        self.assertEqual(self.row(second["id"])["state"], "delivery-unclear")
+        self.assertIsNone(self.row(second["id"]).get("messageId"))
+        self.assertFalse(self.log_has("sync-sent", second["id"], "1234"))
+
+        self.list_rows(observed_first, {**observed_second, "sent_message": {"mid": "distinct-message-1"}})
+        self.assertEqual(self.row(second["id"])["state"], "sent")
+        self.assertTrue(self.log_has("sync-sent", second["id"], "distinct-message-1"))
+        for row in (first, second):
+            self.run_fleet("send", row["id"], desk="outbox", rc=1)
+        self.assertEqual((self.root / "dispatches").read_text().splitlines(), [first["id"], second["id"]])
+
+    def test_whosaid_id_collision_cannot_confirm_unclear_local_draft(self):
+        draft = "shared-unclear"
+        self.draft(draft, "Approved Chat")
+        self.approve(draft)
+        (self.root / "receipt-output").write_text('{"result":"unconfirmed"}')
+        self.run_fleet("send", draft, desk="outbox", rc=1)
+        self.assertEqual(self.row(draft)["state"], "delivery-unclear")
+
+        other = self.whosaid(draft, thread="19:other@thread.v2")
+        self.list_rows({**other, "to": "Other Chat", "state": "sent", "sent_message": {"mid": "other-message-1"}})
+        self.assertTrue(self.row(draft)["whosaidCollision"])
+        self.assertEqual(self.row(draft)["state"], "delivery-unclear")
+        self.assertEqual(self.row(draft)["chat"], "Approved Chat")
+        self.assertIsNone(self.row(draft).get("messageId"))
+        self.assertFalse(self.log_has("sync-sent", draft, "other-message-1"))
+        self.run_fleet("send", draft, desk="outbox", rc=1)
+        self.assertEqual((self.root / "dispatches").read_text().splitlines(), [draft])
 
     def damage(self, raw):
         number = len(self.history.read_bytes().splitlines()) + 1

@@ -829,9 +829,15 @@ def cmd_sync(a):
             m = d.get(r["id"])
             if whosaid and m and m.get("source") != "adapter" and not m.get("whosaidCollision"):
                 m.update(whosaidCollision=True, sendRevision=uuid.uuid4().hex)
-            # whosaid also lists an unconfirmed press as sent, without a message ID.
-            if whosaid and m and r["state"] == "sent" and receipt_message_id(r.get("messageId")) is None:
-                if m["state"] == UNCLEAR or (m["state"] == "dropped" and m.get("approval")):
+            if m and r["state"] == "sent" and (
+                    m["state"] == UNCLEAR or (m["state"] == "dropped" and m.get("approval"))):
+                message_id = receipt_message_id(r.get("messageId"))
+                # whosaid also lists an unconfirmed press as sent, without a message ID.
+                if whosaid and (m.get("whosaidCollision") or message_id is None):
+                    continue
+                if message_id is not None and any(
+                        other_id != r["id"] and receipt_message_id(other.get("messageId")) == message_id
+                        for other_id, other in d.items()):
                     continue
             if m and r["state"] != "sent" and (
                     m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):

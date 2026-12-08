@@ -56,9 +56,11 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    thread, attachment names and bytes, and adapter configuration. The preview can be approved for two hours, and
    the approval can be dispatched for two hours from approval, using the system clock. Invalid adapter timeout settings
    are refused before the approval is spent. A drop voids the approval permanently.
-   A confirmed adapter receipt or a human's `fleet outbox mark-sent ID` records delivery. A whosaid list
-   row can resolve an unclear attempt only when it includes a valid message ID. Whosaid also lists
-   unconfirmed presses as sent without an ID.
+   A confirmed adapter receipt records delivery. After the human confirms delivery, OUTBOX runs
+   `fleet outbox mark-sent ID`. That command currently accepts any caller.
+   A whosaid list row can resolve an unclear attempt only when it includes a valid message ID,
+   no other draft has that ID, and the draft ID has no collision between Fleet and whosaid.
+   Whosaid also lists unconfirmed presses as sent without an ID.
 
 The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_id`, `at`, `approval`,
 `number`, `version`, `app`, `destination`, `threadId`, `body_file`, optional whosaid `adapterHash` and
