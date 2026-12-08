@@ -843,9 +843,10 @@ def cmd_sync(a):
             live.add(oid)
             previous = d.get(oid)
             sha = c.get("sha")
-            changed_or_unknown = previous and previous.get("orphan") and (
-                sha != previous.get("sha") if sha else previous["state"] == "dropped")
-            if not previous or previous.get("composeCleared") or changed_or_unknown:
+            rediscovered = previous and previous.get("orphan") and (
+                previous["state"] == "sent" or
+                (sha != previous.get("sha") if sha else previous["state"] == "dropped"))
+            if not previous or previous.get("composeCleared") or rediscovered:
                 d[oid] = {"id": oid, "chat": c["chat"], "state": "staged", "orphan": True, "sha": c.get("sha"),
                           "line": (c.get("line") or "")[:80], "createdAt": iso(), "updatedAt": iso(),
                           "source": "compose"}
@@ -986,6 +987,8 @@ URL_AUTH = re.compile(r"(?i)\b[a-z][a-z0-9+.-]*://(?P<value>[^\s/@:]+:[^\s/@]+)@
 TERMINAL = ".!?,;:"
 WRAPPERS = "'\x22\x60([{<"
 CODE_NUMBER = re.compile(r"[0-9]{4,8}")
+LINK_EDGES = WRAPPERS + "*_~|])}>"
+LINK_JOIN = re.compile(r"\]\(|->")
 
 
 def printable_ascii(value):
@@ -1007,6 +1010,18 @@ def named_code(text, start, end):
         if match and not ordinary_code(text, match.start("kind"), match.end("kind")):
             return match["kind"].lower()
     return None
+
+
+def looks_like_link(run):
+    # Check only explicit link wrappers and joins. Splitting broadly on
+    # punctuation can turn a fragment of a signed token into a hostname.
+    for part in LINK_JOIN.split(run):
+        part = part.strip(LINK_EDGES)
+        if part[:5].lower() == "link=":
+            part = part[5:].strip(LINK_EDGES)
+        if part.lower().startswith(("www.", "//")) or WEB_HOST.fullmatch(part.rstrip(TERMINAL)):
+            return True
+    return False
 
 
 def credential_spans(text):
@@ -1038,7 +1053,7 @@ def credential_spans(text):
         cue = cues.get(cue_start)
         value = text[cue_start:end] if cue else token
         start = cue_start if cue else start
-        if "@" in token or value.lstrip(WRAPPERS).lower().startswith(("www.", "//")):
+        if "@" in token:
             continue
         trimmed = value.rstrip(TERMINAL)
         quoted = value[0] in "'\x22\x60"
@@ -1048,10 +1063,13 @@ def credential_spans(text):
             start += 1
             value = trimmed[1:-1]
         core = value.strip(WRAPPERS + "])}>" + TERMINAL)
-        if (not core or WEB_HOST.fullmatch(core) or ORDINARY_WORD.fullmatch(value.rstrip(TERMINAL))
-                or (ORDINARY_NUMBER.fullmatch(core) and not CODE_NUMBER.fullmatch(core))):
+        if not core:
             continue
         known = TOKENS.fullmatch(core)
+        if not known and (looks_like_link(token) or looks_like_link(value)):
+            continue
+        if ORDINARY_NUMBER.fullmatch(core) and not CODE_NUMBER.fullmatch(core):
+            continue
         if len(value) > 64 and not known:
             continue
         if core.isdecimal() and (AMOUNT_UNIT.match(text, end) or re.match(r"[ \t]+[0-9]", text[end:])):
@@ -1440,11 +1458,26 @@ def prepare_snapshot(stack, ap, text, files):
 ERROR_PREFIX = re.compile(r"(?i)^(?:err(?:or)?|timeout|timed[-_ ]*out|fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
 ERROR_WORD = re.compile(
     r"(?i)(?<![a-z])(?:err(?:or)?|http|status|denied|unauthori[sz]ed|not[-_. ]*sent|"
-    r"cancel(?:l?ed)?|exit|timeout|timed[-_. ]*out|fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
+    r"refused|rejected|forbidden|abort(?:ed)?|cancel(?:l?ed)?|exit|timeout|timed[-_. ]*out|"
+    r"fail(?:ed|ure)?|warn(?:ing)?)(?![a-z])")
 
 
 def error_id(value):
     return ERROR_PREFIX.match(value.lstrip()) or (any(c.isdigit() for c in value) and ERROR_WORD.search(value))
+
+
+def reports_error(response):
+    pending = [response]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if any(key.lower().replace("_", "").replace("-", "") in ("error", "errors", "errorcode")
+                   for key in item):
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
 
 
 def confirmed_message(out):
@@ -1459,7 +1492,7 @@ def confirmed_message(out):
         if type(result) is int and result >= 0:
             return last
         if isinstance(result, dict) and result.get("ok") is not False and result.get("sent") is not False:
-            if any(key.lower() in ("error", "errors") for key in result):
+            if reports_error(result):
                 raise Fail("send adapter did not confirm delivery")
             ids = [result.get(key) for key in ("messageId", "message_id", "mid")]
             if any(isinstance(mid, str) and error_id(mid) for mid in ids):

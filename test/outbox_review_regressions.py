@@ -37,6 +37,7 @@ if mode == "send":
         while not (root / "send-release").exists() and time.monotonic() < deadline:
             time.sleep(.01)
         assert (root / "send-release").exists()
+    (root / "last-body").write_bytes(Path(receipt["body_file"]).read_bytes())
     print((root / "receipt-output").read_text(), end="")
 elif mode == "show":
     if (root / "slow-show").exists():
@@ -106,6 +107,9 @@ MASK_CASES = [
     ('Password is "bob@example.invalid".', None, None),
     ("Password: name@handle9", None, None),
     ("password: www.", None, None),
+    ("password: www./reset2", None, None),
+    ("password: don't", None, None),
+    ("password: ([keep-this])!", None, None),
     ("Good news, the password isn't compromised", None, None),
     ("We will pay 50000 for the code", None, None),
     ("$50000 for the code review", None, None),
@@ -147,6 +151,24 @@ MASK_CASES = [
 ]
 
 
+LINK_CASES = [
+    "See www.good.example/?token=1&next=evil.example/pay2 today",
+    "See www.evil.example/reset?token=abc123 today",
+    "Reset your password: [click](www.evil.example/login)",
+    "Reset your password: **www.evil.example/login**",
+    "See www.good.example/?code=1&next=evil.example/pay2 today",
+    "See example.invalid/reset?code=abc123 today",
+    "See //example.invalid/reset?link=abc123 today",
+    "Reset your password: [click](example.invalid/reset?code=abc123)",
+    "Reset your password: _www.evil.example/login_",
+    "Reset your password: ~example.invalid/login2~",
+    "Reset your password: |www.evil.example/login|",
+    "Reset your password: link=www.evil.example/login",
+    "Reset your password: link=www.evil.example/login?link=value2",
+    "Reset your password: reset->www.evil.example/login",
+]
+
+
 def expected_mask(value, kind):
     return "[masked %s, %d characters]" % (kind, len(value))
 
@@ -157,6 +179,19 @@ class MaskTests(unittest.TestCase):
             with self.subTest(body=body):
                 wanted = (body.replace(secret, expected_mask(secret, kind), 1), 1) if secret else (body, 0)
                 self.assertEqual(OUTBOX.mask_preview(body), wanted)
+
+    def test_signed_tokens_stay_masked(self):
+        rng = random.Random(463)
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+        for index in range(20000):
+            # Use a URL-safe signature, including a letters-only signature
+            # short enough to resemble a DNS label.
+            chars = alphabet if index % 5 else alphabet[:52]
+            signature = "".join(rng.choices(chars, k=rng.randint(18, 48)))
+            token = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmaXh0dXJlIn0." + signature
+            prefix = "token=" if index % 2 else "token: "
+            self.assertEqual(OUTBOX.mask_preview(prefix + token),
+                             (prefix + expected_mask(token, "token"), 1))
 
     def test_random_visible_and_secret_runs(self):
         rng = random.Random(670)
@@ -235,9 +270,9 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(result.returncode, rc, result.stdout)
         return result.stdout
 
-    def draft(self, draft, chat=None, *args):
+    def draft(self, draft, chat=None, *args, text="Preview a fixture.\n"):
         body = self.root / "body"
-        body.write_text("Preview a fixture.\n")
+        body.write_text(text)
         self.run_fleet("add", draft, "--chat", chat or draft, "--app", "teams", "--text-file", str(body), *args)
         self.run_fleet("verify", draft)
 
@@ -503,6 +538,37 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(json.loads(self.run_fleet("sync", "--json"))["changes"], [])
         self.assertEqual(self.row("compose:inbox")["state"], "staged")
 
+    def test_stray_compose_is_flagged_again_after_mark_sent(self):
+        for sha in (None, "one"):
+            with self.subTest(sha=sha):
+                chat = "compose" if sha else "no-hash"
+                row_id = "compose:" + chat
+                compose = {"chat": chat, "line": "Stray compose text"}
+                if sha:
+                    compose["sha"] = sha
+                (self.root / "list.json").write_text(json.dumps({"compose": [compose]}))
+                self.run_fleet("sync")
+                self.run_fleet("mark-sent", row_id, "--message", "confirmed-1")
+                self.assertEqual(self.row(row_id)["state"], "sent")
+                changes = json.loads(self.run_fleet("sync", "--json"))["changes"]
+                self.assertEqual(changes, [{"kind": "orphan", "id": row_id, "what": chat}])
+                self.assertEqual(self.row(row_id)["state"], "staged")
+                self.assertIsNone(self.row(row_id).get("messageId"))
+                self.assertEqual(json.loads(self.run_fleet("sync", "--json"))["changes"], [])
+
+    def test_links_on_card_match_the_fake_send(self):
+        for index, text in enumerate(LINK_CASES):
+            with self.subTest(text=text):
+                body = text + "\n"
+                draft = "link-%d" % index
+                self.draft(draft, text=body)
+                card = self.approve(draft)
+                self.run_fleet("send", draft, desk="outbox")
+                self.assertEqual(card["maskedCount"], 0, card["text"])
+                self.assertEqual(card["text"], body)
+                self.assertEqual((self.root / "last-body").read_bytes(), body.encode("utf-8"))
+                self.assertEqual(self.row(draft)["state"], "sent")
+
     def test_whosaid_can_reopen_its_own_dropped_draft(self):
         row = self.whosaid("reopened")
         config = json.loads(self.config.read_text())
@@ -585,6 +651,9 @@ class FleetTests(unittest.TestCase):
             "timedout-5", "adapter-status-500", '{"error":"refused","mid":"m2"}',
             '{"ok":true,"sent":true,"error":null}', '{"message_id":"HTTP-500"}',
             '{"messageId":"message-1","mid":"denied-403"}',
+            "refused-1", "rejected_403", "forbidden-403", "abort-9",
+            '{"errorCode":5,"mid":"m1"}', '{"result":{"error":"failed"},"mid":"m1"}',
+            '{"details":[{"error_code":5}],"mid":"m1"}',
         )
         for index, output in enumerate(outputs):
             with self.subTest(output=output):
