@@ -22,7 +22,7 @@ import fleet_seal
 from bounded_case import BoundedCase
 
 
-# Reserved domain, synthetic local parts. No addresses appear on argv.
+# Reserved domain and synthetic local parts.
 LOCAL = "sample-local@example.invalid"
 OTHER = "sample-other@example.invalid"
 SHARED = "sample-shared@example.invalid"
@@ -97,7 +97,11 @@ class AccountClaims(BoundedCase):
         self.expect(self.a, SHARED, "unknown")
         self.expect(self.a, "", "unreadable")
         self.expect(self.a, "unreadable input", "unreadable")
-        print("PASS local multiple accounts, normalized lookup, unknown and unreadable controls", flush=True)
+        invalid = self.a.fleet("relay", "account-owner", SHARED, check=False)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn("usage:", invalid.stderr)
+        self.assertNotIn(SHARED, invalid.stdout + invalid.stderr)
+        print("PASS local multiple accounts, normalized lookup, non-echoing argument rejection, unknown and unreadable controls", flush=True)
 
         self.start(self.b)
         self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 1, 10))

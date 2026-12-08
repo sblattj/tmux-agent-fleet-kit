@@ -219,7 +219,13 @@ def lookup(account):
 
 def cli(argv):
     parser = argparse.ArgumentParser(prog="fleet relay account-owner", description="Look up an account read from stdin.")
-    parser.parse_args(argv)
+    if argv == ["-h"] or argv == ["--help"]:
+        parser.print_help()
+        return 0
+    if argv:
+        # The standard parser echoes unrecognized arguments, which can include an account.
+        parser.print_usage(sys.stderr)
+        return 2
     try:
         # Read one bounded input. Keep its value out of error output, including decoding errors.
         supplied = sys.stdin.buffer.read(1025)
