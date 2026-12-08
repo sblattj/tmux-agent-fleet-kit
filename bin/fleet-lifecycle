@@ -58,7 +58,7 @@
 # type page; agent = a cdp-toolkit origin record exists; just N when CDP_ARTIFACT_DIR is absent), then on the same line
 # `; leases: LANE N, ..., unlabelled M` (fleet browse records plus cdp-toolkit leases labelled with a lane name, issue
 # #84); just before it, `browse: LANE (why) lost N lease(s): ...` for each parked, stopped or forgotten lane that still
-# held one (fleet browse sweep: records move to BROWSE's reap list; never closes a tab), a WARN line when
+# held one (fleet browse sweep: records move to BROWSE's reap list; unreserved lease release may close a tab), a WARN line when
 # N > FLEET_TAB_WARN, and `chrome tabs: unavailable` when Chrome can't be read. Before it, `WARN desks down: deskA (ROUTE
 # dead, DECIDE missing); run fleet desks up` when a desk of deskA, deskB or deskC has a dead or missing pane. --json output is unchanged.
 # With a roles.toml (issue #143) a desk its desks list leaves out, and an idle-parked desk, are down on purpose and not
@@ -2048,6 +2048,8 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
   # launched`), falls back with a WARN.
   local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0 was=0
+  shift 8  # remaining arguments optionally wrap the fresh launch's reservation handoff
+  local continuation=("$@")
   case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox) ;; *) return 1 ;; esac
   old=$(roster_get "$name" pane)
   ! lane_alive "$name" "$old" || was=1  # issue #388: a gone pane's id can come back as the new pane's
@@ -2062,7 +2064,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
     set -- "$@" --resume
   fi
   [ -z "$np" ] || set -- "$@" "$np"
-  FLEET_ROLE= "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
+  FLEET_ROLE= ${continuation[@]+"${continuation[@]}"} "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
   new=$(roster_get "$name" pane)
   if [ -n "$new" ] && { [ "$new" != "$old" ] || [ "$was" = 0 ]; } && lane_alive "$name" "$new"; then
     # it launched: a failure after that (the launch proof) fails the reopen as a failed plain launch would
@@ -2225,7 +2227,11 @@ cmd_reopen() {
   fi
   local live='{"status":"live","parkedAt":null,"nightParked":false}'  # issue #269: a reopen ends a night park
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
-  if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
+  local continuation=()
+  if [ "$fresh" = 1 ] && [ -e "$STATE/browse/tab-reservations.json" ]; then
+    continuation=(python3 "$HERE/../lib/fleet_browse.py" _continue-lane "$name" "$sid")
+  fi
+  if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb" ${continuation[@]+"${continuation[@]}"}; then
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
     return 0
@@ -2234,8 +2240,8 @@ cmd_reopen() {
     file=$STATE/handoff/$name.md
     [ -s "$file" ] || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
-    if [ "$withgoal" = 1 ]; then FLEET_ROLE= "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
-    else FLEET_ROLE= "$fb" launch "$@" "$name" prompt "$file"; fi  # the reopen guard above already passed
+    if [ "$withgoal" = 1 ]; then FLEET_ROLE= ${continuation[@]+"${continuation[@]}"} "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
+    else FLEET_ROLE= ${continuation[@]+"${continuation[@]}"} "$fb" launch "$@" "$name" prompt "$file"; fi  # the reopen guard above already passed
   else
     [ -n "$sid" ] || die "lane $name has no session id; use: fleet reopen $name --fresh"
     FLEET_ROLE= "$fb" launch "$@" "$name" resume "$sid"

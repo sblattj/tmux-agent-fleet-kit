@@ -21,6 +21,8 @@
   fleet browse tabs list [--json]    list reservations for $FLEET_NAME
   fleet browse tabs reopen ID        reopen an owned parked tab in the background, or return its existing target
   fleet browse tabs release ID       release an owned reservation
+  fleet browse tabs reset ID --confirmed-absent
+        clear an unconfirmed creation after verifying the tab is absent; retain the saved address
   fleet browse tabs sweep            reconcile idle reservations (also runs on the human-readable fleet tick)
   fleet browse relaunch [--ttl S] [--wait S]
         the debug port is down: one lane relaunches (FLEET_BROWSER_RELAUNCH, a shell command), every other lane
@@ -305,7 +307,10 @@ def release_token(token):
         try:
             with tab_lock("operations"):
                 protect = protected_target(t[1])
+                origin = tab_origin(t[1]) if protect else None
                 rc, out = run_cdp(*args, *(("--close", "false") if protect else ()))
+                if rc == 0 and origin:
+                    record_kept_release(t[1], origin)
         except BlockingIOError:
             rc, out = run_cdp(*args, "--close", "false")
     if rc != 0:
@@ -469,7 +474,7 @@ def cmd_claim(a):
     backend, target, token = (t[0], t[1], arg) if t else ("chrome", arg, None)
     try:
         with tab_lock():
-            if backend.split("@", 1)[0] == "chrome" and any(row["target"] == target and row["endpoint"] == cdp_url()
+            if backend.split("@", 1)[0] == "chrome" and any(row["target"] == target
                                            and (row["lane"] != lane or not owns_lane(row, roster().get(lane)))
                                            for row in advisory_tab_records().values()):
                 die("target is reserved by another lane")
@@ -605,7 +610,7 @@ def load_reap():
 
 def protected_target(target):
     try:
-        return (any(reservation_target(row) == target for row in tab_records().values() if row["endpoint"] == cdp_url())
+        return (any(reservation_target(row) == target for row in tab_records().values())
                 or any(row["target"] == target and row.get("releasedReservation") for row in load_reap()))
     except (OSError, RuntimeError, ValueError):
         return True
@@ -618,7 +623,7 @@ def sweep_leases(only=None, quiet=False):
     `only`: sweep just this lane (fleet park NAME). Returns the lines it printed."""
     led = load_json(LEDGER, {})
     recs = cdp_leases()
-    reserved = {row["target"] for row in advisory_tab_records().values() if row["endpoint"] == cdp_url()}
+    reserved = {row["target"] for row in advisory_tab_records().values()}
     names = set(led) | set(rec.get("label") or "" for rec in recs)
     names.discard("")
     r = roster()
@@ -766,7 +771,7 @@ def reap_tabs(dry):
         if (lab in r or (o["backend"] == "chrome" and o["targetId"] in live)) and opener_gone(o, r):
             queued.append({"lane": lab, "target": o["targetId"], "why": "opener gone"})
     try:
-        reserved = {reservation_target(row, live) for row in tab_records().values() if row["endpoint"] == cdp_url()}
+        reserved = {reservation_target(row, live) for row in tab_records().values()}
     except (OSError, ValueError, KeyError, RuntimeError) as e:
         die("could not verify tab reservations: %s" % e)
     protected = {q["target"] for q in queued if q.get("target") and q.get("releasedReservation")}
@@ -783,14 +788,14 @@ def reap_tabs(dry):
             keep.append(q)
             kept += 1
             continue
-        if t not in live:
-            say("gone %s (%s): the tab is already closed" % (t, q.get("lane")))
-            continue
         if t in protected:
             # A retired reservation lacks the live safety proof required for a destructive reap.
             say("kept %s (%s): released reservation has no safe close proof" % (t, q.get("lane")))
             keep.append(q)
             kept += 1
+            continue
+        if t not in live:
+            say("gone %s (%s): the tab is already closed" % (t, q.get("lane")))
             continue
         org = read_record("origin", "chrome", t)
         if not org:
@@ -915,6 +920,15 @@ class ToolkitRefused(RuntimeError):
     """An authoritative pre-creation rejection."""
 
 
+def creation_refused(message):
+    """Recognize failures on the pin's cap and pre-command WebSocket handshake paths."""
+    if not isinstance(message, str):
+        return False
+    return (message.startswith(("Error: agent-tab cap reached", "Error: hidden-tab cap reached"))
+            or bool(re.fullmatch(r"Error: WebSocket connection to 'wss?://[^'\n]+/devtools/browser/[^'\n]+'"
+                                 r" failed: Expected 101 status code", message)))
+
+
 def private_cdp_json(env, tool, *, timeout, before_send=None, **args):
     """Keep tab addresses and page expressions in stdio, including on errors."""
     override = os.environ.get("FLEET_CDP_CLI")
@@ -977,9 +991,7 @@ def private_cdp_json(env, tool, *, timeout, before_send=None, **args):
                 result = receive(3)
                 if result.get("isError"):
                     message = result["content"][0]["text"]
-                    if tool == "new_page" and isinstance(message, str) and (
-                        message.startswith(("agent-tab cap reached", "hidden-tab cap reached"))
-                    ):
+                    if tool == "new_page" and creation_refused(message):
                         raise ToolkitRefused("toolkit refused to create a tab")
                     raise ValueError
                 return json.loads(result["content"][0]["text"])
@@ -1159,13 +1171,44 @@ def restorable_url(url):
     return url == "about:blank" or (parsed.scheme in ("https", "http") and bool(parsed.netloc))
 
 
-def tab_origin(target):
+def tab_origin(target, *, allow_released=False):
     org = read_record("origin", "chrome", target)
-    if (org and org.get("backend") == "chrome" and org.get("targetId") == target
-            and org.get("openedBy") in ("cli", "server") and org.get("kept") is False
+    if (isinstance(org, dict) and org.get("backend") == "chrome" and org.get("targetId") == target
+            and org.get("openedBy") in ("cli", "server")
+            and (org.get("kept") is False or (allow_released and org.get("kept") is True
+                                             and org.get("keptWhy") == "released"))
             and isinstance(org.get("label"), str) and isinstance(org.get("createdAt"), (int, float))):
         return org
     return None
+
+
+def reservation_origin(row, *, allow_released=False):
+    org = tab_origin(row["target"], allow_released=allow_released and row.get("releasedByFleet") is True)
+    if org and org["createdAt"] == row["createdAt"] and org["label"] == row["label"]:
+        return org
+    return None
+
+
+def record_kept_release(target, previous_origin):
+    """Remember Fleet's own no-close release while an existing reservation still proves ownership."""
+    try:
+        current_origin = tab_origin(target, allow_released=True)
+        if not current_origin or current_origin["kept"] is not True:
+            return
+        rows = tab_records(strict=False)
+        instance = browser_instance()
+        changed = False
+        for row in rows.values():
+            if (valid_tab_record(row) and row["target"] == target and row["instance"] == instance
+                    and row["label"] == previous_origin["label"] == current_origin["label"]
+                    and row["createdAt"] == previous_origin["createdAt"] == current_origin["createdAt"]):
+                row["releasedByFleet"] = True
+                changed = True
+        if changed:
+            save_tabs(rows)
+    except (OSError, ValueError, RuntimeError):
+        # The release is already done. With no matching proof a kept tab remains off limits.
+        pass
 
 
 def tab_lease(target):
@@ -1207,6 +1250,51 @@ def released_target(row):
 def owns_lane(row, entry):
     session = row.get("session")
     return bool(session and entry and entry.get("session_id") == session)
+
+
+@contextlib.contextmanager
+def continue_reservations(lane, previous_session):
+    """Transfer only the explicitly continued session. Handoff failure must leave launch available."""
+    if not previous_session or not os.path.exists(RESERVATIONS):
+        yield
+        return
+    with contextlib.ExitStack() as lock:
+        try:
+            lock.enter_context(tab_lock("operations"))
+            rows = tab_records()
+        except (OSError, ValueError):
+            lock.close()
+            print("WARN browser tab reservations could not be read or are busy; continuing lane", file=sys.stderr)
+            yield
+            return
+        selected = [row for row in rows.values()
+                    if row["lane"] == lane and row["session"] == previous_session]
+        if not selected:
+            lock.close()
+        yield
+        if not selected:
+            return
+        entry = roster().get(lane)
+        session = entry.get("session_id") if isinstance(entry, dict) and entry.get("status") == "live" else None
+        if not isinstance(session, str) or not session:
+            print("WARN browser tab reservations need a verified destination session", file=sys.stderr)
+            return
+        if session != previous_session:
+            for row in selected:
+                row["session"] = session
+            try:
+                save_tabs(rows)
+            except OSError:
+                print("WARN browser tab reservations could not be saved for the destination session", file=sys.stderr)
+
+
+def continue_lane(a):
+    lane, session, *command = a
+    with continue_reservations(lane, session):
+        # The launcher inherits the lifecycle lock descriptor from the shell.
+        result = subprocess.run(command, close_fds=False)
+        if result.returncode:
+            raise SystemExit(result.returncode)
 
 
 def prune_tabs(rows, only):
@@ -1389,7 +1477,7 @@ def sweep_tabs(only=None, quiet=False):
             if not rows:
                 return []
             lines = prune_tabs(rows, only)
-            active = [(key, row) for key, row in rows.items() if valid_tab_record(row) and row["state"] == "open"
+            active = [(key, row) for key, row in rows.items() if valid_tab_record(row) and row["state"] in ("open", "loading")
                       and row["endpoint"] == cdp_url()]
             if active and only is None:
                 # An unavailable browser leaves its reservations intact.
@@ -1407,15 +1495,35 @@ def sweep_tabs(only=None, quiet=False):
     return lines
 
 
+def targets_on_instance(instance):
+    live = targets()
+    if live is None or browser_instance() != instance:
+        raise RuntimeError("browser targets are unavailable")
+    return live
+
+
+def target_disappeared(row, instance, live):
+    if row["instance"] != instance:
+        row.pop("missingSince", None)
+        return True
+    if row["target"] in live:
+        row.pop("missingSince", None)
+        return False
+    now = tab_clock()
+    missing = row.get("missingSince")
+    if isinstance(missing, (int, float)) and missing + 1 <= now:
+        return True
+    row["missingSince"] = now
+    return False
+
+
 def park_idle_tabs(rows, active):
     idle = env_secs("FLEET_BROWSE_IDLE_SECS", 1800)
     if not math.isfinite(idle) or idle < 0:
         raise ValueError("FLEET_BROWSE_IDLE_SECS must be a nonnegative number")
     env = close_env()
     instance = browser_instance()
-    live = targets()
-    if live is None:
-        return ["WARN browse tabs: browser targets are unavailable"]
+    live = targets_on_instance(instance)
     lines, deadline = [], time.monotonic() + 5
     for key, row in sorted(active, key=lambda pair: pair[1].get("checkedAt", 0)):
         if time.monotonic() >= deadline:
@@ -1423,17 +1531,26 @@ def park_idle_tabs(rows, active):
         row["checkedAt"] = time.time()
         target = row["target"]
         reason = None
-        if row["instance"] == instance and target in live:
-            try:
-                reason = park_tab(row, live[target], idle, env)
-            except (OSError, TypeError, ValueError, RuntimeError):
-                # The close result can be lost as the renderer exits. A later scan reconciles it.
-                reason = "browser or lease state could not be verified"
+        disappeared = target_disappeared(row, instance, live)
+        if not disappeared:
+            if target not in live:
+                reason = "waiting for a second browser listing"
+            elif row["state"] == "loading":
+                continue  # Only reopen can reconcile a pending navigation.
+            else:
+                try:
+                    reason = park_tab(row, live[target], idle, env)
+                except (OSError, TypeError, ValueError, RuntimeError):
+                    # The close result can be lost as the renderer exits. A later scan reconciles it.
+                    reason = "browser or lease state could not be verified"
         if reason:
             row["reason"] = reason
         else:
+            if disappeared and (row["instance"] == instance or target in live):
+                append_reap([released_target(row)])
             row.update(state="parked", target=None)
-            row.pop("reason", None)
+            for field in ("reason", "missingSince", "releasedByFleet", "navigateSent", "createSent", "marker"):
+                row.pop(field, None)
             save_tabs(rows)
             lines.append("browse: parked tab reservation %s for %s" % (key, row["lane"]))
     save_tabs(rows)
@@ -1448,7 +1565,7 @@ def reserve_tab(rows, lane, entry, target):
     tab = (targets() or {}).get(target)
     org = tab_origin(target)
     lease = tab_lease(target)
-    if not tab or not org or not restorable_url(tab.get("url")):
+    if not tab or not restorable_url(tab.get("url")):
         raise ValueError("target is not a restorable, agent-created tab")
     if lease and lease.get("label") != lane and not lease_stale(lease):
         raise ValueError("target is leased by another lane")
@@ -1457,14 +1574,16 @@ def reserve_tab(rows, lane, entry, target):
             if isinstance(row, dict) and row.get("target") == target:
                 raise ValueError("target has an incomplete reservation")
             continue
-        if row["endpoint"] == cdp_url() and row["instance"] == instance and row["target"] == target:
+        if row["target"] == target:
             if row["lane"] != lane or not owns_lane(row, entry):
                 raise ValueError("target is reserved by another lane")
-            if org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
+            if row["instance"] != instance or not reservation_origin(row, allow_released=True):
                 raise ValueError("the reserved target's origin could not be verified")
             row.update(lastUsed=tab_clock(), reason=row.get("used") or "within idle timeout")
             save_tabs(rows)
             return key
+    if not org:
+        raise ValueError("target is not a restorable, agent-created tab")
     if org["label"] != lane and (not lease or lease_stale(lease)):
         raise ValueError("target does not belong to this lane")
     key = uuid.uuid4().hex
@@ -1491,22 +1610,27 @@ def reopen_tab(rows, row):
         raise ValueError("reservation is for a different browser endpoint")
     env = close_env()
     instance = browser_instance()
-    live = targets()
-    if live is None:
-        raise RuntimeError("browser targets are unavailable")
-    if row["state"] == "open" and row["instance"] == instance and row["target"] in live:
-        org = tab_origin(row["target"])
-        if not org or org["createdAt"] != row["createdAt"] or org["label"] != row["label"]:
-            raise RuntimeError("the open reservation's origin could not be verified")
-        row.update(lastUsed=tab_clock(), reason=row.get("used") or "within idle timeout")
-        save_tabs(rows)
-        return row["target"]
+    live = targets_on_instance(instance)
+    if row["target"] and not target_disappeared(row, instance, live):
+        if row["target"] not in live:
+            row["reason"] = "waiting for a second browser listing"
+            save_tabs(rows)
+            raise RuntimeError(row["reason"])
+        if row["state"] == "open":
+            if not reservation_origin(row, allow_released=True):
+                raise RuntimeError("the open reservation's origin could not be verified")
+            row.update(lastUsed=tab_clock(), reason=row.get("used") or "within idle timeout")
+            save_tabs(rows)
+            return row["target"]
 
-    missing_known_target = row["state"] == "loading" and row["target"] not in live
-    if row["state"] not in ("opening", "loading") or row["instance"] != instance or missing_known_target:
+    if (row["state"] not in ("opening", "loading") or row["instance"] != instance
+            or (row["state"] == "loading" and row["target"] not in live)):
+        if row["target"] and (row["instance"] == instance or row["target"] in live):
+            append_reap([released_target(row)])
         row.update(state="opening", instance=instance, target=None,
                    marker="about:blank#fleet-" + uuid.uuid4().hex, createSent=False)
-        row.pop("used", None)
+        for field in ("used", "missingSince", "releasedByFleet", "navigateSent"):
+            row.pop(field, None)
         save_tabs(rows)
     if row["state"] == "opening":
         marker = row["marker"]
@@ -1516,7 +1640,7 @@ def reopen_tab(rows, row):
         if not candidates:
             if row.get("createSent", True):
                 raise RuntimeError("previous reopen is unconfirmed; retry checks for its tab. "
-                                   "Use fleet browse tabs release ID to discard this reservation")
+                                   "Once absence is confirmed, run fleet browse tabs reset ID --confirmed-absent")
             def record_dispatch():
                 row["createSent"] = True
                 save_tabs(rows)
@@ -1538,31 +1662,41 @@ def reopen_tab(rows, row):
         save_tabs(rows)
 
     target = row["target"]
-    org = tab_origin(target)
-    if not org or org["label"] != row["label"] or org["createdAt"] != row["createdAt"]:
+    if not reservation_origin(row):
         raise RuntimeError("reopened tab provenance could not be confirmed")
-    live = targets()
-    if live is None or target not in live:
+    live = targets_on_instance(instance)
+    if target not in live:
         raise RuntimeError("reopened tab is unavailable")
     if row.get("used"):
         raise RuntimeError(row["used"])
-    if live[target]["url"] != row["marker"]:
+    recovered = row.get("navigateSent") is True and live[target]["url"] == row["url"]
+    if not recovered and live[target]["url"] != row["marker"]:
         row.update(used="reopen navigation could not be verified; tab left open",
                    reason="reopen navigation could not be verified; tab left open")
         save_tabs(rows)
         raise RuntimeError(row["reason"])
-    reply = private_cdp_json(env, "navigate_page", timeout=9, target=target, url=row["url"],
-                             waitUntil="load", timeoutMs=6000)
-    live = targets()
-    current = (live or {}).get(target, {}).get("url")
-    # The pin reports the requested address even when Chromium followed a redirect.
-    # Keep the original address and make a differing destination permanently ineligible for parking.
-    if (not isinstance(reply, dict) or reply.get("url") not in (row["url"], current)
-            or not restorable_url(current) or current == row["marker"]):
-        raise RuntimeError("reopen navigation could not be verified; tab left open")
+    current = live[target]["url"]
+    if not recovered:
+        def record_navigation():
+            row["navigateSent"] = True
+            save_tabs(rows)
+
+        reply = private_cdp_json(env, "navigate_page", timeout=9, before_send=record_navigation,
+                                 target=target, url=row["url"], waitUntil="load", timeoutMs=6000)
+        live = targets_on_instance(instance)
+        current = live.get(target, {}).get("url")
+        # The pin reports the requested address even when Chromium followed a redirect.
+        if (not isinstance(reply, dict) or reply.get("url") not in (row["url"], current)
+                or not restorable_url(current) or current == row["marker"]):
+            raise RuntimeError("reopen navigation could not be verified; tab left open")
     row.update(state="open", lastUsed=tab_clock(), reason="within idle timeout")
-    for key in ("marker", "createSent", "used", "documentAddress", "observer"):
+    for key in ("marker", "createSent", "navigateSent", "used", "documentAddress", "observer"):
         row.pop(key, None)
+    if recovered:
+        row.update(used="recovered navigation; use could not be verified",
+                   reason="recovered navigation; use could not be verified")
+        save_tabs(rows)
+        return target
     if current != row["url"]:
         row.update(used="reopen landed at a different address; tab left open",
                    reason="reopen landed at a different address; tab left open")
@@ -1577,15 +1711,28 @@ def reopen_tab(rows, row):
     return target
 
 
+def reset_reopen(rows, row):
+    if row["state"] != "opening" or not row.get("createSent", True):
+        raise ValueError("reservation has no unconfirmed creation to reset")
+    instance = browser_instance()
+    live = targets_on_instance(instance)
+    if row["instance"] == instance and reservation_target(row, live):
+        raise ValueError("the previous reopen's tab exists; use fleet browse tabs reopen ID")
+    # Keep the marker so the next reopen checks for a late arrival before retrying.
+    row.update(createSent=False, reason="previous creation cleared after confirming absence")
+    save_tabs(rows)
+
+
 def cmd_tabs(a):
-    usage = "usage: fleet browse tabs reserve TARGET | list [--json] | reopen ID | release ID | sweep"
+    usage = "usage: fleet browse tabs reserve TARGET | list [--json] | reopen ID | release ID | reset ID --confirmed-absent | sweep"
     if a in ([], ["--help"], ["-h"]):
         say(usage)
         return
     if a == ["sweep"]:
         sweep_tabs()
         return
-    if a not in (["list"], ["list", "--json"]) and (len(a) != 2 or a[0] not in ("reserve", "reopen", "release")):
+    reset = len(a) == 3 and a[0] == "reset" and a[2] == "--confirmed-absent"
+    if not reset and a not in (["list"], ["list", "--json"]) and (len(a) != 2 or a[0] not in ("reserve", "reopen", "release")):
         die(usage, 2)
     lane = os.environ.get("FLEET_NAME")
     entry = roster().get(lane)
@@ -1614,6 +1761,9 @@ def cmd_tabs(a):
                 die("no tab reservation owned by this lane with that id")
             if a[0] == "reopen":
                 say(reopen_tab(rows, owned[a[1]]))
+            elif reset:
+                reset_reopen(rows, owned[a[1]])
+                say("OK cleared unconfirmed tab creation; saved address retained")
             else:
                 row = owned[a[1]]
                 target = reservation_target(row)
@@ -1819,4 +1969,6 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["_continue-lane"]:
+        sys.exit(continue_lane(sys.argv[2:]))
     sys.exit(main(sys.argv[1:]))

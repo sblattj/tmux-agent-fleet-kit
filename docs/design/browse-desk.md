@@ -96,17 +96,21 @@ against a stub that lists a new background tab first.
 
 Reserve a background, agent-created Chromium tab with `fleet browse tabs reserve TARGET`. Use the printed
 ID with `fleet browse tabs reopen ID`. Reopen returns the existing target or creates a background tab at the
-saved address with the same toolkit label. If a response is lost after opening a tab, Fleet looks for that
-specific target before continuing. If Fleet reports that an earlier reopen is unconfirmed, retrying looks
-for that target again. `fleet browse tabs release ID` discards the reservation and saved address and leaves
-the tab open. A successful reopen that lands at a different address keeps its target open and does not
-replace the saved address. `fleet browse tabs list` shows the lane's reservations and the last reason each open
-tab was kept.
+saved address with the same toolkit label. If a response is lost, reopening looks for the specific tab it
+created. It can recover a lost navigation reply when that tab is already at the exact saved address.
+A successful reopen that follows a redirect keeps the original saved address and leaves the tab open.
+After independently confirming an unconfirmed creation left no tab, run
+`fleet browse tabs reset ID --confirmed-absent` to retry with the saved address.
+`fleet browse tabs release ID` discards the reservation and saved address and leaves the tab open.
+`fleet browse tabs list` shows the lane's reservations and the last reason each open tab was kept.
 
 A reservation outlasts a cdp-toolkit lease and prevents another lane from claiming the target through Fleet.
+Claim, lease release and reap protect the target ID across browser endpoint spellings.
 Use a background toolkit tab labelled with the lane name, or one for which the lane can prove a current lease.
-Human-opened or explicitly kept tabs cannot be reserved. Direct cdp-toolkit calls enforce their own leases.
-Reserve, reopen and release use the caller's `FLEET_NAME` and the fleet roster.
+Human-opened or explicitly kept tabs cannot be reserved. An existing reservation stays reusable after Fleet
+releases its lease with the tab left open and records the toolkit's kept stamp.
+Direct cdp-toolkit calls enforce their own leases. Reserve, reopen and release use the caller's `FLEET_NAME`
+and the fleet roster.
 
 `fleet tick` and `fleet browse tabs sweep` reconcile reservations. The idle timeout is
 `FLEET_BROWSE_IDLE_SECS` (1800 seconds by default). Toolkit lease activity and an owner's repeated reserve or
@@ -121,12 +125,14 @@ The browser can still change documents or receive input between that check and t
 to validate the inspected document and its safety conditions in the toolkit before automatic parking can be
 enabled.
 
-A parked lane keeps its reservations. A confirmed stop releases the live target and keeps the saved address
-for reopen. A confirmed lane exit retires the reservation. The released targets stay open and reap preserves
-their queue entries while those targets exist. Losing an open target still leaves its saved address available
-to its owner.
+A parked lane keeps its reservations. A fresh reopen or CLI move transfers the previous session's
+reservations to the verified new session. A new lane using the same name starts without those reservations.
+If the reservation handoff is busy or unreadable, the lane can still start and Fleet reports a warning.
+A confirmed stop yields the live target and keeps the saved address for reopen. A confirmed lane exit retires
+the reservation. Reap keeps the retired target's protection even when a listing omits it.
 
-The reservation ledger under `$FLEET_STATE/browse/` stores the full address, including query parameters and
-fragments, in a file readable by the local account. Fleet sends these addresses to the pinned toolkit over
-stdio. The tab listing omits the address. Browser restarts preserve the ledger, and Fleet identifies old
-targets by browser instance rather than matching restored tabs by address.
+Fleet keeps a target reserved after the first healthy listing that omits it. It makes the saved address
+available for reopen after a second healthy listing from the same browser instance, at least a second later,
+or after a verified browser restart. The private reservation ledger under `$FLEET_STATE/browse/` is mode
+`0600` and stores the full address, including query parameters and fragments. Fleet sends addresses to the
+pinned toolkit over stdio. The tab listing omits the address.

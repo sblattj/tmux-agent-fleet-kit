@@ -314,6 +314,37 @@ addlane C1 codex worker "$(uid 96)" "" '{"status":"parked","mode":"goal"}'
 : > "$T/fake.log"; out=$(reopen C1)
 eq "(3) codex lane resumes" "C1 resume $(uid 96)" "$(lastfake | awk '{print $(NF-2), $(NF-1), $NF}')"
 
+# Both explicit and automatic fresh reopen continue reservations from the previous session.
+BP=$FLEET_STATE/browse/tab-reservations.json
+mkdir -p "$(dirname "$BP")"
+cp "$T/bin/fakefleet" "$T/bin/fakefleet.saved"
+cat > "$T/bin/fakefleet" <<'STUB'
+#!/usr/bin/env bash
+set -eu
+last=("${@: -3}")
+test "${last[1]}" = prompt
+python3 "$FLEET_TEST_LIB/fleet_roster.py" merge "${last[0]}" '{"session_id":"fresh-session","status":"live"}'
+STUB
+export FLEET_TEST_LIB=$HERE/../lib
+for mode in automatic explicit; do
+  rset F1 "{\"session_id\":\"$S1\",\"status\":\"parked\"}"
+  jq -n --arg session "$S1" '
+    {keep:{lane:"F1",session:$session,endpoint:"fixture",instance:"fixture",label:"F1",state:"parked",
+           target:null,createdAt:1,lastUsed:1,url:"https://example.test/saved"}}
+    | .unrelated = (.keep | .session = "retired-session")' > "$BP"
+  if [ "$mode" = explicit ]; then
+    out=$(reopen F1 --fresh)
+  else
+    out=$(reopen F1)
+  fi
+  eq "(3) $mode fresh reopen transfers its saved tab" 'fresh-session https://example.test/saved' \
+    "$(jq -r '.keep | [.session, .url] | join(" ")' "$BP")"
+  eq "(3) $mode fresh reopen cannot inherit a different session's tab" retired-session \
+    "$(jq -r '.unrelated.session' "$BP")"
+done
+mv "$T/bin/fakefleet.saved" "$T/bin/fakefleet"
+rm "$BP"
+
 # ============================================================ (4) spend guard on an explicit reopen only
 mode_on
 wfile "$T/cap.toml" 'cost_cap = 10

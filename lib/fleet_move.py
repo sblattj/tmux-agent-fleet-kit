@@ -250,7 +250,12 @@ def perform(name, path, args, fd):
             current[name] = new
             return current
 
-        roster.update(publish)
+        handoff_lock = contextlib.nullcontext()
+        if (state() / "browse" / "tab-reservations.json").exists():
+            from fleet_browse import continue_reservations
+            handoff_lock = continue_reservations(name, old["session_id"])
+        with handoff_lock:
+            roster.update(publish)
     finally:
         recover(name, path, fd)
     print(f"OK moved {name} from={prev} to={cli} session={new['session_id']} goal=active handoff={handoff}")
