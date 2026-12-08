@@ -1413,12 +1413,14 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                 binding = {}
                 try:
                     if bound:
-                        binding = {"host": host.kind, "hostName": host_name(h), "serverKey": server_key(h)}
-                        prl.require_same_server(entry, binding)
+                        binding = server_binding(h)
+                        origins = web_origins(h)
+                        prl.require_same_server(entry, binding, allowed_origins=origins)
                     s = host.snapshot(key, ids)
                     if bound:
-                        prl.require_same_server(entry, s["pr"])
+                        prl.require_same_server(s["pr"], binding, allowed_origins=origins)
                         s["pr"].update(binding)
+                        prl.require_same_server(entry, s["pr"])
                 except HostLimited:
                     raise
                 except (HostError, ValueError) as e:
@@ -1510,6 +1512,11 @@ def server_key(cfg):
     return hashlib.sha256(json.dumps([kind, url.scheme, url.hostname, url.port, url.path.rstrip("/")]).encode()).hexdigest()
 
 
+def server_binding(cfg):
+    return {"host": cfg["kind"], "serverKey": server_key(cfg),
+            **({"hostName": cfg["name"]} if cfg.get("name") else {})}
+
+
 class TrackedSnapshots:
     """Read known PRs directly, including terminal PRs omitted by the discovery sweep."""
     def __init__(self, cfg, state, backoff, save_backoff, lock=None):
@@ -1523,38 +1530,53 @@ class TrackedSnapshots:
         self.default_token_read = False
         self.identity_errors = {}
 
-    def config_for(self, key, entry):
+    def config_for(self, key, entry, *, name=None):
+        prl = _prl()
         kind = entry.get("host") or "github"
-        repo, _ = _prl().parse_key(key)
+        repo, _ = prl.parse_key(key)
         choices = [h for h in self.cfg.get("hosts") or [] if isinstance(h, dict) and h.get("kind") == kind]
         saved = entry.get("hostName")
-        url = entry.get("url")
+        requested = name or saved
+
+        def validate(cfg):
+            prl.require_same_server(entry, server_binding(cfg), allowed_origins=web_origins(cfg))
+
         if kind == "github":
-            if url and origin(url) != ("https", "github.com"):
-                raise HostError("unsupported GitHub PR URL")
-            if not saved:
-                selected = (None if github_env_token() else github_entry_for(self.cfg, repo)) or {"kind": kind}
-                if entry.get("serverKey") and entry["serverKey"] != server_key(selected):
-                    raise HostError("configured PR server changed")
-                return selected
+            named = [h for h in choices if requested and h.get("name") == requested]
+            if len(named) > 1 or (name and not named):
+                raise HostError("ambiguous PR server" if named else "configured PR server does not match")
+            selected = named[0] if named else (None if github_env_token() else github_entry_for(self.cfg, repo))
+            if not selected and saved and len(choices) == 1:
+                selected = choices[0]
+            selected = selected or {"kind": kind}
+            try:
+                validate(selected)
+            except prl.ServerMismatch as error:
+                raise HostError(str(error)) from error
+            return selected
+
+        if requested:
+            choices = [h for h in choices if h.get("name") == requested]
+        matching = []
+        for cfg in choices:
+            try:
+                validate(cfg)
+            except prl.ServerMismatch:
+                continue
+            matching.append(cfg)
+        choices = matching
         if kind == "ado":
             org, project, _ = repo.casefold().split("/")
             choices = [h for h in choices if str(h.get("org") or "").casefold() == org]
-        if saved:
-            choices = [h for h in choices if host_name(h) == saved]
-        if url:
-            choices = [h for h in choices if origin(url) in web_origins(h)]
-        if kind == "ado" and not saved:
-            project_choices = [h for h in choices if str(h.get("project") or "").casefold() == project]
-            choices = project_choices or choices
+            if not requested:
+                project_choices = [h for h in choices if str(h.get("project") or "").casefold() == project]
+                choices = project_choices or choices
         direct = [h for h in choices if repo.casefold() in
                   {str(r).casefold() for r in (h.get("repos") or [])}]
-        if direct and not saved:
+        if direct and not requested:
             choices = direct
         if len(choices) != 1:
             raise HostError("ambiguous PR server" if choices else "configured PR server does not match")
-        if entry.get("serverKey") and entry["serverKey"] != server_key(choices[0]):
-            raise HostError("configured PR server changed")
         return choices[0]
 
     def prior_limit(self, keys):
@@ -1621,12 +1643,10 @@ class TrackedSnapshots:
             request_timeout(1)
             if _partial_reads.value:
                 snap["partialRead"] = snap["pr"]["partialRead"] = True
-            url = snap["pr"].get("url")
-            if url and origin(url) not in web_origins(cfg):
-                raise HostError("snapshot returned a URL for another server")
-            if cfg.get("name"):
-                snap["pr"]["hostName"] = cfg["name"]
-            snap["pr"]["serverKey"] = server_key(cfg)
+            binding = server_binding(cfg)
+            _prl().require_same_server(snap["pr"], binding, allowed_origins=web_origins(cfg))
+            snap["pr"].update(binding)
+            _prl().require_same_server(entry, snap["pr"])
             with self.lock:
                 expired = [k for k in keys if k in self.backoff and not _active_limit(self.backoff[k])]
                 for k in expired:

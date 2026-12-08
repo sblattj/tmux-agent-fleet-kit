@@ -133,6 +133,12 @@ def read_checkpoints(path, *, missing_ok=True):
         return {"prs": {}, "backoff": {}}
     if not isinstance(doc, dict) or not isinstance(doc.get("prs"), dict) or not isinstance(doc.get("backoff"), dict):
         raise ValueError("invalid poller checkpoints")
+    attempted = doc.get("attempted", {})
+    if (type(doc.get("attemptOrder", 0)) is not int or not isinstance(attempted, dict)
+            or any(not isinstance(value, dict) or type(value.get("order", 0)) is not int
+                   or (value.get("at") is not None and not isinstance(value["at"], str))
+                   for value in attempted.values())):
+        raise ValueError("invalid poller attempt history")
     return doc
 
 
@@ -251,6 +257,7 @@ def valid_record(record):
             and all(isinstance(record.get(field, {}), dict) for field in
                     ("comments", "threadFacts", "readyDelivered"))
             and isinstance(record.get("redFacts", []), list)
+            and all(isinstance(fact, str) for fact in record.get("redFacts", []))
             and (record.get("reopening") is None or isinstance(record["reopening"], dict))
             and valid_events(record.get("pending")) and valid_events(record.get("delivered", [])))
 

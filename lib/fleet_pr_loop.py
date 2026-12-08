@@ -668,12 +668,12 @@ def owner_lane(ev):
 
 
 def poller_context(key, entry):
-    """A valid checkpoint opts a registered entry in. An explicit rebind pins its server independently."""
+    """Use tracked facts from a valid checkpoint and preserve a verified server across checkpoint loss."""
     if not isinstance(entry, dict) or not entry.get("lane"):
         return {}, False
     from fleet_pr_poller import checkpoint, record_for_entry
     record = record_for_entry(checkpoint(key), entry)
-    return record, bool(record or entry.get("bindingRevision"))
+    return record, bool(record or entry.get("serverKey") or entry.get("bindingRevision"))
 
 
 def _apply_eval(entry, ev, *, bound=None):
@@ -686,7 +686,7 @@ def _apply_eval(entry, ev, *, bound=None):
     for k in ("headSha", "branch", "ticket"):
         if ev.get(k):
             entry[k] = ev[k]
-    for k in ("url", "host", "hostName", "serverKey") if bound else ("url", "host"):
+    for k in ("url", "host"):
         if ev.get(k) and (not bound or not entry.get(k)):
             entry[k] = ev[k]
     return entry
@@ -855,49 +855,55 @@ def babysit(snaps, regex=None, cfg=None):
             res.append(("SKIP", key, "off-list repo=%s (not on prSweep.repos)" % _repos().repo_of(key), ev))
             continue
         cur = _read()["loops"].get(key)
-        if ev["as"] is None:
-            res.append(("QUIET", key, "as=none state=%s" % ev["state"], ev))
-            continue
-        held = lane_holder(cur)
-        if held:
-            res.append(("LANE", key, "lane=%s as=%s state=%s" % (held, ev["as"], ev["state"]), ev))
-            continue
-        mine = isinstance(cur, dict) and cur.get("lane") == DESK
-        if ev["state"] != WAITING:
-            if mine:
-                edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
-            res.append(("QUIET", key, "as=%s state=%s" % (ev["as"], ev["state"]), ev))
-            continue
-        owner = owner_lane(ev)
-        if owner:
-            res.append(("OWNED", key, "lane=%s as=%s" % (owner, ev["as"]), ev))
-            continue
-        if heavy(ev):
-            res.append(("HEAVY", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
-            continue
-        fp = fingerprint(s)
+        try:
+            _, bound = poller_context(key, cur)
+            if bound:
+                require_same_server(cur, s["pr"])
+            if ev["as"] is None:
+                res.append(("QUIET", key, "as=none state=%s" % ev["state"], ev))
+                continue
+            held = lane_holder(cur)
+            if held:
+                res.append(("LANE", key, "lane=%s as=%s state=%s" % (held, ev["as"], ev["state"]), ev))
+                continue
+            mine = isinstance(cur, dict) and cur.get("lane") == DESK
+            if ev["state"] != WAITING:
+                if mine:
+                    edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
+                res.append(("QUIET", key, "as=%s state=%s" % (ev["as"], ev["state"]), ev))
+                continue
+            owner = owner_lane(ev)
+            if owner:
+                res.append(("OWNED", key, "lane=%s as=%s" % (owner, ev["as"]), ev))
+                continue
+            if heavy(ev):
+                res.append(("HEAVY", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
+                continue
+            fp = fingerprint(s)
 
-        def claim(d, ev=ev, fp=fp):
-            e = d["loops"].get(ev["key"])
-            if not isinstance(e, dict) or e.get("lane") != DESK:
-                e = {"key": ev["key"], "as": ev["as"], "lane": DESK, "createdAt": now_iso()}
-                if isinstance(d["loops"].get(ev["key"]), dict) and d["loops"][ev["key"]].get("lane"):
-                    e["prevLane"] = d["loops"][ev["key"]]["lane"]
-                d["loops"][ev["key"]] = dict(d["loops"].get(ev["key"]) or {}, **e)
-                e = d["loops"][ev["key"]]
-            was_open = open_calls(e.get("calls"))
-            idle = bool(was_open) and was_open == [c for c in e.get("calls") or [] if c] and \
-                e.get("seenFingerprint") == fp
-            e["calls"] = was_open
-            _apply_eval(e, ev)
-            return was_open if idle else None
-        waiting = edit_registry(claim)
-        if waiting:
-            res.append(("SKIP", key, "idle as=%s waiting=%s next=%s" % (
-                ev["as"], ",".join(waiting), json.dumps("unchanged since WATCH's last update; it waits on the open "
-                                                        "call(s)")), ev))
-            continue
-        res.append(("WORK", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
+            def claim(d, ev=ev, fp=fp):
+                e = d["loops"].get(ev["key"])
+                if not isinstance(e, dict) or e.get("lane") != DESK:
+                    e = {"key": ev["key"], "as": ev["as"], "lane": DESK, "createdAt": now_iso()}
+                    if isinstance(d["loops"].get(ev["key"]), dict) and d["loops"][ev["key"]].get("lane"):
+                        e["prevLane"] = d["loops"][ev["key"]]["lane"]
+                    d["loops"][ev["key"]] = dict(d["loops"].get(ev["key"]) or {}, **e)
+                    e = d["loops"][ev["key"]]
+                was_open = open_calls(e.get("calls"))
+                idle = bool(was_open) and was_open == [c for c in e.get("calls") or [] if c] and \
+                    e.get("seenFingerprint") == fp
+                e["calls"] = was_open
+                _apply_eval(e, ev)
+                return was_open if idle else None
+            waiting = edit_registry(claim)
+            if waiting:
+                res.append(("SKIP", key, "idle as=%s waiting=%s next=%s" % (
+                    ev["as"], ",".join(waiting), json.dumps("unchanged since WATCH's last update; it waits on the open "
+                                                            "call(s)")), ev))
+                continue
+            res.append(("WORK", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
+        except ServerMismatch as error:
+            res.append(("FAIL", key, str(error), ev))
     return res
 
 
@@ -1592,11 +1598,18 @@ def cmd_ack(a):
         e = d["loops"].get(a.key)
         if not e:
             return None
+        _, bound = poller_context(a.key, e)
+        if bound:
+            require_same_server(e, mine[-1]["pr"])
         acked = e.get("acked") if isinstance(e.get("acked"), dict) else {}
         acked.update(pins)
         e["acked"] = acked
         return acked
-    if edit_registry(f) is None:
+    try:
+        result = edit_registry(f)
+    except ServerMismatch as error:
+        _die("ack: %s" % error)
+    if result is None:
         _die("ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
     for tid, k in sorted(pins.items()):
         q = ack_call(k)
@@ -1641,7 +1654,10 @@ def cmd_check_ack(a):
         ev = evaluate(with_acks(s, d["loops"]), e.get("as"), a.ticket_re)
         _apply_eval(e, ev)
         return ev
-    ev = edit_registry(f)
+    try:
+        ev = edit_registry(f)
+    except ServerMismatch as error:
+        _die("check-ack: %s" % error)
     if ev is None:
         _die("check-ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
     for name, k in sorted(pins.items()):
@@ -1762,16 +1778,26 @@ def cmd_wake(a):
     print("OK woke %s lane=%s: %s" % (a.key, lane, res))
 
 
-def require_same_server(entry, pr):
+class ServerMismatch(ValueError):
+    pass
+
+
+def require_same_server(entry, pr, *, allowed_origins=None):
     H = _hosts()
-    if entry.get("host") and pr.get("host") and pr["host"] != entry["host"]:
-        raise ValueError("registered PR server kind cannot change")
-    if entry.get("hostName") and pr.get("hostName") and pr["hostName"] != entry["hostName"]:
-        raise ValueError("registered PR server name cannot change")
+    kind = entry.get("host") or pr.get("host")
+    if entry.get("host") and pr.get("host") and pr["host"] != kind:
+        raise ServerMismatch("registered PR server kind cannot change")
     if entry.get("serverKey") and pr.get("serverKey") and pr["serverKey"] != entry["serverKey"]:
-        raise ValueError("registered PR API endpoint cannot change")
-    if entry.get("url") and pr.get("url") and H.origin(entry["url"]) != H.origin(pr["url"]):
-        raise ValueError("registered PR server URL cannot change")
+        raise ServerMismatch("registered PR API endpoint cannot change")
+    # All supported GitHub accounts use github.com. Their configuration names identify credentials.
+    if kind != "github" and entry.get("hostName") and pr.get("hostName") and pr["hostName"] != entry["hostName"]:
+        raise ServerMismatch("registered PR server name cannot change")
+    if entry.get("url"):
+        origins = allowed_origins
+        if origins is None and pr.get("url"):
+            origins = {H.origin(pr["url"])}
+        if origins is not None and H.origin(entry["url"]) not in origins:
+            raise ServerMismatch("registered PR server URL cannot change")
 
 
 def cmd_rebind(a):
@@ -1781,10 +1807,11 @@ def cmd_rebind(a):
         _guard("rebind")
         cfg = sweep_config(a.config) or {}
         allow_gate(a.key, cfg)
-        proposed = {"host": a.host, "hostName": a.host_name, "url": a.url}
-        source = _hosts().TrackedSnapshots(cfg, state_dir(), {}, lambda: None)
-        selected = source.config_for(a.key, proposed)
-        proposed["serverKey"] = _hosts().server_key(selected)
+        H = _hosts()
+        proposed = {"host": a.host, "url": a.url}
+        source = H.TrackedSnapshots(cfg, state_dir(), {}, lambda: None)
+        selected = source.config_for(a.key, proposed, name=a.host_name)
+        proposed.update(H.server_binding(selected))
 
         def replace(registry):
             entry = registry["loops"].get(a.key)
@@ -1832,16 +1859,13 @@ def cmd_snapshot(a):
             H = _hosts()
             source = H.TrackedSnapshots(cfg or {}, state_dir(), {}, lambda: None)
             binding = dict(entry, host=entry.get("host") or a.host)
+            name = a.host_name
             if cfg is None and a.host == "github":
-                # Without WATCH configuration, GitHub still resolves the built-in github.com endpoint.
-                binding.pop("hostName", None)
-                selected = source.config_for(a.key, binding)
-                if entry.get("hostName"):
-                    selected = dict(selected, name=entry["hostName"])
-            else:
-                selected = source.config_for(a.key, binding)
-            if a.host_name and H.host_name(selected) != a.host_name:
-                raise ValueError("requested host is not the registered PR server")
+                # An existing github.com loop can still use the built-in endpoint without watch.json.
+                if name and name != entry.get("hostName"):
+                    raise ServerMismatch("requested host is not the registered PR server")
+                name = None
+            selected = source.config_for(a.key, binding, name=name)
             snap = source.snapshot(a.key, entry, cfg=selected, me=a.me, tracked=bool(record))
             if snap is None:
                 raise ValueError("registered PR server is rate limited")
@@ -1856,6 +1880,10 @@ def cmd_snapshot(a):
                 snap.update(wakeReasons=sorted(set(visible.values())), wakeEvents=sorted(visible),
                             registeredRole=entry.get("as"), sweepFingerprint=sweep_hash,
                             pollObservation=record.get("observation"))
+            else:
+                # A saved binding constrains the read while the lane still sees legacy facts.
+                for field in ("hostName", "serverKey"):
+                    snap["pr"].pop(field, None)
         elif a.host == "github":
             try:  # issue #258: use the repo's configured account when one exists
                 cfg = sweep_config(a.config)
@@ -2004,12 +2032,16 @@ def cmd_babysit(a):
     except (ValueError, OSError) as e:
         _die("babysit: %s" % e, 2)
     n = 0
+    failed = False
     for verb, key, detail, ev in babysit(snaps, a.ticket_re):
+        failed |= verb == "FAIL"
         print("%s %s %s" % (verb, key, detail))
         if verb == "WORK":
             n += 1
             for x in ev.get("actions", [])[1:]:
                 print("  then: %s" % x)
+    if failed:
+        _die("babysit: %d PRs, %d to work; some rows failed" % (len(snaps), n))
     print("OK %d PRs, %d to work (fleet pr-loop update <key> FILE --call Qn after each call)" % (len(snaps), n))
 
 
