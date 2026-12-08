@@ -130,6 +130,10 @@ def card(result, m, how, why, unclear=None):
     field("App", result["app"])
     field("To", result["destination"])
     field("Thread", result["threadId"] or "none")
+    chat_kind = later_piece("chat_kind")
+    kind = chat_kind and chat_kind(result["app"], result["threadId"])
+    if kind:
+        field("Goes to", kind)
     if result.get("mentions"):
         field("Mentions", ", ".join(result["mentions"]))
     field("Attachments", ", ".join(result["attachments"]) or "none")

@@ -644,6 +644,12 @@ def for_app(cfg, app):
         "unconfirmed_exit": [messages.UNCLEAR]}}
 
 
+def chat_kind(app, thread):
+    """"one person" or "a group" when the id of a Messages chat says so, else None."""
+    where = messages.target(thread) if app == "messages" else None
+    return where and {"person": "one person", "group": "a group"}[where[0]]
+
+
 def sender_argv(command):
     return [sys.executable, messages.__file__] + command[1:] if command[0] == messages.BUILTIN else command
 
@@ -668,9 +674,8 @@ def way(cfg, app, m=None):
         why = messages.refusal(m)
         if why:
             return "copy", why
-        kind = messages.target(m["threadId"])[0] if m is not None else None
         return "send", "the switch is on and the kit sends it through Messages%s" % (
-            {"person": ", to one person", "group": ", to a group", None: ""}[kind])
+            ", to " + chat_kind(app, m["threadId"]) if m is not None else "")
     if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("source") != "adapter":
         return "copy", "this draft isn't in whosaid, so its adapter can't send it"
     return "send", "the switch is on and the adapter is set"

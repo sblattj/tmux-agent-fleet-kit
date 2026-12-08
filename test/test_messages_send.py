@@ -106,7 +106,7 @@ class Scratch(unittest.TestCase):
     preview, approve, send = living.LivingBase.preview, living.LivingBase.approve, living.LivingBase.send
     lines, sent, tick, questions = living.LivingBase.lines, living.LivingBase.sent, living.LivingBase.tick, living.LivingBase.questions
     answer_with, card = living.LivingBase.answer_with, living.LivingBase.card
-    typed, inbox = living.LivingBase.typed, living.LivingBase.inbox
+    inbox = living.LivingBase.inbox
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="messages-send-")
@@ -199,10 +199,18 @@ class Messages(Scratch):
         self.assertEqual(list(self.odir.glob("send-*")), [])
 
     def test_the_card_and_the_typed_send(self):
-        self.ready("m1", thread=GROUP)
-        card, number = self.card("m1")
-        self.assertIn("to a group", card)
-        self.typed("send %d" % number)
+        for mid, thread, kind in (("p1", PERSON, "one person"), ("p2", HANDLE, "one person"), ("m1", GROUP, "a group")):
+            self.ready(mid, thread=thread)
+            card, number = self.card(mid)
+            self.assertEqual([x for x in card.splitlines() if x.startswith("Goes to")], ["Goes to: " + kind])
+        self.ready("t1", thread="t-1", app="teams")
+        self.assertNotIn("Goes to", self.card("t1")[0])
+        shown = card.splitlines()[-1].split(": ")[1].split()  # DECIDE passes the card's last line on
+        argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--send-card", *shown, "--", "send %d" % number]
+        p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, encoding="utf-8", timeout=90)
+        route = json.loads(p.stdout)
+        self.assertEqual((route["route"], route["id"]), ("send", "m1"))
+        self.fleet("approve", route["id"], "--version", route["version"], "--words", route["words"], desk="decide")
         self.assertEqual(self.lines("argv"), [])  # the approval alone sends nothing
         self.send("m1")
         self.assertEqual(self.presses(), [["Lunch at one?", GROUP]])
@@ -307,7 +315,7 @@ class Messages(Scratch):
         self.configure()
         self.approve("m1")
         self.configure(switches={"messages": False})
-        self.send("m1", rc=1)  # turned off after the approval
+        self.assertIn("switch is off", self.send("m1", rc=4))  # turned off after the approval
         self.assertEqual(self.lines("argv"), [])
         self.configure()
         self.send("m1")
@@ -437,7 +445,8 @@ class Messages(Scratch):
     def test_no_automation_permission_is_one_plain_line(self):
         self.mode(**{"find-error": "-1743"})
         out = self.go(rc=1)
-        self.assertEqual(len(out.strip().splitlines()), 1, out)
+        # no DECIDE runs here, so the mesh says that its result line waits
+        self.assertEqual(len([x for x in out.splitlines() if not x.startswith("fleet-mesh: deliver OUTBOX")]), 1, out)
         self.assert_not_sent(out, "no-automation")
         self.fleet("copy", "m1")
         self.assertEqual((self.root / "clipboard").read_text(), "Lunch at one?")
