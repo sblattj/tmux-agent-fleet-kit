@@ -5,8 +5,8 @@
 - runs: real `run_all.py --part I/N` runs over stub test files in a scratch git tree, checked by that tree's own
   check_parts.py. The untouched run is green. One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
-- workflow: the matrix in tests.yml has exactly the parts the last job expects, that job always runs, needs the parts
-  and passes their result on.
+- workflow: tests.yml has its triggers, the matrix has exactly the parts the last job expects, and that job always runs,
+  needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
 Run: python3 -m unittest test/test_ci_parts.py
 """
 import collections
@@ -189,29 +189,81 @@ class Runs(unittest.TestCase):
             self.assertEqual(r.returncode, 2, bad)
 
 
+def block(text, head):
+    """The lines under the line `head`, up to the next line indented as far or less. No comments, no blank lines."""
+    lines = [x.split(" #")[0].rstrip() for x in text.split("\n") if x.strip() and not x.lstrip().startswith("#")]
+    if lines.count(head) != 1:
+        return []
+    depth = len(head) - len(head.lstrip())
+    out = []
+    for x in lines[lines.index(head) + 1:]:
+        if len(x) - len(x.lstrip()) <= depth:
+            break
+        out.append(x)
+    return out
+
+
+def workflow_problems(text):
+    """Every way tests.yml lost a trigger, a part or what makes its last job a check that can't be skipped or fooled."""
+    out = []
+    on = block(text, "on:")
+    if on != ["  pull_request:", "  push:", "    branches: [main]", "    tags: ['v*']", "  workflow_dispatch:"]:
+        out.append(f"triggers: {on}")
+    suite, last = block(text, "  suite:"), block(text, "  complete:")
+    got = collections.defaultdict(list)
+    for x in suite:
+        m = re.fullmatch(r" +- \{os: (macos|ubuntu)-latest, part: (\d+)/(\d+), id: (\d+)\}", x)
+        if m:
+            got[{"macos": "Darwin", "ubuntu": "Linux"}[m[1]]].append((int(m[2]), int(m[3]), int(m[4])))
+    want = {s: [(i, int(n), i) for i in range(1, int(n) + 1)]
+            for s, n in re.findall(r"--expect (\w+)=(\d+)", "\n".join(last))}
+    if sorted(want) != ["Darwin", "Linux"] or dict(got) != want:
+        out.append(f"parts: the matrix has {dict(got)}, the last job expects {want}")
+    # whole lines, so a step's deeper-indented `if: always()` never stands in for the job's own
+    for x in ("    name: suite complete", "    needs: [suite]", "    if: always()",
+              "          RESULT: ${{ needs.suite.result }}"):
+        if last.count(x) != 1:
+            out.append(f"last job: no line {x.strip()!r} at its place")
+    step = block("\n".join(last), "      - name: Every test file ran exactly once per system and passed")
+    run = block("\n".join(step), "        run: |")
+    pipe = [i for i, x in enumerate(run) if "check_parts.py" in x]
+    if "        if: always()" not in step:
+        out.append("last step: not always run")
+    if len(pipe) != 1 or "          set -o pipefail" not in run[:pipe[0]]:
+        out.append("last step: no pipefail before the check, so tee hides its exit code")
+    if '--result "$RESULT"' not in "\n".join(run):
+        out.append("last step: the parts' job result is not passed on")
+    if "continue-on-error" in text:
+        out.append("continue-on-error")
+    return out
+
+
 class Workflow(unittest.TestCase):
     def setUp(self):
         with open(os.path.join(ROOT, ".github", "workflows", "tests.yml")) as f:
             self.text = f.read()
-        self.suite, _, self.last = self.text.partition("\n  complete:\n")
 
-    def test_matrix_is_what_the_last_job_expects(self):
-        rows = re.findall(r"^ +- \{os: ([a-z]+)-latest, part: (\d+)/(\d+), id: (\d+)\}$", self.suite, re.M)
-        got = collections.defaultdict(list)
-        for os_, i, n, id_ in rows:
-            self.assertEqual(i, id_)
-            got[{"macos": "Darwin", "ubuntu": "Linux"}[os_]].append((int(i), int(n)))
-        want = {s: [(i, int(n)) for i in range(1, int(n) + 1)]
-                for s, n in re.findall(r"--expect (\w+)=(\d+)", self.last)}
-        self.assertEqual(sorted(want), ["Darwin", "Linux"])
-        self.assertEqual(dict(got), want)
+    def test_workflow_is_whole(self):
+        self.assertEqual(workflow_problems(self.text), [])
 
-    def test_last_job_always_runs_and_reads_the_parts(self):
-        for line in ("    name: suite complete", "    needs: [suite]", "    if: always()",
-                     "          RESULT: ${{ needs.suite.result }}"):
-            self.assertIn(line + "\n", self.last)
-        self.assertIn('--result "$RESULT"', self.last)
-        self.assertNotIn("continue-on-error", self.text)
+    def test_each_broken_copy_is_red(self):
+        job_if = "    needs: [suite]\n    if: always()\n"
+        for name, old, new, want in (
+                ("pipefail removed", "          set -o pipefail\n", "", "pipefail"),
+                ("pipefail off", "set -o pipefail", "set +o pipefail", "pipefail"),
+                ("job if removed", job_if, "    needs: [suite]\n", "'if: always()'"),
+                ("job if changed", job_if, "    needs: [suite]\n    if: success()\n", "'if: always()'"),
+                ("needs removed", "    needs: [suite]\n", "", "'needs: [suite]'"),
+                ("main removed", "    branches: [main]\n", "", "triggers"),
+                ("every branch", "    branches: [main]\n", "    branches: ['**']\n", "triggers"),
+                ("tags removed", "    tags: ['v*']\n", "", "triggers"),
+                ("pull_request removed", "\n  pull_request:\n", "\n", "triggers"),
+                ("result not passed", ' --result "$RESULT"', "", "job result"),
+                ("part dropped", "          - {os: macos-latest, part: 2/4, id: 2}\n", "", "parts")):
+            with self.subTest(name):
+                self.assertEqual(self.text.count(old), 1, "the text to break is not there exactly once")
+                found = workflow_problems(self.text.replace(old, new))
+                self.assertTrue(any(want in p for p in found), found)
 
 
 if __name__ == "__main__":
