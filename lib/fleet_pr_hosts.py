@@ -73,6 +73,7 @@ _LIB = os.path.dirname(os.path.abspath(__file__))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
+import fleet_http  # noqa: E402  a request with a credential stays on its host
 import fleet_watch_creds as creds_mod  # noqa: E402
 
 HTTP_TIMEOUT = 30
@@ -85,6 +86,10 @@ TICKET_KINDS = ("github", "jira", "ado")
 
 class HostError(Exception):
     """A host could not be read. The message never carries a credential."""
+
+
+class HostRedirected(HostError):
+    """The host answered with a redirect that was not followed. An optional read must not treat it as empty."""
 
 
 # ---------------------------------------------------------------- shared helpers
@@ -230,7 +235,9 @@ class _Http:
         except urllib.error.HTTPError as e:
             if e.code == 429:  # issue #281: the host asked us to slow down
                 raise HostLimited(_int((e.headers or {}).get("Retry-After")), None, "rate")
-            raise HostError("%s: HTTP %d" % (where, e.code))
+            raise (HostRedirected if 300 <= e.code < 400 else HostError)("%s: HTTP %d" % (where, e.code))
+        except fleet_http.RedirectRefused as e:
+            raise HostRedirected("%s: %s" % (where, type(e).__name__))
         except (urllib.error.URLError, OSError, ValueError) as e:
             raise HostError("%s: %s" % (where, type(e).__name__))
 
@@ -616,6 +623,8 @@ class GitlabHost:
                 reviewers.append(who)
         try:
             ap = self.http.get(base + "/approvals") or {}
+        except HostRedirected:
+            raise
         except HostError:
             ap = {}  # approvals can be off on a plan or project; the MR still evaluates
         approvers = [((a or {}).get("user") or {}).get("username") or "" for a in ap.get("approved_by") or []]
@@ -773,7 +782,7 @@ class AdoHost:
     def _build(self, base, p, proj, n):
         try:
             statuses = self._list(base + "/statuses")
-        except HostLimited:
+        except (HostLimited, HostRedirected):
             raise
         except HostError:
             statuses = []
@@ -790,7 +799,7 @@ class AdoHost:
         except HostLimited:
             raise
         except HostError:
-            return "unknown"  # no Build read scope, or no pipeline: the PR still evaluates
+            return "unknown"  # no Build read scope, a redirect, or no pipeline: the PR still evaluates
         b = next((x for x in d.get("value") or [] if isinstance(x, dict)), None) or {}
         res = str(b.get("result") or "").lower()
         return "passing" if res == "succeeded" else ("failing" if res in ("failed", "canceled", "partiallysucceeded")

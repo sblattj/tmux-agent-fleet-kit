@@ -207,6 +207,7 @@ def token_for(login, run=None):
 def urllib_http(method, url, headers, body, timeout):
     import urllib.error
     import urllib.request
+    import fleet_http  # noqa: F401  a request with a credential stays on its host
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:

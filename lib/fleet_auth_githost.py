@@ -61,9 +61,16 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
+
+_LIB = os.path.dirname(os.path.abspath(__file__))
+if _LIB not in sys.path:  # loaded by file path too
+    sys.path.insert(0, _LIB)
+
+import fleet_http  # noqa: E402  a request with a credential stays on its host
 
 A = None  # lib/fleet_auth.py, set by bind()
 
@@ -732,13 +739,14 @@ def token_kind(tok):
 
 def _revoke(e, tok):
     """POST {api}/credentials/revoke {"credentials": [tok]}: GitHub's revoke for a leaked credential (no auth header).
-    The token is only ever in this request body. Returns the HTTP status (0 = no answer)."""
+    The token is only ever in this request body. No redirect is followed: urllib would drop the body, and the answer to
+    that would say nothing about the token. Returns the HTTP status (0 = no answer)."""
     req = urllib.request.Request(api_base(e) + "/credentials/revoke", method="POST",
                                  data=json.dumps({"credentials": [tok]}).encode(),
                                  headers={"Accept": "application/vnd.github+json", "User-Agent": "fleet-auth",
                                           "Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(req, timeout=PROBE_SECS) as r:
+        with urllib.request.build_opener(fleet_http.NoRedirect).open(req, timeout=PROBE_SECS) as r:
             return r.status
     except urllib.error.HTTPError as ex:
         return ex.code

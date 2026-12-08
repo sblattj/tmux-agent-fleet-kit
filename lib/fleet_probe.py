@@ -44,6 +44,7 @@ watch.json (or, without one, $FLEET_STATE/probe.json holding only {"probe": ...}
 import datetime
 import fcntl
 import glob
+import http.client
 import json
 import os
 import re
@@ -60,6 +61,7 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 import fleet_mesh as mesh  # noqa: E402
+import fleet_http  # noqa: E402
 import fleet_auto  # noqa: E402  (issue #142: the WATCH and LISTEN automation switches)
 import fleet_probe_contract as C  # noqa: E402
 
@@ -279,7 +281,7 @@ _TARGET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
 
 
 def check_target(t):
-    if not isinstance(t, str) or not _TARGET.match(t) or ".." in t:
+    if not isinstance(t, str) or not _TARGET.fullmatch(t) or ".." in t:
         raise ValueError("target must look like owner/repo: %r" % (t,))
     return t
 
@@ -293,18 +295,22 @@ def scratch(pid):
 def git_env(target=None):
     """The clone's env. GH_TOKEN and GITHUB_TOKEN never pass. With a target whose owner has a probe token
     (probe.authByOwner, else probe.auth; issue #138), the token goes in as git's environment config
-    (GIT_CONFIG_COUNT/KEY/VALUE, an http extraheader for https://github.com/), never in argv."""
+    (GIT_CONFIG_COUNT/KEY/VALUE, an http extraheader for https://github.com/), never in argv, and git
+    follows no redirect, so the header stays on its host (clone_dir looks up a renamed repo's current name).
+    Settings the caller's env holds for git (GIT_CONFIG_*, `git -c`) never pass."""
     e = dict(os.environ)
     e.update({"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
               "GIT_PAGER": "cat", "PAGER": "cat", "GIT_ASKPASS": "", "SSH_ASKPASS": ""})
     for k in ("GH_TOKEN", "GITHUB_TOKEN"):  # the probe never gets the human's token
         e.pop(k, None)
-    for k in [k for k in e if k == "GIT_CONFIG_COUNT" or k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+    for k in [k for k in e if k in ("GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS") or
+              k.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
         del e[k]
     tok = probe_token(_owner(target)) if target else None
     if tok:
         import base64
-        e.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
+        e.update({"GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_1": "http.followRedirects", "GIT_CONFIG_VALUE_1": "false",
+                  "GIT_CONFIG_KEY_0": "http.https://github.com/.extraheader",
                   "GIT_CONFIG_VALUE_0": "AUTHORIZATION: basic " +
                   base64.b64encode(("x-access-token:" + tok).encode()).decode()})
     return e
@@ -312,6 +318,19 @@ def git_env(target=None):
 
 def _owner(target):
     return target.split("/", 1)[0] if isinstance(target, str) and "/" in target else None
+
+
+_MOVED = re.compile(r"returned error: 30[12378]\b")
+
+
+def current_name(target):
+    """The owner/repo GitHub's API gives for TARGET when it differs (a renamed or moved repo), else None."""
+    try:
+        status, text = gh_get("/repos/" + target, _owner(target))
+        name = check_target(json.loads(text).get("full_name")) if status == 200 else target
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):  # no answer, or not a repo's JSON
+        return None
+    return name if name != target else None
 
 
 def clone_dir(pid):
@@ -323,7 +342,8 @@ def clone_dir(pid):
     if os.path.isdir(os.path.join(repo, ".git")):
         return repo
     base = os.environ.get("FLEET_PROBE_GIT_BASE") or "https://github.com/"
-    url = base.rstrip("/") + "/" + check_target(r["target"]) + ("" if base.startswith("/") or base.startswith("file:") else ".git")
+    tail = "" if base.startswith("/") or base.startswith("file:") else ".git"
+    url = base.rstrip("/") + "/" + check_target(r["target"]) + tail
     depth = os.environ.get("FLEET_PROBE_DEPTH") or "50"
     if not depth.isdigit():
         depth = "50"
@@ -333,15 +353,25 @@ def clone_dir(pid):
         argv.insert(2, "--no-local")  # a plain path base (tests): still a real, shallow-capable clone
         argv[-2] = "file://" + url
     env = git_env(r["target"])
-    try:
-        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
-                           timeout=CLONE_TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("clone timed out after %ds" % CLONE_TIMEOUT)
+
+    def clone():
+        try:
+            return subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                                  timeout=CLONE_TIMEOUT, env=env)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("clone timed out after %ds" % CLONE_TIMEOUT)
+    p = clone()
+    if p.returncode != 0 and env.get("GIT_CONFIG_VALUE_0") and _MOVED.search(p.stderr or ""):
+        name = current_name(r["target"])
+        if name:  # once, with redirects still off
+            argv[-2] = base.rstrip("/") + "/" + name + tail
+            p = clone()
     if p.returncode != 0:
         err = (p.stderr or "").strip()
         if env.get("GIT_CONFIG_VALUE_0"):
             err = err.replace(env["GIT_CONFIG_VALUE_0"], "[token]")
+            if _MOVED.search(err):
+                err += " (renamed or moved repo: use its current name; a clone with a token follows no redirect)"
         elif "could not read Username" in err:
             err += " (no probe.auth configured for this owner: the clone is anonymous)"
         raise RuntimeError("clone failed: %s" % err[:400])
@@ -539,7 +569,7 @@ def gh_api_base():
 
 class _NoRedirectToOtherHost(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlparse(newurl).netloc != urllib.parse.urlparse(req.full_url).netloc:
+        if not fleet_http.same_origin(req.full_url, newurl):
             return None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 

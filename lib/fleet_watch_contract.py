@@ -18,6 +18,12 @@ import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+_LIB = os.path.dirname(os.path.abspath(__file__))
+if _LIB not in sys.path:  # loaded by file path too
+    sys.path.insert(0, _LIB)
+
+import fleet_http  # noqa: F401,E402  every source's urlopen: a request with a credential stays on its host
+
 CONTRACT_VERSION = 1
 
 # --- source registry: kind -> module path (lib/ is on sys.path; each module defines one Source subclass) ------------

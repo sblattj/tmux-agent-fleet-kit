@@ -31,12 +31,14 @@ import sys
 import os
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _LIB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _LIB not in sys.path:
     sys.path.insert(0, _LIB)
 
+import fleet_http  # noqa: E402
 from fleet_watch_contract import (  # noqa: E402
     BACKOFF_CAP_SEC, DEFAULTS, HTTP_TIMEOUT_SEC, Event, Source, SourceError, cap_quote, make_eid)
 
@@ -132,6 +134,9 @@ class GitHubSource(Source):
         return h
 
     def _get(self, url, extra=None):
+        if not fleet_http.same_origin(self.api, url):  # every url is built on self.api, so self.api is not plain
+            raise SourceError("github: the configured api address must be a plain host, with no user name in it",
+                              retry_after=self._backoff())
         try:
             status, headers, body = self.http("GET", url, self._headers(extra), HTTP_TIMEOUT_SEC)
         except (OSError, http.client.HTTPException) as e:  # network, timeout, bad status line; no secret in the text
@@ -153,6 +158,18 @@ class GitHubSource(Source):
             retry = min(BACKOFF_CAP_SEC, max(retry, 1))
         raise SourceError("github: %s: HTTP %d%s" % (self._path(url), status, " (rate limited)" if limited else ""),
                           retry_after=retry, status=status)
+
+    def _next_url(self, headers):
+        """The next page's link joined to the configured api (path and query only; its host is ignored)."""
+        nxt = _next_link(headers)
+        if not nxt:
+            return None
+        try:
+            p, b = urllib.parse.urlsplit(nxt), urllib.parse.urlsplit(self.api)
+        except ValueError:
+            raise SourceError("github: the next page's link is not a valid address", retry_after=self._backoff())
+        path = p.path if p.path.startswith(b.path + "/") else b.path + p.path
+        return urllib.parse.urlunsplit((b.scheme, b.netloc, path, p.query, ""))
 
     def _json_list(self, url, body):
         try:
@@ -237,7 +254,7 @@ class GitHubSource(Source):
         seen = set(rc.get("ids") or [])
         raw = self._json_list(url, body)
         fresh = [e for e in raw if str(e.get("id")) not in seen]
-        nxt, pages = _next_link(headers), 1
+        nxt, pages = self._next_url(headers), 1
         all_new = len(fresh) == len(raw)
         # a page that was entirely new may hide more new events behind it: follow Link while that holds (the API
         # serves at most 3 pages of 100); the budget only limits what is emitted, never what is fetched
@@ -248,7 +265,7 @@ class GitHubSource(Source):
             page = [e for e in raw if str(e.get("id")) not in seen]
             fresh.extend(page)
             all_new = len(page) == len(raw)
-            nxt = _next_link(h2)
+            nxt = self._next_url(h2)
         fresh.sort(key=lambda e: (e.get("created_at") or "", str(e.get("id"))))  # oldest first
         if first and not self.cfg.get("backfill"):
             emit, truncated = [], False  # prime: remember everything, emit nothing
