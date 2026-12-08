@@ -584,6 +584,7 @@ class BitbucketHost:
                 my_stamp = {"value": "approved" if v == "approved" else "needs-work", "sha": head}
             if x.get("participated_on"):
                 last_rev = head
+        legacy_last_review = last_rev
         revisions, vote_revision, reviewed_commit = {}, None, None
         if tracked:
             # Bitbucket Cloud REST pagination documents 10–100; use the minimum for activity.
@@ -651,10 +652,12 @@ class BitbucketHost:
                        "branch": ((p.get("source") or {}).get("branch") or {}).get("name") or "",
                        "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head,
                        **({"reviewRevision": revisions, "draft": bool(p.get("draft")),
+                           "checksPending": "INPROGRESS" in sv and build == "unknown",
                            "mergeBlocked": merge_blocked}
                           if tracked else {})},
                 "me": {"ids": list(ids)}, "threads": list(threads.values()), "tasks": tasks,
                 "lastReviewedSha": last_rev, "myStamp": my_stamp,
+                **({"sweepLastReviewedSha": legacy_last_review} if tracked else {}),
                 **({"myVoteRevision": vote_revision} if tracked and not reviewed_commit else {})}
 
 
@@ -758,7 +761,7 @@ class GitlabHost:
         review_state = "needs-work" if changes else ("approved" if approvers else "pending")
         my_vote = next((a for a in ap.get("approved_by") or [] if
                         ((a.get("user") or {}).get("username") or "").casefold() in idset), None)
-        reviewed_commit = vote_commit(my_vote) if my_vote else None
+        reviewed_commit = vote_commit(my_vote) if tracked and my_vote else None
         my_stamp = {"value": "approved", "sha": reviewed_commit or head} if my_vote else None
         threads, conv, spoke = [], [], False
         revisions, vote_evidence = {}, []
@@ -802,6 +805,7 @@ class GitlabHost:
                        "author": author, "title": p.get("title") or "", "branch": p.get("source_branch") or "",
                        "reviewers": reviewers, "build": build, "reviewState": review_state, "headSha": head,
                        **({"reviewRevision": revisions, "draft": bool(p.get("draft")),
+                           "checksPending": pipe in {"pending", "running", "preparing", "waiting_for_resource"},
                            "mergeBlocked": None if p.get("detailed_merge_status") in (None, "unchecked", "checking")
                            else p["detailed_merge_status"] != "mergeable"}
                           if tracked else {})},
@@ -870,18 +874,15 @@ class AdoHost:
     def _v(self, params=None):
         return dict(params or {}, **{"api-version": ADO_API_VERSION})
 
-    def _list(self, path, params=None, tracked=False):
-        """ADO pages by $top/$skip (`value` + `count`): stop at a short page or MAX_PAGES."""
+    def _list(self, path, params=None):
+        """ADO discovery pages by $top/$skip: stop at a short page or MAX_PAGES."""
         out = []
         for page in range(MAX_PAGES):
             d = self.http.get(path, self._v(dict(params or {}, **{"$top": ADO_PAGE, "$skip": page * ADO_PAGE}))) or {}
-            rows = checked_rows(d.get("value"), "Azure DevOps page") if tracked else (
-                [v for v in d.get("value") or [] if isinstance(v, dict)])
+            rows = [v for v in d.get("value") or [] if isinstance(v, dict)]
             out.extend(rows)
             if len(rows) < ADO_PAGE:
                 return out
-        if tracked:
-            raise HostError("Azure DevOps pagination exceeds read limit")
         return out
 
     def me(self):
@@ -927,7 +928,13 @@ class AdoHost:
 
     def _build(self, base, p, proj, n, tracked=False):
         try:
-            statuses = self._list(base + "/statuses", tracked=tracked)
+            if tracked:
+                data = self.http.get(base + "/statuses", self._v()) or {}
+                statuses = checked_rows(data.get("value"), "Azure DevOps statuses")
+                if (_int(data.get("count")) or 0) > len(statuses):
+                    mark_partial()
+            else:
+                statuses = self._list(base + "/statuses")
         except (HostLimited, HostRedirected):
             raise
         except HostError as e:
@@ -938,6 +945,8 @@ class AdoHost:
         if sv:
             if sv & {"failed", "error"}:
                 return "failing"
+            if tracked and "pending" in sv:
+                return "pending"
             return "passing" if sv == {"succeeded"} else "unknown"
         rid = (p.get("repository") or {}).get("id")
         try:
@@ -995,7 +1004,7 @@ class AdoHost:
             if who and who not in reviewers and who != author:
                 reviewers.append(who)
             if who and str(who).casefold() in idset and vote:
-                reviewed_commit = vote_commit(r)
+                reviewed_commit = vote_commit(r) if tracked else None
                 my_stamp = {"value": "approved" if vote > 0 else "needs-work", "sha": reviewed_commit or head}
         review_state = "needs-work" if any(v < 0 for v in votes) else (
             "approved" if any(v > 0 for v in votes) else "pending")
@@ -1030,10 +1039,14 @@ class AdoHost:
             tid = str(t.get("id"))
             items = []
             for c in cs:
-                who = (c.get("author") or {}).get("id") or ""
+                identity = c.get("author") or {}
+                who = identity.get("id") or ""
                 spoke = spoke or str(who).casefold() in idset
                 item = {"id": "%s.%s" % (tid, c.get("id")), "author": who, "at": c.get("publishedDate"),
                         "body": c.get("content") or ""}
+                if tracked and _prl().is_bot({"author": identity.get("uniqueName"),
+                                              "authorType": identity.get("type"), "bot": identity.get("isBot")}):
+                    item["bot"] = True
                 if _int(c.get("parentCommentId")):
                     item["replyTo"] = "%s.%s" % (tid, c["parentCommentId"])  # comment ids are per thread
                 items.append(item)
@@ -1542,7 +1555,7 @@ class TrackedSnapshots:
             return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
                        key=lambda item: item.get("until") or "")
 
-    def snapshot(self, key, entry, cfg=None):
+    def snapshot(self, key, entry, cfg=None, me=None):
         cfg = cfg or self.config_for(key, entry)
         account = account_key(cfg)
         known_token = _load(_ident_path(self.state)).get(account)
@@ -1579,13 +1592,16 @@ class TrackedSnapshots:
                 if _active_limit(prior):
                     return None
                 # Using the direct producer gets the viewer from the same request if no identity is configured.
-                me = cfg.get("me") or cfg.get("account")
+                viewer = me or cfg.get("me") or cfg.get("account")
                 def gh(args, token=None):
                     return host._gh_for_snapshot(args + ["--hostname", "github.com"], token=token)
-                snap = _prl().snapshot_github(key, me, token=host.token, cfg=self.cfg, gh=gh, tracked=True)
+                snap = _prl().snapshot_github(key, viewer, token=host.token, cfg=self.cfg, gh=gh, tracked=True,
+                                           pin_me=bool(me))
                 snap["pr"]["host"] = "github"
             else:
-                if ids is None:
+                if me:
+                    ids = [me]
+                elif ids is None:
                     try:
                         ids = client[1] = host.me()
                     except HostLimited:

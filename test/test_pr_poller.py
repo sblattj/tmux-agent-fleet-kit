@@ -5,6 +5,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -30,6 +31,14 @@ if args[:2] == ["auth", "token"]:
     print("fixture-" + (args[-1] if "--user" in args else "default"))
     sys.exit(0)
 assert args[:2] == ["api", "graphql"], args
+cfg = json.loads((s / "api-mode").read_text())
+if any("search(" in arg for arg in args if arg.startswith("query=")):
+    rows = [{"number": int(n), "repository": {"nameWithOwner": repo},
+             "headRefOid": cfg["extra"][n].get("headRefOid", "a" * 40),
+             "updatedAt": cfg["extra"][n].get("updatedAt")}
+            for n, repo in cfg["discover"].items()]
+    print(json.dumps({"data": {"qa": {"nodes": rows}, "qr": {"nodes": rows}, "qc": {"nodes": rows}}}))
+    sys.exit(0)
 token = os.environ.get("GH_TOKEN")
 key = next(v[2:] for v in args if v.startswith("n="))
 with (s / "api").open("a") as log:
@@ -53,6 +62,10 @@ import json, os, sys
 from pathlib import Path
 s = Path(os.environ["FLEET_STATE"])
 verb, lane, flag = sys.argv[1:]
+if verb == "send":
+    with (s / "sweep-sends").open("a") as log:
+        log.write(json.dumps([lane, flag]) + "\n")
+    sys.exit(0)
 assert (verb, flag) == ("reopen", "--for-message")
 assert (s / "inbox" / (lane + ".jsonl")).read_text()
 roster = s / "roster.json"
@@ -132,7 +145,7 @@ class PollerCLI(unittest.TestCase):
     def inbox(self, lane):
         return [json.loads(line) for line in self.lines("inbox/" + lane + ".jsonl")]
 
-    def http(self):
+    def http(self, queries=None):
         routes, hits = {}, []
 
         class Handler(BaseHTTPRequestHandler):
@@ -142,6 +155,8 @@ class PollerCLI(unittest.TestCase):
             def do_GET(self):
                 path = self.path.split("?")[0]
                 hits.append(path)
+                if queries is not None:
+                    queries.append(self.path)
                 response = routes.get(path, (404, {}))
                 if callable(response):
                     response = response()
@@ -325,6 +340,400 @@ class PollerCLI(unittest.TestCase):
 
     def test_closed_survives_kill(self):
         self.wake_flow("closed", "kill", "state=done")
+
+    def compatibility_host(self, kind, role):
+        """Mutable source shared by the poller, direct snapshots, and discovery."""
+        repo = "example/" + kind if kind != "ado" else "example/project/ado"
+        key = repo + "#1"
+        mine, other = "fixture-author", "outside"
+        author = mine if role == "author" else other
+        if kind == "github":
+            self.put("watch.json", {"prSweep": {"repos": [repo], "hosts": [
+                {"kind": "github", "account": mine, "repos": [repo]}]}})
+
+            def publish(phase):
+                checks = "FAILURE" if phase else "SUCCESS"
+                pr = {"isDraft": False, "updatedAt": "2026-01-0%d" % (phase + 1),
+                      "headRefOid": "b" * 40 if phase == 2 else SHA, "author": {"login": author},
+                      "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks}}}]}}
+                if role == "reviewer":
+                    pr["reviewRequests"] = {"nodes": [{"requestedReviewer": {"login": mine}}]}
+                    pr["reviews"] = {"nodes": [] if phase else [
+                        {"id": "approval", "author": {"login": mine}, "state": "APPROVED", "commit": {"oid": SHA}}]}
+                self.put("api-mode", {"discover": {"1": repo}, "extra": {"1": pr}})
+
+            return key, publish
+
+        url, routes, _hits = self.http()
+        config = {"kind": kind, "org": "example", "project": "project", "base": url, "repos": ["ado"]} if kind == "ado" else {
+            "kind": kind, "api": url, "repos": [repo]}
+        self.put("watch.json", {"prSweep": {"repos": [repo], "hosts": [config]}})
+        if kind == "gitlab":
+            path = "/projects/example%2Fgitlab/merge_requests/1"
+            routes.update({"/user": (200, {"id": 1, "username": mine}),
+                           "/merge_requests": (200, [{"references": {"full": repo + "!1"}}]),
+                           path + "/discussions": (200, [])})
+
+            def publish(phase):
+                routes[path] = (200, {"state": "opened", "sha": "b" * 40 if phase == 2 else SHA,
+                                      "author": {"username": author}, "reviewers": [{"username": mine}],
+                                      "head_pipeline": {"status": "failed" if phase else "success"},
+                                      "web_url": url + "/example/gitlab/-/merge_requests/1"})
+                routes[path + "/approvals"] = (200, {"approved_by": (
+                    [{"user": {"username": mine}}] if role == "reviewer" and not phase else [])})
+
+        elif kind == "bitbucket":
+            path = "/repositories/example/bitbucket/pullrequests/1"
+            routes.update({"/user": (200, {"uuid": mine}),
+                           path.rsplit("/", 1)[0]: (200, {"values": [{"id": 1}]}),
+                           **{path + "/" + field: (200, {"values": []}) for field in ("comments", "tasks", "activity")}})
+
+            def publish(phase):
+                you = {"uuid": mine}
+                routes[path] = (200, {"state": "OPEN", "source": {"commit": {"hash": "b" * 40 if phase == 2 else SHA}},
+                                      "author": {"uuid": author}, "reviewers": [you], "participants": (
+                                          [{"user": you, "approved": True}] if role == "reviewer" and not phase else [])})
+                routes[path + "/statuses"] = (200, {"values": [{"state": "FAILED" if phase else "SUCCESSFUL"}]})
+
+        else:
+            path = "/project/_apis/git/repositories/ado/pullRequests/1"
+            routes.update({"/_apis/connectionData": (200, {"authenticatedUser": {"id": mine}}),
+                           "/project/_apis/git/pullrequests": (200, {"value": [
+                               {"pullRequestId": 1, "repository": {"name": "ado", "project": {"name": "project"}}}]}),
+                           path + "/threads": (200, {"value": []})})
+
+            def publish(phase):
+                routes[path] = (200, {"status": "active", "lastMergeSourceCommit": {
+                    "commitId": "b" * 40 if phase == 2 else SHA},
+                    "createdBy": {"id": author}, "reviewers": [{"id": mine, "vote": 0 if phase else 10}]})
+                routes[path + "/statuses"] = (200, {"value": [{"state": "failed" if phase else "succeeded"}]})
+
+        return key, publish
+
+    def test_checkpoint_free_commands_match_legacy_on_all_hosts(self):
+        baseline = os.environ.get("TAFK_POLLER_PARITY_BASE")
+        lane = "test-poll-a"
+        rows_path = self.state / "discovery.jsonl"
+        goal = self.state / "fixture-goal.json"
+        goal.touch()
+        (self.state / "goal-wait").mkdir()
+
+        def run(fleet, key, kind, role, publish):
+            shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
+            (self.state / "sweep-sends").unlink(missing_ok=True)
+            self.put("pr-loops.json", {"loops": {}})
+            self.put("roster.json", {lane: {"role": "worker", "status": "parked", "cli": "codex"}})
+            self.put("decisions.jsonl", {"id": "Q12", "status": "open"})
+            self.put("goal-wait/" + lane + ".json", {"prLoop": key, "goal": str(goal),
+                                                     "goalMtime": goal.stat().st_mtime, "calls": ["Q12"]})
+            trace = []
+
+            def cli(*args, stdin=None, rc=0):
+                proc = subprocess.run([str(fleet), "pr-loop", *args], input=stdin,
+                                      env=self.env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+                trace.append((proc.stdout, proc.stderr))
+                return proc.stdout
+
+            def discover_sweep():
+                cli("discover", "--config", str(self.state / "watch.json"), "--out", str(rows_path))
+                rows = self.lines(rows_path.name)
+                self.assertEqual([json.loads(row)["pr"]["key"] for row in rows], [key])
+                trace.extend(rows)
+                return cli("sweep", str(rows_path), "--cli", "codex")
+
+            publish(0)
+            unregistered = cli("snapshot", kind, key)
+            cli("update", key, "-", stdin=unregistered, rc=1)
+            self.assertIn("waiting-on-them", discover_sweep())
+            self.assertEqual(self.get("pr-loops.json")["loops"], {})
+            self.put("pr-loops.json", {"loops": {key: {"key": key, "host": kind, "as": role,
+                                                       "lane": lane, "state": "waiting-on-them"}}})
+            registered = cli("snapshot", kind, key)
+            self.assertEqual(json.loads(registered), json.loads(unregistered))
+            self.assertIn("state=waiting-on-them", cli("update", key, "-", stdin=registered))
+            publish(1)
+            active = cli("snapshot", kind, key)
+            self.assertIn("state=waiting-on-us", cli("update", key, "-", stdin=active))
+            self.assertIn("idle lane=", discover_sweep())
+            self.assertIn("idle lane=", discover_sweep())
+            self.assertEqual(self.lines("sweep-sends"), [])
+            publish(2)
+            self.assertIn("WAKE " + key, discover_sweep())
+            sends = self.lines("sweep-sends")
+            self.assertEqual(len(sends), 1)
+            self.assertEqual(json.loads(sends[0])[0], lane)
+            registry = self.get("pr-loops.json")
+            self.assertIsNotNone(registry["loops"][key].pop("updated"))
+            self.assertFalse((self.state / "pr-poller" / "checkpoints.json").exists())
+            return trace, registry, sends
+
+        for kind in ("github", "gitlab", "bitbucket", "ado"):
+            for role in ("author", "reviewer"):
+                with self.subTest(kind=kind, role=role):
+                    key, publish = self.compatibility_host(kind, role)
+                    current = run(FLEET, key, kind, role, publish)
+                    if baseline:
+                        self.assertEqual(current, run(Path(baseline), key, kind, role, publish))
+
+    def test_checkpointed_github_sweep_ignores_tracked_only_facts(self):
+        key, publish = self.compatibility_host("github", "author")
+        self.tracks((key, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        publish(1)
+        config = self.get("api-mode")
+        config["extra"]["1"]["comments"] = {"nodes": [{"databaseId": 1, "body": "A question",
+                                                       "author": {"login": "outside"}}]}
+        self.put("api-mode", config)
+        legacy = json.loads(self.loop("snapshot", "github", key))
+        self.put("lane-pass", legacy)
+        self.loop("update", key, str(self.state / "lane-pass"))
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertTrue(self.inbox("test-poll-a")[0]["text"].endswith(": first-comment"))
+        tracked = json.loads(self.loop("snapshot", "github", key))
+        self.assertIn("first-comment", tracked["wakeReasons"])
+        self.put("lane-pass", tracked)
+        self.loop("update", key, str(self.state / "lane-pass"))
+
+        roster = self.get("roster.json")
+        roster["test-poll-a"]["status"] = "parked"
+        self.put("roster.json", roster)
+        goal = self.state / "fixture-goal.json"
+        goal.touch()
+        (self.state / "goal-wait").mkdir()
+        self.put("goal-wait/test-poll-a.json", {"prLoop": key, "goal": str(goal),
+                                              "goalMtime": goal.stat().st_mtime, "calls": ["Q12"]})
+        self.put("decisions.jsonl", {"id": "Q12", "status": "open"})
+        out = str(self.state / "discovery.jsonl")
+        self.loop("discover", "--out", out)
+        self.assertIn("idle lane=", self.loop("sweep", out, "--cli", "codex"))
+        self.assertEqual(self.lines("sweep-sends"), [])
+
+    def test_unknown_vote_recheck_is_settled_for_this_head(self):
+        for kind in ("gitlab", "bitbucket", "ado"):
+            with self.subTest(kind=kind):
+                shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+                key, publish = self.compatibility_host(kind, "reviewer")
+                self.tracks((key, {"host": kind, "as": "reviewer", "lane": "test-poll-a"}))
+                publish(0)
+                self.assertEqual(self.fleet("once")["sent"], 1)
+                snap = json.loads(self.loop("snapshot", kind, key))
+                self.assertEqual(snap["wakeReasons"], ["new-commit-after-approval"])
+                self.put("lane-pass", snap)
+                self.assertIn("state=waiting-on-them", self.loop("update", key, str(self.state / "lane-pass")))
+                next_snap = json.loads(self.loop("snapshot", kind, key))
+                self.assertEqual(next_snap["myStamp"]["sha"], SHA)
+                self.assertEqual(next_snap["wakeReasons"], [])
+                self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_same_head_facts_wake_again_only_after_a_confirmed_clear(self):
+        for case in ("red-pending-red", "thread-reopened", "review-force-push", "red-green-red"):
+            with self.subTest(case=case):
+                if (self.state / "pr-poller").exists():
+                    shutil.rmtree(self.state / "pr-poller")
+                role = "reviewer" if case == "review-force-push" else "author"
+                self.tracks((FIRST, {"host": "github", "as": role, "lane": "test-poll-a"}))
+                active, clear = snapshot(FIRST), snapshot(FIRST)
+                if case.startswith("red"):
+                    active["pr"]["build"] = "failing"
+                    clear["pr"]["build"] = "pending" if case == "red-pending-red" else "passing"
+                elif case == "thread-reopened":
+                    thread = {"id": "t", "comments": [{"id": "1", "author": "outside", "body": "Please clarify"}]}
+                    active["threads"], clear["threads"] = [thread], [dict(thread, resolved=True)]
+                else:
+                    active["pr"]["headSha"] = "b" * 40
+                    for snap in (active, clear):
+                        snap.update(lastReviewedSha=SHA, myStamp={"value": "approved", "sha": SHA})
+                self.assertEqual(self.once(active)["sent"], 1)
+                self.assertEqual(self.once(active)["sent"], 0)
+                # Only the poller sees the green/pending rerun. The registry still has the prior red fingerprint.
+                self.put("lane-pass", active if case == "red-green-red" else clear)
+                self.loop("update", FIRST, str(self.state / "lane-pass"))
+                self.assertEqual(self.once(clear)["sent"], 0)
+                self.assertEqual(self.once(active)["sent"], 1)
+                self.assertEqual(self.once(active)["sent"], 0)
+
+    def test_bots_cannot_wake_through_comments_or_review_bodies_but_can_block(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        bot = {"login": "coverage", "__typename": "Bot"}
+        bot_comment = {"databaseId": 2, "author": bot, "body": "Initial"}
+        pr = {"reviewThreads": {"nodes": [{"id": "thread", "comments": {"nodes": [
+            {"databaseId": 1, "author": {"login": "human"}, "body": "A question"}, bot_comment]}}]},
+              "reviews": {"nodes": []}}
+        config = {"extra": {"1": pr}}
+        self.put("api-mode", config)
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        bot_comment["body"] = "Edited"
+        self.put("api-mode", config)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["reviews"]["nodes"] = [{"id": "review", "state": "COMMENTED", "author": bot, "body": "Coverage summary"}]
+        self.put("api-mode", config)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        pr["reviews"]["nodes"][0]["state"] = "CHANGES_REQUESTED"
+        self.put("api-mode", config)
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertTrue(self.inbox("test-poll-a")[-1]["text"].endswith(": needs-work"))
+
+    def test_comment_edit_survives_push_with_or_without_delivery(self):
+        for reject in (True, False):
+            with self.subTest(reject=reject):
+                if (self.state / "pr-poller").exists():
+                    shutil.rmtree(self.state / "pr-poller")
+                self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+                comment = {"databaseId": 1, "createdAt": "2026-01-01", "author": {"login": "human"},
+                           "body": "A question"}
+                pr = {"comments": {"nodes": [comment, {"databaseId": 2, "createdAt": "2026-01-02",
+                                                        "author": {"login": "first"}, "body": "Our response"}]}}
+                config = {"extra": {"1": pr}}
+                self.put("api-mode", config)
+                self.assertEqual(self.fleet("once")["sent"], 0)
+                comment["body"] = "New detail in the question"
+                self.put("api-mode", config)
+                if reject:
+                    (self.state / "reject-wakes").touch()
+                self.assertEqual(self.fleet("once")["sent"], int(not reject))
+                (self.state / "reject-wakes").unlink(missing_ok=True)
+                pr["headRefOid"] = "b" * 40
+                self.put("api-mode", config)
+                self.assertEqual(self.fleet("once")["sent"], int(reject))
+                seen = json.loads(self.loop("snapshot", "github", FIRST))
+                self.assertEqual(seen["wakeReasons"], ["first-comment"])
+                self.put("lane-pass", seen)
+                self.assertIn("read the comment and draft any reply",
+                              self.loop("update", FIRST, str(self.state / "lane-pass")))
+                self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_thread_resolved_before_delivery_is_cancelled(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        comment = {"id": "1", "author": "outside", "body": "Please clarify"}
+        active = snapshot(FIRST)
+        active["threads"] = [{"id": "t", "comments": [comment]}]
+        (self.state / "reject-wakes").touch()
+        self.assertEqual(self.once(active)["waiting"], 1)
+        (self.state / "reject-wakes").unlink()
+        active["threads"][0]["resolved"] = True
+        self.assertEqual(self.once(active)["sent"], 0)
+        self.assertEqual(self.lines("transport"), [])
+
+    def test_azure_statuses_are_read_once_without_paging(self):
+        queries = []
+        url, routes, hits = self.http(queries)
+        key, path = "example/project/repo#6", "/project/_apis/git/repositories/repo/pullRequests/6"
+        self.add_host("ado", base=url, org="example", project="project")
+        self.tracks((key, {"host": "ado", "as": "author", "lane": "test-poll-a"}))
+        routes.update({"/_apis/connectionData": (200, {"authenticatedUser": {"id": "fixture-author"}}),
+                       path: (200, {"status": "active", "lastMergeSourceCommit": {"commitId": SHA},
+                                    "createdBy": {"id": "fixture-author"}}),
+                       path + "/threads": (200, {"value": []}),
+                       path + "/statuses": (200, {"value": [{"state": "succeeded", "id": i} for i in range(100)]
+                                                           + [{"state": "failed", "id": 100}]})})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(hits.count(path + "/statuses"), 1)
+        self.assertEqual([q for q in queries if q.startswith(path + "/statuses")],
+                         [path + "/statuses?api-version=7.1"])
+
+    def test_partial_read_health_names_pr_without_degrading_poller(self):
+        key, path, _url, routes, _hits, _pr = self.gitlab()
+        routes[path + "/discussions"] = (200, [{"id": str(n), "notes": []} for n in range(100)])
+        report = self.fleet("once")
+        self.assertEqual(report.get("partialPRs"), [key])
+        self.assertIn(key + " partly read", self.loop("poll", "status"))
+
+    def test_health_names_missing_owner_until_it_returns(self):
+        key, _path, _url, _routes, _hits, pr = self.gitlab()
+        pr["head_pipeline"] = {"status": "failed"}
+        roster = self.get("roster.json")
+        self.put("roster.json", {})
+        report = self.fleet("once")
+        self.assertEqual((report["sent"], report["waiting"], report.get("waitingOwners")),
+                         (0, 1, {key: "test-poll-a"}))
+        self.assertIn(key + " waiting for test-poll-a", self.loop("poll", "status", rc=1))
+        self.put("roster.json", roster)
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertIn("PR poller: ok", self.loop("poll", "status"))
+
+    def test_checkpointed_snapshot_honors_explicit_identity(self):
+        self.tracks((FIRST, {"host": "github", "as": "reviewer", "lane": "test-poll-a"}))
+        self.put("api-mode", {})
+        self.fleet("once")
+        snap = json.loads(self.loop("snapshot", "github", FIRST, "--me", "fixture-override"))
+        self.assertEqual(snap["me"]["ids"], ["fixture-override"])
+
+    def test_registered_snapshot_works_without_watch_config(self):
+        self.tracks((FIRST, {"host": "github", "as": "reviewer", "lane": "test-poll-a"}))
+        cfg = self.get("watch.json")
+        cfg["prSweep"]["hosts"][0]["name"] = "public"
+        self.put("watch.json", cfg)
+        self.put("api-mode", {})
+        self.fleet("once")
+        (self.state / "watch.json").unlink()
+        for _ in range(2):
+            snap = json.loads(self.loop("snapshot", "github", FIRST, "--host-name", "public",
+                                        "--me", "fixture-override"))
+            self.assertEqual(snap["me"]["ids"], ["fixture-override"])
+            if (self.state / "pr-poller").exists():
+                shutil.rmtree(self.state / "pr-poller")
+
+    def test_checkpoint_free_close_is_reopened_by_the_first_poll(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.put("api-mode", {"1": "CLOSED"})
+        closed = json.loads(self.loop("snapshot", "github", FIRST))
+        self.put("lane-pass", closed)
+        self.assertIn("state=done", self.loop("update", FIRST, str(self.state / "lane-pass")))
+        self.assertFalse((self.state / "pr-poller").exists())
+        self.put("api-mode", {"extra": {"1": {"commits": {
+            "nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}}}})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertNotEqual(self.get("pr-loops.json")["loops"][FIRST]["state"], "done")
+        self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_lane_close_reopen_recovers_if_killed_before_registry_write(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.put("api-mode", {})
+        self.fleet("once")
+        self.put("api-mode", {"1": "CLOSED"})
+        closed = json.loads(self.loop("snapshot", "github", FIRST))
+        self.put("lane-pass", closed)
+        self.assertIn("state=done", self.loop("update", FIRST, str(self.state / "lane-pass")))
+        registry = self.get("pr-loops.json")["loops"][FIRST]
+        self.assertTrue(registry.get("closedAt"))
+        self.exercise_reopen_crash(registry)
+
+    def test_reopen_checkpoint_gap_with_host_observed_close(self):
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.put("api-mode", {"1": "CLOSED"})
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.exercise_reopen_crash(self.get("pr-loops.json")["loops"][FIRST])
+
+    def exercise_reopen_crash(self, registry):
+        config = {"extra": {"1": {"commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "FAILURE"}}}]}}}}
+        self.put("api-mode", config)
+        # Make the closed-PR check due. Kill the real poller immediately before its atomic registry replace.
+        doc = self.get("pr-poller/checkpoints.json")
+        doc["attempted"][FIRST]["at"] = "2000-01-01T00:00:00Z"
+        self.put("pr-poller/checkpoints.json", doc)
+        (self.state / "sitecustomize.py").write_text(
+            """import json, os, signal
+replace = os.replace
+def kill_before_registry(src, dst, *args, **kwargs):
+    if str(dst).endswith('/pr-loops.json'):
+        with open(dst) as f:
+            prior = json.load(f)['loops']['example/one#1']['state']
+        with open(src) as f:
+            next_state = json.load(f)['loops']['example/one#1']['state']
+        if prior == 'done' and next_state != 'done':
+            os.kill(os.getpid(), signal.SIGKILL)
+    return replace(src, dst, *args, **kwargs)
+os.replace = kill_before_registry
+""")
+        proc = subprocess.run([str(FLEET), "pr-loop", "poll", "once"],
+                              env=dict(self.env, PYTHONPATH=str(self.state)), capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, -9, proc.stdout + proc.stderr)
+        self.assertEqual(self.get("pr-loops.json")["loops"][FIRST], registry)
+        checkpoint = self.get("pr-poller/checkpoints.json")["prs"][FIRST]
+        self.assertEqual([event["reason"] for event in checkpoint["pending"]], ["checks-red"])
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertNotEqual(self.get("pr-loops.json")["loops"][FIRST]["state"], "done")
+        self.assertEqual(self.fleet("once")["sent"], 0)
 
     def test_future_heartbeat_and_active_healthy_pass(self):
         self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))

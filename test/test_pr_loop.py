@@ -959,6 +959,8 @@ class TestPerOwnerAccounts(StateCase):
             swept = {s["pr"]["key"]: s for s in map(json.loads, f)}
         self.assertTrue(swept)
         for key, s in swept.items():
+            P.put_loop({"key": key, "as": P.evaluate(s)["as"], "host": "github",
+                        "state": "waiting-on-them", "lane": "prl-fingerprint"})
             r = self.snap(key)
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(P.fingerprint(json.loads(r.stdout)), P.fingerprint(s), key)

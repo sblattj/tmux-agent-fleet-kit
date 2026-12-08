@@ -49,7 +49,8 @@ def merge_ready(pr):
     if pr.get("draft") or pr.get("mergeBlocked") is True:
         return False
     required = [c for c in loops.check_list(pr) if c["required"] is not False]
-    states = {c["state"] for c in required} if required else {pr.get("build")}
+    states = {c["state"] for c in required} if required else {
+        "pending" if pr.get("checksPending") else pr.get("build")}
     approval = pr.get("reviewDecision") or pr.get("reviewState")
     if approval not in (None, "approved") or states & {"failing", "pending"}:
         return False
@@ -63,7 +64,7 @@ def action_inputs(snapshot, evaluation):
     pr = snapshot["pr"]
     role = evaluation["as"]
     head = pr.get("headSha") or ""
-    facts = {}
+    facts, comment_threads = {}, {}
     codes = {r["code"] for r in evaluation["reasons"]}
     stamp = snapshot.get("myStamp") or {}
     if codes & {"new-commits", "stale-stamp", "vote-head-unknown"}:
@@ -84,22 +85,43 @@ def action_inputs(snapshot, evaluation):
     for thread in snapshot.get("threads") or []:
         if not isinstance(thread, dict):
             continue
-        status = loops._thread_status(thread, loops._ids(snapshot), role, snapshot.get("acked"))
+        filtered = dict(thread, comments=[c for c in thread.get("comments") or []
+                                          if isinstance(c, dict) and not loops.is_bot(c)])
+        status = loops._thread_status(filtered, loops._ids(snapshot), role, snapshot.get("acked"))
         if status and status[0] in {"reply-to-us", "thread-theirs"}:
             code, last, fix = status
             tid = str(thread.get("id") or "?")
-            facts["thread:" + tid] = ("first-comment", [code, loops.comment_key(last), last.get("body"), fix])
+            name = "thread:" + tid
+            facts[name] = ("first-comment", [code, loops.comment_key(last), last.get("body"), fix])
+            comment_threads[digest(name)] = digest(tid)
             # A body edit can land on an older comment while the actionable last reply stays the same.
-            for comment in thread.get("comments") or []:
+            for comment in filtered["comments"]:
                 if (isinstance(comment, dict) and comment is not last
                         and not loops._is_me(comment.get("author"), loops._ids(snapshot))):
-                    facts["comment:" + tid + ":" + str(comment.get("id"))] = (
+                    name = "comment:" + tid + ":" + loops.comment_key(comment)
+                    comment_threads[digest(name)] = digest(tid)
+                    facts[name] = (
                         "first-comment", [loops.comment_key(comment), comment.get("body")])
     tasks = Counter(str(t.get("text") or "") for t in snapshot.get("tasks") or []
                     if isinstance(t, dict) and t.get("open"))
     for task, count in tasks.items():
         facts["task:" + task] = ("needs-work", count)
-    return {digest(name): (reason, digest(value)) for name, (reason, value) in facts.items()}
+    return {digest(name): (reason, digest(value)) for name, (reason, value) in facts.items()}, comment_threads
+
+
+def resolved_threads(snapshot):
+    return {digest(str(th.get("id") or "?")) for th in snapshot.get("threads") or []
+            if isinstance(th, dict) and th.get("resolved")}
+
+
+def event_threads(event, resolved):
+    """None denotes an ordinary event; an empty set denotes a cleared comment event."""
+    return set(event["threads"]) - resolved if "threads" in event else None
+
+
+def lane_closed_at(entry):
+    closed = any(r.get("code") == "declined" for r in entry.get("reasons") or [] if isinstance(r, dict))
+    return (entry.get("closedAt") or entry.get("updated")) if entry.get("state") == "done" and closed else None
 
 
 def checkpoint(key):
@@ -121,9 +143,9 @@ def record_for_entry(record, entry):
     return record if record.get("bindingRevision") == entry.get("bindingRevision") else {}
 
 
-def lane_facts(snapshot, record):
+def lane_facts(snapshot, record, entry):
     """Normalize unversioned host votes the same way for the lane and the poller."""
-    pin = review_pin(snapshot, record)
+    pin = review_pin(snapshot, record, entry) if record else None
     if pin is None:
         return snapshot
     stamp = dict(snapshot["myStamp"], sha=pin[1])
@@ -131,24 +153,27 @@ def lane_facts(snapshot, record):
                 voteHeadUnknown=not pin[1])
 
 
-def visible_events(record, entry):
+def visible_events(record, entry, snapshot=None):
     lane = entry.get("lane")
     acked = set(entry.get("seenWakeEvents") or [])
     events = {event["id"]: event for event in record.get("delivered", []) if event.get("owner") == lane}
     events.update({event["id"]: event for event in record.get("pending", [])})
+    resolved = resolved_threads(snapshot) if snapshot else set()
     return {eid: event["reason"] for eid, event in events.items()
-            if event.get("reason") in REASON_NEXT and eid not in acked}
+            if event.get("reason") in REASON_NEXT and eid not in acked
+            and event_threads(event, resolved) != set()}
 
 
 def comment_versions(snapshot):
     """Remember versions even when the lane already replied or acknowledged the thread."""
     ids = loops._ids(snapshot)
     return {
-        digest([thread.get("id"), loops.comment_key(comment)]): digest(comment.get("body") or "")
-        for thread in snapshot.get("threads") or [] if isinstance(thread, dict)
+        digest([thread.get("id"), loops.comment_key(comment)]): (
+            digest(comment.get("body") or ""), digest(str(thread.get("id") or "?")))
+        for thread in snapshot.get("threads") or [] if isinstance(thread, dict) and not thread.get("resolved")
         for comment in thread.get("comments") or [] if isinstance(comment, dict)
         and not loops._is_me(comment.get("author"), ids)
-        and not (loops.issue_level(thread) and loops.is_bot(comment))
+        and not loops.is_bot(comment)
     }
 
 
@@ -214,7 +239,7 @@ def valid_record(record):
                     for e in record["pending"]))
 
 
-def review_pin(snapshot, record):
+def review_pin(snapshot, record, entry=None):
     stamp = snapshot.get("myStamp")
     if not stamp:
         return None
@@ -222,6 +247,9 @@ def review_pin(snapshot, record):
     if "myVoteRevision" not in snapshot:
         return None  # the host supplied a commit on this stamp
     evidence = digest([snapshot.get("me"), stamp.get("value"), revision])
+    accepted = (entry or {}).get("recheckedVote")
+    if isinstance(accepted, list) and len(accepted) == 2 and accepted[0] == evidence:
+        return accepted
     prior = record.get("reviewPin")
     if isinstance(prior, list) and len(prior) == 2 and prior[0] == evidence:
         return prior
@@ -266,97 +294,154 @@ class Poller:
             if old is not None and not valid_record(old):
                 raise ValueError("invalid PR checkpoint")
             old = record_for_entry(old or {}, entry)
-            pin = review_pin(snapshot, old)
-            snap = lane_facts(loops.with_acks(snapshot, registry["loops"]), old)
+            pin = review_pin(snapshot, old, entry)
+            # The first poll must place an unversioned vote even though legacy lane commands haven't switched.
+            snap = lane_facts(loops.with_acks(snapshot, registry["loops"]),
+                              old or {"reviewPin": pin}, entry)
             ev = loops.evaluate(snap, entry.get("as"))
             head = ev["headSha"]
             owner = [entry.get("lane"), ev["as"]]
-            prior = old.get("actions", {})
+            prior = dict(old.get("actions", {}))
             ready = dict(old.get("readyDelivered", {}))
-            current = {} if terminal else action_inputs(snap, ev)
-            seen = entry.get("seenFingerprint") == loops.fingerprint(snap)
-            reopened = bool(old.get("closedAt")) and not terminal
-            if reopened:
+            current, thread_facts = ({}, {}) if terminal else action_inputs(snap, ev)
+            lane_fp = entry.get("seenPollFingerprint")
+            legacy = loops.sweep_facts(loops.with_acks(snapshot, registry["loops"])) if not lane_fp else None
+            if lane_fp:
+                same_facts = lane_fp == loops.fingerprint(snap, tracked=True)
+                checked_after_poll = old.get("observation") == entry.get("seenPollObservation")
+            else:
+                same_facts = entry.get("seenFingerprint") == loops.fingerprint(legacy)
+                checked_after_poll = old.get("laneFingerprint") != entry.get("seenFingerprint")
+            seen = same_facts and (not old or checked_after_poll)
+            legacy_actions = action_inputs(legacy, loops.evaluate(legacy, entry.get("as")))[0] if seen and legacy else None
+            reopening_after_kill = self.interrupted_reopen(old, entry)
+            reopened = bool(old.get("closedAt") or reopening_after_kill or lane_closed_at(entry)) and not terminal
+            if not terminal and entry.get("state") == "done" and not reopened:
+                return  # a manual disposal is different from a confirmed host close
+            if reopened and not reopening_after_kill:
                 prior, ready = {}, {}
-                loops._apply_eval(entry, ev)
-            if not terminal and entry.get("state") == "done":
-                return  # manually disposed; only resume an observed close
-            current_reasons = {reason for reason, _revision in current.values()}
+            resolved = resolved_threads(snap)
+            prior_threads = dict(old.get("threadFacts", {}))
+            prior_red = set(old.get("redFacts", []))
+            red = {fact for fact, (reason, _revision) in current.items() if reason == "checks-red"}
+            partial = snap.get("partialRead")
+            checks = loops.check_list(snap["pr"])
+            known_checks = {digest("check:" + c["name"]) for c in checks if c["state"] in {"pending", "passing"}}
+            if not partial and (snap["pr"].get("build") in {"pending", "passing"}
+                                or snap["pr"].get("checksPending")):
+                known_checks.update(prior_red - red)
+            cleared = (prior_red & known_checks) - red
+            prior_red.difference_update(cleared)
+            prior_red.update(red)
+            cleared.update(fact for fact, thread in prior_threads.items() if thread in resolved)
+            if not partial and digest("review") not in current:
+                cleared.add(digest("review"))
+            for fact in cleared:
+                prior.pop(fact, None)
+                prior_threads.pop(fact, None)
+
             ready_state = merge_ready(snapshot["pr"])
+            current_reasons = {reason for reason, _revision in current.values()}
             old_comments = old.get("comments", {})
             comments = comment_versions(snap)
-            edited = (ev["as"] == "author" and any(
-                old_comments.get(comment, body) != body for comment, body in comments.items()))
-            if edited:
-                current_reasons.add("first-comment")
-            pending = []
-            for event in old.get("pending", []):
+            edited = {thread for comment, (body, thread) in comments.items()
+                      if ev["as"] == "author" and comment in old_comments
+                      and old_comments[comment] not in (body, [body, thread])}
+
+            def live_event(event):
                 reason = event.get("reason") or ("closed" if event.get("terminal") else "needs-work")
+                threads = event_threads(event, resolved)
                 if terminal:
                     keep = reason == "closed"
+                elif reason == "first-comment":
+                    keep = threads != set()
                 else:
                     keep = reason != "closed" and event.get("head", old.get("head", head)) == head
                     if reason == "ready" and ready_state is False:
                         keep = False
-                    if reason in {"needs-work", "new-commit-after-approval"} and not snap.get("partialRead"):
+                    if reason in {"needs-work", "new-commit-after-approval"} and not partial:
                         keep &= reason in current_reasons
-                    if reason == "checks-red" and snapshot["pr"].get("build") == "passing" and not snap.get("partialRead"):
-                        keep &= "checks-red" in current_reasons
-                if keep:
-                    pending.append(dict(event, reason=reason, owner=owner[0], head=head, pr=key))
-            delivered = [event for event in old.get("delivered", [])
-                         if event["id"] not in (entry.get("seenWakeEvents") or [])
-                         and event.get("head") == head and bool(event.get("terminal")) == bool(terminal)
-                         and (event.get("reason") != "ready" or "ready" in current_reasons)]
+                    if reason == "checks-red" and not partial and (known_checks or cleared):
+                        keep &= bool(red or prior_red)
+                if not keep:
+                    return None
+                updated = dict(event, reason=reason, head=head, pr=key)
+                if threads is not None:
+                    updated["threads"] = sorted(threads)
+                return updated
+
+            seen_events = set(entry.get("seenWakeEvents") or [])
+            pending = [dict(live, owner=owner[0]) for event in old.get("pending", [])
+                       if event["id"] not in seen_events and (live := live_event(event))]
+            delivered = [live for event in old.get("delivered", [])
+                         if event["id"] not in seen_events and (live := live_event(event))]
             reasons = set()
-            if not terminal and not seen:
-                if edited:
-                    reasons.add("first-comment")
-                # A host change can invalidate the old intent's head without resolving its work.
-                if old.get("head") and old["head"] != head:
-                    reasons.update(event["reason"] for event in old.get("pending", [])
-                                   if event.get("reason") in current_reasons & {"first-comment", "needs-work"})
-            has_handoff = old and old.get("owner") != owner
+            terminal_fp = loops.fingerprint(loops.sweep_facts(snapshot)) if terminal else None
+            new_threads = set()
+            has_handoff = bool(old and old.get("owner") != owner)
+            if has_handoff and not terminal:
+                for event in delivered:
+                    if event["owner"] != owner[0] and event["reason"] == "first-comment":
+                        reasons.add("first-comment")
+                        new_threads.update(event.get("threads", []))
             if terminal:
-                if not old.get("closedAt") and not pending:
+                if not old.get("closedAt") and not lane_closed_at(entry) and not pending:
                     reasons.add("closed")
             else:
+                if edited and (not seen or not lane_fp):
+                    reasons.add("first-comment")
+                    new_threads.update(edited)
+                if not seen and old.get("head") and old["head"] != head:
+                    if "needs-work" in current_reasons and any(e.get("reason") == "needs-work"
+                                                              for e in old.get("pending", [])):
+                        reasons.add("needs-work")
                 for fact, (reason, revision) in current.items():
                     if reason == "ready":
                         if owner[0] not in ready.get(head, []):
                             reasons.add(reason)
-                    elif (not seen or has_handoff) and (prior.get(fact) != revision or has_handoff):
-                        reasons.add(reason)
-            for reason in sorted(reasons - {event["reason"] for event in pending}):
+                    else:
+                        lane_saw_fact = seen and (legacy_actions is None or
+                                                  legacy_actions.get(fact) == (reason, revision))
+                        if has_handoff or (not lane_saw_fact and prior.get(fact) != revision):
+                            reasons.add(reason)
+                            if fact in thread_facts:
+                                new_threads.add(thread_facts[fact])
+
+            for reason in sorted(reasons):
+                existing = next((event for event in pending if event["reason"] == reason), None)
+                if existing is not None:
+                    if reason == "first-comment":
+                        existing["threads"] = sorted(set(existing.get("threads", [])) | new_threads)
+                    continue
                 event = {"id": "pr-poll-" + uuid.uuid4().hex, "reason": reason, "pr": key,
                          "owner": owner[0], "head": head}
+                if reason == "first-comment" and new_threads:
+                    event["threads"] = sorted(new_threads)
                 if terminal:
                     event.update(terminal=terminal, registryVersion=registry_version(entry),
-                                 fingerprint=loops.fingerprint(snap))
+                                 fingerprint=terminal_fp)
                 pending.append(event)
             actions = dict(prior, **{fact: revision for fact, (_reason, revision) in current.items()})
-            red_facts = set(old.get("redFacts", []))
-            known_red = {fact for fact, (reason, _revision) in current.items() if reason == "checks-red"}
-            if not snap.get("partialRead") and snap["pr"].get("build") == "passing":
-                for fact in red_facts - known_red:
-                    actions.pop(fact, None)
-                red_facts = known_red
-            else:
-                red_facts.update(known_red)
-            if terminal:
-                actions = {}
-            fresh = dict(old, owner=owner, actions=actions, pending=pending, delivered=delivered,
+            reopening = ({"registryVersion": registry_version(entry)} if reopened and entry.get("state") == "done"
+                         else None)
+            fresh = dict(old, owner=owner, actions={} if terminal else actions, pending=pending, delivered=delivered,
                          readyDelivered=ready, reviewPin=pin, head=head,
-                         closedAt=(old.get("closedAt") or loops.now_iso()) if terminal else None,
-                         terminalState=terminal, bindingRevision=entry.get("bindingRevision"),
-                         redFacts=sorted(red_facts), comments=dict(old_comments, **comments),
-                         readyUnknown=ready_state is None)
+                         closedAt=(old.get("closedAt") or lane_closed_at(entry) or loops.now_iso()) if terminal else None,
+                         terminalState=terminal, bindingRevision=entry.get("bindingRevision"), reopening=reopening,
+                         threadFacts=dict(prior_threads, **thread_facts),
+                         redFacts=sorted(prior_red), comments=dict(old_comments, **comments),
+                         readyUnknown=ready_state is None, observation=uuid.uuid4().hex,
+                         laneFingerprint=entry.get("seenFingerprint"))
             with self.save_lock:
                 self.records[key] = fresh
                 self.save()
             if terminal and entry.get("state") != "done":
                 loops._apply_eval(entry, ev)
-                entry["seenFingerprint"] = loops.fingerprint(snap)
+                entry["closedAt"] = fresh["closedAt"]
+                entry["seenFingerprint"] = terminal_fp
+            elif reopened:
+                loops._apply_eval(entry, ev)
+                entry.pop("closedAt", None)
             for field in ("hostName", "url", "serverKey"):
                 if not entry.get(field) and snapshot["pr"].get(field):
                     entry[field] = snapshot["pr"][field]
@@ -384,6 +469,11 @@ class Poller:
 
         loops.edit_registry(recover, strict=True)
 
+    @staticmethod
+    def interrupted_reopen(record, entry):
+        return (isinstance(record, dict) and (record.get("reopening") or {}).get("registryVersion")
+                == registry_version(entry))
+
     def flush(self, cfg, key, allow_work):
         record = self.records.get(key)
         if record is None and key not in self.records:
@@ -400,7 +490,8 @@ class Poller:
         if not record_for_entry(record, entry):
             self.retire(key, record, list(record["pending"]), "registered server changed")
             return 0, 0
-        if entry.get("state") == "done" and not record.get("closedAt"):
+        if (entry.get("state") == "done" and not record.get("closedAt") and not lane_closed_at(entry)
+                and not self.interrupted_reopen(record, entry)):
             disposed = [event for event in record["pending"] if not event.get("terminal")]
             if disposed:
                 self.retire(key, record, disposed, "PR already done")
@@ -408,11 +499,14 @@ class Poller:
                   if (entry.get("state") == "done" if event.get("terminal") else
                       allow_work and entry.get("state") != "done"
                       and not (event.get("reason") == "ready" and record.get("readyUnknown")))]
-        if not events:
+        if not record["pending"]:
             return 0, 0
         target = loops._roster(strict=True).get(lane)
         if not isinstance(target, dict):
-            return 0, 0  # the name may return later
+            hold = mesh.hold_reason(lane, None)
+            return (0, 0) if hold and "is off" in hold else (0, lane)
+        if not events:
+            return 0, 0
         ids = [event["id"] for event in events]
         bundle = {"id": ids[0] if len(ids) == 1 else "pr-poll-" + digest(ids)[:32],
                   "reasons": sorted({event.get("reason") or ("closed" if event.get("terminal") else "needs-work")
@@ -475,11 +569,16 @@ class Poller:
             print("PR poller: %s failed (%s)" % (key, type(error).__name__), file=sys.stderr)
             report["errors"] += 1
 
+        retrying = {}
+
         def flush(key, allow_work=False):
             try:
                 sent, waiting = self.flush(cfg, key, allow_work)
                 report["sent"] += sent
-                report["waiting"] += waiting
+                if waiting:
+                    retrying[key] = waiting
+                else:
+                    retrying.pop(key, None)
             except Exception as e:
                 failed(key, e)
 
@@ -495,7 +594,9 @@ class Poller:
                 self.observe(key, snap, entry)
                 report["checked"] += 1
                 if snap.get("partialRead"):
-                    report["partial"] = report.get("partial", 0) + 1
+                    report.setdefault("partialPRs", []).append(key)
+                    report["partial"] = len(report["partialPRs"])
+                    print("PR poller: %s partly read" % key, file=sys.stderr)
                 report["terminal"] += snap["pr"]["state"].lower() in TERMINAL
             except Exception as e:
                 failed(key, e)
@@ -518,13 +619,15 @@ class Poller:
                     failed(key, ValueError("invalid registry entry"))
                 elif entry.get("lane") and repos.is_allowed(cfg, key):
                     record = self.records.get(key)
-                    closed = hosts._parse(record.get("closedAt")) if isinstance(record, dict) else None
+                    record = record if isinstance(record, dict) else {}
+                    closed = hosts._parse(record.get("closedAt") or lane_closed_at(entry))
                     attempt = self.doc.get("attempted", {}).get(key) or {}
                     tried = hosts._parse(attempt.get("at"))
                     now = datetime.datetime.now(datetime.timezone.utc)
-                    if entry.get("state") != "done" or (closed and now - closed < REOPEN_WINDOW
-                                                        and record.get("terminalState") != "merged"
-                                                        and (not tried or now - tried >= REOPEN_INTERVAL)):
+                    if (entry.get("state") != "done" or self.interrupted_reopen(record, entry)
+                        or (closed and now - closed < REOPEN_WINDOW
+                            and record.get("terminalState") != "merged"
+                            and (not tried or now - tried >= REOPEN_INTERVAL))):
                         tracked[key] = entry
             if fixtures is not None:
                 for key in tracked:
@@ -536,6 +639,8 @@ class Poller:
                 self.poll_hosts(source, tracked, observation, failed, report)
         except Exception as e:
             failed("pass", e)
+        report["waiting"] = len(retrying)
+        report["waitingOwners"] = {key: owner for key, owner in retrying.items() if isinstance(owner, str)}
         report["finishedAt"] = loops.now_iso()
         self.heartbeat(report)
         print(json.dumps(report, sort_keys=True), flush=True)
@@ -611,7 +716,7 @@ def status(directory, args):
         stale = age > max_age or (not finished and (now - started).total_seconds() > min(max_age, PASS_BUDGET))
         unhealthy = (age < 0 or started > now or not last_at or last_at > now
                      or (now - last_at).total_seconds() > max_age
-                     or any(last.get(field) for field in ("errors", "waiting", "limited", "partial")))
+                     or any(last.get(field) for field in ("errors", "waiting", "limited")))
         if not finished:
             with (directory / "poll.lock").open("a") as lock:
                 try:
@@ -626,6 +731,11 @@ def status(directory, args):
         print(json.dumps(dict(data, status=state), sort_keys=True))
     else:
         print("PR poller: " + state)
+        observed = last if data else {}
+        for key in sorted(observed.get("partialPRs", [])):
+            print("  %s partly read" % key)
+        for key, owner in sorted(observed.get("waitingOwners", {}).items()):
+            print("  %s waiting for %s (owner missing from roster)" % (key, owner))
     return 0 if state == "ok" else 1
 
 
