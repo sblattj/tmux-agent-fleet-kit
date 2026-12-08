@@ -195,7 +195,8 @@ class ReplayCallBesideClaims(BoundedCase):
             rows[0]["meta"]["started"] = json.loads(self.source.read_text().splitlines()[0])["meta"]["started"]
         rows += [{"n": n, "t": n + 1, "who": "them", "name": "Speaker A", "text": t} for n, t in enumerate(lines)]
         self.source.write_text("".join(json.dumps(row) + "\n" for row in rows))
-        return self.there.fleet("watch", "live-nudge", "ingest", str(self.source), "--to", self.here.name).stdout.strip()
+        done = self.there.fleet("watch", "live-nudge", "ingest", str(self.source), "--to", self.here.name)
+        return done.stdout.strip()
 
     def followed(self, cid):
         """What INBOX reads of the call, after one intake pass on each side."""
