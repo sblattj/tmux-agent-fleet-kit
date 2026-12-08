@@ -1,5 +1,5 @@
 """Exercise the real fleet dispatch with isolated state and a fake gh executable."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler
@@ -1071,7 +1071,8 @@ class GrantCLI(unittest.TestCase):
         self.assertEqual(self.cli("stop", PR)["state"], "stopped")
         self.assertEqual(self.mutations(), [])
 
-    def cli_with_late_lock(self, args, endpoint, database, *, read_only=False):
+    @contextmanager
+    def held_cli(self, args, endpoint):
         self.configure(hold=endpoint)
         cmd = [str(FLEET), "pr-grant", *args]
         self.ready.unlink(missing_ok=True)
@@ -1083,17 +1084,21 @@ class GrantCLI(unittest.TestCase):
                 while not self.ready.exists() and pending.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.02)
                 self.assertTrue(self.ready.exists())
-                with closing(sqlite3.connect(self.state / database)) as locker:
-                    if read_only:
-                        locker.execute("BEGIN")
-                        locker.execute("SELECT 1 FROM grants").fetchall()
-                    else:
-                        locker.execute("BEGIN IMMEDIATE")
-                    self.release.touch()
-                    out, err = pending.communicate(timeout=8)
-                    self.assertNotEqual(pending.returncode, 0, out)
+                yield pending
             finally:
                 self.release.touch()
+
+    def cli_with_late_lock(self, args, endpoint, database, *, read_only=False):
+        with self.held_cli(args, endpoint) as pending:
+            with closing(sqlite3.connect(self.state / database)) as locker:
+                if read_only:
+                    locker.execute("BEGIN")
+                    locker.execute("SELECT 1 FROM grants").fetchall()
+                else:
+                    locker.execute("BEGIN IMMEDIATE")
+                self.release.touch()
+                out, err = pending.communicate(timeout=8)
+                self.assertNotEqual(pending.returncode, 0, out)
         return err
 
     def test_authority_lock_after_host_read_reports_retry_from_write(self):
@@ -1109,7 +1114,8 @@ class GrantCLI(unittest.TestCase):
         err = self.cli_with_late_lock(("grant", PR, "--call", "Q1"), self.events_path,
                                       "pr-grants.sqlite3", read_only=True)
         with self.subTest("initial lock"):
-            self.assertIn("PR grant receipts are busy; try again", err)
+            self.assertIn("yes was used; open a fresh call", err)
+            self.assertNotIn("try again", err)
         self.assertIsNone(self.cli("status", PR))
         with self.subTest("retry with a consumed yes"):
             self.cli("grant", PR, "--call", "Q1", error="has already been used; open a fresh call")
@@ -1130,11 +1136,54 @@ class GrantCLI(unittest.TestCase):
         with self.subTest("after host write"):
             err = self.cli_with_late_lock(args, endpoint, "pr-grants.sqlite3")
             self.assertEqual(self.cli("log", PR)[0]["outcome"], "started")
-            self.assertIn("PR grant receipts are busy; try again", err)
+            self.assertIn("action 1 may have been sent", err)
+            self.assertIn("retry with the same request ID", err)
         (_, _, posted), = self.mutations()
         self.responses[f"GET {endpoint}?per_page=100"] = [[{"id": 7, "body": posted["body"]}]]
         self.assertEqual(self.cli(*args)["outcome"], "succeeded")
         self.assertEqual(len(self.mutations()), 1)
+
+    def test_late_push_base_receipt_lock_asks_to_check_and_resolve(self):
+        self.grant()
+        endpoint = f"{REPO}/git/refs/heads/{BASE}"
+        self.responses["PATCH " + endpoint] = {"ref": f"refs/heads/{BASE}", "object": {"sha": HEAD}}
+        args = ("run", PR, "push-base", "--request-id", "base-locked")
+        err = self.cli_with_late_lock(args, endpoint, "pr-grants.sqlite3")
+        self.assertIn("action 1 may have been sent", err)
+        self.assertIn("check GitHub and use resolve", err)
+        self.assertEqual(self.cli("log", PR)[0]["outcome"], "started")
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_refused_comment_checks_marker_before_resending(self):
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        listing = f"GET {endpoint}?per_page=100"
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id")
+        for posted in (True, False):
+            with self.subTest(posted=posted):
+                request_id = f"comment-{posted}"
+                self.failures["POST " + endpoint] = 403
+                self.cli(*args, request_id, error="refused")
+                before = len(self.mutations())
+                body = self.mutations()[-1][2]["body"]
+                del self.failures["POST " + endpoint]
+                self.responses["POST " + endpoint] = {"id": 8}
+                if posted:
+                    self.failures[listing] = 502
+                    with self.subTest("unreadable marker search"):
+                        self.cli(*args, request_id, error="HTTP 502")
+                        self.assertEqual(len(self.mutations()), before)
+                    del self.failures[listing]
+                    self.responses[listing] = [[{"id": n, "body": body} for n in (7, 8)]]
+                    with self.subTest("ambiguous marker search"):
+                        self.cli(*args, request_id, error="ambiguous match")
+                        self.assertEqual(len(self.mutations()), before)
+                self.responses[listing] = [[{"id": 7, "body": body}]] if posted else [[]]
+                result = self.cli(*args, request_id)
+                self.assertEqual(result["host_id"], "7" if posted else "8")
+                self.assertEqual(len(self.mutations()), before if posted else before + 1)
+                if not posted:
+                    self.assertEqual(self.mutations()[-1][2]["body"], body)
 
     def test_late_receipt_lock_reports_retry_in_resolve(self):
         self.grant()
@@ -1169,6 +1218,29 @@ class GrantCLI(unittest.TestCase):
             self.assertEqual(self.cli("log", PR), [])
         finally:
             path.chmod(0o600)
+        self.assertEqual(self.cli(*args)["outcome"], "succeeded")
+        self.assertEqual(len(self.mutations()), 1)
+
+    def test_authority_that_becomes_read_only_during_preflight_prevents_send(self):
+        if os.geteuid() == 0:
+            self.skipTest("root can write a chmod 400 file")
+        self.grant()
+        endpoint = f"{REPO}/issues/12/comments"
+        self.responses["POST " + endpoint] = {"id": 7}
+        args = ("run", PR, "comment", "--body-file", str(self.body), "--request-id", "mid-readonly")
+        path = self.state / "pr-grant-authority.sqlite3"
+        with self.held_cli(args, self.events_path) as pending:
+            path.chmod(0o400)
+            try:
+                self.cli("stop", PR, error="readonly database")
+                self.release.touch()
+                out, err = pending.communicate(timeout=8)
+                self.assertNotEqual(pending.returncode, 0, out)
+                self.assertIn("read-only; cannot record a stop", err)
+                self.assertEqual(self.mutations(), [])
+                self.assertEqual(self.cli("log", PR), [])
+            finally:
+                path.chmod(0o600)
         self.assertEqual(self.cli(*args)["outcome"], "succeeded")
         self.assertEqual(len(self.mutations()), 1)
 

@@ -303,29 +303,36 @@ def grant(db, authority, key, cid, host):
     _, _, pr_id = host.open_pr(key, answered)
     # Commit the one-use record first. A crash can consume a yes without
     # activating it, but never activates a yes whose consumption was lost.
-    with write(db, busy_message=RECEIPTS_BUSY), write(authority, busy_message=AUTHORITY_BUSY):
-        recovered = authority.execute("SELECT max(after) FROM recovery").fetchone()[0]
-        if recovered and answered <= recovered:
-            raise Refused("PR grant authority was missing when receipts existed. Do not delete it. "
-                          "Open a fresh call and answer it again before importing the grant.")
-        stopped = authority.execute("SELECT at FROM stops WHERE pr = ?", (key,)).fetchone()
-        if stopped and answered <= stopped["at"]:
-            raise Refused("grant predates the stop")
-        if (authority.execute("SELECT 1 FROM used_calls WHERE call = ?", (cid,)).fetchone()
-                or db.execute("SELECT 1 FROM grants WHERE call = ?", (cid,)).fetchone()):
-            raise Refused("grant call has already been used; open a fresh call")
-        row = db.execute("SELECT * FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone()
-        if row:
-            # A fresh answer can replace a pre-authority prototype grant.
-            record = authority.execute("SELECT stopped_at FROM used_calls WHERE call = ? AND pr = ?",
-                                       (row["call"], key)).fetchone()
-            if record and not record["stopped_at"]:
-                raise Refused("PR already has an active grant")
-            db.execute("UPDATE grants SET state = 'stopped', ended_at = ? WHERE call = ?",
-                       (record["stopped_at"] if record else now(), row["call"]))
-        authority.execute("INSERT INTO used_calls VALUES (?, ?, NULL)", (cid, key))
-        db.execute("INSERT INTO grants VALUES (?, ?, ?, ?, ?, ?, 'active', NULL)",
-                   (cid, key, pr_id, words, raw_time, now()))
+    with write(db, busy_message=RECEIPTS_BUSY):
+        with write(authority, busy_message=AUTHORITY_BUSY):
+            recovered = authority.execute("SELECT max(after) FROM recovery").fetchone()[0]
+            if recovered and answered <= recovered:
+                raise Refused("PR grant authority was missing when receipts existed. Do not delete it. "
+                              "Open a fresh call and answer it again before importing the grant.")
+            stopped = authority.execute("SELECT at FROM stops WHERE pr = ?", (key,)).fetchone()
+            if stopped and answered <= stopped["at"]:
+                raise Refused("grant predates the stop")
+            if (authority.execute("SELECT 1 FROM used_calls WHERE call = ?", (cid,)).fetchone()
+                    or db.execute("SELECT 1 FROM grants WHERE call = ?", (cid,)).fetchone()):
+                raise Refused("grant call has already been used; open a fresh call")
+            row = db.execute("SELECT * FROM grants WHERE pr = ? AND state = 'active'", (key,)).fetchone()
+            if row:
+                # A fresh answer can replace a pre-authority prototype grant.
+                record = authority.execute("SELECT stopped_at FROM used_calls WHERE call = ? AND pr = ?",
+                                           (row["call"], key)).fetchone()
+                if record and not record["stopped_at"]:
+                    raise Refused("PR already has an active grant")
+                db.execute("UPDATE grants SET state = 'stopped', ended_at = ? WHERE call = ?",
+                           (record["stopped_at"] if record else now(), row["call"]))
+            authority.execute("INSERT INTO used_calls VALUES (?, ?, NULL)", (cid, key))
+            db.execute("INSERT INTO grants VALUES (?, ?, ?, ?, ?, ?, 'active', NULL)",
+                       (cid, key, pr_id, words, raw_time, now()))
+        # The authority commit succeeded. A receipt commit failure now consumes the yes.
+        try:
+            db.commit()
+        except sqlite3.Error as exc:
+            reason = "receipts are busy" if database_busy(exc) else str(exc)
+            raise Refused(f"PR grant was not recorded ({reason}); the yes was used; open a fresh call") from exc
     return {"pr": key, "call": cid, "state": "active"}
 
 
@@ -546,8 +553,12 @@ class GitHub:
             rows = [row for row in rows if row.get("in_reply_to_id") == options.comment_id]
         else:
             rows = self.api(f"repos/{repo}/issues/{number}/comments?per_page=100", pages=True)
-        ids = [row["id"] for row in rows if marker in (row.get("body") or "") and type(row.get("id")) is int]
-        return ids[0] if len(ids) == 1 else None
+        ids = [row.get("id") for row in rows if marker in (row.get("body") or "")]
+        if not ids:
+            return None
+        if len(ids) != 1 or type(ids[0]) is not int or ids[0] < 1:
+            raise HostError("GitHub returned an ambiguous match for the action marker")
+        return ids[0]
 
     def submit(self, key, action, head, base, options, marker):
         repo, number = key.split("#")
@@ -605,11 +616,17 @@ def receipt_result(row):
     return {field: row[field] for field in ("id", "pr", "action", "head", "host_id", "outcome")}
 
 
-def finish(db, receipt, host_id, detail=None):
-    with write(db, busy_message=RECEIPTS_BUSY):
+def sent_receipt_busy(receipt, action):
+    recovery = ("check GitHub and use resolve after the receipt is no longer in progress"
+                if action == "push-base" else "retry with the same request ID")
+    return f"PR grant receipts are busy; action {receipt} may have been sent; {recovery}"
+
+
+def finish(db, receipt, host_id, action):
+    with write(db, busy_message=sent_receipt_busy(receipt, action)):
         at = now()
-        db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ?, detail = ? WHERE id = ?",
-                   (at, str(host_id) if host_id is not None else None, detail, receipt))
+        db.execute("UPDATE actions SET outcome = 'succeeded', finished_at = ?, host_id = ?, detail = NULL WHERE id = ?",
+                   (at, str(host_id) if host_id is not None else None, receipt))
         row = db.execute("SELECT * FROM actions WHERE id = ?", (receipt,)).fetchone()
         if row["action"] == "merge":
             db.execute("UPDATE grants SET state = 'closed', ended_at = ? WHERE call = ? AND state = 'active'",
@@ -639,16 +656,19 @@ def run(db, authority, key, options, host):
     intent, body_hash = request_intent(options)
     previous = latest_request(db, key, options.request_id)
     retry_head = None
+    retry_marker = None
+    action = options.action
     if previous is not None:
         if previous["intent_hash"] != intent:
             raise Refused("request ID was already used for different action inputs")
         if previous["outcome"] == "succeeded":
             return receipt_result(previous)
-        if previous["outcome"] in ("started", "unknown"):
-            if options.action == "merge":
+        refused_comment = action == "comment" and previous["outcome"] == "refused"
+        if previous["outcome"] in ("started", "unknown") or refused_comment:
+            if action == "merge":
                 host_id, retry = host.merge_receipt(key, previous)
                 if host_id:
-                    return finish(db, previous["id"], host_id)
+                    return finish(db, previous["id"], host_id, action)
                 if not retry or still_sending(previous):
                     raise Refused(f"action {previous['id']} {previous['outcome']}: merge could not be confirmed")
                 retry_head = previous["head"]
@@ -657,12 +677,13 @@ def run(db, authority, key, options, host):
                     host_id = host.reconcile(key, previous, options)
                 except (HostError, AttributeError, KeyError, TypeError) as exc:
                     raise Refused(f"action {previous['id']} {previous['outcome']}: {exc}") from exc
-                if host_id is None:
+                if host_id is not None:
+                    return finish(db, previous["id"], host_id, action)
+                if not refused_comment or not previous["marker"]:
                     raise Refused(f"action {previous['id']} {previous['outcome']}: no matching GitHub confirmation")
-                return finish(db, previous["id"], host_id)
+                retry_marker = previous["marker"]
 
     original = active(db, authority, key)
-    action = options.action
     since = timestamp(original["answered_at"])
     try:
         head, base, pr_id = host.open_pr(key, since)
@@ -693,15 +714,16 @@ def run(db, authority, key, options, host):
                        (now(), original["call"]))
         raise
 
-    marker = uuid4().hex if action not in WRITES_BASE else None
+    marker = (retry_marker or uuid4().hex) if action not in WRITES_BASE else None
     event = "APPROVE" if action == "approve" else options.event
-    # Reserve the attempt before sending. The final grant check and reservation share the stop lock.
-    with write(db, busy_message=RECEIPTS_BUSY), write(authority, busy_message=AUTHORITY_BUSY):
-        if active(db, authority, key)["call"] != original["call"]:
+    # Reopen under the receipt lock. A connection from before preflight can still write after chmod.
+    with (write(db, busy_message=RECEIPTS_BUSY), connect_authority() as current_authority,
+          write(current_authority, busy_message=AUTHORITY_BUSY)):
+        if active(db, current_authority, key)["call"] != original["call"]:
             raise Refused("PR grant changed during preflight")
         # SQLite can take the lock on a read-only file. Check that stops are writable.
         try:
-            authority.execute("UPDATE stops SET at = at WHERE 0")
+            current_authority.execute("UPDATE stops SET at = at WHERE 0")
         except sqlite3.OperationalError as exc:
             if (getattr(exc, "sqlite_errorname", "").startswith("SQLITE_READONLY")
                     or str(exc) == "attempt to write a readonly database"):
@@ -728,11 +750,11 @@ def run(db, authority, key, options, host):
     except (HostError, AttributeError, KeyError, TypeError) as exc:
         outcome = "refused" if isinstance(exc, HostError) and exc.rejected else "unknown"
         detail = str(exc) if isinstance(exc, HostError) else "GitHub did not confirm the action"
-        with write(db, busy_message=RECEIPTS_BUSY):
+        with write(db, busy_message=sent_receipt_busy(receipt, action)):
             db.execute("UPDATE actions SET outcome = ?, finished_at = ?, detail = ? WHERE id = ? AND outcome = 'started'",
                        (outcome, now(), detail, receipt))
         raise Refused(f"action {receipt} {outcome}: {detail}") from exc
-    return finish(db, receipt, host_id)
+    return finish(db, receipt, host_id, action)
 
 
 def parser():
