@@ -9,6 +9,7 @@
 #   fleet ls                                            roster and liveness, one line per lane; a lane whose goal names
 #                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
 #                                                       items=N BUNDLED-NO-REASON (issue #152)
+#   fleet lane-view [--full|--json] [--width N]         live lane tasks, waits and desk failures
 #   fleet attach                                        tmux attach to the fleet session
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
@@ -2353,6 +2354,7 @@ case $sub in
     ROSTER=$FLEET_MOVE_STAGE
     stop_lane_pane "$1" "$2" ;;
   ls) cmd_ls ;;
+  lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
   attach) cmd_attach ;;
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
