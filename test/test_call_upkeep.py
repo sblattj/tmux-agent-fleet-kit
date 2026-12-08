@@ -962,6 +962,41 @@ m.retry_decision_delivery({cid!r})
         for marker in ("loops checked", "PR sweep checked", "held calls checked"):
             self.assertIn(marker, result.stdout)
 
+    def test_standalone_upkeep_runs_without_watch_configuration(self):
+        config = os.path.join(mesh.state_dir(), "watch.json")
+        self.assertFalse(os.path.exists(config))
+        due = self.ask("Choose overdue icon?", "lane-a", "round,line")
+        self.set_row(due, at=iso_ago(30))
+        pinned = self.pin_ask("lane-a", "Choose pinned icon for the demo?")
+        self.set_row(pinned, at=iso_ago(30))
+        answered = self.ask("Choose current icon?", "lane-b", "round,line")
+        mesh.mark_decision(answered, "a: round", answer_delivery=("DECISIONS", ""))
+        events = os.path.join(mesh.state_dir(), "watch", "events.jsonl")
+        result = self.run_ok([TD.FLEET, "decisions", "upkeep"])
+        self.assertEqual(json.loads(result.stdout), {"stale": 0, "recheck": 1, "recheckRefreshed": 1})
+        self.assertFalse(os.path.exists(config))
+        self.assertFalse(os.path.exists(events))
+        self.assertEqual(self.answers_in("lane-b"), [f"[answer {answered}] a: round"])
+        self.assertTrue(mesh.get_decision(pinned).get("refreshedAt"))
+        self.assertTrue(any(m["text"].startswith(f"RECHECK {due} ") for m in self.inbox("DECISIONS")))
+
+    def test_upkeep_replays_a_recheck_after_an_interrupted_send(self):
+        due = self.ask("Choose overdue icon?", "lane-a", "round,line")
+        self.set_row(due, at=iso_ago(30))
+        answered = self.ask("Choose current icon?", "lane-b", "round,line")
+        mesh.mark_decision(answered, "a: round", answer_delivery=("DECISIONS", ""))
+        result = self.crash("import fleet_watch as w\n"
+                            "def broken(*a): raise OSError('interrupted before sending notices')\n"
+                            "w._send = broken\nprint(w.run_call_upkeep())\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("stale notice recovery failed: OSError", result.stdout)
+        self.assertFalse(any(m["text"].startswith(f"RECHECK {due} ") for m in self.inbox("DECISIONS")))
+        self.assertEqual(self.answers_in("lane-b"), [f"[answer {answered}] a: round"])
+        for _ in range(2):
+            self.run_ok([TD.FLEET, "decisions", "upkeep"])
+        self.assertEqual(sum(m["text"].startswith(f"RECHECK {due} ") for m in self.inbox("DECISIONS")), 1)
+        self.assertEqual(self.answers_in("lane-b"), [f"[answer {answered}] a: round"])
+
     def test_watch_wake_backoff_survives_each_pass_and_warns_once(self):
         cid = self.ask("Which icon?", "lane-a", "round,line")
         outcomes = [("stub", False, "failed"), ("stub", True, "deferred (busy)"),

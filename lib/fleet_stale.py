@@ -688,7 +688,7 @@ def check_pinned(call, read=None):
     return "unchanged", cur
 
 
-def new_recheck(ledger_path, calls, now=None, notes=None):
+def new_recheck(ledger_path, calls, now=None, notes=None, *, notice_pending=False):
     """Due calls not yet flagged for this recheckAfter value; appends them and returns them. NOTES {id: text}
     (issue #280) rides on each one's RECHECK line."""
     notes = notes or {}
@@ -701,7 +701,9 @@ def new_recheck(ledger_path, calls, now=None, notes=None):
             continue
         seen.add(k)
         fresh.append(c)
-        recs.append({"at": at, "id": c["id"], "recheckAfter": due_iso(c), "line": recheck_line(c, notes.get(c["id"]))})
+        recs.append({"at": at, "id": c["id"], "recheckAfter": due_iso(c),
+                     "line": recheck_line(c, notes.get(c["id"])),
+                     **({"noticePending": True} if notice_pending else {})})
     append_jsonl(ledger_path, recs)
     return fresh
 

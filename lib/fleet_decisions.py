@@ -9,6 +9,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions tui [--one] [--plain]                           terminal / tmux fallback (also a display-popup)
   fleet decisions pick <id> [--version TOKEN] <letter|--text "..."|--edit "..."|--refuse ["why"]>
   fleet decisions retry <id>                                      re-wake the targets whose relay failed or queued
+  fleet decisions upkeep                                          run one call upkeep and answer recovery pass
   fleet decisions revise <id> [--question Q] [--options-json JSON] --why W [--source S] [--by NAME]
                                                                   new rev of an open call (old text kept, same topic)
   fleet decisions overtaken <id> --reason "<why>"                 DECIDE: close a call events have overtaken (#384);
@@ -2508,6 +2509,13 @@ def main(argv):
             human_only("forward answered task calls")
             _print(forward_answered(), as_json=True)
             return 0
+        if cmd == "upkeep":
+            if rest:
+                raise ValueError("usage: fleet decisions upkeep")
+            from fleet_watch import run_call_upkeep
+            result = run_call_upkeep()
+            _print(result)
+            return 1 if result.get("upkeepErrors") else 0
         if cmd == "retry":
             human_only("retry relays")
             res = retry(rest[0])

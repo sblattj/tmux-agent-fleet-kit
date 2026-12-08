@@ -714,14 +714,7 @@ class Engine:
             seen.close()
         self._route(routed, min_score, hold, result)
         if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
-            try:
-                self._stale(pool, now, result, hits=hits)
-            except Exception as e:
-                wlog(self.state, "stale notice recovery failed: %s" % type(e).__name__, now)
-            try:
-                mesh.retry_pending_decision_deliveries()
-            except Exception as e:
-                wlog(self.state, "decision recovery failed: %s" % type(e).__name__, now)
+            self._call_upkeep(now, result, hits)
             self._wake_pr_loops(pool, result)
             if not only or "prSweep" in only:
                 self._pr_sweep(now, force, result)
@@ -935,6 +928,19 @@ class Engine:
             lambda rows: stale.new_stale(ledger, stale.match(rows, pool, now), now, notice_pending=True),
             write=False)
 
+    def _call_upkeep(self, now, result, hits):
+        errors = []
+        for task, run in (("stale notice recovery", lambda: self._stale([], now, result, hits=hits)),
+                          ("decision recovery", mesh.retry_pending_decision_deliveries)):
+            try:
+                run()
+            except Exception as e:
+                errors.append("%s failed: %s" % (task, type(e).__name__))
+        if errors:
+            result["upkeepErrors"] = errors
+            for message in errors:
+                wlog(self.state, message, now)
+
     def _stale(self, pool, now, result, hits=None):
         """Send pending STALE notices and check the TTL of open calls."""
         if hits is None:
@@ -955,19 +961,23 @@ class Engine:
             elif verdict == "failed":
                 notes[c["id"]] = "subject check failed: " + redact(info)
             send.append(c)
-        due = stale.new_recheck(ledger, send, now, notes)
+        due = stale.new_recheck(ledger, send, now, notes, notice_pending=True)
         pending = os.path.join(self.p["dir"], "stale.jsonl")
-        receipts = os.path.join(self.p["dir"], "stale-notified.jsonl")
-        notified = {row["key"] for row in stale.read_jsonl(receipts) if isinstance(row.get("key"), str)}
-        notices = {stale.stale_key(row): row["line"] for row in stale.read_jsonl(pending)
-                   if row.get("noticePending") and isinstance(row.get("line"), str) and stale.stale_key(row) not in notified}
-        lines = list(notices.values()) + [stale.recheck_line(c, notes.get(c["id"])) for c in due]
+        batches = []
+        for path, key in ((pending, stale.stale_key), (ledger, stale.recheck_key)):
+            receipts = path.removesuffix(".jsonl") + "-notified.jsonl"
+            notified = {row["key"] for row in stale.read_jsonl(receipts) if isinstance(row.get("key"), str)}
+            notices = {key(row): row["line"] for row in stale.read_jsonl(path)
+                       if row.get("noticePending") and isinstance(row.get("line"), str) and key(row) not in notified}
+            batches.append((receipts, notices))
+        lines = [line for _, notices in batches for line in notices.values()]
         result["stale"], result["recheck"] = len(hits), len(due)
         if refreshed:
             result["recheckRefreshed"] = refreshed
         if lines:
             _send(mesh.desk_name(), "\n".join(lines))
-            stale.append_jsonl(receipts, [{"key": key} for key in notices])
+            for receipts, notices in batches:
+                stale.append_jsonl(receipts, [{"key": key} for key in notices])
 
     def _refresh_pinned(self, call, now):
         """Issue #280: the pinned PR of due CALL is unchanged: restart its clock (refreshedAt, subject.pinnedAt, a
@@ -1384,6 +1394,15 @@ def status_pane(state, interval=5.0):
 
 def state_dir():
     return mesh.state_dir()
+
+
+def run_call_upkeep():
+    """One call-upkeep pass with no source configuration or source polling."""
+    state = state_dir()
+    with _locked(state):
+        result = {}
+        Engine(state, {})._call_upkeep(utcnow(), result, [])
+        return result
 
 
 def _load_cfg_or_die(path):
