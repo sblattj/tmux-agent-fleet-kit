@@ -398,6 +398,50 @@ class TestHostFromTheShellAndUnreadRevise(HostBase):
         self.assertEqual((row["subject"]["headSha"], row["refreshedBy"]), (H2, ASKER))
         self.assertNotIn("recheckAfter", row)
 
+    def test_unread_revise_keeps_recorded_changes_when_the_host_recovers(self):
+        watch = _load("fleet_watch_unread_revise", os.path.join(ROOT, "lib", "fleet_watch.py"))
+        changed = "acme/other#2"
+        for via, by, role in (("cli", ASKER, "worker"), ("mcp", ASKER, "worker"),
+                              ("cli", "DECISIONS", "decide")):
+            with self.subTest(via=via, by=by):
+                self.code = None
+                cid = self.open_call(hours=1, headSha=H1, state="open", host="bitbucket")
+                self.set_row(cid, claims=[{"id": "c1", "text": "Related review", "refs": [changed]}])
+                now = stale.utcnow()
+                watch.Engine(self.state, {})._stale(
+                    [{"ref": changed, "eid": cid + "-related", "type": "pr.merged",
+                      "at": stale.iso(now - datetime.timedelta(minutes=1))}], now, {})
+                self.assertEqual(len(stale.current_fact_changes(self.rows()[cid])), 1)
+                self.assertNotIn("factsRefreshedAt", self.rows()[cid])
+                self.code = 502
+                env = dict(self.env, FLEET_NAME=by, FLEET_ROLE=role)
+                wording = TT.PRQ + " Wording corrected."
+                if via == "cli":
+                    revised = self.sh([TD.FLEET, "decisions", "revise", cid,
+                                       "--question", wording, "--why", "typo"], env=env)
+                    self.assertEqual(revised.returncode, 0, revised.stdout + revised.stderr)
+                    self.assertIn("not re-read", revised.stdout)
+                else:
+                    req = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+                        "name": "decision_revise", "arguments": {"id": cid, "question": wording, "why": "typo"}}}
+                    revised = self.sh(["python3", TD.MESH, "serve"], stdin=json.dumps(req) + "\n", env=env)
+                    self.assertEqual(revised.returncode, 0, revised.stderr)
+                    result = json.loads(revised.stdout.splitlines()[-1])["result"]
+                    self.assertFalse(result.get("isError"), result)
+                    self.assertIn("not re-read", self.text(result))
+                row = self.rows()[cid]
+                self.assertEqual(row["question"], wording)
+                self.code = None
+                ll = self.fleet("ll", "--json")
+                shown = next(card for card in json.loads(ll.stdout)["calls"] if card["id"] == cid)
+                answer = self.fleet("pick", cid, "--version", shown["pickVersion"], "a")
+                self.assertNotEqual(answer.returncode, 0, answer.stdout + answer.stderr)
+                self.assertIn("changed facts", answer.stderr)
+                self.assertEqual(len(stale.current_fact_changes(row)), 1)
+                self.assertIsNone(row["factsRefreshedAt"])
+                self.assertEqual(self.rows()[cid]["status"], "open")
+                self.assertFalse(any(f"[answer {cid}]" in msg for msg in self.answers_in(ASKER)))
+
     def test_revise_unread_on_the_other_hosts(self):
         self.hosts(self.gitlab(), self.ado())
         for subj, label in (({"ref": "acme/widget#12", "host": "github"}, "gh pr view"),
