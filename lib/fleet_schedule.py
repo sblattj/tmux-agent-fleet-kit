@@ -477,8 +477,10 @@ def ensure():
     env += ["%s=%s" % (k, shlex.quote(os.environ[k])) for k in PASS_ENV if os.environ.get(k)]
     me = shlex.quote(os.path.abspath(__file__))
     one = "env -u FLEET_ROLE -u FLEET_NAME %s %s %s run" % (" ".join(env), shlex.quote(sys.executable), me)
-    # exit 0 is a wanted end; after a crash it starts again, but not once the kit on disk has no schedule (a rollback)
-    cmd = "sh -c %s" % shlex.quote("while [ -f %s ]; do %s && break; sleep 2; done" % (me, one))
+    # Restart after a crash while the kit still has a schedule and the operator has not stopped it.
+    hold = shlex.quote(path("hold"))
+    loop = "while [ -f %s ] && [ ! -e %s ]; do %s && break; [ -e %s ] && break; sleep 2; done"
+    cmd = "sh -c %s" % shlex.quote(loop % (me, hold, one, hold))
     if mesh._run(mesh._tmux_argv("has-session", "-t", "=" + bg))[0]:
         argv = ("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", "=%s:" % bg, "-n", SENDER, cmd)
     else:

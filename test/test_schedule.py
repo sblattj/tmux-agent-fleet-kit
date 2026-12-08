@@ -4,6 +4,7 @@ Temp state, a copied kit with its own VERSION and a private tmux server. FLEET_S
 import fcntl
 import json
 import os
+from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -440,6 +441,68 @@ sys.exit(s.main(["job", "decisions"]))
         self.assertEqual(len(self.lines("calls")), n)
         self.does("pr-lanes", "")
         self.assertIn("started", self.fleet("start")[1])
+
+    def test_stop_during_supervisor_startup_ends_wrapper(self):
+        self.check_wrapper_stop(during_startup=True)
+
+    def test_stop_even_when_supervisor_exits_unsuccessfully_ends_wrapper(self):
+        self.check_wrapper_stop(during_startup=False)
+
+    def check_wrapper_stop(self, *, during_startup):
+        script = Path(self.py)
+        script.rename(script.with_name("schedule_under_test.py"))
+        script.write_text('''
+import sys
+from pathlib import Path
+import schedule_under_test as schedule
+
+schedule.__file__ = __file__
+runs = Path(schedule.mesh.state_dir()) / "supervisor-runs"
+first = sys.argv[1:] == ["run"] and not runs.exists()
+if sys.argv[1:] == ["run"]:
+    with runs.open("a") as f:
+        print("run", file=f)
+    if first and %r:
+        install = schedule.signal.signal
+        def pause_before_handler(sig, handler):
+            runs.with_name("starting").touch()
+            schedule.time.sleep(30)
+            return install(sig, handler)
+        schedule.signal.signal = pause_before_handler
+rc = schedule.main(sys.argv[1:])
+if first and not %r and Path(schedule.path("hold")).exists():
+    runs.with_name("failed-exit").touch()
+    rc = 1
+sys.exit(rc)
+''' % (during_startup, during_startup), encoding="utf-8")
+
+        rc, out = self.fleet("ensure")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("schedule: started", out)
+        state = Path(self.state)
+        if during_startup:
+            self.until("supervisor between lock and signal handler", (state / "starting").exists)
+            self.assertEqual(self.lines("calls"), [])
+        else:
+            self.until("decision job", lambda: self.count("decisions"))
+
+        self.assertEqual(self.fleet("stop"), (0, "OK schedule stopped"))
+        calls = self.lines("calls")
+
+        def wrapper_gone():
+            return subprocess.run(["tmux", "-L", self.sock, "has-session", "-t", "=t-bg"],
+                                  env=self.env, capture_output=True).returncode != 0
+
+        self.until("tmux wrapper exits", wrapper_gone, sec=10)
+        self.assertEqual((state / "supervisor-runs").read_text().splitlines(), ["run"])
+        self.assertEqual(self.lines("calls"), calls)
+        if not during_startup:
+            self.assertTrue((state / "failed-exit").exists())
+        self.assertEqual(self.fleet("ensure"), (0, "schedule: stopped: fleet schedule start brings it back"))
+        rc, out = self.fleet("start")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("schedule: started", out)
+        self.until("a job after explicit start", lambda: len(self.lines("calls")) > len(calls))
 
     def test_it_does_not_run_before_1_0_or_before_the_old_desks_are_retired(self):
         self.version("0.74.0")
