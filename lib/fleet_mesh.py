@@ -4707,12 +4707,13 @@ def _cached_answer_amendments():
 
 
 @contextmanager
-def decision_delivery_lock(did):
+def decision_delivery_lock(did, *, blocking=True):
     """Serialize relay attempts and amendments for the canonical call ID."""
     path = os.path.join(state_dir(), ".decision-delivery-%s.lock" % _check_name(did))
     _ensure_write_dir(path)
     with open(path, "a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        fcntl.flock(lock.fileno(), flags)
         yield
 
 
@@ -4928,7 +4929,7 @@ def retry_decision_delivery(did, *, retry_wakes=False, record_log=False, recover
         row = get_decision(did)
         if row is None:
             return {} if expected_key else None
-        with decision_delivery_lock(row["id"]):
+        with decision_delivery_lock(row["id"], blocking=not automatic):
             return retry_decision_delivery(row["id"], retry_wakes=retry_wakes, record_log=record_log,
                                            recover_notices=False, automatic=automatic,
                                            expected_key=expected_key, locked=True)

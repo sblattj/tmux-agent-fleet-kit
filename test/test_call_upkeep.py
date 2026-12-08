@@ -856,6 +856,22 @@ m.retry_decision_delivery({cid!r})
                     self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"], timeout=10)
                     self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"][bad]["inbox"])
 
+    def test_watch_skips_a_busy_amendment_lock_and_recovers_other_calls(self):
+        self.configure_watch("acme/widget#12")
+        busy = self.ask("Choose first?", "lane-a", "left,right")
+        healthy = self.ask("Choose second?", "lane-b", "left,right")
+        for cid in (busy, healthy):
+            mesh.mark_decision(cid, "a: left", answer_delivery=("DECISIONS", ""))
+
+        with mesh.decision_delivery_lock(busy):
+            self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"], timeout=10)
+            self.assertEqual(self.answers_in("lane-a"), [])
+            self.assertEqual(self.answers_in("lane-b"), [f"[answer {healthy}] a: left"])
+
+        self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"], timeout=10)
+        self.assertEqual(self.answers_in("lane-a"), [f"[answer {busy}] a: left"])
+        self.assertEqual(self.answers_in("lane-b"), [f"[answer {healthy}] a: left"])
+
     def test_damaged_asker_row_cannot_hide_the_healthy_calls(self):
         cid = self.pin_ask("lane-a")
         for i, bad in enumerate((["lane-a"], {"lane-a": True}), start=90):
