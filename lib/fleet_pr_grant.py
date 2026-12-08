@@ -85,13 +85,14 @@ def verify_call_history(call):
 
 def verify_pick_scope(call, decisions, row, log, answered):
     """The old picker could mark and log answers for every normalized match."""
-    exact_rev = type(row.get("answeredRev")) is int and row["answeredRev"] == call.get("answeredRev")
-    if row.get("via") in ("ui", "quiet-queue") and not row.get("by") and (
-            "shownVersion" in row or "shownVersion" in call or "deliveryId" in row or "answerDelivery" in call):
-        # Answer binding records the same displayed content token in both stores.
+    exact_rev = (type(row.get("answeredRev")) is int and type(call.get("answeredRev")) is int
+                 and row["answeredRev"] == call["answeredRev"])
+    if any(field in record for record in (call, row) for field in ("shownVersion", "answerDelivery", "deliveryId")):
+        # decision_version() writes the same 32-character token in both stores.
         shown = row.get("shownVersion")
-        if (not exact_rev or not isinstance(shown, str) or not re.fullmatch(r"[a-f0-9]{64}", shown)
-                or shown != call.get("shownVersion") or row.get("kind") != call.get("answerKind")):
+        kind = row.get("kind")
+        if (not exact_rev or not isinstance(shown, str) or not re.fullmatch(r"[a-f0-9]{32}", shown)
+                or shown != call.get("shownVersion") or kind not in ("pick", "own") or kind != call.get("answerKind")):
             raise Refused("decision answer is missing a matching shown version; open a fresh call and answer "
                           "from the web or terminal UI, or pass --version with the displayed version to "
                           "fleet decisions pick")
@@ -175,16 +176,17 @@ def decision(key, cid):
     answered = timestamp(call.get("answeredAt"))
     # A desk answer can have two log rows. The desk script preserves what the operator typed,
     # while the mesh row names the sender and may expand a bare option letter.
-    via_desk = row.get("by") == mesh.desk_name() or (
-        set(row) == {"id", "at", "asker", "verbatim", "relayedTo"}
-        and any(r.get("by") == mesh.desk_name() and r.get("verbatim") == expanded
-                and r.get("human") is not False for r in rows[:-1]))
+    via_desk = row.get("via") not in ("ui", "quiet-queue") and (
+        row.get("by") == mesh.desk_name() or (
+            set(row) == {"id", "at", "asker", "verbatim", "relayedTo"}
+            and any(r.get("by") == mesh.desk_name() and r.get("verbatim") == expanded
+                    and r.get("human") is not False for r in rows[:-1])))
     via_ui_pick = (row.get("via") == "ui" and row.get("frontend") in ("web", "cli", "tui")
                    and row.get("kind") in ("pick", "own"))
     via_queue_pick = (row.get("via") == "quiet-queue" and row.get("frontend") == "cli"
                       and row.get("kind") == "pick" and type(row.get("answeredRev")) is int
                       and row["answeredRev"] == call.get("answeredRev") == call.get("rev", 1))
-    via_pick = not row.get("by") and (via_ui_pick or via_queue_pick)
+    via_pick = row.get("by") in (None, "", mesh.desk_name()) and (via_ui_pick or via_queue_pick)
     if (not (via_desk or via_pick) or row.get("human") is False or not answered
             or expanded != call.get("answer") or expanded.strip().lower() not in ({"yes", YES.lower()} | picks.keys())):
         raise Refused("missing an explicit current grant answer from DECIDE")
