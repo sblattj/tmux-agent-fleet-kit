@@ -454,25 +454,21 @@ def save_backlog(source, items, expired):
     _write_private(backlog_path(source), {"items": items, "expired": expired})
 
 
-def queue_outage_changed(source, error):
-    """Remember a marking poll's I/O error. The shared inbox lock is already held."""
+def clear_queue_outage(source):
     marker = backlog_path(source) + ".outage"
-    if error is None:
-        with suppress(OSError):
-            os.unlink(marker)
-        return False
     try:
-        with open(marker, encoding="utf-8") as f:
-            if json.load(f) == error:
-                return False
-    except (OSError, ValueError, RecursionError):
+        os.unlink(marker)
+        return
+    except FileNotFoundError:
+        return
+    except OSError:
         pass
     try:
-        _write_private(marker, error)
+        os.close(os.open(marker, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW))
     except OSError:
+        # The owner can still invalidate the receipt by timestamp on a read-only marker.
         with suppress(OSError):
-            os.unlink("%s.tmp.%d" % (marker, os.getpid()))
-    return True
+            os.utime(marker, ns=(0, 0), follow_symlinks=False)
 
 
 def counted_preview(item):
@@ -631,6 +627,24 @@ def report_error(source, message, as_json, out):
         print("INBOX-ERR %s %s" % (source, message), file=out)
 
 
+def report_queue_outage(source, error, as_json, out):
+    """Report before saving the receipt. The shared inbox lock is already held."""
+    marker = backlog_path(source) + ".outage"
+    try:
+        with open(marker, "r+", encoding="utf-8") as f:
+            if os.fstat(f.fileno()).st_mtime_ns and json.load(f) == error:
+                return
+    except (OSError, ValueError, RecursionError):
+        pass
+    report_error(source, error, as_json, out)
+    out.flush()
+    try:
+        _write_private(marker, error)
+    except OSError:
+        with suppress(OSError):
+            os.unlink("%s.tmp.%d" % (marker, os.getpid()))
+
+
 def what_changed(names, as_json, mark, include_suppressed, out, err):
     import fleet_inbox_sources as S
     d = state_dir()
@@ -762,9 +776,14 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             return 2
         now = int(time.time())
         if mark:
-            for n, e in S.finish_preview_drops(current, doc).items():
-                report_error(n, e, as_json, out)
-                failed.add(n)
+            pending_drops = doc.get("previewDrops", [])
+            drop_errors = S.finish_preview_drops(current, doc)
+            for n in pending_drops:
+                if n in drop_errors:
+                    report_queue_outage(n, drop_errors[n], as_json, out)
+                    failed.add(n)
+                else:
+                    clear_queue_outage(n)
             for n, e in expire_backlogs(now):
                 report_error(n, e, as_json, out)
         for n in todo:
@@ -805,13 +824,15 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                     report_error(n, "%s; recovered readable previews" % e, as_json, out)
                     repaired = True
             except ValueError as e:
-                if not mark or queue_outage_changed(n, str(e)):
+                if mark:
+                    report_queue_outage(n, str(e), as_json, out)
+                else:
                     report_error(n, str(e), as_json, out)
                 pending, expired = {}, 0
                 queue_available = False
             else:
                 if mark:
-                    queue_outage_changed(n, None)
+                    clear_queue_outage(n)
             new, added = [], {}
             for o in kept:
                 if o["id"] in seen:

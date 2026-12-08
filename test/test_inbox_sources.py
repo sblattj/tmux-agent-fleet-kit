@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -867,6 +868,91 @@ class FilterTest(Base):
         os.rmdir(marker)
         self.assertIn(path, self.poll("--json").stdout)
         self.assertNotIn(path, self.poll("--json").stdout)
+
+    def test_closed_reader_does_not_consume_queue_outage(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        os.mkdir(path)
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            r = subprocess.run([FLEET, "inbox", "poll", "--json"], env=self.env, stdout=writer,
+                               stderr=subprocess.PIPE, timeout=30)
+        finally:
+            os.close(writer)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn(path, self.poll("--json").stdout)
+        self.assertNotIn(path, self.poll("--json").stdout)
+
+    def test_kill_after_flushing_queue_outage_can_repeat_it(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        os.mkdir(path)
+        code = """
+import os, signal, sys
+class Sink:
+    def write(self, text):
+        return sys.__stdout__.write(text)
+    def flush(self):
+        sys.__stdout__.flush()
+        os.kill(os.getpid(), signal.SIGKILL)
+sys.stdout = Sink()
+import fleet_inbox
+fleet_inbox.main(["poll", "--json"])
+"""
+        args = [sys.executable, "-c", "import sys; sys.path.insert(0, %r)\n" % LIB + code]
+        r = subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, -signal.SIGKILL)
+        self.assertIn(path, r.stdout)
+        self.assertIn(path, self.poll("--json").stdout)
+        self.assertNotIn(path, self.poll("--json").stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can modify a read-only state directory")
+    def test_queue_recovery_invalidates_marker_when_it_cannot_be_deleted(self):
+        self.config(texts=False, plain=["mail"])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        for mode in (0o600, 0o400):
+            with self.subTest(marker_mode=oct(mode)):
+                marker = path + ".outage"
+                try:
+                    os.mkdir(path)
+                    self.assertIn(path, self.poll("--json").stdout)
+                    os.rmdir(path)
+                    os.chmod(marker, mode)
+                    os.chmod(self.lists, 0o500)
+                    try:
+                        self.assertNotIn(path, self.poll("--json").stdout)
+                    finally:
+                        os.chmod(self.lists, 0o700)
+                    os.chmod(marker, 0o600)
+                    os.mkdir(path)
+                    self.assertIn(path, self.poll("--json").stdout)
+                finally:
+                    if os.path.isdir(path):
+                        os.rmdir(path)
+                    self.assertNotIn(path, self.poll("--json").stdout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read a file with mode 000")
+    def test_poll_reports_dropped_source_queue_outage_once(self):
+        self.config(texts=False, plain=["mail"])
+        self.jsonl("mail.jsonl", [{"id": "held", "category": "update"}])
+        self.poll()
+        path = os.path.join(self.lists, "deferred-mail.json")
+        os.chmod(path, 0)
+        try:
+            self.ok("drop", "mail")
+            self.assertIn(path, self.poll("--json").stdout)
+            self.assertNotIn(path, self.poll("--json").stdout)
+            self.assertIn(path, self.fleet("what-changed", "--json").stdout)
+            self.assertNotIn(path, self.poll("--json").stdout)
+        finally:
+            os.chmod(path, 0o600)
+        self.assertNotIn(path, self.poll("--json").stdout)
+        self.assertFalse(os.path.exists(path))
+        self.assertFalse(os.path.exists(path + ".outage"))
 
     def test_unreadable_queue_raises_requests_and_retries_deferred_items(self):
         self.config(texts=False, plain=["mail", "chat"])
