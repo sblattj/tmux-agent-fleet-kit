@@ -491,6 +491,11 @@ class Living(unittest.TestCase):
         self.assertEqual((self.row("d1")["state"], self.row("d1")["attachments"]), ("stale", have("a", "both")))
         self.fleet("verify", "d1")
         self.assertIn("draft changed", self.send("d1", rc=1))
+        # a new text of the other id takes nothing from the first one's files
+        self.add("d2", "two, corrected", *use("b"))
+        self.combine("d1", "all again")
+        self.assertEqual(self.row("d1")["attachments"], have("a", "both", "b"))
+        self.add("d2", "two, corrected", "--clear-attachments")
         # a new text with other files: the old file doesn't come back with the next combined text
         self.add("d1", "one, corrected", "--clear-attachments")
         self.combine("d1", "all, corrected")
@@ -1230,8 +1235,10 @@ class Living(unittest.TestCase):
     def test_what_the_adapter_prints_stays_out_of_every_automatic_place(self):
         marker = "MARKER-BODY-TEXT"
         self.unclear("d1")
+        self.ready("d2", thread="b", chat="B")
         leaks = {"exit": "echo '[{\"id\":\"d1\",\"line\":\"%s\"}]'\nexit 7\n", "stderr": "echo %s >&2\nexit 7\n",
-                 "not-json": "echo '%s'\n", "state": "echo '[{\"id\":\"d1\",\"state\":\"sent\",\"messageId\":\"%s x\"}]'\n"}
+                 "not-json": "echo '%s'\n", "state": "echo '[{\"id\":\"d1\",\"state\":\"staged\",\"messageId\":\"a\"},"
+                                               "{\"id\":\"d2\",\"state\":\"sent\",\"messageId\":\"%s x\"}]'\n"}
         for name, body in leaks.items():
             for command in ("list", "reconcile"):
                 with self.subTest(name, command=command):
@@ -1244,6 +1251,9 @@ class Living(unittest.TestCase):
                     if name in ("exit", "stderr"):
                         self.assertRegex(p.stdout, r"adapter command %s .*exited 7" % command)
                         self.assertIn(marker, self.fleet("sync", rc=1))  # control: by hand it is shown
+                    if name == "state" and command == "list":
+                        self.fleet("sync")  # the tick's one check is over by now; this writes the same log
+                        self.assertIn("sync-sent", self.fleet("log"))
         self.tick(int(time.time()) + HOUR)
         self.assertEqual(len(self.questions()), 1)
         for p in self.state.rglob("*"):
