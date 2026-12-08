@@ -76,6 +76,10 @@ PY
 }
 
 mkdir "$tmp/git-home"
+if [ -z "${FLEET_TEST_V0740:-}" ] && ! isolated git -C "$root" rev-parse --verify -q "$release^{commit}" >/dev/null; then
+  release=ae4dd94edf4931ee4379717cc2329f2fbfc04c9d
+  echo "using the v0.74.0 release source (no local v0.74.0 tag)"
+fi
 src=$tmp/source
 isolated git clone -q --shared --no-tags --no-checkout "$root" "$src"
 g checkout -q -B maintenance "$(isolated git -C "$root" rev-parse "$release^{commit}")"
@@ -222,6 +226,30 @@ assert_refreshed
 label=exact-stable; kit=$tmp/install-$label
 update 0 --to v0.74.2
 assert "explicit v0.74.2 beats stable v1.0.0" head_at "$side_patch"
+
+origin=$tmp/later.git
+install_at duplicate-target v0.74.1
+before=$(snapshot)
+for second in v1.0.0-rc.1 v0.74.2; do
+  update 2 --to v1.0.0-rc.1 --to "$second"
+  assert "duplicate --to gives a usage error" has "$out" "--to may only be specified once"
+  assert "duplicate --to leaves HEAD unchanged" head_at "$patch"
+  assert "duplicate --to leaves tracked files unchanged" isolated git -C "$kit" diff --quiet HEAD
+  assert "duplicate --to leaves links, rules and state unchanged" test "$(snapshot)" = "$before"
+done
+
+install_at retry-target v1.0.0-rc.1
+assert "same-tag retry starts with migration pending" test ! -e "$tmp/state-$label/migrations"
+refresh_required
+update 0 --to v1.0.0-rc.1
+assert "same-tag retry reports the installed RC" has "$out" "already at v1.0.0-rc.1"
+assert "same-tag retry stays on rc.1 even with stable available" head_at "$rc1"
+assert_migrated_once
+assert_refreshed
+update 0 --to v1.0.0-rc.1
+assert "completed same-tag retry reports the installed RC" has "$out" "already at v1.0.0-rc.1"
+assert "completed same-tag retry stays on rc.1" head_at "$rc1"
+assert_migrated_once
 
 label=copied; kit=$tmp/install-copied
 mkdir -p "$kit" "$tmp/home-$label"

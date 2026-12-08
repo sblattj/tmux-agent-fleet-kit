@@ -39,6 +39,9 @@ update_main() {
       --check) check=1 ;;
       --dry-run) dry=1 ;;
       --to)
+        if [ -n "$target" ]; then
+          echo "fleet update: --to may only be specified once" >&2; return 2
+        fi
         if ! [[ ${2:-} =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
           echo "fleet update: --to requires a vX.Y.Z or vX.Y.Z-rc.N tag" >&2; return 2
         fi
@@ -460,7 +463,8 @@ refresh_rules() {
 
 update_git() {
   local check=$1 dry=$2 target=$3 cur latest sha out branch head short_head origin local_tag fetch_note=
-  local version rc pattern='v*'
+  local version rc target_commit
+  local -a remote_tags=(--refs origin 'v*')
   cur=$(git -C "$ROOT" describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' 2>/dev/null || true)
   # Prefer a reachable RC for this VERSION over a stable tag from an older series.
   if [ -f "$ROOT/VERSION" ]; then
@@ -473,10 +477,10 @@ update_git() {
     cur=${cur:-$version}
   fi
   [ -n "$cur" ] || refuse "can't read the current version of $ROOT (no vX.Y.Z tag reachable from HEAD, no VERSION file)"
-  [ -z "$target" ] || pattern=refs/tags/$target
+  [ -z "$target" ] || remote_tags=(origin "refs/tags/$target" "refs/tags/$target^{}")
   origin=$(git -C "$ROOT" remote get-url origin 2>/dev/null) \
     || refuse "$ROOT has no origin remote to update from"
-  if ! out=$(git_value bounded git -C "$ROOT" ls-remote --tags --refs origin "$pattern"); then
+  if ! out=$(git_value bounded git -C "$ROOT" ls-remote --tags "${remote_tags[@]}"); then
     update_offline "$check" "$dry" "$cur" "can't reach origin ($origin): offline?"
     return 0
   fi
@@ -487,6 +491,18 @@ update_git() {
   sha=$(printf '%s\n' "$out" | awk -v t="refs/tags/$latest" '$2==t {print $1}')
   [ -n "$sha" ] || refuse "origin has no $latest release tag"
   if ! ver_gt "$latest" "$cur"; then
+    if [ -n "$target" ] && [ "$target" = "$cur" ]; then
+      # Annotated tags advertise the tag object and its peeled commit separately.
+      target_commit=$(printf '%s\n' "$out" | awk -v t="refs/tags/$target^{}" '$2==t {print $1}')
+      head=$(git_value git -C "$ROOT" rev-parse HEAD) || refuse "can't read HEAD in $ROOT"
+      if [ "${target_commit:-$sha}" = "$head" ]; then
+        if local_tag=$(git -C "$ROOT" rev-parse --verify "refs/tags/$target" 2>/dev/null) && [ "$local_tag" != "$sha" ]; then
+          refuse "local tag $target differs from origin (would clobber existing tag)"
+        fi
+        update_current "$check" "$dry" "$target" "$target"
+        return 0
+      fi
+    fi
     [ -z "$target" ] || refuse "$target is not newer than $cur"
     if [[ $cur = *-rc.* ]]; then
       echo "installed: $cur (VERSION ${cur%%-rc.*}); waiting for ${cur%%-rc.*}"
