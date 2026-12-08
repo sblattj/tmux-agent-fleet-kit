@@ -247,10 +247,13 @@ class GrantCLI(unittest.TestCase):
                       status="answered", answer=answer, answeredAt=THEN, answeredRev=1)
         pick = {"id": "Q2", "via": "ui", "frontend": "cli", "kind": "pick", "at": THEN,
                 "verbatim": answer, "relayedTo": ["first-lane", "second-lane"]}
+        inline = f"{first['question']} (a) {YES} (b) Decline the grant"
         for escaped, other in (
             (False, first),
             (True, dict(first, status="answered", answer=answer, answeredAt=THEN, answeredRev=1)),
             (False, dict(first, at="2025-12-31T00:00:00Z")),
+            (False, dict(first, question=inline)),
+            (False, dict(first, question="Different question?", revisions=[{"old": {"question": inline}}])),
         ):
             with self.subTest(escaped=escaped, other=other):
                 path.write_text(json.dumps(other) + "\n" + json.dumps(second) + "\n")
@@ -280,29 +283,36 @@ class GrantCLI(unittest.TestCase):
             with self.subTest(changes=changes):
                 log.write_text(json.dumps(dict(pick, **changes)) + "\n")
                 self.cli("grant", PR, "--call", "Q1", error="missing a matching shown version")
+        without_version = dict(pick, deliveryId="delivered")
+        del without_version["shownVersion"]
+        log.write_text(json.dumps(without_version) + "\n")
+        err = self.cli("grant", PR, "--call", "Q1", error="--version")
+        self.assertIn("web or terminal UI", err)
         log.write_text(json.dumps(pick) + "\n")
         self.cli("grant", PR, "--call", "Q1")
 
-    def test_real_pick_respects_single_call_binding_when_present(self):
+    def test_real_pick_never_grants_the_other_pr_from_an_inline_desk_call(self):
         question = f"Authorize standing PR actions for {PR} until stopped or closed?"
         at = datetime.now(timezone.utc).isoformat()
-        shown = {"id": "Q1", "from": "first-lane", "question": question, "at": at,
-                 "status": "open", "options": [YES]}
-        neighbor = dict(shown, id="Q2", **{"from": "second-lane"},
-                        question=question.replace(PR, "example/lab-fixture#12"))
+        desk = FLEET.parents[1] / "skills" / "running-the-decisions-desk" / "desk.sh"
+        goal = FLEET.with_name("fleet-goal")
+        env = dict(self.env, FLEET_GOAL_BIN=str(goal))
+        subprocess.run([str(goal), "new", str(self.state / "desk.goal.json"), "--goal", "Run the decisions desk"],
+                       env=env, text=True, capture_output=True, timeout=8, check=True)
+        other = question.replace(PR, "example/lab-fixture#12") + f" (a) {YES} (b) Decline the grant"
+        subprocess.run(["bash", str(desk), "add", "-", "first-lane", other, "first-lane"],
+                       env=env, text=True, capture_output=True, timeout=8, check=True)
+        neighbor = {"id": "Q2", "from": "second-lane", "at": at, "status": "open",
+                    "question": question, "options": [YES, "Decline the grant"]}
         path = self.state / "decisions.jsonl"
-        path.write_text(json.dumps(shown) + "\n" + json.dumps(neighbor) + "\n")
+        with path.open("a") as file:
+            print(json.dumps(neighbor), file=file)
         result = subprocess.run([str(FLEET), "decisions", "pick", "Q1", "a"], env=self.env,
                                 text=True, capture_output=True, timeout=8)
         self.assertEqual(result.returncode, 0, result.stderr)
         rows = [json.loads(line) for line in path.read_text().splitlines()]
-        if rows[1]["status"] == "answered":
-            self.cli("grant", PR, "--call", "Q1", error="open a fresh call")
-            self.cli("grant", "example/lab-fixture#12", "--call", "Q2", error="open a fresh call")
-        else:
-            self.assertEqual(rows[1]["status"], "open")
-            self.cli("grant", PR, "--call", "Q1")
-            self.cli("grant", "example/lab-fixture#12", "--call", "Q2", error="no answered standing grant")
+        self.assertEqual(rows[0]["status"], "answered")
+        self.cli("grant", PR, "--call", "Q2", error="call")
         self.assertEqual(self.mutations(), [])
 
     def test_grant_notes_distinguish_confirmation_stale_and_unknown(self):
@@ -857,6 +867,17 @@ class GrantCLI(unittest.TestCase):
         err = self.cli("stop", PR, error="Do not delete it")
         self.assertIn("restore it from a trusted backup", err)
         self.cli("run", PR, "approve", "--head", HEAD, error="PR grant authority")
+        self.assertEqual(self.mutations(), [])
+
+    def test_damaged_receipts_explain_recovery_and_stop_still_works(self):
+        self.grant()
+        db = self.state / "pr-grants.sqlite3"
+        bad = b"damaged"
+        db.write_bytes(bad)
+        err = self.cli("run", PR, "approve", "--head", HEAD, error="Do not delete it")
+        self.assertIn("Preserve the file and restore it from a trusted backup", err)
+        self.cli("stop", PR)
+        self.assertEqual(db.read_bytes(), bad)
         self.assertEqual(self.mutations(), [])
 
     def test_run_help_discloses_withdrawn_review_gap(self):
