@@ -118,12 +118,11 @@ reopen refresh the timer. Viewing, typing, clicking, activation or unexpected na
 as used, even between sweeps. That mark stays with the open target. A lost document observer also keeps the
 target open. Fleet never replaces the saved address with an unexpected navigation.
 
-**The currently pinned toolkit cannot verify closed shadow roots or all unload listeners. Fleet therefore
-leaves tabs open at the idle deadline.** Closing at the idle deadline requires native browser inspection
-and guarded close in a later toolkit version. Fleet repeats the checks immediately before a guarded close.
-The browser can still change documents or receive input between that check and the close. The close needs
-to validate the inspected document and its safety conditions in the toolkit before automatic parking can be
-enabled.
+**Fleet leaves tabs open at the idle deadline.** The pinned toolkit can inspect closed shadow roots
+and unload listeners and can respect a beforeunload warning during a guarded close. The inspection and the
+close are separate calls. The browser can still change documents or receive input between the last check
+and the close. Automatic parking requires the toolkit to validate the inspected document and its safety
+conditions as part of the close.
 
 A reservation belongs to a stable lane ID in the fleet roster. Reopening, resuming, restoring,
 moving to another CLI and restarting a desk keep the ID even when they start a new session.
