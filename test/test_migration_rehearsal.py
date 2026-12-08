@@ -6,6 +6,7 @@ release server in the scratch dir, no network. FLEET_REHEARSAL_CANDIDATE=<commit
 FLEET_REHEARSAL_KEEP=1 leaves the scratch dir. Every failure names the part that is missing.
 """
 import copy
+import itertools
 import json
 import os
 import random
@@ -220,9 +221,9 @@ class Rehearsal(unittest.TestCase):
         bridge, roster, panes = f.git(f.kit, "rev-parse", "HEAD"), f.roster(), f.panes()
         f.fleet("update", timeout=600)
         self.after(f, roster, panes, "1.0")
-        f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "0.74.0", "--to", "1.0.0",
-              "--install-root", f.kit, "--rollback", timeout=600)
-        f.git(f.kit, "reset", "-q", "--hard", bridge)
+        r = f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "0.74.0", "--to", "1.0.0",
+                  "--install-root", f.kit, "--rollback", timeout=600)
+        self.go_back(f, r.stdout + r.stderr, bridge, "undo")
         self.check("undone: the old desks are back", checks.desks(f, seed.KEPT + seed.RETIRED))
         self.check("undone: every desk has its session", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
         self.check("undone: lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
@@ -293,7 +294,23 @@ class Rehearsal(unittest.TestCase):
         self.after(f, roster, panes, "1.0")
         self.check("1.0: the local commits are still on their branch",
                    [] if f.git(f.kit, "rev-parse", "our-changes") == ours else ["our-changes moved"])
+        self.adopt_leaves_lanes_alone(f)
         self.verdict()
+
+    def adopt_leaves_lanes_alone(self, f):
+        """The PRs of lanes that are there stay with them, and a goal lane without a PR row isn't touched."""
+        roster, panes = f.roster(), f.panes()
+        rows = checks.files(f, ("state/pr-ledger.jsonl",))["state/pr-ledger.jsonl"]
+        for args in (("on",), ("adopt",), ("adopt", "--apply")):
+            r = f.fleet("pr-lanes", *args, code=None)
+            said = (r.stdout + r.stderr).strip()
+            self.check("pr-lanes %s" % " ".join(args), ["exit %d: %s" % (r.returncode, said[-300:])] if r.returncode else
+                       ["it moves a PR: " + ln for ln in said.splitlines() if ln.startswith(("MOVE", "RESTART", "FINISH"))])
+        self.check("pr-lanes: lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
+        self.check("pr-lanes: no new lane", ["%s is new" % n for n in f.roster() if n not in roster])
+        self.check("pr-lanes: calls, draft and lane PR stay in place", checks.in_place(f))
+        self.check("pr-lanes: the PR ledger is the same",
+                   [] if checks.files(f, ("state/pr-ledger.jsonl",)).get("state/pr-ledger.jsonl") == rows else ["it changed"])
 
     def other_cli(self, label, tag, cli, submodule=False, python=None, roles=None):
         """Desks on a CLI whose move isn't tested: the old version keeps running and nothing changes."""
@@ -332,18 +349,43 @@ class Rehearsal(unittest.TestCase):
     def test_f_codex_desks_are_refused(self):
         self.refused_for_cli(self.other_cli("F", "v0.73.1", "codex"), "codex")
 
+    def go_back(self, f, said, commit, when):
+        """Run exactly the commands that the kit printed."""
+        lines = said.partition("To go back to the earlier version, run:\n")[2].splitlines()
+        commands = list(itertools.takewhile(lambda ln: ln.startswith("  "), lines))
+        self.check(when + ": it prints commands to go back", [] if commands else ["none in: " + said[-600:]])
+        path = "%s:%s" % (f.tmp / "prefix/bin", f.env["PATH"])
+        for c in commands:
+            r = f.run("bash", "-c", c, code=None, env={"PATH": path})
+            self.check("%s: %s" % (when, c.strip().replace(str(f.kit), "KIT")),
+                       ["exit %d: %s" % (r.returncode, (r.stdout + r.stderr)[-300:])] if r.returncode else [])
+        self.check(when + ": the old commit is checked out", [] if f.git(f.kit, "rev-parse", "HEAD") == commit else ["it isn't"])
+
     def test_f_direct_jump_of_untested_desks(self):
-        """v0.73.1's own updater has no look ahead: it moves the kit first. What it leaves has to be a way back."""
+        """v0.73.1's own updater moves the kit first, then 1.0 refuses. The commands it prints have to lead back."""
         f = self.other_cli("F", "v0.73.1", "codex")
-        old, panes = f.git(f.kit, "rev-parse", "HEAD"), f.panes()
-        f.publish_bridge()
+        f.fleet("launch", "--no-proof", "--dir", f.work, "--cli", "codex", "w-codex", "prompt", "Do the thing.")
+        seed.message(f, "ROUTE")
         self.target = f.publish_candidate()
         seed.save(f, {d: [] for d in seed.RETIRED})
+        old, before = f.git(f.kit, "rev-parse", "HEAD"), checks.everything(f)
         r = f.fleet("update", code=None, timeout=300)
         said = r.stdout + r.stderr
-        print("direct jump: exit %d, kit moved: %s\n%s" % (r.returncode, f.git(f.kit, "rev-parse", "HEAD") != old, said[-3000:]), flush=True)
-        self.check("the refusal names the CLI", [] if "runs on codex" in said else [said.strip()[-600:]])
-        self.check("no desk was closed or restarted", [] if f.panes() == panes else ["panes changed"])
+        print("direct jump: exit %d\n%s" % (r.returncode, said[-3000:]), flush=True)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "this updater didn't install the files first")
+        self.check("direct jump: it fails and names desk and CLI",
+                   [] if r.returncode and "runs on codex" in said else ["exit %d: %s" % (r.returncode, said.strip()[-600:])])
+        self.check("direct jump: it says what is installed and that the state is unchanged",
+                   ["no %r" % w for w in ("The 1.0.0 files are installed in", "state is unchanged") if w not in said])
+        self.go_back(f, said, old, "way back")
+        self.check("way back: files, state, config and panes are as before",
+                   [c for c in checks.untouched(before, f) if " kit/.git/" not in c])
+        for args in (("ls",), ("doctor", "--help"), ("tick",)):
+            r = f.fleet(*args, code=None)
+            self.check("way back: fleet %s works" % " ".join(args),
+                       ["exit %d: %s" % (r.returncode, (r.stdout + r.stderr)[-300:])] if r.returncode else [])
+        self.check("way back: desks and lane are live", checks.desks(f, ("ROUTE", "DECIDE", "WATCH", "w-codex")))
+        self.check("way back: desks answer a message", checks.answers(f, ("ROUTE", "DECIDE")))
         self.verdict()
 
     def after(self, f, roster, panes, when):
