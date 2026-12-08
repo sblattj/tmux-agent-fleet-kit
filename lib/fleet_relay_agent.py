@@ -976,10 +976,12 @@ def cmd_join(argv):
             doc = json.load(f)
         if not isinstance(doc.get("peers"), dict):
             doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
-        for fleet, peer in peers.items():  # a rerun keeps a peer's files setting (fleet relay peer, #362)
+        for fleet, peer in peers.items():
             prev = doc["peers"].get(fleet)
-            if isinstance(prev, dict) and "files" in prev:
-                peer["files"] = prev["files"]
+            if isinstance(prev, dict):
+                for setting in ("files", "account_claims"):
+                    if setting in prev:
+                        peer[setting] = prev[setting]
             doc["peers"][fleet] = peer
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
         _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))

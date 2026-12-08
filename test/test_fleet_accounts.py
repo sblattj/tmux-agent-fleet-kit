@@ -97,12 +97,15 @@ class AccountClaims(BoundedCase):
             client.send(wire)
             return wire
 
-    def queued_wire(self, recipient):
+    def queued_wires(self, recipient):
         path = Path(self.relay.data, "relay.sqlite3")
         with closing(sqlite3.connect(path)) as db:
-            # The server persists the sealed wire separately from the receiving fleet's decoded state.
-            row = db.execute("SELECT envelope FROM messages WHERE recipient = ?", (recipient.name,)).fetchone()
-        return json.loads(row[0])
+            rows = db.execute("SELECT envelope FROM messages WHERE recipient = ? ORDER BY seq", (recipient.name,))
+            return [json.loads(row[0]) for row in rows]
+
+    def queued_wire(self, recipient):
+        wire, = self.queued_wires(recipient)
+        return wire
 
     def test_sealed_exchange_restart_conflicts_and_withdrawal(self):
         phone = "+12025550123"
@@ -220,6 +223,9 @@ class AccountClaims(BoundedCase):
         self.assertEqual(Path(self.a.state, "log", "fleet.log").read_text().count("outside the lease window"), 1)
         self.send_wire(self.c, self.a, self.claim(self.c, self.a, SHARED))
         self.expect(self.a, SHARED, "conflict")
+        self.send_wire(self.c, self.a, self.claim(self.c, self.a, None, now + 120 * 10**9))
+        self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 0, 8))
+        self.assertEqual(Path(self.a.state, "log", "fleet.log").read_text().count("outside the lease window"), 2)
         c_cache = self.cache(self.a, self.c, "snapshot.json")
         c_checkpoint = self.cache(self.a, self.c, "checkpoint.json")
         expired = json.loads(c_cache.read_text())
@@ -273,15 +279,16 @@ class AccountClaims(BoundedCase):
             client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
             now = time.time()
             fleet_accounts.Publisher().publish(cfg, client)
-            wire = self.queued_wire(self.b)
+            original = self.queued_wire(self.b)
             self.settings(self.a, LOCAL)
             for hour in range(1, 9):
                 with patch("fleet_accounts.time.time", return_value=now + hour * 3600):
                     fleet_accounts.Publisher().publish(cfg, client)
-            self.assertEqual(self.relay.held_for("b"), 1)
+            old, wire = self.queued_wires(self.b)
+            self.assertEqual(old, original)
+            self.assertNotEqual(wire["id"], original["id"])
             self.assertEqual(self.relay.held_for("c"), 0)
-            self.assertEqual(self.queued_wire(self.b), wire)
-            self.assertLess(len(json.dumps(wire)), 25000)
+            self.assertLess(len(json.dumps(old)) + len(json.dumps(wire)), 50000)
 
         self.start(self.a)
         self.send_wire(self.c, self.a, self.claim(self.c, self.a, LOCAL))
@@ -297,7 +304,7 @@ class AccountClaims(BoundedCase):
             "fleet_accounts.time.time", return_value=now + 2 * 86400
         ):
             fleet_accounts.Publisher().publish(cfg, client)
-        self.assertEqual(self.relay.held_for("b"), 1)
+        self.assertEqual(self.relay.held_for("b"), 2)
 
         self.start(self.b)
         self.start(self.a)
@@ -315,8 +322,165 @@ class AccountClaims(BoundedCase):
             with patch("fleet_accounts.time.time", return_value=retry_at + 1):
                 fleet_accounts.Publisher().publish(cfg, client)
         self.assertTrue(wait_for(lambda: json.loads(snap.read_text())["issued_ns"] > issued, 8))
-        print("PASS one offline envelope across restarts, opt-out sends nothing, legacy backoff and renewals",
+        print("PASS bounded offline probes across restarts, opt-out sends nothing, legacy backoff and renewals",
               flush=True)
+
+    def test_quiet_peer_probes_are_bounded_over_a_week(self):
+        self.configure(self.a, self.b)
+        self.settings(self.a, *("example-%03d@example.invalid" % n for n in range(256)))
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            cfg = fleet_relay.load_config()
+            client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            now = time.time()
+            for hour in range(7 * 24):
+                with patch("fleet_accounts.time.time", return_value=now + hour * 3600):
+                    fleet_accounts.Publisher().publish(cfg, client)
+        wires = self.queued_wires(self.b)
+        self.assertEqual(len(wires), 8)
+        self.assertLess(sum(len(json.dumps(wire)) for wire in wires), 200000)
+        self.assertEqual(len({wire["id"] for wire in wires}), 8)
+
+    def test_join_keeps_claim_opt_out(self):
+        self.configure(self.a, self.b, self.c, excluded=(self.b,))
+        self.settings(self.a, LOCAL)
+        self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url,
+                     "--no-tools", "--peer", "b=%s:ROUTE" % self.b.pub)
+        self.start(self.a)
+        self.assertTrue(wait_for(lambda: self.relay.held_for("c") == 1, 8))
+        self.assertEqual(self.relay.held_for("b"), 0)
+        self.assertIs(json.loads(Path(self.a.state, "relay.json").read_text())["peers"]["b"]["account_claims"], False)
+
+    def test_late_activation_gets_a_fresh_envelope(self):
+        self.configure(self.a, self.b)
+        self.b.configure([(self.a, [])])
+        self.settings(self.a, LOCAL)
+        self.start(self.b)
+        self.start(self.a)
+        cursor = Path(self.b.state, "relay", "recv.cursor")
+        self.assertTrue(wait_for(cursor.is_file, 8), self.b.log())
+        outgoing = self.cache(self.a, self.b, "outgoing.json")
+        dropped = json.loads(outgoing.read_text())["wire"]["id"]
+        self.settings(self.b, OTHER)
+        self.expect(self.a, OTHER, "owner", "b")
+        self.expect(self.b, LOCAL, "owner", "a")
+        cache = self.cache(self.b, self.a, "snapshot.json")
+        self.assertTrue(cache.is_file())
+        now = json.loads(outgoing.read_text())
+        self.assertNotEqual((now.get("wire") or {}).get("id"), dropped)
+
+    def test_receipt_reschedules_renewal_and_stale_retry(self):
+        self.configure(self.a, self.b)
+        self.settings(self.a, LOCAL)
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            cfg = fleet_relay.load_config()
+            key = fleet_relay.relay_key(cfg)
+            client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            sender = fleet_accounts.Publisher()
+            sender.publish(cfg, client)
+            outgoing = self.cache(self.a, self.b, "outgoing.json")
+            first = json.loads(outgoing.read_text())
+            now = time.time() + 480
+            first.update(retry_at=now + 3600, delay=3600)
+            outgoing.write_text(json.dumps(first))
+            receipt = {"status": "delivered", "of": first["wire"]["id"]}
+            with patch("fleet_accounts.time.time", return_value=now):
+                self.assertTrue(fleet_accounts.acknowledge(cfg, "b", receipt, key))
+            self.assertEqual(json.loads(outgoing.read_text())["retry_at"], now + 60)
+            with patch("fleet_accounts.time.time", return_value=now + 60):
+                sender.publish(cfg, client)
+            second = json.loads(outgoing.read_text())
+            stale = {"status": "refused", "of": second["wire"]["id"],
+                     "detail": "account claim snapshot outside lease window"}
+            now += 660
+            second.update(retry_at=now + 3600, delay=3600)
+            outgoing.write_text(json.dumps(second))
+            with patch("fleet_accounts.time.time", return_value=now):
+                self.assertTrue(fleet_accounts.acknowledge(cfg, "b", stale, key))
+                sender.publish(cfg, client)
+            third = json.loads(outgoing.read_text())
+            self.assertNotEqual(third["wire"]["id"], second["wire"]["id"])
+
+    def test_peer_state_errors_do_not_starve_other_traffic(self):
+        self.settings(self.a, LOCAL)
+        self.start(self.a)
+        self.send_wire(self.b, self.a, self.claim(self.b, self.a, OTHER))
+        self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 0, 8))
+        self.assertEqual(self.a.stop().returncode, 0)
+        checkpoint = self.cache(self.a, self.b, "checkpoint.json")
+        checkpoint.unlink()
+        checkpoint.mkdir()
+        b_state = self.cache(self.a, self.b, "outgoing.json")
+        b_state.write_text('{"retry_at":"invalid"}')
+        c_state = self.cache(self.a, self.c, "outgoing.json")
+        c_state.write_text("broken")
+        cfg_path = Path(self.a.state, "relay.json")
+        cfg_doc = json.loads(cfg_path.read_text())
+        cfg_doc["peers"]["c"]["allow"] = ["ROUTE"]
+        cfg_path.write_text(json.dumps(cfg_doc))
+        self.send_wire(self.b, self.a, self.claim(self.b, self.a, OTHER))
+        self.send_wire(self.c, self.a, self.claim(self.c, self.a, SHARED))
+        control = "ordinary relay test control"
+        self.send_wire(self.c, self.a, {"kind": "msg", "seq": 1, "from_lane": "ROUTE",
+                                       "to_lane": "ROUTE", "text": control})
+        self.start(self.a)
+        self.assertTrue(wait_for(lambda: any(row.get("text") == control for row in self.a.inbox("ROUTE")), 8))
+
+        self.expect(self.a, SHARED, "incomplete", missing=["b"])
+        self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 0, 8))
+        self.assertTrue(wait_for(lambda: "wire" in json.loads(c_state.read_text()), 8))
+        self.assertIn("wire", json.loads(b_state.read_text()))
+        self.send_wire(self.b, self.a, self.claim(self.b, self.a, OTHER))
+        self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 0, 8))
+        log = Path(self.a.state, "log", "fleet.log").read_text()
+        self.assertEqual(log.count("checkpoint.json is unreadable; restore it from a trusted backup"), 1)
+        for name in ("b", "c"):
+            self.assertEqual(log.count(
+                "account claims for %s: outgoing.json is damaged; rebuilding retry state" % name), 1)
+        self.assertEqual(self.a.status(), "ok")
+
+    def test_receipts_do_not_grow_permanent_outbox(self):
+        self.configure(self.a, self.b)
+        with patch.dict(os.environ, {"FLEET_STATE": self.b.state}):
+            cfg = fleet_relay.load_config()
+            claim = self.claim(self.b, self.a, SHARED)
+            wires = [fleet_relay.seal(cfg, {"id": secrets.token_hex(16), "to": "a",
+                                           **claim, "issued_ns": claim["issued_ns"] + n}) for n in range(32)]
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            cfg = fleet_relay.load_config()
+            for wire in wires:
+                self.assertEqual(fleet_relay.receive(cfg, wire)["status"], "stored")
+            self.assertFalse(Path(self.a.state, "relay", "outbox.jsonl").exists())
+            receipt = self.cache(self.a, self.b, "receipt.json")
+            self.assertEqual(json.loads(receipt.read_text())["of"], wires[-1]["id"])
+            relay_client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            fleet_accounts.Publisher().publish(cfg, relay_client)
+            self.assertFalse(receipt.exists())
+        self.assertEqual(self.relay.held_for("b"), 2)  # One receipt and one new empty claim.
+
+    def test_missing_settings_requires_explicit_withdrawal(self):
+        self.configure(self.a, self.b)
+        self.settings(self.a, LOCAL)
+        self.settings(self.b, LOCAL)
+        self.start(self.a)
+        self.start(self.b)
+        self.expect(self.a, LOCAL, "conflict")
+        path = Path(self.a.state, "accounts.json")
+        path.unlink()
+        self.expect(self.a, LOCAL, "unreadable", reason="account settings file is missing")
+        self.settings(self.a)
+        self.expect(self.a, LOCAL, "owner", "b")
+
+    def test_standalone_local_account(self):
+        self.settings(self.a, LOCAL)
+        Path(self.a.state, "relay.json").unlink()
+        self.expect(self.a, LOCAL, "local")
+        self.expect(self.a, OTHER, "unknown")
+
+    def test_closed_stdin_returns_unreadable(self):
+        closed = subprocess.run(["sh", "-c", 'exec 0<&-; exec "$@"', "closed-stdin", FLEET, "relay",
+                                 "account-owner"], env=self.a.env, capture_output=True, timeout=5)
+        self.assertEqual((closed.returncode, closed.stderr), (0, b""))
+        self.assertEqual(json.loads(closed.stdout), {"status": "unreadable", "owner": None})
 
     def test_forged_and_concurrent_claims(self):
         self.configure(self.a, self.b)

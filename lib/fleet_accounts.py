@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,9 @@ import fleet_seal
 
 KIND = "account-claims-v1"
 _NS = 10**9
-LEASE_NS = 600 * _NS
+_LEASE_SECONDS = 600
+LEASE_NS = _LEASE_SECONDS * _NS
+_QUIET_PROBE_SECONDS = 24 * 3600
 RENEW_SECONDS = 60
 _MAX_RETRY_SECONDS = 3600
 _CLOCK_SKEW_NS = 60 * _NS
@@ -30,6 +33,8 @@ _DIGEST = re.compile(r"[0-9a-f]{64}")
 _PHONE = re.compile(r"\+[1-9][0-9]{1,14}")
 _UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 _TEAMS = re.compile(r"teams:" + _UUID + "/" + _UUID)
+_STATE_ERRORS = (OSError, ValueError, RecursionError, TypeError, KeyError, OverflowError)
+_PEER_PROBLEMS = set()
 
 
 class SettingsError(ValueError):
@@ -56,15 +61,38 @@ def _settings_path():
     return Path(mesh.state_dir(), "accounts.json")
 
 
+def _claims_root():
+    return Path(relay.relay_dir("account-claims"))
+
+
+def _private_root():
+    root = _claims_root()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    root.chmod(0o700)
+    return root
+
+
+def _settings_seen():
+    return _claims_root() / "settings-seen"
+
+
 def _read_local():
     """None means unconfigured. A present file must be private and entirely valid."""
     try:
         fd = os.open(_settings_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
+        if _settings_seen().exists():
+            raise SettingsError("account settings file is missing")
         return None
     try:
         info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            raise SettingsError("account settings must be a private 0600 regular file")
+        marker = _settings_seen()
+        if not marker.exists():
+            _private_root()
+            os.close(os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
+        if stat.S_IMODE(info.st_mode) != 0o600:
             raise SettingsError("account settings must be a private 0600 regular file")
         with os.fdopen(fd, "rb", closefd=False) as source:
             raw = source.read(_MAX_SETTINGS_BYTES + 1)
@@ -89,7 +117,8 @@ def _read_local():
 
 
 def _enabled(cfg):
-    return cfg["self"].get("account_claims", False) or os.path.lexists(_settings_path())
+    return (cfg["self"].get("account_claims", False) or os.path.lexists(_settings_path())
+            or _settings_seen().exists())
 
 
 def _participants(cfg):
@@ -115,9 +144,7 @@ def _peer_path(fleet, pair_key):
 
 
 def _private_dir(path):
-    root = Path(relay.relay_dir("account-claims"))
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root.chmod(0o700)
+    _private_root()
     path.parent.mkdir(mode=0o700, exist_ok=True)
     path.mkdir(mode=0o700, exist_ok=True)
 
@@ -189,159 +216,251 @@ def _fresh(issued_ns, now_ns):
     return now_ns - LEASE_NS < issued_ns <= now_ns + _CLOCK_SKEW_NS
 
 
-def _log_skew(root, fleet):
-    _private_dir(root)
+def _problem(fleet, section, detail=None):
+    key = (mesh.state_dir(), fleet, section)
+    if detail is None:
+        _PEER_PROBLEMS.discard(key)
+    elif key not in _PEER_PROBLEMS:
+        _PEER_PROBLEMS.add(key)
+        mesh.log("relay: account claims for %s: %s" % (fleet, detail))
+
+
+def _outgoing(path, fleet):
     try:
-        with (root / "lease-refusal").open("x"):
-            mesh.log("relay: account claim from %s outside the lease window; check clock and delivery delay" % fleet)
+        state = _read(path) or {}
+        for field in ("retry_at", "replace_at", "delay"):
+            number = state.get(field, 0)
+            if type(number) not in (int, float) or not math.isfinite(number) or number < 0:
+                raise ValueError("invalid retry state")
+        wire = state.get("wire")
+        if wire is not None and (
+            not isinstance(wire, dict) or not isinstance(wire.get("id"), str)
+            or type(wire.get("ts")) is not int or wire.get("to") != fleet
+        ):
+            raise ValueError("invalid pending snapshot")
+    except (ValueError, RecursionError, OverflowError, IsADirectoryError):
+        _problem(fleet, "outgoing", "outgoing.json is damaged; rebuilding retry state")
+        if path.is_dir():
+            path.rmdir()  # Replace an empty directory, but retain unexpected contents.
+        _write(path, {})
+        return {}
+    _problem(fleet, "outgoing")
+    return state
+
+
+def _lease_refusal(root, fleet, healthy=False):
+    marker = root / "lease-refusal"
+    if healthy:
+        marker.unlink(missing_ok=True)
+        _problem(fleet, "lease")
+        return
+    try:
+        _private_dir(root)
+        os.close(os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
     except FileExistsError:
-        pass
+        return
+    _problem(fleet, "lease", "snapshot outside the lease window; check clock and delivery delay")
 
 
-def accept(cfg, fleet, inner, key):
-    """Persist a snapshot after relay authentication. The checkpoint is independent of the cached payload."""
-    if fleet not in _participants(cfg) or not _enabled(cfg):
-        return "dropped", "account claim exchange is disabled"
-    try:
-        snapshot = _snapshot(inner)
-        root = _peer_path(fleet, _pair_key(cfg, fleet, key))
-    except ValueError:
-        return "refused", "invalid account claim snapshot"
+def _store_snapshot(root, fleet, snapshot):
     issued = snapshot["issued_ns"]
-    with relay._Lock("account-claims-" + fleet):
-        if not _fresh(issued, time.time_ns()):
-            _log_skew(root, fleet)
-            return "refused", "account claim snapshot outside lease window"
-        try:
-            checkpoint = _checkpoint(root)
-        except (ValueError, RecursionError):
-            return "refused", "account claim checkpoint is unreadable"
-        signature = _digest(snapshot)
-        if checkpoint is not None:
-            if issued < checkpoint["issued_ns"]:
-                return "dup", "account claim snapshot superseded"
-            if issued == checkpoint["issued_ns"]:
-                if signature != checkpoint["digest"]:
-                    return "refused", "account claim timestamp already used"
-                try:
-                    if _read_snapshot(root, checkpoint) is not None:
-                        return "dup", "account claim snapshot already stored"
-                except (ValueError, RecursionError):
-                    pass  # An exact retry can restore a damaged cache without increasing the lease.
-        _write(root / "checkpoint.json", {"issued_ns": issued, "digest": signature})
-        _write(root / "snapshot.json", snapshot)
-        try:
-            outgoing = _read(root / "outgoing.json") or {}
-        except (ValueError, RecursionError):
-            outgoing = {}
-        if outgoing.get("legacy"):
-            _write(root / "outgoing.json", {})  # Authenticated snapshot proves the peer upgraded.
+    now = time.time_ns()
+    if not _fresh(issued, now):
+        _lease_refusal(root, fleet)
+        return "refused", "account claim snapshot outside lease window"
+    try:
+        checkpoint = _checkpoint(root)
+    except _STATE_ERRORS:
+        _problem(fleet, "checkpoint", "checkpoint.json is unreadable; restore it from a trusted backup")
+        return "refused", "account claim checkpoint is unreadable"
+    _problem(fleet, "checkpoint")
+    signature = _digest(snapshot)
+    if checkpoint is not None:
+        if issued < checkpoint["issued_ns"]:
+            return "dup", "account claim snapshot superseded"
+        if issued == checkpoint["issued_ns"]:
+            if signature != checkpoint["digest"]:
+                return "refused", "account claim timestamp already used"
+            try:
+                if _read_snapshot(root, checkpoint) is not None:
+                    _lease_refusal(root, fleet, healthy=True)
+                    return "dup", "account claim snapshot already stored"
+            except _STATE_ERRORS:
+                pass  # An exact retry can restore a damaged cache without increasing its lease.
+    _write(root / "checkpoint.json", {"issued_ns": issued, "digest": signature})
+    _write(root / "snapshot.json", snapshot)
+    _lease_refusal(root, fleet, healthy=True)
+    try:
+        outgoing_path = root / "outgoing.json"
+        outgoing = _outgoing(outgoing_path, fleet)
+        pending = outgoing.get("wire")
+        if outgoing.get("legacy") or (pending and (
+            checkpoint is None or not _fresh(checkpoint["issued_ns"], now)
+            or now - pending["ts"] * _NS >= LEASE_NS
+        )):
+            # A newly active peer can consume a new ID even when the relay remembers the old ID.
+            _write(outgoing_path, {})
+    except _STATE_ERRORS:
+        _problem(fleet, "publish", "cannot update outgoing snapshot state")
     return "stored", "account claim snapshot"
 
 
-def receipt_id(cfg, fleet, wid, key):
-    pair_key = _pair_key(cfg, fleet, key)
-    return hmac.digest(pair_key, b"receipt\0" + wid.encode("ascii"), "sha256").hex()[:32]
+def accept(cfg, fleet, inner, key, wid=None):
+    """Persist authenticated claims and keep just the latest receipt per peer."""
+    if fleet not in _participants(cfg) or not _enabled(cfg):
+        return "dropped", "account claim exchange is disabled"
+    try:
+        pair_key = _pair_key(cfg, fleet, key)
+        root = _peer_path(fleet, pair_key)
+        with relay._Lock("account-claims-" + fleet):
+            try:
+                snapshot = _snapshot(inner)
+            except ValueError:
+                status, detail = "refused", "invalid account claim snapshot"
+            else:
+                status, detail = _store_snapshot(root, fleet, snapshot)
+            if wid is not None:
+                ack_id = hmac.digest(pair_key, b"receipt\0" + wid.encode("ascii"), "sha256").hex()[:32]
+                receipt = {"kind": "ack", "id": ack_id, "to": fleet, "of": wid, "detail": detail,
+                           "status": "refused" if status == "refused" else "delivered"}
+                _write(root / "receipt.json", receipt)
+        _problem(fleet, "receive")
+        return status, detail
+    except _STATE_ERRORS:
+        _problem(fleet, "receive", "cannot store account snapshot or receipt; check private state permissions")
+        return "refused", "account claim state is unwritable"
 
 
 def acknowledge(cfg, fleet, inner, key):
     """Consume receipts only for this authenticated peer's outstanding claim."""
     if fleet not in _participants(cfg) or inner.get("status") not in ("delivered", "refused"):
         return False
-    if not Path(relay.relay_dir("account-claims")).is_dir():
+    if not _claims_root().is_dir():
         return False
     try:
         root = _peer_path(fleet, _pair_key(cfg, fleet, key))
-    except ValueError:
-        return False
-    path = root / "outgoing.json"
-    if not path.is_file():
-        return False
-    with relay._Lock("account-claims-" + fleet):
-        try:
-            state = _read(path) or {}
-            wire = state.get("wire")
-            if not isinstance(wire, dict) or wire.get("id") != inner.get("of"):
-                return False
-        except (OSError, ValueError, RecursionError):
+        path = root / "outgoing.json"
+        if not path.exists():
             return False
-        state.pop("wire")
-        if inner["status"] == "refused":
-            detail = inner.get("detail")
-            state["legacy"] = isinstance(detail, str) and detail.endswith(": malformed message")
-            state["refused"] = True
-        else:
-            state.update(refused=False, delay=RENEW_SECONDS)
-        _write(path, state)
-    return True
+        with relay._Lock("account-claims-" + fleet):
+            state = _outgoing(path, fleet)
+            wire = state.get("wire")
+            if wire is None or wire["id"] != inner.get("of"):
+                return False
+            state.pop("wire")
+            state.pop("replace_at", None)
+            now = time.time()
+            if inner["status"] == "delivered":
+                state.update(refused=False, delay=RENEW_SECONDS, retry_at=now + RENEW_SECONDS)
+            else:
+                detail = inner.get("detail")
+                legacy = isinstance(detail, str) and detail.endswith(": malformed message")
+                stale = isinstance(detail, str) and (
+                    detail == "account claim snapshot outside lease window"
+                    or "Timestamp outside acceptance window" in detail
+                )
+                retry_at = now + state.get("delay", RENEW_SECONDS)
+                if stale and now - wire["ts"] >= _LEASE_SECONDS:
+                    retry_at = now
+                state.update(legacy=legacy, refused=True, retry_at=retry_at)
+            _write(path, state)
+        _problem(fleet, "receipt")
+        return True
+    except _STATE_ERRORS:
+        _problem(fleet, "receipt", "cannot update retry state from account receipt")
+        return False
 
 
 class Publisher:
-    """Keep one persistent relay id per unacknowledged peer snapshot."""
+    """Persist retries separately for each peer and coalesce unsent receipts."""
 
     def __init__(self):
-        self.enabled = False
         self.settings_problem = None
 
     def publish(self, cfg, client):
-        self.enabled = self.enabled or _enabled(cfg)
         peers = _participants(cfg)
-        if not self.enabled or not peers:
+        if not _enabled(cfg) or not peers:
             return
+        key = relay.relay_key(cfg)
+        for fleet in peers:
+            try:
+                self._flush_receipt(cfg, client, fleet, key)
+                _problem(fleet, "receipt-send")
+            except _STATE_ERRORS:
+                _problem(fleet, "receipt-send", "cannot read or send the pending account receipt")
         try:
             accounts = _read_local() or ()
         except SettingsError as error:
             self._settings_error(str(error))
             return
-        except (OSError, ValueError, RecursionError):
+        except _STATE_ERRORS:
             self._settings_error("account settings are unreadable")
             return
         self.settings_problem = None
-        key = relay.relay_key(cfg)
         for fleet in peers:
-            self._publish_peer(cfg, client, fleet, key, accounts)
+            try:
+                self._publish_peer(cfg, client, fleet, key, accounts)
+                _problem(fleet, "publish")
+            except _STATE_ERRORS:
+                _problem(fleet, "publish", "cannot read or write outgoing account snapshot state")
 
     def _settings_error(self, detail):
         if self.settings_problem != detail:
             mesh.log("relay: " + detail)
             self.settings_problem = detail
 
+    def _flush_receipt(self, cfg, client, fleet, key):
+        path = _peer_path(fleet, _pair_key(cfg, fleet, key)) / "receipt.json"
+        if not path.exists():
+            return
+        with relay._Lock("account-claims-" + fleet):
+            receipt = _read(path)
+            if receipt is None:
+                return
+            if self._send(client, fleet, relay.seal(cfg, receipt, key), "receipt"):
+                path.unlink(missing_ok=True)
+
     def _publish_peer(self, cfg, client, fleet, key, accounts):
         now = time.time()
         with relay._Lock("account-claims-" + fleet):
-            try:
-                pair_key = _pair_key(cfg, fleet, key)
-                path = _peer_path(fleet, pair_key) / "outgoing.json"
-                state = _read(path) or {}
-                if state.get("legacy"):
-                    return
-                wire = state.get("wire")
-                next_try = state.get("retry_at", 0)
-                if wire is not None or state.get("refused"):
-                    if now < next_try:
-                        return
-                if wire is None:
-                    claims = sorted(_fingerprint(pair_key, account) for account in accounts)
-                    batch = _digest(claims)
-                    if state.get("batch") == batch and now < next_try:
-                        return
-                    wire = relay.seal(cfg, {
-                        "id": secrets.token_hex(16), "to": fleet, "kind": KIND,
-                        "issued_ns": time.time_ns(), "claims": claims,
-                    }, key)
-                    state.update(wire=wire, batch=batch)
-                delay = state.get("delay", RENEW_SECONDS)
-                state.update(retry_at=now + delay, delay=min(2 * delay, _MAX_RETRY_SECONDS))
-                # Save before POST. The relay deduplicates retries for this id for the lifetime of the queued item.
-                _write(path, state)
-            except (ValueError, RecursionError):
+            pair_key = _pair_key(cfg, fleet, key)
+            path = _peer_path(fleet, pair_key) / "outgoing.json"
+            state = _outgoing(path, fleet)
+            if state.get("legacy"):
                 return
+            wire = state.get("wire")
+            next_try = state.get("retry_at", 0)
+            if (wire is not None or state.get("refused")) and now < next_try:
+                return
+            rotating = wire is not None and now >= state.get("replace_at", wire["ts"] + _LEASE_SECONDS)
+            if wire is None or rotating:
+                claims = sorted(_fingerprint(pair_key, account) for account in accounts)
+                batch = _digest(claims)
+                if state.get("batch") == batch and now < next_try:
+                    return
+                wire = relay.seal(cfg, {
+                    "id": secrets.token_hex(16), "to": fleet, "kind": KIND,
+                    "issued_ns": time.time_ns(), "claims": claims,
+                }, key)
+                lease = _QUIET_PROBE_SECONDS if rotating else _LEASE_SECONDS
+                state.update(wire=wire, batch=batch, replace_at=now + lease)
+            delay = state.get("delay", RENEW_SECONDS)
+            state.update(retry_at=now + delay, delay=min(2 * delay, _MAX_RETRY_SECONDS))
+            # The relay remembers IDs through retention, even after delivery. Reuse this ID
+            # between probes; after the first lease, rotate at most once a day without a receipt.
+            _write(path, state)
+        self._send(client, fleet, wire, "snapshot")
+
+    def _send(self, client, fleet, wire, kind):
         try:
             client.send(wire)
         except relay.RelayHTTPError as error:
             if error.status not in (400, 403, 404, 413):
                 raise
-            mesh.log("relay: account claim snapshot refused (HTTP %s)" % error.status)
+            _problem(fleet, kind + "-http", "%s refused (HTTP %s)" % (kind, error.status))
+            return False
+        _problem(fleet, kind + "-http")
+        return True
 
 
 def lookup(account):
@@ -351,8 +470,10 @@ def lookup(account):
         return {"status": "unreadable", "owner": None}
 
     try:
-        cfg = relay.load_config()
         local = _read_local() or ()
+        if not os.path.lexists(relay.config_path()):
+            return {"status": "local" if candidate in local else "unknown", "owner": None}
+        cfg = relay.load_config()
         this_fleet = cfg["self"]["name"]
         owners = [this_fleet] if candidate in local else []
         peers = _participants(cfg) if _enabled(cfg) else []
@@ -399,7 +520,7 @@ def cli(argv):
         # Read one bounded input. Keep its value out of error output, including decoding errors.
         supplied = b"" if sys.stdin.isatty() else sys.stdin.buffer.read(1025)
         candidate = supplied.decode("ascii") if len(supplied) <= 1024 else None
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError, AttributeError, ValueError):
         candidate = None
     print(json.dumps(lookup(candidate)))
     return 0

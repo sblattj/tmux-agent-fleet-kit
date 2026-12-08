@@ -353,8 +353,8 @@ def seal(cfg, item, key=None):
 
 # ---------------------------------------------------------------- receive
 
-def _ack(cfg, fleet, of, status, detail, to_lane=None, ack_id=None):
-    _append_item({"kind": "ack", "id": ack_id or secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
+def _ack(cfg, fleet, of, status, detail, to_lane=None):
+    _append_item({"kind": "ack", "id": secrets.token_hex(16), "of": of, "from": cfg["self"]["name"], "to": fleet,
                   "to_lane": to_lane, "status": status, "detail": (detail or "")[:DETAIL_CAP],
                   "ts": int(time.time())})
 
@@ -517,10 +517,7 @@ def receive(cfg, wire, key=None):
     kind = inner.get("kind")
     import fleet_accounts
     if kind == fleet_accounts.KIND:
-        st, detail = fleet_accounts.accept(cfg, fleet, inner, key)
-        if st != "dropped":
-            ack_id = fleet_accounts.receipt_id(cfg, fleet, wid, key)
-            _ack(cfg, fleet, wid, "refused" if st == "refused" else "delivered", detail, ack_id=ack_id)
+        st, detail = fleet_accounts.accept(cfg, fleet, inner, key, wid)
         return {"id": wid, "status": st, "detail": detail}
     if kind in _files().KINDS:  # chunked file transfers (#335): kept out of the per-pair message order
         st, detail = _files().on_item(cfg, fleet, wid, inner)
