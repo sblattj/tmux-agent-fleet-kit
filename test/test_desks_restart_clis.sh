@@ -20,7 +20,7 @@ export FLEET_CDP_URL=http://127.0.0.1:1
 export CDP_ARTIFACT_DIR=$T/cdp
 export FLEET_STOP_WAIT=0  # every stop here ends the stub CLI as a leftover pid after the grace: skip the idle grace (#290)
 export FLEET_BG_SESSION=drcbg
-export XDG_CONFIG_HOME=$T/config FLEET_CONFIG_DIR=$T/config/fleet
+export XDG_CONFIG_HOME=$T/config XDG_DATA_HOME=$T/data FLEET_CONFIG_DIR=$T/config/fleet
 export CODEX_HOME=$T/codex KIRO_HOME=$T/kiro FLEET_AGY_HOME=$T/agy
 export FLEET_RULES_SCOPE=lanes FC_RUN_ID=drctest-$$
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_ROLES_DIR FLEET_ROLES_FILE

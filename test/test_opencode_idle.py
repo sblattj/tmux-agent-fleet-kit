@@ -4,11 +4,14 @@ and fleet_mesh.restart_idle's choice of check by the desk's CLI."""
 import http.server
 import json
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import unittest
 import urllib.parse
+import uuid
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,20 +31,54 @@ SERVER_BUSY = {"turn": "an OpenCode turn is running", "turn_esc": "an OpenCode t
 SERVER_BUSY.update((k, "an OpenCode turn is running") for k in ("turn44", "turn40", "turn36", "turn34", "turn_6rows"))
 
 
+def setUpModule():
+    global DATA, LOG
+    DATA = tempfile.mkdtemp(prefix="ocidle.")
+    LOG = os.path.join(DATA, "opencode", "log", "opencode.log")
+    os.makedirs(os.path.dirname(LOG))
+    patches = [mock.patch.dict(os.environ, {"XDG_DATA_HOME": DATA, "HOME": DATA}), mock.patch.object(oc, "SETTLE", 0)]
+    for p in patches:
+        p.start()
+        unittest.addModuleCleanup(p.stop)
+    unittest.addModuleCleanup(shutil.rmtree, DATA)
+
+
+def log(run, message, directory=None, at=None, level="INFO"):
+    """One log line as OpenCode 1.18.18 and 1.19.0 write it: a value with a space, =, " or \\ is a JSON string."""
+    def val(v):
+        return json.dumps(v, ensure_ascii=False) if any(c in v for c in ' \n="\\') else v
+    with open(at or LOG, "a", encoding="utf-8") as fh:
+        fh.write("timestamp=2026-01-01T00:00:00.000Z level=%s run=%s message=%s%s\n"
+                 % (level, run, val(message), "" if directory is None else " directory=" + val(directory)))
+
+
 def box(shot, **over):
     shot = dict(shot, **over)
-    return oc.box_reason([fm.screen_cells(ln) for ln in shot["screen"].split("\n")], shot["cx"], shot["cy"])
+    lines = shot["screen"].split("\n")
+    return oc.box_reason([fm.screen_cells(ln) for ln in lines], shot["cx"], shot["cy"], lines)
 
 
 class FakeServer:
     """routes: path -> body. A bytes body is sent as it is, a tuple is (status, headers, body), a callable gets the handler.
-    A path with ?directory=X is looked up as "path X". A missing path is a 404. asked: the keys in the order they came."""
-    def __init__(self, routes, delay=0):
+    A path with ?directory=X is looked up as "path X". A missing path is a 404. asked: the keys in the order they came.
+    loaded: the directories its log names (default: each one that has a status). POST /log writes the message to the log,
+    unless mark, called with (run, message), does something else."""
+    def __init__(self, routes, delay=0, loaded=None, mark=log):
         self.asked = asked = []
+        self.run = run = uuid.uuid4().hex[:8]
+        for d in [k.partition(" ")[2] for k in sorted(routes) if k.startswith("/session/status ")] if loaded is None else loaded:
+            log(run, "creating instance", d)
 
         class H(http.server.BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])).decode())
+                if self.path == "/log" and "/log" not in routes:
+                    assert body["level"] == "info" and body["service"], body
+                    mark(run, body["message"])
+                self.do_GET()
 
             def do_GET(self):
                 time.sleep(delay)
@@ -49,7 +86,7 @@ class FakeServer:
                 d = urllib.parse.parse_qs(query).get("directory")
                 key = path + (" " + d[0] if d else "")
                 asked.append(key)
-                body = routes.get(key)
+                body = routes.get(key, True if key == "/log" else None)
                 status, headers = (404 if body is None else 200), {}
                 if isinstance(body, tuple):
                     status, headers, body = body
@@ -77,18 +114,14 @@ class FakeServer:
         self.srv.server_close()
 
 
-def routes(shot, where=OWN, children=(), **over):
-    """A server in OWN whose answers there are the capture's; the desk's session is from `where`, and children are (id,
-    parent, directory). Every other directory is idle."""
-    r = {"/session/" + SID: {"id": SID, "directory": where}, "/session/%s/children" % SID: []}
-    for cid, parent, d in children:
-        r["/session/%s/children" % cid] = []
-        r["/session/%s/children" % parent].append({"id": cid, "parentID": parent, "directory": d})
-    for d in {where} | {c[2] for c in children}:
+def routes(shot, others=(), **over):
+    """A server in OWN whose answers there are the capture's. It has also loaded the directories others, idle."""
+    r = {"/session/" + SID: {"id": SID, "directory": OWN}, "/path": {"directory": OWN}}
+    for d in others:
         r.update({"/session/status " + d: {}, "/permission " + d: [], "/question " + d: []})
-    for d in ("", " " + OWN):
-        r.update({"/session/status" + d: shot["status"], "/permission" + d: shot["permission"], "/question" + d: shot["question"]})
-        r.update({"/" + k.replace("_", "/") + d: v for k, v in over.items()})
+    d = " " + OWN
+    r.update({"/session/status" + d: shot["status"], "/permission" + d: shot["permission"], "/question" + d: shot["question"]})
+    r.update({"/" + k.replace("_", "/") + d: v for k, v in over.items()})
     return r
 
 
@@ -123,6 +156,25 @@ class BoxTest(unittest.TestCase):
             for name in ("turn40", "turn36"):  # another key than esc: the word itself, wrapped inside its column
                 with self.subTest(version=ver, screen=name, key="f9"):
                     self.assertEqual(box(shots[name], screen=shots[name]["screen"].replace("esc", "f9 ")), "an OpenCode turn is running")
+
+    def test_typed_spaces_are_text_wherever_the_cursor_is(self):
+        for ver, shots in SCREENS.items():
+            s = shots["spaces_home"]
+            row = s["screen"].split("\n")[s["cy"]]
+            with self.subTest(version=ver):
+                self.assertEqual("".join(c for c, _, _ in fm.screen_cells(row)).strip(" \u2503"), "")  # control: only spaces
+                self.assertEqual(box(s), "text in the OpenCode input")
+                self.assertIsNone(box(s, screen=s["screen"].replace(row, row.replace("38;2;238;238;238", "38;2;255;255;255"))))
+
+    def test_the_footer_alone_shows_a_turn_or_nothing(self):
+        for ver, shots in SCREENS.items():
+            s = shots["idle"]
+            lines = s["screen"].split("\n")
+            at = s["cy"] + 4  # the row under the rule
+            for foot, want in (("   esc  tab agents", "an OpenCode turn is running"), ("   describe  tab agents", None),
+                               ("", "the row under the OpenCode input is cut off"), ("     ", "the row under the OpenCode input is cut off")):
+                with self.subTest(version=ver, foot=foot):
+                    self.assertEqual(box(s, screen="\n".join(lines[:at] + [foot] + lines[at + 1:])), want)
 
     def test_a_wrapped_word_that_touches_the_next_column(self):
         for ver, shots in SCREENS.items():  # the footer a real 44-column desk drew, with another key than esc
@@ -180,40 +232,135 @@ class ServerTest(unittest.TestCase):
         with FakeServer(routes(idle), delay=1) as port:
             self.assertEqual(oc.server_reason(port, SID, timeout=0.2), "the OpenCode server did not answer in time")
 
-    def test_every_directory_of_the_session_and_its_children_counts(self):
+    def test_every_directory_the_server_has_loaded_counts(self):
         idle = SCREENS["1.19.0"]["idle"]
-        kids = [("ses_kid", SID, "/third dir&x=1"), ("ses_grandkid", "ses_kid", "/fourth")]
-        with FakeServer(routes(idle, "/old", kids)) as port:
+        others = ["/elsewhere", "/a dir&x=1", '/q"uo\\te', "/uni-\u00e9\u4e2d", "/new\nline"]
+        with FakeServer(routes(idle, others)) as port:
             self.assertIsNone(oc.server_reason(port, SID))  # control: idle everywhere
             self.assertEqual(oc.running_sessions(port, SID), {})
-        for d in ("/old", "/third dir&x=1", "/fourth"):
+        for d in others:
             for path, busy, why in (("/session/status ", TURN, "an OpenCode turn is running"),
                                     ("/permission ", [{"id": "per_1"}], "an OpenCode permission prompt is open"),
                                     ("/question ", [{"id": "que_1"}], "an OpenCode question is open")):
-                with self.subTest(directory=d, path=path), FakeServer(dict(routes(idle, "/old", kids), **{path + d: busy})) as port:
+                with self.subTest(directory=d, path=path), FakeServer(dict(routes(idle, others), **{path + d: busy})) as port:
                     self.assertEqual(oc.server_reason(port, SID), why)
                     self.assertEqual(oc.running_sessions(port, SID), TURN if busy is TURN else {})
                 with self.subTest(directory=d, path=path, unreadable=True), \
-                        FakeServer(dict(routes(idle, "/old", kids), **{path + d: None})) as port:
+                        FakeServer(dict(routes(idle, others), **{path + d: None})) as port:
                     self.assertIsNotNone(oc.server_reason(port, SID))
-        with FakeServer(routes(idle, "/old", session_status=TURN)) as port:  # the server's own directory still counts
+
+    def test_a_reloaded_directory_counts_and_another_servers_does_not(self):
+        r = dict(routes(SCREENS["1.19.0"]["idle"]), **{"/session/status /again": TURN, "/permission /again": [], "/question /again": []})
+        srv = FakeServer(r, loaded=[OWN])
+        with srv as port:
+            log("0therrun", "creating instance", "/again")  # another lane's server over the same store and log
+            log(srv.run, "disposing instance", "/again")
+            log(srv.run, 'x message="creating instance" directory=/again')
+            self.assertEqual(oc.running_sessions(port, SID), {})
+            self.assertIsNone(oc.server_reason(port, SID))
+            self.assertNotIn("/session/status /again", srv.asked)  # asking would load it
+            log(srv.run, "reloading instance", "/again")
             self.assertEqual(oc.running_sessions(port, SID), TURN)
+
+    def test_a_log_that_does_not_show_this_server_is_unknown(self):
+        idle = routes(SCREENS["1.19.0"]["idle"])
+
+        def nothing(run, message):
+            pass
+        for label, r, kw in (("no marker (another log, or a higher level)", idle, {"mark": nothing}),
+                             ("the start of the run is gone", idle, {"loaded": []}),
+                             ("only another directory is left", idle, {"loaded": ["/elsewhere"]}),
+                             ("a directory that is cut", idle, {"raw": b'"/cut'}),
+                             ("a directory with another field after it", idle, {"raw": b"/a project=b"}),
+                             ("a directory that is not UTF-8", idle, {"raw": b"/a\xff"}),
+                             ("no /log route", dict(idle, **{"/log": (404, {}, b"{}")}), {}),
+                             ("a web page for /log", dict(idle, **{"/log": b"<html>"}), {}),
+                             ("/log answers something else", dict(idle, **{"/log": {"ok": 1}}), {})):
+            if label.startswith("a directory"):
+                srv = FakeServer(r, loaded=[OWN])
+                with open(LOG, "ab") as fh:
+                    fh.write(b'timestamp=x level=INFO run=%s message="creating instance" directory=%s\n' % (srv.run.encode(), kw["raw"]))
+            else:
+                srv = FakeServer(r, **kw)
+            with self.subTest(label), srv as port:
+                self.assertEqual(oc.server_reason(port, SID, timeout=1), oc.NO_LOG)
+                with self.assertRaises(oc.ServerError):
+                    oc.running_sessions(port, SID, timeout=1)
+        for body in (None, [], {}, {"directory": 1}, b"<html>"):
+            with self.subTest(path=body), FakeServer(dict(idle, **{"/path": body})) as port:
+                self.assertIsNotNone(oc.server_reason(port, SID))
+
+    def test_the_log_is_written_late_and_can_be_in_the_home_directory(self):
+        idle = routes(SCREENS["1.19.0"]["idle"], ["/late"], session_status={})
+        idle["/session/status /late"] = TURN
+
+        def later(run, message):  # the marker's batch first, then the one of the process's other writer
+            threading.Timer(0.3, log, (run, message)).start()
+            threading.Timer(0.6, log, (run, "creating instance", "/late")).start()
+        with mock.patch.object(oc, "SETTLE", 1.2), FakeServer(idle, loaded=[OWN], mark=later) as port:
+            self.assertEqual(oc.running_sessions(port, SID), TURN)
+        home = os.path.join(DATA, "home")
+        at = os.path.join(home, ".local", "share", "opencode", "log", "opencode.log")
+        os.makedirs(os.path.dirname(at))
+        for env in ({"HOME": home, "XDG_DATA_HOME": ""}, {"HOME": home}):
+            srv = FakeServer(idle, loaded=[], mark=lambda run, message: log(run, message, at=at))
+            for d in (OWN, "/late"):
+                log(srv.run, "creating instance", d, at=at)
+            with self.subTest(env=env), mock.patch.dict(os.environ, env), srv as port:
+                self.assertEqual(oc.running_sessions(port, SID), TURN)
+
+    def test_a_log_read_that_breaks_off_is_unknown(self):
+        r = routes(SCREENS["1.19.0"]["idle"], ["/late"])
+        r["/session/status /late"] = TURN
+        real = open
+
+        class Breaks:  # gives the server's own directory, then fails before /late
+            def __init__(self, fh):
+                self.fh = fh
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                self.fh.close()
+
+            def seek(self, at):
+                self.at = at
+                self.fh.seek(at)
+
+            def __iter__(self):
+                for ln in self.fh:
+                    if self.at == 0 and ln.endswith(b"directory=/late\n"):
+                        raise OSError("read error")
+                    yield ln
+        os.remove(LOG)  # so that only this server's lines are in it
+        with FakeServer(r, loaded=[OWN, "/late"]) as port:
+            self.assertEqual(oc.running_sessions(port, SID), TURN)  # control
+            with mock.patch.object(oc, "open", lambda *a: Breaks(real(*a)), create=True):
+                self.assertEqual(oc.server_reason(port, SID), oc.NO_LOG)
 
     def test_the_server_must_know_the_desks_session(self):
         idle = routes(SCREENS["1.19.0"]["idle"])
-        for key, body in (("/session/" + SID, None), ("/session/" + SID, {"id": "ses_other", "directory": OWN}),
-                          ("/session/" + SID, {"id": SID}), ("/session/" + SID, []), ("/session/%s/children" % SID, None),
-                          ("/session/%s/children" % SID, {}), ("/session/%s/children" % SID, [{"id": "ses_kid"}])):
-            with self.subTest(key=key, body=body), FakeServer(dict(idle, **{key: body})) as port:
-                self.assertIsNotNone(oc.server_reason(port, SID))
+        for body in (None, {"id": "ses_other", "directory": OWN}, [], {}):
+            with self.subTest(body=body), FakeServer(dict(idle, **{"/session/" + SID: body})) as port:
+                self.assertEqual(oc.server_reason(port, SID), "the OpenCode server does not show this desk's session")
                 self.assertRaises(oc.ServerError, oc.running_sessions, port, SID)
-        other = dict(idle, **{"/session/" + SID: {"id": "ses_other", "directory": OWN}, "/session/ses_other/children": []})
-        with FakeServer(other) as port:  # an idle server that is complete, but for another session
-            self.assertEqual(oc.server_reason(port, SID), "the OpenCode server does not show this desk's session")
         with FakeServer(idle) as port:
             for sid in (None, "", "ses_other"):
                 self.assertIsNotNone(oc.server_reason(port, sid))
             self.assertIsNone(oc.server_reason(port, SID))  # control
+
+    def test_text_that_is_no_unicode_is_a_server_error(self):
+        idle = routes(SCREENS["1.19.0"]["idle"])
+        with FakeServer(idle) as port:
+            self.assertRaises(oc.ServerError, oc.running_sessions, port, "ses_\ud800")
+            self.assertIsNotNone(oc.server_reason(port, "ses_\ud800"))
+        srv = FakeServer(idle)
+        with open(LOG, "a") as fh:  # JSON.stringify writes a lone surrogate as an escape
+            fh.write('timestamp=x level=INFO run=%s message="creating instance" directory="/bad \\ud800"\n' % srv.run)
+        with srv as port:
+            self.assertRaises(oc.ServerError, oc.running_sessions, port, SID)
+            self.assertIsNotNone(oc.server_reason(port, SID))
 
     def test_one_deadline_and_a_size_limit_for_the_whole_check(self):
         idle = routes(SCREENS["1.19.0"]["idle"])
@@ -227,13 +374,13 @@ class ServerTest(unittest.TestCase):
                     time.sleep(0.1)
             return send
         for head in (True, False):
-            with self.subTest(slow_headers=head), FakeServer(dict(idle, **{"/question": slow(head)})) as port:
+            with self.subTest(slow_headers=head), FakeServer(dict(idle, **{"/question " + OWN: slow(head)})) as port:
                 t = time.monotonic()
                 self.assertEqual(oc.server_reason(port, SID, timeout=1), "the OpenCode server did not answer in time")
                 self.assertLess(time.monotonic() - t, 6)
         with FakeServer(idle, delay=0.3) as port:  # each reply is quick enough, all of them together are not
             self.assertEqual(oc.server_reason(port, SID, timeout=1), "the OpenCode server did not answer in time")
-        with mock.patch.object(oc, "MAX_REPLY", 5000), FakeServer(dict(idle, **{"/question": b"[" + b" " * 9000 + b"]"})) as port:
+        with mock.patch.object(oc, "MAX_REPLY", 5000), FakeServer(dict(idle, **{"/question " + OWN: b"[" + b" " * 9000 + b"]"})) as port:
             self.assertEqual(oc.server_reason(port, SID), "the OpenCode server's answer is too large")
 
     def test_no_proxy_no_redirect_and_only_status_200(self):
@@ -250,7 +397,7 @@ class ServerTest(unittest.TestCase):
                     self.assertEqual(oc.server_reason(p2, SID), "the OpenCode server answered with HTTP status 302")
             self.assertEqual(proxy.asked, [])
         for status in (201, 203, 500):
-            with self.subTest(status=status), FakeServer(dict(idle, **{"/session/status": (status, {}, b"{}")})) as port:
+            with self.subTest(status=status), FakeServer(dict(idle, **{"/session/status " + OWN: (status, {}, b"{}")})) as port:
                 self.assertEqual(oc.server_reason(port, SID), "the OpenCode server answered with HTTP status %d" % status)
 
     def test_a_password_is_named_and_no_reply_text_is_repeated(self):
@@ -258,7 +405,7 @@ class ServerTest(unittest.TestCase):
         with FakeServer(dict(idle, **{"/session/" + SID: (401, {"WWW-Authenticate": "Basic realm=hush"}, b"hush")})) as port:
             self.assertEqual(oc.server_reason(port, SID), "the OpenCode server needs a password")
         for body in ((500, {}, b"hush"), b"hush", {"hush": 1}):
-            with self.subTest(body=body), FakeServer(dict(idle, **{"/question": body})) as port:
+            with self.subTest(body=body), FakeServer(dict(idle, **{"/question " + OWN: body})) as port:
                 self.assertNotIn("hush", oc.server_reason(port, SID))
 
 

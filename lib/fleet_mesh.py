@@ -1116,7 +1116,8 @@ def restart_idle(pane, name=None):
     screen, cx, cy, in_mode = got
     if in_mode:
         return False, "pane is in copy mode"
-    why = oc.box_reason([screen_cells(ln) for ln in screen.split("\n")], cx, cy) if oc else restart_reason(screen, cx, cy)
+    lines = screen.split("\n")
+    why = oc.box_reason([screen_cells(ln) for ln in lines], cx, cy, lines) if oc else restart_reason(screen, cx, cy)
     return (False, why) if why else (True, "empty prompt")
 
 

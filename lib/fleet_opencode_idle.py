@@ -7,14 +7,20 @@ screen or from a reply. Screens: test/fixtures/opencode_screens.json (real OpenC
 import http.client
 import io
 import json
+import os
+import re
 import socket
 import time
+import uuid
 from urllib.parse import quote
 
 BAR, CORNER, EDGE = "┃", "╹", "▀"  # the input box: a bar on the left, then a corner and a half-block rule
 MAX_REPLY = 8 * 1024 * 1024  # bytes of one reply, headers included
 NO_ANSWER, UNEXPECTED = "the OpenCode server did not answer", "unexpected answer from the OpenCode server"
 NOT_OURS = "the OpenCode server does not show this desk's session"
+NO_LOG = "can't tell which directories the OpenCode server has loaded (its log is missing, incomplete or above level INFO)"
+SETTLE = 1.2  # seconds; OpenCode writes its log in batches, one a second
+_SGR = re.compile("\x1b\\[([0-9;:]*)m|\x1b\\[[0-9;:?]*[A-Za-z]")
 
 
 class ServerError(Exception):
@@ -50,18 +56,21 @@ def _left(end):
     return left
 
 
-def _get(port, path, end, directory=None, missing=None):
+def _ask(port, path, end, directory=None, missing=None, body=None):
     """The JSON at path, by the deadline end (time.monotonic), or ServerError. It talks to 127.0.0.1 over its own socket, so
-    proxy settings don't apply and a redirect is only another status that is not 200. missing: the reason for a 404."""
-    if directory is not None:
-        path += "?directory=" + quote(directory, safe="")
+    proxy settings don't apply and a redirect is only another status that is not 200. missing: the reason for a 404.
+    body: POST this as JSON instead of a GET."""
+    data = b"" if body is None else json.dumps(body).encode("ascii")
     try:
+        if directory is not None:
+            path += "?directory=" + quote(directory, safe="")
         with socket.create_connection(("127.0.0.1", int(port)), timeout=_left(end)) as sock:
-            sock.sendall(("GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-                          % (path, int(port))).encode("ascii"))
-            with http.client.HTTPResponse(_Wire(sock, end), method="GET") as r:
+            sock.sendall(("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nAccept: application/json\r\nConnection: close\r\n%s\r\n"
+                          % ("GET" if body is None else "POST", path, int(port),
+                             "Content-Type: application/json\r\nContent-Length: %d\r\n" % len(data) if data else "")).encode("ascii") + data)
+            with http.client.HTTPResponse(_Wire(sock, end), method="GET" if body is None else "POST") as r:
                 r.begin()
-                status, body = r.status, r.read() if r.status == 200 else b""
+                status, reply = r.status, r.read() if r.status == 200 else b""
     except socket.timeout:
         raise ServerError("the OpenCode server did not answer in time") from None
     except (OSError, ValueError, OverflowError, http.client.HTTPException):
@@ -73,43 +82,97 @@ def _get(port, path, end, directory=None, missing=None):
     if status != 200:
         raise ServerError("the OpenCode server answered with HTTP status %d" % status)
     try:
-        return json.loads(body.decode("utf-8"))
+        return json.loads(reply.decode("utf-8"))
     except (ValueError, RecursionError):
         raise ServerError(UNEXPECTED) from None
 
 
+def _logs():
+    """Where this server's log can be. OpenCode has one file for all its processes; the marker in _loaded proves the file."""
+    homes = [os.environ.get("XDG_DATA_HOME"), os.path.join(os.path.expanduser("~"), ".local", "share")]
+    return [os.path.join(h, "opencode", "log", "opencode.log") for h in dict.fromkeys(homes) if h]
+
+
+def _lines(path, start, end, must=False):
+    """The log's whole lines from byte start on. must: a log that can't be read, or not to its end, is unknown, not empty."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(start)
+            for i, ln in enumerate(fh):
+                if i % 5000 == 0 and time.monotonic() > end:
+                    raise ServerError("the OpenCode server's log is too long to read in time")
+                if ln.endswith(b"\n"):
+                    yield ln
+    except OSError:
+        if must:
+            raise ServerError(NO_LOG) from None
+
+
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _loaded(port, end):
+    """Every directory this server process has loaded since it started. /session/status, /permission and /question answer for
+    one directory only, and no route lists them. The session list can't stand in for it: a shell command doesn't touch its
+    session's time, and a session that is deleted or moved while it runs goes on in a directory the list no longer has.
+    OpenCode logs each directory as it loads it, before anything can run there. A marker sent through the server shows which
+    log, and which run in it, is this process; without the marker, or without the server's own directory, nothing is known."""
+    own = _ask(port, "/path", end)
+    if not isinstance(own, dict) or not isinstance(own.get("directory"), str):
+        raise ServerError(UNEXPECTED)
+    mark, logs = "fleet-idle-check-" + uuid.uuid4().hex, [(p, _size(p)) for p in _logs()]
+    try:
+        sent = _ask(port, "/log", end, missing=NO_LOG, body={"service": "fleet", "level": "info", "message": mark})
+    except ServerError as e:
+        raise ServerError(NO_LOG if str(e) == UNEXPECTED else str(e)) from None  # a version without the route can send a web page
+    if sent is not True:
+        raise ServerError(NO_LOG)
+    sent, want, found = time.monotonic(), re.compile(rb"timestamp=\S+ level=\S+ run=(\w+) message=%s\s" % mark.encode()), None
+    while not found:
+        found = next(((p, m.group(1)) for p, start in logs for m in map(want.match, _lines(p, start, end)) if m), None)
+        if not found:
+            if time.monotonic() > end:
+                raise ServerError(NO_LOG)
+            time.sleep(0.05)
+    time.sleep(max(0, sent + SETTLE - time.monotonic()))  # one process can have two log writers, each with its own batch
+    load = re.compile(rb'timestamp=\S+ level=\S+ run=%s message="(?:creating|reloading) instance" directory=(.+)' % found[1])
+    dirs = {}
+    for m in map(load.match, _lines(found[0], 0, end, must=True)):
+        if m:
+            try:
+                d = m.group(1).decode("utf-8")  # a JSON string when it has a space, =, " or \\, else bare
+                dirs[d if re.match(r'[^\s="\\]+$', d) else json.loads(d)] = True
+            except ValueError:
+                raise ServerError(NO_LOG) from None
+    if own["directory"] not in dirs:
+        raise ServerError(NO_LOG)  # the start of this run is gone from the log
+    return list(dirs)
+
+
 def _directories(port, sid, end):
-    """Every directory to ask about: None (the server's own), the session's, and those of its child sessions at any depth.
-    /session/status, /permission and /question each answer for one directory only, and a desk resumed with another --dir
-    keeps its session's old one. The session's own record also proves that this server knows the desk's session."""
+    """The directories to ask about, once the server has shown that it knows the desk's session."""
     if not port:
         raise ServerError("no OpenCode server port in the roster")
     if not sid or not isinstance(sid, str):
         raise ServerError("no OpenCode session in the roster")
-    top = _get(port, "/session/" + quote(sid, safe=""), end, missing=NOT_OURS)
-    if not isinstance(top, dict) or top.get("id") != sid:
+    try:
+        path = "/session/" + quote(sid, safe="")
+    except UnicodeEncodeError:
+        raise ServerError(NOT_OURS) from None
+    desk = _ask(port, path, end, missing=NOT_OURS)
+    if not isinstance(desk, dict) or desk.get("id") != sid:
         raise ServerError(NOT_OURS)
-    dirs, seen, todo = [None], set(), [top]
-    while todo:
-        s = todo.pop()
-        if not isinstance(s, dict) or not all(isinstance(s.get(k), str) and s[k] for k in ("id", "directory")):
-            raise ServerError(UNEXPECTED)
-        if s["id"] in seen:
-            continue
-        seen.add(s["id"])
-        if s["directory"] not in dirs:
-            dirs.append(s["directory"])
-        children = _get(port, "/session/%s/children" % quote(s["id"], safe=""), end)
-        if not isinstance(children, list):
-            raise ServerError(UNEXPECTED)
-        todo.extend(children)
-    return dirs
+    return _loaded(port, end)
 
 
 def _running(port, dirs, end):
     out = {}
     for d in dirs:
-        status = _get(port, "/session/status", end, d)  # only the sessions that are not idle
+        status = _ask(port, "/session/status", end, d)  # only the sessions that are not idle
         if not isinstance(status, dict):
             raise ServerError(UNEXPECTED)
         out.update((k, v) for k, v in status.items() if not isinstance(v, dict) or v.get("type") != "idle")
@@ -117,22 +180,23 @@ def _running(port, dirs, end):
 
 
 def running_sessions(port, sid, timeout=5):
-    """{session id: the server's state for it} of every session that is not idle in the server's own directory, in session
-    sid's, and in those of its child sessions. {} means all idle; anything unknown is a ServerError, never {}.
-    timeout: seconds for all the reads together."""
+    """{session id: the server's state for it} of every session that is not idle, in every directory this server process has
+    loaded. {} means all idle; anything unknown is a ServerError, never {}. A session that runs on another server over the
+    same store is not in it. sid: the lane's session, which the server must know. timeout: seconds for all the reads
+    together; a check takes about SETTLE seconds, since the server's log is written once a second."""
     end = time.monotonic() + timeout
     return _running(port, _directories(port, sid, end), end)
 
 
 def server_reason(port, sid, timeout=5):
-    """Why the lane's server says it is not idle, or None. Every session in those directories counts, not only the desk's
-    own: a subagent runs in a child session, and the human can have opened another one in the pane."""
+    """Why the lane's server says it is not idle, or None. Every session it runs counts, not only the desk's own: a subagent
+    runs in a child session, and the human can have opened another one in the pane, from any directory."""
     end = time.monotonic() + timeout
     try:
         dirs = _directories(port, sid, end)
         for path, why in (("/permission", "an OpenCode permission prompt is open"), ("/question", "an OpenCode question is open")):
             for d in dirs:
-                asked = _get(port, path, end, d)
+                asked = _ask(port, path, end, d)
                 if not isinstance(asked, list):
                     return UNEXPECTED
                 if asked:
@@ -151,14 +215,41 @@ def _columns(cells):
     return out
 
 
-def box_reason(rows, cx, cy):
-    """Why the screen is not OpenCode's empty input box with the cursor in it, or None. rows: screen_cells of each row.
+def _ink(line, cells):
+    """The text colour of each terminal column of one `capture-pane -e` row, as its SGR numbers ("" is the default)."""
+    out, ink, i, at = [], "", 0, iter(cells)
+    while i < len(line):
+        m = _SGR.match(line, i)
+        if m:
+            codes = re.split("[;:]", m.group(1) or "0") if m.group(1) is not None else []
+            while codes:
+                c = codes.pop(0)
+                if c in ("38", "48", "58"):
+                    n = {"2": 4, "5": 2}.get(codes[0] if codes else "", 0)
+                    if c == "38":
+                        ink = ";".join([c] + codes[:n])
+                    del codes[:n]
+                elif c in ("", "0", "39"):
+                    ink = ""
+                elif re.match("(3|9)[0-7]$", c):
+                    ink = c
+            i = m.end()
+            continue
+        out.extend([ink] * next(at, (0, 0, 1))[2])
+        i += 1
+    return out
+
+
+def box_reason(rows, cx, cy, lines):
+    """Why the screen is not OpenCode's empty input box with the cursor in it, or None. lines: the captured rows; rows:
+    screen_cells of each. Typed spaces differ from an empty row only in their text colour.
     The empty box is exactly four rows over its rule: blank, the input row, blank, the agent row. OpenCode colours typed
     text and placeholder alike, so any character in the input row counts as text, and a fifth row is a draft or a menu."""
     other = "not OpenCode's empty input box (a dialog, a menu or another screen)"
-    rows = [_columns(r) for r in rows]
     if not 0 <= cy < len(rows):
         return "cursor outside the captured screen"
+    ink = _ink(lines[cy], rows[cy])
+    rows = [_columns(r) for r in rows]
     col = next((i for i, c in enumerate(rows[cy]) if c.strip()), None)
     if col is None or rows[cy][col] != BAR:
         return other
@@ -176,7 +267,7 @@ def box_reason(rows, cx, cy):
     if end == col + 1:
         return other
     box = ["".join(rows[r][col + 1:end]).strip() for r in range(top, rule)]  # the rule's width leaves out a side panel
-    if box[cy - top]:
+    if box[cy - top] or len(set(ink[col + 1:end])) > 1:
         return "text in the OpenCode input"
     if len(box) != 4 or cy - top != 1 or cx != col + 3 or box[0] or box[2]:
         return "more than an empty row in the OpenCode input (unsent text or a menu)"

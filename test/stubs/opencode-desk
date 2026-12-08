@@ -3,11 +3,12 @@
 # test/fixtures/opencode_screens.json and serves, on --port, what the real server said at that moment.
 # $FLEET_STATE/oc-desk.json, read again on every request and every 0.1 s, picks them (default: 1.19.0, idle):
 #   {"version": "1.18.18", "screen": "typed", "server": "idle"}   server: another capture's answers, or "down" (500s)
-# More keys: session_dir, the directory the session reports (default: the stub's own); child_dir, adds a child session
-# there; at, {directory: capture} for ?directory= (default idle; the stub's own directory answers as server does, as the
-# real one's); slow true, a status reply that never ends, one byte every 0.2 s; session, the only session id it knows.
+# More keys: at, {directory: capture}, the other directories it has loaded and what it says for ?directory= there (its own
+# directory answers as server does); slow true, a status reply that never ends, one byte every 0.2 s; session, the only
+# session id it knows; nolog true, no log lines. Like the real one it names each directory it loads, and what POST /log
+# sends, in $XDG_DATA_HOME/opencode/log/opencode.log, so a test must set a private XDG_DATA_HOME.
 # A new launch is a new process in a new pane, so the file holds for it too. argv goes to $FLEET_STATE/oc-argv/<port>.
-import http.server, json, os, sys, threading, time, urllib.parse
+import http.server, json, os, sys, threading, time, urllib.parse, uuid
 TEST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TEST)
 from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
@@ -19,6 +20,17 @@ with open(os.path.join(TEST, "fixtures", "opencode_screens.json"), encoding="utf
 os.makedirs(os.path.join(state, "oc-argv"), exist_ok=True)
 with open(os.path.join(state, "oc-argv", str(port)), "w") as fh:
     fh.write("\n".join(args) + "\n")
+LOG = os.path.join(os.environ["XDG_DATA_HOME"], "opencode", "log", "opencode.log")
+os.makedirs(os.path.dirname(LOG), exist_ok=True)
+RUN, named = uuid.uuid4().hex[:8], set()
+
+
+def log(message, directory=None):
+    def val(v):
+        return json.dumps(v) if any(c in v for c in ' \n="\\') else v
+    with open(LOG, "a", encoding="utf-8") as fh:
+        fh.write("timestamp=2026-01-01T00:00:00.000Z level=INFO run=%s message=%s%s\n"
+                 % (RUN, val(message), "" if directory is None else " directory=" + val(directory)))
 
 
 def now():
@@ -71,17 +83,25 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(200, srv[key])
         if path.startswith("/session/"):
             sid, _, sub = path[len("/session/"):].partition("/")
-            child = {"id": "ses_testchild", "directory": cfg.get("child_dir")}
-            if sub == "children":
-                return self.reply(200, [child] if child["directory"] and sid != child["id"] else [])
-            if cfg.get("session", sid) != sid:
+            if sub or cfg.get("session", sid) != sid:
                 return self.reply(404, {})
-            return self.reply(200, {"id": sid, "directory": cfg.get("session_dir") or os.getcwd()})
+            return self.reply(200, {"id": sid, "directory": os.getcwd()})
+        if path == "/path":
+            return self.reply(200, {"directory": os.getcwd()})
         self.reply(200, []) if path == "/session" else self.reply(404, {})
 
-    def do_POST(self):  # a wake: accepted, starts nothing
-        self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        self.reply(200, {})
+    def do_POST(self):  # /log, or a wake: accepted, starts nothing
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        if self.path != "/log":
+            return self.reply(200, {})
+        cfg = now()[0]
+        if not cfg.get("nolog"):
+            for d in [os.getcwd()] + sorted(cfg.get("at", {})):
+                if d not in named:
+                    named.add(d)
+                    log("creating instance", d)
+            log(json.loads(body.decode("utf-8"))["message"])
+        self.reply(200, True)
 
 
 threading.Thread(target=Server(("127.0.0.1", port), H).serve_forever, daemon=True).start()

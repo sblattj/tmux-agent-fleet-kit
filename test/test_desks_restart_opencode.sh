@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests for issue #477: fleet desks restart on an OpenCode desk. An idle one restarts and resumes the same session; one
-# with a turn running (in any directory, a child session's too), unsent text, a permission prompt, a question, another
-# screen or a server that fails or stalls is refused and nothing is stopped. The stub (test/stubs/opencode-desk) draws real screens of OpenCode 1.18.18 and 1.19.0 and gives the
-# answers the real server gave. Before the fix the idle desk was refused too: "no empty prompt at the cursor".
+# with a turn running (in any directory its server has loaded), unsent text, a permission prompt, a question, another
+# screen, or a server that fails, stalls or doesn't show in its log which directories it has loaded, is refused and nothing
+# is stopped. The stub (test/stubs/opencode-desk) draws real screens of OpenCode 1.18.18 and 1.19.0 and gives the answers the real server gave. Before the fix the idle desk was refused too: "no empty prompt at the cursor".
 # Private tmux server, temp FLEET_STATE. DESKS_RESTART_TEST_FLEET: run against an older tree for a red run. Exit 1 on any FAIL.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -12,7 +12,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/drotest.XXXXXX")
 export FLEET_TMUX_SOCKET=drotest-$$ FLEET_TMUX_SESSION=dros FLEET_BG_SESSION=drobg
 export FLEET_STATE=$T/state FLEET_CLAUDE_HOME=$T/claude
 export FLEET_SIDE_WATCH_SPAWN=0 FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp FLEET_STOP_WAIT=0
-export XDG_CONFIG_HOME=$T/config FLEET_CONFIG_DIR=$T/config/fleet FLEET_RULES_SCOPE=lanes FC_RUN_ID=drotest-$$
+export XDG_CONFIG_HOME=$T/config XDG_DATA_HOME=$T/data FLEET_CONFIG_DIR=$T/config/fleet FLEET_RULES_SCOPE=lanes FC_RUN_ID=drotest-$$
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_NO_DESKS FLEET_ROLES_DIR FLEET_ROLES_FILE
 W=$T/work
 mkdir -p "$FLEET_STATE" "$FLEET_CLAUDE_HOME/sessions" "$W" "$T/bin" "$XDG_CONFIG_HOME/opencode"
@@ -79,10 +79,11 @@ a permission prompt|permission|permission|{}|an OpenCode permission prompt is op
 a question|question|question|{}|an OpenCode question is open
 the command palette|palette|palette|{}|not OpenCode's empty input box (a dialog, a menu or another screen)
 a server that answers 500|idle|down|{}|the OpenCode server answered with HTTP status 500
-a turn in a session from another directory|idle|idle|{"session_dir":"/old dir","at":{"/old dir":"turn"}}|an OpenCode turn is running
-a permission prompt in another directory|idle|idle|{"session_dir":"/old dir","at":{"/old dir":"permission"}}|an OpenCode permission prompt is open
-a question in another directory|idle|idle|{"session_dir":"/old dir","at":{"/old dir":"question"}}|an OpenCode question is open
-a child session's turn in a third directory|idle|idle|{"session_dir":"/old dir","child_dir":"/third","at":{"/third":"turn"}}|an OpenCode turn is running
+typed spaces, the cursor back at the start|spaces_home|idle|{}|text in the OpenCode input
+a log that does not show this server|idle|idle|{"nolog":true}|can't tell which directories the OpenCode server has loaded (its log is missing, incomplete or above level INFO)
+a turn in another directory|idle|idle|{"at":{"/old dir":"turn","/third":"idle"}}|an OpenCode turn is running
+a permission prompt in another directory|idle|idle|{"at":{"/old dir":"permission"}}|an OpenCode permission prompt is open
+a question in another directory|idle|idle|{"at":{"/old dir":"question"}}|an OpenCode question is open
 another server on the port|idle|idle|{"session":"ses_other"}|the OpenCode server does not show this desk's session
 a footer that wraps inside the word|turn40|idle|{}|an OpenCode turn is running
 a pane too short for the footer|turn_6rows|idle|{}|the row under the OpenCode input is cut off
@@ -104,8 +105,8 @@ PY
   t "$v: a slow server: refused in time" grep -qF "the OpenCode server did not answer in time): nothing stopped" <<< "$out" || printf '    %s\n' "$out"
   eq "$v: a slow server: the desk keeps its pane" "$p0" "$(row pane)"
   rm -rf "${FLEET_STATE:?}/locks/desk-restart-LEARN"  # left over only when the runner had to be killed
-  # idle, with the session and a child from other directories
-  t "$v: setup: the pane shows idle" show "$v" idle idle '{"session_dir":"/old dir","child_dir":"/third"}'
+  # idle, with two more directories loaded
+  t "$v: setup: the pane shows idle" show "$v" idle idle '{"at":{"/old dir":"idle","/third":"idle"}}'
   p0=$(row pane)
   out=$("$FLEET" desks restart LEARN --no-proof --poll 0.2 --timeout 30 --wait 2>&1); rc=$?
   eq "$v: idle: the restart exits 0" 0 "$rc"; [ "$rc" = 0 ] || printf '    %s\n' "$out"
