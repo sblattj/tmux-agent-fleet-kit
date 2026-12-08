@@ -14,20 +14,23 @@ from pathlib import Path
 import subprocess
 import time
 
-run = subprocess.run
+start, finish = subprocess.Popen.__init__, subprocess.Popen.communicate
 def checkpoint():
     p = Path(os.environ["CRASH_CHECKPOINT"])
     p.write_text(str(os.getpid()))
     time.sleep(30)
-def wrapped(argv, *args, **kwargs):
-    sending = argv[0] == os.environ["CRASH_ADAPTER"]
-    if sending and os.environ["CRASH_WHEN"] == "before":
+def sending(argv, when):
+    return argv[0] == os.environ["CRASH_ADAPTER"] and os.environ["CRASH_WHEN"] == when
+def started(self, argv, *args, **kwargs):
+    if sending(argv, "before"):
         checkpoint()
-    result = run(argv, *args, **kwargs)
-    if sending and os.environ["CRASH_WHEN"] == "after":
+    start(self, argv, *args, **kwargs)
+def finished(self, *args, **kwargs):
+    result = finish(self, *args, **kwargs)
+    if sending(self.args, "after"):
         checkpoint()
     return result
-subprocess.run = wrapped
+subprocess.Popen.__init__, subprocess.Popen.communicate = started, finished
 """
 
 ADAPTER = """

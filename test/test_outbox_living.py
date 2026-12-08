@@ -8,6 +8,9 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -33,6 +36,8 @@ if verb == "send":
     receipt = json.loads(Path(sys.argv[3]).read_text())
     with (root / "dispatches").open("a") as f:
         f.write(json.dumps({"id": sys.argv[2], "text": Path(receipt["body_file"]).read_text()}) + "\n")
+    with (root / "files").open("a") as f:
+        f.write(json.dumps([Path(x["path"]).read_text() for x in receipt["attachments"]]) + "\n")
     (root / "sending").touch()
     while (root / "hold").exists():
         time.sleep(.02)
@@ -50,9 +55,28 @@ if verb == "copy":
     (root / "clipboard").write_text(Path(sys.argv[2]).read_text())
 '''
 
-# Kills the process at one os.replace: CRASH="before:ledger.json" or "after:bodies/". Nothing else changes.
+# Kills the process at one os.replace: CRASH="before:ledger.json" or "after:bodies/". FULL="ledger.json" makes that replace
+# fail like a full disk. PAUSE=send holds that verb at its first lock while the file "pause" exists.
 SITE = r'''
-import os, signal
+import errno, fcntl, os, signal, sys, time
+full = os.environ.get("FULL")
+if full:
+    whole = os.replace
+    def no_space(src, dst, *a, **k):
+        if full in str(dst):
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC), str(dst))
+        whole(src, dst, *a, **k)
+    os.replace = no_space
+if os.environ.get("PAUSE"):
+    flock, root = fcntl.flock, os.environ["FIXTURE"]
+    def held(f, how):
+        if sys.argv[0].endswith("fleet_outbox.py") and sys.argv[1:2] == [os.environ["PAUSE"]]:
+            open(os.path.join(root, "paused"), "w").close()
+            due = time.monotonic() + 30
+            while os.path.exists(os.path.join(root, "pause")) and time.monotonic() < due:
+                time.sleep(.02)
+        return flock(f, how)
+    fcntl.flock = held
 when, _, part = os.environ.get("CRASH", "").partition(":")
 if part:
     real = os.replace
@@ -95,7 +119,7 @@ class Living(unittest.TestCase):
     def configure(self, adapter=True, send=None, **top):
         run = [sys.executable, str(self.root / "adapter.py")]
         cfg = {"switches": {"teams": True, "messages": True},
-               "adapter": {"list": run + ["list"]} if adapter else {},
+               "adapter": adapter if isinstance(adapter, dict) else {"list": run + ["list"]} if adapter else {},
                "copy": {"command": run + ["copy", "{body_file}"]},
                "send": {"enabled": True, "snapshot": True, "command": run + ["send", "{id}", "{approval_file}"],
                         "unconfirmed_exit": [3], **(send or {})}}
@@ -193,8 +217,8 @@ class Living(unittest.TestCase):
         return self.fleet("merge", mid, "--token", token or self.parts(mid)["token"], "--text-file", "-", text=text, rc=rc,
                           **env)
 
-    def start(self, *args, desk, signal):
-        p = subprocess.Popen(self.argv(*args, desk=desk), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    def start(self, *args, desk, signal, **env):
+        p = subprocess.Popen(self.argv(*args, desk=desk), env=dict(self.env, **env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              encoding="utf-8")
         self.addCleanup(lambda: p.poll() is None and p.kill())
         due = time.monotonic() + 20
@@ -395,6 +419,240 @@ class Living(unittest.TestCase):
         self.fleet("recheck", "same")
         self.send("same")
         self.assertEqual(len(self.sent()), 1)
+
+    def files(self):
+        return [json.loads(x) for x in self.lines("files")]
+
+    def merged(self, mid, *extra):
+        """mid and mid-2 combined into mid, verified and approved."""
+        self.add(mid, "one", *extra, thread=mid, chat=mid)
+        self.add(mid + "-2", "two", thread=mid, chat=mid)
+        self.combine(mid, "one and two")
+        self.fleet("verify", mid)
+        self.approve(mid)
+
+    def test_a_changed_file_or_label_voids_a_merged_draft_like_any_other(self):
+        wrong, right = self.root / "wrong.pdf", self.root / "right.pdf"
+        wrong.write_text("wrong"), right.write_text("right")
+        old, new = ("--attachment", str(wrong)), ("--attachment", str(right))
+        # name: (add arguments, label, the files that go out after a fresh preview)
+        cases = {"file": (new, None, ["right"]), "clear": (("--clear-attachments",), None, []),
+                 "label": ((), "Other", ["wrong"]), "bytes": (None, None, ["changed"]), "same": ((), None, None)}
+        for name, (extra, label, files) in cases.items():
+            for kind in ("merged", "single"):
+                mid = "%s-%s" % (name, kind)
+                with self.subTest(mid):
+                    wrong.write_text("wrong")
+                    if kind == "merged":
+                        self.merged(mid, *old)
+                    else:
+                        self.add(mid, "one", *old, thread=mid, chat=mid)
+                        self.fleet("verify", mid)
+                        self.approve(mid)
+                    before = len(self.sent())
+                    if extra is None:
+                        wrong.write_text("changed")  # the same path, and nobody runs add
+                    else:
+                        self.add(mid, "one", *extra, thread=mid, chat=label or mid)
+                    if files is None:  # control: nothing changed, so the approval still counts
+                        self.send(mid)
+                        self.assertEqual(self.files()[-1], ["wrong"])
+                        continue
+                    self.assertEqual(self.row(mid)["state"], "verified" if extra is None else "stale")
+                    self.send(mid, rc=1)
+                    self.fleet("verify", mid)
+                    self.assertIn("draft changed", self.send(mid, rc=1))
+                    self.assertEqual(len(self.sent()), before)
+                    card, _ = self.approve(mid)
+                    self.assertEqual(card["destination"], label or mid)
+                    self.send(mid)
+                    self.assertEqual(self.files()[-1], files)
+
+    def test_each_text_keeps_its_own_files(self):
+        path = {}
+        for name in ("a", "b", "both", "new"):
+            path[name] = self.root / (name + ".txt")
+            path[name].write_text(name)
+        use = lambda *names: [x for n in names for x in ("--attachment", str(path[n]))]  # noqa: E731
+        have = lambda *names: [str(path[n]) for n in names]  # noqa: E731
+        self.add("d1", "one", *use("a", "both"))
+        self.add("d2", "two", *use("b", "both"))
+        token = self.parts("d1")["token"]
+        # while the merge waits: the files change, and a text written for the old ones is refused
+        self.assertIn("changed", self.add("d2", "two", *use("new", "both")))
+        self.assertEqual(self.parts("d1")["attachments"], have("a", "both", "new"))
+        self.assertIn("another text arrived", self.combine("d1", "all", token, rc=1))
+        self.combine("d1", "all")
+        self.assertEqual(self.row("d1")["attachments"], have("a", "both", "new"))
+        self.fleet("verify", "d1")
+        self.approve("d1")
+        # through the id that was merged away; the file the other text also names stays
+        self.add("d2", "two", "--clear-attachments")
+        self.assertEqual((self.row("d1")["state"], self.row("d1")["attachments"]), ("stale", have("a", "both")))
+        self.fleet("verify", "d1")
+        self.assertIn("draft changed", self.send("d1", rc=1))
+        # a new text with other files: the old file doesn't come back with the next combined text
+        self.add("d1", "one, corrected", "--clear-attachments")
+        self.combine("d1", "all, corrected")
+        self.assertEqual(self.row("d1")["attachments"], [])
+        self.assertEqual(self.sent(), [])
+
+    def test_another_place_for_a_merged_draft_voids_it_and_moves_nothing(self):
+        for name, kw in (("thread", {"thread": "elsewhere"}), ("app", {"app": "messages", "thread": "app"})):
+            for who in ("", "-2"):
+                mid = name + who + "-m"
+                with self.subTest(mid):
+                    self.merged(mid)
+                    where = {**kw, "thread": mid} if name == "app" else kw
+                    self.assertIn("use a new id", self.add(mid + who, "one" if not who else "two", chat=mid, rc=1, **where))
+                    self.assertEqual((self.row(mid)["state"], self.row(mid)["threadId"]), ("stale", mid))
+                    self.fleet("verify", mid)
+                    self.assertIn("draft changed", self.send(mid, rc=1))
+        self.assertEqual(self.sent(), [])
+
+    def test_a_lost_part_file_comes_back_with_the_same_text(self):
+        self.add("d1", "one")
+        self.add("d2", "two")
+        lost, = [p for p in (self.odir / "parts").iterdir() if p.read_text() == "two"]
+        lost.unlink()
+        self.assertIn("cannot read the text of d2", self.fleet("merge", "d1", rc=1))
+        self.add("d2", "two")
+        self.assertEqual([p["text"] for p in self.parts("d1")["parts"]], ["one", "two"])
+
+    # ---- which state allows which verb
+
+    def tree(self):
+        """Everything a verb could write: the outbox, inboxes, decisions and what the fake chat and clipboard got."""
+        found = {}
+        for top in (self.odir, self.state / "inbox"):
+            found.update({str(p): p.read_bytes() for p in top.rglob("*") if p.is_file()})
+        for p in (self.state / "decisions.jsonl", *(self.root / n for n in ("calls", "dispatches", "clipboard"))):
+            found[str(p)] = p.read_bytes() if p.exists() else None
+        return found
+
+    def test_each_verb_against_each_state(self):
+        every = "drafted verified staged stale".split()
+        # verb: the states that allow it. "+" means: other texts wait to be combined.
+        unclear = ["unclear", "unclear-journal", "unclear-repaired"]
+        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "merge": ["drafted+"],
+                 "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
+                 "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
+                 "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
+                 "repair-approvals": None}
+        code = ("import json, sys; sys.path.insert(0, %r); import fleet_outbox as o; "
+                "print(json.dumps([sorted(o.VERBS), o.STATES]))" % str(HERE.parent / "lib"))
+        verbs, states = json.loads(subprocess.check_output([sys.executable, "-c", code], env=self.env, timeout=30))
+        self.assertEqual(sorted(table), verbs)
+        usage = self.fleet("--help")
+        commands = set(re.search(r"\{([a-z,-]+)\}", usage).group(1).split(","))
+        reads = {"ll", "show", "log", "config", "switches"}
+        self.assertEqual(commands - set(table), reads | {"sync", "tick"})  # a new verb must be put in one of the lists
+
+        def torn():
+            with (self.odir / "approvals.jsonl").open("a") as f:
+                f.write("garbage\n")
+            self.fleet("repair-approvals")
+
+        def make(state):
+            plus, kind = state.endswith("+"), state.rstrip("+")
+            if kind == "unclear" and not plus:
+                return self.unclear("d1", text="one")
+            self.add("d1", "one")
+            if kind != "drafted":
+                self.fleet("verify", "d1")
+            if kind == "staged":
+                self.fleet("stage", "d1")
+            if kind == "stale":
+                self.add("d1", "one, changed")
+            if kind.startswith("unclear") or kind == "sent":
+                self.approve("d1")
+            if kind == "unclear-journal":
+                self.send("d1", rc=None, PYTHONPATH=str(self.root / "site"), CRASH="before:ledger.json")
+                self.assertEqual(self.row("d1")["state"], "verified")  # only the journal knows
+            if kind == "sent":
+                self.send("d1")
+            if plus:
+                self.add("d2", "two")
+            if kind in ("unclear-repaired", "unclear"):
+                torn()
+            if kind == "dropped":
+                self.fleet("drop", "d1", *(["--with-merged"] if plus else []))
+
+        names = every + unclear + ["sent", "dropped", "drafted+", "unclear+", "dropped+"]
+        self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
+        for state in names:
+            shutil.rmtree(str(self.state))
+            self.state.mkdir()
+            self.answer_with('{"sent":true,"mid":"first-mid"}')
+            make(state)
+            self.answer_with('{"sent":true,"mid":"first-mid"}')
+            real = json.loads(self.fleet("show", "d1", "--json"))
+            word = {"unclear": "delivery-unclear"}.get(state.rstrip("+").split("-")[0], state.rstrip("+"))
+            self.assertEqual((real["state"], bool(real.get("merge"))), (word, state.endswith("+")), state)
+            kept = self.root / "kept"
+            shutil.copytree(str(self.state), str(kept))
+            token = (real.get("merge") or {}).get("token", "0" * 12)
+            attempt = json.loads(self.fleet("show", "d1", "--json")).get("approval") or "ap-none"
+            if state.startswith("unclear"):
+                self.tick(int(time.time()) + 2 * HOUR)
+                attempt = re.match(r"\[outbox d1 (\S+)\]", self.questions()[-1]["question"]).group(1)
+            for verb, allowed in table.items():
+                if allowed is None:
+                    continue
+                with self.subTest(state=state, verb=verb):
+                    shutil.rmtree(str(self.state))
+                    shutil.copytree(str(kept), str(self.state))
+                    ok = state in allowed
+                    args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
+                            "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
+                            "approve": ["--version", "v", "--words", "send 1"],
+                            "drop": ["--with-merged"] if state.endswith("+") else []}.get(verb, [])
+                    desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox"}.get(verb)
+                    if ok and verb == "approve":
+                        card = self.preview("d1")
+                        args = ["--version", card["version"], "--words", "send %d" % card["number"]]
+                    if ok and verb == "send":
+                        self.approve("d1")
+                    before = self.tree()
+                    out = self.fleet(verb, "d1", *args, desk=desk, rc=0 if ok else 1, text="other text")
+                    if ok:
+                        self.assertNotEqual(self.tree(), before)
+                    else:
+                        why = ("a previous attempt is spent" if verb == "send" and state in unclear else
+                               "aren't combined yet" if state == "drafted+" and verb != "answer" else word)
+                        self.assertIn(why, out)  # refused because of the state, not the desk or the usage
+                        self.assertEqual(self.tree(), before)
+            shutil.rmtree(str(kept))
+
+    def test_repair_leaves_settled_drafts_alone(self):
+        self.ready("sent", thread="a", chat="a")
+        self.approve("sent")
+        self.send("sent")
+        for mid in ("gone", "open"):
+            self.ready(mid, thread=mid, chat=mid)
+            self.approve(mid)
+        self.fleet("drop", "gone")
+        before = self.ledger()
+        with (self.odir / "approvals.jsonl").open("a") as f:
+            f.write("garbage\n")
+        self.fleet("repair-approvals")
+        self.assertEqual([self.row(m) == before[m] for m in ("sent", "gone", "open")], [True, True, False])
+        self.assertEqual(self.row("open")["state"], "delivery-unclear")
+
+    def test_an_unclear_draft_with_waiting_texts_stays_unclear_until_answered(self):
+        self.ready("d1", "one")
+        self.approve("d1")
+        self.add("d2", "two")
+        with (self.odir / "approvals.jsonl").open("a") as f:
+            f.write("garbage\n")
+        self.fleet("repair-approvals")
+        self.assertIn("answer whether it arrived first", self.combine("d1", "both", rc=1))
+        self.tick(int(time.time()) + HOUR)
+        attempt = re.match(r"\[outbox d1 (\S+)\]", self.questions()[0]["question"]).group(1)
+        self.assertEqual((self.row("d1")["state"], self.inbox("DECIDE", "settled")), ("delivery-unclear", []))
+        self.fleet("answer", "d1", "not-sent", "--attempt", attempt, desk="decide")
+        self.combine("d1", "both")  # control: after the answer it goes on
+        self.assertEqual((self.row("d1")["state"], self.sent()), ("drafted", []))
 
     # ---- reminders
 
@@ -615,6 +873,73 @@ class Living(unittest.TestCase):
         self.assertEqual(self.preview("d1")["earlierTextSent"], ["d1"])
         self.assertEqual(len(self.sent()), 1)
 
+    def test_a_late_id_of_a_different_text_while_the_new_send_runs(self):
+        for mid, receipt, rc in (("ok", '{"sent":true,"mid":"second-mid"}', 0), ("unclear", "no idea", 3), ("failed", "no", 9)):
+            with self.subTest(mid):
+                this = self.unclear(mid, thread=mid, chat=mid)
+                self.fleet("answer", mid, "not-sent", "--attempt", this, desk="decide")
+                self.add(mid, "A different text.", thread=mid, chat=mid)
+                self.fleet("verify", mid)
+                self.approve(mid)
+                self.answer_with(receipt, rc)
+                (self.root / "sending").unlink()
+                (self.root / "hold").touch()
+                p = self.start("send", mid, desk="outbox", signal="sending")
+                (self.root / "list.json").write_text(json.dumps([{"id": mid, "state": "sent", "messageId": "late-" + mid}]))
+                self.assertIn("WARN", self.fleet("sync"))
+                self.assertEqual(self.row(mid)["state"], "delivery-unclear")  # this attempt isn't settled by the old id
+                (self.root / "hold").unlink()
+                out, _ = p.communicate(timeout=30)
+                self.assertIn("went out twice" if rc == 0 else "may have gone out twice" if rc == 3 else
+                              "It may have gone out twice", out)
+                self.assertIn("late-" + mid, out)
+                self.fleet("sync")  # the old row is still listed
+                rows = [x for x in json.loads(self.fleet("log", "--json")) if x["id"] == mid]
+                twice = [x["messageId"] for x in rows if x["event"] == ("sent-twice" if rc == 0 else "maybe-sent-twice")]
+                self.assertEqual(twice, ["late-" + mid])
+                self.assertEqual([x["event"] for x in rows].count("sent-earlier-text"), 1)
+                m = self.row(mid)
+                self.assertEqual((m["state"], m.get("messageId")),
+                                 ("sent", "second-mid") if rc == 0 else ("delivery-unclear", None))
+
+    def test_a_late_id_for_a_draft_that_was_merged_away(self):
+        for state in ("sent", "dropped"):
+            with self.subTest(state):
+                host, gone = state, state + "-2"
+                self.merged(host)
+                self.send(host) if state == "sent" else self.fleet("drop", host)
+                own = self.row(host).get("messageId")
+                (self.root / "list.json").write_text(json.dumps([{"id": gone, "state": "sent", "messageId": "late-" + gone}]))
+                out = self.fleet("sync")
+                self.assertTrue("WARN" in out and "late-" + gone in out, out)
+                self.assertNotIn("WARN", self.fleet("sync"))  # once
+                rows = [x for x in json.loads(self.fleet("log", "--json")) if x["event"] == "sent-earlier-text"]
+                self.assertEqual([x["messageId"] for x in rows if x["id"] == gone], ["late-" + gone])
+                m = self.row(host)
+                self.assertEqual((m["state"], m.get("messageId"), m["sentOutside"]), (state, own, {gone: "late-" + gone}))
+        # the merged draft's own first text, found after the combined one was sent
+        (self.root / "list.json").write_text(json.dumps([{"id": "sent", "state": "sent", "messageId": "late-own"}]))
+        self.assertIn("late-own", self.fleet("sync"))
+        self.assertEqual(self.row("sent")["messageId"], "first-mid")
+
+    def test_two_crashes_in_a_row_leave_a_draft_that_can_go_on(self):
+        self.ready("d1")
+        self.approve("d1")
+        crash = dict(PYTHONPATH=str(self.root / "site"), CRASH="before:ledger.json")
+        self.send("d1", rc=None, **crash)
+        self.tick(int(time.time()) + HOUR)
+        this = re.match(r"\[outbox d1 (\S+)\]", self.questions()[0]["question"]).group(1)
+        # the tick must not have repaired the ledger: this is the crash before any write
+        self.edit("d1", state="verified")
+        self.fleet("answer", "d1", "not-sent", "--attempt", this, desk="decide", rc=None, **crash)
+        shown = [json.loads(self.fleet("show", "d1", "--json")) for _ in range(2)]
+        self.assertEqual(shown[0], shown[1])
+        self.assertEqual((shown[0]["state"], self.sent()), ("verified", []))
+        self.assertIn("show the current preview", self.send("d1", rc=1))
+        self.approve("d1")
+        self.send("d1")
+        self.assertEqual(len(self.sent()), 1)
+
     def test_three_facts_make_a_confirmed_non_delivery(self):
         proof = '{"ok":false,"sent":false}'
         cases = (("all", "log line\n" + proof, 4, False, "verified"), ("code", proof, 5, False, "delivery-unclear"),
@@ -731,6 +1056,26 @@ class Living(unittest.TestCase):
         self.send("d1")  # control: on again, the approval was never spent
         self.assertEqual(len(self.sent()), 1)
 
+    def test_a_switch_turned_off_after_send_has_started(self):
+        site = dict(PYTHONPATH=str(self.root / "site"), PAUSE="send")
+        for mid, off in (("off", True), ("control", False)):
+            with self.subTest(mid):
+                self.ready(mid, thread=mid, chat=mid)
+                self.approve(mid)
+                (self.root / "paused").unlink(missing_ok=True)
+                (self.root / "pause").touch()
+                p = self.start("send", mid, desk="outbox", signal="paused", **site)
+                if off:
+                    self.configure(switches={"teams": False, "messages": True})
+                (self.root / "pause").unlink()
+                out, _ = p.communicate(timeout=40)
+                self.assertEqual(p.returncode, 1 if off else 0, out)
+                self.assertEqual([x["id"] for x in self.sent()], [] if off else [mid])
+                if off:
+                    self.assertIn("switches.teams", out)
+                    self.assertEqual(self.row(mid)["state"], "verified")
+                    self.configure()
+
     def test_the_copy(self):
         extra = self.root / "plan.txt"
         extra.write_text("x")
@@ -798,6 +1143,152 @@ class Living(unittest.TestCase):
         self.tick()
         self.tick()
         self.assertEqual(len(self.inbox("ROUTE", "damage")), 3)
+
+    def test_ll_shows_and_counts_a_damaged_row(self):
+        self.add("good", "one")
+        self.assertNotIn("damaged", self.fleet("ll"))
+        d = dict(self.ledger(), bad="not a row")
+        (self.odir / "ledger.json").write_text(json.dumps(d))
+        out = self.fleet("ll")
+        self.assertIn("1 unsent", out)
+        self.assertRegex(out, r"(?m)^bad .* damaged")
+        self.assertIn("1 damaged", out)
+        self.assertEqual({m["id"]: m["state"] for m in json.loads(self.fleet("ll", "--json"))},
+                         {"good": "drafted", "bad": "damaged"})
+
+    def test_damaged_reminder_state_is_rebuilt(self):
+        t = int(time.time())
+        self.old("d1", t)
+        self.tick(t + 5 * HOUR)
+        self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)
+        path = self.odir / "living.json"
+        good = json.loads(path.read_text())
+        rec = good["drafts"]["d1"]
+        line = {"to": "DECIDE", "text": "x", "apply": {}}
+
+        def drafts(**change):
+            return dict(good, drafts={"d1": dict(rec, **change)})
+
+        bad = {"asked": drafts(asked="x"), "asked-value": drafts(asked={"w": "x"}), "nan": drafts(next=float("nan")),
+               "bool": drafts(count=True), "told": dict(good, told=[]), "told-value": dict(good, told={"ledger": 5}),
+               "question": dict(good, questions={"a": {"id": "d1", "first": 1, "asked": "x"}}),
+               "to": dict(good, out={"k": dict(line, to="../../x")}),
+               "remind": dict(good, out={"k": dict(line, apply={"remind": 5})}),
+               "record": dict(good, out={"k": dict(line, apply={"remind": {"d1": {}}})}),
+               "done": dict(good, out={"k": dict(line, apply={"done": [5]})}), "torn": None, "binary": None, "folder": None}
+        for n, (name, value) in enumerate(bad.items(), 1):
+            with self.subTest(name):
+                if name == "folder":
+                    path.unlink()
+                    path.mkdir()
+                else:
+                    path.write_bytes({"torn": b"{", "binary": b"\xff\xfe\x00"}.get(name) or json.dumps(value).encode())
+                out = self.tick(t + 5 * HOUR + n)
+                self.assertIn("rebuilt", out)
+                self.assertNotIn("Traceback", out)
+                self.assertEqual(self.tick(t + 5 * HOUR + n), "")
+                self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)  # rebuilt from the log, so not asked again
+        self.assertEqual(sorted(p.name for p in (self.state / "inbox").iterdir() if p.suffix == ".jsonl"), ["DECIDE.jsonl"])
+        self.tick(t + 30 * HOUR)
+        self.assertEqual(len(self.inbox("DECIDE", "reminder")), 2)  # control: the daily one still comes
+
+    def test_faults_of_the_machine_are_told_in_one_line(self):
+        self.add("d1", "one")
+        before = self.tree()
+        binary = self.root / "latin.txt"
+        binary.write_bytes(b"caf\xe9")
+        where = ("--chat", "B", "--app", "teams", "--thread", "b")
+        self.assertIn("UTF-8", self.fleet("add", "d2", *where, "--text-file", str(binary), rc=1))
+        self.assertEqual(self.tree(), before)
+        full = dict(PYTHONPATH=str(self.root / "site"), FULL="ledger.json")
+        out = self.add("d2", "two", thread="b", chat="B", rc=1, **full)
+        self.assertTrue(out.startswith("FAIL") and "No space left" in out and "Traceback" not in out, out)
+        self.assertEqual(self.ledger(), json.loads(before[str(self.odir / "ledger.json")]))
+        self.assertEqual([p.name for p in self.odir.iterdir() if "tmp" in p.name or p.name.startswith(".new")], [])
+        self.add("d2", "two", thread="b", chat="B")  # control: with space again
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads every file")
+    def test_an_unreadable_ledger_is_told_once(self):
+        self.add("d1", "one")
+        ledger = self.odir / "ledger.json"
+        ledger.chmod(0)
+        self.addCleanup(ledger.chmod, 0o600)
+        for _ in range(3):
+            self.assertNotIn("Traceback", self.tick())
+        self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
+        out = self.fleet("ll", rc=1)
+        self.assertTrue(out.startswith("FAIL") and "Traceback" not in out, out)
+        ledger.chmod(0o600)
+        self.assertIn("d1", self.fleet("ll"))
+
+    def script(self, name, body):
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return str(path)
+
+    def test_what_the_adapter_prints_stays_out_of_every_automatic_place(self):
+        marker = "MARKER-BODY-TEXT"
+        self.unclear("d1")
+        leaks = {"exit": "echo '[{\"id\":\"d1\",\"line\":\"%s\"}]'\nexit 7\n", "stderr": "echo %s >&2\nexit 7\n",
+                 "not-json": "echo '%s'\n", "state": "echo '[{\"id\":\"d1\",\"state\":\"sent\",\"messageId\":\"%s x\"}]'\n"}
+        for name, body in leaks.items():
+            for command in ("list", "reconcile"):
+                with self.subTest(name, command=command):
+                    run = {"list": [sys.executable, str(self.root / "adapter.py"), "list"]}
+                    run[command] = [self.script("leak.sh", body % marker)]
+                    self.configure(adapter=run)
+                    p = subprocess.run([FLEET, "tick"], env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       encoding="utf-8", timeout=90)
+                    self.assertNotIn(marker, p.stdout)
+                    if name in ("exit", "stderr"):
+                        self.assertRegex(p.stdout, r"adapter command %s .*exited 7" % command)
+                        self.assertIn(marker, self.fleet("sync", rc=1))  # control: by hand it is shown
+        self.tick(int(time.time()) + HOUR)
+        self.assertEqual(len(self.questions()), 1)
+        for p in self.state.rglob("*"):
+            if p.is_file() and p.name != "ledger.json":
+                self.assertNotIn(marker.encode(), p.read_bytes(), str(p))
+
+    def alive(self, pids):
+        running = []
+        for pid in pids:
+            stat = subprocess.run(["ps", "-o", "stat=", "-p", pid], stdout=subprocess.PIPE, encoding="utf-8").stdout.strip()
+            if stat and not stat.startswith("Z"):
+                running.append(pid)
+        return running
+
+    def test_a_stopped_adapter_leaves_no_process_behind(self):
+        # no exec, and a command after the sleep: the shell stays the parent of what hangs
+        hang = self.script("hang.sh", 'sleep 300 &\necho $! >> "$FIXTURE/pids"\necho $$ >> "$FIXTURE/pids"\nwait\necho late\n')
+
+        def clean():
+            for pid in self.alive(self.lines("pids")):
+                os.kill(int(pid), signal.SIGKILL)
+
+        self.addCleanup(clean)
+        self.unclear("d1")
+        self.configure(adapter={"list": [hang]})
+        self.assertIn("was stopped", self.tick())
+        self.ready("d2", thread="b", chat="B")
+        self.configure(send={"command": [hang, "{approval_file}"]})
+        self.approve("d2")
+        self.assertIn("approval is spent", self.send("d2", rc=1, FLEET_OUTBOX_TIMEOUT="2"))
+        # the tick itself is ended from outside, as fleet tick does at its limit
+        self.configure(adapter={"list": [hang]})
+        tick = subprocess.Popen([sys.executable, str(HERE.parent / "lib" / "fleet_outbox.py"), "tick"], env=self.env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        due = time.monotonic() + 10
+        while len(self.lines("pids")) < 6 and time.monotonic() < due:
+            time.sleep(.05)
+        self.assertEqual(len(self.alive(self.lines("pids"))), 2)  # control: these two do run until the tick is ended
+        tick.terminate()
+        tick.wait(timeout=10)
+        self.assertEqual(len(self.lines("pids")), 6)
+        due = time.monotonic() + 5
+        while self.alive(self.lines("pids")) and time.monotonic() < due:
+            time.sleep(.05)
+        self.assertEqual(self.alive(self.lines("pids")), [])
 
     def test_a_busy_lock_holds_the_line_for_the_next_tick(self):
         t = int(time.time())

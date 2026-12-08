@@ -1292,6 +1292,9 @@ def relay_tick(args):
         print("WARN relay tick: %s" % e, file=sys.stderr)
 
 
+OUTBOX_TICK_LIMIT = 60
+
+
 def outbox_tick(args):
     """Issue #492: reminders for unsent drafts and questions about unclear deliveries (lib/fleet_outbox_living.py).
     Nothing without an outbox ledger; a line only on news (stderr under --json); --no-hooks skips it. It gets 60 s, then
@@ -1300,12 +1303,22 @@ def outbox_tick(args):
     if not lib or "--no-hooks" in args or not os.path.isfile(os.path.join(STATE, "outbox", "ledger.json")):
         return
     try:
-        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_outbox.py"), "tick"], capture_output=True,
-                             text=True, timeout=60, env=dict(os.environ, FLEET_STATE=STATE))
-        for ln in (out.stdout + out.stderr).splitlines():
+        p = subprocess.Popen([sys.executable, os.path.join(lib, "fleet_outbox.py"), "tick"], stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, env=dict(os.environ, FLEET_STATE=STATE))
+        try:
+            out = p.communicate(timeout=OUTBOX_TICK_LIMIT)[0]
+        except subprocess.TimeoutExpired:
+            p.terminate()  # it ends the adapter it started, with everything below that; a kill would leave them running
+            try:
+                out = p.communicate(timeout=5)[0]
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out = ""
+            out += "WARN outbox tick: stopped after %g s; the next tick goes on" % OUTBOX_TICK_LIMIT
+        for ln in out.splitlines():
             print(ln, file=sys.stderr if "--json" in args else sys.stdout)
     except Exception as e:  # bookkeeping: never breaks the tick
-        print("WARN outbox tick: %s" % e, file=sys.stderr)
+        print("WARN outbox tick: %s" % type(e).__name__, file=sys.stderr)
 
 
 def account_dialog_tick(args):

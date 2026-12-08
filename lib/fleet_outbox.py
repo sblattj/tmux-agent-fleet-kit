@@ -77,6 +77,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -107,6 +108,25 @@ LOCK = os.path.join(ODIR, ".lock")
 
 STATES = ("drafted", "verified", "staged", "sent", "dropped", "stale")
 OPEN = ("drafted", "verified", "staged", "stale")
+READY = ("verified", "staged")
+# Which states let which verb write: {verb: (states, states while texts wait to be combined)}. Every verb that changes a
+# draft goes through check(). An id that was merged away is checked against the draft that holds its text now. Not in here:
+# sync, which records what the chat app did, and the verbs that only read.
+VERBS = {
+    "add": (OPEN, OPEN),
+    "recheck": (OPEN, OPEN),
+    "merge": ((), OPEN),
+    "verify": (("drafted", "stale", "verified"), ()),
+    "stage": (READY, ()),
+    "copy": (READY, ()),
+    "preview": (READY, ()),
+    "approve": (READY, ()),
+    "send": (READY, ()),
+    "mark-sent": (OPEN + (UNCLEAR,), ()),
+    "drop": (OPEN + (UNCLEAR,), OPEN),
+    "answer": ((UNCLEAR,), (UNCLEAR,)),
+    "repair-approvals": (OPEN, OPEN),
+}
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
 SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "answer": "decide"}
 
@@ -118,6 +138,14 @@ class Fail(Exception):
 class Changed(Fail):
     """What the human answered is no longer what is there. Nothing was recorded; DECIDE shows a new card."""
     code = 4
+
+
+class AdapterFail(Fail):
+    """What the adapter printed is in `detail`: it can hold message text, so only a command somebody runs by hand shows it."""
+
+    def __init__(self, text, detail=""):
+        super().__init__(text)
+        self.detail = detail
 
 
 class Unreadable(Fail):
@@ -250,14 +278,19 @@ def load_ledger():
         m = d.get(row.get("id"))
         if m and m.get("state") in OPEN:
             m.update(state=UNCLEAR, approval=row.get("approval"))
+    living.finish_not_sent(d, approvals)
     return d
 
 
 def save_ledger(d):
     tmp = LEDGER + ".tmp.%d" % os.getpid()
-    with open(tmp, "w") as f:
-        json.dump({**d, **d.damaged}, f, indent=1, sort_keys=True)
-    os.replace(tmp, LEDGER)
+    try:
+        with open(tmp, "w") as f:
+            json.dump({**d, **d.damaged}, f, indent=1, sort_keys=True)
+        os.replace(tmp, LEDGER)
+    except OSError:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def append(path, row):
@@ -319,6 +352,38 @@ def get(d, mid):
     if mid not in d:
         raise Fail("no message %s in the outbox (fleet outbox ll --all)" % mid)
     return d[mid]
+
+
+def allowed(m, verb):
+    return m["state"] in VERBS[verb][bool(m.get("merge"))]
+
+
+def check(m, verb):
+    if allowed(m, verb):
+        return
+    if m.get("merge") and m["state"] in OPEN:
+        raise Fail("%s: %s holds %d texts that aren't combined yet (fleet outbox merge %s)"
+                   % (verb, m["id"], len(m["merge"]["parts"]), m["id"]))
+    if m["state"] == UNCLEAR and m.get("merge"):
+        raise Fail("%s is %s and other texts wait in it; answer whether it arrived first (%s refused)"
+                   % (m["id"], m["state"], verb))
+    states = VERBS[verb][0] or VERBS[verb][1]
+    raise Fail("%s is %s; %s needs %s" % (m["id"], m["state"], verb, " or ".join(states)))
+
+
+def read_text(path):
+    """The text of a --text-file, - for stdin, with the line ends made \\n."""
+    try:
+        if path == "-":
+            data = sys.stdin.buffer.read()
+        else:
+            with open(path, "rb") as f:
+                data = f.read()
+        return data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeError:
+        raise Fail("the text in %s isn't UTF-8; nothing was written" % ("stdin" if path == "-" else path))
+    except OSError as e:
+        raise Fail("cannot read %s: %s" % (path, e.strerror))
 
 
 def set_state(m, st):
@@ -607,17 +672,47 @@ def adapter_timeout():
     raise Fail("FLEET_OUTBOX_TIMEOUT must be a positive number of seconds below the adapter polling limit")
 
 
-def run_adapter(argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None):
+def run_group(argv, timeout, input=None, **kw):
+    """subprocess.run in an own process group. When the wait ends early (a timeout, Ctrl-C, a stopped tick), everything the
+    command started ends with it, not only the command itself. A child that starts its own session escapes this."""
+    p = subprocess.Popen(argv, stdin=None if input is None else subprocess.PIPE, encoding="utf-8",
+                         start_new_session=True, **kw)
+    try:
+        out, err = p.communicate(input, timeout=timeout)
+    except BaseException:
+        if p.returncode is None:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass  # only the ended command itself is left
+            p.kill()
+            p.wait()
+        raise
+    finally:
+        for pipe in (p.stdin, p.stdout, p.stderr):
+            if pipe and not pipe.closed:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+    return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
+
+def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None):
+    what = "adapter command %s (%s)" % (name, argv[0])
     timeout = adapter_timeout() if timeout is None else timeout
     argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
             .replace("{approval}", approval or "") for a in argv]
     try:
-        p = subprocess.run(argv, capture_output=True, encoding="utf-8", pass_fds=pass_fds,
-                           timeout=timeout)
-    except (OSError, UnicodeError, subprocess.TimeoutExpired) as e:
-        raise Fail("adapter command %s: %s" % (argv[0], e))
+        p = run_group(argv, timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
+    except subprocess.TimeoutExpired:
+        raise AdapterFail("%s took more than %g s and was stopped" % (what, timeout))
+    except UnicodeError:
+        raise AdapterFail("%s printed something that isn't UTF-8" % what)
+    except OSError as e:
+        raise AdapterFail("%s can't be run: %s" % (what, e.strerror))
     if p.returncode not in ok:
-        raise Fail("adapter command %s exited %d: %s" % (argv[0], p.returncode, (p.stderr or p.stdout).strip()[:300]))
+        raise AdapterFail("%s exited %d" % (what, p.returncode), (p.stderr or p.stdout).strip()[:300])
     return (p.returncode, p.stdout, p.stderr) if with_rc else p.stdout
 
 
@@ -678,7 +773,7 @@ def cmd_add(a):
     check_id(a.id)
     text = None
     if a.text_file:
-        text = sys.stdin.read() if a.text_file == "-" else open(a.text_file).read()
+        text = read_text(a.text_file)
     sha = hashlib.sha256(text.encode()).hexdigest() if text is not None else (a.sha or None)
     if a.sha and text is not None and a.sha != sha:
         raise Fail("--sha does not match the text's sha256")
@@ -699,9 +794,9 @@ def cmd_add(a):
         d = load_ledger()
         living.refuse_damaged(d, a.id)
         cur = d.get(a.id)
-        if living.in_merge(cur, text):
+        if living.in_merge(cur):
             return living.add_part(d, a, cur, text, sha, metadata)
-        if cur and cur["state"] in ("sent", "dropped", UNCLEAR):
+        if cur and not allowed(cur, "add"):
             raise Fail("%s is already %s; use a new id" % (a.id, cur["state"]))
         app, thread = (metadata.get(k, (cur or {}).get(k)) for k in ("app", "threadId"))
         has_text = text is not None or (cur and living.local(cur) and os.path.isfile(body_path(a.id)))
@@ -738,14 +833,10 @@ def cmd_add(a):
             living.write_private(body_path(a.id), text.encode())
         if cur:
             living.touch(cur, a.from_ or who())
-            changed = (bool(sha and sha != cur.get("sha")) or a.chat != cur.get("chat")
-                       or any(cur.get(key) != value for key, value in metadata.items()))
-            cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), **metadata)
-            if changed:
-                if sha:
-                    cur["sha"] = sha
-                cur["sendRevision"] = uuid.uuid4().hex
-                set_state(cur, "stale" if cur["state"] in ("staged", "verified") else "drafted")
+            before = living.facts(cur)
+            cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), sha=sha or cur.get("sha"), **metadata)
+            if living.facts(cur) != before:
+                living.void(cur)
             m, ev = cur, "update"
         else:
             m = {"id": a.id, "chat": a.chat, "topic": a.topic, "sha": sha, "from": a.from_ or who(),
@@ -770,7 +861,7 @@ def cmd_add(a):
     return 0
 
 
-def _transition(a, to, allowed, seen=None, **extra):
+def _transition(a, verb, to, seen=None, **extra):
     with Locked():
         d = load_ledger()
         m = get(d, a.id)
@@ -778,13 +869,10 @@ def _transition(a, to, allowed, seen=None, **extra):
             seen(m)
         if to == "dropped" and snapshot_active(m):
             raise Fail("%s is being sent; wait for delivery confirmation before dropping it" % a.id)
-        if to != "dropped":
-            living.refuse_pending(m, to)
-        elif m.get("merge") and not a.with_merged:
+        check(m, verb)
+        if to == "dropped" and m.get("merge") and not a.with_merged:
             raise Fail("%s holds %d texts that aren't combined yet; --with-merged drops all of them"
                        % (a.id, len(m["merge"]["parts"])))
-        if m["state"] not in allowed:
-            raise Fail("%s is %s; %s needs %s" % (a.id, m["state"], to, " or ".join(allowed)))
         set_state(m, to)
         if to == "dropped":
             m.pop("composeCleared", None)
@@ -798,27 +886,26 @@ def _transition(a, to, allowed, seen=None, **extra):
 def cmd_verify(a):
     with Locked():
         m = get(load_ledger(), a.id)
-    return _transition(a, "verified", ("drafted", "stale", "verified"), verifiedSha=m.get("sha"))
+    return _transition(a, "verify", "verified", verifiedSha=m.get("sha"))
 
 
 def cmd_stage(a):
     cfg = load_config()
     with Locked():
         m = get(load_ledger(), a.id)
-    if m["state"] not in ("verified", "staged"):
-        raise Fail("%s is %s; only a verified draft is staged (fleet outbox verify %s)" % (a.id, m["state"], a.id))
+    check(m, "stage")  # before the adapter runs, not only before the write
     if cfg["adapter"]["stage"]:
-        run_adapter(cfg["adapter"]["stage"], mid=a.id)
-    return _transition(a, "staged", ("verified", "staged"), stagedSha=m.get("sha"), stagedAt=iso())
+        run_adapter("stage", cfg["adapter"]["stage"], mid=a.id)
+    return _transition(a, "stage", "staged", stagedSha=m.get("sha"), stagedAt=iso())
 
 
 def cmd_drop(a):
-    return _transition(a, "dropped", OPEN + (UNCLEAR,), droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
+    return _transition(a, "drop", "dropped", droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
 
 
 def cmd_mark_sent(a):
     by = desk.recorder(a)
-    return _transition(a, "sent", OPEN + (UNCLEAR,), seen=desk.as_shown(a.version),
+    return _transition(a, "mark-sent", "sent", seen=desk.as_shown(a.version),
                        messageId=a.message, sentAt=iso(), sentBy=by)
 
 
@@ -851,9 +938,11 @@ def cmd_ll(a):
     if a.json:
         print(json.dumps([dict(m, flags=flags(m, d), line=first_line(m["id"], m), age=age(m.get("createdAt")
                                                                                         or m.get("updatedAt")))
-                          for m in rs], indent=1))
+                          for m in rs]
+                         + [{"id": mid, "chat": None, "state": "damaged", "flags": ["damaged"], "line": "", "age": "?"}
+                            for mid in sorted(d.damaged)], indent=1))
         return 0
-    if not rs:
+    if not rs and not d.damaged:
         print("outbox: nothing unsent" if not a.all else "outbox: empty")
         return 0
     print("%-22s %-20s %-9s %5s  %-24s %s" % ("ID", "CHAT", "STATE", "AGE", "FLAGS", "TEXT"))
@@ -861,7 +950,11 @@ def cmd_ll(a):
         print("%-22s %-20s %-9s %5s  %-24s %s" % (m["id"][:22], (m.get("chat") or "?")[:20], m["state"],
                                                  age(m.get("createdAt") or m.get("updatedAt")),
                                                  ",".join(flags(m, d)) or "-", first_line(m["id"], m)[:60]))
+    for mid in sorted(d.damaged):
+        print("%-22s %-20s %-9s %5s  %-24s %s" % (mid[:22], "?", "damaged", "?", "damaged", "set aside, fleet outbox show ID says where"))
     print("%d unsent; walk them one by one: send, drop or edit" % sum(1 for m in rs if m["state"] in OPEN))
+    if d.damaged:
+        print("%d damaged: the ledger row can't be read, so it can't be sent or changed" % len(d.damaged))
     return 0
 
 
@@ -921,8 +1014,8 @@ def cmd_sync(a):
 def sync_once(cfg, timeout=None, wait=None):
     ad = cfg["adapter"]
     if ad["reconcile"]:
-        run_adapter(ad["reconcile"], timeout=timeout)
-    msgs, compose = normalize(ad["format"], run_adapter(ad["list"], timeout=timeout))
+        run_adapter("reconcile", ad["reconcile"], timeout=timeout)
+    msgs, compose = normalize(ad["format"], run_adapter("list", ad["list"], timeout=timeout))
     changes = []
     with Locked(wait):
         d = load_ledger()
@@ -952,7 +1045,7 @@ def sync_once(cfg, timeout=None, wait=None):
                     continue
                 if message_id is not None and len(drafts_by_message[message_id]) > 1:
                     continue
-            if m and living.sync_skips(d, m, r):
+            if m and living.sync_skips(d, m, r, changes):
                 continue
             if m and r["state"] != "sent" and (
                     m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):
@@ -964,7 +1057,8 @@ def sync_once(cfg, timeout=None, wait=None):
                 log("sync-new", dict(m, chat=r.get("chat"), sha=r.get("sha")), state=r["state"])
             elif m["state"] != r["state"] and m["state"] != "sent":
                 changes.append(("state", m["id"], "%s -> %s" % (m["state"], r["state"])))
-                log("sync-" + r["state"], m, was=m["state"], messageId=r.get("messageId"))
+                valid = receipt_message_id(r.get("messageId")) is not None  # anything else could be message text
+                log("sync-" + r["state"], m, was=m["state"], messageId=r["messageId"] if valid else None)
                 set_state(m, r["state"])
                 if r["state"] == "sent":
                     m.setdefault("sentAt", iso())
@@ -1022,7 +1116,7 @@ def whosaid_payload(m, adapter, verb):
     if not adapter["show"]:
         raise Fail("whosaid preview requires adapter.show to read the current draft")
     try:
-        row = json.loads(run_adapter(adapter["show"], mid=m["id"]))
+        row = json.loads(run_adapter("show", adapter["show"], mid=m["id"]))
     except (ValueError, Fail):
         raise Fail("cannot read the whosaid draft for preview")
     if not isinstance(row, dict) or row.get("id") != m["id"]:
@@ -1064,12 +1158,22 @@ def read_attachment(path):
         return f.read()
 
 
+def content(app, chat, thread, digest, files):
+    """What the human approves, apart from the draft's id and version. The fingerprint is made of it, and `add`
+    compares it to see whether anything changed (living.facts). A new field in here counts in both."""
+    return {"bodyHash": digest, "app": app, "destination": chat, "threadId": thread,
+            "attachments": [{"name": name, "hash": data if data is None else hashlib.sha256(data).hexdigest()}
+                            for name, data in files]}
+
+
 def send_payload(m, cfg, verb):
     adapter = cfg["adapter"]
     if adapter["format"] == "whosaid" and m.get("whosaidCollision"):
         raise Fail("this ID belongs to a local draft and also exists in whosaid; use a new ID in whosaid, then sync")
     spent_view = verb == "show" and m["state"] in ("sent", UNCLEAR)
-    if (m["state"] not in ("verified", "staged") and not spent_view) or m.get("orphan"):
+    if not spent_view:
+        check(m, "preview" if verb == "show" else verb)
+    if m.get("orphan"):
         raise Fail("send requires a verified or staged draft")
     extra = {}
     try:
@@ -1094,9 +1198,8 @@ def send_payload(m, cfg, verb):
     if not spent_view and not extra and digest != m.get("sha"):
         raise Fail("draft body differs from its ledger hash; refresh and verify it")
     binding = {
-        "id": m["id"], "revision": m.get("sendRevision"), "bodyHash": digest,
-        "hash": extra.get("adapterHash", digest), "app": app, "destination": chat, "threadId": thread,
-        "attachments": [{"name": name, "hash": hashlib.sha256(data).hexdigest()} for name, data in files], **extra,
+        "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
+        **content(app, chat, thread, digest, files), **extra,
     }
     encoded = json.dumps([binding, cfg["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
     return binding, text, files, hashlib.sha256(encoded).hexdigest()
@@ -1316,7 +1419,8 @@ def checked_payload(mid, cfg, verb):
     with Locked():
         ledger = load_ledger()
         before = get(ledger, mid)
-        living.refuse_pending(before, verb)
+        if verb != "show" and before.get("merge"):
+            check(before, verb)
         read_send_approvals(mid)
         if verb == "send" and before["state"] == UNCLEAR:
             raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
@@ -1520,7 +1624,7 @@ def cmd_repair_approvals(a):
         d = load_ledger()
         for mid in affected:
             m = d.get(mid)
-            if m and m["state"] in OPEN:
+            if m and allowed(m, "repair-approvals"):
                 set_state(m, UNCLEAR)
         for row in rows:
             if row["id"] in affected and not row["used"]:
@@ -1816,11 +1920,12 @@ def cmd_send(a):
             record_approval({**ap, "used": True})
             set_state(m, UNCLEAR)
             m["approval"] = ap["approval"]
+            noted = dict(m.get("sentOutside") or {})
             m["sendSnapshot"] = receipt.parent.name
             save_ledger(d)
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         try:
-            rc, out, err = run_adapter(settings["command"], mid=a.id, approval=ap["approval"],
+            rc, out, err = run_adapter("send", settings["command"], mid=a.id, approval=ap["approval"],
                                        approval_file=str(receipt), with_rc=True,
                                        ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,), timeout=timeout)
             mid = None
@@ -1833,39 +1938,57 @@ def cmd_send(a):
                 raise Fail("send adapter did not confirm that nothing was sent")
         except Fail:
             with Locked():
-                log("send-failed", get(load_ledger(), a.id), approval=ap["approval"])
+                m = get(load_ledger(), a.id)
+                log("send-failed", m, approval=ap["approval"])
+                late = living.late_ids(m, noted)
+                for message in late:
+                    log("maybe-sent-twice", m, approval=ap["approval"], messageId=message)
             desk.tell_decide(ap, "unclear")
-            raise Fail("send adapter failed; approval is spent. Check whether the message arrived.")
+            raise Fail("send adapter failed; approval is spent. Check whether the message arrived."
+                       + (" It may have gone out twice: message %s was found meanwhile; tell DECIDE" % ", ".join(late)
+                          if late else ""))
         if undelivered:
             if living.record_not_delivered(a.id, ap["approval"]):
                 raise Fail("%s wasn't sent: the adapter proved that nothing went out. It needs a new preview and a new send"
                            % a.id)
             raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
                        % (a.id, a.id))
-        with Locked():
-            d = load_ledger()
-            m = get(d, a.id)
-            earlier = m.get("messageId") if m["state"] == "sent" else None
-            if rc == 0:
-                set_state(m, "sent")
-                m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
-                m.pop("flag", None)
-                m.pop("droppedReason", None)
-                save_ledger(d)
-                log("sent", m, approval=ap["approval"], words=ap["words"], messageId=m.get("messageId"))
-            else:
-                log("send-unconfirmed", m, approval=ap["approval"])
-            twice = earlier and earlier != mid
-            if twice:
-                log("sent-twice" if mid else "maybe-sent-twice", m, approval=ap["approval"], messageId=earlier)
+        try:
+            with Locked():
+                d = load_ledger()
+                m = get(d, a.id)
+                # Ids the chat app named while this send ran: they belong to an earlier attempt or an earlier text.
+                twice = living.late_ids(m, noted, mid)
+                earlier = receipt_message_id(m.get("messageId")) if m["state"] == "sent" else None
+                if earlier not in (None, mid, *twice):
+                    twice.append(earlier)
+                    if mid:
+                        m.setdefault("sentOutside", {})[a.id] = earlier
+                if rc == 0:
+                    set_state(m, "sent")
+                    m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
+                    m.pop("flag", None)
+                    m.pop("droppedReason", None)
+                    if mid and (m.get("sentOutside") or {}).get(a.id) == mid:
+                        del m["sentOutside"][a.id]  # the app had named this very message before the adapter did
+                    save_ledger(d)
+                    log("sent", m, approval=ap["approval"], words=ap["words"], messageId=m.get("messageId"))
+                else:
+                    log("send-unconfirmed", m, approval=ap["approval"])
+                for message in twice:
+                    log("sent-twice" if mid else "maybe-sent-twice", m, approval=ap["approval"], messageId=message)
+        except OSError as e:
+            raise Fail("%s; but that couldn't be written down (%s). Don't send %s again: check fleet outbox show %s"
+                       % ("the adapter says the message was sent" if rc == 0 else "the delivery is unclear", e.strerror,
+                          a.id, a.id))
     if rc == 0:
         print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
     elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
     desk.tell_decide(ap, "sent" if rc == 0 else "unclear")
     if twice:
-        print("WARN %s %s: message %s of an earlier attempt was found while this one was being sent; tell DECIDE"
-              % (a.id, "went out twice" if mid else "may have gone out twice", earlier))
+        print("WARN %s %s: message %s of an earlier attempt or text was found while this one was being sent; tell DECIDE"
+              % (a.id, "went out twice" if mid else "may have gone out twice", ", ".join(twice)))
     return 0
 
 
@@ -1952,8 +2075,12 @@ def main(argv=None):
     try:
         return fn(a)
     except Fail as e:
-        print("FAIL %s" % e, file=sys.stderr)
+        detail = getattr(e, "detail", "") if a.verb != "tick" else ""
+        print("FAIL %s%s" % (e, ": " + detail if detail else ""), file=sys.stderr)
         return e.code
+    except OSError as e:
+        print("FAIL %s: %s" % (e.strerror or type(e).__name__, e.filename or ODIR), file=sys.stderr)
+        return 1
 
 
 living.bind(globals())

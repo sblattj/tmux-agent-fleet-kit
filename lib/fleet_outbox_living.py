@@ -18,8 +18,10 @@ import fcntl
 import html
 import json
 import hashlib
+import math
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,10 +74,10 @@ def now():
 
 def write_private(path, data):
     """Replace a file so that a crash leaves the old or the new bytes, never a torn mix."""
-    folder = os.path.dirname(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-")
+    folder, tmp = os.path.dirname(path), None
     try:
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=folder, prefix=".new-")
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()
@@ -88,7 +90,7 @@ def write_private(path, data):
         finally:
             os.close(directory)
     except OSError as e:
-        raise ob.Fail("cannot write %s: %s" % (path, e))
+        raise ob.Fail("cannot write %s: %s" % (path, e.strerror))
     finally:
         if tmp:
             os.unlink(tmp)
@@ -112,7 +114,7 @@ def row_ok(mid, m):
         return isinstance(parts, list) and all(
             isinstance(p, dict) and isinstance(p.get("id"), str) and optional(p.get("from"), str)
             and isinstance(p.get("sha"), str) and re.fullmatch(r"[0-9a-f]{64}", p["sha"])
-            and strings(p.get("attachments")) for p in parts)
+            and optional(p.get("chat"), str) and strings(p.get("attachments")) for p in parts)
 
     def strings(value):
         return value is None or (isinstance(value, list) and all(isinstance(x, str) for x in value))
@@ -132,7 +134,8 @@ def row_ok(mid, m):
         return False
     return (parts_ok(m.get("mergedFrom", [])) and isinstance(m.get("notSent", []), list)
             and all(isinstance(x, dict) for x in m.get("notSent", []))
-            and isinstance(m.get("rechecks", {}), dict) and isinstance(m.get("sentOutside", {}), dict))
+            and isinstance(m.get("rechecks", {}), dict) and isinstance(m.get("sentOutside", {}), dict)
+            and all(isinstance(x, str) for x in m.get("sentOutside", {}).values()))
 
 
 def clean_row(r):
@@ -214,6 +217,19 @@ def new_revision(m):
     m["sendRevision"] = uuid.uuid4().hex
 
 
+def facts(m):
+    """What the human approves about a draft, in the fingerprint's own fields, with attachment paths instead of their
+    bytes: the same path with new bytes is caught by the fingerprint itself, which reads the files again."""
+    return ob.content(m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
+                      [(path, None) for path in m.get("attachments") or []])
+
+
+def void(m):
+    """An earlier preview and approval don't count anymore, and the text must be verified again."""
+    new_revision(m)
+    ob.set_state(m, "stale" if m["state"] in ob.READY else "drafted")
+
+
 def part_of(m):
     try:
         with open(ob.body_path(m["id"]), "rb") as f:
@@ -221,10 +237,20 @@ def part_of(m):
     except OSError:
         raise ob.Fail("cannot read the text of %s, so nothing was merged" % m["id"])
     part = {"id": m["id"], "from": m.get("from"), "at": m.get("updatedAt"), "sha": sha, "topic": m.get("topic"),
-            "attachments": list(m.get("attachments") or [])}
+            "chat": m.get("chat"), "attachments": list(m.get("attachments") or [])}
     if m.get("mergedFrom"):
-        part["combined"] = True
+        part.update(combined=True, attachments=[])  # its files belong to the ids in mergedFrom
     return part
+
+
+def own_parts(host):
+    """{id: its newest part}. An id owns its latest text, chat label and attachments; a combined text is nobody's own."""
+    return {p["id"]: p for p in host.get("mergedFrom", []) + (host.get("merge") or {}).get("parts", [])
+            if not p.get("combined")}
+
+
+def all_attachments(host):
+    return list(dict.fromkeys(path for p in own_parts(host).values() for path in p.get("attachments") or []))
 
 
 def wait_for_text(host, parts):
@@ -268,39 +294,60 @@ def host_of(d, m):
     return None if not m or m["id"] in seen else m
 
 
-def in_merge(cur, text):
+def in_merge(cur):
     """An add for this row goes through add_part: its text lives in, or beside, the text of another draft."""
     if not cur:
         return False
     if cur.get("mergedInto") and cur["state"] == "dropped":
         return True
-    return cur["state"] in ob.OPEN and bool(cur.get("merge") or (cur.get("mergedFrom") and text is not None))
+    return cur["state"] in ob.OPEN and bool(cur.get("merge") or cur.get("mergedFrom"))
 
 
 def add_part(d, a, cur, text, sha, metadata):
     host = host_of(d, cur)
-    if not host or host["state"] not in ob.OPEN:
+    if not host or not ob.allowed(host, "add"):
         raise ob.Fail("%s was merged into %s, which is %s; use a new id"
                       % (a.id, cur.get("mergedInto"), host["state"] if host else "gone"))
-    if text is None:
-        raise ob.Fail("%s is part of %s, which waits for its combined text; write that first (fleet outbox merge %s)"
-                      % (a.id, host["id"], host["id"]))
-    place = [metadata.get(k, cur.get(k)) for k in ("app", "threadId")]
-    if place != [host.get("app"), host.get("threadId")]:
-        raise ob.Fail("%s is part of %s, which goes to another app or thread; use a new id" % (a.id, host["id"]))
     if a.separate or (a.join and a.join != host["id"]):
         raise ob.Fail("%s is already part of %s; it can't be joined or kept separate" % (a.id, host["id"]))
+    if text is None and sha:
+        raise ob.Fail("%s is part of %s; a new text needs --text-file, not only --sha" % (a.id, host["id"]))
+    place = [metadata.get(k, cur.get(k)) for k in ("app", "threadId")]
+    if place != [host.get("app"), host.get("threadId")]:
+        # The owner says the destination is wrong. A merged draft can't move, but what was approved must not go out.
+        void(host)
+        ob.save_ledger(d)
+        ob.log("void", host, reason="%s names another app or thread" % a.id)
+        raise ob.Fail("%s is part of %s, which goes to another app or thread and can't move; use a new id there. An "
+                      "approval of %s is void now" % (a.id, host["id"], host["id"]))
     owner = a.from_ or cur.get("from")
     touch(host, a.from_ or ob.who())
-    known = [p["sha"] for p in host.get("mergedFrom", []) + (host.get("merge") or {}).get("parts", [])
-             if p["id"] == a.id and not p.get("combined")]
-    if sha == (known[-1] if known else None) or (cur is host and not host.get("merge") and sha == host.get("sha")):
+    mine = own_parts(host).get(a.id) or {}
+    before, label = facts(host), mine.get("chat", cur.get("chat"))
+    files = metadata.get("attachments", list(mine.get("attachments") or []))
+    if a.chat != label:
+        host["chat"] = a.chat  # the newest change of the label counts for the whole draft
+    if text is not None:
+        save_part(text.encode())  # also when it is unchanged: that repairs a lost file
+    if mine and (text is None or sha == mine["sha"] or (cur is host and not host.get("merge") and sha == host.get("sha"))):
+        changed = a.chat != label or files != list(mine.get("attachments") or [])
+        mine.update(chat=a.chat, attachments=files)
+        if host.get("merge"):
+            if changed:
+                host["merge"]["token"] = uuid.uuid4().hex[:12]
+                new_revision(host)
+        else:
+            host["attachments"] = all_attachments(host)
+            if facts(host) != before:
+                void(host)
         ob.save_ledger(d)
-        print("OK %s is unchanged and already part of %s (%s)" % (a.id, host["id"], host["state"]))
+        if changed:
+            ob.log("update", dict(cur, chat=a.chat), into=host["id"])
+        print("OK %s is %s part of %s (%s)" % (a.id, "changed as" if changed else "unchanged and already", host["id"],
+                                             host["state"]))
         return 0
-    save_part(text.encode())
     wait_for_text(host, [{"id": a.id, "from": owner, "at": ob.iso(), "sha": sha, "topic": a.topic or cur.get("topic"),
-                          "attachments": metadata.get("attachments", list(cur.get("attachments") or []))}])
+                          "chat": a.chat, "attachments": files}])
     ob.save_ledger(d)
     ob.log("merge", dict(cur, sha=sha), into=host["id"])
     say_merged(a.id, host)
@@ -323,12 +370,6 @@ def kept_apart(d, m):
         print("NOTE %s stays apart from %s for the same thread: %s" % (m["id"], o["id"], why))
 
 
-def refuse_pending(m, what):
-    if m.get("merge"):
-        raise ob.Fail("%s: %s holds %d texts that aren't combined yet (fleet outbox merge %s)"
-                      % (what, m["id"], len(m["merge"]["parts"]), m["id"]))
-
-
 def visible(text):
     """Draft text for a terminal: control characters escaped."""
     if not sys.stdout.isatty():
@@ -347,7 +388,7 @@ def cmd_merge(a):
                 raise ob.Fail("%s has no texts to combine" % a.id)
             parts = [dict(p, text=read_part(p)) for p in m["merge"]["parts"]]
         out = {"id": a.id, "app": m.get("app"), "chat": m.get("chat"), "threadId": m.get("threadId"),
-               "token": m["merge"]["token"], "parts": parts, "sentOutside": m.get("sentOutside") or {}}
+               "token": m["merge"]["token"], "parts": parts, "attachments": all_attachments(m), "sentOutside": m.get("sentOutside") or {}}
         if a.json:
             print(json.dumps(out, indent=1))
             return 0
@@ -357,13 +398,15 @@ def cmd_merge(a):
                                                       ", attachments: " + ", ".join(p["attachments"])
                                                       if p["attachments"] else ""))
             print(visible(p["text"]))
+        if out["attachments"]:
+            print("---- attachments of the combined draft: %s" % ", ".join(out["attachments"]))
         for mid in out["sentOutside"]:
             print("NOTE an earlier text of %s already went out in the chat app; don't repeat it" % mid)
         print("---- write the combined text: fleet outbox merge %s --token %s --text-file -" % (a.id, out["token"]))
         return 0
     if not a.token:
         raise ob.Fail("merge --text-file needs the --token that fleet outbox merge %s shows" % a.id)
-    text = sys.stdin.read() if a.text_file == "-" else open(a.text_file).read()
+    text = ob.read_text(a.text_file)
     if not text.strip():
         raise ob.Fail("the combined text is empty")
     with ob.Locked():
@@ -371,7 +414,8 @@ def cmd_merge(a):
         m = ob.get(d, a.id)
         merge = m.get("merge")
         if not merge:
-            raise ob.Fail("%s has no texts to combine" % a.id)
+            raise ob.Fail("%s is %s and has no texts to combine" % (a.id, m["state"]))
+        ob.check(m, "merge")
         if merge["token"] != a.token:
             raise ob.Fail("another text arrived for %s since that token; read them all again (fleet outbox merge %s)"
                           % (a.id, a.id))
@@ -379,11 +423,9 @@ def cmd_merge(a):
             read_part(p)  # every text must still be readable when its draft stops naming it
         # The parts keep every text, so a crash after the body write leaves the merge open and nothing lost.
         write_private(ob.body_path(a.id), text.encode())
-        files = []
-        for p in merge["parts"]:
-            files.extend(f for f in p.get("attachments") or [] if f not in files)
+        files = all_attachments(m)
         m["mergedFrom"] = m.get("mergedFrom", []) + [
-            {k: p[k] for k in ("id", "from", "sha", "combined") if k in p} for p in merge["parts"]]
+            {k: p[k] for k in ("id", "from", "sha", "chat", "attachments", "combined") if k in p} for p in merge["parts"]]
         m.update(sha=hashlib.sha256(text.encode()).hexdigest(), attachments=files)
         del m["merge"]
         new_revision(m)
@@ -394,38 +436,54 @@ def cmd_merge(a):
     return 0
 
 
-def sent_outside(d, m, r):
+def late_ids(m, noted, mid=None):
+    """The message ids that were noted on a draft since `noted`, other than the id of this very message."""
+    return [x for k, x in (m.get("sentOutside") or {}).items() if noted.get(k) != x and x != mid]
+
+
+def sent_outside(d, m, r, changes):
     """The chat app says a text went out, but the draft holds more or other text now: a merge, or an edit after a
     delivery the human called not sent. Closing it would lose the rest, so note it, void any approval and leave it
-    open. Returns True when the adapter row is dealt with."""
+    open. On a draft that is being sent, unclear or closed only the note is made: its state and its own message id stay.
+    Returns True when the adapter row is dealt with."""
     host = host_of(d, m)
-    tried = [x.get("sha") for x in m.get("notSent", [])]
-    if r["state"] == "sent" and m is host and m["state"] == ob.UNCLEAR and tried and m.get("sha") not in tried:
-        return r.get("sha") != m.get("sha")  # it may be the older text; this attempt stays unclear
-    if r["state"] != "sent" or not host or host["state"] not in ob.OPEN:
+    if r["state"] != "sent" or not host:
         return bool(m.get("mergedInto") and m["state"] == "dropped")
-    if m is host and not (m.get("merge") or m.get("mergedFrom") or (tried and m.get("sha") not in tried)):
-        return False
+    tried = [x.get("sha") for x in m.get("notSent", [])]
+    edited = bool(tried) and m.get("sha") not in tried
     message = ob.receipt_message_id(r.get("messageId")) or "unknown"
-    whole = m is host and not m.get("merge")
-    if whole and r.get("sha") and r["sha"] == m.get("sha"):
-        return False  # the combined text itself went out
-    notes = host.setdefault("sentOutside", {})
+    notes = host.get("sentOutside") or {}
+    if m is host and not m.get("merge"):
+        same = r.get("sha") == m.get("sha") if r.get("sha") else None
+        if m["state"] == "sent":
+            if message == "unknown" or ob.receipt_message_id(m.get("messageId")) in (None, message):
+                return False
+            if not tried and (same or not m.get("mergedFrom")):
+                return False
+        elif m["state"] == "dropped":
+            return False
+        elif same or not (m.get("mergedFrom") or edited):
+            return False  # this text itself went out
+        elif same is None and not edited and m["state"] == ob.UNCLEAR:
+            return False
+        elif same is None and not tried and m["state"] == "staged" and notes.get(m["id"]) != message:
+            return False
     if notes.get(m["id"]) == message:
         return True
-    if whole and not r.get("sha") and m["state"] == "staged" and not tried:
-        return False
-    notes[m["id"]] = message
+    host.setdefault("sentOutside", {})[m["id"]] = message
     if host.get("merge"):
         host["merge"]["token"] = uuid.uuid4().hex[:12]
-    new_revision(host)
-    ob.set_state(host, "drafted" if host.get("merge") else "stale")
+    if host["state"] in ob.OPEN:
+        new_revision(host)
+        ob.set_state(host, "drafted" if host.get("merge") else "stale")
     ob.log("sent-earlier-text", m, into=host["id"], messageId=message)
+    changes.append(("WARN", m["id"], "an earlier text went out as message %s; %s is %s; tell DECIDE"
+                    % (message, host["id"], host["state"])))
     return True
 
 
-def sync_skips(d, m, r):
-    return sent_outside(d, m, r) or bool(m.get("merge"))
+def sync_skips(d, m, r, changes):
+    return sent_outside(d, m, r, changes) or bool(m.get("merge"))
 
 
 # ---- changed facts ------------------------------------------------------------------------------------------
@@ -438,8 +496,9 @@ def cmd_recheck(a):
     with ob.Locked():
         d = ob.load_ledger()
         m = host_of(d, ob.get(d, a.id))
-        if not m or m["state"] not in ob.OPEN:
-            raise ob.Fail("%s is %s; only an unsent draft is rechecked" % (a.id, m["state"] if m else "gone"))
+        if not m:
+            raise ob.Fail("the draft that %s was merged into is gone" % a.id)
+        ob.check(m, "recheck")
         touch(m, a.by or ob.who())
         ob.save_ledger(d)
         ob.log("recheck", m)
@@ -585,7 +644,7 @@ def copy_text(text, command):
         try:
             # Files, not pipes: a clipboard tool that stays alive to serve the text would hold a pipe open.
             with open(os.path.join(folder, "err"), "w+b") as err:
-                p = subprocess.run(argv, input=script, encoding="utf-8", stdout=subprocess.DEVNULL, stderr=err, timeout=30)
+                p = ob.run_group(argv, 30, input=script, stdout=subprocess.DEVNULL, stderr=err)
                 err.seek(0)
                 why = err.read(300).decode("utf-8", "replace").strip()
         except (OSError, subprocess.SubprocessError) as e:
@@ -626,6 +685,28 @@ def attempt(m, rows):
         re.sub(r"\D", "", m.get("updatedAt") or ""), hashlib.sha256(m["id"].encode()).hexdigest()[:8]))
 
 
+def reopen(m, this, by, at, revision):
+    m.setdefault("notSent", []).append({"attempt": this, "sha": m.get("sha"), "at": at, "by": by})
+    for key in ("sendPreview", "approval", "sendSnapshot"):
+        m.pop(key, None)
+    m["sendRevision"] = revision
+    checked = not m.get("merge") and (not local(m) or (m.get("sha") and m.get("verifiedSha") == m["sha"]))
+    m.update(state="verified" if checked else "drafted", updatedAt=at)
+
+
+def finish_not_sent(d, rows):
+    """Two crashes, at the spend and at the answer, both before the ledger write: the journal says `not sent`, and the
+    ledger has never heard of the attempt. Give the draft what the answer would have. Every load before the next write
+    must come to the same row, so nothing in here is random or the current time."""
+    for row in rows:
+        m = d.get(row.get("id"))
+        if (row.get("outcome") == NOT_SENT and m and m["state"] in ob.OPEN
+                and row["approval"] not in [x.get("attempt") for x in m.get("notSent", [])]):
+            at = row["outcomeAt"] if isinstance(row.get("outcomeAt"), str) else m.get("updatedAt")
+            reopen(m, row["approval"], row.get("outcomeBy"), at,
+                   hashlib.sha256(("not-sent " + row["approval"]).encode()).hexdigest()[:32])
+
+
 def not_sent(d, m, by):
     """Nothing went out. The approval stays spent; the draft needs a new preview and a new send. The journal is written
     first: a crash before the ledger leaves the draft unclear, and the same answer finishes it."""
@@ -633,12 +714,7 @@ def not_sent(d, m, by):
     this = attempt(m, rows)
     for row in unsettled(rows, m["id"]):
         ob.record_approval({**row, "outcome": NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
-    m.setdefault("notSent", []).append({"attempt": this, "sha": m.get("sha"), "at": ob.iso(), "by": by})
-    for key in ("sendPreview", "approval", "sendSnapshot"):
-        m.pop(key, None)
-    new_revision(m)
-    checked = not m.get("merge") and (not local(m) or (m.get("sha") and m.get("verifiedSha") == m["sha"]))
-    ob.set_state(m, "verified" if checked else "drafted")
+    reopen(m, this, by, ob.iso(), uuid.uuid4().hex)
     m["waitingSince"] = ob.iso(now())
     ob.log("not-sent", m, attempt=this, settledBy=by)
     return fold(d, m)
@@ -648,7 +724,7 @@ def settle(mid, this, answer, by, wait=None):
     with ob.Locked(wait):
         d = ob.load_ledger()
         m = ob.get(d, mid)
-        if m["state"] != ob.UNCLEAR or attempt(m, ob.read_send_approvals(mid)) != this:
+        if not ob.allowed(m, "answer") or attempt(m, ob.read_send_approvals(mid)) != this:
             raise ob.Fail("that answer is about an older attempt (%s); %s is %s and nothing changed"
                           % (this, mid, m["state"]))
         if ob.snapshot_active(m):
@@ -659,7 +735,7 @@ def settle(mid, this, answer, by, wait=None):
             # repair-approvals made a draft unclear that holds other texts too: they stay, the old text is noted.
             for row in unsettled(ob.read_send_approvals(mid), mid):
                 ob.record_approval({**row, "outcome": EARLIER_TEXT, "outcomeBy": by, "outcomeAt": ob.iso()})
-            m.setdefault("sentOutside", {})[mid] = "unknown"
+            m.setdefault("sentOutside", {}).setdefault(mid, "unknown")
             m["merge"]["token"] = uuid.uuid4().hex[:12]
             for key in ("sendPreview", "approval", "sendSnapshot"):
                 m.pop(key, None)
@@ -702,7 +778,7 @@ def record_not_delivered(mid, approval):
     with ob.Locked():
         d = ob.load_ledger()
         m = ob.get(d, mid)
-        if m["state"] == ob.UNCLEAR and m.get("approval") == approval:
+        if ob.allowed(m, "answer") and m.get("approval") == approval:
             not_sent(d, m, "adapter")
             ob.save_ledger(d)
             return True
@@ -754,33 +830,68 @@ def state_path():
 EMPTY = {"drafts": {}, "questions": {}, "told": {}, "out": {}}
 
 
+def number(x):
+    return type(x) in (int, float) and math.isfinite(x)
+
+
+def table(x, ok):
+    return isinstance(x, dict) and all(ok(v) for v in x.values())
+
+
+def state_ok(st):
+    """Every value the tick reads, the lines still being delivered included."""
+    def text(x):
+        return isinstance(x, str)
+
+    def times(x):
+        return table(x, number)
+
+    def draft(x):
+        return isinstance(x, dict) and times(x.get("asked")) and all(number(x.get(k)) for k in ("since", "next", "count"))
+
+    def question(x):
+        return (isinstance(x, dict) and text(x.get("id")) and number(x.get("first"))
+                and all(type(x.get(k, False)) is bool for k in ("asked", "done")))
+
+    def apply(x):
+        return (isinstance(x, dict) and set(x) <= {"remind", "asked", "told", "done"} and table(x.get("remind", {}), draft)
+                and table(x.get("asked", {}), times) and table(x.get("told", {}), text)
+                and isinstance(x.get("done", []), list) and all(text(y) for y in x.get("done", [])))
+
+    def line(x):
+        # `to` becomes a file name in the inbox folder
+        return (isinstance(x, dict) and text(x.get("to")) and re.fullmatch(r"[^\W_][\w.@:-]*", x["to"])
+                and apply(x.get("apply")))
+
+    return (isinstance(st, dict) and table(st.get("drafts"), draft) and table(st.get("questions"), question)
+            and table(st.get("told"), text) and table(st.get("out"), line))
+
+
 def load_state():
     try:
         with open(state_path()) as f:
             st = json.load(f)
-        if not (isinstance(st, dict) and all(isinstance(st.get(k), dict) for k in EMPTY)
-                and all(isinstance(x, dict) and isinstance(x.get("asked"), dict)
-                        and all(type(x.get(k)) in (int, float) for k in ("since", "next", "count"))
-                        for x in st["drafts"].values())
-                and all(isinstance(x, dict) and isinstance(x.get("id"), str) and type(x.get("first")) in (int, float)
-                        for x in st["questions"].values())
-                and all(isinstance(x, dict) and isinstance(x.get("to"), str) and isinstance(x.get("apply"), dict)
-                        for x in st["out"].values())):
+        if not state_ok(st):
             raise ValueError("unexpected shape")
         return st
     except FileNotFoundError:
         pass
-    except ValueError:
-        os.replace(state_path(), state_path() + ".bad")
+    except (ValueError, OverflowError, RecursionError, IsADirectoryError, PermissionError):
+        bad = state_path() + ".bad"
+        if os.path.isdir(state_path()) or os.path.isdir(bad):
+            bad += "-" + uuid.uuid4().hex[:8]  # a folder can't replace a file, nor a file a folder
+        os.replace(state_path(), bad)
         print("WARN the reminder state was damaged; kept as living.json.bad and rebuilt from the outbox log")
     # Lost or damaged: the log says when each draft's next line is due, so nothing is said twice.
     st = {k: {} for k in EMPTY}
     for row in ob.read_jsonl(ob.LOG):
-        if isinstance(row, dict) and row.get("event") == "remind" and type(row.get("next")) in (int, float) \
-                and type(row.get("since")) in (int, float):
-            st["drafts"][row.get("id")] = {"since": row["since"], "next": row["next"], "count": 1, "asked": {}}
-        elif isinstance(row, dict) and row.get("event") == "told-damage":
-            st["told"][row.get("what")] = row.get("seen")
+        if not isinstance(row, dict):
+            continue
+        if row.get("event") == "remind" and isinstance(row.get("id"), str) and number(row.get("next")) \
+                and number(row.get("since")):
+            st["drafts"][row["id"]] = {"since": row["since"], "next": row["next"], "count": 1, "asked": {}}
+        elif row.get("event") == "told-damage" and isinstance(row.get("what"), str) and isinstance(row.get("seen"), str):
+            st["told"][row["what"]] = row["seen"]
     return st
 
 
@@ -824,21 +935,26 @@ def settle_outgoing(st):
                 arrived = any(key in line for line in f)
         except FileNotFoundError:
             arrived = False
+        except OSError:
+            if set(out["apply"]) != {"asked"}:
+                raise  # not known whether it arrived: wait, or the line could come twice
+            arrived = True  # an owner whose inbox can't be read doesn't hold the reminders back
         if arrived:
             finish_line(st, key)
         else:
             del st["out"][key]
 
 
-def tell_damage(st, found):
-    """found: {what: (raw, text)}. ROUTE hears each damage once, and again only when it is another one."""
+def tell_damage(st, found, all_of_it=True):
+    """found: {what: (raw, text)}. ROUTE hears each damage once, and again only when it is another one. What isn't in a
+    full list (all_of_it) anymore was repaired."""
     new, texts = {}, []
     for what, (raw, text) in found.items():
         seen = hashlib.sha256(json.dumps(raw, sort_keys=True).encode()).hexdigest()[:16]
         if st["told"].get(what) != seen:
             new[what] = seen
             texts.append(text)
-    for what in [w for w in st["told"] if w not in found]:
+    for what in [w for w in st["told"] if all_of_it and w not in found]:
         del st["told"][what]
     if new:
         say(st, mesh().orch_name(), "damage", "; ".join(texts), told=new)
@@ -917,7 +1033,10 @@ def ask_unclear(st, waiting, t):
     try:
         cfg = ob.load_config()
         if cfg["adapter"]["list"]:
-            ob.sync_once(cfg, TICK_ADAPTER_TIMEOUT, TICK_LOCK_WAIT)
+            changes, _ = ob.sync_once(cfg, TICK_ADAPTER_TIMEOUT, TICK_LOCK_WAIT)
+            for kind, mid, what in changes:
+                if kind == "WARN":
+                    print("WARN %s: %s" % (mid, what))
             checked = "the chat was checked and doesn't confirm it"
             waiting = unclear_rows(read_ledger())
     except ob.Fail as e:
@@ -1004,7 +1123,7 @@ def remind(st, d, t):
                 asked={m["id"]: {who: t} for m in rows})
         except (OSError, ValueError) as e:
             # An owner nobody can reach doesn't hold the line back: it says the draft wasn't rechecked.
-            print("WARN %s couldn't be asked: %s" % (who, e))
+            print("WARN %s couldn't be asked: %s" % (who, reason(e)))
             for m in rows:
                 st["drafts"][m["id"]]["asked"][who] = t
             save_state(st)
@@ -1017,24 +1136,50 @@ def remind(st, d, t):
                                   count=st["drafts"][m["id"]]["count"] + 1) for m, _ in due})
 
 
+def reason(e):
+    """Why a job failed, for a tick's output: our own words or the system's, never text an unexpected error carries."""
+    if isinstance(e, ob.Fail):
+        return str(e)
+    return (e.strerror if isinstance(e, OSError) else None) or type(e).__name__
+
+
+def stop(*_):
+    raise SystemExit(143)  # not an Exception: no job swallows it, and run_group ends the adapter's whole group
+
+
+def ledger_seen():
+    try:
+        with open(ob.LEDGER, "rb") as raw:
+            return hashlib.sha256(raw.read()).hexdigest()
+    except OSError:
+        st = os.stat(ob.LEDGER)
+        return [st.st_ino, st.st_size, st.st_mtime_ns, st.st_mode]
+
+
 def cmd_tick(a):
     """Safe to run at any time and by anybody: two at once do the work once, and a tick that dies is finished by the next."""
     if not os.path.exists(ob.LEDGER):
         return 0
+    signal.signal(signal.SIGTERM, stop)
     ob._mkdirs()
     with open(os.path.join(ob.ODIR, ".tick.lock"), "a") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return 0
-        st, t = load_state(), now()
-        settle_outgoing(st)
         try:
-            d = read_ledger()
-        except ob.Unreadable as e:
-            with open(ob.LEDGER, "rb") as raw:
-                tell_damage(st, {"ledger": (hashlib.sha256(raw.read()).hexdigest(), "%s; no draft can be changed or sent "
-                                                                                    "until it is restored" % e)})
+            st, t = load_state(), now()
+            settle_outgoing(st)
+            try:
+                d = read_ledger()
+            except ob.Unreadable as e:
+                tell_damage(st, {"ledger": (ledger_seen(), "%s; no draft can be changed or sent until it is restored" % e)},
+                            all_of_it=False)
+                return 0
+        except ob.Fail:
+            raise
+        except Exception as e:
+            print("WARN outbox tick, tried again next time: %s" % reason(e))
             return 0
         # Each job on its own: a fault in one is tried again at the next tick and doesn't stop the others.
         for job in (lambda: damage(st, d),
@@ -1043,7 +1188,7 @@ def cmd_tick(a):
             try:
                 job()
             except Exception as e:
-                print("WARN outbox tick, tried again next time: %s" % e)
+                print("WARN outbox tick, tried again next time: %s" % reason(e))
     return 0
 
 
