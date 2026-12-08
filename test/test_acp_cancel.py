@@ -88,10 +88,10 @@ class Cancel(Pipes):
         self.assertIs(self.host.cancel(turn), c)  # a second request shares it
         self.assertFalse(c["done"].wait(0.6))
         self.assertEqual(self.frames(), [])
-        self.drain()
+        got = self.drain()  # the cancel can be in here already: it goes out as soon as there is room
         self.assertTrue(c["done"].wait(5))
         self.assertTrue(c["sent"])
-        self.assertEqual(json.loads(self.drain())["method"], "session/cancel")
+        self.assertEqual(json.loads(got + self.drain())["method"], "session/cancel")
         self.assertEqual(self.frames(), ["session/cancel"])
 
     def test_it_waits_for_its_own_prompt(self):
