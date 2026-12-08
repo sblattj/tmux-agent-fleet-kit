@@ -136,7 +136,7 @@ refused_() {
   NAMES=(USER=user)
   # shellcheck disable=SC2016
   { echo 'FLEET_HUMAN=$USER'; sed 1d "$env"; } > "$h/env.new"; cat "$h/env.new" > "$env"
-  echo '{"prSweep":{}}' > "$watch"; cp "$md" "$h/md.before"
+  echo '{"prSweep":{}}' > "$watch"; echo '{}' > "${watch%/*}/roster.json"; cp "$md" "$h/md.before"
   old=$(g -C "$h/kit" rev-parse HEAD)
   g -C "$src" push -q "$h/origin.git" "v1.0.0^{commit}:refs/heads/main" v1.0.0
   run "$h" "$h/.local/bin/fleet" update; echo "$?" > "$h/rc"; cp "$h/out" "$h/update.out"
