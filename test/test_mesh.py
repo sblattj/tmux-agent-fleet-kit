@@ -882,7 +882,13 @@ class TestDecisions(MeshBase):
         self.assertEqual(rows[0]["asker"], "oc")
         self.assertEqual(rows[0]["verbatim"], "exactly this, verbatim")
         self.assertEqual(rows[0]["relayedTo"], ["oc"])
-        self.assertEqual(sorted(rows[0]), ["asker", "at", "by", "id", "relayedTo", "verbatim"])
+        self.assertEqual(sorted(rows[0]), ["asker", "at", "by", "delivery", "deliveryId", "id",
+                                          "relayedTo", "verbatim"])
+        receipt = mesh.get_decision("Q2")["answerDelivery"]
+        self.assertEqual(rows[0]["deliveryId"], receipt["key"])
+        self.assertEqual(rows[0]["delivery"], {"oc": receipt["lanes"]["oc"]["result"]})
+        self.assertEqual([line["id"] for line in self.inbox_lines("oc")],
+                         ["decision-answer-" + rows[0]["deliveryId"]])
         self.assertTrue(rows[0]["at"])
         # control: nobody but the asker was messaged, and the orchestrator inbox is absent
         self.assertFalse(os.path.exists(os.path.join(self.state, "inbox", "ORCHESTRATOR.jsonl")))
@@ -918,7 +924,7 @@ class TestRetiredDeskNames(MeshBase):
         lines = self.inbox_lines("DECIDE")
         self.assertEqual(len(lines), 1)
         self.assertEqual(lines[0]["to"], "DECIDE")
-        self.assertIn("-DECIDE-1", lines[0]["id"])
+        self.assertRegex(lines[0]["id"], r"^decision-notice-[0-9a-f]{32}$")
         self.assertIn("ship it?", lines[0]["text"])
         self.assertFalse(os.path.exists(self.path("DECISIONS")), "nothing is stranded under the old name")
 

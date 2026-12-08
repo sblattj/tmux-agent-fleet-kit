@@ -2961,7 +2961,9 @@ def update_decision(did, fn):
 
 
 def _queue_decision_notice(row, sender, to, text, *, relay_to=None):
-    notice = {"key": "decision-notice-" + uuid.uuid4().hex, "from": sender, "to": to, "text": text}
+    identity = json.dumps([row["id"], _revisions().current_rev(row), sender, to, text, relay_to])
+    key = "decision-notice-" + hashlib.sha256(identity.encode()).hexdigest()[:32]
+    notice = {"key": key, "from": sender, "to": to, "text": text}
     if relay_to is not None:
         notice["relayTo"] = relay_to
     row.setdefault("pendingNotices", []).append(notice)
