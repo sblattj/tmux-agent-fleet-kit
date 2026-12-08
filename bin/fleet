@@ -310,6 +310,29 @@ free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0)
 
 read_arg() { if [ -f "$1" ]; then cat "$1"; else printf '%s' "$1"; fi; }
 
+# issue #498: Linux takes at most 131072 bytes in one argument, end byte included, so text of any length never goes to a
+# program as one argument. Over ACP the prompt is in the host's config file. A CLI in a pane takes its first prompt only
+# as an argument: above ARG_TEXT_MAX bytes it gets a short one that names a private file with the whole text.
+ARG_TEXT_MAX=120000
+long_text() { # text -> true when it is too long for one argument (bytes, not characters)
+  [ "$(printf '%s' "$1" | wc -c)" -gt "$ARG_TEXT_MAX" ]
+}
+long_text_file() { # name text -> the file for that text. Named by its content, so a later launch never changes it;
+  # fleet forget archives the directory
+  printf '%s/prompts/%s/%s.txt' "$STATE" "$1" "$(printf '%s' "$2" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
+}
+long_text_write() { # file text: mode 600 in a 700 directory, complete or not there at all
+  ( umask 077; d=${1%/*}; mkdir -p "$d" && chmod 700 "$d" && t=$(mktemp "$d/.new.XXXXXX") \
+      && printf '%s' "$2" > "$t" && mv -f "$t" "$1" ) || die "could not write the long prompt to $1"
+}
+long_text_prompt() { # file goal-note -> the short first prompt
+  printf '%s' "${2:+$2$'\n\n'}This prompt is too long for the command line. Its whole text is in the file $1. Read that file now, from its first to its last line, in parts if your read tool returns only part of it. Then follow it as if it were written here."
+}
+record_items() { # name items-json: issue #152, the items and bundle reason in the roster and the routing log, over stdin (#498)
+  roster_update --arg n "$1" --slurpfile i /dev/stdin '.[$n] = ((.[$n] // {}) + ($i[0] | {items, bundleReason}))' <<< "$2"
+  python3 "$ROOT/lib/fleet_items.py" log "$1" - <<< "$2" || echo "WARN could not append $1 to the routing log" >&2
+}
+
 # poll "<shell command>" seconds [step] : run the command every step seconds (default 0.2) until it succeeds or
 # time runs out
 poll() {
@@ -519,9 +542,11 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   esac
   if [ "$resume" = 0 ]; then prompt=$text; else prompt=$resume_text; fi
   extra="$extra FLEET_TRANSPORT=acp"
-  acpcfg=$(jq -n --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
-    --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg prompt "$prompt" --arg cli "$cli" --arg name "$name" \
-    --arg role "$role" --argjson meta "$meta" --argjson req "$req" '{name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
+  # issue #498: the prompt goes in as JSON on stdin. Not jq -Rs: it breaks a multi-byte character at a buffer's edge
+  acpcfg=$(printf '%s' "$prompt" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.buffer.read().decode("utf-8", "replace")))' \
+    | jq --argjson argv "$argv" --arg cwd "$dir" --argjson mcp "$mcp" --argjson cfg "$acfg" --arg mode "$amode" \
+    --arg sid "$([ "$resume" = 1 ] && printf '%s' "$sid")" --arg cli "$cli" --arg name "$name" \
+    --arg role "$role" --argjson meta "$meta" --argjson req "$req" '. as $prompt | {name:$name, cli:$cli, role:$role, meta:$meta, argv:$argv, cwd:$cwd, mcpServers:$mcp, config:$cfg, requireConfig:$req, mode:(if $mode=="" then null else $mode end),
       sessionId:(if $sid=="" then null else $sid end), loadMethod:"session/load", prompt:(if $prompt=="" then null else $prompt end)}')
   [ "$cli" != kiro ] || acp_kiro_config
   if [ "$cli" = codex ]; then acp_codex_config; fi
@@ -623,10 +648,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
     --arg kept "$kept" --arg blocked "$blocked" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
-  if [ -n "$itemsjson" ]; then
-    roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
-    python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
-  fi
+  [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
   local kh kgoal=
   kh=$(jq -r '.kiroHome // empty' <<< "$acpcfg")  # issue #294: lifecycle reads this lane's sessions from its own home
   [ -z "$kh" ] || roster_merge "$name" "$(jq -nc --arg h "$kh" '{kiroHome:$h}')"
@@ -1350,6 +1372,15 @@ cmd_launch() {
       else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
+  local longfile= longtext=  # issue #498
+  if [ "$transport" != acp ]; then
+    if [ "$resume" = 1 ]; then longtext=$resume_text; elif [ "$mode" != goal ]; then longtext=$text; fi  # a goal has at most 4000 characters
+    if long_text "$longtext"; then
+      longfile=$(long_text_file "$name" "$longtext")
+      if [ "$resume" = 1 ]; then resume_text=$(long_text_prompt "$longfile" "$goal_note")
+      else first=" $(printf '%q' "$(long_text_prompt "$longfile" "$goal_note")")"; fi
+    fi
+  fi
   local deny=AskUserQuestion blocked= kept=
   if [ "$cli" = claude ] && [ "$role" = worker ]; then
     worker_block "$mode" "$text" "$keep"
@@ -1407,7 +1438,7 @@ cmd_launch() {
       if [ "$resume" = 1 ]; then
         [ -z "$resume_arg" ] || cmd="$cmd --prompt$resume_arg"
         cmd="$cmd -s $sid $q_dir"
-      else cmd="$cmd --prompt \"\$(cat $q_txt)\" $q_dir"; fi ;;
+      else cmd="$cmd --prompt$first $q_dir"; fi ;;
     kiro)
       cmd="$q_bin chat --agent-engine v3 --trust-all-tools --trust-workspace$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
@@ -1421,7 +1452,7 @@ cmd_launch() {
       if [ "$resume" = 1 ]; then
         cmd="$cmd --conversation $sid"
         [ -z "$resume_arg" ] || cmd="$cmd -i$resume_arg"
-      elif [ -z "$agytype" ]; then cmd="$cmd -i \"\$(cat $q_txt)\""; fi ;;
+      elif [ -z "$agytype" ]; then cmd="$cmd -i$first"; fi ;;
   esac
   if [ "$cli" = opencode ] && [ -n "$mcpnames" ]; then # issue #87: opencode merges OPENCODE_CONFIG_CONTENT over its config
     occ=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${occ#FAIL }"
@@ -1592,6 +1623,7 @@ EOF
     printf '## script %s\n%s\n' "$sh" "$body"
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
+    [ -z "$longfile" ] || printf '## long prompt %s (the lane gets a short prompt that names this file)\n' "$longfile"
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$resume_text"
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
     printf '## tmux %s\n' "$tmcmd"
@@ -1608,6 +1640,10 @@ EOF
   if [ "$transport" = acp ]; then acp_start; return; fi
   need tmux
   mkdir -p "$ldir" "$STATE/log"
+  if [ -n "$longfile" ]; then
+    long_text_write "$longfile" "$longtext"
+    if [ -n "$text" ]; then ( umask 077; rm -f "$txt"; : > "$txt" ); fi  # the same text, as private
+  fi
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
   [ -z "$rpin" ] || printf '%s\n' "$resume_text" > "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
   [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" > "$agyset" || die "could not write $agyset"
@@ -1619,7 +1655,8 @@ EOF
   fi
   status_label_apply || true  # saved or env label (issue #44); no label means no tmux option call
   passthrough_apply  # allow-passthrough on, server-wide, unless FLEET_DESK_PASSTHROUGH is set to anything but 1
-  local pane t0ms=0 goal_offset=0
+  local pane t0ms=0 goal_offset=0 logat
+  logat=$(wc -c 2>/dev/null < "$STATE/log/fleet.log" || echo 0)
   if [ -n "$move_resume" ]; then
     local transcript=
     case $cli in
@@ -1662,10 +1699,7 @@ EOF
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
-  if [ -n "$itemsjson" ]; then # issue #152: the items and bundle reason in the roster and the routing log
-    roster_merge "$name" "$(jq -c '{items:.items, bundleReason:.bundleReason}' <<< "$itemsjson")"
-    python3 "$ROOT/lib/fleet_items.py" log "$name" "$itemsjson" || echo "WARN could not append $name to the routing log" >&2
-  fi
+  [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
@@ -1692,6 +1726,9 @@ EOF
     esac
     [ "$mode" != goal ] || goal=active
     sid=$(roster_get "$name" session_id)
+  elif tail -c "+$((logat + 1))" "$STATE/log/fleet.log" 2>/dev/null | grep -F -e " $name exited rc=126" -e " $name exited rc=127" >/dev/null; then
+    # issue #498: no proof, no wait, but never OK when the lane's own script already logged that the CLI could not start
+    die "the $cli CLI of $name could not be started (rc 126 or 127 in $STATE/log/fleet.log); run bash $sh to see why"
   fi
   roster_merge "$name" '{"launchPending":false}'
   printf 'OK %s cli=%s mode=%s pane=%s session=%s goal=%s\n' "$name" "$cli" "$mode" "$pane" "${sid:-pending}" "$goal"

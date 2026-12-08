@@ -47,7 +47,7 @@
 #                                     reported. Idempotent (a roster restorePending marker finishes a half-done lane on
 #                                     a rerun); --dry-run prints the plan and writes nothing; ends with fleet ls;
 #                                     --no-proof goes to desks up and each reopen (tests with stub CLIs)
-#   fleet forget NAME [--force]       archive the roster row, inbox and cursor under archive/forgotten/NAME-<ts>/
+#   fleet forget NAME [--force]       archive the roster row, inbox, cursor and long prompts under archive/forgotten/NAME-<ts>/
 #                                     and drop the row; refuses a lane whose pane is alive unless --force
 #
 # Columns: TIER = the lane's roster model (or -); LAST-ACTIVE = the lane's own last activity (issue #401): now while a
@@ -2397,6 +2397,8 @@ cmd_forget() {
   for f in "$STATE/inbox/$name.jsonl" "$STATE/inbox/$name.cursor"; do
     [ ! -e "$f" ] || mv "$f" "$d/" || die "could not archive $f"
   done
+  # issue #498: the lane's long prompts stay until here, since a parked lane's session can still read them
+  [ ! -d "$STATE/prompts/$name" ] || mv "$STATE/prompts/$name" "$d/prompts" || die "could not archive $STATE/prompts/$name"
   roster_del "$name"
   flog "$name forgotten (archived to $d) force=$force"
   echo "OK forgot $name (archived to $d)"

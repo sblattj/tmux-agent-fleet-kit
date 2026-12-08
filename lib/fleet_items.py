@@ -21,7 +21,7 @@ CLI (stdlib only; FLEET_STATE for state files):
   fleet_items.py check (--goal FILE | --text FILE | --condition FILE) [--bundle-reason R] [--name NAME]
                                                    JSON {items, bundleReason, complexity, parent} on stdout, exit 0;
                                                    a bundle with no reason: "FAIL bundle: ..." on stderr, exit 1
-  fleet_items.py log NAME JSON                     append a routing-log row (the check's JSON plus name and at)
+  fleet_items.py log NAME JSON|-                   append a routing-log row (the check's JSON, - for stdin, plus name and at)
   fleet_items.py ls                                "<name>\\t<tag>" per roster lane whose goal names 2+ items
   fleet_items.py tick                              one "bundled: ..." line per live worker lane with no reason
 """
@@ -237,7 +237,7 @@ def main(argv):
             return 1
         return 0
     if cmd == 'log':
-        log_row(rest[0], json.loads(rest[1]))
+        log_row(rest[0], json.loads(sys.stdin.read() if rest[1] == '-' else rest[1]))  # '-': any length (#498)
         return 0
     if cmd == 'ls':
         for n, tag in ls_tags(load_roster()):
