@@ -8,9 +8,7 @@ FC_PREFIX=${FLEET_PREFIX:-$HOME/.local}
 FC_TRUST=""
 FC_DESKS=1  # --no-desks (or FLEET_NO_DESKS=1) skips the closing `fleet desks up` step
 [ "${FLEET_NO_DESKS:-0}" != 1 ] || FC_DESKS=0
-FC_HUMAN=${FLEET_HUMAN:-the human}
-FC_DESK=${FLEET_DECIDE:-DECIDE}
-FC_ORCH=${FLEET_ROUTE:-ROUTE}
+FC_HUMAN="" FC_DESK="" FC_ORCH=""  # set by fc_load_names (fc_require_python calls it), before any write
 FC_TMP=""
 # one id per install run (a child installer inherits it): every backup this run makes carries it, so each file is
 # backed up once, before its first edit, even when the run crosses a second boundary, and two runs in the same second
@@ -33,6 +31,17 @@ fc_die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
 
 fc_require_python() {
   fleet_python_check "FAIL " || exit $?
+  fc_load_names
+}
+
+# The three names, each on its own: FLEET_* in the environment, then rules.env (read as data, never run), then the default.
+fc_load_names() {
+  local t
+  fc_mktemp; t=$FC_TMP
+  if ! python3 -B "$FC_REPO/lib/fleet_rules_env.py" names "$FC_FLEET_DIR/rules.env" > "$t"; then rm -f "$t"; exit 1; fi
+  { IFS= read -r -d '' FC_HUMAN && IFS= read -r -d '' FC_DESK && IFS= read -r -d '' FC_ORCH; } < "$t" \
+    || { rm -f "$t"; fc_die "could not read the fleet names from $FC_FLEET_DIR/rules.env"; }
+  rm -f "$t"
 }
 
 fc_need() {
@@ -90,7 +99,7 @@ FC_LANES_DIR=$FC_FLEET_DIR/lanes  # lanes scope: OpenCode agents' rendered promp
 # --rules-scope win over the scope saved in rules.env.
 fc_saved_scope() {
   [ -f "$FC_FLEET_DIR/rules.env" ] || return 0
-  sed -n 's/^FLEET_RULES_SCOPE=//p' "$FC_FLEET_DIR/rules.env" | tail -1
+  sed -n 's/^[[:space:]]*\(export[[:space:]]\{1,\}\)\{0,1\}FLEET_RULES_SCOPE=\([^[:space:]]*\).*/\2/p' "$FC_FLEET_DIR/rules.env" | tail -1 | tr -d "\"'"
 }
 FC_RULES_SCOPE=${FLEET_RULES_SCOPE:-$(fc_saved_scope)}
 FC_RULES_SCOPE=${FC_RULES_SCOPE:-global}
@@ -121,7 +130,8 @@ fc_write_fleet_md() {
   fc_render_rules
   fc_commit "$FC_TMP" "$FC_FLEET_MD" "AGENTS.fleet.md (the fleet rules layer)"
   fc_mktemp
-  printf 'FLEET_HUMAN=%q\nFLEET_DECIDE=%q\nFLEET_ROUTE=%q\nFLEET_RULES_SCOPE=%s\n' "$FC_HUMAN" "$FC_DESK" "$FC_ORCH" "$FC_RULES_SCOPE" > "$FC_TMP"
+  python3 -B "$FC_REPO/lib/fleet_rules_env.py" write "$FC_FLEET_DIR/rules.env" "$FC_TMP" "$FC_HUMAN" "$FC_DESK" "$FC_ORCH" "$FC_RULES_SCOPE" \
+    || { rm -f "$FC_TMP"; fc_die "could not render $FC_FLEET_DIR/rules.env"; }
   fc_commit "$FC_TMP" "$FC_FLEET_DIR/rules.env" "fleet rules placeholder values"
 }
 

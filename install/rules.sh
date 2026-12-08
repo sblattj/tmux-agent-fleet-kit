@@ -21,14 +21,7 @@
 set -eu
 cmd=${1:-}; [ $# -gt 0 ] && shift
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
-# the names the layer was installed with win over defaults; an explicit FLEET_* in the env wins over both
-if [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then
-  _h=${FLEET_HUMAN-} _d=${FLEET_DECIDE-} _r=${FLEET_ROUTE-} _s=${FLEET_RULES_SCOPE-}
-  # shellcheck disable=SC1091
-  . "$FLEET_CONFIG_DIR/rules.env"
-  [ -z "$_h" ] || FLEET_HUMAN=$_h; [ -z "$_d" ] || FLEET_DECIDE=$_d; [ -z "$_r" ] || FLEET_ROUTE=$_r
-  [ -z "$_s" ] || FLEET_RULES_SCOPE=$_s
-fi
+# common.sh reads the saved names and scope (rules.env, as data); an explicit FLEET_* in the env wins over them
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 CLIS=claude,codex,opencode,kiro,agy
