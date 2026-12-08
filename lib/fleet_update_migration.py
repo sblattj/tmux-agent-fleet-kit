@@ -566,19 +566,28 @@ def migration_needed(roots, old):
     return legacy_state(roots) or bool(old and old[0] == 0 and read_object(roots.target("state", "roster.json"))[0])
 
 
+def is_desk(name, row):
+    """ROUTE and DECIDE may have another name, so the role counts too."""
+    return name in DESKS or name in ("ORCHESTRATOR", "DECISIONS") or str(row.get("role") or "").upper() in DESKS
+
+
 def check_live_desks(ctx):
     """A desk that is off or parked doesn't count. The desks module checks those it starts."""
-    rows = [(name, row) for name, row in ctx.roster().items()
-            if name in DESKS and isinstance(row, dict) and not row.get("parked")]
-    panes = (ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") or "").split() if rows else []
+    rows = [(name, row) for name, row in ctx.roster().items() if isinstance(row, dict) and is_desk(name, row)
+            and not row.get("parked") and row.get("status") in (None, "", "live")]
+    panes = ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") if rows else ""
     reasons = []
+    if panes is None:  # no tmux on PATH, no server, or the server has another socket name: any of them may be running
+        reasons.append("tmux shows no server, so every desk that is not parked counts as running; "
+                       "check PATH and FLEET_TMUX_SOCKET")
+    hint = len(reasons)
     for name, row in rows:
-        if row.get("pane") in panes or row.get("transport") == "acp":
+        if panes is None or row.get("pane") in panes.split() or row.get("transport") == "acp":
             try:
                 require_tested_cli(name, row.get("cli") or "claude", ctx.old)
             except Refusal as exc:
                 reasons.append(str(exc))
-    if reasons:
+    if len(reasons) > hint:
         raise Refusal("\n".join(reasons))
 
 

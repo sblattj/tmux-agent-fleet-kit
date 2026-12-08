@@ -389,8 +389,8 @@ class Refresh(Case):
 
 
 class LiveDesks(unittest.TestCase):
-    def check(self, roster, old=None):
-        ctx = SimpleNamespace(roster=lambda: roster, tmux=lambda *args: "%1\n%2", old=old)
+    def check(self, roster, old=None, panes="%1\n%2"):
+        ctx = SimpleNamespace(roster=lambda: roster, tmux=lambda *args: panes, old=old)
         core.check_live_desks(ctx)
 
     def test_only_live_desks_count(self):
@@ -399,6 +399,20 @@ class LiveDesks(unittest.TestCase):
                     "worker": {"cli": "kiro", "pane": "%1"}})
         with self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on codex.*AUTH runs on kiro"):
             self.check({"ROUTE": {"cli": "codex", "pane": "%1"}, "AUTH": {"cli": "kiro", "transport": "acp"}})
+
+    def test_without_a_tmux_answer_every_desk_that_is_not_parked_counts(self):
+        row = {"cli": "codex", "pane": "%9"}
+        self.check({"ROUTE": row})  # the control: tmux answers and doesn't have the pane
+        self.check({"ROUTE": {"cli": "claude", "pane": "%9"}, "AUTH": {**row, "status": "parked"},
+                    "WATCH": {**row, "parked": True}, "worker": {**row, "role": "worker"}}, panes=None)
+        with self.assertRaisesRegex(core.Refusal, "(?s)FLEET_TMUX_SOCKET.*ROUTE runs on codex"):
+            self.check({"ROUTE": row}, panes=None)
+
+    def test_a_desk_with_another_name_counts(self):
+        for name, role in (("HUB", "route"), ("CALLS", "decide"), ("ORCHESTRATOR", None), ("DECISIONS", None)):
+            with self.assertRaisesRegex(core.Refusal, f"{name} runs on codex"):
+                self.check({name: {"cli": "codex", "pane": "%1", "role": role}})
+        self.check({"HUB": {"cli": "codex", "pane": "%1", "role": "worker"}})
 
     def test_names_the_newer_0_x_release_only_where_to_exists(self):
         roster = {"ROUTE": {"cli": "codex", "pane": "%1"}}
