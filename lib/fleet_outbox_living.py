@@ -1160,7 +1160,8 @@ def apply_answer(st, waiting, this, q):
     elif row is None:
         q["asked"] = False  # the call is gone from the decisions file: ask it again
     elif status == "answered":
-        answer = plain_answer(row)
+        row = mesh().effective_answer_row(row)
+        answer = None if row.get("answerAmendment") else plain_answer(row)
         if answer:
             print("outbox: " + settle(q["id"], this, answer, "human", TICK_LOCK_WAIT))
             del waiting[this]

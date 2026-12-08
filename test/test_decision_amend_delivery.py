@@ -192,6 +192,138 @@ def delay(fn):
         self.assertEqual(self.read_rows(self.inbox), [])
         self.assertIn("answerDelivery", self.read_rows(self.store)[-1])
 
+    def answer_task(self):
+        self.env["PYTHONPATH"] = str(ROOT / "lib")
+        roster = json.loads((self.state / "roster.json").read_text())
+        roster["ROUTE"] = {"name": "ROUTE", "role": "route", "status": "live", "cli": "claude", "pane": ""}
+        (self.state / "roster.json").write_text(json.dumps(roster))
+        intake = self.invoke(FLEET, "decisions", "intake",
+                             'TASK-CANDIDATE github:example:acme/widget#12:opened acme/widget#12 "Fix it" '
+                             'https://github.example/acme/widget/issues/12')
+        self.cid = json.loads(intake.stdout)["calls"][0]
+        self.invoke(DESK, "take", self.cid)
+        self.invoke(sys.executable, "-c",
+                    "import fleet_mesh as m,sys; print(m.t_decision_answer({'id': sys.argv[1], "
+                    "'answer': 'a: yes: start a writing lane'}))", self.cid)
+
+    def set_amendment_fault(self, fault):
+        if fault == "read-only store":
+            self.store.chmod(0o400)
+            self.addCleanup(self.store.chmod, 0o600)
+        elif fault == "unreadable log":
+            self.log.chmod(0o000)
+            self.addCleanup(self.log.chmod, 0o600)
+        elif fault == "bad lock":
+            lock = self.state / (".decision-delivery-%s.lock" % self.cid)
+            lock.unlink(missing_ok=True)
+            lock.mkdir()
+
+    def test_withdrawn_task_does_not_forward(self):
+        for fault in ("read-only store", "bad lock", "healthy", "unreadable log", "no amendment"):
+            with self.subTest(fault=fault):
+                self.fixture()
+                self.answer_task()
+                self.set_amendment_fault(fault)
+                if fault in ("read-only store", "bad lock", "healthy"):
+                    amended = self.invoke(DESK, "amend", self.cid, ADDENDUM)
+                    self.assertEqual("saved only in the decisions log" in amended.stderr,
+                                     fault in ("read-only store", "bad lock"))
+                self.invoke(FLEET, "decisions", "forward")
+                tasks = [m["text"] for m in self.read_rows(self.state / "inbox/ROUTE.jsonl")
+                         if m.get("text", "").startswith("TASK ")]
+                self.assertEqual(len(tasks), int(fault == "no amendment"), tasks)
+
+    def test_withdrawn_repo_accept_does_not_add_the_repo(self):
+        script = """
+import json, os, sys
+import fleet_mesh as mesh
+import fleet_watch_repos as repos
+
+if sys.argv[1] == "open":
+    changes = [{"account": "acme-gh", "private": False, "add": ["acme/widget"], "drop": []}]
+    result = mesh.t_decision_open({"from": "ASK", "question": repos.question(changes),
+                                  "options": repos.OPTIONS, "source": "watch"})
+    cid = result.split()[1].rstrip(";")
+    path = repos.paths()["ask"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as file:
+        json.dump({"pending": {"callId": cid, "changes": changes}}, file)
+    print(cid)
+else:
+    print(repos.reconcile(None, {}, may_ask=False))
+    print(json.dumps(repos.accepted_for(None, "acme-gh")))
+"""
+        for fault in ("read-only store", "bad lock", "healthy", "unreadable log", "no amendment"):
+            with self.subTest(fault=fault):
+                self.fixture()
+                self.env["PYTHONPATH"] = str(ROOT / "lib")
+                asker = dict(self.env, FLEET_NAME="ASK", FLEET_ROLE="worker")
+                self.cid = self.invoke(sys.executable, "-c", script, "open", env=asker).stdout.strip()
+                self.invoke(DESK, "take", self.cid)
+                self.invoke(FLEET, "decisions", "pick", self.cid, "a")
+                self.set_amendment_fault(fault)
+                if fault in ("read-only store", "bad lock", "healthy"):
+                    amended = self.invoke(DESK, "amend", self.cid, "no, do not add acme/widget")
+                    self.assertEqual("saved only in the decisions log" in amended.stderr,
+                                     fault in ("read-only store", "bad lock"))
+                result = self.invoke(sys.executable, "-c", script, "settle")
+                self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
+                                 ["acme/widget"] if fault == "no amendment" else [], result.stdout)
+
+    def test_retry_reports_a_bad_lock_or_a_log_only_withdrawal(self):
+        for fault in ("bad lock", "read-only store"):
+            with self.subTest(fault=fault):
+                self.fixture()
+                self.owed_answer()
+                self.set_amendment_fault(fault)
+                self.invoke(DESK, "amend", self.cid, ADDENDUM)
+                result = self.invoke(FLEET, "decisions", "retry", self.cid, ok=None)
+                if fault == "bad lock":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("retry could not run", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("amended: no original answer relayed", result.stdout)
+                self.assertEqual(self.read_rows(self.inbox), [])
+
+    def test_pr_owner_sees_a_legacy_amendment_without_an_answer_timestamp(self):
+        self.fixture()
+        self.owed_answer()
+        self.env["PYTHONPATH"] = str(ROOT / "lib")
+        self.invoke(sys.executable, "-c",
+                    "import fleet_mesh as m,sys; m.update_decision(sys.argv[1], "
+                    "lambda row: row.update(answeredAt=None))", self.cid)
+        self.set_amendment_fault("bad lock")
+        self.invoke(DESK, "amend", self.cid, ADDENDUM)
+        result = self.invoke(sys.executable, "-c",
+                             "import fleet_pr_lanes as p,sys,json; print(json.dumps(p.pending_calls("
+                             "'acme/widget#12', {'lane': 'ASK', 'calls': [sys.argv[1]]}, p.decision_rows())))", self.cid)
+        self.assertEqual(json.loads(result.stdout),
+                         [{"id": self.cid, "status": "amended", "answer": AMENDED}])
+
+    def test_repeat_ask_does_not_return_the_original_pick_code(self):
+        self.fixture()
+        self.owed_answer()
+        self.set_amendment_fault("read-only store")
+        self.invoke(DESK, "amend", self.cid, ADDENDUM)
+        result = self.invoke(FLEET, "decisions", "ask", QUESTION, "--options", "Yes,No", "--wait", ok=1)
+        self.assertIn(AMENDED, result.stdout)
+        self.assertNotIn("opened", result.stdout)
+
+    def test_unreadable_store_or_log_reports_that_no_amendment_was_saved(self):
+        for field in ("store", "log"):
+            with self.subTest(field=field):
+                self.fixture()
+                self.owed_answer()
+                path = getattr(self, field)
+                path.chmod(0o000)
+                try:
+                    result = self.invoke(DESK, "amend", self.cid, ADDENDUM, ok=4)
+                finally:
+                    path.chmod(0o600)
+                self.assertRegex(result.stderr.splitlines()[0], r"nothing was saved.*old answer can still go out")
+
     def test_read_only_store_records_the_withdrawal_in_the_log(self):
         self.fixture()
         self.owed_answer()
@@ -241,6 +373,8 @@ def delay(fn):
             self.assertEqual(self.read_rows(self.log)[-1]["verbatim"], expected)
             found = self.invoke(FLEET, "decisions", "find", QUESTION).stdout
             self.assertIn(expected, found)
+            current = self.invoke(sys.executable, ROOT / "lib/fleet_mesh.py", "decision", "get", self.cid)
+            self.assertEqual(json.loads(current.stdout)["answer"], expected)
         finally:
             self.store.chmod(0o600)
         self.recover("queue")

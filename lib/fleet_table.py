@@ -136,7 +136,7 @@ def status(item, cached=False):
                 return "unknown"
             return _due(at)
         if kind == "call-answered":
-            row = mesh.get_decision(ref)
+            row = mesh.effective_answer_row(mesh.get_decision(ref))
             if not row:
                 return "unknown"
             return "ready" if row.get("status") in ("answered", "answered-elsewhere") and row.get("answer") else "waiting"

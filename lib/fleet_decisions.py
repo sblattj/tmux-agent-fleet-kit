@@ -717,10 +717,12 @@ def retry(cid):
         with mesh.decision_delivery_lock(cid):
             durable = mesh.retry_decision_delivery(cid, retry_wakes=True, locked=True)
             if durable is not None:
-                current = mesh.get_decision(cid) or {}
+                current = mesh.effective_answer_row(mesh.get_decision(cid)) or {}
                 status = "amended" if current.get("answerAmendment") else badge_of(durable)
                 return {"ok": True, "id": cid, "delivery": durable, "status": status}
             return _retry_legacy(cid, mesh.decision_write_target(cid))
+    except OSError as exc:
+        raise mesh.Refused("%s retry could not run: %s" % (cid, exc)) from exc
     finally:
         lk.close()
 
@@ -949,12 +951,20 @@ def parse_duration(s):
 def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
     if not force_new and send_approval is None:
-        for h in find(question):
-            if h["exact"]:
-                ln = latest_log().get(h["id"]) or {}
-                raw = (all_calls().get(h["id"]) or {}).get("rawOptions") or options
-                out.write('answered before: %s at %s: "%s"\n' % (h["id"], h.get("at"), h.get("verbatim")))
-                return answer_code(h.get("verbatim"), ln.get("kind"), raw)
+        try:
+            for h in find(question):
+                if h["exact"]:
+                    row = mesh.effective_answer_row(mesh.get_decision(h["id"])) or {}
+                    ln = latest_log().get(h["id"]) or {}
+                    amended = row.get("answerAmendment") or (ln if ln.get("amend") else None)
+                    verbatim = amended["verbatim"] if amended else h.get("verbatim")
+                    raw = (all_calls().get(h["id"]) or {}).get("rawOptions") or options
+                    out.write('answered before: %s at %s: "%s"\n' %
+                              (h["id"], amended.get("at") if amended else h.get("at"), verbatim))
+                    return answer_code(verbatim, "own" if amended else ln.get("kind"), raw)
+        except OSError as exc:
+            out.write("prior answers unavailable: %s\n" % exc)
+            return 2
     # the human's own shell: no lane name, no role (Q385: the call is asked by and tagged "human")
     human = not os.environ.get("FLEET_ROLE") and not os.environ.get("FLEET_NAME")
     args = {"question": question, "options": options, "from": os.environ.get("FLEET_NAME") or ("human" if human else None)}
@@ -981,8 +991,13 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
             out.write("%s\n" % mesh.closed_error(row))
             return EXIT_ALREADY
         if row and row.get("status") not in ("open", mesh.TABLED):
-            ln = latest_log().get(did) or {}
-            kind = row.get("answerKind") or ln.get("kind")
+            try:
+                row = mesh.effective_answer_row(row)
+                ln = {} if row.get("answerAmendment") else latest_log().get(did) or {}
+            except OSError as exc:
+                out.write("%s answer unavailable: %s\n" % (did, exc))
+                return 2
+            kind = "own" if row.get("answerAmendment") else row.get("answerKind") or ln.get("kind")
             out.write("%s answered: %s\n" % (did, row.get("answer")))
             return answer_code(row.get("answer"), kind, row.get("options"))
         time.sleep(0.3)
@@ -1602,19 +1617,30 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
 
 
 def forward_answered():
-    """Settle every task call answered outside pick() (the desk pane's decision_answer): idempotent.
-
-    Fails closed: decision_answer has no role check, so an answer counts only when its log row says the desk gave it
-    (`by` == $FLEET_DECIDE, written by the mesh patch in LANDER-NOTES-fd-decide-ui.md). Any other answer is reported
-    as `unverified`, left unsettled and forwards nothing; answer task calls with `fleet decisions pick` instead."""
+    """Settle desk task answers once. Require a readable log and the desk's recorded provenance."""
     lk = _lock()
     try:
         rows = {d["id"]: d for d in mesh.decisions()}
-        logs = latest_log()
+        try:
+            logs = mesh.latest_decision_answers(rows.values())
+        except OSError as exc:
+            mesh.log("cannot forward decisions: answer log unavailable: %s" % exc)
+            return []
         out = []
         for cid, m in sorted(calls_meta().items(), key=lambda kv: _idnum(kv[0])):
             d = rows.get(cid)
             if m.get("kind") not in TASK_KINDS or m.get("settledAt") or not d or d.get("status") != "answered":
+                continue
+            try:
+                d = mesh.effective_answer_row(d)
+            except OSError as exc:
+                out.append({"id": cid, "forwarded": False, "result": None,
+                            "notes": ["answer log unavailable: %s" % exc]})
+                continue
+            if d.get("answerAmendment"):
+                _update_meta(cid, {"settledAt": mesh.now(), "choice": "amended"})
+                out.append({"id": cid, "forwarded": False, "result": None,
+                            "notes": ["answer amended: no task forwarded"]})
                 continue
             by = (logs.get(cid) or {}).get("by")
             if by != mesh.desk_name():
@@ -2226,6 +2252,8 @@ class Tui:
         return cards[self.cursor]
 
     def result_line(self, res):
+        if res.get("status") == "amended":
+            return "%s amended: no original answer relayed" % res["id"]
         return "%s %s -> %s" % (res["id"], res.get("verbatim", ""), "; ".join(
             "%s %s" % (k, classify(v)) for k, v in res.get("delivery", {}).items()))
 
@@ -2523,7 +2551,10 @@ def main(argv):
         if cmd == "retry":
             human_only("retry relays")
             res = retry(rest[0])
-            print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
+            if res["status"] == "amended":
+                print("%s amended: no original answer relayed" % res["id"])
+            else:
+                print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
             return 0
         if cmd == "queue":
             import fleet_decide_queue

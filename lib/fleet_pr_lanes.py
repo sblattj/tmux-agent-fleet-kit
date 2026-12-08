@@ -478,7 +478,7 @@ def decision_rows(rows=None):
     for r in rows:
         if isinstance(r, dict) and is_text(r.get("id")):
             lists = {k: [v for v in r[k] if is_text(v)] if isinstance(r.get(k), list) else [] for k in ("aliases", "askers")}
-            texts = {k: r[k] if is_text(r.get(k)) else "" for k in ("from", "status", "at", "answeredAt")}
+            texts = {k: r[k] if is_text(r.get(k)) else "" for k in ("from", "status", "at")}
             out.append(dict(r, answer=r["answer"] if is_text(r.get("answer")) else None, **lists, **texts))
     return out
 
@@ -505,7 +505,7 @@ def about(r, key, row):
     return bool(set(call_ids(r)) & set(row.get("calls") or []))
 
 
-def pending_calls(key, row, rows):
+def pending_calls(key, row, rows, *, include_answers=True):
     """Calls the owner still has to deal with: open ones, and answered ones nobody settled."""
     mine = {row["lane"]} | set(row.get("pastLanes") or {})
     settled, listed = set(row.get("settled") or []), set(row.get("calls") or [])
@@ -517,10 +517,20 @@ def pending_calls(key, row, rows):
             continue
         if not ids & listed:
             askers = {r.get("from")} | {a for a in r.get("askers") or [] if isinstance(a, str)}
-            at = str(r.get("answeredAt") or r.get("at") or "")
+            # Keep answeredAt unchanged on the row for amendment generation checks.
+            at = r["answeredAt"] if is_text(r.get("answeredAt")) else r.get("at") or ""
             if not askers & mine or (r.get("status") != "open" and at < str(row.get("lanesSince") or "")):
                 continue
-        out.append({"id": r.get("id"), "status": r.get("status"), "answer": r.get("answer")})
+        if not include_answers:
+            out.append({"id": r["id"], "status": r.get("status"), "answer": None})
+            continue
+        try:
+            current = _mesh().effective_answer_row(r)
+        except OSError:
+            out.append({"id": r["id"], "status": "answer unavailable", "answer": None})
+            continue
+        status = "amended" if current.get("answerAmendment") else current.get("status")
+        out.append({"id": r["id"], "status": status, "answer": current.get("answer")})
     out += [{"id": c, "status": "not in the decisions store", "answer": None} for c in sorted(listed - seen - settled)]
     return out
 
@@ -874,7 +884,7 @@ def flip(key, hid, launched):
                 return False
             old, to, at = row["lane"], h["to"], now_iso()
             found = L.goal_open_calls(row.get("goal"), calls) if old not in SHARED.values() and row.get("goal") else []
-            found += [c["id"] for c in pending_calls(k, row, calls) if c["id"]]
+            found += [c["id"] for c in pending_calls(k, row, calls, include_answers=False) if c["id"]]
             row["calls"] = list(dict.fromkeys((row.get("calls") or []) + found))
             past = dict(row.get("pastLanes") or {}, **{old: at})
             past.pop(to, None)
@@ -1066,6 +1076,11 @@ def row_wait(k, row, calls, held=()):
     mine = pending_calls(k, row, calls)
     left = [c["id"] for c in mine if c["status"] != "open"]
     if left:
+        unavailable = [c["id"] for c in mine if c["status"] == "answer unavailable"]
+        if unavailable:
+            return None, "%s of %s: answer log unavailable; recheck before settling" % (", ".join(unavailable), k)
+        if any(c["status"] == "amended" for c in mine):
+            return None, "%s of %s is closed: recheck the current answers before settling" % (", ".join(left), k)
         return None, "%s of %s is closed: recheck it, act on an answer, then run fleet pr-lanes settle" % (", ".join(left), k)
     ids = [c["id"] for c in mine]
     covered = any(re.search(r"(?i)(?<![A-Za-z0-9_./-])%s(?![0-9])" % re.escape(k), t) for t in held)
@@ -1116,7 +1131,7 @@ def goal_wait(goal, held):
 
 def idle_calls(entry):
     """For pr-loop's idle check on a sleeping shared lane: this PR's open calls when nothing else is pending, else None."""
-    mine = pending_calls(entry["key"], entry, decision_rows())
+    mine = pending_calls(entry["key"], entry, decision_rows(), include_answers=False)
     return [c["id"] for c in mine] if mine and all(c["status"] == "open" for c in mine) else None
 
 
@@ -1210,8 +1225,10 @@ def lines(f):
                    "in it)" % tuple(json.dumps(c.get(x)) if x in ("branch", "worktree") else c.get(x)
                                     for x in ("branch", "remoteHead", "unpushed", "uncommitted", "worktree")))
     for c in f["calls"]:
-        out.append("  call %s %s%s" % (c["id"], c["status"], ": %s (recheck, act, then settle)" % json.dumps(c["answer"])
-                                     if c["status"] == "answered" else ""))
+        detail = ": %s" % json.dumps(c["answer"]) if c["status"] in ("answered", "amended") else ""
+        if c["status"] == "answered":
+            detail += " (recheck, act, then settle)"
+        out.append("  call %s %s%s" % (c["id"], c["status"], detail))
     out.append("  grant: %s" % f["grant"])
     for u in f["unsettled"]:
         out.append("  unsettled grant write: %s request-id=%s (%s); rerun it with the same id" % (
@@ -1622,9 +1639,14 @@ def cmd_note(a):
 
 def cmd_settle(a):
     calls = decision_rows()
+    current = next((r for r in calls if r["id"] == a.call), None)
+    try:
+        _mesh().effective_answer_row(current)
+    except OSError as exc:
+        raise Refused("%s: answer log unavailable; recheck before settling: %s" % (a.call, exc)) from exc
 
     def f(k, row):
-        hit = next((c for c in pending_calls(k, row, calls) if c["id"] == a.call), None)
+        hit = next((c for c in pending_calls(k, row, calls, include_answers=False) if c["id"] == a.call), None)
         if hit is None and a.call not in (row.get("calls") or []):
             raise Refused("%s has no pending call %s" % (k, a.call))
         if hit and hit["status"] == "open":

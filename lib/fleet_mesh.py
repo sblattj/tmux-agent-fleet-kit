@@ -4559,8 +4559,7 @@ def t_decision_list(args):
             line += " options: " + " | ".join(o if isinstance(o, str) else option_text(o) for o in d["options"])
         if d.get("subject"):
             line += " subject: " + subject_text(d["subject"])
-        amendment = current_answer_amendment(d, amendments)
-        answer = amendment["verbatim"] if amendment else d.get("answer")
+        answer = effective_answer_row(d, amendments).get("answer")
         if answer:
             line += " -> " + answer
         if d.get("status") == "open":
@@ -4826,6 +4825,27 @@ def _save_amendment(row, line):
     row.update(answer=line["verbatim"], answerAmendment=line)
 
 
+def effective_answer_row(row, amendments=None):
+    """Return the current answer snapshot. An unreadable log raises OSError."""
+    if row is None or row.get("status") not in ("answered", "answered-elsewhere"):
+        return row
+    if amendments is None:
+        amendments = _cached_answer_amendments()
+    amendment = current_answer_amendment(row, amendments)
+    if amendment is None or amendment == row.get("answerAmendment"):
+        return row
+    current = dict(row)
+    _save_amendment(current, amendment)
+    return current
+
+
+def _amendment_target(did):
+    try:
+        return decision_write_target(did, require_row=True)
+    except OSError as exc:
+        raise Refused("%s: nothing was saved and the old answer can still go out. Store: %s" % (did, exc)) from exc
+
+
 def _flush_amendment(line):
     append_once(decisions_log_path(), line, "amendmentId")
 
@@ -4838,7 +4858,7 @@ def _flush_amendment(line):
 
 def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=None):
     """Commit the replacement and cancel the old receipt before returning to the desk."""
-    row = decision_write_target(did, require_row=True)
+    row = _amendment_target(did)
     cid = row["id"]
     with ExitStack() as locks:
         lock_error = None
@@ -4846,10 +4866,14 @@ def amend_decision(did, addendum, recipients=None, *, desk_script=None, legacy=N
             locks.enter_context(decision_delivery_lock(cid))
         except OSError as exc:
             lock_error = exc
-        row = decision_write_target(cid, require_row=True)
+        row = _amendment_target(cid)
         if row.get("status") not in ("answered", "answered-elsewhere"):
             raise Refused("%s is %s: amend adds to an answer already given" % (cid, row.get("status")))
-        entries = decision_log_rows()
+        try:
+            entries = decision_log_rows()
+        except OSError as exc:
+            raise Refused("%s: nothing was saved and the old answer can still go out. Amendment log: %s"
+                          % (cid, exc)) from exc
         prior_amendment = current_answer_amendment(row, entries)
         previous = prior_amendment or next(
             (line for line in reversed(entries) if line.get("id") == cid and not line.get("action")
@@ -6009,11 +6033,7 @@ def decision_cli(args):
             if r is None:
                 sys.stderr.write("no such decision: %s\n" % args[1])
                 return 1
-            amendment = current_answer_amendment(r)
-            if amendment and not r.get("answerAmendment"):
-                r = dict(r)
-                _save_amendment(r, amendment)
-            print(json.dumps(r))
+            print(json.dumps(effective_answer_row(r)))
             return 0
         if verb == "same" and len(args) == 3:  # exit 0 when the row's question is this call (normalized match)
             r = get_decision(args[1])

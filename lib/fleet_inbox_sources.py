@@ -418,13 +418,16 @@ def _settle(cfg):
     if not pend:
         return None
     cid = pend.get("callId")
-    row = mesh.get_decision(cid)
+    row = mesh.effective_answer_row(mesh.get_decision(cid))
     if row is not None and row.get("status") == "open":
         return None
     if row is None:
         said = "is gone; will ask again"
     elif row.get("status") == "overtaken":  # issue #384: DECIDE closed it, nobody answered
         said = "closed as overtaken, no answer: nothing written"
+    elif row.get("answerAmendment"):
+        said = "answer amended: nothing written"
+        _mark_settled(ask, [_key(r) for r in pend["rows"]], pend.get("unseen") or {})
     else:
         ok, by = W._authentic(row)
         if not ok:

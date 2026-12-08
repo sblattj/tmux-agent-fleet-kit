@@ -475,11 +475,12 @@ def _ask(row, ask):
 def _read_answer(ask):
     """Move an open ask on once its call is closed. True when something changed."""
     import fleet_watch_repos as W
-    call = mesh.get_decision(ask["call"])
+    call = mesh.effective_answer_row(mesh.get_decision(ask["call"]))
     if call is None or call.get("status") in ("open", "tabled"):
         return False
-    ask["state"] = "closed"  # nobody answered: not asked again, and status keeps showing it
-    if call.get("status") == "answered" and W._authentic(call)[0]:
+    ask["state"] = "closed"  # no actionable answer
+    ask.pop("choice", None)
+    if call.get("status") == "answered" and not call.get("answerAmendment") and W._authentic(call)[0]:
         # _choice names an option by its first word: "leave these ..." is a, "another fleet ..." is b.
         ask.update(state="answered", choice={"leave": "a", "another": "b"}.get(W._choice(call)))
     return True
@@ -518,6 +519,10 @@ def _tick_question(where):
     if ask["state"] == "open" and _read_answer(ask):
         keep()
     if ask.get("choice") == "b" and not ask.get("routeTold"):
+        # A retry can have inherited an answer from before a withdrawal.
+        if not _read_answer(ask) or ask.get("choice") != "b":
+            keep()
+            return
         _tell_route("owner-%s-%d" % (row["ref"], i),
                     "ACCOUNT-ROUTE owner %s: the human says another fleet owns this account. Its items move once that "
                     "fleet adds the account to its own list (`fleet inbox routing status` here shows which account it "
@@ -1200,7 +1205,13 @@ def status():
 
     def see_account(row):
         found = accounts.lookup(row["account"]) if row["account"] else {"status": "unreadable"}
-        ask = row["asks"][-1]
+        ask = dict(row["asks"][-1])
+        if ask.get("choice"):
+            try:
+                if not _read_answer(ask):
+                    ask.pop("choice", None)
+            except OSError:
+                ask.pop("choice", None)
         doc["accounts"].append({
             "ref": row["ref"], "account": row["account"], "source": row["source"], "lookup": found["status"],
             "owner": found.get("owner"), "call": ask.get("call"), "question": ask["state"], "answer": ask.get("choice"),
