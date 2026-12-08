@@ -222,12 +222,13 @@ class CallUpkeep(TtlBase):
         self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=prior["id"], answer="a", rev=1)["isError"])
         self.assertEqual(self.answers_in("lane-b"), [self.pinned_answer(prior["id"], "a: round icon")])
 
-    def test_prior_desk_mark_still_delivers_once_via_mesh(self):
+    def test_prior_desk_mark_recovers_only_its_stored_answer(self):
         old = self.pin_ask("lane-a")
         self.assertEqual(self.pin_ask("lane-b"), old)
         self.run_ok([TD.DESK, "take", old])
         mesh.mark_decision(old, "a", extra={"via": "desk"})
         self.assertNotIn("answerDelivery", self.rows()[old])
+        self.assertTrue(self.rpc("decision_answer", "DECISIONS", id=old, answer="b")["isError"])
         self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=old, answer="a")["isError"])
         self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=old, answer="a")["isError"])
         for lane in ("lane-a", "lane-b"):
@@ -349,10 +350,11 @@ class CallUpkeep(TtlBase):
         cid = self.pin_ask("lane-b")
         self.run_ok([TD.DESK, "take", cid])
         self.desk_answer("check", cid, "a")
-        self.rpc("peer_send", "DECISIONS", to="lane-b", text=f"[answer {cid}] a: round icon")
+        text = self.pinned_answer(cid, "a: round icon").replace("(open)", "(open [provider])")
+        self.rpc("peer_send", "DECISIONS", to="lane-b", text=text)
         self.desk_answer("answer", cid, "a")
         mesh.retry_decision_delivery(cid, retry_wakes=True)
-        self.assertEqual(self.answers_in("lane-b"), [f"[answer {cid}] a: round icon"])
+        self.assertEqual(self.answers_in("lane-b"), [text])
 
     def test_desk_record_survives_facts_moving_after_direct_relay(self):
         cid = self.pin_ask("lane-b", options=["merge the change", "hold"])
@@ -368,6 +370,30 @@ class CallUpkeep(TtlBase):
                           if line.get("deliveryId") == receipt["key"]], [receipt["note"]])
         mesh.retry_decision_delivery(cid, retry_wakes=True)
         self.assertEqual(len(self.answers_in("lane-b")), 1)
+
+    def test_moved_pin_requires_inbox_proof_for_every_joined_asker(self):
+        for case, names, already_sent in (("claimed", ["lane-a"], []),
+                                          ("non-asker", ["ORCHESTRATOR"], []),
+                                          ("partial", [], ["lane-a"]),
+                                          ("complete", [], ["lane-a", "lane-b"])):
+            with self.subTest(case=case):
+                self.pr(HEAD1)
+                q = f"Merge the {case} change?"
+                cid = self.pin_ask("lane-a", q, ["merge it", "hold"])
+                self.assertEqual(self.pin_ask("lane-b", q, ["merge it", "hold"]), cid)
+                self.run_ok([TD.DESK, "take", cid])
+                version = mesh.decision_version(mesh.get_decision(cid))
+                self.desk_answer("check", cid, "a", version=version)
+                text = f"[answer {cid}] a: merge it"
+                for lane in already_sent:
+                    self.rpc("peer_send", "DECISIONS", to=lane, text=text)
+                self.pr(HEAD2)
+                result = self.sh([TD.DESK, "answer", cid, "a", "--version", version, *names])
+                self.assertEqual(result.returncode, 0 if case == "complete" else 4, result.stderr)
+                self.assertEqual(self.rows()[cid]["status"], "answered" if case == "complete" else "open")
+                for lane in ("lane-a", "lane-b", "ORCHESTRATOR"):
+                    self.assertEqual([line for line in self.answers_in(lane) if line.startswith(f"[answer {cid}]")],
+                                     [text] if lane in already_sent else [])
 
     def test_store_obeys_legacy_inode_lock_and_stable_lock(self):
         path = os.path.join(self.state, "decisions.jsonl")
@@ -425,7 +451,7 @@ class CallUpkeep(TtlBase):
         self.desk_answer("check", cid, "a")
         text = "Go with the icon you showed first, please"
         self.rpc("peer_send", "DECISIONS", to="lane-b", text=text)
-        self.desk_answer("answer", cid, "a", "lane-b", "lane-c")
+        self.desk_answer("answer", cid, text, "lane-b", "lane-c")
         for _ in range(3):
             self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"])
         self.assertEqual([m["text"] for m in self.inbox("lane-b")], [text])
@@ -525,13 +551,72 @@ class CallUpkeep(TtlBase):
         self.assertEqual([r["relayedTo"] for r in self.log_lines() if r["id"] == cid], [["lane-b"]])
         self.assertEqual(len(self.answers_in("lane-b")), 1)
 
-    def test_desk_words_then_letter_still_delivers(self):
-        cid = self.pin_ask("lane-b")
+    def test_desk_words_then_a_different_letter_is_refused(self):
+        cid = self.pin_ask("lane-b", options=["merge the change", "hold"])
         self.run_ok([TD.DESK, "take", cid])
-        mesh.mark_decision(cid, "go with the round one", extra={"via": "desk"})
-        self.assertFalse(self.answer(cid, "a")["isError"])
-        self.assertEqual(len(self.answers_in("lane-b")), 1)
-        self.assertTrue(self.answers_in("lane-b")[0].endswith("a: round icon"))
+        mesh.mark_decision(cid, "hold for the reviewer", extra={"via": "desk"})
+        self.pr(HEAD2)
+        result = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")
+        self.assertTrue(result["isError"], result)
+        self.assertIn("already answered", self.text(result))
+        self.assertEqual(self.rows()[cid]["answer"], "hold for the reviewer")
+        self.assertEqual(self.answers_in("lane-b"), [])
+        self.assertEqual(self.log_lines(), [])
+
+    def test_legacy_pinned_answer_with_nested_note_is_not_relayed_again(self):
+        cid = self.pin_ask("lane-a")
+        row = mesh.mark_decision(cid, "a: round icon")
+        self.set_row(cid, laneCall=False)
+        sent = self.pinned_answer(cid, "a: round icon")
+        self.rpc("peer_send", "DECISIONS", to="lane-a", text=sent)
+        mesh._append_line(mesh.decisions_log_path(), json.dumps(
+            dict(id=cid, verbatim=row["answer"], at=row["answeredAt"])))
+        self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")["isError"])
+        self.assertEqual(self.answers_in("lane-a"), [sent])
+        self.assertEqual(len(self.log_lines()), 1)
+
+    def test_no_retry_or_recovery_can_relay_an_answer_after_amendment(self):
+        cid = self.pin_ask("lane-a")
+        self.assertEqual(self.pin_ask("lane-b"), cid)
+        row = mesh.mark_decision(cid, "a: round icon", extra={"via": "desk"},
+                                 answer_delivery=("DECISIONS", ""))
+        self.run_ok([TD.DESK, "take", cid])
+        self.run_ok([TD.DESK, "amend", cid, "hold for the reviewer"])
+        amendment = self.log_lines()[-1]
+        self.assertTrue(amendment["amend"])
+        blocked = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")
+        self.assertTrue(blocked["isError"], blocked)
+        self.configure_watch("acme/widget#12")
+        self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"])
+        self.fleet("retry", cid)
+        self.run_ok([TD.FLEET, "decisions", "queue", "--receipt"])
+        self.assertEqual(self.answers_in("lane-a") + self.answers_in("lane-b"), [])
+        self.assertEqual(self.log_lines(), [amendment])
+        self.assertEqual(self.rows()[cid]["answer"], row["answer"])
+
+    def test_delivery_checks_receipt_key_at_the_actual_inbox_write(self):
+        cid = self.pin_ask("lane-a")
+        first = mesh.mark_decision(cid, "a: round icon", answer_delivery=("DECISIONS", "old note"))
+        replacement = "replacement-receipt"
+        child = self.crash(f"""send = m.deliver
+
+def replace_before_append(frm, lane, text, **kw):
+    def replace(row):
+        row['answerDelivery'].update(key={replacement!r}, text='[answer {cid}] a: round icon')
+    m.update_decision({cid!r}, replace)
+    return send(frm, lane, text, **kw)
+
+m.deliver = replace_before_append
+m.retry_decision_delivery({cid!r})
+""")
+        self.assertEqual(child.returncode, 0, child.stdout + child.stderr)
+        self.assertEqual(self.answers_in("lane-a"), [])
+        saved = self.rows()[cid]["answerDelivery"]
+        self.assertNotEqual(first["answerDelivery"]["key"], saved["key"])
+        self.assertEqual(saved["key"], replacement)
+        self.assertFalse(saved["lanes"]["lane-a"]["inbox"])
+        self.run_ok([TD.FLEET, "decisions", "retry", cid])
+        self.assertEqual(self.answers_in("lane-a"), [f"[answer {cid}] a: round icon"])
 
     def test_recheck_reports_provider_errors_as_unavailable(self):
         cid = self.pin_ask("lane-b")
@@ -742,6 +827,68 @@ class CallUpkeep(TtlBase):
                     self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"], timeout=10)
                     self.assertTrue(self.rows()[cid]["answerDelivery"]["lanes"][bad]["inbox"])
 
+    def test_damaged_asker_row_cannot_hide_the_healthy_calls(self):
+        cid = self.pin_ask("lane-a")
+        for i, bad in enumerate((["lane-a"], {"lane-a": True}), start=90):
+            mesh._append_line(mesh._decisions_path(), json.dumps(
+                {"id": f"Q{i}", "status": "open", "at": mesh.now(), "question": "Damaged", "from": bad}))
+        out = self.run_ok([TD.FLEET, "decisions", "state", "--json"])
+        self.assertIn("skipped malformed line", out.stderr)
+        self.assertEqual({row["id"] for row in json.loads(out.stdout)["open"]}, {"Q1", "Q2", cid})
+
+    def test_nonfinite_revision_cannot_stop_watch_recovering_a_healthy_answer(self):
+        mesh._append_line(mesh._decisions_path(), json.dumps(dict(
+            id="Q90", at=mesh.now(), status="answered", question="Damaged", answer="a", rev=float("inf"))))
+        cid = self.pin_ask("lane-b")
+        mesh.mark_decision(cid, "a: round icon", answer_delivery=("DECISIONS", ""))
+        self.configure_watch("acme/widget#12")
+        self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"])
+        self.assertEqual(self.answers_in("lane-b"), [f"[answer {cid}] a: round icon"])
+
+    def test_torn_parent_does_not_hide_split_or_prevent_its_notice(self):
+        cid = self.pin_ask("lane-a")
+        self.assertEqual(self.pin_ask("lane-b"), cid)
+        self.assert_crashed(self.crash("m.flush_decision_notices = lambda: os._exit(37)\n"
+                                       + "m.t_decision_revise({'id': %r, 'question': 'Which icon fits the release demo?',"
+                                       " 'why': 'release demo'})" % cid, lane="lane-a"))
+        split = next(row["id"] for row in self.rows().values() if row.get("splitFrom") == cid)
+        path = mesh._decisions_path()
+        with open(path) as stream:
+            lines = [line[:40] + "\n" if json.loads(line)["id"] == cid else line for line in stream]
+        with open(path, "w") as stream:
+            stream.writelines(lines)
+        out = self.run_ok([TD.FLEET, "decisions", "state", "--json"])
+        self.assertEqual({row["id"] for row in json.loads(out.stdout)["open"]}, {"Q1", "Q2", split})
+        self.configure_watch("acme/widget#12")
+        self.run_ok([TD.FLEET, "watch", "run", "--once", "--force", "--json"])
+        self.assertTrue(any(f"[decision {split} split from {cid}]" in item["text"] for item in self.inbox("DECISIONS")))
+        self.assertTrue(any(f"[decision {split} split from {cid}]" in item["text"] for item in self.inbox("lane-b")))
+
+    def test_unwritable_first_inbox_does_not_stop_refresh_for_other_askers(self):
+        cid = self.pin_ask("lane-a", options=["merge the change", "hold"])
+        self.assertEqual(self.pin_ask("lane-b", options=["merge the change", "hold"]), cid)
+        self.pr(HEAD2)
+        os.mkdir(mesh._inbox_path("lane-a"))
+        result = self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")
+        self.assertTrue(result["isError"], result)
+        self.assertIn("subject moved", self.text(result))
+        self.assertTrue(any(item["text"].startswith(f"[refresh {cid}]") for item in self.inbox("lane-b")))
+        self.assertEqual(self.answers_in("lane-b"), [])
+
+    def test_checked_refresh_and_revision_clear_a_future_move_marker(self):
+        for route in ("refresh", "revise"):
+            with self.subTest(route=route):
+                cid = self.pin_ask("lane-b", f"Which icon fits the {route} demo?", ["merge the change", "hold"])
+                self.set_row(cid, subjectChangedAt="2099-01-01T00:00:00Z")
+                if route == "refresh":
+                    result = self.rpc("decision_refresh", "lane-b", id=cid)
+                else:
+                    result = self.rpc("decision_revise", "lane-b", id=cid, why="revise the demo",
+                                      question="Which icon fits the final revise demo?")
+                self.assertFalse(result["isError"], result)
+                self.assertNotIn("subjectChangedAt", self.rows()[cid])
+                self.assertFalse(self.rpc("decision_answer", "DECISIONS", id=cid, answer="a")["isError"])
+
     def test_ask_succeeds_if_notice_recovery_throws_after_the_write(self):
         with patch.dict(os.environ, {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"}), \
                 patch.object(mesh, "flush_decision_notices", side_effect=OSError("transport unavailable")):
@@ -834,7 +981,8 @@ class CallUpkeep(TtlBase):
         for i in range(15):
             cid = mesh.append_decision(dict(at=mesh.now(), question=f"Icon {i}?", status="open",
                                             **{"from": "lane-a"}), join=True)["id"]
-            mesh.mark_decision(cid, "round", answer_delivery=("DECISIONS", ""), desk_relay=True, relayed_to=["lane-a"])
+            mesh.deliver("DECISIONS", "lane-a", f"[answer {cid}] round", record_only=True)
+            mesh.mark_decision(cid, "round", answer_delivery=("DECISIONS", ""), desk_relay=True)
         with patch.object(mesh, "_with_decisions", wraps=mesh._with_decisions) as writes, \
                 patch.object(mesh, "_read_decision_rows", wraps=mesh._read_decision_rows) as read_rows:
             def log_scans():

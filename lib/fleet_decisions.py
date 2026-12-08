@@ -787,6 +787,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
         if unread:
             return
         stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in decision_askers(r))
+        r.pop("subjectChangedAt", None)
         r.pop("recheckAfter", None)
         if pin:
             r["subject"] = pin
