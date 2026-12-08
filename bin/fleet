@@ -265,7 +265,7 @@ FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
 # FLEET_RULES_SCOPE wins over the scope saved in rules.env (fleet rules refresh --rules-scope lanes|global).
 rules_scope() {
   local s=${FLEET_RULES_SCOPE:-}
-  if [ -z "$s" ] && [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then s=$(sed -n 's/^FLEET_RULES_SCOPE=//p' "$FLEET_CONFIG_DIR/rules.env" | tail -1); fi
+  if [ -z "$s" ] && [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then s=$(LC_ALL=C sed -n 's/^FLEET_RULES_SCOPE=//p' "$FLEET_CONFIG_DIR/rules.env" | tail -1); fi
   printf '%s' "${s:-global}"
 }
 tm() {

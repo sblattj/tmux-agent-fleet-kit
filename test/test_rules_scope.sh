@@ -204,6 +204,16 @@ promptfile() { printf '%s\n' "$1" | grep -A1 -x -- '--append-system-prompt-file'
 out=$(lrun --dry-run W1 prompt "$tmp/p.txt" 2>&1)
 check "launch dry run (lanes): passes launch/W1.role.md" bash -c 'printf "%s" "$1" | grep -q -- "--append-system-prompt-file [^ ]*/launch/W1.role.md"' _ "$out"
 check "launch dry run (lanes): writes nothing to launch/" test ! -e "$st/launch/W1.role.md"
+# an invalid UTF-8 byte above the scope line: macOS sed stops there in a UTF-8 locale, and the launcher took lanes for
+# global. Other seds (GNU) read past the byte, so there the check passes with and without the fix; the NOTE says so.
+u8=$(locale -a 2>/dev/null | grep -iE '^(en_US|C)\.utf-?8$' | head -1)
+check "launch, invalid byte: this box has a UTF-8 locale" test -n "$u8"
+re=$lh/.config/fleet/rules.env; cp "$re" "$tmp/rules.env.keep"
+{ printf '# caf\351\n'; cat "$tmp/rules.env.keep"; } > "$re"
+[ "$(LC_ALL=$u8 sed -n 's/^FLEET_RULES_SCOPE=//p' "$re" 2>/dev/null)" != lanes ] || echo "NOTE this sed reads past an invalid byte: the next check can't fail here"
+out=$(LC_ALL=$u8 lrun --dry-run W1 prompt "$tmp/p.txt" 2>&1)
+check "launch dry run (lanes, invalid byte above the scope): passes launch/W1.role.md" bash -c 'printf "%s" "$1" | grep -q -- "--append-system-prompt-file [^ ]*/launch/W1.role.md"' _ "$out"
+cp "$tmp/rules.env.keep" "$re"
 rm -f "$st/stub-claude.argv"; lrun --no-proof W1 prompt "$tmp/p.txt" >/dev/null 2>&1
 pf=$(promptfile "$(argvof)")
 eq "worker launch (lanes): exactly one --append-system-prompt-file" "$(argvof | grep -cx -- '--append-system-prompt-file')" 1
