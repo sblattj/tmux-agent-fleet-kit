@@ -76,12 +76,20 @@ def _settings_seen():
     return _claims_root() / "settings-seen"
 
 
+def _state_exists(path):
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def _read_local():
     """None means unconfigured. A present file must be private and entirely valid."""
     try:
         fd = os.open(_settings_path(), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        if _settings_seen().exists():
+        if _state_exists(_settings_seen()):
             raise SettingsError("account settings file is missing")
         return None
     try:
@@ -89,7 +97,7 @@ def _read_local():
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
             raise SettingsError("account settings must be a private 0600 regular file")
         marker = _settings_seen()
-        if not marker.exists():
+        if not _state_exists(marker):
             _private_root()
             os.close(os.open(marker, os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600))
         if stat.S_IMODE(info.st_mode) != 0o600:
@@ -118,11 +126,60 @@ def _read_local():
 
 def _enabled(cfg):
     return (cfg["self"].get("account_claims", False) or os.path.lexists(_settings_path())
-            or _settings_seen().exists())
+            or _state_exists(_settings_seen()))
+
+
+def exclusions(cfg):
+    """Remember excluded names and keys whenever relay policy observes them."""
+    peers = cfg["peers"]
+    explicit = {name for name, peer in peers.items() if peer.get("account_claims") is False}
+    path = _claims_root() / "exclusions.json"
+    if not explicit and not _state_exists(path):
+        return set(), set()
+    with relay._Lock("account-claim-exclusions"):
+        saved = _read(path)
+        if saved is None:
+            saved = {"names": [], "keys": []}
+        names, keys = saved.get("names"), saved.get("keys")
+        if (not isinstance(names, list) or not all(isinstance(name, str) and relay.FLEET_NAME.fullmatch(name)
+                                                   for name in names)
+                or not isinstance(keys, list) or not all(isinstance(key, str) and _DIGEST.fullmatch(key)
+                                                        for key in keys)):
+            raise ValueError("invalid account claim exclusions")
+        known_names, known_keys = set(names), set(keys)
+        candidates = {name: peer["pub"].hex() for name, peer in peers.items()
+                      if peer.get("account_claims") is not True}
+        excluded_names = known_names | explicit
+        all_keys = known_keys | {key for name, key in candidates.items() if name in excluded_names}
+        all_names = excluded_names | {name for name, key in candidates.items() if key in all_keys}
+        if all_names != known_names or all_keys != known_keys:
+            _write(path, {"names": sorted(all_names), "keys": sorted(all_keys)})
+        return all_names, all_keys
 
 
 def _participants(cfg):
-    return [name for name, peer in cfg["peers"].items() if peer.get("account_claims", True)]
+    names, keys = exclusions(cfg)
+    return [name for name, peer in cfg["peers"].items()
+            if peer.get("account_claims") is True or (peer.get("account_claims") is not False
+                and name not in names and peer["pub"].hex() not in keys)]
+
+
+def _eligible_peers(cfg):
+    """Use current account policy without replacing the agent's active relay identity or keys."""
+    name = cfg["self"]["name"]
+    try:
+        current = relay.load_config()
+        same_identity = (current["self"]["name"] == name
+                         and current["self"]["key_file"] == cfg["self"]["key_file"])
+        names = _participants(current) if same_identity else []
+        if names and not _enabled(current):
+            names = []
+    except _STATE_ERRORS:
+        _problem(name, "policy", "cannot read account claim policy; check relay.json and private state permissions")
+        return []
+    _problem(name, "policy")
+    return [fleet for fleet in names if fleet in cfg["peers"]
+            and current["peers"][fleet]["pub"] == cfg["peers"][fleet]["pub"]]
 
 
 def _pair_key(cfg, fleet, key):
@@ -307,7 +364,7 @@ def _store_snapshot(root, fleet, snapshot):
 
 def accept(cfg, fleet, inner, key, wid=None):
     """Persist authenticated claims and keep just the latest receipt per peer."""
-    if fleet not in _participants(cfg) or not _enabled(cfg):
+    if fleet not in _eligible_peers(cfg):
         return "dropped", "account claim exchange is disabled"
     try:
         pair_key = _pair_key(cfg, fleet, key)
@@ -333,11 +390,11 @@ def accept(cfg, fleet, inner, key, wid=None):
 
 def acknowledge(cfg, fleet, inner, key):
     """Consume receipts only for this authenticated peer's outstanding claim."""
-    if fleet not in _participants(cfg) or inner.get("status") not in ("delivered", "refused"):
-        return False
-    if not _claims_root().is_dir():
+    if inner.get("status") not in ("delivered", "refused"):
         return False
     try:
+        if not _claims_root().is_dir() or fleet not in _eligible_peers(cfg):
+            return False
         root = _peer_path(fleet, _pair_key(cfg, fleet, key))
         path = root / "outgoing.json"
         if not path.exists():
@@ -378,8 +435,8 @@ class Publisher:
         self.settings_problem = None
 
     def publish(self, cfg, client):
-        peers = _participants(cfg)
-        if not _enabled(cfg) or not peers:
+        peers = _eligible_peers(cfg)
+        if not peers:
             return
         key = relay.relay_key(cfg)
         for fleet in peers:
@@ -417,7 +474,7 @@ class Publisher:
             receipt = _read(path)
             if receipt is None:
                 return
-            if self._send(client, fleet, relay.seal(cfg, receipt, key), "receipt"):
+            if self._send(cfg, client, fleet, relay.seal(cfg, receipt, key), "receipt"):
                 path.unlink(missing_ok=True)
 
     def _publish_peer(self, cfg, client, fleet, key, accounts):
@@ -430,9 +487,14 @@ class Publisher:
                 return
             wire = state.get("wire")
             next_try = state.get("retry_at", 0)
-            if (wire is not None or state.get("refused")) and now < next_try:
+            if next_try > now + _MAX_RETRY_SECONDS:
+                next_try = now
+            replace_at = state.get("replace_at", wire["ts"] + _LEASE_SECONDS) if wire is not None else 0
+            clock_changed = wire is not None and (
+                replace_at > now + _QUIET_PROBE_SECONDS or wire["ts"] > now + _CLOCK_SKEW_NS / _NS)
+            if not clock_changed and (wire is not None or state.get("refused")) and now < next_try:
                 return
-            rotating = wire is not None and now >= state.get("replace_at", wire["ts"] + _LEASE_SECONDS)
+            rotating = wire is not None and (now >= replace_at or clock_changed)
             if wire is None or rotating:
                 claims = sorted(_fingerprint(pair_key, account) for account in accounts)
                 batch = _digest(claims)
@@ -449,9 +511,11 @@ class Publisher:
             # The relay remembers IDs through retention, even after delivery. Reuse this ID
             # between probes; after the first lease, rotate at most once a day without a receipt.
             _write(path, state)
-        self._send(client, fleet, wire, "snapshot")
+        self._send(cfg, client, fleet, wire, "snapshot")
 
-    def _send(self, client, fleet, wire, kind):
+    def _send(self, cfg, client, fleet, wire, kind):
+        if fleet not in _eligible_peers(cfg):
+            return False
         try:
             client.send(wire)
         except relay.RelayHTTPError as error:

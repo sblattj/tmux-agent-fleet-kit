@@ -52,13 +52,15 @@ class AccountClaims(BoundedCase):
             self.relay.admit(fleet)
             self.addCleanup(fleet.stop)
 
-    def configure(self, fleet, *peers, excluded=()):
+    def configure(self, fleet, *peers, excluded=(), included=()):
         fleet.configure([(peer, []) for peer in peers])
         path = Path(fleet.state, "relay.json")
         cfg = json.loads(path.read_text())
         cfg["self"]["account_claims"] = True
         for peer in excluded:
             cfg["peers"][peer.name]["account_claims"] = False
+        for peer in included:
+            cfg["peers"][peer.name]["account_claims"] = True
         path.write_text(json.dumps(cfg))
 
     def cache(self, fleet, peer, filename):
@@ -116,7 +118,7 @@ class AccountClaims(BoundedCase):
         for account in (" " + LOCAL.upper() + "\n", OTHER, phone, teams.upper()):
             self.expect(self.a, account, "local", "a")
         self.expect(self.a, SHARED, "unknown")
-        self.configure(self.a, self.b, self.c)
+        self.configure(self.a, self.b, self.c, included=(self.b, self.c))
         self.expect(self.a, SHARED, "incomplete", missing=["b", "c"])
         self.expect(self.a, LOCAL, "local", "a")
         for invalid in ("sample-locаl@example.invalid", LOCAL + "\u200b", teams.split("/", 1)[1]):
@@ -277,7 +279,7 @@ class AccountClaims(BoundedCase):
         with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
             cfg = fleet_relay.load_config()
             client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
-            now = time.time()
+            now = time.time() - 8 * 3600
             fleet_accounts.Publisher().publish(cfg, client)
             original = self.queued_wire(self.b)
             self.settings(self.a, LOCAL)
@@ -367,6 +369,106 @@ class AccountClaims(BoundedCase):
         self.assertTrue(cache.is_file())
         now = json.loads(outgoing.read_text())
         self.assertNotEqual((now.get("wire") or {}).get("id"), dropped)
+
+    def test_join_exclusion_survives_rename_and_removal(self):
+        self.configure(self.a, self.b, excluded=(self.b,))
+        self.settings(self.a, LOCAL)
+        path = Path(self.a.state, "relay.json")
+        join = ("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools")
+        renamed = self.a.fleet(*join, "--peer", "c=" + self.b.pub)
+        self.assertIn("kept peer c excluded from account claims", renamed.stdout)
+        doc = json.loads(path.read_text())
+        self.assertIs(doc["peers"]["c"]["account_claims"], False)
+        rotated = self.a.fleet(*join, "--peer", "b=" + self.c.pub, "--peer", "d=" + self.c.pub)
+        self.assertIn("kept peer d excluded from account claims", rotated.stdout)
+        doc["peers"] = {}
+        path.write_text(json.dumps(doc))
+        self.a.fleet(*join, "--peer", "b=" + self.b.pub, "--peer", "c=" + self.b.pub, "--peer", "e=" + self.c.pub)
+        doc = json.loads(path.read_text())
+        for peer in doc["peers"].values():
+            self.assertIs(peer["account_claims"], False)
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            fleet_accounts.Publisher().publish(fleet_relay.load_config(), client)
+            self.assertEqual([self.relay.held_for("b"), self.relay.held_for("c")], [0, 0])
+            doc["peers"]["b"]["account_claims"] = True
+            path.write_text(json.dumps(doc))
+            fleet_accounts.Publisher().publish(fleet_relay.load_config(), client)
+        self.assertEqual([self.relay.held_for("b"), self.relay.held_for("c")], [1, 0])
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read the intentionally inaccessible directory")
+    def test_unreadable_policy_leaves_ordinary_relay_running(self):
+        self.a.configure([(self.b, ["ROUTE"])])
+        root = Path(self.a.state, "relay", "account-claims")
+        root.mkdir(parents=True)
+        root.chmod(0)
+        self.addCleanup(root.chmod, 0o700)
+        self.send_wire(self.b, self.a, self.claim(self.b, self.a, OTHER))
+        for seq in (1, 2):
+            self.send_wire(self.b, self.a, {"kind": "msg", "seq": seq, "from_lane": "ROUTE",
+                                           "to_lane": "ROUTE", "text": "policy test %d" % seq})
+        self.start(self.a)
+        self.assertTrue(wait_for(lambda: any(row.get("text") == "policy test 2"
+                                            for row in self.a.inbox("ROUTE")), 8))
+        self.assertTrue(wait_for(lambda: self.a.status() == "ok", 8))
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 2, 8))
+        log = Path(self.a.state, "log", "fleet.log").read_text()
+        self.assertEqual(log.count("cannot read account claim policy"), 1)
+
+    def test_clock_correction_unblocks_retry_and_replacement(self):
+        self.configure(self.a, self.b)
+        self.settings(self.a, LOCAL)
+        with patch.dict(os.environ, {"FLEET_STATE": self.a.state}):
+            cfg = fleet_relay.load_config()
+            client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.a.token)
+            sender = fleet_accounts.Publisher()
+            now = time.time()
+            with patch("fleet_accounts.time.time", return_value=now + 2 * 3600):
+                sender.publish(cfg, client)
+            outgoing = self.cache(self.a, self.b, "outgoing.json")
+            skewed = json.loads(outgoing.read_text())
+            with patch("fleet_accounts.time.time", return_value=now):
+                sender.publish(cfg, client)
+            corrected = json.loads(outgoing.read_text())
+            self.assertNotEqual(corrected["wire"]["id"], skewed["wire"]["id"])
+            self.assertLessEqual(corrected["retry_at"], now + 3600)
+            corrected.update(retry_at=now, replace_at=now + 2 * 86400)
+            outgoing.write_text(json.dumps(corrected))
+            with patch("fleet_accounts.time.time", return_value=now):
+                sender.publish(cfg, client)
+            self.assertNotEqual(json.loads(outgoing.read_text())["wire"]["id"], corrected["wire"]["id"])
+
+    def test_agent_reads_opt_out_before_next_send(self):
+        self.a.configure([(self.b, ["ROUTE"])])
+        self.settings(self.a, LOCAL)
+        self.start(self.a)
+        self.assertTrue(wait_for(lambda: self.relay.held_for("b") == 1, 8))
+        client = fleet_relay_agent.HttpRelayClient(self.relay.url, self.b.token)
+        client.ack(client.recv("", 0)["cursor"])
+        path = Path(self.a.state, "relay.json")
+        doc = json.loads(path.read_text())
+        doc["peers"]["b"]["account_claims"] = False
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(doc))
+        tmp.replace(path)
+        self.send_wire(self.b, self.a, self.claim(self.b, self.a, OTHER))
+        self.send_wire(self.b, self.a, {"kind": "msg", "seq": 1, "from_lane": "ROUTE",
+                                       "to_lane": "ROUTE", "text": "ordinary opt-out control"})
+        self.assertTrue(wait_for(lambda: self.relay.held_for("a") == 0, 8))
+        self.assertTrue(wait_for(lambda: client.recv("", 0)["messages"], 8))
+        messages = client.recv("", 0)["messages"]
+        self.assertEqual(len(messages), 1, "only the ordinary message receipt should be sent")
+        wire = messages[0]
+        with patch.dict(os.environ, {"FLEET_STATE": self.b.state}):
+            cfg = fleet_relay.load_config()
+            key = fleet_relay.relay_key(cfg)
+            inner = fleet_seal.open_item(key, "b", fleet_relay._roster(cfg),
+                                         {k: v for k, v in wire.items() if k != "cursor"})
+        self.assertEqual((inner["kind"], inner["status"]), ("ack", "delivered"))
+        control = self.a.inbox("ROUTE")
+        self.assertTrue(any(row.get("text") == "ordinary opt-out control" for row in control))
+        peer_state = Path(self.a.state, "relay", "account-claims", "b")
+        self.assertFalse(list(peer_state.glob("*/snapshot.json")))
 
     def test_receipt_reschedules_renewal_and_stale_retry(self):
         self.configure(self.a, self.b)

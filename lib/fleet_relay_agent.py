@@ -972,16 +972,38 @@ def cmd_join(argv):
             _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
             _step(results, "trust", "done", "relay.trust_ca_file set (strict X.509 relaxed for that one CA only)")
     if peers:
+        import fleet_accounts
+        try:
+            fleet_accounts.exclusions(core.load_config())
+        except (OSError, ValueError, RecursionError) as error:
+            raise AgentError("cannot read or save account claim exclusions; check private state") from error
         with open(cfg_path) as f:
             doc = json.load(f)
         if not isinstance(doc.get("peers"), dict):
             doc["peers"] = {}  # a list, null or other non-object counts as empty, as load_config reads it (#336)
+        joined = {}
         for fleet, peer in peers.items():
-            prev = doc["peers"].get(fleet)
-            if isinstance(prev, dict):
-                for setting in ("files", "account_claims"):
-                    if setting in prev:
-                        peer[setting] = prev[setting]
+            prev = doc["peers"].get(fleet, {})
+            if not isinstance(prev, dict):
+                prev = {}
+            if "files" in prev:
+                peer["files"] = prev["files"]
+            key = base64.b64decode(peer["pub"], validate=True)
+            policy = prev.get("account_claims")
+            if policy is True and base64.b64decode(prev["pub"], validate=True) != key:
+                policy = None
+            joined[fleet] = {"account_claims": policy, "pub": key}
+        try:
+            excluded_names, excluded_keys = fleet_accounts.exclusions({"peers": joined})
+        except (OSError, ValueError, RecursionError) as error:
+            raise AgentError("cannot save account claim exclusions; check private state") from error
+        for fleet, peer in peers.items():
+            record = joined[fleet]
+            if record["account_claims"] is True:
+                peer["account_claims"] = True
+            elif fleet in excluded_names or record["pub"].hex() in excluded_keys:
+                peer["account_claims"] = False
+                _step(results, "account-claims", "ok", "kept peer %s excluded from account claims" % fleet)
             doc["peers"][fleet] = peer
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
         _step(results, "peers", "done", "set %s" % ", ".join(sorted(peers)))

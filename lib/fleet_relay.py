@@ -218,8 +218,8 @@ def load_config(path=None):
         files = p.get("files", True)
         if not isinstance(files, bool):
             raise RelayError("relay.json peers.%s.files must be true or false" % fleet)
-        account_claims = p.get("account_claims", True)
-        if not isinstance(account_claims, bool):
+        account_claims = p.get("account_claims")
+        if "account_claims" in p and not isinstance(account_claims, bool):
             raise RelayError("relay.json peers.%s.account_claims must be true or false" % fleet)
         peers[fleet] = {"account_claims": account_claims, "pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
                         "files": files}
