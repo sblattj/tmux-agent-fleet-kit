@@ -87,6 +87,18 @@ case $cmd in
   path) printf '%s\n' "$FC_FLEET_MD" ;;
   scope) printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
+    # Updaters released before the migration handoff still call this after moving
+    # the install. Match that parent, so a manual rules refresh never migrates.
+    migration=$FC_REPO/lib/fleet_update_migration.py
+    if [ -f "$migration" ] && [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" != 1 ]; then
+      parent_command=$(ps -ww -p "$PPID" -o args= 2>/dev/null || true)
+      case $parent_command in
+        "bash $FC_REPO/bin/fleet-update"|*/"bash $FC_REPO/bin/fleet-update")
+          if ! python3 -B "$migration" --from legacy --to "v$(tr -d ' \n' < "$FC_REPO/VERSION")" --install-root "$FC_REPO"; then
+            fc_die "migration failed; fix the error and rerun fleet update from the installed release"
+          fi ;;
+      esac
+    fi
     if [ -z "$NEW_SCOPE" ] && [ ! -f "$FC_FLEET_MD" ] && ! has_block "$CODEX_MD" && [ ! -f "$KIRO_STEER" ] && [ ! -f "$AGY_RULE" ]; then
       fc_say "no fleet rules layer installed; nothing to refresh (run an installer, or: fleet rules refresh --rules-scope lanes)"; exit 0
     fi
