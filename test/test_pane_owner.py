@@ -92,6 +92,20 @@ class TestSnapshot(Base):
         self.assertEqual(po.snapshot(), {"%1": po.Pane(False, 42, 99, '"bash /s/launch/a.sh"'),
                                          "%2": po.Pane(True, 0, 5, ""), "%3": po.Pane(False, 0, 0, None)})
 
+    def test_tabs_do_not_depend_on_a_locale(self):
+        # like tmux outside tmux on a system without the locale that LC_ALL names: only -u keeps the tabs
+        self.fake("case \"$1\" in -u*) t='\\t' ;; *) t=_ ;; esac\nprintf \"%%1${t}0${t}42${t}99${t}sh\\n\"\n"
+                  "printf '%s' \"$*\" > \"$0.argv\"; printf '%s' \"$LC_ALL\" > \"$0.lc\"\n")
+        os.environ["LC_ALL"] = "C"
+        for sock, want in ((None, "-u list-panes "), ("s1", "-uL s1 list-panes ")):
+            if sock:
+                os.environ["FLEET_TMUX_SOCKET"] = sock
+            self.assertEqual(po.snapshot(), {"%1": po.Pane(False, 42, 99, "sh")})
+            with open(os.path.join(self.tmp, "bin", "tmux.argv")) as f:
+                self.assertTrue(f.read().startswith(want))
+            with open(os.path.join(self.tmp, "bin", "tmux.lc")) as f:
+                self.assertEqual(f.read(), "C")
+
     def test_no_server_is_empty(self):
         for msg in ("no server running on /tmp/x", "error connecting to /tmp/x (No such file or directory)"):
             self.fake("echo '%s' >&2; exit 1\n" % msg)

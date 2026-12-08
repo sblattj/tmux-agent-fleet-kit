@@ -71,8 +71,10 @@ def fmt(f, pid, p):
 
 
 def main(argv):
-    if argv[:1] == ["-L"]:
+    if argv[:1] in (["-L"], ["-uL"]):
         argv = argv[2:]
+    elif argv[:1] == ["-u"]:
+        argv = argv[1:]
     log = os.environ.get("FLEET_UI_TMUX_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as f:

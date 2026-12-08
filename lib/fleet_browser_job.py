@@ -157,7 +157,8 @@ def job_ok(j):
 
 
 def tell_ok(t):
-    return isinstance(t, dict) and all(_str(t.get(k)) and t[k] for k in ("id", "to", "text")) and _num(t.get("sends"))
+    return isinstance(t, dict) and all(_str(t.get(k)) and t[k] for k in ("id", "to", "text")) and _num(t.get("sends")) \
+        and _num(t.get("tried", 0))
 
 
 def tell(doc, to, text, **more):
@@ -205,7 +206,8 @@ def _parse(raw):
         tells = [t for t in tells if tell_ok(t)] if isinstance(tells, list) else []
     d["tells"] = tells
     old = d.get("damaged", [])
-    d["damaged"] = (old if isinstance(old, list) else [old]) + bad
+    # a part that its new place would make too deep is kept as JSON text: the next read must not reject the whole store
+    d["damaged"] = [json.dumps(x) if _deep([[x]]) else x for x in (old if isinstance(old, list) else [old]) + bad]
     return d, bad
 
 
@@ -230,12 +232,13 @@ def _read():
 
 def _lost(rows):
     """{(lane, job id)} of the damaged rows that still say both, without the jobs whose lane already has the end result."""
-    out = set()
+    out, lanes = set(), fleet_mesh.load_roster()
     for j in rows:
         if not isinstance(j, dict) or not all(_str(j.get(k)) and j[k] for k in ("id", "from")):
             continue
-        if not re.match(r"^bj-[A-Za-z0-9-]{1,40}$", j["id"]) or "@" in j["from"]:
-            continue  # never to another fleet
+        if not re.fullmatch(r"bj-[A-Za-z0-9-]{1,40}", j["id"]) or "@" in j["from"] or j["from"] == SESSION \
+                or j["from"] not in lanes:
+            continue  # who could not have asked: another fleet, the session itself, a name that is no lane
         if not j.get("notice") and j.get("state") in ("done", "failed", "cancelled", "unclear"):
             continue
         with contextlib.suppress(ValueError):
@@ -445,8 +448,18 @@ def unsent(doc):
     return [j for j in doc["jobs"] if j.get("notice")] + doc["tells"]
 
 
+def too_soon(t):
+    """A line that is tried until it arrives: after MAX_SENDS tries the pause doubles, up to 5 minutes."""
+    more = t.get("sends", 0) - MAX_SENDS
+    return t.get("keep") is True and more > 0 and \
+        0 <= time.time() - t.get("tried", 0) < min(300, _secs("POLL", 3) * 2 ** min(more, 10))
+
+
 def send_notices():
     for was in unsent(_load()):
+        if too_soon(was):
+            continue
+
         def same(doc):
             """The same report or line in the store now; None when it moved on (a newer notice goes next round)."""
             return next((x for x in unsent(doc) if all(x.get(k) == was.get(k) for k in ("id", "state", "notice", "text"))), None)
@@ -462,6 +475,8 @@ def send_notices():
             go = bool(cur) and (cur.get("sends", 0) < MAX_SENDS or cur.get("keep") is True)
             if go:
                 cur["sends"] = cur.get("sends", 0) + 1
+                if cur.get("keep") is True:
+                    cur["tried"] = time.time()
             elif cur:
                 settle(doc, cur, "reportFailedAt")
         if go and send(was["to"] if "to" in was else was["from"],

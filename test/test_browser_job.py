@@ -623,7 +623,8 @@ class BrowserJobTests(unittest.TestCase):
         self.end_supervisors()
         row = {"id": "bj-lost", "from": "asker", "text": 5, "state": "queued", "at": "x", "t": 1.0}
         rows = [row, dict(row, text="x"), dict(row, id="bj-reported", state="done", notice=None),
-                dict(row, id="bj-far", **{"from": "asker@elsewhere"}), dict(row, id=None), dict(row, id="bj-x", **{"from": "../x"})]
+                dict(row, id="bj-far", **{"from": "asker@elsewhere"}), dict(row, id=None), dict(row, id="bj-x", **{"from": "../x"}),
+                dict(row, id="bj-line\n"), dict(row, id="bj-nolane", **{"from": "nolane"}), dict(row, id="bj-self", **{"from": NAME})]
         self.put_doc(lambda doc: doc["jobs"].__setitem__(slice(0, 0), rows))
         self.ok(self.fleet("tick", lane="ROUTE", role="route"))
         self.until("line to ROUTE", lambda: self.inbox("ROUTE"))
@@ -636,6 +637,8 @@ class BrowserJobTests(unittest.TestCase):
         self.assertIn("hand the job over again", self.inbox("asker")[0])
         self.assertIn("asker about bj-lost. ", self.inbox("ROUTE")[0])
         self.assertEqual((len(self.inbox("ROUTE")), len(self.inbox("other"))), (1, 1))
+        self.assertFalse((self.state / "inbox/nolane.jsonl").exists())
+        self.assertEqual([t for t in self.inbox(NAME) if "lost" in t], [])
 
     def test_the_line_about_damage_is_tried_until_it_arrives(self):
         self.hurt = True
@@ -658,6 +661,51 @@ class BrowserJobTests(unittest.TestCase):
         self.until("line", lambda: box.is_file() and self.inbox("ROUTE"))
         self.until("supervisor exit", lambda: not self.supervisors())
         self.assertEqual((len(self.inbox("ROUTE")), self.saved()["tells"]), (1, []))
+
+    def test_the_pause_between_tries_grows(self):
+        self.in_process()
+        with bj.store() as doc:
+            bj.tell(doc, "ROUTE", "about damage", keep=True)
+        tries, now = [], 1e6
+
+        def rounds(secs):
+            nonlocal now
+            n = len(tries)
+            for _ in range(secs // 3):
+                now += 3
+                bj.send_notices()
+            return len(tries) - n
+        with mock.patch.object(bj, "send", lambda to, text: tries.append(now)), \
+                mock.patch.object(bj.time, "time", lambda: now), mock.patch.dict(os.environ, FLEET_BROWSER_JOBS_POLL="3"):
+            self.assertEqual(rounds(60), bj.MAX_SENDS)  # the first ones come every round
+            rounds(3600)
+            gaps = [b - a for a, b in zip(tries, tries[1:])]
+            self.assertEqual(gaps, sorted(gaps))
+            self.assertEqual((gaps[-1], rounds(3000)), (300, 10))  # and it never stops
+            now -= 1e5  # a clock that was set back must not hold it for a day
+            self.assertEqual(rounds(3), 1)
+            with mock.patch.object(bj, "send", return_value=True):
+                rounds(300)
+        self.assertEqual(self.saved()["tells"], [])
+
+    def test_damage_just_under_the_depth_limit_stays_readable(self):
+        self.hurt = True
+        self.in_process()
+        for depth in range(90, 101):
+            for where in ("session", "tells", "damaged", "jobs"):
+                with self.subTest(depth=depth, where=where):
+                    odd = json.loads("[" * depth + "]" * depth)
+                    good = {"id": "bj-1", "from": "asker", "text": "x", "state": "queued", "at": "x", "t": 1.0}
+                    doc = dict(bj._new(), jobs=[good])
+                    doc[where] = {"session": {"error": odd}, "jobs": [good, odd]}.get(where, {"x": odd})
+                    one, _ = bj._parse(json.dumps(doc).encode())
+                    if one is None:  # too deep as it was: the whole file is kept instead
+                        self.assertTrue(bj._deep(doc))
+                        continue
+                    two, bad = bj._parse(json.dumps(one).encode())
+                    self.assertEqual((two, bad), (one, []))
+                    self.assertEqual(two["jobs"], [good])
+                    self.assertIn("[" * depth, json.dumps(two["damaged"]))
 
     def test_a_value_nested_too_deeply_is_damage_of_the_whole_file(self):
         self.hurt = True
@@ -828,6 +876,46 @@ class BrowserJobTests(unittest.TestCase):
         doc["session"].update(shown="yes", paneVerb="show", paneAt=1000)
         self.assertIsNone(bj.plan(doc, r, "own", 1001))  # control: the same pane
         self.assertEqual(bj.plan(doc, dict(r, pane="%2", resumedAt="y"), "own", 1002), "show")
+
+    def test_a_pane_that_changed_before_the_lock_gets_no_work(self):
+        self.in_process()
+        with bj.store() as doc:
+            doc["jobs"].append({"id": "bj-1", "from": "asker", "text": "x", "state": "queued", "at": "x", "t": 1.0})
+        self.roster({NAME: {"name": NAME, "status": "live", "pane": "%2"}})
+        with mock.patch.dict(os.environ, FLEET_NAME=NAME), mock.patch.object(bj, "spawn_supervisor"):
+            os.environ.pop("TMUX_PANE", None)
+            with mock.patch.object(bj, "look", return_value=({"pane": "%1"}, "own")):
+                self.assertRaises(bj.Refused, bj.cmd_next, None)
+            self.assertEqual(self.saved()["jobs"][0]["state"], "queued")
+            with mock.patch.object(bj, "look", return_value=({"pane": "%2"}, "own")):  # control
+                bj.cmd_next(None)
+        self.assertEqual(self.saved()["jobs"][0]["state"], "running")
+
+    def test_a_second_hold_of_one_job_asks_for_the_pane_again(self):
+        self.in_process()
+        r = {"name": NAME, "status": "live", "pane": "%1", "session_id": "s"}
+        self.roster({NAME: r})
+        j = {"id": "bj-1", "from": "asker", "text": "x", "state": "waiting", "at": "x", "t": 1.0, "waitOn": "human", "why": "x",
+             "run": bj.token(r), "session": "s", "paned": True}
+        with bj.store() as doc:  # another job keeps the pane up, so only this job's own mark can ask
+            doc["jobs"] += [dict(j, id="bj-2"), dict(j, state="running", runAt=1.0)]
+            doc["session"].update(shown="yes", paneVerb="show", paneAt=1000, run=bj.token(r))
+        self.assertNotEqual(bj.plan(bj._load(), r, "own", 1001), "show")  # control
+        with mock.patch.dict(os.environ, FLEET_NAME=NAME), mock.patch.object(bj, "spawn_supervisor"):
+            os.environ.pop("TMUX_PANE", None)
+            bj.cmd_wait(mock.Mock(id="bj-1", on="human", why="again"))
+        self.assertEqual(bj.plan(bj._load(), r, "own", 1001), "show")
+
+    def test_the_tick_starts_a_supervisor_for_damage_alone(self):
+        self.hurt = True
+        self.in_process()
+        bj.os.makedirs(bj.base())
+        self.roster({})
+        for text, want in ((json.dumps(bj._new()), 0), ("{half", 1), (json.dumps(dict(bj._new(), jobs=[5])), 1)):
+            (self.state / "browser-jobs/jobs.json").write_text(text)
+            with mock.patch.object(bj, "spawn_supervisor") as up:
+                bj.recover()
+            self.assertEqual(up.call_count, want, text)
 
     def test_the_tick_does_not_wait_for_tmux(self):
         self.in_process()

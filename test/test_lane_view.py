@@ -236,6 +236,13 @@ class LaneViewTest(unittest.TestCase):
         os.utime(goal, (marker["goalMtime"] + 3,) * 2)
         self.assertNotEqual(json.loads(self.view("--json").stdout)[0]["state"], "waiting")
 
+    def test_a_live_pane_is_live_without_a_utf8_locale(self):
+        self.write("roster.json", {"ROUTE": {"status": "live", "pane": self.pane("ROUTE")}})
+        for key in ("LANG", "LC_CTYPE"):
+            self.env.pop(key, None)
+        for self.env["LC_ALL"] in ("C", "xx_XX.missing"):
+            self.assertIs(json.loads(self.view("--json").stdout)[0]["live"], True, self.env["LC_ALL"])
+
     def test_unreadable_records_and_tmux_failure_keep_other_lanes(self):
         fake = self.root / "tmux"
         fake.write_text('#!/bin/sh\necho "Operation not permitted" >&2\nexit 1\n')

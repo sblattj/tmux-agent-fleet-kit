@@ -455,8 +455,7 @@ def lane_record(name, row, snapshot, root):
 def pane_snapshot():
     try:
         result = subprocess.run(
-            mesh._tmux_argv("list-panes", "-a", "-F", panes.FORMAT),
-            capture_output=True, text=True, errors="replace", timeout=3,
+            panes.list_argv(), capture_output=True, encoding="utf-8", errors="replace", timeout=3,
         )
         if result.returncode:
             return {} if any(message in result.stderr for message in panes.NO_SERVER) else None
