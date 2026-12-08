@@ -3,6 +3,7 @@
 from contextlib import closing, contextmanager
 from pathlib import Path
 import sqlite3
+import subprocess
 import sys
 import unittest
 
@@ -188,6 +189,30 @@ class GrantAcrossLanes(Box, unittest.TestCase):
         self.env["PATH"] = "%s:%s" % (ROOT / "lib" / "pr-shim", self.env["PATH"])
         self.post(AUTHORED)
         self.assertEqual(len(self.mutations()), 1)
+
+    def test_a_lane_that_lost_another_pr_in_the_repo_can_still_use_its_grant(self):
+        self.grant()
+        other = PR.replace("#12", "#13")
+        self.start(other)
+        self.failing(other)
+        self.dedicate(other)
+        self.assertEqual((self.owner(PR), self.owner(other) != AUTHORED), (AUTHORED, True))
+        self.env["PATH"] = "%s:%s" % (ROOT / "lib" / "pr-shim", self.env["PATH"])
+        ref, merge = "%s/git/refs/heads/%s" % (grants.REPO, grants.BASE), self.pr_path + "/merge"
+        self.responses["GET " + self.rules_path] = [[]]
+        self.responses["GET " + grants.REPO] = {"fork": False}
+        self.responses["GET " + self.branch_path]["protected"] = False
+        self.responses["PATCH " + ref] = {"ref": "refs/heads/" + grants.BASE, "object": {"sha": HEAD}}
+        self.responses["PUT " + merge] = {"merged": True, "sha": grants.NEXT}
+        lane = dict(FLEET_NAME=AUTHORED, FLEET_ROLE="worker")
+        self.configure()
+        p = subprocess.run(["gh", "api", "-X", "PATCH", ref, "-f", "sha=" + HEAD], env=self.as_lane(AUTHORED),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((p.returncode, self.mutations()), (3, []), "control: the same write without the grant")
+        self.post(AUTHORED)
+        self.cli("run", PR, "push-base", env=lane)
+        self.cli("run", PR, "merge", "--method", "squash", env=lane)
+        self.assertEqual([m[:2] for m in self.mutations()], [["POST", COMMENTS], ["PATCH", ref], ["PUT", merge]])
 
 
 if __name__ == "__main__":

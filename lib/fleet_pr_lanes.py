@@ -1170,82 +1170,77 @@ def idle_lanes(rows):
 
 # ---------------------------------------------------------------- the gh shim
 
-PR_WRITES = ("close", "comment", "edit", "lock", "merge", "ready", "reopen", "review", "unlock", "update-branch")
+def lost_prs(rows, name):
+    """Open PRs the lane had and has no more, a set-aside row that still says so included."""
+    def had(r):
+        return isinstance(r, dict) and isinstance(r.get("pastLanes"), dict) and name in r["pastLanes"]
+    out = {k: r for k, r in rows.items() if had(r) and r.get("state") != "done" and r["lane"] != name}
+    out.update((k, r) for k, r in rows.kept.items() if is_key(k) and had(r))
+    return out
 
 
-def gh_target(args):
-    """(repo, number or None, branch or None) of the PR a gh command writes to, or None. A GraphQL call names no PR."""
-    words, flags, i = [], collections.defaultdict(list), 0
-    takes = {"-R": "repo", "--repo": "repo", "-X": "method", "--method": "method", "-f": "field", "-F": "field",
-             "--field": "field", "--raw-field": "field", "--input": "field", "-b": "", "--body": "", "--body-file": "",
-             "-H": "", "--header": "", "-q": "", "--jq": "", "-t": "", "--template": "", "--hostname": "", "--cache": "",
-             "--subject": "", "--author-email": "", "--match-head-commit": "", "--title": "", "--base": "", "-B": "",
-             "--add-label": "", "--remove-label": "", "--add-assignee": "", "--remove-assignee": "", "--add-reviewer": "",
-             "--remove-reviewer": "", "--milestone": "", "-m": "", "--add-project": "", "--remove-project": "",
-             "--comment": "", "-c": "", "--reason": "", "-r": "", "-p": "", "--preview": "", "-A": ""}
-    api = next((a for a in args if not a.startswith("-")), "") == "api"
-    if not api:
-        for bare in ("-c", "-r", "-m"):  # `gh pr review -c/-r` and `gh pr merge -m/-r` take no value
-            if any(a in ("review", "merge") for a in args[:4]):
-                takes.pop(bare, None)
-        takes["-F"] = ""
-        if "close" not in args[:4] and "reopen" not in args[:4]:
-            takes.pop("--comment", None)
-    while i < len(args):
-        a = args[i]
-        name, eq, value = a.partition("=") if a.startswith("--") else (a, "", "")
-        if not a.startswith("--") and len(a) > 2 and a[:2] in takes and a.startswith("-"):
-            name, eq, value = a[:2], "=", a[2:].lstrip("=")
-        if name in takes:
-            if not eq:
-                i += 1
-                value = args[i] if i < len(args) else ""
-            flags[takes[name]].append(value)
-        elif not a.startswith("-"):
-            words.append(a)
-        i += 1
-    if words[:1] == ["api"]:
-        method = (flags["method"] or ["POST" if flags["field"] else "GET"])[-1].upper()
-        m = re.match(r"(?:https://api\.github\.com)?/?repos/([^/]+/[^/]+)/(?:pulls|issues)/([0-9]+)(?:[/?]|$)",
-                     words[1] if len(words) > 1 else "")
-        return (m.group(1), int(m.group(2)), None) if m and method != "GET" else None
-    if words[:1] != ["pr"] or len(words) < 2 or words[1] not in PR_WRITES:
-        return None
-    what = words[2] if len(words) > 2 else ""
-    m = re.match(r"https://[^/]+/([^/]+/[^/]+)/pull/([0-9]+)", what)
-    if m:
-        return m.group(1), int(m.group(2)), None
-    repo = (flags["repo"] or [os.environ.get("GH_REPO") or ""])[-1]
-    if not repo:
-        url = _git(os.getcwd(), "remote", "get-url", "origin") or ""
-        repo = re.sub(r"\.git$", "", url.rstrip("/"))
-    repo = "/".join(re.split(r"[/:]", repo)[-2:])
-    if re.fullmatch(r"#?[0-9]+", what):
-        return repo, int(what.lstrip("#")), None
-    return repo, None, what.split(":")[-1] or _git(os.getcwd(), "branch", "--show-current") or ""
+def sending_to_base(keys, base):
+    """True while `fleet pr-grant run KEY push-base` for one of these PRs is updating that branch."""
+    import fleet_pr_grant as G
+    if not G.receipt_path().exists():
+        return False
+    with contextlib.closing(G.connect()) as db:
+        return any(G.still_sending(r) and r["base"] == base and r["pr"] in keys for r in db.execute(
+            "SELECT * FROM actions WHERE action = 'push-base' AND outcome = 'started'"))
 
 
 def gh_refusal(args):
-    """Why a lane may not run this gh command, or None. Reads no registry while off."""
-    if is_operator():
+    """Why a lane may not run this gh command, or None. While off it looks at nothing but the setting.
+
+    Every lane is refused on a PR that the command clearly names and another lane owns. A lane that lost an open PR may
+    also run only what is known to read, or clearly goes somewhere else: there is always one more way to spell a write."""
+    if is_operator() or not checks_on():
         return None
-    target = gh_target(args)
-    if target is None or not checks_on():
+    import fleet_pr_gh
+    c = fleet_pr_gh.read(args)
+    if c.kind in ("read", "create", "other"):
         return None
-    repo, number, branch = target
     try:
         rows = registry()["loops"]
     except Held as e:
         return "%s, so the owner of this PR is unknown" % e
-    if number is not None:
-        return not_owner(rows, "%s#%d" % (repo, number))
-    for k, row in rows.items():
-        if repos.repo_of(k).casefold() == repo.casefold() and isinstance(row, dict) and row.get("branch") == branch \
-                and row.get("state") != "done":
-            why = not_owner(rows, k)
-            if why:
-                return why
-    return None
+    name = caller()[0]
+    lost = lost_prs(rows, name)
+
+    def where(keys, repo):
+        return [k for k in keys if repos.repo_of(k).casefold() == repo.casefold()]
+
+    def no(why):
+        return "%s lost %s and %s. Name a PR of its own with `gh pr COMMAND NUMBER -R OWNER/REPO`, or use `fleet pr-grant " \
+            "run`" % (name, ", ".join(sorted(lost)[:5]), why)
+    if c.kind == "unknown":
+        return no("this command can't be checked") if lost else None
+    likely = c.repo or c.guess
+    for n in c.numbers if likely else ():
+        why = not_owner(rows, "%s#%d" % (likely, n))
+        if why:
+            return why
+    mine = [k for k, r in rows.items() if r["lane"] == name and r.get("state") != "done"]
+    named = [k for k, r in rows.items() if c.branch and r.get("branch") == c.branch and r.get("state") != "done"]
+    for k in where(named, likely) if likely else ():
+        why = not_owner(rows, k)
+        if why:
+            return why
+    if not lost or (c.repo and not where(lost, c.repo)):
+        return None
+    if c.numbers:
+        if c.repo or not {int(k.rpartition("#")[2]) for k in lost} & set(c.numbers):
+            return None
+        return no("the repo of this command isn't certain")
+    if c.repo:
+        mine, named = where(mine, c.repo), where(named, c.repo)
+    if c.branch:
+        return None if named and set(named) <= set(mine) else no("the branch doesn't name a PR of its own")
+    if c.ref and c.repo:
+        heads = [k for k in where(rows, c.repo) if rows[k].get("branch") == c.ref and rows[k].get("state") != "done"]
+        if (heads and set(heads) <= set(mine)) or sending_to_base({k.lower() for k in mine}, c.ref):
+            return None
+    return no("this command names no PR")
 
 
 # ---------------------------------------------------------------- commands

@@ -14,8 +14,9 @@
 #   a terminal (prompts, colours), and script exits with gh's exit code. The typescript also holds stderr and echoed
 #   typing, so only the last PR URL in it is recorded. A partly redirected terminal call, or no script, execs gh
 #   untouched and records nothing.
-# - A lane's write to a PR another lane owns is refused with exit 3 while prSweep.lanes is on (issue #496); off, the
-#   check reads the setting and nothing else. FLEET_PR_SHIM=0 does not turn it off.
+# - A lane's write to a PR another lane owns is refused with exit 3 while prSweep.lanes is on (issue #496). A lane that
+#   lost an open PR may run only what is known to read or clearly goes somewhere else. Off, two greps find neither
+#   setting nor mark and nothing else runs. FLEET_PR_SHIM=0 does not turn it off.
 # - On exit 0 the PR URL gh printed is recorded by `fleet_pr_ledger.py shim`, silently; a recording failure never
 #   changes the output or the exit code.
 # - Nothing here prints or logs an argument, a token or the environment; the ledger row holds the PR URL, lane,
@@ -49,10 +50,15 @@ for a in "$@"; do  # the first two words that are not flags: gh pr create / glab
 done
 if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && [ -n "$here" ] \
   && [ -f "$here/../fleet_pr_lanes.py" ]; then
-  case " $* " in
-    *" pr "*|*" api "*)
-      python3 "$here/../fleet_pr_lanes.py" gate-gh "$@" </dev/null
-      [ $? != 3 ] || exit 3 ;;
+  case "${1:-} ${2:-}" in
+    "pr view"|"pr list"|"pr checks"|"pr diff"|"pr status"|"issue view"|"issue list") ;;  # reads need no check
+    *)
+      if grep -qs '"lanes"' "$FLEET_STATE/watch.json" || grep -qs '"lanesUsed"' "$FLEET_STATE/pr-loops.json"; then
+        python3 "$here/../fleet_pr_lanes.py" gate-gh "$@" </dev/null
+        rc=$?
+        [ "$rc" = 0 ] || [ "$rc" = 3 ] || printf 'gh: refused by fleet pr-lanes: its check did not run\n' >&2
+        [ "$rc" = 0 ] || exit 3
+      fi ;;
   esac
 fi
 create=0

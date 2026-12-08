@@ -589,6 +589,102 @@ class Owners(Box, unittest.TestCase):
             with self.subTest(args=args):
                 self.assertEqual(self.gh(*args, lane=AUTHORED), (0, 1))
 
+    def clone(self, name, branch, **remotes):
+        d = self.root / name
+        env = dict(self.env, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
+        subprocess.run(["git", "init", "-q", "-b", branch, str(d)], env=env, check=True)
+        for n, url in remotes.items():
+            subprocess.run(["git", "-C", str(d), "remote", "add", n, url], env=env, check=True)
+        return d
+
+    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr(self):
+        self.edit_row(branch="fix/one")
+        self.edit_row(TWO, branch="fix/two")
+        one = "https://github.com/example/one.git"
+        https, ssh = self.clone("c1", "fix/one", origin=one), self.clone("c2", "fix/one", origin="git@github.com:example/one.git")
+        fork = self.clone("c3", "fix/one", origin="https://github.com/me/one.git", upstream=one)
+        tracked = self.clone("c4", "fix/two", origin=one)
+        subprocess.run(["git", "-C", str(tracked), "config", "branch.fix/two.merge", "refs/pull/1/head"], check=True)
+        R, mutation = ("-R", "example/one"), "query=mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}"
+        for cwd, args in [
+                (https, ("pr", "comment", "1", "-b", "x")), (ssh, ("pr", "merge", "1", "--squash")),
+                (https, ("pr", "merge", "--squash")), (tracked, ("pr", "merge", "--squash")),
+                (fork, ("pr", "comment", "1", "-b", "x")), (fork, ("pr", "merge", "-s")),
+                (https, ("api", "-X", "POST", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x")),
+                (https, ("api", "repos/:owner/:repo/pulls/1/reviews", "-f", "event=APPROVE")),
+                (fork, ("api", "repos/{owner}/{repo}/pulls/1/reviews", "-f", "event=APPROVE")),
+                (None, ("api", "-X", "PATCH", "repos/example/one/issues/comments/55", "-f", "body=x")),
+                (None, ("api", "repos/example/one/pulls/1/comments/5/replies", "-f", "body=x")),
+                (None, ("api", "-XDELETE", "repos/example/one/issues/1/labels/x")),
+                (None, ("api", "--method", "put", "repos/example/one/pulls/1/merge")),
+                (None, ("api", "repos/example/one/pulls/1/reviews", "--input", "-")),
+                (None, ("api", "-iXPOST", "repos/example/one/pulls/1/reviews")),
+                (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/fix/one", "-f", "sha=x")),
+                (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/main", "-f", "sha=x")),
+                (None, ("api", "-X", "PUT", "repos/example/one/pulls/%31/merge")),
+                (None, ("api", "-X", "PUT", "repos/example/one/pulls//1/merge")),
+                (None, ("api", "-X", "PUT", "repositories/5/pulls/1/merge")),
+                (None, ("api", "graphql", "-f", mutation)), (None, ("api", "graphql", "-F", "query=@file")),
+                (None, ("api", "graphql", "--input", "file")),
+                (None, ("pr", "comment", "1", "--repo", "github.com/example/one", "-b", "x")),
+                (None, ("pr", "comment", "1", "--repo", one, "-b", "x")),
+                (None, ("pr", "comment", "1", "-R", "EXAMPLE/One", "-b", "x")),
+                (None, ("pr", "review", "--approve", "https://github.com/example/one/pull/1/files")),
+                (None, ("pr", "review", "--approve", "http://github.com/example/one/pull/1")),
+                (None, ("pr", "comment", "#1", *R, "-b", "x")), (None, ("pr", "comment", "01", *R, "-b", "x")),
+                (None, ("pr", "comment", "+1", *R, "-b", "x")),
+                (None, ("pr", "review", "-ab", "lgtm", "1", *R)), (None, ("pr", "review", "1", "-ab", "lgtm", *R)),
+                (None, ("pr", "merge", "-sd", "1", *R)), (None, ("pr", "merge", "-t", "T", "1", *R)),
+                (None, ("pr", "merge", "-F", "f", "1", *R)), (None, ("pr", "comment", *R, "-b", "x", "--", "1")),
+                (None, ("pr", "comment", "--edit-last", "-b", "x", "1", *R)),
+                (None, ("pr", "revert", "1", *R)), (None, ("issue", "comment", "1", *R, "-b", "x")),
+                (None, ("issue", "close", "1", *R)), (None, ("issue", "edit", "2", "1", *R, "--add-label", "x"))]:
+            with self.subTest(args=args, cwd=cwd):
+                self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=cwd), (3, 0))
+                self.assertEqual(self.gh(*args, env=self.env, cwd=cwd), (0, 1), "a person")
+                if "2" not in args:
+                    self.assertEqual(self.gh(*args, lane=self.own, cwd=cwd), (0, 1), "the owner")
+        for args in (("pr", "comment", "1", "--new-flag", *R), ("my-alias", "1"), ("extension", "exec", "x")):
+            with self.subTest(unknown=args):
+                self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0))
+                self.assertEqual(self.gh(*args, lane="never-had-one"), (0, 1))
+        env = self.as_lane(AUTHORED, GH_REPO="example/one")
+        self.assertEqual(self.gh("pr", "comment", "1", "-b", "x", env=env), (3, 0))
+
+    def test_the_lane_that_lost_a_pr_keeps_everything_else(self):
+        self.edit_row(branch="fix/one")
+        self.edit_row(TWO, branch="fix/two")
+        one, R = "https://github.com/example/one.git", ("-R", "example/one")
+        mine, fork = self.clone("c1", "fix/two", origin=one), self.clone("c2", "x", origin="https://github.com/me/one", up=one)
+        for cwd, args in [
+                (None, ("pr", "comment", "2", *R, "-b", "1")), (None, ("pr", "review", "-cb", "1", "2", *R)),
+                (mine, ("pr", "comment", "-b", "x")), (None, ("pr", "merge", "fix/two", *R, "-s")),
+                (fork, ("pr", "comment", "2", "-b", "x")),
+                (None, ("api", "repos/example/one/issues/2/comments", "-f", "body=x")),
+                (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/fix/two", "-f", "sha=x")),
+                (None, ("api", "-X", "PATCH", "repos/example/elsewhere/issues/comments/5", "-f", "body=x")),
+                (None, ("api", "-X", "GET", "repos/example/one/pulls/1", "-f", "x=1")),
+                (None, ("api", "graphql", "-f", "owner=example", "-f", "query=query($owner: String!) { viewer { login } }")),
+                (None, ("api", "repos/example/one/pulls/1", "-i")), (None, ("pr", "checkout", "1", *R)),
+                (None, ("pr", "comment", "1", "--help")), (None, ("pr", "create", *R, "--title", "x", "--body", "y")),
+                (None, ("issue", "create", *R, "-t", "x", "-b", "y")), (None, ("auth", "status")), (None, ("--version",)),
+                (None, ("run", "rerun", "5", *R)), (None, ("issue", "comment", "9", *R, "-b", "x"))]:
+            with self.subTest(args=args, cwd=cwd):
+                self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=cwd), (0, 1))
+
+    def test_while_off_the_shim_runs_no_check_at_all(self):
+        self.lanes("off")
+        args = ("pr", "comment", "1", "-R", "example/one", "-b", "x")
+        (self.bin / "python3").write_text("#!/bin/sh\ntouch \"$FLEET_STATE/python-ran\"\nexit 3\n")
+        (self.bin / "python3").chmod(0o755)
+        self.assertEqual(self.gh(*args, lane=AUTHORED), (0, 1))
+        self.assertFalse((self.state / "python-ran").exists())
+        (self.state / "watch.json").write_text('{"prSweep": %s}' % DEEP)
+        self.assertEqual(self.gh(*args, lane=AUTHORED), (0, 1))
+        (self.state / "watch.json").write_text('{"prSweep": {"lanes": {}}}')  # control: on, it runs and is heeded
+        self.assertEqual(self.gh(*args, lane=AUTHORED), (3, 0))
+        self.assertTrue((self.state / "python-ran").exists())
+
     def test_a_branch_names_the_pr_too(self):
         self.edit_row(branch="fix/one")
         args = ("pr", "comment", "fix/one", "-R", "example/one", "-b", "x")
