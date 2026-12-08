@@ -164,6 +164,15 @@ class TestCounts(unittest.TestCase):
         self.assertEqual(rv.count_by_lane_day(self.rows(), since="2026-01-03"),
                          {("lane-a", "2026-01-03"): 4, ("lane-a", "2026-01-04"): 1})
 
+    def test_report_skips_invalid_utf8_decision_line(self):
+        with tempfile.TemporaryDirectory() as state:
+            rows = self.rows()
+            valid = [json.dumps(r).encode("utf-8") for r in (rows[0], rows[3])]
+            with open(os.path.join(state, "decisions.jsonl"), "wb") as stream:
+                stream.write(valid[0] + b'\n{"id":"Q90","question":"\xff"}\n' + valid[1] + b"\n")
+            report = rv.report(days=0, state=state, goal=os.path.join(state, "absent"))
+            self.assertEqual([(lane["lane"], lane["total"]) for lane in report["lanes"]], [("lane-a", 2), ("lane-b", 1)])
+
     def test_signal_flags_above_usual(self):
         sig = {s["lane"]: s for s in rv.lane_signal(rv.count_by_lane_day(self.rows()))}
         self.assertEqual(sig["lane-a"]["total"], 7)

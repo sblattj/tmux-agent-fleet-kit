@@ -339,20 +339,18 @@ def _jsonl(path):
     unlocked read can see it empty or short)."""
     out = []
     try:
-        with open(path) as f:
+        with open(path, "rb") as f:
             try:
                 fcntl.flock(f.fileno(), fcntl.LOCK_SH)
             except OSError:
                 pass
-            text = f.read()
+            for line in f:
+                try:
+                    out.append(json.loads(line.decode("utf-8")))
+                except (ValueError, RecursionError):
+                    continue
     except OSError:
-        return out
-    for ln in text.split("\n"):
-        if ln.strip():
-            try:
-                out.append(json.loads(ln))
-            except ValueError:
-                pass
+        pass
     return out
 
 

@@ -26,7 +26,7 @@ def _read_jsonl(path):
     and an unlocked read mid-rewrite drops open calls)."""
     import fleet_mesh
     try:
-        return [r for r in fleet_mesh._parse_lines(path) if isinstance(r, dict)]
+        return fleet_mesh.read_decision_file(path)[0]
     except NotADirectoryError:
         return []
 

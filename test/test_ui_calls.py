@@ -49,6 +49,16 @@ class TestCalls(UiCase):
         self.assertEqual([(o["letter"], o["text"], o["rec"]) for o in q902["options"]],
                          [("a", "green", False), ("b", "mint", True), ("c", "blue", False)])
 
+    def test_call_list_skips_invalid_utf8_store_line(self):
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path, "rb") as stream:
+            first, rest = stream.read().split(b"\n", 1)
+        with open(path, "wb") as stream:
+            stream.write(first + b'\n{"id":"Q900","question":"\xff"}\n' + rest)
+        status, body, _ = fleet_ui_api.dispatch("GET", "/calls", {}, None, self.ctx())
+        self.assertEqual(status, 200)
+        self.assertEqual([card["id"] for card in body["calls"]], ["Q901", "Q902"])
+
     def test_matches_the_contract_example(self):
         status, body, etag = fleet_ui_api.dispatch("GET", "/calls", {}, None, self.ctx())
         self.assertEqual(status, 200)
