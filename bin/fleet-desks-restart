@@ -98,8 +98,10 @@ command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 # ------------------------------------------------------------------ the runner (in the fleet-bg window, or --wait)
 log() { mkdir -p "$STATE/log"; printf '%s %s\n' "$(now)" "$*" | tee -a "$LOG"; }
 tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
-  local to sent=
-  for to in "$desk" ROUTE; do
+  local to sent= also=
+  # issue #505: ROUTE may be down then, and nobody reads its inbox
+  case $desk:$1 in ROUTE:*" FAILED: "*|ROUTE:*" NOT DONE: "*) also=DECIDE ;; esac
+  for to in "$desk" ROUTE $also; do
     case " $sent " in *" $to "*) continue ;; esac; sent="$sent $to"
     python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
   done
@@ -413,6 +415,7 @@ runner() {
     tell "desk restart of $desk FAILED: new session $newsid instead of $sid$relaynote. Log: $LOG"
     return 1
   fi
+  rm -f "${STATE:?}/migration-1.0/restart-queued-${desk:?}"  # issue #505: without this, `fleet update` does the restart again
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
   if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn$relaynote. Log: $LOG"; return 1; fi

@@ -199,19 +199,25 @@ def restart(ctx, desk, *args, env=()):
     return code, (err.strip() or out.strip()).split("\n")[-1]
 
 
+def restarting(ctx, desk):
+    """(pid, command) of the running restart of DESK, or None."""
+    pid = None
+    with suppress(OSError, ValueError):
+        pid = int((ctx.roots.state / f"locks/desk-restart-{desk}/pid").read_text())
+    command = processes().get(pid, (0, ""))[1]
+    return (pid, command) if re.search("desks?-restart", command) else None
+
+
 def wait_restart(ctx, desk):
     """Wait for a restart of DESK that a killed update left running: it may stop the desk at any moment. A queued one (_run)
     waits for this process itself as long as the desk is still open."""
     end = time.monotonic() + lane_limit()
     while True:
-        pid = None
-        with suppress(OSError, ValueError):
-            pid = int((ctx.roots.state / f"locks/desk-restart-{desk}/pid").read_text())
-        command = processes().get(pid, (0, ""))[1]
-        if not re.search("desks?-restart", command) or (" _run " in command and is_live(ctx, desk)):
+        found = restarting(ctx, desk)
+        if not found or (" _run " in found[1] and is_live(ctx, desk)):
             return
         if time.monotonic() >= end:
-            raise core.Refusal(f"a restart of {desk} is still running (pid {pid}); wait for it, then run the rollback again")
+            raise core.Refusal(f"a restart of {desk} is still running (pid {found[0]}); wait for it, then run the rollback again")
         time.sleep(0.5)
 
 
@@ -343,11 +349,30 @@ def restart_now(ctx, desk):
 class RestartLast(core.Unit):
     """Restart the kept desks that are still in the pane they had when the update was planned. Stopping the pane the update
     runs in ends the update, so that restart is queued: a process outside the pane does it once the update has ended and the
-    desk is idle. The desk and ROUTE get its outcome as a message."""
+    desk is idle. The desk and ROUTE get its outcome as a message. The file queued() is there from then until a restart has
+    brought the desk back, so that the next update sees one that failed or was killed."""
+
+    def queued(self, desk):
+        return self.ctx.roots.work / f"restart-queued-{desk}"
 
     def waiting(self):
-        return [plan["desk"] for plan in self.plan["desks"]
-                if row(self.ctx, plan["desk"]).get("pane") == plan["pane"] and not stays_down(self.ctx, plan["desk"])]
+        return [plan["desk"] for plan in self.plan["desks"] if not stays_down(self.ctx, plan["desk"]) and
+                (row(self.ctx, plan["desk"]).get("pane") == plan["pane"] or self.lost(plan["desk"]))]
+
+    def lost(self, desk):
+        """A queued restart has stopped DESK and not brought it back."""
+        return self.queued(desk).exists() and not is_live(self.ctx, desk)
+
+    def unfinished(self):
+        """Not with is_live(), which can take seconds. A desk in a new pane was brought back by hand."""
+        for plan in self.plan["desks"]:
+            desk = plan["desk"]
+            if not self.queued(desk).exists() or stays_down(self.ctx, desk) or restarting(self.ctx, desk):
+                continue
+            pane = row(self.ctx, desk).get("pane")
+            if pane == plan["pane"] or pane not in (self.ctx.tmux("list-panes", "-a", "-F", "#{pane_id}") or "").split():
+                return True
+        return False
 
     def preflight(self):
         """On a resume Restart may be finished, and then nothing else has looked at these desks."""
@@ -364,6 +389,7 @@ class RestartLast(core.Unit):
                 restart_now(self.ctx, desk)
         for desk in here:
             # fleet-update still has steps of its own after the migration
+            core.atomic_file(self.queued(desk), b"", 0o600)
             pids = [os.getpid()] + [pid for pid, command in above() if "fleet-update" in command or "fleet_update" in command]
             code, why = restart(self.ctx, desk, "--timeout", "3600",
                                 env=["FLEET_RESTART_AFTER_PIDS=" + " ".join(map(str, pids))])
