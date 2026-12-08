@@ -853,7 +853,7 @@ def flip(key, hid, launched):
                     row["pastLanes"] = dict(row.get("pastLanes") or {}, **{h["to"]: now_iso()})
                 return False
             old, to, at = row["lane"], h["to"], now_iso()
-            found = L.goal_open_calls(row.get("goal")) if old not in SHARED.values() and row.get("goal") else []
+            found = L.goal_open_calls(row.get("goal"), calls) if old not in SHARED.values() and row.get("goal") else []
             found += [c["id"] for c in pending_calls(k, row, calls) if c["id"]]
             row["calls"] = list(dict.fromkeys((row.get("calls") or []) + found))
             past = dict(row.get("pastLanes") or {}, **{old: at})
@@ -881,7 +881,10 @@ def receipts_after_decisions(key):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "a+b") as f:
         fcntl.flock(f, fcntl.LOCK_EX)
-        snapshot = mesh.decision_store.recover(f, path, repair=False, report=None)
+        try:
+            snapshot = mesh.decision_store.recover(f, path, repair=False, report=None)
+        except OSError as e:
+            raise Held("the decisions store can't be read: %s" % e) from e
         rows, _ = mesh._read_decision_rows(io.BytesIO(snapshot), path=path)
         with receipts_quiet(key) as appeared:
             yield decision_rows(rows), appeared

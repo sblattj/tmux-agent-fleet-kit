@@ -780,22 +780,28 @@ def idle_wait(entry, fp):
         return None
 
 
-def open_calls(ids):
-    """The ids (in order) whose call is still open in decisions.jsonl; the last row for an id or alias wins, as in
-    fleet_mesh._find_row. A missing log means none is open. Raises nothing."""
+def call_rows():
+    """The calls in decisions.jsonl, none when it can't be read. This takes the store's lock, and a handoff locks the
+    store before the registry: never call it with the registry or the store locked."""
+    import fleet_mesh
+    try:
+        return fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False)
+    except OSError:
+        return []
+
+
+def open_calls(ids, calls=None):
+    """The ids (in order) whose call is still open in CALLS, else in decisions.jsonl; the last row for an id or alias
+    wins, as in fleet_mesh._find_row. A missing log means none is open. Raises nothing."""
     ids = [i for i in ids or [] if isinstance(i, str) and i]
     if not ids:
         return []
     rows = {}
-    try:
-        import fleet_mesh
-        for row in fleet_mesh.decisions(path=os.path.join(state_dir(), "decisions.jsonl"), repair=False):
-            if isinstance(row, dict):
-                for cid in [row.get("id")] + list(row.get("aliases") or []):
-                    if cid:
-                        rows[cid] = row
-    except OSError:
-        return []
+    for row in call_rows() if calls is None else calls:
+        if isinstance(row, dict):
+            for cid in [row.get("id")] + list(row.get("aliases") or []):
+                if cid:
+                    rows[cid] = row
     return [c for c in ids if (rows.get(c) or {}).get("status") == "open"]
 
 
@@ -887,9 +893,9 @@ def babysit(snaps, regex=None, cfg=None):
             if heavy(ev):
                 res.append(("HEAVY", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
                 continue
-            fp = fingerprint(s)
+            fp, calls = fingerprint(s), call_rows()
 
-            def claim(d, ev=ev, fp=fp):
+            def claim(d, ev=ev, fp=fp, calls=calls):
                 e = d["loops"].get(ev["key"])
                 on = _lanes().checks_on()
                 if not isinstance(e, dict) or e.get("lane") != DESK:
@@ -900,7 +906,7 @@ def babysit(snaps, regex=None, cfg=None):
                         e["prevLane"] = d["loops"][ev["key"]]["lane"]
                     d["loops"][ev["key"]] = dict(d["loops"].get(ev["key"]) or {}, **e)
                     e = d["loops"][ev["key"]]
-                was_open = open_calls(e.get("calls"))
+                was_open = open_calls(e.get("calls"), calls)
                 idle = bool(was_open) and was_open == [c for c in e.get("calls") or [] if c] and \
                     e.get("seenFingerprint") == fp
                 if not on:  # issue #496: while on, an answered call stays until its owner settles it
@@ -921,8 +927,8 @@ def babysit(snaps, regex=None, cfg=None):
     return res
 
 
-def goal_open_calls(path):
-    """Open call ids in a loop lane's goal file (openCalls with status open), checked against decisions.jsonl."""
+def goal_open_calls(path, calls=None):
+    """Open call ids in a loop lane's goal file (openCalls with status open), checked against CALLS or decisions.jsonl."""
     try:
         with open(path) as f:
             g = json.load(f)
@@ -930,7 +936,7 @@ def goal_open_calls(path):
         return []
     ids = [str(c.get("id") or "") for c in g.get("openCalls") or []
            if isinstance(c, dict) and (c.get("status") or "open") == "open"]
-    return open_calls(ids)
+    return open_calls(ids, calls)
 
 
 def forget_swept(keys):

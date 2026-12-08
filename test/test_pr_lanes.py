@@ -113,6 +113,56 @@ class Handoff(Box, unittest.TestCase):
         self.assertEqual(self.launched().count(own), 1)
         self.assertEqual(len(self.wakes(own)), 2)
 
+    def test_a_return_takes_along_a_call_that_only_the_lanes_goal_lists(self):
+        self.failing()
+        self.dedicate()
+        own = self.own()
+        self.update(own)
+        for qid, status in (("Q7", "open"), ("Q8", "answered")):
+            self.decision(qid, own, subject={}, status=status)
+        name = "pr-loops/%s.goal.json" % own
+        self.put(name, dict(self.get(name), openCalls=[{"id": q, "status": "open"} for q in ("Q7", "Q8")]))
+        p = self.spawn("pr-lanes", "return", ONE, env=self.as_lane(own))  # it holds the store's lock while it moves
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 0, out + err)
+        self.assertEqual((self.owner(), self.row()["calls"]), (AUTHORED, ["Q7"]))
+
+    def test_a_store_that_cannot_be_recovered_holds_the_handoff(self):
+        self.failing()
+        self.decision("Q7", AUTHORED)
+        pending = self.state / "decisions.jsonl.pending"
+        pending.write_text(json.dumps({"token": "0" * 32, "old_size": 0, "old": "", "new": ""}) + "\ndamaged")
+        self.assertIn("the decisions store can't be read", self.dedicate(rc=75).stderr)
+        self.assertEqual((self.owner(), self.row()["handoff"]["step"]), (AUTHORED, "begun"))
+        pending.unlink()
+        self.lanes("sync", env=self.as_route())
+        self.assertEqual((self.owner(), self.row()["calls"]), (self.own(), ["Q7"]))
+
+    def test_watch_reads_the_calls_before_it_locks_the_registry(self):
+        # A handoff locks the store and then the registry, so the other order could block both for good.
+        self.decision("Q7", "WATCH", THREE)
+        self.put("pr-loops.json", {"loops": {THREE: {"key": THREE, "as": "author", "lane": "WATCH", "calls": ["Q7"],
+                                                     "state": "waiting-on-us"}}})
+        script = """
+import fcntl, json, os, sys
+sys.path.insert(0, sys.argv[1])
+import fleet_mesh, fleet_pr_loop
+real = fleet_mesh.decisions
+def decisions(**kw):
+    with open(os.path.join(os.environ["FLEET_STATE"], "pr-loops.json.lock"), "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("read")
+    return real(**kw)
+fleet_mesh.decisions = decisions
+print(fleet_pr_loop.babysit([json.loads(sys.argv[2])])[0][0])
+"""
+        snap = snapshot(THREE, threads=[{"id": "t1", "resolved": False, "comments": [
+            {"id": "c1", "author": "someone", "body": "Why this way?", "at": "2099-01-01T00:00:00Z"}]}])
+        p = subprocess.run([sys.executable, "-c", script, str(ROOT / "lib"), json.dumps(snap)], env=self.env, text=True,
+                           capture_output=True, timeout=30)
+        self.assertEqual((p.returncode, p.stdout.split()), (0, ["read", "WORK"]), p.stderr)
+        self.assertEqual(self.row(THREE)["calls"], ["Q7"])
+
     def test_the_launch_path_is_only_for_an_owned_listed_open_pr_with_heavy_work(self):
         self.start(THREE, "reviewer", author="someone")
         other, before = self.owner(THREE), len(self.launches())
