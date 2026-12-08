@@ -1,0 +1,13 @@
+"""A browser toolkit's server that has opened one tab: it writes the tab's record and runs until its desk's pane ends."""
+import json
+import os
+import sys
+import time
+
+folder, tab = os.environ["CDP_ARTIFACT_DIR"], sys.argv[1]
+os.makedirs(folder, exist_ok=True)
+path = os.path.join(folder, "origin-chrome-%s.json" % tab)
+with open(path + ".new", "w") as f:
+    json.dump({"pid": os.getpid(), "openedBy": "server", "kept": False}, f)
+os.rename(path + ".new", path)
+time.sleep(3600)

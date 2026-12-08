@@ -1,5 +1,6 @@
 """What is looked at after each step. Every check returns the problems it found, one line each; [] means it holds."""
 import json
+import os
 import time
 
 from .fleet import diff, snapshot
@@ -44,6 +45,20 @@ def untouched(before, fleet):
 def desks(fleet, want, gone=()):
     live = fleet.live()
     return ["%s is still live" % d for d in gone if d in live] + ["%s isn't live" % d for d in sorted(set(want) - live)]
+
+
+def runs(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def processes(fleet, desk, want):
+    """So many processes of the desk's CLI run, whatever the roster says."""
+    n = len({c["pid"] for c in fleet.logged("cli") if c["name"] == desk and runs(c["pid"])})
+    return [] if n == want else ["%d processes of %s, expected %d" % (n, desk, want)]
 
 
 def sessions(before, fleet, names):
@@ -135,10 +150,10 @@ def outside(fleet):
     return out
 
 
-def read_back(fleet, items):
-    """One message per desk that has items, naming the file; none for anybody else."""
+def read_back(fleet, items, inbox=True):
+    """One message per desk that has items, naming the file; none for anybody else. DECIDE gets INBOX's when that is down."""
     path = str(save_path(fleet))
-    want = {i["to"] for rows in items.values() for i in rows}
+    want = {"DECIDE" if i["to"] == "INBOX" and not inbox else i["to"] for rows in items.values() for i in rows}
     out = []
     for p in sorted((fleet.state / "inbox").glob("*.jsonl")):
         n = sum(path in m.get("text", "") for m in jsonl(p))

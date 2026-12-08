@@ -30,11 +30,14 @@ if [ "$me" = claude ] && [ -n "$sid" ]; then
   d=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/rehearsal
   mkdir -p "$d"
   jq -cn --arg s "$sid" '{type:"user",sessionId:$s,message:{role:"user",content:"stub"}}' >> "$d/$sid.jsonl"
+  s=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions  # which session this process runs
+  mkdir -p "$s"
+  jq -cn --arg s "$sid" --arg pid "$$" '{pid:($pid|tonumber),sessionId:$s}' > "$s/$$.json"
 fi
 printf '> '
 while IFS= read -r line; do
   jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg line "$line" '{cli:$cli,name:$name,line:$line}' >> "$log/typed.jsonl"
-  case $line in  # what a test may type: a turn of N seconds, and no reaction to C-c
+  case $line in  # what a test may type: a turn of N seconds, no reaction to C-c, and a toolkit server with an open tab
     "turn "*)
       printf 'working (esc to interrupt)\n'
       echo "start ${FLEET_NAME:-}" >> "$log/turns.txt"
@@ -42,6 +45,7 @@ while IFS= read -r line; do
       echo "end ${FLEET_NAME:-}" >> "$log/turns.txt"
       printf '\033[H\033[2J' ;;
     stubborn) trap '' INT ;;
+    "tab "*) CDP_ARTIFACT_DIR=$(dirname "$bin")/cdp "$bin/python3" "$bin/cdp-toolkit" "${line#tab }" & ;;
   esac
   printf '> '
 done

@@ -4,7 +4,9 @@ Nothing here reads the calling lane's environment: every process starts from Fle
 when a path in it leaves the scratch dir. The release server is a bare repo in the scratch dir.
 """
 import errno
+import functools
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -14,16 +16,19 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from unittest import mock
 import uuid
 
+from loopback_httpd import ThreadingServer
 from own_tmux import kill_own_tmux
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 OLD_TAGS = ("v0.70.1", "v0.71.0", "v0.73.0", "v0.73.1")
 BRIDGE_TAG, BRIDGE_COMMIT = "v0.74.0", "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
-CANDIDATE_TAG = "v1.0.0"
+CANDIDATE_TAG, LAST_0X_TAG = "v1.0.0", "v0.74.1"
 CLIS = ("claude", "codex", "opencode", "kiro-cli", "agy")
 OUTSIDE = ("gh", "glab", "curl", "wget", "osascript", "open", "xdg-open", "npm", "npx", "bun", "bunx", "ssh", "whosaid",
            "launchctl", "systemctl")
@@ -82,6 +87,7 @@ class Fleet:
         self.socket = "fr-" + uuid.uuid4().hex[:10]
         self.python, self.disk = python or sys.executable, False
         self._tools()
+        self._browser()
         x = self.tmp / "x"
         self.env = {
             "HOME": str(self.home), "PATH": "%s:/usr/bin:/bin:/usr/sbin:/sbin" % self.bin, "SHELL": "/bin/bash",
@@ -92,7 +98,7 @@ class Fleet:
             "FLEET_STATE": str(self.state), "FLEET_CONFIG_DIR": str(self.config), "FLEET_PREFIX": str(self.tmp / "prefix"),
             "FLEET_DIR": str(self.work), "FLEET_TMUX_SOCKET": self.socket, "FLEET_TMUX_SESSION": "fleet",
             "FLEET_HUMAN": "Sam", "FLEET_RULES_SCOPE": "lanes", "FLEET_CDP_URL": "http://127.0.0.1:1",
-            "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
+            "CDP_BASE": "http://127.0.0.1:%d" % self.browser.server_port, "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
             "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
             "FLEET_MIGRATION_NO_PROOF": "1", "FLEET_MIGRATION_IDLE_WAIT": "30",  # stubs answer no proof question
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT}
@@ -110,8 +116,46 @@ class Fleet:
         for c in CLIS:
             shutil.copy(HERE / "stubs/cli", self.bin / c)
         shutil.copy(ROOT / "test/stubs/claude-plugin", self.bin / "claude-plugin")
+        shutil.copy(HERE / "stubs/cdp-toolkit", self.bin / "cdp-toolkit")
         for c in OUTSIDE:
             shutil.copy(HERE / "stubs/outside", self.bin / c)
+
+    def _browser(self):
+        """A stand-in on its own port, so that nothing asks the real browser which tabs are open."""
+        class Quiet(http.server.SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+        (self.tmp / "browser/json").mkdir(parents=True)
+        self.tabs()
+        self.browser = ThreadingServer(("127.0.0.1", 0), functools.partial(Quiet, directory=str(self.tmp / "browser")))
+        threading.Thread(target=self.browser.serve_forever, daemon=True).start()
+
+    def tabs(self, *ids):
+        """These tabs are open in the browser."""
+        (self.tmp / "browser/json/list").write_text(json.dumps([{"id": i} for i in ids]))
+
+    def open_tab(self, desk):
+        """DESK's toolkit server opens the only tab. Returns the tab's id and the server's pid."""
+        tab = uuid.uuid4().hex.upper()  # as Chrome's ids look
+        self.tmux("send-keys", "-t", self.roster()[desk]["pane"], "tab " + tab, "Enter")
+        path, end = self.tmp / ("cdp/origin-chrome-%s.json" % tab), time.time() + 30
+        while not path.exists():
+            if time.time() > end:
+                raise AssertionError("%s's toolkit server didn't start" % desk)
+            time.sleep(0.2)
+        self.tabs(tab)
+        return tab, json.loads(path.read_text())["pid"]
+
+    def restarted(self):
+        """Wait for queued desk restarts: `fleet desks restart` returns before the desk is stopped."""
+        end = time.time() + 180
+        while True:
+            locks = [p.name for p in self.state.glob("locks/desk-restart-*")]
+            if not locks:
+                return
+            if time.time() > end:
+                raise AssertionError("still pending: %s" % locks)
+            time.sleep(0.5)
 
     def turn_after_idle(self, desk, seconds):
         """DESK starts a turn right after the update read it as idle for the second time."""
@@ -237,21 +281,29 @@ exec %s "$@"
     def publish_bridge(self):
         return self.publish(BRIDGE_TAG, self.bridge())
 
-    def publish_candidate(self):
-        """The tree under test with VERSION 1.0.0 on top of the bridge, made in the scratch origin only."""
+    def publish_candidate(self, parent=None):
+        """The tree under test with VERSION 1.0.0 on top of the bridge or PARENT, made in the scratch origin only."""
         want = os.environ.get("FLEET_REHEARSAL_CANDIDATE") or "HEAD"
-        src = self.git(ROOT, "rev-parse", "--verify", want + "^{commit}")
-        env = {"GIT_INDEX_FILE": str(self.tmp / "candidate.index")}
+        self.candidate_source = src = self.git(ROOT, "rev-parse", "--verify", want + "^{commit}")
+        sha = self.made(src, CANDIDATE_TAG, parent or self.bridge())
+        self.git(self.origin, "update-ref", "refs/heads/main", sha)
+        return sha
+
+    def publish_last_0x(self):
+        """v0.74.1, which a fleet that can't move yet goes back to: the bridge with another VERSION."""
+        return self.made(self.bridge(), LAST_0X_TAG, self.bridge())
+
+    def made(self, src, tag, parent):
+        """A release in the scratch origin: the tree of SRC with TAG's number in VERSION, on top of PARENT."""
+        env = {"GIT_INDEX_FILE": str(self.tmp / (tag + ".index"))}
         self.git(self.origin, "read-tree", src, env=env)
         version = self.tmp / "VERSION"
-        version.write_text("1.0.0\n")
+        version.write_text(tag[1:] + "\n")
         blob = self.git(self.origin, "hash-object", "-w", version)
         self.git(self.origin, "update-index", "--cacheinfo", "100644,%s,VERSION" % blob, env=env)
         tree = self.git(self.origin, "write-tree", env=env)
-        sha = self.git(self.origin, "commit-tree", tree, "-p", self.bridge(), "-m", "candidate")
-        self.git(self.origin, "update-ref", "refs/tags/" + CANDIDATE_TAG, sha)
-        self.git(self.origin, "update-ref", "refs/heads/main", sha)
-        self.candidate_source = src
+        sha = self.git(self.origin, "commit-tree", tree, "-p", parent, "-m", tag)
+        self.git(self.origin, "update-ref", "refs/tags/" + tag, sha)
         return sha
 
     def checkout(self, submodule=False):
@@ -295,9 +347,11 @@ exec %s "$@"
     def close(self):
         try:
             with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
-                kill_own_tmux(self.socket)
+                kill_own_tmux(self.socket, self.socket + "-other")
         finally:
             self._reap()
+            self.browser.shutdown()
+            self.browser.server_close()
             if self.disk:
                 subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(self.state)], timeout=120, check=True)
             if not os.environ.get("FLEET_REHEARSAL_KEEP"):

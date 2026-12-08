@@ -264,11 +264,46 @@ class Rehearsal(unittest.TestCase):
         self.after(f, roster, panes, "with room again")
         self.verdict()
 
-    def test_a_two_updates_at_once_in_the_c_locale(self):
+    def test_a_update_in_the_c_locale(self):
+        """With LC_ALL=C tmux prints a tab as an underscore, unless it is called with -u."""
         f = self.claude_fleet("A", "v0.73.1")
         self.to_bridge(f)
         seed.save(f, self.items)
         f.env.update(LC_ALL="C", LANG="C")
+        roster, panes = f.roster(), f.panes()
+        f.fleet("update", timeout=600)
+        self.after(f, roster, panes, "LC_ALL=C")
+        self.verdict()
+
+    def test_a_update_without_locale_variables(self):
+        """The shell that ssh or a launchd job gives."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        for name in [n for n in f.env if n == "LANG" or n.startswith("LC_")]:
+            del f.env[name]
+        roster, panes = f.roster(), f.panes()
+        f.fleet("update", timeout=600)
+        self.after(f, roster, panes, "no locale variables")
+        self.verdict()
+
+    def test_a_update_while_a_desk_restart_is_pending(self):
+        """`fleet desks restart` returns before the desk is stopped, so an update can start in between."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        f.fleet("desks", "restart", "DECIDE")
+        self.check("control: the restart is pending when the update starts",
+                   [] if (f.state / "locks/desk-restart-DECIDE").exists() else ["it is already over"])
+        f.fleet("update", timeout=600)
+        self.after(f, roster, panes, "pending restart")
+        self.verdict()
+
+    def test_a_two_updates_at_once(self):
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
         roster, panes = f.roster(), f.panes()
         codes = [p.wait(600) for p in [f.start("update"), f.start("update")]]
         print("two updates at once: exit %s" % codes, flush=True)
@@ -276,7 +311,7 @@ class Rehearsal(unittest.TestCase):
             "exit %s: %s" % (codes, (f.log / "started.txt").read_text()[-900:])])
         f.fleet("update", timeout=600)
         self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
-        self.after(f, roster, panes, "two updates, LC_ALL=C")
+        self.after(f, roster, panes, "two updates")
         self.verdict()
 
     def test_a_invoking_pane_closed(self):
@@ -416,6 +451,69 @@ class Rehearsal(unittest.TestCase):
         path.write_bytes(whole)
         found[0].rename(away)
         self.refused(f, "WATCH has no transcript", "WATCH")
+        away.rename(found[0])
+        pid = [c["pid"] for c in f.logged("cli") if c["name"] == "WATCH"][-1]
+        (f.home / (".claude/sessions/%d.json" % pid)).write_text(json.dumps({"pid": pid, "sessionId": "another-one"}))
+        self.refused(f, "WATCH runs another session", "WATCH", "another-one")
+        self.verdict()
+
+    def test_a_refused_on_another_tmux_server(self):
+        """In a shell with another socket name tmux shows none of the desks, and they still run. Never test this with an empty
+        name: that is the default server, and a mistake there could reach a real fleet."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        self.refused(f, "another socket name", "WATCH", "FLEET_TMUX_SOCKET", env={"FLEET_TMUX_SOCKET": f.socket + "-other"})
+        self.check("another socket name: the old desks still answer", checks.desks(f, seed.KEPT + seed.RETIRED))
+        f.fleet("update", timeout=600)
+        self.check("control, with the right name: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
+        self.verdict()
+
+    def test_a_open_tabs_are_not_closed(self):
+        """A desk's toolkit server closes its tabs when the desk's pane ends, so the update and the undo have to wait."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        bridge = f.git(f.kit, "rev-parse", "HEAD")
+
+        def kept(when, pid):
+            self.check(when + ": the toolkit server still runs", [] if checks.runs(pid) else ["it was ended"])
+        for desk, does in (("WATCH", "closes"), ("DECIDE", "restarts")):
+            when = "open tab in %s, which the update %s" % (desk, does)
+            tab, pid = f.open_tab(desk)
+            self.refused(f, when, desk, tab)
+            kept(when, pid)
+        f.tabs()  # the records stay, only the tabs are closed
+        f.fleet("update", timeout=600)
+        self.check("tabs closed: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
+
+        def undo():
+            return f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "0.74.0", "--to", "1.0.0",
+                         "--install-root", f.kit, "--rollback", code=None, timeout=600)
+        tab, pid = f.open_tab("INBOX")
+        panes, r = f.panes(), undo()
+        said, when = r.stdout + r.stderr, "open tab in INBOX, which the undo closes"
+        self.check(when + ": refused", [] if r.returncode else ["exit 0: " + said.strip()[-300:]])
+        self.check(when + ": the line names it", [] if "INBOX" in said and tab in said else [said.strip()[-600:]])
+        self.check(when + ": every pane is the same", [] if f.panes() == panes else ["before %s, now %s" % (panes, f.panes())])
+        self.check(when + ": the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
+        kept(when, pid)
+        tab, pid = f.open_tab("DECIDE")
+        roster = f.roster()
+        f.tmux("kill-pane", "-t", roster["AUTH"]["pane"])
+        self.check("control: AUTH is down", checks.desks(f, (), gone=("AUTH",)))
+        r = undo()
+        said, when = r.stdout + r.stderr, "undo with an open tab in DECIDE and AUTH down"
+        self.check(when + ": it goes through", ["exit %d: %s" % (r.returncode, said.strip()[-600:])] if r.returncode else [])
+        kept(when, pid)
+        self.check(when + ": it warns before DECIDE's restart",
+                   [] if any(ln.startswith("Before you restart DECIDE:") and tab in ln for ln in said.splitlines())
+                   else [said.strip()[-600:]])
+        self.check(when + ": the old desks and AUTH are back", checks.desks(f, seed.KEPT + seed.RETIRED))
+        self.check(when + ": every desk has its session", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
+        f.tabs()
+        self.go_back(f, said, bridge, "undo")
+        self.check("gone back: the old desks are live", checks.desks(f, seed.KEPT + seed.RETIRED))
         self.verdict()
 
     def test_a_undo_and_forward_again(self):
@@ -429,6 +527,7 @@ class Rehearsal(unittest.TestCase):
                   "--install-root", f.kit, "--rollback", timeout=600)
         self.go_back(f, r.stdout + r.stderr, bridge, "undo")
         self.check("undone: the old desks are back", checks.desks(f, seed.KEPT + seed.RETIRED))
+        self.check("undone: INBOX is closed", checks.processes(f, "INBOX", 0))
         self.check("undone: every desk has its session", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
         self.check("undone: no desk is recorded as retired", checks.retired(f, False))
         self.check("undone: the schedule is stopped", checks.schedule(f, False))
@@ -446,6 +545,30 @@ class Rehearsal(unittest.TestCase):
         self.check("forward again: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
         self.unchanged(f, "forward again")
         self.verdict()
+
+    def inbox_rule(self, when, inbox, desks=None):
+        """INBOX was never on in this fleet. DESKS is the line in roles.toml; without one INBOX is turned off by command."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        if desks:
+            (f.config / "roles.toml").write_text("desks = %s\n" % json.dumps(desks))
+            self.user = checks.files(f, checks.USER_FILES)
+        else:
+            f.fleet("desks", "off", "INBOX")
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        f.fleet("update", timeout=600)
+        self.after(f, roster, panes, when, inbox=inbox)
+        self.verdict()
+
+    def test_a_inbox_turned_off(self):
+        self.inbox_rule("INBOX is off", False)
+
+    def test_a_inbox_not_in_the_desks_line(self):
+        self.inbox_rule("the line has no INBOX, WATCH or LISTEN", False, ["ROUTE", "DECIDE", "AUTH", "OUTBOX", "LEARN"])
+
+    def test_a_inbox_follows_watch_in_the_desks_line(self):
+        self.inbox_rule("the line has WATCH", True, ["ROUTE", "DECIDE", "AUTH", "OUTBOX", "WATCH"])
 
     def test_a_direct_jump(self):
         """0.73.1 straight to 1.0: its updater moves the kit first, the new kit does the rest."""
@@ -598,6 +721,7 @@ class Rehearsal(unittest.TestCase):
             self.check("%s: %s" % (when, c.strip().replace(str(f.kit), "KIT")),
                        ["exit %d: %s" % (r.returncode, (r.stdout + r.stderr)[-300:])] if r.returncode else [])
         self.check(when + ": the old commit is checked out", [] if f.git(f.kit, "rev-parse", "HEAD") == commit else ["it isn't"])
+        f.restarted()
 
     def test_f_direct_jump_of_untested_desks(self):
         """v0.73.1's own updater moves the kit first, then 1.0 refuses. The commands it prints have to lead back."""
@@ -626,14 +750,35 @@ class Rehearsal(unittest.TestCase):
         self.check("way back: desks answer a message", checks.answers(f, ("ROUTE", "DECIDE")))
         self.verdict()
 
-    def after(self, f, roster, panes, when):
-        self.check(when + ": the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
+    def test_f_way_back_to_the_last_0x(self):
+        """The same refusal when v0.74.1 is out: the commands lead to that release, and its updater refuses cleanly."""
+        f = self.other_cli("F", "v0.73.1", "codex")
+        seed.message(f, "ROUTE")
+        f.publish_bridge()
+        last = f.publish_last_0x()
+        self.target = f.publish_candidate(last)
+        seed.save(f, {d: [] for d in seed.RETIRED})
+        roster, inbox = f.roster(), (f.state / "inbox/ROUTE.jsonl").read_bytes()
+        r = f.fleet("update", code=None, timeout=300)
+        self.go_back(f, r.stdout + r.stderr, last, "way back to v0.74.1")
+        self.check("v0.74.1: the desks are live with their sessions",
+                   checks.desks(f, ("ROUTE", "DECIDE", "WATCH")) + checks.sessions(roster, f, ("ROUTE", "DECIDE", "WATCH")))
+        self.check("v0.74.1: ROUTE's inbox is the same",
+                   [] if (f.state / "inbox/ROUTE.jsonl").read_bytes() == inbox else ["it changed"])
+        self.refused(f, "update from v0.74.1", "runs on codex", "ROUTE")
+        self.check("v0.74.1: desks answer a message", checks.answers(f, ("ROUTE", "DECIDE")))
+        self.verdict()
+
+    def after(self, f, roster, panes, when, inbox=True):
+        want = seed.DESKS_10 if inbox else seed.KEPT
+        self.check(when + ": the desks are the 1.0 set", checks.desks(f, want, gone=seed.RETIRED + (() if inbox else ("INBOX",))))
+        self.check(when + ": INBOX runs %s" % ("once" if inbox else "nowhere"), checks.processes(f, "INBOX", int(inbox)))
         self.check(when + ": kept and closed desks have their sessions", checks.sessions(roster, f, seed.KEPT + seed.RETIRED))
         self.check(when + ": the old desks are recorded as retired", checks.retired(f))
         self.check(when + ": the schedule runs", checks.schedule(f))
         self.check(when + ": lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
         self.unchanged(f, when)
-        self.check(when + ": one read-back message per desk", checks.read_back(f, self.items))
+        self.check(when + ": one read-back message per desk", checks.read_back(f, self.items, inbox))
         self.check(when + ": the receipt counts the seeds", checks.receipt(f, self.items))
 
 
