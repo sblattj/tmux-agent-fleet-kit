@@ -6030,6 +6030,7 @@ def decision_cli(args):
             return 0
         if verb == "amend" and len(args) == 5:
             answer_fence()
+            check_no_quiz()
             recipients = decode_json(args[3])
             if not isinstance(recipients, list) or not all(isinstance(lane, str) for lane in recipients):
                 raise ValueError("desk relay recipients must be a JSON list of lane names")
