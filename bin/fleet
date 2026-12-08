@@ -109,6 +109,7 @@
 #                                                       transcript path, from the private ledger $FLEET_STATE/pr-ledger.jsonl
 #                                                       (never pushed; lib/fleet_pr_ledger.py, issue #213)
 #   fleet pr-grant grant|stop|status|log|run ...        revocable GitHub PR grants and action receipts
+#   fleet pr-lanes on|adopt|off|status|brief|check|dedicate|return|note|settle|posted|sync   one shared PR lane or a lane per PR, one owner each (#496)
 #   fleet pr-ledger backfill|record|ls|path ...         the PR ledger: backfill reads Claude Code's pr-link transcript records
 #                                                       (fleet tick runs it once a day); record URL adds a row for a lane
 #                                                       with no hook (codex, opencode, kiro, agy); claude lanes record on
@@ -2534,6 +2535,7 @@ case $sub in
   inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
   pr-grant) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_grant.py" "$@" ;;
+  pr-lanes) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_lanes.py" "$@" ;;  # issue #496: it checks the caller itself
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   relay) exec python3 "$ROOT/lib/fleet_relay_agent.py" "$@" ;;  # fleet-to-fleet relay agent: NAME@FLEET over an outbound-only relay (issue #93)

@@ -214,6 +214,8 @@ def wait_reason(marker, path, calls, root):
             return ""
     except OSError:
         return ""
+    if isinstance(marker.get("prLanes"), str) and not marker.get("calls"):  # issue #496
+        return "PRs waiting on them"
     loop = marker.get("prLoop")
     if isinstance(loop, str) and loop:
         loops = optional_object(root / "pr-loops.json").get("loops")

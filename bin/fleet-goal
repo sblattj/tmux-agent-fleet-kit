@@ -318,6 +318,30 @@ def pr_loop_wait(d):
     return key, st, None, 'pr-loop %s is %s, not waiting' % (key, st or 'not in the registry')
 
 
+def open_texts(d):
+    return [str(q.get('question') or '') for q in d.get(open_key(d), []) if str(q.get('status', '')).lower() in WAIT_OPEN]
+
+
+def pr_lanes_wait(d):
+    """Issue #496: the wait of a goal whose PRs move between lanes, from the PR records: (key, state, ids, why, shared
+    lane), or None for every other goal. The goal's own open calls (a ROUTE hold) are added."""
+    if not d.get('prLanes') and not d.get('prLoop'):
+        return None
+    sys.path.insert(0, os.path.realpath(os.environ['FLEET_GOAL_LIB']))
+    try:
+        import fleet_pr_lanes
+    except ImportError:
+        return None
+    got = fleet_pr_lanes.goal_wait(d, open_texts(d))
+    if got is None:
+        return None
+    key, st, ids, why, lane = got
+    if not why:
+        own = [str(q['id']) for q in d.get(open_key(d), []) if str(q.get('status', '')).lower() in WAIT_OPEN]
+        ids = list(dict.fromkeys(own + ids))
+    return key, st, ids, why, lane
+
+
 def state_root():
     return os.environ.get('FLEET_STATE') or os.path.join(os.path.expanduser('~'), '.local', 'state', 'fleet')
 
@@ -415,7 +439,8 @@ def cmd_would_wait(args):
         sys.exit(1)
     with open(args[0]) as fh:
         d = json.load(fh)
-    plw = pr_loop_wait(d)
+    moved = pr_lanes_wait(d)
+    plw = moved[:4] if moved else pr_loop_wait(d)
     key, st, ids, why = plw if plw else (None, None) + wait_state(d)
     if why:
         print('WOULD NOT WAIT: %s' % why)
@@ -427,7 +452,8 @@ def cmd_would_wait(args):
             if i in gone:
                 print('WOULD NOT WAIT: %s %s' % (i, gone[i][0]))
         sys.exit(1)
-    print('WOULD WAIT: %s (read-only: no wait was recorded)' % (' '.join(ids) if ids else 'pr-loop %s is %s' % (key, st)))
+    what = 'every PR of %s waits on them' % moved[4] if moved and moved[4] else 'pr-loop %s is %s' % (key, st)
+    print('WOULD WAIT: %s (read-only: no wait was recorded)' % (' '.join(ids) if ids else what))
 
 
 def cmd_wait(args):
@@ -459,7 +485,9 @@ def cmd_wait(args):
         d = add_hold(path, d, fl['--on'], fl['--reason'].strip(), blocks)
     holds = dict((str(q['id']), str(q['on'])) for q in d.get(open_key(d), [])
                  if is_hold(q) and str(q.get('status', '')).lower() in WAIT_OPEN)
-    plw = pr_loop_wait(d)
+    moved = pr_lanes_wait(d)
+    shared = moved[4] if moved else None
+    plw = moved[:4] if moved else pr_loop_wait(d)
     if plw:
         loop_key, loop_state, ids, why = plw
     else:
@@ -485,6 +513,8 @@ def cmd_wait(args):
             if i in holds:
                 note += '; %s waits on %s: %s' % (i, holds[i], reasons.get(i))
         print('GOAL WAIT: %s (only open calls remain%s)' % (' '.join(ids), note))
+    elif shared:
+        print('GOAL WAIT: every PR of %s waits on them (a PR-LOOP WAKE starts the next pass)' % shared)
     else:
         print('GOAL WAIT: pr-loop %s is %s (a PR-LOOP WAKE starts the next pass)' % (loop_key, loop_state))
     name = os.environ.get('FLEET_NAME', '')
@@ -500,6 +530,8 @@ def cmd_wait(args):
                 m['holds'] = dict((i, holds[i]) for i in ids if i in holds)
             if loop_key:  # issues #272, #273: a wake for this loop re-arms; tick parks while the loop still waits
                 m.update({'prLoop': loop_key, 'prLoopState': loop_state})
+            if shared:  # issue #496
+                m.update({'prLanes': shared, 'prLanesHeld': open_texts(d)})
             json.dump(m, fh)
             fh.write('\n')
         os.rename(tmp, os.path.join(wd, name + '.json'))

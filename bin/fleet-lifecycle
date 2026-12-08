@@ -835,8 +835,14 @@ def goal_wait(name):
                 e = (json.load(fh).get("loops") or {}).get(d["prLoop"]) or {}
             if e.get("state") not in ("waiting-on-us", "waiting-on-them"):
                 return None
+        if d.get("prLanes"):  # issue #496: a shared PR lane waits while each of its PRs does
+            if os.environ["FLEET_KIT_LIB"] not in sys.path:
+                sys.path.insert(0, os.environ["FLEET_KIT_LIB"])
+            import fleet_pr_lanes
+            if fleet_pr_lanes.shared_wait(name, d.get("prLanesHeld") or ())[1]:
+                return None
         return d
-    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, ImportError):
         return None
 
 
@@ -2279,6 +2285,13 @@ cmd_reopen() {
     model=$(roster_get "$name" model); msrc=$(roster_get "$name" modelSource)
     case $msrc in flag) ;; '') model=$(legacy_model "$name" "$role" "$cli" "$model") ;; *) model= ;; esac
   fi
+  # issue #496: a shared PR lane starts a fresh session on its goal once enough of its PRs closed or moved away
+  local rebuild=0
+  case $name in prs-authored|prs-reviewed)
+    if [ "$fresh" = 0 ] && [ "$natv" = 0 ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pr_lanes.py" prepare-rebuild "$name"; then
+      fresh=1 withgoal=1 rebuild=1
+    fi ;;
+  esac
   # issue #147 lever (d): with the cost mode on, a plain reopen of a claude lane past cost_fresh_context_tokens
   # starts fresh from its handoff instead of resuming the whole transcript; any failure here resumes as before.
   # A worker whose goal is active resumes: a fresh start is a plain prompt and would drop its /goal
@@ -2335,6 +2348,7 @@ cmd_reopen() {
     [ -n "$sid" ] || die "lane $name has no session id; use: fleet reopen $name --fresh"
     FLEET_ROLE= "$fb" launch "$@" "$name" resume "$sid"
   fi
+  [ "$rebuild" = 0 ] || FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_pr_lanes.py" rebuilt "$name" || flog "$name rebuilt, but its session mark was not written"
   roster_merge "$name" "$live"
   flog "$name reopened fresh=$fresh"
 }

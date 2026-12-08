@@ -232,6 +232,13 @@ def main(argv):
             sys.stderr.write('FAIL check needs --goal, --text or --condition\n')
             return 2
         print(json.dumps(a))
+        g = fl.get('--goal') or (condition_goal(_read(fl['--condition'])) if '--condition' in fl else None)
+        if g and (load_goal(g) or {}).get('prLanes') is not None:  # issue #496: the shared PR lanes, and no other lane
+            import fleet_pr_lanes
+            why = fleet_pr_lanes.bundle_refusal(g, fl.get('--name'))
+            if why:
+                sys.stderr.write('FAIL %s\n' % why)
+                return 1
         if len(a['items']) >= 2 and not a['bundleReason']:
             sys.stderr.write('FAIL %s\n' % refusal(fl.get('--name'), a))
             return 1

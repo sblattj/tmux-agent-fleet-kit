@@ -14,6 +14,8 @@
 #   a terminal (prompts, colours), and script exits with gh's exit code. The typescript also holds stderr and echoed
 #   typing, so only the last PR URL in it is recorded. A partly redirected terminal call, or no script, execs gh
 #   untouched and records nothing.
+# - A lane's write to a PR another lane owns is refused with exit 3 while prSweep.lanes is on (issue #496); off, the
+#   check reads the setting and nothing else. FLEET_PR_SHIM=0 does not turn it off.
 # - On exit 0 the PR URL gh printed is recorded by `fleet_pr_ledger.py shim`, silently; a recording failure never
 #   changes the output or the exit code.
 # - Nothing here prints or logs an argument, a token or the environment; the ledger row holds the PR URL, lane,
@@ -45,6 +47,14 @@ for a in "$@"; do  # the first two words that are not flags: gh pr create / glab
   case $a in -*) continue ;; esac
   if [ -z "$sub1" ]; then sub1=$a; else sub2=$a; break; fi
 done
+if [ "$name" = gh ] && [ -n "${FLEET_NAME:-}" ] && [ -n "${FLEET_STATE:-}" ] && [ -n "$here" ] \
+  && [ -f "$here/../fleet_pr_lanes.py" ]; then
+  case " $* " in
+    *" pr "*|*" api "*)
+      python3 "$here/../fleet_pr_lanes.py" gate-gh "$@" </dev/null
+      [ $? != 3 ] || exit 3 ;;
+  esac
+fi
 create=0
 case $name:$sub1:$sub2 in gh:pr:create|glab:mr:create) create=1 ;; esac
 

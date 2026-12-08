@@ -513,6 +513,9 @@ def pr_sweep_errors(ps):
         errs.append("prSweep.everyMin must be an int >= 1")
     if "watchBabysits" in ps and not isinstance(ps["watchBabysits"], bool):  # issue #355
         errs.append("prSweep.watchBabysits must be true or false")
+    if "lanes" in ps:  # issue #496
+        import fleet_pr_lanes
+        errs.extend(fleet_pr_lanes.setting_errors(ps["lanes"]))
     for group, kinds in (("hosts", PR_SWEEP_HOSTS), ("tickets", PR_SWEEP_TICKETS)):
         items = ps.get(group, [])
         if not isinstance(items, list):

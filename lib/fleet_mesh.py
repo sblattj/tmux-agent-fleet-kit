@@ -2172,6 +2172,11 @@ def rearm_reason(frm, text, marker):
     (NAME@FLEET, issue #93) never re-arms: calls and answers are local, whatever its text names."""
     if "@" in (frm or ""):
         return None
+    if marker.get("prLanes"):  # issue #496: a shared PR lane, woken for any PR it owns now
+        import fleet_pr_lanes
+        key = fleet_pr_lanes.owns_wake(marker["prLanes"], text)
+        if key:
+            return "wake %s" % key
     holds = marker.get("holds") if isinstance(marker.get("holds"), dict) else {}
     calls = [q for q in (marker.get("calls") or []) if isinstance(q, str) and q]
     if holds and calls and all(q in holds for q in calls):

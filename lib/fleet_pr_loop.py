@@ -559,6 +559,7 @@ def load_registry(strict=False):
 
 def edit_registry(fn, strict=False):
     """Read-modify-write under an exclusive flock; fn(d) mutates d. Returns fn's result."""
+    strict = strict or _lanes().checks_on()  # issue #496: never write an empty registry over an unreadable one
     with _locked():
         d = _read(strict=strict)
         res = fn(d)
@@ -572,6 +573,8 @@ def put_loop(entry):
 
     def f(d):
         cur = d["loops"].get(entry["key"]) or {}
+        if _lanes().checks_on():  # issue #496: turned on while this start was launching
+            raise ValueError("pr-lanes was turned on meanwhile; run the sweep again")
         cur.update(entry)
         d["loops"][entry["key"]] = cur
         return cur
@@ -656,6 +659,10 @@ def owner_lane(ev):
             return None
         rows.sort(key=lambda r: (L.RANK.get(r.get("source"), 9), r.get("at") or ""))
         loops = {e.get("lane") for e in _read()["loops"].values() if isinstance(e, dict)}
+        for e in _read()["loops"].values():  # issue #496: a lane that handed its PR over is a loop lane too
+            loops |= set(e["pastLanes"]) if isinstance(e, dict) and isinstance(e.get("pastLanes"), dict) else set()
+        if _lanes().checks_on():
+            loops |= set(_lanes().SHARED.values())
         lane = next((r["lane"] for r in rows if r["lane"] not in loops), None)
         if not lane:
             return None
@@ -759,11 +766,14 @@ def idle_wait(entry, fp):
         with open(os.path.join(state_dir(), "goal-wait", lane + ".json")) as f:
             m = json.load(f)
         calls = [c for c in m.get("calls") or [] if isinstance(c, str) and c]
-        if m.get("prLoop") != key or not calls:
+        shared = bool(m.get("prLanes")) and m["prLanes"] == lane  # issue #496: one marker for all its PRs
+        if not shared and (m.get("prLoop") != key or not calls):
             return None
         g = m.get("goal") or ""
         if not g or m.get("goalMtime") is None or os.path.getmtime(g) > float(m["goalMtime"]) + 1:
             return None
+        if shared:
+            return _lanes().idle_calls(entry)
         if open_calls(calls) != calls:
             return None
         return calls
@@ -867,6 +877,9 @@ def babysit(snaps, regex=None, cfg=None):
                 res.append(("LANE", key, "lane=%s as=%s state=%s" % (held, ev["as"], ev["state"]), ev))
                 continue
             mine = isinstance(cur, dict) and cur.get("lane") == DESK
+            if not mine and _lanes().checks_on():  # issue #496: the sweep gives it a lane
+                res.append(("LANE", key, "lane=pr-lanes as=%s state=%s" % (ev["as"], ev["state"]), ev))
+                continue
             if ev["state"] != WAITING:
                 if mine:
                     edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
@@ -883,7 +896,10 @@ def babysit(snaps, regex=None, cfg=None):
 
             def claim(d, ev=ev, fp=fp):
                 e = d["loops"].get(ev["key"])
+                on = _lanes().checks_on()
                 if not isinstance(e, dict) or e.get("lane") != DESK:
+                    if on:
+                        raise _lanes().NotOwner("%s moved to a lane meanwhile" % ev["key"])
                     e = {"key": ev["key"], "as": ev["as"], "lane": DESK, "createdAt": now_iso()}
                     if isinstance(d["loops"].get(ev["key"]), dict) and d["loops"][ev["key"]].get("lane"):
                         e["prevLane"] = d["loops"][ev["key"]]["lane"]
@@ -892,7 +908,8 @@ def babysit(snaps, regex=None, cfg=None):
                 was_open = open_calls(e.get("calls"))
                 idle = bool(was_open) and was_open == [c for c in e.get("calls") or [] if c] and \
                     e.get("seenFingerprint") == fp
-                e["calls"] = was_open
+                if not on:  # issue #496: while on, an answered call stays until its owner settles it
+                    e["calls"] = was_open
                 _apply_eval(e, ev)
                 return was_open if idle else None
             waiting = edit_registry(claim)
@@ -902,6 +919,8 @@ def babysit(snaps, regex=None, cfg=None):
                                                             "call(s)")), ev))
                 continue
             res.append(("WORK", key, "as=%s next=%s" % (ev["as"], json.dumps(ev["next"])), ev))
+        except _lanes().NotOwner as error:
+            res.append(("LANE", key, "lane=pr-lanes %s" % error, ev))
         except ServerMismatch as error:
             res.append(("FAIL", key, str(error), ev))
     return res
@@ -1056,21 +1075,23 @@ def _run(argv, **kw):
     return subprocess.run(argv, capture_output=True, text=True, **kw)
 
 
-def _write_goal(key, role, lane, url, host="github", host_name=None):
-    """Create (or reuse) the goal file and the condition file. Returns (goal path, condition path)."""
+def _write_goal(key, role, lane, url, host="github", host_name=None, doc=None):
+    """Create (or reuse) the goal file and the condition file. Returns (goal path, condition path). DOC replaces the
+    loop goal's text (fleet_pr_lanes, issue #496)."""
     os.makedirs(loop_dir(), exist_ok=True)
     goal = os.path.join(loop_dir(), lane + ".goal.json")
     cond = os.path.join(loop_dir(), lane + ".cond.txt")
     fg = os.path.join(ROOT, "bin", "fleet-goal")
-    doc = goal_doc(key, role, lane, url, host, host_name)
+    doc = doc or goal_doc(key, role, lane, url, host, host_name)
     if not os.path.exists(goal):
         r = _run(["bash", fg, "new", goal, "--goal", doc["goal"], "--report-to", "ROUTE"])
         if r.returncode != 0:
             raise RuntimeError("fleet-goal new: %s" % (r.stderr.strip() or r.stdout.strip()))
         with open(goal) as f:
             d = json.load(f)
-        for k in ("phases", "gates", "mustNot", "nextAction", "prLoop"):
-            d[k] = doc[k]
+        for k in ("phases", "gates", "mustNot", "nextAction", "prLoop", "prLanes"):
+            if k in doc:
+                d[k] = doc[k]
         d["changelog"].append({"at": now_iso(), "change": "pr-loop goal", "why": "fleet pr-loop start %s" % key})
         fd, tmp = tempfile.mkstemp(prefix=".goal.", dir=loop_dir())
         with os.fdopen(fd, "w") as f:
@@ -1104,6 +1125,11 @@ def _repos():
     return fleet_pr_repos
 
 
+def _lanes():
+    import fleet_pr_lanes  # issue #496: shared and dedicated PR lanes, off unless prSweep.lanes is set
+    return fleet_pr_lanes
+
+
 def allow_gate(key, cfg=None):
     """Issue #354: raise PermissionError unless KEY's repo is on prSweep.repos (CFG, else the box's watch.json).
     A missing or empty list refuses every PR."""
@@ -1128,12 +1154,28 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     cli = cli or default_cli()
     if cli not in CLIS:
         raise ValueError("--cli must be claude, codex or opencode")
-    reg = _read()
+    lanes = _lanes() if _lanes().checks_on() else None  # issue #496
+    reg = _read(strict=bool(lanes))
     cur = reg["loops"].get(key)
-    taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
-    lane = (cur or {}).get("lane")
-    if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
-        lane = lane_for(key, taken)
+    if lanes:
+        if not dry_run:
+            _guard("start")
+        key, cur = lanes.find(reg["loops"], key)[0] or key, lanes.find(reg["loops"], key)[1]
+        verb, lane = lanes.place(key, role, cur, reg["loops"], dry_run)
+        if verb in ("LIVE", "PARKED"):
+            return verb, lane
+        if verb:
+            if dry_run:
+                out("would %s %s: %s -> %s" % (verb.lower(), key, cur["lane"], lane))
+                return "DRY", lane
+            if ev:
+                edit_registry(lambda d: _apply_eval(d["loops"][key], ev))
+            return "START", lanes.take(key, verb, lane, start_dir=dir_, cli=cli, no_proof=no_proof, yes=yes)
+    else:
+        taken = {e.get("lane"): k for k, e in reg["loops"].items() if isinstance(e, dict)}
+        lane = (cur or {}).get("lane")
+        if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
+            lane = lane_for(key, taken)
     status = lane_status(lane)
     _, bound = poller_context(key, cur)
     if bound and ev:
@@ -1166,10 +1208,15 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         out("goal: %s" % goal_doc(key, role, lane, url, host, host_name)["goal"])
         return "DRY", lane
     _guard("start")
-    _goal, cond = _write_goal(key, role, lane, url, host, host_name)
-    r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes), stdin=subprocess.DEVNULL, timeout=900)
-    if r.returncode != 0:
-        raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
+    if lanes:
+        launched = lanes.open_lane(key, {"as": role, "url": url, "host": host, "hostName": host_name}, lane, dir_, cli,
+                                   no_proof, yes)
+        _goal = lanes.goal_path(lane)
+    else:
+        _goal, cond = _write_goal(key, role, lane, url, host, host_name)
+        r = _run(launch_argv(lane, cli, cond, dir_, no_proof, yes), stdin=subprocess.DEVNULL, timeout=900)
+        if r.returncode != 0:
+            raise RuntimeError("fleet launch %s: %s" % (lane, (r.stderr.strip() or r.stdout.strip())[-400:]))
     entry = {"key": key, "as": role, "lane": lane, "cli": cli, "host": host, "goal": _goal, "createdAt": now_iso(),
              "state": WAITING, "next": "refresh the snapshot and run one loop pass",
              "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
@@ -1183,6 +1230,8 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
         _apply_eval(entry, ev, bound=bound)
         if ev["state"] != WAITING:  # started by hand on a quiet PR: still run the first pass before parking
             entry["state"] = WAITING
+    if lanes:
+        return "START", lanes.register(entry, launched)
     put_loop(entry)
     return "START", lane
 
@@ -1509,6 +1558,7 @@ def cmd_update(a):
     s = mine[-1]
 
     def f(d):
+        _lanes().require_owner(d, a.key)
         e = d["loops"].get(a.key)
         if not e:
             return None
@@ -1560,7 +1610,7 @@ def cmd_update(a):
     try:
         result = edit_registry(f)
     except (OSError, ValueError, KeyError) as error:
-        _die("update: %s" % error)
+        _die("update: %s" % error, getattr(error, "code", 1))
     if result is None:
         _die("no pr-loop for %s (fleet pr-loop start)" % a.key)
     ev, tracked = result
@@ -1595,6 +1645,7 @@ def cmd_ack(a):
         pins[tid] = {"at": comment_key(last), "call": call} if call else comment_key(last)
 
     def f(d):
+        _lanes().require_owner(d, a.key)
         e = d["loops"].get(a.key)
         if not e:
             return None
@@ -1607,8 +1658,8 @@ def cmd_ack(a):
         return acked
     try:
         result = edit_registry(f)
-    except ServerMismatch as error:
-        _die("ack: %s" % error)
+    except (ServerMismatch, OSError, ValueError) as error:
+        _die("ack: %s" % error, getattr(error, "code", 1))
     if result is None:
         _die("ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
     for tid, k in sorted(pins.items()):
@@ -1645,6 +1696,7 @@ def cmd_check_ack(a):
         pins[name] = {"sha": head, "call": call} if call else head
 
     def f(d):
+        _lanes().require_owner(d, a.key)
         e = d["loops"].get(a.key)
         if not e:
             return None
@@ -1656,8 +1708,8 @@ def cmd_check_ack(a):
         return ev
     try:
         ev = edit_registry(f)
-    except ServerMismatch as error:
-        _die("check-ack: %s" % error)
+    except (ServerMismatch, OSError, ValueError) as error:
+        _die("check-ack: %s" % error, getattr(error, "code", 1))
     if ev is None:
         _die("check-ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
     for name, k in sorted(pins.items()):
@@ -1761,7 +1813,10 @@ def cmd_sweep(a):
             print("%s %s lane=%s as=%s state=%s next=%s" % (verb, key, lane, ev["as"], ev["state"],
                                                             json.dumps(ev["next"])))
         except PermissionError as e:
-            _die(str(e))
+            if not isinstance(e, _lanes().NotOwner):
+                _die(str(e))
+            fails += 1
+            print("FAIL %s %s" % (key, e))
         except (ValueError, KeyError, RuntimeError, OSError, subprocess.SubprocessError) as e:
             fails += 1
             print("FAIL %s %s" % (key, e))
@@ -2046,6 +2101,8 @@ def cmd_babysit(a):
 
 
 def cmd_migrate(a):
+    if _lanes().checks_on():
+        _die("migrate: pr-lanes assigns the PRs while it is on (fleet pr-lanes adopt, or off)")
     if a.apply:
         try:
             _guard("migrate --apply")

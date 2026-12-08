@@ -281,8 +281,9 @@ def sweep_lines(ps):
 
 
 def babysits(ps):
-    """Issue #355: prSweep.watchBabysits, default on. Only an explicit false brings back one lane per PR."""
-    return not (isinstance(ps, dict) and ps.get("watchBabysits") is False)
+    """Issue #355: prSweep.watchBabysits, default on. Only an explicit false brings back one lane per PR. With
+    prSweep.lanes set (issue #496) every PR goes to a lane."""
+    return not (isinstance(ps, dict) and (ps.get("watchBabysits") is False or "lanes" in ps))
 
 
 def _failed_hosts(errors):
