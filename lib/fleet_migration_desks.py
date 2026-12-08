@@ -506,15 +506,70 @@ class StartInbox(core.Unit):
         return (inbox_runs(self.ctx.roles().get("desks"), off_entries(self.ctx)[0])
                 and panes.RUNNING in panes.desk_states(self.ctx, self.ctx.roster()).values())
 
+    def strays(self, again):
+        """Panes that run INBOX without its roster row. A launch that is killed after tmux opened the pane and before it wrote
+        the row leaves one. No fleet command sees it, and the next start would open a second INBOX or refuse."""
+        snap = owner.snapshot()
+        if snap is None:
+            raise core.Refusal(f"tmux can't show whether INBOX runs; look at it, {again}")
+        return [pane for pane in snap if owner.state("INBOX", pane, snap, str(self.ctx.roots.state), no_dead=True) == owner.OWN
+                and (pane != row(self.ctx, "INBOX").get("pane") or pane == self.record.get("stray"))]
+
+    def put_row_back(self):
+        def change(roster):
+            roster.pop("INBOX", None)
+            if self.record["row"] is not None:
+                roster["INBOX"] = self.record["row"]
+            return roster
+        fleet_roster.update(change, str(self.ctx.roots.state))
+
+    def clear(self, fd, again):
+        """Close what a killed start left. Only once this unit has begun to start INBOX, and under its lane lock."""
+        for pane in self.strays(again):
+            # The mark comes first: after a kill, this row must not pass for a started INBOX. The stop command needs the row,
+            # and an old pid in it could be another process by now.
+            self.remember(stray=pane)
+            fleet_roster.merge("INBOX", {"pane": pane, "pid": None}, str(self.ctx.roots.state))
+            end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=again)
+        if self.record.get("stray"):
+            if row(self.ctx, "INBOX").get("pane") == self.record["stray"]:
+                self.put_row_back()
+            self.remember(stray=None)
+
+    def after_a_kill(self, again):
+        """The same tmux server as before, and no `fleet desks up` still at work that a killed update left running."""
+        if self.record["socket"] != self.ctx.socket:
+            was = self.record["socket"] or "(unset)"
+            raise core.Refusal(f"INBOX was started with FLEET_TMUX_SOCKET={was}; set it like that, {again}")
+        end = time.monotonic() + lane_limit()
+        while True:
+            try:
+                holder = os.readlink(self.ctx.roots.state / "locks/desks-layout")  # lib/fleet_desks_lock.sh
+            except FileNotFoundError:
+                return
+            if not holder.isdigit() or not fleet_side.pid_alive(int(holder)):
+                return
+            if time.monotonic() >= end:
+                raise core.Refusal(f"a fleet desks command is still running (pid {holder}); wait for it, {again}")
+            time.sleep(0.2)
+
     def preflight(self):
         if self.wanted():
+            found = "started" not in self.record and self.strays(AGAIN)
+            if found:
+                raise core.Refusal(f"INBOX runs in pane {found[0]}, which the roster doesn't have; close it, {AGAIN}")
             cli = row(self.ctx, "INBOX").get("cli") or fleet_roles.resolve("cli", "desks", settings=self.ctx.roles())[0]
             core.require_tested_cli("INBOX", cli, self.ctx.old)
 
     def apply(self):
+        if self.record.get("started"):
+            self.after_a_kill(AGAIN)
+            with lane("INBOX") as fd:
+                self.clear(fd, AGAIN)
         if self.wanted():
             if "started" not in self.record:
-                self.remember(started=not is_live(self.ctx, "INBOX"), had_row="INBOX" in self.ctx.roster())
+                self.remember(started=not is_live(self.ctx, "INBOX"), row=self.ctx.roster().get("INBOX"),
+                              socket=self.ctx.socket)
             where = row(self.ctx, "ROUTE").get("dir")
             code, out, err = self.ctx.fleet("desks", "up", "--only", "INBOX", "--resume", *no_proof(),
                                             *(["--dir", where] if where and os.path.isdir(where) else []), timeout=1200)
@@ -531,23 +586,30 @@ class StartInbox(core.Unit):
             return
         if started_here(self.ctx, "INBOX"):
             raise core.Refusal("the rollback closes INBOX and was started in its pane; start it in a plain shell or in ROUTE")
+        self.check_work()
+
+    def check_work(self):
         why = running_work(self.ctx, "INBOX")
         if why:
             raise core.Refusal(f"{why}, {self.BACK}")
 
     def undo(self):
+        """Close it and put its row back as it was. Without a row before, it goes: `fleet desks up` of 0.x would start INBOX
+        for it. Its messages stay on disk."""
         if not self.record.get("started"):
             return
+        self.after_a_kill(self.BACK)
         with lane("INBOX", self.BACK) as fd:
+            self.clear(fd, self.BACK)
             if is_live(self.ctx, "INBOX"):
                 wait_idle(self.ctx, "INBOX", self.BACK)
+                self.check_work()  # again: it may have begun something since preflight_undo()
                 end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=self.BACK)  # park refuses a standing desk
-        if not self.record["had_row"]:  # with a row, `fleet desks up` of 0.x would start it. Its messages stay on disk.
-            fleet_roster.delete("INBOX", str(self.ctx.roots.state))
+            self.put_row_back()
 
     def undone(self):
-        return not self.record.get("started") or (not is_live(self.ctx, "INBOX")
-                                                  and (self.record["had_row"] or "INBOX" not in self.ctx.roster()))
+        return not self.record.get("started") or (not is_live(self.ctx, "INBOX") and not self.strays(self.BACK)
+                                                  and ("INBOX" in self.ctx.roster()) == (self.record["row"] is not None))
 
 
 def kept(ctx):

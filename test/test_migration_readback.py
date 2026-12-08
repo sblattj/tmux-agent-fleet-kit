@@ -56,8 +56,10 @@ class ReadBack(Case):
         self.assertEqual(self.counts(), {"ROUTE": 1, "DECIDE": 1, "INBOX": 1})
 
     def test_inbox_missing_or_off_goes_to_decide(self):
-        for roster, off in (({}, {}), ({"INBOX": {}}, {"INBOX": {}})):
-            with self.subTest(roster=roster):
+        left_out = 'desks = ["ROUTE", "DECIDE"]\n'
+        for roster, off, roles in (({}, {}, ""), ({"INBOX": {}}, {"INBOX": {}}, ""), ({"INBOX": {}}, {}, left_out)):
+            with self.subTest(roster=roster, off=off):
+                (self.tmp / "config/roles.toml").write_text(roles)
                 self.put("roster.json", roster)
                 self.put("desks-off.json", off)
                 unit = self.unit()
@@ -66,6 +68,13 @@ class ReadBack(Case):
                 text = self.inbox("DECIDE")[0]["text"]
                 self.assertIn("saved 2 items for DECIDE", text)
                 self.assertIn("--to DECIDE --open` and `fleet saved-work list --to INBOX --open", text)
+
+    def test_inbox_left_out_but_running_gets_its_own(self):
+        (self.tmp / "config/roles.toml").write_text('desks = ["ROUTE", "DECIDE"]\n')
+        self.live("INBOX")
+        self.assertTrue(readback.inbox_reads(self.ctx()))
+        self.panes = self.panes.split("\n")[0]
+        self.assertFalse(readback.inbox_reads(self.ctx()))
 
     def test_killed_after_a_message_went_out(self):
         unit = self.unit()

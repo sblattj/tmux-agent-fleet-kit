@@ -3,16 +3,20 @@
 import hashlib
 import sys
 
+import fleet_migration_panes as panes
 import fleet_migration_save as save
 import fleet_update_migration as core
+from fleet_desks_retired import inbox_runs
 
 SENDER = "fleet-update"
 
 
 def inbox_reads(ctx):
-    """INBOX is in the roster and the human has not turned it off."""
-    off = save.read_json(ctx.roots.state / "desks-off.json") or {}
-    return "INBOX" in ctx.roster() and "INBOX" not in off
+    """INBOX is in the roster, the human has not turned it off, and it runs on this fleet: by the rule, or because it does
+    although the desks line leaves it out. A row alone can be from long ago."""
+    off, row = save.read_json(ctx.roots.state / "desks-off.json") or {}, ctx.roster().get("INBOX")
+    return row is not None and "INBOX" not in off and (
+        inbox_runs(ctx.roles().get("desks"), off) or panes.desk_states(ctx, {"INBOX": row})["INBOX"] == panes.RUNNING)
 
 
 def message(ctx, desk, names, count):
