@@ -66,6 +66,10 @@ FAKE_REOPEN = r'''#!/usr/bin/env python3
 import json, os, sys
 from pathlib import Path
 s = Path(os.environ["FLEET_STATE"])
+if sys.argv[1] == "launch":
+    with (s / "launches").open("a") as log:
+        log.write(json.dumps(sys.argv[2:]) + "\n")
+    sys.exit(0)
 verb, lane, flag = sys.argv[1:]
 if verb == "send":
     with (s / "sweep-sends").open("a") as log:
@@ -554,6 +558,165 @@ class PollerCLI(unittest.TestCase):
             with self.subTest(case=case):
                 self.assert_legacy_parity(case, lambda fleet: run(fleet, case))
 
+    def test_checkpoint_free_watch_start_and_sweep_match_legacy_server_behavior(self):
+        lane = "test-poll-a"
+        repo = "example/gitlab"
+        key = repo + "#1"
+        path = "/projects/example%2Fgitlab/merge_requests/1"
+        separate_web = "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+        api, routes, _ = self.http()
+        other_api, other_routes, _ = self.http()
+        other_routes.update({"/user": (200, {"id": 2, "username": "fixture-author"}),
+                             "/merge_requests": (200, [])})
+        rows = str(self.state / "discovery.jsonl")
+
+        def run(fleet, case, role):
+            for name in ("sweep-sends", "launches"):
+                (self.state / name).unlink(missing_ok=True)
+            shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
+            launch = case == "new-separate-web"
+            hosts = [{"kind": "gitlab", "api": api}]
+            if case in {"renamed", "two-hosts"}:
+                hosts[0]["name"] = "one"
+            if case == "two-hosts":
+                hosts.append({"kind": "gitlab", "api": other_api, "name": "two"})
+            config = {"prSweep": {"repos": [repo], "hosts": hosts}}
+            self.put("watch.json", config)
+            entry = {"key": key, "lane": lane, "as": role, "state": "waiting-on-them",
+                     "host": "bitbucket" if case == "wrong-kind" else "gitlab"}
+            if case == "saved-url":
+                entry["url"] = separate_web
+            self.put("pr-loops.json", {"loops": {} if launch else {key: entry}})
+            self.put("roster.json", {} if launch else {lane: {"status": "parked", "cli": "codex"}})
+            routes.update({"/user": (200, {"id": 1, "username": "fixture-author"}),
+                           "/merge_requests": (200, [{"references": {"full": repo + "!1"}}]),
+                           path + "/approvals": (200, {"approved_by": []}),
+                           path + "/discussions": (200, [])})
+            trace = []
+            for step, head in enumerate("abc" if not launch else "a"):
+                if step and case == "renamed":
+                    hosts[0]["name"] = "renamed"
+                    self.put("watch.json", config)
+                web = separate_web if launch or (step and case == "changed-url") else api + "/pr/1"
+                pr = {"state": "opened", "sha": head * 40, "web_url": web,
+                      "author": {"username": "fixture-author" if role == "author" else "outside"},
+                      "reviewers": [{"username": "fixture-author"}],
+                      "head_pipeline": {"status": "failed"}}
+                if case == "needs-work":
+                    pr.update(detailed_merge_status="requested_changes", head_pipeline={"status": "success"})
+                routes[path] = (200, pr)
+                discovery = self.parity_capture(fleet, trace, "discover", "--config", str(self.state / "watch.json"),
+                                                "--out", rows)
+                self.assertEqual(discovery.returncode, 0, discovery.stderr)
+                trace.extend(self.lines("discovery.jsonl"))
+                sweep = self.parity_capture(fleet, trace, "sweep", rows, "--cli", "codex")
+                self.assertEqual(sweep.returncode, 0, sweep.stdout + sweep.stderr)
+                self.assertIn(("START " if launch else "WAKE ") + key, sweep.stdout)
+                if not launch:
+                    snap = self.parity_capture(fleet, trace, "snapshot", "gitlab", key)
+                    self.assertEqual(snap.returncode, 0, snap.stderr)
+                    update = self.parity_capture(fleet, trace, "update", key, "-", stdin=snap.stdout)
+                    self.assertEqual(update.returncode, 0, update.stderr)
+            registry = self.get("pr-loops.json")
+            entry = registry["loops"][key]
+            entry.pop("updated", None)
+            entry.pop("createdAt", None)
+            sends, launches = self.lines("sweep-sends"), self.lines("launches")
+            self.assertEqual((len(sends), len(launches)), (0, 1) if launch else (3, 0))
+            self.assertFalse((self.state / "pr-poller" / "checkpoints.json").exists())
+            goal = json.loads(Path(entry["goal"]).read_text()) if launch else {}
+            return self.normalize_parity({"trace": trace, "registry": registry, "sends": sends,
+                                          "launches": launches, "goal": goal.get("prLoop"),
+                                          "goalPhases": goal.get("phases")})
+
+        cases = [(name, "author") for name in ("renamed", "saved-url", "changed-url", "wrong-kind",
+                                              "plain", "two-hosts", "needs-work", "new-separate-web")]
+        cases.append(("new-separate-web", "reviewer"))
+        for case, role in cases:
+            with self.subTest(case=case, role=role):
+                self.assert_legacy_parity("watch-" + case + "-" + role, lambda fleet: run(fleet, case, role))
+
+    def test_updates_without_a_checkpoint_replace_stale_poll_observations(self):
+        key, _path, _url, _routes, _hits, pr = self.gitlab()
+        checkpoint = self.state / "pr-poller" / "checkpoints.json"
+
+        def record_lane_pass():
+            snap = self.loop("snapshot", "gitlab", key)
+            self.put("lane-snap", json.loads(snap))
+            return self.loop("update", key, str(self.state / "lane-snap"))
+
+        for lane_saw_new_head in (False, True):
+            with self.subTest(lane_saw_new_head=lane_saw_new_head):
+                self.tracks((key, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}))
+                checkpoint.unlink(missing_ok=True)
+                pr.update(sha=SHA, head_pipeline={"status": "failed"})
+                self.assertEqual(self.fleet("once")["sent"], 1)
+                self.assertIn("reason checks-red", record_lane_pass())
+                checkpoint.write_text("{")
+                if lane_saw_new_head:
+                    pr["sha"] = "b" * 40
+                else:
+                    pr["head_pipeline"] = {"status": "success"}
+                record_lane_pass()
+                entry = self.get("pr-loops.json")["loops"][key]
+                checkpoint.unlink()
+                pr["head_pipeline"] = {"status": "failed"}
+                self.assertEqual(self.fleet("once")["sent"], 0 if lane_saw_new_head else 1)
+                self.assertNotIn("seenPollFingerprint", entry)
+                self.assertNotIn("seenPollObservation", entry)
+                self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_first_azure_poll_does_not_repeat_a_comment_seen_by_legacy_update(self):
+        api, routes, _ = self.http()
+        key = "example/project/ado#1"
+        path = "/project/_apis/git/repositories/ado/pullRequests/1"
+        human = {"id": 1, "content": "Please clarify", "author": {"id": "outside"},
+                 "publishedDate": "2026-01-01T00:00:00Z"}
+        bot = {"id": 2, "content": "Build notice", "author": {"id": "automated", "isBot": True},
+               "publishedDate": "2026-01-01T00:00:01Z"}
+        self.add_host("ado", org="example", project="project", base=api, repos=["ado"])
+        self.tracks((key, {"host": "ado", "as": "author", "lane": "test-poll-a"}))
+        routes.update({
+            "/_apis/connectionData": (200, {"authenticatedUser": {"id": "fixture-author"}}),
+            path: (200, {"status": "active", "createdBy": {"id": "fixture-author"},
+                         "lastMergeSourceCommit": {"commitId": SHA}, "reviewers": []}),
+            path + "/statuses": (200, {"value": [{"state": "succeeded"}]}),
+            path + "/threads": (200, {"value": [{"id": 1, "status": "active",
+                                               "threadContext": {"filePath": "/example.py"},
+                                               "comments": [human, bot]}]}),
+        })
+        self.put("lane-snap", json.loads(self.loop("snapshot", "ado", key)))
+        self.loop("update", key, str(self.state / "lane-snap"))
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+        human["content"] = "Please clarify the changed behavior"
+        self.assertEqual(self.fleet("once")["sent"], 1)
+        self.assertEqual(self.fleet("once")["sent"], 0)
+
+    def test_status_detects_deleted_and_structurally_damaged_checkpoints(self):
+        active = snapshot(FIRST)
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.once(active)
+        self.assertEqual(self.fleet("status", "--json")["status"], "ok")
+        path = "pr-poller/checkpoints.json"
+        good = self.get(path)
+        for field in ("comments", "threadFacts", "deleted"):
+            with self.subTest(field=field):
+                self.put(path, good)
+                if field == "deleted":
+                    (self.state / path).unlink()
+                else:
+                    damaged = self.get(path)
+                    damaged["prs"][FIRST][field] = None
+                    self.put(path, damaged)
+                status = self.fleet("status", "--json", rc=1)
+                self.assertEqual(status["status"], "degraded")
+                self.assertIn("checkpointError", status)
+                if field != "deleted":
+                    self.assertEqual(self.once(active, rc=1)["errors"], 1)
+        self.once(active)
+        self.assertEqual(self.fleet("status", "--json")["status"], "ok")
+
     def test_checkpointed_stopped_poller_sweeps_stay_quiet_with_bot_comments(self):
         lane = "test-poll-a"
         goal = self.state / "fixture-goal.json"
@@ -985,11 +1148,32 @@ os.replace = kill_before_registry
         self.loop("snapshot", "gitlab", key, "--host-name", "other", rc=1)
         self.assertEqual(other_hits, [])
         self.loop("rebind", key, "gitlab", "--host-name", "other", "--url", other_url)
+        # A rebind selects the new server even before the first observation for its revision.
+        self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key))["pr"]["url"], other_url)
         self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key, "--host-name", "other"))["pr"]["url"], other_url)
         self.assertEqual(self.fleet("once")["checked"], 1)
         self.assertEqual(json.loads(self.loop("snapshot", "gitlab", key))["pr"]["url"], other_url)
         self.assertIn(path, other_hits)
         self.assertEqual(hits.count(path), 1)
+
+    def test_rebind_stays_pinned_during_checkpoint_damage(self):
+        key, path, url, routes, hits, pr = self.gitlab()
+        other, other_routes, _ = self.http()
+        self.add_host("gitlab", api=other, name="other")
+        other_url = pr["web_url"].replace(url, other)
+        other_routes.update(routes)
+        other_routes[path] = (200, dict(pr, web_url=other_url))
+        self.loop("rebind", key, "gitlab", "--host-name", "other", "--url", other_url)
+        self.assertEqual(self.fleet("once")["checked"], 1)
+        checkpoint = self.state / "pr-poller" / "checkpoints.json"
+        checkpoint.write_text("{")
+        snap = json.loads(self.loop("snapshot", "gitlab", key))
+        self.assertEqual(snap["pr"]["url"], other_url)
+        self.assertNotIn("wakeReasons", snap)
+        self.put("lane-snap", snap)
+        self.loop("update", key, str(self.state / "lane-snap"))
+        self.assertEqual(self.get("pr-loops.json")["loops"][key]["url"], other_url)
+        self.assertEqual(hits, [])
 
     def test_same_host_queue_gives_late_prs_a_turn(self):
         key, path, url, routes, hits, pr = self.gitlab()

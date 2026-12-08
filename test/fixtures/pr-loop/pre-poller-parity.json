@@ -1130,5 +1130,853 @@
       "version": 1
     },
     "sends": []
+  },
+  "watch-changed-url-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at cccccccccccc: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "daa35f2053581882",
+          "state": "waiting-on-us",
+          "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://web.example.invalid/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://web.example.invalid/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ]
+    ]
+  },
+  "watch-needs-work-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "address the needs-work review: draft the change and the reply (one DECIDE call)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "address the needs-work review: draft the change and the reply (one DECIDE call)",
+          "reasons": [
+            {
+              "code": "needs-work",
+              "text": "a needs-work review is on our PR"
+            }
+          ],
+          "seenFingerprint": "d97965badc9ecca3",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: address the needs-work review: draft the change and the reply (one DECIDE call)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: address the needs-work review: draft the change and the reply (one DECIDE call)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: address the needs-work review: draft the change and the reply (one DECIDE call)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"address the needs-work review: draft the change and the reply (one DECIDE call)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"needs-work\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"address the needs-work review: draft the change and the reply (one DECIDE call)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"needs-work\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: address the needs-work review: draft the change and the reply (one DECIDE call)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"address the needs-work review: draft the change and the reply (one DECIDE call)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"needs-work\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"address the needs-work review: draft the change and the reply (one DECIDE call)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"needs-work\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: address the needs-work review: draft the change and the reply (one DECIDE call)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"address the needs-work review: draft the change and the reply (one DECIDE call)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"passing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"needs-work\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"address the needs-work review: draft the change and the reply (one DECIDE call)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"passing\", \"reviewState\": \"needs-work\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: address the needs-work review: draft the change and the reply (one DECIDE call)\n",
+        ""
+      ]
+    ]
+  },
+  "watch-new-separate-web-author": {
+    "goal": {
+      "as": "author",
+      "host": "gitlab",
+      "key": "example/gitlab#1",
+      "lane": "prl-gitlab-1",
+      "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+    },
+    "goalPhases": [
+      {
+        "id": "P1-snapshot",
+        "title": "Refresh the snapshot: `fleet pr-loop snapshot gitlab example/gitlab#1 > SNAP.json` (gitlab), or if that host has no producer, fill the host-neutral schema (INTERFACES.md, PR loops) from the code host's CLI into SNAP.json"
+      },
+      {
+        "id": "P2-eval",
+        "title": "Run `fleet pr-loop eval SNAP.json`, then `fleet pr-loop update example/gitlab#1 SNAP.json`"
+      },
+      {
+        "id": "P3-work",
+        "title": "For each action, do the read-only work: re-review the head sha, verify a claimed fix at that sha, read the thread; then draft the exact post (approve, needs work, reply, resolve)"
+      },
+      {
+        "id": "P4-decide",
+        "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\", host: \"gitlab\"}`, so a pick is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks [\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to post nothing on a thread, run `fleet pr-loop ack example/gitlab#1 SNAP.json <thread-id> --call <call id>`: the thread reads as declined by the human, never as pending work (local, posts nothing; a new comment raises it again). Only a red REQUIRED check fails the build (a non-required red check is a check-optional note); when the human's answer is to leave a red check as is, run `fleet pr-loop check-ack example/gitlab#1 SNAP.json <check-name> --call <call id>`: it reads as waived at this head sha (a new commit raises it again) and the loop re-evaluates."
+      },
+      {
+        "id": "P5-wait",
+        "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the turn's last command and end the turn: the answer re-arms the goal. When the state is waiting-on-them, say so once, run `fleet-goal wait` on this goal file the same way and end the turn; a `fleet pr-loop wake example/gitlab#1` message (new commit, comment or reply) re-arms it for the next pass"
+      }
+    ],
+    "launches": [
+      "[\"--cli\", \"codex\", \"--role\", \"worker\", \"prl-gitlab-1\", \"goal\", \"<state>/pr-loops/prl-gitlab-1.cond.txt\"]"
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "cli": "codex",
+          "goal": "<state>/pr-loops/prl-gitlab-1.goal.json",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "prl-gitlab-1",
+          "next": "fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at aaaaaaaaaaaa: build (required status unknown)"
+            }
+          ],
+          "state": "waiting-on-us",
+          "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://web.example.invalid/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "START example/gitlab#1 lane=prl-gitlab-1 as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ]
+    ]
+  },
+  "watch-new-separate-web-reviewer": {
+    "goal": {
+      "as": "author",
+      "host": "gitlab",
+      "key": "example/gitlab#1",
+      "lane": "prl-gitlab-1",
+      "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+    },
+    "goalPhases": [
+      {
+        "id": "P1-snapshot",
+        "title": "Refresh the snapshot: `fleet pr-loop snapshot gitlab example/gitlab#1 > SNAP.json` (gitlab), or if that host has no producer, fill the host-neutral schema (INTERFACES.md, PR loops) from the code host's CLI into SNAP.json"
+      },
+      {
+        "id": "P2-eval",
+        "title": "Run `fleet pr-loop eval SNAP.json`, then `fleet pr-loop update example/gitlab#1 SNAP.json`"
+      },
+      {
+        "id": "P3-work",
+        "title": "For each action, do the read-only work: re-review the head sha, verify a claimed fix at that sha, read the thread; then draft the exact post (approve, needs work, reply, resolve)"
+      },
+      {
+        "id": "P4-decide",
+        "title": "Open exactly ONE DECIDE call per item (decision_open) with the draft text attached and `subject: {ref: \"<owner/repo>#<n>\", headSha: \"<the sha you reviewed>\", host: \"gitlab\"}`, so a pick is refused if the PR moves before the answer (#140); record it in openCalls with status open and blocks [\"P4-decide\", \"P5-wait\", \"G1-pr-loop-eval-done\"]; post on the code host only after the human's answer. A `[refresh Qn]` message means the PR moved or the call went stale: re-check, then decision_refresh (still holds) or decision_revise (it changed). When the answer is to post nothing on a thread, run `fleet pr-loop ack example/gitlab#1 SNAP.json <thread-id> --call <call id>`: the thread reads as declined by the human, never as pending work (local, posts nothing; a new comment raises it again). Only a red REQUIRED check fails the build (a non-required red check is a check-optional note); when the human's answer is to leave a red check as is, run `fleet pr-loop check-ack example/gitlab#1 SNAP.json <check-name> --call <call id>`: it reads as waived at this head sha (a new commit raises it again) and the loop re-evaluates."
+      },
+      {
+        "id": "P5-wait",
+        "title": "When only openCalls remain, run `fleet-goal wait` on this goal file as the turn's last command and end the turn: the answer re-arms the goal. When the state is waiting-on-them, say so once, run `fleet-goal wait` on this goal file the same way and end the turn; a `fleet pr-loop wake example/gitlab#1` message (new commit, comment or reply) re-arms it for the next pass"
+      }
+    ],
+    "launches": [
+      "[\"--cli\", \"codex\", \"--role\", \"worker\", \"prl-gitlab-1\", \"goal\", \"<state>/pr-loops/prl-gitlab-1.cond.txt\"]"
+    ],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call"
+          ],
+          "as": "reviewer",
+          "cli": "codex",
+          "goal": "<state>/pr-loops/prl-gitlab-1.goal.json",
+          "headSha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "prl-gitlab-1",
+          "next": "re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call",
+          "reasons": [
+            {
+              "code": "no-stamp",
+              "text": "no stamp from us (approve or needs-work); never reviewed"
+            }
+          ],
+          "state": "waiting-on-us",
+          "url": "http://web.example.invalid/example/gitlab/-/merge_requests/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=reviewer next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\" http://web.example.invalid/example/gitlab/-/merge_requests/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"outside\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [\"fixture-author\"], \"state\": \"open\", \"title\": \"\", \"url\": \"http://web.example.invalid/example/gitlab/-/merge_requests/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "START example/gitlab#1 lane=prl-gitlab-1 as=reviewer state=waiting-on-us next=\"re-review aaaaaaaaaaaa and draft a stamp (approve or needs-work) as one DECIDE call\"\n",
+        ""
+      ]
+    ]
+  },
+  "watch-plain-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at cccccccccccc: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "daa35f2053581882",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ]
+    ]
+  },
+  "watch-renamed-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at cccccccccccc: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "daa35f2053581882",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ]
+    ]
+  },
+  "watch-saved-url-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at cccccccccccc: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "daa35f2053581882",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ]
+    ]
+  },
+  "watch-two-hosts-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at cccccccccccc: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "daa35f2053581882",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ]
+    ]
+  },
+  "watch-wrong-kind-author": {
+    "goal": null,
+    "goalPhases": null,
+    "launches": [],
+    "registry": {
+      "loops": {
+        "example/gitlab#1": {
+          "actions": [
+            "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)"
+          ],
+          "as": "author",
+          "headSha": "cccccccccccccccccccccccccccccccccccccccc",
+          "host": "gitlab",
+          "key": "example/gitlab#1",
+          "lane": "test-poll-a",
+          "next": "fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)",
+          "reasons": [
+            {
+              "code": "build-failing",
+              "text": "our PR's build is failing at cccccccccccc: build (required status unknown)"
+            }
+          ],
+          "seenFingerprint": "daa35f2053581882",
+          "state": "waiting-on-us",
+          "url": "http://127.0.0.1:PORT1/pr/1"
+        }
+      },
+      "version": 1
+    },
+    "sends": [
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]",
+      "[\"test-poll-a\", \"PR-LOOP WAKE example/gitlab#1 (sweep: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)): refresh the snapshot and run one loop pass (fleet pr-loop eval / update).\"]"
+    ],
+    "trace": [
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at aaaaaaaaaaaa: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at bbbbbbbbbbbb: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ],
+      [
+        0,
+        "PENDING example/gitlab#1 host=gitlab as=author next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\" http://127.0.0.1:PORT1/pr/1\nOK 1 PRs, 1 pending, 0 tickets, 0 errors; snapshots in <state>/discovery.jsonl (fleet pr-loop sweep <state>/discovery.jsonl)\n",
+        ""
+      ],
+      "{\"lastReviewedSha\": null, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"myStamp\": null, \"pr\": {\"author\": \"fixture-author\", \"branch\": \"\", \"build\": \"failing\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\", \"host\": \"gitlab\", \"key\": \"example/gitlab#1\", \"reviewState\": \"pending\", \"reviewers\": [], \"state\": \"open\", \"title\": \"\", \"url\": \"http://127.0.0.1:PORT1/pr/1\"}, \"tasks\": [], \"threads\": []}",
+      [
+        0,
+        "WAKE example/gitlab#1 lane=test-poll-a as=author state=waiting-on-us next=\"fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\"\n",
+        ""
+      ],
+      [
+        0,
+        "{\"pr\": {\"key\": \"example/gitlab#1\", \"host\": \"gitlab\", \"url\": \"http://127.0.0.1:PORT1/pr/1\", \"state\": \"open\", \"author\": \"fixture-author\", \"title\": \"\", \"branch\": \"\", \"reviewers\": [], \"build\": \"failing\", \"reviewState\": \"pending\", \"headSha\": \"cccccccccccccccccccccccccccccccccccccccc\"}, \"me\": {\"ids\": [\"fixture-author\", \"1\"]}, \"threads\": [], \"tasks\": [], \"lastReviewedSha\": null, \"myStamp\": null}\n",
+        ""
+      ],
+      [
+        0,
+        "OK updated example/gitlab#1 state=waiting-on-us next: fix the failing build at cccccccccccc: find the cause, draft the fix, and ask DECIDE before pushing it (a red check the human chose to leave: `fleet pr-loop check-ack`)\n",
+        ""
+      ]
+    ]
   }
 }

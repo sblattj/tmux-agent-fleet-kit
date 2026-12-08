@@ -356,7 +356,7 @@ def evaluate(snap, as_=None, regex=None):
     head = pr.get("headSha") or ""
     out = {"key": pr.get("key"), "as": role, "url": pr.get("url") or "", "branch": pr.get("branch") or "",
            "headSha": head, "ticket": ticket_id(snap, regex), "host": pr.get("host") or "github",
-           **({"hostName": pr["hostName"]} if pr.get("hostName") else {})}
+           **{k: pr[k] for k in ("hostName", "serverKey") if pr.get(k)}}
     reasons, actions = [], []
 
     def why(code, text):
@@ -667,14 +667,27 @@ def owner_lane(ev):
         return None
 
 
-def _apply_eval(entry, ev, *, legacy_update=False):
+def poller_context(key, entry):
+    """A valid checkpoint opts a registered entry in. An explicit rebind pins its server independently."""
+    if not isinstance(entry, dict) or not entry.get("lane"):
+        return {}, False
+    from fleet_pr_poller import checkpoint, record_for_entry
+    record = record_for_entry(checkpoint(key), entry)
+    return record, bool(record or entry.get("bindingRevision"))
+
+
+def _apply_eval(entry, ev, *, bound=None):
+    if bound is None:
+        _, bound = poller_context(ev["key"], entry)
+    if bound:
+        require_same_server(entry, ev)
     entry.update({"state": ev["state"], "reasons": ev["reasons"], "next": ev["next"], "actions": ev["actions"],
                   "updated": now_iso()})
     for k in ("headSha", "branch", "ticket"):
         if ev.get(k):
             entry[k] = ev[k]
-    for k in ("url", "host") if legacy_update else ("url", "host", "hostName"):
-        if ev.get(k) and (legacy_update or not entry.get(k)):
+    for k in ("url", "host", "hostName", "serverKey") if bound else ("url", "host"):
+        if ev.get(k) and (not bound or not entry.get(k)):
             entry[k] = ev[k]
     return entry
 
@@ -709,7 +722,7 @@ def fingerprint(snap, *, tracked=False):
     return hashlib.sha256(json.dumps(doc, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def sweep_facts(snap):
+def sweep_facts(snap, *, keep_bot_flags=False):
     """Project tracked-only fields out of the legacy discover/update comparison."""
     ids = _ids(snap)
     threads = [th for th in snap.get("threads") or [] if isinstance(th, dict)
@@ -723,11 +736,12 @@ def sweep_facts(snap):
         legacy["lastReviewedSha"] = snap.get("sweepLastReviewedSha", pr.get("headSha"))
     if pr.get("host") == "ado":
         # Legacy Azure discovery does not attach the poller's bot flag to comments.
-        legacy["threads"] = [
-            dict(thread, comments=[{k: v for k, v in comment.items() if k != "bot"}
-                                   for comment in thread.get("comments") or []])
-            for thread in threads
-        ]
+        if not keep_bot_flags:
+            legacy["threads"] = [
+                dict(thread, comments=[{k: v for k, v in comment.items() if k != "bot"}
+                                       for comment in thread.get("comments") or []])
+                for thread in threads
+            ]
         if pr.get("build") == "pending":
             legacy["pr"] = dict(pr, build="unknown")
     return legacy
@@ -1115,15 +1129,19 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     if not lane or lane == DESK:  # issue #355: a loop WATCH holds goes to a new lane when the work is heavy
         lane = lane_for(key, taken)
     status = lane_status(lane)
-    if cur and ev:
+    _, bound = poller_context(key, cur)
+    if bound and ev:
         require_same_server(cur, ev)
     if cur and cur.get("state") != "done" and status in ("live", "parked"):
         return ("LIVE" if status == "live" else "PARKED"), lane
     url = (ev or {}).get("url") or (cur or {}).get("url") or ""
     host = (ev or {}).get("host") or (cur or {}).get("host") or "github"
-    host_name = (cur or {}).get("hostName") or (ev or {}).get("hostName")
-    server_key = (cur or {}).get("serverKey")
-    if host != "github" or not url or url.startswith("https://github.com/"):
+    host_name = server_key = None
+    if bound:
+        url = cur.get("url") or url
+        host = cur.get("host") or host
+        host_name = cur.get("hostName")
+        server_key = cur.get("serverKey")
         source = _hosts().TrackedSnapshots(cfg or sweep_config() or {}, state_dir(), {}, lambda: None)
         try:
             binding = source.config_for(key, {"host": host, "url": url, "hostName": host_name,
@@ -1149,14 +1167,14 @@ def start(key, role, cli=None, dir_=None, no_proof=False, dry_run=False, ev=None
     entry = {"key": key, "as": role, "lane": lane, "cli": cli, "host": host, "goal": _goal, "createdAt": now_iso(),
              "state": WAITING, "next": "refresh the snapshot and run one loop pass",
              "reasons": [{"code": "started", "text": "loop started; first pass pending"}], "actions": []}
-    if url:
+    if bound and url:
         entry["url"] = url
     if host_name:
         entry["hostName"] = host_name
     if server_key:
         entry["serverKey"] = server_key
     if ev:
-        _apply_eval(entry, ev)
+        _apply_eval(entry, ev, bound=bound)
         if ev["state"] != WAITING:  # started by hand on a quiet PR: still run the first pass before parking
             entry["state"] = WAITING
     put_loop(entry)
@@ -1488,34 +1506,37 @@ def cmd_update(a):
         e = d["loops"].get(a.key)
         if not e:
             return None
-        from fleet_pr_poller import checkpoint, lane_facts, record_for_entry, visible_events, review_pin
-        record = record_for_entry(checkpoint(a.key), e) if e.get("lane") else {}
-        if record:
+        record, bound = poller_context(a.key, e)
+        if bound:
             require_same_server(e, s["pr"])
-        # A snapshot can filter resolved threads only while it still refers to this observation.
-        observed = s if s.get("pollObservation") == record.get("observation") else None
-        visible = visible_events(record, e, observed)
-        acknowledged = set(s.get("wakeEvents") or []) & visible.keys()
-        if acknowledged:
-            live_ids = {event["id"] for event in record.get("pending", []) + record.get("delivered", [])}
-            e["seenWakeEvents"] = sorted((set(e.get("seenWakeEvents") or []) & live_ids) | acknowledged)
-        pin = review_pin(s, record)
-        settled_vote = (pin and not pin[1] and s.get("voteHeadUnknown") and s["pr"].get("headSha")
-                        and s["pr"]["headSha"] == record.get("head") and e.get("as") == "reviewer"
-                        and any(visible[eid] == "new-commit-after-approval" for eid in acknowledged))
-        if settled_vote:
-            e["recheckedVote"] = [pin[0], s["pr"]["headSha"]]
-        normalized = lane_facts(with_acks(s, d["loops"]), record, e)
-        if e.get("state") == "done" and record.get("terminalState") and "closed" in visible.values():
-            normalized = dict(normalized, pr=dict(normalized["pr"], state=record["terminalState"]))
-        reasons = sorted({reason for eid, reason in visible.items() if not (
-            settled_vote and eid in acknowledged and reason == "new-commit-after-approval")})
-        if not record:
-            reasons = normalized.get("wakeReasons", [])
-        ev = evaluate(dict(normalized, wakeReasons=reasons), e.get("as"), a.ticket_re)
+        normalized = with_acks(s, d["loops"])
+        if record:
+            from fleet_pr_poller import lane_facts, visible_events, review_pin
+            # A snapshot can filter resolved threads only while it still refers to this observation.
+            observed = s if s.get("pollObservation") == record.get("observation") else None
+            visible = visible_events(record, e, observed)
+            acknowledged = set(s.get("wakeEvents") or []) & visible.keys()
+            if acknowledged:
+                live_ids = {event["id"] for event in record.get("pending", []) + record.get("delivered", [])}
+                e["seenWakeEvents"] = sorted((set(e.get("seenWakeEvents") or []) & live_ids) | acknowledged)
+            pin = review_pin(s, record)
+            settled_vote = (pin and not pin[1] and s.get("voteHeadUnknown") and s["pr"].get("headSha")
+                            and s["pr"]["headSha"] == record.get("head") and e.get("as") == "reviewer"
+                            and any(visible[eid] == "new-commit-after-approval" for eid in acknowledged))
+            if settled_vote:
+                e["recheckedVote"] = [pin[0], s["pr"]["headSha"]]
+            normalized = lane_facts(normalized, record, e)
+            if e.get("state") == "done" and record.get("terminalState") and "closed" in visible.values():
+                normalized = dict(normalized, pr=dict(normalized["pr"], state=record["terminalState"]))
+            normalized = dict(normalized, wakeReasons=sorted({reason for eid, reason in visible.items() if not (
+                settled_vote and eid in acknowledged and reason == "new-commit-after-approval")}))
+        elif s.get("pollObservation"):
+            # A retained snapshot may outlive its checkpoint. Ignore its old event annotations.
+            normalized = dict(sweep_facts(normalized), wakeReasons=[], voteHeadUnknown=False)
+        ev = evaluate(normalized, e.get("as"), a.ticket_re)
         if record and e.get("host"):
             ev["host"] = e["host"]
-        _apply_eval(e, ev, legacy_update=not record)
+        _apply_eval(e, ev, bound=bound)
         e["seenFingerprint"] = s.get("sweepFingerprint", fingerprint(s))
         if record:
             e["seenPollFingerprint"] = fingerprint(normalized, tracked=True)
@@ -1524,20 +1545,25 @@ def cmd_update(a):
                 e.setdefault("closedAt", e["updated"])
             else:
                 e.pop("closedAt", None)
+        else:
+            e.pop("seenPollFingerprint", None)
+            e.pop("seenPollObservation", None)
         if getattr(a, "call", None):  # issue #355: the calls WATCH opened on this PR, for babysit's idle skip
             e["calls"] = list(dict.fromkeys([c for c in e.get("calls") or [] if c] + a.call))
-        return ev
+        return ev, bool(record)
     try:
-        ev = edit_registry(f)
+        result = edit_registry(f)
     except (OSError, ValueError, KeyError) as error:
         _die("update: %s" % error)
-    if ev is None:
+    if result is None:
         _die("no pr-loop for %s (fleet pr-loop start)" % a.key)
+    ev, tracked = result
     print("OK updated %s state=%s next: %s" % (a.key, ev["state"], ev["next"]))
-    from fleet_pr_poller import REASON_NEXT as reasons_for_output
-    for reason in ev["reasons"]:
-        if reason["code"] in reasons_for_output:
-            print("  reason " + reason["code"])
+    if tracked:
+        from fleet_pr_poller import REASON_NEXT
+        for reason in ev["reasons"]:
+            if reason["code"] in REASON_NEXT:
+                print("  reason " + reason["code"])
 
 
 def cmd_ack(a):
@@ -1692,17 +1718,17 @@ def cmd_sweep(a):
         if ev["as"] is None:
             print("SKIP %s not-ours" % key)
             continue
-        if ev["state"] != WAITING:
-            if cur:
-                edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
-            print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
-            continue
-        owner = owner_lane(ev)
-        if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
-            print("OWNED %s lane=%s as=%s state=%s next=%s" % (key, owner, ev["as"], ev["state"],
-                                                               json.dumps(ev["next"])))
-            continue
         try:
+            if ev["state"] != WAITING:
+                if cur:
+                    edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
+                print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
+                continue
+            owner = owner_lane(ev)
+            if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
+                print("OWNED %s lane=%s as=%s state=%s next=%s" % (key, owner, ev["as"], ev["state"],
+                                                                   json.dumps(ev["next"])))
+                continue
             verb, lane = start(key, ev["as"], a.cli, a.dir, a.no_proof, False, ev=ev, yes=a.yes, cfg=cfg)
             if verb != "START":
                 was = (cur or {}).get("state")
@@ -1793,11 +1819,9 @@ def cmd_snapshot(a):
     if a.host not in SNAPSHOT_HOSTS:
         _die("snapshot: producers ship for %s; fill the schema by hand for other hosts" % ", ".join(SNAPSHOT_HOSTS), 2)
     try:
-        from fleet_pr_poller import checkpoint, lane_facts, observed_snapshot, record_for_entry, visible_events
         entry = load_registry()["loops"].get(a.key)
-        record = (record_for_entry(checkpoint(a.key), entry)
-                  if isinstance(entry, dict) and entry.get("lane") else {})
-        if record:
+        record, bound = poller_context(a.key, entry)
+        if bound:
             require_same_server(entry, {"host": a.host, "hostName": a.host_name})
             try:
                 cfg = sweep_config(a.config)
@@ -1811,25 +1835,27 @@ def cmd_snapshot(a):
             if cfg is None and a.host == "github":
                 # Without WATCH configuration, GitHub still resolves the built-in github.com endpoint.
                 binding.pop("hostName", None)
-                bound = source.config_for(a.key, binding)
+                selected = source.config_for(a.key, binding)
                 if entry.get("hostName"):
-                    bound = dict(bound, name=entry["hostName"])
+                    selected = dict(selected, name=entry["hostName"])
             else:
-                bound = source.config_for(a.key, binding)
-            if a.host_name and H.host_name(bound) != a.host_name:
+                selected = source.config_for(a.key, binding)
+            if a.host_name and H.host_name(selected) != a.host_name:
                 raise ValueError("requested host is not the registered PR server")
-            raw = source.snapshot(a.key, entry, cfg=bound, me=a.me)
-            if raw is None:
+            snap = source.snapshot(a.key, entry, cfg=selected, me=a.me, tracked=bool(record))
+            if snap is None:
                 raise ValueError("registered PR server is rate limited")
-            snap = observed_snapshot(raw, a.key, entry.get("host") or a.host)
             require_same_server(entry, snap["pr"])
-            sweep_hash = fingerprint(sweep_facts(snap))
-            snap["threads"] = [dict(thread, trackedComments=True) for thread in snap.get("threads") or []]
-            snap = lane_facts(with_acks(snap), record, entry)
-            visible = visible_events(record, entry, snap)
-            snap.update(wakeReasons=sorted(set(visible.values())), wakeEvents=sorted(visible),
-                        registeredRole=entry.get("as"), sweepFingerprint=sweep_hash,
-                        pollObservation=record.get("observation"))
+            if record:
+                from fleet_pr_poller import lane_facts, observed_snapshot, visible_events
+                snap = observed_snapshot(snap, a.key, entry.get("host") or a.host)
+                sweep_hash = fingerprint(sweep_facts(snap))
+                snap["threads"] = [dict(thread, trackedComments=True) for thread in snap.get("threads") or []]
+                snap = lane_facts(with_acks(snap), record, entry)
+                visible = visible_events(record, entry, snap)
+                snap.update(wakeReasons=sorted(set(visible.values())), wakeEvents=sorted(visible),
+                            registeredRole=entry.get("as"), sweepFingerprint=sweep_hash,
+                            pollObservation=record.get("observation"))
         elif a.host == "github":
             try:  # issue #258: use the repo's configured account when one exists
                 cfg = sweep_config(a.config)

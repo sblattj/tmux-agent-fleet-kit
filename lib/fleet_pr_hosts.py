@@ -1379,6 +1379,7 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
         tix_tok[i] = tok
         fold.setdefault(tok, []).append(i)
     folded = {}
+    registry = prl.load_registry()["loops"]
     for h in cfg.get("hosts") or []:
         if not isinstance(h, dict):
             continue
@@ -1407,17 +1408,24 @@ def sweep(cfg, env=None, state=None, regex=None, now=None):
                 if not R.is_allowed(cfg, key):  # issue #354: filtered before any read of the PR itself
                     out["offList"] += 1
                     continue
+                entry = registry.get(key)
+                _, bound = prl.poller_context(key, entry)
+                binding = {}
                 try:
+                    if bound:
+                        binding = {"host": host.kind, "hostName": host_name(h), "serverKey": server_key(h)}
+                        prl.require_same_server(entry, binding)
                     s = host.snapshot(key, ids)
+                    if bound:
+                        prl.require_same_server(entry, s["pr"])
+                        s["pr"].update(binding)
                 except HostLimited:
                     raise
-                except HostError as e:
+                except (HostError, ValueError) as e:
                     out["errors"].append((name, "%s: %s" % (key, e)))
                     continue
                 if isinstance(host, GithubHost) and key in host.cache:
                     cache_out[key] = host.cache[key]
-                if h.get("name"):
-                    s["pr"]["hostName"] = h["name"]
                 s = prl.with_acks(s)  # issue #265: a thread the loop acked stays quiet in the sweep too
                 out["snaps"].append(s)
                 ev = prl.evaluate(s, None, regex)
@@ -1555,7 +1563,7 @@ class TrackedSnapshots:
             return max((limits.get(key) or {} for limits in (self.backoff, sweep_limits) for key in keys),
                        key=lambda item: item.get("until") or "")
 
-    def snapshot(self, key, entry, cfg=None, me=None):
+    def snapshot(self, key, entry, cfg=None, me=None, *, tracked=True):
         cfg = cfg or self.config_for(key, entry)
         account = account_key(cfg)
         known_token = _load(_ident_path(self.state)).get(account)
@@ -1595,7 +1603,7 @@ class TrackedSnapshots:
                 viewer = me or cfg.get("me") or cfg.get("account")
                 def gh(args, token=None):
                     return host._gh_for_snapshot(args + ["--hostname", "github.com"], token=token)
-                snap = _prl().snapshot_github(key, viewer, token=host.token, cfg=self.cfg, gh=gh, tracked=True,
+                snap = _prl().snapshot_github(key, viewer, token=host.token, cfg=self.cfg, gh=gh, tracked=tracked,
                                            pin_me=bool(me))
                 snap["pr"]["host"] = "github"
             else:
@@ -1609,7 +1617,7 @@ class TrackedSnapshots:
                     except Exception as e:
                         self.identity_errors[config_id] = e
                         raise
-                snap = host.snapshot(key, ids, tracked=True)
+                snap = host.snapshot(key, ids, tracked=tracked)
             request_timeout(1)
             if _partial_reads.value:
                 snap["partialRead"] = snap["pr"]["partialRead"] = True

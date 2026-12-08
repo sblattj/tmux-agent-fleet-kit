@@ -124,10 +124,12 @@ def lane_closed_at(entry):
     return (entry.get("closedAt") or entry.get("updated")) if entry.get("state") == "done" and closed else None
 
 
-def read_checkpoints(path):
+def read_checkpoints(path, *, missing_ok=True):
     try:
         doc = json.loads(path.read_text())
     except FileNotFoundError:
+        if not missing_ok:
+            raise
         return {"prs": {}, "backoff": {}}
     if not isinstance(doc, dict) or not isinstance(doc.get("prs"), dict) or not isinstance(doc.get("backoff"), dict):
         raise ValueError("invalid poller checkpoints")
@@ -246,6 +248,10 @@ def valid_record(record):
 
     return (isinstance(record, dict) and isinstance(record.get("actions"), dict)
             and isinstance(record.get("owner"), list) and len(record["owner"]) == 2
+            and all(isinstance(record.get(field, {}), dict) for field in
+                    ("comments", "threadFacts", "readyDelivered"))
+            and isinstance(record.get("redFacts", []), list)
+            and (record.get("reopening") is None or isinstance(record["reopening"], dict))
             and valid_events(record.get("pending")) and valid_events(record.get("delivered", [])))
 
 
@@ -300,8 +306,8 @@ class Poller:
             old = record_for_entry(old or {}, entry)
             pin = review_pin(snapshot, old, entry)
             # The first poll must place an unversioned vote even though legacy lane commands haven't switched.
-            snap = lane_facts(loops.with_acks(snapshot, registry["loops"]),
-                              old or {"reviewPin": pin}, entry)
+            with_acks = loops.with_acks(snapshot, registry["loops"])
+            snap = lane_facts(with_acks, old or {"reviewPin": pin}, entry)
             ev = loops.evaluate(snap, entry.get("as"))
             head = ev["headSha"]
             owner = [entry.get("lane"), ev["as"]]
@@ -309,7 +315,7 @@ class Poller:
             ready = dict(old.get("readyDelivered", {}))
             current, thread_facts = ({}, {}) if terminal else action_inputs(snap, ev)
             lane_fp = entry.get("seenPollFingerprint")
-            legacy = loops.sweep_facts(loops.with_acks(snapshot, registry["loops"])) if not lane_fp else None
+            legacy = loops.sweep_facts(with_acks) if not lane_fp else None
             if lane_fp:
                 same_facts = lane_fp == loops.fingerprint(snap, tracked=True)
                 checked_after_poll = old.get("observation") == entry.get("seenPollObservation")
@@ -317,7 +323,11 @@ class Poller:
                 same_facts = entry.get("seenFingerprint") == loops.fingerprint(legacy)
                 checked_after_poll = old.get("laneFingerprint") != entry.get("seenFingerprint")
             seen = same_facts and (not old or checked_after_poll)
-            legacy_actions = action_inputs(legacy, loops.evaluate(legacy, entry.get("as")))[0] if seen and legacy else None
+            legacy_actions = None
+            if seen and legacy:
+                # The WATCH hash uses the original Azure shape, but bot comments never supply wake facts.
+                legacy = loops.sweep_facts(with_acks, keep_bot_flags=True)
+                legacy_actions = action_inputs(legacy, loops.evaluate(legacy, entry.get("as")))[0]
             reopening_after_kill = self.interrupted_reopen(old, entry)
             reopened = bool(old.get("closedAt") or reopening_after_kill or lane_closed_at(entry)) and not terminal
             if not terminal and entry.get("state") == "done" and not reopened:
@@ -440,11 +450,11 @@ class Poller:
                 self.records[key] = fresh
                 self.save()
             if terminal and entry.get("state") != "done":
-                loops._apply_eval(entry, ev)
+                loops._apply_eval(entry, ev, bound=True)
                 entry["closedAt"] = fresh["closedAt"]
                 entry["seenFingerprint"] = terminal_fp
             elif reopened:
-                loops._apply_eval(entry, ev)
+                loops._apply_eval(entry, ev, bound=True)
                 entry.pop("closedAt", None)
             for field in ("hostName", "url", "serverKey"):
                 if not entry.get(field) and snapshot["pr"].get(field):
@@ -468,7 +478,7 @@ class Poller:
                     continue
                 terminal = {"pr": {"key": key, "host": entry.get("host"), "state": event["terminal"],
                                    "headSha": event["head"]}}
-                loops._apply_eval(entry, loops.evaluate(terminal, entry.get("as")))
+                loops._apply_eval(entry, loops.evaluate(terminal, entry.get("as")), bound=True)
                 entry["seenFingerprint"] = event["fingerprint"]
 
         loops.edit_registry(recover, strict=True)
@@ -615,6 +625,8 @@ class Poller:
                 raise ValueError("missing prSweep configuration")
             self.recover_terminal(cfg)
             registry = loops.load_registry(strict=True)["loops"]
+            if not self.doc_path.exists():
+                self.save()
             for key in self.records:
                 flush(key)
             tracked = {}
@@ -622,8 +634,10 @@ class Poller:
                 if not isinstance(entry, dict):
                     failed(key, ValueError("invalid registry entry"))
                 elif entry.get("lane") and repos.is_allowed(cfg, key):
-                    record = self.records.get(key)
-                    record = record if isinstance(record, dict) else {}
+                    record = self.records.get(key, {})
+                    if key in self.records and not valid_record(record):
+                        continue  # flush already reported the invalid record
+                    record = record_for_entry(record, entry)
                     closed = hosts._parse(record.get("closedAt") or lane_closed_at(entry))
                     attempt = self.doc.get("attempted", {}).get(key) or {}
                     tried = hosts._parse(attempt.get("at"))
@@ -733,7 +747,7 @@ def status(directory, args):
         data, last, state = {}, {}, "missing"
     try:
         invalid = any(not valid_record(record) for record in
-                      read_checkpoints(directory / "checkpoints.json")["prs"].values())
+                      read_checkpoints(directory / "checkpoints.json", missing_ok=not last)["prs"].values())
     except (OSError, ValueError):
         invalid = True
     if invalid:
