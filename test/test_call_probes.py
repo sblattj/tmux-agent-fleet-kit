@@ -398,6 +398,20 @@ class Stuck(Base):
         self.assertEqual(self.got("ROUTE", "PROBE-REMINDER " + self.two), [])
         self.assertEqual(self.got("DECIDE", "CALL-PROBE-STOPPED"), [])
 
+    def test_a_silent_worker_with_the_name_of_a_call_probe_is_left_alone(self):
+        t0 = self.clock
+        self.set_clock(11 * MINUTE)
+        self.lanes({self.one: t0, self.two: t0})
+        lanes = Path(self.a.state, "lanes.json")
+        rows = json.loads(lanes.read_text(encoding="utf-8"))
+        next(r for r in rows if r["name"] == self.one)["role"] = "worker"
+        lanes.write_text(json.dumps(rows), encoding="utf-8")
+        self.tick()
+        self.assertEqual([r["status"] for r in self.rows()], ["queued", "stalled"])  # two, the control, is a probe
+        self.assertEqual(self.got("ROUTE", "PROBE-DONE " + self.one), [])
+        self.assertEqual(len(self.got("ROUTE", "PROBE-DONE " + self.two)), 1)
+        self.assertEqual(len(self.got("DECIDE", "CALL-PROBE-STOPPED")), 1)
+
     def test_no_answer_from_fleet_tick_judges_nothing(self):
         Path(self.a.state, "lanes.json").write_text("", encoding="utf-8")
         self.set_clock(60 * MINUTE)

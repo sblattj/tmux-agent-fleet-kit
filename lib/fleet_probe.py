@@ -1305,6 +1305,12 @@ def lane_activity():
     return {f.get("name"): f for f in data if isinstance(f, dict)} if isinstance(data, list) else {}
 
 
+def name_taken(r, act):
+    """Whether another lane, not a probe, has the name of this old probe now. Its silence says nothing about the probe."""
+    f = act.get(r.get("lane"))
+    return bool(f) and f.get("role") != "probe"
+
+
 def idle_for(r, act, t):
     """Seconds since a probe's last progress; None for a call probe ROUTE has not launched yet (#493)."""
     f = act.get(r.get("lane")) or {}
@@ -1324,7 +1330,7 @@ def stalled(apply=False):
         raise RuntimeError("fleet tick gave no lanes, so no probe is judged: run it again")
     for r in rs:
         f = act.get(r.get("lane")) or {}
-        if f and f.get("role") != "probe":  # another lane has the name of this old probe now
+        if name_taken(r, act):
             continue
         idle = idle_for(r, act, t)
         if idle is None or idle <= C.STALL_SEC:

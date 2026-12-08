@@ -1345,6 +1345,8 @@ class Pass:
             self.attempt(r["id"], self.judge, r, act, now)
 
     def judge(self, r, act, now):
+        if P.name_taken(r, act):
+            return
         idle = P.idle_for(r, act, now)
         if idle is None:
             self.remind(r)
