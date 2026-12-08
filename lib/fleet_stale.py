@@ -350,6 +350,11 @@ def call_kind(call):
     return "external" if any(option_irreversible(o, call) for o in (call.get("options") or [])) else "local"
 
 
+def _supported_ttl(value):
+    duration = parse_duration(value)
+    return duration if duration and duration <= datetime.timedelta(days=366) else None
+
+
 def ttl_of(call):
     """(seconds, text, source): the call's own TTL (capped at 366 days), else its kind default."""
     own = call.get("ttl") if isinstance(call, dict) else None
@@ -604,7 +609,7 @@ def recheck_key(c):
     return "%s|%s" % (c.get("id"), c.get("recheckAfter"))
 
 
-def new_stale(ledger_path, hits, now=None):
+def new_stale(ledger_path, hits, now=None, *, notice_pending=False):
     """Hits not yet in the ledger; appends them (with their STALE line) and returns them."""
     seen = {stale_key(r) for r in read_jsonl(ledger_path)}
     at = iso(now or utcnow())
@@ -615,8 +620,9 @@ def new_stale(ledger_path, hits, now=None):
             continue
         seen.add(k)
         fresh.append(h)
-        recs.append({"at": at, "eventAt": h.get("at"), "id": h["id"], "from": h.get("from"), "claim": h["claim"], "ref": h["ref"],
-                     "eid": h["eid"], "type": h["type"], "url": h.get("url") or "", "line": stale_line(h)})
+        recs.append({"at": at, "id": h["id"], "from": h.get("from"), "claim": h["claim"], "ref": h["ref"],
+                     "eid": h["eid"], "type": h["type"], "url": h.get("url") or "", "eventAt": h.get("at"),
+                     "line": stale_line(h), **({"noticePending": True} if notice_pending else {})})
     append_jsonl(ledger_path, recs)
     return fresh
 

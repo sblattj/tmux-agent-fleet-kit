@@ -698,6 +698,7 @@ class Engine:
         self._route(routed, min_score, hold, result)
         if gate is None or gate["watch"]:  # #230: a scheduled pass with WATCH off runs only LISTEN's call source
             self._stale(pool, now, result, hits=hits)
+            mesh.retry_pending_decision_deliveries()
             self._wake_pr_loops(pool, result)
             if not only or "prSweep" in only:
                 self._pr_sweep(now, force, result)
@@ -904,7 +905,8 @@ class Engine:
         return out
 
     def _record_stale(self, pool, now):
-        return stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(mesh.decisions(), pool), now)
+        return stale.new_stale(os.path.join(self.p["dir"], "stale.jsonl"), stale.match(mesh.decisions(), pool), now,
+                               notice_pending=True)
 
     def _stale(self, pool, now, result, hits=None):
         """#63: open calls whose claim refs match an event of this run, and calls past their recheckAfter, go to
@@ -930,12 +932,18 @@ class Engine:
                 notes[c["id"]] = "subject check failed: " + redact(info)
             send.append(c)
         due = stale.new_recheck(ledger, send, now, notes)
-        lines = [stale.stale_line(h) for h in hits] + [stale.recheck_line(c, notes.get(c["id"])) for c in due]
+        pending = os.path.join(self.p["dir"], "stale.jsonl")
+        receipts = os.path.join(self.p["dir"], "stale-notified.jsonl")
+        notified = {row["key"] for row in stale.read_jsonl(receipts) if "key" in row}
+        notices = {stale.stale_key(row): row["line"] for row in stale.read_jsonl(pending)
+                   if row.get("noticePending") and stale.stale_key(row) not in notified}
+        lines = list(notices.values()) + [stale.recheck_line(c, notes.get(c["id"])) for c in due]
         result["stale"], result["recheck"] = len(hits), len(due)
         if refreshed:
             result["recheckRefreshed"] = refreshed
         if lines:
             _send(mesh.desk_name(), "\n".join(lines))
+            stale.append_jsonl(receipts, [{"key": key} for key in notices])
 
     def _refresh_pinned(self, call, now):
         """Issue #280: the pinned PR of due CALL is unchanged: restart its clock (refreshedAt, subject.pinnedAt, a

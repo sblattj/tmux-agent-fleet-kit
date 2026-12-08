@@ -339,6 +339,57 @@ class TestCase2ExactlyOnce(RelayBase):
         self.pump(self.a)
         self.assertEqual(len(self.acks(self.a, "alice")), 1, "duplicate acks reach the sender once")
 
+    def test_stable_enqueue_retries_around_process_exit(self):
+        peer = "cx@bravo"
+        cases = (
+            ("a" * 32, "before enqueue", "r._next_seq=lambda *args: os._exit(37)"),
+            ("b" * 32, "after enqueue",
+             "append=r._append_item\ndef interrupted(item):\n append(item)\n os._exit(37)\n"
+             "r._append_item=interrupted"),
+        )
+        for key, message, interrupt in cases:
+            with self.subTest(message=message), self.at(self.a):
+                script = ("import os, fleet_relay as r\n" + interrupt
+                          + "\nr.send('alice', %r, %r, stable_id=%r)" % (peer, message, key))
+                env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "lib"))
+                crashed = subprocess.run([sys.executable, "-c", script], env=env, timeout=5,
+                                         capture_output=True, text=True)
+                self.assertEqual(crashed.returncode, 37, crashed.stderr)
+                first = relay.send("alice", peer, message, stable_id=key)
+                self.assertEqual(relay.send("alice", peer, message, stable_id=key), first)
+                with self.assertRaisesRegex(ValueError, "different content"):
+                    relay.send("alice", peer, "changed answer", stable_id=key)
+                matching = [item for _, item in relay.read_items() if item["id"] == key]
+                self.assertEqual([item["text"] for item in matching], [message])
+
+        self.pump(self.a)
+        self.relay.duplicate("bravo")
+        received = self.pump(self.b)
+        self.assertEqual(self.texts(self.b, "cx"), ["before enqueue", "after enqueue"])
+        self.assertIn("dup", [item["status"] for item in received["received"]])
+
+    def test_answer_retry_reuses_remote_handoff_after_process_exit(self):
+        with self.at(self.a):
+            row = mesh.append_decision({"question": "Which answer?", "laneCall": True, "from": "cx@bravo",
+                                        "status": "open", "options": ["round", "line"]})
+            cid = row["id"]
+            mesh.mark_decision(cid, "a", answer_delivery=("alice", ""))
+            script = ("import os, fleet_mesh as m, fleet_relay as r\n"
+                      "send=r.send\ndef interrupted(*args, **kwargs):\n send(*args, **kwargs)\n os._exit(37)\n"
+                      "r.send=interrupted\nm.retry_decision_delivery(%r)" % cid)
+            env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "lib"))
+            crashed = subprocess.run([sys.executable, "-c", script], env=env, timeout=5,
+                                     capture_output=True, text=True)
+            self.assertEqual(crashed.returncode, 37, crashed.stderr)
+            self.assertFalse(mesh.get_decision(cid)["answerDelivery"]["lanes"]["cx@bravo"].get("handoff"))
+            result = mesh.retry_decision_delivery(cid, retry_wakes=True)
+            self.assertEqual(mesh.retry_decision_delivery(cid, retry_wakes=True), result)
+            step = mesh.get_decision(cid)["answerDelivery"]["lanes"]["cx@bravo"]
+            self.assertEqual((step["handoff"], step["inbox"], step["wake"]), (True, False, False))
+            self.assertEqual(len(list(relay.read_items())), 1)
+        self.round_trip()
+        self.assertEqual(self.texts(self.b, "cx"), [f"[answer {cid}] a: round"])
+
     def test_sender_push_retry_reaches_inbox_once(self):
         """The agent died after the relay took the item but before saving its offset: it pushes again."""
         self.send(self.a, "alice", "cx@bravo", "retry me")
