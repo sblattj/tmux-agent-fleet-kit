@@ -26,6 +26,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
       [--host H]                                                  #140); restarts its TTL, re-pins its subject (read
                                                                   on host H: bitbucket, gitlab, ado, github, #471)
   fleet decisions ask "<q>" [--options a,b] [--allow pick,own] [--wait] [--timeout 30m] [--new]
+                     [--source S] [--send-approval true|false]
                                                                   exit 0 picked, 1 refused / own answer, 2 no answer yet,
                                                                   3 closed as overtaken (nobody answered)
   fleet decisions find "<text>"                                   past answered calls matching the text
@@ -542,13 +543,14 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
     irreversible = mesh.decision_irreversible(proposition, verbatim, kind)
     mesh.check_answer_version(proposition, rev, mesh.decision_version(proposition) if version else None,
                               irreversible=irreversible)
-    mesh.check_send_answer(proposition)
+    mesh.check_send_answer(proposition, kind)
     note = ""
-    if kind != "refuse" and pre.get("factsChanged"):
-        why = "%s has changed facts. Review the card and ask for a revision." % pre["id"]
+    try:
+        mesh.check_answer_facts(proposition, kind)
+    except mesh.Refused as exc:
         if irreversible and row is not None:
-            mesh.ask_refresh(row, why, sender())
-        raise ValueError(why)
+            mesh.ask_refresh(row, str(exc), sender())
+        raise
     if row is not None:
         try:
             note = mesh.pick_check(row, verbatim, kind)
@@ -762,7 +764,7 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
             got.update(e=rv.apply_revision(r, changes, why, by, source))
             if unread:  # issue #471: nobody saw the subject, so this is no refresh (decision_refresh refuses here)
                 return
-            r["refreshedAt"], r["refreshedBy"] = got["e"].get("at") or mesh.now(), by  # issue #140: TTL restarts
+            stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in decision_askers(r))
             r.pop("recheckAfter", None)
             if pin:
                 r["subject"] = pin
@@ -916,9 +918,9 @@ def parse_duration(s):
     return float(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
 
 
-def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None):
+def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, source=None, send_approval=None):
     mesh.side_refuse("open")  # a side run asks through its parent lane, never the desk (issue #12)
-    if not force_new:
+    if not force_new and send_approval is None:
         for h in find(question):
             if h["exact"]:
                 ln = latest_log().get(h["id"]) or {}
@@ -931,6 +933,8 @@ def ask(question, options, allow, wait, timeout, force_new, out=sys.stdout, sour
     src = source or ("human" if human else None)
     if src:
         args["source"] = src
+    if send_approval is not None:
+        args["sendApproval"] = send_approval
     if allow:
         args["allow"] = allow
     res = mesh.t_decision_open(args)
@@ -1158,17 +1162,6 @@ def _age(at):
     return sec, "%dd" % (sec // 86400)
 
 
-def current_fact_changes(row, hits):
-    opened = stale.parse_iso(row.get("at"))
-    refreshed = stale.parse_iso(row.get("refreshedAt"))
-    current = []
-    for hit in hits:
-        when = stale.parse_iso(hit.get("eventAt")) or stale.parse_iso(hit.get("at"))
-        if when and (not opened or when >= opened) and (not refreshed or when > refreshed):
-            current.append(hit)
-    return current
-
-
 def stale_fields(call):
     """Card fields: age (open for, e.g. 27h), ageSec, recheckAfter, recheck (past it), stale [{claim, ref, type}];
     issue #140: openedAt, refreshedAt, refreshedAgo, ttl, ttlSource, kind, dueAt, ageText (the one-line form),
@@ -1181,7 +1174,7 @@ def stale_fields(call):
     ra = row.get("recheckAfter")
     t = _parse_at(ra)
     hits = stale.stale_by_call(_stale_paths()["stale"], {call["id"]}).get(call["id"], [])
-    rows = current_fact_changes(row, hits)
+    rows = stale.current_fact_changes(row, hits)
     upkeep = getattr(mesh, "decision_upkeep", None)
     reasons = upkeep(row)["reasons"] if upkeep else []
     info = stale.age_info(row)
@@ -2563,8 +2556,9 @@ def main(argv):
             return 0
         if cmd == "ask":
             if not rest:
-                raise ValueError("usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S]")
+                raise ValueError("usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false]")
             q, opts, allow, wait, timeout, new, src = rest[0], [], None, False, 1800.0, False, None
+            send_approval = None
             i = 1
             while i < len(rest):
                 f = rest[i]
@@ -2586,9 +2580,12 @@ def main(argv):
                 elif f == "--source" and i + 1 < len(rest):
                     src = rest[i + 1]
                     i += 2
+                elif f == "--send-approval" and i + 1 < len(rest) and rest[i + 1] in ("true", "false"):
+                    send_approval = rest[i + 1] == "true"
+                    i += 2
                 else:
-                    raise ValueError("unknown ask flag %s" % f)
-            return ask(q, opts, allow, wait, timeout, new, source=src)
+                    raise ValueError("unknown or invalid ask flag %s" % f)
+            return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval)
         if cmd == "report":
             if len(rest) < 2 or rest[1] not in ("ok", "fail"):
                 raise ValueError("usage: report <id> ok|fail [note]")

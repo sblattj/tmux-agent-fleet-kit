@@ -133,7 +133,7 @@ def update(source, path, state, trust, uninstall):
                 raise ValueError("mcp_servers is inline; use MCP tables before running fleet install codex")
             source = append_table(source, [
                 begin, "[mcp_servers.fleet]", 'command = "python3"', "args = " + args,
-                'env_vars = ["FLEET_NAME", "FLEET_ROLE"]', "[mcp_servers.fleet.env]", "FLEET_STATE = " + quote(state), END,
+                'env_vars = ["FLEET_NAME", "FLEET_ROLE", "FLEET_DECIDE"]', "[mcp_servers.fleet.env]", "FLEET_STATE = " + quote(state), END,
             ], newline)
     else:
         command_key, args_key = (*MCP, "command"), (*MCP, "args")
@@ -158,7 +158,7 @@ def update(source, path, state, trust, uninstall):
             allowed = {command_key, args_key, state_key, env_vars_key}
             if set(sections) - {MCP, ENV} or any(key[:2] == MCP and key not in allowed for key in fields):
                 raise ValueError("mcp_servers.fleet has custom settings; review them before removing the entry")
-            if env_vars_key in fields and not re.fullmatch(r'\["FLEET_NAME"(?:,"FLEET_ROLE")?,?\]', value(env_vars_key)):
+            if env_vars_key in fields and not re.fullmatch(r'\["FLEET_NAME"(?:,"FLEET_ROLE"(?:,"FLEET_DECIDE")?)?,?\]', value(env_vars_key)):
                 raise ValueError("mcp_servers.fleet has custom env_vars; review them before removing the entry")
             starts = set()
             for table in (MCP, ENV):
@@ -186,7 +186,13 @@ def update(source, path, state, trust, uninstall):
                     edits.append((token.start(), token.end(), quote(wanted)))
             if env_vars_key not in fields:
                 _, _, end, _ = tables[MCP][0]
-                edits.append((end, end, 'env_vars = ["FLEET_NAME", "FLEET_ROLE"]' + newline))
+                edits.append((end, end, 'env_vars = ["FLEET_NAME", "FLEET_ROLE", "FLEET_DECIDE"]' + newline))
+            elif re.fullmatch(r'\["FLEET_NAME"(?:,"FLEET_ROLE")?,?\]', value(env_vars_key)):
+                values = fields[env_vars_key][2]
+                last_name = values[3] if values[2].group() == "," and len(values) > 4 else values[1]
+                names = (', "FLEET_DECIDE"' if unquote(last_name.group()) == "FLEET_ROLE"
+                         else ', "FLEET_ROLE", "FLEET_DECIDE"')
+                edits.append((last_name.end(), last_name.end(), names))
             elif not any(
                 token.group().startswith(('"', "'")) and unquote(token.group()) == "FLEET_NAME"
                 for token in fields[env_vars_key][2]

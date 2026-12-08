@@ -3227,7 +3227,9 @@ def _open_fields(args, rec):
         if not isinstance(draft_id, str) or not _OUTBOX_DRAFT_ID.fullmatch(draft_id):
             raise ValueError("`outboxDraftId` must be a valid OUTBOX draft ID")
         rec["outboxDraftId"] = draft_id
-    if send_approval or is_send_call(rec):
+    if send_approval is not None:
+        rec["sendApproval"] = send_approval
+    if is_send_call(rec):
         rec["sendApproval"] = True
     return rec
 
@@ -3726,12 +3728,16 @@ _OUTBOX_DRAFT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 
 
 def is_send_call(row):
-    return bool(row.get("sendApproval") or row.get("outboxDraftId") or
-                any(str(row.get(key) or "").casefold() == "outbox" for key in ("from", "source")))
+    if row.get("outboxDraftId"):
+        return True
+    marker = row.get("sendApproval")
+    if isinstance(marker, bool):
+        return marker
+    return any(str(row.get(key) or "").partition("@")[0].casefold() == "outbox" for key in ("from", "source"))
 
 
-def check_send_answer(row):
-    if is_send_call(row):
+def check_send_answer(row, kind="pick"):
+    if kind != "refuse" and is_send_call(row):
         raise Refused("%s requires the explicit send path. In OUTBOX, type send for that draft. "
                       "If there is no staged draft, ask the lane to stage it first." %
                       (row.get("id") or "This call"))
@@ -3819,7 +3825,8 @@ def t_decision_refresh(args):
     def fn(r):
         if r.get("status") != "open":
             raise closed_error(r)
-        r["refreshedAt"], r["refreshedBy"] = at, by
+        askers = globals().get("decision_askers")
+        st.record_refresh(r, at, by, checked_claims=by in (askers(r) if askers else (r.get("from"),)))
         if pin:
             r["subject"] = pin
         if ttl:
@@ -3913,8 +3920,15 @@ def clear_decision_answer_fields(row):
         row.pop(field, None)
 
 
-def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None):
+def check_answer_facts(row, kind="pick"):
+    if kind != "refuse" and _stale().current_fact_changes(row):
+        raise Refused("%s has changed facts. Review the card and ask for a revision." % row["id"])
+
+
+def set_decision_answer(row, answer, fields=None, *, status="answered", stamp=None, recorded=False):
     """Start a new answer generation on a row held under the store lock."""
+    if status == "answered" and not recorded:
+        check_answer_facts(row, (fields or {}).get("answerKind"))
     clear_decision_answer_fields(row)
     row.update(status=status, answer=answer, answeredAt=stamp or now())
     row.update(fields or {})
@@ -4153,11 +4167,13 @@ def answer_fence(*, roster_fallback=False):
 
 def check_explicit_answer(row, answer, rev=None, version=None, kind="pick"):
     check_answer_version(row, rev, version)
-    check_send_answer(row)
+    check_send_answer(row, kind)
     try:
+        check_answer_facts(row, kind)
         return pick_check(row, answer, kind)
     except Refused as exc:
-        ask_refresh(row, str(exc))
+        if decision_irreversible(row, answer, kind):
+            ask_refresh(row, str(exc))
         raise
 
 
@@ -4331,7 +4347,7 @@ TOOLS = [
               "source": {"type": "string", "description": "optional: where this call came from, shown as a "
                          "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
                          "the asker"},
-              "sendApproval": {"type": "boolean", "description": "this call concerns sending a message"},
+              "sendApproval": {"type": "boolean", "description": "true for send approval, false for an ordinary OUTBOX question without a draft reference"},
               "outboxDraftId": {"type": "string", "description": "OUTBOX draft this send call refers to"},
               "claims": CLAIMS_SCHEMA,
               "verified": {"type": "array", "description": "Your own refute pass over this call's claims, run before "
@@ -4775,6 +4791,9 @@ def decision_cli(args):
             parser.add_argument("--version")
             parsed = parser.parse_args(args[3:])
             row = get_decision(did)
+            if row is None and verb == "check":
+                import fleet_decisions  # lazy: the historical desk goal can hold a row with no store copy
+                row = fleet_decisions._goal_item(did)
             if row is None:
                 raise ValueError("no such decision: %s" % did)
             if row.get("status") != "open":

@@ -367,6 +367,30 @@ class Webhook(unittest.TestCase):
         opened = [e for e in polled if e.type == "pr.opened"]
         self.assertNotEqual(opened[0].eid, hook[0].eid)  # control: another change on the same PR differs
 
+    def test_dismissal_and_repeated_push_are_distinct_changes(self):
+        import fleet_stale as stale
+        src, _ = make({})
+        now = stale.parse_iso("2026-11-20T11:00:00Z")
+        review = {"id": 91, "state": "approved", "submitted_at": "2026-11-20T09:00:00Z"}
+        pr = {"number": 12, "updated_at": "2026-11-20T10:45:00Z"}
+        body = {"repository": {"full_name": REPO}, "review": review, "pull_request": pr}
+        def read(kind, body, delivery_id):
+            headers, raw = delivery(kind, body)
+            headers["X-GitHub-Delivery"] = delivery_id
+            return src.accept_webhook(headers, raw)[0]
+        approval = read("pull_request_review", dict(body, action="submitted"), "approval")
+        dismissal = read("pull_request_review", dict(body, action="dismissed"), "dismissal")
+        self.assertNotEqual(approval.eid, dismissal.eid)
+        self.assertEqual(dismissal.eid, read("pull_request_review", dict(body, action="dismissed"), "replay").eid)
+        row = {"id": "Q1", "at": "2026-11-20T10:00:00Z", "subject": {"ref": REPO + "#12"}}
+        self.assertEqual(stale.match([row], [approval], now), [])
+        self.assertEqual(stale.match([row], [dismissal], now)[0]["at"], pr["updated_at"])
+        body = {"repository": {"full_name": REPO}, "ref": "refs/heads/main", "before": "b" * 40, "after": "a" * 40}
+        first = read("push", body, "first")
+        again = read("push", body, "after-force-return")
+        self.assertNotEqual(first.eid, again.eid)
+        self.assertEqual(again.eid, read("push", body, "after-force-return").eid)
+
     def test_bad_signature_refused_at_receiver(self):
         bad = dict(self.headers, **{"X-Hub-Signature-256": "sha256=" + "0" * 64})
         self.assertEqual(self.post(bad, self.body)[0], 401)

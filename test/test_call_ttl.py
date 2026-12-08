@@ -458,6 +458,41 @@ class TestWatchRechecksPinnedPr(TtlBase):
         self.assertEqual(res.get("recheckRefreshed"), 1, res)
         self.assertIn("recheck %s: subject acme/widget#12 unchanged" % cid, self.watch_log())
 
+    def test_watch_pin_refresh_does_not_clear_claims_comments_or_reviews(self):
+        for ref, kind, explicit in (
+                ("acme/other#9", "pr.updated", True),
+                ("acme/widget#12", "pr.comment", False),
+                ("acme/widget#12", "pr.review.dismissed", False)):
+            with self.subTest(kind=kind):
+                cid = self.open_pr_call(hours=5, question="Check " + kind)
+                if explicit:
+                    self.set_row(cid, claims=[{"id": "c1", "text": "Related PR", "refs": [ref]}])
+                now = stale.utcnow()
+                event_at = stale.iso(now - datetime.timedelta(minutes=1))
+                self.eng._stale([{"ref": ref, "eid": kind, "type": kind, "at": event_at}], now, {})
+                self.assertNotIn("refreshedBy", self.rows()[cid])
+                result = self.answer(cid, "a")
+                self.assertTrue(result["isError"], result)
+                self.assertIn("changed facts", self.text(result))
+                self.assertEqual(self.rows()[cid]["status"], "open")
+
+    def test_late_change_is_still_visible_after_a_watch_pin_refresh(self):
+        cid = self.open_pinned()
+        ref = "acme/other#9"
+        self.set_row(cid, claims=[{"id": "c1", "text": "Related PR", "refs": [ref]}],
+                     refreshedAt=iso_ago(4), refreshedBy="pr-acme-widget-12")
+        self.assertEqual(self.run_stale().get("recheckRefreshed"), 1)
+        now = stale.utcnow()
+        event = {"ref": ref, "eid": "delayed", "type": "pr.updated", "at": iso_ago(1)}
+        self.eng._stale([event], now, {})
+        self.assertIn("changed facts", self.text(self.answer(cid, "a")))
+        self.assertEqual(self.rows()[cid]["status"], "open")
+        for who, answerable in (("DECISIONS", False), ("pr-acme-widget-12", True)):
+            result = mesh.call_tool("decision_refresh", {"id": cid, "from": who})
+            self.assertFalse(result["isError"], result)
+            result = self.answer(cid, "a")
+            self.assertEqual(not result["isError"], answerable, result)
+
     def test_new_head_sends_a_recheck_naming_the_change(self):
         cid = self.open_pinned()
         self.pr(HEAD2)
