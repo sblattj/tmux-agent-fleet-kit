@@ -230,6 +230,14 @@ class TestOtherReaders(HostBase):
         self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
         self.assertIn("subject moved: head", p.stderr)
         self.bb()
+        current = self.rows()[cid]
+        self.assertIn("subjectChangedAt", current)
+        p = self.fleet("pick", cid, "--version", mesh.decision_version(current), "a")
+        self.assertNotEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("changed facts", p.stdout + p.stderr)
+        refreshed = self.tool("decision_refresh", {"id": cid})
+        self.assertFalse(refreshed["isError"], refreshed)
+        version = mesh.decision_version(self.rows()[cid])
         p = self.fleet("pick", cid, "--version", version, "a")
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.gh_calls(), "")
@@ -510,7 +518,12 @@ class TestHostFromTheShellAndUnreadRevise(HostBase):
                     else:
                         self.assertNotIn("store row is damaged", pick.stderr)
                         self.assertTrue(self.seen, "the intact pinned row was not checked at the host")
-                    self.assertEqual(store.read_bytes(), raw)
+                    if (host, damage) == ("moved", "intact"):
+                        after = self.rows()[cid]
+                        self.assertTrue(after.pop("subjectChangedAt"))
+                        self.assertEqual(after, row)
+                    else:
+                        self.assertEqual(store.read_bytes(), raw)
                     self.assertEqual(goal.read_bytes(), before_goal)
                     self.assertFalse(self.answers_in(ASKER))
                     self.assertFalse(self.log_lines())
@@ -666,13 +679,13 @@ class TestWhichHost(HostBase):
         self.hosts(self.gitlab(), self.ado())
         self.routes[ADO] = {"status": "active", "lastMergeSourceCommit": {"commitId": TT.HEAD1}}
         cid = self.open_pr_call(subject={"ref": "acme/proj/widget#5", "headSha": TT.HEAD1, "state": "active"})
-        self.routes[ADO]["lastMergeSourceCommit"] = {"commitId": TT.HEAD2}
-        self.refused(cid, "subject moved: head abc1234 -> def5678")
         self.code = 401
         self.refused(cid, "Azure DevOps", "HTTP 401")
         self.code = None
+        self.routes[ADO]["lastMergeSourceCommit"] = {"commitId": TT.HEAD2}
+        self.refused(cid, "subject moved: head abc1234 -> def5678")
         self.routes[ADO]["lastMergeSourceCommit"] = {"commitId": TT.HEAD1}
-        self.refused(cid, "tracked facts changed")
+        self.refused(cid, "has changed facts")
         refreshed = self.tool("decision_refresh", {"id": cid})
         self.assertFalse(refreshed["isError"], refreshed)
         self.passes(cid)
