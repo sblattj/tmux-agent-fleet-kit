@@ -590,11 +590,14 @@ def normalize(fmt, raw):
         if fmt == "whosaid":
             st = str(r.get("state") or "")
             sm = r.get("sent_message")
+            mid = sm.get("mid") if isinstance(sm, dict) else sm
+            if isinstance(sm, dict) and receipt_message_id(mid) is None:
+                mid = sm.get("message_id")
             # whosaid's hashes are opaque strings (a sha256 prefix over the draft, claims, pages and mentions)
             m = {"id": str(r["id"]), "chat": r.get("to"), "topic": r.get("topic"), "sha": r.get("content_hash"),
                  "stagedSha": r.get("staged_hash"), "stagedAt": r.get("staged_at"), "threadId": r.get("thread_id"),
                  "state": "sent" if st.startswith("sent") or st.startswith("edit") else WHOSAID_STATE.get(st, "drafted"),
-                 "messageId": (sm.get("mid") or sm.get("message_id")) if isinstance(sm, dict) else sm,
+                 "messageId": mid,
                  "from": (r.get("owner") or {}).get("lane") or (r.get("owner") or {}).get("sessionId"),
                  "updatedAt": r.get("updated_at"), "replied": r.get("replied_since_staged")}
             if st == "verified, changed since staged":
@@ -775,12 +778,12 @@ def cmd_show(a):
             shown = m.get("sendPreview") or {}
             if shown.get("version") != a.version:
                 raise Fail("show: preview version changed; get the current preview in DECIDE")
-            if m["state"] == "sent":
+            if m["state"] in ("sent", UNCLEAR):
                 spent = any(row.get("used") is True and row["id"] == a.id and row.get("approval") == m.get("approval")
                             and row.get("version") == a.version and row.get("bodyHash") == binding["bodyHash"]
                             for row in read_send_approvals(a.id))
                 if not spent:
-                    raise Fail("show: cannot verify the body of this sent version")
+                    raise Fail("show: cannot verify the body of this spent version")
             elif shown.get("fingerprint") != fingerprint:
                 raise Fail("show: draft changed; get the current preview in DECIDE")
         if sys.stdout.isatty():
@@ -826,6 +829,10 @@ def cmd_sync(a):
             m = d.get(r["id"])
             if whosaid and m and m.get("source") != "adapter" and not m.get("whosaidCollision"):
                 m.update(whosaidCollision=True, sendRevision=uuid.uuid4().hex)
+            # whosaid also lists an unconfirmed press as sent, without a message ID.
+            if whosaid and m and r["state"] == "sent" and receipt_message_id(r.get("messageId")) is None:
+                if m["state"] == UNCLEAR or (m["state"] == "dropped" and m.get("approval")):
+                    continue
             if m and r["state"] != "sent" and (
                     m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):
                 continue
@@ -903,15 +910,15 @@ def whosaid_payload(m, adapter, verb):
         raise Fail("cannot read the whosaid draft for preview")
     if not isinstance(row, dict) or row.get("id") != m["id"]:
         raise Fail("whosaid adapter.show returned the wrong draft")
-    sent_view = verb == "show" and m["state"] == "sent"
-    if row.get("state") not in ("verified", "staged") and not (sent_view and row.get("state") == "sent"):
+    spent_view = verb == "show" and m["state"] in ("sent", UNCLEAR)
+    if row.get("state") not in ("verified", "staged") and not (spent_view and row.get("state") == "sent"):
         raise Fail("whosaid draft must be verified or staged")
     if verb == "send" and row["state"] != "staged":
         raise Fail("send: stage the draft in whosaid before sending it")
     chat, thread = row.get("to"), row.get("thread_id")
     if not isinstance(thread, str) or not thread.strip():
         raise Fail("whosaid draft has no thread; set it to the intended chat in whosaid, then sync and preview again")
-    if not sent_view and (chat, thread, row.get("content_hash")) != (m.get("chat"), m.get("threadId"), m.get("sha")):
+    if not spent_view and (chat, thread, row.get("content_hash")) != (m.get("chat"), m.get("threadId"), m.get("sha")):
         raise Fail("whosaid draft changed; sync it and show a fresh preview in DECIDE")
     text, paths, mentions = row.get("text"), row.get("pages", []), row.get("mentions", [])
     if not (isinstance(text, str) and isinstance(paths, list) and all(isinstance(x, str) for x in paths)
@@ -944,8 +951,8 @@ def send_payload(m, cfg, verb):
     adapter = cfg["adapter"]
     if adapter["format"] == "whosaid" and m.get("whosaidCollision"):
         raise Fail("this ID belongs to a local draft and also exists in whosaid; use a new ID in whosaid, then sync")
-    sent_view = verb == "show" and m["state"] == "sent"
-    if (m["state"] not in ("verified", "staged") and not sent_view) or m.get("orphan"):
+    spent_view = verb == "show" and m["state"] in ("sent", UNCLEAR)
+    if (m["state"] not in ("verified", "staged") and not spent_view) or m.get("orphan"):
         raise Fail("send requires a verified or staged draft")
     extra = {}
     try:
@@ -959,14 +966,14 @@ def send_payload(m, cfg, verb):
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
             paths = m.get("attachments", [])
-        files = [] if sent_view else [(Path(path).name, read_attachment(path)) for path in paths]
+        files = [] if spent_view else [(Path(path).name, read_attachment(path)) for path in paths]
     except (OSError, UnicodeError):
         raise Fail("cannot read the full draft and its attachments")
     if not (isinstance(app, str) and app and isinstance(chat, str) and chat
             and (thread is None or isinstance(thread, str))):
         raise Fail("send requires an explicit app and destination")
     digest = hashlib.sha256(body).hexdigest()
-    if not sent_view and not extra and digest != m.get("sha"):
+    if not spent_view and not extra and digest != m.get("sha"):
         raise Fail("draft body differs from its ledger hash; refresh and verify it")
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "bodyHash": digest,
@@ -1445,8 +1452,9 @@ def cmd_approve(a):
             raise Fail("approve: this version already has an approval")
         verify_typed_turn(a.turn, words, shown, approvals, cfg["send"]["require_typed_turn"])
         aid = "ap-" + uuid.uuid4().hex
+        decision = (a.decision or "").strip() or aid
         row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
-               "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": a.decision or aid,
+               "fingerprint": fingerprint, "words": words, "by": "human", "decision_id": decision,
                "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
         if a.turn:
             row["turn"] = a.turn

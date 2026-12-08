@@ -38,7 +38,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    whitespace-free credential value and gives its kind and length, such as `[masked password, 11 characters]`.
    `maskedCount` gives the number of values replaced. When it is positive, DECIDE also shows `maskNotice`,
    which includes the exact local command `fleet outbox show ID --body --version VERSION`. The command prints
-   the full body for that version. After confirmed delivery, it verifies the body against the spent approval.
+   the full body for that version. After a send attempt, including while delivery is unclear, it verifies the
+   available body against the spent approval.
    A pipe receives the exact UTF-8 bytes. On a terminal, the command escapes control characters while preserving
    line breaks. The approval journal records the mask count. The masker leaves ambiguous text and the portion beyond its 16,384-character scan limit visible.
    Changed or expired previews get a new number. Reopening an unchanged current preview keeps its number and version. `outbox/preview-sequence` stores the highest reserved number alongside the
@@ -54,8 +55,10 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    receives `{approval_file}`. The receipt binds the current number and version to the body, app, destination,
    thread, attachment names and bytes, and adapter configuration. The preview can be approved for two hours, and
    the approval can be dispatched for two hours from approval, using the system clock. Invalid adapter timeout settings
-   are refused before the approval is spent. A drop voids the approval permanently. Confirmed
-   delivery from the adapter or a later sync can still mark it sent.
+   are refused before the approval is spent. A drop voids the approval permanently.
+   A confirmed adapter receipt or a human's `fleet outbox mark-sent ID` records delivery. A whosaid list
+   row can resolve an unclear attempt only when it includes a valid message ID. Whosaid also lists
+   unconfirmed presses as sent without an ID.
 
 The private receipt contains `id`, `hash`, `bodyHash`, `words`, `by`, `decision_id`, `at`, `approval`,
 `number`, `version`, `app`, `destination`, `threadId`, `body_file`, optional whosaid `adapterHash` and

@@ -563,6 +563,63 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox", rc=1)
                 self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
 
+    def test_whosaid_sync_requires_message_evidence_after_unconfirmed_press(self):
+        # Fields consumed by Fleet from whosaid 634a153's real list row after
+        # a fake-page send-unconfirmed press. Draft identity is synthetic.
+        listed = {
+            "id": "fixture-draft", "to": "Fixture Chat", "topic": "dns-records", "state": "sent",
+            "sent_message": None, "content_hash": "c68103c179730955", "staged_hash": "c68103c179730955",
+            "thread_id": "19:abc123def@thread.v2",
+        }
+        for confirmation in ("numeric", "human", "dropped"):
+            with self.subTest(confirmation=confirmation):
+                draft = listed["id"] + "-" + confirmation
+                row = self.whosaid(draft, thread=listed["thread_id"])
+                row.update(to=listed["to"], content_hash=listed["content_hash"])
+                (self.root / (draft + ".json")).write_text(json.dumps(row))
+                self.list_rows(row)
+                self.approve(draft)
+                (self.root / "receipt-output").write_text('{"result":"unconfirmed"}')
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual(self.row(draft)["state"], "delivery-unclear")
+                if confirmation == "dropped":
+                    self.run_fleet("drop", draft)
+                observed = {**listed, "id": draft}
+                for sent_message in (None, None, {}, {"mid": "denied-403"}, {"mid": False}):
+                    self.list_rows({**observed, "sent_message": sent_message})
+                    self.assertEqual(self.row(draft)["state"],
+                                     "dropped" if confirmation == "dropped" else "delivery-unclear")
+                self.assertFalse(self.log_has("sync-sent", draft, None))
+                if confirmation == "human":
+                    self.run_fleet("mark-sent", draft)
+                    self.assertTrue(self.log_has("sent", draft, None))
+                else:
+                    mid = 0 if confirmation == "numeric" else "fixture-confirmed-1"
+                    self.list_rows({**observed, "sent_message": {"mid": mid}})
+                    self.assertEqual(self.row(draft)["messageId"], mid)
+                    self.assertTrue(self.log_has("sync-sent", draft, mid))
+                self.assertEqual(self.row(draft)["state"], "sent")
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
+
+    def test_approval_trims_decision_before_dispatch(self):
+        row = self.whosaid("trim-decision")
+        draft = row["id"]
+        self.list_rows(row)
+        card = self.approve(draft, "--decision", "  fixture decision \t")
+        receipt = {
+            "id": draft, "chat": row["to"], "thread_id": row["thread_id"], "hash": row["content_hash"],
+            "target": "fake-target", "title": "Fixture Chat",
+            "ok": True, "result": "sent", "sent": True, "box_emptied": True, "message_shown": True,
+            "mid": None, "attempt_at": "2026-01-01T00:00:00.000Z", "exit": 0,
+            "approval": {"by": "human", "words": "send %d" % card["number"], "decision_id": "fixture decision"},
+        }
+        (self.root / "receipt-output").write_text(json.dumps(receipt))
+        self.run_fleet("send", draft, desk="outbox")
+        self.assertEqual(self.row(draft)["state"], "sent")
+        self.assertEqual([json.loads(line)["decision_id"] for line in self.history.read_text().splitlines()],
+                         ["fixture decision", "fixture decision"])
+
     def damage(self, raw):
         number = len(self.history.read_bytes().splitlines()) + 1
         with self.history.open("ab") as f:
@@ -761,10 +818,12 @@ class FleetTests(unittest.TestCase):
             os.close(slave)
             os.close(master)
 
-    def test_exact_sent_version_body_remains_available_in_both_formats(self):
-        for source in ("fleet", "whosaid"):
-            with self.subTest(source=source):
-                draft = "sent-" + source
+    def test_exact_spent_version_body_remains_available_in_both_formats(self):
+        for source, state in (("fleet", "sent"), ("whosaid", "sent"),
+                              ("fleet", "delivery-unclear"), ("whosaid", "delivery-unclear")):
+            with self.subTest(source=source, state=state):
+                self.mode(source)
+                draft = state + "-" + source
                 text = "Fixture.\nToken: ghp_fixtureabc123"
                 page = self.root / "sent-fixture.html"
                 page.write_text("fixture")
@@ -777,14 +836,17 @@ class FleetTests(unittest.TestCase):
                     row_path.write_text(json.dumps(row))
                     self.list_rows(row)
                 command = shlex.split(self.approve(draft)["fullTextCommand"])
-                self.run_fleet("send", draft, desk="outbox")
-                self.assertEqual(self.row(draft)["state"], "sent")
+                (self.root / "receipt-output").write_text(
+                    '{"sent":true,"mid":"fixture-mid"}' if state == "sent" else '{"result":"unconfirmed"}')
+                self.run_fleet("send", draft, desk="outbox", rc=0 if state == "sent" else 1)
+                self.assertEqual(self.row(draft)["state"], state)
                 page.unlink()
                 if source == "whosaid":
                     row.update(state="sent")
                     row_path.write_text(json.dumps(row))
-                self.assertEqual(subprocess.check_output([str(FLEET), *command[1:]], env=self.env, timeout=15),
-                                 (self.root / "last-body").read_bytes())
+                exact = subprocess.run([str(FLEET), *command[1:]], env=self.env, capture_output=True, timeout=15)
+                self.assertEqual((exact.returncode, exact.stdout), (0, (self.root / "last-body").read_bytes()),
+                                 exact.stderr)
                 self.run_fleet("show", draft, "--body", "--version", "different-version", rc=1)
                 if source == "fleet":
                     (self.odir / "bodies" / (draft + ".md")).write_text("changed")
