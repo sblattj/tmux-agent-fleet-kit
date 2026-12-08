@@ -15,7 +15,8 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
 
 The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
 that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.
-Three failures in a row send ROUTE one message; the next one comes only after a success in between.
+Three failures in a row send ROUTE one message, and DECIDE too for the two PR jobs, so the human hears that PRs are no
+longer followed. The next message comes only after a success in between.
 
 It never runs on a kit before 1.0, nor while the roster has a desk that 1.0 retires and `fleet update` has not retired yet.
 After a reboot the first `fleet tick` or `fleet desks up` starts it. FLEET_SCHEDULE_SPAWN=0 in their environment keeps
@@ -53,6 +54,7 @@ JOBS = {
     "learn": ("learn", "sync", "--json"),
     "decisions": ("decisions", "upkeep"),
 }
+PR_JOBS = ("pr-lanes", "pr-poll")
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_GH_BIN", "FLEET_SCHEDULE_SCALE")
@@ -287,10 +289,14 @@ def record(job, rec, why):
     text = ("SCHEDULE %s has failed %d times in a row since %s: %s. Its output is in %s and .err. It keeps trying; the "
             "next message about it comes only after it has worked again." % (
                 " ".join(("fleet",) + JOBS[job]), rec["fails"], stamp(rec["since"]), why, path(job + ".out")))
-    try:  # the id is fixed per streak, so a kill before `told` is saved can't put the message there twice
-        mesh.deliver(SENDER, mesh.orch_name(), text, message_id="schedule-%s-%d" % (job, int(rec["since"])))
-    except Exception as e:  # the next failure tries again
-        print("schedule: could not tell %s: %s" % (mesh.orch_name(), e), file=sys.stderr)
+    failed = False
+    for to in (mesh.orch_name(),) + ((mesh.desk_name(),) if job in PR_JOBS else ()):
+        try:  # the id is fixed per streak, so a kill before `told` is saved can't put the message there twice
+            mesh.deliver(SENDER, to, text, message_id="schedule-%s-%d" % (job, int(rec["since"])))
+        except Exception as e:  # the next failure tries again
+            print("schedule: could not tell %s: %s" % (to, e), file=sys.stderr)
+            failed = True
+    if failed:
         return
     rec["told"] = True
     mesh._atomic_write(path(job + ".json"), json.dumps(rec))

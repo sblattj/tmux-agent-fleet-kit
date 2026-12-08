@@ -121,9 +121,9 @@ class Schedule(unittest.TestCase):
         self.procs.append(p)
         return p
 
-    def told(self):
+    def told(self, who="ROUTE"):
         try:
-            with open(os.path.join(self.state, "inbox", "ROUTE.jsonl")) as f:
+            with open(os.path.join(self.state, "inbox", who + ".jsonl")) as f:
                 return [json.loads(ln)["text"] for ln in f]
         except OSError:
             return []
@@ -186,12 +186,22 @@ class Schedule(unittest.TestCase):
         self.until("five failures", lambda: self.count("decisions") >= 6, 60)
         self.assertEqual(len(self.told()), 1, self.told())
         self.assertIn("fleet decisions upkeep has failed 3 times", self.told()[0])
+        self.assertEqual(self.told("DECIDE"), [], "only the PR jobs are for the human")
         self.assertEqual(self.rec("pr-lanes").get("fails") or 0, 0, "75 is not a failure")
         self.assertEqual(self.rec("learn")["fails"], 1, "exit 0 with a failed source is a failure")
         self.does("decisions", "")
         self.until("a success", lambda: self.rec("decisions").get("result") == "ok")
         self.does("decisions", "fail")
         self.until("the second message", lambda: len(self.told()) == 2, 60)
+
+    def test_a_failed_poller_is_also_told_to_decide_once(self):
+        self.roster({"ROUTE": {"status": "live"}, "DECIDE": {"status": "live"}})
+        self.does("poll", "fail")
+        self.run_it()
+        self.until("five failures", lambda: self.count("poll") >= 5, 90)
+        for who in ("ROUTE", "DECIDE"):
+            self.assertEqual(len(self.told(who)), 1, self.told(who))
+            self.assertIn("fleet pr-loop poll once has failed 3 times", self.told(who)[0])
 
     def test_one_per_fleet_and_a_killed_supervisor_leaves_no_second_copy(self):
         self.does("learn", "slow")
