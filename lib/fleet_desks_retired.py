@@ -5,7 +5,14 @@ down (desks up, restore, reopen, tick wakes, message delivery) leaves a retired 
 "prior": the entry that was there before, or null. The desk's roster row and session id stay, so
 `fleet update --rollback` can reopen the same session.
 
-Messages to a retired desk, and answers to calls it asked, go to its successor. Python 3.9+.
+Messages to a retired desk, and answers to calls it asked, go to its successor.
+
+On a 1.x kit a desk is also gone when the roster has no row for it (a fleet that never ran it). One with a row and no
+record is still in use: the update has not retired it yet, or took that back. Python 3.9+.
+
+  python3 lib/fleet_desks_retired.py gone            the names of the desks that are gone, on one line
+  python3 lib/fleet_desks_retired.py describe DESK   who does its work now
+  python3 lib/fleet_desks_retired.py inbox [DESK...]  exit 0 when INBOX runs, given the names in the roles.toml desks line
 """
 import os
 import sys
@@ -34,6 +41,32 @@ def entry(desk, off=None):
     return e if isinstance(e, dict) and e.get("retired") is True else None
 
 
+def kit_major():
+    try:
+        with open(os.path.join(os.path.dirname(HERE), "VERSION")) as f:
+            return int(f.read().strip().split(".")[0])
+    except (OSError, ValueError):
+        return 0
+
+
+def gone(desk, roster=None, off=None):
+    """True when no command may start DESK any more. A recorded desk is gone on any version, as an off desk is."""
+    if desk not in RETIRED:
+        return False
+    if entry(desk, off):
+        return True
+    return kit_major() >= 1 and desk not in (_mesh().load_roster() if roster is None else roster)
+
+
+def inbox_runs(desks=None, off=None):
+    """Whether a fleet with the 1.x desks runs INBOX. DESKS is its roles.toml desks line, None or empty without one.
+    `fleet desks off INBOX` always wins. A 0.x line could leave INBOX out because it was opt-in, so one that names WATCH
+    or LISTEN, whose work INBOX does now, starts it. This is only about the desk: it turns on no source."""
+    if "INBOX" in (_off() if off is None else off):
+        return False
+    return not desks or any(d in desks for d in ("INBOX", "WATCH", "LISTEN"))
+
+
 def target(desk, roster, off):
     """Who takes over DESK's messages: LISTEN's go to INBOX while it can read them, else to DECIDE."""
     mesh = _mesh()
@@ -45,13 +78,12 @@ def target(desk, roster, off):
 
 
 def successor(to, roster=None):
-    """The lane a message to TO goes to when TO is a retired desk, else None."""
+    """The lane a message to TO goes to when TO is gone, else None."""
     if to not in RETIRED:
         return None
     off = _off()
-    if not entry(to, off):
-        return None
-    return target(to, _mesh().load_roster() if roster is None else roster, off)
+    roster = _mesh().load_roster() if roster is None else roster
+    return target(to, roster, off) if gone(to, roster, off) else None
 
 
 INSTEAD = {"BROWSE": "browser work goes through `fleet browser-job request --text TEXT`"}
@@ -74,3 +106,20 @@ def forward(frm, desk, to, text, record_only=False, message_id=None):
     finally:
         mesh._MCP_CALL[0] = call
     return "%s; %s" % (out, describe(desk, to))
+
+
+def main(argv):
+    if argv == ["gone"]:
+        print(" ".join(d for d in RETIRED if gone(d)))
+        return 0
+    if len(argv) == 2 and argv[0] == "describe" and argv[1] in RETIRED:
+        print(describe(argv[1]))
+        return 0
+    if argv[:1] == ["inbox"]:
+        return 0 if inbox_runs(argv[1:]) else 1
+    print("usage: fleet_desks_retired.py gone | describe DESK | inbox [DESK...]", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

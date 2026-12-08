@@ -115,6 +115,12 @@ def retired_text(d):
     return fleet_desks_retired.describe(d)
 
 
+def gone(d):
+    sys.path.insert(0, HERE)
+    import fleet_desks_retired
+    return fleet_desks_retired.gone(d)
+
+
 def describe(d, e):
     if e.get("retired") is True:
         return retired_text(d)
@@ -175,10 +181,10 @@ def off(desk, why=None, yes=False, compact=True, by=None):
     d = _desk(desk)
     by = by or os.environ.get("FLEET_NAME") or "human"
     cur = read()
+    if gone(d):
+        return 0, ["OK %s" % retired_text(d)]
     if d in cur:
         e = cur[d]
-        if e.get("retired") is True:
-            return 0, ["OK %s" % retired_text(d)]
         return 0, ["OK %s already off since %s (by %s): fleet desks on %s brings it back" % (
             d, clock(e.get("since")), e.get("by") or "?", d)]
     if d in SWITCHBOARD and not yes:
@@ -220,10 +226,10 @@ def on(desk, noproof=False, by=None):
     d = _desk(desk)
     by = by or os.environ.get("FLEET_NAME") or "human"
     cur = read()
+    if gone(d):
+        return 1, ["FAIL %s" % retired_text(d)]
     if d not in cur:
         return 0, ["OK %s is not off: nothing to do" % d]
-    if cur[d].get("retired") is True:
-        return 1, ["FAIL %s" % retired_text(d)]
     prior = cur.pop(d)
     write(cur)  # first: fleet reopen refuses a desk that is off
     lines = []
