@@ -277,6 +277,23 @@ def roster_row(name):
     return read_json(os.path.join(os.path.dirname(acp_dir()), "roster.json")).get(name) or {}
 
 
+def state_real():
+    return os.path.realpath(os.path.dirname(acp_dir()))
+
+
+def elsewhere(name, st):
+    """Whose record this is when it is not NAME's in this state directory but a copied one, else None. A host from before
+    stateDir saved only the name, so its record counts as this directory's."""
+    n, d = st.get("name"), st.get("stateDir")
+    other = isinstance(d, str) and d != state_real()
+    if other:
+        try:
+            other = not os.path.samefile(d, state_real())  # one directory can have two spellings
+        except OSError:
+            pass
+    return "lane %s of %s" % (n, d or "an unknown state directory") if other or n not in (None, name) else None
+
+
 def whose(t, pid, start, latest):
     """Is this saved pid still the process that was saved? True, False (gone, or another process now) or None (can't
     tell). A record without a start (a host from before #494) only rules out a process that started after `latest`."""
@@ -404,6 +421,13 @@ def find_procs(name):
     if not host:
         st = read_json(paths(name)["status"])
     t = proc_table()
+    other = elsewhere(name, st)
+    if other:  # its processes are not this lane's: never signalled, and no OK while they run
+        pids = [st.get(k + "Pid") for k in ("host", "agent")
+                if whose(t, st.get(k + "Pid"), st.get(k + "Start"), st.get("startedAt")) is not False]
+        if pids:
+            return t, {}, None, None, "pid %s, which runs for %s," % (" ".join(map(str, pids)), other)
+        host, st = None, {}
     if host not in t or st.get("hostStart") not in (None, t[host][2]):
         host = None
         for sid in (st.get("sessionId"), read_json(paths(name)["config"]).get("sessionId")):
@@ -642,7 +666,7 @@ class Host:
 
     def status(self):
         with self.lock:
-            return {"ok": True, "name": self.name, "hostPid": os.getpid(),
+            return {"ok": True, "name": self.name, "stateDir": state_real(), "hostPid": os.getpid(),
                     "agentPid": self.agent.pid if self.agent else None, "hostStart": self.host_start,
                     "agentStart": self.agent_start, "stopWait": self.stop_wait, "sessionId": self.sid, "state": self.state,
                     "turn": "busy" if self.turn else "idle", "turnSince": (self.turn or {}).get("since"),

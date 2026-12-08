@@ -153,6 +153,22 @@ t "reopen, agent can't be confirmed: park still knows it" bash -c '[ "$1" != 0 ]
 kill -KILL -- "-$APID"; gone "$APID"
 APID=none; L=c3; again "reopen, once that agent is gone"
 
+# a copied state directory: its record names the original's host and agent, which are not the copy's to end
+up d1 late 10; cp -R "$FLEET_STATE" "$T/copy" 2>/dev/null; rm -f "$T"/copy/acp/*.sock
+OWN=$FLEET_STATE; REAL=$(cd "$OWN" && pwd -P); SOCK=$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$A/d1.sock")
+both() { runs "$HPID" && runs "$APID"; }
+out=$(FLEET_STATE=$T/copy lane reopen d1 --no-proof); rc=$?
+PIDS="$PIDS $(jq -r '.hostPid, .agentPid' "$T/copy/acp/d1.status.json" | tr '\n' ' ')"
+t "reopen in a copied state: refused, names the original" bash -c '[ "$1" != 0 ] && printf %s "$2" | grep -qF "lane d1 of $3"' _ "$rc" "$out" "$REAL"
+t "reopen in a copied state: the original's host and agent run on" both
+ln -s "$SOCK" "$T/copy/acp/d1.sock"  # what a copy has when the path is too long for a socket
+out=$(FLEET_STATE=$T/copy lane park d1 --no-compact); rc=$?
+t "park in a copied state, linked socket: not OK" [ "$rc" != 0 ]
+t "park in a copied state, linked socket: the original's host and agent run on" both
+out=$(lane park d1 --no-compact); t "copied state: the original still parks" has "$out" "OK parked d1"; ended "copied state, the original"
+rm -f "$T/copy/acp/d1.sock"; export FLEET_STATE=$T/copy; A=$T/copy/acp; L=d1; again "copied state, once the original is gone"
+export FLEET_STATE=$OWN; A=$OWN/acp
+
 # ---- (4) handed off to the native TUI
 export FLEET_CLAUDE_BIN=$HERE/stubs/acp-tui FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent" STUB_ACP_STORE=$T/store-h1
 mkdir -p "$STUB_ACP_STORE"; printf 'remember N-1\n' > "$T/h1.txt"; : > "$T/in.txt"
@@ -203,7 +219,8 @@ t "handoff starts: stop is not OK, says why" bash -c '[ "$1" != 0 ] && printf %s
 out=$(lane park h1 --no-compact); rc=$?
 t "handoff starts: park is not OK" [ "$rc:$(row h1)" = 1:live ]
 : > "$T/go"; wait "$L"; t "handoff starts: control, the TUI opens" [ "$(state)" = tui ]
-printf 'exit\n' >> "$T/in2.txt"; t "handoff starts: the host comes back after the TUI" until_state "done"
+echo '[]' > "$A/h1.handoff.json"  # valid JSON, but no record
+printf 'exit\n' >> "$T/in2.txt"; t "handoff record is no object: the host comes back after the TUI" until_state "done"
 HPID=$(jq -r .hostPid "$A/h1.status.json"); APID=$(jq -r .agentPid "$A/h1.status.json")
 out=$(lane park h1 --no-compact); t "handoff starts: park says OK at the end" has "$out" "OK parked h1"; ended "handoff starts, at the end"
 

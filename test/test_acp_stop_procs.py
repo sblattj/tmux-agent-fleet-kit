@@ -92,6 +92,36 @@ class WhoIsSignalled(Scratch):
         self.assertEqual(self.lock(held=False), (3, set()))
 
 
+    def record(self, **d):
+        """A host that is gone and its agent, which still runs, from the record alone."""
+        self.put("status", dict({"name": "L", "hostPid": HOST, "agentPid": AGENT, "hostStart": 10, "agentStart": 11}, **d))
+        return self.end([{AGENT: (1, AGENT, 11)}])
+
+    def test_the_agent_in_this_lanes_record_is_signalled(self):
+        self.assertEqual(self.record(stateDir=os.path.realpath(self.dir)), (1, {-AGENT}))
+
+    def test_a_record_from_before_the_state_directory_was_saved_counts(self):
+        self.assertEqual(self.record(), (1, {-AGENT}))
+
+    def test_another_spelling_of_the_state_directory_counts(self):
+        link = self.dir + ".link"
+        os.symlink(self.dir, link)
+        self.addCleanup(os.unlink, link)
+        self.assertEqual(self.record(stateDir=link), (1, {-AGENT}))
+        with mock.patch.dict(os.environ, {"FLEET_STATE": link}):
+            self.assertEqual(self.record(stateDir=os.path.realpath(self.dir)), (1, {-AGENT}))
+
+    def test_a_record_copied_from_another_state_directory_is_left_alone(self):
+        for d in ("/", "/nonexistent/state"):
+            self.assertEqual(self.record(stateDir=d), (1, set()), d)
+
+    def test_another_lanes_record_is_left_alone(self):
+        self.assertEqual(self.record(name="M"), (1, set()))
+
+    def test_a_copied_record_whose_processes_are_gone_stops_nothing(self):
+        self.assertEqual(self.record(stateDir="/", agentStart=99), (3, set()))
+
+
 class WhoAnswers(Scratch):
     def answer(self, d):
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -121,6 +151,9 @@ class WhoAnswers(Scratch):
 
     def test_another_lanes_answer_does_not_count(self):
         self.assertIsNone(self.found(name="M"))
+
+    def test_the_answer_from_another_state_directory_does_not_count(self):  # a copied link leads to the original's socket
+        self.assertIsNone(self.found(stateDir="/"))
 
     def test_another_start_does_not_count(self):
         self.assertIsNone(self.found(hostStart=1))

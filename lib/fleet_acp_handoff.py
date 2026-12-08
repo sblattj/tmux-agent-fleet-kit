@@ -67,11 +67,7 @@ def hpath(name):
 
 
 def read_handoff(name):
-    try:
-        with open(hpath(name)) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return H.read_json(hpath(name))
 
 
 def write_handoff(name, **kw):
