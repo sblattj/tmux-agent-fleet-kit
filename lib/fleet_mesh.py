@@ -125,11 +125,12 @@ def _ensure_write_dir(path):
 
 def _append_record(stream, line):
     end = stream.seek(0, os.SEEK_END)
+    prefix = b""
     if end:
         stream.seek(-1, os.SEEK_END)
         if stream.read(1) != b"\n":
-            stream.write(b"\n")
-    stream.write((line.rstrip("\n") + "\n").encode("utf-8"))
+            prefix = b"\n"
+    stream.write(prefix + (line.rstrip("\n") + "\n").encode("utf-8"))
     stream.flush()
 
 
@@ -2022,10 +2023,11 @@ def hold_reason(to, entry):
     return None
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=False):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
-    A stable message_id suppresses a duplicate inbox append. A decision retry can also re-wake an existing row.
+    A stable message_id suppresses a duplicate inbox append. The default keeps relay replay's damage
+    recovery. Local decision deliveries use the locked append and choose whether to wake on a duplicate.
 
     native_ok (or an MCP tools/call in progress: peer_send, decision_open, decision_answer): the result goes back to
     the calling agent, so a Claude -> Claude send may ask it to follow up with SendMessage instead of typing into the
@@ -2056,7 +2058,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     ts = now()
     path = _inbox_path(to)
     roster = load_roster()
-    if message_id is not None and not wake_duplicate:
+    relay_replay = message_id is not None and wake_duplicate is None
+    if relay_replay:
         from fleet_relay import state_rows
         if any(row.get("id") == message_id for row in state_rows(path)):
             status = "delivered" if to in roster else "queued"
@@ -2069,7 +2072,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     native = (native_ok or _MCP_CALL[0]) and not is_stopped and not held and native_route(frm, to, entry, roster)
     if native:
         rec["native"] = "pending"
-    if message_id is None:
+    if message_id is None or relay_replay:
         _append_line(path, json.dumps(rec))
     elif not append_once(path, rec, "id") and not wake_duplicate:
         status = "delivered" if to in roster else "queued"
@@ -2965,75 +2968,136 @@ def _decisions_path():
 
 
 def decisions():
-    return _parse_lines(_decisions_path())
+    return _with_decisions(lambda rows: rows, write=False)
 
 
 def _idnum(did):
-    m = re.match(r"^Q(\d+)$", str(did or ""))
+    m = re.match(r"^Q([0-9]+)$", str(did or ""))
     return int(m.group(1)) if m else 0
 
 
-def next_decision_id(rows):
-    """1 + the highest numeric id over every row's id and aliases (issue #58: not the line count, so migrated desk ids
-    and old aliases are never reused)."""
-    hi = 0
-    for r in rows:
-        for i in [r.get("id")] + list(r.get("aliases") or []):
-            hi = max(hi, _idnum(i))
-    return "Q%d" % (hi + 1)
+def _decision_numbers(rows):
+    for row in rows:
+        if isinstance(row, dict):
+            yield _idnum(row.get("id"))
+            aliases = row.get("aliases")
+            if isinstance(aliases, list):
+                yield from map(_idnum, aliases)
 
 
-def _locked_rows(f, *, opaque=None):
+def damaged_decision_ids(damaged):
+    return {match.decode("ascii") for _, raw, _ in damaged
+            for match in re.findall(rb"(?<![A-Za-z0-9_])Q[0-9]+(?![A-Za-z0-9_])", raw)}
+
+
+def next_decision_id(rows, damaged=()):
+    # Reserve old aliases, IDs in undecodable lines and IDs of calls known only
+    # to the append-only log. This runs under the decision store's writer lock.
+    logged = _parse_lines(decisions_log_path())
+    highest = max(max(_decision_numbers(rows), default=0),
+                  max(map(_idnum, damaged_decision_ids(damaged)), default=0),
+                  max(_decision_numbers(logged), default=0))
+    return "Q%d" % (highest + 1)
+
+
+def _locked_rows(f):
     f.seek(0)
     rows = []
     for ln in f.read().split("\n"):
         if ln.strip():
             try:
-                rows.append(json.loads(ln))
-            except RecursionError:
-                if opaque is not None:
-                    # A different JSON decoder may still be able to read this row.
-                    opaque.setdefault(len(rows), []).append(ln + "\n")
+                rows.append(decode_json(ln))
             except ValueError:
                 pass
     return rows
 
 
-def _with_decisions(fn, write=True):
-    """Run fn(rows) under the decisions.jsonl lock; rewrite the file when write. Returns fn's result."""
+def _read_decision_rows(stream):
+    rows, damaged = [], []
+    stream.seek(0)
+    for number, raw in enumerate(stream, 1):
+        if not raw.strip():
+            continue
+        try:
+            row = json.loads(raw.decode("utf-8"))
+        except UnicodeDecodeError:
+            issue = "not valid UTF-8"
+        except RecursionError:
+            issue = "JSON nested too deeply"
+        except ValueError:
+            issue = "not valid JSON"
+        else:
+            if isinstance(row, dict):
+                rows.append(row)
+                continue
+            issue = "not a JSON object"
+        damaged.append((len(rows), raw, {"line": number, "issue": issue}))
+    return rows, damaged
+
+
+def _decision_store_text(rows, damaged):
+    # Encode before truncating, including rows the decoder could read but
+    # the encoder cannot write (#472). Opaque rows retain their original bytes.
+    encoded = [json.dumps(row).encode("utf-8") + b"\n" for row in rows]
+    parts, index = [], 0
+    for position, raw, _ in damaged:
+        parts.extend(encoded[index:position])
+        parts.append(raw)
+        index = position
+    parts.extend(encoded[index:])
+    return b"".join(part if part.endswith(b"\n") or index == len(parts) - 1 else part + b"\n"
+                    for index, part in enumerate(parts))
+
+
+def _notify_decision_damage(damaged):
+    copies = {}
+    for _, raw, detail in damaged:
+        # Adding a separator to a cut-off last line must not re-notify it.
+        digest = hashlib.sha256(raw[:-1] if raw.endswith(b"\n") else raw).hexdigest()
+        copies[digest] = copies.get(digest, 0) + 1
+        key = "decision-store-damage-%s-%d" % (digest, copies[digest])
+        text = "decisions.jsonl line %d: %s. Inspect with fleet decisions doctor." % (detail["line"], detail["issue"])
+        try:
+            deliver("DECISIONS", orch_name(), text, record_only=True, message_id=key, wake_duplicate=False)
+        except (OSError, ValueError) as exc:
+            log("could not record decision-store notice: %s" % exc)
+
+
+def _with_decisions(fn, write=True, *, with_damage=False):
+    """Run fn(rows) under the decisions.jsonl lock, optionally passing scan details."""
     path = _decisions_path()
     if write:
         os.makedirs(os.path.dirname(path), exist_ok=True)
     try:
-        stream = open(path, "a+" if write else "r", newline="")
+        stream = open(path, "a+b" if write else "rb")
     except FileNotFoundError:
         if write:
             raise
-        # Without a decision file there are no existing calls to match.
-        return fn([])
-    with stream as f:
-        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-        try:
-            opaque = {} if write else None
-            rows = _locked_rows(f, opaque=opaque)
-            out = fn(rows)
+        return fn([], []) if with_damage else fn([])
+    damaged = []
+    try:
+        with stream as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            rows, damaged = _read_decision_rows(f)
             if write:
-                # Prepare the replacement before truncating. Keep unreadable rows
-                # at their original positions without passing them to the update.
-                parts = []
-                for index, row in enumerate(rows):
-                    parts.extend(opaque.pop(index, ()))
-                    parts.append(json.dumps(row) + "\n")
-                for lines in opaque.values():
-                    parts.extend(lines)
-                text = "".join(parts)
+                bad_utf8 = next((detail["line"] for _, _, detail in damaged if detail["issue"] == "not valid UTF-8"),
+                                None)
+                if bad_utf8 is not None:
+                    raise Refused("decisions.jsonl line %d is not valid UTF-8. Store left unchanged." % bad_utf8)
+            out = fn(rows, damaged) if with_damage else fn(rows)
+            if write:
+                try:
+                    data = _decision_store_text(rows, damaged)
+                except (RecursionError, ValueError, TypeError) as exc:
+                    raise Refused("could not serialize decisions.jsonl. Store left unchanged: %s" % exc) from exc
                 f.seek(0)
                 f.truncate()
-                f.write(text)
+                f.write(data)
                 f.flush()
             return out
-        finally:
-            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    finally:
+        if write and damaged:
+            _notify_decision_damage(damaged)
 
 
 def append_once(path, row, key):
@@ -3090,19 +3154,19 @@ def update_decision(did, fn):
 
 def append_decision(rec):
     """Append a new row under the lock with the next id (rec["id"] kept when given and unused). Returns the row."""
-    def go(rows):
+    def go(rows, damaged):
         want = rec.get("id")
-        if want and _find_row(rows, want) is not None:
-            raise ValueError("%s is already a decision id" % want)
+        if want and (_find_row(rows, want) is not None or want in damaged_decision_ids(damaged)):
+            raise ValueError("%s is already a decision id or appears in a damaged row" % want)
         if not want:
-            rec["id"] = next_decision_id(rows)
+            rec["id"] = next_decision_id(rows, damaged)
         out = {"id": rec["id"]}
         out.update({k: v for k, v in rec.items() if k != "id"})
         rows.append(out)
         rec.clear()
         rec.update(out)
         return out
-    return _with_decisions(go)
+    return _with_decisions(go, with_damage=True)
 
 
 class NotALane(ValueError):

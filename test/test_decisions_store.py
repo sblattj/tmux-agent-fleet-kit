@@ -4,6 +4,7 @@ Every test runs on a temp FLEET_STATE with stub tmux/fleet binaries, so nothing 
 Run: python3 -m unittest test/test_decisions_store.py
 """
 import json
+from pathlib import Path
 import os
 import shutil
 import subprocess
@@ -240,6 +241,132 @@ class Store(unittest.TestCase):
         p = self.doctor("--apply")
         self.assertEqual(p.returncode, 0)
         self.assertNotIn("twin Q", p.stdout)
+
+    def damaged_store(self, raw, *, last=False):
+        path = Path(self.state, "decisions.jsonl")
+        first, second = (json.dumps({"id": f"Q{i}", "from": "lane-a", "question": "Try a different layout?",
+                                     "status": "open"}).encode() + b"\n" for i in (1, 2))
+        path.write_bytes(first + (second + raw if last else raw + second))
+        return path
+
+    def mark_first(self, answer="hold"):
+        return self.run_(["python3", MESH, "decision", "mark", "Q1", answer])
+
+    def damage_notices(self):
+        path = Path(self.state, "inbox", "ROUTE.jsonl")
+        if not path.exists():
+            return []
+        return [row for row in map(json.loads, path.read_text().splitlines())
+                if row["id"].startswith("decision-store-damage-")]
+
+    def test_update_and_new_call_preserve_damaged_rows_and_reserve_their_ids(self):
+        q9 = b'{"id":"Q9","question":"Later?"}'
+        for name, line in (
+                ("deep", b'{"id":"Q9","nested":' + b"[" * 200000 + b"0" + b"]" * 200000 + b"}\n"),
+                ("cut", b'{"id":"Q9","question"\r\n'),
+                ("missing comma", b'{"id":"Q9" "status":"open"}\n'),
+                ("conflict", b'<<<<<<< Q9\n'),
+                ("two objects", b'{"id":"Q8"} ' + q9 + b"\n"),
+                ("BOM", b"\xef\xbb\xbf" + q9 + b"\n"),
+                ("NUL", b"\x00" + q9 + b"\n"),
+                ("control", b'{"id":"Q9","question":"x\x01y"}\n'),
+                ("not a call object", b'["Q9"]\n')):
+            with self.subTest(case=name):
+                path = self.damaged_store(line)
+                notices_before = len(self.damage_notices())
+                mark = self.mark_first()
+                self.assertEqual(mark.returncode, 0, mark.stdout + mark.stderr)
+                records = path.read_bytes().splitlines(keepends=True)
+                self.assertEqual(json.loads(records[0])["status"], "answered")
+                self.assertEqual(records[1], line)
+                self.assertEqual(json.loads(records[2])["id"], "Q2")
+                before = path.read_bytes()
+                taken = self.run_(["python3", MESH, "decision", "append"],
+                                  stdin=json.dumps({"id": "Q9", "question": "Reused ID?"}))
+                self.assertNotEqual(taken.returncode, 0, taken.stdout)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(self.open_call("Open a new call?"), "Q10")
+                records = path.read_bytes().splitlines(keepends=True)
+                self.assertEqual(records[1], line)
+                self.assertEqual(json.loads(records[-1])["id"], "Q10")
+                findings = self.doctor("--json")
+                self.assertEqual(findings.returncode, 1, findings.stdout + findings.stderr)
+                self.assertEqual([r["line"] for r in json.loads(findings.stdout)["damaged"]], [2])
+                notices = self.damage_notices()
+                self.assertEqual(len(notices), notices_before + 1)
+                self.assertIn("decisions.jsonl line 2", notices[-1]["text"])
+
+    def test_eof_damage_stays_separate_and_the_answer_log_reserves_ids(self):
+        cut = b'{"id":"Q9","question":"cut off'
+        path = self.damaged_store(cut, last=True)
+        Path(self.state, "decisions-log.jsonl").write_text('{"id":"Q45","answer":"kept"}\n')
+        first = self.mark_first()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertTrue(path.read_bytes().endswith(cut))
+        self.assertEqual(self.open_call("Open a separate row?"), "Q46")
+        records = path.read_bytes().splitlines(keepends=True)
+        self.assertEqual(records[-2], cut + b"\n")
+        self.assertEqual(json.loads(records[-1])["id"], "Q46")
+        self.assertEqual(len(self.damage_notices()), 1)
+
+    def test_long_integer_and_nan_follow_the_interpreters_decoder(self):
+        for value in (b"9" * 5000, b"NaN"):
+            line = b'{"id":"Q9","value":' + value + b"}\n"
+            with self.subTest(value=value[:5]):
+                path = self.damaged_store(line)
+                try:
+                    json.loads(line)
+                except ValueError:
+                    readable = False
+                else:
+                    readable = True
+                mark = self.mark_first()
+                self.assertEqual(mark.returncode, 0, mark.stdout + mark.stderr)
+                self.assertEqual(self.open_call("Keep the numeric row?"), "Q10")
+                mid = path.read_bytes().splitlines(keepends=True)[1]
+                if readable:
+                    self.assertEqual(json.loads(mid, parse_int=str, parse_constant=str)["value"].encode(), value)
+                else:
+                    self.assertEqual(mid, line)
+
+    def test_invalid_utf8_refuses_updates_and_new_calls_before_changes(self):
+        path = self.damaged_store(b'{"id":"Q9","question":"\xff"}\n')
+        before = path.read_bytes()
+        for args, stdin in ((["mark", "Q1", "hold"], None),
+                            (["append"], '{"question":"Must not be added?"}')):
+            result = self.run_(["python3", MESH, "decision", *args], stdin=stdin)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("not valid UTF-8", result.stderr)
+            self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(len(self.damage_notices()), 1)
+        self.assertEqual(json.loads(self.doctor("--json").stdout)["damaged"],
+                         [{"line": 2, "issue": "not valid UTF-8"}])
+
+    def test_readable_json_that_cannot_serialize_refuses_update_and_new_call(self):
+        # The encoder and decoder can reach different depths depending on
+        # the interpreter. The injected encoder failure below covers both.
+        for depth in (110000, 985):
+            line = b'{"id":"Q9","value":' + b'{"a":' * depth + b'0' + b'}' * depth + b'}\n'
+            try:
+                row = json.loads(line)
+            except RecursionError:
+                continue
+            try:
+                json.dumps(row)
+            except RecursionError:
+                break
+        else:
+            self.skipTest("No readable but unwritable JSON depth on this interpreter")
+        path = self.damaged_store(line)
+        before = path.read_bytes()
+        mark = self.mark_first()
+        self.assertNotEqual(mark.returncode, 0, mark.stdout + mark.stderr)
+        self.assertIn("could not serialize", mark.stderr)
+        self.assertEqual(path.read_bytes(), before)
+        opened = self.run_(["python3", MESH, "decision", "append"], stdin='{"question":"Open another call?"}')
+        self.assertNotEqual(opened.returncode, 0, opened.stdout + opened.stderr)
+        self.assertIn("could not serialize", opened.stderr)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_a_row_that_cannot_be_written_leaves_the_store_as_it_was(self):
         """Issue #472: the store was truncated before the new text was built, so a failure left 0 bytes."""
