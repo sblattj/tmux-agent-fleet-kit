@@ -155,8 +155,11 @@ def verify_subject_host(key, subject):
 def latest_answer(call):
     rows, damaged = mesh.read_decision_file(mesh.decisions_log_path(), require_id=False)
     cid = call["id"]
-    answer_position = next((i for i in range(len(rows), 0, -1) if rows[i - 1].get("id") == cid), 0)
     identities = set(mesh._decision_identities(call))
+    # Delivery can append the original pick after the desk recorded an amendment.
+    if any(row.get("amend") is True and isinstance(row.get("id"), str) and row["id"] in identities for row in rows):
+        raise Refused(f"grant call {cid} was amended. Open a fresh call and answer it again.")
+    answer_position = next((i for i in range(len(rows), 0, -1) if rows[i - 1].get("id") == cid), 0)
     for item in damaged:
         position, raw, detail = item
         # Each damage position counts intact rows before the line.

@@ -222,7 +222,7 @@ class GrantCLI(unittest.TestCase):
         for name in ("decisions.jsonl", "decisions-log.jsonl", "pr-grants.sqlite3", "pr-grant-authority.sqlite3"):
             (self.state / name).unlink(missing_ok=True)
 
-    def pick_grant_call(self, subject=None):
+    def open_grant_call(self, subject=None):
         script = """
 import json
 import sys
@@ -238,9 +238,12 @@ print(mesh.decision_version(mesh.decisions()[0]))
         if subject is not None:
             args["subject"] = subject
         lib = str(FLEET.parents[1] / "lib")
-        token = subprocess.run([sys.executable, "-c", script, json.dumps(args)],
-                               env=dict(self.env, PYTHONPATH=lib, FLEET_NAME="fixture-lane"),
-                               capture_output=True, text=True, timeout=8, check=True).stdout.strip()
+        return subprocess.run([sys.executable, "-c", script, json.dumps(args)],
+                              env=dict(self.env, PYTHONPATH=lib, FLEET_NAME="fixture-lane"),
+                              capture_output=True, text=True, timeout=8, check=True).stdout.strip()
+
+    def pick_grant_call(self, subject=None):
+        token = self.open_grant_call(subject)
         self.decisions("pick", "Q1", "--version", token, "a")
 
     def test_subject_host_and_ref_bind_grant_to_the_github_pr(self):
@@ -417,19 +420,22 @@ listener._route("DECIDED", "Use the existing fixture", {},
         watch.write_text('{"prSweep":' + "[" * 5000 + "0" + "]" * 5000 + "}")
         self.cli("grant", PR, "--call", "Q1", error="Repair it and open a fresh call")
 
-    def test_torn_real_desk_amendment_cannot_resurrect_yes(self):
-        self.pick_grant_call()
+    def amend_grant_call(self):
         root = FLEET.parents[1]
         goal = self.state / "desk.goal.json"
-        log = self.state / "decisions-log.jsonl"
         subprocess.run([str(root / "bin/fleet-goal"), "new", str(goal), "--goal", "Run the decisions desk"],
                        env=self.env, capture_output=True, text=True, timeout=8, check=True)
-        initial = log.read_bytes()
         desk = ["bash", str(root / "skills/running-the-decisions-desk/desk.sh")]
         env = dict(self.env, FLEET_GOAL_BIN=str(root / "bin/fleet-goal"))
         for action in (("take", "Q1"), ("amend", "Q1", "Withdraw the grant")):
             result = subprocess.run([*desk, *action], env=env, capture_output=True, text=True, timeout=8)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_torn_real_desk_amendment_cannot_resurrect_yes(self):
+        self.pick_grant_call()
+        log = self.state / "decisions-log.jsonl"
+        initial = log.read_bytes()
+        self.amend_grant_call()
         appended = log.read_bytes()[len(initial):]
         amendment = json.loads(appended)
         self.assertEqual((amendment["id"], amendment["amended"]), ("Q1", "Withdraw the grant"))
@@ -438,6 +444,74 @@ listener._route("DECIDED", "Use the existing fixture", {},
         log.write_bytes(initial + torn)
         line = len(initial.splitlines()) + 1
         self.cli("grant", PR, "--call", "Q1", error=f"decisions-log.jsonl line {line}")
+
+    def test_amendment_before_pick_refuses_only_its_own_call(self):
+        log = self.state / "decisions-log.jsonl"
+        for amended in (None, "Q2", "Q1"):
+            with self.subTest(amended=amended):
+                self.reset_grant_records()
+                self.pick_grant_call()
+                if amended:
+                    amendment = {"id": amended, "amend": True, "amended": "Withdraw the grant"}
+                    log.write_bytes(json.dumps(amendment).encode() + b"\n" + log.read_bytes())
+                if amended == "Q1":
+                    self.cli("grant", PR, "--call", "Q1", error="Open a fresh call and answer it again")
+                else:
+                    self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+
+    def test_amendment_before_real_pick_recovery_refuses_import(self):
+        script = """
+import os
+import sys
+from unittest.mock import patch
+import fleet_decisions as decisions
+
+def die_in_delivery(*args, **kwargs):
+    os._exit(77)
+
+with patch.object(decisions, "retry_store_delivery", side_effect=die_in_delivery):
+    decisions.pick("Q1", option="a", version=sys.argv[1], frontend="cli")
+"""
+        log = self.state / "decisions-log.jsonl"
+        for torn in (False, True):
+            with self.subTest(torn=torn):
+                self.reset_grant_records()
+                (self.state / "desk.goal.json").unlink(missing_ok=True)
+                token = self.open_grant_call()
+                result = subprocess.run([sys.executable, "-c", script, token],
+                                        env=dict(self.env, PYTHONPATH=str(FLEET.parents[1] / "lib")),
+                                        capture_output=True, text=True, timeout=8)
+                self.assertEqual(result.returncode, 77, result.stdout + result.stderr)
+                self.assertFalse(log.exists() and log.read_bytes())
+                if torn:
+                    log.write_bytes(b'{"id":"Q1","verbatim":\n')
+                self.amend_grant_call()
+                self.decisions("queue", "--receipt")
+                lines = log.read_bytes().splitlines()
+                self.assertEqual(len(lines), 3 if torn else 2)
+                amendment, recovered = map(json.loads, lines[-2:])
+                self.assertEqual((amendment["id"], amendment["amend"]), ("Q1", True))
+                self.assertEqual((recovered["id"], recovered["kind"], recovered["shownVersion"]),
+                                 ("Q1", "pick", token))
+                self.cli("grant", PR, "--call", "Q1", error="Open a fresh call and answer it again")
+        self.assertFalse(self.requests.exists())
+
+    def test_imported_grant_uses_stored_authority_after_amendment(self):
+        self.pick_grant_call()
+        self.cli("grant", PR, "--call", "Q1")
+        log = self.state / "decisions-log.jsonl"
+        pick = log.read_bytes()
+        self.amend_grant_call()
+        log.write_bytes(log.read_bytes()[len(pick):] + pick)
+        endpoint = f"{REPO}/issues/12/comments"
+        self.responses[f"POST {endpoint}"] = {"id": 7}
+        self.assertEqual(self.cli("status", PR)["state"], "active")
+        self.assertEqual(self.cli("run", PR, "comment", "--body-file", str(self.body))["host_id"], "7")
+        self.cli("grant", PR, "--call", "Q1", error="Open a fresh call and answer it again")
+        self.cli("stop", PR)
+        self.cli("run", PR, "comment", "--body-file", str(self.body), "--request-id", "after-stop",
+                 error="no active PR grant")
+        self.assertEqual([(method, path) for method, path, _ in self.mutations()], [("POST", endpoint)])
 
     def test_bound_picks_from_cli_web_tui_and_quiet_queue(self):
         if not hasattr(mesh, "decision_version"):
