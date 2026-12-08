@@ -52,7 +52,7 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    before it is sent records nothing new and wakes OUTBOX again. A draft that is copied by hand can't be approved.
    `--turn TURN_ID` is optional unless `send.require_typed_turn` is true. The turn reference points to a
    record in `$FLEET_STATE/outbox/decide-turns.jsonl` containing `id`, `at` (UTC ISO 8601), exact `text` and
-   `human: true`. It must be from the displayed preview onward and is single-use. When `send.require_typed_turn` is true, approvals require a valid journal and matching record. The DECIDE runtime writes the record from the local human turn.
+   `human: true`. It must be from the displayed preview onward and is single-use. When `send.require_typed_turn` is true, approvals require a valid journal and matching record. Nothing in the kit writes that journal, so leave the setting false unless a program of your own records each turn the human types in DECIDE and DECIDE passes its `id` with `--turn`.
 4. `approve` writes OUTBOX one inbox line, which only wakes it. OUTBOX reads `fleet outbox status` and runs
    `fleet outbox send ID` for what is `approved`; the result goes to DECIDE as one line. Each verb checks the live roster, process ancestry and, where applicable,
    the tmux pane and its launch script. Any rostered desk PID must start within its registration window, including

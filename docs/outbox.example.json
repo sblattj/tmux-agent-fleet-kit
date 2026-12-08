@@ -9,7 +9,7 @@
   "send": {
     "enabled": false,
     "snapshot": false,
-    "require_typed_turn": true,
+    "require_typed_turn": false,
     "command": ["whosaid", "drafts", "send", "{id}", "--approval-file", "{approval_file}"],
     "unconfirmed_exit": [3],
     "apps": ["teams"],

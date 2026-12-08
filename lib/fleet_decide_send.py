@@ -350,6 +350,8 @@ def describe(mid, m, approvals, blocked, cfg):
     entry = {"id": mid, "number": shown.get("number"), "version": shown.get("version"), "card": shown.get("card")}
     if copied(m):
         entry["copied"] = True
+    if shown.get("cardCopied") is True:
+        entry["cardCopied"] = True
     if m["state"] == "sent":
         return {**entry, "state": "sent"} if ob.fresh(m.get("sentAt")) else None
     rows = [r for r in approvals if r["id"] == mid]
@@ -472,7 +474,9 @@ def sent_route(words, state_dir, call_showing):
     if number is None:
         if not asked:
             return None
-        if len(asked) > 1 or call_showing():
+        # The bare word answers a card that said copied or unclear. A copy made after the card needs the number.
+        told = asked[0].get("card") == asked[0]["state"] or asked[0].get("cardCopied")
+        if len(asked) > 1 or not told or call_showing():
             raise ValueError("Which draft? Type the number: %s." % ", ".join(
                 "%s %d (%s)" % ("sent" if arrived else "not sent", d["number"], d["id"]) for d in asked))
     else:

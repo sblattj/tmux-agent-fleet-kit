@@ -502,6 +502,19 @@ class Living(LivingBase):
         self.typed("sent %d" % number, rc=1)
         self.assertEqual((self.row("d1")["state"], self.sent()), ("verified", []))
 
+    def test_a_bare_sent_needs_a_card_that_said_copied(self):
+        self.ready("d1")
+        out, number = self.card("d1")
+        self.assertNotIn("already pasted", out)
+        self.fleet("copy", "d1")
+        for words in ("sent", "not sent"):
+            self.assertIn("Type the number: %s %d (d1)" % (words, number), self.typed(words, rc=1))
+        self.assertEqual(self.row("d1")["state"], "verified")
+        self.assertEqual(self.typed("not sent %d" % number)["id"], "d1")  # control: the number still works
+        self.assertIn("already pasted", self.card("d1")[0])
+        self.typed("sent")
+        self.assertEqual((self.row("d1")["state"], self.row("d1")["sentBy"], self.sent()), ("sent", "decide", []))
+
     def test_the_built_in_copy_makes_rich_text(self):
         fake = self.root / "bin"
         fake.mkdir()

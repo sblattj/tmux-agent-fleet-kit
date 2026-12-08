@@ -1556,7 +1556,7 @@ def cmd_preview(a):
                      "at": iso(), "maskedCount": masked, "way": way, "what": desk.what(m)}
             m["sendPreview"] = shown
         if a.card:
-            shown["card"] = way
+            shown.update(card=way, cardCopied=desk.copied(m))
         if new_version or a.card:
             save_ledger(ledger)
     result = {

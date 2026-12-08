@@ -189,6 +189,23 @@ class Calls(desk.Base):
         self.assertIn("Type the number: sent %d (d1)" % number, out)
         self.assertEqual((self.row(cid)["status"], self.ledger()["d1"]["state"]), ("open", "verified"))
 
+    def test_an_unreadable_queue_file_counts_as_a_call_on_screen(self):
+        self.sending(False)
+        number = self.card()[0]
+        path = self.state / "decisions-queue.json"
+        self.assertEqual(self.route("sent")["id"], "d1")  # control: no file
+        path.write_text('{"slots": []}')
+        self.assertEqual(self.route("sent")["id"], "d1")  # control: a good file with no call
+        for damage in (b"", b'{"slots": ["q', b'{"slots": ["\xff"]}', b"[]", b'{"slots": "q1"}', b'{"slots": [1]}'):
+            with self.subTest(damage):
+                path.write_bytes(damage)
+                for words in ("sent", "not sent"):
+                    out = self.route(words, rc=None)
+                    self.assertNotEqual(self.rc, 0)
+                    self.assertIn("Type the number: %s %d (d1)" % (words, number), out)
+                self.assertEqual(self.route("sent %d" % number)["id"], "d1")
+        self.assertEqual(self.ledger()["d1"]["state"], "verified")
+
 
 if __name__ == "__main__":
     unittest.main()

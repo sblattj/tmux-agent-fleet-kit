@@ -452,6 +452,16 @@ class Desks(Base):
         self.send()  # control
         self.assertEqual(len(self.sent()), 1)
 
+    def test_the_example_config_with_sending_on_takes_send_number(self):
+        example = json.loads((ROOT / "docs/outbox.example.json").read_text())["send"]
+        self.assertIs(example["enabled"], False)
+        self.sending(True, require_typed_turn=example["require_typed_turn"])
+        self.draft()
+        number, version, _ = self.card()
+        self.type_send(number, version)
+        self.send()
+        self.assertEqual([row["version"] for row in self.sent()], [version])
+
     def test_an_approval_from_before_the_update_sends_nothing(self):
         self.draft()
         number, version, _ = self.card()
@@ -557,7 +567,7 @@ class Unclear(Base):
         self.assertEqual(len(self.sent()), 1)
 
     def test_sent_and_not_sent_settle_it(self):
-        for mid, word, state in (("d1", "sent", "sent"), ("d2", "not sent", "dropped")):
+        for mid, word, state in (("d1", "sent", "sent"), ("d2", "not sent", "verified")):
             number, version = self.unclear(mid)
             out = self.route("%s %d" % (word, number), rc=None)
             self.assertNotEqual(self.rc, 0, out)  # its unclear card was not shown yet
@@ -570,7 +580,15 @@ class Unclear(Base):
             self.assertEqual(self.ledger()[mid]["state"], "delivery-unclear")  # routing records nothing
             self.desk("decide", *route["run"][1:])
             self.assertEqual(self.ledger()[mid]["state"], state)
+            self.send(mid, rc=1)  # neither answer lets it go out again
         self.assertEqual(len(self.sent()), 2)
+        self.approve(version, "send %d" % number, "d2", rc=4)
+        self.mode("ok")
+        number, version, _ = self.card("d2")
+        self.type_send(number, version, "d2")
+        self.send("d2")
+        self.send("d2", rc=1)
+        self.assertEqual((len(self.sent()), self.ledger()["d2"]["state"]), (3, "sent"))
 
     def test_not_sent_on_a_copied_draft_records_nothing(self):
         self.sending(False)

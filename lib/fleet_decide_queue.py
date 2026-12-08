@@ -746,8 +746,10 @@ def call_showing(shown):
         return True
     if quiet_setting(set()).get("quietQueue") is False:
         return any(row.get("status") == "open" for row in table.display_rows(set()))
-    with queue_lock() as path:
-        return any(saved_slots(queue_state(path)))
+    unreadable = set()
+    with queue_lock(unreadable) as path:
+        slots = path and saved_slots(queue_state(path, unreadable))
+    return bool(unreadable) or any(slots)
 
 
 def route_input(words, context, shown, send_card=None, card=None):
