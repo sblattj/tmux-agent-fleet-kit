@@ -191,5 +191,32 @@ except o.Fail as e:
 ' 2>&1)
 t "a ps failure refuses approve" has "$out" "REFUSED approve: could not resolve the calling desk"
 
+# ---- (9) issue #503: a real launch whose CLI starts seconds after its pane still counts as the live desk. The slow
+# mkdir holds up the lane script before the CLI; the stub CLI runs the desk's command from its own process.
+mkdir -p "$T/slow" "$T/home/.claude/projects/p"
+cat > "$T/slow/mkdir" <<EOS
+#!/bin/sh
+[ "\$FLEET_NAME" != DECIDE ] || sleep 3
+exec /bin/mkdir "\$@"
+EOS
+cat > "$T/slow/claude" <<EOS
+#!/usr/bin/env bash
+id=; for a in "\$@"; do [ "\$id" != next ] || { : > "$T/home/.claude/projects/p/\$a.jsonl"; break; }; [ "\$a" != --session-id ] || id=next; done
+printf '> '
+while [ ! -e "$T/late.go" ]; do sleep .1; done
+"$FLEET" outbox preview m4 > "$T/late.out" 2>&1; echo "\$?" > "$T/late.rc.tmp"; mv "$T/late.rc.tmp" "$T/late.rc"
+sleep 300
+EOS
+chmod +x "$T/slow/mkdir" "$T/slow/claude"
+echo '{}' > "$FLEET_STATE/roster.json"
+printf 'Run the desk.\n' > "$T/late.txt"
+tmux -L "$SOCK" set-environment -g PATH "$T/slow:$PATH" 2>/dev/null
+out=$(env HOME="$T/home" PATH="$T/slow:$PATH" FLEET_CLAUDE_BIN="$T/slow/claude" FLEET_PROOF_TIMEOUT=40 FLEET_NO_DESKS=1 \
+  "$FLEET" launch --cli claude --dir "$T" --role decide DECIDE prompt "$T/late.txt" 2>&1); rc=$?
+eq "a late CLI: the launch passes its proof ($(printf '%s' "$out" | tail -1 | cut -c1-120))" 0 "$rc"
+: > "$T/late.go"
+for _ in $(seq 200); do [ ! -e "$T/late.rc" ] || break; sleep .1; done
+eq "a late CLI is the live DECIDE: its preview works ($(head -c 160 "$T/late.out" 2>/dev/null))" 0 "$(cat "$T/late.rc" 2>/dev/null)"
+
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; else echo "$FAILS FAILED"; exit 1; fi
