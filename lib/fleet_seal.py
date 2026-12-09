@@ -76,6 +76,8 @@ def chacha_stream(key, nonce, counter, blocks):
     side by side: word i of every block sits in one integer, a 64-bit lane per block (32 bits of word, 32 bits of
     room for a carry), and each add, xor and rotate below works on all lanes at once. The masks keep every lane's
     carry and shifted-out bits out of its neighbours."""
+    if blocks <= 0:
+        return b""
     struct.pack("<I", counter + blocks - 1)  # the 32-bit block counter must not wrap (struct.error, as before)
     out = bytearray()
     for first in range(counter, counter + blocks, CHACHA_LANES):
