@@ -963,16 +963,19 @@ def confirmed_not_delivered(rc, out, cfg):
             and all(last.get(key) is None for key in ob.RECEIPT_IDS))
 
 
-def record_not_delivered(mid, approval):
+def record_not_delivered(mid, approval, noted=None):
     """The adapter proved it, so no question is needed, and the approval carries on (not_sent's keep). A row that
     something else settled meanwhile stays as it is. Returns None then, else the approval the retry can use, or ""
-    when the draft lost it (it folded with another one)."""
+    when the draft lost it: it folded with another one, or the chat app said meanwhile that an earlier text of it went
+    out (a sentOutside note since `noted`, the notes at the spend), which sent_outside left to this answer to void."""
     with ob.Locked():
         d = ob.load_ledger()
         m = ob.get(d, mid)
         if ob.allowed(m, "answer") and m.get("approval") == approval:
             rows = [r for r in ob.read_send_approvals(mid)
-                    if r.get("id") == mid and r["approval"] == approval and r["used"] is False and "outcome" not in r]
+                    if r.get("id") == mid and r["approval"] == approval and r["used"] is False and "outcome" not in r and not r.get("voided")]
+            if noted is None or late_ids(m, noted):
+                rows = []
             _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None)
             ob.save_ledger(d)
             return kept or ""

@@ -111,6 +111,27 @@ class KeptApproval(LivingBase):
         self.assertIn("older attempt", self.fleet("answer", "d1", "not-sent", "--attempt", first, desk="decide", rc=1))
         self.assertEqual(self.row("d1")["state"], "delivery-unclear")
 
+    def test_an_earlier_text_found_sent_during_the_refusal_voids_it(self):
+        # review finding: h and h-2 are combined in h and approved; while h's send runs the chat app says h-2's own
+        # text went out. sync only notes it on the unclear host, so the proven refusal must void the approval,
+        # or the retry sends h-2's text a second time under no human check
+        self.merged("h")
+        self.answer_with(PROOF, 1)
+        (self.root / "hold").touch()
+        p = self.start("send", "h", desk="outbox", signal="sending")
+        (self.root / "list.json").write_text(json.dumps([{"id": "h-2", "state": "sent", "messageId": "late-h-2"}]))
+        self.assertIn("late-h-2", self.fleet("sync"))
+        (self.root / "hold").unlink()
+        out, _ = p.communicate(timeout=60)
+        self.assertNotEqual(p.returncode, 0, out)
+        self.assertIn("needs a new preview", out)
+        self.assertNotIn("still counts", out)
+        self.assertEqual(self.row("h").get("sentOutside"), {"h-2": "late-h-2"})
+        self.answer_with(SENT)
+        out = self.send("h", rc=None)
+        self.assertNotIn("OK sent", out)
+        self.assertEqual(len(self.sent()), 1, out)
+
     def test_a_changed_draft_still_needs_a_new_card(self):
         self.refused("d1")
         self.add("d1", "The report is done, corrected.\n")

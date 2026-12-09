@@ -2023,7 +2023,7 @@ def cmd_send(a):
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived."
                        + (double and " " + double))
         if undelivered:
-            kept = living.record_not_delivered(a.id, ap["approval"])
+            kept = living.record_not_delivered(a.id, ap["approval"], noted)
             why = living.why_not_sent(settings["command"], out)
             if kept:
                 desk.tell_decide(ap, "not sent", "%s; the approval still counts, so OUTBOX can send it again with no new "
