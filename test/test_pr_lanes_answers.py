@@ -459,7 +459,7 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
     def test_a_closed_pr_with_an_unsettled_answer_holds_its_lane(self):
         """Forgetting a lane drops what is in its inbox: status doesn't offer it while an answer waits to be settled."""
         cid = self.ask(AUTHORED, OTHER)
-        self.update(AUTHORED, ONE, build="failing", call=[cid])
+        self.update(AUTHORED, ONE, build="failing", call=[cid, "Q999"])  # Q999 isn't in the store: nothing to settle
         own = self.move()
         self.pick(cid, "a")
         self.assertEqual(self.heard(cid, own), [1])
@@ -624,6 +624,21 @@ class NeverOn(Box, unittest.TestCase):
         self.pick(cid, "a")
         self.assertEqual(self.heard(cid, lane), [1])
         self.assertNotIn("pastLanes", self.row())
+
+    def test_status_holds_no_loop_lane(self):
+        """HOLD only stands in for RETIRE, which never names a plain loop lane."""
+        self.env.update(FLEET_TMUX_SOCKET="pr-answers-none", FLEET_WAKE_SPAWN="0")
+        self.reader()
+        self.start(ONE)
+        lane = self.owner()
+        cid = self.ask(lane)
+        self.update(lane, ONE, call=[cid])
+        self.pick(cid, "a")
+        self.poll(snapshot(ONE, state="merged"))
+        self.assertEqual(self.row()["state"], "done")
+        out = json.loads(self.lanes("status", "--json").stdout)
+        self.assertEqual((out["heldLanes"], out["idleLanes"]), ({}, []))
+        self.assertNotIn("HOLD", self.lanes("status").stdout)
 
 
 if __name__ == "__main__":

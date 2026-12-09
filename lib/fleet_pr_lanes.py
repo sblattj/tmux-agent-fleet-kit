@@ -1386,14 +1386,12 @@ def unsettled_answers(lane, rows, calls):
     """Answered calls a closed PR of LANE still has to settle, as 'Q1 of PR' texts: forgetting LANE would drop them."""
     return ["%s of %s" % (c["id"], label(k)) for k, r in sorted(rows.items()) if r["lane"] == lane
             and r.get("state") == "done" for c in pending_calls(k, r, calls, rows, include_answers=False)
-            if c["status"] != "open"]
+            if c["status"] == "answered"]
 
 
-def idle_lanes(rows, calls=()):
-    """Roster lanes that held a PR and hold none now: ROUTE may park or forget them. A lane whose closed PR still has
-    an answered call to settle is left out: `held_lanes` names it."""
+def idle_lanes(rows):
+    """Roster lanes that held a PR and hold none now: ROUTE may park or forget them, unless `held_lanes` names one."""
     busy = {r["lane"] for r in rows.values() if r.get("state") != "done"}
-    busy |= {n for n in held_lanes(rows, calls)}
     back = {n for r in rows.values() if r.get("state") != "done" for n in r.get("pastLanes", {})}  # may get its PR again
     past = {n for r in rows.values() for n in r.get("pastLanes", {})}
     past |= {r["lane"] for r in rows.values() if "lanesSince" in r}
@@ -1401,12 +1399,10 @@ def idle_lanes(rows, calls=()):
 
 
 def held_lanes(rows, calls=()):
-    """{lane: unsettled answered calls} for roster lanes that own only closed PRs, one of which still has to settle."""
+    """{lane: unsettled answered calls} for the lanes `idle_lanes` names whose closed PR still has one to settle."""
     if not calls:
         return {}
-    busy = {r["lane"] for r in rows.values() if r.get("state") != "done"}
-    lanes = {r["lane"] for r in rows.values() if r.get("state") == "done"} - busy - set(SHARED.values())
-    out = {n: unsettled_answers(n, rows, calls) for n in sorted(lanes) if n in roster()}
+    out = {n: unsettled_answers(n, rows, calls) for n in idle_lanes(rows)}
     return {n: left for n, left in out.items() if left}
 
 
@@ -1660,9 +1656,10 @@ def cmd_status(a):
         if not rows.all():
             raise Refused("no pr-loop for %s" % a.key)
     prs = [facts(k, r, calls, doc["loops"]) for k, r in sorted(rows.items()) if a.key or r.get("state") != "done"]
+    held = held_lanes(doc["loops"], calls)
     res = {"state": s.state, "why": s.why, "author": s.author, "reviewer": s.reviewer, "rebuildAfter": s.rebuildAfter,
-           "prs": prs, "aside": rows.aside, "idleLanes": idle_lanes(doc["loops"], calls),
-           "heldLanes": held_lanes(doc["loops"], calls)}
+           "prs": prs, "aside": rows.aside, "idleLanes": [n for n in idle_lanes(doc["loops"]) if n not in held],
+           "heldLanes": held}
     if a.json:
         print(json.dumps(res, indent=1, sort_keys=True))
         return 0
