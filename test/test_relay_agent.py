@@ -740,6 +740,17 @@ class TestRelayAgent(RelayAgentBase):
         with open(os.path.join(self.a.state, "relay.json")) as f:
             self.assertEqual(json.load(f)["self"]["name"], "a")
 
+    def test_join_refuses_a_wait_out_of_range_before_writing_anything(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.addCleanup(c.stop)
+        for wait in ("26", "-1"):
+            p = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url, "--no-tools", "--start",
+                        "--wait", wait, check=False)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("--wait must be 0..25", p.stderr)
+            self.assertNotIn("STEP", p.stdout)
+            self.assertFalse(os.path.exists(os.path.join(c.state, "relay.json")))
+
     def test_join_peer_replaces_a_non_object_peers_and_keeps_other_keys(self):
         # #336: "peers": [] (or any non-object) made join --peer die on list.update
         cfg_path = os.path.join(self.a.state, "relay.json")
