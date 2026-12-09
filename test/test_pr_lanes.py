@@ -775,7 +775,7 @@ class Damage(Box, unittest.TestCase):
         return json.loads((self.state / "pr-loops.json").read_text().replace(DEEP, "0"))["loops"][key]["lane"]
 
     def own_name(self):
-        name, = [n for n in self.get("roster.json") if n != AUTHORED]
+        name, = [n for n in self.get("roster.json") if n not in (AUTHORED, "WATCH")]
         return name
 
     def test_no_row_the_kit_writes_is_damaged(self):
@@ -1401,6 +1401,23 @@ class Cutover(Box, unittest.TestCase):
         self.assertNotIn("lanes", self.get("watch.json")["prSweep"])
         self.assertNotIn("lanesUsed", self.get("pr-loops.json"))
         self.lanes("off")  # a rerun is fine
+
+    def off_without_watch(self, desks_off):
+        """Part of #505: `off` with WATCH gone hands no PR to it; each goes to a lane of its own."""
+        self.on()
+        self.start(ONE)
+        self.start(TWO)
+        (self.state / "desks-off.json").write_text(desks_off)
+        self.lanes("off", rc=None)
+        for key in (ONE, TWO):
+            self.assertNotIn(self.owner(key), (AUTHORED, "WATCH"))
+        self.assertEqual(self.lines("inbox/WATCH.jsonl"), [])
+
+    def test_off_gives_each_pr_its_own_lane_when_watch_is_retired(self):
+        self.off_without_watch(json.dumps({"WATCH": {"by": "fleet update", "retired": True, "prior": None}}))
+
+    def test_off_gives_each_pr_its_own_lane_when_desks_off_cannot_be_read(self):
+        self.off_without_watch('{"WATCH": ')
 
     def start_during_off(self, key, role, **pr):
         (self.state / "launch-wait").touch()

@@ -1594,6 +1594,17 @@ def revive(key, **launch):
     return finish(edit(f), **launch)
 
 
+def watch_gone():
+    """True when WATCH can't take a PR back: 1.0 retired it (part of #505), or that can't be read. Then a PR goes to a
+    lane of its own."""
+    try:
+        import fleet_desks_retired
+        fleet_desks_retired.check()
+        return bool(fleet_desks_retired.successor(loops().DESK))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def cmd_off(_a):
     boss_only("off")
     s = setup()
@@ -1613,7 +1624,7 @@ def cmd_off(_a):
     L, rows = loops(), registry()["loops"]
     tell_aside(rows)
     print_aside(rows)
-    babysits = (repos.sweep_block(None) or {}).get("watchBabysits") is not False
+    babysits = (repos.sweep_block(None) or {}).get("watchBabysits") is not False and not watch_gone()
 
     def go(k):
         doc = registry()

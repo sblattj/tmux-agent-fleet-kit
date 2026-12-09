@@ -125,7 +125,8 @@ class Box:
             FLEET_PR_SWEEP_GAP_SEC="0", FLEET_ROLES_FILE=str(self.root / "no-roles.toml"),
             TMUX_TMPDIR=str(self.root), PATH="%s:%s" % (self.bin, os.environ["PATH"]))
         self.put("watch.json", {"prSweep": {"repos": ["example/one", "example/two"]}})
-        self.put("roster.json", {})
+        # WATCH still works here, on a 1.x kit too (a 1.x fleet without its row has retired it)
+        self.put("roster.json", {"WATCH": {"cli": "codex", "role": "watch", "session_id": "w", "status": "parked"}})
         self.put("pr-loops.json", {"loops": {}})
 
     # ---- state
