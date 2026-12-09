@@ -142,9 +142,13 @@ store = os.environ["STUB_ACP_STORE"]
 for name in ["tool"] + (["side"] if os.environ.get("TOOLS") == "side" else []):
     subprocess.Popen([sys.executable, "-c", TOOL, os.path.join(store, name + ".pid")], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-if os.environ.get("TOOLS") == "steps":  # a script in its own group: its next step starts 1 s after "go"
-    subprocess.Popen(["bash", "-c", 'while [ ! -e "$2/go" ]; do sleep 0.1; done; sleep 1; "$0" -c "$1" "$2/step.pid"; :',
-                      sys.executable, TOOL, store], start_new_session=True,
+# a script in its own group: its next step starts 1 s after "go". orphan: through a subshell that exits at once, so the
+# step's parent is gone before any look; early: the same at once, before the park
+STEPS = {"steps": 'while [ ! -e "$2/go" ]; do sleep 0.1; done; sleep 1; "$0" -c "$1" "$2/step.pid"; :',
+         "orphan": 'while [ ! -e "$2/go" ]; do sleep 0.1; done; sleep 1; ( "$0" -c "$1" "$2/step.pid" & ); sleep 300',
+         "early": '( "$0" -c "$1" "$2/step.pid" & ); sleep 300'}
+if os.environ.get("TOOLS") in STEPS:
+    subprocess.Popen(["bash", "-c", STEPS[os.environ["TOOLS"]], sys.executable, TOOL, store], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 if os.environ.get("TOOLS") == "park":  # a park that this lane starts itself, in its own process group
     env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME")}
@@ -189,6 +193,26 @@ for verb in step sidestep; do
   t "$verb: the other command is gone" gone "$TOOL"
   if [ "$verb" = step ]; then t "step: it is gone" gone "${STEP:-0}"; else t "sidestep: the side run still runs" runs "${STEP:-0}"; fi
 done
+# a step whose parent exited (a double fork) keeps the group of the script that started it: park ends it, whether it was
+# started while park was at work or before. A process of the test's own group, outside the lane, stays
+orphaned() { # pid: runs, and its parent (1, or a subreaper on Linux) is not of its group
+  local pp; pp=$(ps -p "$1" -o ppid= | tr -d ' ')
+  [ -n "$pp" ] && [ "$(ps -p "$pp" -o pgid= | tr -d ' ')" != "$(ps -p "$1" -o pgid= | tr -d ' ')" ]
+}
+sleep 300 & OUTSIDE=$!
+for how in orphan early; do
+  export TOOLS=$how; FLEET_ACP_STOP_WAIT=4 tup "o$how" late; unset TOOLS
+  if [ "$how" = early ]; then STEP=$(pidof step); else rm -f "$STUB_ACP_STORE/step.pid"; fi
+  : > "$STUB_ACP_STORE/go"; FLEET_ACP_STOP_WAIT=4 lane park "o$how" --no-compact > "$T/steps.out" & PARK=$!
+  [ "$how" = early ] || STEP=$(pidof step); TOOLPIDS="$TOOLPIDS $STEP"
+  t "$how: control, the step runs without a parent in the lane" orphaned "${STEP:-0}"
+  wait "$PARK"; rc=$?
+  t "$how: park says OK" [ "$rc:$(row "o$how")" = 0:parked ] || cat "$T/steps.out"
+  t "$how: the step is gone" gone "${STEP:-0}"
+  t "$how: the other command is gone" gone "$TOOL"
+  t "$how: a process outside the lane still runs" runs "$OUTSIDE"
+done
+kill "$OUTSIDE" 2>/dev/null; wait "$OUTSIDE" 2>/dev/null
 # a park the lane starts itself ends the lane and not itself
 export TOOLS=park PARK_FLEET=$FLEET PARK_NAME=e1; tup e1; unset TOOLS; : > "$STUB_ACP_STORE/go"
 for i in $(seq 300); do [ "$(row e1)" = parked ] && break; sleep 0.1; done

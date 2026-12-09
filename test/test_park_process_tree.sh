@@ -313,5 +313,50 @@ for how in park-keep stop-keep park-end; do
 done
 mv "$T/cli0.py" "$T/cli.py"
 
+# ---- (10) a step whose parent exited (a double fork) keeps the group of the script that started it, the CLI's command in
+# its own group: park ends it, whether it started before the park or while park was at work. A process of this test's own
+# group, outside the lane, stays
+cat > "$T/script.sh" <<'X'
+# $1 tool.py  $2 base path. early: the step starts at once; during: it starts when park's TERM reaches this script.
+# The shell writes the step's pid: park may freeze a new step before the step could write it
+step() { ( python3 "$1" stubborn "$2.tool" & echo $! > "$2.step.t"; mv "$2.step.t" "$2.step" ); }
+if [ "$HOW" = early ]; then step "$1" "$2"
+else trap 'step "$1" "$2"; sleep 2; exit 0' TERM; fi
+sleep 300 & wait $!
+X
+mv "$T/cli.py" "$T/cli0.py"
+cat > "$T/cli.py" <<'PY'
+import subprocess, sys, time
+subprocess.Popen(["bash"] + sys.argv[1:], start_new_session=True)
+try:
+    time.sleep(300)
+except KeyboardInterrupt:
+    pass
+PY
+orphaned() { # pid: runs, and its parent (1, or a subreaper on Linux) is not of its group
+  local pp; pp=$(ps -p "$1" -o ppid= 2>/dev/null | tr -d ' ')
+  [ -n "$pp" ] && [ "$(ps -p "$pp" -o pgid= | tr -d ' ')" != "$(ps -p "$1" -o pgid= | tr -d ' ')" ]
+}
+started() { [ -n "$1" ] && kill -0 "$2"; }  # step pid, park pid
+sleep 300 & outside=$!
+for HOW in early during; do
+  export HOW; n=O-$HOW
+  pane=$(tm new-window -d -P -F '#{pane_id}' -t "=$FLEET_TMUX_SESSION:" -n "$n" "$(lane_cmd "$FLEET_STATE" "$n" "exec env HOW=$HOW python3 $T/cli.py $T/script.sh $T/tool.py $T/$n")")
+  jq --arg n "$n" --arg p "$pane" --arg d "$T/work" \
+    '.[$n] = {name:$n,cli:"codex",role:"worker",mode:"prompt",status:"live",pane:$p,session_id:null,port:null,dir:$d,pid:null,at:"2026-01-01T00:00:00Z"}' "$R" > "$R.t" && mv "$R.t" "$R"
+  step=; if [ "$HOW" = early ]; then step=$(waitpid "$T/$n.step"); else sleep 1; fi
+  FLEET_STOP_WAIT=3 "$LC" park "$n" --no-compact > "$T/$n.out" 2>&1 & park=$!
+  if [ "$HOW" = early ]; then t "orphan step, early: control, it runs without a parent in the lane" orphaned "${step:-none}"
+  else step=$(waitpid "$T/$n.step"); t "orphan step, during: control, it started while park was at work" started "$step" "$park"; fi
+  wait "$park"; rc=$?
+  eq "orphan step, $HOW: park exits 0" "0 parked" "$rc $(row "$n" status)"
+  t "orphan step, $HOW: it is gone" gone "${step:-$$}"  # no step: $$ runs, so this fails
+  t "orphan step, $HOW: a process outside the lane still runs" kill -0 "$outside"
+  [ -z "$step" ] || builtin kill -KILL "$step" 2>/dev/null
+done
+builtin kill "$outside" 2>/dev/null; wait "$outside" 2>/dev/null
+unset HOW
+mv "$T/cli0.py" "$T/cli.py"
+
 echo "---"
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }

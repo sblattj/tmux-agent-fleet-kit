@@ -470,7 +470,8 @@ def end(name, check=False, tree=False, keep=False):
     check: only say which of the three it is (0: something to end). tree: also end what is left of the host's
     descendants (the agent's, when the host is gone) and its wrapper script, but never this process and the commands it runs
     in when the lane itself started it. keep: nor the lane's kept side runs (issue #479). What those processes start meanwhile
-    counts too, as long as a look at the table still finds its parent running."""
+    counts too, as long as a look at the table still finds its parent running, or the leader of its group, when that leader is
+    one of them and its group is not this command's. A step in a new session whose parent has exited is not found."""
     t, st, host, agent, doubt = find_procs(name)
     if doubt:
         return 1, "can't confirm that %s still belongs to %s, so nothing was ended. Look at it with ps: a retry says the same while " \
@@ -497,14 +498,18 @@ def end(name, check=False, tree=False, keep=False):
                 del snap[p]
 
     def look():
-        """The process table now, with what the recorded processes have started since added to snap."""
+        """The process table now, with what the recorded processes have started since added to snap: their children, and
+        the members of a group that one of them leads, since a step whose parent exited (a double fork) keeps its group."""
         t = proc_table()
         if snap:
             spare(t)
             todo = rest(t)
+            ours = {t[p][1] for p in mine if p in t}
             while todo:
                 p = todo.pop()
-                new = [c for c in t if t[c][0] == p and c not in mine and kept.get(c) != t[c][2] and snap.get(c) != t[c][2]]
+                lead = p not in ours and t[p][1] == p  # leads its own group, and it is not the group of this command
+                new = [c for c in t if (t[c][0] == p or (lead and t[c][1] == p)) and c not in mine
+                       and kept.get(c) != t[c][2] and snap.get(c) != t[c][2]]
                 snap.update((c, t[c][2]) for c in new)
                 todo += new
         return t

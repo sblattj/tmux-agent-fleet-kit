@@ -13,15 +13,31 @@ proc_id() { # pid -> "start time<TAB>args" while it runs, nothing once it has ex
   read -r stat a b c d e args <<< "$(LC_ALL=C ps -p "$1" -o stat= -o lstart= -o args= 2>/dev/null || true)"
   case $stat in ''|Z*) ;; *) printf '%s\t%s\n' "$a $b $c $d $e" "$args" ;; esac
 }
+# awk program for stop_procs and grow_procs, over "pid ppid pgid" lines; skip is a list of pids. grow() adds to out[] the
+# children of what is in it, and the members of a group that one of them leads: a step whose parent has exited (a double
+# fork, `( cmd & )`, a daemon) has no parent in the lane any more, but keeps its group. A group counts only while its
+# leader runs and is in out[], so its id can't be another process's, and never the group of a skipped pid (this park and
+# its caller). A group whose leader has exited, and a step in a new session (setsid), are not found (#479).
+PROC_TREE_AWK='
+  BEGIN { n = split(skip, a, " "); for (i = 1; i <= n; i++) no[a[i]] = 1 }
+  { par[$1] = $2; grp[$1] = $3 }
+  function grow(say,    n, c) {
+    for (c in no) if (c in grp) ours[grp[c]] = 1
+    n = 1
+    while (n) {
+      n = 0
+      for (c in par) if (!(c in out) && !(c in no) && ((par[c] in out) || (grp[c] in out && grp[c] in par && !(grp[c] in ours)))) {
+        out[c] = 1; n = 1; if (say) print c
+      }
+    }
+  }'
 stop_procs() { # pane-pid [roster-pid] -> a record, "pid<TAB>start<TAB>args" lines, of the pane process, its descendants and the roster pid
   local root=$1 extra=${2:-} all pids p
-  all=$(ps -ax -o pid= -o ppid= 2>/dev/null || true)
+  all=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null || true)
   pids=
   if [ -n "$root" ]; then
-    pids=$(printf '%s\n' "$all" | awk -v r="$root" '
-      { par[$1] = $2 } END { out[r] = 1; n = 1
-        while (n) { n = 0; for (c in par) if (!(c in out) && (par[c] in out)) { out[c] = 1; n = 1 } }
-        for (p in out) print p }')
+    pids=$(printf '%s\n' "$all" | awk -v r="$root" -v skip="$$ $PPID" "$PROC_TREE_AWK"'
+      END { out[r] = 1; grow(); for (p in out) print p }')
   fi
   case " $(printf '%s ' $pids)" in *" $extra "*) ;; *) [ -z "$extra" ] || pids="$pids $extra" ;; esac
   record_procs $pids
@@ -54,10 +70,8 @@ reap_left() { # a record -> sets $left to the pids that still run
 grow_procs() { # a record, pids to leave out -> the record and whatever its running processes have started since
   local left p new=
   reap_left "$1"
-  new=$(ps -ax -o pid= -o ppid= 2>/dev/null | awk -v roots="$left" -v skip="$2" '
-    BEGIN { n = split(roots, a, " "); for (i = 1; i <= n; i++) out[a[i]] = 1; n = split(skip, a, " "); for (i = 1; i <= n; i++) no[a[i]] = 1 }
-    { par[$1] = $2 } END { n = 1
-      while (n) { n = 0; for (c in par) if (!(c in out) && !(c in no) && (par[c] in out)) { out[c] = 1; n = 1; print c } } }' || true)
+  new=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v roots="$left" -v skip="$2 $$ $PPID" "$PROC_TREE_AWK"'
+    END { n = split(roots, a, " "); for (i = 1; i <= n; i++) if (a[i] in par) out[a[i]] = 1; grow(1) }' || true)
   printf '%s\n' "$1"
   record_procs $new
 }
