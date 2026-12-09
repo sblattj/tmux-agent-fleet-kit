@@ -25,6 +25,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import suppress
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -176,6 +177,19 @@ EXEMPT = {
 }
 
 
+SOURCED = re.compile(r'''^\. "\$\(dirname "\$0"\)/([\w.-]+\.sh)"''', re.M)
+
+
+def with_sourced(d, text):
+    """The text of the files a split .sh test sources from its own directory (`. "$(dirname "$0")/x_common.sh"`), where
+    its setup, and so its helper call or its ticks, may live."""
+    out = ""
+    for name in SOURCED.findall(text):
+        with suppress(OSError), open(os.path.join(d, name), encoding="utf-8", errors="replace") as f:
+            out += "\n" + f.read()
+    return out
+
+
 def unshielded(d):
     """Test files in d with a line that runs `fleet tick` and no call of the helper."""
     out = []
@@ -185,6 +199,7 @@ def unshielded(d):
             continue
         with open(os.path.join(d, n), encoding="utf-8", errors="replace") as f:
             text = f.read()
+        text += with_sourced(d, text)
         code = [ln for ln in text.splitlines() if not ln.lstrip().startswith("#")]
         if ext == ".sh":  # a check's label may say "fleet tick: ..."
             code = [re.sub(r'^\s*(?:t|eq|neq|has|hasnt|hasnot) "[^"$]*"', "", ln) for ln in code]
@@ -197,12 +212,15 @@ class TestLint(unittest.TestCase):
     def test_fixtures(self):
         bad = {"test_a.sh": 'out=$("$FLEET" tick --no-hooks)\n', "test_b.sh": "x() { \"$ROOT/bin/fleet\" tick --json; }\n",
                "test_c.py": 'subprocess.run([FLEET, "tick"])\n', "test_d.py": 'self.b.fleet("tick", check=False)\n',
-               "test_e.sh": '# no_host_tick "$T"\n"$LC" tick\n'}
+               "test_e.sh": '# no_host_tick "$T"\n"$LC" tick\n',
+               "test_k.sh": '. "$(dirname "$0")/k_common.sh"\n"$LC" park x\n'}  # its common file ticks
         good = {"test_f.sh": 'no_host_tick "$T"\n"$LC" tick\n', "test_g.sh": '# "$LC" tick\n"$LC" park x\n',
                 "test_h.py": 'def f():\n    e = no_host_tick(e, d)\n    run([FLEET, "tick"])\n',
-                "test_i.py": 'x = {"name": "tick"}\n', "test_j.sh": 't "fleet tick: says so" has "$out" x\n'}
+                "test_i.py": 'x = {"name": "tick"}\n', "test_j.sh": 't "fleet tick: says so" has "$out" x\n',
+                "test_l.sh": '. "$(dirname "$0")/l_common.sh"\n"$LC" tick\n'}  # its common file calls the helper
+        common = {"k_common.sh": '"$LC" tick\n', "l_common.sh": 'no_host_tick "$T"\n'}
         with tempfile.TemporaryDirectory() as d:
-            for n, s in dict(bad, **good).items():
+            for n, s in dict(bad, **good, **common).items():
                 with open(os.path.join(d, n), "w") as f:
                     f.write(s)
             self.assertEqual(unshielded(d), sorted(bad))

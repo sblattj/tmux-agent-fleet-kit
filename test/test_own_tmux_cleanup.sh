@@ -79,14 +79,30 @@ if tmux -L "$SOCK" list-sessions >/dev/null 2>&1; then no "python kill_own_tmux:
 
 # 4: lint. A test file that starts a real tmux server (new-session on its own -L socket) or kills one must tear down
 # through kill_own_tmux. A file that starts no real server (a stub tmux on PATH) or proves its kill another way says
-# why on a `# own-tmux: <reason>` line.
-bad=""
-for f in "$ROOT"/test/test_*.sh "$ROOT"/test/test_*.py "$ROOT"/test/eval_*.py "$ROOT"/test/*_common.sh; do
-  [ -f "$f" ] || continue
-  case ${f##*/} in test_own_tmux_cleanup.sh) continue;; esac
-  grep -q '^# own-tmux: ' "$f" && continue
-  if grep -qE 'kill-server|new-session' "$f" && ! grep -q 'kill_own_tmux' "$f"; then bad="$bad ${f##*/}"; fi
-done
+# why on a `# own-tmux: <reason>` line. A split test reads with the files it sources from its own directory
+# (`. "$(dirname "$0")/x_common.sh"`), where its teardown lives.
+own_tmux_lint() { # dir -> the files that start or kill a server without kill_own_tmux, space-led
+  local f s d=$1 bad="" texts
+  for f in "$d"/test_*.sh "$d"/test_*.py "$d"/eval_*.py "$d"/*_common.sh; do
+    [ -f "$f" ] || continue
+    case ${f##*/} in test_own_tmux_cleanup.sh) continue;; esac
+    texts=("$f")
+    while IFS= read -r s; do [ -f "$d/$s" ] && texts+=("$d/$s"); done < <(sed -n 's|^\. "\$(dirname "\$0")/\([A-Za-z0-9_.-]*\.sh\)".*|\1|p' "$f")
+    cat "${texts[@]}" | grep -q '^# own-tmux: ' && continue
+    if grep -qE 'kill-server|new-session' "$f" && ! cat "${texts[@]}" | grep -q 'kill_own_tmux'; then bad="$bad ${f##*/}"; fi
+  done
+  printf '%s' "$bad"
+}
+L=$T/lint; mkdir -p "$L"
+printf 'tmux -L x new-session -d\n' > "$L/test_bare.sh"
+printf '. "$(dirname "$0")/p_common.sh"\ntmux -L x new-session -d\n' > "$L/test_part.sh"
+printf 'cleanup() { kill_own_tmux x; }\n' > "$L/p_common.sh"
+printf '. "$(dirname "$0")/q_common.sh"\ntmux -L x new-session -d\n' > "$L/test_partless.sh"
+printf 'cleanup() { tmux -L x kill-server; }\n' > "$L/q_common.sh"
+out=$(own_tmux_lint "$L")
+if [ "$out" = " test_bare.sh test_partless.sh q_common.sh" ]; then ok "lint fixture: a part counts its common file's kill_own_tmux, and only that"
+else no "lint fixture: a part counts its common file's kill_own_tmux, and only that: got '$out'"; fi
+bad=$(own_tmux_lint "$ROOT/test")
 if [ -z "$bad" ]; then ok "lint: every test that starts or kills a tmux server tears down through kill_own_tmux"
 else no "lint: these start or kill a tmux server without kill_own_tmux:$bad"; fi
 
