@@ -620,7 +620,8 @@ acp_agy_config() { # issue #320: agy drops permissions.deny under ACP (#301), so
     ! jq -e '(.permissions.allow // []) | length > 0' "$st" >/dev/null \
       || die "--transport acp --cli agy: $st has permissions.allow rules, which approve without asking the host, so the role's deny rules would not see those calls; remove them or use --transport tmux"
   fi
-  acpcfg=$(jq -c --argjson r "$rules" '. + {perm: ((.perm // {}) + {agyDeny: $r, watchUnasked: true}), requireMode: "default",
+  acpcfg=$(jq -c --argjson r "$rules" '. + {env: ({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"} + (.env // {})),
+      perm: ((.perm // {}) + {agyDeny: $r, watchUnasked: true}), requireMode: "default",
       requireModeWhy: "agy asks the host before a tool call only in mode default; the role deny rules ride on those requests"}' <<< "$acpcfg")
 }
 
@@ -661,7 +662,12 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   wpid=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
   poll 'st=$(jq -r ".state // empty" "$adir/$name.status.json" 2>/dev/null); case $st in ready|failed|stopped) true ;; *) false ;; esac' "${FLEET_ACP_START_T:-180}" || true
   if [ "$st" != ready ]; then
-    die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')"
+    local htail; htail=$(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')
+    if [ "$cli" = agy ] && grep -qi "Authentication required" "$adir/$name.host.log" 2>/dev/null; then
+      local aid; aid=$(agy_auth_ask "$name" "$role" "$name: agy sign-in (ACP)" "agy acp failed with Authentication required" || true)
+      die "agy is waiting for sign-in on ACP for $name (Authentication required); routed to AUTH (fleet auth ask${aid:+ $aid}); $adir/$name.host.log: $htail"
+    fi
+    die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $htail"
   fi
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
   local at rmode=${resumed_mode:-$mode}; at=$(now)
@@ -1399,6 +1405,8 @@ cmd_launch() {
       fi
       if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "agy agent fleet-probe not installed (run install/agy.sh); a probe lane never launches without its allowlist"
+      elif [ "$dry" = 0 ] && [ -f "$rdir/$role.agy.md" ] && agy_ensure_role_agent "$role" "$AGY_HOME" "$rdir"; then
+        selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
@@ -1477,7 +1485,9 @@ cmd_launch() {
       cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then cmd="$cmd --resume-id $sid$resume_arg"; else cmd="$cmd$first"; fi ;;
     agy)
-      # per-lane --settings (never saved): trust the dir, no prompts, role deny rules; --log-file names the conversation
+      # per-lane --settings (never saved): trust the dir, no prompts/surveys, role deny rules; --log-file names the conversation.
+      # AGY_CLI_DISABLE_AUTO_UPDATE=true (agy checks exact lowercase "true") stops MaybeLaunchCLI from spawning --bg-update.
+      exports="export AGY_CLI_DISABLE_AUTO_UPDATE=true"
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
       cmd="$cmd$eflag"
@@ -2276,20 +2286,59 @@ proof_kiro() { # name pane pane_pid mode resume-sid
   fi
 }
 
-agy_settings() { # role.agy.json dir -> per-lane agy --settings JSON on stdout (role keys win; never saved by agy)
-  jq --arg d "$2" '{toolPermission:"always-proceed", artifactReviewPolicy:"always-proceed",
-    allowNonWorkspaceAccess:true, trustedWorkspaces:[$d]} + .' "$1"
+agy_ensure_role_agent() { # role AGY_HOME rdir -> materialize config/agents/fleet-<role>.md when missing so ask_question stays off
+  local role=$1 ah=$2 rdir=$3 dst=$2/config/agents/fleet-$1.md tmp fmd=$FLEET_CONFIG_DIR/AGENTS.fleet.md
+  head -1 "$rdir/$role.agy.md" 2>/dev/null | grep -qx -- '---' || return 1
+  mkdir -p "$ah/config/agents" 2>/dev/null || return 1
+  tmp=$dst.tmp.$$
+  { cat "$rdir/$role.agy.md"; printf '\n'; cat "$rdir/$role.md"
+    if [ "$(rules_scope)" = lanes ] && [ -f "$fmd" ]; then printf '\n'; cat "$fmd"; fi
+  } > "$tmp" 2>/dev/null && mv "$tmp" "$dst" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
 
-agy_screen() { # pane -> 2 trust dialog, 3 first-run onboarding, 4 sign-in wait; 1 none of these
+agy_settings() { # role.agy.json dir -> per-lane agy --settings JSON on stdout (role keys win; never saved by agy)
+  jq --arg d "$2" '{toolPermission:"always-proceed", artifactReviewPolicy:"always-proceed",
+    allowNonWorkspaceAccess:true, showFeedbackSurvey:false, trustedWorkspaces:[$d]} + .' "$1"
+}
+
+agy_screen_text() { # captured pane text -> 2 trust, 3 onboarding, 4 sign-in/auth, 5 settings error, 6 ask_question; 1 none
+  # Match dialog header/prompt rows (stripped of leading spaces), never prose quoted mid-line in a conversation transcript.
+  # Note: during a silent background OAuth token refresh (~0.5s), AuthModel renders "You are currently not signed in." over
+  # "Signing in..."; wait for that refresh to settle and match only interactive sign-in menus, code prompts or auth failures.
+  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Do you trust the contents|Accessing workspace:)'; then return 2; fi
+  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Choose your color scheme|Terms of Service|Terms and Privacy:)'; then return 3; fi
+  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Waiting for authentication|Select login method:|No authentication methods available\.|ADC authentication failed\.|Select Google Cloud sign-in method:|Provide Google Cloud project:|Select (available )?subscription:|Select billing model:|SSO Endpoint:|Authenticate MCP Server|(If you aren'\''t automatically redirected, p|P)aste the authorization code below:)'; then return 4; fi
+  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Welcome [^[:cntrl:]]* )?You are currently not signed in\.' \
+     && printf '%s\n' "$1" | grep -Eq '^[[:space:]]*Got an error:'; then return 4; fi
+  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*⚠ (Settings Error|Overwrite settings\.json\?)'; then return 5; fi
+  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*Question 1/[0-9]+:' \
+     && printf '%s\n' "$1" | grep -Eq 'enter (Select|Submit)'; then return 6; fi
+  return 1
+}
+
+agy_screen() { # pane -> codes of agy_screen_text
   local s
   s=$(tm capture-pane -p -t "$1" 2>/dev/null || true)
-  case $s in
-    *"Do you trust the contents"*) return 2 ;;
-    *"Choose your color scheme"*|*"Terms of Service"*) return 3 ;;
-    *"Waiting for authentication"*) return 4 ;;
-  esac
-  return 1
+  agy_screen_text "$s"
+}
+
+agy_auth_ask() { # name role what why -> route a sign-in-only prompt to AUTH (one open ask per lane; never answers the screen)
+  local name=$1 role=${2:-worker} what=$3 why=${4:-}
+  [ "$role" != auth ] && [ "$name" != AUTH ] || return 0
+  FLEET_STATE=$STATE FLEET_NAME=$name FLEET_ROLE=$role FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION \
+    python3 - "$ROOT/lib" "$what" "$why" <<'PY' 2>/dev/null || true
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import fleet_auth
+what, why = sys.argv[2], sys.argv[3]
+prefix = what.split(":", 1)[0] + ": agy sign-in"
+for r in fleet_auth.open_asks():
+    if str(r.get("what") or "").startswith(prefix):
+        print(r["id"])
+        sys.exit(0)
+row, _ = fleet_auth.ask(what, why)
+print(row["id"])
+PY
 }
 
 agy_logged() { # log [want] -> print the conversation id the log names (resume: only when it names want)
@@ -2330,12 +2379,21 @@ sys.exit(2)
 PY
 }
 
+proof_agy_die() { # rc name pane -> route sign-in (4) to AUTH without answering, then die naming the screen
+  local rc=$1 name=$2 pane=$3 aid=
+  case $rc in
+    2) die "agy workspace trust dialog in pane $pane; the lane passes trustedWorkspaces in $STATE/launch/$name.agy-settings.json, so check that file, then fleet stop $name and relaunch" ;;
+    3) die "agy first-run screens (color scheme / terms) in pane $pane; run agy once by hand to finish onboarding, then fleet stop $name and relaunch" ;;
+    4) aid=$(agy_auth_ask "$name" "${role:-worker}" "$name: agy sign-in in pane $pane" "agy is waiting at its sign-in screen in pane $pane" || true)
+       die "agy is waiting for sign-in in pane $pane; routed to AUTH (fleet auth ask${aid:+ $aid}), then fleet stop $name and relaunch" ;;
+    5) die "agy settings error dialog in pane $pane ($AGY_HOME/antigravity-cli/settings.json is malformed or has an invalid setting); fix that file, then fleet stop $name and relaunch" ;;
+    6) die "agy interactive ask_question prompt in pane $pane; install fleet-${role:-worker} (install/agy.sh) so ask_question is off, then fleet stop $name and relaunch" ;;
+  esac
+}
+
 proof_agy() { # name pane mode resume-sid log
   local name=$1 pane=$2 mode=$3 want=$4 log=$5 offset=${6:-0} sid= rc=0 t ready=
   need python3
-  local hint2="agy workspace trust dialog in pane $pane; the lane passes trustedWorkspaces in $STATE/launch/$name.agy-settings.json, so check that file, then fleet stop $name and relaunch"
-  local hint3="agy first-run screens (color scheme / terms) in pane $pane; run agy once by hand to finish onboarding, then fleet stop $name and relaunch"
-  local hint4="agy is waiting for sign-in in pane $pane; run agy once by hand to sign in, then fleet stop $name and relaunch"
   t=$(min 60 "$PROOF_T")
   if [ -n "$want" ]; then
     poll 'agy_screen "$pane"; r=$?; [ $r = 1 ] || return $r; sid=$(agy_logged "$log" "$want" || true); [ -n "$sid" ]' "$t" || rc=$?
@@ -2344,32 +2402,43 @@ proof_agy() { # name pane mode resume-sid log
   fi
   case $rc in
     0) ;;
-    2) die "$hint2" ;;
-    3) die "$hint3" ;;
-    4) die "$hint4" ;;
+    2|3|4|5|6) proof_agy_die "$rc" "$name" "$pane" ;;
     *) if [ "$mode" = resume ]; then die "agy lane $name did not open conversation $want after ${t}s (no 'found conversation $want' in $log); look at pane $pane"
        else die "no agy conversation for $name after ${t}s (no 'Created conversation <uuid>' in $log); look at pane $pane"; fi ;;
   esac
-  roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = resume ]; then
+    roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
     # the log names the conversation before the TUI takes input; a wake typed earlier is lost, so wait for the idle prompt
-    poll 'ready=$(python3 "$ROOT/lib/fleet_mesh.py" agy-ready "$pane" 2>&1)' "$t" \
-      || die "agy lane $name opened conversation $want but its prompt never went idle after ${t}s (${ready:-no answer}); look at pane $pane"
-    return 0
+    rc=0
+    poll 'agy_screen "$pane"; r=$?; [ $r = 1 ] || return $r; ready=$(python3 "$ROOT/lib/fleet_mesh.py" agy-ready "$pane" 2>&1)' "$t" || rc=$?
+    case $rc in
+      0) return 0 ;;
+      2|3|4|5|6) proof_agy_die "$rc" "$name" "$pane" ;;
+      *) die "agy lane $name opened conversation $want but its prompt never went idle after ${t}s (${ready:-no answer}); look at pane $pane" ;;
+    esac
   fi
   rc=0
   poll 'agy_screen "$pane"; r=$?; [ $r = 1 ] || return $r; agy_probe user "$AGY_HOME" "$sid"' "$PROOF_T" || rc=$?
   case $rc in
     0) ;;
-    2) die "$hint2" ;;
-    3) die "$hint3" ;;
-    4) die "$hint4" ;;
+    2|3|4|5|6) proof_agy_die "$rc" "$name" "$pane" ;;
     *) die "agy conversation $sid for $name has no user turn answered by the model after ${PROOF_T}s; look at pane $pane" ;;
   esac
+  # agy -i can finish its background turn before BubbleTea paints a startup dialog (e.g. SettingsErrorModel): wait briefly
+  # for non-blank TUI output and re-check agy_screen before recording session_id or reporting OK.
+  poll 'tm capture-pane -p -t "$pane" 2>/dev/null | grep -q "[^[:space:]]"' "$(min 5 "$PROOF_T")" || true
+  rc=0; agy_screen "$pane" || rc=$?
+  case $rc in 1) ;; 2|3|4|5|6) proof_agy_die "$rc" "$name" "$pane" ;; esac
   if [ "$mode" = goal ]; then
-    poll 'agy_probe goal "$AGY_HOME" "$sid" "$offset"' "$PROOF_T" \
-      || die "agy goal for $name not started: no /goal slash-command turn in $AGY_HOME/antigravity-cli/brain/$sid after ${PROOF_T}s; look at pane $pane"
+    rc=0
+    poll 'agy_screen "$pane"; r=$?; [ $r = 1 ] || return $r; agy_probe goal "$AGY_HOME" "$sid" "$offset"' "$PROOF_T" || rc=$?
+    case $rc in
+      0) ;;
+      2|3|4|5|6) proof_agy_die "$rc" "$name" "$pane" ;;
+      *) die "agy goal for $name not started: no /goal slash-command turn in $AGY_HOME/antigravity-cli/brain/$sid after ${PROOF_T}s; look at pane $pane" ;;
+    esac
   fi
+  roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
 }
 
 # ---------------------------------------------------------------- other commands

@@ -913,6 +913,24 @@ def check_roles():
     return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix that line in the file" % lines[0])]
 
 
+def check_agy_settings():
+    """A malformed antigravity-cli/settings.json freezes every agy lane at 'Settings Error' on startup, even when
+    fleet launch passes --settings <lane>.agy-settings.json."""
+    st = os.path.join(os.path.dirname(agy_config()), "antigravity-cli", "settings.json")
+    if not os.path.isfile(st):
+        return []
+    try:
+        with open(st) as f:
+            d = json.load(f)
+    except (OSError, ValueError) as e:
+        return [item("agy-settings", "agy settings.json parses cleanly", st, "blocks",
+                     "fix JSON syntax in %s (agy stops at Settings Error on malformed JSON)" % tilde(st), str(e))]
+    if not isinstance(d, dict):
+        return [item("agy-settings", "agy settings.json parses cleanly", st, "blocks",
+                     "replace %s with a JSON object" % tilde(st), "top-level value is not a JSON object")]
+    return [item("agy-settings", "agy settings.json parses cleanly", st, "ok")]
+
+
 def doctor():
     """Issue #284: the Claude and agy items only for a CLI the kit is in use for; any other CLI whose config dir is
     here gets one `optional` cli item instead (never a finding)."""
@@ -928,6 +946,8 @@ def doctor():
     items += check_skills() + check_rules(claude) + check_bins()
     if claude:
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
+    if agy:
+        items += check_agy_settings()
     return items + check_desk_goal() + check_roles()
 
 
