@@ -7,10 +7,13 @@
 #   - skills/<name>/             a copy of each skills/<name>/ (SKILL.md with name/description frontmatter); --link
 #                                symlinks them into this checkout instead; a config dir inside a git repo needs
 #                                --allow-git-dir or --gitignore (issue #81)
-#   - with --trust DIR: DIR added to antigravity-cli/settings.json trustedWorkspaces (lanes also trust per launch)
+#   - antigravity-cli/settings.json  showFeedbackSurvey=false (stops agy's proactive feedback prompt after 10+ turns);
+#                                with --trust DIR, DIR added to trustedWorkspaces (lanes also trust per launch)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
-# Permissions: nothing global. fleet launch runs each lane with --dangerously-skip-permissions and a per-lane
-# --settings (toolPermission always-proceed, the lane dir trusted, roles/<role>.agy.json deny rules).
+# Permissions: nothing global. fleet launch runs each lane with AGY_CLI_DISABLE_AUTO_UPDATE=true,
+# --dangerously-skip-permissions and a per-lane --settings (toolPermission always-proceed, artifactReviewPolicy
+# always-proceed, allowNonWorkspaceAccess true, showFeedbackSurvey false, the lane dir trusted, roles/<role>.agy.json
+# deny rules), plus --agent fleet-<role> (built on launch if missing so ask_question and invoke_subagent stay off).
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli agy`)  --prefix DIR (default $HOME/.local)  --trust DIR
 #   --link  --allow-git-dir  --gitignore
 # Env: FLEET_AGY_HOME (default $HOME/.gemini); FLEET_AGY_BIN (agy); FLEET_ROLES_DIR overrides the roles dir.
@@ -21,7 +24,7 @@ set -eu
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
@@ -67,6 +70,9 @@ fi
 fc_install_agy_roles "$CFG/agents"
 
 fc_copy_skills "$CFG/skills"
+
+fc_jq_edit "$AH/antigravity-cli/settings.json" "agy showFeedbackSurvey=false" \
+  '.showFeedbackSurvey = false'
 
 if [ -n "$FC_TRUST" ]; then
   td=$(fc_trust_dir)

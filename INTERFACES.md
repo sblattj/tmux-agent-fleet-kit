@@ -260,19 +260,24 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `goal` in the parent `$KIRO_HOME/sessions/*/<sid>/messages.jsonl`, wait <= 90 s. No `--name`: the roster maps name to
   session id. If the trust-all confirmation (default "No, exit") is on screen the launcher fails loud (run
   `install/kiro.sh`, then `fleet stop <name>` and relaunch). PROVEN on kiro-cli 3.5.0.
-- agy: `agy --dangerously-skip-permissions --settings $FLEET_STATE/launch/<name>.agy-settings.json --log-file
+- agy: `AGY_CLI_DISABLE_AUTO_UPDATE=true` (agy requires exact lowercase `true` to skip spawning `--bg-update`), plus
+  `agy --dangerously-skip-permissions --settings $FLEET_STATE/launch/<name>.agy-settings.json --log-file
   $FLEET_STATE/log/<name>.agy.log [--agent fleet-<role>] [--model <m>] -i "$(cat <txt>)"` (resume: `... --conversation <uuid>`,
-  with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). The settings file is generated per launch: `toolPermission` always-proceed,
+  with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). When `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`
+  is missing on a non-dry non-probe launch, `fleet launch` writes it from `roles/<role>.agy.md` + `roles/<role>.md` (plus
+  `AGENTS.fleet.md` in `lanes` rules scope) so `ask_question` and `invoke_subagent` stay off. The settings file is generated per launch: `toolPermission` always-proceed,
+  `artifactReviewPolicy` always-proceed, `allowNonWorkspaceAccess` true, `showFeedbackSurvey` false,
   `trustedWorkspaces` [dir], merged with `roles/<role>.agy.json` (role keys win). The log is truncated before each start.
   Goal mode passes no `-i` (agy sends an `-i` prompt as plain text, never as a slash command: PROVEN); a background
   helper in the window waits <= 120 s for the idle prompt (`fleet_mesh.py agy-ready`), waits 3 s and looks again (agy drops a `/goal` typed the moment its box shows), types the `/goal ...` line with
   `send-keys -l`, waits 1 s, then sends Enter. Session id: poll (<= 60 s) the log for `Created conversation <uuid>`
   (resume: `found conversation <uuid>` naming the wanted id, then wait for `agy-ready` so a wake typed right after
   is not lost). Proof: a `USER_INPUT` row answered by a `PLANNER_RESPONSE` in
-  `$FLEET_AGY_HOME/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl`; goal mode also waits for
-  a `USER_INPUT` whose metadata contains `/goal is a [Slash Command]`. Fails loud on agy's workspace-trust dialog,
-  first-run screens, or a sign-in wait. Log, transcript and slash expansion PROVEN on agy 1.5.13 by hand; the launcher's
-  own proof is stub-tested and PROVEN by the kit's live proof run (agy 1.5.13) for prompt and goal mode.
+  `$FLEET_AGY_HOME/antigravity-cli/brain/<uuid>/.system_generated/logs/transcript_full.jsonl` plus a post-paint screen check
+  (so a background `-i` turn completed behind `⚠ Settings Error` never passes); goal mode also waits for
+  a `USER_INPUT` whose metadata contains `/goal is a [Slash Command]`. Fails loud without answering on agy's workspace-trust dialog,
+  first-run onboarding screens (including GCP `Terms and Privacy:`), `⚠ Settings Error`, or `ask_question`; a sign-in/account/GCP/MCP-OAuth
+  prompt (or `Authentication required` on ACP) is never answered and routes one deduplicated `fleet auth ask` to AUTH. PROVEN on agy 1.5.13 and 1.5.27.
 - Every successful launch writes the roster entry and prints exactly one line starting `OK <name> cli=<cli> mode=<mode> pane=<id>`
   plus `session=<id>` and `goal=active|n/a`. Failure prints `FAIL <reason>` to stderr and exits 1.
 - `--dry-run` prints the window script, the first prompt and the tmux command, touches nothing (no tmux, no state).

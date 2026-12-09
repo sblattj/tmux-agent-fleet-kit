@@ -547,9 +547,50 @@ def _run(argv):
 
 
 # agy screens a typed wake must never land on: its Enter would answer the screen for the human (agy's Terms of Service
-# screen has a data-sharing opt-in pre-checked, so Enter would accept both). Same strings as bin/fleet agy_screen.
-AGY_BLOCKING_SCREENS = ("Do you trust the contents", "Choose your color scheme", "Terms of Service",
-                        "Waiting for authentication")
+# screen has a data-sharing opt-in pre-checked, so Enter would accept both; Settings Error has 'Exit and fix manually'
+# pre-selected). Same dialog header rows as bin/fleet agy_screen_text, matched at row start so conversation scrollback
+# that merely quotes one of these phrases above an idle composer box is not mistaken for the dialog.
+AGY_BLOCKING_SCREENS = (
+    "Do you trust the contents",
+    "Accessing workspace:",
+    "Choose your color scheme",
+    "Terms of Service",
+    "Terms and Privacy:",
+    "Waiting for authentication",
+    "You are currently not signed in.",
+    "Select login method:",
+    "ADC authentication failed.",
+    "Select Google Cloud sign-in method:",
+    "Provide Google Cloud project:",
+    "Select billing model:",
+    "Select subscription:",
+    "Select available subscription:",
+    "SSO Endpoint:",
+    "Authenticate MCP Server",
+    "Paste the authorization code below:",
+    "If you aren't automatically redirected, paste the authorization code below:",
+    "\u26a0 Settings Error",
+    "\u26a0 Overwrite settings.json?",
+)
+
+
+def agy_blocking_screen(text):
+    """Return the matched blocking screen marker if `text` shows an agy blocking dialog, else None."""
+    rows = [_plain(screen_cells(row)).strip() for row in (text or "").splitlines()]
+    for row in rows:
+        if not row:
+            continue
+        if row.startswith("Welcome ") and row.endswith("You are currently not signed in."):
+            return "You are currently not signed in."
+        for m in AGY_BLOCKING_SCREENS:
+            if row.startswith(m):
+                return m
+    if (any(re.match(r"^Question 1/\d+:", r) for r in rows)
+            and any(("enter Select" in r or "enter Submit" in r) for r in rows)):
+        return "Question 1/"
+    return None
+
+
 # agy's feedback survey. It takes the place of agy's input box until a key answers it, and 0 is its own Skip. A desk
 # launched without showFeedbackSurvey false can show it, so a restart or the move to 1.0 can find one on a desk.
 AGY_SURVEY = ("How's the CLI experience so far?", "[0] Skip")
@@ -650,7 +691,7 @@ def wake(frm, to, text, entry):
             screen = _pane_text(pane)
             if screen is None:
                 return "tmux send-keys", False, "could not read agy pane %s; not typing into it" % pane
-            hit = next((m for m in AGY_BLOCKING_SCREENS if m in screen), None)
+            hit = agy_blocking_screen(screen)
             if hit:
                 return "tmux send-keys", False, "agy pane %s shows a %r screen; not typing into it" % (pane, hit)
         if no_type(entry):  # issue #34: the human types in this pane; never keys, a notice instead
@@ -1112,7 +1153,7 @@ def agy_ready(pane):
     if in_mode:
         return False, "pane is in copy mode"
     rows = [_plain(screen_cells(row)).strip() for row in screen.splitlines()]
-    hit = next((m for m in AGY_BLOCKING_SCREENS if any(m in row for row in rows)), None)
+    hit = agy_blocking_screen(screen)
     if hit:
         return False, "%r screen" % hit
     # A shortcut hint can come from the conversation, and a bare prompt glyph can come from a menu.
