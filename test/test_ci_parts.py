@@ -423,7 +423,7 @@ def workflow_problems(text):
     if on != ["  pull_request:", "  push:", "    branches: [main]", "    tags: ['v*']", "  schedule:",
               "    - cron: '17 6 * * *'", "  workflow_dispatch:", "    inputs:", "      macos:", "        type: choice",
               "        options: [set, full]", "        default: set", "      jobs:", "        type: string",
-              "        default: ''"]:
+              "        default: ''", "      macos_runner:", "        type: string", "        default: ''"]:
         out.append(f"triggers: {on}")
     last = block(text, "  complete:")
     # the matrix is one expression holding both macOS shapes (each with the 16 Linux rows); the last job's expectation
