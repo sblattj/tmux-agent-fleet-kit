@@ -137,6 +137,7 @@ class More(cases.Rehearsal):
         self.check("watch loop: it runs before the update", [] if loop and checks.runs(loop) else [
             "it doesn't, so this test proves nothing: %s" % ((f.log / "loop.out").read_text()[-400:]
                                                               if (f.log / "loop.out").exists() else "no output")])
+        self.old = checks.files(f, checks.OLD_FILES)  # the loop's own passes move its cursors and held items
         f.fleet("update", timeout=600)
         end = time.monotonic() + 15
         while time.monotonic() < end and loop and checks.runs(loop):
