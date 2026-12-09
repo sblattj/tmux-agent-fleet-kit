@@ -240,7 +240,8 @@ test_outbox_living.py	177.8
 test_outbox_living_faults.py	160.4
 test_outbox_living_unclear.py	221.9
 test_outbox_regress.sh	144.4
-test_outbox_review.sh	144.4
+test_outbox_review.sh	72.2
+test_outbox_review_second.sh	72.2
 test_outbox_role_trust.sh	30.5
 test_outbox_send.sh	18.0
 test_overtaken.py	73.9
