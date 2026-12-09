@@ -13,19 +13,26 @@ account the session was started under AND the account signed in now are both in 
   fleet account-dialog ensure                           start the watcher unless it runs or the setting is off
   fleet account-dialog run [--once] [--poll S]          the watcher
 
+Copy is the default between two personal gmail accounts and is never picked otherwise: whatever the setting (fresh, copy
+or continue), a session started under one vaulted personal gmail account with another one signed in gets Copy; copy on
+any other pair does fresh instead. A --mode continue or --mode fresh typed by hand is kept as asked (pick()).
+
 Setting: roles.toml, top level, `account_dialog`:
   off       (kit default) nothing is pressed; the dialog is AUTH's, as before
   fresh     Exit Claude Code, then a fresh start from a new handoff (`fleet handoff`, `fleet reopen --fresh`); a goal lane
-            gets its /goal again, a desk goes back to its own place
-  copy      Claude's 'Copy to <account> and continue': never sets 'don't ask again', forks the conversation into a new
-            Claude session id under the signed-in account, and updates the lane's roster row to follow the new session id
-            (so fleet tick, goal re-arm, park and reopen follow the copied session); where Copy is not offered, as fresh
+            gets its /goal again, a desk goes back to its own place; between two personal gmail accounts, Copy
+  copy      Claude's 'Copy to <account> and continue' between two personal gmail accounts (else as fresh): never sets
+            'don't ask again', forks the conversation into a new Claude session id under the signed-in account, and
+            updates the lane's roster row to follow the new session id (so fleet tick, goal re-arm, park and reopen
+            follow the copied session); where Copy is not offered, as fresh
   continue  Claude's own 'Continue, and don't ask again for A -> B' where the dialog offers it (same session id; Claude
-            saves the approval and shares the session's history with the signed-in account), else as fresh
+            saves the approval and shares the session's history with the signed-in account), else as fresh; between
+            two personal gmail accounts, Copy
 
-Vault: ${MACSUB_HOME:-~/.macsub}/accounts/*.json; only oauthAccount.accountUuid and organizationUuid are read, compared
-with the last session-owner row of the transcript and with the signed-in account in Claude's config. No vault, no owner
-row or an account outside the vault: no key is sent and AUTH gets one ask.
+Vault: ${MACSUB_HOME:-~/.macsub}/accounts/*.json; only oauthAccount.accountUuid and organizationUuid are read (plus
+whether emailAddress is a personal gmail address, kept as a yes or no), compared with the last session-owner row of
+the transcript and with the signed-in account in Claude's config. No vault, no owner row or an account outside the
+vault: no key is sent and AUTH gets one ask.
 
 What drives it: the watcher, a plain process (no model) in the tmux session `<fleet session>-bg`, reads every live
 Claude lane's pane each POLL seconds, desks first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is
@@ -88,19 +95,56 @@ def mode():
 
 # ---------------------------------------------------------------- whose accounts
 
-def vault():
-    """{(accountUuid, organizationUuid)} of the owner's macsub accounts; empty without macsub. Nothing else is kept."""
+GMAIL = ("gmail.com", "googlemail.com")  # personal Google addresses: a pair of these is where Copy is the default
+NOT_GMAIL = "Copy is only for two personal gmail accounts"
+
+
+def _personal_gmail(acct):
+    """True when an oauthAccount's emailAddress is a personal gmail address. Only this boolean leaves here."""
+    e = acct.get("emailAddress") if isinstance(acct, dict) else None
+    return isinstance(e, str) and "@" in e and e.rpartition("@")[2].strip().lower() in GMAIL
+
+
+def _vaulted():
+    """{(accountUuid, organizationUuid): personal gmail?} of the owner's macsub accounts; empty without macsub."""
     home = os.environ.get("MACSUB_HOME") or os.path.join(os.path.expanduser("~"), ".macsub")
-    out = set()
+    out = {}
     for p in glob.glob(os.path.join(glob.escape(home), "accounts", "*.json")):
         try:
             with open(p) as f:
-                ids = owner.ids_of((json.load(f) or {}).get("oauthAccount"))
+                acct = (json.load(f) or {}).get("oauthAccount")
+            ids = owner.ids_of(acct)
         except (OSError, ValueError, AttributeError):
             continue
         if ids:
-            out.add(ids)
+            out[ids] = out.get(ids, False) or _personal_gmail(acct)
     return out
+
+
+def vault():
+    """{(accountUuid, organizationUuid)} of the owner's macsub accounts; empty without macsub. Nothing else is kept."""
+    return set(_vaulted())
+
+
+def gmail_pair(sid):
+    """True when the account session sid was started under and the signed-in one are both vaulted personal gmail
+    accounts: then Copy is the kit's answer whatever the mode. No address is kept or printed."""
+    v = _vaulted()
+    started, now = owner.session_owner_ids(sid), owner.signed_in_ids()
+    if not started or not now or started not in v or now not in v:
+        return False
+    return v[started] and (v[now] or _personal_gmail(owner._signed_in()))
+
+
+def pick(how, sid, explicit=False):
+    """What the kit presses for mode `how` on session sid: Copy is the default between two personal gmail accounts, and
+    never otherwise. So any mode from the setting picks copy for a gmail pair; copy (from the setting or --mode) on any
+    other pair does fresh instead; an explicit --mode continue or --mode fresh is kept as asked."""
+    if how not in MODES:
+        return how
+    if gmail_pair(sid):
+        return how if explicit and how != "copy" else "copy"
+    return "fresh" if how == "copy" else how
 
 
 def refusal(sid):
@@ -237,7 +281,7 @@ def press(pane, sid, want):
     """Answer the dialog in `pane` with want = "continue", "copy" or "exit". One of: "continued", "copied", "exited",
     "gone" (no dialog), "not-offered" (option absent), "busy: ..." (try later), "refused: ..." (accounts), "failed: ..."."""
     def gate():  # read again right before each Enter: a swap can land in between
-        return refusal(sid)
+        return refusal(sid) or (NOT_GMAIL if want == "copy" and not gmail_pair(sid) else None)
     with mesh._PaneLock(pane) as got:
         if not got:
             return "busy: another sender is typing into %s" % pane
@@ -662,13 +706,15 @@ def _nudge(name, entry, sid, pane, stop):
         time.sleep(0.3)
 
 
-def handle(name, how, only_continue=False):
-    """Get lane `name` past the dialog by mode `how`; a lane whose turn was refused gets its one message first. The result
-    string; "none" when there is nothing to do."""
+def handle(name, how, only_continue=False, explicit=False):
+    """Get lane `name` past the dialog by mode `how` (as pick() reads it for the session's two accounts; explicit: a
+    --mode the caller typed); a lane whose turn was refused gets its one message first. The result string; "none" when
+    there is nothing to do."""
     got = entry_of(name)
     if not got:
         return "none"
     e, sid, pane = got
+    how = pick(how, sid, explicit)
     stop = None
     already = None
     if not _shows(pane):
@@ -786,15 +832,15 @@ def live_claude_lanes():
     return [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
 
 
-def answer_all(how):
+def answer_all(how, explicit=False):
     """Run handle(name, how) over every live Claude lane, desks first. Returns [(name, ok, res)] for lanes acted on."""
     out = []
     for n in live_claude_lanes():
         try:
-            res = handle(n, how)
+            res = handle(n, how, explicit=explicit)
             if res.startswith("busy: another sender"):
                 time.sleep(0.5)
-                res = handle(n, how)
+                res = handle(n, how, explicit=explicit)
         except Exception as e:
             res = "error: %s" % e
             mesh.log("account-dialog %s: %s" % (n, res))
@@ -897,7 +943,9 @@ def check(name):
                           if stop else "none"),
            "keys %s" % ("held: " + busy if busy else "free"),
            "accounts %s" % (why or ("allowed; the session's is the signed-in one, so a resume shows no dialog" if same
-                                    else "allowed, two different ones"))]
+                                    else "allowed, two different ones")),
+           "copy %s" % ("the default: both accounts are personal gmail" if gmail_pair(sid) else
+                        "not used: the accounts are not two personal gmail ones")]
     try:
         cond = goal_condition(name, e, sid) if (e.get("role") or "worker") == "worker" else None
         goal = "would be set again" if cond else "none active"
@@ -971,7 +1019,7 @@ def main(argv):
                   % target)
             return 2
         if o.all_lanes:
-            rows = answer_all(how)
+            rows = answer_all(how, explicit=bool(o.mode))
             if not rows:
                 print("OK account-dialog --all: no live Claude lane needed an answer")
                 return 0
@@ -982,7 +1030,7 @@ def main(argv):
                 print("%s account-dialog %s: %s" % ("OK" if ok else "FAIL", n, res))
                 sys.stdout.flush()
             return 1 if fails else 0
-        res = handle(o.name, how)
+        res = handle(o.name, how, explicit=bool(o.mode))
         ok = res.startswith(("continued", "copied", "fresh", "went on"))
         print("%s account-dialog %s: %s" % ("OK" if ok else "FAIL", o.name,
                                             "no account dialog in its pane" if res == "none" else res))
@@ -991,7 +1039,7 @@ def main(argv):
         res, end = "not-offered", time.time() + 30
         while True:
             how = mode()
-            if how not in ("continue", "copy"):
+            if how not in MODES:  # fresh too: between two personal gmail accounts pick() makes it copy
                 break
             res = handle(o.name, how, only_continue=True)
             if not res.startswith("busy") or time.time() > end:  # busy: the watcher may be at the same pane

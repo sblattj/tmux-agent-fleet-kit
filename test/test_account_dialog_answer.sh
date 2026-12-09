@@ -3,6 +3,8 @@
 # 'This session belongs to another account' dialog, running or resumed, with no human step.
 #   (A) off (the default): the dialog is left alone, no watcher runs, a resume still fails its proof naming AUTH
 #   (B) continue, a running lane: the watcher, started by fleet launch, picks Continue; same session and pane; never Copy
+#   (the accounts here have no personal gmail address, so Copy is never the kit's pick; test_account_dialog_copy.sh (E)
+#   covers the gmail pair, where Copy is the default)
 #   (C) continue, a resumed lane: the launch proof itself gets past it and fleet reopen succeeds
 #   (C2) a resume where Continue is not offered; the fresh setting, with roles.toml empty for a moment while it is
 #       rewritten (issue #403): the same watcher goes on and takes the dialog

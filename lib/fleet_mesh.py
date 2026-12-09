@@ -786,7 +786,8 @@ _DIALOG_ROW = re.compile(r"^[\s\u2502\u276f>]*(?:\d+\.\s+)?(.*?)[\s\u2502]*$")
 # from the Claude Code 2.1.337 bundle): a `This session belongs to another account` title, `Started as` / `Logged in
 # as` (or `Using`) rows, and the options `Exit Claude Code`, `Change login`, `Copy to <current> and continue`. Its
 # Copy option opens a confirm (`Continuing this conversation in a new account shares its history...`, Go Back /
-# Continue). Only AUTH answers either: picking an account is a sign-in choice, so the kit names it and never presses one.
+# Continue). This module only names it; lib/fleet_account_dialog.py answers it when roles.toml account_dialog lets
+# it (issue #374: Copy between two personal gmail accounts, never otherwise), else it is AUTH's.
 ACCOUNT_DIALOG_WHY = "Claude's 'This session belongs to another account' dialog"
 ACCOUNT_DIALOG_HINT = ("a resume under another Claude login; hand it to AUTH (fleet auth ask), unless roles.toml "
                        "account_dialog lets the kit answer it (fleet account-dialog status)")

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Claude's account dialog: Copy is the default between two personal gmail accounts, and never picked otherwise (#374). Whatever `account_dialog` is on (`fresh`, `copy` or `continue`), a session started under one vaulted personal gmail account with another one signed in gets "Copy to <account> and continue", and the roster follows the copied session. On any other pair `copy` does what `fresh` does, so a work account never gets Copy. A typed `fleet account-dialog answer --mode continue|fresh` is kept as asked. The kit reads each vaulted account's address only as a yes or no and prints none; `fleet account-dialog check` adds a `copy` line. This replaces 1.0.0's "Copy ... is never confirmed".
+
 ## v1.0.0 (2026-12-09)
 
 DECIDE is where you answer calls and approve messages, each bound to exactly what it showed. Message drafts are merged per thread, PRs can have one owning lane and a standing grant, and INBOX can take live calls, mail and chat. What posts, sends or routes ships switched off.

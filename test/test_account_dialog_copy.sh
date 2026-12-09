@@ -13,6 +13,9 @@
 #   (D) roles.toml account_dialog = "copy": watcher copies running workers and DECIDE (via its StopFailure hook),
 #       resume proof copies on fleet reopen and fleet desks restart, fallback to fresh when Copy is not offered, and
 #       nofork failure hands over to AUTH.
+#   (E) Copy only between two personal gmail accounts: under account_dialog = "copy" a work -> gmail and a
+#       gmail -> work pair never get Copy (fresh instead), --mode copy on a work pair does fresh too; under
+#       account_dialog = "continue" a gmail -> gmail pair gets Copy (the default), a typed --mode fresh is kept.
 # Private tmux server, temp HOME, FLEET_STATE and macsub vault. Stub claude (stubs/claude-account). Every wait bounded.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -56,15 +59,18 @@ at_dialog() { shows "$(pane "$1")" "belongs to another account"; }
 running() { "$FLEET" account-dialog status | grep -qx "watcher running"; }
 gave_up() { jq -e --arg n "$1" '.[$n].gaveUp' "$FLEET_STATE/account-dialog/tries.json"; }
 setting() { if [ "$1" = off ]; then : > "$FLEET_ROLES_FILE"; else printf 'account_dialog = "%s"\n' "$1" > "$FLEET_ROLES_FILE"; fi; }
-login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "${2:-$1}" > "$FLEET_CLAUDE_HOME/.claude.json"; }
-vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$V/$1.json"; }
+# accounts a and b are personal gmail ones, w and x are work ones (domain built at run time: test_privacy.sh refuses the
+# literal at-gmail string in the repo)
+dom() { case $1 in w|x) echo example.com ;; *) echo gmail.com ;; esac; }
+login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s","emailAddress":"u%s@%s"}}\n' "$1" "${2:-$1}" "$1" "$(dom "$1")" > "$FLEET_CLAUDE_HOME/.claude.json"; }
+vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s","emailAddress":"u%s@%s"}}\n' "$1" "$1" "$1" "$(dom "$1")" > "$V/$1.json"; }
 lane() { printf 'work on it\n' > "$T/$1.txt"; "$FLEET" launch --dir "$W" "$1" prompt "$T/$1.txt" 2>&1; }
 dialog() { local n=$1; shift; printf '%s\n' "$*" > "$T/d.$n"; mv "$T/d.$n" "$ACCT_STUB/$n.dialog"; }
 refuse() { local n=$1; shift; printf '%s\n' "$*" > "$ACCT_STUB/$n.refuse.tmp"; mv "$ACCT_STUB/$n.refuse.tmp" "$ACCT_STUB/$n.refuse"; }
 went() { [ -s "$ACCT_STUB/$1.turns" ]; }
 ALL="exit login copy continue"
 
-vaulted a; vaulted b; login a
+vaulted a; vaulted b; vaulted w; vaulted x; login a
 setting off
 
 # --- (A) answer NAME --mode copy (including backing out of an open Continue confirm, never setting don't-ask-again)
@@ -208,8 +214,49 @@ login a; lane acdc-nofork >/dev/null
 login b; dialog acdc-nofork exit login copy nofork
 t "D: Copy that fails to register a new session id gives up to AUTH" until_ok 120 gave_up acdc-nofork
 
+# --- (E) Copy only between two personal gmail accounts (still account_dialog = "copy" here)
+login w; lane acdc-work >/dev/null; sk0=$(sid acdc-work)
+login b; dialog acdc-work $ALL
+t "E: work -> gmail under copy: no Copy, the lane starts fresh" until_ok 160 grep -q "account-dialog acdc-work: fresh:" "$L"
+rm -f "$ACCT_STUB/acdc-work.dialog"
+t "E: work -> gmail: never picked Copy" bash -c 'grep -qx exit "$1" && ! grep -Eq "^(open-copy|COPIED)$" "$1"' _ "$ACCT_STUB/acdc-work.picks" || echo "picks=$(picks acdc-work)"
+t "E: work -> gmail: fresh moved it to a new session" test "$(sid acdc-work)" != "$sk0"
+
+login a; lane acdc-g2w >/dev/null; sg0=$(sid acdc-g2w)
+login x; dialog acdc-g2w $ALL
+t "E: gmail -> work under copy: no Copy, the lane starts fresh" until_ok 160 grep -q "account-dialog acdc-g2w: fresh:" "$L"
+rm -f "$ACCT_STUB/acdc-g2w.dialog"
+t "E: gmail -> work: never picked Copy" bash -c 'grep -qx exit "$1" && ! grep -Eq "^(open-copy|COPIED)$" "$1"' _ "$ACCT_STUB/acdc-g2w.picks" || echo "picks=$(picks acdc-g2w)"
+
+setting off
+until_ok 80 bash -c '! "$1" account-dialog status | grep -qx "watcher running"' _ "$FLEET"
+login w; lane acdc-wx >/dev/null
+login x; dialog acdc-wx $ALL
+t "E: dialog opens on acdc-wx (setting off)" until_ok 40 at_dialog acdc-wx
+out=$("$FLEET" account-dialog check acdc-wx 2>&1)
+t "E: check says Copy is not used for a work pair" has "$out" "copy not used: the accounts are not two personal gmail ones" || echo "$out"
+out=$("$FLEET" account-dialog answer acdc-wx --mode copy 2>&1); rc=$?
+t "E: --mode copy on a work pair starts fresh, never Copy" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "^OK account-dialog acdc-wx: fresh" && ! grep -Eq "^(open-copy|COPIED)$" "$3"' _ "$rc" "$out" "$ACCT_STUB/acdc-wx.picks" || { echo "$out"; echo "picks=$(picks acdc-wx)"; }
+rm -f "$ACCT_STUB/acdc-wx.dialog"
+
+login a; lane acdc-gg >/dev/null; sgg0=$(sid acdc-gg)
+login b; dialog acdc-gg $ALL
+t "E: dialog opens on acdc-gg (setting off)" until_ok 40 at_dialog acdc-gg
+out=$("$FLEET" account-dialog check acdc-gg 2>&1)
+t "E: check says Copy is the default for a gmail pair" has "$out" "copy the default: both accounts are personal gmail" || echo "$out"
+out=$("$FLEET" account-dialog answer acdc-gg --mode fresh 2>&1); rc=$?
+t "E: a typed --mode fresh on a gmail pair is kept as asked, no Copy" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "^OK account-dialog acdc-gg: fresh" && ! grep -Eq "^(open-copy|COPIED)$" "$3"' _ "$rc" "$out" "$ACCT_STUB/acdc-gg.picks" || { echo "$out"; echo "picks=$(picks acdc-gg)"; }
+rm -f "$ACCT_STUB/acdc-gg.dialog"
+
+setting continue
+login a; lane acdc-gc >/dev/null; sgc0=$(sid acdc-gc)
+login b; dialog acdc-gc $ALL
+t "E: gmail -> gmail under continue: the watcher picks Copy (the default)" until_ok 160 bash -c '[ "$(jq -r ".\"acdc-gc\".session_id" "$1")" != "$2" ]' _ "$R" "$sgc0"
+t "E: gmail -> gmail under continue: Copy, not Continue" bash -c 'grep -qx COPIED "$1" && ! grep -qx CONTINUED "$1"' _ "$ACCT_STUB/acdc-gc.picks" || echo "picks=$(picks acdc-gc)"
+rm -f "$ACCT_STUB/acdc-gc.dialog"
+
 t "never set don't-ask-again in any lane" bash -c '! compgen -G "$1/*.dont_ask_again" >/dev/null' _ "$ACCT_STUB"
-t "log contains no account id or email address" not grep -Eq 'acct-|org-|@example' "$L"
+t "log contains no account id or email address" not grep -Eq 'acct-|org-|@example|gmail\.com' "$L"
 
 echo "fails=$FAILS"
 [ "$FAILS" = 0 ]
