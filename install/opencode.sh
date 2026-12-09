@@ -10,7 +10,8 @@
 #     "{file:./roles/<role>.md}" prompt path is rewritten to the absolute repo path; FLEET_ROLES_DIR overrides)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli opencode`)  --prefix DIR (default $HOME/.local)  --bypass
-#   --bypass  set "permission": "allow" in opencode.json (lanes run unattended; off by default)
+#   --bypass  set unattended permission rules and autoupdate=false in opencode.json (question/plan_enter/plan_exit denied;
+#             off by default because fleet launch injects per-lane unattended config)
 # Env: FLEET_OC_GOAL_PLUGIN_URL (default https://github.com/sblattj/opencode-goal-pro-max-complete-plugin)
 #      FLEET_OC_GOAL_PLUGIN_REF (default v1.5.3)
 #      FLEET_OC_COMPACT_PLUGIN_URL (default https://github.com/sblattj/opencode-compact-at-token-limit)
@@ -18,7 +19,7 @@
 #      FLEET_OC_COMPACT_LIMIT (150000, 150k, 1.5m; 0 = no forced compaction at all; unset keeps the limit already
 #        in opencode.json, else 200000). The only limit knob: it is written as the plugin option, which beats
 #        OPENCODE_COMPACT_AT_TOKENS. The goal plugin's own compactAtTokens is set to 0 (one compactor per lane).
-#      FLEET_OC_CONFIG_DIR (default $HOME/.config/opencode)
+#      FLEET_OC_CONFIG_DIR (default ${XDG_CONFIG_HOME:-$HOME/.config}/opencode)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
@@ -42,7 +43,8 @@ C_URL=${FLEET_OC_COMPACT_PLUGIN_URL:-https://github.com/sblattj/opencode-compact
 C_REF=${FLEET_OC_COMPACT_PLUGIN_REF:-v0.1.2}
 C_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/opencode-compact-at-token-limit
 C_LIMIT=${FLEET_OC_COMPACT_LIMIT-}
-CONF=${FLEET_OC_CONFIG_DIR:-$HOME/.config/opencode}
+CONF=${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}
+STATE_OC=${XDG_STATE_HOME:-$HOME/.local/state}/opencode
 
 # same grammar as the plugin's parseLimit: a whole or decimal number, optional k/m suffix
 if [ -n "$C_LIMIT" ] && ! printf '%s' "$C_LIMIT" | grep -Eq '^[0-9]+(\.[0-9]+)?[kKmM]?$'; then
@@ -100,10 +102,15 @@ filter="$oc_plugins | .mcp.fleet = {type:\"local\",command:[\"python3\",\$m,\"se
 # the read-only probe verbs; only agent fleet-probe enables its tools (roles/probe.opencode.json "fleet-probe_*")
 filter="$filter | .mcp[\"fleet-probe\"] = {type:\"local\",command:[\"python3\",\$q,\"serve\"],enabled:true}"
 filter="$filter | .tools[\"fleet-probe_*\"] = false"
-if [ "$BYPASS" = 1 ]; then filter="$filter | .permission = \"allow\""; fi
+if [ "$BYPASS" = 1 ]; then
+  filter="$filter | .autoupdate = false | .permission = {\"*\":\"allow\",\"external_directory\":\"allow\",\"doom_loop\":\"allow\",\"question\":\"deny\",\"plan_enter\":\"deny\",\"plan_exit\":\"deny\"}"
+fi
 fc_jq_edit "$CONF/opencode.json" "goal + compact plugins + fleet MCP in opencode.json" --arg p "$plugin_ref" --arg c "$compact_ref" --arg l "$C_LIMIT" --arg m "$mesh_path" --arg q "$FC_REPO/lib/fleet_probe.py" "$filter"
 
 fc_install_opencode_roles "$CONF/opencode.json"
+
+fc_jq_edit "$STATE_OC/kv.json" "opencode upsell dialogs off in kv.json" \
+  '. + {go_upsell_dont_show: true, go_upsell_account_rate_limit_dont_show: true}'
 
 fc_opencode_rules "$CONF"
 

@@ -242,8 +242,19 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   Per-launch `-c` overrides (`lib/fleet_codex_goal.py launch-args`) and `roles/<role>.codex.toml` (`lib/fleet_acp_codex.py` on ACP) trust `<dir>` and its enclosing `.git` root via dot-safe TOML inline tables, disable startup and in-app update checks, pin `tui.resume_cwd="current"`, strip `request_user_input` and `request_user_input_async`, disable MCP elicitation and skill-MCP install prompts, and populate `notice` (including dynamic `model_migrations` from `models_cache.json`) without mutating `$CODEX_HOME/config.toml`.
   After the TUI draws past its startup splash (`lib/fleet_codex_goal.py`), the launcher submits `/rename <name>` (and `/goal ...` in goal mode) only into a verified empty composer, identifies the pane's session id from the writable rollout open in the pane's process tree, and verifies the goal row in `<CODEX_HOME>/goals_1.sqlite`.
   If Codex shows any blocking modal (update, workspace or hook trust, model or config migration, archived session, working directory, question or approval), the launcher sends zero keys, closes the pane, and fails naming the prompt. If Codex shows a sign-in or account-mismatch prompt (or an ACP auth error), the launcher sends zero keys, closes the pane, and routes an ask to AUTH (`fleet auth ask`, unless the lane itself is `AUTH`).
-- opencode: pick a free port (python3 socket bind 0), `opencode --port <p> [-m <m>] --prompt "$(cat <txt>)" <dir>`
-  (resume: `opencode --port <p> [--prompt "<goal file prompt>"] -s <id> <dir>`). Session id: a resume keeps the `<id>` it was given once
+- opencode: pick a free port (python3 socket bind 0), unset inherited `OPENCODE_CONFIG`, `OPENCODE_PERMISSION`,
+  `OPENCODE_ALWAYS_NOTIFY_UPDATE`, `OPENCODE_ENABLE_QUESTION_TOOL`, `OPENCODE_EXPERIMENTAL`,
+  `OPENCODE_EXPERIMENTAL_PLAN_MODE` and `OPENCODE_EXPERIMENTAL_WORKSPACES` (before `--env` overrides), export
+  `OPENCODE_DISABLE_AUTOUPDATE=1` and (except on `--role probe`, which sets no `OPENCODE_CONFIG_CONTENT` so its installed
+  `fleet-probe` agent owns the strict read-only allowlist) per-lane `OPENCODE_CONFIG_CONTENT` (`autoupdate: false`, explicit
+  per-tool/external_directory/doom_loop `allow` rules with `question`/`plan_enter`/`plan_exit` `deny`, plus the role's
+  direct MCP map), and start `opencode --auto --port <p> [--agent fleet-<role>] [-m <m>] --prompt "$(cat <txt>)" <dir>`
+  (resume: `opencode --auto --port <p> [--agent fleet-<role>] [-m <m>] [--prompt "<goal file prompt>"] -s <id> <dir>`).
+  Sign-in screens (`"Connect a provider"` / zero connected providers on `GET /provider`, remote `.well-known` config login) are
+  never answered: `proof_opencode` fails fast on both fresh launch and resume and files a deduplicated `fleet auth ask` to AUTH;
+  `Workspace Unavailable` on resume fails fast naming `fleet reopen <name> --fresh`; remote MCP servers reporting `needs_auth`
+  or `needs_client_registration` on `GET /mcp` emit a warning and file a deduplicated `fleet auth ask` without blocking launch.
+  Session id: a resume keeps the `<id>` it was given once
   `GET /session/<id>` serves it (#102). A fresh launch (#104) polls `GET http://127.0.0.1:<p>/session` (<= 60 s) for a
   session this launch created: a root session (no `parentID`) whose `directory` is the real path of dir, with
   `time.created` (ms) at or after the launch start, that no other live roster row holds, newest first. A root session
@@ -1888,10 +1899,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   in every codex session under that `CODEX_HOME` (#175). `approve` is not in it, so a codex DECIDE can approve (#503).
   `fleet launch --cli codex --role outbox` always dies with `role outbox can't run on codex: ...`.
   The outbox CLI itself checks the live calling desk from its process ancestry and the roster: an empty or changed `FLEET_ROLE`
-  grants nothing (`<verb>: requires the live <DESK> desk ...`, exit 1); opencode.sh merges
+  grants nothing (`<verb>: requires the live <DESK> desk ...`, exit 1); opencode.sh writes under
+  `${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}`, sets `go_upsell_dont_show` and
+  `go_upsell_account_rate_limit_dont_show` in `${XDG_STATE_HOME:-~/.local/state}/opencode/kv.json`, merges
   roles/*.opencode.json into `agent.fleet-<role>` and lists the goal and compact plugins in `plugin`
   (goal as `[ref, {"compactAtTokens": 0}]`, compact as `[ref, {"limit": N}]`, N from `FLEET_OC_COMPACT_LIMIT`, default
-  200000: one compactor per lane, and the option beats `OPENCODE_COMPACT_AT_TOKENS`; tui.json gets only the goal plugin); kiro.sh writes
+  200000: one compactor per lane, and the option beats `OPENCODE_COMPACT_AT_TOKENS`; tui.json gets only the goal plugin;
+  `--bypass` sets `autoupdate: false` and explicit per-tool allow rules with `question`/`plan_enter`/`plan_exit` denied); kiro.sh writes
   `$KIRO_HOME/agents/fleet-<role>.json` from roles/*.kiro.json, `settings/mcp.json`, `settings/cli.json`
   (`chat.disableTrustAllConfirmation` true) and `steering/AGENTS.fleet.md`; agy.sh writes `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`
   from roles/*.agy.md + roles/<role>.md, `config/rules/fleet-rules.md` (`trigger: always_on`), `config/mcp_config.json`

@@ -488,24 +488,30 @@ desks_guard() { # dir noproof dry : bring the desks up when ROUTE or DECIDE has 
 # ---------------------------------------------------------------- ACP transport (issue #291)
 # acp_config and acp_start run inside cmd_launch and read its locals (bash dynamic scope): cli bin port model role dir
 # name mode resume sid text rpin rflags mcpargs mcpnames. The host is lib/fleet_acp_host.py; see its header.
-acp_opencode() { # issue #293: an opencode ACP lane's own config, so the shell's opencode env never decides it
-  # Bypass, the mesh and the direct servers go in one OPENCODE_CONFIG_CONTENT, which opencode merges over its global
-  # config (where install/opencode.sh put the role agents and the goal plugin). permission "allow" at the top level
-  # never beats a role agent's own deny rules (roles/*.opencode.json, picked by the mode config option): proven live
-  # in test/test_acp_opencode.sh. OPENCODE_CONFIG (a user's shell often exports it, merging another file into every
-  # run) and OPENCODE_PERMISSION (it overrides the permission key) are unset; an --env line sets either on purpose,
-  # since the script exports --env after the unset.
-  local direct
+opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP), so prompts never stall a lane
+  # Autoupdate off, unattended permissions (every action key allowed so project opencode.json "ask" rules cannot win by
+  # key ordering, while question/plan_enter/plan_exit stay denied so --bypass never re-enables blocking QuestionTool),
+  # fleet-mesh and direct MCP servers go in one OPENCODE_CONFIG_CONTENT merged last over global and project configs.
+  # Role agent rules (roles/*.opencode.json) merge after top-level permission and keep their bash/edit denies.
+  # Probe lanes set no OPENCODE_CONFIG_CONTENT (their installed fleet-probe agent owns the strict read-only allowlist).
+  # Shell env overrides that could re-introduce interactive prompts or dialogs are stripped; --env after unset still wins.
+  local direct perm mcp
+  strip="$strip OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
+  if [ "$role" = probe ]; then
+    exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
+    return 0
+  fi
   occ='{}'
   if [ -n "$mcpnames" ]; then
     direct=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${direct#FAIL }"
     [ -z "$direct" ] || occ=$direct
   fi
-  occ=$(jq -c --arg m "$ROOT/lib/fleet_mesh.py" \
-    '{permission: "allow", mcp: {fleet: {type: "local", command: ["python3", $m, "serve"], enabled: true}}} * .' <<< "$occ") \
-    || die "--transport acp --cli opencode: could not build OPENCODE_CONFIG_CONTENT"
-  exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
-  strip="$strip OPENCODE_CONFIG OPENCODE_PERMISSION"
+  perm='{"*":"allow","read":"allow","edit":"allow","glob":"allow","grep":"allow","list":"allow","bash":"allow","task":"allow","skill":"allow","lsp":"allow","webfetch":"allow","websearch":"allow","codesearch":"allow","external_directory":"allow","doom_loop":"allow","question":"deny","plan_enter":"deny","plan_exit":"deny"}'
+  mcp=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{fleet:{type:"local",command:["python3",$m,"serve"],enabled:true}}')
+  occ=$(jq -c --argjson perm "$perm" --argjson mcp "$mcp" \
+    '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
+    || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
+  exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
 }
 
 acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script's command line)
@@ -529,7 +535,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   [ "$cli" != claude ] || mesh=$ROOT/lib/fleet_mesh.py
   # issue #318: a claude probe also gets the fleet-probe verbs, as the tmux probe's --mcp-config does
   if [ "$cli" = claude ] && [ "$role" = probe ]; then pserv=(--probe "$ROOT/lib/fleet_probe.py"); fi
-  # opencode takes its direct servers from OPENCODE_CONFIG_CONTENT (acp_opencode), never a second copy in mcpServers
+  # opencode takes its direct servers from OPENCODE_CONFIG_CONTENT (opencode_lane_config), never a second copy in mcpServers
   if [ -n "$mcpnames" ] && [ "$cli" != opencode ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"} --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
   else mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"}); fi
   # the lane's config, re-sent by the host on every start and every reopen (an agent may not keep it across a load)
@@ -549,7 +555,6 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
       case $rflags in *"--agent fleet-$role"*) acfg=$(jq -c --arg r "fleet-$role" '. + {mode: $r}' <<< "$acfg") ;; esac
       # a mode that does not take fails the start, since allow (opencode) or the allow-all preset (kiro, #294) is on and
       # the role's deny rules ride on it
-      if [ "$cli" = opencode ]; then acp_opencode; fi
       if jq -e 'has("mode")' <<< "$acfg" >/dev/null; then req='["mode"]'; fi ;;
   esac
   if [ "$resume" = 0 ]; then prompt=$text; else prompt=$resume_text; fi
@@ -678,6 +683,9 @@ acp_start() { # write the script and config, start the host detached (no pane), 
       local aid; aid=$(agy_auth_ask "$name" "$role" "$name: agy sign-in (ACP)" "agy acp failed with Authentication required" || true)
       die "agy is waiting for sign-in on ACP for $name (Authentication required); routed to AUTH (fleet auth ask${aid:+ $aid}); $hlog: $htail"
     fi
+    if [ "$cli" = opencode ] && grep -q 'opencode auth login' <<< "$hnew"; then
+      opencode_screen_die 3 "$name" "$port" "" "$model"
+    fi
     die "the ACP host for $name did not start (state ${st:-none}); $hlog: $htail$hnote"
   fi
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
@@ -721,6 +729,12 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   # issue #299: the ACP env check is this launch's proof, on a fresh start and a reopen: the live host, its policy, the
   # mode the agent reports, no unexpected permission requests (lib/fleet_acp_check.py). Never the tmux env_check: its
   # SKIPVAR test is a false green under ACP. The session id it reports is the claude and kiro proof (no pane, no dialogs).
+  if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
+    local ocscr=0
+    opencode_screen "" "$port" "$model" || ocscr=$?
+    [ "$ocscr" != 2 ] || opencode_screen_die 2 "$name" "$port" "" "$model"
+    opencode_mcp_auth_check "$name" "$port"
+  fi
   [ "$noproof" = 1 ] || proof_acp "$name"
   roster_merge "$name" '{"launchPending":false}'
   printf 'OK %s cli=%s mode=%s pane=none transport=acp session=%s goal=%s\n' "$name" "$cli" "$mode" "${sid:-pending}" "$gstate"
@@ -1493,7 +1507,7 @@ cmd_launch() {
       if [ "$resume" = 1 ]; then cmd="$cmd resume $sid$resume_arg"
       elif [ "$mode" != goal ] || [ "$transport" != tmux ]; then cmd="$cmd$first"; fi ;;
     opencode)
-      cmd="$q_bin --port $port$rflags"
+      cmd="$q_bin --auto --port $port$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       if [ "$resume" = 1 ]; then
         [ -z "$resume_arg" ] || cmd="$cmd --prompt$resume_arg"
@@ -1517,10 +1531,7 @@ cmd_launch() {
       elif [ -z "$agytype" ]; then cmd="$cmd -i$first"; fi ;;
   esac
   if [ "$cli" = opencode ] && [ -n "$longfile" ]; then pre=$(long_text_try "$longfile" "$longshort" "$cmd"); fi
-  if [ "$cli" = opencode ] && [ -n "$mcpnames" ]; then # issue #87: opencode merges OPENCODE_CONFIG_CONTENT over its config
-    occ=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli opencode "${mcpargs[@]}" 2>&1) || die "direct MCP: ${occ#FAIL }"
-    exports="export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
-  fi
+  if [ "$cli" = opencode ]; then opencode_lane_config; fi
   [ -z "$SOCKET" ] || extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"
   [ -z "${FLEET_CODEX_BIN:-}" ] || extra="$extra FLEET_CODEX_BIN=$(printf '%q' "$FLEET_CODEX_BIN")"
   [ -z "${FLEET_KIRO_BIN:-}" ] || extra="$extra FLEET_KIRO_BIN=$(printf '%q' "$FLEET_KIRO_BIN")"
@@ -1786,7 +1797,7 @@ EOF
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" "$goal_offset" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$sid" "$txt" "$move_stage" "$role" ;;
-      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
+      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" "$pane" "$model" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" "$goal_offset" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" "$goal_offset" ;;
     esac
@@ -2180,20 +2191,102 @@ opencode_late_sid() { # name -> records the session of a live lane whose launch 
   echo "OK $name session=$sid (it appeared after the launch)"
 }
 
-proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
-  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} sid= holders
+opencode_auth_ask() { # name what [why] -> prints A<n>, reusing an open ask for (name, what) so retries never spam AUTH
+  local name=$1 what=$2 why=${3:-"fleet launch --cli opencode"} aid out
+  aid=$(FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auth.py" status --json 2>/dev/null \
+    | jq -r --arg n "$name" --arg w "$what" '[.openAsks[]? | select(.for==$n and .what==$w) | .id] | first // empty' 2>/dev/null || true)
+  if [ -n "$aid" ]; then printf '%s' "$aid"; return 0; fi
+  out=$(FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="${SOCKET:-}" FLEET_NAME="$name" \
+    python3 "$ROOT/lib/fleet_auth.py" ask --what "$what" --why "$why" 2>/dev/null || true)
+  aid=$(printf '%s\n' "$out" | sed -n 's/^OK \(A[0-9][0-9]*\) asked AUTH:.*/\1/p' | head -1)
+  printf '%s' "$aid"
+}
+
+opencode_mcp_auth_check() { # name port -> route any needs_auth / needs_client_registration MCP server to AUTH without blocking
+  local name=$1 port=$2 mcp= rows srv st what aid _try
+  for _try in 1 2 3; do
+    mcp=$(curl -fsS --max-time 8 "http://127.0.0.1:$port/mcp" 2>/dev/null) && break
+    mcp=
+    sleep 0.3
+  done
+  [ -n "$mcp" ] || return 0
+  rows=$(jq -r 'if type=="object" then to_entries[] | select((.value|type)=="object")
+    | select(.value.status=="needs_auth" or .value.status=="needs_client_registration")
+    | "\(.key)\t\(.value.status)" else empty end' <<< "$mcp" 2>/dev/null || true)
+  [ -n "$rows" ] || return 0
+  while IFS=$'\t' read -r srv st; do
+    [ -n "$srv" ] || continue
+    if [ "$st" = "needs_client_registration" ]; then
+      what="OpenCode MCP server $srv needs OAuth client registration (clientId required before fleet auth mcp-login $srv --cli opencode)"
+    else
+      what="OpenCode MCP server $srv needs OAuth sign-in (fleet auth mcp-login $srv --cli opencode)"
+    fi
+    aid=$(opencode_auth_ask "$name" "$what")
+    echo "WARN $name: $what${aid:+ (routed to AUTH as $aid)}" >&2
+    flog "$name mcp $srv $st${aid:+ -> AUTH $aid}"
+  done <<< "$rows"
+}
+
+opencode_screen() { # pane port [model] -> 2 Connect-a-provider sign-in, 3 RemoteAuthError login, 4 Workspace Unavailable, 1 none
+  local pane=${1:-} port=${2:-} txt= prov
+  if [ -n "$pane" ]; then
+    txt=$(tm capture-pane -p -t "$pane" 2>/dev/null || true)
+    if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Connect a provider[[:space:]]+esc[[:space:]│┃]*$'; then return 2; fi
+    if printf '%s\n' "$txt" | grep -q 'Authentication required for' \
+       && printf '%s\n' "$txt" | grep -q 'opencode auth login'; then return 3; fi
+    if printf '%s\n' "$txt" | grep -q 'Workspace Unavailable' \
+       && printf '%s\n' "$txt" | grep -q 'restore this session into a new workspace'; then return 4; fi
+  fi
+  if [ -n "$port" ]; then
+    prov=$(curl -fsS --max-time 2 "http://127.0.0.1:$port/provider" 2>/dev/null || true)
+    if [ -n "$prov" ] && jq -e 'type=="object" and (.connected|type=="array") and ((.connected|length)==0)' <<< "$prov" >/dev/null 2>&1; then
+      return 2
+    fi
+  fi
+  return 1
+}
+
+opencode_screen_die() { # code name port [pane] [model] -> route sign-in screens (2, 3) to AUTH without answering, then die
+  local code=$1 name=$2 port=$3 pane=${4:-} model=${5:-} aid what where=""
+  [ -z "$pane" ] || where=" in pane $pane"
+  case $code in
+    2) what="OpenCode has no connected provider${model:+ for model $model} (Connect a provider sign-in dialog)"
+       aid=$(opencode_auth_ask "$name" "$what")
+       die "opencode for $name is waiting at its 'Connect a provider' sign-in dialog${where} (not answered; routed to AUTH${aid:+ as $aid}: fleet auth ask --what \"$what\"); once AUTH connects the provider, fleet stop $name and launch again" ;;
+    3) what="OpenCode remote config requires sign-in (opencode auth login)"
+       aid=$(opencode_auth_ask "$name" "$what")
+       die "opencode for $name exited asking for remote config sign-in${where} (routed to AUTH${aid:+ as $aid}: fleet auth ask --what \"$what\"); once AUTH signs in, fleet stop $name and launch again" ;;
+    4) die "opencode for $name is waiting at its 'Workspace Unavailable' dialog${where} on resume; fleet stop $name and reopen --fresh" ;;
+  esac
+}
+
+proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [model]
+  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} pane=${7:-} model=${8:-} sid= holders rc=0 ocscr=0
   need curl
   if [ -n "$want" ]; then
     # issue #102: a resume keeps the session id it was given (opencode -s <sid>). The newest session in the lane's
     # dir is the wrong answer here: lanes sharing a dir (four desks in ~/dev) all got the same newest one. So wait
     # until this lane's server answers GET /session/<sid> with that session, and never replace it. (The /session list
     # holds only the newest 100 sessions across every dir, so an old desk session is often not in it.)
-    poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session/$want" 2>/dev/null | jq -e --arg i "$want" ".id==\$i" >/dev/null 2>&1' "$(min 60 "$PROOF_T")" \
-      || die "opencode on port $port never served session $want for $name (resume) after $(min 60 "$PROOF_T")s"
+    poll 'if curl -fsS --max-time 3 "http://127.0.0.1:$port/session/$want" 2>/dev/null | jq -e --arg i "$want" ".id==\$i" >/dev/null 2>&1; then true; else opencode_screen "$pane" "$port" "$model"; ocscr=$?; case $ocscr in 2|3|4) return $ocscr ;; esac; false; fi' "$(min 60 "$PROOF_T")" || rc=$?
+    case ${rc:-0} in
+      0) ;;
+      2|3|4) roster_merge "$name" '{"session_id":null}'; opencode_screen_die "$rc" "$name" "$port" "$pane" "$model" ;;
+      *) die "opencode on port $port never served session $want for $name (resume) after $(min 60 "$PROOF_T")s" ;;
+    esac
+    # GET /session/<sid> answers from SQLite even while a TUI sign-in or workspace dialog blocks the resumed lane.
+    opencode_screen "$pane" "$port" "$model" || ocscr=$?
+    case ${ocscr:-1} in
+      2|3|4) roster_merge "$name" '{"session_id":null}'; opencode_screen_die "$ocscr" "$name" "$port" "$pane" "$model" ;;
+    esac
     sid=$want
   else
     # issue #104: a fresh launch records only a session it created (opencode_fresh_sid), never the newest in the dir
-    if ! poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); [ -n "$sid" ]' "$(min 60 "$PROOF_T")"; then
+    poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); if [ -n "$sid" ]; then true; else opencode_screen "$pane" "$port" "$model"; ocscr=$?; case $ocscr in 2|3|4) return $ocscr ;; esac; false; fi' "$(min 60 "$PROOF_T")" || rc=$?
+    if [ "${rc:-0}" != 0 ]; then
+      case $rc in
+        2|3|4) opencode_screen_die "$rc" "$name" "$port" "$pane" "$model" ;;
+      esac
       local taken noid="; $name is running with no session id, fleet tick or fleet park records its session if it appears"
       # seen when several first-ever launches create opencode's store at once: the TUI stays up blank, its server never starts
       curl -fsS --max-time 3 -o /dev/null "http://127.0.0.1:$port/session" 2>/dev/null \
@@ -2218,6 +2311,7 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms]
     poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
       || die "opencode goal for $name not active after ${PROOF_T}s"
   fi
+  opencode_mcp_auth_check "$name" "$port"
 }
 
 kiro_probe() { # sid KIRO_HOME PANE_PID | user KIRO_HOME SID | goal KIRO_HOME SID -> exit 0 when found (sid prints it)

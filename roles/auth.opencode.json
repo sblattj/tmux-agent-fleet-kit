@@ -35,7 +35,12 @@
       "fleet outbox send*": "deny",
       "*/fleet outbox send*": "deny",
       "tafk outbox send*": "deny",
-      "*/tafk outbox send*": "deny"
-    }
+      "*/tafk outbox send*": "deny",
+      "opencode upgrade*": "deny",
+      "*/opencode upgrade*": "deny"
+    },
+    "question": "deny",
+    "plan_enter": "deny",
+    "plan_exit": "deny"
   }
 }

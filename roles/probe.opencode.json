@@ -22,6 +22,9 @@
       "*": "deny"
     },
     "edit": "deny",
-    "webfetch": "allow"
+    "webfetch": "allow",
+    "question": "deny",
+    "plan_enter": "deny",
+    "plan_exit": "deny"
   }
 }
