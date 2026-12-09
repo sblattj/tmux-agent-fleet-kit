@@ -133,7 +133,7 @@ def gmail_pair(sid):
     started, now = owner.session_owner_ids(sid), owner.signed_in_ids()
     if not started or not now or started not in v or now not in v:
         return False
-    return v[started] and (v[now] or _personal_gmail(owner._signed_in()))
+    return v[started] and v[now]
 
 
 def pick(how, sid, explicit=False):
@@ -714,13 +714,13 @@ def handle(name, how, only_continue=False, explicit=False):
     if not got:
         return "none"
     e, sid, pane = got
-    how = pick(how, sid, explicit)
+    asked, how = how, pick(how, sid, explicit)
     stop = None
     already = None
     if not _shows(pane):
         stop = None if only_continue or not _pane_there(pane) else _refused_turn(sid)
         if not stop:
-            if how == "copy" and _pane_there(pane):
+            if "copy" in (asked, how) and _pane_there(pane):  # adopting a fork that exists presses no Copy
                 cpid, now_sid = _pane_claude_session(e, pane)
                 if now_sid and now_sid != e["session_id"]:
                     why = refusal(e["session_id"]) or (refusal(now_sid) if mesh._claude_transcript(now_sid) else None)
@@ -973,7 +973,8 @@ def main(argv):
     c.add_argument("name", nargs="?")
     c.add_argument("--all", action="store_true", dest="all_lanes",
                    help="every live Claude lane, desks first")
-    p = sp.add_parser("proof", help="bin/fleet's resume proof: Continue or Copy; exit 0 when the lane is past the dialog")
+    p = sp.add_parser("proof", help="bin/fleet's resume proof: Continue or Copy (Copy between two personal gmail "
+                       "accounts, also under fresh); exit 0 when the lane is past the dialog")
     p.add_argument("name")
     t = sp.add_parser("takes", help="exit 0 while the watcher may still get lane NAME past the dialog, 1 when it is AUTH's")
     t.add_argument("name")
