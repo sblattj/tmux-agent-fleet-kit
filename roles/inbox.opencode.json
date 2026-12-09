@@ -39,7 +39,32 @@
       "fleet outbox stage*": "deny",
       "tafk outbox stage*": "deny",
       "whosaid drafts send*": "deny",
-      "whosaid drafts stage*": "deny"
-    }
+      "whosaid drafts stage*": "deny",
+      "opencode upgrade*": "deny",
+      "*/opencode upgrade*": "deny",
+      "opencode auth login*": "deny",
+      "*/opencode auth login*": "deny",
+      "opencode auth logout*": "deny",
+      "*/opencode auth logout*": "deny",
+      "opencode providers login*": "deny",
+      "*/opencode providers login*": "deny",
+      "opencode providers logout*": "deny",
+      "*/opencode providers logout*": "deny",
+      "opencode console login*": "deny",
+      "*/opencode console login*": "deny",
+      "opencode console logout*": "deny",
+      "*/opencode console logout*": "deny",
+      "opencode console switch*": "deny",
+      "*/opencode console switch*": "deny",
+      "opencode mcp auth*": "deny",
+      "*/opencode mcp auth*": "deny",
+      "opencode mcp auth list*": "allow",
+      "*/opencode mcp auth list*": "allow",
+      "opencode mcp auth ls*": "allow",
+      "*/opencode mcp auth ls*": "allow"
+    },
+    "question": "deny",
+    "plan_enter": "deny",
+    "plan_exit": "deny"
   }
 }

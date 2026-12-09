@@ -70,6 +70,8 @@ inst() {
     if [ -n "${INST_CODEX_HOME:-}" ]; then export CODEX_HOME=$INST_CODEX_HOME; fi
     if [ -n "${INST_KIRO_HOME:-}" ]; then export KIRO_HOME=$INST_KIRO_HOME; fi
     if [ -n "${INST_AGY_HOME:-}" ]; then export FLEET_AGY_HOME=$INST_AGY_HOME; fi
+    if [ -n "${INST_XDG_CONFIG_HOME:-}" ]; then export XDG_CONFIG_HOME=$INST_XDG_CONFIG_HOME; fi
+    if [ -n "${INST_XDG_STATE_HOME:-}" ]; then export XDG_STATE_HOME=$INST_XDG_STATE_HOME; fi
     export HOME="$h" PATH="$stubs:$PATH" FLEET_CLAUDE_BIN=claude FLEET_CODEX_BIN=codex
     # issue #9: installers end with `fleet desks up`; never against the live fleet: scratch socket and state, and
     # skipped unless a test opts in (test_desks_default.sh covers the step)
@@ -317,7 +319,8 @@ check "opencode: opencode.json lists the compact plugin once, after the goal plu
 check "opencode: tui.json does not list the compact plugin (server plugin only)" jq -e --arg c "file://$cpdir" '(.plugin | index($c)) == null' "$cdir/tui.json"
 check "opencode: tui.json lists the plugin once, as a plain entry" jq -e --arg p "file://$pdir" '.plugin == [$p]' "$cdir/tui.json"
 check "opencode: mcp.fleet entry is local, enabled, runs fleet_mesh.py serve" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcp.fleet == {"type":"local","command":["python3",$m,"serve"],"enabled":true}' "$cdir/opencode.json"
-check "opencode: --bypass sets permission allow" jq -e '.permission == "allow"' "$cdir/opencode.json"
+check "opencode: --bypass sets autoupdate false and unattended permission map denying question/plan tools" jq -e '.autoupdate == false and .permission["*"] == "allow" and .permission.external_directory == "allow" and .permission.doom_loop == "allow" and .permission.question == "deny" and .permission.plan_enter == "deny" and .permission.plan_exit == "deny"' "$cdir/opencode.json"
+check "opencode: kv.json disables go upsell and rate-limit modals" jq -e '.go_upsell_dont_show == true and .go_upsell_account_rate_limit_dont_show == true' "$h/.local/state/opencode/kv.json"
 check "opencode: mcp.fleet-probe entry runs fleet_probe.py serve" jq -e --arg p "$ROOT/lib/fleet_probe.py" '.mcp["fleet-probe"] == {"type":"local","command":["python3",$p,"serve"],"enabled":true}' "$cdir/opencode.json"
 check "opencode: fleet-probe tools off by default, on only in agent fleet-probe" jq -e '.tools["fleet-probe_*"] == false and .agent["fleet-probe"].tools["fleet-probe_*"] == true and (.agent["fleet-worker"].tools // {} | has("fleet-probe_*") | not)' "$cdir/opencode.json"
 check "opencode: agent fleet-probe denies bash and edit, all other tools off" jq -e '.agent["fleet-probe"] | .tools["*"] == false and .tools.bash == false and .tools.write == false and .tools.edit == false and .permission.bash == {"*":"deny"} and .permission.edit == "deny"' "$cdir/opencode.json"
@@ -354,6 +357,12 @@ check "opencode: a user agent's string permission becomes {*: it} plus the probe
 check "opencode: existing keys preserved, plugin appended" jq -e '.theme == "x" and .plugin[0] == "other" and (.plugin | length) == 3' "$h/.config/opencode/opencode.json"
 check "opencode: ref and url overrides honored" grep -qF "git clone --depth 1 --branch v9.9.9 https://example.invalid/p.git" "$STUB_LOG"
 check "opencode: compact ref and url overrides honored" grep -qF "git clone --depth 1 --branch v8.8.8 https://example.invalid/c.git" "$STUB_LOG"
+
+h_xdg=$(newhome opencode-xdg)
+INST_XDG_CONFIG_HOME="$h_xdg/custom-cfg" INST_XDG_STATE_HOME="$h_xdg/custom-state" inst "$h_xdg" opencode.sh --prefix "$h_xdg/.local" >/dev/null 2>&1; rc=$?
+eq "opencode (XDG_CONFIG_HOME + XDG_STATE_HOME) exits 0" "$rc" 0
+check "opencode: XDG_CONFIG_HOME honored without FLEET_OC_CONFIG_DIR" test -f "$h_xdg/custom-cfg/opencode/opencode.json"
+check "opencode: XDG_STATE_HOME honored for kv.json" jq -e '.go_upsell_dont_show == true' "$h_xdg/custom-state/opencode/kv.json"
 
 # FLEET_OC_COMPACT_LIMIT writes the tuple form [ref, {limit}] in place of the plain entry
 h=$(newhome opencode-limit); oj=$h/.config/opencode/opencode.json; cref=file://$h/.local/share/opencode-compact-at-token-limit

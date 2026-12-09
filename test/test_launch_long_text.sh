@@ -144,7 +144,7 @@ mkdir -p "$FLEET_STATE/handoff"; text "$FLEET_STATE/handoff/o1.md" 125000 2; rm 
 t "opencode reopen --fresh, 125000 bytes: OK" "$FLEET" reopen o1 --fresh --no-proof
 t "opencode reopen --fresh, 125000 bytes: the CLI started" arrived o1
 t "opencode reopen --fresh, 125000 bytes: the text is whole" check whole "$FLEET_STATE/handoff/o1.md" o1
-t "a long prompt sets no opencode config" bash -c '! grep -q "OPENCODE_" "$1"' _ "$FLEET_STATE/launch/o1.sh"
+t "a long prompt adds no extra opencode config over a short prompt" bash -c '[ "$(grep "^export OPENCODE_" "$1")" = "$(grep "^export OPENCODE_" "$2")" ] && [ -n "$(grep "^export OPENCODE_" "$1")" ]' _ "$FLEET_STATE/launch/o1.sh" "$FLEET_STATE/launch/s-opencode.sh"
 text "$T/room.txt" 980000
 t "opencode, 980000 bytes: launch OK" go room opencode tmux prompt "$T/room.txt"
 t "opencode, 980000 bytes: the CLI started" arrived room

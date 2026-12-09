@@ -159,7 +159,9 @@ eq "opencode: inj is a local server" "$(printf '%s' "$occ" | jq -r .mcp.inj.type
 eq "opencode: command array" "$(printf '%s' "$occ" | jq -c .mcp.inj.command)" "[\"$HOME/bin/fake-mcp\",\"$HOME/x\"]"
 eq "opencode: environment" "$(printf '%s' "$occ" | jq -r .mcp.gws.environment.FAKE_TAG)" gws
 out=$(dry --cli opencode --role route R1 prompt "$T/prompt.txt")
-hasnt "opencode route: no OPENCODE_CONFIG_CONTENT" "$out" "OPENCODE_CONFIG_CONTENT"
+line_r=$(printf '%s\n' "$out" | grep '^export OPENCODE_CONFIG_CONTENT=' | head -1)
+occ_r=$(bash -c 'eval "$1"; printf "%s" "$OPENCODE_CONFIG_CONTENT"' _ "$line_r")
+eq "opencode route: OPENCODE_CONFIG_CONTENT attaches only fleet (no direct servers)" "$(printf '%s' "$occ_r" | jq -c '.mcp | keys')" '["fleet"]'
 
 # ---- (7) kiro: a warning, nothing attached
 out=$(dry --cli kiro W1 prompt "$T/prompt.txt")

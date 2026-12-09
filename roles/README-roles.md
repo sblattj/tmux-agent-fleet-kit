@@ -19,9 +19,12 @@ have the desk's (`listen` is like `watch`: no write or edit tools). The old name
 - `<role>.agy.json`: Antigravity CLI (`agy`) `--settings` fragment, `permissions.deny` only (`command(...)` and `write_file(*)` rules). `fleet launch --cli agy` merges it into a per-lane settings file with `toolPermission` always-proceed and the lane dir trusted (role keys win). PROVEN on agy 1.5.13: a `command(fleet stop)` deny blocked `fleet stop nothing` under `--dangerously-skip-permissions`. UNVERIFIED: whether `write_file(*)` also stops edit tools and artifacts, and whether `sh -c` wrappers are caught.
 - `<role>.agy.md`: agy agent frontmatter (`name: fleet-<role>`, `description`, `mainAgent: true`, `inheritMcp: true`, `tools`; route, decide, watch, learn, listen, browse and outbox list no write or edit tools). `install/agy.sh` writes it plus the body of `<role>.md` to `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`; lanes start with `--agent fleet-<role>`.
 
-Note: the OpenCode v1 agent schema (`description`, `mode`, `prompt`, `tools`, `permission.bash` globs) is UNVERIFIED
-against a real OpenCode install; JSON has no comments, so the caveat lives here. `prompt` uses `{file:...}` relative
-to the config, so the installer should rewrite it to an absolute path.
+Note: the OpenCode v1 agent schema (`description`, `mode`, `prompt`, `tools`, `permission.bash` globs, plus `question`,
+`plan_enter` and `plan_exit` denies) is PROVEN on OpenCode 1.18.25 (`test/test_opencode_noblock.sh`,
+`test/test_probe_opencode_tools.sh`): every role denies `question`, `plan_enter` and `plan_exit`; non-`probe` roles deny
+`opencode upgrade*`; and every role other than `auth` (and `probe`, which denies all `bash`) denies interactive
+`opencode auth|providers|console login|logout|switch` and `opencode mcp auth*` while keeping `opencode mcp auth list*|ls*`
+allowed. `install/opencode.sh` rewrites `prompt` `{file:...}` to the installed absolute path.
 
 Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Only route, or an unset `FLEET_ROLE`
 (the human's own shell), may launch, park, stop, reopen or restore lanes.

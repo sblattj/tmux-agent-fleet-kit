@@ -246,8 +246,19 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   `select status from thread_goals where thread_id=?` in (active, complete), wait <= 90 s.
   If the folder is untrusted Codex shows "Trust this folder?"; the launcher fails loud with the fix
   (`install/codex.sh --trust <dir>`), it never presses Enter for you.
-- opencode: pick a free port (python3 socket bind 0), `opencode --port <p> [-m <m>] --prompt "$(cat <txt>)" <dir>`
-  (resume: `opencode --port <p> [--prompt "<goal file prompt>"] -s <id> <dir>`). Session id: a resume keeps the `<id>` it was given once
+- opencode: pick a free port (python3 socket bind 0), unset inherited `OPENCODE_CONFIG`, `OPENCODE_PERMISSION`,
+  `OPENCODE_ALWAYS_NOTIFY_UPDATE`, `OPENCODE_ENABLE_QUESTION_TOOL`, `OPENCODE_EXPERIMENTAL`,
+  `OPENCODE_EXPERIMENTAL_PLAN_MODE` and `OPENCODE_EXPERIMENTAL_WORKSPACES` (before `--env` overrides), export
+  `OPENCODE_DISABLE_AUTOUPDATE=1` and (except on `--role probe`, which sets no `OPENCODE_CONFIG_CONTENT` so its installed
+  `fleet-probe` agent owns the strict read-only allowlist) per-lane `OPENCODE_CONFIG_CONTENT` (`autoupdate: false`, explicit
+  per-tool/external_directory/doom_loop `allow` rules with `question`/`plan_enter`/`plan_exit` `deny`, plus the role's
+  direct MCP map), and start `opencode --auto --port <p> [--agent fleet-<role>] [-m <m>] --prompt "$(cat <txt>)" <dir>`
+  (resume: `opencode --auto --port <p> [--agent fleet-<role>] [-m <m>] [--prompt "<goal file prompt>"] -s <id> <dir>`).
+  Sign-in screens (`"Connect a provider"` / zero connected providers on `GET /provider`, remote `.well-known` config login) are
+  never answered: `proof_opencode` fails fast on both fresh launch and resume and files a deduplicated `fleet auth ask` to AUTH;
+  `Workspace Unavailable` on resume fails fast naming `fleet reopen <name> --fresh`; remote MCP servers reporting `needs_auth`
+  or `needs_client_registration` on `GET /mcp` emit a warning and file a deduplicated `fleet auth ask` without blocking launch.
+  Session id: a resume keeps the `<id>` it was given once
   `GET /session/<id>` serves it (#102). A fresh launch (#104) polls `GET http://127.0.0.1:<p>/session` (<= 60 s) for a
   session this launch created: a root session (no `parentID`) whose `directory` is the real path of dir, with
   `time.created` (ms) at or after the launch start, that no other live roster row holds, newest first. A root session
@@ -1866,10 +1877,13 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   in every codex session under that `CODEX_HOME` (#175). `approve` is not in it, so a codex DECIDE can approve (#503).
   `fleet launch --cli codex --role outbox` always dies with `role outbox can't run on codex: ...`.
   The outbox CLI itself checks the live calling desk from its process ancestry and the roster: an empty or changed `FLEET_ROLE`
-  grants nothing (`<verb>: requires the live <DESK> desk ...`, exit 1); opencode.sh merges
+  grants nothing (`<verb>: requires the live <DESK> desk ...`, exit 1); opencode.sh writes under
+  `${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}`, sets `go_upsell_dont_show` and
+  `go_upsell_account_rate_limit_dont_show` in `${XDG_STATE_HOME:-~/.local/state}/opencode/kv.json`, merges
   roles/*.opencode.json into `agent.fleet-<role>` and lists the goal and compact plugins in `plugin`
   (goal as `[ref, {"compactAtTokens": 0}]`, compact as `[ref, {"limit": N}]`, N from `FLEET_OC_COMPACT_LIMIT`, default
-  200000: one compactor per lane, and the option beats `OPENCODE_COMPACT_AT_TOKENS`; tui.json gets only the goal plugin); kiro.sh writes
+  200000: one compactor per lane, and the option beats `OPENCODE_COMPACT_AT_TOKENS`; tui.json gets only the goal plugin;
+  `--bypass` sets `autoupdate: false` and explicit per-tool allow rules with `question`/`plan_enter`/`plan_exit` denied); kiro.sh writes
   `$KIRO_HOME/agents/fleet-<role>.json` from roles/*.kiro.json, `settings/mcp.json`, `settings/cli.json`
   (`chat.disableTrustAllConfirmation` true) and `steering/AGENTS.fleet.md`; agy.sh writes `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`
   from roles/*.agy.md + roles/<role>.md, `config/rules/fleet-rules.md` (`trigger: always_on`), `config/mcp_config.json`
