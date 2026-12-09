@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #151, part 2 of 5: failed, unconfirmed, expired and dropped sends, malformed adapter output, torn journals and
+# Issue #151, part 2 of 6: failed, unconfirmed, expired and dropped sends, malformed adapter output, torn journals and
 # the whosaid card with typed-turn approval. Exit 1 on any FAIL.
 . "$(dirname "$0")/outbox_common.sh"
 

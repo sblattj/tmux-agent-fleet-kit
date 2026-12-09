@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #151, part 5 of 5: OUTBOX as a default desk, in dry runs and live with stub claude (#230, #208). Exit 1 on any FAIL.
+# Issue #151, part 6 of 6: OUTBOX as a default desk, in dry runs and live with stub claude (#230, #208). Exit 1 on any FAIL.
 . "$(dirname "$0")/outbox_common.sh"
 
 case $(cat "$(dirname "$FLEET")/../VERSION") in

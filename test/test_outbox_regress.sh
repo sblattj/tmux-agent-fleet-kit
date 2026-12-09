@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #151, part 3 of 5: the crash script, sync (whosaid format) and the adapter stage command.
+# Issue #151, part 3 of 6: the crash script, sync (whosaid format) and the adapter stage command.
 # Exit 1 on any FAIL.
 . "$(dirname "$0")/outbox_common.sh"
 
