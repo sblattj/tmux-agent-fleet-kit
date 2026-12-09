@@ -64,7 +64,8 @@ jobs:
     runs-on: ${{ matrix.os == 'macos-latest' && inputs.macos_runner || matrix.os }}
     # a safety net: 30 minutes on macOS (in December 2026 a part took 22 to 27 minutes), 12 on Linux (a part is about
     # 4 minutes with 24 parts; the apt cache and the shards keep it there)
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 12 }}
+    # Linux: run_all's per-file timeout (900 s) plus setup, so a hung file times out inside run_all and still leaves its logs
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 18 }}
     strategy:
       fail-fast: false
       matrix:
