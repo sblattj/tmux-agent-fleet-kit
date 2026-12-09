@@ -355,6 +355,18 @@ exec %s "$@"
         except FileNotFoundError:
             return {}
 
+    def agy_sessions(self, names):
+        """What the agy proof (proof_agy in bin/fleet) records and --no-proof skips: each desk's conversation id from its
+        --log-file, merged into its roster row by the kit's own roster code."""
+        for n in names:
+            log = self.state / "log" / (n + ".agy.log")
+            ids = [ln.split()[2] for ln in (log.read_text().splitlines() if log.exists() else [])
+                   if ln.startswith("Created conversation ")]
+            if not ids:
+                raise AssertionError("MISSING agy conversation: no 'Created conversation' line in %s" % log)
+            self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
+                     "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, ids[0])
+
     def panes(self):
         """pane id -> (pid, dead, window name) of the scratch server; empty when it isn't running."""
         r = self.tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_name}", code=None,

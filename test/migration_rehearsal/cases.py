@@ -44,8 +44,8 @@ class Rehearsal(unittest.TestCase):
     def verdict(self):
         self.assertFalse(self.bad, "\n" + "\n".join(self.bad))
 
-    def claude_fleet(self, label, tag, python=None, held=seed.held, disk=0):
-        """Desks on Claude Code, workers on three CLIs, one of them parked, the human's own files, pending work."""
+    def claude_fleet(self, label, tag, python=None, held=seed.held, disk=0, desks="claude"):
+        """Desks on Claude Code (or DESKS), workers on three CLIs, one of them parked, the human's own files, pending work."""
         f = Fleet(label, tag, python=python)
         self.addCleanup(f.close)
         if disk:
@@ -56,15 +56,24 @@ class Rehearsal(unittest.TestCase):
                "home/.claude/skills/mine/SKILL.md": "my own skill\n", "home/.claude/CLAUDE.md": "my own rules\n",
                "home/.codex/config.toml": "# mine\nmodel = \"my-model\"\n",
                "x/config/opencode/plugins/mine.js": "export const Mine = async () => ({})\n"}
+        if desks != "claude":  # INBOX, which the update starts, follows the desks' CLI
+            own["config/roles.toml"] = '[cli]\ndesks = "%s"\n' % desks
         for name, text in own.items():
             p = f.tmp / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text)
         f.run("bash", f.kit / "install/claude.sh", "--prefix", f.tmp / "prefix", "--no-desks")
-        f.fleet("desks", "up", "--no-proof", "--dir", f.work, "--cli", "claude", timeout=300)
+        if desks != "claude":
+            f.run("bash", f.kit / ("install/%s.sh" % desks), "--prefix", f.tmp / "prefix", "--no-desks")
+        f.fleet("desks", "up", "--no-proof", "--dir", f.work, "--cli", desks, timeout=300)
+        if desks == "agy":
+            f.agy_sessions(seed.KEPT + seed.RETIRED)
         for name, cli in WORKERS:
             f.fleet("launch", "--no-proof", "--dir", f.work, "--cli", cli, name, "prompt", "Do the thing.")
         f.fleet("park", "w-parked", "--no-compact")
+        self.check("%s desks run on %s" % (tag, desks), ["%s runs on %s" % (d, (f.roster().get(d) or {}).get("cli"))
+                                                        for d in seed.KEPT + seed.RETIRED
+                                                        if (f.roster().get(d) or {}).get("cli", "claude") != desks])
         self.check("%s is up" % tag, checks.desks(f, seed.KEPT + seed.RETIRED + ("w-claude", "w-codex", "w-opencode")))
         seed.stays(f)
         for n in range(1, 5):
