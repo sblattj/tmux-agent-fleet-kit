@@ -659,15 +659,24 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
   printf '%s\n' "$acpcfg" > "$adir/$name.config.json"
   rm -f "$adir/$name.status.json" "$adir/$name.agent"
+  local hlog=$adir/$name.host.log hloff=0
+  [ ! -f "$hlog" ] || hloff=$(wc -c < "$hlog" 2>/dev/null | tr -d '[:space:]')
+  [ -n "$hloff" ] || hloff=0
   wpid=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
   poll 'st=$(jq -r ".state // empty" "$adir/$name.status.json" 2>/dev/null); case $st in ready|failed|stopped) true ;; *) false ;; esac' "${FLEET_ACP_START_T:-180}" || true
   if [ "$st" != ready ]; then
-    local htail; htail=$(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')
-    if [ "$cli" = agy ] && grep -qi "Authentication required" "$adir/$name.host.log" 2>/dev/null; then
-      local aid; aid=$(agy_auth_ask "$name" "$role" "$name: agy sign-in (ACP)" "agy acp failed with Authentication required" || true)
-      die "agy is waiting for sign-in on ACP for $name (Authentication required); routed to AUTH (fleet auth ask${aid:+ $aid}); $adir/$name.host.log: $htail"
+    local hnew= htail=
+    if [ -f "$hlog" ]; then
+      local hsz; hsz=$(wc -c < "$hlog" 2>/dev/null | tr -d '[:space:]')
+      [ "${hsz:-0}" -ge "$hloff" ] || hloff=0
+      hnew=$(tail -c +"$((hloff + 1))" "$hlog" 2>/dev/null || true)
+      [ -z "$hnew" ] || htail=$(printf '%s\n' "$hnew" | tail -3 | tr '\n' ' ')
     fi
-    die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $htail"
+    if [ "$cli" = agy ] && printf '%s\n' "$hnew" | grep -qi "Authentication required"; then
+      local aid; aid=$(agy_auth_ask "$name" "$role" "$name: agy sign-in (ACP)" "agy acp failed with Authentication required" || true)
+      die "agy is waiting for sign-in on ACP for $name (Authentication required); routed to AUTH (fleet auth ask${aid:+ $aid}); $hlog: $htail"
+    fi
+    die "the ACP host for $name did not start (state ${st:-none}); $hlog: $htail"
   fi
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
   local at rmode=${resumed_mode:-$mode}; at=$(now)

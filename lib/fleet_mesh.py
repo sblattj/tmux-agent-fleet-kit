@@ -557,8 +557,8 @@ AGY_BLOCKING_SCREENS = (
     "Terms of Service",
     "Terms and Privacy:",
     "Waiting for authentication",
-    "You are currently not signed in.",
     "Select login method:",
+    "No authentication methods available.",
     "ADC authentication failed.",
     "Select Google Cloud sign-in method:",
     "Provide Google Cloud project:",
@@ -575,17 +575,20 @@ AGY_BLOCKING_SCREENS = (
 
 
 def agy_blocking_screen(text):
-    """Return the matched blocking screen marker if `text` shows an agy blocking dialog, else None."""
+    """Return the matched blocking screen marker if `text` shows an agy blocking dialog, else None.
+    Mirrors bin/fleet agy_screen_text, including ignoring 'You are currently not signed in.' during silent startup
+    OAuth refresh ('Signing in...') unless an error row ('Got an error:') is present."""
     rows = [_plain(screen_cells(row)).strip() for row in (text or "").splitlines()]
     for row in rows:
         if not row:
             continue
-        if row.startswith("Welcome ") and row.endswith("You are currently not signed in."):
-            return "You are currently not signed in."
         for m in AGY_BLOCKING_SCREENS:
             if row.startswith(m):
                 return m
-    if (any(re.match(r"^Question 1/\d+:", r) for r in rows)
+    if (any(re.match(r"^(?:Welcome [^\x00-\x1f\x7f]* )?You are currently not signed in\.", r) for r in rows)
+            and any(r.startswith("Got an error:") for r in rows)):
+        return "You are currently not signed in."
+    if (any(re.match(r"^Question 1/[0-9]+:", r) for r in rows)
             and any(("enter Select" in r or "enter Submit" in r) for r in rows)):
         return "Question 1/"
     return None
