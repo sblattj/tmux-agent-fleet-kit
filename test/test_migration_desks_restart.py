@@ -2,6 +2,7 @@
 """Part of #505: the desks in the move to 1.0: the kept desks restart on their own sessions.
 
 The scratch fleet is in migration_desks_base.py."""
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -44,6 +45,23 @@ at("desks restart ROUTE", off("AUTH"))"""
         self.until(lambda: "restart of ROUTE FAILED: ROUTE has 1 open tab" in inbox.read_text(), 60)
         self.assertEqual((self.panes_of()["ROUTE"], self.live("ROUTE"), self.sessions()), (panes["ROUTE"], True, before))
         self.assertNotEqual(self.panes_of()["DECIDE"], panes["DECIDE"])
+
+    def test_a_codex_desk_that_is_off(self):
+        """The move to 1.0 is not tested for Codex desks, so a live one refuses. One that is off is left alone."""
+        def codex():
+            roster = self.roster()
+            roster["OUTBOX"]["cli"] = "codex"
+            (self.state / "roster.json").write_text(json.dumps(roster))
+        before = self.roster()["OUTBOX"]
+        codex()
+        self.refused("desk OUTBOX runs on codex", "dry_run")  # the control
+        (self.state / "roster.json").write_text(json.dumps({**self.roster(), "OUTBOX": before}))
+        self.assertEqual(self.fleet("desks", "off", "OUTBOX", "--no-compact")[0], 0)
+        self.assertFalse(self.live("OUTBOX"))
+        codex()
+        self.ok()
+        self.assertEqual((self.phase(), self.live("OUTBOX"), self.roster()["OUTBOX"].get("cli")), ("complete", False, "codex"))
+        self.assertTrue(all(self.live(d) for d in ("ROUTE", "DECIDE", "AUTH")))
 
     def test_from_routes_own_pane(self):
         before, panes = self.sessions(), self.panes_of()

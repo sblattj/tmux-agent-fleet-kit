@@ -42,6 +42,20 @@ def refusal(desk, pane_pid):
     def restart(self, seconds, **env):
         return self.fleet("desks", "restart", "DECIDE", "--wait", "--no-proof", "--timeout", seconds, **env)
 
+    def test_a_side_run_there_at_the_start_refuses_before_any_change(self):
+        """One for a desk the update restarts and one for a desk it closes: both reasons at once, and nothing is changed."""
+        kept, closed = self.side("DECIDE"), self.side("WATCH")
+        files, panes, sessions = self.files(), self.panes_of(), self.sessions()
+        self.refused("DECIDE has a side run that is still running(?s:.)*WATCH has a side run that is still running")
+        self.assertEqual((self.files(), self.panes_of(), self.sessions()), (files, panes, sessions))
+        self.assertEqual((self.sides(), [self.live(d) for d in panes]), ({kept: "running", closed: "running"}, [True] * 3))
+        # the control: once both have ended, the same update goes through
+        for desk in ("DECIDE", "WATCH"):
+            self.assertEqual(self.fleet("side", "stop-parent", desk)[0], 0)
+        self.ok()
+        self.assertEqual((self.phase(), self.live("WATCH"), self.live("DECIDE")), ("complete", False, True))
+        self.assertNotEqual(self.panes_of()["DECIDE"], panes["DECIDE"])
+
     def test_a_side_run_that_starts_right_before_the_stop(self):
         pane = self.panes_of()["DECIDE"]
         self.at_the_tab_check(f"subprocess.run([{str(self.kit / 'bin/fleet')!r}, 'side', 'run', '--parent', 'DECIDE', '--host',"

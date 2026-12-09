@@ -61,6 +61,9 @@ at("_idle INBOX", lambda: setattr(desks, "running_work", lambda *_: "INBOX has o
     def test_not_started_when_turned_off(self):
         self.roles('desks = ["ROUTE", "DECIDE", "INBOX"]\n')
         (self.state / "desks-off.json").write_text('{"INBOX": {"since": "2026-12-01T00:00:00Z", "by": "human"}}')
+        self.roles('desks = ["ROUTE", "DECIDE", "INBOX"]\n[cli]\ndesks = "codex"\n')
+        self.ok("dry_run")  # off, so its CLI doesn't matter: test_not_started_when_left_out has the control
+        self.roles('desks = ["ROUTE", "DECIDE", "INBOX"]\n')
         self.ok()
         self.assertEqual((self.inbox_starts(), self.told("INBOX"), self.phase()), ([], [], "complete"))
         self.assertEqual(len(self.told("DECIDE")), 1)
