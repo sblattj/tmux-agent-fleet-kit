@@ -272,6 +272,7 @@ test_probe_stall_park.sh	24.8
 test_python_minimum.py	60.6
 test_reap_lint.sh	1.0
 test_refute.py	0.3
+test_rehearsal_checks.py	0.1
 test_relay.py	5.8
 test_relay_agent.py	145.7
 test_relay_door.py	1.4
