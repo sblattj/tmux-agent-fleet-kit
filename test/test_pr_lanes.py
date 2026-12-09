@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -1123,8 +1124,12 @@ class Calls(Box, unittest.TestCase):
 
         def rows(lane, *past):
             return {ONE: {"key": ONE, "as": "author", "lane": lane, "pastLanes": {p: "t" for p in past}}}
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+
         def get(*args):
-            with mock.patch.object(pr_lanes, "on_roster", return_value=None):  # no roster: nobody was forgotten
+            with mock.patch.object(pr_lanes, "on_roster", return_value=None), \
+                    mock.patch.dict("os.environ", FLEET_STATE=scratch.name):  # no roster: nobody was forgotten
                 return pr_lanes.recipients(*args)
         self.assertEqual(get(call, ["a"], rows("a")), ["a"])
         self.assertEqual(get(call, ["a"], rows("b", "a")), ["b"])

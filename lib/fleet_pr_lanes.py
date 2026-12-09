@@ -581,7 +581,7 @@ def pending_calls(key, row, rows, prs=None, *, include_answers=True):
             at = r["answeredAt"] if is_text(r.get("answeredAt")) else r.get("at") or ""
             if not askers & mine or (r.get("status") != "open" and at < str(row.get("lanesSince") or "")):
                 continue
-        if r.get("status") != "open" and settled_by_gone(ids, key, prs):
+        if r.get("status") != "open" and settled_by_gone(ids, key, row, r, prs):
             try:
                 amended = _mesh().effective_answer_row(r).get("answerAmendment")
             except OSError:
@@ -620,10 +620,19 @@ def redirect(call, asker, rows):
     return asker
 
 
-def settled_by_gone(ids, key, prs):
-    """Was the call settled on another PR whose lane was forgotten since. That settle stands."""
-    return any(ids & set(r.get("settled") or []) and gone(r["lane"])
-               for k, r in split(prs).items() if k.casefold() != key.casefold())
+def settled_by_gone(ids, key, row, call, prs):
+    """Was the call settled on another PR whose lane was forgotten since, for every asker whose answer now comes to this
+    PR's owner. That settle stands for the askers whose answer went through that PR; another asker's answer is still new
+    here."""
+    prs = split(prs)
+    gone_by = [r for k, r in prs.items() if k.casefold() != key.casefold()
+               and ids & set(r.get("settled") or []) and gone(r["lane"])]
+    if not gone_by:
+        return False
+    askers = {a for a in [call.get("from")] + list(call.get("askers") or []) if isinstance(a, str) and a}
+    here = {a for a in askers if redirect(call, a, prs) == row["lane"]}
+    covered = {a for r in gone_by for a in askers if a == r["lane"] or a in (r.get("pastLanes") or {})}
+    return not here - covered
 
 
 def recipients(call, askers, rows):
@@ -1373,13 +1382,32 @@ def print_aside(rows):
         print("ASIDE %s: %s" % (label(k), why))
 
 
-def idle_lanes(rows):
-    """Roster lanes that held a PR and hold none now: ROUTE may park or forget them."""
+def unsettled_answers(lane, rows, calls):
+    """Answered calls a closed PR of LANE still has to settle, as 'Q1 of PR' texts: forgetting LANE would drop them."""
+    return ["%s of %s" % (c["id"], label(k)) for k, r in sorted(rows.items()) if r["lane"] == lane
+            and r.get("state") == "done" for c in pending_calls(k, r, calls, rows, include_answers=False)
+            if c["status"] != "open"]
+
+
+def idle_lanes(rows, calls=()):
+    """Roster lanes that held a PR and hold none now: ROUTE may park or forget them. A lane whose closed PR still has
+    an answered call to settle is left out: `held_lanes` names it."""
     busy = {r["lane"] for r in rows.values() if r.get("state") != "done"}
+    busy |= {n for n in held_lanes(rows, calls)}
     back = {n for r in rows.values() if r.get("state") != "done" for n in r.get("pastLanes", {})}  # may get its PR again
     past = {n for r in rows.values() for n in r.get("pastLanes", {})}
     past |= {r["lane"] for r in rows.values() if "lanesSince" in r}
     return sorted(n for n in past - busy - back - set(SHARED.values()) - {loops().DESK} if n in roster())
+
+
+def held_lanes(rows, calls=()):
+    """{lane: unsettled answered calls} for roster lanes that own only closed PRs, one of which still has to settle."""
+    if not calls:
+        return {}
+    busy = {r["lane"] for r in rows.values() if r.get("state") != "done"}
+    lanes = {r["lane"] for r in rows.values() if r.get("state") == "done"} - busy - set(SHARED.values())
+    out = {n: unsettled_answers(n, rows, calls) for n in sorted(lanes) if n in roster()}
+    return {n: left for n, left in out.items() if left}
 
 
 # ---------------------------------------------------------------- the gh shim
@@ -1633,7 +1661,8 @@ def cmd_status(a):
             raise Refused("no pr-loop for %s" % a.key)
     prs = [facts(k, r, calls, doc["loops"]) for k, r in sorted(rows.items()) if a.key or r.get("state") != "done"]
     res = {"state": s.state, "why": s.why, "author": s.author, "reviewer": s.reviewer, "rebuildAfter": s.rebuildAfter,
-           "prs": prs, "aside": rows.aside, "idleLanes": idle_lanes(doc["loops"])}
+           "prs": prs, "aside": rows.aside, "idleLanes": idle_lanes(doc["loops"], calls),
+           "heldLanes": held_lanes(doc["loops"], calls)}
     if a.json:
         print(json.dumps(res, indent=1, sort_keys=True))
         return 0
@@ -1644,6 +1673,9 @@ def cmd_status(a):
     print_aside(rows)
     for lane in res["idleLanes"]:
         print("RETIRE %s: its PR is closed; ROUTE may park or forget it" % lane)
+    for lane, left in sorted(res["heldLanes"].items()):
+        print("HOLD %s: its PR is closed, but %s is answered and not settled; ROUTE may park it, not forget it" % (
+            lane, ", ".join(left)))
     return 0
 
 

@@ -340,7 +340,13 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
                 ("settled by a lane forgotten since",
                  look(OTHER, pr("b", "a", calls=[], settled=["Q7"], state="done"), pr("c", "a"), roster="ac",
                       status="answered"), (["c"], [])),
-                ("a parked lane is on the roster", look(TWO, pr("b"), pr("c", "a"), roster="abc"), (["c"], [TWO]))):
+                ("a parked lane is on the roster", look(TWO, pr("b"), pr("c", "a"), roster="abc"), (["c"], [TWO])),
+                ("settled for one asker, the other's lane still has it",
+                 look(OTHER, pr("b", "a", calls=[], settled=["Q7"], state="done"), pr("c", "x"), ("a", "x"),
+                      roster="abcx", status="answered"), (["b", "c"], [TWO])),
+                ("settled for one asker by a lane forgotten since, the other's lane still has it",
+                 look(OTHER, pr("b", "a", calls=[], settled=["Q7"], state="done"), pr("c", "x"), ("a", "x"),
+                      roster="acx", status="answered"), (["a", "c"], [TWO]))):
             with self.subTest(why):
                 self.assertEqual(got, want)
 
@@ -450,6 +456,23 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         self.pick(cid, "a")
         self.assertEqual(self.heard(cid, "helper"), [1])
 
+    def test_a_closed_pr_with_an_unsettled_answer_holds_its_lane(self):
+        """Forgetting a lane drops what is in its inbox: status doesn't offer it while an answer waits to be settled."""
+        cid = self.ask(AUTHORED, OTHER)
+        self.update(AUTHORED, ONE, build="failing", call=[cid])
+        own = self.move()
+        self.pick(cid, "a")
+        self.assertEqual(self.heard(cid, own), [1])
+        self.merge(ONE, TWO)
+        out = self.lanes("status").stdout
+        self.assertIn("HOLD %s: its PR is closed, but %s of %s is answered and not settled" % (own, cid, ONE), out)
+        self.assertNotIn("RETIRE %s:" % own, out)
+        self.assertEqual(json.loads(self.lanes("status", "--json").stdout)["heldLanes"], {own: ["%s of %s" % (cid, ONE)]})
+        self.lanes("settle", ONE, cid, lane=own)
+        out = self.lanes("status").stdout
+        self.assertIn("RETIRE %s: its PR is closed" % own, out)
+        self.assertNotIn("HOLD %s:" % own, out)
+
     # ---- a PR that moved, then closed, and its lane was forgotten
 
     def merge(self, key=ONE, *open_prs):
@@ -553,7 +576,7 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         self.leave(AUTHORED, "forgotten")
         self.leave(own, how)
         self.pick(cid, "a")
-        want = own if how != "forgotten" else AUTHORED  # nobody left on the roster: the asker, as before
+        want = own if how != "forgotten" else AUTHORED  # neither is on the roster: the answer stays with the asker
         self.assertEqual(self.sent_to(cid), [want])
         if how != "forgotten":
             self.assertEqual(self.heard(cid, own), [1])
