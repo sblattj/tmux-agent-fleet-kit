@@ -34,7 +34,7 @@ t "K: the desk windows have their layout back" until_ok 40 bash -c '[ "$(tmux -L
 t "K: same sessions and panes, nobody restarted" test "$(sids)" = "$before"
 t "K: nobody was asked" test "$(cat "$FLEET_STATE"/inbox/*.jsonl | grep -c "account dialog")" = "$asks0"
 
-t "never Copy, in any lane the kit answered" not grep -lx COPIED "$ACCT_STUB"/acda-run.picks "$ACCT_STUB"/acda-goal.picks "$ACCT_STUB"/INBOX.picks "$ACCT_STUB"/acda-off.picks
+t "never Copy, in any lane the kit answered" bash -c 'n=0; for f; do [ -e "$f" ] || continue; n=$((n+1)); ! grep -qx COPIED "$f" || exit 1; done; [ "$n" -gt 0 ]' _ "$ACCT_STUB"/acda-run.picks "$ACCT_STUB"/acda-goal.picks "$ACCT_STUB"/INBOX.picks "$ACCT_STUB"/acda-off.picks
 
 echo "fails=$FAILS"
 [ "$FAILS" = 0 ]
