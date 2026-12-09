@@ -44,7 +44,8 @@ def _stopped(sig, frame):
 def _on_stop():
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            if signal.getsignal(sig) is not _stopped:
+            # a signal someone set aside (nohup's ignored HUP) stays theirs
+            if signal.getsignal(sig) in (signal.SIG_DFL, signal.default_int_handler):
                 signal.signal(sig, _stopped)
 
 

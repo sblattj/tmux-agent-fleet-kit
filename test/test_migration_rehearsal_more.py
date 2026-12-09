@@ -441,7 +441,8 @@ class More(cases.Rehearsal):
 
     def test_g_legacy_updater_with_only_route_and_decide(self):
         """v0.73.1's updater runs the migration with --from legacy. With only ROUTE and DECIDE in the roster, an engine
-        that took that for 'nothing to migrate' left a 1.0 kit without browser jobs or desk restarts (control: 90976688)."""
+        that took that for 'nothing to migrate' left a 1.0 kit without browser jobs or desk restarts. The control is
+        the engine before its 1.0 fix."""
         f = self.bare_fleet("v0.73.1")
         self.target = f.publish_candidate()
         r = f.fleet("update", code=None, timeout=600)
@@ -460,8 +461,9 @@ class More(cases.Rehearsal):
         f.git(f.kit, "reset", "-q", "--keep", self.target)
         self.check("moved: no journal yet", [] if not (f.state / "migration-1.0/journal.json").exists() else ["there is one"])
         r = self.pending(f)
-        self.check("moved: --check says the migration is pending", [] if r.stdout.strip() else
-                   ["exit %d and nothing pending: %s" % (r.returncode, r.stderr.strip()[-300:])])
+        self.check("moved: --check says the migration is pending",  # a check that fails also prints the pending line
+                   [] if r.stdout.strip() and "fleet migration:" not in r.stderr else
+                   ["exit %d, said %r: %s" % (r.returncode, r.stdout.strip(), r.stderr.strip()[-300:])])
         r = f.fleet("update", code=None, timeout=600)
         said = r.stdout + r.stderr
         print("update after the move: exit %d\n%s" % (r.returncode, said[-3000:]), flush=True)
