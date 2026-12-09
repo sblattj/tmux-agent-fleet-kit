@@ -63,9 +63,22 @@ jobs:
 
       - name: Install tools (Linux)
         if: runner.os == 'Linux'
+        # A runner (image ubuntu26/20261207.23, run 48354293130) had no Ubuntu archive in its apt sources: apt-get
+        # update fetched only packages.microsoft.com and zsh had "no installation candidate". When zsh has none, add
+        # the archive and update again. Acquire::Retries covers a mirror that drops a fetch.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends tmux jq zsh sqlite3
+          set -euo pipefail
+          apt_get() { sudo apt-get -o Acquire::Retries=3 "$@"; }
+          apt_get update
+          if ! grep -q 'Candidate: [0-9]' <<<"$(apt-cache policy zsh)"; then  # no pipe: grep -q would SIGPIPE apt-cache
+            echo "::warning::zsh has no apt candidate after apt-get update; adding the Ubuntu archive. Sources were:"
+            grep -rh -E '^(deb|URIs|Suites)' /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null || true
+            . /etc/os-release
+            printf 'Types: deb\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: %s %s-updates %s-security\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' \
+              "$VERSION_CODENAME" "$VERSION_CODENAME" "$VERSION_CODENAME" | sudo tee /etc/apt/sources.list.d/tafk-ubuntu-archive.sources
+            apt_get update
+          fi
+          apt_get install -y --no-install-recommends tmux jq zsh sqlite3
 
       - name: Install tools (macOS)
         if: runner.os == 'macOS'
