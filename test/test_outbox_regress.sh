@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Issue #151, part 3 of 4: the crash and review-regression scripts, sync (whosaid format) and the adapter stage command.
+# Issue #151, part 3 of 5: the crash script, sync (whosaid format) and the adapter stage command.
 # Exit 1 on any FAIL.
 . "$(dirname "$0")/outbox_common.sh"
 
 python3 "$HERE/outbox_crash.py" "$FLEET" "$HERE/fleet_as.py" || FAILS=$((FAILS+1))
-python3 "$HERE/outbox_review_regressions.py" "$FLEET" || FAILS=$((FAILS+1))
 
 # ---- (9) sync, whosaid format (drafts list --json): states and sent message ids map onto the ledger
 cat > "$T/list.json" <<'EOF'

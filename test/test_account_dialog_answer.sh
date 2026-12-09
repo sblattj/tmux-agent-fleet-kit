@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Part 1 of 2 of the issue #374 account dialog tests: (A), (I), control, (B), (C), (C2) and (J). Setup is in account_dialog_answer_common.sh.
+# Part 1 of 3 of the issue #374 account dialog tests: (A), (I), control, (B), (C), (C2) and (J). Setup is in account_dialog_answer_common.sh.
 . "$(dirname "$0")/account_dialog_answer_common.sh"
 
 # --- (A)

@@ -187,15 +187,26 @@ class TestFaults(items.TestItems):
         self.assertEqual((self.rows(self.b), self.received()), (([], []), []))
 
     # --- the routing state
+    # Each shared part broken in turn, in three runs of the same steps so they can go to different shards: two halves of
+    # the files and then the folders. Every run ends with the same drain and totals over its own cases.
+    FILES = ["questions.json", "holds.json", "told.json", "owners.json"]
+    FOLDERS = ["", "out", "in", "in/bravo", "kept", "damaged"]
+    KINDS = {"missing": None, "wrong kind": None, "unreadable": 0, "unwritable": None, "torn": "{", "wrong type": "[]",
+             "wrong row": '{"bravo": 7.5e300}'}
+
     def test_each_shared_part_broken_in_turn(self):
+        self.broken_in_turn([(p, k) for p in self.FILES[:2] for k in self.KINDS])
+
+    def test_each_shared_part_broken_in_turn_told_and_owners(self):
+        self.broken_in_turn([(p, k) for p in self.FILES[2:] for k in self.KINDS])
+
+    def test_each_shared_part_broken_in_turn_folders(self):
+        self.broken_in_turn([(p, k) for p in self.FOLDERS for k in ("missing", "wrong kind", "unreadable", "unwritable")])
+
+    def broken_in_turn(self, cases):
         self.damages = True
         base = Path(self.a.state, "account-routing")
-        files = ["questions.json", "holds.json", "told.json", "owners.json"]
-        folders = ["", "out", "in", "in/bravo", "kept", "damaged"]
-        kinds = {"missing": None, "wrong kind": None, "unreadable": 0, "unwritable": None, "torn": "{", "wrong type": "[]",
-                 "wrong row": '{"bravo": 7.5e300}'}
-        cases = [(p, k) for p in files for k in kinds] + [
-            (p, k) for p in folders for k in ("missing", "wrong kind", "unreadable", "unwritable")]
+        files, folders, kinds = self.FILES, self.FOLDERS, self.KINDS
         side = Path(self.src, "side")
         shown, there, here, expect_here, expect_there = [], [], 0, [], []
         for n, (part, kind) in enumerate(cases):

@@ -1949,17 +1949,32 @@ esac
         self.assertEqual(json.loads(manual)["added"], [])
         check([first, inserted, second])
 
+    # Rebuild sequences from fresh and old state, one method per starting revision so they can go to different shards.
+    # Every variant builds its own ReservationTest, so nothing carries between them.
+    REBUILD_VARIANTS = ((None, True, True, False), (None, True, True, True),
+                        ("8c88dba", False, True, False), ("8c88dba", True, False, True),
+                        ("10c3414", False, False, False), ("10c3414", True, True, True))
+
     def test_learn_rebuild_sequences_from_fresh_and_old_state(self):
+        self.rebuild_sequences(None)
+
+    def test_learn_rebuild_sequences_from_fresh_and_old_state_8c88dba(self):
+        self.rebuild_sequences("8c88dba")
+
+    def test_learn_rebuild_sequences_from_fresh_and_old_state_10c3414(self):
+        self.rebuild_sequences("10c3414")
+
+    def rebuild_sequences(self, start):
         trees = {}
         for revision in ("8c88dba", "10c3414"):
+            if revision != start:
+                continue
             tree = self.root / revision
             tree.mkdir()
             archive = subprocess.run(["git", "archive", revision], cwd=ROOT, check=True, capture_output=True)
             subprocess.run(["tar", "-xf", "-", "-C", str(tree)], input=archive.stdout, check=True)
             trees[revision] = tree
-        variants = ((None, True, True, False), (None, True, True, True),
-                    ("8c88dba", False, True, False), ("8c88dba", True, False, True),
-                    ("10c3414", False, False, False), ("10c3414", True, True, True))
+        variants = [v for v in self.REBUILD_VARIANTS if v[0] == start]
         for revision, rewrite, with_teach, drop_after in variants:
             with self.subTest(revision=revision, rewrite=rewrite, teach=with_teach, drop_after=drop_after):
                 case = ReservationTest()

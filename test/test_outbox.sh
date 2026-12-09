@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #151, part 1 of 4: add, one draft per chat, states, ll, and the approval/send authority checks up to the first
+# Issue #151, part 1 of 5: add, one draft per chat, states, ll, and the approval/send authority checks up to the first
 # send; then sync (fleet format) and the privacy of the logs. Exit 1 on any FAIL.
 . "$(dirname "$0")/outbox_common.sh"
 

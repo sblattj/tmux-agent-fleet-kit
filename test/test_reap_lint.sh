@@ -41,7 +41,7 @@ out=$(python3 -I "$T/lint.py" $suites); rc=$?
 t "every suite that kills a tmux server in its EXIT cleanup also reaps its run's processes ($n suites)" test "$rc" -eq 0
 
 # controls: the lint must catch a suite whose cleanup lost the reap, and one that lost the source line
-sed 's/reap_run_procs "\$T"; //' "$HERE/test_roles.sh" > "$T/test_noreap.sh"
+sed 's/reap_run_procs "\$T"; //' "$HERE/roles_common.sh" > "$T/test_noreap.sh"
 t "control: a cleanup without reap_run_procs fails the lint" bash -c '! python3 -I "$1" "$2"' _ "$T/lint.py" "$T/test_noreap.sh"
 grep -v '^\. "\$(dirname "\$0")/reap_run_procs\.sh"' "$HERE/test_show.sh" > "$T/test_nosource.sh"
 t "control: a suite that does not source the helper fails the lint" bash -c '! python3 -I "$1" "$2"' _ "$T/lint.py" "$T/test_nosource.sh"
