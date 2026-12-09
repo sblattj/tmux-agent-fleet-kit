@@ -128,16 +128,23 @@ class More(cases.Rehearsal):
         self.to_bridge(f)
         seed.save(f, self.items)
         roster, panes = f.roster(), f.panes()
+        cursors = f.state / "watch/cursors.json"
+        seeded = cursors.read_bytes() if cursors.exists() else None
         f.tmux("send-keys", "-t", roster["WATCH"]["pane"], "loop %s %s" % (f.kit / "bin/fleet", f.state), "Enter")
         pids, end = f.log / "loop.pids", time.monotonic() + 30
-        while time.monotonic() < end and not pids.exists():
+        while time.monotonic() < end and not (pids.exists() and pids.read_text().split()):
             time.sleep(0.2)
-        loop = int(pids.read_text().split()[0]) if pids.exists() else 0
-        time.sleep(5)
-        self.check("watch loop: it runs before the update", [] if loop and checks.runs(loop) else [
+        loop = int(pids.read_text().split()[0]) if pids.exists() and pids.read_text().split() else 0
+        held, end = f.state / "watch/held.jsonl", time.monotonic() + 60
+        def passed():  # its first pass releases the seeded held ask, then rewrites its cursors
+            return not held.exists() and cursors.exists() and cursors.read_bytes() != seeded
+        while time.monotonic() < end and not passed():
+            time.sleep(0.2)
+        time.sleep(0.5)
+        self.check("watch loop: it runs before the update", [] if loop and checks.runs(loop) and passed() else [
             "it doesn't, so this test proves nothing: %s" % ((f.log / "loop.out").read_text()[-400:]
                                                               if (f.log / "loop.out").exists() else "no output")])
-        self.old = checks.files(f, checks.OLD_FILES)  # the loop's own passes move its cursors and held items
+        self.old = checks.files(f, checks.OLD_FILES)  # the loop's first pass moved its cursors and held items
         f.fleet("update", timeout=600)
         end = time.monotonic() + 15
         while time.monotonic() < end and loop and checks.runs(loop):
