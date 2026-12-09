@@ -11,7 +11,7 @@ if its record looks fine. The list of files comes from this checkout, never from
 --expect SYSTEM=N:FILE means that system's files are the names listed in FILE (one per line, # comments allowed), the
 set its parts ran with `run_all.py --set FILE`, not the whole checkout. Plain SYSTEM=N keeps the whole checkout.
 --write-times DIR writes DIR/ci_times.tsv from the Darwin records and DIR/ci_times_linux.tsv from the Linux records
-(each only if that system has records), only when the check passes. CI keeps the directory as the artifact ci-times, so
+(each only if that system has records), merged into the committed file (rows the run did not time keep their value), only when the check passes. CI keeps the directory as the artifact ci-times, so
 a refresh is: download it and commit the files into test/.
 Discovered files with no row in a system's committed times file are listed per system (a note, not a problem):
 --part counts each as run_all.PART_DEFAULT_SECS, so a slow new file can make one part run long until they are refreshed.
@@ -111,7 +111,8 @@ TIMES_FILES = (("Darwin", "ci_times.tsv"), ("Linux", "ci_times_linux.tsv"))
 
 
 def write_times(outdir, records):
-    """Write outdir/<file> for each system that has records, with the header comments of the committed file."""
+    """Write outdir/<file> for each system that has records: the committed rows, updated by this run's rows (new files
+    added), with the header comments of the committed file."""
     os.makedirs(outdir, exist_ok=True)
     for system, name in TIMES_FILES:
         mine = [r for r in records if r["system"] == system]
@@ -123,7 +124,9 @@ def write_times(outdir, records):
                 head = [line for line in f if line.startswith("#")]
         except OSError:
             head = []
-        times = {x["file"]: x["secs"] for r in mine for x in r["results"]}
+        # merge: a run of a subset must not shrink the file, so rows this run did not time keep their committed value
+        times = run_all.load_times(committed)
+        times.update({x["file"]: x["secs"] for r in mine for x in r["results"]})
         with open(os.path.join(outdir, name), "w") as f:
             f.writelines(head + [f"{n}\t{times[n]:.1f}\n" for n in sorted(times)])
 

@@ -1,13 +1,18 @@
-# Runs the kit's full test suite (python3 test/run_all.py) on macOS and Linux for every pull request, push to main and
-# v* tag, and by hand for any branch (Actions > tests > Run workflow, or `gh workflow run tests.yml --ref <branch>`).
-# A push to another branch runs nothing by itself: its pull request does, once.
+# Runs the kit's test suite (python3 test/run_all.py) on macOS and Linux for every pull request, push to main and
+# v* tag, every night (06:17 UTC), and by hand for any branch (Actions > tests > Run workflow, or
+# `gh workflow run tests.yml --ref <branch>`). A push to another branch runs nothing by itself: its pull request does.
 #
+# - Linux always runs the whole suite, in 16 parts.
+# - macOS has two shapes. Full (5 parts, the whole suite): pushes to main, v* tags, the nightly run, and a manual run
+#   with the input macos=full. Set (4 parts of test/macos_set.txt: tests that only run on macOS plus tests of modules
+#   with a Darwin-only branch): pull requests and a manual run with the default macos=set.
 # - Each system runs the suite in parts (run_all.py --part I/N, a fixed split by the committed seconds per file:
 #   test/ci_times.tsv on macOS, test/ci_times_linux.tsv on Linux), one job per part. run_all.py also splits a slow
 #   python file into shards of whole test methods, so one big file does not set a part's time.
 # - "suite complete" is THE check. It is green only if every discovered test file ran exactly once per system, all
-#   passed, and no part failed, was cancelled, was skipped or is missing (test/check_parts.py). To change the number of
-#   parts, change the matrix and that job's --expect together: test/test_ci_parts.py compares them.
+#   passed, and no part failed, was cancelled, was skipped or is missing (test/check_parts.py). For macOS that means
+#   the whole suite in a full run and the files of test/macos_set.txt in a set run. To change the number of parts,
+#   change the matrix and that job's --expect together: test/test_ci_parts.py compares them, for both shapes.
 # - A part GitHub found no runner for shows as cancelled: "Re-run failed jobs" runs that part and the check again.
 # - Every push to main gets a finished run: pushes never cancel or replace each other (see concurrency below).
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
@@ -23,7 +28,15 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  schedule:
+    - cron: '17 6 * * *'
   workflow_dispatch:
+    inputs:
+      macos:
+        description: 'macOS: the set of macOS-relevant tests, or the full suite'
+        type: choice
+        options: [set, full]
+        default: set
 
 permissions:
   contents: read
@@ -45,30 +58,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 5 macOS parts: the most macOS jobs GitHub runs at once for the whole account. 16 Linux parts: with slow python
-        # files sharded by test, the longest part is about 4 to 5 minutes of tests (a .sh file cannot be split).
-        include:
-          - {os: macos-latest, part: 1/5, id: 1}
-          - {os: macos-latest, part: 2/5, id: 2}
-          - {os: macos-latest, part: 3/5, id: 3}
-          - {os: macos-latest, part: 4/5, id: 4}
-          - {os: macos-latest, part: 5/5, id: 5}
-          - {os: ubuntu-latest, part: 1/16, id: 1}
-          - {os: ubuntu-latest, part: 2/16, id: 2}
-          - {os: ubuntu-latest, part: 3/16, id: 3}
-          - {os: ubuntu-latest, part: 4/16, id: 4}
-          - {os: ubuntu-latest, part: 5/16, id: 5}
-          - {os: ubuntu-latest, part: 6/16, id: 6}
-          - {os: ubuntu-latest, part: 7/16, id: 7}
-          - {os: ubuntu-latest, part: 8/16, id: 8}
-          - {os: ubuntu-latest, part: 9/16, id: 9}
-          - {os: ubuntu-latest, part: 10/16, id: 10}
-          - {os: ubuntu-latest, part: 11/16, id: 11}
-          - {os: ubuntu-latest, part: 12/16, id: 12}
-          - {os: ubuntu-latest, part: 13/16, id: 13}
-          - {os: ubuntu-latest, part: 14/16, id: 14}
-          - {os: ubuntu-latest, part: 15/16, id: 15}
-          - {os: ubuntu-latest, part: 16/16, id: 16}
+        # The macOS shape depends on the event. Full (pushes to main, v* tags, the nightly run, a manual run with
+        # macos=full): 5 parts of the whole suite, the most macOS jobs GitHub runs at once for the whole account. Set
+        # (pull requests, a manual run with the default): 4 parts of test/macos_set.txt. Linux is always the whole
+        # suite in 16 parts: with slow python files sharded by test, the longest part is about 4 to 5 minutes of tests
+        # (a .sh file cannot be split). Both shapes sit inline in this one expression, so no planning job runs first;
+        # the same condition picks the macOS expectation in the last job, and test/test_ci_parts.py compares them.
+        include: >-
+          ${{ fromJSON((github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.macos == 'full'))
+          && '[{"os":"macos-latest","part":"1/5","id":1},{"os":"macos-latest","part":"2/5","id":2},{"os":"macos-latest","part":"3/5","id":3},{"os":"macos-latest","part":"4/5","id":4},{"os":"macos-latest","part":"5/5","id":5},{"os":"ubuntu-latest","part":"1/16","id":1},{"os":"ubuntu-latest","part":"2/16","id":2},{"os":"ubuntu-latest","part":"3/16","id":3},{"os":"ubuntu-latest","part":"4/16","id":4},{"os":"ubuntu-latest","part":"5/16","id":5},{"os":"ubuntu-latest","part":"6/16","id":6},{"os":"ubuntu-latest","part":"7/16","id":7},{"os":"ubuntu-latest","part":"8/16","id":8},{"os":"ubuntu-latest","part":"9/16","id":9},{"os":"ubuntu-latest","part":"10/16","id":10},{"os":"ubuntu-latest","part":"11/16","id":11},{"os":"ubuntu-latest","part":"12/16","id":12},{"os":"ubuntu-latest","part":"13/16","id":13},{"os":"ubuntu-latest","part":"14/16","id":14},{"os":"ubuntu-latest","part":"15/16","id":15},{"os":"ubuntu-latest","part":"16/16","id":16}]'
+          || '[{"os":"macos-latest","part":"1/4","id":1,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"2/4","id":2,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"3/4","id":3,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"4/4","id":4,"set":"test/macos_set.txt"},{"os":"ubuntu-latest","part":"1/16","id":1},{"os":"ubuntu-latest","part":"2/16","id":2},{"os":"ubuntu-latest","part":"3/16","id":3},{"os":"ubuntu-latest","part":"4/16","id":4},{"os":"ubuntu-latest","part":"5/16","id":5},{"os":"ubuntu-latest","part":"6/16","id":6},{"os":"ubuntu-latest","part":"7/16","id":7},{"os":"ubuntu-latest","part":"8/16","id":8},{"os":"ubuntu-latest","part":"9/16","id":9},{"os":"ubuntu-latest","part":"10/16","id":10},{"os":"ubuntu-latest","part":"11/16","id":11},{"os":"ubuntu-latest","part":"12/16","id":12},{"os":"ubuntu-latest","part":"13/16","id":13},{"os":"ubuntu-latest","part":"14/16","id":14},{"os":"ubuntu-latest","part":"15/16","id":15},{"os":"ubuntu-latest","part":"16/16","id":16}]') }}
     defaults:
       run:
         shell: bash
@@ -163,7 +162,8 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}
-        run: python3 test/run_all.py --part "$PART" -o "$OUT"
+          SET: ${{ matrix.set }}  # a macOS set part only: test/macos_set.txt
+        run: python3 test/run_all.py ${SET:+--set "$SET"} --part "$PART" -o "$OUT"
 
       - name: Keep the record of what this part ran
         if: always()
@@ -249,10 +249,11 @@ jobs:
         env:
           PARTS: ${{ runner.temp }}/parts
           RESULT: ${{ needs.suite.result }}
+          DARWIN: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.macos == 'full')) && 'Darwin=5' || 'Darwin=4:test/macos_set.txt' }}
         run: |
           mkdir -p "$PARTS" "$RUNNER_TEMP/ci-times"
           set -o pipefail
-          python3 test/check_parts.py "$PARTS" --expect Darwin=5 --expect Linux=16 --result "$RESULT" \
+          python3 test/check_parts.py "$PARTS" --expect "$DARWIN" --expect Linux=16 --result "$RESULT" \
             --write-times "$RUNNER_TEMP/ci-times/" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # this run's seconds per file, written only when the check passed: ci_times.tsv from the macOS parts and
