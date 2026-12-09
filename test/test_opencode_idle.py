@@ -517,5 +517,40 @@ class RestartIdleTest(unittest.TestCase):
         self.assertEqual(answers, {True, False})  # control: the captures cover both answers
 
 
+class AgySurveyTest(unittest.TestCase):
+    """agy's feedback survey on a desk: one 0 (its Skip), then the screen is read again."""
+
+    def setUp(self):
+        with open(os.path.join(HERE, "fixtures", "wake_screens.json"), encoding="utf-8") as fh:
+            self.empty = json.load(fh)["agy_empty"]
+        # the lines a real agy 1.5.25 desk showed in the move to 1.0
+        lines = ["  Nothing to report to DECIDE yet; standing by.", " How's the CLI experience so far? Help us improve:",
+                 " [1] Good  [2] Fine  [3] Bad  [0] Skip", "? for shortcuts               auto \u00b7 fleet-watch  /agents"]
+        self.survey = {"screen": "\n".join(lines), "cx": 0, "cy": 3}
+
+    def ask(self, cli, *shots):
+        keys = []
+        with mock.patch.object(fm, "load_roster", return_value={"WATCH": {"cli": cli}}), \
+                mock.patch.object(fm, "human_active", return_value=False), \
+                mock.patch.object(fm.time, "sleep"), \
+                mock.patch.object(fm.subprocess, "run", side_effect=lambda argv, **kw: keys.append(argv[-4:])), \
+                mock.patch.object(fm, "_read_screen", side_effect=[(s["screen"], s["cx"], s["cy"], False) for s in shots]):
+            return fm.restart_idle("%1", "WATCH"), keys
+
+    def test_the_survey_is_skipped_once_and_the_desk_read_again(self):
+        self.assertTrue(fm.agy_survey(self.survey["screen"].split("\n")))
+        self.assertFalse(fm.agy_survey(self.empty["screen"].split("\n")))  # control: an empty agy prompt is no survey
+        self.assertEqual(self.ask("agy", self.survey, self.empty), ((True, "empty prompt"), [["send-keys", "-t", "%1", "0"]]))
+
+    def test_a_survey_that_stays_is_busy_and_named(self):
+        self.assertEqual(self.ask("agy", self.survey, self.survey), ((False, fm.AGY_SURVEY_WHY), [["send-keys", "-t", "%1", "0"]]))
+
+    def test_no_key_goes_to_another_cli(self):
+        for cli in ("claude", "codex", "kiro", None):
+            with self.subTest(cli=cli):
+                (idle, _), keys = self.ask(cli, self.survey)
+                self.assertEqual((idle, keys), (False, []))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -550,6 +550,16 @@ def _run(argv):
 # screen has a data-sharing opt-in pre-checked, so Enter would accept both). Same strings as bin/fleet agy_screen.
 AGY_BLOCKING_SCREENS = ("Do you trust the contents", "Choose your color scheme", "Terms of Service",
                         "Waiting for authentication")
+# agy's feedback survey. It stays under the prompt until a key answers it, and 0 is its own Skip. Desks a 0.x kit started
+# never turned it off (showFeedbackSurvey), so the move to 1.0 can find one on a desk it has to restart or close.
+AGY_SURVEY = ("How's the CLI experience so far?", "[0] Skip")
+AGY_SURVEY_WHY = "agy's feedback survey is on screen; press 0 (Skip) in it"
+
+
+def agy_survey(lines):
+    """True when the captured LINES show agy's feedback survey."""
+    rows = [_plain(screen_cells(ln)) for ln in lines]
+    return all(any(m in row for row in rows) for m in AGY_SURVEY)
 
 
 def _pane_text(pane):
@@ -1139,7 +1149,8 @@ def restart_idle(pane, name=None):
     """issue #171 (fleet desks restart): (idle, why). Not idle while the human is at the pane: keys from an attached
     client in the last FLEET_WAKE_QUIET seconds, copy mode, or unsent text in the input box. Fails closed: a pane
     tmux can't read, a dialog, a menu or any screen that is not an empty prompt (issue #179) is not idle. The box's text is never read out, only the reason.
-    name: the desk. An OpenCode desk (issue #477) is judged by lib/fleet_opencode_idle.py: its server, then its screen."""
+    name: the desk. An OpenCode desk (issue #477) is judged by lib/fleet_opencode_idle.py: its server, then its screen.
+    An agy desk showing agy's feedback survey gets one 0 (its Skip) and is read again; a survey that stays is busy."""
     entry = load_roster().get(name) if name else None
     oc = None
     if isinstance(entry, dict) and entry.get("cli") == "opencode":
@@ -1157,6 +1168,21 @@ def restart_idle(pane, name=None):
     if in_mode:
         return False, "pane is in copy mode"
     lines = screen.split("\n")
+    if isinstance(entry, dict) and entry.get("cli") == "agy" and agy_survey(lines):
+        # the survey asks nothing of the desk's work: Skip it once, then read the screen again
+        try:
+            subprocess.run(_tmux_argv("send-keys", "-t", pane, "0"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=15)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        time.sleep(1)
+        got = _read_screen(pane)
+        if got is None or got[0] is None:
+            return False, "could not read pane %s" % pane
+        screen, cx, cy, in_mode = got
+        lines = screen.split("\n")
+        if in_mode or agy_survey(lines):
+            return False, AGY_SURVEY_WHY
     why = oc.box_reason([screen_cells(ln) for ln in lines], cx, cy, lines) if oc else restart_reason(screen, cx, cy)
     return (False, why) if why else (True, "empty prompt")
 

@@ -42,7 +42,7 @@ fi
 printf '> '
 while IFS= read -r line; do
   jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg line "$line" '{cli:$cli,name:$name,line:$line}' >> "$log/typed.jsonl"
-  case $line in  # what a test may type: a turn of N seconds, no reaction to C-c, and a toolkit server with an open tab
+  case $line in  # what a test may type: a turn of N seconds, no reaction to C-c, agy's survey, and a toolkit server with an open tab
     "turn "*)
       printf 'working (esc to interrupt)\n'
       echo "start ${FLEET_NAME:-}" >> "$log/turns.txt"
@@ -55,6 +55,11 @@ while IFS= read -r line; do
       FLEET_STATE=$2 FLEET_WATCH_TICK_SECS=1 "$bin/python3" -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
         "$1" watch run >> "$log/loop.out" 2>&1 &
       echo "$!" >> "$log/loop.pids" ;;
+    survey)  # agy's feedback survey: no prompt until a key answers it, 0 is Skip
+      printf '\033[H\033[2J%s\n%s\n' "How's the CLI experience so far? Help us improve:" " [1] Good  [2] Fine  [3] Bad  [0] Skip"
+      until IFS= read -rsn1 k && [ "$k" = 0 ]; do :; done
+      echo "skipped ${FLEET_NAME:-}" >> "$log/survey.txt"
+      printf '\033[H\033[2J' ;;
     "tab "*) CDP_ARTIFACT_DIR=$(dirname "$bin")/cdp "$bin/python3" "$bin/cdp-toolkit" "${line#tab }" & ;;
   esac
   printf '> '

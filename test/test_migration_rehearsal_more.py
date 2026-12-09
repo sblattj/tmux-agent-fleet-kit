@@ -541,6 +541,9 @@ class More(cases.Rehearsal):
         self.to_bridge(f)
         seed.save(f, self.items)
         roster, panes = f.roster(), f.panes()
+        survey = ("ROUTE", "WATCH")  # agy's feedback survey on a desk the update restarts and on one it closes
+        for d in survey:
+            f.tmux("send-keys", "-t", roster[d]["pane"], "survey", "Enter")
         r = f.fleet("update", code=None, timeout=600)
         print("agy desks: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-3000:]), flush=True)
         self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "\n".join(self.bad))
@@ -553,6 +556,9 @@ class More(cases.Rehearsal):
             if not any(c["cli"] == "agy" and c["name"] == d and checks.runs(c["pid"]) and
                        c["argv"][c["argv"].index("--conversation") + 1:][:1] == [roster[d].get("session_id")]
                        for c in f.logged("cli") if "--conversation" in c["argv"])])
+        skipped = (f.log / "survey.txt").read_text().split() if (f.log / "survey.txt").exists() else []
+        self.check("agy desks: the update skipped agy's survey on ROUTE and WATCH",
+                   ["%s's survey was not skipped" % d for d in survey if d not in skipped])
         self.check("agy desks: desks answer a message", checks.answers(f, seed.DESKS_10))
         self.verdict()
 
