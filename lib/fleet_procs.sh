@@ -17,12 +17,13 @@ proc_id() { # pid -> "start time<TAB>args" while it runs, nothing once it has ex
 # children of what is in it, and the members of a group that one of them leads: a step whose parent has exited (a double
 # fork, `( cmd & )`, a daemon) has no parent in the lane any more, but keeps its group. A group counts only while its
 # leader runs and is in out[], so its id can't be another process's; never when that leader is in weak (a recorded pid
-# matched by its command line alone, which can be another process with the same command line); and never the group of a
+# matched by its command line alone, which can be another process with the same command line) or descends from one of
+# those (its children are not known to be the lane's either, so no group they lead is grown); and never the group of a
 # skipped pid (this park, its caller, a kept side run). A group whose leader has exited, and a step in a new session
-# (setsid), are not found (#479).
+# (setsid), are not found (#479). grow(1) prints each pid it adds, with " weak" after one that is below a weak pid.
 PROC_TREE_AWK='
   BEGIN { n = split(skip, a, " "); for (i = 1; i <= n; i++) no[a[i]] = 1
-          n = split(weak, a, " "); for (i = 1; i <= n; i++) ours[a[i]] = 1 }
+          n = split(weak, a, " "); for (i = 1; i <= n; i++) { ours[a[i]] = 1; low[a[i]] = 1 } }
   { par[$1] = $2; grp[$1] = $3 }
   function grow(say,    n, c) {
     for (c in no) if (c in grp) ours[grp[c]] = 1
@@ -30,7 +31,9 @@ PROC_TREE_AWK='
     while (n) {
       n = 0
       for (c in par) if (!(c in out) && !(c in no) && ((par[c] in out) || (grp[c] in out && grp[c] in par && !(grp[c] in ours)))) {
-        out[c] = 1; n = 1; if (say) print c
+        out[c] = 1; n = 1
+        if (par[c] in low) { low[c] = 1; ours[c] = 1 }  # below a weak pid: weak too
+        if (say) print c ((c in low) ? " weak" : "")
       }
     }
   }'
@@ -79,13 +82,15 @@ reap_left() { # a record -> sets $left to the pids that still run, and $weak to 
   a=$weak weak=
   for p in $a; do case "$sure " in *" $p "*) ;; *) weak="$weak $p" ;; esac; done  # unless another line of it matched its start time
 }
-grow_procs() { # a record, pids to leave out -> the record and whatever its running processes have started since
+grow_procs() { # a record, pids to leave out -> the record and whatever its running processes have started since. What
+  # started below a weak pid is recorded without a start time, so it stays weak (matched by command line only) next time
   local left weak p new=
   reap_left "$1"
   new=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v roots="$left" -v weak="$weak" -v skip="$2 $$ $PPID" "$PROC_TREE_AWK"'
     END { n = split(roots, a, " "); for (i = 1; i <= n; i++) if (a[i] in par) out[a[i]] = 1; grow(1) }' || true)
   printf '%s\n' "$1"
-  record_procs $new
+  record_procs $(printf '%s\n' "$new" | awk 'NF == 1 { print $1 }')
+  record_procs $(printf '%s\n' "$new" | awk '$2 == "weak" { print $1 }') | awk -F '\t' -v OFS='\t' '{ $2 = "-"; print }'
 }
 end_tree() { # a record, pids to leave out -> ends all of it and what it starts meanwhile (park). FLEET_STOP_WAIT (5 s) to exit
   # on its own, then TERM, then KILL, 2 s each. Sets $procs (the whole record), $ended (signalled) and $left (still running)
