@@ -693,9 +693,57 @@ def check_live_desks(ctx):
         raise Refusal("\n".join(lines))
 
 
-def validate_environment(ctx):
+def first_move(journal, units=()):
+    """Is this run the 1.0 move (a first plan, its retry, or a plan again after a rollback), or does it restart desks?
+    Those steps were tested with the adaptive layout off only, so they still need it off. A later release's units,
+    added to a plan that already finished (`settled`), leave the desk panes alone and don't (#446)."""
+    return (journal.settled == 0 and journal.phase != "complete") or \
+        any(unit_row(unit)["module"] == "fleet_migration_desks" for unit in units)
+
+
+def validate_environment(ctx, moved):
     check_live_desks(ctx)
-    require_layout_off()
+    if moved:
+        require_layout_off()
+
+
+# Issue #446: every applied update ends with the adaptive desk layout on. It moves live desk panes only (break-pane,
+# join-pane) and starts or stops no desk. It runs after the migration has finished, so it can only warn.
+LAYOUT_WAIT = 60  # seconds for the desks layout lock; the command itself gets 30 more
+# A later update leaves a layout the human turned off (`fleet desks layout disable`, option 0) off. The 1.0 move turns
+# it on in any case: it refuses unless the layout is off first, so its 0 is the update's, not the human's.
+
+
+def layout_on(ctx, moved):
+    """Turn the adaptive desk layout on at the end of an applied update; MOVED says this run was the 1.0 move.
+    Never raises, never fails the update."""
+    try:
+        session = f"={ctx.session}"
+        try:
+            if ctx.tmux("has-session", "-t", session) is None:
+                return  # no tmux server: nothing to lay out yet
+        except Refusal as exc:
+            if "can't find session" in str(exc):
+                return  # no fleet session: nothing to lay out yet
+            raise
+        owner = importlib.import_module("fleet_pane_owner")
+        snap = owner.parse(ctx.tmux("list-panes", "-s", "-t", session, "-F", owner.FORMAT))
+        if not any(owner.state("ROUTE", pane, snap, str(ctx.roots.state), no_dead=True) == owner.OWN for pane in snap):
+            return  # no ROUTE pane started from this state's launch script there: not this fleet's session to lay out
+        if not moved and ctx.tmux("show-options", "-qv", "-t", session + ":",
+                                                          "@fleet-desk-layout") == "0":
+            say("migration: adaptive desk layout left off (it was turned off); fleet desks layout enable turns it on")
+            return
+        ctx.env["FLEET_DESKS_LOCK_WAIT"] = str(LAYOUT_WAIT)
+        code, out, err = ctx.fleet("desks", "layout", "enable", timeout=LAYOUT_WAIT + 30)
+        if code == 0:
+            say("migration: adaptive desk layout on (fleet desks layout disable turns it off)")
+            return
+        why = (err.strip() or out.strip() or f"exit {code}").splitlines()[-1]
+    except (Exception, Interrupted) as exc:  # Refusal, a timeout, a tmux that can't be asked, a stop: all only warn
+        why = str(exc) or type(exc).__name__
+    say(f"WARN migration: the adaptive desk layout is not on ({why}); the update is done. "
+        "Run fleet desks layout enable to try again", sys.stderr)
 
 
 def require_space(roots, size):
@@ -921,6 +969,8 @@ def operate(roots, args):
         return
     refuse_half_rollback(journal, args)
     if not pending:
+        if not args.dry_run and version(args.install_root)[0] >= 1:
+            layout_on(Ctx(roots, args.install_root, "apply", old), False)
         return
     if args.dry_run:
         preview(journal, Ctx(roots, args.install_root, "preview", old))
@@ -930,31 +980,35 @@ def operate(roots, args):
         refuse_half_rollback(journal, args)
         ctx = Ctx(roots, args.install_root, "apply", old)
         again = journal.unfinished(ctx)
+        moved = first_move(journal, again)
         if again:
-            validate_environment(ctx)
+            validate_environment(ctx, moved)
             preflight_all(again)
             journal.reopen(again)
         if journal.phase == "applying":
-            validate_environment(ctx)
+            moved |= first_move(journal, journal.left(journal.load_units(ctx)))
+            validate_environment(ctx, moved)
             journal.apply(ctx)
         entries = journal.missing() if journal.phase == "complete" else list(UNIT_MODULES)
         if entries:
-            validate_environment(ctx)
             units = planned_units(ctx, entries)
+            moved |= first_move(journal, units)
+            validate_environment(ctx, moved)
             preflight_all(units)
             journal.begin(units, entries)
             journal.apply(ctx)
     say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
+    layout_on(ctx, moved)
 
 
 def preview(journal, ctx):
-    validate_environment(ctx)
     units = []
     if journal.phase == "applying":
         units = journal.left(journal.load_units(ctx))
     units += journal.unfinished(ctx)
     entries = list(UNIT_MODULES) if journal.phase in (None, "rolled-back") else journal.missing()
     fresh = planned_units(ctx, entries)
+    validate_environment(ctx, first_move(journal, [*units, *fresh]))
     preflight_all([*units, *fresh])
     require_space(ctx.roots, len(json_bytes([unit_row(unit) for unit in fresh])))
     say("migration: save a private backup before changing fleet settings or state")

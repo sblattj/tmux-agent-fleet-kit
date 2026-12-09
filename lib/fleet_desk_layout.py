@@ -741,7 +741,7 @@ def main():
                 place(target, args.value, args.index)
                 return 0
             elif not enabled:
-                raise ValueError("adaptive desk layout is disabled; set FLEET_DESK_LAYOUT=1 for fleet desks up")
+                raise ValueError("adaptive desk layout is off; fleet desks layout enable turns it on")
             ensure_watcher(target)
             reconcile(target, args.action, desk)
     except (OSError, ValueError, subprocess.SubprocessError) as err:

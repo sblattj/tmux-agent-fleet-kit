@@ -851,7 +851,7 @@ t "disable removes the startup flag from the tmux environment" bash -c '! tmux -
 printf -v inherited 'FLEET_DESK_LAYOUT=1 %q desks up --no-proof --dir %q --only ROUTE,DECIDE,AUTH,INBOX,OUTBOX >%q 2>&1; echo $? >%q' "$FLEET" "$W" "$T/inherited.log" "$T/inherited.rc"
 tm new-window -d -t "=$FLEET_TMUX_SESSION:20" "$inherited"
 t "an already running pane with the inherited flag can run desks up" await_geometry test -s "$T/inherited.rc"
-t "inside tmux, opt-in explains how to re-enable" grep -q 'from outside tmux to re-enable' "$T/inherited.log"
+t "inside tmux, opt-in explains how to re-enable" grep -q 'run fleet desks layout enable to turn it on' "$T/inherited.log"
 t "the inherited pane flag does not re-enable the layout" test "$(cat "$T/inherited.rc") $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = '0 0'
 
 decide_before=$(pane DECIDE)
@@ -860,6 +860,30 @@ printf '{"type":"user","timestamp":"2026-01-01T10:00:00Z","message":{"role":"use
 "$FLEET" desks restart DECIDE --wait --no-proof --poll .5 --timeout 30 || exit 1
 t "DECIDE restarted into the ordinary desk layout" test "$(pane DECIDE)" != "$decide_before"
 t "the restart runner did not reactivate the startup flag" test "$(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)" = 0
+
+# #446: re-enable after a disable from inside tmux, with the explicit verb. Live desks move, none restarts.
+optional_ids() { local d; for d in AUTH INBOX OUTBOX; do tm display-message -p -t "$(pane "$d")" "$d #{pane_id} #{pane_pid}"; done; }
+ids_before=$(optional_ids)
+printf -v inside 'cd %q && FLEET_STATE=%q %q desks layout enable >%q 2>&1; echo $? >%q' "$W" "$FLEET_STATE" "$FLEET" "$T/enable.log" "$T/enable.rc"
+tm new-window -d -t "=$FLEET_TMUX_SESSION:21" "$inside"
+t "inside tmux: layout enable finishes" await_geometry test -s "$T/enable.rc"
+eq "inside tmux: layout enable turns the layout on" "0 1" "$(cat "$T/enable.rc") $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
+t "inside tmux: enable hides AUTH, INBOX and OUTBOX alive" await_geometry all_hidden
+eq "inside tmux: enable keeps every optional desk's pane and process" "$ids_before" "$(optional_ids)"
+t "inside tmux: enable keeps ROUTE and DECIDE together" test "$(geo ROUTE window_id)" = "$(geo DECIDE window_id)"
+if FLEET_ROLE=worker FLEET_NAME=lane1 layout enable >/dev/null 2>&1; then echo "FAIL a worker lane may enable the layout"; FAILS=$((FAILS+1)); else echo "PASS a worker lane can't enable the layout"; fi
+"$FLEET" desks layout enable >/dev/null || exit 1
+eq "enable again is a no-op" "$ids_before" "$(optional_ids)"
+printf -v inside_restart 'cd %q && FLEET_STATE=%q %q desks restart DECIDE --wait --no-proof --poll .5 --timeout 30 >%q 2>&1; echo $? >%q' \
+  "$W" "$FLEET_STATE" "$FLEET" "$T/restart.log" "$T/restart.rc"
+decide_before=$(pane DECIDE)
+tm new-window -d -t "=$FLEET_TMUX_SESSION:22" "$inside_restart"
+for ((n=0; n<600; n++)); do [ -s "$T/restart.rc" ] && break; sleep .1; done
+t "inside tmux: desks restart finishes" test -s "$T/restart.rc"
+eq "inside tmux: desks restart keeps the adaptive layout on" "0 1" "$(cat "$T/restart.rc") $(tm show-options -qv -t "$FLEET_TMUX_SESSION" @fleet-desk-layout)"
+t "inside tmux: the restarted DECIDE is a new pane next to ROUTE" test "$(pane DECIDE)" != "$decide_before" -a "$(geo ROUTE window_id)" = "$(geo DECIDE window_id)"
+t "inside tmux: optional desks stay hidden after the restart" await_geometry all_hidden
+layout disable || exit 1
 # Compare all WATCH/LEARN/INBOX combinations with the regular launcher.
 # Keep the OUTBOX and core panes between cases; reset only deskB.
 deskb_geometry() {

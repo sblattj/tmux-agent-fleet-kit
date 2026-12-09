@@ -5,7 +5,9 @@
 #   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #   fleet desks layout show|hide AUTH|INBOX|OUTBOX   request or hide an optional desk pane
 #   fleet desks layout show|hide BROWSER-JOBS   request or hide the on-demand browser pane from an unscoped shell
-#   fleet desks layout refresh   reconcile the opt-in layout (FLEET_DESK_LAYOUT=1 fleet desks up)
+#   fleet desks layout enable    turn the adaptive layout on for this tmux session, inside tmux too; moves live desks only
+#                                and starts none (every fleet update turns it on, unless a disable says otherwise)
+#   fleet desks layout refresh   reconcile the adaptive layout
 #   fleet desks layout disable   restore the previous desk layout (also FLEET_DESK_LAYOUT=0 fleet desks up)
 #   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
@@ -213,15 +215,15 @@ if [ "${1:-}" = layout ]; then
   esac
   case $verb:$role:${3:-} in
     show::|hide::) usage ;;
-    show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|disable::*|disable:route:*)
+    show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|disable::*|disable:route:*|enable::*|enable:route:*)
       shift
-      if [ "$verb" = disable ]; then
+      if [ "$verb" = disable ] || [ "$verb" = enable ]; then
         [ "$#" -eq 1 ] || usage
         lock_desk_setup
       fi
       desk_layout "$@"
       exit ;;
-    show:*|hide:*|refresh:*|disable:*) die "role $role can't desks layout $verb ${3:-}" ;;
+    show:*|hide:*|refresh:*|disable:*|enable:*) die "role $role can't desks layout $verb ${3:-}" ;;
     *) usage ;;
   esac
 fi
@@ -901,7 +903,8 @@ if [ "$layout_active" = disabling ] || { [ -n "$layout_saved" ] && [ "${FLEET_DE
 elif [ -n "$layout_saved" ]; then
   adaptive=1
 elif [ "$layout_active" = 0 ] && [ "${FLEET_DESK_LAYOUT:-}" = 1 ] && [ -n "${TMUX:-}" ]; then
-  echo "WARN run FLEET_DESK_LAYOUT=1 fleet desks up from outside tmux to re-enable the layout"
+  # a pane started while the layout was on inherited the flag, so it can't be told from a fresh request (#446)
+  echo "WARN FLEET_DESK_LAYOUT=1 is ignored inside tmux after a disable; run fleet desks layout enable to turn it on"
 elif [ "${FLEET_DESK_LAYOUT:-$layout_active}" = 1 ]; then
   adaptive=1
 fi
@@ -961,8 +964,10 @@ if [ "$adaptive" = 0 ] && [ -z "$layout_saved" ]; then
 elif [ "$created" = 1 ] && [ "$dry" = 0 ]; then
   tm select-window -t "=$SESSION:0" 2>/dev/null || true
 fi
-if [ "$adaptive" = 1 ] && [ "$dry" = 0 ] && [ "$layout_rollback_pending" = 0 ]; then
-  desk_layout enable
+if [ "$adaptive" = 1 ] && [ "$layout_rollback_pending" = 0 ]; then
+  if [ "$dry" = 1 ]; then echo "would enable the adaptive desk layout: ROUTE | DECIDE in deskA, AUTH, INBOX and OUTBOX shown on request"
+  else desk_layout enable
+  fi
 fi
 pn() { if unsure "$1" && ! live "$1"; then printf 'left down'; elif idle_parked "$1"; then printf parked; else roster_get "$1" pane; fi; } # an idle-parked desk's pane id is stale
 ob=; if live OUTBOX || idle_parked OUTBOX; then ob=" | OUTBOX=$(pn OUTBOX)"; fi  # shown once it runs (a desks line may leave it out)

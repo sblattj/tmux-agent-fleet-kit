@@ -5,10 +5,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 bridge=${FLEET_TEST_BRIDGE:-$ROOT}
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-update-migration.XXXXXX")
 tmp=$(cd "$tmp" && pwd -P)
-trap 'rm -rf "${tmp:?}"' EXIT
+tmux_dir=$(mktemp -d /tmp/fum.XXXXXX)  # every run's default tmux socket is the test's own, never the fleet's (#446)
+trap 'rm -rf "${tmp:?}" "${tmux_dir:?}"' EXIT
 
 isolated() {
-  env -i PATH="$PATH" HOME="$tmp/git-home" GIT_CONFIG_NOSYSTEM=1 \
+  env -i PATH="$PATH" HOME="$tmp/git-home" GIT_CONFIG_NOSYSTEM=1 TMUX_TMPDIR="$tmux_dir" \
     GIT_AUTHOR_NAME=fixture GIT_AUTHOR_EMAIL=fixture@example.invalid \
     GIT_COMMITTER_NAME=fixture GIT_COMMITTER_EMAIL=fixture@example.invalid "$@"
 }
@@ -149,7 +150,7 @@ done
 g push -q "$tmp/origin.git" v0.99.0 "v0.99.0^{}:refs/heads/fixture"
 
 case_env() {
-  env -i PATH="${case_path:-$PATH}" HOME="$case_dir/home" TMPDIR="$case_dir/tmp" GIT_CONFIG_NOSYSTEM=1 \
+  env -i PATH="${case_path:-$PATH}" HOME="$case_dir/home" TMPDIR="$case_dir/tmp" GIT_CONFIG_NOSYSTEM=1 TMUX_TMPDIR="$tmux_dir" \
     FLEET_PREFIX="$case_dir/prefix" FLEET_STATE="$case_dir/state" FLEET_CONFIG_DIR="$case_dir/config" \
     FLEET_UPDATE_API="file://$case_dir/api" FLEET_UPDATE_TARBALLS="file://$tmp/tarballs" \
     FLEET_UPDATE_TIMEOUT="${case_timeout:-20}" LC_ALL=C \

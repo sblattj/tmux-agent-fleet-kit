@@ -26,7 +26,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_CLIS | empty | the CLIs the kit is in use for on this box, spaces or commas (`claude codex`); env, else `rules.env`. When set, `fleet doctor install` checks only these (issue #284); empty: install markers, roster lanes and kit files decide |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per Git network call, Git archive extraction, API request or read-only `fleet update` migration hook (the tarball download gets six times this; applying a migration has no limit) |
 | FLEET_NODE_PROBE_TIMEOUT | `5` | seconds the node lookup may take in total, for `$SHELL` and the account's own shell together. Anything but a number above 0 means the default (#473) |
-| FLEET_DESK_LAYOUT | empty | `1` on `fleet desks up` turns the adaptive desk layout on for that tmux session, `0` turns it off again (#446); empty keeps what the session has, which is off unless you turned it on |
+| FLEET_DESK_LAYOUT | empty | `1` on `fleet desks up` turns the adaptive desk layout on for that tmux session, `0` turns it off again (#446); empty keeps what the session has. An applied `fleet update` and `fleet desks layout enable` turn it on without this variable |
 | FLEET_BROWSE_IDLE_SECS | `1800` | seconds after which `fleet browse tabs sweep` tries to park an idle reserved tab: it closes it only when cdp-toolkit 3.15.0 or later shows nothing in it can be lost, else records why it stays open (#451) |
 | FLEET_UPDATE_REPO | `sblattj/tmux-agent-fleet-kit` | the GitHub repo a copied tree updates from |
 | FLEET_UPDATE_API / FLEET_UPDATE_TARBALLS | `https://api.github.com/repos/$FLEET_UPDATE_REPO` / `https://github.com/$FLEET_UPDATE_REPO/archive/refs/tags` | a copied tree's release lookup (`$API/releases/latest`, `tag_name`) and tarball base (`$TARBALLS/vX.Y.Z.tar.gz`); tests use `file://` |
@@ -1520,12 +1520,21 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `auto: on` or `auto: off (since HH:MM[, back on at HH:MM])` from `fleet auto`.
 
 ### fleet desks layout (lib/fleet_desk_layout.py, issue #446)
-- Off by default. `FLEET_DESK_LAYOUT=1 fleet desks up` turns it on for that tmux session, and it stays on until
-  `fleet desks layout disable` or `FLEET_DESK_LAYOUT=0 fleet desks up`. After a disable, `FLEET_DESK_LAYOUT=1` from inside
-  tmux only prints a WARN: run it from outside.
-- `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `refresh`, `disable`. Roles: `route` and `decide` may show and hide
-  any of the three desks, `auth`, `inbox` and `outbox` only their own; `refresh` and `disable` are for `route` and a shell with
-  no role. `BROWSER-JOBS` (the browser supervisor's pane) is for a shell with no role, and needs a live browser pane.
+- `fleet desks layout enable` (roles `route` and a shell with no role, inside or outside tmux) turns it on for the fleet's
+  tmux session under the desks lock: it saves the status options, sets `@fleet-desk-layout` to 1 and lays the live desks
+  out with `break-pane`/`join-pane` (same pane ids and processes). It starts no desk; running it again changes nothing.
+  `FLEET_DESK_LAYOUT=1 fleet desks up` also turns it on. It stays on until `fleet desks layout disable` or
+  `FLEET_DESK_LAYOUT=0 fleet desks up`. After a disable, `FLEET_DESK_LAYOUT=1` from inside tmux only prints a WARN that
+  names `fleet desks layout enable`. `fleet desks restart` keeps whatever the session has.
+- Every applied `fleet update` migration (lib/fleet_update_migration.py `layout_on`) runs `fleet desks layout enable` at the
+  end, also when nothing was left to migrate. It acts only when a ROUTE pane started from this state's launch script is
+  live in the fleet session. It skips a session whose `@fleet-desk-layout` is `0` (a disable) unless the run was the 1.0
+  move, which refuses while the layout is on and so turns it on in any case. A failure or a 90-second timeout prints
+  `WARN migration: the adaptive desk layout is not on (...)`; the update stays done and exits 0. The layout-off refusal
+  applies only to the 1.0 move and to runs with desk units, not to a later release's units on a finished plan.
+- `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `disable`. Roles: `route` and `decide` may show and hide
+  any of the three desks, `auth`, `inbox` and `outbox` only their own; `enable`, `refresh` and `disable` are for `route` and a
+  shell with no role. `BROWSER-JOBS` (the browser supervisor's pane) is for a shell with no role, and needs a live browser pane.
 - Requests are tmux session options, cleared by `disable`. A requested pane shows once its desk is live and there is room; the
   status row reads `Shown: ... | Waiting: ...`. Hiding is `break-pane -d` into a `hidden-<name>` window.
 - Geometry: from 101 columns ROUTE is left of DECIDE, and DECIDE keeps 80 columns by 18 rows. Below that ROUTE is one row above a

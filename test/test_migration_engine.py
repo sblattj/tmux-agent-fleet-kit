@@ -32,6 +32,7 @@ import fleet_migration_panes  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
 import fleet_pr_lanes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
+LAYOUT_ON = core.layout_on  # Case stubs it; LayoutGuard runs the real one
 sys.path.insert(0, str(ROOT / "test"))
 from own_tmux import kill_own_tmux  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
@@ -52,7 +53,8 @@ class Case(unittest.TestCase):
         self.fresh()
         patches = [mock.patch.object(core, "UNIT_MODULES", self.modules),
                    mock.patch.object(core, "pending_line", lambda root: core.PENDING),  # this checkout may have a tag
-                   mock.patch.object(core, "validate_environment", lambda ctx: None),
+                   mock.patch.object(core, "validate_environment", lambda ctx, moved: None),
+                   mock.patch.object(core, "layout_on", lambda ctx, moved: None),  # test_migration_v1.py runs it
                    mock.patch.object(core, "way_back", lambda *args, **kw: [])]
         for patch in patches:
             patch.start()
@@ -65,8 +67,12 @@ class Case(unittest.TestCase):
         self.state, self.config = tmp / "state", tmp / "config"
         self.state.mkdir()
         self.config.mkdir()
+        sockets = tempfile.TemporaryDirectory(prefix="fe-", dir="/tmp")  # short: a socket path has ~104 bytes
+        self.addCleanup(sockets.cleanup)
+        self.tmux_dir = sockets.name  # the default socket is the test's own, never the fleet's (#446)
         env = mock.patch.dict(os.environ, {"HOME": str(tmp), "PATH": os.environ["PATH"], "FLEET_STATE": str(self.state),
-                                           "FLEET_CONFIG_DIR": str(self.config)}, clear=True)
+                                           "FLEET_CONFIG_DIR": str(self.config), "TMUX_TMPDIR": sockets.name},
+                              clear=True)
         env.start()
         self.addCleanup(env.stop)
         self.put("state/roster.json", {"ROUTE": {}, "LISTEN": {}, "INBOX": {}})
@@ -105,6 +111,44 @@ class Case(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         return module
+
+
+class LayoutGuard(Case):
+    """#446: the layout step at the end of an update writes to tmux. It must reach only this fleet's own session."""
+
+    def test_layout_talks_only_to_its_own_fleet(self):
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required")
+        # A session named like the fleet's, on the test's own default socket, whose ROUTE runs from another state.
+        other = self.state.parent / "other" / "launch"
+        other.mkdir(parents=True)
+        (other / "ROUTE.sh").write_text("exec sleep 600\n")
+        self.addCleanup(kill_own_tmux, "default")
+        subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "fleet", f"bash {other / 'ROUTE.sh'}"],
+                       check=True, timeout=10)
+        pane = subprocess.run(["tmux", "display-message", "-p", "-t", "fleet", "#{pane_id}"], check=True, text=True,
+                              capture_output=True, timeout=10).stdout.strip()
+        (self.state / "roster.json").write_text(json.dumps({"ROUTE": {"pane": pane, "role": "route", "cli": "claude"}}))
+        ctx = core.Ctx(core.Roots(), ROOT, "apply")
+        socket = ctx.tmux("display-message", "-p", "-t", "fleet", "#{socket_path}")
+        self.assertTrue(socket.startswith(os.path.realpath(self.tmux_dir)) or socket.startswith(self.tmux_dir),
+                        f"the test's tmux answers from {socket}, not its own {self.tmux_dir}")
+        calls, run = [], ctx.run
+
+        def record(argv, timeout, fds=()):
+            calls.append([str(arg) for arg in argv])
+            return run(argv, timeout, fds)
+        reads = {"has-session", "list-panes", "show-options", "display-message"}
+        with mock.patch.object(ctx, "run", record), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
+            LAYOUT_ON(ctx, True)
+        self.assertTrue(calls, "layout_on asked tmux nothing")
+        for argv in calls:
+            self.assertEqual(argv[0], "tmux", f"layout_on ran {argv} for a session that is not this fleet's")
+            self.assertIn(next(arg for arg in argv[1:] if not arg.startswith("-")), reads, argv)
+        self.assertEqual(out.getvalue() + err.getvalue(), "")
+        self.assertEqual(subprocess.run(["tmux", "show-options", "-qv", "-t", "fleet:", "@fleet-desk-layout"], text=True,
+                                        capture_output=True, timeout=10).stdout.strip(), "")
 
 
 class Run(Case):

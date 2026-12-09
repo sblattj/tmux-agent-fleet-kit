@@ -617,6 +617,113 @@ def wait_at(path):
         self.run_hook(tree)
         self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
 
+    def option(self):
+        return self.command(*self.tmux, "show-options", "-qv", "-t", "fixture:", "@fleet-desk-layout").stdout.strip()
+
+    def desk_windows(self):
+        out = self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{window_id}").stdout.split()
+        return dict(zip(out[::2], out[1::2]))
+
+    def later_tree(self, tree):
+        """The same tree a release later, with one more unit to apply on top of the finished 1.0 plan (#446)."""
+        (tree / "lib/fleet_migration_later.py").write_text(
+            "import fleet_update_migration as core\n\n\ndef second_units(ctx):\n"
+            "    return [core.FileUnit.change(ctx, 'second', 'second', 'state', 'second.json', core.json_snapshot({}))]\n")
+        hook = tree / "lib/fleet_update_migration.py"
+        hook.write_text(hook.read_text().replace('if __name__ == "__main__":',
+                                                 'UNIT_MODULES = (*UNIT_MODULES, "fleet_migration_later:second_units")\n'
+                                                 'if __name__ == "__main__":'))
+        return tree
+
+    def test_layout_turns_on_after_every_migration(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        rows = self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude"), ("worker-owned", "claude")])
+        pids = self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}").stdout
+        self.layout("@fleet-desk-layout", "0")  # what the 1.0 move asks for first: it turns it on in any case
+        result = self.run_hook(tree)
+        self.assertIn("migration: adaptive desk layout on", result.stdout, result.stderr)
+        self.assertEqual(self.option(), "1")
+        windows = self.desk_windows()
+        self.assertEqual(windows[rows["ROUTE"]["pane"]], windows[rows["DECIDE"]["pane"]])
+        self.assertNotEqual(windows[rows["ROUTE"]["pane"]], windows[rows["worker-owned"]["pane"]])
+        self.assertEqual(self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}").stdout
+                         .split().__len__(), pids.split().__len__())
+        for pane in pids.split()[::2]:
+            self.assertIn(pane, windows)  # moved, never restarted
+        # Again with nothing to do: the same answer, the same panes.
+        again = self.run_hook(tree)
+        self.assertIn("migration: adaptive desk layout on", again.stdout)
+        self.assertEqual((self.option(), self.desk_windows()), ("1", windows))
+        # A later release adds a unit on top of the finished plan: the layout may stay on, and does.
+        later = self.later_tree(tree)
+        result = self.run_hook(later)
+        self.assertNotIn("adaptive desk layout is active", result.stderr)
+        self.assertTrue((self.state / "second.json").exists())
+        self.assertIn("migration: adaptive desk layout on", result.stdout)
+        self.assertEqual((self.option(), self.desk_windows()), ("1", windows))
+
+    def test_a_later_update_keeps_a_disable(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
+        self.run_hook(tree)
+        self.assertEqual(self.option(), "1")
+        self.command(tree / "bin/fleet", "desks", "layout", "disable")
+        self.assertEqual(self.option(), "0")
+        for hook in (tree, self.later_tree(tree)):  # nothing to do, then a later unit
+            result = self.run_hook(hook)
+            self.assertIn("adaptive desk layout left off", result.stdout)
+            self.assertEqual(self.option(), "0")
+        self.assertTrue((self.state / "second.json").exists())
+
+    def test_layout_failure_only_warns(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "claude")])
+        desks = tree / "bin/fleet-desks"
+        real = desks.read_text()
+        desks.write_text('#!/bin/sh\n[ "$1 $2" = "layout enable" ] && { echo "FAIL fixture layout" >&2; exit 3; }\n'
+                         + real.split("\n", 1)[1])
+        result = self.run_hook(tree)  # exit 0: the update is done
+        self.assertIn("WARN migration: the adaptive desk layout is not on (FAIL fixture layout)", result.stderr)
+        self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
+        self.assertNotEqual(self.option(), "1")
+        desks.write_text(real)
+        self.assertIn("migration: adaptive desk layout on", self.run_hook(tree).stdout)  # and the rerun repairs it
+
+    def test_layout_leaves_a_session_it_does_not_own(self):
+        """Same socket and session name, but the desks run from another state's launch scripts: not this fleet's."""
+        tree = self.hook_tree()
+        own = self.state
+        self.state = self.tmp / "other-fleet"
+        try:
+            rows = self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
+        finally:
+            self.state = own
+        write_json(own / "roster.json", rows)
+        self.state_fixture()
+        before = (self.option(), self.desk_windows())
+        result = self.run_hook(tree)
+        self.assertIn("migration: finished", result.stdout)
+        self.assertNotIn("adaptive desk layout", result.stdout + result.stderr)
+        self.assertEqual((self.option(), self.desk_windows()), before)
+        self.assertNotEqual(self.desk_windows()[rows["ROUTE"]["pane"]], self.desk_windows()[rows["DECIDE"]["pane"]])
+
+    def test_layout_turns_on_from_inside_tmux(self):
+        tree = self.hook_tree()
+        self.state_fixture()
+        rows = self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
+        socket, pid = self.command(*self.tmux, "display-message", "-p", "-t", rows["ROUTE"]["pane"],
+                                   "#{socket_path} #{pid}").stdout.split()
+        self.env.update(TMUX=f"{socket},{pid},0", TMUX_PANE=rows["ROUTE"]["pane"], FLEET_ROLE="route",
+                        FLEET_NAME="ROUTE")  # an update typed in the ROUTE pane
+        result = self.run_hook(tree)
+        self.assertIn("migration: adaptive desk layout on", result.stdout, result.stderr)
+        self.assertEqual(self.option(), "1")
+        windows = self.desk_windows()
+        self.assertEqual(windows[rows["ROUTE"]["pane"]], windows[rows["DECIDE"]["pane"]])
+
     def test_rollback_after_a_partial_apply(self):
         tree = self.killed_after_first_change()
         self.run_hook(tree, "--rollback")

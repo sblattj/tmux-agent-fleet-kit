@@ -9,6 +9,7 @@
 - Claude's account dialog: Copy is the default between two personal gmail accounts, and never picked otherwise (#374). Whatever `account_dialog` is on (`fresh`, `copy` or `continue`), a session started under one vaulted personal gmail account with another one signed in gets "Copy to <account> and continue", and the roster follows the copied session. On any other pair `copy` does what `fresh` does, so a work account never gets Copy. A typed `fleet account-dialog answer --mode continue|fresh` is kept as asked. The kit reads each vaulted account's address only as a yes or no and prints none; `fleet account-dialog check` adds a `copy` line. This replaces 1.0.0's "Copy ... is never confirmed".
 - The move to 1.0 now takes fleets whose desks run on Antigravity CLI (`agy`). A rehearsal with a full fleet of agy desks, INBOX included, runs the update to the end and passes the checks the Claude Code cases pass, each kept desk back on its own conversation. Desks on Codex, OpenCode and Kiro still make the update refuse.
 - An agy desk showing agy's feedback survey ("How's the CLI experience so far?") no longer stalls `fleet desks restart` or the move to 1.0, which used to call it busy and refuse. The idle check presses the survey's own Skip (0) once and reads the desk again; a survey that stays is named in the reason. A desk launched without `showFeedbackSurvey` set to false can show the survey.
+- The adaptive desk layout turns on at the end of every applied `fleet update`, the 1.0 move and later ones, also when the update is typed inside tmux. A failure only warns; the update stays done. A later update keeps an explicit `fleet desks layout disable`. The layout-off refusal now covers only the 1.0 move and runs that restart desks (#446).
 
 ### Fixed
 
@@ -16,6 +17,10 @@
 - A send the adapter proves didn't go out (an exit code in `send.not_delivered_exit` with `ok` false and `sent` false, or the built-in Messages sender's exit 3) no longer uses up the approval: the draft keeps its card, and OUTBOX can send it again with no new approval. An unclear or failed send still spends it.
 - A Codex lane no longer waits on a startup, resume or tool prompt: `fleet launch --cli codex` (tmux and ACP) trusts the lane folder and its git root for that run without changing `config.toml`, skips hook-trust, update, working-directory, model-migration and config-import prompts, unarchives an archived session before `codex resume`, turns off `request_user_input` and MCP elicitation prompts, and routes a sign-in or wrong-account prompt to AUTH (`fleet auth ask`) after closing the stalled pane with no keys typed. `fleet auth mcp-login SERVER --cli codex` renews an HTTP MCP server's OAuth login for Codex (#525).
 - `fleet outbox stage ID` on a draft that is already staged printed `OK` and did nothing: the whosaid adapter skipped it and the kit ignored the skip. It now says `ID is already staged`, runs nothing and exits 1; `fleet outbox stage ID --replace` puts it back in its chat through the new `adapter.replace` command (for the whosaid format, its stage command plus `--replace`). A whosaid `ID: skip, ...` line is also reported as not staged, exit 1, instead of `OK`.
+
+### Added
+
+- `fleet desks layout enable` turns the adaptive desk layout on from inside or outside tmux, moving live desks only; after a disable, `FLEET_DESK_LAYOUT=1` inside tmux points to it. `fleet desks restart` from inside tmux keeps the layout on (#446).
 
 ## v1.0.0 (2026-12-09)
 
