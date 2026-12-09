@@ -24,6 +24,8 @@ class Stray(InboxCase):
                                     ('at("stop INBOX", die, after=True)', [], True)):
             code, out = self.run_it(hook=hook)
             self.assertEqual((code, self.inbox_panes(), "INBOX" in self.roster()), (9, left, has_row), hook + out)
+            if has_row:  # the next run's checks refuse a desk row without its CLI
+                self.assertEqual(self.roster()["INBOX"].get("cli"), "claude", hook)
         self.ok()
         self.one_inbox()
         self.assertNotEqual(self.inbox_panes(), first)

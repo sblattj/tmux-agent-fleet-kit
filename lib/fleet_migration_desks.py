@@ -657,7 +657,9 @@ class StartInbox(core.Unit):
         for pane, pid in self.strays(again).items():
             # The mark comes first: after a kill, this row must not pass for a started INBOX.
             self.remember(stray=[pane, pid], under=self.ctx.roster().get("INBOX"))
-            fleet_roster.merge("INBOX", {"pane": pane, "pid": pid, "session_id": None}, str(self.ctx.roots.state))
+            # with its CLI: a kill leaves this row, and the next run's checks refuse a desk row without one
+            fleet_roster.merge("INBOX", {"pane": pane, "pid": pid, "session_id": None, "cli": self.cli()},
+                               str(self.ctx.roots.state))
             try:
                 self.close_stray(fd, again)
             except core.Refusal as exc:
@@ -710,8 +712,10 @@ class StartInbox(core.Unit):
             found = self.strays(AGAIN)
             if found and "started" not in self.record:
                 raise core.Refusal(f"INBOX runs in pane {next(iter(found))}, which the roster doesn't have; close it, {AGAIN}")
-            cli = row(self.ctx, "INBOX").get("cli") or fleet_roles.resolve("cli", "desks", settings=self.ctx.roles())[0]
-            core.require_tested_cli("INBOX", cli, self.ctx.old)
+            core.require_tested_cli("INBOX", self.cli(), self.ctx.old)
+
+    def cli(self):
+        return row(self.ctx, "INBOX").get("cli") or fleet_roles.resolve("cli", "desks", settings=self.ctx.roles())[0]
 
     def apply(self):
         if self.record.get("started"):
