@@ -8,7 +8,7 @@
   and checks a subset (SYSTEM=N:FILE); a missing name and a file run outside the set are red; part.json holds one unit per process. One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
 - workflow: tests.yml has its triggers (push, pull request, nightly schedule, dispatch input), the matrix has exactly the
-  parts the last job expects for each macOS shape (full 5, set 4 of test/macos_set.txt) and for Linux, and that job always runs,
+  parts the last job expects for each macOS shape (full 5, set 5 of test/macos_set.txt) and for Linux, and that job always runs,
   needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
 Run: python3 -m unittest test/test_ci_parts.py
 """
@@ -426,7 +426,7 @@ def workflow_problems(text):
               "        default: ''", "      macos_runner:", "        type: string", "        default: ''"]:
         out.append(f"triggers: {on}")
     last = block(text, "  complete:")
-    # the matrix is one expression holding both macOS shapes (each with the 16 Linux rows); the last job's expectation
+    # the matrix is one expression holding both macOS shapes (each with the same Linux rows); the last job's expectation
     # for macOS uses the same condition. Whole-expression regexes, so a changed condition or row is red.
     m = re.search(r"include: >-\n(.*?)\n    defaults:", text, re.S)
     inc = re.fullmatch(r"\$\{\{ fromJSON\((\(.*\)) && '(\[.*\])' \|\| '(\[.*\])'\) \}\}", " ".join(m[1].split()) if m else "")
@@ -511,11 +511,11 @@ class Workflow(unittest.TestCase):
                 ("pull_request removed", "\n  pull_request:\n", "\n", "triggers"),
                 ("result not passed", ' --result "$RESULT"', "", "job result"),
                 ("full part dropped", '{"os":"macos-latest","part":"2/5","id":2},', "", "parts (full)"),
-                ("set part dropped", '{"os":"macos-latest","part":"2/4","id":2,"set":"test/macos_set.txt"},', "", "parts (set)"),
+                ("set part dropped", '{"os":"macos-latest","part":"2/5","id":2,"set":"test/macos_set.txt"},', "", "parts (set)"),
                 ("full expect changed", "'Darwin=5'", "'Darwin=6'", "parts (full)"),
-                ("set expect count changed", "Darwin=4:test/macos_set.txt", "Darwin=3:test/macos_set.txt", "parts (set)"),
-                ("set expect loses the set", "Darwin=4:test/macos_set.txt", "Darwin=4", "parts (set)"),
-                ("linux expect changed", "--expect Linux=16", "--expect Linux=15", "parts ("),
+                ("set expect count changed", "Darwin=5:test/macos_set.txt", "Darwin=4:test/macos_set.txt", "parts (set)"),
+                ("set expect loses the set", "Darwin=5:test/macos_set.txt", "Darwin=5", "parts (set)"),
+                ("linux expect changed", "--expect Linux=22", "--expect Linux=21", "parts ("),
                 ("condition differs in the last job", "inputs.macos == 'full')) && 'Darwin=5'",
                  "inputs.macos == 'set')) && 'Darwin=5'", "different conditions"),
                 ("schedule removed", "  schedule:\n    - cron: '17 6 * * *'\n", "", "triggers"),
