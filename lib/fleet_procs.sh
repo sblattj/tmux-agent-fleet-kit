@@ -16,10 +16,13 @@ proc_id() { # pid -> "start time<TAB>args" while it runs, nothing once it has ex
 # awk program for stop_procs and grow_procs, over "pid ppid pgid" lines; skip is a list of pids. grow() adds to out[] the
 # children of what is in it, and the members of a group that one of them leads: a step whose parent has exited (a double
 # fork, `( cmd & )`, a daemon) has no parent in the lane any more, but keeps its group. A group counts only while its
-# leader runs and is in out[], so its id can't be another process's, and never the group of a skipped pid (this park and
-# its caller). A group whose leader has exited, and a step in a new session (setsid), are not found (#479).
+# leader runs and is in out[], so its id can't be another process's; never when that leader is in weak (a recorded pid
+# matched by its command line alone, which can be another process with the same command line); and never the group of a
+# skipped pid (this park, its caller, a kept side run). A group whose leader has exited, and a step in a new session
+# (setsid), are not found (#479).
 PROC_TREE_AWK='
-  BEGIN { n = split(skip, a, " "); for (i = 1; i <= n; i++) no[a[i]] = 1 }
+  BEGIN { n = split(skip, a, " "); for (i = 1; i <= n; i++) no[a[i]] = 1
+          n = split(weak, a, " "); for (i = 1; i <= n; i++) ours[a[i]] = 1 }
   { par[$1] = $2; grp[$1] = $3 }
   function grow(say,    n, c) {
     for (c in no) if (c in grp) ours[grp[c]] = 1
@@ -31,12 +34,13 @@ PROC_TREE_AWK='
       }
     }
   }'
-stop_procs() { # pane-pid [roster-pid] -> a record, "pid<TAB>start<TAB>args" lines, of the pane process, its descendants and the roster pid
+stop_procs() { # pane-pid [roster-pid] [pids to leave out] -> a record, "pid<TAB>start<TAB>args" lines, of the pane process,
+  # its descendants and the roster pid
   local root=$1 extra=${2:-} all pids p
   all=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null || true)
   pids=
   if [ -n "$root" ]; then
-    pids=$(printf '%s\n' "$all" | awk -v r="$root" -v skip="$$ $PPID" "$PROC_TREE_AWK"'
+    pids=$(printf '%s\n' "$all" | awk -v r="$root" -v skip="$$ $PPID ${3:-}" "$PROC_TREE_AWK"'
       END { out[r] = 1; grow(); for (p in out) print p }')
   fi
   case " $(printf '%s ' $pids)" in *" $extra "*) ;; *) [ -z "$extra" ] || pids="$pids $extra" ;; esac
@@ -62,22 +66,30 @@ same_proc() { # pid start args -> 0 while that pid is the recorded process: the 
   now=$(proc_id "$1")
   [ -n "$now" ] && { [ "${now%%$'\t'*}" = "$2" ] || [ "${now#*$'\t'}" = "$3" ]; }
 }
-reap_left() { # a record -> sets $left to the pids that still run
-  local p s a
-  left=
-  while IFS=$'\t' read -r p s a; do [ -n "$p" ] && [ -n "$a" ] && same_proc "$p" "$s" "$a" && left="$left $p"; true; done <<< "$1"
+reap_left() { # a record -> sets $left to the pids that still run, and $weak to those of them whose start time differs
+  local p s a now sure=
+  left= weak=
+  while IFS=$'\t' read -r p s a; do  # same_proc's two rules, with one look at the process
+    [ -n "$p" ] && [ -n "$a" ] || continue
+    now=$(proc_id "$p")
+    [ -n "$now" ] || continue
+    if [ "${now%%$'\t'*}" = "$s" ]; then left="$left $p"; sure="$sure $p"
+    elif [ "${now#*$'\t'}" = "$a" ]; then left="$left $p"; weak="$weak $p"; fi
+  done <<< "$1"
+  a=$weak weak=
+  for p in $a; do case "$sure " in *" $p "*) ;; *) weak="$weak $p" ;; esac; done  # unless another line of it matched its start time
 }
 grow_procs() { # a record, pids to leave out -> the record and whatever its running processes have started since
-  local left p new=
+  local left weak p new=
   reap_left "$1"
-  new=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v roots="$left" -v skip="$2 $$ $PPID" "$PROC_TREE_AWK"'
+  new=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null | awk -v roots="$left" -v weak="$weak" -v skip="$2 $$ $PPID" "$PROC_TREE_AWK"'
     END { n = split(roots, a, " "); for (i = 1; i <= n; i++) if (a[i] in par) out[a[i]] = 1; grow(1) }' || true)
   printf '%s\n' "$1"
   record_procs $new
 }
 end_tree() { # a record, pids to leave out -> ends all of it and what it starts meanwhile (park). FLEET_STOP_WAIT (5 s) to exit
   # on its own, then TERM, then KILL, 2 s each. Sets $procs (the whole record), $ended (signalled) and $left (still running)
-  local step end p i sent old
+  local step end p i sent old weak
   procs=$1; ended=
   for step in WAIT TERM KILL; do
     sent=
@@ -109,7 +121,7 @@ end_tree() { # a record, pids to leave out -> ends all of it and what it starts 
 }
 reap_procs() { # a record -> waits FLEET_STOP_WAIT (5 s), then TERM, then KILL each survivor; prints them
   # Checked every 0.2 s, so a lane that exits on its own (or on TERM) is seen at once instead of on the next second.
-  local procs=$1 p s a left= end i termed
+  local procs=$1 p s a left= weak= end i termed
   [ -n "$procs" ] || return 0
   end=$(( $(date +%s) + ${FLEET_STOP_WAIT:-5} ))
   while :; do

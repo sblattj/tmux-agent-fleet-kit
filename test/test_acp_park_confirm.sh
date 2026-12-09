@@ -150,6 +150,13 @@ STEPS = {"steps": 'while [ ! -e "$2/go" ]; do sleep 0.1; done; sleep 1; "$0" -c 
 if os.environ.get("TOOLS") in STEPS:
     subprocess.Popen(["bash", "-c", STEPS[os.environ["TOOLS"]], sys.executable, TOOL, store], start_new_session=True,
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+if os.environ.get("TOOLS") == "sidekid":  # L leads its own group and starts K in it; K (registered as a kept side run by the
+    # test) double-forks a step after "go", so that step's parent is gone and its group is L's
+    kid = os.path.join(store, "kid.sh")
+    open(kid, "w").write('echo $$ > "$3/side.t"; mv "$3/side.t" "$3/side.pid"; while [ ! -e "$3/go" ]; do sleep 0.1; done; sleep 1\n'
+                         '( "$1" -c "$2" "$3/step.pid" & ); exec sleep 300\n')
+    subprocess.Popen(["bash", "-c", 'bash "$3" "$0" "$1" "$2" & exec sleep 300', sys.executable, TOOL, store, kid],
+                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 if os.environ.get("TOOLS") == "park":  # a park that this lane starts itself, in its own process group
     env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME")}
     subprocess.Popen(["bash", "-c", 'while [ ! -e "$1/go" ]; do sleep 0.1; done; "$0" park "$2" --no-compact > "$1/self.out" 2>&1',
@@ -213,6 +220,21 @@ for how in orphan early; do
   t "$how: a process outside the lane still runs" runs "$OUTSIDE"
 done
 kill "$OUTSIDE" 2>/dev/null; wait "$OUTSIDE" 2>/dev/null
+# --keep-sides: a kept side run in the group another lane process leads double-forks a step. That step is the side run's,
+# not found by its parent any more, and stays with it; the rest of the lane is ended
+export TOOLS=sidekid; FLEET_ACP_STOP_WAIT=4 tup xsidekid late; unset TOOLS
+SIDE=$(pidof side); TOOLPIDS="$TOOLPIDS $SIDE"
+t "kept side run's step: control, the side run is in a group it does not lead" [ -n "$SIDE" -a "$(ps -p "${SIDE:-0}" -o pgid= | tr -d ' ')" != "$SIDE" ]
+python3 "$HERE/../lib/fleet_side.py" start --parent xsidekid --host codex --pid "$SIDE" > /dev/null
+: > "$STUB_ACP_STORE/go"; FLEET_ACP_STOP_WAIT=4 lane park xsidekid --no-compact --keep-sides > "$T/steps.out" & PARK=$!
+STEP=$(pidof step); TOOLPIDS="$TOOLPIDS $STEP"
+t "kept side run's step: control, it runs without a parent, in the side run's group" orphaned "${STEP:-0}"
+wait "$PARK"; rc=$?
+t "kept side run's step: park says OK" [ "$rc:$(row xsidekid)" = 0:parked ] || cat "$T/steps.out"
+t "kept side run's step: the side run still runs" runs "${SIDE:-0}"
+t "kept side run's step: so does its step" runs "${STEP:-0}"
+t "kept side run's step: the other command is gone" gone "$TOOL"
+for p in $SIDE $STEP; do kill -KILL "$p" 2>/dev/null; done
 # a park the lane starts itself ends the lane and not itself
 export TOOLS=park PARK_FLEET=$FLEET PARK_NAME=e1; tup e1; unset TOOLS; : > "$STUB_ACP_STORE/go"
 for i in $(seq 300); do [ "$(row e1)" = parked ] && break; sleep 0.1; done

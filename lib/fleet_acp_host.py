@@ -471,7 +471,8 @@ def end(name, check=False, tree=False, keep=False):
     descendants (the agent's, when the host is gone) and its wrapper script, but never this process and the commands it runs
     in when the lane itself started it. keep: nor the lane's kept side runs (issue #479). What those processes start meanwhile
     counts too, as long as a look at the table still finds its parent running, or the leader of its group, when that leader is
-    one of them and its group is not this command's. A step in a new session whose parent has exited is not found."""
+    one of them and its group is neither this command's nor a kept side run's. A step in a new session whose parent has exited
+    is not found."""
     t, st, host, agent, doubt = find_procs(name)
     if doubt:
         return 1, "can't confirm that %s still belongs to %s, so nothing was ended. Look at it with ps: a retry says the same while " \
@@ -504,10 +505,11 @@ def end(name, check=False, tree=False, keep=False):
         if snap:
             spare(t)
             todo = rest(t)
-            ours = {t[p][1] for p in mine if p in t}
+            # not the group of this command, nor of a kept side run: its orphaned step is kept with it
+            ours = {t[p][1] for p in mine if p in t} | {t[p][1] for p in kept if p in t and t[p][2] == kept[p]}
             while todo:
                 p = todo.pop()
-                lead = p not in ours and t[p][1] == p  # leads its own group, and it is not the group of this command
+                lead = p not in ours and t[p][1] == p  # leads its own group, and not one of those
                 new = [c for c in t if (t[c][0] == p or (lead and t[c][1] == p)) and c not in mine
                        and kept.get(c) != t[c][2] and snap.get(c) != t[c][2]]
                 snap.update((c, t[c][2]) for c in new)

@@ -2267,9 +2267,14 @@ cmd_park() {
   if [ "$name" = BROWSER-JOBS ]; then FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_browser_job.py" finish-tabs >&2 || true; fi
   local procs left= ended=  # issue #479 (end_tree sets all three): the lane's own processes; what an earlier park could not end is checked again
   procs=$(roster_get "$name" parkLeft)
+  # never this park itself, started inside the lane, nor the parent that holds its lane lock (lock_lane_command), nor a kept
+  # side run, nor what those lead in their process groups; read before the pane is touched
+  local skip="$$ $PPID" kept=
+  if [ -n "$keep" ]; then kept=$(kept_sides "$name") || die "can't tell which side runs of $name to keep, so its leftover processes were not ended; not parked"; fi
+  skip="$skip $kept"
   if lane_owns_pane "$name" "$pane"; then
     panepid=$(live_pane_pid "$pane")  # none for a dead pane: its pid and the row's can be any process by now
-    procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid")")  # before the C-c: an orphan can't be traced back later
+    procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$panepid" "" "$kept")")  # before the C-c: an orphan can't be traced back later
     if [ -n "$panepid" ] && [ -n "$pid" ] && [ "$pid" != "$panepid" ]; then clipid=$pid; fi
     # issue #505: the move to 1.0 must not cut off a turn or a side run. Right before the C-c, because all of the above takes seconds
     if [ "${FLEET_PARK_IF_IDLE:-}" = 1 ] && ! v=$("$HERE/fleet-desks-restart" _idle "$name"); then
@@ -2286,7 +2291,7 @@ cmd_park() {
       case $args in *"$cli"*|*"$name"*|*launch/*) kill "$clipid" 2>/dev/null || true; sleep 1 ;; esac
     fi
     if lane_owns_pane "$name" "$pane"; then
-      procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$(live_pane_pid "$pane")")")  # and what it started since
+      procs=$(printf '%s\n%s\n' "$procs" "$(stop_procs "$(live_pane_pid "$pane")" "" "$kept")")  # and what it started since
       tm kill-pane -t "$pane" 2>/dev/null || true
     fi
     lane_alive "$name" "$pane" && die "could not close pane $pane of $name"
@@ -2294,9 +2299,10 @@ cmd_park() {
     die "can't tell whether pane $pane is still $name's, so it was not closed; not parked"
   fi
   [ "${FLEET_PARK_IF_IDLE:-}" != 1 ] || park_sides "$name" $keep
-  # never this park itself, started inside the lane, nor the parent that holds its lane lock (lock_lane_command)
-  local skip="$$ $PPID"
-  if [ -n "$keep" ]; then skip="$skip $(kept_sides "$name")" || die "can't tell which side runs of $name to keep, so its leftover processes were not ended; not parked"; fi
+  if [ -n "$keep" ]; then  # and a side run kept since the first read
+    kept=$(kept_sides "$name") || die "can't tell which side runs of $name to keep, so its leftover processes were not ended; not parked"
+    skip="$skip $kept"
+  fi
   procs=$(drop_procs "$procs" "$skip")
   if [ -n "$procs" ]; then
     end_tree "$procs" "$skip"

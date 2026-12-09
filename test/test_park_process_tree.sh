@@ -358,5 +358,49 @@ builtin kill "$outside" 2>/dev/null; wait "$outside" 2>/dev/null
 unset HOW
 mv "$T/cli0.py" "$T/cli.py"
 
+# ---- (11) the rules that grow a lane's tree, on a made-up process table ("pid ppid pgid"): a step whose parent exited is
+# found by the group its lane leader leads; never in the group of this park (or its caller), of a kept side run, or of a
+# recorded pid that matched by its command line alone (a reused pid); and never an outside group
+. "$(dirname "$LC")/../lib/fleet_procs.sh"
+TABLE='100 1 100
+101 100 100
+200 1 100
+300 1 300
+301 1 300
+400 100 400
+401 400 400
+402 401 400
+403 1 400
+500 100 500
+501 500 500
+502 1 500'
+grows() { # skip weak roots -> the pids found, sorted, on one line
+  printf '%s\n' "$TABLE" | awk -v skip="$1" -v weak="$2" -v roots="$3" "$PROC_TREE_AWK"'
+    END { n = split(roots, a, " "); for (i = 1; i <= n; i++) out[a[i]] = 1; grow(); for (p in out) print p }' | sort -n | tr '\n' ' '
+}
+eq "tree rules: the lane's orphan is found, the outside group and this park's group are not" "100 101 200 400 500 501 502 " "$(grows "401 402" "" 100)"
+eq "tree rules: a kept side run's group is left alone, also its orphan" "100 101 200 400 401 402 403 500 " "$(grows "501" "" 100)"
+eq "tree rules: a reused pid (command line only) brings no group" "300 " "$(grows "" "300" 300)"
+eq "tree rules: control, the same pid confirmed by its start time brings its group" "300 301 " "$(grows "" "" 300)"
+
+# ---- (12) a pid saved from an earlier park that is now another process with the same command line, which leads its own
+# group and has a step that double-forked: that step is not the lane's and stays
+cat > "$T/outside.py" <<'PY'
+import os, subprocess, sys, time
+os.setpgid(0, 0)  # leads its own group, like a shell job
+subprocess.Popen(["bash", "-c", '( exec python3 "$0" stubborn "$1" & )', sys.argv[1], sys.argv[2]])
+time.sleep(300)
+PY
+python3 "$T/outside.py" "$T/tool.py" "$T/outside.step" & X=$!
+O=$(waitpid "$T/outside.step")
+id=; for i in $(seq 1 50); do id=$(proc_id "$X"); [ -n "$id" ] && break; sleep 0.1; done
+t "reused pid: control, the outside step runs outside the outside process, in its group" orphaned "${O:-none}"
+lane REUSE codex plain
+jq --arg l "$X"$'\tThu Jan 1 00:00:00 2026\t'"${id#*$'\t'}" '.REUSE.parkLeft = $l' "$R" > "$R.t" && mv "$R.t" "$R"
+FLEET_STOP_WAIT=1 "$LC" park REUSE --no-compact > "$T/REUSE.out" 2>&1; rc=$?
+eq "reused pid: park exits 0" "0 parked" "$rc $(row REUSE status)"
+t "reused pid: the outside process's step still runs" kill -0 "${O:-none}"
+builtin kill -KILL "$X" ${O:+"$O"} 2>/dev/null; wait "$X" 2>/dev/null
+
 echo "---"
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "$FAILS FAIL"; exit 1; }
