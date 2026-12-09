@@ -121,6 +121,30 @@ class More(cases.Rehearsal):
         self.after(f, roster, panes, "LC_ALL=C")
         self.verdict()
 
+    def test_a_watch_loop_ends_with_watch(self):
+        """WATCH ran `fleet watch run` as a background command. A loop left running after WATCH is retired would send the
+        same PRs as the 1.0 finder, so closing WATCH must end it, also in a session of its own."""
+        f = self.claude_fleet("A", "v0.73.1")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        f.tmux("send-keys", "-t", roster["WATCH"]["pane"], "loop %s %s" % (f.kit / "bin/fleet", f.state), "Enter")
+        pids, end = f.log / "loop.pids", time.monotonic() + 30
+        while time.monotonic() < end and not pids.exists():
+            time.sleep(0.2)
+        loop = int(pids.read_text().split()[0]) if pids.exists() else 0
+        time.sleep(5)
+        self.check("watch loop: it runs before the update", [] if loop and checks.runs(loop) else [
+            "it doesn't, so this test proves nothing: %s" % ((f.log / "loop.out").read_text()[-400:]
+                                                              if (f.log / "loop.out").exists() else "no output")])
+        f.fleet("update", timeout=600)
+        end = time.monotonic() + 15
+        while time.monotonic() < end and loop and checks.runs(loop):
+            time.sleep(0.2)
+        self.check("watch loop: the update ended it", ["pid %d still runs" % loop] if loop and checks.runs(loop) else [])
+        self.after(f, roster, panes, "watch loop")
+        self.verdict()
+
     def test_a_update_without_locale_variables(self):
         """The shell that ssh or a launchd job gives."""
         f = self.claude_fleet("A", "v0.73.1")
