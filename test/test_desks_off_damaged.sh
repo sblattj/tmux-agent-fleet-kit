@@ -62,7 +62,7 @@ damage() { # kind: desks-off.json as a crash, a full disk or a slip of the hand 
     null) echo null > "$F" ;;
     mode000) echo '{"AUTH": {}}' > "$F"; chmod 000 "$F" ;;
     dir) mkdir "$F" ;;
-    deep) python3 -c 'import sys; open(sys.argv[1], "w").write("[" * 100000 + "]" * 100000)' "$F" ;;
+    deep) python3 -c 'import sys; open(sys.argv[1], "w").write("[" * 1000000 + "]" * 1000000)' "$F" ;;  # 3.14 parses 100000 levels
   esac
 }
 sig() { python3 -c 'import os, sys; s = os.lstat(sys.argv[1]); print(s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns)' "$F"; }
