@@ -337,9 +337,10 @@ class Living(LivingBase):
                 self.assertEqual(self.row(mid)["state"], state)
                 self.assertIn("(%s): %s" % (mid, "not sent" if state == "verified" else "unclear"),
                               self.inbox("DECIDE", "result")[-1])
+                # a proven non-delivery keeps the approval, so the retry runs (and is refused again); unclear doesn't
                 before = len(self.sent())
                 self.send(mid, rc=1)
-                self.assertEqual(len(self.sent()), before)
+                self.assertEqual(len(self.sent()), before + (state == "verified"))
         # control: without the setting the same proof stays unclear
         self.configure()
         self.ready("off", thread="off", chat="off")

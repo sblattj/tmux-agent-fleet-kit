@@ -249,7 +249,11 @@ class Scratch(unittest.TestCase):
         self.assertIn(sender.REASONS[code], out)
         self.assertNotIn("private", out)
         self.assertEqual((self.presses(), self.state_of(mid)), ([], "verified"))
-        self.send(mid, rc=1)  # the approval is spent
+        # the approval still counts (nothing went out), so a retry runs again; here it is refused again, or by exit 4
+        # when the way changed meanwhile, and nothing is pressed
+        retry = subprocess.run(self.argv("send", mid, desk="outbox"), env=self.env, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, encoding="utf-8", timeout=90)
+        self.assertIn(retry.returncode, (1, 4), retry.stdout)
         self.assertEqual(self.presses(), [])
 
 
@@ -360,9 +364,11 @@ class Messages(Scratch):
 
     def test_a_missing_chat_sends_nothing(self):
         self.mode(chats=[GROUP])
-        self.assert_not_sent(self.go(rc=1), "no-chat")
+        out = self.go(rc=1)
         told = [x for x in json.dumps(self.inbox("DECIDE")).split("[outbox result") if "not sent" in x]
         self.assertEqual(len(told), 1, told)
+        self.assertIn("send it again", told[0])
+        self.assert_not_sent(out, "no-chat")
         self.assertIn("no chat with exactly that id", told[0])
         self.assertNotIn("5555550100", told[0])
 

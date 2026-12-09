@@ -834,39 +834,80 @@ def attempt(m, rows):
         re.sub(r"\D", "", m.get("updatedAt") or ""), hashlib.sha256(m["id"].encode()).hexdigest()[:8]))
 
 
-def reopen(m, this, by, at, revision):
-    m.setdefault("notSent", []).append({"attempt": this, "sha": m.get("sha"), "at": at, "by": by})
-    for key in ("sendPreview", "approval", "sendSnapshot"):
+def reopen(m, this, by, at, revision, kept=None):
+    """Back to a draft that can go on. With kept (the successor approval of a proven non-delivery) the card and its
+    revision stay, so that approval still matches; without it they go, and the next send needs a new card."""
+    m.setdefault("notSent", []).append({"attempt": this, "sha": m.get("sha"), "at": at, "by": by,
+                                        **({"kept": kept} if kept else {})})
+    for key in ("approval", "sendSnapshot") if kept else ("sendPreview", "approval", "sendSnapshot"):
         m.pop(key, None)
-    m["sendRevision"] = revision
+    if not kept:
+        m["sendRevision"] = revision
     checked = not m.get("merge") and (not local(m) or (m.get("sha") and m.get("verifiedSha") == m["sha"]))
     m.update(state="verified" if checked else "drafted", updatedAt=at)
+
+
+def retry_id(old):
+    """The approval that carries on after attempt old proved it sent nothing. Derived, so a crash and every later load
+    come to the same one."""
+    return "ap-" + hashlib.sha256(("retry " + old).encode()).hexdigest()[:32]
+
+
+def successors(rows):
+    """attempt -> the approval row that carries it on."""
+    return {r["retryOf"]: r for r in rows if isinstance(r.get("retryOf"), str) and r["approval"] == retry_id(r["retryOf"])}
 
 
 def finish_not_sent(d, rows):
     """Two crashes, at the spend and at the answer, both before the ledger write: the journal says `not sent`, and the
     ledger has never heard of the attempt. Give the draft what the answer would have. Every load before the next write
-    must come to the same row, so nothing in here is random or the current time."""
+    must come to the same row, so nothing in here is random or the current time.
+
+    The same for a crash after a proven non-delivery wrote its journal and its successor approval (not_sent's keep):
+    the ledger still says unclear on that very attempt, and the adapter's own row is the proof, so nobody is asked."""
+    handed = successors(rows)
     for row in rows:
         m = d.get(row.get("id"))
-        if (row.get("outcome") == NOT_SENT and m and m["state"] in ob.OPEN
+        kept = handed.get(row["approval"])
+        proven = (kept and row.get("outcomeBy") == "adapter" and m and m["state"] == ob.UNCLEAR
+                  and m.get("approval") == row["approval"] and not m.get("merge"))
+        if (row.get("outcome") == NOT_SENT and m and (m["state"] in ob.OPEN or proven)
                 and row["approval"] not in [x.get("attempt") for x in m.get("notSent", [])]):
             at = row["outcomeAt"] if isinstance(row.get("outcomeAt"), str) else m.get("updatedAt")
             reopen(m, row["approval"], row.get("outcomeBy"), at,
-                   hashlib.sha256(("not-sent " + row["approval"]).encode()).hexdigest()[:32])
+                   hashlib.sha256(("not-sent " + row["approval"]).encode()).hexdigest()[:32],
+                   kept=kept and kept["approval"])
 
 
-def not_sent(d, m, by):
+def not_sent(d, m, by, keep=None):
     """Nothing went out. The approval stays spent; the draft needs a new preview and a new send. The journal is written
-    first: a crash before the ledger leaves the draft unclear, and the same answer finishes it."""
+    first: a crash before the ledger leaves the draft unclear, and the same answer finishes it.
+
+    keep is the approval row of an attempt the adapter proved sent nothing (never a person's answer, never an unclear
+    end). Its card still counts: a successor row with a new id (retry_id) and the same binding, words, decision and
+    time carries it on, so the retry needs no new approval but is its own attempt, and still expires when the first
+    approval would have. If another draft for the same thread folds into this one, what was approved isn't what would
+    go out, and the approval goes as before. Returns (host, kept approval id or None)."""
     rows = ob.read_send_approvals(m["id"])
     this = attempt(m, rows)
     for row in unsettled(rows, m["id"]):
         ob.record_approval({**row, "outcome": NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
-    reopen(m, this, by, ob.iso(), uuid.uuid4().hex)
+    kept = retry_id(this) if keep and keep.get("approval") == this and not m.get("merge") else None
+    revision = uuid.uuid4().hex
+    reopen(m, this, by, ob.iso(), revision, kept=kept)
     m["waitingSince"] = ob.iso(now())
-    ob.log("not-sent", m, attempt=this, settledBy=by)
-    return fold(d, m, back=True)
+    host = fold(d, m, back=True)
+    if kept and (host is not None or m.get("merge") or m["state"] not in ob.OPEN):
+        m.pop("sendPreview", None)
+        m["sendRevision"] = revision
+        m["notSent"][-1].pop("kept", None)
+        kept = None
+    if kept:  # before the caller writes the ledger: a crash here is finished by finish_not_sent the same way
+        successor = {k: v for k, v in keep.items() if k not in ("outcome", "outcomeBy", "outcomeAt")}
+        successor.update(approval=kept, used=False, retryOf=this)
+        ob.record_approval(successor)
+    ob.log("not-sent", m, attempt=this, settledBy=by, **({"kept": kept} if kept else {}))
+    return host, kept
 
 
 def settle(mid, this, answer, by, wait=None):
@@ -896,7 +937,7 @@ def settle(mid, this, answer, by, wait=None):
             m.update(sentAt=ob.iso(), sentBy=by)
             ob.log("sent", m, attempt=this, settledBy=by)
         else:
-            host = not_sent(d, m, by)
+            host, _ = not_sent(d, m, by)
         ob.save_ledger(d)
     if more:
         return "the earlier text of %s is sent; the texts that wait in it stay (fleet outbox merge %s)" % (mid, mid)
@@ -923,15 +964,19 @@ def confirmed_not_delivered(rc, out, cfg):
 
 
 def record_not_delivered(mid, approval):
-    """The adapter proved it, so no question is needed. A row that something else settled meanwhile stays as it is."""
+    """The adapter proved it, so no question is needed, and the approval carries on (not_sent's keep). A row that
+    something else settled meanwhile stays as it is. Returns None then, else the approval the retry can use, or ""
+    when the draft lost it (it folded with another one)."""
     with ob.Locked():
         d = ob.load_ledger()
         m = ob.get(d, mid)
         if ob.allowed(m, "answer") and m.get("approval") == approval:
-            not_sent(d, m, "adapter")
+            rows = [r for r in ob.read_send_approvals(mid)
+                    if r.get("id") == mid and r["approval"] == approval and r["used"] is False and "outcome" not in r]
+            _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None)
             ob.save_ledger(d)
-            return True
-    return False
+            return kept or ""
+    return None
 
 
 def mesh():

@@ -8,6 +8,10 @@
 - The move to 1.0 now takes fleets whose desks run on Antigravity CLI (`agy`). A rehearsal with a full fleet of agy desks, INBOX included, runs the update to the end and passes the checks the Claude Code cases pass, each kept desk back on its own conversation. Desks on Codex, OpenCode and Kiro still make the update refuse.
 - An agy desk showing agy's feedback survey ("How's the CLI experience so far?") no longer stalls `fleet desks restart` or the move to 1.0, which used to call it busy and refuse. The idle check presses the survey's own Skip (0) once and reads the desk again; a survey that stays is named in the reason. A desk launched without `showFeedbackSurvey` set to false can show the survey.
 
+### Fixed
+
+- A send the adapter proves didn't go out (an exit code in `send.not_delivered_exit` with `ok` false and `sent` false, or the built-in Messages sender's exit 3) no longer uses up the approval: the draft keeps its card, and OUTBOX can send it again with no new approval. An unclear or failed send still spends it.
+
 ## v1.0.0 (2026-12-09)
 
 DECIDE is where you answer calls and approve messages, each bound to exactly what it showed. Message drafts are merged per thread, PRs can have one owning lane and a standing grant, and INBOX can take live calls, mail and chat. What posts, sends or routes ships switched off.

@@ -1737,7 +1737,10 @@ def cmd_approve(a):
     with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
         shown = m.get("sendPreview") or {}
         approvals = read_send_approvals(a.id)
-        earlier = [r for r in approvals if r.get("id") == a.id and r.get("version") == a.version]
+        # an approval a proven non-delivery handed on to its successor (living.not_sent) is that successor now
+        handed = set(living.successors(approvals))
+        earlier = [r for r in approvals if r.get("id") == a.id and r.get("version") == a.version
+                   and r["approval"] not in handed]
         if ("maskedCount" not in shown or shown["version"] != a.version
                 or not fresh((earlier[-1] if earlier else shown).get("at"))):
             raise Changed("approve: show the current preview in DECIDE first")
@@ -2020,8 +2023,14 @@ def cmd_send(a):
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived."
                        + (double and " " + double))
         if undelivered:
-            if living.record_not_delivered(a.id, ap["approval"]):
-                why = living.why_not_sent(settings["command"], out)
+            kept = living.record_not_delivered(a.id, ap["approval"])
+            why = living.why_not_sent(settings["command"], out)
+            if kept:
+                desk.tell_decide(ap, "not sent", "%s; the approval still counts, so OUTBOX can send it again with no new "
+                                 "card" % (why[0].upper() + why[1:]))
+                raise Fail("%s wasn't sent: %s. The approval still counts: send it again (fleet outbox " "send %s)"
+                           % (a.id, why, a.id))
+            if kept is not None:
                 desk.tell_decide(ap, "not sent", "%s; it needs a new card and a new send" % (why[0].upper() + why[1:]))
                 raise Fail("%s wasn't sent: %s. It needs a new preview and a new send" % (a.id, why))
             desk.tell_decide(ap, "not sent", "That is what the adapter says, but the draft was settled meanwhile")

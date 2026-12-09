@@ -980,8 +980,13 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   Spends the approval and sets `delivery-unclear` first, then runs the command. Exit 0 with a valid receipt makes it `sent`.
   An exit code in `send.unconfirmed_exit`, any failure or a killed process leaves it
   `delivery-unclear`, with the approval spent and no retry. An exit code in `send.not_delivered_exit` whose
-  last output line is JSON with `ok` false, `sent` false and no message id means nothing went out: the draft needs a new card and a
-  new send, and the command exits 1. Exit 4: the way in `outbox.json` is no longer the one the card showed (a switch was
+  last output line is JSON with `ok` false, `sent` false and no message id means nothing went out: the draft goes back to
+  `verified` and keeps its card and approval, so OUTBOX can send it again with no new approval, and the command exits 1. The
+  retry runs on a successor approval row (`retryOf` names the refused attempt, same binding, words and time, so it expires
+  when the first one would have); the refused attempt is settled `not-sent` by `adapter`. A draft whose thread got another
+  text meanwhile loses the approval and needs a new card. whosaid v1.60.1 and later exit 1 only when they refused before
+  pressing Send (a press that may have happened exits 3), so `"not_delivered_exit": [1]` is safe with them; older whosaid
+  also exits 1 after a press, so leave the list empty there. Exit 4: the way in `outbox.json` is no longer the one the card showed (a switch was
   turned off, for example), and nothing was sent. Writes DECIDE `[outbox result APPROVAL] Draft N (ID): sent|unclear|not sent`.
 - `send.builtin` (default `[]`, only `messages`, #512): apps the kit sends itself, with `lib/fleet_messages_send.py APPROVAL_FILE`
   (macOS). It ignores `send.command`, `send.snapshot` and both exit-code lists. An app can't be in both `send.apps` and
