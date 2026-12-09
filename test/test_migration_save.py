@@ -228,6 +228,18 @@ class Sources(Case):
         self.rows("decide/probes.jsonl", {"id": "P3", "kind": "problem", "status": "queued"})
         self.covered("LISTEN", "decide/probes.jsonl#P3", "probe")
 
+    def test_assigned_ticket_entries(self):
+        self.put("watch.json", {"prSweep": {"hosts": [{"kind": "github"}]}})
+        self.accepted()
+        self.put("watch.json", {"prSweep": {"tickets": []}})
+        self.accepted()
+        self.put("watch.json", b'// sweep\n{"prSweep": {"tickets": [{"kind": "jira", "name": "work"}]}}')
+        self.covered("WATCH", "watch.json#prSweep.tickets/work@0", "feed", to="INBOX", script=None, lastEvent=None)
+        self.put("watch.json", {"prSweep": {"tickets": [{"kind": "github"}, {"kind": "ado"}]}})
+        self.refused("2 not saved", "watch.json#prSweep.tickets/github@0", "watch.json#prSweep.tickets/ado@1")
+        self.put("watch.json", {"prSweep": {"tickets": {"kind": "github"}}})
+        self.refused("invalid prSweep.tickets")
+
     def test_built_in_source_that_reports_through_a_filter(self):
         item = self.item("a", "watch.json#hub", "feed", script=None, lastEvent=None)
         self.saved(item)

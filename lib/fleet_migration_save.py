@@ -169,6 +169,22 @@ def source_lists(state):
     return result
 
 
+def ticket_entries(state):
+    """Keys of the assigned-ticket entries in WATCH's PR sweep. In 1.0 INBOX reports them through
+    lib/fleet_inbox_tickets.py, once it has a tickets source, so each one is saved for INBOX like a command feed."""
+    name = next((n for n in ("watch.json", "sources.json") if (state / n).exists()), None)
+    if name is None:
+        return []
+    sweep = read_json(state / name, comments=True).get("prSweep")
+    rows = sweep.get("tickets") if isinstance(sweep, dict) else None
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise core.Refusal(f"invalid prSweep.tickets in {state / name}; correct it {AGAIN}")
+    return [f"{name}#prSweep.tickets/{escaped(row.get('name') or row.get('kind') if isinstance(row, dict) else i)}"
+            f"@{i}" for i, row in enumerate(rows)]
+
+
 def open_work(state):
     """{desk: [(kind, source key)]} of everything open in the old desks' files."""
     found = {desk: [] for desk in DESKS}
@@ -194,6 +210,7 @@ def open_work(state):
         for row in cfg["sources"]:
             names.add(row["name"])
             found["WATCH"].append(("feed", f"{name}#{escaped(row['name'])}"))
+    found["WATCH"] += [("feed", key) for key in ticket_entries(state)]
     for name in read_json(state / "watch/cursors.json") or {}:
         if name not in names:
             found["WATCH"].append(("feed", f"watch/cursors.json#{escaped(name)}"))
