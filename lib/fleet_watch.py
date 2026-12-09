@@ -281,6 +281,11 @@ def sweep_lines(ps):
     return out
 
 
+def _lane_holds(loop, desk):
+    """True when LOOP (a pr-loops.json row) is held by a worker lane, not by the desk DESK, and isn't done."""
+    return isinstance(loop, dict) and bool(loop.get("lane")) and loop["lane"] != desk and loop.get("state") != "done"
+
+
 def babysits(ps):
     """Issue #355: prSweep.watchBabysits, default on. Only an explicit false brings back one lane per PR. With
     prSweep.lanes set (issue #496) every PR goes to a lane."""
@@ -1105,7 +1110,25 @@ class Engine:
         # DECIDE as PR-SWEEP, with a snapshot file of just those, so ROUTE's `fleet pr-loop sweep` starts lanes only
         # for them. Off: every pending PR in one PR-SWEEP line, one lane per PR, as before.
         # A retired WATCH can't babysit, and no other desk may (part of issue #505): then every PR goes out as with Off.
-        sits = babysits(ps) and not fleet_desks_retired.successor(WATCH_NAME)
+        # Whether WATCH is gone is read only when there is news, or old news it may have taken; a roster or
+        # desks-off.json that can't be read means "can't tell", which babysits nothing and never fails the pass.
+        held = [ev for ev in r["pending"] if ev not in fresh]
+        gone = None
+        if fresh or (held and not st.get("watchGoneAt")):
+            try:
+                fleet_desks_retired.check()
+                gone = bool(fleet_desks_retired.successor(WATCH_NAME))
+            except Exception as e:  # noqa: BLE001
+                wlog(self.state, "pr sweep: can't tell whether WATCH is retired: %s" % type(e).__name__)
+        if gone is False:
+            st.pop("watchGoneAt", None)
+        elif gone and not st.get("watchGoneAt"):
+            # The PRs an earlier pass sent to WATCH would stay marked as handled, so once WATCH is gone they are news
+            # again, except those a worker lane holds
+            loops = prl._read()["loops"]
+            fresh += [ev for ev in held if not _lane_holds(loops.get(ev["key"]), prl.DESK)]
+            st["watchGoneAt"] = iso(now)
+        sits = babysits(ps) and gone is False
         cheap, lanes = (prl.split_pending(fresh) if sits else ([], fresh))
 
         def keys_of(evs):

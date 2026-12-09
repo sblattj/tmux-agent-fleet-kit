@@ -359,6 +359,65 @@ class TestWatchRunFlagOn(S.SweepCase):
         self.assertTrue(line[0].endswith("file=%s" % sweep["file"]), line[0])
         self.assertEqual((self.inbox("ROUTE"), self.texts("WATCH")), ([], ""))
 
+    def retire_watch(self):
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            json.dump({"WATCH": {"since": 1, "by": "update", "retired": True, "prior": None}}, f)
+
+    def sweep_lines(self):
+        return [ln for ln in self.texts("DECIDE").splitlines() if ln.startswith("PR-SWEEP ")]
+
+    def test_prs_watch_had_are_news_once_when_it_retires(self):
+        """Part of #505: the sent map kept the PRs WATCH babysat as handled; once WATCH is retired DECIDE gets them,
+        one time, except a PR a worker lane holds."""
+        self.watch_row(**{"prl-widget-12": {"name": "prl-widget-12", "cli": "claude", "role": "worker",
+                                            "status": "parked"}})
+        self.write_on()
+        r = self.run_watch()
+        self.assertEqual(json.loads(r.stdout)["prSweep"]["babysit"], 2, r.stdout)
+        self.assertEqual(self.sweep_lines(), [])
+        r = self.run_watch("--force")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(self.sweep_lines(), [], "control: with WATCH at work nothing is news again")
+        with open(os.path.join(self.state, "pr-loops.json"), "w") as f:  # a worker lane took one of them meanwhile
+            json.dump({"version": 1, "loops": {KEY: {"key": KEY, "as": "reviewer", "lane": "prl-widget-12",
+                                                     "state": "waiting-on-us"}}}, f)
+        self.retire_watch()
+        for _ in range(3):
+            r = self.run_watch("--force")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        lines = self.sweep_lines()
+        self.assertEqual(len(lines), 1, self.texts("DECIDE"))
+        self.assertIn("PR-SWEEP 1 pending: ws/app#7(as=author,host=bitbucket)", lines[0])
+        self.assertEqual(len([ln for ln in self.texts("WATCH").splitlines() if ln.startswith("PR-BABYSIT ")]), 1)
+
+    def test_a_sweep_with_a_desks_off_json_nested_too_deep_babysits_nothing(self):
+        """Part of #505: whether WATCH is gone can't be told, so news goes to DECIDE and the pass never fails."""
+        self.watch_row()
+        self.write_on()
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            f.write("[" * 100000 + "]" * 100000)
+        for force in ((), ("--force",)):
+            r = self.run_watch(*force)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertEqual(len(self.sweep_lines()), 1, self.texts("DECIDE"))
+        self.assertNotIn("PR-BABYSIT", self.texts("WATCH"))
+
+    def test_an_idle_sweep_goes_on_with_a_roster_that_cannot_be_read(self):
+        """Part of #505: with no news the pass looks up WATCH only for what it sent before, and a roster at mode 000
+        doesn't fail it."""
+        self.watch_row()
+        self.write_on()
+        self.assertEqual(self.run_watch().returncode, 0)
+        roster = os.path.join(self.state, "roster.json")
+        os.chmod(roster, 0)
+        try:
+            r = self.run_watch("--force")
+        finally:
+            os.chmod(roster, 0o644)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertEqual(self.sweep_lines(), [])
+
     def test_a_lane_held_pr_goes_to_decide_with_only_its_snapshot(self):
         self.watch_row(**{"prl-widget-12": {"name": "prl-widget-12", "cli": "claude", "role": "worker",
                                             "status": "parked"}})
