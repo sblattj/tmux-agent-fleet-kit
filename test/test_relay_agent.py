@@ -672,7 +672,7 @@ class TestRelayAgent(RelayAgentBase):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
         self.addCleanup(c.stop)
         args = ["relay", "join", "--name", "c", "--endpoint", self.relay.url, "--no-tools",
-                "--peer", "a=%s:ROUTE" % self.a.pub, "--start"]
+                "--peer", "a=%s:ROUTE" % self.a.pub, "--start", "--wait", "2"]
         p1 = c.fleet(*args)
         kv = self._kv(p1.stdout)
         self.assertIn("STEP init       done", p1.stdout)
@@ -703,6 +703,9 @@ class TestRelayAgent(RelayAgentBase):
         self.assertIn("STEP start      done", p2.stdout)
         self.assertIn("OK joined c on", p2.stdout)
         self.assertEqual(self._kv(p2.stdout)["pub"], kv["pub"])
+        pid = re.search(r"^OK relay agent c \S+ pid=(\d+)", p2.stdout, re.M).group(1)
+        agent = subprocess.run(["ps", "-o", "args=", "-p", pid], stdout=subprocess.PIPE, text=True).stdout
+        self.assertRegex(agent, r"_run --wait 2(\s|$)", "join --start passes --wait to the agent")
         c.pub = kv["pub"]
         self.a.configure([(self.b, ["ROUTE"]), (c, ["ROUTE"])])
         self.assert_started(self.a, self.a.start())
