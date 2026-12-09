@@ -248,7 +248,7 @@ UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migrat
                 "fleet_migration_desks:late_units", "fleet_migration_readback")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
-TESTED_DESK_CLIS = ("claude",)
+TESTED_DESK_CLIS = ("claude", "agy")
 
 # Who typed the update must not decide what a fleet command started by the migration may do.
 LANE_IDENTITY = ("FLEET_ROLE", "FLEET_NAME", "FLEET_DESK", "FLEET_GOAL_FILE", "FLEET_MESH", "TMUX_PANE")

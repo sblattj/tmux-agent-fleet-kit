@@ -252,7 +252,7 @@ Each finding names the file and the command that fixes it. Exit 0 means nothing 
 
 `fleet update` to 1.0 also moves the fleet's settings and state. It looks at everything first. If something is in the way, it lists the reasons it finds and changes no settings or state. After you fix them, a later check can name more.
 
-**Which fleets can move.** For now only fleets whose running desks are all on Claude Code. With a running desk on another CLI the update refuses until a later release has been tested there. Worker lanes may use any CLI. The adaptive desk layout has to be off (`fleet desks layout disable`, and no `FLEET_DESK_LAYOUT`).
+**Which fleets can move.** For now only fleets whose running desks each run on Claude Code or Antigravity CLI (`agy`). With a running desk on another CLI the update refuses until a later release has been tested there. Worker lanes may use any CLI. The adaptive desk layout has to be off (`fleet desks layout disable`, and no `FLEET_DESK_LAYOUT`).
 
 **Come from v0.74.0 or later.** That updater asks 1.0 first and leaves the kit alone when 1.0 refuses. An older one installs the 1.0 files before it asks. If 1.0 then refuses, it still prints `updated:` and exits 0, so go by the migration's own last lines: `migration: finished` means it's done. After a refusal the 1.0 files are installed and the fleet's state is unchanged, and 1.0 prints the commands that bring the earlier files back.
 

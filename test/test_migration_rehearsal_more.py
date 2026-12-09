@@ -536,16 +536,28 @@ class More(cases.Rehearsal):
         self.verdict()
 
     def test_c_agy_desks(self):
-        """Desks on agy, INBOX too, the full fleet of the claude cases: agy is not in TESTED_DESK_CLIS, so the update refuses."""
+        """Desks on agy, INBOX too, the full fleet of the claude cases: the update runs to the end and passes their checks."""
         f = self.claude_fleet("C", "v0.73.1", desks="agy")
         self.to_bridge(f)
         seed.save(f, self.items)
-        self.refused(f, "agy desks", "runs on agy")
-        self.check("agy desks: the old desks still answer", checks.desks(f, seed.KEPT + seed.RETIRED))
+        roster, panes = f.roster(), f.panes()
+        r = f.fleet("update", code=None, timeout=600)
+        print("agy desks: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-3000:]), flush=True)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "\n".join(self.bad))
+        self.after(f, roster, panes, "agy desks")
+        now = f.roster()
+        self.check("agy desks: the 1.0 desks run on agy", ["%s runs on %s" % (d, (now.get(d) or {}).get("cli"))
+                                                          for d in sorted(seed.DESKS_10) if (now.get(d) or {}).get("cli") != "agy"])
+        self.check("agy desks: each kept desk came back on its own conversation", [
+            "%s: no live agy process with --conversation %s" % (d, roster[d].get("session_id")) for d in seed.KEPT
+            if not any(c["cli"] == "agy" and c["name"] == d and checks.runs(c["pid"]) and
+                       c["argv"][c["argv"].index("--conversation") + 1:][:1] == [roster[d].get("session_id")]
+                       for c in f.logged("cli") if "--conversation" in c["argv"])])
+        self.check("agy desks: desks answer a message", checks.answers(f, seed.DESKS_10))
         self.verdict()
 
-    def test_c_agy_desks_in_a_submodule_are_refused(self):
-        self.refused_for_cli(self.other_cli("C", "v0.73.0", "agy", submodule=True), "agy")
+    def test_c_kiro_desks_in_a_submodule_are_refused(self):
+        self.refused_for_cli(self.other_cli("C", "v0.73.0", "kiro", submodule=True), "kiro")
 
     def test_d_opencode_desks_are_refused(self):
         f = self.other_cli("D", "v0.73.1", "opencode")  # no roles.toml

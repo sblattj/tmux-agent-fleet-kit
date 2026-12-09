@@ -5,6 +5,7 @@
 ### Changed
 
 - Claude's account dialog: Copy is the default between two personal gmail accounts, and never picked otherwise (#374). Whatever `account_dialog` is on (`fresh`, `copy` or `continue`), a session started under one vaulted personal gmail account with another one signed in gets "Copy to <account> and continue", and the roster follows the copied session. On any other pair `copy` does what `fresh` does, so a work account never gets Copy. A typed `fleet account-dialog answer --mode continue|fresh` is kept as asked. The kit reads each vaulted account's address only as a yes or no and prints none; `fleet account-dialog check` adds a `copy` line. This replaces 1.0.0's "Copy ... is never confirmed".
+- The move to 1.0 now takes fleets whose desks run on Antigravity CLI (`agy`). A rehearsal with a full fleet of agy desks, INBOX included, runs the update to the end and passes the checks the Claude Code cases pass, each kept desk back on its own conversation. Desks on Codex, OpenCode and Kiro still make the update refuse.
 
 ## v1.0.0 (2026-12-09)
 
