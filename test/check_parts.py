@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that the parts of a split CI run add up to the whole suite, on every system.
 
-    python3 test/check_parts.py DIR --expect Darwin=5 --expect Linux=22 [--result success] [--write-times DIR]
+    python3 test/check_parts.py DIR --expect Darwin=5 --expect Linux=24 [--result success] [--write-times DIR]
 
 DIR holds the part.json files that `run_all.py --part I/N` wrote, at any depth. Exits 0 only if, for every --expect
 SYSTEM=N, there is exactly one record for each part 1..N, every record is from this checkout's commit and discovered

@@ -515,7 +515,7 @@ class Workflow(unittest.TestCase):
                 ("full expect changed", "'Darwin=5'", "'Darwin=6'", "parts (full)"),
                 ("set expect count changed", "Darwin=5:test/macos_set.txt", "Darwin=4:test/macos_set.txt", "parts (set)"),
                 ("set expect loses the set", "Darwin=5:test/macos_set.txt", "Darwin=5", "parts (set)"),
-                ("linux expect changed", "--expect Linux=22", "--expect Linux=21", "parts ("),
+                ("linux expect changed", "--expect Linux=24", "--expect Linux=23", "parts ("),
                 ("condition differs in the last job", "inputs.macos == 'full')) && 'Darwin=5'",
                  "inputs.macos == 'set')) && 'Darwin=5'", "different conditions"),
                 ("schedule removed", "  schedule:\n    - cron: '17 6 * * *'\n", "", "triggers"),
