@@ -225,7 +225,7 @@ t "#345 inbox.md: never sends, replies, marks read or moves; a reply is a draft 
 for f in inbox.md inbox.codex.toml; do
   t "#449 $f: automatic poll and requested digest" bash -c 'grep -qF "fleet inbox poll --json" "$1" && grep -F "fleet inbox what-changed --json" "$1" | grep -qF "only on a direct human request"' _ "$ROOT/roles/$f"
   t "#449 $f: drop routine poll noise" grep -Fq 'Drop newsletters, notifications and noise from the standing poll.' "$ROOT/roles/$f"
-  t "#449 $f: leave PR mail to WATCH" grep -Fq 'Drop mail from the standing poll that only notifies about a PR, a review or a ticket.' "$ROOT/roles/$f"
+  t "#449 $f: drop mail that only notifies about a PR" grep -Fq 'Drop mail that only notifies about a PR, a review or a ticket.' "$ROOT/roles/$f"
   t "#449 $f: requested digest shows the complete listing in CLI order" grep -Fq 'Show every listed entry in order, plus the suppressed and expired counts.' "$ROOT/roles/$f"
   t "#449 $f: requested digest goes only to its requester as prose" grep -Fq 'Reply to the requester in ordinary quoted prose. Keep digest replies out of FYI and TASK-CANDIDATE intake.' "$ROOT/roles/$f"
   t "#449 $f: restores the reply-draft trigger" grep -Fq 'A reply worth giving is a draft' "$ROOT/roles/$f"
