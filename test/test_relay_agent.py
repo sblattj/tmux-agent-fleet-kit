@@ -728,6 +728,9 @@ class TestRelayAgent(RelayAgentBase):
         self.assertIn("STEP registered ok", p.stdout)
         self.assertIn("OK joined c on", p.stdout)
         self.assertIn("c", self.relay.roster(self.a.token))
+        pid = re.search(r"^OK relay agent c \S+ pid=(\d+)", p.stdout, re.M).group(1)
+        agent = subprocess.run(["ps", "-o", "args=", "-p", pid], stdout=subprocess.PIPE, text=True).stdout
+        self.assertRegex(agent, r"_run --wait 25(\s|$)", "join --start with no --wait keeps the 25 s long-poll")
         t0 = time.monotonic()
         self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.log())
         # #366: ok as soon as the relay answered once, not after the first 25s long-poll (join --start's default wait)
