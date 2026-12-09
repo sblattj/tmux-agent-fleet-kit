@@ -436,6 +436,31 @@ def roster():
         raise Held("the roster can't be read: %s" % e) from e
 
 
+_ON_ROSTER = [None, None]
+
+
+def on_roster():
+    """The lane names on the roster, or None when that can't be told: no roster file, or one that can't be read."""
+    path = os.path.join(state_dir(), "roster.json")
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    stamp = (path, st.st_ino, st.st_mtime_ns, st.st_size)
+    if _ON_ROSTER[0] != stamp:
+        try:
+            _ON_ROSTER[:] = [stamp, set(loops()._roster(strict=True))]
+        except (OSError, ValueError):
+            return None  # maybe caught mid-write: read it again next time
+    return _ON_ROSTER[1]
+
+
+def gone(lane):
+    """Was this lane forgotten: a roster that can be read doesn't list it. A parked lane is still there."""
+    names = on_roster()
+    return names is not None and lane not in names
+
+
 def lane_entry(name):
     """The lane's roster row, or {} when there is none or it is no object."""
     entry = roster().get(name or "")
@@ -556,6 +581,13 @@ def pending_calls(key, row, rows, prs=None, *, include_answers=True):
             at = r["answeredAt"] if is_text(r.get("answeredAt")) else r.get("at") or ""
             if not askers & mine or (r.get("status") != "open" and at < str(row.get("lanesSince") or "")):
                 continue
+        if r.get("status") != "open" and settled_by_gone(ids, key, prs):
+            try:
+                amended = _mesh().effective_answer_row(r).get("answerAmendment")
+            except OSError:
+                amended = True  # can't tell: shown below as unavailable
+            if not amended:
+                continue  # its owner acted on it before it was forgotten; only an amendment is new
         if not include_answers:
             out.append({"id": r["id"], "status": r.get("status"), "answer": None})
             continue
@@ -573,19 +605,25 @@ def pending_calls(key, row, rows, prs=None, *, include_answers=True):
 def redirect(call, asker, rows):
     """Who gets what is meant for ASKER about this call. The PR its subject names decides, and when ASKER never had that
     one, the PRs that list the call: ASKER keeps it while it owns one, and the current owner gets it when ASKER is a past
-    one. Otherwise it stays with ASKER. It follows the row and not the setting, so calls opened before `off` still reach
-    the owner."""
+    one. A lane the roster no longer lists is passed over, and the next PR decides. Otherwise it stays with ASKER. It
+    follows the row and not the setting, so calls opened before `off` still reach the owner."""
     rows = split(rows)
     ref = str(subject_of(call).get("ref") or "").casefold()
     if any(k.casefold() == ref for k in rows.aside):
         return asker  # the PR that decides can't be read
     for tier in ties(call, rows):
-        if any(row["lane"] == asker for row in tier):
+        if any(row["lane"] == asker for row in tier) and not gone(asker):
             return asker
         for row in tier:
-            if asker in (row.get("pastLanes") or {}):
+            if asker in (row.get("pastLanes") or {}) and not gone(row["lane"]):
                 return row["lane"]
     return asker
+
+
+def settled_by_gone(ids, key, prs):
+    """Was the call settled on another PR whose lane was forgotten since. That settle stands."""
+    return any(ids & set(r.get("settled") or []) and gone(r["lane"])
+               for k, r in split(prs).items() if k.casefold() != key.casefold())
 
 
 def recipients(call, askers, rows):
@@ -1135,6 +1173,14 @@ def row_wait(k, row, calls, prs, held=()):
             return None, "%s of %s is closed: recheck the current answers before settling" % (", ".join(left), k)
         return None, "%s of %s is closed: recheck it, act on an answer, then run fleet pr-lanes settle" % (", ".join(left), k)
     ids = [c["id"] for c in mine]
+    by_id = {i: r for r in calls for i in call_ids(r)}
+    for cid in ids:
+        call = by_id.get(cid)
+        askers = {a for a in [call.get("from")] + list(call.get("askers") or []) if isinstance(a, str) and a} if call else ()
+        to = sorted({redirect(call, a, prs) for a in askers}) if call else []
+        if to and row["lane"] not in to:
+            return None, "%s of %s is open, but its answer goes to %s, not to %s: don't sleep on it" % (
+                cid, k, ", ".join(to), row["lane"])
     covered = any(re.search(r"(?i)(?<![A-Za-z0-9_./-])%s(?![0-9])" % re.escape(k), t) for t in held)
     if row.get("state") != "waiting-on-them" and not ids and not covered:
         return None, "%s waits on us and no call is open: do the work or open the call" % k
@@ -1706,10 +1752,16 @@ def cmd_settle(a):
         if hit and hit["status"] == "open":
             raise Refused("%s is still open; revise or refresh it instead" % a.call)
         row["calls"] = [c for c in row.get("calls") or [] if c != a.call]
+        took[0] = not mine
         if not mine:
             return  # another PR's owner acts on it: only take it off this list
         row["settled"] = list(dict.fromkeys((row.get("settled") or []) + [a.call]))
-    print("OK settled %s on %s" % (a.call, owner_edit(a.key, f)))
+    took = [False]
+    key = owner_edit(a.key, f)
+    if took[0]:
+        print("OK took %s off %s; its owner still has to settle it" % (a.call, key))
+    else:
+        print("OK settled %s on %s" % (a.call, key))
 
 
 def cmd_posted(a):

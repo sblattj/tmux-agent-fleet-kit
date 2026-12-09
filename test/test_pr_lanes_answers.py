@@ -6,11 +6,12 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_pr_lanes_grant as grant  # noqa: E402
 import fleet_pr_lanes as lanes  # noqa: E402
-from pr_lanes_box import AUTHORED, Box, GOAL, ONE, ROOT, TWO  # noqa: E402
+from pr_lanes_box import AUTHORED, Box, GOAL, ONE, ROOT, TWO, snapshot  # noqa: E402
 
 DESK = ROOT / "skills" / "running-the-decisions-desk" / "desk.sh"
 OTHER = "example/one#77"  # not registered
@@ -297,19 +298,22 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         self.assertIn("no call is open", self.refused(own))
         self.assertEqual((self.shown(), self.shown(TWO)), ([], [cid]))
         self.pick(cid, "a")
-        self.lanes("settle", ONE, cid, lane=own)
+        self.assertIn("its owner still has to settle it", self.lanes("settle", ONE, cid, lane=own).stdout)
         self.assertNotIn(cid, self.row(ONE)["calls"] + self.row(ONE).get("settled", []))
         self.assertEqual(self.shown(TWO), [cid], "the owner that heard it still has to act")
 
     def test_one_decision_for_each_call(self):
         """Who hears it and which PRs show it, for calls from lane `a`."""
-        def look(subject, one, two, askers=("a",), **call):
+        def look(subject, one, two, askers=("a",), roster=None, **call):
             prs = lanes.Rows({k: dict({"key": k, "as": "author", "calls": ["Q7"]}, **row)
                               for k, row in ((ONE, one), (TWO, two))})
             row = dict({"id": "Q7", "from": askers[0], "askers": list(askers), "status": "open",
                         "subject": {"ref": subject, "headSha": grant.HEAD}}, **call)
-            return (lanes.recipients(row, askers, prs),
-                    [k for k in sorted(prs) if lanes.pending_calls(k, prs[k], [row], prs, include_answers=False)])
+            (self.state / "pure").mkdir(exist_ok=True)
+            with mock.patch.object(lanes, "on_roster", return_value=roster and set(roster)), \
+                    mock.patch.dict("os.environ", FLEET_STATE=str(self.state / "pure")):
+                return (lanes.recipients(row, askers, prs),
+                        [k for k in sorted(prs) if lanes.pending_calls(k, prs[k], [row], prs, include_answers=False)])
 
         def pr(lane, *past, **fields):
             return dict({"lane": lane, "pastLanes": {p: "t" for p in past}}, **fields)
@@ -328,7 +332,15 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
                 ("no tie at all", look(OTHER, pr("b"), pr("c")), (["a"], [ONE])),
                 ("the subject's row is damaged", look(TWO, pr("b", "a"), pr("a", branch=7)), (["a"], [])),
                 ("joined, each asker its own way", look(TWO, pr("b", "a"), pr("c", "x"), ("a", "x")),
-                 (["b", "c"], [ONE, TWO]))):
+                 (["b", "c"], [ONE, TWO])),
+                ("the subject's owner was forgotten", look(TWO, pr("b"), pr("c", "a"), roster="ab"), (["a"], [])),
+                ("the first past one was forgotten", look(OTHER, pr("b", "a"), pr("c", "a"), roster="ac"),
+                 (["c"], [TWO])),
+                ("both were forgotten", look(OTHER, pr("b", "a"), pr("c", "a"), roster="a"), (["a"], [])),
+                ("settled by a lane forgotten since",
+                 look(OTHER, pr("b", "a", calls=[], settled=["Q7"], state="done"), pr("c", "a"), roster="ac",
+                      status="answered"), (["c"], [])),
+                ("a parked lane is on the roster", look(TWO, pr("b"), pr("c", "a"), roster="abc"), (["c"], [TWO]))):
             with self.subTest(why):
                 self.assertEqual(got, want)
 
@@ -437,6 +449,138 @@ class AnswersAcrossLanes(Box, unittest.TestCase):
         (self.state / "pr-loops.json").unlink()
         self.pick(cid, "a")
         self.assertEqual(self.heard(cid, "helper"), [1])
+
+    # ---- a PR that moved, then closed, and its lane was forgotten
+
+    def merge(self, key=ONE, *open_prs):
+        self.poll(snapshot(key, state="merged"), *[snapshot(k) for k in open_prs])
+        self.assertEqual(self.row(key)["state"], "done")
+
+    def leave(self, lane, how):
+        """Leave LANE live, parked, or forgotten through the real `fleet forget`."""
+        if how == "parked":
+            self.edit_lane(lane, status="parked")
+        elif how == "forgotten":
+            self.edit_lane(lane, status="parked", pane="")
+            self.run_fleet("forget", lane, env=self.shell())
+            self.assertNotIn(lane, self.get("roster.json"))
+
+    def sent_to(self, cid):
+        return list(self.call(cid)["answerDelivery"]["lanes"])
+
+    def amended_for(self, cid):
+        return [r for r in map(json.loads, self.lines("decisions-log.jsonl")) if r.get("amend") and r["id"] == cid][-1][
+            "relayedTo"]
+
+    def closed_then(self, about, how):
+        """The shared lane asks, lists the call on ONE, ONE moves, merges, and its lane is left HOW."""
+        cid = self.ask(AUTHORED, about)
+        self.update(AUTHORED, ONE, build="failing", call=[cid])
+        own = self.move()
+        self.merge(ONE, TWO)
+        self.leave(own, how)
+        change = dict(id=cid, question="Post the shorter reply on %s?" % about, why="the thread moved on")
+        if how == "forgotten":
+            self.rpc("decision_refresh", AUTHORED, id=cid, note="checked again")
+            self.rpc("decision_revise", AUTHORED, **change)
+            self.assertEqual(self.call(cid)["question"], change["question"])
+        else:
+            self.assertIn(own, self.rpc("decision_revise", AUTHORED, error=True, **change), "as before")
+        self.pick(cid, "a")
+        want = AUTHORED if how == "forgotten" else own
+        self.assertEqual(self.sent_to(cid), [want])
+        self.assertEqual(self.heard(cid, want), [1])
+        if how != "forgotten":
+            self.assertEqual(self.heard(cid, AUTHORED), [0])
+        for _ in range(2):
+            self.poll(snapshot(TWO))
+        self.lanes("sync", env=self.as_route())
+        self.assertEqual(self.heard(cid, want), [1], "once")
+
+    def also_listed_on_two(self, how):
+        """About ONE, also listed on TWO, which the asker still owns."""
+        cid = self.ask(AUTHORED, ONE)
+        self.update(AUTHORED, ONE, build="failing", call=[cid])
+        self.update(AUTHORED, TWO, build="failing", call=[cid])
+        own = self.move()
+        self.merge(ONE, TWO)
+        self.leave(own, how)
+        if how == "forgotten":
+            self.assertEqual(self.shown(TWO), [cid])
+            self.goal("wait", AUTHORED)
+            self.assertEqual(self.get("goal-wait/%s.json" % AUTHORED)["calls"], [cid])
+        else:
+            self.assertEqual(self.shown(TWO), [], "ONE's owner acts on it")
+        self.pick(cid, "a")
+        want = AUTHORED if how == "forgotten" else own
+        self.assertEqual((self.sent_to(cid), self.heard(cid, want)), ([want], [1]))
+        if how == "forgotten":
+            self.assertEqual(self.shown(TWO), [cid])
+            self.assertIn(cid, self.refused(AUTHORED), "answered and not settled")
+
+    def settled_then_closed(self, how, two):
+        """Listed on ONE, which moves; ONE's owner settles it, ONE merges, its lane is left HOW, then the desk amends
+        the answer. TWO: "moved" lists it too and moves, "none" doesn't list it."""
+        cid = self.ask(AUTHORED, OTHER)
+        for key in (ONE, TWO) if two != "none" else (ONE,):
+            self.update(AUTHORED, key, build="failing", call=[cid])
+        own = self.move()
+        if two == "moved":
+            self.dedicate(TWO)
+        other = self.owner(TWO)
+        self.pick(cid, "a")
+        self.assertEqual((self.sent_to(cid), self.shown(TWO)), ([own], []))
+        self.lanes("settle", ONE, cid, lane=own)
+        self.merge(ONE, TWO)
+        self.leave(own, how)
+        for _ in range(2):
+            self.poll(snapshot(TWO, build="failing"))
+        self.lanes("sync", env=self.as_route())
+        rest = list(dict.fromkeys((other, AUTHORED)))
+        self.assertEqual(self.heard(cid, *rest), [0] * len(rest), "nobody is told the original again")
+        self.assertEqual(self.shown(TWO), [], "nobody acts on the original answer again")
+        self.assertNotIn(cid, self.refused(other))
+        self.desk(("take", cid), ("amend", cid, "after the build is green"))
+        want = own if how != "forgotten" else other
+        self.assertEqual(self.amended_for(cid), [want])
+        self.assertIn(want, self.get("roster.json"))
+        self.assertEqual(self.shown(TWO), [cid] if how == "forgotten" and two == "moved" else [], "amended, recheck")
+
+    def forgotten_asker(self, how):
+        """The asker forgotten, ONE open and moved, its lane left HOW."""
+        cid = self.ask(AUTHORED)
+        own = self.move()
+        self.leave(AUTHORED, "forgotten")
+        self.leave(own, how)
+        self.pick(cid, "a")
+        want = own if how != "forgotten" else AUTHORED  # nobody left on the roster: the asker, as before
+        self.assertEqual(self.sent_to(cid), [want])
+        if how != "forgotten":
+            self.assertEqual(self.heard(cid, own), [1])
+
+    def no_sleep_on_anothers_answer(self, asker):
+        """A lane that never had ONE asks; ONE's owner lists the call and can't wait on it."""
+        own = self.move()
+        cid = self.ask("helper", OTHER)
+        self.update(own, ONE, build="failing", call=[cid])
+        self.assertEqual(self.shown(), [cid])
+        self.leave("helper", asker)
+        self.assertIn("%s of %s is open, but its answer goes to helper" % (cid, ONE), self.refused(own))
+
+
+for _how in ("live", "parked", "forgotten"):
+    for _name, _run in (("about_another_pr", lambda self, h: self.closed_then(OTHER, h)),
+                        ("about_the_merged_pr", lambda self, h: self.closed_then(ONE, h)),
+                        ("also_on_the_askers_open_pr", lambda self, h: self.also_listed_on_two(h)),
+                        ("settled_then_amended", lambda self, h: self.settled_then_closed(h, "moved")),
+                        ("settled_then_amended_on_one_pr_only", lambda self, h: self.settled_then_closed(h, "none"))):
+        setattr(AnswersAcrossLanes, "test_merged_pr_lane_%s_call_%s" % (_how, _name),
+                lambda self, _r=_run, _h=_how: _r(self, _h))
+for _how in ("live", "parked", "forgotten"):
+    setattr(AnswersAcrossLanes, "test_forgotten_asker_moved_pr_lane_%s" % _how, lambda self, _h=_how: self.forgotten_asker(_h))
+for _how in ("live", "forgotten"):
+    setattr(AnswersAcrossLanes, "test_no_wait_on_a_call_answered_elsewhere_asker_%s" % _how,
+            lambda self, _h=_how: self.no_sleep_on_anothers_answer(_h))
 
 
 class NeverOn(Box, unittest.TestCase):

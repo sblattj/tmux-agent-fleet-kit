@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
@@ -1122,7 +1123,9 @@ class Calls(Box, unittest.TestCase):
 
         def rows(lane, *past):
             return {ONE: {"key": ONE, "as": "author", "lane": lane, "pastLanes": {p: "t" for p in past}}}
-        get = pr_lanes.recipients
+        def get(*args):
+            with mock.patch.object(pr_lanes, "on_roster", return_value=None):  # no roster: nobody was forgotten
+                return pr_lanes.recipients(*args)
         self.assertEqual(get(call, ["a"], rows("a")), ["a"])
         self.assertEqual(get(call, ["a"], rows("b", "a")), ["b"])
         self.assertEqual(get(call, ["a"], rows("a", "b")), ["a"], "there and back")
