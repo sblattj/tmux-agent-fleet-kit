@@ -64,7 +64,9 @@ class Update(cases.Rehearsal):
         self.check("fresh 1.0: no old desk", checks.desks(f, seed.KEPT, gone=seed.RETIRED))
         before = checks.everything(f)
         f.fleet("update", timeout=300)
-        self.check("fresh 1.0: an update changes nothing", [c for c in checks.untouched(before, f) if "FETCH_HEAD" not in c])
+        # The schedule's job records (state/schedule/) change on its own timer, which desks up started, not on the update.
+        self.check("fresh 1.0: an update changes nothing", [c for c in checks.untouched(before, f)
+                                                             if "FETCH_HEAD" not in c and " state/schedule/" not in c])
         self.check("fresh 1.0: no migration files", ["migration-1.0 is there"] if seed.save_path(f).parent.exists() else [])
         self.check("fresh 1.0: no read-back message", checks.read_back(f, {}))
         self.verdict()
