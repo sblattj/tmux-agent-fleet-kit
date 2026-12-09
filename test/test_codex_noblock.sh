@@ -231,6 +231,61 @@ prose = (
 with patch.object(goal.mesh, "_read_screen", return_value=(prose, 2, 2, False)):
     assert goal._screen("%t")[0] == "empty"
     assert goal._reported_ui("%t", lambda: True, 0) == "empty"
+
+# Whole-line history rows above the composer (idle, occupied draft, wrapped draft, or running turn)
+# must NOT be misclassified as active sign-in or modal prompts when the cursor sits in the input box.
+history_rows = "\n".join([
+    "  >_ OpenAI Codex",
+    "  1. Sign in with ChatGPT",
+    "  2. Sign in with Device Code",
+    "  API key login is disabled by this workspace. Sign in with ChatGPT to continue.",
+    "  Finish signing in via your browser",
+    "  Paste or type your API key below.",
+    "  MCP server 'github' requires login.",
+    "  This thread was created with a different ChatGPT account or workspace.",
+    "  Sign in with the original account to resume it.",
+    "  1. Update now",
+    "  Trust this folder?",
+    "  1. Trust and continue",
+    "  Hooks need review",
+    "  GPT-5.4 is no longer available",
+    "  Import existing Claude config",
+    "  This conversation is archived",
+    "  1. Always use current directory",
+    "  Question 1/1 (1 unanswered)",
+    "  Yes, proceed",
+])
+hist_count = history_rows.count("\n") + 1
+
+idle_with_history = history_rows + "\n" + placeholder + footer
+with patch.object(goal.mesh, "_read_screen", return_value=(idle_with_history, 2, hist_count, False)):
+    assert goal._screen("%t")[0] == "empty", goal._screen("%t")[0]
+    assert goal._reported_ui("%t", lambda: True, 0) == "empty"
+
+draft_with_history = history_rows + "\n› /rename my-lane" + footer
+with patch.object(goal.mesh, "_read_screen", return_value=(draft_with_history, 17, hist_count, False)):
+    assert goal._screen("%t")[0] == "other", goal._screen("%t")[0]
+    assert goal._draft("%t") == (goal.mesh._squash("/rename my-lane"), False)
+
+wrapped_with_history = history_rows + "\n› /goal Work the goal\n  across two rows" + footer
+with patch.object(goal.mesh, "_read_screen", return_value=(wrapped_with_history, 17, hist_count + 1, False)):
+    assert goal._screen("%t")[0] == "other", goal._screen("%t")[0]
+    assert goal._draft("%t") == (goal.mesh._squash("/goal Work the goal across two rows"), False)
+
+busy_with_history = history_rows + "\n  Working (esc to interrupt)\n" + placeholder + footer
+with patch.object(goal.mesh, "_read_screen", return_value=(busy_with_history, 2, hist_count + 1, False)):
+    assert goal._screen("%t")[0] == "other", goal._screen("%t")[0]
+    assert goal._reported_ui("%t", lambda: True, 0) == "busy"
+
+# Negative control: if a modal option starting with › is itself at the cursor row, it still blocks.
+for modal_scr, want_prefix in [
+    ("Welcome to Codex\n› 1. Sign in with ChatGPT", "signin:"),
+    ("Allow command?\n› 1. Yes, proceed", "approval prompt"),
+    (">_ OpenAI Codex\n› Update now", "update menu"),
+]:
+    with patch.object(goal.mesh, "_read_screen", return_value=(modal_scr, 2, 1, False)):
+        got_state = goal._screen("%t")[0]
+        assert got_state.startswith(want_prefix), (modal_scr, got_state)
 PY
 
 # ---- (4) End-to-end stub launches: AUTH routing, pane closure, zero keys, archived resume, ACP auth
@@ -242,6 +297,8 @@ import codecs, json, os, pathlib, re, sqlite3, sys, time, tty, uuid
 state = pathlib.Path(os.environ["FLEET_STATE"])
 home = pathlib.Path(os.environ["CODEX_HOME"])
 argv = sys.argv[1:]
+if argv[:1] == ["queue"]:
+    sys.exit(0)
 if "unarchive" in argv:
     idx = argv.index("unarchive")
     target = argv[idx + 1]
@@ -300,9 +357,26 @@ def draw():
     if mode in screens:
         print(screens[mode], end="", flush=True)
         return
-    txt = draft or "\x1b[2mAsk Codex to do anything\x1b[0m"
-    cur_x = (len(draft) if draft else 0) + 3
-    print(f"\x1b[2J\x1b[H  >_ OpenAI Codex\r\n› {txt}\r\n  ? for shortcuts\x1b[2;{cur_x}H", end="", flush=True)
+    header = ["  >_ OpenAI Codex"]
+    if os.environ.get("STUB_CX_HISTORY") == "1":
+        header.extend(["  1. Sign in with ChatGPT", "  Yes, proceed"])
+    size = os.get_terminal_size()
+    width = max(20, size.columns - 3)
+    if draft:
+        chunks = [draft[i:i + width] for i in range(0, len(draft), width)]
+        max_rows = max(2, size.lines - len(header) - 1)
+        if len(chunks) > max_rows:
+            clipped = chunks[-max_rows:]
+            comp = ["› " + clipped[0] + "↑", *["  " + c for c in clipped[1:]]]
+        else:
+            comp = ["› " + chunks[0], *["  " + c for c in chunks[1:]]]
+        cur_x = len(chunks[-1]) + 3
+    else:
+        comp = ["› \x1b[2mAsk Codex to do anything\x1b[0m"]
+        cur_x = 3
+    cur_y = len(header) + len(comp)
+    visible = [*header, *comp, "  ? for shortcuts"]
+    print("\x1b[2J\x1b[H" + "\r\n".join(visible) + f"\x1b[{cur_y};{cur_x}H", end="", flush=True)
 
 draw()
 dec = codecs.getincrementaldecoder("utf-8")()
@@ -324,7 +398,10 @@ while True:
             if draft.startswith("/goal "):
                 with sqlite3.connect(home / "goals_1.sqlite") as db:
                     db.execute("create table if not exists thread_goals (thread_id text primary key, status text, objective text, goal_id text)")
-                    db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
+                    if draft == "/goal resume":
+                        db.execute("update thread_goals set status='active' where thread_id=? and status='blocked'", (sid,))
+                    else:
+                        db.execute("insert or replace into thread_goals values (?, 'active', ?, ?)", (sid, draft[6:], str(uuid.uuid4())))
             draft = ""
     draw()
 PY
@@ -420,6 +497,7 @@ verdict 'non-archived session resumes without calling codex unarchive' \
 "$FLEET" stop NBLIVERES >/dev/null 2>&1 || true
 
 # 4g: ACP Codex authentication failure routes ask to AUTH
+expected_asks=3
 if [ -n "$profile_python" ]; then
   ACP_AUTH_STUB="$T/acp-auth-fail.py"
   cat > "$ACP_AUTH_STUB" <<'PY'
@@ -439,7 +517,46 @@ PY
   out=$(FLEET_ACP_AGENT_CMD="python3 $ACP_AUTH_STUB" "$FLEET" launch --no-proof --transport acp --cli codex --dir "$T/.wt/my.repo/sub.dir" NBACPAUTH prompt "Say hi" 2>&1) || rc=$?
   verdict 'ACP Codex auth failure routes A4 to AUTH' \
     bash -c '[ "$1" -ne 0 ] && grep -q "routed to AUTH (A4)" <<< "$2"' _ "$rc" "$out"
+  expected_asks=4
 fi
+
+# 4h: Resumed and goal lanes whose history contains whole-line "  1. Sign in with ChatGPT" / "  Yes, proceed"
+# succeed, stay alive across wakes, and file zero bogus AUTH asks.
+SID_HIST="00000000-0000-4000-8000-000000000555"
+out=$("$FLEET" launch --cli codex --env STUB_CX_HISTORY=1 --dir "$T/.wt/my.repo/sub.dir" NBHISTRES resume "$SID_HIST" 2>&1) || true
+hist_res_live_and_clean() {
+  ! no_live_pane NBHISTRES && [ "$("$FLEET" auth status --json | jq '.openAsks | length')" = "$expected_asks" ]
+}
+hist_wake_clean() {
+  [ ! -e "$FLEET_STATE/goal-wait/NBHISTGOAL.json" ] \
+    && ! no_live_pane NBHISTGOAL \
+    && [ "$("$FLEET" auth status --json | jq '.openAsks | length')" = "$expected_asks" ] \
+    && grep -q '/goal resume' "$FLEET_STATE/NBHISTGOAL.keys"
+}
+verdict 'resumed lane with whole-line sign-in/approval history rows succeeds' \
+  grep -q "^OK NBHISTRES .*session=$SID_HIST " <<< "$out"
+verdict 'resumed lane with history rows stays live and files no AUTH ask' hist_res_live_and_clean
+"$FLEET" stop NBHISTRES >/dev/null 2>&1 || true
+
+out=$("$FLEET" launch --cli codex --env STUB_CX_HISTORY=1 --dir "$T/.wt/my.repo/sub.dir" NBHISTGOAL goal "$T/cond.txt" 2>&1) || true
+verdict 'goal lane with whole-line sign-in/approval history rows activates goal' \
+  grep -q "^OK NBHISTGOAL .*goal=active$" <<< "$out"
+if [ -s "$FLEET_STATE/NBHISTGOAL.sid" ] && ! no_live_pane NBHISTGOAL; then
+  hist_sid=$(cat "$FLEET_STATE/NBHISTGOAL.sid")
+  python3 - "$CODEX_HOME/goals_1.sqlite" "$hist_sid" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("update thread_goals set status='blocked' where thread_id=?", (sys.argv[2],))
+PY
+  FLEET_NAME=NBHISTGOAL "$FLEET_GOAL" wait "$goal" --on ROUTE --reason "PUBLISH GO" >/dev/null
+  FLEET_NAME=ROUTE "$FLEET" send NBHISTGOAL "PUBLISH GO" >/dev/null
+  for ((i=0; i<50; i++)); do
+    [ -e "$FLEET_STATE/goal-wait/NBHISTGOAL.json" ] || break
+    sleep 0.1
+  done
+fi
+verdict 'wake on goal lane with whole-line history rows re-arms without closing pane or asking AUTH' hist_wake_clean
+"$FLEET" stop NBHISTGOAL >/dev/null 2>&1 || true
 
 # ---- (5) Zero-token real codex binary check (strict-config + tool stripping), skipped when codex is absent
 REAL_CODEX=$(PATH="${PATH}" command -v codex 2>/dev/null || true)

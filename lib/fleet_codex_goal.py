@@ -64,10 +64,6 @@ _SIGNIN_BROWSER_RE = re.compile(
 _SIGNIN_APIKEY_RE = re.compile(
     r"^\s*(?:│\s*)?Paste or type your API key(?: below\.)?\s*(?:│\s*)?$"
 )
-_SIGNIN_MISMATCH_RE = re.compile(
-    r"This thread was created with a different ChatGPT account or workspace\."
-    r"\s*Sign in with the original account to resume it\."
-)
 _SIGNIN_MCP_RE = re.compile(
     r"^\s*(?:│\s*)?(?:Enterprise MCP authorization is managed by Codex account sign-in\."
     r" Open Codex to sign in\.|MCP server ['`][^'`]+['`] requires login\.?)\s*(?:│\s*)?$"
@@ -202,6 +198,30 @@ def _raise_if_blocked(state):
         raise RuntimeError("Codex shows its %s" % state)
 
 
+def _in_input_box(cells, lines, x, y):
+    """True when the terminal cursor sits inside Codex's composer input box."""
+    if not (0 <= y < len(lines)) or x < 2:
+        return False
+    if x == 2 and lines[y] == PLACEHOLDER and not mesh._solid(cells[y][2:]):
+        return True
+    idx = y
+    while idx >= 0:
+        raw2 = mesh._plain(cells[idx][:2]) if len(cells[idx]) >= 2 else ""
+        if raw2 == "› ":
+            return not re.match(
+                r"^› (?:\d+[.)]\s|Update now\b|Trust (?:and continue|all and continue)\b"
+                r"|Unarchive and resume\b|Always use (?:current|session) directory\b"
+                r"|Switch to |Try new model\b|Use existing model\b"
+                r"|Yes, proceed\b|Yes, and don't ask again\b|Allow for this session\b"
+                r"|Sign in |Provide your own API key\b|Use an? (?:OpenAI )?API key\b|Use Amazon Bedrock\b)",
+                lines[idx], re.I,
+            )
+        if raw2 != "  ":
+            return False
+        idx -= 1
+    return False
+
+
 def _screen(pane):
     """A known Codex composer or a blocking screen. Test the row at the cursor, not the scrollback."""
     got = mesh._read_screen(pane)
@@ -210,62 +230,63 @@ def _screen(pane):
     screen, x, y, _ = got
     cells = [mesh.screen_cells(line) for line in screen.split("\n")]
     lines = [mesh._plain(row).rstrip() for row in cells]
-    joined = "".join(line.strip() for line in lines)
-    if ("ThisthreadwascreatedwithadifferentChatGPTaccountorworkspace." in joined.replace(" ", "")
-            and "Signinwiththeoriginalaccounttoresumeit." in joined.replace(" ", "")
-            and not any(line == PLACEHOLDER for line in lines)):
-        return "signin:Codex session belongs to a different ChatGPT account or workspace", lines, x, y
-    if any(_SIGNIN_BROWSER_RE.search(line) for line in lines):
-        return "signin:Codex browser or device-code sign-in prompt", lines, x, y
-    if any(_SIGNIN_APIKEY_RE.search(line) for line in lines):
-        return "signin:Codex API key prompt", lines, x, y
-    if any(_SIGNIN_MENU_RE.search(line) or _SIGNIN_DISABLED_RE.search(line) for line in lines):
-        return "signin:Codex login prompt (Sign in with ChatGPT or API key)", lines, x, y
-    if any(_SIGNIN_MCP_RE.search(line) for line in lines):
-        return "signin:Codex MCP OAuth sign-in required", lines, x, y
-    if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", line, re.I) for line in lines):
-        return "update menu", lines, x, y
-    if any(re.search(
-        r"^\s*(?:│\s*)?(?:trust (this|the) (folder|directory)\??|do you trust this (folder|directory)\?)"
-        r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust and continue\s*(?:│\s*)?$",
-        line, re.I,
-    ) for line in lines):
-        return "workspace trust", lines, x, y
-    if any(re.search(
-        r"^\s*(?:│\s*)?Hooks need review\s*(?:│\s*)?$"
-        r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust all and continue\s*(?:│\s*)?$",
-        line, re.I,
-    ) for line in lines):
-        return "hook trust review", lines, x, y
-    if (any(re.search(r"^\s*(?:│\s*)?(?:GPT|o\d)[A-Za-z0-9._ -]* is no longer available\s*(?:│\s*)?$", line) for line in lines)
-            or (any(re.search(
-                r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
-                r"(?:Switch to [A-Za-z0-9._ -]+(?: to continue)?|Try new model|Use existing model)\s*(?:│\s*)?$",
-                line,
-            ) for line in lines)
-                and any(re.search(r"is no longer available|Try the new |upgrade to ", line, re.I) for line in lines))):
-        return "model migration prompt", lines, x, y
-    if any(re.search(r"^\s*(?:│\s*)?(?:Import existing [A-Za-z0-9._ -]+ config|Select config items to import)\b", line)
-           for line in lines):
-        return "external config import prompt", lines, x, y
-    if any(re.search(
-        r"^\s*(?:│\s*)?This conversation is archived\s*(?:│\s*)?$"
-        r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Unarchive and resume\s*(?:│\s*)?$",
-        line,
-    ) for line in lines):
-        return "archived session prompt", lines, x, y
-    if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Always use (?:current|session) directory\b", line)
-           for line in lines):
-        return "working directory prompt", lines, x, y
-    if any(re.search(r"^\s*(?:│\s*)?(?:Question|Field)\s+\d+/\d+\s+\(\d+\s+(?:required\s+)?unanswered\)", line)
-           for line in lines):
-        return "interactive question prompt", lines, x, y
-    if any(re.search(
-        r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
-        r"(?:Yes, proceed|Yes, and don't ask again[^\n]*|Allow for this session)\s*(?:│\s*)?$",
-        line,
-    ) for line in lines):
-        return "approval prompt", lines, x, y
+    if not _in_input_box(cells, lines, x, y):
+        joined = "".join(line.strip() for line in lines)
+        if ("ThisthreadwascreatedwithadifferentChatGPTaccountorworkspace." in joined.replace(" ", "")
+                and "Signinwiththeoriginalaccounttoresumeit." in joined.replace(" ", "")
+                and not any(line == PLACEHOLDER for line in lines)):
+            return "signin:Codex session belongs to a different ChatGPT account or workspace", lines, x, y
+        if any(_SIGNIN_BROWSER_RE.search(line) for line in lines):
+            return "signin:Codex browser or device-code sign-in prompt", lines, x, y
+        if any(_SIGNIN_APIKEY_RE.search(line) for line in lines):
+            return "signin:Codex API key prompt", lines, x, y
+        if any(_SIGNIN_MENU_RE.search(line) or _SIGNIN_DISABLED_RE.search(line) for line in lines):
+            return "signin:Codex login prompt (Sign in with ChatGPT or API key)", lines, x, y
+        if any(_SIGNIN_MCP_RE.search(line) for line in lines):
+            return "signin:Codex MCP OAuth sign-in required", lines, x, y
+        if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", line, re.I) for line in lines):
+            return "update menu", lines, x, y
+        if any(re.search(
+            r"^\s*(?:│\s*)?(?:trust (this|the) (folder|directory)\??|do you trust this (folder|directory)\?)"
+            r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust and continue\s*(?:│\s*)?$",
+            line, re.I,
+        ) for line in lines):
+            return "workspace trust", lines, x, y
+        if any(re.search(
+            r"^\s*(?:│\s*)?Hooks need review\s*(?:│\s*)?$"
+            r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust all and continue\s*(?:│\s*)?$",
+            line, re.I,
+        ) for line in lines):
+            return "hook trust review", lines, x, y
+        if (any(re.search(r"^\s*(?:│\s*)?(?:GPT|o\d)[A-Za-z0-9._ -]* is no longer available\s*(?:│\s*)?$", line) for line in lines)
+                or (any(re.search(
+                    r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
+                    r"(?:Switch to [A-Za-z0-9._ -]+(?: to continue)?|Try new model|Use existing model)\s*(?:│\s*)?$",
+                    line,
+                ) for line in lines)
+                    and any(re.search(r"is no longer available|Try the new |upgrade to ", line, re.I) for line in lines))):
+            return "model migration prompt", lines, x, y
+        if any(re.search(r"^\s*(?:│\s*)?(?:Import existing [A-Za-z0-9._ -]+ config|Select config items to import)\b", line)
+               for line in lines):
+            return "external config import prompt", lines, x, y
+        if any(re.search(
+            r"^\s*(?:│\s*)?This conversation is archived\s*(?:│\s*)?$"
+            r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Unarchive and resume\s*(?:│\s*)?$",
+            line,
+        ) for line in lines):
+            return "archived session prompt", lines, x, y
+        if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Always use (?:current|session) directory\b", line)
+               for line in lines):
+            return "working directory prompt", lines, x, y
+        if any(re.search(r"^\s*(?:│\s*)?(?:Question|Field)\s+\d+/\d+\s+\(\d+\s+(?:required\s+)?unanswered\)", line)
+               for line in lines):
+            return "interactive question prompt", lines, x, y
+        if any(re.search(
+            r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
+            r"(?:Yes, proceed|Yes, and don't ask again[^\n]*|Allow for this session)\s*(?:│\s*)?$",
+            line,
+        ) for line in lines):
+            return "approval prompt", lines, x, y
     if not 0 <= y < len(lines):
         return "unknown", lines, x, y
     # The shortcuts hint can disappear at narrow widths. The dim placeholder

@@ -11,6 +11,7 @@
 ### Fixed
 
 - A send the adapter proves didn't go out (an exit code in `send.not_delivered_exit` with `ok` false and `sent` false, or the built-in Messages sender's exit 3) no longer uses up the approval: the draft keeps its card, and OUTBOX can send it again with no new approval. An unclear or failed send still spends it.
+- A Codex lane no longer waits on a startup, resume or tool prompt: `fleet launch --cli codex` (tmux and ACP) trusts the lane folder and its git root for that run without changing `config.toml`, skips hook-trust, update, working-directory, model-migration and config-import prompts, unarchives an archived session before `codex resume`, turns off `request_user_input` and MCP elicitation prompts, and routes a sign-in or wrong-account prompt to AUTH (`fleet auth ask`) after closing the stalled pane with no keys typed. `fleet auth mcp-login SERVER --cli codex` renews an HTTP MCP server's OAuth login for Codex (#525).
 
 ## v1.0.0 (2026-12-09)
 
