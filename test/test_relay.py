@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -773,6 +774,28 @@ class TestSeal(unittest.TestCase):
         self.assertEqual(ct[-16:].hex(), "1ae10b594f09e26a7e902ecbd0600691")
         self.assertEqual(ct[:16].hex(), "d31a8d34648e60db7b86afbc53ef7ec2")
         self.assertEqual(fleet_seal.open_(key, nonce, ct, aad), pt)
+
+    def test_rfc8439_section_2_3_2(self):
+        block = fleet_seal.chacha_block(bytes(range(32)), 1, bytes.fromhex("000000090000004a00000000"))
+        self.assertEqual(block.hex(), "10f1e7e4d13b5915500fdd1fa32071c4c7d1f4c733c068030422aa9ac3d46c4e"
+                                      "d2826446079faa0914c2d705d98b02a2b5129cd1de164eb9cbd083e8a2503c4e")
+
+    def test_blocks_side_by_side_match_blocks_one_at_a_time(self):
+        """chacha_stream runs many blocks as lanes of one integer: each lane, and each batch of CHACHA_LANES, must
+        come out as if computed alone, up to the last 32-bit counter."""
+        key, nonce = bytes(range(7, 39)), bytes(range(12))
+        for counter in (0, 1, 2**32 - 9):
+            alone = b"".join(fleet_seal.chacha_block(key, counter + j, nonce) for j in range(9))
+            self.assertEqual(fleet_seal.chacha_stream(key, nonce, counter, 9), alone, counter)
+            with patch.object(fleet_seal, "CHACHA_LANES", 4):
+                self.assertEqual(fleet_seal.chacha_stream(key, nonce, counter, 9), alone, counter)
+        with self.assertRaises(struct.error):
+            fleet_seal.chacha_stream(key, nonce, 2**32 - 1, 2)  # the block counter never wraps
+        data = bytes(range(256)) * 2 + b"\xff" * 63
+        with patch.object(fleet_seal, "CHACHA_LANES", 3):
+            small = fleet_seal.seal(key, nonce, data, b"aad")
+        self.assertEqual(fleet_seal.seal(key, nonce, data, b"aad"), small)
+        self.assertEqual(fleet_seal.open_(key, nonce, small, b"aad"), data)
 
     def test_every_header_field_is_authenticated(self):
         a, b = KEY_A, KEY_B
