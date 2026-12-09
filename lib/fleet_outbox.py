@@ -13,8 +13,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
         both. An open draft with the same --app and the same exact --thread takes the new one in instead (MERGE line).
         Re-adding an open ID with new text records the new hash (staged -> stale)
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
-  fleet outbox stage ID             runs the adapter's stage command when one is set (it fills a compose box; it never
-                                    sends), then state staged with the staged hash
+  fleet outbox stage ID [--replace] runs the adapter's stage command when one is set (it fills a compose box; it never
+                                    sends), then state staged with the staged hash. An already-staged draft is refused
+                                    (exit 1, "already staged") unless --replace, which runs adapter.replace (whosaid:
+                                    its stage command plus --replace) to put it back in its chat
   fleet outbox merge ID [--json]    every text that waits to be combined, in full, and the token for the next command
   fleet outbox merge ID --token T --text-file F|-
                                     the combined text as a new version (drafted). Until then nothing can be sent
@@ -49,7 +51,8 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox config               the resolved config (send on or off, adapter commands)
 
 Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/outbox.json:
-  {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "reconcile": [argv]},
+  {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "replace": [argv, "{id}"],
+               "reconcile": [argv]},
    "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3],
             "apps": ["teams"], "not_delivered_exit": []},
    "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
@@ -187,6 +190,16 @@ def config_path():
     return os.path.join(d, "outbox.json")
 
 
+def replace_argv(ad):
+    """The command that puts an already-staged draft back in its chat: adapter.replace, else for whosaid its stage
+    command plus --replace. None: the adapter can't restage."""
+    if ad.get("replace") is not None:
+        return ad["replace"]
+    if ad.get("format", "fleet") == "whosaid" and ad.get("stage"):
+        return list(ad["stage"]) + ["--replace"]
+    return None
+
+
 def load_config():
     p = config_path()
     cfg = {}
@@ -202,7 +215,7 @@ def load_config():
     sd = cfg.get("send") or {}
     if not isinstance(ad, dict) or not isinstance(sd, dict):
         raise Fail("outbox config %s: adapter and send must be objects" % p)
-    for k in ("list", "show", "stage", "reconcile"):
+    for k in ("list", "show", "stage", "replace", "reconcile"):
         v = ad.get(k)
         if v is not None and not (isinstance(v, list) and v and all(isinstance(x, str) for x in v)):
             raise Fail("outbox config %s: adapter.%s must be a non-empty argv list of strings" % (p, k))
@@ -218,7 +231,7 @@ def load_config():
     if not (isinstance(unc, list) and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in unc)):
         raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
-            "list": ad.get("list"), "show": ad.get("show"), "stage": ad.get("stage"), "reconcile": ad.get("reconcile")},
+            "list": ad.get("list"), "show": ad.get("show"), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile")},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True},
@@ -932,14 +945,37 @@ def cmd_verify(a):
     return _transition(a, "verify", "verified", verifiedSha=m.get("sha"))
 
 
+def _already_staged(a):
+    def seen(m):
+        if m["state"] == "staged" and not a.replace:
+            raise Fail("%s is already staged (sha %s, at %s); nothing was run. fleet outbox stage %s --replace opens "
+                       "its chat and puts it back" % (a.id, (m.get("stagedSha") or m.get("sha") or "-")[:12],
+                                                      m.get("stagedAt") or "?", a.id))
+    return seen
+
+
 def cmd_stage(a):
+    """Q793: a draft that is already staged is refused unless --replace, which runs the adapter's replace command. A
+    whosaid stage that skips the draft (it prints "ID: skip, why" and exits 0) is not a stage either."""
     cfg = load_config()
+    ad = cfg["adapter"]
     with Locked():
         m = get(load_ledger(), a.id)
     check(m, "stage")  # before the adapter runs, not only before the write
-    if cfg["adapter"]["stage"]:
-        run_adapter("stage", cfg["adapter"]["stage"], mid=a.id)
-    return _transition(a, "stage", "staged", stagedSha=m.get("sha"), stagedAt=iso())
+    _already_staged(a)(m)
+    argv, name = ad["stage"], "stage"
+    if a.replace and ad["stage"]:
+        argv, name = ad["replace"], "replace"
+        if not argv:
+            raise Fail("%s: --replace needs the adapter's replace command (adapter.replace in %s); nothing was run"
+                       % (a.id, cfg["path"]))
+    if argv:
+        out = run_adapter(name, argv, mid=a.id)
+        if ad["format"] == "whosaid":
+            skip = re.search(r"^%s: skip, (.*)$" % re.escape(a.id), out or "", re.M)
+            if skip:
+                raise Fail("%s was not staged: whosaid skipped it (%s)" % (a.id, skip.group(1).strip()))
+    return _transition(a, "stage", "staged", seen=_already_staged(a), stagedSha=m.get("sha"), stagedAt=iso())
 
 
 def cmd_drop(a):
@@ -2112,8 +2148,11 @@ def main(argv=None):
     g = x.add_mutually_exclusive_group()
     g.add_argument("--join")
     g.add_argument("--separate", action="store_true")
-    for v in ("verify", "stage"):
-        sp.add_parser(v).add_argument("id")
+    sp.add_parser("verify").add_argument("id")
+    x = sp.add_parser("stage")
+    x.add_argument("id")
+    x.add_argument("--replace", action="store_true",
+                   help="the draft is already staged: run the adapter's replace command to put it back in its chat")
     x = sp.add_parser("drop")
     x.add_argument("id")
     x.add_argument("--reason")

@@ -372,6 +372,49 @@ printf 'stage me too\n' > "$T/m8.txt"; ob add m8 --chat max --text-file "$T/m8.t
 out=$(ob stage m8); rc=$?
 eq "a failing stage command exits 1" 1 "$rc"
 eq "and leaves the draft verified" verified "$(state m8)"
+
+# ---- (10b) Q793: stage on an already-staged draft said OK and did nothing. A plain stage now says "already staged"
+# and exits 1 without running the adapter; --replace runs the adapter's replace command and puts it back
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/restage.log"\n' "$T" > "$T/bin/fake-restage"; chmod +x "$T/bin/fake-restage"
+printf '{"adapter": {"stage": ["%s", "{id}"], "replace": ["%s", "{id}", "again"]}}\n' "$T/bin/fake-restage" "$T/bin/fake-restage" > "$CFG"
+out=$(ob stage m7); rc=$?
+eq "stage on a staged draft exits 1" 1 "$rc"
+t "and says it is already staged" has "$out" "already staged"
+t "and names --replace" has "$out" "--replace"
+t "and does not print OK" hasnot "$out" "OK m7"
+eq "and runs no adapter command" "" "$(cat "$T/restage.log" 2>/dev/null)"
+eq "and m7 stays staged" staged "$(state m7)"
+before=$(jq -r '.m7.stagedAt' "$L")
+sleep 1
+out=$(ob stage m7 --replace); rc=$?
+eq "stage --replace on a staged draft exits 0" 0 "$rc"
+eq "and runs the adapter's replace command" "m7 again" "$(cat "$T/restage.log" 2>/dev/null)"
+t "and records a new stagedAt" bash -c '[ "$(jq -r .m7.stagedAt "$1")" != "$2" ]' _ "$L" "$before"
+printf '{"adapter": {"stage": ["%s", "{id}"]}}\n' "$T/bin/fake-restage" > "$CFG"
+: > "$T/restage.log"
+out=$(ob stage m7 --replace); rc=$?
+eq "--replace with a fleet adapter that has no replace command exits 1" 1 "$rc"
+t "and says the adapter has no replace command" has "$out" "adapter.replace"
+eq "and runs nothing" "" "$(cat "$T/restage.log")"
+# whosaid format: --replace is the stage command plus --replace; a whosaid "skip," line is not a stage
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/restage.log"\ncase " $* " in *" --replace "*) printf "%%s: staged in lee. stager\\n" "$1" ;; *) printf "%%s: skip, already staged with this content; stage it with --replace (MCP replace=true) to open its chat and put it back\\n" "$1" ;; esac\n' "$T" > "$T/bin/fake-whosaid-stage"; chmod +x "$T/bin/fake-whosaid-stage"
+printf '{"adapter": {"format": "whosaid", "stage": ["%s", "{id}"]}}\n' "$T/bin/fake-whosaid-stage" > "$CFG"
+: > "$T/restage.log"
+out=$(ob stage m7 --replace); rc=$?
+eq "whosaid stage --replace exits 0" 0 "$rc"
+eq "and passes --replace to whosaid" "m7 --replace" "$(cat "$T/restage.log")"
+printf 'ledger says verified\n' > "$T/m9.txt"; ob add m9 --chat kai --text-file "$T/m9.txt" >/dev/null; ob verify m9 >/dev/null
+out=$(ob stage m9); rc=$?
+eq "a whosaid skip line on stage exits 1" 1 "$rc"
+t "and relays whosaid's reason" has "$out" "already staged"
+t "and does not print OK" hasnot "$out" "OK m9"
+eq "and the ledger is not moved to staged" verified "$(state m9)"
+# no adapter: a staged draft needs --replace too, and --replace re-records it
+rm -f "$CFG"
+out=$(ob stage m7); rc=$?
+eq "no adapter: stage on a staged draft exits 1" 1 "$rc"
+out=$(ob stage m7 --replace); rc=$?
+eq "no adapter: stage --replace exits 0" 0 "$rc"
 rm -f "$CFG"
 
 # ---- (11) privacy: the log and the approvals log hold ids and hashes, never message text

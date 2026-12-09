@@ -400,7 +400,9 @@ class Living(LivingBase):
                     args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
                             "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
                             "approve": ["--version", "v", "--words", "send 1"],
-                            "drop": ["--with-merged"] if state.endswith("+") else []}.get(verb, [])
+                            "drop": ["--with-merged"] if state.endswith("+") else [],
+                            # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
+                            "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
                     desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox",
                             "mark-sent": "human"}.get(verb)
                     if ok and verb == "approve":
