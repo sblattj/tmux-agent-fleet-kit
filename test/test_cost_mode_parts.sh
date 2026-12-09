@@ -19,6 +19,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/costparts.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 export FLEET_STATE=$T/state FLEET_CONFIG_DIR=$T/cfg FLEET_ROLES_FILE=$T/absent/roles.toml FLEET_NAME=tester
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR"
+echo '{"WATCH": {"name": "WATCH", "role": "watch"}}' > "$FLEET_STATE/roster.json"  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
 
 FAILS=0
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }

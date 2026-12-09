@@ -38,6 +38,8 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
         self.state = os.path.join(self.dir, "state")
         os.makedirs(self.state)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
         self.roles = os.path.join(self.dir, "cfg", "roles.toml")
 
     def env(self, now=T0, extra=None):
