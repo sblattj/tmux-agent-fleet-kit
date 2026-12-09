@@ -23,11 +23,13 @@ One line per kit file the installers place, with a verdict:
             not checked (issue #472)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
-            hook, or blockReadsOutsideWorkingDirectories), or CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
-            settings env block or this shell (the prompt then never times out)
+            hook, or blockReadsOutsideWorkingDirectories), CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
+            settings env block or this shell (the prompt then never times out), or a malformed/non-object
+            antigravity-cli/settings.json that freezes agy lanes at 'Settings Error' on startup
 Items: the Claude Code plugin `fleet` (issue #79: the settings keys in ~/.claude/settings.json that make claude load
 it from this checkout; the kit skills are fleet:<name>), any old kit skill copy or link left in ~/.claude/skills
-(stale: the plugin serves it now), the kit skills in the Antigravity config skills dir, any other desk.sh under
+(stale: the plugin serves it now), the kit skills in the Antigravity config skills dir and antigravity-cli/settings.json
+JSON validity, any other desk.sh under
 those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import, the bin
 links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settings that lanes inherit (rm waiver,
 issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`

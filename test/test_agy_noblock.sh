@@ -88,6 +88,11 @@ if argv[:1] == ["acp"]:
                     "code": -32000, "message": "Authentication required"}}) + "\n")
                 sys.stdout.flush()
                 sys.exit(1)
+            if mode == "acp-crash":
+                sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {
+                    "code": -32603, "message": "Internal backend failure"}}) + "\n")
+                sys.stdout.flush()
+                sys.exit(1)
             sid = str(uuid.uuid4())
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {
                 "sessionId": sid, "modes": {"currentModeId": "default"}}}) + "\n")
@@ -327,6 +332,25 @@ eq "ACP unsigned-in exits 1" "$rc" 1
 t "ACP unsigned-in routes A6 to AUTH" has "$out" "routed to AUTH (fleet auth ask A6)"
 eq "auth-log.jsonl recorded A6 for nb-acp-auth" "$(tail -1 "$FLEET_STATE/auth/auth-log.jsonl" | jq -r '"\(.id):\(.by)"')" "A6:nb-acp-auth"
 
+# Stale "Authentication required" in append-only acp/<name>.host.log followed by an unrelated failure must NOT file an AUTH ask
+mkdir -p "$FLEET_STATE/acp"
+printf '2026-12-09T00:00:00 FAIL session/new: -32000 Authentication required (from an earlier resolved start)\n' > "$FLEET_STATE/acp/nb-acp-stale.host.log"
+before_asks=$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')
+before_inbox=$(wc -l < "$FLEET_STATE/inbox/AUTH.jsonl" | tr -d ' ')
+out=$(FLEET_ACP_START_T=8 "$FLEET" launch --transport acp --cli agy --dir "$T/work" --env AGY_STUB_MODE=acp-crash nb-acp-stale prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "ACP unrelated failure after stale auth log line exits 1" "$rc" 1
+t "ACP unrelated failure reports generic ACP start failure, not sign-in" bash -c '
+  printf "%s" "$1" | grep -qF "the ACP host for nb-acp-stale did not start" && ! printf "%s" "$1" | grep -qF "routed to AUTH"' _ "$out"
+eq "ACP unrelated failure after stale auth log line filed no new AUTH ask" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')" "$before_asks"
+eq "ACP unrelated failure after stale auth log line sent no AUTH-ASK to AUTH inbox" "$(wc -l < "$FLEET_STATE/inbox/AUTH.jsonl" | tr -d ' ')" "$before_inbox"
+
+# Control: a fresh "Authentication required" appended after prior log lines on the same lane DOES route to AUTH
+out=$(FLEET_ACP_START_T=8 "$FLEET" launch --transport acp --cli agy --dir "$T/work" --env AGY_STUB_MODE=acp-noauth nb-acp-stale prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "ACP fresh auth failure on existing host.log exits 1" "$rc" 1
+t "ACP fresh auth failure on existing host.log routes A7 to AUTH" has "$out" "routed to AUTH (fleet auth ask A7)"
+eq "ACP fresh auth failure appended one new ask row" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')" "$((before_asks + 1))"
+eq "auth-log.jsonl recorded A7 for nb-acp-stale" "$(tail -1 "$FLEET_STATE/auth/auth-log.jsonl" | jq -r '"\(.id):\(.by)"')" "A7:nb-acp-stale"
+
 # ================================================================ 4. fleet_mesh blocking screens vs conversation quotes + doctor check
 t "fleet_mesh.agy_blocking_screen blocks every dialog header and ignores quoted prose above an idle input box" python3 - "$ROOT/lib" "$ROOT/test/fixtures/wake_screens.json" <<'PY'
 import json, sys
@@ -359,6 +383,76 @@ assert m.agy_blocking_screen(quoted) is None, f"false positive on quoted prose: 
 with mock.patch.object(m, "_read_screen", return_value=(quoted, empty["cx"], empty["cy"] + 2, False)):
     ok, why = m.agy_ready("%0")
 assert ok, f"agy_ready false-blocked quoted prose: {why}"
+PY
+
+t "bash agy_screen_text and Python fleet_mesh.agy_blocking_screen match across every positive and negative screen" \
+  python3 - "$FLEET" "$ROOT/lib" "$ROOT/test/fixtures/wake_screens.json" <<'PY'
+import json, subprocess, sys
+sys.path.insert(0, sys.argv[2])
+import fleet_mesh as m
+
+fleet_path = sys.argv[1]
+empty = json.load(open(sys.argv[3]))["agy_empty"]["screen"]
+body = open(fleet_path).read()
+start = body.index("agy_screen_text() {")
+end = body.index("\n}\n", start) + 3
+fn_src = body[start:end]
+
+def bash_blocks(screen):
+    r = subprocess.run(
+        ["bash", "-c", fn_src + '\nagy_screen_text "$1"', "_", screen],
+        capture_output=True, text=True,
+    )
+    assert r.returncode in (1, 2, 3, 4, 5, 6), f"unexpected rc={r.returncode}: {r.stderr}"
+    return r.returncode != 1
+
+expected_prefixes = {
+    "Do you trust the contents",
+    "Accessing workspace:",
+    "Choose your color scheme",
+    "Terms of Service",
+    "Terms and Privacy:",
+    "Waiting for authentication",
+    "Select login method:",
+    "No authentication methods available.",
+    "ADC authentication failed.",
+    "Select Google Cloud sign-in method:",
+    "Provide Google Cloud project:",
+    "Select subscription:",
+    "Select available subscription:",
+    "Select billing model:",
+    "SSO Endpoint:",
+    "Authenticate MCP Server",
+    "Paste the authorization code below:",
+    "If you aren't automatically redirected, paste the authorization code below:",
+    "\u26a0 Settings Error",
+    "\u26a0 Overwrite settings.json?",
+}
+assert set(m.AGY_BLOCKING_SCREENS) == expected_prefixes, (
+    f"AGY_BLOCKING_SCREENS drift: diff={set(m.AGY_BLOCKING_SCREENS) ^ expected_prefixes!r}"
+)
+
+positives = [f"  {p} extra" for p in sorted(expected_prefixes)] + [
+    " Welcome to the Antigravity CLI. You are currently not signed in.\n Got an error: oauth failed",
+    " You are currently not signed in.\n Got an error: token revoked",
+    " Question 1/2: Pick one\n > 1. Option A\n   enter Select \u00b7 esc Skip",
+    " Question 1/1: Confirm\n   enter Submit",
+]
+negatives = [
+    " Welcome to the Antigravity CLI. You are currently not signed in.\n \u28fe  Signing in...",
+    " You are currently not signed in.\n \u28fe  Signing in...",
+    " You are currently not signed in.",
+    " Got an error: transient network warning",
+    " Question 1/2: quoted without footer",
+    "  Earlier output quoted Select login method: and No authentication methods available. mid-line\n" + empty,
+    empty,
+]
+for s in positives:
+    b, p = bash_blocks(s), bool(m.agy_blocking_screen(s))
+    assert b and p, f"positive mismatch (bash={b}, py={p}) on {s!r}"
+for s in negatives:
+    b, p = bash_blocks(s), bool(m.agy_blocking_screen(s))
+    assert not b and not p, f"negative mismatch (bash={b}, py={p}) on {s!r}"
 PY
 
 # fleet doctor install flags malformed antigravity-cli/settings.json when agy is in use, and passes clean JSON
