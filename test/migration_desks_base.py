@@ -80,29 +80,37 @@ def processes():
     return {int(row[0]): (int(row[1]), row[2]) for row in rows if len(row) == 3}
 
 
-def end_all(tmp):
-    """End every process that names TMP, a test's own directory, and their children. A stub outlives its tmux server."""
-    table = processes()
-    ours = {pid for pid, (_, command) in table.items() if f"{tmp}/" in command}
-    more = ours
-    while more:
-        more = {pid for pid, (up, _) in table.items() if up in ours} - ours
-        ours = ours | more
+def end_all(tmp, rounds=3):
+    """End every process that names TMP, a test's own directory, and their children. A stub outlives its tmux server.
 
-    def left():
-        now = processes()
-        return [pid for pid in ours if pid in now and now[pid][1] == table[pid][1]]
+    A process ended mid-step can start one more child between the snapshot and the signal (a park left running starts
+    `fleet_side.py stop-parent` on a loaded runner), so a round that finds new ones runs again, up to ROUNDS times; what
+    still runs after the last round, or will not end, fails the test."""
+    for _ in range(rounds):
+        table = processes()
+        ours = {pid for pid, (_, command) in table.items() if f"{tmp}/" in command}
+        more = ours
+        while more:
+            more = {pid for pid, (up, _) in table.items() if up in ours} - ours
+            ours = ours | more
 
-    for number in (signal.SIGTERM, signal.SIGKILL):
-        for pid in left():
-            with suppress(ProcessLookupError):
-                os.kill(pid, number)
-        end = time.time() + 5
-        while left() and time.time() < end:
-            time.sleep(0.2)
-    late = [command for _, command in processes().values() if f"{tmp}/" in command]
-    if left() or late:
-        raise AssertionError(f"still running from {tmp}: {left()} {late}")
+        def left():
+            now = processes()
+            return [pid for pid in ours if pid in now and now[pid][1] == table[pid][1]]
+
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            for pid in left():
+                with suppress(ProcessLookupError):
+                    os.kill(pid, number)
+            end = time.time() + 5
+            while left() and time.time() < end:
+                time.sleep(0.2)
+        if left():
+            raise AssertionError(f"still running from {tmp}: {left()}")
+        late = [command for _, command in processes().values() if f"{tmp}/" in command]
+        if not late:
+            return
+    raise AssertionError(f"still running from {tmp} after {rounds} rounds: {late}")
 
 
 class Case(unittest.TestCase):
