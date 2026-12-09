@@ -8,7 +8,7 @@
 #   - writes ${CODEX_HOME:-~/.codex}/rules/fleet-outbox.rules (issue #175: forbids outbox send in codex sessions)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli codex`)  --prefix DIR (default $HOME/.local)  --trust DIR
-#   --trust  append [projects."DIR"] trust_level = "trusted" to $CODEX_HOME/config.toml (Codex asks otherwise)
+#   --trust  append [projects."DIR"] trust_level = "trusted" to $CODEX_HOME/config.toml (for hand-run codex; fleet launch trusts its --dir per launch)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"

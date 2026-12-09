@@ -632,7 +632,8 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   local rules=
   if [ "$(rules_scope)" = lanes ] && [ -f "$FLEET_CONFIG_DIR/AGENTS.fleet.md" ]; then rules=$FLEET_CONFIG_DIR/AGENTS.fleet.md; fi
   ccfg=$("${profile_python:-python3}" "$ROOT/lib/fleet_acp_codex.py" config --role "$role" --name "$name" --state "$STATE" \
-    --mesh "$ROOT/lib/fleet_mesh.py" ${rules:+--rules "$rules"}) || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
+    --mesh "$ROOT/lib/fleet_mesh.py" --cwd "$dir" --codex-home "$codex_home" ${rules:+--rules "$rules"}) \
+    || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
   if [ -n "$effort" ]; then
     ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
   fi
@@ -661,7 +662,10 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   wpid=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" spawn "$name" "$sh") || die "could not start the ACP host for $name"
   poll 'st=$(jq -r ".state // empty" "$adir/$name.status.json" 2>/dev/null); case $st in ready|failed|stopped) true ;; *) false ;; esac' "${FLEET_ACP_START_T:-180}" || true
   if [ "$st" != ready ]; then
-    die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')"
+    local htail hnote=
+    htail=$(tail -3 "$adir/$name.host.log" 2>/dev/null | tr '\n' ' ')
+    [ "$cli" != codex ] || hnote=$(codex_auth_route "$name" "$role" "$htail")
+    die "the ACP host for $name did not start (state ${st:-none}); $adir/$name.host.log: $htail$hnote"
   fi
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
   local at rmode=${resumed_mode:-$mode}; at=$(now)
@@ -1196,7 +1200,7 @@ cmd_launch() {
   # A decide lane speaks as its own desk, even with a stale tmux or saved environment.
   [ "$role" != decide ] || env_add "FLEET_DECIDE=$name" "DECIDE identity"
   local codex_home=${CODEX_HOME:-$HOME/.codex}
-  if [ "$cli" = codex ] && [ "$transport" = tmux ]; then
+  if [ "$cli" = codex ]; then
     local lane_home=$HOME ce
     codex_home=${CODEX_HOME:-}
     for ce in ${ENVK[@]+"${!ENVK[@]}"}; do
@@ -1208,7 +1212,7 @@ cmd_launch() {
     # Reopen already reapplies launch.env. Store the exact home used after cd into the lane directory.
     codex_home=$(python3 -c 'from pathlib import Path; import sys; print((Path(sys.argv[1]) / sys.argv[2]).resolve())' \
       "$dir" "${codex_home:-$lane_home/.codex}")
-    env_add "CODEX_HOME=$codex_home" "Codex home"
+    [ "$transport" != tmux ] || env_add "CODEX_HOME=$codex_home" "Codex home"
   fi
   # issue #99: CA bundle variables from the launching shell, else from FLEET_ENV_FILE (KEY=VALUE lines, read as text, never
   # sourced; only these keys). Kept in CAK/CAV, not ENVK, so launch.json never stores them; --env and the hook win.
@@ -1458,8 +1462,19 @@ cmd_launch() {
       # Keep the session writer in the pane process tree so its rollout can establish the session ID.
       if [ "$transport" = tmux ]; then
         cmd="$cmd --no-daemon"
+        local cxarg
+        while IFS= read -r -d '' cxarg; do
+          cmd="$cmd $(printf '%q' "$cxarg")"
+        done < <(python3 "$ROOT/lib/fleet_codex_goal.py" launch-args "$dir" "$codex_home")
         if [ "$mode" = goal ] || [ "$resumed_mode" = goal ]; then
           cmd="$cmd --enable goals -c disable_paste_burst=true"
+        fi
+        if [ "$resume" = 1 ]; then
+          local q_cgoal q_chome q_csid
+          q_cgoal=$(printf '%q' "$ROOT/lib/fleet_codex_goal.py")
+          q_chome=$(printf '%q' "$codex_home")
+          q_csid=$(printf '%q' "$sid")
+          pre="if python3 $q_cgoal is-archived $q_chome $q_csid >/dev/null 2>&1; then $q_bin --no-daemon unarchive $q_csid >/dev/null 2>&1 && fl \"$name unarchived codex session $sid\" || fl \"$name: codex unarchive $sid failed\"; fi"
         fi
       fi
       if [ "$resume" = 1 ]; then cmd="$cmd resume $sid$resume_arg"
@@ -1755,7 +1770,7 @@ EOF
   if [ "$noproof" = 0 ] || { [ "$cli" = codex ] && [ "$mode" = goal ]; }; then
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" "$goal_offset" ;;
-      codex) proof_codex "$name" "$pane" "$dir" "$mode" "$sid" "$txt" "$move_stage" ;;
+      codex) proof_codex "$name" "$pane" "$dir" "$mode" "$sid" "$txt" "$move_stage" "$role" ;;
       opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" "$goal_offset" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" "$goal_offset" ;;
@@ -1917,32 +1932,62 @@ proof_claude() { # name sid pane mode pane_pid
   fi
 }
 
-proof_codex() { # name pane dir mode requested-session condition-file
-  local name=$1 pane=$2 dir=$3 mode=$4 expected=$5 condition=$6 stage=${7:-} sid= why= ui
+codex_auth_route() { # name role why -> "; routed to AUTH (A<n>)" when why is a Codex sign-in failure
+  local name=$1 crole=${2:-worker} why=$3 detail= what aout aid
+  case $why in
+    "Codex requires sign-in: "*) detail=${why#"Codex requires sign-in: "} ;;
+    *"Authentication required"*|*"authentication required"*) detail="Codex ACP authentication required" ;;
+    *"different ChatGPT account or workspace"*) detail="Codex session belongs to a different ChatGPT account or workspace" ;;
+    *"API key login is disabled"*|*"Sign in with ChatGPT"*) detail="Codex login required" ;;
+    *) return 0 ;;
+  esac
+  if [ "$crole" = auth ] || [ "$name" = AUTH ]; then
+    printf '; sign in from AUTH first (AUTH does not ask itself)'
+    return 0
+  fi
+  what="$name: $detail"
+  if aout=$(FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_NAME="$name" FLEET_ROLE="$crole" \
+      python3 "$ROOT/lib/fleet_auth.py" ask --what "$what" 2>/dev/null); then
+    aid=$(sed -n 's/^OK \(A[0-9][0-9]*\) asked AUTH:.*/\1/p' <<< "$aout" | head -1)
+    flog "$name routed codex sign-in to AUTH${aid:+ ($aid)}: $detail"
+    printf '; routed to AUTH%s' "${aid:+ ($aid)}"
+  else
+    printf '; hand to AUTH with: fleet auth ask --what %q' "$what"
+  fi
+}
+
+codex_fail_die() { # name pane mode role why -> close stalled pane, route sign-in failures to AUTH, and die
+  local name=$1 pane=$2 mode=$3 crole=${4:-worker} why=$5 note listing
+  note=$(codex_auth_route "$name" "$crole" "$why")
+  why="$why$note"
+  stop_lane_pane "$name" "$pane" >/dev/null 2>&1 || true
+  if listing=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null); then
+    if grep -qxF -- "$pane" <<< "$listing"; then
+      die "codex $mode for $name failed: $why; pane $pane is still open; run fleet stop $name"
+    fi
+    die "codex $mode for $name failed: $why; pane $pane was closed"
+  fi
+  die "codex $mode for $name failed: $why; could not verify whether pane $pane was closed (fleet ls)"
+}
+
+proof_codex() { # name pane dir mode requested-session condition-file [move-stage] [role]
+  local name=$1 pane=$2 dir=$3 mode=$4 expected=$5 condition=$6 stage=${7:-} crole=${8:-worker} sid= why= ui
   ui=$(min 30 "$PROOF_T")
   if [ "$mode" = goal ]; then
     if ! sid=$(FLEET_MOVE_STAGE="$stage" python3 "$ROOT/lib/fleet_codex_goal.py" goal "$name" "$pane" "$ui" "$condition" "$PROOF_T" "${expected}" 2>&1); then
-      why=$sid
-      stop_lane_pane "$name" "$pane" >/dev/null 2>&1 || true
-      local listing
-      if listing=$(tm list-panes -a -F '#{pane_id}' 2>/dev/null); then
-        if grep -qxF -- "$pane" <<< "$listing"; then
-          die "codex goal for $name failed: $why; pane $pane is still open; run fleet stop $name"
-        fi
-        die "codex goal for $name failed: $why; pane $pane was closed"
-      fi
-      die "codex goal for $name failed: $why; could not verify whether pane $pane was closed (fleet ls)"
+      codex_fail_die "$name" "$pane" goal "$crole" "$sid"
     fi
   else
     if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" session "$name" "$pane" "$ui" 2>&1); then
-      if [ "$sid" = "Codex shows its workspace trust" ]; then
-        die "codex asks to trust $dir; run: install/codex.sh --trust $dir, then fleet stop $name and launch again"
+      why=$sid
+      if [ "$why" = "Codex shows its workspace trust" ]; then
+        why="Codex shows its workspace trust (codex asks to trust $dir; run: install/codex.sh --trust $dir)"
       fi
-      die "codex $mode for $name failed: $sid"
+      codex_fail_die "$name" "$pane" "$mode" "$crole" "$why"
     fi
     if [ "$mode" = resume ] && [ -n "$sid" ] && [ "$sid" != "$expected" ]; then
       roster_merge "$name" '{"session_id":null}'
-      die "codex resume for $name drew a different session than requested"
+      codex_fail_die "$name" "$pane" resume "$crole" "drew a different session than requested"
     fi
     if [ -z "$sid" ]; then
       roster_merge "$name" '{"session_id":null}'

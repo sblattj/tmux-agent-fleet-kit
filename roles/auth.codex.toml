@@ -41,5 +41,40 @@ Your purpose: make every sign-in autonomous. If a sign-in path already runs on i
 - When a provider shows the reset time for a named account, record it with `fleet table reset NAME --at ISO-TIME`. Items waiting on `account-reset:NAME` can then return when that time arrives.
 """
 
+check_for_update_on_startup = false
+
+[tui]
+resume_cwd = "current"
+
+[tools.experimental_request_user_input]
+enabled = false
+
+[apps._default]
+default_tools_approval_mode = "auto"
+
+[features]
+in_app_updates = false
+default_mode_request_user_input = false
+send_message_to_user_async = false
+request_permissions_tool = false
+auth_elicitation = false
+tool_call_mcp_elicitation = false
+skill_mcp_dependency_install = false
+
+[notice]
+hide_full_access_warning = true
+hide_world_writable_warning = true
+hide_rate_limit_model_nudge = true
+hide_gpt5_1_migration_prompt = true
+"hide_gpt-5.1-codex-max_migration_prompt" = true
+
+[notice.external_config_migration_prompts]
+home = true
+
+[notice.model_migrations]
+"gpt-5.4" = "gpt-6-sol"
+"gpt-5.4-mini" = "gpt-6-luna"
+"openai.gpt-5.4" = "openai.gpt-6-sol"
+
 [mcp_servers.fleet]
 enabled_tools = ["peer_list", "peer_send", "peer_inbox", "decision_open"]

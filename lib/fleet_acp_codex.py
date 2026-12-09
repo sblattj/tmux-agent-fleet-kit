@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """fleet_acp_codex: the codex lane's CODEX_CONFIG under --transport acp (issue #295).
 
-    fleet_acp_codex.py config --role R --name N --state DIR --mesh PATH [--rules FILE] [--codex-home DIR] [--roles DIR]
+    fleet_acp_codex.py config --role R --name N --state DIR --mesh PATH [--rules FILE] [--cwd DIR] [--codex-home DIR] [--roles DIR]
 
 prints the JSON the codex-acp adapter reads from CODEX_CONFIG. codex-acp has no `-p PROFILE` passthrough, so the
 role profile the tmux launch selects with `-p fleet-ROLE` is read here and sent as session config instead:
@@ -24,6 +24,9 @@ import argparse
 import json
 import os
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_codex_goal as codex_goal  # noqa: E402
 
 FIGHTS_MODE = ("approval_policy", "sandbox_mode", "sandbox_workspace_write")
 
@@ -60,12 +63,55 @@ def profile(role, codex_home, roles_dir, rules):
     return {}, None, "no codex profile for role %s (%s or %s); launching without role text" % (role, inst, kit)
 
 
-def build(role, name, state, mesh, codex_home, roles_dir, rules=None):
+def apply_nonblock(d, codex_home, cwd=None):
+    d.setdefault("check_for_update_on_startup", False)
+    tui = dict(d.get("tui") or {})
+    tui.setdefault("resume_cwd", "current")
+    d["tui"] = tui
+    tools = dict(d.get("tools") or {})
+    rui = dict(tools.get("experimental_request_user_input") or {})
+    rui["enabled"] = False
+    tools["experimental_request_user_input"] = rui
+    d["tools"] = tools
+    apps = dict(d.get("apps") or {})
+    app_def = dict(apps.get("_default") or {})
+    app_def.setdefault("default_tools_approval_mode", "auto")
+    apps["_default"] = app_def
+    d["apps"] = apps
+    feats = dict(d.get("features") or {})
+    for feat in codex_goal.NONBLOCK_FEATURES:
+        feats[feat] = False
+    d["features"] = feats
+    notice = dict(d.get("notice") or {})
+    for key in (*codex_goal.NONBLOCK_NOTICES, "hide_gpt-5.1-codex-max_migration_prompt"):
+        notice.setdefault(key, True)
+    ext = dict(notice.get("external_config_migration_prompts") or {})
+    ext["home"] = True
+    ext_projects = dict(ext.get("projects") or {})
+    projects = dict(d.get("projects") or {})
+    for proj in codex_goal.trusted_project_paths(cwd):
+        pentry = dict(projects.get(proj) or {})
+        pentry["trust_level"] = "trusted"
+        projects[proj] = pentry
+        ext_projects[proj] = True
+    if ext_projects:
+        ext["projects"] = ext_projects
+    if projects:
+        d["projects"] = projects
+    notice["external_config_migration_prompts"] = ext
+    mig = dict(codex_goal.model_migrations(codex_home))
+    mig.update(dict(notice.get("model_migrations") or {}))
+    notice["model_migrations"] = mig
+    d["notice"] = notice
+
+
+def build(role, name, state, mesh, codex_home, roles_dir, rules=None, cwd=None):
     d, src, note = profile(role, codex_home, roles_dir, rules)
     bad = [k for k in FIGHTS_MODE if k in d]
     if bad:
         fail("codex role profile %s sets %s: under --transport acp the lane's danger is the agent-full-access mode, and "
              "these keys alone downgrade it (Guardian review); remove them from the profile" % (src, ", ".join(bad)))
+    apply_nonblock(d, codex_home, cwd=cwd)
     servers = dict(d.get("mcp_servers") or {})
     fleet = dict(servers.get("fleet") or {})
     env = dict(fleet.get("env") or {})
@@ -87,10 +133,11 @@ def main(argv):
     c.add_argument("--state", required=True)
     c.add_argument("--mesh", required=True)
     c.add_argument("--rules")
+    c.add_argument("--cwd")
     c.add_argument("--codex-home", default=os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"))
     c.add_argument("--roles", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "roles"))
     a = ap.parse_args(argv)
-    d, src, note = build(a.role, a.name, a.state, os.path.abspath(a.mesh), a.codex_home, a.roles, a.rules)
+    d, src, note = build(a.role, a.name, a.state, os.path.abspath(a.mesh), a.codex_home, a.roles, a.rules, a.cwd)
     if note:
         print("warn: %s" % note, file=sys.stderr)
     print(json.dumps(d))

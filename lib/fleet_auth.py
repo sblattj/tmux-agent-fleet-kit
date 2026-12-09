@@ -1149,7 +1149,7 @@ def main(argv=None):
     cl.add_argument("--json", action="store_true")
     ml = sp.add_parser("mcp-login", help="AUTH only: renew an HTTP MCP server's OAuth grant, no human step")
     ml.add_argument("server", help="the MCP server's name, as the CLI knows it")
-    ml.add_argument("--cli", default="", choices=("", "claude", "opencode"),
+    ml.add_argument("--cli", default="", choices=("", "claude", "codex", "opencode"),
                     help="whose login verb to run (default: the helpers.json entry's cli, else claude)")
     ml.add_argument("--ask", dest="ask_id", default="", help="the ask this login serves, A<n>")
     ml.add_argument("--json", action="store_true")

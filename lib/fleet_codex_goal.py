@@ -14,6 +14,192 @@ import fleet_mesh as mesh
 
 ROLLOUT_ID = re.compile(r"^rollout-.*-([0-9a-f-]{36})\.jsonl$")
 PLACEHOLDER = "› Ask Codex to do anything"
+DEFAULT_MODEL_MIGRATIONS = {
+    "gpt-5.4": "gpt-6-sol",
+    "gpt-5.4-mini": "gpt-6-luna",
+    "openai.gpt-5.4": "openai.gpt-6-sol",
+}
+NONBLOCK_FEATURES = (
+    "in_app_updates",
+    "default_mode_request_user_input",
+    "send_message_to_user_async",
+    "request_permissions_tool",
+    "auth_elicitation",
+    "tool_call_mcp_elicitation",
+    "skill_mcp_dependency_install",
+)
+NONBLOCK_NOTICES = (
+    "hide_full_access_warning",
+    "hide_world_writable_warning",
+    "hide_rate_limit_model_nudge",
+    "hide_gpt5_1_migration_prompt",
+)
+BLOCKING_SCREENS = (
+    "update menu",
+    "workspace trust",
+    "hook trust review",
+    "model migration prompt",
+    "external config import prompt",
+    "archived session prompt",
+    "working directory prompt",
+    "interactive question prompt",
+    "approval prompt",
+)
+_SIGNIN_MENU_RE = re.compile(
+    r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
+    r"(?:Sign in with ChatGPT|Sign in with Device Code|Provide your own API key"
+    r"|Use an OpenAI API key|Sign in another way|Use an API key or another provider"
+    r"|Use Amazon Bedrock)\s*(?:│\s*)?$"
+)
+_SIGNIN_DISABLED_RE = re.compile(
+    r"^\s*(?:│\s*)?API key login is disabled(?: by this workspace)?\.?"
+    r"(?: Sign in with ChatGPT to continue\.)?\s*(?:│\s*)?$"
+)
+_SIGNIN_BROWSER_RE = re.compile(
+    r"^\s*(?:│\s*)?(?:Finish signing in via your browser"
+    r"|Follow these steps to sign in with ChatGPT using device code authorization:"
+    r"|Authorize the model provider by opening this URL:"
+    r"|Authorize `?[^`]+`? by opening this URL in your browser:)\s*(?:│\s*)?$"
+)
+_SIGNIN_APIKEY_RE = re.compile(
+    r"^\s*(?:│\s*)?Paste or type your API key(?: below\.)?\s*(?:│\s*)?$"
+)
+_SIGNIN_MISMATCH_RE = re.compile(
+    r"This thread was created with a different ChatGPT account or workspace\."
+    r"\s*Sign in with the original account to resume it\."
+)
+_SIGNIN_MCP_RE = re.compile(
+    r"^\s*(?:│\s*)?(?:Enterprise MCP authorization is managed by Codex account sign-in\."
+    r" Open Codex to sign in\.|MCP server ['`][^'`]+['`] requires login\.?)\s*(?:│\s*)?$"
+)
+
+
+def _toml_quote(value):
+    return json.dumps(str(value), ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
+def model_migrations(home_dir):
+    """Built-in retirement mappings plus any upgrade targets in models_cache.json."""
+    out = dict(DEFAULT_MODEL_MIGRATIONS)
+    if home_dir:
+        cache = Path(home_dir) / "models_cache.json"
+        try:
+            data = json.loads(cache.read_text())
+        except (OSError, ValueError):
+            data = None
+        models = data.get("models") if isinstance(data, dict) else None
+        if isinstance(models, list):
+            for entry in models:
+                if not isinstance(entry, dict):
+                    continue
+                src = entry.get("slug")
+                upg = entry.get("upgrade")
+                dst = upg.get("model") if isinstance(upg, dict) else None
+                if isinstance(src, str) and isinstance(dst, str) and src and dst and src != dst:
+                    out[src] = dst
+    return out
+
+
+def trusted_project_paths(cwd):
+    """Project paths Codex may check for trust or external config import (raw, resolved, and git roots)."""
+    out = []
+    seen = set()
+
+    def add(p):
+        s = str(p)
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+
+    if not cwd:
+        return out
+    raw = Path(cwd)
+    candidates = [raw]
+    try:
+        resolved = raw.resolve()
+        if resolved != raw:
+            candidates.append(resolved)
+    except OSError:
+        pass
+    for base in candidates:
+        add(base)
+        cur = base
+        while True:
+            try:
+                if (cur / ".git").exists():
+                    add(cur)
+                    try:
+                        add(cur.resolve())
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+    return out
+
+
+def launch_args(cwd, home_dir):
+    """CLI flags that prevent interactive startup, resume, migration and tool prompts without editing config.toml."""
+    args = [
+        "--dangerously-bypass-hook-trust",
+        "-c", "check_for_update_on_startup=false",
+        "-c", 'tui.resume_cwd="current"',
+        "-c", "tools.experimental_request_user_input={enabled=false}",
+        "-c", 'apps._default.default_tools_approval_mode="auto"',
+    ]
+    for feat in NONBLOCK_FEATURES:
+        args.extend(["-c", f"features.{feat}=false"])
+    projs = trusted_project_paths(cwd)
+    if projs:
+        p_entries = ", ".join(f'{_toml_quote(p)} = {{trust_level = "trusted"}}' for p in projs)
+        args.extend(["-c", f"projects={{{p_entries}}}"])
+    ext_entries = ["home = true"]
+    if projs:
+        ext_proj = ", ".join(f"{_toml_quote(p)} = true" for p in projs)
+        ext_entries.append(f"projects = {{{ext_proj}}}")
+    notice_entries = [
+        f"{_toml_quote(k)} = true"
+        for k in (*NONBLOCK_NOTICES, "hide_gpt-5.1-codex-max_migration_prompt")
+    ]
+    notice_entries.append(f"external_config_migration_prompts = {{{', '.join(ext_entries)}}}")
+    mig = model_migrations(home_dir)
+    if mig:
+        pairs = ", ".join(f"{_toml_quote(k)} = {_toml_quote(v)}" for k, v in sorted(mig.items()))
+        notice_entries.append(f"model_migrations = {{{pairs}}}")
+    args.extend(["-c", f"notice={{{', '.join(notice_entries)}}}"])
+    return args
+
+
+def is_archived(home_dir, sid):
+    """True when session sid is marked archived in state_*.sqlite or stored only under archived_sessions/."""
+    if not home_dir or not sid or not re.fullmatch(r"[A-Za-z0-9_.-]+", sid):
+        return False
+    base = Path(home_dir)
+    for db in sorted(base.glob("state_*.sqlite"), reverse=True):
+        try:
+            with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+                row = conn.execute("select archived from threads where id=?", (sid,)).fetchone()
+            if row is not None:
+                return bool(row[0])
+        except sqlite3.Error:
+            continue
+    arch_dir = base / "archived_sessions"
+    sess_dir = base / "sessions"
+    try:
+        in_arch = arch_dir.is_dir() and any(arch_dir.glob(f"rollout-*-{sid}.jsonl"))
+        in_live = sess_dir.is_dir() and any(sess_dir.glob(f"rollout-*-{sid}.jsonl"))
+        return bool(in_arch and not in_live)
+    except OSError:
+        return False
+
+
+def _raise_if_blocked(state):
+    if state.startswith("signin:"):
+        raise RuntimeError("Codex requires sign-in: " + state[7:])
+    if state in BLOCKING_SCREENS:
+        raise RuntimeError("Codex shows its %s" % state)
 
 
 def _screen(pane):
@@ -24,10 +210,62 @@ def _screen(pane):
     screen, x, y, _ = got
     cells = [mesh.screen_cells(line) for line in screen.split("\n")]
     lines = [mesh._plain(row).rstrip() for row in cells]
-    if any(re.search(r"^\s*(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", line, re.I) for line in lines):
+    joined = "".join(line.strip() for line in lines)
+    if ("ThisthreadwascreatedwithadifferentChatGPTaccountorworkspace." in joined.replace(" ", "")
+            and "Signinwiththeoriginalaccounttoresumeit." in joined.replace(" ", "")
+            and not any(line == PLACEHOLDER for line in lines)):
+        return "signin:Codex session belongs to a different ChatGPT account or workspace", lines, x, y
+    if any(_SIGNIN_BROWSER_RE.search(line) for line in lines):
+        return "signin:Codex browser or device-code sign-in prompt", lines, x, y
+    if any(_SIGNIN_APIKEY_RE.search(line) for line in lines):
+        return "signin:Codex API key prompt", lines, x, y
+    if any(_SIGNIN_MENU_RE.search(line) or _SIGNIN_DISABLED_RE.search(line) for line in lines):
+        return "signin:Codex login prompt (Sign in with ChatGPT or API key)", lines, x, y
+    if any(_SIGNIN_MCP_RE.search(line) for line in lines):
+        return "signin:Codex MCP OAuth sign-in required", lines, x, y
+    if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", line, re.I) for line in lines):
         return "update menu", lines, x, y
-    if any(re.search(r"trust (this|the) (folder|directory)|do you trust", line, re.I) for line in lines):
+    if any(re.search(
+        r"^\s*(?:│\s*)?(?:trust (this|the) (folder|directory)\??|do you trust this (folder|directory)\?)"
+        r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust and continue\s*(?:│\s*)?$",
+        line, re.I,
+    ) for line in lines):
         return "workspace trust", lines, x, y
+    if any(re.search(
+        r"^\s*(?:│\s*)?Hooks need review\s*(?:│\s*)?$"
+        r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust all and continue\s*(?:│\s*)?$",
+        line, re.I,
+    ) for line in lines):
+        return "hook trust review", lines, x, y
+    if (any(re.search(r"^\s*(?:│\s*)?(?:GPT|o\d)[A-Za-z0-9._ -]* is no longer available\s*(?:│\s*)?$", line) for line in lines)
+            or (any(re.search(
+                r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
+                r"(?:Switch to [A-Za-z0-9._ -]+(?: to continue)?|Try new model|Use existing model)\s*(?:│\s*)?$",
+                line,
+            ) for line in lines)
+                and any(re.search(r"is no longer available|Try the new |upgrade to ", line, re.I) for line in lines))):
+        return "model migration prompt", lines, x, y
+    if any(re.search(r"^\s*(?:│\s*)?(?:Import existing [A-Za-z0-9._ -]+ config|Select config items to import)\b", line)
+           for line in lines):
+        return "external config import prompt", lines, x, y
+    if any(re.search(
+        r"^\s*(?:│\s*)?This conversation is archived\s*(?:│\s*)?$"
+        r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Unarchive and resume\s*(?:│\s*)?$",
+        line,
+    ) for line in lines):
+        return "archived session prompt", lines, x, y
+    if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Always use (?:current|session) directory\b", line)
+           for line in lines):
+        return "working directory prompt", lines, x, y
+    if any(re.search(r"^\s*(?:│\s*)?(?:Question|Field)\s+\d+/\d+\s+\(\d+\s+(?:required\s+)?unanswered\)", line)
+           for line in lines):
+        return "interactive question prompt", lines, x, y
+    if any(re.search(
+        r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?"
+        r"(?:Yes, proceed|Yes, and don't ask again[^\n]*|Allow for this session)\s*(?:│\s*)?$",
+        line,
+    ) for line in lines):
+        return "approval prompt", lines, x, y
     if not 0 <= y < len(lines):
         return "unknown", lines, x, y
     # The shortcuts hint can disappear at narrow widths. The dim placeholder
@@ -74,8 +312,7 @@ def _submit(pane, command, wait, permitted):
         if not permitted():
             raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
         state = _screen(pane)[0]
-        if state in ("update menu", "workspace trust"):
-            raise RuntimeError("Codex shows its %s" % state)
+        _raise_if_blocked(state)
         return state == "empty" and not mesh.human_active(pane)
 
     def landed(text):
@@ -256,10 +493,11 @@ def _reported_ui(pane, owned, wait):
         if not owned():
             raise RuntimeError("Codex UI did not start in a live pane")
         state, lines, _, y = _screen(pane)
-        if state in ("update menu", "workspace trust"):
-            raise RuntimeError("Codex shows its %s" % state)
+        _raise_if_blocked(state)
         if state == "empty":
             return "empty"
+        if any("Waiting for startup" in line for line in lines):
+            return None
         if 0 <= y < len(lines) and lines[y].startswith("› "):
             return "busy"
         if any(line.startswith("  >_ OpenAI Codex") or "? for shortcuts" in line for line in lines):
@@ -276,6 +514,16 @@ def main(argv):
     if argv[0] == "check-db":
         row = read_goal_row(Path(argv[1]), argv[2])
         return 0 if row and row[0] in ("active", "complete") else 1
+    if argv[0] == "launch-args":
+        cwd = argv[1] if len(argv) > 1 else ""
+        home_dir = argv[2] if len(argv) > 2 else ""
+        for item in launch_args(cwd, home_dir):
+            sys.stdout.write(item + "\0")
+        return 0
+    if argv[0] == "is-archived":
+        home_dir = argv[1] if len(argv) > 1 else ""
+        sid = argv[2] if len(argv) > 2 else ""
+        return 0 if is_archived(home_dir, sid) else 1
 
     action, name, pane, wait, *extra = argv
     stage = os.environ.get("FLEET_MOVE_STAGE")
@@ -291,11 +539,21 @@ def main(argv):
             if _reported_ui(pane, owned, float(wait)) == "empty":
                 try:
                     _submit(pane, "/rename " + name, 0, owned)
-                except RuntimeError:
+                except RuntimeError as err:
+                    if str(err).startswith(("Codex requires sign-in:", "Codex shows its ")):
+                        raise
                     _reported_ui(pane, owned, 0)
-            sid = _poll(lambda: pane_session(name, pane) if owned() else None, float(wait))
+
+            def find_sid():
+                if not owned():
+                    return None
+                _raise_if_blocked(_screen(pane)[0])
+                return pane_session(name, pane)
+
+            sid = _poll(find_sid, float(wait))
             if not owned():
                 raise RuntimeError("Codex UI exited before session discovery finished")
+            _raise_if_blocked(_screen(pane)[0])
             if sid:
                 print(sid)
         else:

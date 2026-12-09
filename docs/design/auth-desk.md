@@ -226,12 +226,13 @@ rows: `claude-login` (step whoami/verify/login, result ok/mismatch/account-chang
 tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-account login.
 
 ## MCP server login (#108)
-`fleet auth mcp-login SERVER [--cli claude|opencode] [--ask A<n>] [--json]` (AUTH or the human) renews an HTTP MCP
+`fleet auth mcp-login SERVER [--cli claude|codex|opencode] [--ask A<n>] [--json]` (AUTH or the human) renews an HTTP MCP
 server's OAuth grant with no human step, where the only built-in fix was the CLI's interactive MCP menu. The kit owns
 the generic half; the browser half is a per-provider hook the human writes, because every consent page differs.
 1. The hook comes from `auth/helpers.json`: the entry whose `"mcp"` is SERVER, with a `"hook"` argv. No entry, no
    login; it is refused before the slot is taken. The kit ships no provider hook.
-2. The CLI's own login verb runs on a pty the kit holds: `claude mcp login SERVER` (default) or
+2. The CLI's own login verb runs on a pty the kit holds: `claude mcp login SERVER` (default),
+   `codex mcp login --no-browser SERVER` (`"cli": "codex"` or `--cli codex`), or
    `opencode mcp auth SERVER` (`"cli": "opencode"` or `--cli`), or the entry's `"login"` argv. `BROWSER` is a no-op
    and `open`/`xdg-open` are shadowed on PATH, so it prints the authorize URL (the first non-localhost URL with
    `client_id=` or `response_type=`) instead of opening the human's browser. The URL must be https, and on the
