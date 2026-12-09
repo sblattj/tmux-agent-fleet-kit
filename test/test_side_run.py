@@ -85,9 +85,17 @@ class SideRunTest(unittest.TestCase):
             return f.read()
 
     def test_1_done_with_tokens_and_log(self):
-        r, took = self.run_side("sh", "-c", 'echo hi; echo "{\\"tokens\\":{\\"in\\":3,\\"out\\":4}}" > '
-                                '"$FLEET_SIDE_RESULT"')
-        self.assertLess(took, 1.0, "fleet side run took %.2fs" % took)
+        # Issue #15: the run returns in under 1 s. A loaded CI runner can stretch one start (three Python starts in a
+        # row) past that, so the same run gets up to three tries at the same 1 s; a slower `side run` misses all three.
+        # That it returns without waiting for CMD is test_1a's job, which no load can turn red.
+        times = []
+        for _ in range(3):
+            r, took = self.run_side("sh", "-c", 'echo hi; echo "{\\"tokens\\":{\\"in\\":3,\\"out\\":4}}" > '
+                                    '"$FLEET_SIDE_RESULT"')
+            times.append(took)
+            if took < 1.0:
+                break
+        self.assertLess(took, 1.0, "fleet side run took %s" % ", ".join("%.2fs" % t for t in times))
         sid, kv = self.parse_out(r)
         self.assertEqual(kv["log"], os.path.join(self.state, "sides", sid, "log"))
         self.assertEqual(kv["result"], os.path.join(self.state, "sides", sid, "result.json"))
@@ -104,6 +112,17 @@ class SideRunTest(unittest.TestCase):
         self.assertEqual(row["result"], kv["result"])
         self.assertEqual(row["pid"], int(kv["pid"]))
         self.assertIn("hi", self.log_text(sid))
+
+    def test_1a_returns_while_the_run_goes_on(self):
+        # Issue #15: "returns at once without waiting for the run". CMD outlives the call by seconds, so a `side run`
+        # that waited for it would show here as a long call and an ended row, however loaded the runner is.
+        r, took = self.run_side("sh", "-c", "sleep 8")
+        sid, kv = self.parse_out(r)
+        row = next((x for x in self._rows() if x["id"] == sid), None)
+        self.assertIsNotNone(row)
+        self.assertFalse(row.get("endedAt"), row)
+        os.kill(int(kv["pid"]), 0)  # raises if the child is already gone
+        self.assertLess(took, 8.0, "fleet side run took %.2fs, as long as its run" % took)
 
     @unittest.skipUnless(HAS_WATCHER, "needs the #14 watcher (lib/fleet_side_watch.py)")
     def test_1b_parent_gets_one_inbox_line(self):
