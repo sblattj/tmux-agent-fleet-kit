@@ -237,15 +237,11 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   (resume: `--resume <id>` and a first prompt if there is a goal file or an explicit resume prompt). Proof: pid by `pgrep -f -- "-n <name> .*<uuid>"`; env from
   `/proc/<pid>/environ` (Linux) or `ps eww -o command= -p <pid>` (macOS) must contain the skip var and lack
   CLAUDE_CODE_CHILD_SESSION; goal mode waits <= 90 s for `Goal set:` in `~/.claude/projects/*/<uuid>.jsonl`.
-- codex: `codex --dangerously-bypass-approvals-and-sandbox [-m <m>] [-C <dir>] "$(cat <txt>)"` (resume: `codex resume <id> [<goal file prompt>]`
-  with the same bypass flag). After the TUI is up (pane shows a prompt; wait <= 30 s), the launcher runs
-  `tmux send-keys -t <pane> -l "/rename <name>"`, sleeps 1, then sends `Enter` twice with a 1 s gap
-  (PROVEN locally: the first Enter can be eaten by the slash-command popup). Session id: newest
-  `~/.codex/sessions/**/rollout-*.jsonl` created after launch whose first line `.payload.cwd` equals the real path of
-  dir -> `.payload.id`. Goal proof: python3 sqlite3 on `~/.codex/goals_1.sqlite`:
-  `select status from thread_goals where thread_id=?` in (active, complete), wait <= 90 s.
-  If the folder is untrusted Codex shows "Trust this folder?"; the launcher fails loud with the fix
-  (`install/codex.sh --trust <dir>`), it never presses Enter for you.
+- codex: `codex --dangerously-bypass-approvals-and-sandbox [-p fleet-<role>] [-m <m>] [-c model_reasoning_effort=<e>] [-C <dir>] --no-daemon --dangerously-bypass-hook-trust <non-blocking -c overrides> ["$(cat <txt>)"]`
+  (resume: unarchives `<id>` first when `state_*.sqlite` or `archived_sessions/` marks it archived, then runs `codex ... resume <id> [<goal file prompt>]`).
+  Per-launch `-c` overrides (`lib/fleet_codex_goal.py launch-args`) and `roles/<role>.codex.toml` (`lib/fleet_acp_codex.py` on ACP) trust `<dir>` and its enclosing `.git` root via dot-safe TOML inline tables, disable startup and in-app update checks, pin `tui.resume_cwd="current"`, strip `request_user_input` and `request_user_input_async`, disable MCP elicitation and skill-MCP install prompts, and populate `notice` (including dynamic `model_migrations` from `models_cache.json`) without mutating `$CODEX_HOME/config.toml`.
+  After the TUI draws past its startup splash (`lib/fleet_codex_goal.py`), the launcher submits `/rename <name>` (and `/goal ...` in goal mode) only into a verified empty composer, identifies the pane's session id from the writable rollout open in the pane's process tree, and verifies the goal row in `<CODEX_HOME>/goals_1.sqlite`.
+  If Codex shows any blocking modal (update, workspace or hook trust, model or config migration, archived session, working directory, question or approval), the launcher sends zero keys, closes the pane, and fails naming the prompt. If Codex shows a sign-in or account-mismatch prompt (or an ACP auth error), the launcher sends zero keys, closes the pane, and routes an ask to AUTH (`fleet auth ask`, unless the lane itself is `AUTH`).
 - opencode: pick a free port (python3 socket bind 0), `opencode --port <p> [-m <m>] --prompt "$(cat <txt>)" <dir>`
   (resume: `opencode --port <p> [--prompt "<goal file prompt>"] -s <id> <dir>`). Session id: a resume keeps the `<id>` it was given once
   `GET /session/<id>` serves it (#102). A fresh launch (#104) polls `GET http://127.0.0.1:<p>/session` (<= 60 s) for a

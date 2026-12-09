@@ -1,14 +1,15 @@
 """fleet auth mcp-login (#108): renew an HTTP MCP server's OAuth grant with no human step.
 
-  fleet auth mcp-login SERVER [--cli claude|opencode] [--ask A<n>] [--json]
+  fleet auth mcp-login SERVER [--cli claude|codex|opencode] [--ask A<n>] [--json]
         AUTH or the human only, inside the begin/end sign-in slot (a freeze stops it like any sign-in).
         The kit owns the generic half; the per-provider browser half is the human's own hook.
         1. The hook comes from $FLEET_STATE/auth/helpers.json: the entry whose "mcp" is SERVER and that has a "hook"
            argv. No entry, no login: it is refused before the slot is taken. The kit ships no provider hook.
-        2. The CLI's own login verb runs on a pty the kit holds (`claude mcp login SERVER`, or
-           `opencode mcp auth SERVER`), with BROWSER set to a no-op and `open`/`xdg-open` shadowed on PATH, so it
-           prints its authorize URL instead of opening the human's browser. The URL is the first non-localhost URL
-           carrying client_id= or response_type=. When the entry lists "hosts", the URL's host must be one of them.
+        2. The CLI's own login verb runs on a pty the kit holds (`claude mcp login SERVER`,
+           `codex mcp login --no-browser SERVER`, or `opencode mcp auth SERVER`), with BROWSER set to a no-op and
+           `open`/`xdg-open` shadowed on PATH, so it prints its authorize URL instead of opening the human's browser.
+           The URL is the first non-localhost URL carrying client_id= or response_type=. When the entry lists "hosts",
+           the URL's host must be one of them.
         3. The URL goes into a 0600 file in a 0700 step dir. The hook gets the file's PATH in its env
            (FLEET_AUTH_MCP_URL_FILE), never the URL in argv, env or the auth log. `hook consent` drives the consent
            page in the signed-in browser (check the account, provider quirks, Accept), so the browser redirects to the
@@ -24,7 +25,7 @@
         account (nothing consented); 4 the CLI finished but verify failed.
 
 helpers.json entry (written by the human; "{server}" in any argv is replaced by SERVER):
-  {"name": "...", "ref": "...", "use": "...", "mcp": "SERVER", "hook": [argv], "cli"?: "claude"|"opencode",
+  {"name": "...", "ref": "...", "use": "...", "mcp": "SERVER", "hook": [argv], "cli"?: "claude"|"codex"|"opencode",
    "login"?: [argv], "success"?: "regex", "answers"?: [["regex", "text"]], "hosts"?: ["host"], "verify"?: [argv]}
 
 Hook contract: run with no shell, stdin closed, argv + [consent|close], env FLEET_AUTH_MCP_SERVER,
@@ -49,6 +50,8 @@ URL_SECS = 60
 VERIFY_SECS = 60
 CLIS = {
     "claude": {"login": ["claude", "mcp", "login", "{server}"], "success": "", "answers": []},
+    "codex": {"login": ["codex", "mcp", "login", "--no-browser", "{server}"], "success": r"Successfully logged in",
+              "answers": []},
     "opencode": {"login": ["opencode", "mcp", "auth", "{server}"], "success": r"Authentication successful",
                  "answers": [[r"Re-authenticate\?", "y\r"]]},
 }

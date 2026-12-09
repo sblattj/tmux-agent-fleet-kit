@@ -46,7 +46,7 @@ class McpLoginCase(unittest.TestCase):
         self.bin = os.path.join(self.t, "bin")
         for p in (self.d, self.tmp, self.bin):
             os.makedirs(p)
-        for n in ("claude", "opencode"):
+        for n in ("claude", "codex", "opencode"):
             os.symlink(os.path.join(FIX, "fake_mcp_cli"), os.path.join(self.bin, n))
         self.helpers = os.path.join(self.t, "helpers.json")
         self.write_helpers({})
@@ -151,6 +151,22 @@ class McpLoginCase(unittest.TestCase):
         self.assertEqual(rc, 1, out)
         self.assertIn("without its success text", out)
         self.assertEqual(self.cli_runs()[0]["name"], "opencode")
+        self.assert_clean()
+
+    def test_codex_login_runs_no_browser_and_checks_success_text(self):
+        self.write_helpers({"cli": "codex"})
+        rc, out = self.run_fa("mcp-login", "acme",
+                              FAKE_MCP_SUCCESS="Successfully logged in to MCP server 'acme'.")
+        self.assertEqual(rc, 0, out)
+        run = self.cli_runs()[0]
+        self.assertEqual((run["name"], run["argv"]), ("codex", ["mcp", "login", "--no-browser", "acme"]))
+        self.assert_clean()
+
+    def test_codex_exit_0_without_success_text_fails(self):
+        rc, out = self.run_fa("mcp-login", "acme", "--cli", "codex", FAKE_MCP_MODE="silent")
+        self.assertEqual(rc, 1, out)
+        self.assertIn("without its success text", out)
+        self.assertEqual(self.cli_runs()[0]["name"], "codex")
         self.assert_clean()
 
     def test_cli_exit_nonzero_fails(self):
