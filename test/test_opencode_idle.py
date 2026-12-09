@@ -528,22 +528,71 @@ class AgySurveyTest(unittest.TestCase):
                  " [1] Good  [2] Fine  [3] Bad  [0] Skip", "? for shortcuts               auto \u00b7 fleet-watch  /agents"]
         self.survey = {"screen": "\n".join(lines), "cx": 0, "cy": 3}
 
-    def ask(self, cli, *shots):
+    def ask(self, cli, *shots, human=False, send=None):
         keys = []
+
+        def run(argv, **kw):
+            keys.append(argv[-4:])
+            if send:
+                raise send
+
+        reads = [s if s is None or isinstance(s, tuple) else (s["screen"], s["cx"], s["cy"], False) for s in shots]
         with mock.patch.object(fm, "load_roster", return_value={"WATCH": {"cli": cli}}), \
-                mock.patch.object(fm, "human_active", return_value=False), \
+                mock.patch.object(fm, "human_active", return_value=human), \
                 mock.patch.object(fm.time, "sleep"), \
-                mock.patch.object(fm.subprocess, "run", side_effect=lambda argv, **kw: keys.append(argv[-4:])), \
-                mock.patch.object(fm, "_read_screen", side_effect=[(s["screen"], s["cx"], s["cy"], False) for s in shots]):
+                mock.patch.object(fm.subprocess, "run", side_effect=run), \
+                mock.patch.object(fm, "_read_screen", side_effect=reads):
             return fm.restart_idle("%1", "WATCH"), keys
+
+    def quoted(self, draft=False):
+        """The survey's two rows in the conversation, agy's input box below them (empty, or with a draft)."""
+        e = self.empty
+        lines = e["screen"].split("\n")
+        top = next(i for i, ln in enumerate(lines) if fm._is_rule(fm._plain(fm.screen_cells(ln)).strip()))
+        quote = self.survey["screen"].split("\n")[1:3]
+        out = lines[:top] + quote + lines[top:]
+        if draft:
+            out[e["cy"] + 2] = out[e["cy"] + 2].replace("\x1b[39m ", "\x1b[39m hello0 ", 1)
+        return {"screen": "\n".join(out), "cx": e["cx"] + (7 if draft else 0), "cy": e["cy"] + 2}
 
     def test_the_survey_is_skipped_once_and_the_desk_read_again(self):
         self.assertTrue(fm.agy_survey(self.survey["screen"].split("\n")))
         self.assertFalse(fm.agy_survey(self.empty["screen"].split("\n")))  # control: an empty agy prompt is no survey
         self.assertEqual(self.ask("agy", self.survey, self.empty), ((True, "empty prompt"), [["send-keys", "-t", "%1", "0"]]))
 
+    def test_a_survey_a_narrow_pane_wraps_is_still_the_survey(self):
+        wrapped = ["How's the CLI experience so far? Help u", "s improve:", " [1] Good  [2] Fine  [3] Bad  [0] Skip", "", ""]
+        self.assertTrue(fm.agy_survey(wrapped))
+        self.assertTrue(fm.agy_survey(["How's the CLI experience", "so far? Help us improve:", "[1] Good  [2] Fine  [3] Bad",
+                                       " [0] Skip"]))
+        self.assertFalse(fm.agy_survey(["[0] Skip", "How's the CLI experience so far?"]))  # control: wrong order
+
     def test_a_survey_that_stays_is_busy_and_named(self):
         self.assertEqual(self.ask("agy", self.survey, self.survey), ((False, fm.AGY_SURVEY_WHY), [["send-keys", "-t", "%1", "0"]]))
+
+    def test_text_that_quotes_the_survey_above_agys_box_gets_no_key(self):
+        shot = self.quoted()
+        self.assertFalse(fm.agy_survey(shot["screen"].split("\n")))
+        self.assertEqual(self.ask("agy", shot), ((True, "empty prompt"), []))
+        (idle, why), keys = self.ask("agy", self.quoted(draft=True))
+        self.assertEqual((idle, keys), (False, []))
+        self.assertNotEqual(why, fm.AGY_SURVEY_WHY)
+
+    def test_no_key_while_the_human_is_at_the_pane_or_in_copy_mode(self):
+        self.assertEqual(self.ask("agy", self.survey, human=True)[1], [])
+        copy = (self.survey["screen"], self.survey["cx"], self.survey["cy"], True)
+        self.assertEqual(self.ask("agy", copy), ((False, "pane is in copy mode"), []))
+
+    def test_after_the_key_an_unreadable_pane_or_copy_mode_is_named(self):
+        self.assertEqual(self.ask("agy", self.survey, None)[0], (False, "could not read pane %1"))
+        copy = (self.empty["screen"], self.empty["cx"], self.empty["cy"], True)
+        self.assertEqual(self.ask("agy", self.survey, copy)[0], (False, "pane is in copy mode"))
+
+    def test_a_key_tmux_could_not_send_leaves_the_second_read_to_decide(self):
+        for err in (OSError("no tmux"), fm.subprocess.TimeoutExpired("tmux", 15)):
+            with self.subTest(err=type(err).__name__):
+                self.assertEqual(self.ask("agy", self.survey, self.survey, send=err)[0], (False, fm.AGY_SURVEY_WHY))
+                self.assertEqual(self.ask("agy", self.survey, self.empty, send=err)[0], (True, "empty prompt"))
 
     def test_no_key_goes_to_another_cli(self):
         for cli in ("claude", "codex", "kiro", None):

@@ -550,16 +550,25 @@ def _run(argv):
 # screen has a data-sharing opt-in pre-checked, so Enter would accept both). Same strings as bin/fleet agy_screen.
 AGY_BLOCKING_SCREENS = ("Do you trust the contents", "Choose your color scheme", "Terms of Service",
                         "Waiting for authentication")
-# agy's feedback survey. It stays under the prompt until a key answers it, and 0 is its own Skip. Desks a 0.x kit started
-# never turned it off (showFeedbackSurvey), so the move to 1.0 can find one on a desk it has to restart or close.
+# agy's feedback survey. It takes the place of agy's input box until a key answers it, and 0 is its own Skip. A desk
+# launched without showFeedbackSurvey false can show it, so a restart or the move to 1.0 can find one on a desk.
 AGY_SURVEY = ("How's the CLI experience so far?", "[0] Skip")
 AGY_SURVEY_WHY = "agy's feedback survey is on screen; press 0 (Skip) in it"
 
 
 def agy_survey(lines):
-    """True when the captured LINES show agy's feedback survey."""
-    rows = [_plain(screen_cells(ln)) for ln in lines]
-    return all(any(m in row for row in rows) for m in AGY_SURVEY)
+    """True when the captured LINES end in agy's feedback survey: its question, then its answers, within four rows among
+    the last few (a narrow pane wraps them), and no input box (a ruled row) below. Text that only quotes the survey has
+    agy's box under it."""
+    rows = [_plain(screen_cells(ln)).strip() for ln in lines]
+    rows = [r for r in rows if r][-8:]
+    ask, skip = ("".join(m.split()) for m in AGY_SURVEY)
+    for j in range(len(rows)):
+        text = "".join("".join(rows[max(0, j - 3):j + 1]).split())
+        if text.endswith(skip) or skip in "".join(rows[j].split()):
+            at = text.rfind(skip)
+            return 0 <= text.find(ask) < at and not any(_is_rule(r) for r in rows[j + 1:])
+    return False
 
 
 def _pane_text(pane):
@@ -1180,8 +1189,10 @@ def restart_idle(pane, name=None):
         if got is None or got[0] is None:
             return False, "could not read pane %s" % pane
         screen, cx, cy, in_mode = got
+        if in_mode:
+            return False, "pane is in copy mode"
         lines = screen.split("\n")
-        if in_mode or agy_survey(lines):
+        if agy_survey(lines):
             return False, AGY_SURVEY_WHY
     why = oc.box_reason([screen_cells(ln) for ln in lines], cx, cy, lines) if oc else restart_reason(screen, cx, cy)
     return (False, why) if why else (True, "empty prompt")
