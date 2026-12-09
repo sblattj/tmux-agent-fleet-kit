@@ -2175,7 +2175,9 @@ else:
             proc.kill()
             proc.wait(timeout=5)
             release.set()
-        self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "degraded")
+        # The killed pass never finishes: "degraded" at once, "stale" once it is older than max_age (3 s at
+        # --interval 1), which a slow runner reaches during the waits above (#544). Both are unhealthy.
+        self.assertIn(self.fleet("status", "--json", rc=1)["status"], ("degraded", "stale"))
 
     def test_corrupt_registry_and_checkpoint_are_errors_with_independent_progress(self):
         self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}),
