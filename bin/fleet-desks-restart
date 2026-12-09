@@ -388,7 +388,12 @@ runner() {
     tell "desk restart of $desk FAILED: its resumed session sits at $dlg in pane $newp (desks up exit $rc), so $desk is not working. The pane is left at the dialog: hand it to AUTH (fleet auth ask --what \"$desk: Claude account dialog on resume\"), then fleet desks restart $desk$relaynote. Log: $LOG"
     return 1
   fi
-  if [ "$rc" != 0 ] && [ -n "$upok" ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && [ "$newsid" = "$sid" ]; then
+  local copied_sid=0
+  if [ -n "$newsid" ] && [ "$newsid" != "$sid" ] \
+     && grep -qF "account-dialog $desk: copied ($sid -> $newsid)" "$STATE/log/fleet.log" 2>/dev/null; then
+    copied_sid=1
+  fi
+  if [ "$rc" != 0 ] && [ -n "$upok" ] && pane_alive "$newp" && [ "$newp" != "$pane" ] && { [ "$newsid" = "$sid" ] || [ "$copied_sid" = 1 ]; }; then
     # issue #228: the verdict is the desk's own pane, not desks up's exit code: back on a new live pane with its own
     # session, a later step of desks up that failed (a layout step on another desk's pane) is a warning. Issue #361:
     # only once the launcher printed this desk's own OK line (its launch proof passed); a proof failure is not back.
@@ -410,7 +415,7 @@ runner() {
     tell "desk restart of $desk FAILED: desks up exit $rc, pane ${newp:-none}${why_up:+ ($why_up)}${held:+; holder: $(printf '%s' "$held" | head -1 | tr '\t' ' ')}; $desk is down: run fleet desks up --only $desk --resume once that is fixed$relaynote. Log: $LOG"
     return 1
   fi
-  if [ "$newsid" != "$sid" ]; then
+  if [ "$newsid" != "$sid" ] && [ "$copied_sid" != 1 ]; then
     log "FAIL $desk came back on session $newsid, not its own $sid"
     tell "desk restart of $desk FAILED: new session $newsid instead of $sid$relaynote. Log: $LOG"
     return 1

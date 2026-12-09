@@ -20,7 +20,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   cost_cap = 80                                  # > 0: the soft daily spend cap, in cost_source's units
   cost_source = "acme-spend --today"             # sh -c; line 1 today's total, then optional `<lane> <n>` lines
 
-  account_dialog = "continue"                    # issue #374: off (kit default) | fresh | continue: fleet account-dialog
+  account_dialog = "continue"                    # issue #374: off (kit default) | fresh | copy | continue: fleet account-dialog
   limit_resume = "on"                            # issue #378: off (kit default) | on: lanes stopped on the usage limit go on
 
   [model]                # existing Claude role keys, plus CLI-wide defaults
@@ -307,8 +307,8 @@ def _validate_night_keys(top, s):
     k = "account_dialog"
     if k in top:
         v, n = top[k]
-        if v not in ("off", "fresh", "continue"):
-            raise RolesError(n, k, "off, fresh or continue (what the kit does at Claude's account dialog)")
+        if v not in ("off", "fresh", "copy", "continue"):
+            raise RolesError(n, k, "off, fresh, copy or continue (what the kit does at Claude's account dialog)")
         s[k] = v
     k = "night_desks"
     if k in top:
