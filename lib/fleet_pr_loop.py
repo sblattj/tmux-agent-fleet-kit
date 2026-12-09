@@ -2041,7 +2041,7 @@ def pending_line(ev):
                                                      json.dumps(ev["next"]), ev.get("url") or "-")
 
 
-def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True):
+def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True, asker=None):
     """One sweep over cfg's hosts and ticket sources. Writes every snapshot to one JSONL file (the input of
     `fleet pr-loop sweep`) and returns {file, evals, pending, tickets, errors, ...}. Read-only on every host.
 
@@ -2049,7 +2049,7 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True):
     stays quiet). `offList` counts PRs skipped, `suggested` lists repos holding the human's PRs that are not on the
     list. With ASK (WATCH's pass and a plain `discover`; not --config), the suggestion is written to the box's
     watch.json prSweep.suggestedRepos and one DECIDE call offers it (fleet_pr_repos.reconcile); `repoAsk` says what
-    happened."""
+    happened, ASKER who opens that call (fleet_pr_repos.reconcile)."""
     R = _repos()
     res = _hosts().sweep(cfg or {}, env, state_dir(), regex)
     os.makedirs(sweep_dir(), exist_ok=True)
@@ -2075,7 +2075,7 @@ def discover(cfg, out_path=None, regex=None, env=None, keep=20, ask=True):
             "errors": res["errors"], "limited": res.get("limited") or [], "backoff": res.get("backoff") or [],
             "noList": not R.allow_list(cfg), "offList": res.get("offList") or 0,
             "suggested": R.suggest(cfg or {}, seen), "seen": seen,
-            "repoAsk": R.reconcile(state_dir(), cfg or {}, seen) if ask else None}
+            "repoAsk": R.reconcile(state_dir(), cfg or {}, seen, asker=asker) if ask else None}
 
 
 def cmd_find_new(a):

@@ -18,7 +18,9 @@ copies repos into prSweep.repos; every change is appended to $FLEET_STATE/pr-swe
 The human can also run, in their own shell (agent roles but DECIDE are refused):
 
   fleet pr-loop repos ls [--json]              the list, the suggestion and the pending call
-  fleet pr-loop repos accept <repo>...         add to prSweep.repos (and drop from suggestedRepos)
+  fleet pr-loop repos accept <repo>...         add to prSweep.repos (and drop from suggestedRepos). The first accept
+                                               on a fleet with no watch.json (#505) makes the file and turns PR lanes
+                                               on, as an accept of the DECIDE call does
   fleet pr-loop repos drop <repo>...           remove from prSweep.repos
   fleet pr-loop repos suggest [--json] ...     issue #369: rank repos by how much lands through merged PRs (read-only
                                                on GitHub; any role). The ranking (pr-sweep/repos-rank.json) joins the
@@ -169,6 +171,7 @@ def change(state=None, add=(), drop=(), by="human", how="cli", call_id=None, ans
     if bad:
         raise ValueError("not a repo path (owner/repo): %s" % ", ".join(bad))
     done = {}
+    made = bool(add) and not os.path.exists(watch_path(state)) and new_watch(state)  # #505
 
     def f(ps):
         cur = allow_list(ps)
@@ -183,7 +186,18 @@ def change(state=None, add=(), drop=(), by="human", how="cli", call_id=None, ans
             ps["suggestedRepos"] = sug
         done.update(added=added, dropped=[r for r in cur if r.casefold() in gone], repos=new)
 
-    edit_block(state, f)
+    try:
+        edit_block(state, f)
+        if made:  # the accept said "babysit PRs": turn PR lanes on as the 1.0 update does for a box that had watch.json
+            import fleet_pr_lanes
+            fleet_pr_lanes.turn_on()
+    except BaseException:
+        if made:  # leave no file without repos or lanes: the answered call is settled again on the next run
+            try:
+                os.unlink(watch_path(state))
+            except OSError:
+                pass  # the error above is the one to report
+        raise
     row = {"at": now_iso(), "by": by, "how": how, "added": done["added"], "dropped": done["dropped"]}
     if call_id:
         row["callId"] = call_id
@@ -191,6 +205,31 @@ def change(state=None, add=(), drop=(), by="human", how="cli", call_id=None, ans
         row["answer"] = answer
     _log(state, row)
     return done["repos"]
+
+
+def new_watch(state=None):
+    """Issue #505: a 1.0 fleet may have no watch.json. The human's first accept makes the smallest one: gh's own
+    account and an empty list, which change() then fills and then turns PR lanes on (fleet_pr_lanes.turn_on, the
+    `fleet pr-lanes on` path). Not on a fleet that used PR lanes (pr-loops.json lanesUsed): its watch.json is lost, not
+    missing, and a new one would end the owner checks that fleet_pr_lanes.setup() keeps while it is gone. True when it
+    made the file."""
+    import fleet_pr_lanes
+    if fleet_pr_lanes._used():
+        return False
+    p = watch_path(state)
+    try:
+        fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w") as f:
+        json.dump({"prSweep": {"hosts": [{"kind": "github"}], "repos": []}}, f, indent=2)
+        f.write("\n")
+    return True
+
+
+def _lanes_note(state, first):
+    """Said after an accept that made watch.json: new_watch's file comes with PR lanes on."""
+    return "; watch.json made and PR lanes turned on" if first and os.path.exists(watch_path(state)) else ""
 
 
 def accept(repos, state=None, by="human"):
@@ -290,13 +329,15 @@ def apply_answer(state, pending, row):
         take = [r for r in offered if _named(r, answer)]
     if not take:
         return by, "%s (%s): nothing changed" % (choice, by)
+    first = not os.path.exists(watch_path(state))
     change(state, add=take, by=by, how="call", call_id=row.get("id"), answer=answer)
-    return by, "%s (%s): added %s" % (choice, by, " ".join(take))
+    return by, "%s (%s): added %s%s" % (choice, by, " ".join(take), _lanes_note(state, first))
 
 
-def reconcile(state=None, cfg=None, seen=(), may_ask=True):
+def reconcile(state=None, cfg=None, seen=(), may_ask=True, asker=None):
     """One pass, run by discover: write the suggestion, settle an answered call, then open one when the suggestion
-    holds a repo never offered before. Returns a short line or None. Never raises."""
+    holds a repo never offered before. ASKER opens the call (default $FLEET_NAME, else WATCH). Returns a short line or
+    None. Never raises."""
     try:
         import fleet_mesh as mesh
         cfg = cfg if cfg is not None else (sweep_block(state) or {})
@@ -337,7 +378,7 @@ def reconcile(state=None, cfg=None, seen=(), may_ask=True):
         new = [r for r in sug if r.casefold() not in {o.casefold() for o in ask.get("offered") or []}]
         if not new or not may_ask:
             return "; ".join(said) or None
-        frm = os.environ.get("FLEET_NAME") or "WATCH"
+        frm = asker or os.environ.get("FLEET_NAME") or "WATCH"
         res = mesh.t_decision_open({"from": frm, "question": question(sug, rows), "options": OPTIONS,
                                     "allow": ["pick", "own", "snooze", "refuse"], "source": "watch"})
         m = re.match(r"opened (Q\d+)", res or "")
@@ -387,8 +428,10 @@ def main(argv):
             if s["lastOutcome"]:
                 print("last: %s" % s["lastOutcome"])
             return 0
+        first = not os.path.exists(watch_path(None))
         new = (accept if a.cmd == "accept" else drop)(a.repos)
-        print("OK prSweep.repos: %s" % (" ".join(new) or "(none: the sweep babysits nothing)"))
+        print("OK prSweep.repos: %s%s" % (" ".join(new) or "(none: the sweep babysits nothing)",
+                                          _lanes_note(None, first)))
         return 0
     except PermissionError as e:
         sys.stderr.write("REFUSED %s\n" % e)

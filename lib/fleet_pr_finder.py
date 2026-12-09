@@ -5,6 +5,13 @@ While PR lanes are on, it reads the open PRs of the human on the prSweep hosts (
 DECIDE one `PR-SWEEP` line for those that newly wait on us. DECIDE's intake passes it to ROUTE, whose `fleet pr-loop
 sweep FILE` gives each PR its lane. This command starts no lane, posts nothing, reads no tickets and asks about no repo.
 
+Without a watch.json on a fleet that never used PR lanes (a 1.0 fleet that never listed repos; WATCH, which used to
+ask, is retired by #505) it only asks: it searches gh's own account for the human's open PRs (authored, review
+requested, reviewed), reads none of them, and opens one DECIDE call that offers the repos they are in
+(fleet_pr_repos.reconcile, as for WATCH's sweep). The human's accept writes the file with those repos and turns PR lanes
+on, as the 1.0 update does for a box that had the file. A search or ask that fails exits 1 (a host in back-off does not),
+so the timer tells DECIDE when it keeps failing. No gh, or gh not logged in, is an OK skip: the box may not use GitHub.
+
 A PR is new until it was reported with the same role, head and next action. One that still waits without a lane an hour
 later is reported again, then once a day, and the line says so: its lane could not be started, or nobody ran the sweep.
 What the sweep skips on purpose is never in the line, because `discover` and `_taken` ask the same questions as the sweep.
@@ -21,6 +28,8 @@ import datetime
 import fcntl
 import json
 import os
+import re
+import shutil
 import sys
 import time
 
@@ -66,7 +75,38 @@ def _taken(rows, key):
     return "%s has it" % lane if lane else None
 
 
+NO_LOGIN = re.compile(r"gh auth login|not logged in", re.I)
+
+
+def offer_repos():
+    """No watch.json: ask the human which repos to follow. Reads no PR. A box without gh, or with gh not logged in,
+    may not use GitHub at all: that is an OK skip, not a failure the timer reports every run."""
+    if not shutil.which("gh"):
+        print("OK no watch.json; skipped: gh is not installed, so there are no GitHub repos to offer")
+        return 0
+    found = os.path.join(loops.sweep_dir(), "offer.jsonl")
+    r = loops.discover({"hosts": [{"kind": "github"}], "repos": []}, found, ask=True, asker=SENDER)
+    if r["errors"] or r["backoff"]:  # as find-new with lanes on: a host in back-off is no failure, an error is
+        limited = {x["host"] for x in r["limited"]}
+        failed = [(h, m) for h, m in r["errors"] if h not in limited]
+        if failed and all(NO_LOGIN.search(str(m)) for _, m in failed):
+            print("OK no watch.json; skipped: gh is not logged in (`gh auth login`), so there are no GitHub repos "
+                  "to offer")
+            return 0
+        why = ["%s: %s" % (h, " ".join(str(m).split())[:300]) for h, m in r["errors"]]
+        why += ["%s: no call until %s" % (b["host"], b["until"]) for b in r["backoff"]]
+        print("%s no watch.json; could not look for repos to offer (%s)" % ("FAIL" if failed else "OK", "; ".join(why)))
+        return 1 if failed else 0
+    said = r["repoAsk"] or "nothing new to ask"
+    bad = "ask not opened" in said or said.startswith("repo ask failed")
+    print("%s no watch.json; %d repo(s) hold your open PRs: %s. %s" % (
+        "FAIL" if bad else "OK", len(r["suggested"]), " ".join(r["suggested"]) or "none", said))
+    return 1 if bad else 0
+
+
 def find_new():
+    if not os.path.exists(repos.watch_path(None)) and lanes.setup().state == "off":  # broken: lanes were used here
+        return offer_repos()
     if lanes.setup().state in ("off", "draining"):
         print("OK pr-lanes is not on")
         return 0

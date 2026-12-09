@@ -10,8 +10,9 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
   pr-lanes   fleet pr-lanes sync          every pr-poller/schedule.json intervalSec (180)
   pr-poll    fleet pr-loop poll once      the same, once that sync has ended or has run for 60 s;
                                           not on a fleet without watch.json, which names the repos
-  pr-new     fleet pr-loop find-new       every prSweep.everyMin minutes (15) of watch.json, not without that file;
-                                          it does nothing while PR lanes are off
+  pr-new     fleet pr-loop find-new       every prSweep.everyMin minutes (15) of watch.json; it does nothing while
+                                          PR lanes are off. Without that file it asks DECIDE which repos to follow;
+                                          the accept writes the file and turns PR lanes on
   learn      fleet learn sync --json      every 30 minutes; `fleet auto off learn` makes it do nothing
   decisions  fleet decisions upkeep       every 180 s
 
@@ -413,12 +414,13 @@ def blocked():
 
 
 def poll_is_set_up():
-    """The repos it may read are in watch.json; without that file `poll once` only fails."""
+    """The repos it may read are in watch.json; without that file `poll once` only fails. pr-new runs anyway: it then
+    asks the human which repos to follow (lib/fleet_pr_finder.py, #505)."""
     return os.path.exists(os.path.join(mesh.state_dir(), "watch.json"))
 
 
 def due(job, now):
-    if job in ("pr-poll", "pr-new") and not poll_is_set_up():
+    if job == "pr-poll" and not poll_is_set_up():
         return False
     rec = read(job + ".json")
     last = timestamp(rec.get("startedAt"))
@@ -593,7 +595,7 @@ def main(argv):
         for n, j in st["jobs"].items():
             print("%-9s every %d s, %s, last ok %s, last result %s%s" % (
                 n, j["everySec"], "running since %s" % stamp(j["startedAt"]) if j["running"] else
-                "off: no watch.json" if n in ("pr-poll", "pr-new") and not poll_is_set_up() else "idle",
+                "off: no watch.json" if n == "pr-poll" and not poll_is_set_up() else "idle",
                 stamp(j["okAt"]), j["result"] or "none", ", %d failed in a row" % j["fails"] if j["fails"] else ""))
         return 0 if st["ok"] else 1
     ap.print_help()

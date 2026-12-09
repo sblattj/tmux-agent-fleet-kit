@@ -170,11 +170,15 @@ class Schedule(unittest.TestCase):
         self.until("two runs", lambda: self.count("find-new") >= 2)
         self.assertTrue(any("[pr-loop find-new]" in ln for ln in self.lines("calls")))
 
-    def test_no_search_for_new_prs_without_watch_json_or_after_a_stop(self):
+    def test_new_prs_are_looked_for_without_watch_json_but_not_after_a_stop(self):
+        # #505: on a 1.0 fleet without watch.json find-new asks which repos to follow, so it is not off; poll stays off
         os.unlink(os.path.join(self.state, "watch.json"))
+        code, out = self.fleet("status")
+        self.assertIn("off: no watch.json", [ln for ln in out.splitlines() if ln.startswith("pr-poll")][0])
+        self.assertNotIn("off: no watch.json", [ln for ln in out.splitlines() if ln.startswith("pr-new")][0])
         self.run_it()
-        self.until("two upkeeps", lambda: self.count("decisions") >= 2)
-        self.assertEqual(self.count("find-new"), 0)
+        self.until("a search for new PRs", lambda: self.count("find-new"))
+        self.assertEqual(self.count("poll"), 0)
         self.does("find-new", "hang")
         self.put("watch.json", {"prSweep": {"everyMin": 1}})
         self.until("a run", lambda: self.lines("children"))

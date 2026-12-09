@@ -32,7 +32,7 @@ if sys.argv[1:2] == ["launch"]:
 '''
 
 
-class FindNew(S.SweepCase):
+class FinderBase(S.SweepCase):
     def setUp(self):
         super().setUp()
         self.put("roster.json", {"DECIDE": {"cli": "codex", "status": "parked"}})
@@ -98,6 +98,8 @@ class FindNew(S.SweepCase):
     def calls(self):
         return S.read(self.path("gh.log")) if os.path.exists(self.path("gh.log")) else ""
 
+
+class FindNew(FinderBase):
     def test_one_line_once_and_again_only_for_a_new_head(self):
         self.find()
         self.assertEqual(self.keys(), [[GH, BB]])
@@ -335,6 +337,112 @@ class FindNew(S.SweepCase):
         self.assertEqual((self.calls(), self.lines()), ("", []))
         self.find(FLEET_ROLE="route", FLEET_NAME="ROUTE")
         self.assertEqual(len(self.lines()), 1)
+
+
+class NoWatchJson(FinderBase):
+    """Part of #505: a 1.0 fleet without watch.json. WATCH, which used to ask which repos to follow, is retired, so
+    find-new asks instead: it searches gh's own account, reads no PR, and opens one DECIDE call. Only the human's
+    accept writes the file and turns PR lanes on, so the next find-new looks for new PRs."""
+
+    def setUp(self):
+        super().setUp()
+        os.unlink(self.path("watch.json"))
+
+    def calls_to_decide(self):
+        return [d for d in S.jsonl(self.path("decisions.jsonl")) if d.get("question")] \
+            if os.path.exists(self.path("decisions.jsonl")) else []
+
+    def answer(self, cid, text):
+        code = ("import json, os, sys; sys.path.insert(0, %r); import fleet_mesh as m; "
+                "print(m.call_tool('decision_answer', {'id': %r, 'answer': %r, "
+                "'version': m.decision_version(m.get_decision(%r))}))" % (os.path.join(S.ROOT, "lib"), cid, text, cid))
+        r = subprocess.run([sys.executable, "-c", code], env=self.env(FLEET_NAME="DECIDE", FLEET_ROLE="decide"),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def test_it_asks_which_repos_to_follow_and_the_accept_writes_the_file(self):
+        out = self.find().stdout
+        self.assertIn("OK no watch.json; 1 repo(s) hold your open PRs: acme/widget.", out)
+        asked = self.calls_to_decide()
+        self.assertEqual([(d["from"], d["status"]) for d in asked], [("pr-finder", "open")])
+        self.assertIn("+acme/widget", asked[0]["question"])
+        self.assertIn("search(query", self.calls(), "it searched as gh's own account")
+        self.assertNotIn("pullRequest(", self.calls(), "it read no PR")
+        self.assertEqual([t for t in self.lines() if "PR-SWEEP" in t], [], "no PR-SWEEP line")
+        self.assertFalse(os.path.exists(self.path("watch.json")))
+        self.find()
+        self.assertEqual(len(self.calls_to_decide()), 1, "one call at a time")
+        r = subprocess.run([S.FLEET, "pr-lanes", "on"], env=self.env(), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("watch.json doesn't exist", r.stdout + r.stderr)
+        said = self.answer(asked[0]["id"], "a")
+        self.assertIn("answered", said)
+        self.assertIn("added acme/widget; watch.json made and PR lanes turned on", self.find().stdout)
+        doc = json.loads(S.read(self.path("watch.json")))
+        self.assertEqual(doc["prSweep"]["repos"], ["acme/widget"])
+        self.assertEqual(doc["prSweep"]["lanes"], {"state": "on", "author": "shared", "reviewer": "dedicated",
+                                                   "rebuildAfter": 5}, "the accept turned PR lanes on")
+        self.assertTrue(json.loads(S.read(self.path("pr-loops.json")))["lanesUsed"], "the mark came with it")
+        out = self.find().stdout
+        self.assertNotIn("not on", out)
+        self.assertNotIn("no watch.json", out)
+        self.assertIn("1 reported", out, "the lanes-on path ran")
+        self.assertEqual(len([t for t in self.lines() if t.startswith("PR-SWEEP")]), 1, self.lines())
+
+    def test_a_fleet_that_used_lanes_and_lost_its_file_is_broken_not_asked(self):
+        self.put("pr-loops.json", {"lanesUsed": True, "loops": {}})
+        self.assertIn("broken", self.find(rc=1).stderr)
+        self.assertEqual((self.calls(), self.calls_to_decide()), ("", []))
+        r = subprocess.run([S.FLEET, "pr-loop", "repos", "accept", "acme/widget"], env=self.env(), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertFalse(os.path.exists(self.path("watch.json")), "a new file would end the owner checks")
+
+    def test_an_accept_that_cannot_turn_lanes_on_leaves_no_file_and_is_retried(self):
+        self.find()
+        cid = self.calls_to_decide()[0]["id"]
+        with open(self.path("pr-loops.json"), "w") as f:
+            f.write("{")
+        self.answer(cid, "a")
+        out = self.find(rc=1).stdout
+        self.assertIn("repo ask failed", out)
+        self.assertFalse(os.path.exists(self.path("watch.json")), "no watch.json without lanes")
+        os.unlink(self.path("pr-loops.json"))
+        self.find()
+        doc = json.loads(S.read(self.path("watch.json")))
+        self.assertEqual((doc["prSweep"]["repos"], doc["prSweep"]["lanes"]["state"]), (["acme/widget"], "on"))
+
+    def test_a_first_accept_in_the_shell_says_it_turned_lanes_on(self):
+        r = subprocess.run([S.FLEET, "pr-loop", "repos", "accept", "acme/widget"], env=self.env(), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("OK prSweep.repos: acme/widget; watch.json made and PR lanes turned on", r.stdout)
+        self.assertEqual(json.loads(S.read(self.path("watch.json")))["prSweep"]["lanes"]["state"], "on")
+
+    def assert_skipped(self, out, why):
+        self.assertIn("OK no watch.json; skipped: %s" % why, out)
+        self.assertEqual(self.calls_to_decide(), [])
+        self.assertFalse(os.path.exists(self.path("watch.json")))
+
+    def test_a_box_without_gh_skips_and_exits_0(self):
+        os.unlink(self.path("bin/gh"))
+        out = self.find(PATH=self.path("bin") + os.pathsep + "/usr/bin:/bin").stdout
+        self.assert_skipped(out, "gh is not installed")
+
+    def test_gh_not_logged_in_skips_and_exits_0(self):
+        S.write_exe(self.path("bin/gh"), "#!/bin/sh\necho 'To get started with GitHub CLI, please run:  gh auth login' >&2\n"
+                    "echo 'Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication "
+                    "token.' >&2\nexit 4\n")
+        self.assert_skipped(self.find().stdout, "gh is not logged in")
+
+    def test_a_search_that_fails_says_so_and_exits_1(self):
+        S.write_exe(self.path("bin/gh"), "#!/bin/sh\necho 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' >&2\n"
+                    "exit 1\n")
+        out = self.find(rc=1).stdout
+        self.assertIn("FAIL no watch.json; could not look for repos to offer", out)
+        self.assertEqual(self.calls_to_decide(), [])
+        self.assertFalse(os.path.exists(self.path("watch.json")))
 
 
 class SweepAndAdopt(Box, unittest.TestCase):

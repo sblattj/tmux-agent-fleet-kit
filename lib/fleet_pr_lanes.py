@@ -1503,8 +1503,9 @@ def write_setting(fn):
         raise Refused("prSweep.lanes was not written: %s" % e) from e
 
 
-def cmd_on(a):
-    boss_only("on")
+def turn_on(kinds=()):
+    """Write prSweep.lanes (DEFAULTS, the kinds in force, then KINDS) after the lanesUsed mark. Returns the block.
+    Used by `fleet pr-lanes on` and by the human's first repo accept on a fleet with no watch.json (#505)."""
     s = setup()
     if s.state == "broken":
         raise Refused("repair the setting first: %s" % s.why)
@@ -1513,14 +1514,23 @@ def cmd_on(a):
     block = dict(DEFAULTS)
     if s.state == "on":
         block.update(author=s.author, reviewer=s.reviewer, rebuildAfter=s.rebuildAfter)
-    block.update((r, getattr(a, r)) for r in SHARED if getattr(a, r))
+    block.update(kinds)
     had = edit(lambda doc: (doc.get("lanesUsed"), doc.update(lanesUsed=True))[0])
     try:  # the mark comes before the setting: an unreadable watch.json then keeps the checks
         write_setting(lambda ps: ps.update(lanes=block))
-    except Refused:
+    except BaseException:
         if not had:
-            edit(lambda doc: doc.pop("lanesUsed", None))
+            try:
+                edit(lambda doc: doc.pop("lanesUsed", None))
+            except Exception:  # noqa: BLE001  the error above is the one to report
+                pass
         raise
+    return block
+
+
+def cmd_on(a):
+    boss_only("on")
+    block = turn_on([(r, getattr(a, r)) for r in SHARED if getattr(a, r)])
     print("OK pr-lanes is on: author=%s reviewer=%s. Nothing moved; `fleet pr-lanes adopt` shows the plan." % (
         block["author"], block["reviewer"]))
 
