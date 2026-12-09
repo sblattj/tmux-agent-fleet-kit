@@ -488,7 +488,10 @@ class SaveFile(Case):
 
     def test_waits_once_for_a_script_that_stays(self):
         ctx, end = self.ctx(), self.script("WATCH")
-        with mock.patch.object(panes, "WAITS", (1, 2)), mock.patch.object(panes.time, "sleep") as sleep:
+        # only the module's own sleeps: subprocess waits for ps with time.sleep too, which a patch of time.sleep would count
+        sleep = mock.Mock()
+        mine = mock.Mock(wraps=time, sleep=sleep)
+        with mock.patch.object(panes, "WAITS", (1, 2)), mock.patch.object(panes, "time", mine):
             for names, waits in ((["WATCH"], 2), (["WATCH", "LEARN"], 0)):
                 sleep.reset_mock()
                 self.assertEqual(panes.desk_states(ctx, names)["WATCH"], panes.CANT_TELL)
