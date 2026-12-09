@@ -1,98 +1,6 @@
 #!/usr/bin/env bash
-# Issue #498: a first prompt of any length reaches the agent whole and unchanged. Linux takes at most 131072 bytes in one
-# argument, macOS about 1 MB for all arguments together, so the biggest texts here are 1.2 MB: without the fix they fail
-# on both. Above 120000 bytes a CLI in a pane gets a short prompt that names a private file with the whole text (opencode
-# only where the system does not take the text as an argument); over ACP the prompt is in the host's config. Scratch state, a private tmux server, stubs only. Exit 1 on any FAIL.
-set -u
-for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
-. "$(dirname "$0")/no_host_roles.sh"
-HERE=$(cd "$(dirname "$0")" && pwd -P)
-FLEET=$HERE/../bin/fleet
-T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/fleetlong.XXXXXX")" && pwd -P)
-export FLEET_TMUX_SOCKET=fleetlong-$$
-export FLEET_TMUX_SESSION=longtext
-export FLEET_STATE=$T/state
-export FLEET_DIR=$T
-export FLEET_NO_DESKS=1
-export FLEET_CLAUDE_HOME=$T/claude-home CODEX_HOME=$T/codex-home KIRO_HOME=$T/kiro-home FLEET_AGY_HOME=$T/agy-home
-export FLEET_ACP_START_T=30 FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent" STUB_ACP_STORE=$T/store
-for c in CLAUDE CODEX OPENCODE KIRO AGY; do export "FLEET_${c}_BIN=$T/cli"; done
-mkdir -p "$FLEET_STATE" "$T/argv" "$STUB_ACP_STORE" "$CODEX_HOME" "$KIRO_HOME" "$FLEET_AGY_HOME"
-. "$(dirname "$0")/reap_run_procs.sh"
-cleanup() {
-  local rc=$?
-  kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
-  reap_run_procs "$T"; rm -rf "${T:?}"
-  exit "$rc"
-}
-trap cleanup EXIT
-
-FAILS=0
-t() { # label cmd...
-  local label=$1; shift
-  if "$@" >/dev/null 2>&1; then echo "PASS $label"; else echo "FAIL $label"; FAILS=$((FAILS+1)); return 1; fi
-}
-# the stand-in for every CLI: each argument as it arrived, with a NUL after it
-cat > "$T/cli" <<EOF
-#!/usr/bin/env python3
-import os, sys, time
-if sys.argv[1:2] in (["mcp"], ["--version"]): sys.exit(0)
-p = "$T/argv/" + os.environ.get("FLEET_NAME", "none")
-with open(p + ".new", "wb") as f: f.write(b"".join(os.fsencode(a) + b"\0" for a in sys.argv[1:]))
-os.rename(p + ".new", p)
-time.sleep(300)
-EOF
-chmod +x "$T/cli"
-cat > "$T/check.py" <<'EOF'
-import hashlib, json, os, re, stat, sys
-what, state, textfile, arrived, name = sys.argv[1:6]
-want = open(textfile, "rb").read()
-def bad(m): print(m); sys.exit(1)
-if what == "acp":
-    for line in open(os.path.join(state, "acp", name + ".frames.jsonl"), encoding="utf-8"):
-        m = json.loads(line).get("msg")
-        if isinstance(m, dict) and m.get("method") == "session/prompt":
-            got = "".join(b.get("text", "") for b in m["params"]["prompt"]).encode()
-            sys.exit(0 if got == want else bad("the agent got %d bytes, not the same %d" % (len(got), len(want))))
-    bad("no prompt was sent")
-args = open(arrived, "rb").read().split(b"\0")[:-1]
-if what == "whole":
-    sys.exit(0 if args.count(want) == 1 else bad("no argument is the whole text"))
-if max(map(len, args)) > 120000: bad("an argument is too long")
-named = [p for a in args for p in re.findall(rb"/\S*/prompts/\S+?\.txt", a)]
-if len(named) != 1: bad("%d prompt files named" % len(named))
-f = os.fsdecode(named[0])
-if not f.startswith(os.path.join(state, "prompts", name) + "/"): bad("not in the lane's state: " + f)
-got = open(f, "rb").read()
-if got != want: bad("the file has %d bytes, not the same %d" % (len(got), len(want)))
-for p, mode in ((f, 0o600), (os.path.dirname(f), 0o700)):
-    if stat.S_IMODE(os.stat(p).st_mode) != mode: bad("mode of " + p)
-print(f)
-EOF
-text() { # file bytes [lead]: exactly that many bytes of lines with 2, 3 and 4 byte characters; lead shifts them
-  python3 - "$@" <<'EOF'
-import sys
-path, size, lead = sys.argv[1], int(sys.argv[2]), int((sys.argv[3:] or ["0"])[0])
-end = b" the last words"
-unit = "\u20ac\U0001f600\u00e9 'quote' \"two\" $HOME `x` \\n\n".encode()
-room = size - lead - len(end)
-open(path, "wb").write(b"a" * lead + unit * (room // len(unit)) + b"z" * (room % len(unit)) + end)
-EOF
-}
-arrived() { local i; for i in $(seq 100); do [ -s "$T/argv/$1" ] && return 0; sleep 0.1; done; return 1; }
-go() { # name cli transport mode arg [flags...]
-  local name=$1 cli=$2 tr=$3 mode=$4 arg=$5; shift 5
-  rm -f "$T/argv/$name"
-  "$FLEET" launch --cli "$cli" --no-proof --dir "$T" --transport "$tr" "$@" "$name" "$mode" "$arg" > "$T/$name.out" 2>&1
-}
-check() { python3 "$T/check.py" "$1" "$FLEET_STATE" "$2" "$T/argv/$3" "$3"; }
-tmux_lane() { # label name cli whole|file bytes
-  text "$T/$2.txt" "$5" 1
-  t "$1: launch OK" go "$2" "$3" tmux prompt "$T/$2.txt"
-  t "$1: the CLI started" arrived "$2"
-  t "$1: the text is whole" check "$4" "$T/$2.txt" "$2"
-}
-mode_of() { python3 -c 'import os,sys; print("%o" % (os.stat(sys.argv[1]).st_mode & 0o777))' "$1"; }
+# Issue #498, part 1: the limit counts bytes (1), ACP prompts (3), resumed sessions, opencode, edge of a script CLI (4). Exit 1 on any FAIL.
+. "$(dirname "$0")/launch_long_text_common.sh"
 
 # ---- (1) the limit counts bytes: at it the prompt is the argument, as before; one byte more and it is a file
 tmux_lane "claude, 1000 bytes" a1 claude whole 1000
@@ -105,15 +13,6 @@ OC=file; ! env true "$(head -c 131100 /dev/zero | tr '\0' x)" 2>/dev/null || OC=
 echo "INFO 131100 bytes in one argument here: $OC"
 [ "$(uname)" != Darwin ] || t "macOS takes 131100 bytes in one argument" [ "$OC" = whole ]
 tmux_lane "opencode, 120001 bytes" o1 opencode whole 120001
-
-# ---- (2) every CLI, over the limit of one Linux argument and over the limit of all macOS arguments
-for c in claude codex opencode kiro agy; do
-  tmux_lane "$c, 1000 bytes" "s-$c" "$c" whole 1000
-  m=file; [ "$c" != opencode ] || m=$OC
-  tmux_lane "$c, 131100 bytes" "m-$c" "$c" "$m" 131100
-  tmux_lane "$c, 1200000 bytes" "b-$c" "$c" file 1200000
-done
-t "the launch record of a long prompt is private too" [ "$(mode_of "$FLEET_STATE/launch/b-claude.txt")" = 600 ]
 
 # ---- (3) ACP: the same text in the prompt the agent gets. The shifts put a character across any buffer's edge
 for n in 1000 131100 300000 1200000; do for lead in 0 1 2 3; do
@@ -184,55 +83,5 @@ text "$T/r3.txt" 1200000 3
 t "resume prompt over acp: launch OK" go r3 claude acp resume "$sid" --resume-prompt "$T/r3.txt"
 for i in $(seq 50); do grep -q '"session/prompt"' "$FLEET_STATE/acp/r3.frames.jsonl" 2>/dev/null && break; sleep 0.1; done
 t "resume prompt over acp: the text is whole" check acp "$T/r3.txt" r3
-
-# ---- (5) a lane name used again, a fresh reopen from a long handoff, and forget
-old=$(check file "$T/b-claude.txt" b-claude); cp "$T/b-claude.txt" "$T/old.txt"
-"$FLEET" stop b-claude >/dev/null 2>&1
-mkdir -p "$FLEET_STATE/handoff"; text "$FLEET_STATE/handoff/b-claude.md" 200000 2
-rm -f "$T/argv/b-claude"
-t "reopen --fresh, long handoff: OK" "$FLEET" reopen b-claude --fresh --no-proof
-t "reopen --fresh, long handoff: the CLI started" arrived b-claude
-t "reopen --fresh, long handoff: the text is whole" check file "$FLEET_STATE/handoff/b-claude.md" b-claude
-t "the first launch's file is still there, unchanged" cmp "$old" "$T/old.txt"
-"$FLEET" stop b-claude >/dev/null 2>&1
-t "forget: OK" "$FLEET" forget b-claude
-t "forget: no prompt file is left in the state" [ ! -e "$FLEET_STATE/prompts/b-claude" ]
-t "forget: both are in the archive" bash -c '[ "$(ls "$1"/archive/forgotten/b-claude-*/prompts/*.txt | wc -l)" -eq 2 ]' _ "$FLEET_STATE"
-t "forget: another lane keeps its file" check file "$T/b-codex.txt" b-codex
-
-# ---- (6) goals: a condition from a file has at most 4000 characters, so at most 16000 bytes. A goal file's
-# bundleReason has no limit
-goal() { # file characters: a condition of exactly that many characters, mostly 4 byte ones
-  python3 - "$T/g.json" "$@" <<'EOF'
-import sys
-goal, path, n = sys.argv[1], sys.argv[2], int(sys.argv[3])
-s = "/goal Work %s; the file wins; or stop after 5 turns. " % goal
-open(path, "w", encoding="utf-8").write(s + "\U0001f600" * (n - len(s)))
-EOF
-}
-python3 -c 'import json,sys; json.dump({"goal": "Fix #1 and #2", "bundleReason": "shared files " * 100000}, open(sys.argv[1], "w"))' "$T/g.json"
-export LC_ALL="$(locale -a 2>/dev/null | grep -iE '^(C|en_US)\.utf-?8$' | head -1)"  # its own, whatever the caller has
-for c in claude opencode kiro; do
-  goal "$T/g-$c.txt" 3900
-  t "goal, $c, 3900 characters: launch OK" go "g-$c" "$c" tmux goal "$T/g-$c.txt"
-  t "goal, $c: the CLI started" arrived "g-$c"
-  goal "$T/h-$c.txt" 4001
-  go "h-$c" "$c" tmux goal "$T/h-$c.txt"; rc=$?
-  t "goal, $c, 4001 characters: refused for its length" bash -c '[ "$1" != 0 ] && grep -q "chars, max 4000" "$2"' _ "$rc" "$T/h-$c.out"
-done
-goal "$T/g-acp.txt" 3900
-t "goal over acp, long bundle reason: launch OK" go g-acp claude acp goal "$T/g-acp.txt"
-for n in g-claude g-acp; do
-  t "$n: the whole bundle reason is in the roster" bash -c '[ "$(jq -r --arg n "$2" ".[\$n].bundleReason|length" "$1/roster.json")" -ge 1299999 ]' _ "$FLEET_STATE" "$n"
-  t "$n: and in the routing log" bash -c 'jq -e --arg n "$2" "select(.name==\$n and (.bundleReason|length) >= 1299999)" "$1/routing-log.jsonl"' _ "$FLEET_STATE" "$n"
-done
-
-# ---- (7) a CLI that can't start at all, with --no-proof: the launch does not wait for it, so this counts
-printf '#!/no/such/interpreter\n' > "$T/nocli"; chmod +x "$T/nocli"; said=0
-for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-  FLEET_CLAUDE_BIN=$T/nocli go "n$i" claude tmux prompt hello || { grep -q 'could not be started' "$T/n$i.out" && said=$((said+1)); }
-done
-echo "INFO a CLI that can't start: $said of 20 launches said so"
-t "a CLI that can't start: not every launch says OK" [ "$said" -ge 1 ]
 
 echo "FAILS=$FAILS"; [ "$FAILS" = 0 ]

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #494, part 1 of 3: stop and park with default waits: controls, a blocked write, and a pause during a 100 KB prompt.
+# Issue #494, part 1 of 4: stop and park with default waits: controls, a blocked write, and a pause during a 100 KB prompt.
 . "$(dirname "$0")/acp_stop_stuck_common.sh"
 
 # ---- (1) controls, default waits. 100 KB is more than a pipe holds (64 KB) and fits in one Linux argument (128 KB)

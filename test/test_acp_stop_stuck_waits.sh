@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #494, part 3 of 3: short waits, and waits that are empty or no number.
+# Issue #494, part 3 of 4: short waits, and waits that are empty or no number.
 . "$(dirname "$0")/acp_stop_stuck_common.sh"
 
 # ---- (7) short waits: a TERM-ignoring child the agent starts during the stop

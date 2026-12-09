@@ -136,7 +136,7 @@ ledger and leaves sending off.
 
 `test/test_outbox_role_trust.sh` runs real commands from rostered desk and worker processes and from detached
 shells. It also exercises tmux pane identity, misleading environment variables and failure to resolve ancestry.
-`test/test_outbox.sh` and its parts (`test/test_outbox_send.sh`, `_regress`, `_desks`) use a fake snapshot adapter
+`test/test_outbox.sh` and its parts (`test/test_outbox_send.sh`, `_regress`, `_review`, `_desks`) use a fake snapshot adapter
 to cover preview masking, edit invalidation, disabled configuration, concurrent execution, restart, replay and
 ambiguous results. Fake adapters write local files only.
 
