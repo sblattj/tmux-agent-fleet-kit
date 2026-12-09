@@ -3204,7 +3204,7 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
   PR job that runs without `watch.json`; `pr-poll` does not (`status` prints `off: no watch.json` for `pr-poll` only). With no
   `watch.json` and PR lanes off (a fleet that never used them) it takes the human's open PRs from `gh` search (authored, review
   requested, reviewed), reads none, and opens one DECIDE call offering their repos (`fleet_pr_repos.reconcile`). Search or ask failed:
-  exit 1. No `gh`, or `gh` not logged in: `OK ... skipped`, exit 0. When PR lanes were used before (`pr-loops.json` `lanesUsed`)
+  exit 1. No `gh`, or `gh` not signed in: `OK ... skipped`, exit 0. When PR lanes were used before (`pr-loops.json` `lanesUsed`)
   the state is `broken` and it asks nothing.
 - Time limits: `pr-lanes` 3600 s, `pr-poll` 1800 s, `pr-new` 1800 s, `decisions` 600 s, `learn` 300 s for each source plus 300 s.
 - `pr-lanes` with exit 75 is `held`, neither a success nor a failure. `learn` fails when its JSON names a source error.
