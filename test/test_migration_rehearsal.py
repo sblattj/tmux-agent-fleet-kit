@@ -23,7 +23,8 @@ class Update(cases.Rehearsal):
         self.check("1.0: the save file is the same", [] if seed.save_path(f).read_bytes() == saved else ["it changed"])
         before = checks.everything(f)
         f.fleet("update", timeout=300)
-        self.check("a second update does nothing", checks.untouched(before, f))
+        # state/schedule/*.json is rewritten on the schedule's own timer once the migration has started it
+        self.check("a second update does nothing", [c for c in checks.untouched(before, f) if not checks.schedule_runtime(c)])
         self.check("1.0: desks answer a message", checks.answers(f, seed.DESKS_10))
         self.verdict()
 
@@ -64,9 +65,10 @@ class Update(cases.Rehearsal):
         self.check("fresh 1.0: no old desk", checks.desks(f, seed.KEPT, gone=seed.RETIRED))
         before = checks.everything(f)
         f.fleet("update", timeout=300)
-        # The schedule's job records (state/schedule/) change on its own timer, which desks up started, not on the update.
+        # The schedule's jobs (state/schedule/, new files in learn/, pr-sweep/, watch/) run on the supervisor's own timer, which desks up
+        # started, not on the update; their first run can land in this window on a slow runner.
         self.check("fresh 1.0: an update changes nothing", [c for c in checks.untouched(before, f)
-                                                             if "FETCH_HEAD" not in c and " state/schedule/" not in c])
+                                                             if "FETCH_HEAD" not in c and not checks.schedule_runtime(c)])
         self.check("fresh 1.0: no migration files", ["migration-1.0 is there"] if seed.save_path(f).parent.exists() else [])
         self.check("fresh 1.0: no read-back message", checks.read_back(f, {}))
         self.verdict()
