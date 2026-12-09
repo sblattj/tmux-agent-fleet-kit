@@ -11,7 +11,10 @@ if its record looks fine. The list of files comes from this checkout, never from
 --expect SYSTEM=N:FILE means that system's files are the names listed in FILE (one per line, # comments allowed), the
 set its parts ran with `run_all.py --set FILE`, not the whole checkout. Plain SYSTEM=N keeps the whole checkout.
 --write-times DIR writes DIR/ci_times.tsv from the Darwin records and DIR/ci_times_linux.tsv from the Linux records
-(each only if that system has records), merged into the committed file (rows the run did not time keep their value), only when the check passes. CI keeps the directory as the artifact ci-times, so
+(each only if that system has records), merged into the committed file (rows the run did not time keep their value), only when the check passes.
+It also writes DIR/ci_test_times.tsv and DIR/ci_test_times_linux.tsv, one `<test id><TAB><secs>` per line, from the records'
+"tests" maps (part.json, python 3.12+), merged the same way; a system whose records have no "tests" gets no such file.
+run_all.py deals the tests of a slow python file to shards by those times. CI keeps the directory as the artifact ci-times, so
 a refresh is: download it and commit the files into test/.
 Discovered files with no row in a system's committed times file are listed per system (a note, not a problem):
 --part counts each as run_all.PART_DEFAULT_SECS, so a slow new file can make one part run long until they are refreshed.
@@ -108,6 +111,7 @@ def expect_arg(text):
 
 
 TIMES_FILES = (("Darwin", "ci_times.tsv"), ("Linux", "ci_times_linux.tsv"))
+TEST_TIMES_FILES = (("Darwin", "ci_test_times.tsv"), ("Linux", "ci_test_times_linux.tsv"))
 
 
 def write_times(outdir, records):
@@ -129,6 +133,30 @@ def write_times(outdir, records):
         times.update({x["file"]: x["secs"] for r in mine for x in r["results"]})
         with open(os.path.join(outdir, name), "w") as f:
             f.writelines(head + [f"{n}\t{times[n]:.1f}\n" for n in sorted(times)])
+    write_test_times(outdir, records)
+
+
+def write_test_times(outdir, records):
+    """Like write_times, for per-test seconds: outdir/<file> for each system whose records carry "tests", the committed
+    rows updated by this run's. A record without "tests" contributes nothing."""
+    os.makedirs(outdir, exist_ok=True)
+    for system, name in TEST_TIMES_FILES:
+        new = {}
+        for r in records:
+            if r["system"] == system:
+                new.update(r.get("tests") or {})
+        if not new:
+            continue
+        committed = run_all.ci_test_times_path(system)
+        try:
+            with open(committed) as f:
+                head = [line for line in f if line.startswith("#")]
+        except OSError:
+            head = []
+        times = run_all.load_times(committed)
+        times.update(new)
+        with open(os.path.join(outdir, name), "w") as f:
+            f.writelines(head + [f"{n}\t{times[n]:.2f}\n" for n in sorted(times)])
 
 
 def untimed(files, system=None):

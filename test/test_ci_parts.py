@@ -27,8 +27,80 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 import run_all  # noqa: E402
+import check_parts  # noqa: E402
 
 ME = platform.system()
+
+
+PY312 = sys.version_info >= (3, 12)
+
+DURATIONS_LOG = """test_a (test.test_x.T.test_a) ... ok
+test_b (test.test_x.T.test_b) ... ok
+
+Slowest test durations
+----------------------------------------------------------------------
+72.850s    test_a (test.test_x.T.test_a)
+0.120s     test_b (test.test_x.T.test_b)
+
+(durations < 0.001s were hidden; use -vv to show these durations)
+----------------------------------------------------------------------
+Ran 2 tests in 73.0s
+
+OK
+"""
+
+
+class Shards(unittest.TestCase):
+    IDS = [f"test.test_x.T.test_{n}" for n in "abcdefgh"]
+    TIMES = dict(zip(IDS, [70, 14, 7, 6, 3, 3, 3, 3]))
+
+    def test_lpt_beats_round_robin(self):
+        for k, old in ((4, 73), (3, 79)):  # what ids[i::k] gave: the 70 s test shares a shard with 3 s or 6 s + 3 s of others
+            bins, load = run_all.shards(self.IDS, 109, k, self.TIMES)
+            robin = [sum(self.TIMES[i] for i in self.IDS[j::k]) for j in range(k)]
+            self.assertEqual(max(robin), old)
+            self.assertLessEqual(max(load), 70)
+            self.assertLess(max(load), max(robin))
+        self.assertEqual(sorted(i for b in bins for i in b), sorted(self.IDS))
+        for b in bins:  # listing order kept inside a shard
+            self.assertEqual(b, sorted(b, key=self.IDS.index))
+
+    def test_plan_uses_it(self):
+        old = run_all.test_ids
+        run_all.test_ids = lambda n, env: list(self.IDS)
+        self.addCleanup(setattr, run_all, "test_ids", old)
+        units = run_all.plan(["test_x.py"], {"test_x.py": 109.0}, 4, True, {}, self.TIMES)
+        self.assertEqual(len(units), 4)
+        self.assertLessEqual(max(u[3] for u in units), 70)
+        self.assertEqual(units[0][3], 70)
+        self.assertEqual(sorted(i for u in units for i in u[2]), sorted(self.IDS))
+
+    def test_unknown_ids_share_the_rest_of_the_file_time(self):
+        known = {self.IDS[0]: 70.0, self.IDS[1]: 14.0}
+        secs = run_all.deal(self.IDS, 100.0, known)
+        self.assertEqual(secs[self.IDS[0]], 70.0)
+        self.assertAlmostEqual(secs[self.IDS[2]], 16.0 / 6)
+        # nothing left of the file time, or nothing known: even split
+        self.assertEqual(set(run_all.deal(self.IDS, 50.0, known).values()) - {70.0, 14.0}, {50.0 / 8})
+        self.assertEqual(set(run_all.deal(self.IDS, 80.0, {}).values()), {10.0})
+
+    def test_deterministic_and_ties_to_lowest_index(self):
+        a = run_all.shards(self.IDS, 40.0, 3, {})
+        self.assertEqual(a, run_all.shards(list(self.IDS), 40.0, 3, {}))
+        self.assertEqual(a[0], [[self.IDS[j] for j in (0, 3, 6)], [self.IDS[j] for j in (1, 4, 7)],
+                                [self.IDS[j] for j in (2, 5)]])
+
+
+class Durations(unittest.TestCase):
+    def test_block_is_parsed(self):
+        self.assertEqual(run_all.parse_durations(DURATIONS_LOG),
+                         {"test.test_x.T.test_a": 72.85, "test.test_x.T.test_b": 0.12})
+
+    def test_hidden_line_is_not_a_row_and_no_block_is_empty(self):
+        self.assertNotIn("hidden", " ".join(run_all.parse_durations(DURATIONS_LOG)))
+        self.assertEqual(run_all.parse_durations("test_a (m.T.test_a) ... ok\nRan 1 test\n\nOK\n"), {})
+        self.assertEqual(run_all.parse_durations("Traceback (most recent call last):\n  boom\n"), {})
+        self.assertEqual(run_all.parse_durations(""), {})
 
 
 class Split(unittest.TestCase):
@@ -81,7 +153,7 @@ class Runs(unittest.TestCase):
             with open(os.path.join(cls.test_dir, f"test_{n}.sh"), "w") as f:
                 f.write('[ ! -e "$(dirname "$0")/fail_%s" ]\n' % n)
         with open(os.path.join(cls.test_dir, "test_f.py"), "w") as f:
-            f.write("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n")
+            f.write("import unittest\nclass T(unittest.TestCase):\n    def test_x(self): pass\n    def test_y(self): pass\n")
         with open(os.path.join(cls.test_dir, "ci_times.tsv"), "w") as f:
             f.write("# header\ntest_a.sh\t100.0\ntest_b.sh\t90.0\ntest_c.sh\t5.0\n")  # d, e and f have no time
         git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false",
@@ -143,7 +215,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         mine = "ci_times.tsv" if ME == "Darwin" else "ci_times_linux.tsv"
         other = "ci_times_linux.tsv" if ME == "Darwin" else "ci_times.tsv"
-        self.assertEqual(os.listdir(new), [mine])
+        mine_tests = mine.replace("ci_", "ci_test_")
+        self.assertEqual(sorted(os.listdir(new)), sorted([mine] + ([mine_tests] if PY312 else [])))
         self.assertFalse(os.path.exists(os.path.join(new, other)))
         with open(os.path.join(new, mine)) as f:
             lines = f.read().splitlines()
@@ -166,13 +239,41 @@ class Runs(unittest.TestCase):
         self.assertEqual((rows["test_b.sh"], rows["test_c.sh"]), ("90.0", "5.0"))
         self.assertNotEqual(rows["test_a.sh"], "100.0")  # a row in the run is updated
 
+    @unittest.skipUnless(PY312, "--durations needs python 3.12")
+    def test_part_json_has_per_test_seconds(self):
+        for i in (1, 2):
+            with open(os.path.join(self.d, f"p{i}", "part.json")) as f:
+                r = json.load(f)
+            if "test_f.py" in [x["file"] for x in r["results"]]:
+                self.assertEqual(sorted(r["tests"]), ["test.test_f.T.test_x", "test.test_f.T.test_y"])
+                return
+        self.fail("test_f.py ran in no part")
+
+    def test_write_test_times_merges_and_keeps_rows_outside_the_run(self):
+        out = os.path.join(self.t, "tt-" + os.path.basename(os.path.dirname(self.d)))
+        old = run_all.ci_test_times_path
+        committed = os.path.join(self.t, "committed-tt.tsv")
+        with open(committed, "w") as f:
+            f.write("# head\ntest.a.T.keep\t5.00\ntest.a.T.upd\t1.00\n")
+        run_all.ci_test_times_path = lambda system=None: committed
+        self.addCleanup(setattr, run_all, "ci_test_times_path", old)
+        recs = [{"system": "Darwin", "results": [], "tests": {"test.a.T.upd": 2.5, "test.a.T.new": 0.25}},
+                {"system": "Darwin", "results": []},  # no "tests": contributes nothing
+                {"system": "Linux", "results": []}]
+        check_parts.write_times(out, recs)
+        self.assertEqual(sorted(os.listdir(out)), ["ci_test_times.tsv", "ci_times.tsv", "ci_times_linux.tsv"])
+        with open(os.path.join(out, "ci_test_times.tsv")) as f:
+            self.assertEqual(f.read(), "# head\ntest.a.T.keep\t5.00\ntest.a.T.new\t0.25\ntest.a.T.upd\t2.50\n")
+
     def test_write_times_follows_the_records_system(self):
         for i in (1, 2):
             self.edit(i, lambda r: r.update(system=other_system()))
         rc, out = self.check("--write-times", os.path.join(self.t, "both"), expect=f"{other_system()}=2")
         self.assertEqual(rc, 0, out)
-        self.assertEqual(sorted(os.listdir(os.path.join(self.t, "both"))),
-                         ["ci_times.tsv"] if ME == "Linux" else ["ci_times_linux.tsv"])
+        want = ["ci_times.tsv"] if ME == "Linux" else ["ci_times_linux.tsv"]
+        if PY312:
+            want = sorted(want + [want[0].replace("ci_", "ci_test_")])
+        self.assertEqual(sorted(os.listdir(os.path.join(self.t, "both"))), want)
 
     def test_units_record_every_process(self):
         for i in (1, 2):
