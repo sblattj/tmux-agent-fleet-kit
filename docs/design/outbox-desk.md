@@ -119,7 +119,7 @@ never message text; the adapter's error output is not logged either, because it 
  "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
 ```
 
-A send needs the app's switch, `send.enabled` and the app in `send.apps`. Without all three the draft is copied by hand.
+A send needs the app's switch, `send.enabled` and the app in `send.apps` or `send.builtin`. Without all three the draft is copied by hand.
 
 `format: fleet` reads `{"messages": [{id, chat, topic, state, sha, line, messageId, replied}], "compose": [{chat, sha,
 line}]}`; `format: whosaid` reads `whosaid drafts list --json` (`to` is the chat, `content_hash`/`staged_hash`, a

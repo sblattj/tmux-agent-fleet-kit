@@ -2,9 +2,202 @@
 
 ## Unreleased
 
+## v1.0.0 (2026-12-09)
+
+DECIDE is where you answer calls and approve messages, each bound to exactly what it showed. Message drafts are merged per thread, PRs can have one owning lane and a standing grant, and INBOX can take live calls, mail and chat. What posts, sends or routes ships switched off.
+
+### Added
+
+- Answers are bound to the version of the call that was shown. Each call has a `pickVersion`; `fleet decisions pick` takes `--version`, `decision_answer` takes `version` and `rev`, and the quiet queue binds an answer to its view receipt, so an answer to a call that changed since it was shown is refused (#457).
+- `fleet decisions queue --receipt` and `fleet decisions queue input` give DECIDE a bound view and a typed-line router with routes `quiz`, `send`, `sent` and `decision` (#457).
+- Lanes that ask the same open call join one call, the answer goes to every asker, and a revised joined call splits (#445).
+- Answers that could not be delivered are kept and retried after 1, 5 and 30 minutes, or right away with `fleet decisions retry <id>`. On 0.x WATCH does the retrying; on 1.0 the schedule's `decisions` job does, by running `fleet decisions upkeep` (one pass of stale notices and retries) every 180 seconds (#445).
+- DECIDE shows a message draft as a numbered card (`fleet outbox preview ID --card`), and typing `send NUMBER` there approves exactly the version shown, once, for two hours. `sent NUMBER` and `not sent NUMBER` settle a draft that is copied by hand or whose delivery is unclear. **It ships switched off:** nothing is sent unless `send.enabled` and the app's switch are `true` in `outbox.json` and either a snapshot adapter is set or the app is in `send.builtin` (#444, #503).
+- `fleet outbox status [--json]` lists each draft's number and state, with no recipient and no text, and `fleet outbox repair-approvals` removes damaged approval lines and voids what they touch (#444, #503).
+- One unsent message draft per thread: `fleet outbox add --app APP --thread ID` merges a second draft into the one that waits, keeps every text, and lets nothing be approved or sent until OUTBOX has combined them with `fleet outbox merge` (#492).
+- `fleet tick` tells DECIDE about a draft that has waited 4 hours, then once a day, after asking its live owner to refresh it. `fleet outbox recheck ID` says nothing changed (#492).
+- `fleet outbox copy ID` puts a verified draft on the clipboard as rich text, and `fleet outbox switches` shows for each app whether a draft is sent or copied, and why (#492).
+- An approved draft can go out through the Messages app on a Mac, without a send command of your own: `send.builtin: ["messages"]`, `switches.messages` and `send.enabled` in `outbox.json`. All three are off by default. The card says whether the chat is one person or a group (#512).
+- `fleet pr-grant grant|status|log|stop|run|resolve`: one revocable standing grant for one GitHub PR, later commits included. You pick Yes on one DECIDE call and import it; every comment, reply, review, approval, merge and base update then goes through `fleet pr-grant run`, which checks GitHub's branch rules before a merge or base update, keeps a receipt per `--request-id` and looks for an earlier post before a retry sends again, and ends when the PR closes or on `stop`. Nothing changes until you import a grant (#443).
+- `fleet pr-lanes on|off|status|brief|check|dedicate|return|note|settle|posted|sync|adopt`: every PR on `prSweep.repos` gets one owning lane, either a shared lane (`prs-authored`, `prs-reviewed`) or a lane of its own, and the other lanes may not write to it. **Off on a new install; the move from 0.x can turn it on.** To turn it on yourself, run `fleet pr-lanes on` (turn it off again with `fleet pr-lanes off`); `fleet pr-lanes adopt --apply` then moves the PRs WATCH holds (#496).
+- INBOX switches for `live`, `mail` and `chat` in `[switches]` in `inbox.toml`, a `kind` for each source, and `fleet inbox source-enabled live|mail|chat` (exit 0 on, 1 paused, 2 error) (#449).
+- `fleet inbox what-changed [--source NAME|all] [--json] [--no-mark] [--include-suppressed]`, a digest of saved previews that runs no exporter, with `INBOX-SUMMARY` counts for suppressed and expired items (#449).
+- `fleet watch live-nudge intake`, `ingest` and `follow` take live call transcripts in for INBOX, also from another fleet over the relay. **Off on a new install; the move from 0.x can turn it on.** To turn it on yourself, set `live = true` under `[switches]` in `inbox.toml`, then add `"inbox": true` to `live-nudge.json` or run `fleet watch live-nudge intake` (#447).
+- INBOX can start read-only probes from a live call, one for each repo, PR, ticket, build or problem the call names, up to 8 at once (`inboxProbesParallel`), never twice for the same thing, and only on the fleet that receives the call (#493). **Off on a new install; the move from 0.x can turn it on.** To turn it on yourself, set `"inboxProbes": true` in `live-nudge.json`, turn the live source on in the INBOX config and run the intake poller.
+- `fleet probe call status|findings|open|start|tick` shows what a call named and what became of it, lists and opens the findings in DECIDE, starts an item the call left unstarted, and runs one pass by hand (#493).
+- LISTEN's `fleet probe start` answers `COVERED` (exit 3) when INBOX or the receiving fleet already has that call's probe, while `inboxProbes` is on (#493).
+- `fleet cleanup` lists `OPEN-PROBE`: a probe lane that is no longer live whose row is still open after 10 minutes without progress. `--apply` closes the row (#493).
+- A probe token with a space, a line break or another character no token has is refused before the request, without its value, and a token command that hangs gives a plain error after 10 seconds (#493).
+- Account routing: with several fleets on a relay, a live call, an email or a chat goes to the fleet that lists the account it came in on. `fleet inbox routing status [--json]` and `fleet inbox routing keep-here FLEET` show and settle it, DECIDE hears `ACCOUNT-ROUTE waiting` and `ACCOUNT-ROUTE arrived`, and the reserved lane name `INBOX-INTAKE` carries routed mail and chat. **It ships switched off:** write `{"enabled": true}` to `$FLEET_STATE/account-routing.json` on each fleet to turn it on (#495).
+- Text messages always stay on the fleet that reads them: a source with `text`, `sms`, `imessage`, `rcs` or `message` as a part of its name is never routed (except `message` beside `chat`, `slack` or `teams`) and needs no account (#495).
+- `fleet browser-job tab ID LEASE`: the session hands a tab it opened for a job to the lane that asked. The tab becomes that lane's reservation and stays open, and the result names the reservation. With browser jobs on, `fleet tick` also prints how many leftover agent tabs there are; it closes nothing (#483).
+- An idle reserved tab is parked again: after `FLEET_BROWSE_IDLE_SECS` (1800 s) `fleet browse tabs sweep` closes it only when cdp-toolkit shows that nothing in it can be lost (`close_page` with `ifUntouched`), and `fleet browse tabs reopen` opens it again at the same address. Every other tab stays open and `fleet browse tabs list` says why. `fleet browse reap` closes a leftover tab the same way (#451).
+- Lessons and quizzes in DECIDE: after every five answered calls DECIDE can show a short lesson or a one-question quiz from the practice queue. **It ships switched off:** type `lessons on` in DECIDE, or run `fleet decisions lessons on`, to turn it on, and `lessons off` to turn it off. `fleet decisions lessons on|off|pause|next|status|list` controls it from a shell (#502).
+- `fleet schedule status|start|stop`: a background loop runs the timer jobs of a 1.x fleet with no desk and no model: `fleet pr-lanes sync` and `fleet pr-loop poll once` (every 180 seconds by default), `fleet pr-loop find-new` (every `prSweep.everyMin` minutes, 15 by default), `fleet learn sync` (every 30 minutes) and `fleet decisions upkeep` (every 180 seconds). `fleet tick` and `fleet desks up` start it, also after a reboot. It waits while WATCH, LEARN, LISTEN or BROWSE is in the roster and not retired, and `fleet schedule stop` keeps it down. After three failures of a job in a row ROUTE gets one message, and for the three PR jobs DECIDE gets it too (refs #505).
+- A desk can be retired: WATCH, LEARN, LISTEN and BROWSE have a successor that gets their messages and the answers to calls they asked. WATCH's and BROWSE's go to ROUTE, LEARN's to DECIDE, and LISTEN's to INBOX, or to DECIDE when INBOX is off or missing. Each message says which desk it was for, and the sender is told where it went (refs #505).
+- `fleet update` moves a 0.x fleet to 1.0. It checks everything first and lists the reasons it finds when it refuses, saves a private backup, adds the settings 1.0 needs where they are missing, and goes on where it stopped when you run it again. To undo it, use the command in README, "Moving to 1.0", "Going back" (refs #505).
+- `fleet update` to 1.0 checks that the open work of WATCH, LEARN, LISTEN and BROWSE is saved, and hands it to ROUTE, DECIDE and INBOX. `fleet saved-work` shows it and marks it done (refs #505).
+
+### Changed
+
+- A call also goes stale when a fact it tracks changed, not only when its time limit passes (found by a re-read of its pinned subject, and on 0.x by WATCH). The longest per-call time limit is now 366 days (#445).
+- Only the human shell (no lane name, no role) or the DECIDE lane can run `pick`, `serve`, `tui`, `retry`, `snooze`, `queue --receipt` and `queue input`. A shell with `FLEET_ROLE=desk` is no longer allowed (#457).
+- `fleet decisions pick` exits 4 when the call changed since it was shown (#457).
+- A send is approved in DECIDE, not in OUTBOX, and only the live DECIDE desk can record it. Approvals from an older version are never used (#444, #503).
+- `fleet outbox mark-sent` is for the live DECIDE desk and the human's own shell. From any other lane it is refused (#444).
+- A send that fails or is cut off leaves the draft `delivery-unclear` with its approval spent. It is never tried again by itself (#444).
+- Sending needs a switch per app: `"switches": {"teams": true}` in `outbox.json`, next to `send.enabled` and the app in `send.apps` (default `["teams"]`) or in `send.builtin`. Both switches are off by default, also on a box that sends today. Email, Slack and every other app can only be copied (#492).
+- After a delivery nobody could confirm, `fleet tick` checks the chat once through the adapter and then asks DECIDE whether it arrived. After `not sent` the same draft needs a new card and a new send (#492).
+- With PR lanes on, WATCH takes no new PR: the sweep gives each one to its lane, `fleet pr-loop migrate` is refused, and `fleet pr-loop update`, `ack` and `check-ack` exit 3 for a lane that does not own the PR (#496).
+- `fleet pr-loop rebind` refuses a host entry named like another kind of host, clears the old `hostName` when the new entry has none, and changes nothing when the goal file is missing or damaged. Before, it moved the registry row first (#496).
+- `fleet pr-loop ack` and `check-ack` print a one-line error for an `OSError` or `ValueError` where they printed a traceback (#496).
+- After a PR moved to another lane, the answer to its open call goes to the lane that owns the PR now, and only that lane or DECIDE can refresh or revise the call (#496).
+- `fleet inbox poll` prints only questions, tasks, deadlines and unlabelled items. Routine updates, no-reply mail, list mail without a person behind it and labelled recruiter or newsletter items are saved as previews for `what-changed`, up to 1000 per source and 30 days (#449).
+- A config error now prints `INBOX-ERR <config path>: <reason>` on stderr and stops every read with exit 2. A bad switch, a bad `kind` or an unknown top-level key counts as one (#449).
+- With WATCH retired, INBOX reports each assigned ticket from the `tickets` source once, as a TASK-CANDIDATE with the id `ticket:<ref>` that the old sweep used, so DECIDE asks once per ticket across the move. It never starts work on a ticket. Mail that only notifies about a PR, a review or a ticket is dropped from its standing poll, so a digest you ask for still shows every entry (refs #505).
+- A probe with no progress for 10 minutes is stopped as stalled, for every probe and with no switch. It was 15 minutes. A turn that is open but silent counts as progress for 20 minutes at most, where before an open turn always counted (#493).
+- A new probe id skips every `probe-N` already in `probes.jsonl`, `probes.jsonl.damaged` and the call ledgers (#493).
+- Nuked repos are compared without regard to case (#493).
+- `fleet relay account-owner` and the claims behind it now decide where routed items go. Before, no message routing read them (#495).
+- `tee` and `probe hear` hold the lines of a call that routing has not settled, for at most 180 seconds, and `tee` copies CRLF and non-UTF-8 bytes as they are (#495).
+- A forwarded call that its destination does not have yet is no longer deleted by retention (#495).
+- The cdp-toolkit pin goes from 3.14.0 to 3.15.0, which keeps a tab that shows the result of a form. Idle parking and `fleet browse reap` refuse to close any tab with an older cdp-toolkit (#451).
+- On an ACP lane, `fleet stop` and `fleet park` now end the host and the agent through one routine (`fleet_acp_host.py end`), with its own waits `FLEET_ACP_STOP_WAIT` and `FLEET_STOP_WAIT`. `FLEET_PARK_WAIT` no longer applies to an ACP lane's host (#494).
+- `fleet park` and `fleet stop` refuse, also with `--force`, while an ACP lane is handed off to its native TUI (#494).
+- `fleet desks up` starts five desks: ROUTE, DECIDE, AUTH, INBOX and OUTBOX. WATCH, LEARN, LISTEN and BROWSE are not started on a fleet that never ran them or once the move from 0.x has retired them, and a new lane can't take one of those names (refs #505).
+- The PR poller no longer needs someone to run it once the schedule runs and `watch.json` exists. Events for a PR that a retired desk still holds wait until `fleet pr-lanes adopt --apply` gives the PR an owner (refs #505).
+- INBOX's role text says how to follow a live call from a `LIVE-CALL` notice: one follower per call, and no line reported twice after a restart (#447).
+- `fleet update` in a git checkout with commits of its own still refuses, and now prints the commands that keep them and put them back on top (refs #505).
+- `rules.env` is read without being run. A name line that needs the shell, such as `FLEET_HUMAN=$USER`, is refused with its line number: write the name itself. From v0.74.0 on, the update then stops before it changes anything; correct the line and run `fleet update` again. From v0.70.1 to v0.73.1 the update finishes except for the fleet rules; correct the line and run `fleet rules refresh` (refs #505).
+
 ### Fixed
 
+- The live-call watcher sends nothing to a LISTEN desk that is gone, and an explicit `FLEET_LIVE_TO` or `"to"` in `live-nudge.json` that names a retired desk means no target either. INBOX hears of a call from intake's `LIVE-CALL` notices (refs #505).
+- A 1.0 fleet with no `watch.json` that never used PR lanes now gets one DECIDE call asking which repos to follow, from `pr-new`. The first accept, from your shell or from DECIDE passing on your answer, writes `watch.json` and turns PR lanes on. `pr-poll` stays off until the file exists, and the sweep acts only on repos you listed. With `gh` missing or signed out it skips quietly. A box that used PR lanes and lost `watch.json` stays broken: the file is not made again (refs #505).
+- After a write to `decisions.jsonl` was cut off, `fleet doctor`, `fleet decisions ll` and PR lanes read the complete list from the recovery copy too. When a disk read error hides that copy, it stays in place: reads show the calls that are there, and changes are refused until it can be read. v0.74.1 set the copy aside (#514).
 - `fleet ls` reads the roster in one pass. It used to run `jq` four times per lane over the whole roster, plus `awk` and `grep` per lane, so 900 lanes took over a minute; now it is one `jq` call and one join, a few seconds at 900 lanes, with the same output. An acp lane still checks its host on its own (#517).
+- A retired WATCH counts as off for its scheduled work: the scheduled pass and a watch loop running outside the pane stop sweeping, and `fleet auto on` doesn't undo it (refs #505).
+- A closed PR whose lane was forgotten no longer takes the answer to a call from a live asker: the next PR decides, else the asker keeps it. A settle by a lane forgotten since stands only for the askers whose answer went through that PR (#496).
+- `fleet pr-lanes status` prints `HOLD` instead of offering to retire a lane whose closed PR still has an answered call it hasn't settled, and looks for one only on the lanes it would offer to retire (#496).
+- `fleet probe stalled` judges nothing when `fleet tick` gives no answer, so `fleet cleanup --apply` can no longer stop a working probe that way (#493).
+- A line of `probes.jsonl` that is not valid text, is not a probe row, has no `lane` or `target`, or has a time that is not a number is kept in `probes.jsonl.damaged` and the other rows go on (#493).
+- A worker that has the name of an old open probe is no longer parked as a stalled probe (#493).
+- A peer's refusal text is written to `fleet.log` as one plain line, with no escapes or newlines (#495).
+- A relay `seen-control` record that can't be written is skipped with one log line, and no longer stops all intake (#495).
+- A relay message that is held but not delivered yet is no longer refused when an expired copy of it arrives (#495).
+- A lease release for a reserved tab waits up to 30 seconds for a running sweep or reap. If the browse state is still busy, it keeps the lease and the record and exits 1, so the lane can run it again (#451).
+- Stopping or parking an ACP lane now ends its host and agent also when the agent stopped reading or the host can't answer, and says so when it can't (#494).
+- Park no longer says OK while an ACP lane's host or agent still runs, also for a lane already marked parked or a host that died before it saved its agent's pid. A side run is ended only when its pid and start time are confirmed, never by a reused pid (#494).
+- A full disk no longer stops an ACP host or leaves its turn busy for good, and a bad line from an ACP agent no longer ends the host's threads. Lines that can't be logged are lost (#494).
+- Park and stop never take a process from a dead pane: another process can hold the old pid, and park now ends only the lane's own pane tree and fails naming any process that survives (#479).
+- Park and stop also end a step that a lane process started in the background and whose parent exited, by the process group of a lane process they confirmed; never a group led by a reused pid or a kept side run's (#479).
+- An OpenCode lane's session id is recorded only when the session is provably the lane's own. A server that does not answer is no longer taken for a lane with no session: tick says so and looks again, and park waits up to `FLEET_OPENCODE_SID_WAIT` (60 s) before it refuses (#479).
+- An OpenCode lane that is working is no longer read as idle when it was resumed in another folder, when a turn came through OpenCode's v2 API, or when its log was emptied before a reload. What can't be read counts as an open turn (#479).
+- Rerunning an installer keeps the names you chose for the person and the two desks, and an update keeps your own lines in `rules.env`. Names with accents, quotes or `$` read the same everywhere (refs #505).
+- If the decisions store can't be updated, an amendment is still saved in the decisions log and a warning says so. If that fails too, it says that nothing was saved and the old answer can still go out (#470).
+- A lane in the `lanes` rules scope starts with the fleet rules again when `rules.env` has an invalid UTF-8 byte above the scope line (macOS) (refs #505).
+- A migration check or preview never leaves its command running: closing the terminal while `fleet ls` runs the check, or during a preview, stops the command and exits 129, a time limit stops it and exits 143, and a signal that comes while the command starts waits until it can be killed (refs #505).
+- A finished migration step that a later release renamed or dropped no longer blocks an update; only a rollback refuses, naming the release to use. `--limit` is refused without `--check`, and a time limit during a check no longer shows a false `migration pending` line in `fleet ls` (refs #505).
+- A `desks-off.json` nested too deep reads as damaged instead of crashing tick, restore and `fleet night on`, and while it can't be read the tick wakes only ROUTE and DECIDE (refs #505).
+- The update to 1.0 works without a UTF-8 locale (`LC_ALL=C`). tmux printed `_` for each tab there, so every pane read as busy and the update stopped when it restarted the desks, and an active desk layout read as off. The kit's tmux calls now pass `-u` (`fleet attach` does not), and the layout's options are read one at a time (refs #505).
+
+### Upgrade
+
+- A call with a pinned subject, an irreversible option or a revision now needs the call's `pickVersion` (or `rev`) in the answer. Scripts that call `fleet decisions pick` or `decision_answer` must pass `--version` or `version`, which `fleet decisions ll --json` prints as `pickVersion`.
+- Scripts that ran `pick`, `serve` or `tui` from a shell with `FLEET_ROLE=desk` must run them with no `FLEET_NAME` and no `FLEET_ROLE`, or from the DECIDE lane.
+- With sending on: type `send NUMBER` in DECIDE for the card it shows. A draft approved before the update needs a new approval. Once `fleet outbox switches` says `send` for the app, `fleet outbox status` marks those `old approval, not used`; before that they show as `copy`.
+- Restart DECIDE and OUTBOX after the update, then run `fleet outbox status`. Until they have the new role text nothing can be approved or sent. The update turns no sending on.
+- Scripts that call `fleet outbox mark-sent` from a lane are refused now.
+- Set `send.require_typed_turn` to false before you turn sending on, also if you copied an earlier `docs/outbox.example.json` that has it true. With true every send is refused unless a program of your own records your turns in `outbox/decide-turns.jsonl`: the kit doesn't.
+- A box that sends today stops sending after the update. To send again, set `switches.teams` and `send.snapshot` to `true` in `outbox.json`, and use a `send.command` that takes `{approval_file}`, sends that snapshot and prints a receipt. With whosaid also set `adapter.show`. Until then the card in DECIDE offers a copy instead of a send, and `fleet outbox switches` says what to set next.
+- If your send command also delivers Messages, add `"messages"` to `send.apps` and turn that switch on. Email, Slack and other apps can't be sent any more; use `fleet outbox copy ID`.
+- DECIDE gets one line about all drafts older than 4 hours soon after the update.
+- Before going back to an older version, combine or drop every draft that `fleet outbox ll` shows as `merge-pending`. The older version doesn't know about merging and could send the first text alone.
+- To send through Messages, give the app that runs the fleet Automation access to Messages and Full Disk Access. With no `send.command`, also set `send.apps` to `[]`.
+- PR grants need nothing. The move from 0.x turns PR lanes on when `watch.json` has a `prSweep` without `lanes`; it moves no PR. To keep them off, run `fleet pr-lanes off` afterwards.
+- Before going back to an older version, run `fleet pr-lanes off`: the older version ignores `prSweep.lanes` and has no owner checks.
+- If `fleet pr-lanes status` says PR lanes are off and you want them, run `fleet pr-lanes on`. Then check the plan with `fleet pr-lanes adopt`, apply it with `adopt --apply`, then confirm `fleet pr-lanes status` shows no unfinished move and no `ASIDE` line. A live or parked loop lane keeps its PR until it closes or is returned.
+- Turn PR lanes off again with `fleet pr-lanes off`. If it prints `DRAINING`, run it again. With WATCH retired, it gives each PR of a shared lane a lane of its own, whatever `watchBabysits` says.
+- A box already running INBOX keeps reading mail and chat: both switches default to on. Live is off until you set `live = true` under `[switches]`, except that the move from 0.x turns it on when LISTEN was in use, INBOX isn't off and you turned neither off.
+- `fleet inbox poll` now prints fewer items. Run `fleet inbox what-changed` to see the saved ones. Exporters should label recruiter and newsletter mail with `category`, and set `for_operator: false` for chat addressed to someone else.
+- An INBOX source whose name gives no kind (`forum`) still works. If you pause a switch it might belong to, poll skips it and says to set `kind`. Unknown top-level keys in `inbox.toml` are now errors.
+- Probes need no migration. Existing `probes.jsonl` rows are read as before, and new call probes add the keys `liveCall`, `callItem`, `callThing` and `startedBy`.
+- The stuck limit for every probe, LISTEN's included, goes from 15 to 10 minutes as soon as you update. No switch controls it.
+- The move from 0.x turns call probes on together with live calls. To turn them on yourself, set `"inboxProbes": true` in `$FLEET_STATE/live-nudge.json`, set `live = true` under `[switches]` in the INBOX config and keep the intake poller running. To go back, remove `inboxProbes`: probes already running finish and report.
+- A `probes.jsonl` line that can't be read is moved to `probes.jsonl.damaged` the next time the file is rewritten. Running desks keep their old role text until they restart.
+- Account routing is off after the update and needs no migration. It runs only where `$FLEET_STATE/account-routing.json` says `{"enabled": true}`.
+- Update every fleet first; either order is safe. A fleet that can't take routed mail and chat yet (older kit, routing off, no `INBOX-INTAKE` in `allow`, `files` off) refuses it, and the sender keeps it and tries again. Then switch routing on at the fleets that own accounts, and after that at the fleets that read.
+- To route, each owner's account list needs every form its sources report, including `teams:<tenant uuid>/<user uuid>` for Teams, and `relay.json` needs `INBOX-INTAKE` (mail and chat) and `LIVE-INTAKE` (calls) in the sending peer's `allow`, with `files` on. Exporters have to print `account` and live transcripts need `meta.account`, or everything stays where it was read and each source gets one DECIDE question.
+- To route live calls you also need `"inbox": true` in `live-nudge.json` and the live switch on in `inbox.toml`. On 0.x, restart LISTEN's Monitor once with `--agent --format jsonl` after you turn routing on. On 1.0 there is no LISTEN: INBOX follows a call with `fleet watch live-nudge follow`.
+- A lane that is really called `INBOX-INTAKE` has to be renamed, because the name is reserved now.
+- A fleet that never used routing may still get an `account-routing` folder and a DECIDE waiting line if a call sent on with `ingest --to` was not received after 2 minutes.
+- Before going back to an older version, run `fleet inbox routing keep-here FLEET` for each fleet that has something waiting, then one `fleet inbox poll`, or what waits in `account-routing/` stays unread.
+- The move from 0.x turns browser jobs on unless `browser-jobs.json` in the fleet config dir already has `enabled`. To keep them off, set `"enabled": false` there.
+- Browser jobs requested before this release have no lane id saved, so their tabs can't be handed over. Jobs requested after the upgrade can.
+- Nothing to do for lessons. Without `$FLEET_STATE/decisions-lessons.json` they are off, and no existing file changes format. Restart DECIDE so it loads the new role text; on 0.x restart LEARN too (on 1.0 LEARN is retired and lessons run in DECIDE).
+- Before going back to an older kit, run `fleet decisions lessons off`. The older kit ignores the file and knows nothing of a card that is up.
+- An ACP lane's stop and park can take about a minute with a host that can't answer, and now fail instead of saying OK when a process of the lane can't be ended or confirmed. A host started before this version whose session is unknown can't be confirmed: end its pid yourself, then run the command again.
+- INBOX is a default desk now. To keep it down, run `fleet desks off INBOX`. A `desks` line in `roles.toml` that names WATCH or LISTEN starts INBOX in their place; one that names none of INBOX, WATCH and LISTEN leaves it down. Starting it turns on no source.
+- Nothing to set for the schedule. Check it with `fleet schedule status`, which exits 1 when it isn't running or a job's last run failed. After `fleet schedule stop`, only `fleet schedule start` brings it back.
+- 1.0 is first for fleets whose running desks are all on Claude Code. With a running desk on Codex, OpenCode, Kiro or Antigravity the update refuses; stay on 0.x until a later release.
+- Update to v0.74.0 or later before 1.0. Older updaters install the 1.0 files before 1.0 can refuse, and after a refusal they still print `updated:` and exit 0. Go by the migration's last lines: `migration: finished` means it's done. After a refusal, run the commands that 1.0 prints.
+- Save the open work of WATCH, LEARN, LISTEN and BROWSE before the update. The README's "Moving to 1.0" has the steps.
+- If you stop at v0.74.x on the way and have lines of your own in `rules.env`, copy the file first: updates up to v0.74.x drop them. 1.0 keeps them. Only `fleet rules uninstall` without `--cli` deletes the whole file.
+- With Codex lanes, run `fleet install codex --no-desks` once after the update. The outbox rule installed before also forbids `approve`, so a Codex DECIDE couldn't approve.
+
+### Known limits
+
+- The role guard reads the environment, so it stops mistakes, not a lane that clears its own `FLEET_NAME` and `FLEET_ROLE` on purpose.
+- A joined call is matched on its text. A call that says I, my, this branch or similar stays separate, since it may mean different work for each lane.
+- Automatic delivery retries and stale notices run in WATCH or in `fleet schedule`. With WATCH off but not retired, and no schedule running, run `fleet decisions upkeep` or `fleet decisions retry <id>` yourself.
+- A tool that reads `decisions.jsonl` directly, or a lane still running an older kit, can see an incomplete list after a cut-off write, until a command of this version repairs it.
+- A lane's mesh server that started before the update sees only the first asker of a joined call. Restart the lane to load the new one.
+- If a process dies right after a notice reached DECIDE, the next pass can send that notice again.
+- Private data on a card is masked by pattern, so something that matches no pattern is shown.
+- Reminders and questions about unclear deliveries run with `fleet tick`. Without it there are none.
+- Two drafts are merged only with the same `--app` and the same exact `--thread`, and only when both have their text in the kit.
+- If you answer `not sent` about a message that did arrive and then send it again, it goes out twice.
+- A merged draft keeps its id, but its card has a new number to type.
+- With whosaid, one chat under two spellings of a name stays two drafts. Both are marked `dup-chat`, and you join them yourself.
+- The Messages sender has only been tested with stand-ins, never with the real app or its database. It can't send attachments or start a new chat. A phone number and the chat id of the same person count as two chats.
+- PR lanes' write checks stop mistakes and are not a security boundary: the caller is read from `FLEET_NAME` and `FLEET_ROLE`. They cover `fleet pr-grant run` and `gh pr`, `gh issue` and `gh api` through the kit's shim, and not a raw HTTP call, another `gh` binary called by its path, a host other than GitHub, a `git push` to the PR branch, `gh run rerun`, `workflow run`, `release`, `repo` commands, a lane launched with both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0`, or an old name of a renamed repo.
+- After a PR is merged or closed, `gh` writes to it are still refused for every lane but its last owner. A hand-edited `gh-resolved` git config key with no value after a real one is misread.
+- A PR grant cannot tell an amendment whose log append failed or was torn from no amendment, so check the call in the log before relying on it, and use `fleet pr-grant stop` to revoke. If both grant databases are deleted, the kit cannot tell an old unused yes from a fresh install.
+- A PR grant post that GitHub stored but did not list yet can be sent twice on a same-id retry after a 4xx, and a merge by a bypass-capable account can land after a review is withdrawn, because GitHub has no review-state precondition on the single-PR merge endpoint.
+- If `pr-loops.json` can't be read, the answer to a PR call goes to the lane that asked, and that lane can still refresh or revise the call. An answer saved for delivery before the PR moved also goes there. The new owner finds the call in `fleet pr-lanes brief`.
+- A PR handoff waits while the list of calls has an unfinished write that may have cost it calls. `fleet decisions doctor` shows the list's state.
+- INBOX still uses source names as kind hints. An untyped source named `live` is paused by default, and a name that mixes families such as `live-chat` can need an explicit `kind`.
+- A display name alone never raises list mail. Initial-style or numbered mailboxes, multi-part names and non-Latin names with a romanized address can land in the digest, and a brand mailbox that matches either name order can be raised.
+- An item with an explicit recruiter, newsletter or automated label stays counted even when its wording suggests a deadline. Use `--include-suppressed` to see it.
+- Expiry can run past 30 days after daily clock corrections of 400 seconds or more or long gaps between boots, and can come early if the clock was wrong when the item was queued.
+- Dropping one conversation while its preview queue is unreadable holds back the other approved conversations of that source until cleanup can finish.
+- A live transcript with a blank speaker or blank text is rejected as a whole snapshot.
+- A call that another machine mirrors without the relay is held and not probed by INBOX.
+- When the receiving fleet can't be reached, nobody probes the call: the sender never does. Two calls that overlap in time on one fleet count as one for the never-twice check.
+- A line that first names `acme/widget` and is corrected to `acme/widget#12` after its probe started counts as two things.
+- LISTEN answers BUSY when a repo already has an open probe, also for another PR in that repo. INBOX treats two PRs as two things.
+- While INBOX's own code has a fault, LISTEN goes on without the check against INBOX's probes, so a second probe is possible until the fault clears.
+- A probe whose CLI can't be found is not parked when it is stuck: its row is closed, it keeps running, and every cleanup repeats the warning.
+- A text is known only by its source's name. A source of texts with another name is treated as chat, and a receiver can't tell a text from other chat.
+- No exporter or recorder gives an account until it is changed to. Until then every item stays where it was read, with one DECIDE question per source.
+- Two fleets that read the same mailbox need the same item ID for the same message, or it shows on both.
+- A live Monitor in a text format without the call name can't be held by `tee`. After 180 seconds LISTEN hears the call and it stays here.
+- While a growing call has gone to another fleet, `probe hear` starts nothing from any call.
+- After `keep-here` the owner may still get an item that was already on its way. The poll marks it.
+- If `fleet inbox poll` is killed after it printed a received item and before it recorded that, the next poll prints it again.
+- Sources of kind `live` in `inbox.toml` are not routed. A peer's copy of an item that differs from this fleet's own copy shows both.
+- Browser jobs have only been tested with stand-ins, never with a real browser or a real agent CLI.
+- No code forces the browser session to run `fleet browser-job tab`; the session's prompt asks for it, and a tab it skips stays with `BROWSER-JOBS`.
+- A job requested before this change can't hand over its tab.
+- With browser jobs off and no BROWSE desk, nothing reaps or counts leftover agent tabs.
+- If the session's toolkit server exits some other way than a Fleet stop or park (pane or tmux closed by hand, the CLI ends itself) while a handover is half done, it can close the tab. The lane keeps the reservation, and `reopen` loads the saved address again; unsaved page state is lost.
+- ACP stop and park: if only a child of the agent is left, nothing confirms it, so it is left alone and park says OK. If a child survives SIGKILL after its host exited, the first park fails and names the pid, but a second can say OK.
+- ACP stop and park: a lane view that stops reading its socket can still block the host's status. Stop and park still end the lane. A failed first launch leaves no row, so park and stop can't reach its agent.
+- Side runs: one that can't be confirmed is warned about and does not block park or stop.
+- Don't empty or delete OpenCode's `opencode.log` while OpenCode lanes run: until their OpenCode starts again the kit can't tell which folders the server has loaded, so they count as working and a desk restart can refuse (#479).
+- The schedule needs tmux and starts with the first `fleet tick` or `fleet desks up` after a reboot, not at login.
+- The update doesn't move a feed of kind `command`: give INBOX a source for it. A built-in source that reports through `filters` in `watch.json` stops the update, which names it.
+- The check for saved work can't see what only a desk's session knows, such as a standing rule you gave it.
 
 ## v0.74.1 (2026-12-08)
 
@@ -18,7 +211,28 @@
 
 ### Upgrade
 
-- If you added lines of your own to `rules.env` in the fleet config dir (for example `FLEET_CLIS`), copy the file before the update, because the update drops them: `cp -p ~/.config/fleet/rules.env ~/rules.env.before-update`. Afterwards put them back, once: `grep -vE '^(export +)?FLEET_(HUMAN|DECIDE|ROUTE|RULES_SCOPE)=' ~/rules.env.before-update >> ~/.config/fleet/rules.env`. With `FLEET_CONFIG_DIR` set, use that directory instead of `~/.config/fleet`. The saved names and the rules scope are kept. Every later `fleet update`, `fleet rules refresh` or installer run on a 0.x version drops the lines again.
+- If you added lines of your own to `rules.env` (for example `FLEET_CLIS`), copy the file before the update, because the update drops them.
+
+  ```bash
+  cp -p ~/.config/fleet/rules.env ~/rules.env.before-update
+  ```
+
+  After the update, list the lines that are really gone:
+
+  ```bash
+  cd ~/.config/fleet
+  LC_ALL=C grep -vE '^[[:space:]]*(export[[:space:]]+)?FLEET_(HUMAN|DECIDE|ROUTE|RULES_SCOPE)=' ~/rules.env.before-update | LC_ALL=C grep -vxFf rules.env > ~/rules.env.my-lines
+  cat ~/rules.env.my-lines
+  ```
+
+  If it prints nothing, stop: nothing is missing. Otherwise put them back (the first line adds a missing final newline):
+
+  ```bash
+  [ -z "$(tail -c 1 rules.env)" ] || echo >> rules.env
+  cat ~/rules.env.my-lines >> rules.env
+  ```
+
+  Put a value that spans several lines, or your own setting on the same line as one of the names, back by hand. With `FLEET_CONFIG_DIR` set, use that directory instead of `~/.config/fleet`. The saved names and the rules scope are kept. Every later update to another 0.x version, `fleet rules refresh` and most installer runs drop the lines again, so repeat the steps then.
 
 ## v0.74.0 (2026-12-08)
 

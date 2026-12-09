@@ -142,7 +142,9 @@ A reservation belongs to a stable lane ID in the fleet roster. Reopening, resumi
 moving to another CLI and restarting a desk keep the ID even when they start a new session.
 Stopping a lane keeps the target reserved and the address saved so the lane can continue with the
 same tab. If the toolkit server that opened the tab ends with the lane, it closes the tab by default
-(`CDP_CLOSE_ON_EXIT=0` turns that off), and `reopen` opens the saved address.
+(`CDP_CLOSE_ON_EXIT=0` turns that off, and it must be in the environment of the toolkit server that opens the tab),
+and `reopen` opens the saved address once the tab counts as gone: two `fleet tick` sweeps at least 60 seconds apart
+both omitted it, or the browser restarted. Until then `reopen` refuses and says it is waiting.
 A parked or stopped lane keeps its reservations while its goal can resume or its state is unknown.
 Forgetting the lane, launching a different job under its name, or confirming the lane or goal has
 ended releases the reservation on sweep. The tab stays open. The reap queue protects targets that
@@ -161,7 +163,9 @@ the session's toolkit server exits some other way between the two steps, for exa
 hand, it can close the tab. The lane still has the reservation, and reopen loads the saved address again.
 
 With browser jobs on, `fleet tick` prints one line with the number of agent tabs that nobody uses any more. It reads
-records and the tab list, and closes nothing.
+records and the tab list, and closes nothing. With browser jobs
+off and no BROWSE desk, nothing counts or reaps leftover agent tabs. The session's prompt tells it to run the handover
+command; no code forces it to. A job requested before the command existed has no lane ID saved, so its tab cannot be handed over.
 
 Fleet keeps a target reserved until two `fleet tick` sweeps at least 60 seconds apart omit it from
 healthy listings of the same browser instance, or the browser is verified to have restarted.
