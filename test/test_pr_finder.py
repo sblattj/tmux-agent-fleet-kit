@@ -4,6 +4,7 @@ and the HTTP server of test_pr_sweep.py), a temp FLEET_STATE and the real `fleet
 GitHub, ws/app#7 is our own PR on Bitbucket with an open question. Every check has a control that must differ."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -347,6 +348,10 @@ class NoWatchJson(FinderBase):
     def setUp(self):
         super().setUp()
         os.unlink(self.path("watch.json"))
+        # signed in: a bare `gh auth token` succeeds; empty, so callers that use its token still use gh's own account
+        os.rename(self.path("bin/gh"), self.path("bin/gh-stub"))
+        S.write_exe(self.path("bin/gh"),
+                    '#!/bin/sh\n[ "$*" != "auth token" ] || exit 0\nexec "$(dirname "$0")/gh-stub" "$@"\n')
 
     def calls_to_decide(self):
         return [d for d in S.jsonl(self.path("decisions.jsonl")) if d.get("question")] \
@@ -425,20 +430,85 @@ class NoWatchJson(FinderBase):
         self.assertEqual(self.calls_to_decide(), [])
         self.assertFalse(os.path.exists(self.path("watch.json")))
 
-    def test_a_box_without_gh_skips_and_exits_0(self):
+    def path_without_gh(self):
+        """This box's PATH with every gh left out (a runner has one in /usr/bin): links to everything else."""
         os.unlink(self.path("bin/gh"))
-        out = self.find(PATH=self.path("bin") + os.pathsep + "/usr/bin:/bin").stdout
-        self.assert_skipped(out, "gh is not installed")
+        d = self.path("no-gh")
+        os.makedirs(d)
+        for p in os.environ.get("PATH", "").split(os.pathsep):
+            if not os.path.isdir(p):
+                continue
+            for n in os.listdir(p):
+                src, dst = os.path.join(p, n), os.path.join(d, n)
+                if n != "gh" and not os.path.lexists(dst) and os.path.isfile(src) and os.access(src, os.X_OK):
+                    os.symlink(src, dst)
+        path = self.path("bin") + os.pathsep + d
+        self.assertIsNone(shutil.which("gh", path=path), "gh is hidden")
+        return path
 
-    def test_gh_not_logged_in_skips_and_exits_0(self):
-        S.write_exe(self.path("bin/gh"), "#!/bin/sh\necho 'To get started with GitHub CLI, please run:  gh auth login' >&2\n"
-                    "echo 'Alternatively, populate the GH_TOKEN environment variable with a GitHub API authentication "
-                    "token.' >&2\nexit 4\n")
-        self.assert_skipped(self.find().stdout, "gh is not logged in")
+    def test_a_box_without_gh_skips_and_exits_0(self):
+        out = self.find(PATH=self.path_without_gh()).stdout
+        self.assert_skipped(out, "gh is not installed")
+        self.assertFalse(os.path.exists(self.path("gh.log")), "no gh ran")
+
+    def signed_out_gh(self, said):
+        S.write_exe(self.path("bin/gh"), "#!/bin/sh\n"
+                    "if [ \"$*\" = 'auth token' ]; then echo 'no oauth token found for github.com' >&2; exit 1; fi\n"
+                    "printf '%%s\\n' %s >&2\nexit 4\n" % " ".join("'%s'" % x for x in said))
+
+    def test_gh_signed_out_skips_and_exits_0(self):
+        self.signed_out_gh(["To get started with GitHub CLI, please run:  gh auth login",
+                            "Alternatively, populate the GH_TOKEN environment variable with a GitHub API "
+                            "authentication token."])
+        self.assert_skipped(self.find().stdout, "gh is not signed in")
+
+    def test_gh_signed_out_in_github_actions_skips_and_exits_0(self):
+        self.signed_out_gh(["gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment "
+                            "variable. Example:", "  env:", "    GH_TOKEN: ${{ github.token }}"])
+        self.assert_skipped(self.find(CI="true", GITHUB_ACTIONS="true").stdout, "gh is not signed in")
+
+    def find_with_real_gh(self, hosts_yml=None, **kw):
+        """find-new with the real gh (FLEET_TEST_GH, else the PATH's) and a gh config of its own, as on a CI runner."""
+        real = os.environ.get("FLEET_TEST_GH") or shutil.which("gh", path=os.environ.get("PATH", ""))
+        if not real:
+            self.skipTest("no gh on this PATH")
+        os.unlink(self.path("bin/gh"))
+        os.symlink(real, self.path("bin/gh"))
+        os.makedirs(self.path("gh-config"))
+        if hosts_yml is not None:
+            with open(self.path("gh-config/hosts.yml"), "w") as f:
+                f.write(hosts_yml)
+        env = self.env(GH_CONFIG_DIR=self.path("gh-config"), CI="true", GITHUB_ACTIONS="true")
+        for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"):
+            env.pop(k, None)
+        env.update(kw)
+        return subprocess.run([S.FLEET, "pr-loop", "find-new"], env=env, capture_output=True, text=True, timeout=60)
+
+    def test_a_real_signed_out_gh_skips_as_on_a_ci_runner(self):
+        r = self.find_with_real_gh()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assert_skipped(r.stdout, "gh is not signed in")
+
+    def test_a_real_gh_with_a_broken_hosts_yml_fails_and_says_why(self):
+        # GH_TOKEN is set, so only the config is wrong; gh stops before it would use the token
+        r = self.find_with_real_gh("github.com: [\n", GH_TOKEN="tok-example")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertNotIn("skipped", r.stdout)
+        self.assertIn("FAIL no watch.json; could not look for repos to offer", r.stdout)
+        self.assertIn("invalid", r.stdout)
+
+    def test_a_gh_that_cannot_load_its_config_fails_and_exits_1(self):
+        S.write_exe(self.path("bin/gh"), "#!/bin/sh\n"
+                    "echo 'warning: failed to load config: open /nope/config.yml: permission denied' >&2\n"
+                    "echo 'failed to create root command: failed to read configuration' >&2\nexit 1\n")
+        out = self.find(rc=1).stdout
+        self.assertNotIn("skipped", out)
+        self.assertIn("FAIL no watch.json; could not look for repos to offer", out)
+        self.assertIn("failed to create root command", out)
 
     def test_a_search_that_fails_says_so_and_exits_1(self):
-        S.write_exe(self.path("bin/gh"), "#!/bin/sh\necho 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' >&2\n"
-                    "exit 1\n")
+        S.write_exe(self.path("bin/gh"), "#!/bin/sh\n[ \"$*\" != 'auth token' ] || exit 0\n"
+                    "echo 'HTTP 502: Bad Gateway (https://api.github.com/graphql)' >&2\nexit 1\n")
         out = self.find(rc=1).stdout
         self.assertIn("FAIL no watch.json; could not look for repos to offer", out)
         self.assertEqual(self.calls_to_decide(), [])
