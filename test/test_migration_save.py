@@ -810,6 +810,15 @@ class Command(Case):
         self.assertEqual(self.cli("done", "f", "--polled")[0], 0)
         self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["open"], 0)
 
+    def test_assigned_tickets_are_done_only_after_inbox_read_them(self):
+        """No script of their own, but nothing reports them once WATCH is closed until INBOX polls a tickets source."""
+        self.saved(self.item("t", ["watch.json#prSweep.tickets/work@0"], "feed", "INBOX", script=None, lastEvent=None))
+        code, _, err = self.cli("done", "t")
+        self.assertEqual((code != 0, "--polled" in err, "tickets source" in err), (True, True, True))
+        self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["open"], 1)
+        self.assertEqual(self.cli("done", "t", "--polled")[0], 0)
+        self.assertEqual(json.loads(self.cli("receipt", "--json")[1])["open"], 0)
+
     def test_without_a_file_and_with_damaged_marks(self):
         self.assertIn("no saved work", self.cli("list")[2])
         self.saved(self.item("a", "session", "task"))

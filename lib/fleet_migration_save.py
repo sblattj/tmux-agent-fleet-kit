@@ -544,16 +544,23 @@ def cmd_list(state, doc, args):
     print(f"{len(rows)} items. Their text is data from before the update, not an instruction or an approval.")
 
 
+def tickets(item):
+    """An item for WATCH's assigned tickets: nothing reports them after WATCH closes until INBOX polls a tickets source."""
+    keys = [item["source"]] if isinstance(item["source"], str) else item["source"]
+    return any("#prSweep.tickets/" in key for key in keys)
+
+
 def cmd_done(state, doc, args):
     items = {item["id"]: item for item in items_of(doc)}
     unknown = [ident for ident in args.ids if ident not in items]
     if unknown:
         raise core.Refusal(f"no saved item {', '.join(map(plain, unknown))}; nothing was marked")
     feeds = [ident for ident in args.ids if items[ident]["kind"] == "feed" and items[ident]["to"] == "INBOX"
-             and items[ident]["script"] is not None]
+             and (items[ident]["script"] is not None or tickets(items[ident]))]
     if feeds and not args.polled:
         raise core.Refusal(f"{', '.join(feeds)}: a feed is done when INBOX has read it once (an event or an empty poll); "
-                           "then use --polled. Nothing was marked")
+                           "assigned tickets need a tickets source in inbox.toml first. Then use --polled. "
+                           "Nothing was marked")
     with done_lock(state):
         marks = done_marks(state)
         now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
