@@ -24,7 +24,9 @@ the heartbeat nor the last nudge is newer than RENUDGE seconds ($FLEET_LIVE_RENU
 heartbeat fresh while lines arrive, so it is never nagged; a quiet call stops growing, so neither is it.
 
 Config: $FLEET_LIVE_GLOB, else "glob" in $FLEET_STATE/live-nudge.json, else ~/Recordings/.live/*.jsonl (where
-`whosaid live` writes). Target: $FLEET_LIVE_TO, else "to" in that file, else LISTEN. FRESH: $FLEET_LIVE_FRESH_SECS
+`whosaid live` writes). Target: $FLEET_LIVE_TO, else "to" in that file, else LISTEN, and none once that desk is gone
+(retired by the 1.0 update, or never run on a 1.x kit; lib/fleet_desks_retired.py), an override that names it too: then
+no LIVE-CALL message above is sent and only intake (below) tells INBOX of a call. FRESH: $FLEET_LIVE_FRESH_SECS
 (default 900), so a restart neither re-fires on old calls nor misses one in progress.
 State: $FLEET_STATE/live-nudge/{seen.json, nudged.json, heartbeat, run.pid, run.lock}; log lines go to the mesh log.
 While LISTEN is stopped or parked (an account swap in progress) a new file stays pending and is announced once LISTEN
@@ -64,6 +66,7 @@ _spec.loader.exec_module(mesh)
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_auto  # noqa: E402  (issue #142: the automation switch; LISTEN's since #208)
+import fleet_desks_retired  # noqa: E402  (issue #505: LISTEN may be retired)
 from fleet_relay_file import inbox_enabled  # noqa: E402
 import fleet_account_routing as routing  # noqa: E402  (issue #495: which fleet gets a call)
 from listen_sources.live_intake import Intake, RouteHeld  # noqa: E402
@@ -96,7 +99,32 @@ def live_glob():
 
 
 def target():
-    return mesh._check_name(os.environ.get("FLEET_LIVE_TO") or _cfg().get("to") or "LISTEN")
+    """$FLEET_LIVE_TO, else "to" in live-nudge.json, else LISTEN. None when that desk is gone (#505), the override too:
+    INBOX takes calls from intake's own LIVE-CALL notices, so nobody gets this watcher's."""
+    return _target()[0]
+
+
+def no_target():
+    """Why target() is None, for the run and status lines."""
+    return _target()[1]
+
+
+def _target():
+    """(desk, None) or (None, why). A desks-off.json that can't be read counts as gone for a retired desk: a message
+    to it is refused then anyway."""
+    env = os.environ.get("FLEET_LIVE_TO")
+    over = env or _cfg().get("to")
+    to = mesh._check_name(over) if over else "LISTEN"
+    try:
+        gone = fleet_desks_retired.gone(to.upper())
+    except fleet_desks_retired.Unreadable:
+        gone = True
+    if not gone:
+        return to, None
+    if over:
+        return None, "%s names %s, a retired desk; intake tells INBOX" % (
+            "FLEET_LIVE_TO" if env else 'live-nudge.json "to"', to)
+    return None, "LISTEN is gone; intake tells INBOX"
 
 
 def _secs(var, default):
@@ -499,10 +527,11 @@ def auto_gate():
 
 
 def scan(now=None):
-    """One pass. Returns a list of (path, result) for files announced this pass ('pending' rows when LISTEN is down)."""
-    if not auto_gate():
-        return []
+    """One pass. Returns a list of (path, result) for files announced this pass ('pending' rows when LISTEN is down).
+    Nothing when there is no target (LISTEN is gone; intake tells INBOX)."""
     to = target()
+    if to is None or not auto_gate():
+        return []
     seen = load_seen()
     globbed = set(glob.glob(live_glob()))
     gone = [p for p in seen if p not in globbed]
@@ -572,7 +601,7 @@ def run(once=False, poll=POLL):
         print("live-nudge: another watcher already runs (pid %s)" % _pid())
         return 0
     mesh._atomic_write(os.path.join(_dir(), "run.pid"), "%d\n" % os.getpid())
-    print("live-nudge: watching %s for %s" % (live_glob(), target()))
+    print("live-nudge: watching %s for %s" % (live_glob(), target() or "nobody (%s)" % no_target()))
     sys.stdout.flush()
     intake = None
     while True:
@@ -774,7 +803,7 @@ def main(argv):
     if a.cmd == "status":
         hb = heartbeat()
         print("glob %s\nto %s\nrunning %s (pid %s)\nheartbeat %s" % (
-            live_glob(), target(), running(), _pid(), "%ds ago" % (time.time() - hb) if hb else "never"))
+            live_glob(), target() or "none (%s)" % no_target(), running(), _pid(), "%ds ago" % (time.time() - hb) if hb else "never"))
         for p, at in sorted(load_seen().items()):
             print("announced %s %s" % (at, p))
         return 0

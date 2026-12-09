@@ -333,6 +333,96 @@ class TestLiveNudge(unittest.TestCase):
                                      universal_newlines=True, timeout=30).stdout.strip()
                 self.assertEqual(out, "allow", (tool, cmd))
 
+    # issue #505: the 1.0 update retires LISTEN and INBOX takes live calls from intake's own LIVE-CALL notices
+    def retire_listen(self):
+        with open(os.path.join(self.state, "roster.json")) as f:
+            roster = json.load(f)
+        roster["LISTEN"]["status"] = "parked"  # the update leaves the row, so a rollback can reopen the session
+        roster["INBOX"] = {"name": "INBOX", "cli": "claude", "mode": "desk", "pane": "%6", "status": "live",
+                           "session_id": "u-inbox", "port": None}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(roster, f)
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            json.dump({"LISTEN": {"since": "2026-12-09T00:00:00Z", "by": "fleet update", "why": None, "retired": True,
+                                  "prior": None}}, f)
+        with open(os.path.join(self.state, "live-nudge.json"), "w") as f:
+            json.dump({"inbox": True, "inboxProbes": True}, f)
+        self.panes("%1\n%5\n%6\n")
+
+    def lines_of(self, lane):
+        p = os.path.join(self.state, "inbox", lane + ".jsonl")
+        if not os.path.exists(p):
+            return []
+        with open(p) as f:
+            return [json.loads(x) for x in f if x.strip()]
+
+    def test_a_retired_listen_gets_no_nudge_and_nothing_waits_for_it_issue_505(self):
+        self.retire_listen()
+        self.new_live("call-r.jsonl")
+        out = self.nudge("run", "--once")
+        self.assertNotIn("pending", out)
+        self.assertIn("for nobody (LISTEN is gone", out)
+        self.assertEqual(self.lines_of("LISTEN"), [])
+        self.assertEqual([x for x in self.lines_of("INBOX") if x.get("from") == "live-nudge"], [],
+                         "INBOX follows intake's LIVE-CALL notices, never this watcher's Monitor text")
+        self.assertFalse(os.path.exists(os.path.join(self.state, "live-nudge", "seen.json")), "nothing waits")
+        self.assertIn("to none (LISTEN is gone", self.nudge("status"))
+
+    def test_an_explicit_target_still_wins_after_listen_is_retired_issue_505(self):
+        self.retire_listen()
+        self.new_live("call-env.jsonl")
+        self.env["FLEET_LIVE_TO"] = "INBOX"
+        self.nudge("run", "--once")
+        got = [x["text"] for x in self.lines_of("INBOX") if x.get("from") == "live-nudge"]
+        self.assertEqual(len(got), 1, got)
+        self.assertTrue(got[0].startswith("LIVE-CALL new live transcript:"), got[0])
+        del self.env["FLEET_LIVE_TO"]
+        with open(os.path.join(self.state, "live-nudge.json"), "w") as f:
+            json.dump({"inbox": True, "to": "INBOX"}, f)
+        self.new_live("call-file.jsonl")
+        self.nudge("run", "--once")
+        got = [x["text"] for x in self.lines_of("INBOX") if x.get("from") == "live-nudge"]
+        self.assertEqual(len(got), 2, got)
+        self.assertIn("call-file.jsonl", got[1])
+        self.assertEqual(self.lines_of("LISTEN"), [])
+
+    def assert_override_of_a_retired_desk_is_dropped(self, src):
+        self.new_live("call-o.jsonl")
+        out = self.nudge("run", "--once")
+        self.assertNotIn("pending", out)
+        self.assertIn("for nobody (%s names LISTEN, a retired desk" % src, out)
+        self.assertEqual(self.lines_of("LISTEN"), [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, "live-nudge", "seen.json")))
+        self.assertIn("to none (%s names LISTEN, a retired desk" % src, self.nudge("status"))
+
+    def test_a_to_key_that_names_a_retired_listen_is_dropped_issue_505(self):
+        self.retire_listen()
+        with open(os.path.join(self.state, "live-nudge.json"), "w") as f:
+            json.dump({"inbox": True, "inboxProbes": True, "to": "LISTEN"}, f)
+        self.assert_override_of_a_retired_desk_is_dropped('live-nudge.json "to"')
+
+    def test_a_lower_case_override_of_a_retired_listen_is_dropped_issue_505(self):
+        self.retire_listen()
+        self.env["FLEET_LIVE_TO"] = "listen"
+        self.new_live("call-l.jsonl")
+        out = self.nudge("run", "--once")
+        self.assertIn("for nobody (FLEET_LIVE_TO names listen, a retired desk", out)
+        self.assertNotIn("pending", out)
+
+    def test_fleet_live_to_that_names_a_retired_listen_is_dropped_issue_505(self):
+        self.retire_listen()
+        self.env["FLEET_LIVE_TO"] = "LISTEN"
+        self.assert_override_of_a_retired_desk_is_dropped("FLEET_LIVE_TO")
+
+    def test_a_damaged_desks_off_file_sends_nothing_and_the_watcher_lives_issue_505(self):
+        self.retire_listen()
+        with open(os.path.join(self.state, "desks-off.json"), "w") as f:
+            f.write("{")
+        self.new_live("call-d.jsonl")
+        out = self.nudge("run", "--once")
+        self.assertNotIn("pending", out)
+        self.assertEqual(self.lines_of("LISTEN"), [])
+
 
 if __name__ == "__main__":
     unittest.main()
