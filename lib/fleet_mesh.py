@@ -2026,7 +2026,7 @@ def _read_state_json(fname):
         with open(os.path.join(state_dir(), fname)) as f:
             d = json.load(f)
         return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 

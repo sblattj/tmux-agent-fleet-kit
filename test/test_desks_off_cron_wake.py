@@ -106,5 +106,33 @@ class OffDeskWakes(unittest.TestCase):
         self.assertEqual(self._sent_to(), [])
 
 
+    def test_a_damaged_file_wakes_only_route_and_decide(self):
+        """Part of #505: with desks-off.json cut short, nested too deep, not an object or a directory, any desk but ROUTE
+        and DECIDE may be off, so none of them is woken; a deep file doesn't crash the tick."""
+        with open(self.roles, "w") as f:
+            f.write('[wake]\nlearn = "cron:30m"\nroute = "cron:30m"\nauth = "expiry"\n')
+        with open(self.renew_out, "w") as f:
+            f.write(json.dumps({"event": "expiring", "ref": "x", "kind": "token"}) + "\n")
+        path = os.path.join(self.state, "desks-off.json")
+        for name, text in (("cut", '{"LEARN": '), ("deep", "[" * 100000 + "]" * 100000), ("list", "[]"), ("dir", None)):
+            with self.subTest(damage=name):
+                if os.path.isfile(path):
+                    os.remove(path)
+                if text is None:
+                    os.mkdir(path)
+                else:
+                    with open(path, "w") as f:
+                        f.write(text)
+                for p in (self.sendlog, os.path.join(self.state, "wake.json"), self.renew_n):
+                    if os.path.exists(p):
+                        os.remove(p)
+                out = self._run([lane("learn", "LEARN"), lane("route", "ROUTE"), lane("auth", "AUTH")])
+                self.assertEqual(out, ["WAKE ROUTE (cron:30m, idle 2h)"])
+                self.assertEqual(self._sent_to(), ["ROUTE"])
+                self.assertFalse(os.path.exists(self.renew_n), "renew check ran for an AUTH that may be off")
+                if text is None:
+                    os.rmdir(path)
+
+
 if __name__ == "__main__":
     unittest.main()

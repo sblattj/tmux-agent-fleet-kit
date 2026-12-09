@@ -189,13 +189,20 @@ def _wake_counts(role, src, settings):
     return not (role == "inbox" and src == "kit") or _inbox_opted_in(settings)
 
 
+# Desks a damaged desks-off.json may have turned off (lib/fleet_desks_retired.py MAYBE_OFF): only ROUTE and DECIDE
+# are sure to be on, so the others get no wake until the file is repaired
+MAYBE_OFF = ("WATCH", "LEARN", "LISTEN", "BROWSE", "AUTH", "OUTBOX", "INBOX")
+
+
 def _desks_off():
     try:
         with open(os.path.join(_state(), "desks-off.json")) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
+    except (OSError, ValueError, RecursionError):  # cut short, mode 000, a directory, nested too deep
+        return dict.fromkeys(MAYBE_OFF, {})
+    return d if isinstance(d, dict) else dict.fromkeys(MAYBE_OFF, {})
 
 
 def _cron_wakes(lanes, settings, now, wake, emit):
