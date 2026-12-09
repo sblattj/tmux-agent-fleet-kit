@@ -422,7 +422,8 @@ def workflow_problems(text):
     on = [x for x in block(text, "on:") if not x.startswith("        description:")]
     if on != ["  pull_request:", "  push:", "    branches: [main]", "    tags: ['v*']", "  schedule:",
               "    - cron: '17 6 * * *'", "  workflow_dispatch:", "    inputs:", "      macos:", "        type: choice",
-              "        options: [set, full]", "        default: set"]:
+              "        options: [set, full]", "        default: set", "      jobs:", "        type: string",
+              "        default: ''"]:
         out.append(f"triggers: {on}")
     last = block(text, "  complete:")
     # the matrix is one expression holding both macOS shapes (each with the 16 Linux rows); the last job's expectation
@@ -519,7 +520,7 @@ class Workflow(unittest.TestCase):
                  "inputs.macos == 'set')) && 'Darwin=5'", "different conditions"),
                 ("schedule removed", "  schedule:\n    - cron: '17 6 * * *'\n", "", "triggers"),
                 ("dispatch input removed", "        options: [set, full]\n", "", "triggers"),
-                ("no-shard back", "run: python3 test/run_all.py ${SET", "run: python3 test/run_all.py --no-shard ${SET", "--no-shard")):
+                ("no-shard back", "python3 test/run_all.py ${JOBS", "python3 test/run_all.py --no-shard ${JOBS", "--no-shard")):
             with self.subTest(name):
                 self.assertEqual(self.text.count(old), 1, "the text to break is not there exactly once")
                 found = workflow_problems(self.text.replace(old, new))

@@ -13,6 +13,7 @@
 #   passed, and no part failed, was cancelled, was skipped or is missing (test/check_parts.py). For macOS that means
 #   the whole suite in a full run and the files of test/macos_set.txt in a set run. To change the number of parts,
 #   change the matrix and that job's --expect together: test/test_ci_parts.py compares them, for both shapes.
+# - A manual run can set run_all.py's -j for every part (input jobs); the Linux test step prints how idle the CPUs were.
 # - A part GitHub found no runner for shows as cancelled: "Re-run failed jobs" runs that part and the check again.
 # - Every push to main gets a finished run: pushes never cancel or replace each other (see concurrency below).
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
@@ -37,6 +38,10 @@ on:
         type: choice
         options: [set, full]
         default: set
+      jobs:
+        description: 'run_all.py -j for every part (empty: its default, the runner CPU count)'
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -163,7 +168,22 @@ jobs:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}
           SET: ${{ matrix.set }}  # a macOS set part only: test/macos_set.txt
-        run: python3 test/run_all.py ${SET:+--set "$SET"} --part "$PART" -o "$OUT"
+          JOBS: ${{ inputs.jobs }}  # a manual run's -j; empty everywhere else
+        # On Linux the step also prints how idle the CPUs were while the tests ran (from /proc/stat), the number
+        # that says whether a higher -j would fit.
+        run: |
+          set -uo pipefail
+          cpu() { if [ -r /proc/stat ]; then head -1 /proc/stat; fi; }
+          before=$(cpu)
+          rc=0
+          python3 test/run_all.py ${JOBS:+-j "$JOBS"} ${SET:+--set "$SET"} --part "$PART" -o "$OUT" || rc=$?
+          after=$(cpu)
+          if [ -n "$before" ]; then
+            printf '%s\n%s\n' "$before" "$after" | awk '{ t = 0; for (i = 2; i <= NF; i++) t += $i; tot[NR] = t; idle[NR] = $5 + $6 }
+              END { d = tot[2] - tot[1]; if (d > 0) printf "cpu: %.1f%% idle during the tests\n", 100 * (idle[2] - idle[1]) / d }' |
+              tee "$OUT/cpu.txt"
+          fi
+          exit "$rc"
 
       - name: Keep the record of what this part ran
         if: always()
@@ -173,6 +193,7 @@ jobs:
           path: |
             ${{ runner.temp }}/tafk-tests/part.json
             ${{ runner.temp }}/tafk-tests/results.tsv
+            ${{ runner.temp }}/tafk-tests/cpu.txt
           if-no-files-found: warn
           overwrite: true  # a re-run of this part replaces its record
           retention-days: 14
