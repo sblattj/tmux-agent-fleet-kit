@@ -990,7 +990,7 @@ def desk_off(name):
         with open(os.path.join(STATE, "desks-off.json")) as f:
             d = json.load(f)
         return isinstance(d, dict) and str(name or "").upper() in d
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: a file nested too deep for json.load
         return False
 
 

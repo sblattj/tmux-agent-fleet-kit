@@ -80,7 +80,7 @@ def read():
         with open(path()) as f:
             d = json.load(f)
         return {k: v for k, v in d.items() if k in DESKS and isinstance(v, dict)} if isinstance(d, dict) else {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: a file nested too deep for json.load
         return {}
 
 

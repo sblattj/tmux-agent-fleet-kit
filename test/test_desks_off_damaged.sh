@@ -62,6 +62,7 @@ damage() { # kind: desks-off.json as a crash, a full disk or a slip of the hand 
     null) echo null > "$F" ;;
     mode000) echo '{"AUTH": {}}' > "$F"; chmod 000 "$F" ;;
     dir) mkdir "$F" ;;
+    deep) python3 -c 'import sys; open(sys.argv[1], "w").write("[" * 100000 + "]" * 100000)' "$F" ;;
   esac
 }
 sig() { python3 -c 'import os, sys; s = os.lstat(sys.argv[1]); print(s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns)' "$F"; }
@@ -78,8 +79,8 @@ refused() { # label, command...: exit 1 with the reason, and no desk started
   t "$label: says why" has "$out" "can't be read"
   eq "$label: starts nothing" "$before" "$(live)"
 }
-KINDS="empty cut list null mode000 dir"
-[ "$(id -u)" != 0 ] || KINDS="empty cut list null dir"  # root reads a mode 000 file
+KINDS="empty cut list null mode000 dir deep"
+[ "$(id -u)" != 0 ] || KINDS="empty cut list null dir deep"  # root reads a mode 000 file
 
 for v in 0.74.0 1.0.0; do
   FLEET=$T/kit-$v/bin/fleet
@@ -146,6 +147,18 @@ for v in 0.74.0 1.0.0; do
   out=$(up --only AUTH,WATCH); rc=$?
   eq "$v ran: the human's own --only AUTH starts it, and not WATCH" "0 AUTH DECIDE ROUTE " "$rc $(live)"
   eq "$v ran: the file is as it was" "$before" "$(sig)"
+  for k in deep cut; do  # part of #505: every reader of the file, with one nested too deep for json.load too
+    damage "$k"; before=$(sig)
+    out=$(FLEET_TICK_NO_UNREAD=1 "$FLEET" tick 2>&1); rc=$?
+    eq "$v $k: tick exits 0" 0 "$rc"; t "$v $k: tick shows no traceback" bash -c '! grep -q Traceback <<< "$1"' _ "$out"
+    out=$("$FLEET" restore --dry-run --no-proof 2>&1); rc=$?
+    eq "$v $k: restore --dry-run exits 0" 0 "$rc"; t "$v $k: restore shows no traceback" bash -c '! grep -q Traceback <<< "$1"' _ "$out"
+    out=$("$FLEET" night on --dry-run 2>&1)
+    t "$v $k: night on --dry-run shows no traceback" bash -c '! grep -q Traceback <<< "$1"' _ "$out"
+    out=$(python3 "$T/kit-$v/lib/fleet_desks_off.py" is-off WATCH 2>&1)
+    t "$v $k: the desks-off helper shows no traceback" bash -c '! grep -q Traceback <<< "$1"' _ "$out"
+    eq "$v $k: the file is as it was" "$before" "$(sig)"
+  done
   cp "$T/good.json" "$F"
   t "$v ran: control: with the file repaired there is no WARN" test "$(warns "$(status; up --dry-run; tick)")" = 0
 done
