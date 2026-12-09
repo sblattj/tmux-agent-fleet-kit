@@ -144,7 +144,61 @@ class TestScheduledPass(WatchCase):
         self.assertEqual(Stub.runs, 1)
 
 
+class TestRetiredWatch(WatchCase):
+    """Part of #505: once the move to 1.0 retires WATCH, a `fleet watch run` loop started outside its pane sees WATCH's
+    automation as off and stops its scheduled work; nothing kills it."""
+
+    def setUp(self):
+        super().setUp()
+        with open(self.p("roster.json"), "w") as f:  # a fleet that still runs WATCH, on any VERSION
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch", "status": "live"}}, f)
+
+    def retire(self):
+        with open(self.p("desks-off.json"), "w") as f:
+            json.dump({"WATCH": {"retired": True, "at": NOW, "by": "fleet update", "prior": None}}, f)
+
+    def test_a_retired_watch_counts_as_off_and_auto_on_does_not_undo_it(self):
+        self.assertTrue(fleet_auto.is_on("watch"))
+        self.retire()
+        self.assertFalse(fleet_auto.is_on("watch"))
+        fleet_auto.set_auto("watch", True, by="test")
+        st = fleet_auto.state("watch")
+        self.assertFalse(st["on"])
+        self.assertEqual(st["text"], "auto: off (WATCH retired by the move to 1.0)")
+        self.assertNotIn("fleet auto on", fleet_auto.why_skipped("watch", "scheduled poll"))
+        self.assertTrue(fleet_auto.is_on("listen"))  # only WATCH's switch follows the retirement
+
+    def test_a_loop_outside_the_pane_stops_sweeping_once_watch_retires(self):
+        write_auto(self.state, {"listen": {"on": False, "since": NOW, "until": None, "by": "human", "why": None}})
+        self.on_sleep = lambda n: self.retire() if n == 1 else None
+        rc, out, _ = self.run_loop(4)
+        self.assertEqual((rc, Stub.runs), (0, 1), out)
+        self.assertEqual(out.count("scheduled poll skipped: WATCH auto: off (WATCH retired by the move to 1.0)"), 1, out)
+
+    def test_a_scheduled_pass_skips_watch_sources_and_the_pr_sweep_once_retired(self):
+        self.retire()
+        eng = self._eng(self.state, W.C.load_config(self.p("watch.json")))
+        res = eng.run_once(scheduled=True)
+        self.assertEqual(res["polled"], [])
+        self.assertIn("fake", res["skipped"])
+        self.assertEqual(res.get("prSweep"), "skipped")
+
+    def test_a_desks_off_json_that_cannot_be_read_counts_as_retired_on_1x_only(self):
+        import fleet_desks_retired
+        with open(self.p("desks-off.json"), "w") as f:
+            f.write('{"WATCH": ')
+        st = fleet_auto.state("watch")
+        self.assertEqual(st["on"], fleet_desks_retired.kit_major() < 1, st)
+        if not st["on"]:
+            self.assertIn("can't tell whether WATCH is retired", st["text"])
+
+
 class TestSnapshotAndPane(WatchCase):
+    def setUp(self):
+        super().setUp()
+        with open(self.p("roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
+
     def test_snapshot_carries_auto(self):
         self.assertEqual(W.snapshot(self.state)["auto"]["text"], "auto: on")
         write_auto(self.state, off("watch"))

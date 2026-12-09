@@ -79,6 +79,8 @@ class Base(unittest.TestCase):
                            "FLEET_LIVE_SERVE_PATTERN": "fleet-test-no-serve-watchrepos-%d-zq" % os.getpid(),  # #327/#348: unique
                            "FLEET_TMUX_SOCKET": "watchrepos-none"})  # never the live fleet's tmux server
         os.environ.pop("TMUX", None)
+        with open(os.path.join(self.st, "roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
         FakeGH.calls = []
 
     def tearDown(self):

@@ -478,6 +478,11 @@ class TestSweepRunLine(SweepCase):
     $FLEET_WATCH_MAX_LOOPS=1 and a polling deadline; no fixed sleep."""
     PREFIX = "fleet watch: pr-sweep "
 
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
+
     def run_loop(self, *extra, deadline=60):
         out = os.path.join(self.state, "loop-%d.out" % len(os.listdir(self.state)))
         with open(out, "w") as f:

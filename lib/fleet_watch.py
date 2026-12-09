@@ -1667,8 +1667,9 @@ def run_loop(eng, state, a, path=None):
         on = {"watch": True, "listen": True}
         if not a.once:
             for desk, what in (("watch", "scheduled poll"), ("listen", "scheduled call poll")):
-                on[desk] = fleet_auto.is_on(desk)
-                period = None if on[desk] else fleet_auto.state(desk)["since"]
+                st = fleet_auto.state(desk)
+                on[desk] = st["on"]
+                period = None if on[desk] else (st["since"] or st["text"])  # a retired WATCH has no since
                 if period is not None and said.get(desk) != period:  # once per off period
                     print("fleet watch: " + fleet_auto.why_skipped(desk, what))
                     sys.stdout.flush()

@@ -20,6 +20,9 @@ inboxes).
 
 State: $FLEET_STATE/auto.json {"watch": {"on": false, "since": ISO, "until": ISO|null, "by": NAME, "why": TEXT}, ...}.
 No file, no entry for a desk, or an unreadable or wrong-shaped one means on (fail open). A past `until` means on (read time; the next write drops the entry).
+A WATCH that the move to 1.0 retired (lib/fleet_desks_retired.py) is off whatever auto.json says, so a `fleet watch run`
+loop started outside its pane stops its scheduled work once WATCH is retired; `fleet auto on watch` doesn't undo that.
+When desks-off.json or the roster can't be read, a 1.x kit counts WATCH as retired and a 0.x kit as not.
 Every flip appends {"kind": "auto", "at", "by", "desk", "on", "until", "text"} to decisions-log.jsonl, so ROUTE sees it.
 `fleet cost-mode on` (issue #147) turns both off through set_auto(by="cost-mode"); `off` puts each desk's prior entry
 back with restore_entry(), unless the entry was flipped by hand meanwhile.
@@ -106,8 +109,26 @@ def state(desk, at=None):
     st = {"desk": desk, "on": not off, "since": e.get("since") if off else None,
           "until": e.get("until") if off else None, "by": e.get("by") if off else None,
           "why": e.get("why") if off else None}
+    retired = _retired(desk) if desk == "watch" else None
+    if retired:
+        st.update(on=False, since=None, until=None, by=None, why=None, retired=retired)
     st["text"] = text(st)
     return st
+
+
+def _retired(desk):
+    """Why the move to 1.0 has retired DESK, or None. Any read failure counts as retired on a 1.x kit only."""
+    import fleet_desks_retired as retired
+    try:
+        return "%s retired by the move to 1.0" % desk.upper() if retired.gone(desk.upper()) else None
+    except Exception as e:
+        try:
+            major = retired.kit_major()
+        except Exception:
+            major = 1
+        if major < 1:
+            return None
+        return "can't tell whether %s is retired (%s), so it counts as retired" % (desk.upper(), type(e).__name__)
 
 
 def _watch_off(d, at):
@@ -153,6 +174,8 @@ def _clock(iso):
 def text(st):
     if st["on"]:
         return "auto: on"
+    if st.get("retired"):
+        return "auto: off (%s)" % st["retired"]
     bits = ["since %s" % _clock(st["since"])]
     if st.get("until"):
         bits.append("back on at %s" % _clock(st["until"]))
@@ -166,6 +189,8 @@ def is_on(desk):
 def why_skipped(desk, what):
     """The one line a gated path prints when it skips: names the state and the explicit way round."""
     st = state(desk)
+    if st.get("retired"):
+        return "%s skipped: %s %s" % (what, desk.upper(), st["text"])
     return "%s skipped: %s %s (`fleet auto on %s` turns it back on)" % (what, desk.upper(), st["text"], desk)
 
 

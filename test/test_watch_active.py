@@ -94,6 +94,8 @@ class Base(unittest.TestCase):
         self.env = {k: os.environ.get(k) for k in ("FLEET_STATE", "FLEET_ACTIVE_NOW", "FLEET_AUTO_NOW",
                                                    "FLEET_COST_MODE", "FLEET_GH", "WHOSAID_WORKSPACE", "FLEET_ROLE")}
         os.environ["FLEET_STATE"] = self.st
+        with open(os.path.join(self.st, "roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
         os.environ["FLEET_ACTIVE_NOW"] = NOW
         os.environ["FLEET_AUTO_NOW"] = NOW
         os.environ["FLEET_GH"] = "gh"

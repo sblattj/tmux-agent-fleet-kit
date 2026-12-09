@@ -22,6 +22,8 @@ class TestAuto(unittest.TestCase):
     def setUp(self):
         self.state = tempfile.mkdtemp(prefix="fleet-auto-")
         self.addCleanup(shutil.rmtree, self.state, True)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
 
     def fleet(self, *args, now=T0, env=None):
         e = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}

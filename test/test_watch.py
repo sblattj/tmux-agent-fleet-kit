@@ -281,6 +281,11 @@ class TestReplay(StateCase):
 class TestCheck(StateCase):
     LITERAL = "s3cr3t-literal-value-123"
 
+    def setUp(self):
+        super().setUp()
+        with open(self.p("roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
+
     def cfg_with(self, token):
         c = replay_cfg()
         c["sources"].append({"name": "oss", "kind": "github", "repos": ["acme/widget"],

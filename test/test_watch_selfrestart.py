@@ -34,6 +34,8 @@ class SelfRestart(unittest.TestCase):
         shutil.copy(os.path.join(ROOT, "VERSION"), os.path.join(self.kit, "VERSION"))
         self.state = os.path.join(self.tmp, "state")
         os.makedirs(self.state)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:  # a fleet that still runs WATCH: on a 1.x kit a desk with no roster row is retired (#505)
+            json.dump({"WATCH": {"name": "WATCH", "role": "watch"}}, f)
         events = os.path.join(self.tmp, "events.jsonl")
         with open(events, "w") as f:
             f.write(json.dumps(EVENT) + "\n")
