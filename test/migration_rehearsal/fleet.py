@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -27,6 +28,26 @@ from own_tmux import kill_own_tmux
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 OLD_TAGS = ("v0.70.1", "v0.71.0", "v0.73.0", "v0.73.1")
+LIVE = set()  # fleets not closed yet, for a stop signal
+
+
+def _stopped(sig, frame):
+    """A runner's TERM (time limit) or a Ctrl-C: close every scratch fleet, then end as that signal would."""
+    for f in list(LIVE):
+        try:
+            f.close()
+        except Exception:
+            pass
+    os._exit(128 + sig)
+
+
+def _on_stop():
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            if signal.getsignal(sig) is not _stopped:
+                signal.signal(sig, _stopped)
+
+
 BRIDGE_TAG, BRIDGE_COMMIT = "v0.74.0", "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
 CANDIDATE_TAG, LAST_0X_TAG = "v1.0.0", "v0.74.1"
 CLIS = ("claude", "codex", "opencode", "kiro-cli", "agy")
@@ -102,6 +123,11 @@ class Fleet:
             "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
             "FLEET_MIGRATION_NO_PROOF": "1", "FLEET_MIGRATION_IDLE_WAIT": "30",  # stubs answer no proof question
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT}
+        if os.environ.get("TMPDIR"):
+            # run_all.py stops what names the TMPDIR it gave this file; the scratch fleet's processes name it here
+            self.env["FLEET_REHEARSAL_RUNNER_TMPDIR"] = os.environ["TMPDIR"]
+        LIVE.add(self)
+        _on_stop()
 
     # ---- setup
 
@@ -345,6 +371,7 @@ exec %s "$@"
     # ---- end
 
     def close(self):
+        LIVE.discard(self)
         try:
             with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.env["TMUX_TMPDIR"]}):
                 kill_own_tmux(self.socket, self.socket + "-other")

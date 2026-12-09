@@ -416,6 +416,11 @@ class More(cases.Rehearsal):
         self.assertFalse(self.bad, "the fleet isn't the bare case, so the run would prove nothing:\n" + "\n".join(self.bad))
         return f
 
+    def pending(self, f):
+        """What the 1.0 kit's own check says is left to do on this fleet."""
+        return f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "v1.0.0", "--to", "v1.0.0",
+                     "--install-root", f.kit, "--check", code=None)
+
     def migrated(self, f, said, when):
         """The whole migration ran: never trust the old updater's exit code or its 'updated:' line."""
         journal = seed.read_json(f.state / "migration-1.0/journal.json", {})
@@ -424,19 +429,19 @@ class More(cases.Rehearsal):
                    [] if journal.get("phase") == "complete" else ["phase %r; output: %s" % (journal.get("phase"), said.strip()[-1500:])])
         self.check(when + ": browser jobs are on", [] if (f.config / "browser-jobs.json").exists() else ["no browser-jobs.json"])
         self.check(when + ": no failure text", ["it says migration failed"] if "migration failed" in said else [])
-        r = f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "v1.0.0", "--to", "v1.0.0", "--install-root", f.kit,
-                  "--check", code=None)
+        r = self.pending(f)
         self.check(when + ": --check says nothing is pending", [] if not r.stdout.strip() and r.returncode == 0 else
                    ["exit %d: %s" % (r.returncode, (r.stdout + r.stderr).strip()[-300:])])
         mine = ("state/migration-1.0/journal.json", "state/migration-1.0/backup.json", "config/browser-jobs.json")
         before = checks.files(f, mine)
+        self.check(when + ": the journal, the backup and browser jobs are there to compare", [n for n in mine if n not in before])
         r = f.fleet("update", code=None, timeout=300)
         self.check(when + ": a second update runs no step", checks.same(before, f, mine) +
                    (["it says: " + (r.stdout + r.stderr).strip()[-600:]] if "migration failed" in r.stdout + r.stderr else []))
 
     def test_g_legacy_updater_with_only_route_and_decide(self):
-        """review-engine-9097668: v0.73.1's updater runs the migration with --from legacy. With only ROUTE and DECIDE in
-        the roster 90976688 took that for 'nothing to migrate' and left a 1.0 kit without browser jobs or desk restarts."""
+        """v0.73.1's updater runs the migration with --from legacy. With only ROUTE and DECIDE in the roster, an engine
+        that took that for 'nothing to migrate' left a 1.0 kit without browser jobs or desk restarts (control: 90976688)."""
         f = self.bare_fleet("v0.73.1")
         self.target = f.publish_candidate()
         r = f.fleet("update", code=None, timeout=600)
@@ -454,10 +459,14 @@ class More(cases.Rehearsal):
         f.git(f.kit, "fetch", "-q", "origin", "--tags")
         f.git(f.kit, "reset", "-q", "--keep", self.target)
         self.check("moved: no journal yet", [] if not (f.state / "migration-1.0/journal.json").exists() else ["there is one"])
+        r = self.pending(f)
+        self.check("moved: --check says the migration is pending", [] if r.stdout.strip() else
+                   ["exit %d and nothing pending: %s" % (r.returncode, r.stderr.strip()[-300:])])
         r = f.fleet("update", code=None, timeout=600)
         said = r.stdout + r.stderr
         print("update after the move: exit %d\n%s" % (r.returncode, said[-3000:]), flush=True)
         self.migrated(f, said, "after the move")
+        self.check("after the move: INBOX runs once", checks.processes(f, "INBOX", 1))
         self.verdict()
 
     def test_a_direct_jump(self):

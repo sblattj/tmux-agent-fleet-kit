@@ -167,6 +167,8 @@ LIVING = "outbox_living_base.py calls the helper in setUp, and every command run
 EXEMPT = {
     "test_acp_kiro_live.sh": "opt-in live run: the real CLI needs the real HOME; it pins the browser, transcripts and roles.toml itself",
     "test_acp_opencode.sh": "ticks only in its opt-in live section, with --json --no-hooks (no browser, no ledger)",
+    "test_migration_rehearsal_more.py": "every command runs with the scratch fleet's own HOME, state and stub browser "
+                                        "(migration_rehearsal/fleet.py), which the helper would replace",
     "test_call_probes.py": "runs `fleet probe call tick`, and call_probes_base.py calls the helper for every command",
     "test_outbox_living.py": LIVING,
     "test_outbox_living_faults.py": LIVING,
