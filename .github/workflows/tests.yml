@@ -2,7 +2,9 @@
 # v* tag, and by hand for any branch (Actions > tests > Run workflow, or `gh workflow run tests.yml --ref <branch>`).
 # A push to another branch runs nothing by itself: its pull request does, once.
 #
-# - Each system runs the suite in parts (run_all.py --part I/N, a fixed split by test/ci_times.tsv), one job per part.
+# - Each system runs the suite in parts (run_all.py --part I/N, a fixed split by the committed seconds per file:
+#   test/ci_times.tsv on macOS, test/ci_times_linux.tsv on Linux), one job per part. run_all.py also splits a slow
+#   python file into shards of whole test methods, so one big file does not set a part's time.
 # - "suite complete" is THE check. It is green only if every discovered test file ran exactly once per system, all
 #   passed, and no part failed, was cancelled, was skipped or is missing (test/check_parts.py). To change the number of
 #   parts, change the matrix and that job's --expect together: test/test_ci_parts.py compares them.
@@ -37,26 +39,36 @@ jobs:
   suite:
     name: suite (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30  # a safety net: in December 2026 a macOS part took 22 to 27 minutes, a Linux part (of 4) 13 to 18
+    # a safety net: 30 minutes on macOS (in December 2026 a part took 22 to 27 minutes), 12 on Linux (a part is about
+    # 5 minutes with 16 parts; the apt cache and the shards keep it there)
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 12 }}
     strategy:
       fail-fast: false
       matrix:
-        # 5 macOS parts: the most macOS jobs GitHub runs at once for the whole account. macOS sets the run's wall
-        # time; 8 Linux parts (about 8 minutes each) keep Linux well under it, and more would not shorten the run.
+        # 5 macOS parts: the most macOS jobs GitHub runs at once for the whole account. 16 Linux parts: with slow python
+        # files sharded by test, the longest part is about 4 to 5 minutes of tests (a .sh file cannot be split).
         include:
           - {os: macos-latest, part: 1/5, id: 1}
           - {os: macos-latest, part: 2/5, id: 2}
           - {os: macos-latest, part: 3/5, id: 3}
           - {os: macos-latest, part: 4/5, id: 4}
           - {os: macos-latest, part: 5/5, id: 5}
-          - {os: ubuntu-latest, part: 1/8, id: 1}
-          - {os: ubuntu-latest, part: 2/8, id: 2}
-          - {os: ubuntu-latest, part: 3/8, id: 3}
-          - {os: ubuntu-latest, part: 4/8, id: 4}
-          - {os: ubuntu-latest, part: 5/8, id: 5}
-          - {os: ubuntu-latest, part: 6/8, id: 6}
-          - {os: ubuntu-latest, part: 7/8, id: 7}
-          - {os: ubuntu-latest, part: 8/8, id: 8}
+          - {os: ubuntu-latest, part: 1/16, id: 1}
+          - {os: ubuntu-latest, part: 2/16, id: 2}
+          - {os: ubuntu-latest, part: 3/16, id: 3}
+          - {os: ubuntu-latest, part: 4/16, id: 4}
+          - {os: ubuntu-latest, part: 5/16, id: 5}
+          - {os: ubuntu-latest, part: 6/16, id: 6}
+          - {os: ubuntu-latest, part: 7/16, id: 7}
+          - {os: ubuntu-latest, part: 8/16, id: 8}
+          - {os: ubuntu-latest, part: 9/16, id: 9}
+          - {os: ubuntu-latest, part: 10/16, id: 10}
+          - {os: ubuntu-latest, part: 11/16, id: 11}
+          - {os: ubuntu-latest, part: 12/16, id: 12}
+          - {os: ubuntu-latest, part: 13/16, id: 13}
+          - {os: ubuntu-latest, part: 14/16, id: 14}
+          - {os: ubuntu-latest, part: 15/16, id: 15}
+          - {os: ubuntu-latest, part: 16/16, id: 16}
     defaults:
       run:
         shell: bash
@@ -66,13 +78,41 @@ jobs:
           persist-credentials: false
           fetch-depth: 0  # full history and tags: test_cost_mode compares against v0.38.0
 
+      # The .deb files of the tools, cached per runner image: an install from them skips apt-get update and the
+      # downloads (9 to 113 s per job). ImageOS and ImageVersion are set on the runner by the image, in
+      # /etc/environment; the `env` context does not hold variables inherited by the runner process, so the key is
+      # built in the shell and passed on as a step output.
+      - name: Apt cache key (Linux)
+        if: runner.os == 'Linux'
+        id: aptkey
+        run: echo "key=apt-${{ runner.os }}-${ImageOS:-none}-${ImageVersion:-none}-tmux-jq-zsh-sqlite3-v1" >> "$GITHUB_OUTPUT"
+
+      - name: Restore apt packages (Linux)
+        if: runner.os == 'Linux'
+        id: aptcache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/apt-debs
+          key: ${{ steps.aptkey.outputs.key }}
+
       - name: Install tools (Linux)
         if: runner.os == 'Linux'
+        id: aptinstall
         # A runner (image ubuntu26/20261207.23, run 48354293130) had no Ubuntu archive in its apt sources: apt-get
         # update fetched only packages.microsoft.com and zsh had "no installation candidate". When zsh has none, add
         # the archive and update again. Acquire::Retries covers a mirror that drops a fetch.
+        env:
+          CACHE_HIT: ${{ steps.aptcache.outputs.cache-hit }}
         run: |
           set -euo pipefail
+          tools_ok() { for t in tmux zsh jq sqlite3; do command -v "$t" >/dev/null || return 1; done; }
+          if [ "$CACHE_HIT" = true ] && ls ~/apt-debs/*.deb >/dev/null 2>&1; then
+            if sudo dpkg -i ~/apt-debs/*.deb && tools_ok; then
+              echo "installed from the apt cache"
+              exit 0
+            fi
+            echo "::warning::installing from the apt cache failed; falling back to apt-get"
+          fi
           apt_get() { sudo apt-get -o Acquire::Retries=3 "$@"; }
           apt_get update
           if ! grep -q 'Candidate: [0-9]' <<<"$(apt-cache policy zsh)"; then  # no pipe: grep -q would SIGPIPE apt-cache
@@ -84,9 +124,25 @@ jobs:
             apt_get update
           fi
           apt_get install -y --no-install-recommends tmux jq zsh sqlite3
+          if [ "$CACHE_HIT" != true ]; then  # a miss: keep the .debs for the next run
+            mkdir -p ~/apt-debs
+            cp /var/cache/apt/archives/*.deb ~/apt-debs/ 2>/dev/null || true
+            if ls ~/apt-debs/*.deb >/dev/null 2>&1; then echo "save=true" >> "$GITHUB_OUTPUT"; fi
+          fi
+
+      - name: Save apt packages (Linux)
+        if: runner.os == 'Linux' && steps.aptinstall.outputs.save == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/apt-debs
+          key: ${{ steps.aptkey.outputs.key }}
 
       - name: Install tools (macOS)
         if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALL_CLEANUP: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
         run: brew install tmux jq actionlint
 
       - uses: oven-sh/setup-bun@v2
@@ -107,8 +163,7 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}
-        # --no-shard: every file in one process
-        run: python3 test/run_all.py --no-shard --part "$PART" -o "$OUT"
+        run: python3 test/run_all.py --part "$PART" -o "$OUT"
 
       - name: Keep the record of what this part ran
         if: always()
@@ -197,16 +252,17 @@ jobs:
         run: |
           mkdir -p "$PARTS" "$RUNNER_TEMP/ci-times"
           set -o pipefail
-          python3 test/check_parts.py "$PARTS" --expect Darwin=5 --expect Linux=8 --result "$RESULT" \
-            --write-times "$RUNNER_TEMP/ci-times/ci_times.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 test/check_parts.py "$PARTS" --expect Darwin=5 --expect Linux=16 --result "$RESULT" \
+            --write-times "$RUNNER_TEMP/ci-times/" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # this run's macOS seconds per file, written only when the check passed: to refresh the split, download it and
-      # commit it as test/ci_times.tsv (a file with no row there counts as 30 s and can make one part run long)
+      # this run's seconds per file, written only when the check passed: ci_times.tsv from the macOS parts and
+      # ci_times_linux.tsv from the Linux parts. To refresh the split, download it and commit the files into test/
+      # (a file with no row there counts as 30 s and can make one part run long)
       - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: ci-times
-          path: ${{ runner.temp }}/ci-times/ci_times.tsv
+          path: ${{ runner.temp }}/ci-times/
           if-no-files-found: ignore
           overwrite: true
           retention-days: 14

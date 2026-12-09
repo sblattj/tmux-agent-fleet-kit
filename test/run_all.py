@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the kit's full test suite: every test/test_*.sh (bash) and test/test_*.py (python3 -m unittest), in parallel.
 
-    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [NAME ...]
+    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [--set FILE] [NAME ...]
 
 - -j N       files run at once (default: CPU count, at most 16).
 - -t SECS    per-file timeout (default 900). A file over it is stopped (TERM to its process group, then KILL) and
@@ -10,9 +10,11 @@
 - -o DIR     where each file's output goes (DIR/<file>.log) plus results.tsv (file, status, rc, seconds). Default: a
              new temp dir, printed at the start. part.json in it says what was discovered, assigned and run.
 - NAME       run only these files (test_fleet.sh, test/test_fleet.sh or test_fleet all work).
-- --part I/N run only part I of N: a fixed split of all files by the times in test/ci_times.tsv (never the local cache),
+- --part I/N run only part I of N: a fixed split of all files by the committed times (test/ci_times.tsv; on Linux test/ci_times_linux.tsv when present; never the local cache),
              the same on every machine for one commit. A file without a time there gets PART_DEFAULT_SECS and still
              runs. CI runs one part per job and test/check_parts.py checks that every file ran exactly once.
+- --set FILE only the test files named in FILE (one per line, # comments allowed): discovery is restricted to them and
+             a listed name that is not discovered is an error. --part then splits just that set.
 - --serial   same as -j 1.
 - --no-shard run each python file in one process (default: a python file whose last run took over 30 s is split
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
@@ -47,14 +49,32 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SHARD_SECS = 15  # target seconds per shard of a split python file
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tafk-tests", "timings.tsv")
-CI_TIMES = os.path.join(HERE, "ci_times.tsv")  # committed seconds per file, the only times --part uses
+CI_TIMES = os.path.join(HERE, "ci_times.tsv")  # committed seconds per file (macOS, and any system without its own file)
+CI_TIMES_LINUX = os.path.join(HERE, "ci_times_linux.tsv")  # committed seconds per file on Linux, used there when present
 PART_DEFAULT_SECS = 30.0  # a file with no committed time
+
+
+def ci_times_path(system=None):
+    """The committed times file --part uses on this system: Linux its own file when it exists, else ci_times.tsv."""
+    if (system or platform.system()) == "Linux" and os.path.exists(CI_TIMES_LINUX):
+        return CI_TIMES_LINUX
+    return CI_TIMES
 
 
 def discover():
     names = sorted(n for n in os.listdir(HERE)
                    if n.startswith("test_") and (n.endswith(".sh") or n.endswith(".py")))
     return names
+
+
+def load_set(path):
+    """The test file names in a --set file: one per line, blank lines and # comments (whole line or trailing) ignored."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        sys.exit(f"run_all: cannot read --set file {path}: {e.strerror or e}")
+    return sorted({x.split("#")[0].strip() for x in lines if x.split("#")[0].strip()})
 
 
 def pick(names, wanted):
@@ -326,14 +346,21 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--no-shard", action="store_true")
     ap.add_argument("--part", type=part_arg, metavar="I/N")
+    ap.add_argument("--set", metavar="FILE")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     if a.part and a.names:
         ap.error("--part splits the whole suite, so it takes no NAME")
     os.umask(0o077)  # issue #321: every log, results.tsv and file a test writes is private to this user
     found = discover()
+    if a.set:
+        want = load_set(a.set)
+        gone = [n for n in want if n not in found]
+        if gone:
+            sys.exit(f"run_all: --set names no discovered test file: {', '.join(gone)}")
+        found = want
     part, parts = a.part or (1, 1)
-    committed = load_times(CI_TIMES)
+    committed = load_times(ci_times_path())
     names = split_parts(found, parts, committed)[part - 1] if a.part else pick(found, a.names)
     if a.list:
         print("\n".join(names))
@@ -372,6 +399,8 @@ def main():
         with open(os.path.join(outdir, "part.json"), "w") as f:
             json.dump({"system": platform.system(), "part": part, "parts": parts, "commit": commit,
                        "discovered": found, "assigned": names,
+                       "units": [{"file": label.split("#")[0], "shard": label.split("#")[1] if "#" in label else None,
+                                  "status": s, "secs": round(secs, 1)} for label, s, rc, secs, log in sorted(rows)],
                        "results": [{"file": n, "status": files[n]["status"], "secs": round(files[n]["secs"], 1)}
                                    for n in sorted(files)]}, f, indent=1)
         print("")

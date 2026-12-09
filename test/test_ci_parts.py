@@ -4,7 +4,8 @@
   with no committed time still runs; the heaviest files land in different parts.
 - runs: real `run_all.py --part I/N` runs over stub test files in a scratch git tree, checked by that tree's own
   check_parts.py. The untouched run is green; it names the files with no committed time and --write-times writes
-  every file's time (Darwin records only). One part dropped, one file run twice, one file missing from a record, one
+  every file's time into the file of the records' system (ci_times.tsv for Darwin, ci_times_linux.tsv for Linux). --set runs
+  and checks a subset (SYSTEM=N:FILE); a missing name and a file run outside the set are red; part.json holds one unit per process. One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
 - workflow: tests.yml has its triggers, the matrix has exactly the parts the last job expects, and that job always runs,
   needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
@@ -31,7 +32,7 @@ ME = platform.system()
 
 class Split(unittest.TestCase):
     def test_every_file_in_exactly_one_part(self):
-        names, times = run_all.discover(), run_all.load_times(run_all.CI_TIMES)
+        names, times = run_all.discover(), run_all.load_times(run_all.ci_times_path())
         for n in (1, 2, 3, 4, 5, 8, 9):
             parts = run_all.split_parts(names, n, times)
             self.assertEqual(len(parts), n)
@@ -39,11 +40,22 @@ class Split(unittest.TestCase):
             self.assertEqual(parts, run_all.split_parts(list(reversed(names)), n, times), "input order matters")
 
     def test_heavy_files_are_spread(self):
-        times = run_all.load_times(run_all.CI_TIMES)
-        self.assertGreater(len(times), 100, "test/ci_times.tsv is missing or unreadable")
+        times = run_all.load_times(run_all.ci_times_path())
+        self.assertGreater(len(times), 100, "the committed times file is missing or unreadable")
         heavy = sorted(times, key=lambda x: -times[x])[:4]
         parts = run_all.split_parts(sorted(times), 4, times)
         self.assertEqual([sum(h in p for h in heavy) for p in parts], [1, 1, 1, 1])
+
+    def test_times_file_by_system(self):
+        self.assertEqual(run_all.ci_times_path("Linux"), run_all.CI_TIMES_LINUX)
+        self.assertTrue(os.path.exists(run_all.CI_TIMES_LINUX))
+        self.assertEqual(run_all.ci_times_path("Darwin"), run_all.CI_TIMES)
+        self.assertEqual(run_all.ci_times_path("Plan9"), run_all.CI_TIMES)
+        self.assertGreater(len(run_all.load_times(run_all.CI_TIMES_LINUX)), 100, "two columns per row, or load_times drops it")
+
+    def test_linux_times_cover_the_suite(self):
+        times = run_all.load_times(run_all.CI_TIMES_LINUX)
+        self.assertEqual([n for n in run_all.discover() if n not in times], [])
 
     def test_unknown_file_still_runs(self):
         parts = run_all.split_parts(["test_a.py", "test_new.py"], 2, {"test_a.py": 1.0})
@@ -79,10 +91,10 @@ class Runs(unittest.TestCase):
         cls.run_parts(cls.records)
 
     @classmethod
-    def run_part(cls, out, i, cache="cache"):
+    def run_part(cls, out, i, cache="cache", *extra):
         env = dict(os.environ, XDG_CACHE_HOME=os.path.join(cls.t, cache))
         return subprocess.run([sys.executable, os.path.join(cls.test_dir, "run_all.py"), "-j", "2", "-t", "60",
-                               "--part", f"{i}/2", "-o", os.path.join(out, f"p{i}")],
+                               "--part", f"{i}/2", "-o", os.path.join(out, f"p{i}"), *extra],
                               env=env, capture_output=True, text=True, timeout=120)
 
     @classmethod
@@ -121,17 +133,82 @@ class Runs(unittest.TestCase):
     def test_untimed_files_are_named_not_failed(self):
         rc, out = self.check()
         self.assertEqual(rc, 0, out)
-        self.assertIn("3 file(s) have no row in test/ci_times.tsv", out)
+        self.assertIn(f"{ME}: 3 file(s) have no row in test/ci_times.tsv", out)
         self.assertIn("test_d.sh, test_e.sh, test_f.py", out)
 
     def test_write_times(self):
-        new = os.path.join(self.t, "times-" + os.path.basename(os.path.dirname(self.d)) + ".tsv")
+        new = os.path.join(self.t, "times-" + os.path.basename(os.path.dirname(self.d)))
         rc, out = self.check("--write-times", new)
         self.assertEqual(rc, 0, out)
-        with open(new) as f:
-            rows = [x.split("\t")[0] for x in f.read().splitlines() if not x.startswith("#")]
-        self.assertEqual(rows, ["test_a.sh", "test_b.sh", "test_c.sh", "test_d.sh", "test_e.sh", "test_f.py"]
-                         if ME == "Darwin" else [])
+        mine = "ci_times.tsv" if ME == "Darwin" else "ci_times_linux.tsv"
+        other = "ci_times_linux.tsv" if ME == "Darwin" else "ci_times.tsv"
+        self.assertEqual(os.listdir(new), [mine])
+        self.assertFalse(os.path.exists(os.path.join(new, other)))
+        with open(os.path.join(new, mine)) as f:
+            lines = f.read().splitlines()
+        self.assertEqual([x.split("\t")[0] for x in lines if not x.startswith("#")],
+                         ["test_a.sh", "test_b.sh", "test_c.sh", "test_d.sh", "test_e.sh", "test_f.py"])
+        if ME == "Darwin":
+            self.assertEqual(lines[0], "# header")  # copied from the committed file
+
+    def test_write_times_follows_the_records_system(self):
+        for i in (1, 2):
+            self.edit(i, lambda r: r.update(system=other_system()))
+        rc, out = self.check("--write-times", os.path.join(self.t, "both"), expect=f"{other_system()}=2")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(sorted(os.listdir(os.path.join(self.t, "both"))),
+                         ["ci_times.tsv"] if ME == "Linux" else ["ci_times_linux.tsv"])
+
+    def test_units_record_every_process(self):
+        for i in (1, 2):
+            with open(os.path.join(self.d, f"p{i}", "part.json")) as f:
+                r = json.load(f)
+            self.assertEqual(sorted(u["file"] for u in r["units"]), sorted(x["file"] for x in r["results"]))
+            for u in r["units"]:
+                self.assertEqual(sorted(u), ["file", "secs", "shard", "status"])
+                self.assertIsNone(u["shard"])
+
+    # --set: a subset of the files, run and checked as such
+    def set_file(self, *names):
+        p = os.path.join(tempfile.mkdtemp(dir=self.t), "set.txt")
+        with open(p, "w") as f:
+            f.write("# the set\n" + "".join(f"{n}  # why\n" for n in names) + "\n")
+        return p
+
+    def test_set_runs_and_checks_only_the_set(self):
+        sf = self.set_file("test_a.sh", "test_c.sh", "test_f.py")
+        for i in (1, 2):
+            r = self.run_part(self.d, i, "cache", "--set", sf)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.d, "p1", "part.json")) as f:
+            self.assertEqual(json.load(f)["discovered"], ["test_a.sh", "test_c.sh", "test_f.py"])
+        rc, out = self.check(expect=f"{ME}=2:{sf}")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("3 of 3 discovered files ran", out)
+        ran = []
+        for i in (1, 2):
+            with open(os.path.join(self.d, f"p{i}", "part.json")) as f:
+                ran += [x["file"] for x in json.load(f)["results"]]
+        ran.sort()
+        self.assertEqual(ran, ["test_a.sh", "test_c.sh", "test_f.py"])
+
+    def test_set_naming_a_missing_file_is_an_error(self):
+        sf = self.set_file("test_a.sh", "test_nope.sh")
+        r = subprocess.run([sys.executable, os.path.join(self.test_dir, "run_all.py"), "--list", "--set", sf],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("test_nope.sh", r.stderr)
+        good = subprocess.run([sys.executable, os.path.join(self.test_dir, "run_all.py"), "--list", "--set",
+                               self.set_file("test_a.sh")], capture_output=True, text=True, timeout=60)
+        self.assertEqual((good.returncode, good.stdout.split()), (0, ["test_a.sh"]))
+
+    def test_record_that_ran_a_file_outside_the_set_is_red(self):
+        sf = self.set_file("test_a.sh", "test_c.sh", "test_f.py")  # self.d holds a run of all six files
+        self.red("ran but is not in the set", expect=f"{ME}=2:{sf}")
+
+    def test_set_check_names_a_set_file_missing_from_the_checkout(self):
+        self.red("the set names test_nope.sh, which is not in this checkout",
+                 expect=f"{ME}=2:{self.set_file('test_a.sh', 'test_nope.sh')}")
 
     def test_local_cache_does_not_change_the_split(self):
         os.makedirs(os.path.join(self.t, "odd", "tafk-tests"))
@@ -203,6 +280,10 @@ class Runs(unittest.TestCase):
             r = subprocess.run([sys.executable, os.path.join(self.test_dir, "run_all.py"), "--list", "--part", bad],
                                capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 2, bad)
+
+
+def other_system():
+    return "Darwin" if ME == "Linux" else "Linux"
 
 
 def block(text, head):
