@@ -238,6 +238,30 @@ left() { ps -axww -o command= | grep -F "$T/kit-1.0.0/lib/fleet_schedule.py" | g
 i=0; while [ -n "$(left)" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done # its restart loop pauses 2 s before it ends
 eq "nothing of it is left running" "" "$(left)"
 
+# =========================================================== 8. a 1.x kit whose VERSION can't be read
+kit 1.0.0; V=$T/kit-1.0.0/VERSION
+for bad in missing empty v1.0.0 x byte mode000; do
+  fresh "ver-$bad"
+  case $bad in
+    missing) rm -f "$V" ;;
+    empty) : > "$V" ;;
+    byte) printf '1.0.0\377\n' > "$V" ;;
+    mode000) chmod 000 "$V" ;;
+    *) echo "$bad" > "$V" ;;
+  esac
+  dry=$(up --dry-run)
+  eq "VERSION $bad: the dry run names no old desk" "" "$(old_names "$dry")"
+  out=$("$FLEET" launch --no-proof --dir "$W" WATCH prompt "wait" 2>&1); rc=$?
+  eq "VERSION $bad: launch WATCH exit 1" 1 "$rc"
+  t "VERSION $bad: launch WATCH says retired" has "$out" "retired"
+  chmod 644 "$V" 2>/dev/null; echo 1.0.0 > "$V"
+done
+fresh lower
+out=$("$FLEET" launch --no-proof --dir "$W" watch prompt "wait" 2>&1); rc=$?
+eq "launch watch (lower case): exit 1" 1 "$rc"
+t "launch watch (lower case): retired" has "$out" "retired"
+eq "launch watch (lower case): no row" "" "$(rows)"
+
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "PASS test_desks_retired_set.sh: all assertions"; exit 0; fi
 echo "FAIL test_desks_retired_set.sh: $FAILS failed"; exit 1

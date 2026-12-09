@@ -27,6 +27,7 @@ record is still in use: the update has not retired it yet, or took that back. Py
 """
 import json
 import os
+import re
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -94,11 +95,14 @@ def entry(desk, off=None):
 
 
 def kit_major():
+    """The kit's major version. A VERSION that can't be read or isn't X.Y.Z counts as 1.x: every 0.x release ships a
+    good one, and on a 1.x kit a damaged one must not bring back the four old desks."""
     try:
-        with open(os.path.join(os.path.dirname(HERE), "VERSION")) as f:
-            return int(f.read().strip().split(".")[0])
+        with open(os.path.join(os.path.dirname(HERE), "VERSION"), encoding="utf-8") as f:
+            text = f.read().strip()
     except (OSError, ValueError):
-        return 0
+        return 1
+    return int(text.split(".")[0]) if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", text) else 1
 
 
 def gone(desk, roster=None, off=None):
