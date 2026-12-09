@@ -957,7 +957,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `verify ID` (drafted|stale -> verified), `stage ID [--replace]` (runs `adapter.stage` with `{id}` when set; a failing command
   leaves the state, exit 1; an already-staged draft is refused with `FAIL ID is already staged ...`, exit 1, nothing run,
   unless `--replace`, which runs `adapter.replace` (whosaid format default: `adapter.stage` plus `--replace`; a fleet adapter
-  without one refuses `--replace`); a whosaid `ID: skip, why` line on stdout is a refusal, exit 1, state left alone), `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
+  without one refuses `--replace`; `replace` without `stage` is a config error; on a draft that isn't staged `--replace` runs
+  the plain stage command); with the whosaid format only an `ID: staged in ...` line on stdout is a stage, a `ID: skip, why`
+  line or none is exit 1, state left alone), `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
   preview version).
 - `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line

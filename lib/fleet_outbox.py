@@ -221,6 +221,8 @@ def load_config():
             raise Fail("outbox config %s: adapter.%s must be a non-empty argv list of strings" % (p, k))
     if ad.get("format", "fleet") not in ("fleet", "whosaid"):
         raise Fail("outbox config %s: adapter.format must be fleet or whosaid" % p)
+    if ad.get("replace") is not None and ad.get("stage") is None:
+        raise Fail("outbox config %s: adapter.replace needs adapter.stage" % p)
     # send is on only for a literal true: "true", 1 or "yes" leave it off
     enabled = sd.get("enabled") is True
     cmd = sd.get("command")
@@ -945,18 +947,33 @@ def cmd_verify(a):
     return _transition(a, "verify", "verified", verifiedSha=m.get("sha"))
 
 
-def _already_staged(a):
+def _already_staged(a, ran=False):
     def seen(m):
-        if m["state"] == "staged" and not a.replace:
-            raise Fail("%s is already staged (sha %s, at %s); nothing was run. fleet outbox stage %s --replace opens "
-                       "its chat and puts it back" % (a.id, (m.get("stagedSha") or m.get("sha") or "-")[:12],
-                                                      m.get("stagedAt") or "?", a.id))
+        if m["state"] != "staged" or a.replace:
+            return
+        if ran:  # another run staged it while this one's adapter ran
+            raise Fail("%s was staged by another run while this stage ran; the ledger keeps that stage" % a.id)
+        raise Fail("%s is already staged (sha %s, at %s); nothing was run. fleet outbox stage %s --replace opens "
+                   "its chat and puts it back" % (a.id, (m.get("stagedSha") or m.get("sha") or "-")[:12],
+                                                  m.get("stagedAt") or "?", a.id))
     return seen
 
 
+def _whosaid_staged(mid, out):
+    """whosaid's stage CLI exits 0 both when it staged and when it skipped; only "ID: staged in ..." is a stage."""
+    if re.search(r"^%s: (staged in |edit staged )" % re.escape(mid), out or "", re.M):
+        return
+    skip = re.search(r"^%s: skip, (.*)$" % re.escape(mid), out or "", re.M)
+    if skip:
+        raise Fail("%s was not staged: whosaid skipped it (%s). If whosaid has it staged and the ledger doesn't, run "
+                   "fleet outbox sync, then fleet outbox stage %s --replace" % (mid, skip.group(1).strip(), mid))
+    raise Fail("%s was not staged: whosaid exited 0 without saying it staged it" % mid)
+
+
 def cmd_stage(a):
-    """Q793: a draft that is already staged is refused unless --replace, which runs the adapter's replace command. A
-    whosaid stage that skips the draft (it prints "ID: skip, why" and exits 0) is not a stage either."""
+    """Q793: a draft that is already staged is refused unless --replace, which runs the adapter's replace command; on a
+    draft that isn't staged --replace runs the plain stage command, so whosaid keeps its double-send guards. A whosaid
+    stage that doesn't print "ID: staged in ..." (a skip prints "ID: skip, why" and exits 0) is not a stage either."""
     cfg = load_config()
     ad = cfg["adapter"]
     with Locked():
@@ -964,7 +981,7 @@ def cmd_stage(a):
     check(m, "stage")  # before the adapter runs, not only before the write
     _already_staged(a)(m)
     argv, name = ad["stage"], "stage"
-    if a.replace and ad["stage"]:
+    if a.replace and ad["stage"] and m["state"] == "staged":
         argv, name = ad["replace"], "replace"
         if not argv:
             raise Fail("%s: --replace needs the adapter's replace command (adapter.replace in %s); nothing was run"
@@ -972,10 +989,9 @@ def cmd_stage(a):
     if argv:
         out = run_adapter(name, argv, mid=a.id)
         if ad["format"] == "whosaid":
-            skip = re.search(r"^%s: skip, (.*)$" % re.escape(a.id), out or "", re.M)
-            if skip:
-                raise Fail("%s was not staged: whosaid skipped it (%s)" % (a.id, skip.group(1).strip()))
-    return _transition(a, "stage", "staged", seen=_already_staged(a), stagedSha=m.get("sha"), stagedAt=iso())
+            _whosaid_staged(a.id, out)
+    return _transition(a, "stage", "staged", seen=_already_staged(a, ran=bool(argv)), stagedSha=m.get("sha"),
+                       stagedAt=iso())
 
 
 def cmd_drop(a):

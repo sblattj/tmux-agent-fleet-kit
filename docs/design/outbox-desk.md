@@ -113,13 +113,19 @@ never message text; the adapter's error output is not logged either, because it 
 `outbox.json` (`$FLEET_OUTBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json`):
 
 ```json
-{"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}"], "reconcile": [argv]},
+{"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}"],
+             "replace": [argv, "{id}"], "reconcile": [argv]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
  "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
 ```
 
 A send needs the app's switch, `send.enabled` and the app in `send.apps` or `send.builtin`. Without all three the draft is copied by hand.
+
+`stage ID` on a draft that is already staged runs nothing and exits 1 ("already staged"). `stage ID --replace` runs
+`adapter.replace` to put it back in its chat (whosaid format default: `adapter.stage` plus `--replace`; `replace` needs
+`stage`); on a draft that isn't staged `--replace` runs the plain stage command. With the whosaid format a stage counts
+only when whosaid prints `ID: staged in ...`; its `ID: skip, why` line, or no line, is exit 1 with the state left alone.
 
 `format: fleet` reads `{"messages": [{id, chat, topic, state, sha, line, messageId, replied}], "compose": [{chat, sha,
 line}]}`; `format: whosaid` reads `whosaid drafts list --json` (`to` is the chat, `content_hash`/`staged_hash`, a

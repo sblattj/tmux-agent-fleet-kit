@@ -409,6 +409,30 @@ eq "a whosaid skip line on stage exits 1" 1 "$rc"
 t "and relays whosaid's reason" has "$out" "already staged"
 t "and does not print OK" hasnot "$out" "OK m9"
 eq "and the ledger is not moved to staged" verified "$(state m9)"
+# review findings: --replace on a draft that isn't staged runs the plain stage (whosaid keeps its double-send guards);
+# a whosaid skip for another reason under --replace, or exit 0 with no staged line, is not a stage
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" >> "%s/restage.log"\nprintf "%%s: staged in kai. stager\\n" "$1"\n' "$T" > "$T/bin/fake-whosaid-ok"; chmod +x "$T/bin/fake-whosaid-ok"
+printf '{"adapter": {"format": "whosaid", "stage": ["%s", "{id}"]}}\n' "$T/bin/fake-whosaid-ok" > "$CFG"
+: > "$T/restage.log"
+out=$(ob stage m9 --replace); rc=$?
+eq "--replace on a verified draft exits 0" 0 "$rc"
+eq "and runs the plain stage command, without --replace" "m9" "$(cat "$T/restage.log")"
+eq "and m9 is staged" staged "$(state m9)"
+printf '#!/usr/bin/env bash\nprintf "%%s: skip, already in lee as your message at 2026-12-09T10:00; run mark-sent --check\\n" "$1"\n' > "$T/bin/fake-whosaid-sent"; chmod +x "$T/bin/fake-whosaid-sent"
+printf '{"adapter": {"format": "whosaid", "stage": ["%s", "{id}"]}}\n' "$T/bin/fake-whosaid-sent" > "$CFG"
+before=$(jq -r '.m7.stagedAt' "$L")
+out=$(ob stage m7 --replace); rc=$?
+eq "--replace that whosaid skips for another reason exits 1" 1 "$rc"
+t "and relays that reason" has "$out" "as your message"
+eq "and leaves stagedAt alone" "$before" "$(jq -r .m7.stagedAt "$L")"
+printf '{"adapter": {"format": "whosaid", "stage": ["true"]}}\n' > "$CFG"
+out=$(ob stage m7 --replace); rc=$?
+eq "whosaid exit 0 without a staged line exits 1" 1 "$rc"
+t "and says whosaid did not say it staged it" has "$out" "without saying it staged"
+printf '{"adapter": {"replace": ["true"]}}\n' > "$CFG"
+out=$(ob stage m7 --replace); rc=$?
+eq "adapter.replace without adapter.stage is a config error" 1 "$rc"
+t "and names it" has "$out" "adapter.replace needs adapter.stage"
 # no adapter: a staged draft needs --replace too, and --replace re-records it
 rm -f "$CFG"
 out=$(ob stage m7); rc=$?
