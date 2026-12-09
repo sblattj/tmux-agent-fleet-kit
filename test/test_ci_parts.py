@@ -3,7 +3,8 @@
 - split: every discovered file is in exactly one part, for several N; the local timings cache changes nothing; a file
   with no committed time still runs; the heaviest files land in different parts.
 - runs: real `run_all.py --part I/N` runs over stub test files in a scratch git tree, checked by that tree's own
-  check_parts.py. The untouched run is green. One part dropped, one file run twice, one file missing from a record, one
+  check_parts.py. The untouched run is green; it names the files with no committed time and --write-times writes
+  every file's time (Darwin records only). One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
 - workflow: tests.yml has its triggers, the matrix has exactly the parts the last job expects, and that job always runs,
   needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
@@ -31,7 +32,7 @@ ME = platform.system()
 class Split(unittest.TestCase):
     def test_every_file_in_exactly_one_part(self):
         names, times = run_all.discover(), run_all.load_times(run_all.CI_TIMES)
-        for n in (1, 2, 3, 4, 5, 9):
+        for n in (1, 2, 3, 4, 5, 8, 9):
             parts = run_all.split_parts(names, n, times)
             self.assertEqual(len(parts), n)
             self.assertEqual(sorted(x for p in parts for x in p), names)
@@ -116,6 +117,21 @@ class Runs(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("6 of 6 discovered files ran", out)
         self.assertIn("check_parts: PASS", out)
+
+    def test_untimed_files_are_named_not_failed(self):
+        rc, out = self.check()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("3 file(s) have no row in test/ci_times.tsv", out)
+        self.assertIn("test_d.sh, test_e.sh, test_f.py", out)
+
+    def test_write_times(self):
+        new = os.path.join(self.t, "times-" + os.path.basename(os.path.dirname(self.d)) + ".tsv")
+        rc, out = self.check("--write-times", new)
+        self.assertEqual(rc, 0, out)
+        with open(new) as f:
+            rows = [x.split("\t")[0] for x in f.read().splitlines() if not x.startswith("#")]
+        self.assertEqual(rows, ["test_a.sh", "test_b.sh", "test_c.sh", "test_d.sh", "test_e.sh", "test_f.py"]
+                         if ME == "Darwin" else [])
 
     def test_local_cache_does_not_change_the_split(self):
         os.makedirs(os.path.join(self.t, "odd", "tafk-tests"))

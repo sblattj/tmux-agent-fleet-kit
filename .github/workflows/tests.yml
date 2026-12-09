@@ -37,21 +37,26 @@ jobs:
   suite:
     name: suite (${{ matrix.os }}, ${{ matrix.part }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30  # a safety net: a part took 13 to 18 minutes on Linux and 22 to 27 on macOS in December 2026
+    timeout-minutes: 30  # a safety net: in December 2026 a macOS part took 22 to 27 minutes, a Linux part (of 4) 13 to 18
     strategy:
       fail-fast: false
       matrix:
-        # 5 macOS parts: the most macOS jobs GitHub runs at once for the whole account
+        # 5 macOS parts: the most macOS jobs GitHub runs at once for the whole account. macOS sets the run's wall
+        # time; 8 Linux parts (about 8 minutes each) keep Linux well under it, and more would not shorten the run.
         include:
           - {os: macos-latest, part: 1/5, id: 1}
           - {os: macos-latest, part: 2/5, id: 2}
           - {os: macos-latest, part: 3/5, id: 3}
           - {os: macos-latest, part: 4/5, id: 4}
           - {os: macos-latest, part: 5/5, id: 5}
-          - {os: ubuntu-latest, part: 1/4, id: 1}
-          - {os: ubuntu-latest, part: 2/4, id: 2}
-          - {os: ubuntu-latest, part: 3/4, id: 3}
-          - {os: ubuntu-latest, part: 4/4, id: 4}
+          - {os: ubuntu-latest, part: 1/8, id: 1}
+          - {os: ubuntu-latest, part: 2/8, id: 2}
+          - {os: ubuntu-latest, part: 3/8, id: 3}
+          - {os: ubuntu-latest, part: 4/8, id: 4}
+          - {os: ubuntu-latest, part: 5/8, id: 5}
+          - {os: ubuntu-latest, part: 6/8, id: 6}
+          - {os: ubuntu-latest, part: 7/8, id: 7}
+          - {os: ubuntu-latest, part: 8/8, id: 8}
     defaults:
       run:
         shell: bash
@@ -190,7 +195,18 @@ jobs:
           PARTS: ${{ runner.temp }}/parts
           RESULT: ${{ needs.suite.result }}
         run: |
-          mkdir -p "$PARTS"
+          mkdir -p "$PARTS" "$RUNNER_TEMP/ci-times"
           set -o pipefail
-          python3 test/check_parts.py "$PARTS" --expect Darwin=5 --expect Linux=4 --result "$RESULT" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 test/check_parts.py "$PARTS" --expect Darwin=5 --expect Linux=8 --result "$RESULT" \
+            --write-times "$RUNNER_TEMP/ci-times/ci_times.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # this run's macOS seconds per file, written only when the check passed: to refresh the split, download it and
+      # commit it as test/ci_times.tsv (a file with no row there counts as 30 s and can make one part run long)
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ci-times
+          path: ${{ runner.temp }}/ci-times/ci_times.tsv
+          if-no-files-found: ignore
+          overwrite: true
+          retention-days: 14

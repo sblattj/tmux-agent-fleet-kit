@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Check that the parts of a split CI run add up to the whole suite, on every system.
 
-    python3 test/check_parts.py DIR --expect Darwin=5 --expect Linux=4 [--result success] [--write-times FILE]
+    python3 test/check_parts.py DIR --expect Darwin=5 --expect Linux=8 [--result success] [--write-times FILE]
 
 DIR holds the part.json files that `run_all.py --part I/N` wrote, at any depth. Exits 0 only if, for every --expect
 SYSTEM=N, there is exactly one record for each part 1..N, every record is from this checkout's commit and discovered
 the files this checkout discovers, and each of those files ran exactly once and passed. --result is the parts' job
 result from GitHub (needs.<job>.result): anything but success fails, so a failed, cancelled or skipped part is red even
 if its record looks fine. The list of files comes from this checkout, never from the records.
---write-times makes a new test/ci_times.tsv from the Darwin records, only when the check passes.
+--write-times makes a new test/ci_times.tsv from the Darwin records, only when the check passes. CI keeps that file as
+the artifact ci-times, so a refresh is: download it and commit it as test/ci_times.tsv.
+Discovered files with no row in test/ci_times.tsv are listed (a note, not a problem): --part counts each as
+run_all.PART_DEFAULT_SECS, so a slow new file can make one part run long until the times are refreshed.
 """
 import argparse
 import collections
@@ -101,6 +104,12 @@ def write_times(path, records):
         f.writelines(head + [f"{n}\t{times[n]:.1f}\n" for n in sorted(times)])
 
 
+def untimed(files):
+    """Discovered files with no committed time: each counts as PART_DEFAULT_SECS in the split."""
+    times = run_all.load_times(run_all.CI_TIMES)
+    return [f for f in files if f not in times]
+
+
 def main():
     ap = argparse.ArgumentParser(description="Check that a split CI run covered the whole suite once per system.")
     ap.add_argument("dir")
@@ -116,6 +125,10 @@ def main():
     for system, n in sorted(dict(a.expect).items()):
         ran = [x for r in records if r["system"] == system for x in r["results"]]
         print(f"check_parts: {system}: {len({x['file'] for x in ran})} of {len(files)} discovered files ran, in {n} parts")
+    missing = untimed(files)
+    if missing:
+        print(f"check_parts: note: {len(missing)} file(s) have no row in test/ci_times.tsv, so --part counts each as "
+              f"{run_all.PART_DEFAULT_SECS:g} s: {', '.join(missing)}. Refresh it from this run's ci-times artifact.")
     print(f"check_parts: {'FAIL, ' + str(len(bad)) + ' problem(s)' if bad else 'PASS'}")
     if a.write_times and not bad:
         write_times(a.write_times, records)
