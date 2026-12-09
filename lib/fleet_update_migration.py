@@ -1152,12 +1152,15 @@ def main(argv=None):
         if not args.dry_run and installed != candidate:
             raise Refusal("migration module does not match the installed VERSION")
         if args.dry_run or args.check or args.worker:
-            def terminate(number, _frame):  # also a check or preview: the updater's limit stops it with TERM
-                for sig in (signal.SIGTERM, signal.SIGINT):  # Ctrl-C arrives twice, from the terminal and the updater
+            # also a check or preview: the updater's limit stops it with TERM, a closed terminal with HUP
+            stops = (signal.SIGTERM, signal.SIGINT) + (() if args.worker else (signal.SIGHUP,))
+
+            def terminate(number, _frame):
+                for sig in stops:  # Ctrl-C arrives twice, from the terminal and the updater
                     signal.signal(sig, signal.SIG_IGN)
                 raise Interrupted(number)
-            signal.signal(signal.SIGTERM, terminate)
-            signal.signal(signal.SIGINT, terminate)
+            for sig in stops:
+                signal.signal(sig, terminate)
             operate(Roots(), args)
             return 0
         return detached(argv)

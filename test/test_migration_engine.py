@@ -149,7 +149,8 @@ class Run(Case):
         self.assertEqual(code, -signal.SIGTERM)  # the command gets the signals again
 
     def test_a_check_stopped_by_the_updater_leaves_nothing_running(self):
-        """The updater ends a check or preview that takes too long with TERM; the command it runs must end too."""
+        """The updater ends a check or preview that takes too long with TERM, and a closed terminal with HUP; the command
+        it runs must end too."""
         mark = f"31.{os.getpid()}"
         driver = f"""
 import os, sys
@@ -157,18 +158,20 @@ sys.path.insert(0, {str(ROOT / 'lib')!r})
 import fleet_update_migration as core
 core.version = lambda root: (1, 0, 0)
 def operate(roots, args):
-    core.Ctx(roots, args.install_root, "preview").run(["sh", "-c", "kill -TERM %d; exec sleep {mark}" % os.getpid()], 60)
+    command = "kill -%s %d; exec sleep {mark}" % (sys.argv[2], os.getpid())
+    core.Ctx(roots, args.install_root, "preview").run(["sh", "-c", command], 60)
 core.operate = operate
-for mode in sys.argv[1:]:
-    sys.exit(core.main(["--from", "v1.0.0", "--to", "v1.0.0", "--install-root", {str(ROOT)!r}, mode]))
+sys.exit(core.main(["--from", "v1.0.0", "--to", "v1.0.0", "--install-root", {str(ROOT)!r}, sys.argv[1]]))
 """
         self.addCleanup(subprocess.run, ["pkill", "-f", f"sleep {mark}"], check=False)
         for mode in ("--check", "--dry-run"):
-            with self.subTest(mode=mode):
-                result = subprocess.run([sys.executable, "-B", "-c", driver, mode], capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
-                left = subprocess.run(["pgrep", "-f", f"sleep {mark}"], capture_output=True, text=True).stdout
-                self.assertEqual(left, "")
+            for sig in (signal.SIGTERM, signal.SIGHUP):
+                with self.subTest(mode=mode, signal=sig.name):
+                    result = subprocess.run([sys.executable, "-B", "-c", driver, mode, sig.name[3:]], capture_output=True,
+                                            text=True, timeout=30)
+                    self.assertEqual(result.returncode, 128 + sig, result.stderr)
+                    left = subprocess.run(["pgrep", "-f", f"sleep {mark}"], capture_output=True, text=True).stdout
+                    self.assertEqual(left, "")
 
 
 class Stop(Case):
