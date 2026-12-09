@@ -4,20 +4,24 @@
 After a Claude login change, a running or resumed Claude session stops at that dialog. This answers it, only when the
 account the session was started under AND the account signed in now are both in the owner's own macsub vault.
 
-  fleet account-dialog status                  the setting, the watcher and the failed tries per lane
-  fleet account-dialog answer NAME [--mode M]  one lane, once (ROUTE, AUTH or the human); --mode works with the setting off
-  fleet account-dialog check NAME              dry run: what the dialog offers, whether the accounts are allowed and what
-                                               each mode would do; presses nothing, writes nothing
-  fleet account-dialog ensure                  start the watcher unless it runs or the setting is off
-  fleet account-dialog run [--once] [--poll S] the watcher
+  fleet account-dialog status                           the setting, the watcher and the failed tries per lane
+  fleet account-dialog answer (NAME|--all) [--mode M]   one lane, or --all live Claude lanes (desks first, for macsub's
+                                                        account swap), once (ROUTE, AUTH or the human); --mode works
+                                                        with the setting off
+  fleet account-dialog check [NAME|--all]               dry run: what the dialog offers, whether the accounts are allowed
+                                                        and what each mode would do; presses nothing, writes nothing
+  fleet account-dialog ensure                           start the watcher unless it runs or the setting is off
+  fleet account-dialog run [--once] [--poll S]          the watcher
 
 Setting: roles.toml, top level, `account_dialog`:
   off       (kit default) nothing is pressed; the dialog is AUTH's, as before
   fresh     Exit Claude Code, then a fresh start from a new handoff (`fleet handoff`, `fleet reopen --fresh`); a goal lane
             gets its /goal again, a desk goes back to its own place
+  copy      Claude's 'Copy to <account> and continue': never sets 'don't ask again', forks the conversation into a new
+            Claude session id under the signed-in account, and updates the lane's roster row to follow the new session id
+            (so fleet tick, goal re-arm, park and reopen follow the copied session); where Copy is not offered, as fresh
   continue  Claude's own 'Continue, and don't ask again for A -> B' where the dialog offers it (same session id; Claude
             saves the approval and shares the session's history with the signed-in account), else as fresh
-'Copy to <account> and continue' is never confirmed, whatever the setting.
 
 Vault: ${MACSUB_HOME:-~/.macsub}/accounts/*.json; only oauthAccount.accountUuid and organizationUuid are read, compared
 with the last session-owner row of the transcript and with the signed-in account in Claude's config. No vault, no owner
@@ -27,7 +31,7 @@ What drives it: the watcher, a plain process (no model) in the tmux session `<fl
 Claude lane's pane each POLL seconds, desks first. `fleet launch`, `fleet desks up` and `fleet tick` start it when it is
 not running. It stops by itself once the setting has been off for OFF_FOR seconds (a file being rewritten is empty for a
 moment, issue #403); a roles.toml that fails its check is not off (it waits for the file to be fixed, pressing nothing),
-and its window starts it again when it dies. The launch proof of a resume also presses Continue itself.
+and its window starts it again when it dies. The launch proof of a resume also presses Continue or Copy itself.
 A login that moves in the MIDDLE of a turn shows no dialog: Claude ends the turn with "nothing was sent" and asks only once a
 message comes. The watcher knows that state by the transcript's last row (fleet_stopped), checks the accounts the same way,
 sends one message per stop, then answers the dialog that opens. Nothing is typed over unsent text.
@@ -55,6 +59,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import fleet_mesh as mesh  # noqa: E402
 import fleet_roles  # noqa: E402
+import fleet_roster  # noqa: E402
 import fleet_session_owner as owner  # noqa: E402
 import fleet_stopped as stopped  # noqa: E402
 import fleet_limit_resume as limit  # noqa: E402
@@ -65,17 +70,19 @@ POLL = 10
 MAX_FAILS = 3
 OFF_FOR = 5  # seconds the setting must read off, with no other reading in between, before the watcher ends (issue #403)
 WOKE = 30  # seconds the one message to a stopped session has to show an effect; FLEET_ACCOUNT_DIALOG_WOKE overrides
-MODES = ("fresh", "continue")
+COPY_WAIT = 10  # seconds Copy has to register its new session id in sessions/<pid>.json; FLEET_ACCOUNT_DIALOG_COPY_WAIT overrides
+MODES = ("fresh", "copy", "continue")
 DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if d not in ("AUTH", "ROUTE", "DECIDE"))
 # what the watcher's tmux window must see of the starter's environment (the tmux server's own may be older)
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
-            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE", "FLEET_GH_BIN") + limit.PASS_ENV
+            "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE", "FLEET_ACCOUNT_DIALOG_COPY_WAIT",
+            "FLEET_GH_BIN") + limit.PASS_ENV
 
 
 def mode():
-    """off, fresh or continue (an invalid roles.toml is off: fleet_roles falls back to the kit default)."""
+    """off, fresh, copy or continue (an invalid roles.toml is off: fleet_roles falls back to the kit default)."""
     return fleet_roles.resolve("account_dialog")[0] or "off"
 
 
@@ -227,8 +234,8 @@ def _pane_there(pane):
 
 
 def press(pane, sid, want):
-    """Answer the dialog in `pane` with want = "continue" or "exit". One of: "continued", "exited", "gone" (no dialog),
-    "not-offered" (no Continue option), "busy: ..." (try later), "refused: ..." (accounts), "failed: ..."."""
+    """Answer the dialog in `pane` with want = "continue", "copy" or "exit". One of: "continued", "copied", "exited",
+    "gone" (no dialog), "not-offered" (option absent), "busy: ..." (try later), "refused: ..." (accounts), "failed: ..."."""
     def gate():  # read again right before each Enter: a swap can land in between
         return refusal(sid)
     with mesh._PaneLock(pane) as got:
@@ -257,7 +264,7 @@ def _answer(pane, want, gate):
             if _shows(pane):
                 last = "the dialog does not fit its pane"
                 continue
-            return "continued" if confirmed else "gone"
+            return ("copied" if want == "copy" else "continued") if confirmed else "gone"
         if busy:
             return "busy: " + busy
         if d["kind"] == "main":
@@ -270,16 +277,159 @@ def _answer(pane, want, gate):
                         return "exited"
                     time.sleep(0.2)
                 return "failed: Exit was picked but the pane is still there"
-        elif d["kind"] == "confirm-continue" and want == "continue":
+        elif (d["kind"] == "confirm-continue" and want == "continue") or (
+                d["kind"] == "confirm-copy" and want == "copy"):
             r = _pick(pane, d["kind"], "yes", end, gate)
             confirmed = confirmed or r is None
-        else:  # a Copy confirm, one whose title is not known, or any confirm when the answer is Exit
+        else:  # a confirm for the other option, one whose title is not known, or any confirm when the answer is Exit
             r = _pick(pane, d["kind"], "back", end)
         if r and r.startswith("refused"):
             return r
         if r and r != CHANGED:
             last = r
     return "failed: " + last
+
+
+# ---------------------------------------------------------------- Copy, then follow the new session id
+
+def _pane_claude_session(entry, pane):
+    """(claude_pid, session_id) of the live Claude process running inside `pane` (including under a --no-proof wrapper
+    shell), or (None, None)."""
+    roots = set()
+    pout = mesh._tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}") if pane else None
+    if pout and pout.strip().isdigit():
+        roots.add(int(pout.strip()))
+    if entry.get("pid"):
+        try:
+            roots.add(int(entry["pid"]))
+        except (ValueError, TypeError):
+            pass
+    if not roots:
+        return None, None
+    tree = set(roots)
+    try:
+        ps = subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            stdin=subprocess.DEVNULL, timeout=15, universal_newlines=True)
+        out = ps.stdout if ps.returncode == 0 else ""
+    except (subprocess.TimeoutExpired, OSError):
+        out = ""
+    if out:
+        children = {}
+        for ln in out.splitlines():
+            parts = ln.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        q = list(tree)
+        while q:
+            cur = q.pop()
+            for ch in children.get(cur, ()):
+                if ch not in tree:
+                    tree.add(ch)
+                    q.append(ch)
+    best = (-1, None, None)
+    sdir = os.path.join(mesh._claude_home(), "sessions")
+    for p in sorted(tree):
+        try:
+            os.kill(p, 0)
+        except PermissionError:
+            pass
+        except OSError:
+            continue
+        try:
+            with open(os.path.join(sdir, "%d.json" % p)) as f:
+                sess = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(sess, dict) or sess.get("pid", p) != p:
+            continue
+        now = sess.get("sessionId")
+        if not isinstance(now, str) or not now:
+            continue
+        ts = sess.get("updatedAt") or sess.get("sessionSince") or 0
+        key = ts if isinstance(ts, (int, float)) else 0
+        if key >= best[0]:
+            best = (key, p, now)
+    return best[1], best[2]
+
+
+def _rearm_if_unblocked(name):
+    """When `name` holds a goal-wait marker and an unread message already unblocks it (for example an answer delivered
+    while `account_dialog` was off), trigger `maybe_rearm` against the updated roster row without moving its cursor."""
+    marker = mesh.read_goal_wait(name)
+    if not marker:
+        return
+    entry = mesh.load_roster().get(name)
+    if not isinstance(entry, dict):
+        return
+    unread = mesh.read_inbox(name, all_msgs=True)[mesh.read_cursor(name):]
+    for m in unread:
+        if isinstance(m, dict) and mesh.rearm_reason(m.get("from"), m.get("text"), marker):
+            mesh.maybe_rearm(m.get("from"), name, m.get("text"), entry)
+            return
+
+
+def _adopt_copied_session(name, pane, roster_sid, old_sid, new_sid, cpid):
+    """Point `name`'s roster row (and launch.json when present) at `new_sid` after Claude's Copy."""
+    adopted = [False]
+
+    def apply(r):
+        row = r.get(name)
+        if not isinstance(row, dict) or row.get("pane") != pane:
+            return r
+        if row.get("session_id") not in (roster_sid, old_sid, new_sid):
+            return r
+        upd = dict(row, session_id=new_sid)
+        if cpid:
+            upd["pid"] = cpid
+        res_cmd = upd.get("resume")
+        if isinstance(res_cmd, str):
+            for prev in (roster_sid, old_sid):
+                if prev and prev in res_cmd:
+                    res_cmd = res_cmd.replace(prev, new_sid)
+            upd["resume"] = res_cmd
+        if not upd.get("laneId") and not upd.get("legacyLaneSession") and roster_sid and roster_sid != new_sid:
+            upd["legacyLaneSession"] = roster_sid
+        r[name] = upd
+        adopted[0] = True
+        return r
+
+    fleet_roster.update(apply, mesh.state_dir())
+    if not adopted[0]:
+        return False
+    lp = os.path.join(mesh.state_dir(), "launch", mesh._check_name(name) + ".launch.json")
+    try:
+        if os.path.isfile(lp):
+            with open(lp) as f:
+                ld = json.load(f)
+            if isinstance(ld, dict) and ld.get("sessionId") in (roster_sid, old_sid):
+                ld["sessionId"] = new_sid
+                mesh._atomic_write(lp, json.dumps(ld, indent=2) + "\n")
+    except (OSError, ValueError):
+        pass
+    _rearm_if_unblocked(name)
+    return True
+
+
+def _follow_copy(name, entry, pane, old_sid):
+    """Wait for Claude in `pane` to register its copied session id (`!= old_sid`) and move the roster row to it."""
+    roster_sid = entry.get("session_id")
+    secs = mesh._env_float("FLEET_ACCOUNT_DIALOG_COPY_WAIT", COPY_WAIT)
+    end = time.time() + secs
+    cpid, new_sid = None, None
+    while time.time() < end:
+        cpid, cand = _pane_claude_session(entry, pane)
+        if cand and cand != old_sid:
+            new_sid = cand
+            break
+        time.sleep(0.1)
+    if not new_sid:
+        return "failed: Copy was confirmed, but Claude did not register a new session id within %gs" % secs
+    tend = min(end, time.time() + 2.0)
+    while time.time() < tend and not mesh._claude_transcript(new_sid):
+        time.sleep(0.05)
+    if not _adopt_copied_session(name, pane, roster_sid, old_sid, new_sid, cpid):
+        return "failed: Copy created session %s, but %s's roster row moved meanwhile" % (new_sid, name)
+    return "copied (%s -> %s)" % (roster_sid or old_sid, new_sid)
 
 
 # ---------------------------------------------------------------- Exit, then a fresh start
@@ -520,31 +670,54 @@ def handle(name, how, only_continue=False):
         return "none"
     e, sid, pane = got
     stop = None
+    already = None
     if not _shows(pane):
         stop = None if only_continue or not _pane_there(pane) else _refused_turn(sid)
         if not stop:
-            return "none"
+            if how == "copy" and _pane_there(pane):
+                cpid, now_sid = _pane_claude_session(e, pane)
+                if now_sid and now_sid != e["session_id"]:
+                    why = refusal(e["session_id"]) or (refusal(now_sid) if mesh._claude_transcript(now_sid) else None)
+                    if why:
+                        already = "refused: " + why
+                    elif _adopt_copied_session(name, pane, e["session_id"], e["session_id"], now_sid, cpid):
+                        already = "copied (%s -> %s)" % (e["session_id"], now_sid)
+            if not already:
+                return "none"
     if mesh.lane_parking(name):
         return "busy: the lane is being parked"
-    res = _nudge(name, e, sid, pane, stop) if stop else "dialog"
-    if res == "dialog":
-        res = press(pane, sid, "continue") if how == "continue" else "not-offered"
-        if res == "not-offered" and not only_continue:
-            res = fresh(name, e, sid, pane)
+    if already:
+        res = already
+    else:
+        res = _nudge(name, e, sid, pane, stop) if stop else "dialog"
+        if res == "dialog":
+            if how == "continue":
+                res = press(pane, sid, "continue")
+            elif how == "copy":
+                res = press(pane, sid, "copy")
+                if res == "copied":
+                    res = _follow_copy(name, e, pane, sid)
+            else:
+                res = "not-offered"
+            if res == "not-offered" and not only_continue:
+                res = fresh(name, e, sid, pane)
     if res.startswith(("busy", "gone", "not-offered")):
         return res
     mesh.log("account-dialog %s: %s" % (name, res))
     row = _row(name, sid, pane)
-    if res.startswith(("continued", "fresh", "went on")):
+    if res.startswith(("continued", "copied", "fresh", "went on")):
+        if res.startswith("continued"):
+            _rearm_if_unblocked(name)
         # the count of messages ends only once the model answered: a session refused again and again must end at AUTH
         row.update(fails=0, gaveUp=False)
-        _save_try(name, row if row.get("woke") and not res.startswith("fresh") else None)
+        _save_try(name, row if row.get("woke") and not res.startswith(("fresh", "copied")) else None)
         return res
     told = row.get("gaveUp")
     row.update(fails=row["fails"] + 1, last=res, at=mesh.now())
-    # trying again won't change those; "unmoved" is only about the message: a dialog that opens later is still answered
+    # trying again won't change those (and after a confirmed Copy the dialog is already gone);
+    # "unmoved" is only about the message: a dialog that opens later is still answered
     row["gaveUp"] = "unmoved" if res.startswith("unmoved") else (
-        res.startswith(("refused", "stopped")) or row["fails"] >= MAX_FAILS)
+        res.startswith(("refused", "stopped", "failed: Copy ")) or row["fails"] >= MAX_FAILS)
     _save_try(name, row)
     if row["gaveUp"] and not told:
         _hand_over(name, res)
@@ -607,9 +780,33 @@ def scan(on):
     return out
 
 
+def live_claude_lanes():
+    """Every live Claude tmux lane in its own pane, AUTH/ROUTE/DECIDE and other desks first, then sorted workers."""
+    names = [n for n in mesh.load_roster() if entry_of(n)]
+    return [d for d in DESK_ORDER if d in names] + sorted(n for n in names if n not in DESK_ORDER)
+
+
+def answer_all(how):
+    """Run handle(name, how) over every live Claude lane, desks first. Returns [(name, ok, res)] for lanes acted on."""
+    out = []
+    for n in live_claude_lanes():
+        try:
+            res = handle(n, how)
+            if res.startswith("busy: another sender"):
+                time.sleep(0.5)
+                res = handle(n, how)
+        except Exception as e:
+            res = "error: %s" % e
+            mesh.log("account-dialog %s: %s" % (n, res))
+        if res == "none":
+            continue
+        out.append((n, res.startswith(("continued", "copied", "fresh", "went on")), res))
+    return out
+
+
 def _stamp():
     out = []
-    for f in (__file__, mesh.__file__, stopped.__file__, limit.__file__, fleet_table.__file__):
+    for f in (__file__, mesh.__file__, stopped.__file__, limit.__file__, fleet_table.__file__, fleet_roster.__file__):
         try:
             out.append(os.stat(f).st_mtime)
         except OSError:
@@ -720,11 +917,15 @@ def main(argv):
     e.add_argument("--max", type=int, default=0, help="end after this many seconds (the mesh servers' check)")
     sp.add_parser("status")
     a = sp.add_parser("answer")
-    a.add_argument("name")
+    a.add_argument("name", nargs="?")
+    a.add_argument("--all", action="store_true", dest="all_lanes",
+                   help="every live Claude lane, desks first (for an account swap)")
     a.add_argument("--mode", choices=MODES)
     c = sp.add_parser("check")
-    c.add_argument("name")
-    p = sp.add_parser("proof", help="bin/fleet's resume proof: Continue only; exit 0 when the lane is past the dialog")
+    c.add_argument("name", nargs="?")
+    c.add_argument("--all", action="store_true", dest="all_lanes",
+                   help="every live Claude lane, desks first")
+    p = sp.add_parser("proof", help="bin/fleet's resume proof: Continue or Copy; exit 0 when the lane is past the dialog")
     p.add_argument("name")
     t = sp.add_parser("takes", help="exit 0 while the watcher may still get lane NAME past the dialog, 1 when it is AUTH's")
     t.add_argument("name")
@@ -745,28 +946,59 @@ def main(argv):
                                                     row.get("at"), row.get("last")))
         return 0
     if o.cmd == "check":
+        if bool(o.name) == bool(o.all_lanes):
+            print("FAIL account-dialog check: pass a lane NAME or --all (not both)")
+            return 2
+        if o.all_lanes:
+            any_ready = False
+            for n in live_claude_lanes():
+                lines, ready = check(n)
+                any_ready = any_ready or ready
+                print("\n".join(["== %s ==" % n] + lines + [
+                    "answer would %s" % ("press keys now" if ready else "press nothing now")]))
+            return 0 if any_ready else 1
         lines, ready = check(o.name)
         print("\n".join(lines + ["answer would %s" % ("press keys now" if ready else "press nothing now")]))
         return 0 if ready else 1
     if o.cmd == "answer":
-        how = o.mode or mode()
-        if how not in MODES:
-            print("FAIL account-dialog %s: the setting is off; pass --mode continue or --mode fresh" % o.name)
+        if bool(o.name) == bool(o.all_lanes):
+            print("FAIL account-dialog answer: pass a lane NAME or --all (not both)")
             return 2
+        how = o.mode or mode()
+        target = "--all" if o.all_lanes else o.name
+        if how not in MODES:
+            print("FAIL account-dialog %s: the setting is off; pass --mode copy, --mode continue or --mode fresh"
+                  % target)
+            return 2
+        if o.all_lanes:
+            rows = answer_all(how)
+            if not rows:
+                print("OK account-dialog --all: no live Claude lane needed an answer")
+                return 0
+            fails = 0
+            for n, ok, res in rows:
+                if not ok:
+                    fails += 1
+                print("%s account-dialog %s: %s" % ("OK" if ok else "FAIL", n, res))
+                sys.stdout.flush()
+            return 1 if fails else 0
         res = handle(o.name, how)
-        ok = res.startswith(("continued", "fresh", "went on"))
+        ok = res.startswith(("continued", "copied", "fresh", "went on"))
         print("%s account-dialog %s: %s" % ("OK" if ok else "FAIL", o.name,
                                             "no account dialog in its pane" if res == "none" else res))
         return 0 if ok else 1
     if o.cmd == "proof":
         res, end = "not-offered", time.time() + 30
-        while mode() == "continue":
-            res = handle(o.name, "continue", only_continue=True)
+        while True:
+            how = mode()
+            if how not in ("continue", "copy"):
+                break
+            res = handle(o.name, how, only_continue=True)
             if not res.startswith("busy") or time.time() > end:  # busy: the watcher may be at the same pane
                 break
             time.sleep(0.5)
         print(res)
-        return 0 if res.startswith(("continued", "gone", "none")) else 1
+        return 0 if res.startswith(("continued", "copied", "gone", "none")) else 1
     if o.cmd == "takes":
         return 0 if pending(o.name) else 1
     ap.print_help()

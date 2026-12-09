@@ -2,6 +2,7 @@
 # Refresh from a green run's suite-part-* artifacts: python3 test/check_parts.py DIR --expect ... --write-times test/ci_times.tsv
 test_account_dialog.py	0.3
 test_account_dialog_answer.sh	260.2
+test_account_dialog_copy.sh	118.0
 test_account_dialog_stopped.sh	125.9
 test_account_dialog_watch.py	0.4
 test_account_routing.py	205.6

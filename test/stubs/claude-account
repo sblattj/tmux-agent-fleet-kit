@@ -103,6 +103,36 @@ def menu(title, body, rows, at, arm=0.0, deaf=False):
         draw(title, body, rows, at)
 
 
+def fork_session():
+    global sid
+    old_sid, new_sid = sid, str(uuid.uuid4())
+    old_tr = os.path.join(HOME, "projects", "slug", old_sid + ".jsonl")
+    copied = []
+    if os.path.isfile(old_tr):
+        with open(old_tr) as fh:
+            for ln in fh:
+                try:
+                    rec = json.loads(ln)
+                    if isinstance(rec, dict) and "sessionId" in rec:
+                        rec["sessionId"] = new_sid
+                    copied.append(json.dumps(rec) + "\n")
+                except ValueError:
+                    copied.append(ln)
+    o = signed_in()
+    copied.append(json.dumps({"type": "session-owner", "sessionId": new_sid,
+                              "accountUuid": o["accountUuid"],
+                              "organizationUuid": o["organizationUuid"]}) + "\n")
+    copied.append(json.dumps({"type": "derived-from", "v": 1, "sessionId": new_sid,
+                              "sessions": [{"type": "claude_code_session", "id": old_sid, "via": "fork"}]}) + "\n")
+    os.makedirs(os.path.join(HOME, "projects", "slug"), exist_ok=True)
+    with open(os.path.join(HOME, "projects", "slug", new_sid + ".jsonl"), "w") as fh:
+        fh.writelines(copied)
+    sid = new_sid
+    with open(os.path.join(HOME, "sessions", "%d.json" % os.getpid()), "w") as fh:
+        json.dump({"pid": os.getpid(), "sessionId": sid, "status": "idle", "updatedAt": int(time.time() * 1000),
+                   "formerNames": [{"name": name, "sessionId": old_sid}]}, fh)
+
+
 def dialog(words):
     opts = [w for w in words if w in ROWS]
     at = 0
@@ -126,6 +156,10 @@ def dialog(words):
         yes = menu(title, " Continuing this conversation in a new account shares its history, including the files that\n"
                    " Claude read, with that account.\n", ["Continue", "Go Back"], 1, arm=0.5)
         if yes == 0:
+            if w == "copy" and "nofork" not in words:
+                fork_session()
+            elif w == "continue":
+                note("dont_ask_again", "set")
             note("picks", "COPIED" if w == "copy" else "CONTINUED")
             os.remove(CFG)
             return
@@ -212,12 +246,30 @@ def refused(words):
         return
 
 
-def prompt_box():
-    sys.stdout.write("\033[2J\033[H> ")
+def prompt_box(box=""):
+    sys.stdout.write("\033[2J\033[H> " + box)
     sys.stdout.flush()
 
 
-prompt_box()
+def handle_prompt_line(text):
+    if text.startswith("/goal "):
+        cond = text[6:]
+        row(type="user", message={"role": "user",
+                                  "content": "<local-command-stdout>Goal set: %s</local-command-stdout>" % cond})
+        row(type="attachment", attachment={"type": "goal_status", "met": False, "condition": cond})
+        note("turns", "goal %s" % cond)
+    elif text.strip() == "/compact":
+        row(type="system", subtype="compact_boundary")
+        note("turns", "compact")
+    elif text.strip():
+        said("user", text)
+        said("assistant", "ok")
+        note("turns", "typed %s" % text)
+
+
+sys.stdout.write("\033[?2004h")
+box = ""
+prompt_box(box)
 end = time.time() + 600
 REFUSE = os.path.join(D, name + ".refuse")
 while time.time() < end:
@@ -225,12 +277,31 @@ while time.time() < end:
         with open(REFUSE) as fh:
             words = fh.read().split()
         os.remove(REFUSE)
+        box = ""
         refused(words)
-        prompt_box()
+        prompt_box(box)
     elif os.path.exists(CFG):
         with open(CFG) as fh:
             words = fh.read().split()
+        box = ""
         dialog(words)
-        prompt_box()
-    elif key() == "enter":
-        prompt_box()
+        prompt_box(box)
+    elif select.select([0], [], [], 0.1)[0]:
+        b = os.read(0, 65536)
+        if b.startswith(b"\x1b[200~"):
+            while b"\x1b[201~" not in b:
+                b += os.read(0, 65536)
+            b = b[6:b.index(b"\x1b[201~")]
+        if b in (b"\r", b"\n"):
+            if box:
+                handle_prompt_line(box)
+                box = ""
+            prompt_box(box)
+        elif b == b"\x0b":
+            box = ""
+            prompt_box(box)
+        elif b == b"\x01" or b.startswith(b"\x1b"):
+            pass
+        else:
+            box += b.decode(errors="replace")
+            prompt_box(box)

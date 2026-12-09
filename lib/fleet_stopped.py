@@ -29,7 +29,7 @@ HOOK_MAX = 8 * 86400  # seconds the hook waits: longer than a weekly limit; its 
 LOGIN = "stored_login_refused"  # the login changed in the middle of the turn
 LIMIT = "usage_limit_reached"
 # apiError -> (roles.toml key, the values that turn its wake on): the hook waits for nothing else
-SETTINGS = {LOGIN: ("account_dialog", ("fresh", "continue")), LIMIT: ("limit_resume", ("on",))}
+SETTINGS = {LOGIN: ("account_dialog", ("fresh", "copy", "continue")), LIMIT: ("limit_resume", ("on",))}
 
 
 def rows(sid):
