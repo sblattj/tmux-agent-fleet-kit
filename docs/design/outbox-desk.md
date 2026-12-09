@@ -136,8 +136,9 @@ ledger and leaves sending off.
 
 `test/test_outbox_role_trust.sh` runs real commands from rostered desk and worker processes and from detached
 shells. It also exercises tmux pane identity, misleading environment variables and failure to resolve ancestry.
-`test/test_outbox.sh` uses a fake snapshot adapter to cover preview masking, edit invalidation, disabled
-configuration, concurrent execution, restart, replay and ambiguous results. Fake adapters write local files only.
+`test/test_outbox.sh` and its parts (`test/test_outbox_send.sh`, `_regress`, `_desks`) use a fake snapshot adapter
+to cover preview masking, edit invalidation, disabled configuration, concurrent execution, restart, replay and
+ambiguous results. Fake adapters write local files only.
 
 The caller check constrains ordinary fleet command use. The same OS user can modify trusted local state and
 configuration, including the roster and executable adapters. Keep these files private.
