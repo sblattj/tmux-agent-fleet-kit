@@ -130,6 +130,16 @@ class Split(unittest.TestCase):
         times = run_all.load_times(run_all.CI_TIMES_LINUX)
         self.assertEqual([n for n in run_all.discover() if n not in times], [])
 
+    def test_quiet_file_costs_every_slot(self):
+        # q runs alone (the part's other slots idle), so with 3 slots it weighs 30, not 10, and b moves off its part
+        times = {"test_q.py": 10.0, "test_b.py": 9.0, "test_c.py": 8.0, "test_d.py": 12.0}
+        plain = run_all.split_parts(sorted(times), 2, times)
+        self.assertIn(["test_b.py", "test_q.py"], plain)
+        parts = run_all.split_parts(sorted(times), 2, times, {"test_q.py"}, 3)
+        self.assertIn(["test_q.py"], parts)
+        self.assertIn(["test_b.py", "test_c.py", "test_d.py"], parts)
+        self.assertEqual(run_all.split_parts(sorted(times), 2, times, {"test_q.py"}, 1), plain)
+
     def test_unknown_file_still_runs(self):
         parts = run_all.split_parts(["test_a.py", "test_new.py"], 2, {"test_a.py": 1.0})
         self.assertEqual(sorted(x for p in parts for x in p), ["test_a.py", "test_new.py"])
