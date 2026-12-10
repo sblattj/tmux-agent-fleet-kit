@@ -58,6 +58,9 @@ srcsum() { (cd "$KIRO_HOME" && find settings agents -type f -exec shasum {} + | 
 printf '{"chat.defaultModel":"some-model","chat.disableAutoCompaction":true}\n' > "$KIRO_HOME/settings/cli.json"
 printf '{"mcpServers":{"theirs":{"command":"true","args":[]}}}\n' > "$KIRO_HOME/settings/mcp.json"
 printf '{"name":"main","prompt":"mine"}\n' > "$KIRO_HOME/agents/main.json"
+# the human's fleet-worker as install/kiro.sh wrote it, then customized (a browser server of their own)
+printf '{"name":"fleet-worker","tools":["*"],"mcpServers":{"mine-cdp":{"command":"true"}}}\n' > "$KIRO_HOME/agents/fleet-worker.json"
+mkdir -p "$KIRO_HOME/steering"; printf 'my steering\n' > "$KIRO_HOME/steering/mine.md"
 SRC_BEFORE=$(srcsum)
 printf 'reply hi\n' > "$T/p.txt"
 
@@ -82,9 +85,13 @@ eq "tmux lane home: 200k of a 1M window is 20%" 20 "$(pct "$LH")"
 t "tmux lane home: auto-compaction turned back on" jq -e '."chat.disableAutoCompaction" == false' "$LH/settings/cli.json"
 t "launch logs threshold, window, model and percent" bash -c 'printf "%s" "$1" | grep -q "kiro compact: threshold=200000 (.*) window=1000000 model=some-model percent=20 file=$2/settings/cli.json"' _ "$out" "$LH"
 t "the kiro process got the lane home as KIRO_HOME" grep -qx "KIRO_HOME=$LH" "$FLEET_STATE/stub-kiro.env"
-t "the kiro process runs the role agent from the lane home" grep -qx -- "fleet-worker" "$FLEET_STATE/stub-kiro.argv"
-t "lane home: fleet agents installed" test -f "$LH/agents/fleet-worker.json"
-t "lane home: the human's MCP server kept, fleet added" jq -e '.mcpServers.theirs and .mcpServers.fleet' "$LH/settings/mcp.json"
+t "the kiro process runs the role agent" grep -qx -- "fleet-worker" "$FLEET_STATE/stub-kiro.argv"
+eq "lane home: agents are the human's own (a link)" "$KIRO_HOME/agents" "$(readlink "$LH/agents")"
+t "lane home: the human's customized fleet-worker is what the lane sees" jq -e '.mcpServers."mine-cdp"' "$LH/agents/fleet-worker.json"
+eq "lane home: steering is the human's own (a link)" "$KIRO_HOME/steering" "$(readlink "$LH/steering")"
+t "lane home: mcp.json is a copy of the human's" cmp -s "$KIRO_HOME/settings/mcp.json" "$LH/settings/mcp.json"
+t "lane home: settings are copies, not links" bash -c '[ -f "$1/settings/cli.json" ] && [ ! -L "$1/settings/cli.json" ] && [ ! -L "$1/settings" ]' _ "$LH"
+t "lane home: no permission preset the human's home lacks" test ! -e "$LH/settings/permissions.yaml"
 eq "lane home: sessions link to the source home" "$KIRO_HOME/sessions" "$(readlink "$LH/sessions")"
 SID=$(rj kc1 session_id)
 t "the lane's session landed in the source home's sessions" bash -c 'ls -d "$1"/sessions/*/"$2"' _ "$KIRO_HOME" "$SID"

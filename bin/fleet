@@ -592,15 +592,16 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
 proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
 
 kiro_tmux_home() { # issue #571, cmd_launch locals: a tmux kiro lane's overlay KIRO_HOME, so its compaction percent
-  # never touches the human's ~/.kiro. Settings and fleet agents are the lane's own; sessions, powers and extensions
-  # link to the source home (sessions are home-scoped), so a reopen, a move or a desk that ran in ~/.kiro keeps its
-  # sessions. A reopen keeps the home the roster recorded. Sets KIRO_HOME (local to cmd_launch) for the rest of it.
+  # never touches the human's ~/.kiro. The overlay is the source home with its own copy of settings/: agents,
+  # steering, sessions and the rest are symlinks (sessions are home-scoped), so the lane runs as it did in ~/.kiro
+  # and a reopen, a move or a desk that ran there keeps its session. A reopen keeps the home the roster recorded.
+  # Sets KIRO_HOME (local to cmd_launch) for the rest of it.
   local lh= out
   [ "$resume" = 0 ] || lh=$(roster_get "$name" kiroHome)
   lh=${lh:-$STATE/kiro-home/$name}
-  if [ "$dry" = 1 ]; then printf '## kiro lane home (dry run: not built; agents checked in the source) %s over %s\n' "$lh" "$khome" >&2
+  if [ "$dry" = 1 ]; then printf '## kiro lane home (dry run: not built; agents and settings checked in the source) %s over %s\n' "$lh" "$khome" >&2
   else
-    out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" overlay --lane-home "$lh" --source "$khome" --role "$role" 2>&1) ||
+    out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" overlay --lane-home "$lh" --source "$khome" 2>&1) ||
       die "kiro lane home for $name: ${out#FAIL }"
     lh=${out##*$'\n'}
     kiro_compact_apply "$lh"
@@ -820,6 +821,8 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
     codex) keys+=(CODEX_HOME) ;;
   esac
   for key in "${keys[@]}"; do browser_env+=("$key=$(launch_config_env "$key")"); done
+  # issue #571: a dry run builds no overlay home; the overlay mirrors the source's agents and settings, so check those
+  [ "$transport:$cli:$dry" != tmux:kiro:1 ] || browser_env+=("KIRO_HOME=$khome")
   if [ "$transport:$cli" = acp:kiro ]; then
     source=${KIRO_HOME:-$HOME/.kiro}
     kit_agent=$krole

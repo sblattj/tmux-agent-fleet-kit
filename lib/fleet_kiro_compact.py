@@ -9,15 +9,19 @@ lane's own KIRO_HOME. It never writes the human's ~/.kiro.
 
   fleet_kiro_compact.py apply --home H --bin B [--model M]
       write the percent into H/settings/cli.json; prints `kiro compact: threshold=T window=W model=M percent=P file=F`
-  fleet_kiro_compact.py overlay --lane-home LH --source SRC --role R
-      build a tmux lane's overlay home: settings/ seeded from SRC on every launch, the fleet agents and MCP
-      (install/kiro-lane-home.sh), and SRC's session, power and extension dirs linked in, so a reopen, a move or a
-      desk that already ran in SRC keeps its sessions. Prints the lane home.
+  fleet_kiro_compact.py overlay --lane-home LH --source SRC
+      build a tmux lane's overlay home: SRC with its own settings/. Every other entry of SRC (agents, steering,
+      sessions, ...) is a symlink, and settings/ holds copies of SRC's settings files made on every launch. So the
+      lane runs with the human's agents, MCP servers and steering as before, a reopen, a move or a desk that
+      already ran in SRC keeps its sessions, and only the lane's cli.json differs. Prints the lane home.
+  fleet_kiro_compact.py source H
+      the real home behind H (an overlay names its source in .fleet-kiro-source).
 
 Env: FLEET_KIRO_LIST_TIMEOUT (20 s).
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -25,10 +29,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_THRESHOLD = 200000
 KIRO_MAX_PERCENT = 80  # acp-server.js: z9e=80, the schema's max and the default
 KEY = "compaction.autoCompactionThreshold"
-# Dirs a kiro home keeps state in that a lane must share with its source home (sessions are home-scoped:
-# `--resume-id` from another home says "Session not found").
-SHARED = ("sessions", "session-index", "session-leases", "session-relationships", "workspace-roots",
-          "powers", "extensions")
+# kiro's session state (sessions are home-scoped: `--resume-id` from another home says "Session not found")
+STATE_DIRS = ("sessions", "session-index", "session-leases", "session-relationships", "workspace-roots")
 
 
 def warn(msg):
@@ -186,34 +188,57 @@ def real_source(home):
     return home
 
 
-def overlay(lh, source, role):
+def overlay(lh, source, role=""):
+    """A tmux lane's KIRO_HOME that IS the source home except for its settings: every top-level entry of the source
+    (agents, steering, sessions and the rest of kiro's state) is a symlink into it, and settings/ holds copies of the
+    source's settings files, re-seeded on every launch, so `apply` can set this lane's compaction percent without
+    touching the source. The lane sees the human's own agents, MCP servers, steering and permissions, as it did
+    when it ran in the source home. The marker records the source (real_source)."""
     lh, source = os.path.abspath(lh), real_source(source)
     if lh == source:
         raise SystemExit(f"FAIL kiro overlay: the lane home is the source home ({lh})")
-    os.makedirs(os.path.join(lh, "settings"), exist_ok=True)
-    # settings follow the source on every launch (the human's MCP servers, model, trust); the lane's own keys go on top
-    for f in ("cli.json", "mcp.json"):
-        s = read_json(os.path.join(source, "settings", f))
-        write_json(os.path.join(lh, "settings", f), s)
-    r = subprocess.run(["bash", os.path.join(ROOT, "install", "kiro-lane-home.sh"), lh, role, source],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        raise SystemExit(f"FAIL kiro lane home: {(r.stderr + r.stdout).strip()}")
-    for d in SHARED:
-        target, link = os.path.join(source, d), os.path.join(lh, d)
-        if not os.path.isdir(target):
+    for d in STATE_DIRS:  # kiro makes these on first use; made in the source first, so the lane's land there
+        os.makedirs(os.path.join(source, d), exist_ok=True)
+    sset, lset = os.path.join(source, "settings"), os.path.join(lh, "settings")
+    if os.path.islink(lset):
+        os.unlink(lset)
+    os.makedirs(lset, exist_ok=True)
+    names = set(os.listdir(sset)) if os.path.isdir(sset) else set()
+    for n in names:
+        sp, lp = os.path.join(sset, n), os.path.join(lset, n)
+        if os.path.isfile(sp):
+            if os.path.islink(lp):
+                os.unlink(lp)
+            shutil.copy2(sp, lp)
+        else:
+            _link(sp, lp)
+    for n in os.listdir(lset):  # a settings file the source dropped since the last launch goes too
+        if n not in names:
+            lp = os.path.join(lset, n)
+            if os.path.isdir(lp) and not os.path.islink(lp):
+                shutil.rmtree(lp)
+            else:
+                os.unlink(lp)
+    for n in os.listdir(source):
+        if n in ("settings", MARKER):
             continue
-        if os.path.islink(link):
-            if os.readlink(link) == target:
-                continue
-            os.unlink(link)
-        elif os.path.exists(link):
-            continue  # made before the source had it (kiro creates these on first use): the lane's sessions stay put
-        os.symlink(target, link)
+        _link(os.path.join(source, n), os.path.join(lh, n))
     with open(os.path.join(lh, MARKER), "w") as f:
         f.write(source + "\n")
     print(lh)
     return 0
+
+
+def _link(target, link):
+    """link -> target; a wrong link is re-pointed, a real file or dir the lane made itself is kept."""
+    if os.path.islink(link):
+        if os.readlink(link) == target:
+            return
+        os.unlink(link)
+    elif os.path.exists(link):
+        warn(f"{link} is not a link to {target}; kept")
+        return
+    os.symlink(target, link)
 
 
 def main(argv):
@@ -227,7 +252,7 @@ def main(argv):
     o = sub.add_parser("overlay")
     o.add_argument("--lane-home", required=True)
     o.add_argument("--source", required=True)
-    o.add_argument("--role", required=True)
+    o.add_argument("--role", default="")
     r = sub.add_parser("source")
     r.add_argument("home")
     t = sub.add_parser("threshold")
