@@ -4,6 +4,7 @@ test_account_dialog.py	0.1
 test_account_dialog_answer.sh	58.8
 test_account_dialog_answer_desks.sh	45.8
 test_account_dialog_answer_rest.sh	107.3
+test_account_dialog_copy.sh	149.5
 test_account_dialog_stopped.sh	88.8
 test_account_dialog_watch.py	0.2
 test_account_routing.py	78.0
@@ -41,6 +42,7 @@ test_acp_stop_stuck.sh	50.3
 test_acp_stop_stuck_frozen.sh	83.4
 test_acp_stop_stuck_unconfirmed.sh	59.8
 test_acp_stop_stuck_waits.sh	62.2
+test_agy_noblock.sh	19.8
 test_app.py	8.7
 test_auth.py	50.3
 test_auth_claude.py	18.1
@@ -77,6 +79,7 @@ test_ci_concurrency.py	0.1
 test_ci_parts.py	3.4
 test_claude_md.sh	4.4
 test_codex_goal.sh	35.8
+test_codex_noblock.sh	18.1
 test_contracts.py	1.1
 test_cost_mode.py	46.0
 test_cost_mode_e2e.sh	43.1
@@ -231,11 +234,13 @@ test_opencode_idle.py	12.3
 test_opencode_late_session.sh	129.3
 test_opencode_late_session_park.sh	25.0
 test_opencode_late_session_quiet.sh	28.5
+test_opencode_noblock.sh	123.0
 test_opencode_park_unknown.sh	38.8
 test_opencode_read.py	27.7
 test_opencode_resume.sh	11.9
 test_outbox.sh	12.2
 test_outbox_desks.sh	17.5
+test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_living.py	176.8
 test_outbox_living_faults.py	139.6
 test_outbox_living_unclear.py	113.8
@@ -265,6 +270,8 @@ test_pr_ledger.sh	3.4
 test_pr_loop.py	28.5
 test_pr_loop.sh	15.3
 test_pr_loop_checks.py	1.6
+test_pr_loop_tasks.py	3.4
+test_pr_policy.py	28.5
 test_pr_poller.py	462.6
 test_pr_repos_rank.py	5.4
 test_pr_shim.sh	14.1
