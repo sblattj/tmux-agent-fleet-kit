@@ -451,7 +451,7 @@ def main():
     quiet = load_quiet()
     phases = [[u for u in units if u[0] in quiet], [u for u in units if u[0] not in quiet]]
     queue = []  # the phase running now; the workers pop from it
-    later = []  # units of phases not started yet, counted as not started on a signal
+    started = [0]  # units the workers have taken; on a signal, len(units) minus this is "not started"
     split = len(units) - len(names)
     print("run_all: " + (f"part {part} of {parts}, " if a.part else "") + f"{len(names)} files" + (f" ({len(units)} runs, slow python files split by test)" if split else "")
           + (f", {len(phases[0])} quiet run(s) first" if phases[0] else "")
@@ -536,7 +536,7 @@ def main():
             now = time.monotonic()
             rows += [(label, "STOPPED", p.returncode if p.returncode is not None else -sig, now - started, log, {})
                      for p, _, label, started, log in running if label not in done]
-            code = report(rows, stopped_by=sig, not_started=len(queue) + len(later))
+            code = report(rows, stopped_by=sig, not_started=len(units) - started[0])
         except BaseException as e:  # never let a failed summary skip the exit
             try:
                 os.write(2, f"run_all: stop path failed: {e!r}\n".encode())
@@ -553,6 +553,7 @@ def main():
                 if STOPPING or not queue:
                     return
                 n = queue.pop(0)
+                started[0] += 1
             r = run_one(n, outdir, a.t, env)
             if r is None:
                 return
@@ -563,17 +564,15 @@ def main():
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
 
-    later.extend(u for ph in phases for u in ph)
-    for ph in phases:
+    for ph in phases:  # each phase ends (its workers joined) before the next one starts
         with lock:
-            if STOPPING:
-                break
-            del later[:len(ph)]
             queue[:] = ph
-        batch = [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(ph)))]
-        threads += batch
-        for th in batch:
+        batch = []
+        for _ in range(min(jobs, len(ph))):
+            th = threading.Thread(target=worker, daemon=True)
             th.start()
+            threads.append(th)  # only a started thread, so on_signal never joins one that never ran
+            batch.append(th)
         for th in batch:
             th.join()
     return report(results)
