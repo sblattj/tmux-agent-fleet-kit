@@ -48,6 +48,11 @@ for f in .claude/settings.json .claude/.credentials.json .codex/config.toml .cod
   fresh; bump "$T/home/$f"
   t "mtime of $f changed: FAIL" not live_home_end
 done
+for dir in .local/share/opencode .local/state/opencode; do
+  fresh
+  mkdir -p "$T/home/$dir"; echo '{}' > "$T/home/$dir/state.json"
+  t "file added under $dir: FAIL" not live_home_end
+done
 fresh; echo '{"x":1}' > "$T/home/.kiro/agents/new.json"
 t "a file added under a watched dir (.kiro/agents): FAIL" not live_home_end
 fresh; ln -s "$T/target.json" "$T/home/.claude/settings.local.json"; echo '{}' > "$T/target.json"

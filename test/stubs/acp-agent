@@ -253,7 +253,7 @@ def handle(m):
     elif meth == "session/set_config_option":
         s = load(p["sessionId"]) or {"history": [], "config": {}}
         if p.get("configId") == "bad" or "%s=%s" % (p.get("configId"), p.get("value")) == os.environ.get("STUB_ACP_REJECT"):
-            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown config"}})
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": os.environ.get("STUB_ACP_CONFIG_ERROR", "unknown config")}})
             return
         if p.get("configId") == os.environ.get("STUB_ACP_STICKY"):  # issue #293: answers OK but reports the old value
             send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": [

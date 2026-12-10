@@ -681,7 +681,9 @@ acp_start() { # write the script and config, start the host detached (no pane), 
       local aid; aid=$(agy_auth_ask "$name" "$role" "$name: agy sign-in (ACP)" "agy acp failed with Authentication required" || true)
       die "agy is waiting for sign-in on ACP for $name (Authentication required); routed to AUTH (fleet auth ask${aid:+ $aid}); $hlog: $htail"
     fi
-    if [ "$cli" = opencode ] && grep -q 'opencode auth login' <<< "$hnew"; then
+    # Host FAIL lines carry the ACP error object. Match its decoded message, including embedded newlines.
+    if [ "$cli" = opencode ] && sed -nE 's/^[^ ]+ FAIL [^{]*(\{.*\})$/\1/p' <<< "$hnew" |
+        jq -Rr 'fromjson? | .message // empty' | opencode_remote_auth; then
       opencode_screen_die 3 "$name" "$port" "" "$model"
     fi
     die "the ACP host for $name did not start (state ${st:-none}); $hlog: $htail"
@@ -729,7 +731,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   # SKIPVAR test is a false green under ACP. The session id it reports is the claude and kiro proof (no pane, no dialogs).
   if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
     local ocscr=0
-    opencode_screen "" "$port" "$model" || ocscr=$?
+    opencode_screen "" "$port" || ocscr=$?
     [ "$ocscr" != 2 ] || opencode_screen_die 2 "$name" "$port" "" "$model"
     opencode_mcp_auth_check "$name" "$port"
   fi
@@ -1641,7 +1643,17 @@ export FLEET_TMUX_GUARD=0"
     [ -z "$nodedir" ] || prpath="$prpath
 command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedir")"
   fi
-  local body
+  local body oc_exit=
+  if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
+    # Sample the terminal before the wrapper exits and tmux removes its pane. Persist only the verdict.
+    oc_exit=$(cat <<EOF
+$(declare -f opencode_remote_auth)
+if [ "\$rc" != 0 ] && tmux capture-pane -p -J -t "\$TMUX_PANE" 2>/dev/null | opencode_remote_auth; then
+  fl "\$FLEET_NAME remote config sign-in pane=\$TMUX_PANE"
+fi
+EOF
+)
+  fi
   body=$(cat <<EOF
 #!/usr/bin/env bash
 # written by fleet launch $(now): $name ($mode, $cli)
@@ -1660,6 +1672,7 @@ trap 'fl "$name wrapper got SIGHUP"; exit 129' HUP
 $pre
 $cmd
 rc=\$?
+$oc_exit
 fl "$name exited rc=\$rc"
 exit \$rc
 EOF
@@ -1784,7 +1797,7 @@ EOF
     case $cli in
       claude) proof_claude "$name" "$sid" "$pane" "$mode" "${panepid:-}" "$goal_offset" ;;
       codex) proof_codex "$name" "$pane" "$dir" "$mode" "$sid" "$txt" "$move_stage" ;;
-      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" "$pane" "$model" ;;
+      opencode) proof_opencode "$name" "$port" "$dir" "$mode" "$sid" "$t0ms" "$pane" "$model" "$logat" ;;
       kiro) proof_kiro "$name" "$pane" "${panepid:-}" "$mode" "$sid" "$goal_offset" ;;
       agy) proof_agy "$name" "$pane" "$mode" "$sid" "$agylog" "$goal_offset" ;;
     esac
@@ -2189,15 +2202,25 @@ opencode_mcp_auth_check() { # name port -> route any needs_auth / needs_client_r
   done <<< "$rows"
 }
 
-opencode_screen() { # pane port [model] -> 2 Connect-a-provider sign-in, 3 RemoteAuthError login, 4 Workspace Unavailable, 1 none
-  local pane=${1:-} port=${2:-} txt= jtxt= prov
+opencode_remote_auth() {
+  awk '/^(Error: )?Failed to load remote config( from [^[:space:]]+)?: the server returned a login page instead of JSON\.$/ { title=1 }
+       /^Run `opencode auth login( [^`]+)?` to re-authenticate\.$/ { login=1 }
+       END { exit !(title && login) }'
+}
+
+opencode_screen() { # pane port [name log-offset] -> 2 no provider, 3 remote sign-in, 4 workspace unavailable, 5 exited, 1 none
+  local pane=${1:-} port=${2:-} lane=${3:-} offset=${4:-0} txt= jtxt= prov
   if [ -n "$pane" ]; then
     txt=$(tm capture-pane -p -t "$pane" 2>/dev/null || true)
     jtxt=$(tm capture-pane -p -J -t "$pane" 2>/dev/null || printf '%s' "$txt")
     if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Connect a provider[[:space:]]+esc[[:space:]│┃]*$'; then return 2; fi
-    if printf '%s\n' "$jtxt" | grep -Eq '^Error: (Authentication required for [^[:space:]"'"'"']+|Failed to load remote config( from [^[:space:]"'"'"']+)?: the server returned a login page instead of JSON\.)$' \
-       && printf '%s\n' "$jtxt" | grep -Eq '^Run `opencode auth login( [^`]+)?` to re-authenticate\.$'; then return 3; fi
+    if opencode_remote_auth <<< "$jtxt"; then return 3; fi
     if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Workspace Unavailable[[:space:]]+esc[[:space:]│┃]*$'; then return 4; fi
+  fi
+  if [ -n "$pane" ] && [ "$(tm display-message -p -t "$pane" '#{pane_id}:#{pane_dead}' 2>/dev/null)" != "$pane:0" ]; then
+    if tail -c "+$((offset + 1))" "$STATE/log/fleet.log" 2>/dev/null |
+        cut -d' ' -f2- | grep -Fx "$lane remote config sign-in pane=$pane" >/dev/null; then return 3; fi
+    return 5
   fi
   if [ -n "$port" ]; then
     prov=$(curl -fsS --max-time 2 "http://127.0.0.1:$port/provider" 2>/dev/null || true)
@@ -2226,31 +2249,34 @@ opencode_screen_die() { # code name port [pane] [model] -> route sign-in screens
   esac
 }
 
-proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [model]
-  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} pane=${7:-} model=${8:-} sid= holders rc=0 ocscr=0
+proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [model] [log-offset]
+  local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} pane=${7:-} model=${8:-} offset=${9:-0} sid= holders rc=0 ocscr=0
   need curl
   if [ -n "$want" ]; then
     # issue #102: a resume keeps the session id it was given (opencode -s <sid>). The newest session in the lane's
     # dir is the wrong answer here: lanes sharing a dir (four desks in ~/dev) all got the same newest one. So wait
     # until this lane's server answers GET /session/<sid> with that session, and never replace it. (The /session list
     # holds only the newest 100 sessions across every dir, so an old desk session is often not in it.)
-    poll 'if curl -fsS --max-time 3 "http://127.0.0.1:$port/session/$want" 2>/dev/null | jq -e --arg i "$want" ".id==\$i" >/dev/null 2>&1; then true; else opencode_screen "$pane" "$port" "$model"; ocscr=$?; case $ocscr in 2|3|4) return $ocscr ;; esac; false; fi' "$(min 60 "$PROOF_T")" || rc=$?
+    poll 'if curl -fsS --max-time 3 "http://127.0.0.1:$port/session/$want" 2>/dev/null | jq -e --arg i "$want" ".id==\$i" >/dev/null 2>&1; then true; else opencode_screen "$pane" "$port" "$name" "$offset"; ocscr=$?; case $ocscr in 2|3|4|5) return $ocscr ;; esac; false; fi' "$(min 60 "$PROOF_T")" || rc=$?
     case ${rc:-0} in
       0) ;;
       2|3|4) roster_merge "$name" '{"session_id":null}'; opencode_screen_die "$rc" "$name" "$port" "$pane" "$model" ;;
+      5) die "opencode for $name exited before serving session $want" ;;
       *) die "opencode on port $port never served session $want for $name (resume) after $(min 60 "$PROOF_T")s" ;;
     esac
     # GET /session/<sid> answers from SQLite even while a TUI sign-in or workspace dialog blocks the resumed lane.
-    opencode_screen "$pane" "$port" "$model" || ocscr=$?
+    opencode_screen "$pane" "$port" "$name" "$offset" || ocscr=$?
     case ${ocscr:-1} in
+      5) die "opencode for $name exited before completing resume" ;;
       2|3|4) roster_merge "$name" '{"session_id":null}'; opencode_screen_die "$ocscr" "$name" "$port" "$pane" "$model" ;;
     esac
     sid=$want
   else
     # issue #104: a fresh launch records only a session it created (opencode_fresh_sid), never the newest in the dir
-    poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); if [ -n "$sid" ]; then true; else opencode_screen "$pane" "$port" "$model"; ocscr=$?; case $ocscr in 2|3|4) return $ocscr ;; esac; false; fi' "$(min 60 "$PROOF_T")" || rc=$?
+    poll 'sid=$(opencode_fresh_sid "$name" "$port" "$dir" "$start"); if [ -n "$sid" ]; then true; else opencode_screen "$pane" "$port" "$name" "$offset"; ocscr=$?; case $ocscr in 2|3|4|5) return $ocscr ;; esac; false; fi' "$(min 60 "$PROOF_T")" || rc=$?
     if [ "${rc:-0}" != 0 ]; then
       case $rc in
+        5) die "opencode for $name exited before creating a session" ;;
         2|3|4) opencode_screen_die "$rc" "$name" "$port" "$pane" "$model" ;;
       esac
       local taken noid="; $name is running with no session id, fleet tick or fleet park records its session if it appears"
