@@ -591,6 +591,29 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
 
 proof_claude_acp() { proof_acp "$1"; }  # issue #296's claude entry point; the check itself is #299's (lib/fleet_acp_check.py)
 
+kiro_tmux_home() { # issue #571, cmd_launch locals: a tmux kiro lane's overlay KIRO_HOME, so its compaction percent
+  # never touches the human's ~/.kiro. Settings and fleet agents are the lane's own; sessions, powers and extensions
+  # link to the source home (sessions are home-scoped), so a reopen, a move or a desk that ran in ~/.kiro keeps its
+  # sessions. A reopen keeps the home the roster recorded. Sets KIRO_HOME (local to cmd_launch) for the rest of it.
+  local lh= out
+  [ "$resume" = 0 ] || lh=$(roster_get "$name" kiroHome)
+  lh=${lh:-$STATE/kiro-home/$name}
+  if [ "$dry" = 1 ]; then printf '## kiro lane home (dry run: not built; agents checked in the source) %s over %s\n' "$lh" "$khome" >&2
+  else
+    out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" overlay --lane-home "$lh" --source "$khome" --role "$role" 2>&1) ||
+      die "kiro lane home for $name: ${out#FAIL }"
+    lh=${out##*$'\n'}
+    kiro_compact_apply "$lh"
+  fi
+  KIRO_HOME=$lh
+}
+
+kiro_compact_apply() { # home: issue #571, the roles.toml [compact] threshold as kiro's percent of the model window
+  local out
+  out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" apply --home "$1" --bin "$bin" --model "$model" 2>&1) || true
+  printf '%s\n' "$out" >&2
+}
+
 acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, roles, mesh, steering) and /goal as a workflow
   # kiro v3 refuses --trust-all-tools under acp; the allow-all preset at user scope replaces it, in a home of the lane's
   # own so the human's ~/.kiro never turns allow-all. A reopen keeps the home the roster recorded (its sessions live there).
@@ -601,6 +624,7 @@ acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, ro
   else
     local out; out=$(bash "$ROOT/install/kiro-lane-home.sh" "$lh" "$role" 2>&1) || die "kiro lane home for $name: ${out#FAIL }"
     lh=${out##*$'\n'}  # the home is the last line; warnings may come before it
+    kiro_compact_apply "$lh"
   fi
   acpcfg=$(jq -c --arg h "$lh" '.kiroHome = $h | .env = ((.env // {}) + {KIRO_HOME: $h}) | .unset = ((.unset // []) + ["KIRO_API_KEY"] | unique)' <<< "$acpcfg")
   # /goal typed as a prompt is plain text over ACP (probe r20): the host runs kiro's bundled goal workflow instead
@@ -1414,6 +1438,7 @@ cmd_launch() {
         khome=${khome:-$(launch_config_env HOME)/.kiro}
         [[ "$khome" = /* ]] || khome=$dir/$khome
       fi
+      if [ "$transport" = tmux ]; then local -x KIRO_HOME; kiro_tmux_home; [ "$dry" = 1 ] || khome=$KIRO_HOME; fi  # issue #571: the lane's own settings
       if [ "$transport" = acp ]; then # issue #294: the lane's own KIRO_HOME gets every role agent from roles/ (acp_kiro_config)
         local krole=${FLEET_ROLES_DIR:-$rdir}/$role.kiro.json  # the file install/kiro-lane-home.sh builds the agent from
         [ -f "$krole" ] || die "role file missing: $krole"
@@ -1792,6 +1817,8 @@ EOF
     --arg msrc "$modelsrc" --arg gfile "$gpath" --argjson since "$t0ms" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,sidSince:(if $cli=="opencode" and $sid=="" then $since else null end),pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
+  # issue #571: lifecycle, reopen and move find a tmux kiro lane's sessions through its overlay home
+  [ "$cli" != kiro ] || [ -z "${KIRO_HOME:-}" ] || roster_merge "$name" "$(jq -nc --arg h "$KIRO_HOME" '{kiroHome:$h}')"
   flog "$name launched cli=$cli mode=$mode pane=$pane"
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done

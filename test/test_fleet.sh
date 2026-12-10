@@ -324,7 +324,7 @@ t "kiro dry-run has chat --agent-engine v3 --trust-all-tools --trust-workspace" 
 t "kiro dry-run reads the prompt file" has "$out" '"$(cat '
 t "kiro dry-run without the agent file warns" has "$out" 'warn: kiro agent fleet-worker not installed'
 t "kiro dry-run without the agent file has no --agent" bash -c '! printf "%s" "$1" | grep -q -- "--agent fleet-"' _ "$out"
-t "kiro window script exports KIRO_HOME" has "$out" "KIRO_HOME=$KIRO_HOME"
+t "kiro window script exports the lane's overlay KIRO_HOME (#571)" has "$out" "KIRO_HOME=$FLEET_STATE/kiro-home/K0"
 t "kiro window script passes FLEET_KIRO_BIN" has "$out" "FLEET_KIRO_BIN=$FLEET_KIRO_BIN"
 mkdir -p "$KIRO_HOME/agents"; printf '{"name":"fleet-worker"}\n' > "$KIRO_HOME/agents/fleet-worker.json"
 out=$(dry kiro --dir "$T" --model m1 K0 prompt "$T/prompt.txt")
@@ -370,7 +370,8 @@ t "kiro stub argv has --trust-all-tools" bash -c 'printf "%s\n" "$1" | grep -qx 
 t "kiro stub argv has --trust-workspace" bash -c 'printf "%s\n" "$1" | grep -qx -e --trust-workspace' _ "$argv"
 t "kiro stub argv has --agent then fleet-worker" bash -c 'printf "%s\n" "$1" | grep -A1 -x -e --agent | grep -qx fleet-worker' _ "$argv"
 t "kiro stub argv has the prompt text" has "$argv" 'Do the thing.'
-t "kiro window env has KIRO_HOME" grep -qx "KIRO_HOME=$KIRO_HOME" "$FLEET_STATE/stub-kiro.env"
+t "kiro window env has the lane's overlay KIRO_HOME, the roster's kiroHome (#571)" bash -c 'h=$(jq -r .K1.kiroHome "$2"); case $h in */kiro-home/K1) grep -qx "KIRO_HOME=$h" "$1" ;; *) false ;; esac' _ "$FLEET_STATE/stub-kiro.env" "$FLEET_STATE/roster.json"
+t "kiro K1's overlay links the source sessions (#571)" bash -c 'test -L "$1" && test "$(cd "$1" && pwd -P)" = "$(cd "$2" && pwd -P)"' _ "$FLEET_STATE/kiro-home/K1/sessions" "$KIRO_HOME/sessions"
 before=$(tm list-panes -a -F '#{pane_id}' | wc -l | tr -d ' ')
 out=$("$FLEET" launch --cli kiro --dir "$T" K1 prompt "$T/prompt.txt" 2>&1); rc=$?
 t "second live kiro K1 is refused" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL .*already live"' _ "$out" "$rc"

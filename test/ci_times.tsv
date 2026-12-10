@@ -161,6 +161,8 @@ test_inbox_tickets.py	3.4
 test_installs.sh	54.1
 test_items.py	0.5
 test_jsonl_read_lock.py	3.0
+test_kiro_compact.sh	14.0
+test_kiro_compact_live.sh	0.0
 test_lane_view.py	17.4
 test_launch_browser.py	31.9
 test_launch_env.sh	64.3
