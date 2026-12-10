@@ -4676,12 +4676,13 @@ _OUTBOX_DRAFT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 
 
 def is_send_call(row):
+    """A send call says so: it names a draft (outboxDraftId) or carries sendApproval true. Who opened it does not
+    count (issue #597): an OUTBOX question about wording or a recipient is an ordinary call, and answering any call
+    approves nothing, since only send NUMBER on the shown card records an approval. A damaged marker stays a send."""
     if row.get("outboxDraftId"):
         return True
     marker = row.get("sendApproval")
-    if isinstance(marker, bool):
-        return marker
-    return any(str(row.get(key) or "").partition("@")[0].casefold() == "outbox" for key in ("from", "source"))
+    return marker is not None and marker is not False
 
 
 def check_send_answer(row, kind="pick"):
@@ -6103,7 +6104,9 @@ TOOLS = [
               "source": {"type": "string", "description": "optional: where this call came from, shown as a "
                          "'from <source>' tag on every view: probe, listen, watch, human or a lane name. Default: "
                          "the asker"},
-              "sendApproval": {"type": "boolean", "description": "true for send approval, false for an ordinary OUTBOX question without a draft reference"},
+              "sendApproval": {"type": "boolean", "description": "true for send approval (answered only by send NUMBER on the draft card); "
+                             "false or left out for an ordinary call, an OUTBOX question about wording or a "
+                             "recipient included"},
               "outboxDraftId": {"type": "string", "description": "OUTBOX draft this send call refers to"},
               "claims": CLAIMS_SCHEMA,
               "verified": {"type": "array", "description": "Your own refute pass over this call's claims, run before "

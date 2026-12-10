@@ -37,7 +37,9 @@ class Calls(desk.Base):
 
     def call(self, kind):
         who, more = {"draft": ("outbox", {"sendApproval": True, "outboxDraftId": "d1"}),
-                     "wording": ("outbox", {"sendApproval": False}), "plain": ("worker", {})}[kind]
+                     "wording": ("outbox", {"sendApproval": False}), "plain": ("worker", {}),
+                     # An OUTBOX question with no send marker, and a lane's call that names OUTBOX as its source.
+                     "unmarked": ("outbox", {}), "relayed": ("worker", {"source": "OUTBOX"})}[kind]
         self.asked = getattr(self, "asked", 0) + 1
         out = self.mcp(who, "decision_open", question="Which one, take %d?" % self.asked,
                        options=[self.words, "send", "drop"], **more)
@@ -141,6 +143,28 @@ class Calls(desk.Base):
 
     def test_no_answer_to_a_plain_call_approves(self):
         self.no_answer_approves("plain")
+
+    def test_no_answer_to_an_unmarked_outbox_question_approves(self):
+        self.no_answer_approves("unmarked")
+
+    def test_no_answer_to_a_call_relayed_from_outbox_approves(self):
+        self.no_answer_approves("relayed")
+
+    def test_only_a_send_call_needs_send_number(self):
+        """Issue #597: an OUTBOX question that sends nothing is answered with decision_answer; a send call still is not,
+        and send NUMBER on the shown card is the one way to approve the draft."""
+        question, card = self.call("unmarked"), self.call("draft")
+        out = self.mcp("decide", "decision_answer", id=question, answer="c", version=self.call_version(question))
+        self.assertNotIn("explicit send path", out)
+        self.assertEqual(self.row(question)["status"], "answered", out)
+        out = self.mcp("decide", "decision_answer", id=card, answer="a", version=self.call_version(card))
+        self.assertIn("explicit send path", out)
+        self.assertEqual((self.row(card)["status"], self.approvals()), ("open", []))
+        self.send(rc=1)
+        self.type_send(self.number, self.version)
+        self.send()
+        self.assertEqual(len(self.sent()), 1)
+        self.close(card)
 
     def test_doctor_and_retry_approve_nothing(self):
         for kind in ("draft", "wording"):
