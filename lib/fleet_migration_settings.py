@@ -12,6 +12,7 @@ import json
 import os
 import re
 import tempfile
+import time
 from contextlib import contextmanager, nullcontext
 
 import fleet_update_migration as core
@@ -320,3 +321,81 @@ def units(ctx):
             keys = {"inbox": True, "inboxProbes": True}
             add(Added, "live-calls", "send live calls to INBOX", "state", "live-nudge.json", keys, new=keys)
     return result
+
+
+def parsed(line):
+    """One log row, or None for a line a kill cut short."""
+    try:
+        return json.loads(line)
+    except ValueError:
+        return None
+
+
+class InboxAccepted(core.Unit):
+    """INBOX's accepted-sources list (#402), written once so that a source added to inbox.toml later waits for the
+    human's yes. Without it the poll's first load would accept every source inbox.toml has by then.
+
+    plan: sources (accepted whole: the ones in inbox.toml without a list_cmd at the move; none on a fleet that moved
+    before this step existed, since its later sources can't be told apart). A list or a sources log already there is
+    the human's and is never touched; undo leaves the list, which only narrows what INBOX reads.
+    """
+
+    @property
+    def lists(self):
+        return self.ctx.roots.target("state", "inbox-poll")
+
+    def apply(self):
+        core.mkdir_durable(self.lists)
+        accepted, log = self.lists / "accepted.json", self.lists / "sources-log.jsonl"
+        with open(self.lists / ".lock", "a") as lock:  # the poll's own lock (fleet_inbox_sources.locked)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            at = self.record.get("at")
+            if at is None:
+                if accepted.exists() or log.exists():
+                    self.remember(kept=True)
+                    return
+                at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                self.remember(at=at)  # before the write: a retry knows the list is this step's own
+            mine = {"sources": {name: at for name in self.plan["sources"]}, "conversations": {}, "declined": {},
+                    "at": at, "by": "upgrade"}
+            current, image = core.read_object(accepted)
+            if image is None:
+                core.atomic_file(accepted, core.json_bytes(mine), 0o600)
+            elif current != mine:
+                return  # changed by the human since: theirs, and the log row belongs to that change
+            row = {"at": at, "by": "upgrade", "how": "upgrade", "source": None, "added": sorted(self.plan["sources"]),
+                   "dropped": []}
+            text, _ = read_text(log)
+            if text is None or row not in [parsed(line) for line in text.splitlines()]:
+                fd = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as file:
+                    cut = text is not None and text != "" and not text.endswith("\n")  # a kill's half line
+                    file.write(("\n" if cut else "") + json.dumps(row, sort_keys=True) + "\n")
+                    file.flush()
+                    os.fsync(file.fileno())
+                core.fsync_dir(self.lists)
+
+    def done(self):
+        return (self.lists / "accepted.json").exists() or (self.lists / "sources-log.jsonl").exists()
+
+
+def inbox_units(ctx):
+    """Added after rc.4, so a fleet that moved on rc.1 to rc.4 gets it on its next update."""
+    lists = ctx.roots.target("state", "inbox-poll")
+    if (lists / "accepted.json").exists() or (lists / "sources-log.jsonl").exists():
+        return []
+    # Planned with a fresh move (no plan yet, or one rolled back) or added to an earlier release's plan, finished or
+    # not. Asked before that plan is finished, so the preview and the run that finishes it give the same answer.
+    journal = core.Journal(ctx.roots)
+    late = bool(journal.entries) and journal.phase != "rolled-back"
+    sources = []
+    if not late:
+        path = os.environ.get("FLEET_INBOX_CONFIG") or str(ctx.roots.target("config", "inbox.toml"))  # as the poll reads
+        try:
+            cfg, _ = importlib.import_module("fleet_inbox").load_config(path)
+        except Exception as exc:
+            raise core.Refusal(f"{path} can't be read ({exc}); correct it and run the update again") from exc
+        sources = sorted(name for name, src in cfg.items() if not src.get("list_cmd"))
+    label = ("write INBOX's accepted sources: none yet, the next poll asks about each" if late else
+             "write INBOX's accepted sources from inbox.toml")
+    return [InboxAccepted(ctx, "inbox-accepted", label, {"sources": sources, "late": late})]

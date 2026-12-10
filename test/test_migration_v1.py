@@ -241,6 +241,88 @@ class Migration(unittest.TestCase):
         self.run_hook(candidate, "--rollback")
         self.assertEqual((snapshot(self.config), snapshot(schedule.parent)), before)
 
+    def inbox_toml(self, *names, list_cmd=()):
+        """inbox.toml with these sources (none: no file); a name in list_cmd is accepted per conversation."""
+        path = self.config / "inbox.toml"
+        if not names:
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f'[sources.{n}]\ncmd = ["true"]\nkind = "mail"\n' +
+                                ('list_cmd = ["true"]\n' if n in list_cmd else "") + "\n" for n in names))
+
+    def inbox_accepted(self, root):
+        """INBOX's accepted list as the poll reads it (`fleet inbox sources accepted --json`)."""
+        return json.loads(self.command(root / "bin/fleet", "inbox", "sources", "accepted", "--json").stdout)
+
+    def test_move_writes_the_inbox_accepted_list_so_a_later_source_waits(self):
+        """#402: a source added to inbox.toml after the move waits for the human's yes. The move writes the accepted
+        list from inbox.toml as it was (empty with none), so the poll's first-load seed can't take a later source."""
+        for before in ((), ("mail-a",)):
+            with self.subTest(before=before):
+                shutil.rmtree(self.state, ignore_errors=True)
+                shutil.rmtree(self.config, ignore_errors=True)
+                candidate = self.hook_tree()
+                self.state_fixture()
+                self.inbox_toml(*before)
+                self.run_hook(candidate)
+                self.inbox_toml(*before, "mail-later")
+                self.assertEqual(sorted(self.inbox_accepted(candidate)["sources"]), list(before))
+                self.command(candidate / "bin/fleet", "inbox", "sources", "accept", "mail-later")  # the human's yes
+                self.assertEqual(sorted(self.inbox_accepted(candidate)["sources"]), sorted([*before, "mail-later"]))
+
+    def test_move_keeps_an_inbox_accepted_list_and_a_list_cmd_source_waits(self):
+        candidate = self.hook_tree()
+        self.state_fixture()
+        self.inbox_toml("mail-a", "chat-b", list_cmd=("chat-b",))
+        self.run_hook(candidate)
+        lists = self.state / "inbox-poll"
+        doc = json.loads((lists / "accepted.json").read_text())
+        self.assertEqual((sorted(doc["sources"]), doc["conversations"], doc["by"]), (["mail-a"], {}, "upgrade"))
+        self.assertEqual(((lists / "accepted.json").stat().st_mode & 0o777, lists.stat().st_mode & 0o777),
+                         (0o600, 0o700))
+        log = [json.loads(line) for line in (lists / "sources-log.jsonl").read_text().splitlines()]
+        self.assertEqual([(row["how"], row["added"]) for row in log], [("upgrade", ["mail-a"])])
+        # The human's later choice is kept by a rerun and by a rollback.
+        self.command(candidate / "bin/fleet", "inbox", "sources", "drop", "mail-a")
+        kept = snapshot(lists)
+        self.run_hook(candidate)
+        self.assertEqual(snapshot(lists), kept)
+        self.run_hook(candidate, "--rollback")
+        self.assertEqual(snapshot(lists), kept)
+        # A list the box already had is never replaced, not even by a smaller or larger one.
+        shutil.rmtree(self.state)
+        self.state_fixture()
+        lists.mkdir(mode=0o700)
+        mine = {"sources": {}, "conversations": {}, "declined": {}, "at": "2026-01-01T00:00:00Z", "by": "human:me"}
+        write_json(lists / "accepted.json", mine)
+        (lists / "accepted.json").chmod(0o600)
+        before = snapshot(lists)
+        self.assertIn("migration: finished", self.run_hook(candidate).stdout)
+        self.assertEqual(snapshot(lists), before)
+
+    def test_fleet_moved_before_the_inbox_step_accepts_nothing_it_cannot_date(self):
+        """A fleet that moved on rc.1 to rc.4 gets the step on its next update. A source in inbox.toml then may have
+        been added after its move, so none is accepted: the poll asks the human about each."""
+        old = self.hook_tree().rename(self.tmp / "rc4")  # rc.4's list of entries: without the inbox step
+        source = (old / "lib/fleet_update_migration.py").read_text()
+        source, count = re.subn(r'"fleet_migration_settings:inbox_units",\s*', "", source)
+        self.assertEqual(count, 1)
+        (old / "lib/fleet_update_migration.py").write_text(source)
+        self.state_fixture()
+        self.inbox_toml("mail-a")
+        self.run_hook(old)
+        self.assertFalse((self.state / "inbox-poll").exists())
+        self.inbox_toml("mail-a", "mail-later")
+        candidate = self.hook_tree()
+        self.assertIn("none yet, the next poll asks about each", self.run_hook(candidate, "--dry-run").stdout)
+        self.run_hook(candidate)
+        self.assertEqual(self.inbox_accepted(candidate)["sources"], {})
+        journal = json.loads((self.work / "backup.json").read_text())
+        self.assertEqual(journal["entries"][-1], "fleet_migration_settings:inbox_units")
+        self.command(candidate / "bin/fleet", "inbox", "sources", "accept", "mail-a")
+        self.assertEqual(sorted(self.inbox_accepted(candidate)["sources"]), ["mail-a"])
+
     def test_claude_off_tag_fast_forward_then_restore_exact_commit(self):
         install, target = self.release("v0.70.1", off_tag=True)
         self.state_fixture()
