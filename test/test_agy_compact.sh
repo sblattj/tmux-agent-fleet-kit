@@ -73,11 +73,11 @@ desk=$("$FLEET" launch --dry-run --cli agy --dir "$T/work" INBOX desk "$T/prompt
 if printf '%s' "$desk" | grep -q 'AGY_CLI_AUTO_COMPACT_OVERRIDE=300000'; then ok "an agy desk launch exports the threshold too"
 else no "an agy desk launch exports the threshold too" "$desk"; fi
 
-# 3. bad values fall through, with a warning
+# 3. a bad value: the roles check rejects the file (kit default), with its warning
 printf '[compact]\nthreshold = 120000\n\n[compact.agy]\nthreshold = "big"\n' > "$ROLES"
-expect "[compact.agy] threshold = \"big\" falls back to [compact]" "$(tmux_export ac-bad)" 120000
+expect "[compact.agy] threshold = \"big\": the roles check rejects the file, so the kit default applies" "$(tmux_export ac-bad)" 200000
 warn=$(python3 "$ROOT/lib/fleet_agy_compact.py" threshold 2>&1 >/dev/null)
-if printf '%s' "$warn" | grep -q 'not a positive token count'; then ok "a bad threshold warns"; else no "a bad threshold warns" "$warn"; fi
+if printf '%s' "$warn" | grep -q 'whole number of tokens'; then ok "a bad threshold warns"; else no "a bad threshold warns" "$warn"; fi
 printf '[compact]\nthreshold = 0\n' > "$ROLES"
 expect "threshold = 0 falls back to the 200000 default" "$(tmux_export ac-zero)" 200000
 

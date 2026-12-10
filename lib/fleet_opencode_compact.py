@@ -16,8 +16,8 @@ to the user's OpenCode config.
                                                    one `warn:` line on stderr (exit 0: the launch goes on, loudly)
 
 Threshold rule (the Q844 contract): roles.toml [compact.opencode] threshold, else [compact] threshold, else 200000.
-`fleet roles get compact threshold --cli opencode` (lib/fleet_roles.py) answers when it knows the setting; until then
-this file reads roles.toml with the same rule. 0 means no forced compaction (the plugin's own off switch).
+`fleet roles get compact threshold --cli opencode` (lib/fleet_roles.py) is the one reader;
+when it gives no answer the kit default applies.
 Env: FLEET_OC_COMPACT_PLUGIN_DIR overrides the plugin dir (tests, a non-default install).
 """
 import json
@@ -32,12 +32,6 @@ KIT_DEFAULT = 200000
 PLUGIN = "opencode-compact-at-token-limit"
 
 
-def roles_path():
-    sys.path.insert(0, HERE)
-    import fleet_roles  # noqa: E402  (path rule only: FLEET_ROLES_FILE, FLEET_CONFIG_DIR, XDG_CONFIG_HOME)
-    return fleet_roles.path()
-
-
 def _from_fleet_roles():
     """The value `fleet roles get compact threshold --cli opencode` prints, or None when it does not know it."""
     try:
@@ -45,39 +39,16 @@ def _from_fleet_roles():
                             "--cli", CLI], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
+    if r.stderr:  # the shared reader's warning (a bad roles.toml) reaches the launch log
+        sys.stderr.write(r.stderr)
     out = r.stdout.strip()
     if r.returncode == 0 and re.fullmatch(r"[0-9]+", out):
         return int(out)
     return None
 
 
-def _from_file(path):
-    """[compact.opencode] threshold, else [compact] threshold, else None. Tolerant: other tables are skipped."""
-    try:
-        text = open(path, encoding="utf-8").read()
-    except OSError:
-        return None
-    table, found = "top", {}
-    for raw in text.splitlines():
-        s = raw.split("#", 1)[0].strip()
-        if not s:
-            continue
-        m = re.fullmatch(r"\[\s*([A-Za-z0-9_.-]+)\s*\]", s)
-        if m:
-            table = m.group(1)
-            continue
-        m = re.fullmatch(r"threshold\s*=\s*([0-9][0-9_]*)", s)
-        if m and table in ("compact", "compact." + CLI):
-            found[table] = int(m.group(1).replace("_", ""))
-    if "compact." + CLI in found:
-        return found["compact." + CLI]
-    return found.get("compact")
-
-
 def threshold():
     v = _from_fleet_roles()
-    if v is None:
-        v = _from_file(roles_path())
     return KIT_DEFAULT if v is None else v
 
 

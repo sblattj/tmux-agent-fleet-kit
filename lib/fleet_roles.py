@@ -202,8 +202,8 @@ def _scalar(tok, line, key):
         return tok[1:-1]
     if tok in ("true", "false"):
         return tok == "true"
-    if re.match(r"^-?[0-9]+$", tok):
-        return int(tok)
+    if re.match(r"^-?[0-9]+(_[0-9]+)*$", tok):  # TOML allows digit separators: 180_000
+        return int(tok.replace("_", ""))
     if re.match(r"^-?[0-9]+\.[0-9]+$", tok):
         return float(tok)
     raise RolesError(line, key, "value %s is not a quoted string, a number, true/false or a list" % (tok or "(empty)"))

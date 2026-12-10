@@ -89,7 +89,7 @@ out=$(launch W4 prompt "$T/prompt.txt"); want "[compact.opencode] threshold = 12
 roles '[compact.claude]' 'threshold = 300000'
 out=$(launch W5 prompt "$T/prompt.txt"); want "[compact.claude] alone leaves opencode at 200000" "$(occ_of "$out")" 200000
 roles '[compact]' 'threshold = 0'
-out=$(launch W6 prompt "$T/prompt.txt"); want "[compact] threshold = 0 passes limit 0 (the plugin's off switch)" "$(occ_of "$out")" 0
+out=$(launch W6 prompt "$T/prompt.txt"); want "[compact] threshold = 0 is under the roles check's floor: the kit default applies" "$(occ_of "$out")" 200000
 
 # ---- missing plugin: warn loudly, launch without it
 roles '[compact]' 'threshold = 150000'

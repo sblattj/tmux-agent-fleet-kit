@@ -8,8 +8,8 @@
                                         codex-acp has no -c passthrough)
 
 The setting is roles.toml `[compact] threshold = <tokens>`, with a per-CLI override `[compact.codex] threshold`,
-200000 when neither is set. `fleet roles get compact threshold --cli codex` answers first; while that reader does not
-exist yet (it exits 2 on an unknown setting) this file reads the two tables itself with the same rule.
+200000 when neither is set. `fleet roles get compact threshold --cli codex` (lib/fleet_roles.py) is the one reader;
+when it gives no positive count (a roles.toml the check rejects is ignored kit-wide) the default applies.
 
 Why these keys: codex (0.174.0) auto-compacts once the whole context reaches model_auto_compact_token_limit, taken as
 min(limit, 90% of the model's window) (codex-rs/protocol/src/openai_models.rs ModelInfo::auto_compact_token_limit),
@@ -44,73 +44,16 @@ def _from_roles_cli():
                             "--cli", CLI], capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError):
         return None
+    if r.stderr:  # the shared reader's warning (a bad roles.toml) reaches the launch log
+        sys.stderr.write(r.stderr)
     out = r.stdout.strip()
     if r.returncode == 0 and re.fullmatch(r"[0-9]+", out) and int(out) > 0:
         return int(out)
     return None
 
 
-def _roles_path():
-    sys.path.insert(0, HERE)
-    try:
-        import fleet_roles
-        return fleet_roles.path()
-    finally:
-        sys.path.pop(0)
-
-
-def _strip_comment(s):
-    out, q = [], None
-    for ch in s:
-        if q:
-            out.append(ch)
-            if ch == q:
-                q = None
-        elif ch in "\"'":
-            q = ch
-            out.append(ch)
-        elif ch == "#":
-            break
-        else:
-            out.append(ch)
-    return "".join(out).strip()
-
-
-def _from_file(path):
-    """[compact.codex] threshold, else [compact] threshold, else None; a bad value warns and counts as unset."""
-    try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read()
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as e:
-        warn("%s: can't read (%s); compact threshold %d" % (path, e, DEFAULT))
-        return None
-    table, found = None, {}
-    for n, raw in enumerate(text.splitlines(), 1):
-        s = _strip_comment(raw)
-        if not s:
-            continue
-        m = re.match(r"^\[\s*([A-Za-z0-9_.-]+)\s*\]$", s)
-        if m:
-            table = m.group(1)
-            continue
-        if table not in ("compact", "compact." + CLI) or "=" not in s:
-            continue
-        k, v = (x.strip() for x in s.split("=", 1))
-        if k.strip('"') != "threshold":
-            continue
-        if re.fullmatch(r"[0-9][0-9_]*", v) and int(v.replace("_", "")) > 0:
-            found[table] = int(v.replace("_", ""))
-        else:
-            warn("%s:%d: [%s] threshold must be a positive token count, got %s; ignored" % (path, n, table, v))
-    return found.get("compact." + CLI, found.get("compact"))
-
-
 def threshold():
     v = _from_roles_cli()
-    if v is None:
-        v = _from_file(_roles_path())
     return v if _valid(v) else DEFAULT
 
 

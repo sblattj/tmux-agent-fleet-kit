@@ -55,7 +55,7 @@ t "helper exists" test -f "$HELPER"
 t "no roles.toml: threshold 200000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 200000
 printf '[compact]\nthreshold = 150000\n' > "$FILE"; export FLEET_ROLES_FILE=$FILE
 t "[compact] threshold = 150000 is read" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 150000
-printf '[compact]\nthreshold = 150000\n\n[compact.claude]\nthreshold = 90000\n' > "$FILE"
+printf '[compact]\nthreshold = 150000\n\n[compact.claude]\nthreshold = 300000\n' > "$FILE"
 t "[compact.claude] does not apply to codex" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 150000
 printf '[compact]\nthreshold = 150000  # box-wide\n\n[compact.codex]\nthreshold = 180_000\n' > "$FILE"
 t "[compact.codex] wins over [compact]" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 180000
