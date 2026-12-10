@@ -16,6 +16,9 @@
 - --set FILE only the test files named in FILE (one per line, # comments allowed): discovery is restricted to them and
              a listed name that is not discovered is an error. --part then splits just that set.
 - --serial   same as -j 1.
+- quiet files: the files named in test/ci_quiet.txt (one per line, # comments allowed) run first, with nothing but
+             each other (and their own shards) beside them; every other file starts once they are done. They hold a
+             timing assertion that a busy neighbour (dozens of child processes on a 3-CPU runner) can push over.
 - --no-shard run each python file in one process (default: a python file whose last run took over 30 s is split
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
              The tests are dealt to the shards by measured seconds (longest first, each to the shard with the least so far),
@@ -59,6 +62,7 @@ CI_TIMES_LINUX = os.path.join(HERE, "ci_times_linux.tsv")  # committed seconds p
 CI_TEST_TIMES = os.path.join(HERE, "ci_test_times.tsv")  # committed seconds per test id (macOS, and any system without its own file)
 CI_TEST_TIMES_LINUX = os.path.join(HERE, "ci_test_times_linux.tsv")  # the same on Linux, used there when present
 PART_DEFAULT_SECS = 30.0  # a file with no committed time
+CI_QUIET = os.path.join(HERE, "ci_quiet.txt")  # files that run first, before any other file starts
 
 
 def ci_times_path(system=None):
@@ -102,6 +106,11 @@ def pick(names, wanted):
             sys.exit(f"run_all: no test file named {w}")
         out += [h for h in hits if h not in out]
     return out
+
+
+def load_quiet(path=CI_QUIET):
+    """-> set of file names in the quiet list (none if the file is missing)."""
+    return set(load_set(path)) if os.path.exists(path) else set()
 
 
 def load_times(path=None):
@@ -438,9 +447,14 @@ def main():
     test_times = load_times(ci_test_times_path())
     times = dict(committed, **load_times())  # this machine's own last run wins; a fresh one still starts slowest first
     env = clean_env()
-    queue = plan(names, times, jobs, not a.no_shard, env, test_times)
-    split = len(queue) - len(names)
-    print("run_all: " + (f"part {part} of {parts}, " if a.part else "") + f"{len(names)} files" + (f" ({len(queue)} runs, slow python files split by test)" if split else "")
+    units = plan(names, times, jobs, not a.no_shard, env, test_times)
+    quiet = load_quiet()
+    phases = [[u for u in units if u[0] in quiet], [u for u in units if u[0] not in quiet]]
+    queue = []  # the phase running now; the workers pop from it
+    later = []  # units of phases not started yet, counted as not started on a signal
+    split = len(units) - len(names)
+    print("run_all: " + (f"part {part} of {parts}, " if a.part else "") + f"{len(names)} files" + (f" ({len(units)} runs, slow python files split by test)" if split else "")
+          + (f", {len(phases[0])} quiet run(s) first" if phases[0] else "")
           + f", -j {jobs}, timeout {a.t:g}s, logs in {outdir}", flush=True)
 
     lock = threading.Lock()
@@ -522,7 +536,7 @@ def main():
             now = time.monotonic()
             rows += [(label, "STOPPED", p.returncode if p.returncode is not None else -sig, now - started, log, {})
                      for p, _, label, started, log in running if label not in done]
-            code = report(rows, stopped_by=sig, not_started=len(queue))
+            code = report(rows, stopped_by=sig, not_started=len(queue) + len(later))
         except BaseException as e:  # never let a failed summary skip the exit
             try:
                 os.write(2, f"run_all: stop path failed: {e!r}\n".encode())
@@ -549,11 +563,19 @@ def main():
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
 
-    threads += [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(queue)))]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
+    later.extend(u for ph in phases for u in ph)
+    for ph in phases:
+        with lock:
+            if STOPPING:
+                break
+            del later[:len(ph)]
+            queue[:] = ph
+        batch = [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(ph)))]
+        threads += batch
+        for th in batch:
+            th.start()
+        for th in batch:
+            th.join()
     return report(results)
 
 

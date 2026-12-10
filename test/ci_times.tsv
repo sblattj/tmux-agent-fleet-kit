@@ -322,6 +322,7 @@ test_rules_env.py	5.2
 test_rules_live.sh	0.0
 test_rules_scope.sh	38.0
 test_run_all_env_secrets.py	1.7
+test_run_all_quiet.py	6.0
 test_run_all_signal.py	17.0
 test_schedule.py	112.1
 test_serve_shutdown.py	30.0
