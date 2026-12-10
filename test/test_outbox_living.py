@@ -340,7 +340,7 @@ class Living(LivingBase):
         usage = self.fleet("--help")
         commands = set(re.search(r"\{([a-z,-]+)\}", usage).group(1).split(","))
         reads = {"ll", "show", "log", "config", "switches", "status"}
-        self.assertEqual(commands - set(table), reads | {"sync", "tick"})  # a new verb must be put in one of the lists
+        self.assertEqual(commands - set(table), reads | {"sync", "tick", "refresh"})  # a new verb must be put in one of the lists; refresh writes only refresh.json (#557)
 
         def torn():
             with (self.odir / "approvals.jsonl").open("a") as f:

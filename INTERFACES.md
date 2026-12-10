@@ -1021,6 +1021,18 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   combined text as a new version (drafted). It is refused when another text arrived since that token. Until then the draft can't
   be verified, approved or sent.
 - `recheck ID [--by LANE]`: the owner looked again and nothing changed.
+- `refresh claims ID --file F|- | --show`, `refresh override ID [--ttl S] [--cap S] [--json-file F] [--clear]`,
+  `refresh event KIND REF [--no-check] [--json]` (KIND: pr-push, pr-merge, ticket, decision-answered, draft-sent,
+  draft-dropped), `refresh check [ID...] [--force] [--json]`, `refresh plan [--json]` (issue #557, lib/fleet_outbox_refresh.py,
+  docs/outbox-refresh.md): per-claim cites `{kind, ref}` (pr-head, pr-ci, pr-state, pr-threads `owner/repo#N`; ticket;
+  decision; draft; commit `owner/repo@sha`; pr-merged), a draft TTL that is its shortest claim TTL, backoff after unchanged
+  checks up to a cap, and a cheap ref check (a checker argv's stdout hashed, no model call) that hands moved drafts to
+  `fleet_outbox_dispatch.dispatch(rows)`, rows `{id, owner, owners, state, moved: [{claim, kind, ref, was, now, reason}]}`,
+  reason `moved|event|expired-no-source`. A ref that can't be read is unknown: never moved, never unchanged. `fleet outbox
+  tick` runs one pass (skipped while another runs) and prints `REFRESH ID needs a full re-check (N moved)`. State
+  `outbox/refresh.json` under `outbox/.refresh.lock` (never taken while the ledger lock is held, except by
+  `rechecked(ID, how)`, which waits at most 2s and never raises); defaults `outbox/refresh-defaults.json`
+  (`docs/outbox-refresh.example.json`; unknown keys refused, `_` keys are comments). `plan` and `claims --show` read only.
 - `copy ID`: a verified draft to the clipboard as rich text (`copy.command`, an argv with `{body_file}`, replaces the built-in macOS
   copy). Voids an unused approval first and names attachments to add by hand. The human sends it and types `sent NUMBER` in DECIDE.
 - `answer ID sent|not-sent --attempt A`: the live DECIDE desk only, the human's answer about an unclear delivery. `not-sent` sends

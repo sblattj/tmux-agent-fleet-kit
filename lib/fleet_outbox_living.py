@@ -1431,12 +1431,19 @@ def cmd_tick(a):
         # Each job on its own: a fault in one is tried again at the next tick and doesn't stop the others.
         for job in (lambda: damage(st, d),
                     lambda: unclear_jobs(st, d, t),
-                    lambda: remind(st, read_ledger(), t)):
+                    lambda: remind(st, read_ledger(), t),
+                    lambda: refresh_job()):
             try:
                 job()
             except Exception as e:
                 print("WARN outbox tick, tried again next time: %s" % reason(e))
     return 0
+
+
+def refresh_job():
+    """The cheap ref check of drafts that have claims (issue #557, lib/fleet_outbox_refresh.py)."""
+    import fleet_outbox_refresh
+    fleet_outbox_refresh.tick_job()
 
 
 def unclear_jobs(st, d, t):

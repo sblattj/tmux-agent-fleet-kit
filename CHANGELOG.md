@@ -28,6 +28,7 @@
 
 ### Added
 
+- `fleet outbox refresh` says when an unsent draft needs a fresh look (#557). A lane lists what each claim in its draft cites (a PR's head, CI, state or review threads, a ticket, a DECIDE call, another draft, a commit) with `refresh claims`. A draft's TTL is its shortest claim TTL (PR 30m to 1h, tickets 4h, commits and merges never; a claim with no source gets the shortest), with backoff after unchanged checks up to a cap, an editable `outbox/refresh-defaults.json` and a per-draft `refresh override`. `fleet tick` runs a cheap ref check with no model call: each cite read by a short command and hashed, dependency drafts and DECIDE calls read every pass, `refresh event` for a PR push or merge, a ticket change, a DECIDE answer or a draft sent or dropped. Only drafts whose refs moved go on to the full re-check; a ref that can't be read never counts as moved or unchanged. `refresh plan` is the dry run: each draft's next check and why. docs/outbox-refresh.md.
 - `fleet desks layout enable` turns the adaptive desk layout on from inside or outside tmux, moving live desks only; after a disable, `FLEET_DESK_LAYOUT=1` inside tmux points to it. `fleet desks restart` from inside tmux keeps the layout on (#446).
 
 ## v1.0.0 (2026-12-09)

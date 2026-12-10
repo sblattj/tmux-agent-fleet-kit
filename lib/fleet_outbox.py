@@ -22,6 +22,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     the combined text as a new version (drafted). Until then nothing can be sent
   fleet outbox recheck ID [--by LANE]
                                     the owner looked again and nothing changed
+  fleet outbox refresh claims|override|event|check|plan ...
+                                    what each draft's claims cite, when to look again and why, and the cheap ref check
+                                    (no model call) that hands moved drafts on for a full re-check (#557,
+                                    docs/outbox-refresh.md)
   fleet outbox drop ID [--reason R] [--with-merged]
   fleet outbox mark-sent ID [--version V] [--message MID]
                                     the human says it was sent (sync does this too when the adapter says so). Only for
@@ -93,6 +97,7 @@ import uuid
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
 import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
+import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
 
 desk.bind(globals())
 
@@ -2203,6 +2208,7 @@ def main(argv=None):
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")
     more = living.add_parsers(sp)
+    more.update(refresh.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -2227,6 +2233,7 @@ def main(argv=None):
 
 
 living.bind(globals())
+refresh.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())
