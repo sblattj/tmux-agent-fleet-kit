@@ -123,11 +123,13 @@ verdict 'simultaneous prompt records the pane session' \
 verdict 'simultaneous goal activates the pane session' check_active CX424PARGOAL "$T/condition.txt"
 
 rc=0
-out=$("$FLEET" launch --cli codex --dir "$T/work" CX424UPDATE goal "$T/condition.txt" 2>&1) || rc=$?
+# Q822: an update menu that ignores Esc (its Skip) still fails the start; it never gets Enter ("Update now")
+out=$("$FLEET" launch --cli codex --dir "$T/work" CX424UPDATESTUCK goal "$T/condition.txt" 2>&1) || rc=$?
 verdict 'launch reports the update menu' grep -q '^FAIL .*Codex shows its update menu' <<< "$out"
 verdict 'failed launch reports the confirmed closure' grep -q '^FAIL .*pane .* was closed$' <<< "$out"
-verdict 'update menu receives no input' test ! -s "$FLEET_STATE/CX424UPDATE.keys"
-verdict 'failed activation leaves no live pane' no_live_pane CX424UPDATE
+verdict 'update menu receives only Esc, never Enter' \
+  test "$(od -An -c "$FLEET_STATE/CX424UPDATESTUCK.keys" | tr -d ' \n')" = '033033'
+verdict 'failed activation leaves no live pane' no_live_pane CX424UPDATESTUCK
 if [ "$rc" -ne 0 ]; then printf '%s\n' "$out"; fi
 out=$("$FLEET" launch --cli codex --dir "$T/work" CX424TRUST goal "$T/condition.txt" 2>&1) || true
 verdict 'trust question receives no input' test ! -s "$FLEET_STATE/CX424TRUST.keys"
@@ -149,14 +151,14 @@ exec "$CX424_REAL_TMUX" "$@"
 SHIM
 chmod +x "$T/tmux-shim/tmux"
 export CX424_REAL_TMUX=$real_tmux
-if PATH="$T/tmux-shim:$PATH" CX424_FAIL_TMUX=list-panes no_live_pane CX424UPDATE; then
+if PATH="$T/tmux-shim:$PATH" CX424_FAIL_TMUX=list-panes no_live_pane CX424UPDATESTUCK; then
   verdict 'pane absence requires a successful tmux listing' false
 else
   verdict 'pane absence requires a successful tmux listing' true
 fi
-out=$(PATH="$T/tmux-shim:$PATH" CX424_FAIL_TMUX=kill-pane "$FLEET" launch --cli codex --dir "$T/work" CX424STOPUPDATE goal "$T/condition.txt" 2>&1) || true
-verdict 'failed teardown names the surviving pane and recovery command' grep -q '^FAIL .*pane .* is still open; run fleet stop CX424STOPUPDATE' <<< "$out"
-if no_live_pane CX424STOPUPDATE; then
+out=$(PATH="$T/tmux-shim:$PATH" CX424_FAIL_TMUX=kill-pane "$FLEET" launch --cli codex --dir "$T/work" CX424STOPUPDATESTUCK goal "$T/condition.txt" 2>&1) || true
+verdict 'failed teardown names the surviving pane and recovery command' grep -q '^FAIL .*pane .* is still open; run fleet stop CX424STOPUPDATESTUCK' <<< "$out"
+if no_live_pane CX424STOPUPDATESTUCK; then
   verdict 'failed teardown control left a pane alive' false
 else
   verdict 'failed teardown control left a pane alive' true
