@@ -346,8 +346,10 @@ class TestProbe(OriginBase):
 
         def git_env(target=None):  # the token's header is for github.com: here home stands in for it
             e = real(target)
-            return {k: v.replace("https://github.com/", home.url + "/") if k.startswith("GIT_CONFIG_KEY_") else v
-                    for k, v in e.items()}
+            e = {k: v.replace("https://github.com/", home.url + "/") if k.startswith("GIT_CONFIG_KEY_") else v
+                 for k, v in e.items()}
+            e["GIT_ALLOW_PROTOCOL"] += ":http"  # home is a plain-http loopback; the real base is https
+            return e
         P.git_env = git_env
         P.probe_token = lambda owner=None: TOK
 
