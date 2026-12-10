@@ -128,7 +128,16 @@ def option(target, name):
     return tm("show-options", "-qv", "-t", target, name)
 
 
+# fleet_update_migration.LAYOUT_PENDING: the 1.0 move's layout step has not worked yet, so the next update would turn the
+# layout on over a 0. Once the layout is on by any way, a later 0 is the human's own disable (#446, Q788).
+MOVE_PENDING = ("migration-1.0", "layout-pending")
+
+
 def install(target):
+    try:
+        os.unlink(os.path.join(owner.state_dir(), *MOVE_PENDING))
+    except OSError:
+        pass
     if option(target, ENABLED) != "1":
         # The snapshot is the install journal. Save it before changing any
         # option and keep it through subsequent attempts until rollback ends.

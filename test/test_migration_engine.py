@@ -2,6 +2,7 @@
 """The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable."""
 
 import fcntl
+import importlib
 import io
 import json
 import os
@@ -233,6 +234,21 @@ class LayoutGuard(Case):
         done = SimpleNamespace(settled=5, phase="complete")
         self.assertEqual([core.first_move(done, [unit(kind)]) for kind in ("RestartLast", "Close", "StartInbox")],
                          [False, True, True])
+
+    def test_turning_it_on_by_hand_ends_the_retry(self):
+        """After a failed move the WARN says to enable by hand; a disable after that is the human's own (Q788 a)."""
+        ctx = self.own_session("0")
+        pending = self.state / "migration-1.0" / core.LAYOUT_PENDING
+        self.layout(ctx, True, (3, "", "FAIL desk layout: no room"))
+        self.assertTrue(pending.exists())
+        sys.path.insert(0, str(ROOT / "lib"))
+        self.addCleanup(sys.path.remove, str(ROOT / "lib"))
+        importlib.import_module("fleet_desk_layout").install("=fleet:")  # what fleet desks layout enable does first
+        self.assertFalse(pending.exists())
+        subprocess.run(["tmux", "set-option", "-t", "fleet:", "@fleet-desk-layout", "0"], check=True, timeout=10)
+        asked, said = self.layout(ctx, False, (0, "", ""))
+        self.assertEqual(asked, [])
+        self.assertIn("adaptive desk layout left off", said)
 
     def test_a_timeout_or_a_stop_only_warns_in_plain_words(self):
         ctx = self.own_session()

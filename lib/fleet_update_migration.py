@@ -722,7 +722,7 @@ LAYOUT_WAIT = 60  # seconds for the desks layout lock; the command itself gets 3
 # was cut off) off. The 1.0 move turns it on in any case: it refuses unless the layout is off first, so its 0 is the
 # update's, not the human's. Until the 1.0 move's layout step has worked, LAYOUT_PENDING in the backup directory keeps
 # that so for the next update, which tries again (a later run with desk steps does not count, Q788).
-LAYOUT_PENDING = "layout-pending"
+LAYOUT_PENDING = "layout-pending"  # fleet_desk_layout.install() removes it too, whoever turns the layout on
 
 
 def own_session(ctx):
@@ -1022,7 +1022,7 @@ def operate(roots, args):
             with migration_lock(roots):
                 Journal(roots).roll_back(Ctx(roots, args.install_root, "rollback", old))
             say("migration: rolled back")
-            layout_off(Ctx(roots, args.install_root, "apply", old))
+        layout_off(Ctx(roots, args.install_root, "apply", old))  # again too: a stop can come before it
         for line in way_back(roots, args.install_root.resolve(), True, restarted_desks(roots, args, old)):
             say(line)
         return

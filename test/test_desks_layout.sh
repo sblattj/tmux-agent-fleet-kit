@@ -872,6 +872,10 @@ t "inside tmux: enable hides AUTH, INBOX and OUTBOX alive" await_geometry all_hi
 eq "inside tmux: enable keeps every optional desk's pane and process" "$ids_before" "$(optional_ids)"
 t "inside tmux: enable keeps ROUTE and DECIDE together" test "$(geo ROUTE window_id)" = "$(geo DECIDE window_id)"
 if FLEET_ROLE=worker FLEET_NAME=lane1 layout enable >/dev/null 2>&1; then echo "FAIL a worker lane may enable the layout"; FAILS=$((FAILS+1)); else echo "PASS a worker lane can't enable the layout"; fi
+if FLEET_ROLE=decide FLEET_NAME=DECIDE layout enable >/dev/null 2>&1; then echo "FAIL DECIDE may enable the layout"; FAILS=$((FAILS+1)); else echo "PASS DECIDE can't enable the layout"; fi
+mkdir -p "$FLEET_STATE/migration-1.0" && : >"$FLEET_STATE/migration-1.0/layout-pending"
+t "ROUTE can enable the layout" env FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks layout enable
+t "enable clears the 1.0 move's layout-pending mark" test ! -e "$FLEET_STATE/migration-1.0/layout-pending"
 "$FLEET" desks layout enable >/dev/null || exit 1
 eq "enable again is a no-op" "$ids_before" "$(optional_ids)"
 printf -v inside_restart 'cd %q && FLEET_STATE=%q %q desks restart DECIDE --wait --no-proof --poll .5 --timeout 30 >%q 2>&1; echo $? >%q' \

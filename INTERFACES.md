@@ -1531,10 +1531,12 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   live in the fleet session; else it prints `migration: adaptive desk layout not turned on: no live ROUTE ...`. It skips a
   session whose `@fleet-desk-layout` is `0` or `disabling` (a disable, or one cut off) unless the run was the 1.0 move (a
   first plan, its retry, or a plan after a rollback), which refuses while the layout is on and so turns it on in any case.
-  A run with desk units that is not the 1.0 move keeps the disable. Until the 1.0 move's layout step works,
-  `migration-1.0/layout-pending` in the state dir makes the next update count as the move for this step. A failure, a stop
+  A run with desk units that is not the 1.0 move keeps the disable. Until the layout has been turned on (by the
+  update or by `fleet desks layout enable`, whose `install()` removes it), `migration-1.0/layout-pending` in the state
+  dir makes the next update count as the move for this step. A failure, a stop
   or a 90-second timeout prints `WARN migration: the adaptive desk layout is not on (...)`; the update stays done and exits
-  0. `fleet update --rollback` of the move runs `fleet desks layout disable` the same way (own session only, warn-only).
+  0. `fleet update --rollback` of the move runs `fleet desks layout disable` the same way (own session only, warn-only),
+  on every rollback run, so a rollback run again after a stop still turns it off.
   The layout-off refusal applies only to the 1.0 move and to runs with desk units other than `RestartLast` (a queued
   restart done again), not to a later release's other units on a finished plan.
 - `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `disable`. Roles: `route` and `decide` may show and hide
