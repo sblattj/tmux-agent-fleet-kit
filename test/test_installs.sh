@@ -329,6 +329,14 @@ check "opencode: every fleet agent but fleet-probe denies fleet-probe_* itself" 
 check "opencode: built-in build, plan and general deny fleet-probe_*" jq -e '[.agent.build, .agent.plan, .agent.general | .permission["fleet-probe_*"]] == ["deny","deny","deny"]' "$cdir/opencode.json"
 check "opencode: control: agent fleet-probe does not deny its own verbs" jq -e '.agent["fleet-probe"].permission | has("fleet-probe_*") | not' "$cdir/opencode.json"
 check "opencode: the worker keeps its bash deny map next to the probe deny" jq -e '.agent["fleet-worker"].permission.bash["fleet park*"] == "deny"' "$cdir/opencode.json"
+# a lanes-scope refresh leaves nothing for a second one to write: the 1.0 migration's install-refresh step runs the refresh,
+# then checks with --dry-run, and the dry run's per-agent edits used to drop the probe deny, so each role agent read as
+# changed forever and the migration stopped there. A copy of the home, so the checks below see the global-scope install.
+hl=$(newhome opencode-lanes); cp -R "$h/." "$hl/"
+inst "$hl" rules.sh refresh --rules-scope lanes --cli opencode >/dev/null 2>&1; eq "opencode lanes: the refresh exits 0" "$?" 0
+out=$(inst "$hl" rules.sh refresh --dry-run --cli opencode 2>&1)
+eq "opencode lanes: a dry-run refresh after it has no role agent left to write" "$(printf '%s\n' "$out" | grep -c 'would write: opencode agent')" 0
+check "opencode lanes: control: the dry run did look at the role agents" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: opencode agent fleet-route'" _ "$out"
 check "opencode: instructions lists the rendered AGENTS.fleet.md once" jq -e --arg f "$h/.config/fleet/AGENTS.fleet.md" '[.instructions[] | select(. == $f)] | length == 1' "$cdir/opencode.json"
 check "opencode: the listed AGENTS.fleet.md exists and names AUTH" grep -q AUTH "$h/.config/fleet/AGENTS.fleet.md"
 eq "opencode: no inline rules block in AGENTS.md" "$(count 'fleet-rules:begin' "$cdir/AGENTS.md")" 0

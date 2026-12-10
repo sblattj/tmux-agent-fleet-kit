@@ -586,6 +586,8 @@ PY
 # "{file:./roles/<role>.md}" to the absolute roles dir. Idempotent. Drops the agents of retired roles
 # (FC_RETIRED_ROLES), and fails when any {file:...} it writes, or any left on a fleet-* agent, is missing:
 # OpenCode rejects the whole config over one bad {file:} path, so every lane on it would exit 1.
+# one agent's own permission with fleet-probe_* denied (see fc_install_opencode_roles); a jq filter on the agent object
+FC_OC_PROBE_DENY='(.permission = (((.permission // {}) | if type == "string" then {"*": .} else . end) + {"fleet-probe_*": "deny"}))'
 fc_install_opencode_roles() {
   local target=$1 f role found=0 ref missing old pdir
   old=$(for r in $FC_RETIRED_ROLES; do printf '"fleet-%s",' "$r"; done); old="[${old%,}]"
@@ -607,9 +609,12 @@ fc_install_opencode_roles() {
         fc_commit "$FC_TMP" "$FC_LANES_DIR/$ref" "opencode lane prompt $ref (role text + fleet rules)"
       fi
     done
+    # the probe deny (below) goes in here too: a dry run checks each edit against the file on disk, so an agent written
+    # without it would read as changed on every refresh, and the 1.0 migration's refresh check would never pass
     fc_jq_edit "$target" "opencode agent fleet-$role" --arg r "fleet-$role" --arg d "$pdir" \
       --slurpfile a "$f" \
-      '.agent[$r] = ($a[0] | walk(if type == "string" then (split("{file:./roles/") | join("{file:" + $d + "/")) else . end))'
+      '.agent[$r] = ($a[0] | walk(if type == "string" then (split("{file:./roles/") | join("{file:" + $d + "/")) else . end))
+        | if $r == "fleet-probe" then . else .agent[$r] |= '"$FC_OC_PROBE_DENY"' end'
   done
   if [ "$found" = 0 ]; then fc_say "no role agents found in $FC_ROLES_DIR (roles/*.opencode.json); skipping"; fi
   # The probe verbs are for fleet-probe only. OpenCode 1.19 turns the global tools["fleet-probe_*"]=false into a
@@ -618,8 +623,7 @@ fc_install_opencode_roles() {
   # the deny there: every agent in the config plus the built-in build, plan and general.
   fc_jq_edit "$target" "fleet-probe_* denied on every agent but fleet-probe" \
     '.agent = ((.agent // {}) as $a | reduce ((($a | keys) + ["build", "plan", "general"]) | unique[]
-        | select(. != "fleet-probe")) as $k ($a; .[$k] = ((.[$k] // {})
-        | .permission = (((.permission // {}) | if type == "string" then {"*": .} else . end) + {"fleet-probe_*": "deny"}))))'
+        | select(. != "fleet-probe")) as $k ($a; .[$k] = ((.[$k] // {}) | '"$FC_OC_PROBE_DENY"')))'
   if [ "$FC_DRY" = 1 ] || [ ! -f "$target" ]; then return 0; fi
   missing=$(jq -r '(.agent // {}) | to_entries[] | select(.key | startswith("fleet-")) | .key as $k
       | .value | .. | strings | scan("\\{file:([^}]+)\\}") | "\($k) \(.[0])"' "$target" |
