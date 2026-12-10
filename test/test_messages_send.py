@@ -431,6 +431,22 @@ class Messages(Scratch):
         self.assertEqual((len(self.presses()), [x["text"] for x in self.sent()]), (1, ["For Teams"]))
         self.assertEqual((self.row("t1")["messageId"], self.row("m1")["messageId"]), ("teams-mid", "AAAA0000-NEW-0"))
 
+    def test_a_stage_file_stager_never_holds_back_a_messages_send(self):
+        # Issue #593: with adapter.stage fed by {stage_file}, send refuses a Teams draft that isn't staged; the kit's
+        # own Messages sender stages nothing, so a Messages draft beside it still goes out.
+        self.two_apps()
+        cfg = json.loads(self.config.read_text())
+        cfg["adapter"]["stage"] = [sys.executable, str(self.root / "adapter.py"), "stage", "{stage_file}"]
+        self.config.write_text(json.dumps(cfg))
+        self.ready("t1", text="For Teams", thread="t-1", app="teams")
+        self.ready("m1", text="For Messages")
+        self.approve("t1")
+        self.approve("m1")
+        self.assertIn("fleet outbox stage t1", self.send("t1", rc=1))
+        self.assertEqual((self.presses(), self.sent(), self.state_of("t1")), ([], [], "verified"))
+        self.send("m1")
+        self.assertEqual((self.presses(), self.state_of("m1")), ([["For Messages", PERSON]], "sent"))
+
     def test_a_messages_draft_goes_out_beside_a_whosaid_adapter(self):
         run = [sys.executable, str(self.root / "adapter.py")]
         self.configure(adapter={"format": "whosaid", "list": run + ["list"], "show": run + ["show", "{id}"]}, send={

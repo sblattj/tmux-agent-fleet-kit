@@ -240,6 +240,10 @@ def load_config():
         raise Fail("outbox config %s: adapter.format must be fleet or whosaid" % p)
     if ad.get("replace") is not None and ad.get("stage") is None:
         raise Fail("outbox config %s: adapter.replace needs adapter.stage" % p)
+    posted = ad.get("posted")
+    if posted is not None and not (isinstance(posted, list) and posted and all(isinstance(x, str) for x in posted)
+                                   and all(any(f in x for x in posted) for f in ("{thread}", "{since}", "{body_file}"))):
+        raise Fail("outbox config %s: adapter.posted must be an argv list with {thread}, {since} and {body_file}" % p)
     # send is on only for a literal true: "true", 1 or "yes" leave it off
     enabled = sd.get("enabled") is True
     cmd = sd.get("command")
@@ -250,7 +254,8 @@ def load_config():
     if not (isinstance(unc, list) and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in unc)):
         raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
-            "list": ad.get("list"), "show": ad.get("show"), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile")},
+            "list": ad.get("list"), "show": ad.get("show"), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile"),
+            "posted": ad.get("posted")},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True},
@@ -750,9 +755,11 @@ def run_group(argv, timeout, input=None, keep=False, **kw):
 
 
 def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None,
-                stage_file=None):
+                stage_file=None, fields=None):
     what = "adapter command %s (%s)" % (name, argv[0])
     timeout = adapter_timeout() if timeout is None else timeout
+    if fields:
+        argv = [re.sub(r"\{(%s)\}" % "|".join(fields), lambda x: fields[x.group(1)], a) for a in argv]
     argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
             .replace("{stage_file}", stage_file or "").replace("{approval}", approval or "") for a in argv]
     try:
@@ -1143,10 +1150,11 @@ def cmd_show(a):
 def cmd_sync(a):
     cfg = load_config()
     ad = cfg["adapter"]
-    if not ad["list"]:
+    if not ad["list"] and not ad["posted"]:
         print("outbox sync: no adapter.list in %s; the ledger is the whole list" % cfg["path"])
         return 0
-    changes, msgs = sync_once(cfg)
+    changes, msgs = sync_once(cfg) if ad["list"] else ([], [])
+    changes += living.posted_once(cfg)
     if a.json:
         print(json.dumps({"changes": [{"kind": k, "id": i, "what": w} for k, i, w in changes]}, indent=1))
     else:
@@ -2021,7 +2029,8 @@ def whosaid_confirmed(result, approval, approval_file):
     if set(result) != WHOSAID_RECEIPT_FIELDS:
         return False
     if not (type(result["exit"]) is int and result["exit"] == 0
-            and result["result"] == "sent" and result["mid"] is None
+            and result["result"] == "sent"
+            and (result["mid"] is None or isinstance(result["mid"], str) and receipt_message_id(result["mid"]) is not None)
             and all(result[key] is True for key in ("ok", "sent", "box_emptied", "message_shown"))
             and result["id"] == approval["id"] and result["chat"] == approval["destination"]
             and result["thread_id"] == approval["threadId"] and result["hash"] == approval["hash"]
@@ -2061,7 +2070,8 @@ def confirmed_message(out, adapter_format, approval, approval_file):
         # prints this receipt for a whosaid draft and, with --snapshot, for a draft that lives only in this ledger
         # (format fleet), so both formats take it (issue #593).
         if whosaid_confirmed(result, approval, approval_file):
-            return None
+            # From whosaid 1.66.0 mid names the one posted copy (issue #595); before, it is null.
+            return receipt_message_id(result["mid"])
         ids = set()
         confirmed = False
         for key, value in result.items():

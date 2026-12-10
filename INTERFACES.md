@@ -1012,7 +1012,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `sync [--json]`: runs `adapter.reconcile`, then `adapter.list`, format `fleet` (`{messages:[{id,chat,topic,state,sha,
   line,messageId,replied}], compose:[{chat,sha,line}]}`) or `whosaid` (`drafts list --json`: to, content_hash,
   staged_hash, sent_message.mid). A sent message never goes back; compose text no staged draft owns is a
-  `compose:<chat>` row, dropped when the box is empty. Last line `OK outbox sync: N change(s), M adapter message(s)`.
+  `compose:<chat>` row, dropped when the box is empty. With `adapter.posted` (argv with `{thread}`, `{since}` and
+  `{body_file}`; whosaid 1.66.0 `drafts posted ... --json`) it also settles a delivery-unclear or hand-copied Teams draft
+  as sent (`sentBy: sync`) when exactly one of the human's own posts since the send or copy matches its body: exit 0,
+  `match.count` 1, `mine` and `matches` true; anything else changes nothing (#595). Read only: it never stages or sends.
+  Last line `OK outbox sync: N change(s), M adapter message(s)`.
 - `preview ID [--card]`: the live DECIDE desk only. JSON by default: `{id, number, version, app, destination, threadId, text,
   maskedCount, attachments, mentions?, fullTextCommand?, maskNotice?, delivery: {way, reason}, copiedAt?, earlierTextSent?, sameChat?}`.
   `earlierTextSent` has the ids of drafts (this one or merged into it) whose earlier text already went out, `sameChat` the other open drafts for that chat. `--card` prints plain text: `Draft N: send|copy|delivery
