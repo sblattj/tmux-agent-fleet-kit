@@ -20,7 +20,7 @@ for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; do
 . "$HERE/no_host_roles.sh"
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/codex-noblock.XXXXXX")
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 export FLEET_TMUX_SOCKET=codex-noblock-$$ FLEET_TMUX_SESSION=cxnb
 cleanup() {
   local rc=$?
