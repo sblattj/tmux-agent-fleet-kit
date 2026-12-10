@@ -13,9 +13,11 @@
 #   python file into shards of whole test methods, so one big file does not set a part's time.
 # - "suite complete" is THE check. It is green only if every discovered test file ran exactly once per system, all
 #   passed, and no part failed, was cancelled, was skipped or is missing (test/check_parts.py). For macOS that means
-#   the whole suite in a full run and the files of test/macos_set.txt in a set run. To change the number of parts,
-#   change the matrix and that job's --expect together: test/test_ci_parts.py compares them, for both shapes.
-# - A manual run can set run_all.py's -j for every part (input jobs); the Linux test step prints how idle the CPUs were.
+#   the whole suite in a full run, the files of test/macos_set.txt in a set run and of test/macos_pr_set.txt in a PR
+#   run. To change the number of parts, change the matrix and that job's --expect together: test/test_ci_parts.py
+#   compares them, for all three shapes.
+# - Every part runs at -j 4, or a manual run's input jobs: the split weighs the quiet file by -j, so every part of one
+#   run needs the same -j. The Linux test step prints how idle the CPUs were.
 # - A part GitHub found no runner for shows as cancelled: "Re-run failed jobs" runs that part and the check again.
 # - Every push to main gets a finished run: pushes never cancel or replace each other (see concurrency below).
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
@@ -41,7 +43,7 @@ on:
         options: [set, full, pr]
         default: set
       jobs:
-        description: 'run_all.py -j for every part (empty: its default, the runner CPU count)'
+        description: 'run_all.py -j for every part (empty: 4)'
         type: string
         default: ''
       macos_runner:
@@ -179,10 +181,10 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}
-          SET: ${{ matrix.set }}  # a macOS set part only: test/macos_set.txt
-          # -j: a manual run's input, else 4 on macOS (3 CPUs, but its parts finished about 12% sooner at 4 than at 3 in
-          # December 2026), else run_all.py's default (the CPU count)
-          JOBS: ${{ inputs.jobs || (matrix.os == 'macos-latest' && '4' || '') }}
+          SET: ${{ matrix.set }}  # a macOS set or PR part only: test/macos_set.txt or test/macos_pr_set.txt
+          # -j: a manual run's input, else 4 on both systems (macOS has 3 CPUs, but its parts finished about 12% sooner
+          # at 4 than at 3 in December 2026; Linux has 4). One -j for every part: the split depends on it.
+          JOBS: ${{ inputs.jobs || '4' }}
         # On Linux the step also prints how idle the CPUs were while the tests ran (from /proc/stat), the number
         # that says whether a higher -j would fit.
         run: |

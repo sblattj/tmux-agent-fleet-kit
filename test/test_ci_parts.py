@@ -107,18 +107,22 @@ class Durations(unittest.TestCase):
 class Split(unittest.TestCase):
     def test_every_file_in_exactly_one_part(self):
         names, times = run_all.discover(), run_all.load_times(run_all.ci_times_path())
-        for n in (1, 2, 3, 4, 5, 8, 9):
-            parts = run_all.split_parts(names, n, times)
-            self.assertEqual(len(parts), n)
-            self.assertEqual(sorted(x for p in parts for x in p), names)
-            self.assertEqual(parts, run_all.split_parts(list(reversed(names)), n, times), "input order matters")
+        quiet = run_all.load_quiet()
+        for slots in (1, 4):  # 4: the -j every CI part runs at, which weighs the quiet file
+            for n in (1, 2, 3, 4, 5, 8, 9):
+                parts = run_all.split_parts(names, n, times, quiet, slots)
+                self.assertEqual(len(parts), n)
+                self.assertEqual(sorted(x for p in parts for x in p), names)
+                self.assertEqual(parts, run_all.split_parts(list(reversed(names)), n, times, quiet, slots),
+                                 "input order matters")
 
     def test_heavy_files_are_spread(self):
         times = run_all.load_times(run_all.ci_times_path())
         self.assertGreater(len(times), 100, "the committed times file is missing or unreadable")
         heavy = sorted(times, key=lambda x: -times[x])[:4]
-        parts = run_all.split_parts(sorted(times), 4, times)
-        self.assertEqual([sum(h in p for h in heavy) for p in parts], [1, 1, 1, 1])
+        for slots in (1, 4):
+            parts = run_all.split_parts(sorted(times), 4, times, run_all.load_quiet(), slots)
+            self.assertEqual([sum(h in p for h in heavy) for p in parts], [1, 1, 1, 1], f"-j {slots}")
 
     def test_times_file_by_system(self):
         self.assertEqual(run_all.ci_times_path("Linux"), run_all.CI_TIMES_LINUX)
