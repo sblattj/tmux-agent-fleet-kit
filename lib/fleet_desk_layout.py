@@ -134,10 +134,6 @@ MOVE_PENDING = ("migration-1.0", "layout-pending")
 
 
 def install(target):
-    try:
-        os.unlink(os.path.join(owner.state_dir(), *MOVE_PENDING))
-    except OSError:
-        pass
     if option(target, ENABLED) != "1":
         # The snapshot is the install journal. Save it before changing any
         # option and keep it through subsequent attempts until rollback ends.
@@ -151,6 +147,10 @@ def install(target):
         # Launches and restarts use the persisted session setting instead.
         tm("set-environment", "-gu", "FLEET_DESK_LAYOUT")
         tm("set-option", "-t", target, ENABLED, "1")
+    try:  # only once it is on: a failed install leaves the update's retry in place
+        os.unlink(os.path.join(owner.state_dir(), *MOVE_PENDING))
+    except OSError:
+        pass
 
 
 def ensure_watcher(target):
