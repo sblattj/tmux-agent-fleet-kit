@@ -21,6 +21,7 @@ spec = importlib.util.spec_from_file_location("fleet_mesh", MESH)
 mesh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mesh)
 
+OC_HINT = "(fleet: run peer_inbox now to read this and any other unread messages)"  # issue #554: the OpenCode wake asks for it
 FAKE = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\nprintf -- '--END--\\n' >> \"$0.argv\"\nif [ \"$1 $2 $3\" = \"-uL testsock capture-pane\" ] && [ -f \"$0.screen\" ]; then cat \"$0.screen\"; fi\n"
 
 # a fake tmux that behaves like an idle prompt: capture-pane shows `❯ ` (or $0.screen), display-message reports the
@@ -231,9 +232,50 @@ class TestDelivery(MeshBase):
         self.assertEqual(len(self.srv.posts), 1, "control: no POST recorded")
         path, body = self.srv.posts[0]
         self.assertEqual(path, "/session/ses_abc/prompt_async")
-        self.assertEqual(body, {"parts": [{"type": "text", "text": "[fleet message from alpha] ping there"}]})
+        self.assertEqual(body, {"parts": [{"type": "text", "text": "[fleet message from alpha] ping there"},
+                                          {"type": "text", "text": OC_HINT}]})
         self.assertIn("opencode", res)
         self.assertEqual(self.inbox_lines("oc")[0]["text"], "ping there")
+
+    def oc_launch_record(self, exec_line):
+        """The launch record bin/fleet writes for an OpenCode lane (same shape as a real 1.0 desk's)."""
+        os.makedirs(os.path.join(self.state, "launch"), exist_ok=True)
+        with open(os.path.join(self.state, "launch", "oc.sh"), "w") as f:
+            f.write("#!/usr/bin/env bash\n# written by fleet launch: oc (desk, opencode) --agent fleet-nope --port 1\n"
+                    'fl "oc started cli=opencode mode=desk role=decide --agent fleet-nope --port 1"\n'
+                    + exec_line + "\n")
+
+    def oc_post(self):
+        mesh.deliver("alpha", "oc", "ping there")
+        self.assertEqual(len(self.srv.posts), 1, "control: no POST recorded")
+        return self.srv.posts[0][1]
+
+    def test_send_opencode_runs_as_the_launch_agent(self):
+        """Issue #554: a wake without `agent` runs as OpenCode's build agent; it must name the one the lane started with."""
+        self.oc_launch_record('/opt/oc/opencode --port 4242 --agent fleet-decide --prompt "$(cat /s/oc.txt)" /work')
+        body = self.oc_post()
+        self.assertEqual(body.get("agent"), "fleet-decide")
+        self.assertEqual([p["text"] for p in body["parts"]], ["[fleet message from alpha] ping there", OC_HINT])
+
+    def test_send_opencode_resumed_lane_keeps_its_agent(self):
+        self.oc_launch_record("/opt/oc/opencode --port 4242 --agent fleet-worker -s ses_abc /work")
+        self.assertEqual(self.oc_post().get("agent"), "fleet-worker")
+
+    def test_send_opencode_without_a_launch_agent_names_none(self):
+        """No --agent (role agent not installed) or no record at all: no guess, since OpenCode drops a message that names
+        an agent it lacks."""
+        self.oc_launch_record("/opt/oc/opencode --port 4242 -s ses_abc /work")
+        self.assertNotIn("agent", self.oc_post())
+        os.remove(os.path.join(self.state, "launch", "oc.sh"))
+        self.srv.posts.clear()
+        self.assertNotIn("agent", self.oc_post())
+
+    def test_send_opencode_odd_agent_value_is_not_sent(self):
+        self.oc_launch_record("/opt/oc/opencode --port 4242 --agent '$(x) y' /work")
+        self.assertNotIn("agent", self.oc_post())
+        self.oc_launch_record("/opt/oc/opencode --port 4242 --agent")
+        self.srv.posts.clear()
+        self.assertNotIn("agent", self.oc_post())
 
     def test_send_claude(self):
         res = mesh.deliver("alpha", "cl", "secret body")

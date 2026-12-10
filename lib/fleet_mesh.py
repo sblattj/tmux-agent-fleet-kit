@@ -20,6 +20,7 @@ import math
 import os
 import re
 import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -658,6 +659,31 @@ def acp_alive(name):
     return fleet_acp_host.alive(name)
 
 
+OPENCODE_WAKE_HINT = "(fleet: run peer_inbox now to read this and any other unread messages)"
+
+
+def launch_agent(name):
+    """Issue #554: the --agent the lane's OpenCode was started with, from its launch record ($FLEET_STATE/launch/
+    <name>.sh, written by every launch, reopen and desks restart; bin/fleet adds --agent only when that agent is
+    installed), else None. Never guessed from the role: OpenCode answers 204 to prompt_async naming an agent it
+    lacks, then drops the message without a trace."""
+    try:
+        with open(os.path.join(state_dir(), "launch", "%s.sh" % name)) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):  # the exec line is last; a comment or a log line never carries --port and --agent
+        try:
+            argv = shlex.split(line, comments=True)
+        except ValueError:
+            continue
+        if "--port" in argv and "--agent" in argv:
+            i = argv.index("--agent")
+            agent = argv[i + 1] if i + 1 < len(argv) else ""
+            return agent if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", agent) else None
+    return None
+
+
 def wake(frm, to, text, entry):
     cli = entry.get("cli")
     if entry.get("transport") == "acp":
@@ -673,8 +699,15 @@ def wake(frm, to, text, entry):
         if not port or not sid:
             return "opencode prompt_async", False, "roster entry lacks port or session_id"
         url = "http://127.0.0.1:%s/session/%s/prompt_async" % (port, sid)
-        body = json.dumps({"parts": [{"type": "text",
-                                      "text": "[fleet message from %s] %s" % (frm, text)}]}).encode("utf-8")
+        # issue #554: without `agent` the turn runs as OpenCode's default build agent, with neither the role's prompt
+        # nor its deny rules, and nothing in it says to read the inbox. A second part asks for that; the first stays the
+        # exact text opencode_confirm looks for in the session log.
+        doc = {"parts": [{"type": "text", "text": "[fleet message from %s] %s" % (frm, text)},
+                         {"type": "text", "text": OPENCODE_WAKE_HINT}]}
+        agent = launch_agent(to)
+        if agent:
+            doc["agent"] = agent
+        body = json.dumps(doc).encode("utf-8")
         req = urllib.request.Request(url, data=body, method="POST",
                                      headers={"Content-Type": "application/json"})
         try:

@@ -30,7 +30,8 @@ class Session(http.server.BaseHTTPRequestHandler):
         if self.server.drop:
             self.send_response(500)
         else:
-            self.server.user(body["parts"][0]["text"])
+            # every text part, as the real server logs it (issue #554: the wake adds a peer_inbox line as a second part)
+            self.server.add("user", [{"type": "text", "text": p["text"]} for p in body["parts"] if p.get("type") == "text"])
             self.send_response(204)
         self.end_headers()
 
