@@ -191,6 +191,10 @@ class DeskTabs(unittest.TestCase):
         self.cant_tell("settings")  # nothing below names cdp-toolkit
         self.npm_wrapped()
         self.cant_tell("settings")  # nothing below it at all
+        self.argv[103] = ["/bin/sh", "-c", "cdp-toolkit --port 0"]
+        self.hidden.update({103, SERVER})
+        self.npm_wrapped(103, SERVER)
+        self.cant_tell("settings")  # only a hidden shell names it; the server under it is hidden too
 
     def test_a_hidden_process_that_is_not_npm_still_cant_be_read(self):
         self.npm_wrapped(SERVER)
