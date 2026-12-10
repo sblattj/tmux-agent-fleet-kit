@@ -367,6 +367,7 @@ test_ui_version.sh	1.9
 test_unlisted_sender.py	2.3
 test_update.sh	23.4
 test_update_claude_install.sh	77.2
+test_update_keeps_names.sh	3.4
 test_update_migration.sh	101.7
 test_update_migration_preview.sh	104.9
 test_update_migration_real.sh	110.4
