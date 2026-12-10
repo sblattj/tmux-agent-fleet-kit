@@ -1,0 +1,105 @@
+"""Every role's five rule sets give the same answer for the outbox and draft commands, and DECIDE's role text keeps
+it off the send (Q731).
+
+A role's shell fences live in five files or tables: the Claude guard (roles/<role>.guard.json, lib/fleet_role_guard.py),
+roles/<role>.kiro.json, roles/<role>.opencode.json, roles/<role>.agy.json and the ACP host policy (lib/fleet_acp_perm.py).
+They are written by hand, so they drift: INBOX (#345) joined the four files but not the ACP table, so an INBOX lane on
+ACP was refused every command. This test runs each command through all five and asks for one answer per role.
+"""
+import fnmatch
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "lib"))
+with tempfile.TemporaryDirectory(prefix="rule-sets-import-") as scratch, \
+        mock.patch.dict(os.environ, FLEET_STATE=scratch, FLEET_CONFIG_DIR=scratch):
+    import fleet_acp_perm as perm  # noqa: E402
+    import fleet_role_guard as guard  # noqa: E402
+
+ROLES = sorted(p.name[:-len(".guard.json")] for p in (ROOT / "roles").glob("*.guard.json"))
+OUTBOX_VERBS = ("status", "ll", "add", "verify", "preview", "approve", "answer", "mark-sent", "drop", "stage", "send")
+PREFIXES = ("fleet", "tafk", "/opt/kit/bin/fleet")
+
+
+def commands():
+    for prefix in PREFIXES:
+        for verb in OUTBOX_VERBS:
+            yield "%s outbox %s d1 -h" % (prefix, verb)
+    for prefix in ("whosaid", "/opt/bin/whosaid"):
+        for verb in ("send", "stage", "list"):
+            yield "%s drafts %s d1" % (prefix, verb)
+
+
+def verdicts(role, command):
+    """{rule set: allowed} for one shell command."""
+    found = {"claude-guard": not guard.decide(role, "Bash", command)}
+    got = "allow"
+    for pattern, action in json.loads((ROOT / "roles" / (role + ".opencode.json")).read_text())["permission"]["bash"].items():
+        if fnmatch.fnmatchcase(command, pattern):
+            got = action
+    found["opencode"] = got != "deny"
+    rules = json.loads((ROOT / "roles" / (role + ".kiro.json")).read_text())["permissions"]["rules"]
+    found["kiro"] = not any(fnmatch.fnmatchcase(command, pattern) for rule in rules
+                            if rule["capability"] == "shell" and rule["effect"] == "deny" for pattern in rule["match"])
+    request = {"toolCall": {"kind": "execute", "rawInput": {"command": command, "CommandLine": command}}}
+    found["agy"] = not any(perm.agy_match(rule, request)
+                           for rule in json.loads((ROOT / "roles" / (role + ".agy.json")).read_text())["permissions"]["deny"])
+    # codex: an ACP lane whose CLI carries no deny rules of its own the host reads, so the role table alone answers
+    found["acp"] = perm.decide({"role": role, "cli": "codex"}, request)["verdict"] == "allow"
+    return found
+
+
+class RuleSetsAgree(unittest.TestCase):
+    maxDiff = None
+
+    def test_roles_found(self):
+        for role in ("decide", "outbox", "inbox", "route", "worker"):
+            self.assertIn(role, ROLES)
+
+    def test_every_role_one_answer_per_command(self):
+        drift = []
+        for role in ROLES:
+            for command in commands():
+                found = verdicts(role, command)
+                if len(set(found.values())) > 1:
+                    drift.append((role, command, found))
+        self.assertEqual(drift, [])
+
+    def test_decide_runs_its_outbox_verbs_and_never_sends(self):
+        """#503: DECIDE shows, approves, records and answers; OUTBOX sends. Every rule set says so, -h included."""
+        for verb in ("status", "preview", "approve", "answer", "mark-sent"):
+            self.assertTrue(all(verdicts("decide", "fleet outbox %s d1 -h" % verb).values()), verb)
+        self.assertFalse(any(verdicts("decide", "fleet outbox send d1 -h").values()))
+
+    def test_decide_role_text_never_sends_and_stops_after_a_deny(self):
+        """Q731: a Kiro DECIDE whose approve failed tried `fleet outbox send -h`. The role text (every CLI renders
+        roles/decide.md; Codex carries its own copy) says DECIDE never runs it, and stops after a refusal."""
+        for name in ("decide.md", "decide.codex.toml"):
+            text = (ROOT / "roles" / name).read_text()
+            self.assertIn("You never run `fleet outbox send` or `tafk outbox send`, not even with `-h`", text, name)
+            self.assertIn("When a role rule or the kit refuses one of your commands, stop there", text, name)
+            self.assertIn("Never read guard, profile or config files looking for another way", text, name)
+
+    def test_inbox_reads_and_drafts_but_never_approves_stages_or_sends(self):
+        for command in ("fleet inbox poll --json", "fleet outbox status", "fleet outbox add d1 --chat c"):
+            self.assertTrue(all(verdicts("inbox", command).values()), command)
+        for command in ("fleet outbox approve d1", "fleet outbox stage d1", "fleet outbox send d1", "whosaid drafts send d1",
+                        "whosaid drafts stage d1"):
+            self.assertFalse(any(verdicts("inbox", command).values()), command)
+
+    def test_a_drifted_table_is_caught(self):
+        """Control: drop DECIDE's send deny from the ACP table and the comparison reports it."""
+        with mock.patch.dict(perm.OUTBOX_VERBS, decide=()):
+            found = verdicts("decide", "fleet outbox send d1 -h")
+        self.assertEqual(found["acp"], True)
+        self.assertGreater(len(set(found.values())), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
