@@ -58,6 +58,8 @@ def signed_in_account():
 
 
 def _transcript(sid):
+    if not sid or not isinstance(sid, str):  # a damaged roster row's id names no transcript (#479)
+        return None
     import glob
     fs = glob.glob(os.path.join(_claude_home(), "projects", "*", sid + ".jsonl"))
     return fs[0] if fs else None

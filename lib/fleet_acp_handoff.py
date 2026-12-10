@@ -161,6 +161,8 @@ def forks(path):
 
 
 def claude_transcript(sid):
+    if not sid or not isinstance(sid, str):  # a damaged roster row's id names no transcript (#479)
+        return None
     home = os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
     hits = glob.glob(os.path.join(home, "projects", "*", sid + ".jsonl"))
     return hits[0] if hits else None

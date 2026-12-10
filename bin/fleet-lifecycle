@@ -208,9 +208,16 @@ def load_roster():
     try:
         with open(ROSTER) as f:
             d = json.load(f)
-        return d if isinstance(d, dict) else {}
     except (OSError, ValueError):
         return {}
+    if not isinstance(d, dict):
+        return {}
+    for e in d.values():
+        # a damaged row's session id (a number, list or object) names no session: read it as none, once, so
+        # claude_file, kiro_dir, agy_file and the process scan never see it (#479; this copy is never written back)
+        if isinstance(e, dict) and e.get("session_id") is not None and not isinstance(e["session_id"], str):
+            e["session_id"] = None
+    return d
 
 
 ISO = re.compile(r"^(\d{4})-(\d\d)-(\d\d)[T ](\d\d):(\d\d):(\d\d)(\.\d+)?(Z|[+-]\d\d:?\d\d)?$")

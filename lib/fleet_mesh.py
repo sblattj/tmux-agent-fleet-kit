@@ -2489,7 +2489,7 @@ def _claude_home():
 
 
 def _claude_transcript(sid):
-    if not sid:
+    if not sid or not isinstance(sid, str):  # a damaged roster row's id names no transcript (#479)
         return None
     import glob
     fs = glob.glob(os.path.join(_claude_home(), "projects", "*", sid + ".jsonl"))
