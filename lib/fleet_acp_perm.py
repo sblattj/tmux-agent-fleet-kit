@@ -9,9 +9,10 @@ turns into a request. On agy `permissions.deny` in settings.json does not block 
 rules itself: config perm.agyDeny (issue #320) holds roles/<role>.agy.json's rules, matched on agy's own request shape.
 
 Policy by role (NAME.config.json "role"; design 2.2):
-  worker, pr-loop, route, decide, watch, learn, listen, browse, auth, outbox   approve once, but reject the
+  worker, pr-loop, route, decide, watch, learn, listen, browse, auth, outbox, inbox   approve once, but reject the
                                                  `fleet|tafk outbox` verbs the role may not run (issue #503): `send`
-                                                 for decide, `preview|approve|mark-sent` for outbox, all four for others
+                                                 for decide, `preview|approve|mark-sent` for outbox, all four for others;
+                                                 inbox also `stage` and `whosaid drafts send|stage` (#345, Q731)
   probe                                          reject
   anything else, or no role                      reject (fail closed)
 Config perm.deny (regexes over the title, the tool kind and the raw input) rejects before the role rule.
@@ -49,9 +50,13 @@ import sys
 import threading
 import time
 
-APPROVE_ROLES = ("worker", "pr-loop", "route", "decide", "watch", "learn", "listen", "browse", "auth", "outbox")
-OUTBOX_VERBS = {"decide": ("send",), "outbox": ("preview", "approve", "mark-sent")}  # denied; any other role: all four
+APPROVE_ROLES = ("worker", "pr-loop", "route", "decide", "watch", "learn", "listen", "browse", "auth", "outbox", "inbox")
 OUTBOX_ALL = ("preview", "approve", "mark-sent", "send")
+# denied; any other role: all four. roles/<role>.{guard,kiro,opencode,agy}.json carry the same sets
+# (test/test_role_rule_sets_agree.py).
+OUTBOX_VERBS = {"decide": ("send",), "outbox": ("preview", "approve", "mark-sent"), "inbox": OUTBOX_ALL + ("stage",)}
+# other commands a role may not run: INBOX never stages or sends a whosaid draft (issue #345)
+ROLE_DENY = {"inbox": (r"(?:^|[^\w.-])whosaid\W+drafts\W+(?:send|stage)(?![\w-])",)}
 ALLOW_IDS = ("allow_once", "allow-once", "accept", "allow")
 REJECT_IDS = ("reject_once", "reject", "deny")
 # CLIs whose ACP adapter asks even with full danger on (claude: the SDK always adds --permission-prompt-tool=stdio)
@@ -115,6 +120,9 @@ def role_rule(role, command):
         verbs = "|".join(OUTBOX_VERBS.get(role, OUTBOX_ALL))
         if re.search(r"\b(?:fleet|tafk)\W+outbox\W+(?:%s)(?![\w-])" % verbs, command or "", re.I):
             return "reject", "role:%s guard outbox %s" % (role, verbs)
+        for pat in ROLE_DENY.get(role, ()):
+            if re.search(pat, command or "", re.I):
+                return "reject", "role:%s guard %s" % (role, pat)
         return "allow", "role:%s approve" % role
     if role == "probe":
         return "reject", "role:probe reject"

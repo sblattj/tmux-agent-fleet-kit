@@ -215,6 +215,20 @@
       {
         "capability": "shell",
         "match": [
+          "*/fleet outbox stage*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "*/tafk outbox stage*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
           "whosaid drafts send*"
         ],
         "effect": "deny"
@@ -223,6 +237,20 @@
         "capability": "shell",
         "match": [
           "whosaid drafts stage*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "*/whosaid drafts send*"
+        ],
+        "effect": "deny"
+      },
+      {
+        "capability": "shell",
+        "match": [
+          "*/whosaid drafts stage*"
         ],
         "effect": "deny"
       }
