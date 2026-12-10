@@ -119,9 +119,15 @@ case $cmd in
   scope) fc_require_python; printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
     fleet_python_check "FAIL " || exit $?
-    # issue #540: an older updater does not set FLEET_RULES_KEEP_SAVED, so its child refresh decides here
-    if [ "${FLEET_RULES_KEEP_SAVED:-}" != 1 ] && legacy_updater_parent; then export FLEET_RULES_KEEP_SAVED=1; fi
     refresh_migration
+    # issue #540: an updater older than this one does not pass FLEET_RULES_KEEP_SAVED. From v0.74 on every updater marks
+    # its rules refresh with FLEET_UPDATE_MIGRATION_HANDLED=1 (only fleet update and its migration set that); an older
+    # one is told by its process (legacy_updater_parent; on macOS only when the old updater ran with no arguments, since
+    # ps joins argv with spaces: `fleet update --to TAG` there stays env-first, as before). Set after the migration,
+    # which can start desks: they must not inherit it.
+    if [ "${FLEET_RULES_KEEP_SAVED:-}" != 1 ] && { [ "${FLEET_UPDATE_MIGRATION_HANDLED:-0}" = 1 ] || legacy_updater_parent; }; then
+      export FLEET_RULES_KEEP_SAVED=1
+    fi
     if [ "${FLEET_RULES_SKIP_UNREADABLE:-0}" = 1 ] && ! (fc_load_names); then
       fc_warn "left the fleet rules as they are; correct that line, then run: fleet rules refresh"; exit 0
     fi
