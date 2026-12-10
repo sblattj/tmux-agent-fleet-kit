@@ -68,6 +68,7 @@ import fleet_codex_goal as goal
 menu = ("  Update available · 0.174.0 → 9.0.0\n\n› 1. Update now (runs `npm install -g @openai/codex`)\n"
         "  2. Skip\n  3. Skip until next version\n\n  enter continue · esc skip")
 failed = False
+goal._skip_on_start = True  # main() sets it for a start; this unit calls the skip directly
 for label, human, locked, owned in [("human typing", True, True, True), ("pane lock busy", False, False, True),
                                     ("pane not ours", False, True, False), ("control: all clear", False, True, True)]:
     sent = []
@@ -97,6 +98,114 @@ for label, human, locked, owned in [("human typing", True, True, True), ("pane l
     print(f"{'PASS' if ok else 'FAIL'} {label}: {got}, keys sent={sent}")
 raise SystemExit(failed)
 PY_GUARD
+
+verdict 'review: Esc only on the full menu, only at start, no self-lock, lock free during the redraw wait' \
+  env PYTHONPATH="$HERE/../lib" python3 - <<'PY_REVIEW'
+# Q822 review: the Esc fallback presses only on the full menu, only at start, never re-opens a held pane lock,
+# and leaves the pane lock free while it waits for the redraw.
+import fcntl, os, time
+from unittest.mock import patch
+
+import fleet_codex_goal as goal
+
+menu = ("  Update available · 0.174.0 → 9.0.0\n\n› 1. Update now (runs `npm install -g @openai/codex`)\n"
+        "  2. Skip\n  3. Skip until next version\n\n  enter continue · esc skip")
+approval = ("• I will edit the docs.\n  1. Update now the README section\n\n  Would you like to run this command?\n\n"
+            "› 1. Yes, proceed\n  2. No, and tell Codex what to do differently (esc)")
+lone = "• Plan:\n  1. Update now the README section\n  2. Then run the tests"
+empty = "\n\n› \x1b[2m" + goal.PLACEHOLDER[2:] + "\x1b[0m"  # the placeholder is dim
+failed = False
+
+
+def report(ok, label, detail):
+    global failed
+    failed |= not ok
+    print(f"{'PASS' if ok else 'FAIL'} {label}: {detail}")
+
+
+def run(screen, start=True, read=None):
+    sent = []
+    goal._update_skips.clear()
+    goal._skip_on_start = start
+    reader = read or (lambda pane: (screen, 2, 5, False))
+    with patch.object(goal.mesh, "_read_screen", side_effect=reader), \
+         patch.object(goal.mesh, "human_active", return_value=False), \
+         patch.object(goal.mesh, "_run", side_effect=lambda argv: sent.append(argv[-1]) or (True, "")):
+        try:
+            goal._check_blocked("%q", goal._screen("%q")[0], lambda: True)
+            got = "no error"
+        except RuntimeError as exc:
+            got = str(exc)
+    return got, sent
+
+
+with patch.object(goal.mesh, "_read_screen", return_value=(approval, 2, 5, False)):
+    state = goal._screen("%q")[0]
+report(state == "approval prompt", "an approval screen with a chat line '1. Update now ...' is an approval prompt", state)
+got, sent = run(approval)
+report(sent == [], "that approval screen gets no key at start", f"{got}, keys={sent}")
+got, sent = run(lone)
+report(sent == [] and got == "Codex shows its update menu",
+       "a lone 'Update now' line (no header, no esc-skip footer) still blocks but gets no key", f"{got}, keys={sent}")
+got, sent = run(menu, start=False)
+report(sent == [] and got == "Codex shows its update menu",
+       "outside a start (a goal re-arm on a live lane) the full menu is reported, never pressed", f"{got}, keys={sent}")
+got, sent = run(menu)
+report(sent == ["Escape", "Escape"], "control: at start the full menu gets Esc (both tries, it never leaves)",
+       f"{got}, keys={sent}")
+
+# The redraw wait runs with the pane lock released: after Esc, another sender can take the lock at once.
+free_after_esc = []
+lock_path = goal.mesh._PaneLock("%q").path
+
+
+def read_and_probe(pane):
+    if sent_box and sent_box[-1] == "Escape" and len(free_after_esc) < len(sent_box):
+        os.makedirs(os.path.dirname(lock_path), exist_ok=True)
+        with open(lock_path, "a") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                free_after_esc.append(True)
+            except OSError:
+                free_after_esc.append(False)
+    return (menu, 2, 5, False)
+
+
+sent_box = []
+goal._update_skips.clear()
+goal._skip_on_start = True
+with patch.object(goal.mesh, "_read_screen", side_effect=read_and_probe), \
+     patch.object(goal.mesh, "human_active", return_value=False), \
+     patch.object(goal.mesh, "_run", side_effect=lambda argv: sent_box.append(argv[-1]) or (True, "")):
+    try:
+        goal._check_blocked("%q", "update menu", lambda: True)
+    except RuntimeError:
+        pass
+report(free_after_esc == [True, True], "the pane lock is free while the skip waits for the redraw",
+       f"probes={free_after_esc}, keys={sent_box}")
+
+# _submit: the menu draws after the unlocked ready() saw an empty composer. The locked re-check must not open the
+# pane lock a second time (that waits 8 s on our own flock); it fails at once, with no key typed.
+reads = iter([empty] + [menu] * 50)
+sent = []
+goal._update_skips.clear()
+goal._skip_on_start = True
+t0 = time.monotonic()
+with patch.object(goal.mesh, "_read_screen", side_effect=lambda pane: (next(reads), 2, 2, False)), \
+     patch.object(goal.mesh, "human_active", return_value=False), \
+     patch.object(goal.mesh, "_run", side_effect=lambda argv: sent.append(argv[-1]) or (True, "")), \
+     patch.object(goal.mesh, "_deliver_text", side_effect=lambda *a, **k: sent.append("TEXT") or (True, "")):
+    try:
+        goal._submit("%q", "/rename X", 1, lambda: True)
+        got = "no error"
+    except RuntimeError as exc:
+        got = str(exc)
+took = time.monotonic() - t0
+report(took < 3 and got == "Codex shows its update menu" and sent == [],
+       "a menu drawn under _submit's pane lock fails at once with no key (no self-lock stall)",
+       f"{got}, {took:.1f}s, keys={sent}")
+raise SystemExit(failed)
+PY_REVIEW
 
 # ---- Part 1: every start path passes the switch, so the argv-sensitive stub never draws the menu
 touch "$FLEET_STATE/stub-codex.update-unless-off"

@@ -114,6 +114,8 @@ while True:
     with (state / f"{name}.keys").open("a") as keys:
         keys.write(data)
     if update:
+        with (state / f"{name}.menukeys").open("a") as menukeys:
+            menukeys.write(data)  # only what reached the update menu
         if "\r" in data:
             (state / f"{name}.updated").write_text(data)  # Enter on the menu runs the preselected "Update now"
         elif data == "\x1b" and not stuck:

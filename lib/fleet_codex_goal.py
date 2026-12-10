@@ -200,27 +200,46 @@ def _raise_if_blocked(state):
 
 # Q822: launch_args turns the update check off, so the menu should never draw. When it still does (a config or
 # Codex build that ignores the switch), Esc is the menu's own Skip ("enter continue · esc skip"); Enter would run
-# the preselected "Update now". At most UPDATE_SKIP_TRIES Escapes per pane in one start (one process), each sent under the pane lock only while
-# the menu is still on screen and nobody is typing, and each followed by a wait for the redraw so a second Esc never
-# lands on the composer. A menu that outlasts them fails the start as before.
+# the preselected "Update now". Only the start (main(), the fleet_codex_goal.py goal|session process) skips it; a
+# goal re-arm on a live lane (fleet_mesh -> set_goal) only reports it. At most UPDATE_SKIP_TRIES Escapes per pane
+# per start, each sent under the pane lock only while the whole menu (header, Update now, esc-skip footer) is on
+# screen and nobody is typing. The redraw wait runs outside the lock. A menu that outlasts them fails the start.
 UPDATE_SKIP_TRIES = 2
 _update_skips = {}
+_skip_on_start = False
+_UPDATE_HEADER_RE = re.compile(r"^\s*(?:│\s*)?(?:✨\s*)?Update available\b(?!!)")
+_UPDATE_NOW_RE = re.compile(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", re.I)
+_UPDATE_FOOTER_RE = re.compile(r"\besc\s+skip\s*(?:│\s*)?$", re.I)
+
+
+def _update_menu_drawn(lines):
+    """The full update menu: its header, an Update now option below it, and the esc-skip footer below that."""
+    head = next((i for i, line in enumerate(lines) if _UPDATE_HEADER_RE.search(line)), None)
+    if head is None:
+        return False
+    now = next((i for i in range(head + 1, len(lines)) if _UPDATE_NOW_RE.search(lines[i])), None)
+    return now is not None and any(_UPDATE_FOOTER_RE.search(line) for line in lines[now + 1:])
 
 
 def _skip_update_menu(pane, permitted):
     """Send Esc (Skip) to a Codex update menu. True when the menu left the screen."""
+    if not _skip_on_start:
+        return False
     while _update_skips.get(pane, 0) < UPDATE_SKIP_TRIES:
         if not permitted():
             return False
         with mesh._PaneLock(pane) as locked:
-            if not locked or _screen(pane)[0] != "update menu" or mesh.human_active(pane):
+            if not locked or mesh.human_active(pane):
+                return False
+            state, lines, _, _ = _screen(pane)
+            if state != "update menu" or not _update_menu_drawn(lines):
                 return False
             _update_skips[pane] = _update_skips.get(pane, 0) + 1
             ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Escape"))
-            if not ok:
-                return False
-            gone = _poll(lambda: _screen(pane)[0] != "update menu",
-                         mesh._env_float("FLEET_CODEX_UPDATE_SKIP_WAIT", 3))
+        if not ok:
+            return False
+        gone = _poll(lambda: _screen(pane)[0] != "update menu",
+                     mesh._env_float("FLEET_CODEX_UPDATE_SKIP_WAIT", 3))
         try:
             mesh._append_line(os.path.join(mesh.state_dir(), "log", "fleet.log"), "%s codex pane %s update menu: "
                               "sent Esc (Skip) %d/%d, %s" % (mesh.now(), pane, _update_skips[pane], UPDATE_SKIP_TRIES,
@@ -232,9 +251,10 @@ def _skip_update_menu(pane, permitted):
     return False
 
 
-def _check_blocked(pane, state, permitted):
-    """_raise_if_blocked, but an update menu is skipped first. Returns the screen state after any skip."""
-    if state == "update menu" and _skip_update_menu(pane, permitted):
+def _check_blocked(pane, state, permitted, skip=True):
+    """_raise_if_blocked, but at start an update menu is skipped first. Returns the screen state after any skip.
+    skip=False for a caller that already holds the pane lock (the skip takes it itself)."""
+    if skip and state == "update menu" and _skip_update_menu(pane, permitted):
         state = _screen(pane)[0]
     _raise_if_blocked(state)
     return state
@@ -286,8 +306,10 @@ def _screen(pane):
             return "signin:Codex login prompt (Sign in with ChatGPT or API key)", lines, x, y
         if any(_SIGNIN_MCP_RE.search(line) for line in lines):
             return "signin:Codex MCP OAuth sign-in required", lines, x, y
-        if any(re.search(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", line, re.I) for line in lines):
+        if _update_menu_drawn(lines):
             return "update menu", lines, x, y
+        # A lone "Update now" line (no header or footer) may be chat text: let the screens below claim it first.
+        loose_update = any(_UPDATE_NOW_RE.search(line) for line in lines)
         if any(re.search(
             r"^\s*(?:│\s*)?(?:trust (this|the) (folder|directory)\??|do you trust this (folder|directory)\?)"
             r"|^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Trust and continue\s*(?:│\s*)?$",
@@ -329,6 +351,8 @@ def _screen(pane):
             line,
         ) for line in lines):
             return "approval prompt", lines, x, y
+        if loose_update:
+            return "update menu", lines, x, y
     if not 0 <= y < len(lines):
         return "unknown", lines, x, y
     # The shortcuts hint can disappear at narrow widths. The dim placeholder
@@ -371,10 +395,10 @@ def _submit(pane, command, wait, permitted):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
 
-    def ready():
+    def ready(skip=True):
         if not permitted():
             raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
-        state = _check_blocked(pane, _screen(pane)[0], permitted)
+        state = _check_blocked(pane, _screen(pane)[0], permitted, skip)
         return state == "empty" and not mesh.human_active(pane)
 
     def landed(text):
@@ -387,7 +411,7 @@ def _submit(pane, command, wait, permitted):
     if not _poll(ready, wait):
         raise RuntimeError("Codex did not show an empty input box")
     with mesh._PaneLock(pane) as locked:
-        if not locked or not ready():
+        if not locked or not ready(skip=False):
             raise RuntimeError("the input box became busy before typing")
         prefix, rest = command.split(" ", 1)
         attempted = prefix
@@ -591,6 +615,8 @@ def main(argv):
         return 0 if is_archived(home_dir, sid) else 1
 
     action, name, pane, wait, *extra = argv
+    global _skip_on_start
+    _skip_on_start = True
     stage = os.environ.get("FLEET_MOVE_STAGE")
 
     def owned():

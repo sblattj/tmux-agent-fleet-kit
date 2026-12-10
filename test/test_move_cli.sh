@@ -180,6 +180,8 @@ out=$("$FLEET" move MV419SKIPUPDATE --cli codex 2>&1) || true
 verdict 'move gets past an update menu with Esc (Skip)' grep -q '^OK moved .*to=codex .*goal=active' <<< "$out"
 verdict 'move skipped the menu, never ran the update' \
   sh -c 'test "$(cat "$1/MV419SKIPUPDATE.skipped")" = esc && test ! -e "$1/MV419SKIPUPDATE.updated"' _ "$FLEET_STATE"
+verdict 'the menu got one Esc and no other key' \
+  sh -c '[ "$(od -An -c "$1/MV419SKIPUPDATE.menukeys" | tr -d " \n")" = 033 ]' _ "$FLEET_STATE"
 verdict 'close the skipped-menu lane' "$FLEET" stop MV419SKIPUPDATE
 
 # A failing Codex proof (an update screen that ignores Esc) rolls back to the old row and launch files.
