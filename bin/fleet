@@ -1968,7 +1968,9 @@ proof_claude() { # name sid pane mode pane_pid
     esac
   fi
   if [ "$mode" = goal ]; then
-    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] && tail -c "+$((offset + 1))" "$f" | grep -q "Goal set:"' "$PROOF_T" \
+    # issue #559: grep -c, never grep -q. A real transcript passes 64 KB within a second of its goal row; grep -q
+    # quits at the match, tail dies of SIGPIPE (141) and pipefail made every poll false: a FAIL for a live goal.
+    poll 'f=$(ls "$transcript_home"/projects/*/"$sid".jsonl 2>/dev/null | head -1 || true); [ -n "$f" ] && tail -c "+$((offset + 1))" "$f" | grep -cF "Goal set:" >/dev/null' "$PROOF_T" \
       || die "pid $pid started but no 'Goal set:' in its transcript after ${PROOF_T}s; look at pane $pane"
   fi
 }

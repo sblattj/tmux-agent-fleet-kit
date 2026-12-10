@@ -164,6 +164,7 @@ test_jsonl_read_lock.py	3.0
 test_lane_view.py	17.4
 test_launch_browser.py	31.9
 test_launch_env.sh	64.3
+test_launch_goal_set_proof.sh	27.0
 test_launch_long_text.sh	118.5
 test_launch_long_text_cli_goals.sh	133.8
 test_launch_node_path.sh	121.8
