@@ -1473,6 +1473,12 @@ cmd_launch() {
       # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
       # the mode is off goes without it. Mode off: not exported.
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; cenv+=(CLAUDE_CODE_DISABLE_ARTIFACT=1); fi
+      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 200000 tokens). Claude Code reads
+      # CLAUDE_CODE_AUTO_COMPACT_WINDOW (an absolute token count, >= 100000) over any settings file. Before the --env
+      # lines, so --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... wins; a reopen reads roles.toml again.
+      local ctok; ctok=$(python3 "$ROOT/lib/fleet_roles.py" get compact threshold --cli claude 2>/dev/null) || ctok=
+      case $ctok in ''|*[!0-9]*) ctok=200000 ;; esac
+      exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
         if [ -n "$rpin" ]; then
