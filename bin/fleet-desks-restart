@@ -34,8 +34,9 @@
 #      lock counts against --timeout; past it, nothing is stopped and the outcome is FAIL naming the holder pid.
 #   2b. (issue #569) a message that reaches DESK after the stop reopens it, holding DESK's lane lock while it waits for
 #      the layout lock, so desks up is refused "lifecycle command in progress". The runner then drops the layout lock,
-#      waits for the lane lock (FLEET_RESTART_LANE_LOCK_WAIT, 240 s), takes the layout lock again and reruns desks up,
-#      which finds DESK already live; step 3 still wants a new pane, the same session id and ROLE-CURRENT.
+#      waits for the lane lock (FLEET_RESTART_LANE_LOCK_WAIT, 240 s, outside --timeout: DESK is already stopped), takes
+#      the layout lock again and reruns desks up, which finds DESK already live; a relaunch whose launch proof never
+#      passed (roster launchPending) is a FAIL, and step 3 still wants a new pane, the same session id and ROLE-CURRENT.
 #   2c. a client or window that had DESK's old pane active gets the new pane active again (the stop moved it away).
 #   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT. The verdict is DESK's own pane
 #      (issue #228): when desks up exits non-zero after DESK is back on a new live pane with its own session (a later
@@ -417,8 +418,14 @@ runner() {
     set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
   done
   if [ "$rc" = 0 ] && grep -q "^$desk already live (pane " "$upout" 2>/dev/null; then
-    reopened=1
-    log "$desk was already back (another lifecycle command, such as a message's reopen, relaunched it mid-restart); checking its pane, session and role"
+    if [ "$(roster_get "$desk" launchPending)" = true ]; then
+      # its own launch left the pane up but never passed its launch proof (a dialog, no transcript): not back (#361)
+      echo "FAIL $desk's pane was started by another lifecycle command whose launch proof never passed (roster launchPending)" | tee -a "$upout" >> "$LOG"
+      rc=1
+    else
+      reopened=1
+      log "$desk was already back (another lifecycle command, such as a message's reopen, relaunched it mid-restart); checking its pane, session and role"
+    fi
   fi
   newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
   if [ "$rc" != 0 ] && grep -q 'already live (pid' "$upout" 2>/dev/null; then
@@ -479,8 +486,8 @@ runner() {
   fi
   rm -f "${STATE:?}/migration-1.0/restart-queued-${desk:?}"  # issue #505: without this, `fleet update` does the restart again
   if [ -n "$reopened" ]; then  # issue #569: another lifecycle command relaunched it, so --resume-prompt never reached it
-    [ -z "$rpf" ] || rearm="; a message reopened it mid-restart, so its re-arm prompt never reached it: re-arm the ${rr%%|*} background task(s) in $STATE/desks/$desk.rearm.json now"
-    rearm="$rearm; a message reopened it mid-restart (its own launch)"
+    [ -z "$rpf" ] || rearm="; another lifecycle command (a message's reopen?) relaunched it mid-restart, so its re-arm prompt never reached it: re-arm the ${rr%%|*} background task(s) in $STATE/desks/$desk.rearm.json now"
+    rearm="$rearm; another lifecycle command (a message's reopen?) relaunched it mid-restart"
   fi
   focus_back
   set +e; rc_line=$(role_current); rc=$?; set -e

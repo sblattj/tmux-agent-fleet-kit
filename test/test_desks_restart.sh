@@ -452,7 +452,7 @@ if [ "\$1 \$2" = "desks up" ] && [ ! -e "$T/kit3.sent" ]; then
   : > "$T/kit3.sent"
   n0=\$(grep -c "DECIDE reopen of a stopped lane" "$FL" 2>/dev/null)
   # the sender is ROUTE, not the restart runner: never pass on the runner's layout lock holder
-  ( env -u FLEET_DESKS_LOCK_HOLDER FLEET_ROLE=route FLEET_NAME=ROUTE $(printf %q "$HERE/../bin/fleet") send DECIDE "mid-restart message 569" > "$T/kit3.send.out" 2>&1; echo \$? > "$T/kit3.send.rc" ) </dev/null >/dev/null 2>&1 &  # never hold the runner's tee pipe open
+  ( env -u FLEET_DESKS_LOCK_HOLDER FLEET_PROOF_TIMEOUT=\${KIT3_PROOF_T:-90} FLEET_ROLE=route FLEET_NAME=ROUTE $(printf %q "$HERE/../bin/fleet") send DECIDE "mid-restart message 569" > "$T/kit3.send.out" 2>&1; echo \$? > "$T/kit3.send.rc" ) </dev/null >/dev/null 2>&1 &  # never hold the runner's tee pipe open
   for (( i = 0; i < 300; i++ )); do
     [ "\$(grep -c "DECIDE reopen of a stopped lane" "$FL" 2>/dev/null)" -gt "\${n0:-0}" ] && { : > "$T/kit3.locked"; break; }
     sleep 0.1
@@ -479,6 +479,21 @@ t "#569: the message is in DECIDE's inbox" grep -q "mid-restart message 569" "$F
 eq "#569: one DECIDE desk pane, no second copy" 1 "$(tm list-panes -a -F '#{pane_dead} #{@fleet-desk}' | grep -cx '0 decide')"
 rm -f "$T/register"
 
+# ---- (6b) the same race, but the message's reopen fails its launch proof (the stub never registers a session) and
+# leaves its pane up: the restart's rerun of desks up finds DECIDE "already live", yet DECIDE is not back (#361)
+t "setup (6b): DECIDE's pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$(pane DECIDE)"
+status DECIDE idle
+p11=$(pane DECIDE)
+rm -f "$T/kit3.sent" "$T/kit3.locked" "$T/kit3.send.rc"
+out=$(KIT3_PROOF_T=3 FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK3/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+t "#569 proof: setup: the restart's desks up met the reopen's lane lock" grep -q "lifecycle command in progress" "$LOG" || printf '    %s\n' "$out"
+t "#569 proof: the message's send finished" until_ok 120 test -s "$T/kit3.send.rc"
+t "#569 proof: the restart fails (exit 1)" test $rc -eq 1 || printf '    %s\n' "$out"
+t "#569 proof: the log says the launch proof never passed" grep -q "launch proof never passed (roster launchPending)" "$LOG"
+t "#569 proof: no OK restarted" bash -c '! grep -q "OK restarted DECIDE" "$1"' _ "$LOG"
+t "#569 proof: ROUTE's inbox has a FAILED line naming the failed proof" bash -c 'grep "desk restart of DECIDE" "$1" | tail -1 | grep -q "FAILED.*launch proof failed"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
+t "#569 proof: the restart did stop DECIDE's pane" grep -q "stopping pane $p11" "$LOG"
+
 # ---- (7) the restart gives focus back: the stop kills the desk's pane, so tmux makes another pane of its window
 # active (AUTH above ROUTE), and the new pane opens beside it without focus. A window (and an attached client) that had
 # the old pane active gets the new one active; one that had another pane active keeps it.
@@ -495,7 +510,7 @@ status ROUTE idle
 # no typed wakes into ROUTE from here, and a fresh empty prompt on its screen
 export FLEET_NO_TYPE_ROLES="decide route"
 # a control-mode client (no tty needed) attached to the fleet session, its current pane ROUTE's
-mkfifo "$T/cc.in"; ( tail -f /dev/null > "$T/cc.in" & echo $! > "$T/cc.hold" )
+: > "$T/cc.src"; mkfifo "$T/cc.in"; ( tail -f "$T/cc.src" > "$T/cc.in" & echo $! > "$T/cc.hold" )  # $T in the holder's argv, so reap_run_procs finds it
 ( tmux -L "$FLEET_TMUX_SOCKET" -C attach -t "=$FLEET_TMUX_SESSION" < "$T/cc.in" > "$T/cc.out" 2>&1 & )
 t "setup (7): a client is attached" until_ok 40 bash -c 'test -n "$(tmux -L "$1" list-clients -F "#{client_name}")"' _ "$FLEET_TMUX_SOCKET"
 cl=$(tm list-clients -F '#{client_name}' | head -1)
