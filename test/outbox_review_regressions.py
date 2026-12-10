@@ -34,7 +34,17 @@ import time
 
 root = Path(os.environ["FIXTURE"])
 mode, draft = sys.argv[1:3]
-if mode == "send":
+with (root / "modes").open("a") as log:
+    log.write(mode + "\\n")
+if mode == "posted":
+    with (root / "posted-calls").open("a") as log:
+        log.write(json.dumps(sys.argv[2:]) + "\\n")
+    answer = json.loads((root / "posted-output").read_text())
+    print(answer["print"], end="")
+    sys.exit(answer["rc"])
+elif mode == "copy":
+    pass
+elif mode == "send":
     receipt = json.loads(Path(sys.argv[3]).read_text())
     assert receipt["id"] == draft
     with (root / "dispatches").open("a") as log:
@@ -50,6 +60,8 @@ if mode == "send":
         print((root / "receipt-stderr").read_text(), file=sys.stderr, end="")
     output = (root / "receipt-output").read_text()
     print(output.replace('"fixture-approval-file"', json.dumps(os.path.abspath(sys.argv[3]))), end="")
+    if (root / "send-rc").is_file():
+        sys.exit(int((root / "send-rc").read_text()))
 elif mode == "stage":
     (root / "stage-copy.json").write_text(Path(sys.argv[3]).read_text())
     print(draft + ": staged")
@@ -521,7 +533,7 @@ class FleetTests(unittest.TestCase):
             ("tag", "exit", False), ("tag", "error", "failed"),
             ("tag", "attempt_at", None), ("tag", "approval.file", "other-file"),
             ("tag", "approval.decision_id", "other-decision"),
-            ("tag", "mid", "message-1"), ("main", "mid", 1733600000000),
+            ("tag", "mid", "denied-403"), ("main", "mid", 1733600000000),
             ("main", "chat", "Other Chat"), ("main", "thread_id", "19:other@thread.v2"),
             ("main", "hash", "wrong-hash"), ("main", "ok", 1), ("main", "sent", False),
             ("main", "result", "dry-run"), ("main", "message_shown", False),
@@ -598,6 +610,190 @@ class FleetTests(unittest.TestCase):
                 self.run_fleet("send", draft, desk="outbox", rc=1 if field else 0)
                 self.assertEqual(self.row(draft)["state"], "delivery-unclear" if field else "sent")
                 self.assertIsNone(self.row(draft).get("messageId"))
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
+
+    def test_the_whosaid_receipt_takes_the_posted_message_id(self):
+        # Issue #595: from whosaid 1.66.0 the native receipt names the posted copy in mid. A real id is the delivery
+        # proof; an error-looking one or another type leaves the draft unclear.
+        for index, (mid, state) in enumerate((("1765400000030", "sent"), ("denied-403", "delivery-unclear"),
+                                              (False, "delivery-unclear"), ("", "delivery-unclear"))):
+            with self.subTest(mid=mid):
+                draft = "posted-receipt-%d" % index
+                thread = "19:%032x@thread.v2" % (index + 0x5954)
+                self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
+                card = self.approve(draft, "--decision", "fixture-decision")
+                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                (self.root / "receipt-output").write_text(json.dumps({
+                    "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
+                    "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
+                    "ok": True, "result": "sent", "sent": True, "box_emptied": True, "message_shown": True,
+                    "mid": mid, "attempt_at": "2026-01-01T00:00:00.000Z", "exit": 0,
+                    "approval": {"id": draft, "hash": digest, "by": "human", "words": "send %d" % card["number"],
+                                 "decision_id": "fixture-decision", "file": "fixture-approval-file", "session": None}}))
+                self.run_fleet("send", draft, desk="outbox", rc=0 if state == "sent" else 1)
+                self.assertEqual(self.row(draft)["state"], state)
+                self.assertEqual(self.row(draft).get("messageId"), mid if state == "sent" else None)
+
+    def test_a_whosaid_adapter_with_no_show_reads_drafts_through_whosaid_drafts_show(self):
+        # Issue #593, from a fleet on rc.5: format whosaid with sending on and no adapter.show. Preview failed with
+        # "whosaid preview requires adapter.show", so DECIDE had no card, every draft counted as "to copy", and send N
+        # failed with "that card was replaced or never shown". The whosaid format reads `whosaid drafts show ID --json`
+        # by default; approve still takes only the card that was shown.
+        thread = "19:%032x@thread.v2" % 0x5960
+        row = self.whosaid("no-show", thread=thread)
+        config = json.loads(self.config.read_text())
+        del config["adapter"]["show"]
+        self.config.write_text(json.dumps(config))
+        fake = self.root / "fake-bin"
+        fake.mkdir()
+        (fake / "whosaid").write_text('#!/bin/sh\n[ "$1 $2 $4 $#" = "drafts show --json 4" ] || exit 9\n'
+                                      'exec "%s" "%s" show "$3"\n' % (sys.executable, self.adapter))
+        (fake / "whosaid").chmod(0o755)
+        self.env["PATH"] = str(fake) + os.pathsep + self.env["PATH"]
+        self.list_rows(row)
+        teams = next(x for x in json.loads(self.run_fleet("switches", "--json")) if x["app"] == "teams")
+        self.assertEqual(teams["way"], "send", teams)
+        # The decisions queue counts these states ("Drafts: N to send" rather than "N to copy").
+        states = {d["id"]: d["state"] for d in json.loads(self.run_fleet("status", "--json"))["drafts"]}
+        self.assertEqual(states["no-show"], "waiting", states)
+        out = self.run_fleet("approve", "no-show", "--version", "fixture-version", "--words", "send 1", desk="decide", rc=4)
+        self.assertIn("no card was shown for this draft", out)
+        card = json.loads(self.run_fleet("preview", "no-show", desk="decide"))
+        self.assertEqual((card["threadId"], card["text"]), (thread, "Whosaid fixture"))
+        out = self.run_fleet("approve", "no-show", "--version", card["version"] + "0", "--words",
+                             "send %d" % card["number"], desk="decide", rc=4)
+        self.assertIn("that card was replaced", out)
+        self.run_fleet("approve", "no-show", "--version", card["version"], "--words", "send %d" % card["number"],
+                       desk="decide")
+        self.assertEqual(json.loads(self.history.read_text().splitlines()[-1])["id"], "no-show")
+
+    def posted_config(self):
+        config = json.loads(self.config.read_text())
+        del config["adapter"]["list"]  # the check runs without a list command
+        config["adapter"]["posted"] = [sys.executable, str(self.adapter), "posted", "{id}", "--thread", "{thread}",
+                                       "--since", "{since}", "--body-file", "{body_file}", "--json"]
+        config["copy"] = {"command": [sys.executable, str(self.adapter), "copy", "{body_file}"]}
+        self.config.write_text(json.dumps(config))
+
+    def unclear(self, draft, thread):
+        self.draft(draft, "Fixture Chat", "--thread", thread)
+        self.approve(draft)
+        (self.root / "receipt-output").write_text('{"result":"unconfirmed"}')
+        self.run_fleet("send", draft, desk="outbox", rc=1)
+        self.assertEqual(self.row(draft)["state"], "delivery-unclear")
+
+    def posts(self, *posts, rc=None, count=None, raw=None):
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        posts = [{"mid": mid, "message_id": mid, "mine": mine, "epoch_ms": 0, "at": at or now,
+                  "text": "Preview a fixture.", "matches": matches} for mid, mine, matches, at in posts]
+        matched = [p["mid"] for p in posts if p["matches"]]
+        count = len(matched) if count is None else count
+        answer = {"thread_id": "fixture", "since": now, "self": {"name": "Fixture Person"}, "posts": posts,
+                  "match": {"bodyHash": "fixture", "matched": matched, "count": count, "near": []}, "exit": 0}
+        rc = (0 if count == 1 else 1 if count == 0 else 3) if rc is None else rc
+        (self.root / "posted-output").write_text(json.dumps({"rc": rc, "print": raw if raw is not None else json.dumps(answer)}))
+
+    def test_sync_settles_an_unclear_draft_from_the_humans_own_post(self):
+        # Issue #595: a read-only look at the chat. Only one post of the human's that whosaid found equal to the body
+        # settles the draft; a near-miss, another person's post, an older post or a bad answer changes nothing.
+        self.posted_config()
+        thread = "19:%032x@thread.v2" % 0x595
+        self.unclear("posted-unclear", thread)
+        (self.root / "modes").unlink()
+        approved = json.loads(self.history.read_text().splitlines()[-1])["at"]
+        cases = (
+            ("near miss", dict(posts=[("1765400000001", True, False, None)])),
+            ("someone else's identical post", dict(posts=[("1765400000002", False, True, None)])),
+            ("a post from before the send", dict(posts=[("1765400000003", True, True, "2000-01-01T00:00:00Z")])),
+            ("two matching posts", dict(posts=[("1765400000004", True, True, None), ("1765400000005", True, True, None)])),
+            ("a count that isn't one", dict(posts=[("1765400000006", True, True, None)], count=2, rc=0)),
+            ("an error-looking id", dict(posts=[("denied-403", True, True, None)])),
+            ("not JSON", dict(posts=[], raw="posted: ok", rc=0)),
+            ("a usage error", dict(posts=[], raw="", rc=2)),
+        )
+        for name, case in cases:
+            with self.subTest(name):
+                self.posts(*case["posts"], **{k: v for k, v in case.items() if k != "posts"})
+                before = self.ledger.read_bytes()
+                self.run_fleet("sync")
+                self.assertEqual(self.ledger.read_bytes(), before)
+        self.posts(("1765400000009", True, True, None))
+        self.assertIn("delivery-unclear -> sent", self.run_fleet("sync"))
+        row = self.row("posted-unclear")
+        self.assertEqual((row["state"], row["sentBy"], row["messageId"]), ("sent", "sync", "1765400000009"))
+        self.assertTrue(self.log_has("sent", "posted-unclear", "1765400000009"))
+        self.assertNotIn("Preview a fixture", (self.odir / "log.jsonl").read_text())
+        self.assertEqual(set((self.root / "modes").read_text().split()), {"posted"})
+        call = json.loads((self.root / "posted-calls").read_text().splitlines()[-1])
+        self.assertEqual(call[:6], ["posted-unclear", "--thread", thread, "--since", approved, "--body-file"])
+        self.assertEqual(Path(call[6]).read_text(), "Preview a fixture.\n")
+        calls = len((self.root / "posted-calls").read_text().splitlines())
+        self.run_fleet("sync")  # a sent draft isn't looked at again
+        self.assertEqual(len((self.root / "posted-calls").read_text().splitlines()), calls)
+        self.run_fleet("send", "posted-unclear", desk="outbox", rc=1)
+
+    def test_sync_settles_a_copied_draft_and_never_a_post_another_draft_holds(self):
+        # Issue #595: a draft copied by hand is checked from when it was copied; a draft that wasn't copied isn't
+        # checked at all, and a message id another draft already holds settles nothing.
+        self.posted_config()
+        self.draft("posted-copied", "Fixture Chat", "--thread", "19:%032x@thread.v2" % 0x5951)
+        self.draft("posted-idle", "Other Chat", "--thread", "19:%032x@thread.v2" % 0x5952)
+        self.approve("posted-copied")
+        self.run_fleet("copy", "posted-copied", desk="human")
+        copied = self.row("posted-copied")["copiedAt"]
+        self.draft("posted-held", "Third Chat", "--thread", "19:%032x@thread.v2" % 0x5953)
+        self.approve("posted-held")
+        (self.root / "receipt-output").write_text('{"sent":true,"mid":"1765400000020"}')
+        self.run_fleet("send", "posted-held", desk="outbox")
+        self.posts(("1765400000020", True, True, None))
+        self.run_fleet("sync")
+        self.assertEqual(self.row("posted-copied")["state"], "verified")
+        self.posts(("1765400000021", True, True, None))
+        self.run_fleet("sync")
+        row = self.row("posted-copied")
+        self.assertEqual((row["state"], row["sentBy"], row["messageId"]), ("sent", "sync", "1765400000021"))
+        calls = [json.loads(x) for x in (self.root / "posted-calls").read_text().splitlines()]
+        self.assertEqual({c[0] for c in calls}, {"posted-copied"})
+        self.assertEqual(calls[0][4], copied)
+
+    def test_a_send_whosaid_posted_twice_counts_as_sent_and_is_never_sent_again(self):
+        # Issue #593, whosaid 1.66.0: two or more copies posted is exit 3, result unconfirmed, sent true, mid null and
+        # error "posted N copies". The message went out: the draft is sent, flagged, and never sent again. Any other
+        # exit-3 receipt, or one for another draft, leaves the draft delivery-unclear.
+        config = json.loads(self.config.read_text())
+        config["send"]["unconfirmed_exit"] = [3]
+        self.config.write_text(json.dumps(config))
+        (self.root / "send-rc").write_text("3")
+        cases = ((None, None, "sent"), ("sent", False, "delivery-unclear"), ("error", "posted 1 copies", "delivery-unclear"),
+                 ("error", "box not emptied", "delivery-unclear"), ("id", "other-draft", "delivery-unclear"), ("exit", 0, "delivery-unclear"),
+                 ("mid", "1765400000040", "delivery-unclear"))
+        for index, (field, value, state) in enumerate(cases):
+            with self.subTest(field=field, value=value):
+                draft = "copies-%d" % index
+                thread = "19:%032x@thread.v2" % (index + 0x5970)
+                self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
+                card = self.approve(draft, "--decision", "fixture-decision")
+                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                receipt = {
+                    "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
+                    "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
+                    "ok": False, "result": "unconfirmed", "sent": True, "box_emptied": True, "message_shown": True,
+                    "mid": None, "attempt_at": "2026-01-01T00:00:00.000Z", "exit": 3, "error": "posted 2 copies",
+                    "approval": {"id": draft, "hash": digest, "by": "human", "words": "send %d" % card["number"],
+                                 "decision_id": "fixture-decision", "file": "fixture-approval-file", "session": None},
+                }
+                if field:
+                    receipt[field] = value
+                (self.root / "receipt-output").write_text(json.dumps(receipt))
+                out = self.run_fleet("send", draft, desk="outbox")
+                row = self.row(draft)
+                self.assertEqual(row["state"], state, out)
+                self.assertEqual(row.get("copiesPosted"), 2 if state == "sent" else None)
+                if state == "sent":
+                    self.assertIn("went out 2 times", out)
+                    self.assertEqual(row["flag"], "posted 2 copies")
+                    self.assertIsNone(row.get("messageId"))
                 self.run_fleet("send", draft, desk="outbox", rc=1)
                 self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
 

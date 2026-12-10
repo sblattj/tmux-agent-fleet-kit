@@ -148,12 +148,41 @@ of the command. That is safe to ship because `send.enabled` stays `false` until 
   attachments: [original paths], mentions}` that exists only while the stage command runs; `whosaid drafts
   stage-file` puts the draft in the chat's compose box and never sends. Send refuses such a draft, before the
   approval is spent, until this exact text is staged. `whosaid drafts send ID --snapshot` then presses send for
-  the receipt alone. A send that comes back not delivered (`send.not_delivered_exit`) returns the draft to
-  `verified`, so stage it again before OUTBOX retries on the same approval. This path needs whosaid v1.65.0 or later (`drafts stage-file` and `send --snapshot` first shipped there).
+  the receipt alone. If a retry after a not-delivered send (`send.not_delivered_exit`) is refused with
+  that stage message, stage the draft again: the refusal spends nothing, and the kept approval still counts. This path needs whosaid v1.65.0 or later (`drafts stage-file` and `send --snapshot` first shipped there).
 
-To turn either on: copy it to `outbox.json`, set `send.enabled` and `switches.teams` to `true`, then check
-`fleet outbox switches` says `send` for teams. `whosaid drafts send ... --dry-run` runs every check on a receipt
-without pressing.
+### Turning Teams sending on
+
+Every Teams draft goes out one of two ways, and `fleet outbox switches` says which and why:
+
+- **Copy** (the default): DECIDE shows the draft, the human runs `fleet outbox copy ID` (rich text on the
+  clipboard), pastes it in Teams, presses send, and types `sent NUMBER` in DECIDE. Nothing in the fleet presses
+  send. A draft stays on copy while any of these is true, and `switches` names the first one:
+  1. `send.apps` doesn't list `teams` (it does by default);
+  2. `switches.teams` isn't `true`;
+  3. `send.enabled` isn't `true`;
+  4. the adapter isn't ready: `send.snapshot` isn't `true`, `send.command` has no `{approval_file}`, or a
+     `format: whosaid` config has no way to read the draft (`adapter.show`, which defaults to
+     `whosaid drafts show ID --json`);
+  5. with `format: whosaid`, the draft was added here and isn't in whosaid.
+- **Send**: DECIDE shows the draft as a numbered card, the human types `send NUMBER` for that card, and OUTBOX
+  sends that exact version once. A letter, a "yes" or a message from a lane never approves a send.
+
+Use whosaid 1.66.0 or later: both examples ship `adapter.posted` (`whosaid drafts posted`, first in 1.66.0), and
+on an older whosaid every `fleet outbox sync` prints a WARN for it until you remove it or upgrade.
+
+To go from copy to send:
+
+1. Pick the example for where your drafts live: `docs/outbox.example.json` for drafts in whosaid,
+   `docs/outbox.whosaid-ledger.example.json` for drafts added with `fleet outbox add --thread`. Copy it to
+   `outbox.json` (`$FLEET_OUTBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json`).
+2. Set `send.enabled` and `switches.teams` to `true`.
+3. Run `fleet outbox switches` and check teams says `send`; if it says `copy`, its reason names what is missing.
+4. Show the card again in DECIDE (`fleet outbox preview ID --card`), since a card shown while the draft was on copy
+   is a copy card, then type `send NUMBER` for the new card.
+
+`whosaid drafts send ... --dry-run` runs every check on a receipt without pressing. To go back to copy, set
+`switches.teams` to `false`; drafts already approved for a send then need a new card.
 
 ### Moving from 0.x
 
@@ -163,16 +192,37 @@ leaves `outbox.json` alone; until it is fixed, 1.x copies every draft by hand.
 
 The native whosaid receipts from v1.60.0 and commit `c83748133` identify the approved draft, chat, thread,
 content hash and approval. They report zero exit, `ok: true`, `result: "sent"`, and `sent: true` after confirming
-that the compose box emptied and the sent message appeared. Both versions emit `mid: null`. The newer
+that the compose box emptied and the sent message appeared. Both versions emit `mid: null`; from whosaid 1.66.0
+`mid` names the posted copy when exactly one new copy is the last message, and fleet records it as the message ID
+(an error-looking or non-string `mid` leaves the draft `delivery-unclear`). The newer
 receipt also echoes the approved app, destination, thread, body hash, mentions and attachment digests. Fleet
 verifies the echoed fields against the spent approval and records a successful native send with no message ID.
 It takes this receipt under either format, so `whosaid drafts send --snapshot` for a ledger-only draft
 (`format: fleet`) records `sent`, not `delivery-unclear`.
 
+When whosaid 1.66.0 finds two or more new copies after its one press, it exits 3 with `result: "unconfirmed"`,
+`ok: false`, `sent: true`, `mid: null` and `error: "posted N copies"`. The message went out, so with that receipt
+bound to the approval (as above) fleet records `sent` with `flag: "posted N copies"` and `copiesPosted: N`, prints
+a WARN and tells DECIDE to delete the extra copies. It never sends the draft again. Any other exit-3 receipt
+leaves the draft `delivery-unclear`.
+
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
 `ll` and `show`. `fleet tick` checks the chat once, then asks DECIDE one question, `sent` or `not sent`; it never
 sends again by itself. After `not sent` the same draft needs a new card and a new send.
+
+### Was it sent? (`adapter.posted`, issue #595)
+
+`fleet outbox sync` also asks, read only, whether the human's own post in the chat already settles a draft. With
+`adapter.posted` set (whosaid 1.66.0: `whosaid drafts posted --thread {thread} --since {since} --body-file
+{body_file} --json`) it looks at two kinds of Teams draft added here with a thread: a `delivery-unclear` draft, from
+the time of the spent approval, and a verified or staged draft copied by hand (`copy`), from the copy time while the
+text is still the copied one. A draft settles as `sent` (`sentBy: sync`, the post's id as `messageId`) only when
+the command exits 0 with `match.count` 1, and the one matched post is the signed-in user's (`mine: true`),
+`matches: true`, at or after that time, with a message id that is a real id. A near-miss, someone else's identical
+post, an older post, two copies, an error or output that doesn't parse changes nothing. An id that two drafts
+match, or that another draft already holds, settles neither and prints a WARN. The check never stages, types or
+sends, and the post text is never written to the ledger or the log. It runs without `adapter.list` too.
 A drop is refused while delivery is in progress. OUTBOX cleans up an interrupted snapshot on a subsequent send or
 inspection once its adapter has released the lease. Preview, approve and send read adapter data and attachments outside the
 ledger lock and then recheck the ledger version under the lock.
@@ -194,7 +244,8 @@ never message text; the adapter's error output is not logged either, because it 
 
 ```json
 {"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}", "{stage_file}"],
-             "replace": [argv, "{id}"], "reconcile": [argv]},
+             "replace": [argv, "{id}"], "reconcile": [argv],
+             "posted": [argv, "{thread}", "{since}", "{body_file}"]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
  "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
@@ -209,7 +260,7 @@ only when whosaid prints `ID: staged in ...`; its `ID: skip, why` line, or no li
 
 `format: fleet` reads `{"messages": [{id, chat, topic, state, sha, line, messageId, replied}], "compose": [{chat, sha,
 line}]}`; `format: whosaid` reads `whosaid drafts list --json` (`to` is the chat, `content_hash`/`staged_hash`, a
-`sent_message.mid`). Configure `adapter.show` with `whosaid drafts show ID --json` to read the latest verified or
+`sent_message.mid`). `adapter.show` (default with this format: `whosaid drafts show ID --json`) reads the latest verified or
 staged text, attachment paths, mentions, destination and opaque content hash. A missing thread must be set in
 whosaid before preview. When both apps have the same ID, sync still tracks whosaid's current state and flags.
 For automated preview, approval or send, use a whosaid ID that the local ledger does not already own. The live

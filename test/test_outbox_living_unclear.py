@@ -443,7 +443,8 @@ class Living(LivingBase):
                 self.send("d1", rc=1)
         self.configure(adapter={"format": "whosaid"})
         teams = json.loads(self.fleet("switches", "--json"))[0]
-        self.assertEqual((teams["way"], "adapter.show" in teams["reason"]), ("copy", True))
+        # The whosaid format reads drafts with `whosaid drafts show ID --json` when adapter.show is unset (#593).
+        self.assertEqual((teams["way"], teams["adapter"], "adapter.show" in teams["reason"]), ("send", True, False))
         self.assertEqual(self.sent(), [])
         self.configure()  # control: the same draft with everything set
         self.assertIs(json.loads(self.fleet("switches", "--json"))[0]["adapter"], True)

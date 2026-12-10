@@ -672,6 +672,17 @@ def takes_snapshot(send):
     return bool(send["snapshot"] and any("{approval_file}" in arg for arg in send["command"] or []))
 
 
+WHOSAID_SHOW = ["whosaid", "drafts", "show", "{id}", "--json"]
+
+
+def show_argv(adapter):
+    """adapter.show, else for the whosaid format `whosaid drafts show ID --json` (issue #593: a config without it left
+    every whosaid draft on copy, with no card to approve). The fleet format never reads it."""
+    if adapter.get("show") is not None:
+        return adapter["show"]
+    return list(WHOSAID_SHOW) if adapter.get("format", "fleet") == "whosaid" else None
+
+
 def missing_settings(cfg):
     """What outbox.json still needs before its own send command can send. A 0.74 config has none of it."""
     out = []
@@ -1230,6 +1241,108 @@ def apply_answer(st, waiting, this, q):
         q["done"] = True
     elif status not in ("open", "tabled"):
         q["done"] = True
+
+
+# ---- was it sent? (read-only) -----------------------------------------------------------------------------------
+
+POSTED_TIMEOUT = 60  # one adapter.posted run
+
+
+def posted_candidates(d, cfg):
+    """Drafts a look at the chat can settle, issue #595: unclear after a spent send, or copied by hand while the copied
+    text is still the current text. Only Teams drafts whose text lives in this ledger, with a thread. Each comes with
+    the time its post can count from: when the spent approval was given, or when it was copied."""
+    out = []
+    for m in d.values():
+        thread = m.get("threadId")
+        if (m.get("orphan") or m.get("merge") or m.get("source") == "adapter" or app_of(m) != "teams"
+                or "teams" in cfg["sendBuiltin"] or not (isinstance(thread, str) and thread.strip())
+                or not os.path.isfile(ob.body_path(m["id"]))):
+            continue
+        if m["state"] == ob.UNCLEAR:
+            rows = ob.read_send_approvals(m["id"])
+            this = attempt(m, rows)
+            since = next((r.get("at") for r in rows if r.get("approval") == this), None)
+        elif m["state"] in ob.READY and m.get("copiedAt") and m.get("copiedWhat") == ob.desk.what(m):
+            this, since = None, m["copiedAt"]
+        else:
+            continue
+        if isinstance(since, str) and ob.parse_iso(since) is not None:
+            out.append({"id": m["id"], "state": m["state"], "attempt": this, "thread": thread, "since": since,
+                        "sha": m.get("sha"), "copiedAt": m.get("copiedAt")})
+    return out
+
+
+def posted_match(out, since):
+    """The one post of the human's that whosaid found equal to the body, or None. Anything else settles nothing."""
+    try:
+        data = json.loads(out, object_pairs_hook=ob.unique_receipt)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("match"), dict) or not isinstance(data.get("posts"), list):
+        return None
+    match = data["match"]
+    matched = match.get("matched")
+    if not (type(match.get("count")) is int and match["count"] == 1 and isinstance(matched, list) and len(matched) == 1):
+        return None
+    posts = [p for p in data["posts"] if isinstance(p, dict) and p.get("mid") == matched[0]]
+    if len(posts) != 1:
+        return None
+    post = posts[0]
+    mid = ob.receipt_message_id(post.get("mid"))
+    at = ob.parse_iso(post.get("at"))
+    if (mid is None or post.get("mine") is not True or post.get("matches") is not True or at is None
+            or at < ob.parse_iso(since)):
+        return None
+    return mid
+
+
+def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
+    """Settle a draft as sent when exactly one post of the human's in its thread is its text (adapter.posted). It only
+    reads: nothing is sent, staged or typed, and the post's text is never logged. The adapter runs outside the lock;
+    the draft is checked again under it."""
+    argv = cfg["adapter"].get("posted")
+    if not argv:
+        return []
+    with ob.Locked(wait):
+        todo = posted_candidates(ob.load_ledger(), cfg)
+    changes, found = [], {}
+    for c in todo:
+        try:
+            rc, out, _ = ob.run_adapter("posted", argv, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
+                                        fields={"thread": c["thread"], "since": c["since"],
+                                                "body_file": ob.body_path(c["id"])})
+        except ob.Fail as e:
+            changes.append(("WARN", c["id"], "the chat couldn't be checked: %s" % e))
+            continue
+        mid = posted_match(out, c["since"]) if rc == 0 else None
+        if mid:
+            found.setdefault(mid, []).append(c)
+    if not found:
+        return changes
+    with ob.Locked(wait):
+        d = ob.load_ledger()
+        claimed = {ob.receipt_message_id(m.get("messageId")) for m in d.values()}
+        for mid, cs in found.items():
+            if len(cs) > 1 or mid in claimed:
+                for c in cs:
+                    changes.append(("WARN", c["id"], "message %s in the chat can't be told apart; nothing changed" % mid))
+                continue
+            c = cs[0]
+            m = d.get(c["id"])
+            if not m or m["state"] != c["state"] or m.get("sha") != c["sha"] or m.get("merge"):
+                continue
+            if c["state"] == ob.UNCLEAR:
+                if attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m):
+                    continue
+            elif m.get("copiedAt") != c["copiedAt"] or m.get("copiedWhat") != ob.desk.what(m):
+                continue
+            ob.set_state(m, "sent")
+            m.update(sentAt=ob.iso(), sentBy="sync", messageId=mid)
+            ob.log("sent", m, settledBy="sync", messageId=mid, **({"attempt": c["attempt"]} if c["attempt"] else {}))
+            changes.append(("state", m["id"], "%s -> sent (message %s is in the chat)" % (c["state"], mid)))
+        ob.save_ledger(d)
+    return changes
 
 
 def ask_unclear(st, waiting, t):
