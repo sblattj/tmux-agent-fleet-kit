@@ -4,7 +4,8 @@
 # row stayed parked. A message then ran `fleet reopen`, the launcher died on "already live" and the desk was never
 # woken ("reopen FAILED"). (1) desks up over a parked desk row leaves it live; (2) a message to a live desk whose row
 # still says parked (an older kit wrote it) wakes it with no FAILED and heals the row, with no reopen; (3) control: a
-# parked row whose pane is really gone is still reopened. Real `fleet desks up`, `fleet cleanup` and `fleet send` on a
+# parked row whose pane is really gone is still reopened; (4) issue #556: `fleet tick` heals a desk row that says parked over
+# its live pane, with no message; (5) control: a parked desk whose pane is gone stays parked through a tick. Real `fleet desks up`, `fleet cleanup` and `fleet send` on a
 # private tmux server with a stub claude, temp state and homes. PARKED_LIVE_TEST_KIT runs another tree (a red run
 # against an older commit). Exit 1 on any FAIL.
 set -u
@@ -122,5 +123,25 @@ t "(3) no FAILED" hasnot "$res" "FAILED"
 P3=$(rget ROUTE pane)
 t "(3) ROUTE has a new live pane" alive "$P3"
 eq "(3) and its row is live" live "$(rget ROUTE status)"
+
+# ---- (4) issue #556: fleet tick heals a desk row that says parked over its live pane, with no message and no relaunch
+PD=$(rget DECIDE pane)
+t "(4) DECIDE's pane is alive" alive "$PD"
+jq '.DECIDE.status = "parked" | .DECIDE.parkedAt = "2026-11-30T10:00:00Z"' "$R" > "$R.t" && mv "$R.t" "$R"
+eq "(4) control: the row says parked before the tick" parked "$(rget DECIDE status)"
+out=$("$FLEET" tick 2>&1); rc=$?
+t "(4) fleet tick exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+eq "(4) tick heals the desk row to live" live "$(rget DECIDE status)"
+eq "(4) and clears parkedAt" "" "$(rget DECIDE parkedAt)"
+eq "(4) same pane, nothing relaunched" "$PD" "$(rget DECIDE pane)"
+t "(4) tick says what it healed" has "$out" "healed DECIDE"
+jsn=$("$FLEET" tick --json 2>/dev/null)
+t "(4) tick --json stays JSON" jq -e . <<< "$jsn"
+
+# ---- (5) control: a desk row that says parked over a dead pane stays parked through a tick
+tm kill-pane -t "$PD"
+jq '.DECIDE.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
+"$FLEET" tick >/dev/null 2>&1
+eq "(5) a parked desk with its pane gone stays parked" parked "$(rget DECIDE status)"
 
 [ "$FAILS" = 0 ] && echo "ALL PASS" || { echo "FAILS=$FAILS"; exit 1; }
