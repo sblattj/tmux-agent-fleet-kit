@@ -563,24 +563,31 @@ class More(cases.Rehearsal):
         self.verdict()
 
     def test_d_opencode_desks(self):
-        """Desks on OpenCode, INBOX too, the full fleet of the claude cases: opencode is not in TESTED_DESK_CLIS, so the update refuses."""
+        """Desks on OpenCode, INBOX too, the full fleet of the claude cases: the update runs to the end and passes their checks."""
         f = self.claude_fleet("D", "v0.73.1", desks="opencode")
         self.to_bridge(f)
         seed.save(f, self.items)
-        self.refused(f, "opencode desks", "runs on opencode")
-        self.check("opencode desks: the old desks still answer", checks.desks(f, seed.KEPT + seed.RETIRED))
+        roster, panes = f.roster(), f.panes()
+        r = f.fleet("update", code=None, timeout=600)
+        print("opencode desks: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-3000:]), flush=True)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "\n".join(self.bad))
+        self.after(f, roster, panes, "opencode desks")
+        now = f.roster()
+        self.check("opencode desks: the 1.0 desks run on opencode", ["%s runs on %s" % (d, (now.get(d) or {}).get("cli"))
+                                                                    for d in sorted(seed.DESKS_10) if (now.get(d) or {}).get("cli") != "opencode"])
+        self.check("opencode desks: each kept desk came back on its own session", [
+            "%s: no live opencode process with -s %s" % (d, roster[d].get("session_id")) for d in seed.KEPT
+            if not any(c["cli"] == "opencode" and c["name"] == d and checks.runs(c["pid"]) and
+                       c["argv"][c["argv"].index("-s") + 1:][:1] == [roster[d].get("session_id")]
+                       for c in f.logged("cli") if "-s" in c["argv"])])
+        # the update started INBOX with launch proofs off (FLEET_MIGRATION_NO_PROOF), and the proof is what records an
+        # OpenCode session id, which its wake posts to; the real-OpenCode run checks the proof itself
+        f.opencode_sessions(["INBOX"])
+        self.check("opencode desks: desks answer a message", checks.answers(f, seed.DESKS_10))
         self.verdict()
 
     def test_c_kiro_desks_in_a_submodule_are_refused(self):
         self.refused_for_cli(self.other_cli("C", "v0.73.0", "kiro", submodule=True), "kiro")
-
-    def test_d_opencode_desks_are_refused(self):
-        f = self.other_cli("D", "v0.73.1", "opencode")  # no roles.toml
-        for n in ("one", "two", "three"):  # refused_for_cli compares them with everything else
-            p = f.tmp / "x/config/opencode/plugins" / (n + ".js")
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text("export const Mine = async () => ({})\n")
-        self.refused_for_cli(f, "opencode")
 
     def test_f_codex_desks_are_refused(self):
         self.refused_for_cli(self.other_cli("F", "v0.73.1", "codex"), "codex")
