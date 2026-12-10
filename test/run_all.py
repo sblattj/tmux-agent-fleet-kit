@@ -16,9 +16,10 @@
 - --set FILE only the test files named in FILE (one per line, # comments allowed): discovery is restricted to them and
              a listed name that is not discovered is an error. --part then splits just that set.
 - --serial   same as -j 1.
-- quiet files: the files named in test/ci_quiet.txt (one per line, # comments allowed) run first, with nothing but
-             each other (and their own shards) beside them; every other file starts once they are done. They hold a
-             timing assertion that a busy neighbour (dozens of child processes on a 3-CPU runner) can push over.
+- quiet files: the files named in test/ci_quiet.txt (one per line, # comments allowed) run first, one run (a file
+             or one of its shards) at a time; every other file starts once they are done. They hold a timing
+             assertion that a busy neighbour (dozens of child processes on a 3-CPU runner, or its own shards) can
+             push over.
 - --no-shard run each python file in one process (default: a python file whose last run took over 30 s is split
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
              The tests are dealt to the shards by measured seconds (longest first, each to the shard with the least so far),
@@ -568,7 +569,7 @@ def main():
         with lock:
             queue[:] = ph
         batch = []
-        for _ in range(min(jobs, len(ph))):
+        for _ in range(min(1 if ph is phases[0] else jobs, len(ph))):  # quiet runs go one at a time
             th = threading.Thread(target=worker, daemon=True)
             th.start()
             threads.append(th)  # only a started thread, so on_signal never joins one that never ran

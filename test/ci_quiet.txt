@@ -1,3 +1,3 @@
-# run_all runs these first, with nothing but each other beside them (see run_all.py, quiet files):
+# run_all runs these first, one run at a time (see run_all.py, quiet files):
 # each holds a timing assertion a busy neighbour can push over.
 test_side_run.py  # test_1_done_with_tokens_and_log: `fleet side run` returns in under 1 s (issue #15)
