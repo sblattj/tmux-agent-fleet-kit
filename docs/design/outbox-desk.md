@@ -29,6 +29,13 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
 - **Reconcile** (`fleet outbox sync`) runs the adapter's `reconcile` then `list` command and maps the result onto the
   ledger: sent messages get their message id, compose boxes no draft owns become orphan rows, and replies since staging
   are flagged. A message already sent never goes back.
+- **Auto-refresh dispatch (#557, lib/fleet_outbox_dispatch.py).** When the refresh engine
+  (docs/outbox-refresh.md) finds that a ref a draft cites moved, `dispatch` reopens the draft's owner lane with a
+  re-check message, or hands it to OUTBOX when that lane is gone; the kit never starts a lane for it. A refresh never
+  rewrites a draft: a verified or staged one turns `stale` with its approval void, and only `verify` after the owner's
+  answer plus a new card and approval can send it. The owner answers with new text (`add`), `recheck` (nothing
+  changed) or `drop-ask` (one DECIDE call to drop it, not a send call). `sync` keeps a refresh-stale draft stale even
+  when the chat app still lists it staged. The log keeps ids, counts and hashes, never the refs or text; the ledger keeps the moved refs, never the text.
 
 ## The send gate
 

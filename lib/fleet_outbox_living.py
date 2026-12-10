@@ -407,6 +407,7 @@ def add_part(d, a, cur, text, sha, metadata):
                       "approval of %s is void now" % (a.id, host["id"], host["id"]))
     owner = a.from_ or cur.get("from")
     touch(host, a.from_ or ob.who())
+    ob.dispatch.rechecked(host, a.from_ or ob.who(), "updated")
     mine = own_parts(host).get(a.id) or {}
     before, label = facts(host), mine.get("chat", cur.get("chat"))
     files = metadata.get("attachments", list(mine.get("attachments") or []))
@@ -586,6 +587,7 @@ def cmd_recheck(a):
             raise ob.Fail("the draft that %s was merged into is gone" % a.id)
         ob.check(m, "recheck")
         touch(m, a.by or ob.who())
+        ob.dispatch.rechecked(m, a.by or ob.who(), "unchanged")
         ob.save_ledger(d)
         ob.log("recheck", m)
     print("OK %s rechecked, nothing changed" % m["id"])

@@ -27,6 +27,10 @@
 - `fleet outbox stage ID` on a draft that is already staged printed `OK` and did nothing: the whosaid adapter skipped it and the kit ignored the skip. It now says `ID is already staged`, runs nothing and exits 1; `fleet outbox stage ID --replace` puts it back in its chat through the new `adapter.replace` command (for the whosaid format, its stage command plus `--replace`). A whosaid `ID: skip, ...` line is also reported as not staged, exit 1, instead of `OK`.
 
 ### Added
+- OUTBOX draft auto-refresh, dispatch and safety (#557): a draft whose cited ref moved gets a re-check message in its
+  owner lane (a parked lane is reopened, a gone one hands it to OUTBOX, no lane is ever launched); an approved or
+  staged draft turns stale and the send refuses it until it is verified and approved again; the owner answers with
+  new text, `fleet outbox recheck` or the new `fleet outbox drop-ask`, which opens one DECIDE call to drop it.
 
 - `fleet desks layout enable` turns the adaptive desk layout on from inside or outside tmux, moving live desks only; after a disable, `FLEET_DESK_LAYOUT=1` inside tmux points to it. `fleet desks restart` from inside tmux keeps the layout on (#446).
 

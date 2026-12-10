@@ -328,7 +328,7 @@ class Living(LivingBase):
         every = "drafted verified staged stale".split()
         # verb: the states that allow it. "+" means: other texts wait to be combined.
         unclear = ["unclear", "unclear-journal", "unclear-repaired"]
-        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "merge": ["drafted+"],
+        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "drop-ask": every + ["drafted+"], "merge": ["drafted+"],
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
@@ -340,7 +340,7 @@ class Living(LivingBase):
         usage = self.fleet("--help")
         commands = set(re.search(r"\{([a-z,-]+)\}", usage).group(1).split(","))
         reads = {"ll", "show", "log", "config", "switches", "status"}
-        self.assertEqual(commands - set(table), reads | {"sync", "tick"})  # a new verb must be put in one of the lists
+        self.assertEqual(commands - set(table), reads | {"sync", "tick", "refresh-dispatch"})  # a new verb must be put in one of the lists
 
         def torn():
             with (self.odir / "approvals.jsonl").open("a") as f:
@@ -400,6 +400,7 @@ class Living(LivingBase):
                     args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
                             "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
                             "approve": ["--version", "v", "--words", "send 1"],
+                            "drop-ask": ["--reason", "moot"],
                             "drop": ["--with-merged"] if state.endswith("+") else [],
                             # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
                             "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
