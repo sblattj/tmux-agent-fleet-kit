@@ -1285,7 +1285,7 @@ fleet version                         git describe --tags, else v$(cat VERSION),
   applying | complete | rolling-back | rolled-back, and what was really added), `units/` (`save-check/` has a copy of the saved work), `saved-work.json`, and `earlier-N/` after a rollback and a new
   start. The backup needs free space of 3 times its size plus 64 MB.
 - It refuses before any change. Desk CLIs, the layout and unreadable settings are checked in this order, and each stops the check;
-  the reasons of the steps after that, saved work included, come together: a desk with a pane or on ACP whose CLI is not `claude` (parked desks
+  the reasons of the steps after that, saved work included, come together: a desk with a pane or on ACP whose CLI is not `claude`, `agy`, `opencode` or `kiro` (`TESTED_DESK_CLIS`: a CLI joins only after a full-fleet rehearsal of the move on its desks passed; parked desks
   don't count; when tmux shows no server, every desk that is not parked counts as running), the adaptive layout, a settings file it can't read, another migration running, or saved work that isn't complete
   (next section).
 - Order: check the saved work, refresh links, rules and role texts, settings, messages to the desks that take over. Each step is

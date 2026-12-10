@@ -107,9 +107,19 @@ class Contract(unittest.TestCase):
         core.require_tested_cli("ROUTE", "claude")
         core.require_tested_cli("ROUTE", "agy")
         core.require_tested_cli("ROUTE", "opencode")
-        for cli in ("codex", "kiro"):
+        core.require_tested_cli("ROUTE", "kiro")
+        for cli in ("codex", "cursor"):
             with self.assertRaisesRegex(core.Refusal, f"desk ROUTE runs on {cli}"):
                 core.require_tested_cli("ROUTE", cli)
+
+    def test_real_kiro_screens_for_the_idle_check(self):
+        """The rehearsal's stub kiro-cli draws a plain '> '; the restart and close idle check (restart_idle) has to read
+        a real Kiro desk too. Screens captured from kiro-cli: the empty prompt is idle, typed text is not."""
+        import fleet_mesh
+        screens = json.loads((ROOT / "test/fixtures/wake_screens.json").read_text())
+        empty, typed = screens["kiro_empty"], screens["kiro_typed"]
+        self.assertIsNone(fleet_mesh.restart_reason(empty["screen"], empty["cx"], empty["cy"]))
+        self.assertEqual(fleet_mesh.restart_reason(typed["screen"], typed["cx"], typed["cy"]), "typed text in the input")
 
     def kit(self, text):
         (self.tmp / "kit/bin").mkdir(parents=True)
