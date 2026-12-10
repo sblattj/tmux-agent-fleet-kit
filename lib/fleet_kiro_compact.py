@@ -35,10 +35,14 @@ def warn(msg):
     print(f"warn: kiro compact: {msg}", file=sys.stderr)
 
 
+MIN_THRESHOLD = 10000  # the core reader's floor (lib/fleet_roles.py on the #571 core branch)
+
+
 def _int(v):
-    if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
-        raise ValueError(f"threshold must be a positive integer, got {v!r}")
-    return v
+    """Digits only, at least MIN_THRESHOLD: the same values the core reader accepts (it refuses 150_000 and 9)."""
+    if not v.isdigit() or int(v) < MIN_THRESHOLD:
+        raise ValueError(f"threshold must be a whole number of tokens, at least {MIN_THRESHOLD}, got {v!r}")
+    return int(v)
 
 
 def parse_compact(text):
@@ -56,7 +60,7 @@ def parse_compact(text):
             continue
         k, v = (s.strip() for s in line.split("=", 1))
         if k == "threshold":
-            out[table] = _int(int(v.replace("_", "")))
+            out[table] = _int(v)
     return out
 
 
