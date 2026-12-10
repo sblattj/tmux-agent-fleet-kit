@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Default browser step for `fleet auth claude-login` (#77): drives the human's signed-in browser over its CDP port
-($CDP_BASE, default http://127.0.0.1:9222). Python stdlib only (a minimal WebSocket client below).
+($CDP_BASE, default http://127.0.0.1:9222). Python stdlib only (a minimal WebSocket client below,
+and the kit's lib/fleet_cdp_front.py).
 
   fleet-auth-claude-cdp whoami     open $FLEET_AUTH_CLAUDE_URL in a new tab, print {"loggedInAs": "<page text>"}
   fleet-auth-claude-cdp authorize  in that tab: focus emulation, a mouse move, then a trusted click on Authorize;

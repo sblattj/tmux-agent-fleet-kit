@@ -80,8 +80,8 @@ def _pages(base):
     return [t for t in d if isinstance(t, dict) and t.get("type") == "page"] if isinstance(d, list) else None
 
 
-RESULTS = ("rendered", "still-empty", "busy", "failed")  # secs: from the check to the front given back (busy: the
-# lock wait); restored: the human's tab reads visible again
+RESULTS = ("rendered", "still-empty", "busy", "failed")  # secs: from the front taken to the front given back (busy:
+# the lock wait); restored: the human's tab reads visible again
 
 
 def clean_records(res):
@@ -162,10 +162,11 @@ class Fronter:
                 prev = fleet_browse.front_tab([t for t in pages or [] if t.get("id") != target_id])
                 if not (me and prev):  # no tab to give the front back to (or no list): never take it
                     rec["why"] = "no front tab to restore" if me else "step tab not listed"
+                    prev = None
                 else:
                     _http(self.base, "/json/activate/" + target_id)
-                    t1 = time.monotonic()  # the cap counts from the moment the human's tab lost the front
-                    end = t1 + cap_secs()
+                    t0 = time.monotonic()  # the cap (and secs) count from the moment the human's tab lost the front
+                    end = t0 + cap_secs()
                     rec["result"] = "still-empty"
                     while True:
                         left = end - time.monotonic()
@@ -192,10 +193,12 @@ class Fronter:
         if rec["result"] == "busy":
             self._log("%s draws nothing while hidden; another foreground job holds the browser, not fronted"
                       % rec["idp"])
+        elif not prev:
+            self._log("%s draws nothing while hidden; not fronted (%s)" % (rec["idp"], rec.get("why") or "failed"))
         else:
             self._log("%s drew nothing while hidden: brought to the front for %.1fs (%s), front tab %s" % (
                 rec["idp"], rec["secs"], rec["result"],
-                "restored" if rec["restored"] else ("not restored" if prev else "untouched, never fronted")))
+                "restored" if rec["restored"] else "not restored"))
         return rec["result"] == "rendered"
 
     def _give_back(self, prev):
