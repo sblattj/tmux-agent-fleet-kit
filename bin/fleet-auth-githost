@@ -55,6 +55,7 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
 import fleet_http  # noqa: E402  a request with a credential stays on its host
+import fleet_cdp_front  # noqa: E402  a login page that draws nothing while hidden is fronted briefly
 
 GH_CLIENT_ID = "178c6fc778ccc68e1d6a"  # gh's own public OAuth app (cli/cli internal/authflow)
 DEFAULT_SCOPES = "repo read:org gist workflow read:public_key read:gpg_key"  # the key scopes: fleet auth keys (#137)
@@ -98,7 +99,12 @@ class StepError(Exception):
     pass
 
 
+FRONTED = []  # every fleet_cdp_front record of this run; the kit logs each as an idp-front row
+
+
 def out(d):
+    if FRONTED:
+        d = dict(d, fronted=FRONTED)
     print(json.dumps(d))
     sys.exit(0 if d.get("ok", True) else 1)
 
@@ -242,16 +248,23 @@ class Tab:
     It is a hidden target (Target.createTarget hidden: true, over the browser socket, kept open for the tab's life):
     no tab in the human's tab strip, and never hibernated. A plain background tab (/json/new) is one some browsers
     unload until it is shown (Vivaldi does), and an unloaded tab never answers Runtime.evaluate (#116). A browser
-    that refuses hidden targets gets the /json/new tab as before."""
+    that refuses hidden targets gets the /json/new tab as before.
+
+    The hidden target's focus emulation also makes its page visible (document.visibilityState, animation frames), so
+    a login page that draws only once visible draws there. The /json/new fallback tab has no emulation: a page that
+    stays empty in it is fronted for at most 5 s by fleet_cdp_front (#576)."""
 
     def __init__(self, base, url):
         self.base = base
         self.browser = None
         self.id = ""
+        self.hidden = False
+        self.front = fleet_cdp_front.Fronter(base, log, records=FRONTED)
         try:
             self.browser = WS(cdp_http(base, "/json/version")["webSocketDebuggerUrl"])
             self.id = self.browser.call("Target.createTarget", {"url": url, "background": True, "hidden": True})[
                 "targetId"]
+            self.hidden = True
         except (OSError, KeyError, TypeError, ValueError):
             self.browser and self.browser.close()
             self.browser = None
@@ -491,6 +504,17 @@ def page_state(tab):
         s = tab.js(STATE_JS)
     except (OSError, StepError):
         return None
+    if isinstance(s, dict) and not s.get("blank") and s.get("kind") == "unknown" and not s.get("text") and \
+            not s.get("login"):
+        # an empty page in the fallback tab: one that only draws once visible is fronted (at most 5 s, once), and
+        # read again after. A hidden target never needs it: its focus emulation already makes the page visible.
+        if not tab.hidden and tab.front.pending(tab.js):
+            return None
+        if not tab.hidden and tab.front.check(tab.id, tab.js):
+            try:
+                s = tab.js(STATE_JS)
+            except (OSError, StepError):
+                return None
     if isinstance(s, dict) and not s.get("blank"):
         trace(tab, s)
     return s if isinstance(s, dict) and not s.get("blank") else None
@@ -1333,7 +1357,7 @@ def main(argv):
     except (OSError, ValueError, KeyError) as ex:
         r = {"ok": False, "reason": "%s: %s" % (type(ex).__name__, ex)}
     if o.action == "whoami" and "ok" not in r:
-        print(json.dumps(r))
+        print(json.dumps(dict(r, fronted=FRONTED) if FRONTED else r))
         sys.exit(0)
     out(r)
 

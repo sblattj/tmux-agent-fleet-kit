@@ -225,6 +225,23 @@ argv) or `auth/claude-login.json` `{"driver": [...]}` replaces it. It waits for 
 rows: `claude-login` (step whoami/verify/login, result ok/mismatch/account-changed/failed). The wrong-account abort is
 tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-account login.
 
+### A sign-in page that draws only once visible (#576)
+Some identity-provider login pages build their form only once their tab is visible (`document.visibilityState`).
+Read in a background tab, such a page is empty, so a step would give up on it. Both browser steps that drive the
+human's browser check every page they poll (lib/fleet_cdp_front.py), with one generic rule for any identity provider:
+- only an http(s) page that is fully loaded, hidden and still empty (no visible text or input) after a 1 s grace is
+  fronted, once per page (origin and path) per step, never in a loop;
+- under the browser's one foreground lock (`fleet browse fg`'s); a lock held by another job past the cap means no
+  front (`busy`);
+- for at most 5 s (`FLEET_AUTH_FRONT_SECS`, 0.5 to 5): `/json/activate` on the step's tab, a poll until the page draws,
+  then the tab the human had in front is activated again, in a `finally`;
+- each front is an `idp-front` row in the auth log: `idp` (scheme://host[:port] only, never a path, query or page
+  text), `result` (rendered, still-empty, busy, failed), `secs`, `restored` (the human's tab is visible again), `step`.
+The claude-login step reads in a plain background tab, so this is the path that matters there. The git-host step's
+hidden target turns on focus emulation, which already makes its page visible (and draws it), so only its fallback tab
+(a browser that refuses hidden targets) can need a front. Tested against a fake page that draws only once visible, in
+a headless test browser (`test/test_auth_idp_front.py`).
+
 ## MCP server login (#108)
 `fleet auth mcp-login SERVER [--cli claude|codex|opencode] [--ask A<n>] [--json]` (AUTH or the human) renews an HTTP MCP
 server's OAuth grant with no human step, where the only built-in fix was the CLI's interactive MCP menu. The kit owns

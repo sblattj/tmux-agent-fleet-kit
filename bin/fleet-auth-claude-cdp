@@ -9,7 +9,11 @@
   fleet-auth-claude-cdp close      close that tab if it is still open (the kit calls this on every exit)
 
 The tab id is kept in $FLEET_AUTH_STEP_DIR/tab between the two calls. The kit compares the account before it ever
-calls authorize; this script never decides that itself."""
+calls authorize; this script never decides that itself.
+
+A consent or identity-provider page that draws nothing while its tab is hidden is brought to the front for at most
+$FLEET_AUTH_FRONT_SECS (default and ceiling 5) by lib/fleet_cdp_front.py, then the human's front tab gets it back;
+the whoami line then carries "fronted" records, which the kit logs as idp-front rows (#576)."""
 import base64
 import json
 import os
@@ -21,11 +25,19 @@ import time
 import urllib.parse
 import urllib.request
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "lib"))
+import fleet_cdp_front  # noqa: E402  a login page that draws nothing while hidden is fronted briefly
+
 CDP = (os.environ.get("CDP_BASE") or "http://127.0.0.1:9222").rstrip("/")
 WAIT = float(os.environ.get("FLEET_AUTH_CDP_WAIT") or 45)
 
 
+FRONTED = []  # every fleet_cdp_front record of this run; the kit logs each as an idp-front row
+
+
 def out(d):
+    if FRONTED:
+        d = dict(d, fronted=FRONTED)
     print(json.dumps(d))
     sys.exit(0 if d.get("ok", True) else 1)
 
@@ -178,11 +190,20 @@ def whoami():
     with open(tab_file(), "w") as f:
         f.write(tid)
     ws = connect(tid)
+    front = fleet_cdp_front.Fronter(CDP, records=FRONTED)
     end = time.time() + WAIT
     while time.time() < end:
-        m = LOGGED.search(ws.js(TEXT) or "")
+        try:
+            text = ws.js(TEXT) or ""
+        except OSError:
+            time.sleep(0.5)
+            ws = connect(tid)  # the page navigated (a sign-in redirect) and dropped the socket
+            continue
+        m = LOGGED.search(text)
         if m:
             out({"loggedInAs": " ".join(m.group(0).split())[:200]})
+        if not text.strip() and front.check(tid, ws.js):  # a login page that draws only once visible (#576)
+            continue
         time.sleep(0.5)
     out({"loggedInAs": "", "reason": "no 'Logged in as' on the consent page within %ds (signed out?)" % WAIT})
 

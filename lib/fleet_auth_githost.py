@@ -71,6 +71,7 @@ if _LIB not in sys.path:  # loaded by file path too
     sys.path.insert(0, _LIB)
 
 import fleet_http  # noqa: E402  a request with a credential stays on its host
+import fleet_cdp_front  # noqa: E402  the idp-front records a browser step reports
 
 A = None  # lib/fleet_auth.py, set by bind()
 
@@ -595,6 +596,8 @@ def run_step(tmpl, e, action):
         res = None
     if not isinstance(res, dict):
         return {"ok": False, "reason": "%s exit %d with no JSON result line" % (action, p.returncode)}
+    for f in fleet_cdp_front.clean_records(res):  # a login page fronted because it drew nothing while hidden
+        _log("idp-front", e, step=action, **f)
     out = {"ok": bool(res.get("ok", action == "whoami")) and p.returncode == 0}
     for k in ("login", "expires", "name", "scopes", "reason"):
         if res.get(k):
