@@ -230,8 +230,10 @@ Some identity-provider login pages build their form only once their tab is visib
 Read in a background tab, such a page is empty, so a step would give up on it. The claude-login step reads its consent
 page in a background tab, so it checks every page it polls (lib/fleet_cdp_front.py), with one generic rule for any
 identity provider:
-- only an http(s) page that is fully loaded, hidden and still empty (no visible text or input) after a 1 s grace is
-  fronted, once per page (origin and path) per step, never in a loop;
+- only an http(s) page that is fully loaded, hidden and still empty after a 1 s grace is fronted, once per page
+  (origin and path) per step, never in a loop. Empty means no visible input and either no text at all or an empty
+  sign-in container (an element whose id or class says sign-in or login, holding no text and no form): a
+  device-trust provider's page can draw its header and footer at once and fill its sign-in widget only when visible;
 - under the browser's one foreground lock (`fleet browse fg`'s); a lock held by another job past the cap means no
   front (`busy`);
 - for at most 5 s (`FLEET_AUTH_FRONT_SECS`, 0.5 to 5), counted from the moment the human's tab loses the front:
@@ -242,8 +244,8 @@ identity provider:
   text), `result` (rendered, still-empty, busy, failed), `secs`, `restored` (the human's tab is visible again), `step`.
 The git-host step needs none of it: its hidden target turns on focus emulation, which makes its page visible, and its
 fallback tab (a browser that refuses hidden targets) opens in front. A box's own sign-in helper that opens an
-identity-provider page in a background tab can call the same `fleet_cdp_front.Fronter`. Tested against a fake page that draws only once visible, in
-a headless test browser (`test/test_auth_idp_front.py`).
+identity-provider page in a background tab can call the same `fleet_cdp_front.Fronter`. Tested against a fake page that draws only once visible and one that fills only its
+sign-in container once visible, in a headless test browser (`test/test_auth_idp_front.py`).
 
 ## MCP server login (#108)
 `fleet auth mcp-login SERVER [--cli claude|codex|opencode] [--ask A<n>] [--json]` (AUTH or the human) renews an HTTP MCP

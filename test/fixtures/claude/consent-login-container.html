@@ -1,0 +1,20 @@
+<!doctype html><html><head><title>Sign in</title></head><body>
+<!-- a device-trust provider's sign-in page: its header and footer draw at once, but the sign-in widget fills its
+     container only once the tab is visible, so a hidden tab shows text and an empty container (#576 follow-up) -->
+<header><h2>Example Org</h2><p>Sign in to continue</p></header>
+<main><div id="sign-in-container" class="sign-in-widget"></div></main>
+<footer><a href="#help">Help</a> <a href="#privacy">Privacy</a> <span>Powered by an example provider</span></footer>
+<script>
+function draw() {
+  if (document.visibilityState !== 'visible' || window.drawn) return;
+  window.drawn = true;
+  document.getElementById('sign-in-container').innerHTML =
+    '<h1>Claude Code would like to connect to your Claude account</h1>' +
+    '<p>Logged in as <b>ali***@example.com</b></p><p>Organization: Example Org</p>' +
+    '<button id="ok" onclick="location.href=\'/oauth/code/callback?code=FAKECODE0123456789abcdefXYZ&amp;state=fakestate123\'">Authorize</button>' +
+    '<button>Decline</button>';
+}
+draw();
+document.addEventListener('visibilitychange', draw);
+</script>
+</body></html>

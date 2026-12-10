@@ -220,6 +220,11 @@ for f in roles/decide.md roles/decide.codex.toml skills/running-the-decisions-de
   t "$f: login commands go to AUTH via fleet auth ask" has "$(cat "$ROOT/$f")" "Login commands go to AUTH, never to the human's pane"
   t "$f: never a ! command in a fleet pane" has "$(cat "$ROOT/$f")" "never hand the human a \`!\` command to run in a fleet pane"
 done
+# a sign-in page that draws only once visible: AUTH brings it to the front before waiting for the form (#576)
+for f in roles/auth.md roles/auth.codex.toml; do
+  t "$f: a blank sign-in page in a background tab is visibility-gated (#576)" has "$(cat "$ROOT/$f")" "in a background tab is visibility-gated"
+  t "$f: bring it to the front before waiting for the form (#576)" has "$(cat "$ROOT/$f")" "bring it to the front briefly"
+done
 # a task call's middle option is shown by what it does: hold keeps one note and runs nothing
 for f in roles/decide.md roles/decide.codex.toml skills/running-the-decisions-desk/SKILL.md; do
   t "$f: shows the hold option by what it does" has "$(cat "$ROOT/$f")" "hold: only a note is kept, nothing runs"
