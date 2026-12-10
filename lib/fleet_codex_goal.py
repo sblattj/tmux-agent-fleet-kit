@@ -200,7 +200,7 @@ def _raise_if_blocked(state):
 
 # Q822: launch_args turns the update check off, so the menu should never draw. When it still does (a config or
 # Codex build that ignores the switch), Esc is the menu's own Skip ("enter continue · esc skip"); Enter would run
-# the preselected "Update now". At most UPDATE_SKIP_TRIES Escapes per pane, each sent under the pane lock only while
+# the preselected "Update now". At most UPDATE_SKIP_TRIES Escapes per pane in one start (one process), each sent under the pane lock only while
 # the menu is still on screen and nobody is typing, and each followed by a wait for the redraw so a second Esc never
 # lands on the composer. A menu that outlasts them fails the start as before.
 UPDATE_SKIP_TRIES = 2
