@@ -26,7 +26,9 @@ class Resume(cases.Rehearsal):
                 time.sleep(0.01)  # every second kill counts from the first journal, the others from the start
             wait = rng.uniform(0, 1.5) if n % 2 == 0 else rng.uniform(0.2, 4)
             try:
-                p.wait(wait)
+                code = p.wait(wait)
+                self.check("seed %d: an update that ends before its kill ends well" % rnd,
+                           [] if code == 0 else ["update %d exited %s before its kill" % (n + 1, code)])
                 break  # it got to its end before the kill
             except subprocess.TimeoutExpired:
                 kills.append("%.2fs, journal: %s" % (wait, seed.read_json(journal, {}).get("phase")))
@@ -34,6 +36,7 @@ class Resume(cases.Rehearsal):
         print("seed %d, killed after: %s" % (rnd, "; ".join(kills) or "never"), flush=True)
         self.check("seed %d: at least one kill hit the migration itself" % rnd,
                    [] if any("applying" in k for k in kills) else ["no kill while the journal said applying: %s" % kills])
+        self.check("seed %d: no update or worker outlives its kill" % rnd, f.updating())
         f.fleet("update", timeout=600)
         self.after(f, roster, panes, "seed %d, resumed" % rnd)
         self.verdict()
