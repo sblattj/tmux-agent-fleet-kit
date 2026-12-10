@@ -1,0 +1,109 @@
+{
+  "about": "PR action policy (issue #552). Copy to ${FLEET_CONFIG_DIR:-~/.config/fleet}/pr-policy.json and edit. Each row's `when` lists PR facts a lane passes with decision_open (`pr`); the first row whose facts all match prefills the call's rec on the option carrying that `action`. It is only a suggestion: nothing posts until the human picks in DECIDE. Calls no row fits are asked as today. Check with `fleet pr-policy check`, preview with `fleet pr-policy dry-run`.",
+  "rows": [
+    {
+      "id": "overtaken-closed",
+      "when": {
+        "state": [
+          "merged",
+          "declined",
+          "closed"
+        ]
+      },
+      "action": "close-overtaken",
+      "note": "the PR merged or closed before posting: close the call as overtaken"
+    },
+    {
+      "id": "overtaken-head-moved",
+      "when": {
+        "headMoved": true
+      },
+      "action": "refresh",
+      "note": "the head moved before posting: re-review and refresh the call"
+    },
+    {
+      "id": "own-pr-merge",
+      "when": {
+        "ask": "merge",
+        "role": "author",
+        "reviewState": "approved",
+        "build": "passing",
+        "openThreads": 0
+      },
+      "action": "merge",
+      "note": "own PR approved, green, no open threads: merge (auto-merge, in order)"
+    },
+    {
+      "id": "own-pr-bot-threads",
+      "when": {
+        "ask": "threads",
+        "role": "author",
+        "botThreads": {
+          "min": 1
+        }
+      },
+      "action": "reply-resolve",
+      "note": "bot threads on own PR: reply valid, partial or invalid, then resolve"
+    },
+    {
+      "id": "process-only",
+      "when": {
+        "ask": "review",
+        "draft": false,
+        "processOnly": true,
+        "findings": [
+          "none",
+          "low",
+          "medium"
+        ]
+      },
+      "action": "approve",
+      "note": "non-draft with only a process concern (say, a missing design sign-off): approve, don't gatekeep"
+    },
+    {
+      "id": "draft-severe",
+      "when": {
+        "ask": "review",
+        "draft": true,
+        "severe": true
+      },
+      "action": "request-changes",
+      "note": "draft with a severe finding (data loss, wrong results, security or cross-tenant hole)"
+    },
+    {
+      "id": "draft-default",
+      "when": {
+        "ask": "review",
+        "draft": true
+      },
+      "action": "comment",
+      "note": "draft PR: a comment review"
+    },
+    {
+      "id": "verified-high",
+      "when": {
+        "ask": "review",
+        "draft": false,
+        "findings": "high",
+        "severe": true
+      },
+      "action": "request-changes",
+      "note": "a verified High (data loss, security bypass, wrong side effects): request changes"
+    },
+    {
+      "id": "medium-low",
+      "when": {
+        "ask": "review",
+        "draft": false,
+        "findings": [
+          "none",
+          "low",
+          "medium"
+        ]
+      },
+      "action": "approve",
+      "body": "the risk table",
+      "note": "only Medium or Low findings: approve with the risk table"
+    }
+  ]
+}

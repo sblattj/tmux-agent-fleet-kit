@@ -37,6 +37,14 @@ function Card(p: { call: Call; api: Api }): JSX.Element {
         )}
       </header>
       {p.call.subject && <div className="call-subject muted">subject: {p.call.subject}</div>}
+      {p.call.policy && (
+        // #552: the policy row only prefilled the rec; the human still picks
+        <div className="call-policy muted">
+          policy: row {p.call.policy.row} ({p.call.policy.rule}),{" "}
+          {p.call.policy.letter ? `prefilled ${p.call.policy.letter}` : `no option offers ${p.call.policy.action}`}
+          {p.call.policy.body ? `, body: ${p.call.policy.body}` : ""}; nothing posts until you pick
+        </div>
+      )}
       <p>{p.call.question}</p>
       <div className="call-options">
         {p.call.options.map((o) => (

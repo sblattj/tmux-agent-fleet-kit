@@ -134,6 +134,20 @@ export interface Call {
   dueAt?: string | null;
   /** #140: the pinned PR, "acme/widget#12 @ abc1234 (open)"; an irreversible pick re-checks it */
   subject?: string | null;
+  /** #552: the PR action policy row that prefilled the rec; null when no row fit or the call has no PR facts */
+  policy?: CallPolicy | null;
+}
+
+/** #552: a pr-policy.json row matched at open. It only moved the rec; nothing posts until the human picks. */
+export interface CallPolicy {
+  row: string;
+  action: string;
+  /** the option the rec moved to; null when no option offers the row's action */
+  letter: string | null;
+  rule: string;
+  askerRec: string | null;
+  note?: string;
+  body?: string;
 }
 
 /** GET /api/v1/calls */

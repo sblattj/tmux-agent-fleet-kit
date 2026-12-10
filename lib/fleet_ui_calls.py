@@ -71,7 +71,8 @@ def _card(row):
             "options": opts, "openedAt": info["openedAt"], "refreshedAt": info["refreshedAt"],
             "ageText": info["text"], "stale": info["stale"], "ttl": info["ttl"], "dueAt": info["dueAt"],
             "subject": fleet_mesh.subject_text(row.get("subject")) or None,
-            "sourceTag": fleet_mesh.source_tag(row) or None}
+            "sourceTag": fleet_mesh.source_tag(row) or None,
+            "policy": row.get("policy") or None}  # issue #552: the PR action policy row that prefilled the rec
 
 
 def open_rows(ctx):

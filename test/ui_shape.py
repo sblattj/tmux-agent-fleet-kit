@@ -60,7 +60,7 @@ NULLABLE = {
     "transcript": ("sessionId", "source", "cursor", "messages[].tool.result", "messages[].text", "patches[].result"),
     "screen": (),
     "calls": ("calls[].options[].downside", "calls[].from", "calls[].refreshedAt", "calls[].dueAt", "calls[].subject",
-              "calls[].sourceTag"),
+              "calls[].sourceTag", "calls[].policy"),
     "auth": ("banner", "signin"),
     "auto": ("desks[].since", "desks[].until", "desks[].by", "desks[].why"),
 }

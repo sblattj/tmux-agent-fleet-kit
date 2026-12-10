@@ -4158,6 +4158,10 @@ def _open_fields(args, rec):
         rec["sendApproval"] = send_approval
     if is_send_call(rec):
         rec["sendApproval"] = True
+    facts = _pr_policy().clean_facts(args.get("pr"))  # issue #552: PR facts for the action policy
+    if facts:
+        rec["pr"] = facts
+        _pr_policy().apply(rec)  # prefill the rec from the policy file; never posts, never refuses the call
     return rec
 
 
@@ -4191,10 +4195,21 @@ def _clean_options(opts):
         return []
     if not isinstance(opts, list) or not all(isinstance(o, (str, dict)) for o in opts):
         raise ValueError("`options` must be a list of strings or {letter, text, rec} objects")
+    for o in opts:
+        if isinstance(o, dict):
+            _pr_policy().clean_action(o.get("action"))  # issue #552: an unknown action is refused, never dropped
     out = option_list({"options": opts})
     if not out and opts:
         raise ValueError("`options` has no option text")
     return out
+
+
+def _pr_policy():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import fleet_pr_policy  # lazy: the PR action policy (issue #552), no mesh import at load
+    return fleet_pr_policy
 
 
 _OPT_DOWN = re.compile(r"\s*[\(\[]?\s*downside:\s*(.+?)\s*[\)\]]?\s*$", re.I)
@@ -4212,6 +4227,10 @@ def parse_option(o):
             item["downside"] = o["downside"]
         if isinstance(o.get("irreversible"), bool):  # issue #140: the asker says whether this pick posts outside
             item["irreversible"] = o["irreversible"]
+        if o.get("action") in _pr_policy().ACTIONS:  # issue #552: the PR action this pick posts (policy prefill)
+            item["action"] = o["action"]
+            if o["action"] in _pr_policy().LOCAL_ACTIONS and "irreversible" not in item:
+                item["irreversible"] = False  # refresh / close as overtaken post nothing, so a moved PR never refuses them
         return item
     s, down = str(o), None
     m = _OPT_DOWN.search(s)
@@ -4854,6 +4873,7 @@ def _decision_open_text(rec):
     text += claims_segment(rec.get("claims"))
     if rec.get("subject"):
         text += " subject: " + subject_text(rec["subject"])
+    text += _pr_policy().notice_segment(rec.get("policy"))
     note = claims_note(rec.get("claims"), claims_lint(rec["options"], rec.get("claims")))
     return text, note
 
@@ -5937,7 +5957,8 @@ def t_decision_revise(args):
     if row is not None and by not in askers and by != desk_name():
         raise revise_refusal(row, askers)
     res = fleet_decisions.revise(did, question=args.get("question"), options=args.get("options"),
-                                 claims=args.get("claims"), why=why, source=args.get("source"), by=by)
+                                 claims=args.get("claims"), why=why, source=args.get("source"), by=by,
+                                 pr=args.get("pr"))
     unread = res.get("subjectUnread")
     return "revised %s to rev %d (changed: %s); %s%s" % (res["id"], res["rev"], ", ".join(res["changed"]),
                                                          (unread + "; ") if unread else "",
@@ -6025,6 +6046,33 @@ def _schema(props, required=()):
 
 
 _S = {"type": "string"}
+_PR_ACTIONS = list(_pr_policy().ACTIONS)
+OPTIONS_SCHEMA = {"type": "array", "items": {"anyOf": [_S, {
+    "type": "object", "properties": {"letter": _S, "text": _S, "rec": {"type": "boolean"}, "downside": _S,
+                                     "action": {"type": "string", "enum": _PR_ACTIONS, "description":
+                                                "optional, PR calls: the PR action this pick posts; the PR action "
+                                                "policy (issue #552) prefills the rec on the option it names"}},
+    "required": ["text"]}]}}
+PR_FACTS_SCHEMA = {"type": "object", "description": "optional, PR review/merge/thread calls (issue #552): the PR facts "
+                   "you know, matched against the human's PR action policy (fleet pr-policy) to prefill the rec on "
+                   "the option whose action the first matching row names. Only a suggestion: nothing posts until "
+                   "the human picks. Leave out a fact you don't know.",
+                   "properties": {
+                       "ask": {"type": "string", "enum": ["review", "merge", "threads"]},
+                       "role": {"type": "string", "enum": ["author", "reviewer"]},
+                       "draft": {"type": "boolean"},
+                       "state": {"type": "string", "enum": ["open", "merged", "declined", "closed"]},
+                       "headMoved": {"type": "boolean"},
+                       "build": {"type": "string", "enum": ["passing", "failing", "unknown"]},
+                       "reviewState": {"type": "string", "enum": ["approved", "needs-work", "pending"]},
+                       "openThreads": {"type": "integer", "minimum": 0},
+                       "botThreads": {"type": "integer", "minimum": 0},
+                       "findings": {"type": "string", "enum": ["none", "low", "medium", "high"],
+                                    "description": "the highest finding severity"},
+                       "severe": {"type": "boolean", "description": "a verified finding loses data, gives wrong "
+                                  "results or side effects, or opens a security or cross-tenant hole"},
+                       "processOnly": {"type": "boolean", "description": "the only concern is process, e.g. a "
+                                       "missing design sign-off"}}}
 TOOLS = [
     ("peer_list", "List roster lanes with unread inbox counts.", _schema({}), t_peer_list),
     ("peer_send", "Send a message to another lane (inbox plus wake).",
@@ -6032,9 +6080,8 @@ TOOLS = [
     ("peer_inbox", "Read unread messages (advances cursor); all=true returns everything.",
      _schema({"name": _S, "all": {"type": "boolean"}}), t_peer_inbox),
     ("decision_open", "Open a decision and deliver it to the decisions desk.",
-     _schema({"question": _S, "options": {"type": "array", "items": {"anyOf": [_S, {
-                 "type": "object", "properties": {"letter": _S, "text": _S, "rec": {"type": "boolean"},
-                                                  "downside": _S}, "required": ["text"]}]}}, "from": _S,
+     _schema({"question": _S, "options": OPTIONS_SCHEMA, "from": _S,
+              "pr": PR_FACTS_SCHEMA,
               "allow": {"type": "array", "items": {"type": "string", "enum": list(ALLOW_TYPES)}},
               "recheckAfter": {"type": "string", "description": "optional: re-check this call after an ISO 8601 "
                                "time or a duration (30m, 4h, 2d); past it the card says recheck and you are pinged"},
@@ -6081,7 +6128,7 @@ TOOLS = [
      t_decision_answer),
     ("decision_revise", "Revise your open call: new question wording and/or options, with a reason. Keeps the old "
      "text as a revision; a different topic is refused (open a new call).",
-     _schema({"id": _S, "question": _S, "options": {"type": "array", "items": _S}, "why": _S,
+     _schema({"id": _S, "question": _S, "options": OPTIONS_SCHEMA, "pr": PR_FACTS_SCHEMA, "why": _S,
               "source": {"type": "string", "description": "what changed the facts: a command, file:line, URL or "
                          "quote id"}, "from": _S}, ["id", "why"]), t_decision_revise),
     ("decision_report", "Report whether you acted on an answer (ok=true acted on, false act failed).",

@@ -131,6 +131,8 @@ def changed_fields(old, new):
                 b = n[i] if i < len(n) else None
                 if not _same(a, b):
                     out.append("claim %d" % (i + 1))
+        elif f == "pr":
+            out.append("PR facts")
         else:
             out.append(f)
     return out
@@ -173,7 +175,7 @@ def apply_revision(row, changes, why, by, source=None, at=None):
     status = row.get("status") or "open"
     if status != "open":
         raise closed_revision(row)
-    bad = [k for k in changes if k not in REVISABLE]
+    bad = [k for k in changes if k not in REVISABLE + ("pr",)]  # pr: the PR facts behind a policy prefill (#552)
     if bad:
         raise Refused("can't revise %s (revisable: %s)" % (", ".join(sorted(bad)), ", ".join(REVISABLE)))
     new = {}
@@ -184,6 +186,9 @@ def apply_revision(row, changes, why, by, source=None, at=None):
             v = str(v).strip()
             if not v:
                 raise Refused("the question can't be empty")
+        elif k == "pr":
+            if not isinstance(v, dict):
+                raise Refused("`pr` must be an object")
         elif not isinstance(v, list):
             raise Refused("`%s` must be a list" % k)
         if not _same(row.get(k), v):

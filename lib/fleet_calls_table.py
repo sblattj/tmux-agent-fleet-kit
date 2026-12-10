@@ -241,6 +241,7 @@ def call_entry(row, now=None):
             "age": info["age"], "ageText": info["text"], "openedAt": info["openedAt"],
             "refreshedAt": info["refreshedAt"], "refreshedAgo": info["refreshedAgo"], "ttl": info["ttl"],
             "stale": info["stale"], "dueAt": info["dueAt"], "subject": mesh.subject_text(row.get("subject")) or None,
+            "policy": row.get("policy") or None,  # issue #552: the PR action policy row that prefilled the rec
             **({"returnedFromTable": table} if table.get("state") == "returned" else {})}
 
 
@@ -342,6 +343,8 @@ def _block(e, width):
                 out += _wrap(label + ": " + table[field], width, INDENT)
         if table.get("files"):
             out += _wrap("Files: " + ", ".join(table["files"]), width, INDENT)
+    if e.get("policy"):  # issue #552
+        out += _wrap(mesh._pr_policy().policy_line(e["policy"]), width, INDENT, INDENT + "  ")
     if not e["options"]:
         out += _wrap("(no options: answer in your own words)", width, INDENT)
     for o in e["options"]:

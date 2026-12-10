@@ -944,6 +944,51 @@ names the host.
 - PR grants (#443): one standing grant covers one GitHub PR, later commits included, so a lane need not ask before every post. You pick Yes on one DECIDE call ("Authorize standing PR actions for acme/widget#12 until stopped or closed?") in the web or terminal UI, or with `fleet decisions pick --version`; a typed yes can't create a grant. `fleet pr-grant grant acme/widget#12 --call Q12` imports it. Every post or merge then goes through `fleet pr-grant run` (comment, reply, review, approve, merge or push-base), which needs a stable `--request-id`: a retry with the same id and inputs looks for the first post on GitHub before it sends again (INTERFACES.md names the one case where a post can still go out twice). For a merge or base update it checks the repo's branch rules on GitHub first and blocks the write when it can't read them. Reviews and approvals need `--head`, and a body that could @-mention someone is refused. Comments, replies, reviews and approvals need a GitHub token that can read `GET /user`. `fleet pr-grant status KEY` shows the grant and `log KEY` its receipts and heads. The grant ends when the PR closes or merges, or when you or DECIDE run `fleet pr-grant stop KEY`. Nothing in the kit creates a grant on its own. A PR lane's goal tells it to ask for one on a GitHub PR that has none, and not again after a no or a stop. A grant is refused when the PR's loop is registered on another host. Amending the call after the import leaves the grant active; `stop` is the way to revoke it.
 - Details: INTERFACES.md, "fleet pr-loop", "fleet pr-grant" and "fleet pr-lanes".
 
+### PR action policy: prefilled picks on PR calls
+
+Your past answers on PR calls follow a pattern (approve a non-draft PR that only has Medium or Low findings, comment on
+a draft). Put that pattern in `pr-policy.json` in the fleet config dir (`${FLEET_CONFIG_DIR:-~/.config/fleet}`) and
+each PR call arrives with its suggested pick already chosen (issue #552). It is only a suggestion, like an INBOX
+draft: nothing posts until you pick in DECIDE, and a pick on a PR that moved or a call that went STALE is refused as
+before (#140). There is no on switch and no auto-apply.
+
+```bash
+fleet pr-policy example > ~/.config/fleet/pr-policy.json   # start from the shipped rows, then edit
+fleet pr-policy check      # OK: 9 rows in ...   (BROKEN: <why> on a bad file, exit 1)
+fleet pr-policy show       # the rows in match order
+fleet pr-policy dry-run    # Q12  pick b: comment review  (row draft-default: ask=review draft=true -> comment)
+                           # Q14  no row fits: asked as today
+```
+
+A loop lane opens a PR call with the PR facts it knows (`pr`: draft, role, findings, severe, build, reviewState,
+openThreads, ...) and an `action` on each option. The first row whose facts all match moves the call's rec to the
+option with that row's action; the letters never change. The card, `fleet decisions ll` and the UI show the row:
+
+```
+    policy: row draft-default (ask=review draft=true -> comment), prefilled b; nothing posts until you pick
+    [a] approve, risk table as the body
+    [b, rec] comment review
+```
+
+You approve with the one short answer you already use (`12b`). When the row moved the rec off the lane's own pick the
+card says so (`prefilled b (asker rec a)`); a lane that re-reviews revises the call with new facts (`decision_revise`
+with `pr`) and gets the matching row again, and a lane that only moves the rec back overrides the policy. Calls no row fits, calls without PR facts, and every
+call while the file is missing or broken are asked as today. The shipped rows, first match wins:
+
+| Row | PR facts | Prefilled action |
+|---|---|---|
+| `overtaken-closed` | merged, declined or closed | close as overtaken (posts nothing) |
+| `overtaken-head-moved` | head moved before posting | refresh (posts nothing, so a moved PR never refuses it) |
+| `own-pr-merge` | own PR, approved, green, 0 open threads | merge |
+| `own-pr-bot-threads` | own PR, 1 or more bot threads | reply valid/partial/invalid and resolve |
+| `process-only` | non-draft, only a process concern, no High | approve |
+| `draft-severe` | draft, a severe finding (data loss, wrong results, security or cross-tenant hole) | request changes |
+| `draft-default` | draft | comment review |
+| `verified-high` | non-draft, a verified severe High | request changes |
+| `medium-low` | non-draft, only Medium or Low findings | approve, risk table as the body |
+
+File format, facts and actions: INTERFACES.md "PR action policy".
+
 ## Routing
 
 - Use `fleet send LANE --file PATH` for a UTF-8 message saved in a file, or `fleet send LANE -` to read it from stdin. Both keep the message's line breaks, including trailing newlines. `fleet send LANE TEXT` still takes text on the command line. `fleet send --help` lists all three forms.
@@ -1455,6 +1500,7 @@ python3 -m unittest test/test_decisions_claims.py   # claims with sources (#61):
 python3 -m unittest test/test_refute.py   # refute before open (#62): a refuted claim bounces the call back, unchecked claims reach the card
 python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed, recheckAfter, card age
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
+python3 -m unittest test/test_pr_policy.py   # PR action policy (#552): prefilled rec, matched row on every card, dry run, #140 refusals kept
 python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283)
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)

@@ -48,6 +48,22 @@ describe("CallCards on the contract fixture", () => {
     expect(card("Q901").querySelector(".call-source")).toBeNull();
   });
 
+  test("#552: a policy-prefilled call names its row; a call without one shows nothing new", () => {
+    const { api } = recordingApi();
+    const pol: Call = {
+      ...calls[0], id: "Q30", num: "30",
+      policy: { row: "draft-default", action: "comment", letter: "b", rule: "ask=review draft=true -> comment", askerRec: "a" },
+    };
+    const none: Call = {
+      ...calls[0], id: "Q31", num: "31",
+      policy: { row: "merge-own", action: "merge", letter: null, rule: "ask=merge -> merge", askerRec: "a" },
+    };
+    render(<CallCards calls={[pol, none, ...calls]} api={api} />);
+    expect(within(card("Q30")).getByText(/policy: row draft-default \(ask=review draft=true -> comment\), prefilled b; nothing posts until you pick/)).toBeTruthy();
+    expect(within(card("Q31")).getByText(/no option offers merge/)).toBeTruthy();
+    expect(card("Q901").querySelector(".call-policy")).toBeNull();
+  });
+
   test("(rec) follows the flag, not the position", () => {
     const { api } = recordingApi();
     const c: Call = {

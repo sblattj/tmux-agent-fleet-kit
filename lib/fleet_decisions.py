@@ -338,6 +338,7 @@ def open_cards(include_snoozed=False):
                 "watch": watch_of(cid, prim, meta), "task": (meta.get(cid) or {}).get("kind"),
                 "sourceTag": mesh.source_tag(prim)}
         card.update(_rev_fields(cid, rows))
+        card["policy"] = (rows.get(cid) or {}).get("policy")  # issue #552: the PR action policy row that prefilled
         card["pickVersion"] = pick_version(card, rows.get(cid) or {})
         card.update(card_claims(prim["id"], card["options"]))
         card["unchecked"] = card_unchecked(prim["id"])  # issue #62
@@ -784,7 +785,7 @@ def _goal_item(cid):
     return mesh.decision_desk_item(cid, goal_path())
 
 
-def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, source=None, by=None):
+def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, source=None, by=None, pr=None):
     """Issue #60: the one revise path (decision_revise, desk.sh revise, the UI, refresh). Appends a revisions[] entry
     {rev, at, by, why, source, old, new, changed} and bumps rev on the decisions.jsonl row, mirrors the result onto
     the desk's copy (desk.sh _revised), then tells the other side (the desk when the asker revised, else the asker).
@@ -804,6 +805,28 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
     current = mesh.decision_write_target(cid, gi, require_row=True)
     if current.get("status") != "open":
         raise rv.closed_revision(current)
+    # issue #552: new PR facts or new options get the PR action policy's prefill again. A revise that only moves the
+    # rec is the asker overriding the policy: its rec stands and the policy line goes.
+    policy = mesh._pr_policy()
+    prefilled, drop_policy = None, False
+    if pr is not None:
+        facts = policy.clean_facts(pr)
+        if not facts:
+            raise ValueError("`pr` needs at least one PR fact")
+        if facts != current.get("pr"):
+            changes["pr"] = facts
+    facts_now = changes.get("pr", current.get("pr"))
+    stored = mesh.option_list(current)
+    only_rec = ("options" in changes and "pr" not in changes
+                and policy.same_but_rec(changes["options"], stored))
+    if only_rec:
+        drop_policy = bool(current.get("policy"))
+    elif facts_now and ("options" in changes or "pr" in changes):
+        base = changes.get("options")
+        if base is None:
+            base = policy.asker_options(stored, current.get("policy"))
+        prefilled = policy.apply({"pr": facts_now, "options": base})
+        changes["options"] = prefilled["options"]
     got = {}
     pin, unread = _repin(current)
 
@@ -815,6 +838,10 @@ def revise(cid, new_q=None, question=None, options=None, claims=None, why=None, 
             raise mesh.revise_refusal(r, askers)
         r["factsRefreshedAt"] = stale.facts_refreshed_at(r)
         got.update(e=rv.apply_revision(r, changes, why, by, source))
+        if prefilled is not None or drop_policy:
+            r.pop("policy", None)
+            if prefilled is not None and prefilled.get("policy"):
+                r["policy"] = prefilled["policy"]
         if unread:
             return
         stale.record_refresh(r, got["e"].get("at") or mesh.now(), by, checked_claims=by in askers)
@@ -2246,6 +2273,8 @@ class Tui:
         if c.get("conflict"):
             lines.append("    !! %s; answer it in the desk pane" % c["conflict"])
         lines.extend(stale_card_lines(c))
+        if c.get("policy"):  # issue #552
+            lines.append("    " + mesh._pr_policy().policy_line(c["policy"]))
         for o in c["options"]:
             lines.append("    [%s%s] %s%s" % (o["letter"], ", rec" if o["rec"] else "", o["text"],
                                              ("   (downside: %s)" % o["downside"]) if o["downside"] else ""))

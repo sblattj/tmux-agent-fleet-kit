@@ -86,6 +86,8 @@
 #                                                       follow a remote call transcript into a local file for fleet listen (lib/fleet_feed.py)
 #   fleet relay init|start [--wait S] [--bound 12h]|ls|status|stop|tick|admit|revoke|peer FLEET [--files on|off]|send PEER|NAME@PEER TEXT|send-file|pub|check
 #                                                       the relay agent that carries NAME@FLEET messages to other fleets (lib/fleet_relay_agent.py)
+#   fleet pr-policy check|show|dry-run|path|example     PR action policy (#552): prefills a PR call's rec from
+#                                                       pr-policy.json in the fleet config dir; dry-run is read-only
 #   fleet pr-loop start <repo>#<n> --as reviewer|author [--cli claude|codex|opencode] [--dir D] [--no-proof] [--yes] [--dry-run] [FILE|-]
 #                                                       a standing loop lane per PR (issue #115): registers the loop and launches
 #                                                       its goal lane (fleet-goal new/condition + fleet launch ... goal); an
@@ -2906,6 +2908,8 @@ case $sub in
   pr-ledger) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" "$@" ;;  # issue #213: hook|record|backfill|tick|ls|path
   feed) exec python3 "$ROOT/lib/fleet_feed.py" "$@" ;;  # remote call transcript -> local file for fleet listen (issue #37)
   relay) exec python3 "$ROOT/lib/fleet_relay_agent.py" "$@" ;;  # fleet-to-fleet relay agent: NAME@FLEET over an outbound-only relay (issue #93)
+  pr-policy) # PR action policy (issue #552): check/show/dry-run are read-only, any role
+    exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_policy.py" "$@" ;;
   pr-loop) # PR loops (issue #115): start/sweep launch lanes, so only ROUTE or the human; eval/ls/update/wake/snapshot: any lane;
     # babysit (WATCH or the human) and migrate --apply guard themselves in lib/fleet_pr_loop.py (#355)
     case ${1:-} in start|sweep) role_guard "pr-loop $1" ;; esac

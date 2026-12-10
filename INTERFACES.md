@@ -652,7 +652,8 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   has no `headSha` or `reviewDecision`, and is compared on `state` alone (a hand-passed head on an issue pin is
   ignored). Any other failed read, or a number that is neither, refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, host?, headSha, state, reviewDecision, updatedAt,
   pinnedAt}`, and once refreshed `refreshedAt`, `refreshedBy`, `refreshes[] {at, by, note?, subject?}`. Options may carry
-  `irreversible: bool`.
+  `irreversible: bool`. `decision_open` also takes `pr` (PR facts) and options may carry `action`; with a
+  `pr-policy.json` they prefill the rec and store `pr` and `policy` on the row (#552, "PR action policy").
 - Subject host (issue #405, `lib/fleet_subject_host.py`): every subject read (open, pick gate, refresh, revise, WATCH's
   recheck) goes to the host the PR is on. In order: `subject.host` (`github`, `bitbucket`, `gitlab`, `ado` or the `name`
   of a prSweep host entry; one that can't be used refuses the call at open); the PR's pr-loop registry entry when its
@@ -681,7 +682,7 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   `STALE: asked 5h ago, not refreshed, ttl 2h`. Shown as `desk.sh open`'s 4th column (tab-separated), a
   `(...)` suffix on `decision_list` rows, `answered X ago` in `decision_find`, `ageText` (+ `openedAt`, `refreshedAt`,
   `staleTtl`, `ttl`, `dueAt`, `subject`, `subjectText`) on DECISIONS cards, and `openedAt`, `refreshedAt`, `ageText`,
-  `stale`, `ttl`, `dueAt`, `subject` on `GET /api/v1/calls`.
+  `stale`, `ttl`, `dueAt`, `subject` (and `policy`, #552) on `GET /api/v1/calls`.
 - Pick gate (`fleet_mesh.pick_check`), run by `decision_answer`, `fleet decisions pick` (before its lock) and
   `desk.sh check <id> <answer>` (exit 4 when refused): a refusal and a reversible option pass (noted when STALE), but any answer
   except a refusal is refused while the call's facts changed (`check_answer_facts`; the asker runs `refresh-call` or `revise`). An
@@ -2514,6 +2515,48 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   open DECIDE call), else `MOVE <key> lane=<name> (<status>) -> WATCH`; then `RETIRE <lane> ...` for each lane left
   with no loop, for ROUTE to park or forget. Dry run by default; `--apply` sets `lane: "WATCH"`, `prevLane`, drops
   `seenFingerprint` and clears `calls`, so WATCH's next babysit pass works the PR afresh.
+## PR action policy (lib/fleet_pr_policy.py, issue #552)
+
+`fleet pr-policy check [FILE] | show [--json] | dry-run [--json] | path | example` reads one editable file and only
+ever prefills a PR call's rec. Nothing in it posts, picks, answers or forwards; there is no on switch.
+
+- File: `$FLEET_PR_POLICY`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/pr-policy.json`. Shipped
+  example: `docs/pr-policy.example.json` (`fleet pr-policy example` prints it). A missing file means no rows. A broken
+  file (bad JSON, unknown fact or action, duplicate id) is ignored by `decision_open` (the call is asked as today) and
+  makes `check` print `BROKEN: <why>` and `dry-run` exit 1 (a file that is not UTF-8 or nests too deep is broken
+  too; nothing in it ever fails a call). `check` prints `OK: N rows in <path>`, exit 0.
+- Format: `{"about"?: str, "rows": [{"id", "when", "action", "body"?, "note"?}]}`. `id` is one short word, unique.
+  `when` maps a fact to a condition: a scalar (equal), a list (any of), or `{"min"?, "max"?}` for a number. Every key
+  in `when` must match, and a fact the call does not carry never matches. First matching row wins.
+- Facts (`pr` on `decision_open`, all optional): `ask` review|merge|threads, `role` author|reviewer, `draft` bool,
+  `state` open|merged|declined|closed, `headMoved` bool, `build` passing|failing|unknown, `reviewState`
+  approved|needs-work|pending, `openThreads` int, `botThreads` int, `findings` none|low|medium|high (the worst),
+  `severe` bool, `processOnly` bool. An unknown fact or a bad value refuses the call.
+- Actions: `approve`, `request-changes`, `comment`, `merge`, `reply-resolve`, `close-overtaken`, `refresh`. A dict
+  option may carry `action` (one of these; anything else refuses the call, on `decision_open` and `decision_revise`).
+  `refresh` and `close-overtaken` post nothing (the lane refreshes or closes its own call), so an option with one of
+  them and no `irreversible` flag is stored with `irreversible: false`: the #140 gate never refuses it on a moved PR.
+- At open (`fleet_mesh._open_fields`): with `pr` set and a readable file, the first matching row moves `rec` to the
+  first option whose `action` equals the row's (letters and order never change, #59) and stores
+  `policy {row, action, letter, rule, askerRec, note?, body?}` on the row; `letter` is null when no option offers the
+  action, and then the asker's rec stays. No match: no `policy`, the call is as asked. The prefill is stored, so it is
+  part of `pickVersion` (#457); a later edit of the file does not change open calls (the dry run shows the
+  difference). `decision_revise` takes `pr` too (the new facts replace the stored ones, and the revision lists
+  `PR facts` as changed): new facts or new options are prefilled again, from the asker's own rec. A revise whose only
+  change is where the rec sits is the asker overriding the policy: that rec stands and `policy` is dropped. Two
+  otherwise identical calls whose prefill differs (the file changed between them) do not join (#445); a joiner's
+  `pr` is not stored, the first asker's facts and policy stay.
+- Shown on: the open notice (` policy: row R -> action (b)`), the desk card and `fleet decisions ll`
+  (`policy: row R (rule), prefilled b[ (asker rec a)][, body: ...]; nothing posts until you pick`), `ll --json` and `state --json`
+  cards (`policy`), and the DECISIONS UI card (`policy`).
+- Dry run (`fleet pr-policy dry-run`): read-only, never writes the store. For each open call with `pr` facts it prints
+  `Qn  pick b: <text>  (row R: <rule>)`, `; card shows X` when the card's rec differs, or `Qn  no row fits: asked as
+  today`, then `N open call(s) without PR facts`. A subject whose `subjectChangedAt` is set counts as `headMoved`
+  (the stored card gets that row only after the asker revises with `pr.headMoved`). It reads the store with no repair.
+  `check FILE` on a FILE that does not exist exits 1; with no FILE a missing default file is fine (exit 0).
+- The #140 pick gate is unchanged: an irreversible pick on a moved subject is refused (`subject moved: head X -> Y`),
+  and on a STALE call with no subject, whatever the policy prefilled.
+
 ## fleet pr-grant (lib/fleet_pr_grant.py, issue #443)
 
 Revocable standing grants for GitHub pull requests, and receipts for what was sent. One grant covers one PR (key `owner/repo#n`,
