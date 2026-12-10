@@ -369,8 +369,15 @@ class WaitExitTest(unittest.TestCase):
             t.start()
             try:
                 for _ in range(2):
-                    os.kill(child.pid, signal.SIGCONT)
-                    os.kill(child.pid, signal.SIGSTOP)
+                    try:
+                        os.kill(child.pid, signal.SIGCONT)
+                        os.kill(child.pid, signal.SIGSTOP)
+                    except ProcessLookupError:
+                        # seen once on a macOS CI runner and never reproduced: say what ended the child, not just that
+                        # it is gone (wait_exit's result shows an outside kill as -9 and an exit as its code)
+                        t.join(2)
+                        self.fail("the paused child %d is gone before its %s; wait_exit gave %r"
+                                  % (child.pid, last.name, got))
                     cpu = time.process_time()
                     t.join(0.5)
                     self.assertEqual(got, [], "wait_exit returned for a paused child")
@@ -382,11 +389,11 @@ class WaitExitTest(unittest.TestCase):
                 self.assertEqual(got, [(want, expect_reaped)])
             finally:
                 if not (got and got[0][1]):  # not reaped yet
-                    os.kill(child.pid, signal.SIGKILL)
                     try:
+                        os.kill(child.pid, signal.SIGKILL)
                         os.waitpid(child.pid, 0)
-                    except ChildProcessError:
-                        pass
+                    except (ProcessLookupError, ChildProcessError):
+                        pass  # already gone: the failure above says how
                 child.returncode = 0  # already reaped here
 
     def test_waitid_present(self):
