@@ -10,12 +10,15 @@ Every case runs against its own headless browser (own profile and debug port, --
 A "human" tab is opened in front first; it counts how often it went hidden, so a case can tell whether the step took
 the front at all (control: never) and whether it gave it back (fronted: once, and visible again after).
 
-Skipped when no Chromium-family browser is found (FLEET_TEST_BROWSER names one)."""
+Skipped when no Chromium-family browser is found (FLEET_TEST_BROWSER names one). A browser that will not start fails
+the class with its exit code and stderr; on Linux one whose sandbox cannot start (AppArmor's user-namespace block on
+Ubuntu 24.04 and later) is relaunched once with --no-sandbox, and the log says so (#576)."""
 import http.server
 import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +57,17 @@ def _load_githost():
 G = _load_githost()  # its WS client only; the step itself always runs as a subprocess
 
 
+SANDBOX_DIED = re.compile(r"No usable sandbox|setuid sandbox|Failed to move to new namespace|zygote_host_impl_linux")
+
+
+def _userns_note():
+    try:
+        with open("/proc/sys/kernel/apparmor_restrict_unprivileged_userns") as f:
+            return "kernel.apparmor_restrict_unprivileged_userns=" + f.read().strip()
+    except OSError:
+        return "no apparmor_restrict_unprivileged_userns sysctl"
+
+
 def find_browser():
     for c in [os.environ.get("FLEET_TEST_BROWSER") or ""] + list(BROWSERS):
         p = c if os.path.isabs(c) else (shutil.which(c) if c else "")
@@ -66,12 +80,33 @@ class Browser:
     """A headless test browser on its own profile and a free debug port."""
 
     def __init__(self, binary):
+        err = self._start(binary, [])
+        if err is not None and sys.platform.startswith("linux") and SANDBOX_DIED.search(err):
+            # Ubuntu 24.04 and later block unprivileged user namespaces through AppArmor, and a Chromium snapshot
+            # build (no setuid chrome-sandbox, no AppArmor profile) then aborts at start: GitHub's ubuntu runners
+            # ship one at /usr/bin/chromium. This throwaway instance only loads 127.0.0.1 fixture pages, so relaunch
+            # it once without the sandbox, and say so in the log; every case still runs.
+            print("idp-front: %s cannot start its sandbox here (%s); relaunched once with --no-sandbox"
+                  % (binary, _userns_note()), file=sys.stderr)
+            err2 = self._start(binary, ["--no-sandbox"])
+            if err2 is not None:
+                raise RuntimeError("the test browser opened no debug port, with or without its sandbox:\n%s\n"
+                                   "--no-sandbox:\n%s" % (err, err2))
+        elif err is not None:
+            raise RuntimeError("the test browser opened no debug port: " + err)
+
+    def _start(self, binary, extra):
+        """Start the browser; None once its debug port answers, else a line naming why (exit code, stderr tail)."""
         self.dir = tempfile.mkdtemp(prefix="idp-front-profile.")
-        self.proc = subprocess.Popen(
-            [binary, "--headless=new", "--user-data-dir=" + self.dir, "--remote-debugging-port=0", "--no-first-run",
-             "--no-default-browser-check", "--disable-sync", "--use-mock-keychain", "--password-store=basic",
-             "about:blank"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            start_new_session=True)
+        fd, log = tempfile.mkstemp(prefix="idp-front-stderr.")
+        try:
+            self.proc = subprocess.Popen(
+                [binary, "--headless=new", "--user-data-dir=" + self.dir, "--remote-debugging-port=0",
+                 "--no-first-run", "--no-default-browser-check", "--disable-sync", "--use-mock-keychain",
+                 "--password-store=basic"] + extra + ["about:blank"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=fd, start_new_session=True)
+        finally:
+            os.close(fd)
         self.base, end = "", time.time() + 30
         while time.time() < end and self.proc.poll() is None and not self.base:
             try:
@@ -81,9 +116,17 @@ class Browser:
                 self.base = base
             except (OSError, IndexError, ValueError):
                 time.sleep(0.2)
-        if not self.base:
+        rc = self.proc.poll()
+        try:
+            if self.base:
+                return None
             self.close()
-            raise RuntimeError("the test browser opened no debug port")
+            with open(log, errors="replace") as f:
+                tail = f.read()[-2000:].strip()
+            return "%s %s, exit %s, stderr: %s" % (binary, " ".join(extra) or "(sandboxed)",
+                                                   "still running after 30 s" if rc is None else rc, tail or "(empty)")
+        finally:
+            os.unlink(log)
 
     def pages(self):
         return [t for t in G.cdp_http(self.base, "/json/list") if t.get("type") == "page"]
