@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the kit's full test suite: every test/test_*.sh (bash) and test/test_*.py (python3 -m unittest), in parallel.
 
-    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [NAME ...]
+    python3 test/run_all.py [-j N] [-t SECS] [-o DIR] [--serial] [--list] [--no-shard] [--part I/N] [--set FILE] [NAME ...]
 
 - -j N       files run at once (default: CPU count, at most 16).
 - -t SECS    per-file timeout (default 900). A file over it is stopped (TERM to its process group, then KILL) and
@@ -10,12 +10,23 @@
 - -o DIR     where each file's output goes (DIR/<file>.log) plus results.tsv (file, status, rc, seconds). Default: a
              new temp dir, printed at the start. part.json in it says what was discovered, assigned and run.
 - NAME       run only these files (test_fleet.sh, test/test_fleet.sh or test_fleet all work).
-- --part I/N run only part I of N: a fixed split of all files by the times in test/ci_times.tsv (never the local cache),
+- --part I/N run only part I of N: a fixed split of all files by the committed times (test/ci_times.tsv; on Linux test/ci_times_linux.tsv when present; never the local cache),
              the same on every machine for one commit. A file without a time there gets PART_DEFAULT_SECS and still
              runs. CI runs one part per job and test/check_parts.py checks that every file ran exactly once.
+- --set FILE only the test files named in FILE (one per line, # comments allowed): discovery is restricted to them and
+             a listed name that is not discovered is an error. --part then splits just that set.
 - --serial   same as -j 1.
+- quiet files: the files named in test/ci_quiet.txt (one per line, # comments allowed) run first, one run (a file
+             or one of its shards) at a time; every other file starts once they are done. They hold a timing
+             assertion that a busy neighbour (dozens of child processes on a 3-CPU runner, or its own shards) can
+             push over.
 - --no-shard run each python file in one process (default: a python file whose last run took over 30 s is split
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
+             The tests are dealt to the shards by measured seconds (longest first, each to the shard with the least so far),
+             using the committed per-test times (test/ci_test_times.tsv; on Linux test/ci_test_times_linux.tsv when present;
+             one `<test id><TAB><secs>` per line). A test with no time there gets an even share of what is left of its file's
+             time; with no file at all the tests are split evenly. On Python 3.12+ every python file runs with `--durations 0`
+             and part.json records `tests` ({id: secs}), which check_parts.py --write-times turns into those files.
 
 Each file gets its own TMPDIR (so every mktemp in it lands in a private dir) and runs with the calling fleet's
 FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches the live fleet. Secret-shaped variables
@@ -47,14 +58,42 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 SHARD_SECS = 15  # target seconds per shard of a split python file
 CACHE = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "tafk-tests", "timings.tsv")
-CI_TIMES = os.path.join(HERE, "ci_times.tsv")  # committed seconds per file, the only times --part uses
+CI_TIMES = os.path.join(HERE, "ci_times.tsv")  # committed seconds per file (macOS, and any system without its own file)
+CI_TIMES_LINUX = os.path.join(HERE, "ci_times_linux.tsv")  # committed seconds per file on Linux, used there when present
+CI_TEST_TIMES = os.path.join(HERE, "ci_test_times.tsv")  # committed seconds per test id (macOS, and any system without its own file)
+CI_TEST_TIMES_LINUX = os.path.join(HERE, "ci_test_times_linux.tsv")  # the same on Linux, used there when present
 PART_DEFAULT_SECS = 30.0  # a file with no committed time
+CI_QUIET = os.path.join(HERE, "ci_quiet.txt")  # files that run first, before any other file starts
+
+
+def ci_times_path(system=None):
+    """The committed times file --part uses on this system: Linux its own file when it exists, else ci_times.tsv."""
+    if (system or platform.system()) == "Linux" and os.path.exists(CI_TIMES_LINUX):
+        return CI_TIMES_LINUX
+    return CI_TIMES
+
+
+def ci_test_times_path(system=None):
+    """The committed per-test times file for this system, chosen like ci_times_path."""
+    if (system or platform.system()) == "Linux" and os.path.exists(CI_TEST_TIMES_LINUX):
+        return CI_TEST_TIMES_LINUX
+    return CI_TEST_TIMES
 
 
 def discover():
     names = sorted(n for n in os.listdir(HERE)
                    if n.startswith("test_") and (n.endswith(".sh") or n.endswith(".py")))
     return names
+
+
+def load_set(path):
+    """The test file names in a --set file: one per line, blank lines and # comments (whole line or trailing) ignored."""
+    try:
+        with open(path) as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        sys.exit(f"run_all: cannot read --set file {path}: {e.strerror or e}")
+    return sorted({x.split("#")[0].strip() for x in lines if x.split("#")[0].strip()})
 
 
 def pick(names, wanted):
@@ -68,6 +107,11 @@ def pick(names, wanted):
             sys.exit(f"run_all: no test file named {w}")
         out += [h for h in hits if h not in out]
     return out
+
+
+def load_quiet(path=CI_QUIET):
+    """-> set of file names in the quiet list (none if the file is missing)."""
+    return set(load_set(path)) if os.path.exists(path) else set()
 
 
 def load_times(path=None):
@@ -263,7 +307,32 @@ def test_ids(name, env):
     return ids if r.returncode == 0 and all(i.startswith(mod + ".") for i in ids) else []
 
 
-def plan(names, times, jobs, shard, env):
+def deal(ids, t, test_times):
+    """-> {id: secs}: known ones from test_times, the rest an even share of what is left
+    of the file time t (or t/len(ids) when nothing is left or no id is known)."""
+    known = {i: test_times[i] for i in ids if i in test_times}
+    unknown = [i for i in ids if i not in known]
+    even = t / len(ids)
+    fill = (t - sum(known.values())) / len(unknown) if known and unknown else even
+    if fill <= 0:
+        fill = even
+    return {i: known.get(i, fill) for i in ids}
+
+
+def shards(ids, t, k, test_times):
+    """-> k lists of ids and their summed seconds: longest id first (ties by id), each to the shard with the least so
+    far (ties to the lowest index). Inside a shard the ids keep their listing order. Depends only on its arguments."""
+    secs = deal(ids, t, test_times or {})
+    pos = {i: n for n, i in enumerate(ids)}
+    bins, load = [[] for _ in range(k)], [0.0] * k
+    for i in sorted(ids, key=lambda x: (-secs[x], x)):
+        j = min(range(k), key=lambda b: (load[b], b))
+        bins[j].append(i)
+        load[j] += secs[i]
+    return [sorted(b, key=pos.get) for b in bins], load
+
+
+def plan(names, times, jobs, shard, env, test_times=None):
     """-> units (name, shard label or None, test ids or None, estimated secs), slowest first."""
     units = []
     for n in names:
@@ -272,17 +341,37 @@ def plan(names, times, jobs, shard, env):
         ids = test_ids(n, env) if k > 1 else []
         k = min(k, len(ids), jobs)
         if k > 1:
+            bins, load = shards(ids, t, k, test_times)
             for i in range(k):
-                units.append((n, f"{i + 1}of{k}", ids[i::k], t / k))
+                units.append((n, f"{i + 1}of{k}", bins[i], load[i]))
         else:
             units.append((n, None, None, t if t is not None else 1e9))
     return sorted(units, key=lambda u: -u[3])  # unknown first, then slowest first
 
 
+DURATION_LINE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)s\s+.*\(([^()\s]+)\)\s*$")
+
+
+def parse_durations(text):
+    """-> {test id: secs} from the "Slowest test durations" block of a unittest log (3.12+ --durations); {} when there
+    is none. The block ends at the first blank line; the "durations < 0.001s were hidden" line is not a row."""
+    out, inside = {}, False
+    for line in text.splitlines():
+        if not inside:
+            inside = line.strip() == "Slowest test durations"
+        elif not line.strip():
+            break
+        else:
+            m = DURATION_LINE.match(line)
+            if m:
+                out[m[2]] = float(m[1])
+    return out
+
+
 def run_one(unit, outdir, timeout, base_env):
     name, part, ids = unit[:3]
     cmd = ["bash", os.path.join("test", name)] if name.endswith(".sh") else \
-        [sys.executable, "-m", "unittest", "-v"] + (ids or [os.path.join("test", name)])
+        [sys.executable, "-m", "unittest", "-v"] + (["--durations", "0"] if sys.version_info >= (3, 12) else []) + (ids or [os.path.join("test", name)])
     label = name + (f"#{part}" if part else "")
     log = os.path.join(outdir, name + (f".{part}" if part else "") + ".log")
     t0 = time.monotonic()
@@ -314,7 +403,14 @@ def run_one(unit, outdir, timeout, base_env):
         stop_groups([p])
     reap_tmp(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
-    return label, status, rc, secs, log
+    tests = {}
+    if name.endswith(".py"):
+        try:
+            with open(log, errors="replace") as f:
+                tests = parse_durations(f.read())
+        except OSError:
+            pass
+    return label, status, rc, secs, log, tests
 
 
 def main():
@@ -326,14 +422,21 @@ def main():
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--no-shard", action="store_true")
     ap.add_argument("--part", type=part_arg, metavar="I/N")
+    ap.add_argument("--set", metavar="FILE")
     ap.add_argument("names", nargs="*")
     a = ap.parse_args()
     if a.part and a.names:
         ap.error("--part splits the whole suite, so it takes no NAME")
     os.umask(0o077)  # issue #321: every log, results.tsv and file a test writes is private to this user
     found = discover()
+    if a.set:
+        want = load_set(a.set)
+        gone = [n for n in want if n not in found]
+        if gone:
+            sys.exit(f"run_all: --set names no discovered test file: {', '.join(gone)}")
+        found = want
     part, parts = a.part or (1, 1)
-    committed = load_times(CI_TIMES)
+    committed = load_times(ci_times_path())
     names = split_parts(found, parts, committed)[part - 1] if a.part else pick(found, a.names)
     if a.list:
         print("\n".join(names))
@@ -342,11 +445,17 @@ def main():
     outdir = a.o or tempfile.mkdtemp(prefix="tafk-tests.")
     os.makedirs(outdir, exist_ok=True)
     commit = commit_id()
+    test_times = load_times(ci_test_times_path())
     times = dict(committed, **load_times())  # this machine's own last run wins; a fresh one still starts slowest first
     env = clean_env()
-    queue = plan(names, times, jobs, not a.no_shard, env)
-    split = len(queue) - len(names)
-    print("run_all: " + (f"part {part} of {parts}, " if a.part else "") + f"{len(names)} files" + (f" ({len(queue)} runs, slow python files split by test)" if split else "")
+    units = plan(names, times, jobs, not a.no_shard, env, test_times)
+    quiet = load_quiet()
+    phases = [[u for u in units if u[0] in quiet], [u for u in units if u[0] not in quiet]]
+    queue = []  # the phase running now; the workers pop from it
+    started = [0]  # units the workers have taken; on a signal, len(units) minus this is "not started"
+    split = len(units) - len(names)
+    print("run_all: " + (f"part {part} of {parts}, " if a.part else "") + f"{len(names)} files" + (f" ({len(units)} runs, slow python files split by test)" if split else "")
+          + (f", {len(phases[0])} quiet run(s) first" if phases[0] else "")
           + f", -j {jobs}, timeout {a.t:g}s, logs in {outdir}", flush=True)
 
     lock = threading.Lock()
@@ -358,7 +467,7 @@ def main():
         wall = time.monotonic() - t0
         # one row per file: a split file is the sum of its shards, and it fails, times out or stops if any shard did
         files = {}
-        for label, s, rc, secs, log in rows:
+        for label, s, rc, secs, log, tests in rows:
             n = label.split("#")[0]
             f = files.setdefault(n, {"status": "PASS", "rc": 0, "secs": 0.0})
             f["secs"] += secs
@@ -372,10 +481,13 @@ def main():
         with open(os.path.join(outdir, "part.json"), "w") as f:
             json.dump({"system": platform.system(), "part": part, "parts": parts, "commit": commit,
                        "discovered": found, "assigned": names,
+                       "units": [{"file": label.split("#")[0], "shard": label.split("#")[1] if "#" in label else None,
+                                  "status": s, "secs": round(secs, 1)} for label, s, rc, secs, log, tests in sorted(rows)],
+                       "tests": {i: round(x, 2) for r in sorted(rows) for i, x in sorted(r[5].items())},
                        "results": [{"file": n, "status": files[n]["status"], "secs": round(files[n]["secs"], 1)}
                                    for n in sorted(files)]}, f, indent=1)
         print("")
-        for label, s, rc, secs, log in sorted(rows):
+        for label, s, rc, secs, log, tests in sorted(rows):
             if s != "PASS":
                 print(f"{s} {label} (rc={rc}, {secs:.1f}s): {log}")
         nfail = sum(f["status"] == "FAIL" for f in files.values())
@@ -423,9 +535,9 @@ def main():
             rows = list(results)
             done = {r[0] for r in rows}
             now = time.monotonic()
-            rows += [(label, "STOPPED", p.returncode if p.returncode is not None else -sig, now - started, log)
+            rows += [(label, "STOPPED", p.returncode if p.returncode is not None else -sig, now - started, log, {})
                      for p, _, label, started, log in running if label not in done]
-            code = report(rows, stopped_by=sig, not_started=len(queue))
+            code = report(rows, stopped_by=sig, not_started=len(units) - started[0])
         except BaseException as e:  # never let a failed summary skip the exit
             try:
                 os.write(2, f"run_all: stop path failed: {e!r}\n".encode())
@@ -442,6 +554,7 @@ def main():
                 if STOPPING or not queue:
                     return
                 n = queue.pop(0)
+                started[0] += 1
             r = run_one(n, outdir, a.t, env)
             if r is None:
                 return
@@ -452,11 +565,17 @@ def main():
     for s in STOP_SIGNALS:
         signal.signal(s, on_signal)
 
-    threads += [threading.Thread(target=worker, daemon=True) for _ in range(min(jobs, len(queue)))]
-    for th in threads:
-        th.start()
-    for th in threads:
-        th.join()
+    for ph in phases:  # each phase ends (its workers joined) before the next one starts
+        with lock:
+            queue[:] = ph
+        batch = []
+        for _ in range(min(1 if ph is phases[0] else jobs, len(ph))):  # quiet runs go one at a time
+            th = threading.Thread(target=worker, daemon=True)
+            th.start()
+            threads.append(th)  # only a started thread, so on_signal never joins one that never ran
+            batch.append(th)
+        for th in batch:
+            th.join()
     return report(results)
 
 

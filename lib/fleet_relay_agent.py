@@ -968,10 +968,14 @@ def cmd_join(argv):
                     help="also check the Cloudflare sign-ins (for whoever deploys or runs the relay); a missing one "
                          "is handed to AUTH, never logged in here")
     ap.add_argument("--start", action="store_true", help="start the relay agent once admitted")
+    ap.add_argument("--wait", type=int, default=DEFAULT_WAIT,
+                    help="only with --start: the agent's long-poll seconds per recv, 0..25, as fleet relay start --wait")
     _trust_arg(ap)
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.name):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.name)
+    if not 0 <= a.wait <= 25:  # before any step writes a file, as relay start checks it
+        raise AgentError("--wait must be 0..25")
     endpoint = check_endpoint(a.endpoint)
     trust = _checked_trust(a.trust_ca_file)
     peers = dict(_parse_peer(p) for p in a.peer)
@@ -1074,7 +1078,7 @@ def cmd_join(argv):
         if _lock_busy(agent_dir()) or _alive(_row(agent_dir())):
             _step(results, "start", "ok", "the relay agent is already running")
         else:
-            cmd_start([])
+            cmd_start(["--wait", str(a.wait)])
             _step(results, "start", "done", "relay agent started (fleet relay status)")
     elif a.start:
         _step(results, "start", "todo", "start once admitted: fleet relay start")

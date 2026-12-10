@@ -52,11 +52,15 @@ def x25519(k, u):
     return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
 
 
+CHACHA_LANES = 1024  # blocks computed together by chacha_stream; bounds its working memory to about 128 KiB
+
+
 def rotate_left(word, bits):
     return ((word << bits) | (word >> (32 - bits))) & WORD_MASK
 
 
 def quarter_round(state, a, b, c, d):
+    """The RFC 8439 2.1 quarter round on a state list (reference form; chacha_stream writes it out on lanes)."""
     state[a] = (state[a] + state[b]) & WORD_MASK
     state[d] = rotate_left(state[d] ^ state[a], 16)
     state[c] = (state[c] + state[d]) & WORD_MASK
@@ -67,25 +71,77 @@ def quarter_round(state, a, b, c, d):
     state[b] = rotate_left(state[b] ^ state[c], 7)
 
 
+def chacha_stream(key, nonce, counter, blocks):
+    """RFC 8439 2.3 blocks counter .. counter+blocks-1, joined. Pure Python is slow per operation, so the blocks run
+    side by side: word i of every block sits in one integer, a 64-bit lane per block (32 bits of word, 32 bits of
+    room for a carry), and each add, xor and rotate below works on all lanes at once. The masks keep every lane's
+    carry and shifted-out bits out of its neighbours."""
+    if blocks <= 0:
+        return b""
+    struct.pack("<I", counter + blocks - 1)  # the 32-bit block counter must not wrap (struct.error, as before)
+    out = bytearray()
+    for first in range(counter, counter + blocks, CHACHA_LANES):
+        n = min(CHACHA_LANES, counter + blocks - first)
+        one = int.from_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00" * n, "little")
+        m = WORD_MASK * one
+        words = struct.unpack("<16I", b"expand 32-byte k" + key + bytes(4) + nonce)
+        initial = [w * one for w in words]
+        initial[12] = int.from_bytes(b"".join(struct.pack("<Q", first + j) for j in range(n)), "little")
+        x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15 = initial
+        for _ in range(10):
+            x0 = (x0 + x4) & m; x12 ^= x0; x12 = ((x12 << 16) | (x12 >> 16)) & m
+            x8 = (x8 + x12) & m; x4 ^= x8; x4 = ((x4 << 12) | (x4 >> 20)) & m
+            x0 = (x0 + x4) & m; x12 ^= x0; x12 = ((x12 << 8) | (x12 >> 24)) & m
+            x8 = (x8 + x12) & m; x4 ^= x8; x4 = ((x4 << 7) | (x4 >> 25)) & m
+            x1 = (x1 + x5) & m; x13 ^= x1; x13 = ((x13 << 16) | (x13 >> 16)) & m
+            x9 = (x9 + x13) & m; x5 ^= x9; x5 = ((x5 << 12) | (x5 >> 20)) & m
+            x1 = (x1 + x5) & m; x13 ^= x1; x13 = ((x13 << 8) | (x13 >> 24)) & m
+            x9 = (x9 + x13) & m; x5 ^= x9; x5 = ((x5 << 7) | (x5 >> 25)) & m
+            x2 = (x2 + x6) & m; x14 ^= x2; x14 = ((x14 << 16) | (x14 >> 16)) & m
+            x10 = (x10 + x14) & m; x6 ^= x10; x6 = ((x6 << 12) | (x6 >> 20)) & m
+            x2 = (x2 + x6) & m; x14 ^= x2; x14 = ((x14 << 8) | (x14 >> 24)) & m
+            x10 = (x10 + x14) & m; x6 ^= x10; x6 = ((x6 << 7) | (x6 >> 25)) & m
+            x3 = (x3 + x7) & m; x15 ^= x3; x15 = ((x15 << 16) | (x15 >> 16)) & m
+            x11 = (x11 + x15) & m; x7 ^= x11; x7 = ((x7 << 12) | (x7 >> 20)) & m
+            x3 = (x3 + x7) & m; x15 ^= x3; x15 = ((x15 << 8) | (x15 >> 24)) & m
+            x11 = (x11 + x15) & m; x7 ^= x11; x7 = ((x7 << 7) | (x7 >> 25)) & m
+            x0 = (x0 + x5) & m; x15 ^= x0; x15 = ((x15 << 16) | (x15 >> 16)) & m
+            x10 = (x10 + x15) & m; x5 ^= x10; x5 = ((x5 << 12) | (x5 >> 20)) & m
+            x0 = (x0 + x5) & m; x15 ^= x0; x15 = ((x15 << 8) | (x15 >> 24)) & m
+            x10 = (x10 + x15) & m; x5 ^= x10; x5 = ((x5 << 7) | (x5 >> 25)) & m
+            x1 = (x1 + x6) & m; x12 ^= x1; x12 = ((x12 << 16) | (x12 >> 16)) & m
+            x11 = (x11 + x12) & m; x6 ^= x11; x6 = ((x6 << 12) | (x6 >> 20)) & m
+            x1 = (x1 + x6) & m; x12 ^= x1; x12 = ((x12 << 8) | (x12 >> 24)) & m
+            x11 = (x11 + x12) & m; x6 ^= x11; x6 = ((x6 << 7) | (x6 >> 25)) & m
+            x2 = (x2 + x7) & m; x13 ^= x2; x13 = ((x13 << 16) | (x13 >> 16)) & m
+            x8 = (x8 + x13) & m; x7 ^= x8; x7 = ((x7 << 12) | (x7 >> 20)) & m
+            x2 = (x2 + x7) & m; x13 ^= x2; x13 = ((x13 << 8) | (x13 >> 24)) & m
+            x8 = (x8 + x13) & m; x7 ^= x8; x7 = ((x7 << 7) | (x7 >> 25)) & m
+            x3 = (x3 + x4) & m; x14 ^= x3; x14 = ((x14 << 16) | (x14 >> 16)) & m
+            x9 = (x9 + x14) & m; x4 ^= x9; x4 = ((x4 << 12) | (x4 >> 20)) & m
+            x3 = (x3 + x4) & m; x14 ^= x3; x14 = ((x14 << 8) | (x14 >> 24)) & m
+            x9 = (x9 + x14) & m; x4 ^= x9; x4 = ((x4 << 7) | (x4 >> 25)) & m
+        stream = bytearray(64 * n)
+        for i, word in enumerate((x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15)):
+            lanes = ((word + initial[i]) & m).to_bytes(8 * n, "little")
+            for t in range(4):
+                stream[4 * i + t::64] = lanes[t::8]
+        out += stream
+    return bytes(out)
+
+
 def chacha_block(key, counter, nonce):
-    initial = struct.unpack("<16I", b"expand 32-byte k" + key + struct.pack("<I", counter) + nonce)
-    state = list(initial)
-    for _ in range(10):
-        for column in range(4):
-            quarter_round(state, column, column + 4, column + 8, column + 12)
-        quarter_round(state, 0, 5, 10, 15)
-        quarter_round(state, 1, 6, 11, 12)
-        quarter_round(state, 2, 7, 8, 13)
-        quarter_round(state, 3, 4, 9, 14)
-    return struct.pack("<16I", *((a + b) & WORD_MASK for a, b in zip(state, initial)))
+    """One RFC 8439 2.3 block."""
+    return chacha_stream(key, nonce, counter, 1)
 
 
 def chacha_xor(key, nonce, data):
-    result = bytearray()
-    for offset in range(0, len(data), 64):
-        stream = chacha_block(key, 1 + offset // 64, nonce)
-        result.extend(a ^ b for a, b in zip(data[offset:offset + 64], stream))
-    return bytes(result)
+    """RFC 8439 2.4: XOR data with the key stream from block counter 1, as whole integers."""
+    size = len(data)
+    if not size:
+        return b""
+    stream = chacha_stream(key, nonce, 1, (size + 63) // 64)
+    return (int.from_bytes(data, "little") ^ int.from_bytes(stream[:size], "little")).to_bytes(size, "little")
 
 
 def aead_tag(key, nonce, ciphertext, aad):

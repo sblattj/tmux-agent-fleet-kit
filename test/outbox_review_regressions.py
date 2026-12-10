@@ -1118,5 +1118,37 @@ class FleetTests(unittest.TestCase):
                        "send %s" % first["number"], desk="decide", rc=1)
 
 
+def flat(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from flat(item)
+        else:
+            yield item
+
+
+# seconds per slow test on a laptop (--durations); any test not named counts as 1 s
+SLOW = {"test_error_shaped_message_ids_leave_delivery_unclear": 36, "test_native_whosaid_receipts_match_the_approved_draft": 20,
+        "test_links_on_card_match_the_fake_send": 13, "test_structured_message_ids_require_explicit_success": 11,
+        "test_sync_shared_message_id_keeps_only_confirmed_replacement_sent": 9}
+
+
+def load_tests(loader, tests, pattern):
+    """OUTBOX_REVIEW_PART=I/N runs the I-th of N parts: each test goes to exactly one part (longest first, into the
+    lightest part), so the N parts together run every test once, side by side."""
+    part = os.environ.get("OUTBOX_REVIEW_PART")
+    if not part:
+        return tests
+    i, n = (int(x) for x in part.split("/"))
+    every = list(flat(tests))
+    load, bins = [0] * n, [[] for _ in range(n)]
+    for t in sorted(every, key=lambda t: (-SLOW.get(t._testMethodName, 1), t.id())):
+        k = load.index(min(load))
+        bins[k].append(t)
+        load[k] += SLOW.get(t._testMethodName, 1)
+    mine = sorted(bins[i - 1], key=every.index)
+    print("part %s: %d of %d tests" % (part, len(mine), len(every)), file=sys.stderr)
+    return unittest.TestSuite(mine)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

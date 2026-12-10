@@ -2804,9 +2804,10 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   existing relay.json, key or token file, a bad FLEET or a bad endpoint. Prints `OK relay.json written: <path>`,
   `name=`, `pub=`, `token_sha256=` and a `next:` line; never the private key or the token.
 - `join --name FLEET --endpoint URL [--peer FLEET=PUB[:LANE,LANE]]... [--admin-token-file F] [--cloudflare]
-  [--no-tools] [--start]`: one-command onboarding, safe to rerun. Prints `STEP <name> ok|done|skipped|todo <detail>`
+  [--no-tools] [--start [--wait S]]`: one-command onboarding, safe to rerun. Prints `STEP <name> ok|done|skipped|todo <detail>`
   per step, then `name=`, `pub=`, `token_sha256=` and a last line `OK joined <fleet> on <url>` or `JOIN INCOMPLETE: N
-  to do (<steps>)`; exit 0 either way, 1 on a refusal. Steps: `cloudflared`, `wrangler` (a missing one is installed
+  to do (<steps>)`; exit 0 either way, 1 on a refusal (a `--wait` outside 0..25, as `start --wait`, is refused
+  before any step). Steps: `cloudflared`, `wrangler` (a missing one is installed
   with `brew install cloudflared`, `bun add -g wrangler@<deploy/relay/cloudflare/package.json pin>` or `npm install
   -g`; none available is a todo; `--no-tools` skips both as `tools skipped`); with `--cloudflare`,
   `wrangler-login` (`wrangler whoami`) and `cloudflared-login` (`~/.cloudflared/cert.pem`), where a missing sign-in is

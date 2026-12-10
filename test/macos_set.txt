@@ -1,0 +1,42 @@
+# Tests that only run on macOS, plus every test that exercises a kit module with a Darwin-only branch.
+# PRs and manual runs run only these on macOS (run_all.py --set test/macos_set.txt); the full macOS suite runs on
+# pushes to main, v* tags and nightly. Linux always runs the whole suite. One name per line, sorted.
+test_account_routing_faults.py
+test_account_routing_items.py
+test_app.py
+test_auth_githost.py
+test_auth_githost_step.py
+test_contracts.py
+test_decide_queue.py
+test_desks_restart.sh
+test_fleet_accounts.py
+test_http_origin.py
+test_inbox_poll.sh
+test_inbox_sources.py
+test_launch_long_text.sh
+test_launch_long_text_cli_goals.sh
+test_learn.sh
+test_learn_outcome_cards.py
+test_learn_serve.py
+test_learn_zoom.py
+test_messages_send.py
+test_migration_engine.py
+test_migration_rehearsal_more.py
+test_outbox_living_unclear.py
+test_relay_agent.py
+test_relay_file.py
+test_relay_stale_agent.py
+test_relay_trust_ca.py
+test_serve_shutdown.py
+test_side_run.py
+test_ui.py
+test_ui_auto.py
+test_watch.py
+test_watch_ado.py
+test_watch_bitbucket.py
+test_watch_github.py
+test_watch_gitlab.py
+test_watch_jira.py
+test_watch_repos.py
+test_watch_serve.py
+test_watch_webhook.py

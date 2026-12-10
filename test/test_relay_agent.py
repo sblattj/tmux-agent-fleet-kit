@@ -672,7 +672,7 @@ class TestRelayAgent(RelayAgentBase):
         c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
         self.addCleanup(c.stop)
         args = ["relay", "join", "--name", "c", "--endpoint", self.relay.url, "--no-tools",
-                "--peer", "a=%s:ROUTE" % self.a.pub, "--start"]
+                "--peer", "a=%s:ROUTE" % self.a.pub, "--start", "--wait", "2"]
         p1 = c.fleet(*args)
         kv = self._kv(p1.stdout)
         self.assertIn("STEP init       done", p1.stdout)
@@ -703,6 +703,9 @@ class TestRelayAgent(RelayAgentBase):
         self.assertIn("STEP start      done", p2.stdout)
         self.assertIn("OK joined c on", p2.stdout)
         self.assertEqual(self._kv(p2.stdout)["pub"], kv["pub"])
+        pid = re.search(r"^OK relay agent c \S+ pid=(\d+)", p2.stdout, re.M).group(1)
+        agent = subprocess.run(["ps", "-o", "args=", "-p", pid], stdout=subprocess.PIPE, text=True).stdout
+        self.assertRegex(agent, r"_run --wait 2(\s|$)", "join --start passes --wait to the agent")
         c.pub = kv["pub"]
         self.a.configure([(self.b, ["ROUTE"]), (c, ["ROUTE"])])
         self.assert_started(self.a, self.a.start())
@@ -725,6 +728,9 @@ class TestRelayAgent(RelayAgentBase):
         self.assertIn("STEP registered ok", p.stdout)
         self.assertIn("OK joined c on", p.stdout)
         self.assertIn("c", self.relay.roster(self.a.token))
+        pid = re.search(r"^OK relay agent c \S+ pid=(\d+)", p.stdout, re.M).group(1)
+        agent = subprocess.run(["ps", "-o", "args=", "-p", pid], stdout=subprocess.PIPE, text=True).stdout
+        self.assertRegex(agent, r"_run --wait 25(\s|$)", "join --start with no --wait keeps the 25 s long-poll")
         t0 = time.monotonic()
         self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.log())
         # #366: ok as soon as the relay answered once, not after the first 25s long-poll (join --start's default wait)
@@ -736,6 +742,17 @@ class TestRelayAgent(RelayAgentBase):
         self.assertIn("refusing to change it", p.stderr)
         with open(os.path.join(self.a.state, "relay.json")) as f:
             self.assertEqual(json.load(f)["self"]["name"], "a")
+
+    def test_join_refuses_a_wait_out_of_range_before_writing_anything(self):
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        self.addCleanup(c.stop)
+        for wait in ("26", "-1"):
+            p = c.fleet("relay", "join", "--name", "c", "--endpoint", self.relay.url, "--no-tools", "--start",
+                        "--wait", wait, check=False)
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("--wait must be 0..25", p.stderr)
+            self.assertNotIn("STEP", p.stdout)
+            self.assertFalse(os.path.exists(os.path.join(c.state, "relay.json")))
 
     def test_join_peer_replaces_a_non_object_peers_and_keeps_other_keys(self):
         # #336: "peers": [] (or any non-object) made join --peer die on list.update
