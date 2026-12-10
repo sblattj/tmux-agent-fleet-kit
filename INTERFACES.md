@@ -263,9 +263,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
 - agy: `AGY_CLI_DISABLE_AUTO_UPDATE=true` (agy requires exact lowercase `true` to skip spawning `--bg-update`), plus
   `agy --dangerously-skip-permissions --settings $FLEET_STATE/launch/<name>.agy-settings.json --log-file
   $FLEET_STATE/log/<name>.agy.log [--agent fleet-<role>] [--model <m>] -i "$(cat <txt>)"` (resume: `... --conversation <uuid>`,
-  with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). When `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`
-  is missing on a non-dry non-probe launch, `fleet launch` writes it from `roles/<role>.agy.md` + `roles/<role>.md` (plus
-  `AGENTS.fleet.md` in `lanes` rules scope) so `ask_question` and `invoke_subagent` stay off. The settings file is generated per launch: `toolPermission` always-proceed,
+  with `-i` for the goal file prompt if a goal file exists; a non-uuid resume id is refused). The settings file is generated per launch: `toolPermission` always-proceed,
   `artifactReviewPolicy` always-proceed, `allowNonWorkspaceAccess` true, `showFeedbackSurvey` false,
   `trustedWorkspaces` [dir], merged with `roles/<role>.agy.json` (role keys win). The log is truncated before each start.
   Goal mode passes no `-i` (agy sends an `-i` prompt as plain text, never as a slash command: PROVEN); a background
@@ -1414,10 +1412,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   (installer adds `agent.fleet-<role>` to opencode.json); kiro `--agent fleet-<role>` (installer writes
   `$KIRO_HOME/agents/fleet-<role>.json`, prompt = inline text of roles/<role>.md because a `file://` prompt path is rejected
   at runtime and Kiro falls back to the default agent, dropping the denies; PROVEN); agy `--agent fleet-<role>` (installer writes
-  `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`; when missing on a non-dry launch, `fleet launch` writes it from
-  `roles/<role>.agy.md` + `roles/<role>.md`, plus `AGENTS.fleet.md` in `lanes` scope, so `ask_question` and `invoke_subagent`
-  stay off) plus the per-lane `--settings` carrying the role's deny rules. If the profile/agent is not installed (or on agy under
-  `--dry-run`, or if writing `fleet-<role>.md` fails) the launcher
+  `$FLEET_AGY_HOME/config/agents/fleet-<role>.md`, whose tools list leaves `ask_question` and `invoke_subagent` off) plus the per-lane `--settings` carrying the role's deny rules. If the profile/agent is not installed the launcher
   warns once and launches without it (agy keeps its deny rules then).
 - Deny lists: route denies Edit, Write, NotebookEdit, `Bash(git commit:*)`, `Bash(git push:*)`;
   decide, watch, learn and listen deny Edit, Write, NotebookEdit, `Bash(fleet launch:*)`, `Bash(fleet park:*)`,
