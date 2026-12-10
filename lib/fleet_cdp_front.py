@@ -2,7 +2,8 @@
 
 Some identity-provider login pages only build their form once the tab is visible (they wait for
 document.visibilityState == "visible"), so a sign-in step that reads them in a background tab sees an empty page and
-gives up. The AUTH browser steps (bin/fleet-auth-githost, bin/fleet-auth-claude-cdp) call Fronter.check on every poll:
+gives up. A browser step that reads a sign-in page in a background tab (bin/fleet-auth-claude-cdp whoami) calls
+Fronter.check on every poll:
 
   - it fronts only a page that is http(s), fully loaded (readyState complete), hidden, and still empty (no visible
     text, no visible input) for EMPTY_GRACE_SECS across polls, so a page that is about to draw is left alone;
@@ -15,7 +16,12 @@ gives up. The AUTH browser steps (bin/fleet-auth-githost, bin/fleet-auth-claude-
     `idp-front` row per record in the auth log. Never a path, query, cookie or page text.
 
 Only a real tab can be fronted: a hidden target (Target.createTarget hidden: true) stays hidden when activated. The
-githost step's hidden target needs none of this, since its focus emulation already makes the page visible."""
+git-host step needs none of this: its hidden target turns on focus emulation, which makes the page visible, and its
+fallback tab (/json/new) opens in front. Any other helper that opens a sign-in page in a background tab can use it:
+
+    front = fleet_cdp_front.Fronter(cdp_base)        # once per run; front.records collects what happened
+    if page_reads_empty and front.check(target_id, evaluate):
+        ...read the page again..."""
 import json
 import os
 import sys
@@ -51,10 +57,13 @@ def cap_secs():
 
 def origin_of(url):
     """scheme://host[:port] of a URL, never its userinfo, path or query."""
-    u = urllib.parse.urlsplit(url or "")
-    if u.scheme not in ("http", "https") or not u.hostname:
+    try:
+        u = urllib.parse.urlsplit(url or "")
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return ""
+        return "%s://%s%s" % (u.scheme, u.hostname, (":%d" % u.port) if u.port else "")
+    except ValueError:  # a port that is not a number, or out of range
         return ""
-    return "%s://%s%s" % (u.scheme, u.hostname, (":%d" % u.port) if u.port else "")
 
 
 def _http(base, path):
@@ -63,14 +72,16 @@ def _http(base, path):
 
 
 def _pages(base):
+    """The browser's page targets, or None when the list can't be read."""
     try:
         d = json.loads(_http(base, "/json/list"))
     except (OSError, ValueError):
-        return []
-    return [t for t in d if isinstance(t, dict) and t.get("type") == "page"] if isinstance(d, list) else []
+        return None
+    return [t for t in d if isinstance(t, dict) and t.get("type") == "page"] if isinstance(d, list) else None
 
 
-RESULTS = ("rendered", "still-empty", "busy", "failed")
+RESULTS = ("rendered", "still-empty", "busy", "failed")  # secs: from the check to the front given back (busy: the
+# lock wait); restored: the human's tab reads visible again
 
 
 def clean_records(res):
@@ -99,12 +110,6 @@ class Fronter:
         self._done = set()
         self._first_empty = {}
         self._log = log or (lambda msg: sys.stderr.write("fleet-auth: %s\n" % msg))
-
-    def pending(self, evaluate):
-        """True while the page is hidden and empty but its grace has not run out (the caller should poll again)."""
-        st = self._probe(evaluate)
-        return bool(st) and self._candidate(st) and self._key(st) not in self._done and \
-            time.monotonic() - self._first_empty.get(self._key(st), time.monotonic()) < EMPTY_GRACE_SECS
 
     @staticmethod
     def _probe(evaluate):
@@ -139,44 +144,74 @@ class Fronter:
         self._done.add(key)
         rec = {"idp": origin_of(st.get("origin")), "result": "failed", "secs": 0.0, "restored": False}
         self.records.append(rec)
-        lock = fleet_browse.Lock("fg", fleet_browse.env_secs("FLEET_BROWSE_LOCK_TTL", 120))  # fg's own TTL
-        end = time.monotonic() + cap_secs()
-        while not lock.try_take():
-            if time.monotonic() >= end:
-                rec["result"] = "busy"
-                self._log("%s draws nothing while hidden; another foreground job holds the browser, not fronted"
-                          % rec["idp"])
-                return False
-            time.sleep(POLL_SECS)
-        prev = None
+        prev, took, lock = None, False, None
         t0 = time.monotonic()
         try:
-            prev = fleet_browse.front_tab([t for t in _pages(self.base) if t.get("id") != target_id])
-            _http(self.base, "/json/activate/" + target_id)
-            end = t0 + cap_secs()
-            while time.monotonic() < end:
-                now = self._probe(evaluate)
-                if now and not now.get("empty"):
-                    rec["result"] = "rendered"
+            lock = fleet_browse.Lock("fg", fleet_browse.env_secs("FLEET_BROWSE_LOCK_TTL", 120))  # fg's own TTL
+            wait_end = t0 + cap_secs()
+            while not lock.try_take():
+                if time.monotonic() >= wait_end:
+                    rec["result"] = "busy"
                     break
                 time.sleep(POLL_SECS)
             else:
-                rec["result"] = "still-empty"
+                took = True
+            if took:
+                pages = _pages(self.base)
+                me = next((t for t in pages or [] if t.get("id") == target_id), None)
+                prev = fleet_browse.front_tab([t for t in pages or [] if t.get("id") != target_id])
+                if not (me and prev):  # no tab to give the front back to (or no list): never take it
+                    rec["why"] = "no front tab to restore" if me else "step tab not listed"
+                else:
+                    _http(self.base, "/json/activate/" + target_id)
+                    t1 = time.monotonic()  # the cap counts from the moment the human's tab lost the front
+                    end = t1 + cap_secs()
+                    rec["result"] = "still-empty"
+                    while True:
+                        left = end - time.monotonic()
+                        if left <= 0:
+                            break
+                        try:  # its own socket and a timeout inside the cap: a hung renderer can't stretch it
+                            now = fleet_browse.page_eval(me["webSocketDebuggerUrl"], PROBE_JS,
+                                                         timeout=max(0.2, min(1.5, left)))
+                        except Exception:  # noqa: BLE001
+                            now = None
+                        if isinstance(now, dict) and not now.get("empty"):
+                            rec["result"] = "rendered"
+                            break
+                        time.sleep(min(POLL_SECS, max(0.0, end - time.monotonic())))
         except Exception as ex:  # noqa: BLE001 - fronting is a best effort; the step goes on and reports what it saw
             rec["result"] = "failed"
             rec["why"] = type(ex).__name__
         finally:
             rec["secs"] = round(time.monotonic() - t0, 2)
             if prev:
-                try:
-                    _http(self.base, "/json/activate/" + prev)
-                    t = next((p for p in _pages(self.base) if p.get("id") == prev), None)
-                    rec["restored"] = bool(t) and fleet_browse.page_eval(
-                        t["webSocketDebuggerUrl"], "document.visibilityState") == "visible"
-                except Exception:  # noqa: BLE001
-                    rec["restored"] = False
-            lock.release()
-        self._log("%s drew nothing while hidden: brought to the front for %.1fs (%s), front tab %s" % (
-            rec["idp"], rec["secs"], rec["result"],
-            "restored" if rec["restored"] else ("not restored" if prev else "unknown, nothing to restore")))
+                rec["restored"] = self._give_back(prev)
+            if took:
+                lock.release()
+        if rec["result"] == "busy":
+            self._log("%s draws nothing while hidden; another foreground job holds the browser, not fronted"
+                      % rec["idp"])
+        else:
+            self._log("%s drew nothing while hidden: brought to the front for %.1fs (%s), front tab %s" % (
+                rec["idp"], rec["secs"], rec["result"],
+                "restored" if rec["restored"] else ("not restored" if prev else "untouched, never fronted")))
         return rec["result"] == "rendered"
+
+    def _give_back(self, prev):
+        """Activate the human's tab again and wait (at most 1 s) until it reads visible."""
+        try:
+            _http(self.base, "/json/activate/" + prev)
+        except Exception:  # noqa: BLE001
+            return False
+        end = time.monotonic() + 1.0
+        while True:
+            t = next((p for p in _pages(self.base) or [] if p.get("id") == prev), None)
+            try:
+                if t and fleet_browse.page_eval(t["webSocketDebuggerUrl"], "document.visibilityState") == "visible":
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.1)

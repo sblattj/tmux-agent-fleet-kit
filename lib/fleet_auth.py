@@ -93,7 +93,7 @@ Files, all under $FLEET_STATE/auth/:
                    ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
                    confirmed | push-unexpected | wrong-account | note | breach | human-started | blocked-open | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
                    token-restore | token-rotate | claude-login | mcp-login | idp-front (those carry host, owner, step, result, expires; token-keys carries key ids and titles; idp-front carries
-                   idp (origin only), result, secs and restored; never a token or key). `when` is the
+                   idp (origin only), result, secs, restored, step and sign_in (claude-login); never a token or key). `when` is the
                    moment a breach or expected prompt happened, which trace matches as well as `at`. Rows are never rewritten or deleted.
   slot.json        the sign-in in progress ({id, at, by, for, what, flow}); absent when the slot is free
   freeze.json      present while sign-ins are frozen ({at, by, reason})

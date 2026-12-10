@@ -41,11 +41,10 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
-
-import sys  # noqa: E402
 
 if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # loaded by file path too
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

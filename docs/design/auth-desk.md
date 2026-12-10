@@ -227,19 +227,22 @@ tested only against fixture pages (`test/fixtures/claude/`), never a live wrong-
 
 ### A sign-in page that draws only once visible (#576)
 Some identity-provider login pages build their form only once their tab is visible (`document.visibilityState`).
-Read in a background tab, such a page is empty, so a step would give up on it. Both browser steps that drive the
-human's browser check every page they poll (lib/fleet_cdp_front.py), with one generic rule for any identity provider:
+Read in a background tab, such a page is empty, so a step would give up on it. The claude-login step reads its consent
+page in a background tab, so it checks every page it polls (lib/fleet_cdp_front.py), with one generic rule for any
+identity provider:
 - only an http(s) page that is fully loaded, hidden and still empty (no visible text or input) after a 1 s grace is
   fronted, once per page (origin and path) per step, never in a loop;
 - under the browser's one foreground lock (`fleet browse fg`'s); a lock held by another job past the cap means no
   front (`busy`);
-- for at most 5 s (`FLEET_AUTH_FRONT_SECS`, 0.5 to 5): `/json/activate` on the step's tab, a poll until the page draws,
-  then the tab the human had in front is activated again, in a `finally`;
+- for at most 5 s (`FLEET_AUTH_FRONT_SECS`, 0.5 to 5), counted from the moment the human's tab loses the front:
+  `/json/activate` on the step's tab, a poll (on its own socket, with a timeout inside the cap) until the page draws,
+  then the tab the human had in front is activated again, in a `finally`. No tab to give the front back to, or no tab
+  list: no front at all;
 - each front is an `idp-front` row in the auth log: `idp` (scheme://host[:port] only, never a path, query or page
   text), `result` (rendered, still-empty, busy, failed), `secs`, `restored` (the human's tab is visible again), `step`.
-The claude-login step reads in a plain background tab, so this is the path that matters there. The git-host step's
-hidden target turns on focus emulation, which already makes its page visible (and draws it), so only its fallback tab
-(a browser that refuses hidden targets) can need a front. Tested against a fake page that draws only once visible, in
+The git-host step needs none of it: its hidden target turns on focus emulation, which makes its page visible, and its
+fallback tab (a browser that refuses hidden targets) opens in front. A box's own sign-in helper that opens an
+identity-provider page in a background tab can call the same `fleet_cdp_front.Fronter`. Tested against a fake page that draws only once visible, in
 a headless test browser (`test/test_auth_idp_front.py`).
 
 ## MCP server login (#108)

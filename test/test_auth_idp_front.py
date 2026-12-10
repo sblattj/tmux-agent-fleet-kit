@@ -1,9 +1,9 @@
 """A sign-in page that draws nothing while its tab is hidden is brought to the front, briefly (lib/fleet_cdp_front.py).
 
-Some identity-provider login pages build their form only once document.visibilityState is "visible", so the AUTH
-browser steps, which read them in a background or hidden tab, saw an empty page. Both steps that drive the human's
-browser now front such a page for at most 5 s, give the front back to the tab the human had there, and the kit logs
-an idp-front row in the auth log.
+Some identity-provider login pages build their form only once document.visibilityState is "visible". The
+claude-login step reads its consent page in a background tab, so such a page read as empty and the login failed. Now
+it is fronted for at most 5 s, the human's front tab gets the front back, and the kit logs an idp-front row. The
+git-host step needs none of it (its tabs are already visible); its cases are controls.
 
 Every case runs against its own headless browser (own profile and debug port, --use-mock-keychain
 --password-store=basic, killed in tearDownClass) and pages served from 127.0.0.1; the human's browser is never touched.
@@ -175,7 +175,11 @@ class FrontBrowser:
         if not binary:
             raise unittest.SkipTest("no Chromium-family browser (FLEET_TEST_BROWSER)")
         cls.browser = Browser(binary)
-        cls.srv, cls.web = serve()
+        try:
+            cls.srv, cls.web = serve()
+        except Exception:
+            cls.browser.close()
+            raise
 
     @classmethod
     def tearDownClass(cls):
@@ -196,20 +200,37 @@ class FrontBrowser:
         return [t["id"] for t in self.browser.pages() if t["url"].startswith(self.web) and t["id"] != self.human]
 
 
+NO_HIDDEN = r"""
+import importlib.machinery, importlib.util, sys
+ld = importlib.machinery.SourceFileLoader("githost_no_hidden", sys.argv[1])
+gh = importlib.util.module_from_spec(importlib.util.spec_from_loader(ld.name, ld)); ld.exec_module(gh)
+call = gh.WS.call
+def refuse_hidden(self, method, params=None):  # a browser that refuses hidden targets: the /json/new fallback tab
+    if method == "Target.createTarget" and (params or {}).get("hidden"):
+        raise OSError("hidden targets refused")
+    return call(self, method, params)
+gh.WS.call = refuse_hidden
+gh.main(sys.argv[2:])
+"""
+
+
 class GithostFrontTest(FrontBrowser, unittest.TestCase):
-    """bin/fleet-auth-githost whoami, its real entry point, against a home page that draws only once visible."""
+    """bin/fleet-auth-githost whoami against a home page that draws only once visible: controls only. Its hidden target
+    turns on focus emulation, which makes the page visible, and its fallback tab opens in front, so neither needs (or
+    gets) a front; these pass at rc.4 too."""
 
     def setUp(self):
         self.t = tempfile.mkdtemp(prefix="idp-front-gh.")
         self.addCleanup(shutil.rmtree, self.t, True)
         self.open_human()
 
-    def run_step(self, web):
+    def run_step(self, web, no_hidden=False):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "CDP_"))}
         env.update(FLEET_STATE=os.path.join(self.t, "state"), FLEET_AUTH_GIT_WEB=web, FLEET_AUTH_GITHOST_WAIT="20",
                    CDP_BASE=self.browser.base)
-        p = subprocess.run([GITHOST, "whoami", "--owner", "octo-fake", "--cdp", self.browser.base], env=env,
-                           capture_output=True, text=True, timeout=90)
+        argv = ["whoami", "--owner", "octo-fake", "--cdp", self.browser.base]
+        cmd = [sys.executable, "-c", NO_HIDDEN, GITHOST] + argv if no_hidden else [GITHOST] + argv
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=90)
         self.assertNotIn("Traceback", p.stderr)
         return json.loads(p.stdout.strip().splitlines()[-1]), p.stderr
 
@@ -228,6 +249,19 @@ class GithostFrontTest(FrontBrowser, unittest.TestCase):
         self.assertNotIn("fronted", r)
         self.assertEqual(self.human_state(), ["visible", 0])  # the human's tab never went hidden
         self.assertEqual(self.step_tabs(), [])
+
+
+class GithostFallbackTest(GithostFrontTest):
+    """The fallback tab on a browser of its own: its /json/new tab takes the window's front, which would leave the
+    shared browser in a state the other cases don't expect."""
+    test_control_a_page_that_draws_while_hidden_is_never_fronted = None
+    test_control_its_hidden_target_draws_a_visible_only_page_without_taking_the_front = None
+
+    def test_control_its_fallback_tab_is_already_in_front(self):
+        # A browser that refuses hidden targets gets a /json/new tab, which opens in front: the page draws, no front.
+        r, err = self.run_step(self.web + "/gh", no_hidden=True)
+        self.assertEqual(r.get("login"), "octo-fake", (r, err))
+        self.assertNotIn("fronted", r)
 
 
 FRONT_DRIVER = r"""
@@ -287,7 +321,7 @@ class FronterTest(FrontBrowser, unittest.TestCase):
         self.assertFalse(r["got"])
         f = r["records"][0]
         self.assertEqual((f["result"], f["restored"]), ("still-empty", True), (r, err))
-        self.assertLess(f["secs"], 2.0)  # the cap (1 s here), not the step's whole wait
+        self.assertLess(f["secs"], 3.5)  # the cap (1 s here) plus the give-back, not the step's 15 s wait
         self.assertEqual(self.human_state(), ["visible", 1])
 
     def test_another_foreground_job_means_no_front_at_all(self):
@@ -336,34 +370,25 @@ class ClaudeFrontTest(FrontBrowser, unittest.TestCase):
         self.assert_clean()
 
 
-class RunStepLogTest(unittest.TestCase):
-    """The kit side: run_step turns a step's `fronted` records into idp-front rows, origin only, junk dropped."""
+class CleanRecordsTest(unittest.TestCase):
+    """The kit side: a step's `fronted` records are rebuilt for the log, origin only, junk dropped, never a crash."""
 
-    def test_records_become_rows_with_the_origin_only(self):
-        t = tempfile.mkdtemp(prefix="idp-front-log.")
-        self.addCleanup(shutil.rmtree, t, True)
-        step = os.path.join(t, "step")
-        with open(step, "w") as f:
-            f.write("#!/bin/sh\necho '%s'\n" % json.dumps({"login": "octo-fake", "fronted": [
-                {"idp": "https://idp.example.test:8443/app/sso/saml?SAMLRequest=abc#x", "result": "rendered",
-                 "secs": 1.25, "restored": True},
-                {"idp": "https://idp.example.test/", "result": "anything", "secs": 1},
-                "not a record"]}))
-        os.chmod(step, 0o755)
-        code = ("import sys, json; sys.path.insert(0, %r); import fleet_auth as A; "
-                "print(json.dumps(A.githost.run_step([%r], {'host': 'github.com', 'owner': 'octo-fake'}, 'whoami')))"
-                % (os.path.join(ROOT, "lib"), step))
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "CDP_"))}
-        env.update(FLEET_STATE=os.path.join(t, "state"), HOME=t)
-        os.makedirs(os.path.join(t, "state", "auth"))
-        p = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(json.loads(p.stdout.strip().splitlines()[-1]).get("login"), "octo-fake")
-        rows = [r for r in TAC.read_jsonl(os.path.join(t, "state", "auth", "auth-log.jsonl"))
-                if r.get("event") == "idp-front"]
-        self.assertEqual(len(rows), 1, rows)
-        self.assertEqual((rows[0]["idp"], rows[0]["result"], rows[0]["secs"], rows[0]["restored"], rows[0]["step"]),
-                         ("https://idp.example.test:8443", "rendered", 1.25, True, "whoami"))
+    def test_records_are_cut_to_the_origin_and_junk_is_dropped(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import fleet_cdp_front as F
+        got = F.clean_records({"fronted": [
+            {"idp": "https://idp.example.test:8443/app/sso/saml?SAMLRequest=abc#x", "result": "rendered",
+             "secs": 1.25, "restored": True, "why": "x"},
+            {"idp": "https://idp.example.test/", "result": "anything", "secs": 1},
+            {"idp": "https://h:x/", "result": "busy", "secs": "nan?"},
+            {"idp": "https://h:99999999/", "result": "failed", "secs": 99, "restored": "yes"},
+            "not a record"]})
+        self.assertEqual(got, [
+            {"idp": "https://idp.example.test:8443", "result": "rendered", "secs": 1.25, "restored": True},
+            {"idp": "?", "result": "busy", "secs": 0.0, "restored": False},
+            {"idp": "?", "result": "failed", "secs": 60.0, "restored": False}])
+        self.assertEqual(F.clean_records({"fronted": "x"}), [])
+        self.assertEqual(F.clean_records(None), [])
 
 
 if __name__ == "__main__":

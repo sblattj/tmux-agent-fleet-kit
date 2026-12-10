@@ -191,11 +191,16 @@ def whoami():
         f.write(tid)
     ws = connect(tid)
     front = fleet_cdp_front.Fronter(CDP, records=FRONTED)
-    end = time.time() + WAIT
+    end, why = time.time() + WAIT, ""
     while time.time() < end:
         try:
             text = ws.js(TEXT) or ""
-        except OSError:
+        except OSError as ex:
+            why = "%s: %s" % (type(ex).__name__, ex)
+            try:
+                ws.s.close()
+            except OSError:
+                pass
             time.sleep(0.5)
             ws = connect(tid)  # the page navigated (a sign-in redirect) and dropped the socket
             continue
@@ -205,7 +210,8 @@ def whoami():
         if not text.strip() and front.check(tid, ws.js):  # a login page that draws only once visible (#576)
             continue
         time.sleep(0.5)
-    out({"loggedInAs": "", "reason": "no 'Logged in as' on the consent page within %ds (signed out?)" % WAIT})
+    out({"loggedInAs": "", "reason": "no 'Logged in as' on the consent page within %ds (signed out?)%s"
+         % (WAIT, "; last error " + why if why else "")})
 
 
 BUTTON = r"""(() => {
