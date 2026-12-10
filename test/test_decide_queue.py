@@ -1368,8 +1368,9 @@ class TestDecideQueue(Base):
     def test_review_structured_send_calls_are_guarded_at_every_answer_entry(self):
         row = self.opened("Q12", question="Proceed?", options=["Approve", "Decline"])
         mesh_script = str(Path(ROOT, "lib/fleet_mesh.py"))
-        for marker in ({"sendApproval": True}, {"source": "OUTBOX"}, {"from": "OUTBOX"},
-                       {"outboxDraftId": "draft-example"}):
+        # Issue #597: only the send markers count; who opened the call does not (OUTBOX as sender is covered in
+        # test_decide_send_calls).
+        for marker in ({"sendApproval": True}, {"sendApproval": "damaged"}, {"outboxDraftId": "draft-example"}):
             with self.subTest(marker=marker):
                 row.update(marker)
                 self.store_rows()
@@ -1398,8 +1399,7 @@ class TestDecideQueue(Base):
                         row.pop(key)
 
     def test_review_send_markers_are_written_when_opened(self):
-        for fields in ({"sendApproval": True}, {"source": "OUTBOX"},
-                       {"outboxDraftId": "draft-example"}):
+        for fields in ({"sendApproval": True}, {"outboxDraftId": "draft-example"}):
             with self.subTest(fields=fields), patch.object(decisions.mesh, "deliver", return_value="delivered"):
                 opened = decisions.mesh.t_decision_open(dict(question="Do we have the go-ahead?",
                                                              options=["Yes"], **fields, **{"from": "lane-a"}))
@@ -1487,7 +1487,8 @@ class TestDecideQueue(Base):
         outbox.mkdir()
         approvals = outbox / "approvals.jsonl"
         approvals.write_text("")
-        for fields, allowed in (({"sendApproval": False}, True), ({}, False),
+        # Issue #597: an OUTBOX question with no marker is an ordinary call too; only a send marker needs send NUMBER.
+        for fields, allowed in (({"sendApproval": False}, True), ({}, True),
                                 ({"sendApproval": True}, False),
                                 ({"sendApproval": False, "outboxDraftId": "D12"}, False)):
             with self.subTest(fields=fields):
@@ -1497,7 +1498,7 @@ class TestDecideQueue(Base):
                 cid = re.search(r"opened (Q\d+)", opened["content"][0]["text"])[1]
                 row = self.rows()[cid]
                 if allowed:
-                    self.assertIs(row["sendApproval"], False)
+                    self.assertIs(row.get("sendApproval", False), False)
                 picked = self.fleet("pick", cid, "a")
                 self.assertEqual(picked.returncode == 0, allowed, picked.stderr)
         opened = self.fleet("ask", "Which recipient?", "--source", "OUTBOX", "--send-approval", "false",
