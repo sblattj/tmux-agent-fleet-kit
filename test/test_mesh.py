@@ -21,7 +21,7 @@ spec = importlib.util.spec_from_file_location("fleet_mesh", MESH)
 mesh = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mesh)
 
-OC_HINT = "(fleet: run peer_inbox now to read this and any other unread messages)"  # issue #554: the OpenCode wake asks for it
+OC_HINT = "(fleet: run peer_inbox now for any other unread messages)"  # issue #554: the OpenCode wake asks for it
 FAKE = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\"\nprintf -- '--END--\\n' >> \"$0.argv\"\nif [ \"$1 $2 $3\" = \"-uL testsock capture-pane\" ] && [ -f \"$0.screen\" ]; then cat \"$0.screen\"; fi\n"
 
 # a fake tmux that behaves like an idle prompt: capture-pane shows `❯ ` (or $0.screen), display-message reports the
@@ -233,7 +233,8 @@ class TestDelivery(MeshBase):
         path, body = self.srv.posts[0]
         self.assertEqual(path, "/session/ses_abc/prompt_async")
         self.assertEqual(body, {"parts": [{"type": "text", "text": "[fleet message from alpha] ping there"},
-                                          {"type": "text", "text": OC_HINT}]})
+                                          {"type": "text", "text": OC_HINT + " (no peer_inbox tool? read %s)"
+                                           % os.path.join(self.state, "inbox", "oc.jsonl")}]})
         self.assertIn("opencode", res)
         self.assertEqual(self.inbox_lines("oc")[0]["text"], "ping there")
 
@@ -245,7 +246,10 @@ class TestDelivery(MeshBase):
                     'fl "oc started cli=opencode mode=desk role=decide --agent fleet-nope --port 1"\n'
                     + exec_line + "\n")
 
-    def oc_post(self):
+    def oc_post(self, mesh_tools=True):
+        r = json.load(open(os.path.join(self.state, "roster.json")))
+        r["oc"]["mesh"] = mesh_tools
+        json.dump(r, open(os.path.join(self.state, "roster.json"), "w"))
         mesh.deliver("alpha", "oc", "ping there")
         self.assertEqual(len(self.srv.posts), 1, "control: no POST recorded")
         return self.srv.posts[0][1]
@@ -261,18 +265,43 @@ class TestDelivery(MeshBase):
         self.oc_launch_record("/opt/oc/opencode --port 4242 --agent fleet-worker -s ses_abc /work")
         self.assertEqual(self.oc_post().get("agent"), "fleet-worker")
 
+    def test_send_opencode_resume_prompt_bash_quoted_with_dollar_quote(self):
+        """Review of #554: printf %q writes a resume text holding a newline and an apostrophe as $'...\\'...', which
+        shlex cannot split; the agent must still be found."""
+        self.oc_launch_record("/opt/oc/opencode --port 4242 --agent fleet-decide --prompt $'it\\'s done\\nnext' "
+                              "-s ses_abc /work")
+        self.assertEqual(self.oc_post().get("agent"), "fleet-decide")
+
+    def test_send_opencode_long_prompt_pre_line_and_trailer(self):
+        """The real record: a long_text_try line that also carries the command, then the CLI's own line, then rc and the
+        exit log. The CLI's own line decides, and a --agent inside the prompt text is not taken."""
+        os.makedirs(os.path.join(self.state, "launch"), exist_ok=True)
+        with open(os.path.join(self.state, "launch", "oc.sh"), "w") as f:
+            f.write("#!/usr/bin/env bash\n"
+                    "fleet_prompt=$(cat /s/oc.txt) && env true x /opt/oc/opencode --port 4242 --agent fleet-decide "
+                    "--prompt \"$fleet_prompt\" /work 2>/dev/null || fleet_prompt=short\n"
+                    "/opt/oc/opencode --port 4242 --agent fleet-decide --prompt 'say --port 1 --agent fleet-nope' /work\n"
+                    "rc=$?\n"
+                    'fl "oc exited rc=$rc"\n'
+                    "exit $rc\n")
+        self.assertEqual(self.oc_post().get("agent"), "fleet-decide")
+
     def test_send_opencode_without_a_launch_agent_names_none(self):
         """No --agent (role agent not installed) or no record at all: no guess, since OpenCode drops a message that names
         an agent it lacks."""
         self.oc_launch_record("/opt/oc/opencode --port 4242 -s ses_abc /work")
-        self.assertNotIn("agent", self.oc_post())
+        body = self.oc_post()
+        self.assertNotIn("agent", body)
+        self.assertEqual([p["text"] for p in body["parts"]], ["[fleet message from alpha] ping there", OC_HINT])
         os.remove(os.path.join(self.state, "launch", "oc.sh"))
         self.srv.posts.clear()
         self.assertNotIn("agent", self.oc_post())
 
     def test_send_opencode_odd_agent_value_is_not_sent(self):
         self.oc_launch_record("/opt/oc/opencode --port 4242 --agent '$(x) y' /work")
-        self.assertNotIn("agent", self.oc_post())
+        body = self.oc_post()
+        self.assertNotIn("agent", body)
+        self.assertEqual(len(body["parts"]), 2, "the wake still asks for peer_inbox")
         self.oc_launch_record("/opt/oc/opencode --port 4242 --agent")
         self.srv.posts.clear()
         self.assertNotIn("agent", self.oc_post())

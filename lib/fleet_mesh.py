@@ -20,7 +20,6 @@ import math
 import os
 import re
 import select
-import shlex
 import socket
 import subprocess
 import sys
@@ -659,7 +658,8 @@ def acp_alive(name):
     return fleet_acp_host.alive(name)
 
 
-OPENCODE_WAKE_HINT = "(fleet: run peer_inbox now to read this and any other unread messages)"
+# the message itself is in part 1 and counts as read (#476), so the hint asks only for the others
+OPENCODE_WAKE_HINT = "(fleet: run peer_inbox now for any other unread messages)"
 
 
 def launch_agent(name):
@@ -668,19 +668,19 @@ def launch_agent(name):
     installed), else None. Never guessed from the role: OpenCode answers 204 to prompt_async naming an agent it
     lacks, then drops the message without a trace."""
     try:
-        with open(os.path.join(state_dir(), "launch", "%s.sh" % name)) as f:
+        with open(os.path.join(state_dir(), "launch", "%s.sh" % name), errors="replace") as f:
             lines = f.read().splitlines()
-    except OSError:
+    except (OSError, ValueError):
         return None
-    for line in reversed(lines):  # the exec line is last; a comment or a log line never carries --port and --agent
-        try:
-            argv = shlex.split(line, comments=True)
-        except ValueError:
+    # bin/fleet writes `<bin> --port N --agent X ...` (the --agent right after the port, bin/fleet opencode case). The
+    # last non-comment line naming a --port decides (lines after the CLI's own, `rc=$?` and the exit log, name none).
+    # A regex on that fixed prefix, not shlex: a resume prompt bash quoted as $'...\'...' does not split, and text
+    # after --prompt can say anything
+    for line in reversed(lines):
+        if line.lstrip().startswith("#") or not re.search(r"(?:^|\s)--port\s+\d+(?=\s|$)", line):
             continue
-        if "--port" in argv and "--agent" in argv:
-            i = argv.index("--agent")
-            agent = argv[i + 1] if i + 1 < len(argv) else ""
-            return agent if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", agent) else None
+        m = re.search(r"(?:^|\s)--port\s+\d+\s+--agent\s+([A-Za-z0-9][A-Za-z0-9_.-]*)(?=\s|$)", line)
+        return m.group(1) if m else None
     return None
 
 
@@ -703,7 +703,8 @@ def wake(frm, to, text, entry):
         # nor its deny rules, and nothing in it says to read the inbox. A second part asks for that; the first stays the
         # exact text opencode_confirm looks for in the session log.
         doc = {"parts": [{"type": "text", "text": "[fleet message from %s] %s" % (frm, text)},
-                         {"type": "text", "text": OPENCODE_WAKE_HINT}]}
+                         {"type": "text", "text": OPENCODE_WAKE_HINT if has_mesh(to, entry) else
+                          OPENCODE_WAKE_HINT + " (no peer_inbox tool? read %s)" % _inbox_path(to)}]}
         agent = launch_agent(to)
         if agent:
             doc["agent"] = agent
