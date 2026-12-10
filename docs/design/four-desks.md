@@ -166,7 +166,8 @@ decisions (section 4.6).
 
 New input (Q88): every WATCH event that is not noise arrives here first, as `ask`, `task-candidate` or `fyi`. An
 `ask` is always a call for the human. A `task-candidate` may get a read-only probe first (2.5), then becomes a call
-("start a writing lane / learn only / drop"). An `fyi` DECIDE may pass to ROUTE alone (a mesh message, not a write).
+("start a writing lane / hold: only a note is kept, nothing runs / drop"; the middle option was "learn only", which
+read like a read-only probe). An `fyi` DECIDE may pass to ROUTE alone (a mesh message, not a write).
 
 ### 2.5 When DECIDE acts without the human: read-only probes (Q98 to Q101 answered)
 

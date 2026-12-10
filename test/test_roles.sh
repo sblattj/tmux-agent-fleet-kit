@@ -220,6 +220,10 @@ for f in roles/decide.md roles/decide.codex.toml skills/running-the-decisions-de
   t "$f: login commands go to AUTH via fleet auth ask" has "$(cat "$ROOT/$f")" "Login commands go to AUTH, never to the human's pane"
   t "$f: never a ! command in a fleet pane" has "$(cat "$ROOT/$f")" "never hand the human a \`!\` command to run in a fleet pane"
 done
+# a task call's middle option is shown by what it does: hold keeps one note and runs nothing
+for f in roles/decide.md roles/decide.codex.toml skills/running-the-decisions-desk/SKILL.md; do
+  t "$f: shows the hold option by what it does" has "$(cat "$ROOT/$f")" "hold: only a note is kept, nothing runs"
+done
 for f in decide.md decide.codex.toml; do
   t "$f: DECIDE asks INBOX for what-changed (#449)" has "$(cat "$ROOT/roles/$f")" "ask INBOX for \`what-changed\` with a local \`peer_send\`"
   t "$f: the what-changed reply stays out of intake (#449)" has "$(cat "$ROOT/roles/$f")" "keep that reply out of \`fleet decisions intake\`"

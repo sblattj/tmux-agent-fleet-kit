@@ -843,10 +843,10 @@ class TestTaskGate(DeskBase):
         self.assertEqual(c3["task"], "task-candidate")
         self.assertEqual(c3["watch"]["sourceKind"], "github")
         self.assertEqual(c3["watch"]["url"], "https://github.example.com/acme/widget/issues/12")
-        self.assertEqual([o["text"] for o in c3["options"]], ["yes: start a writing lane", "learn only", "no: drop",
+        self.assertEqual([o["text"] for o in c3["options"]], ["yes: start a writing lane", "hold: only a note is kept, nothing runs", "no: drop",
                                                               "probe: read-only look at acme/widget"])
         self.assertEqual([o["text"] for o in self.card("Q4")["options"]],
-                         ["yes: start a writing lane", "learn only", "no: drop"], "control: no repo, no probe option")
+                         ["yes: start a writing lane", "hold: only a note is kept, nothing runs", "no: drop"], "control: no repo, no probe option")
         # control: "no" is a pick too, and still sends ROUTE nothing
         self.run_ok([FLEET, "decisions", "pick", "Q4", "c"])
         self.assertEqual(self.task_lines(), [])
@@ -1102,6 +1102,69 @@ class LearnBase(DeskBase):
             return []
         with open(p) as f:
             return [json.loads(x) for x in f if x.strip()]
+
+
+@unittest.skipUnless(HAVE_LEARN, LEARN_SKIP)
+class TestHoldOption(LearnBase):
+    """A task call's middle option says what it does: one note is kept, nothing runs (no lane, no probe, no TASK)."""
+    HOLD = "hold: only a note is kept, nothing runs"
+
+    def probe_rows(self):
+        p = os.path.join(self.state, "decide", "probes.jsonl")
+        return [json.loads(x) for x in open(p)] if os.path.exists(p) else []
+
+    def test_hold_keeps_one_note_and_starts_nothing(self):
+        self.intake(TC1)
+        cid = [c for c, m in self.meta().items() if (m.get("task") or {}).get("eid") == EID1][0]
+        self.assertEqual([o["text"] for o in self.card(cid)["options"]][1], self.HOLD)
+        self.assertNotIn("learn only", json.dumps(self.card(cid)), "the bare label is gone from the card")
+        self.assertNotIn("LEARN", self.roster, "no LEARN desk in the roster: the note needs none")
+        self.assertEqual(self.ledger(), [], "control: nothing kept before the pick")
+        self.run_ok([FLEET, "decisions", "pick", cid, "b"])
+        self.assertEqual(len(self.ledger()), 1, self.ledger())
+        m = self.meta()[cid]
+        self.assertEqual(m["choice"], "hold")
+        self.assertEqual(m["lid"], self.ledger()[0]["lid"])
+        self.assertEqual(self.task_lines(), [], "no TASK")
+        self.assertEqual(self.route_mentions("acme/widget#12"), [], "ROUTE hears nothing")
+        self.assertEqual(self.probe_rows(), [], "no probe")
+
+    def test_a_call_opened_with_the_old_learn_only_text_still_keeps_its_note(self):
+        self.intake(TC2)
+        cid = [c for c, m in self.meta().items() if (m.get("task") or {}).get("eid") == EID2][0]
+        path = os.path.join(self.state, "decisions.jsonl")
+        with open(path) as f:
+            text = f.read()
+        self.assertIn(self.HOLD, text)
+        with open(path, "w") as f:
+            f.write(text.replace(self.HOLD, "learn only"))
+        self.run_ok([FLEET, "decisions", "pick", cid, "b"])
+        self.assertEqual(len(self.ledger()), 1, self.ledger())
+        self.assertEqual(self.meta()[cid]["choice"], "learn")
+        self.assertEqual(self.task_lines(), [])
+
+
+class TestHoldTypedBack(unittest.TestCase):
+    """A typed answer names the note option on a call of either version: "learn only" on a new call is its hold,
+    "hold: ..." on an old call is its learn only. Other typed text stays the human's own words."""
+
+    def setUp(self):
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        self.D = _load("fleet_decisions", DECISIONS)
+
+    def opts(self, texts):
+        return [{"letter": "abc"[i], "text": t} for i, t in enumerate(texts)]
+
+    def test_typed_names_work_both_ways(self):
+        D = self.D
+        new = self.opts(D.TASK_OPTIONS)
+        old = self.opts(["yes: start a writing lane", "learn only", "no: drop"])
+        for kind in ("pick", "desk"):  # desk: a typed answer in the desk pane (decision_answer), settled by forward
+            for typed in ("hold", "learn", "learn only", "Learn only", D.HOLD_OPTION, "b"):
+                self.assertEqual(D.choice_of(typed, new, kind), "hold", (kind, typed))
+                self.assertEqual(D.choice_of(typed, old, kind), "learn", (kind, typed))
+        self.assertEqual(D.choice_of("hold it until Monday", new, "pick"), "own")  # control: own words stay own
+        self.assertEqual(D.choice_of("learn", self.opts(["yes", "no", "nuke"]), "pick"), "own")  # no note option
 
 
 @unittest.skipUnless(HAVE_LEARN, LEARN_SKIP)

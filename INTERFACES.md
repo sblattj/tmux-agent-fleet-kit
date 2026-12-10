@@ -446,10 +446,14 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   kind task-candidate | probe | ask). The page shows a source badge and a link (rel noopener noreferrer); the TUI prints
   `[sourceKind] ref url`. `decision_open` keeps only those five keys (one-line strings, at most 500 chars) and refuses a
   non-object `watch`; `decision_answer`'s log row adds `by` (the answering lane's FLEET_NAME, else the desk).
-- Task calls (kind task-candidate or probe) offer `yes: start a writing lane | learn only | no: drop`. Inside the pick
-  lock, a yes delivers `TASK <eid> <ref> "<quote>" <url|-> by human:<Qn>` from `$FLEET_DECIDE` to `$FLEET_ROUTE`, once per
-  call (`settledAt` in calls.json); task calls get no "[DECISIONS UI copy]". "learn only" on a task candidate sends the
-  event to LEARN (`add_learn_item`). A task candidate whose ref (`owner/repo`, `owner/repo#N`) or github.com url names a
+- Task calls are kinds task-candidate and probe. A task-candidate call offers `yes: start a writing lane | hold: only a
+  note is kept, nothing runs | no: drop` (`fleet_decisions.TASK_OPTIONS`; a probe call offers yes, no, nuke,
+  `fleet_probe_contract.CHOICES`). The middle option was `learn only` before; a call opened with that text still settles
+  the same way, choice `learn`; typed `hold`, `learn` or `learn only` names the note option on either. Inside the pick lock, a yes delivers `TASK <eid> <ref> "<quote>" <url|-> by human:<Qn>`
+  from `$FLEET_DECIDE` to `$FLEET_ROUTE`, once per call (`settledAt` in calls.json); task calls get no "[DECISIONS UI
+  copy]". `hold` (choice `hold`) on a task candidate starts no lane, probe or TASK and writes the event as one note to
+  the learn ledger (`add_learn_item`), with or without a LEARN desk in the roster.
+  A task candidate whose ref (`owner/repo`, `owner/repo#N`) or github.com url names a
   repo gets a 4th option, `probe: read-only look at <owner/repo>` (issue #118; `fleet_decisions.repo_of`, target stored in
   calls.json): picking it runs `fleet_probe.start(<repo>, what, eid)`, which writes the queued probes.jsonl row
   `fleet launch --role probe` checks and sends ROUTE the one `PROBE-REQUEST`; no TASK, and a repo with a probe already
