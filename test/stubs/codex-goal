@@ -28,7 +28,11 @@ if name.endswith("BLANK"):
 (state / f"{name}.argv.json").write_text(json.dumps(argv))
 sid = argv[-1] if len(argv) >= 2 and argv[-2] == "resume" else str(uuid.uuid4())
 (state / f"{name}.sid").write_text(sid)
-update = name.endswith("UPDATE")
+# Q822: the update menu as Codex 0.174 draws it. A ...UPDATE lane always gets it, a ...UPDATESTUCK lane gets one that
+# ignores Esc, and with $FLEET_STATE/stub-codex.update-unless-off any lane gets it unless argv turns the check off.
+stuck = name.endswith("UPDATESTUCK")
+update = name.endswith(("UPDATE", "UPDATESTUCK")) or (
+    (state / "stub-codex.update-unless-off").exists() and "check_for_update_on_startup=false" not in argv)
 trust = name.endswith("TRUST")
 missing = name.endswith("MISSING")
 startup = argv[-1] if argv and argv[-1].startswith("/goal ") else ""
@@ -69,7 +73,11 @@ switched = False
 
 def draw():
     if update:
-        print("\x1b[2J\x1b[H>_ OpenAI Codex\r\n  > Update now\r\n    Skip\x1b[2;4H", end="", flush=True)
+        (state / f"{name}.menu").touch()
+        print("\x1b[2J\x1b[H  Update available \u00b7 0.174.0 \u2192 9.0.0\r\n"
+              "  Release notes: https://github.com/openai/codex/releases/latest\r\n\r\n"
+              "\u203a 1. Update now (runs `npm install -g @openai/codex`)\r\n  2. Skip\r\n"
+              "  3. Skip until next version\r\n\r\n  enter continue \u00b7 esc skip\x1b[4;3H", end="", flush=True)
     elif name.endswith("BUSY"):
         print("\x1b[2J\x1b[H  >_ OpenAI Codex\r\n  Working (esc to interrupt)", end="", flush=True)
     elif trust:
@@ -105,7 +113,17 @@ while True:
     data = decode.decode(raw)
     with (state / f"{name}.keys").open("a") as keys:
         keys.write(data)
-    if update or trust:
+    if update:
+        with (state / f"{name}.menukeys").open("a") as menukeys:
+            menukeys.write(data)  # only what reached the update menu
+        if "\r" in data:
+            (state / f"{name}.updated").write_text(data)  # Enter on the menu runs the preselected "Update now"
+        elif data == "\x1b" and not stuck:
+            update = False
+            (state / f"{name}.skipped").write_text("esc")
+            draw()
+        continue
+    if trust:
         continue
     for part in re.split(r"(\r|\x15)", data):
         if part == "\x15":

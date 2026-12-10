@@ -94,6 +94,8 @@ for _ in $(seq 1 180); do [ ! -f "$FLEET_STATE/$1.release" ] || exit 0; sleep 0.
 exit 1
 STUB
 chmod +x "$T/hold-start"
+# Q822: from here the stub draws Codex's update menu unless argv turns the update check off
+touch "$FLEET_STATE/stub-codex.update-unless-off"
 FLEET_PRELAUNCH_HOOK="$T/hold-start" "$FLEET" move MV419 --cli codex > "$T/move.out" 2>&1 &
 move_pid=$!
 verdict 'move reaches staged launch' poll_file "$FLEET_STATE/MV419.launching"
@@ -111,6 +113,7 @@ touch "$FLEET_STATE/MV419.release"
 verdict 'running move exits successfully' wait "$move_pid"
 out=$(cat "$T/move.out")
 verdict 'move starts a proven active Codex goal' grep -q '^OK moved .*goal=active' <<< "$out"
+verdict 'move starts Codex with its update check off (no update menu)' test ! -e "$FLEET_STATE/MV419.menu"
 verdict 'Codex gets the same goal file' test "$(row MV419 '.[$name].goalFile')" = "$goal"
 verdict 'Codex gets its kit default model and effort' test "$(row MV419 '.[$name] | [.model,.effort] | join(" ")')" = 'gpt-6.2-sol medium'
 verdict 'the old Claude session, model and effort are retained' test "$(row MV419 '.[$name].cliMoves[-1] | [.session_id,.model,.effort] | join(" ")')" = "$sid opus high"
@@ -170,17 +173,28 @@ verdict 'park Codex before the failure cases' "$FLEET" park MV419 --force --no-c
 verdict 'restore Claude as the source of the failure controls' "$FLEET" move MV419 --back
 verdict 'park Claude before the failure cases' "$FLEET" park MV419 --force --no-compact
 
-# A failing Codex proof (the update screen) rolls back to the old row and launch files.
-jq '.MV419 as $lane | .MV419UPDATE = ($lane | .name = "MV419UPDATE")' "$FLEET_STATE/roster.json" > "$T/tmp-roster"
+# Q822: an update menu that shows anyway is skipped with Esc, never Enter, and the move goes on.
+jq '.MV419 as $lane | .MV419SKIPUPDATE = ($lane | .name = "MV419SKIPUPDATE")' "$FLEET_STATE/roster.json" > "$T/tmp-roster"
+mv "$T/tmp-roster" "$FLEET_STATE/roster.json"
+out=$("$FLEET" move MV419SKIPUPDATE --cli codex 2>&1) || true
+verdict 'move gets past an update menu with Esc (Skip)' grep -q '^OK moved .*to=codex .*goal=active' <<< "$out"
+verdict 'move skipped the menu, never ran the update' \
+  sh -c 'test "$(cat "$1/MV419SKIPUPDATE.skipped")" = esc && test ! -e "$1/MV419SKIPUPDATE.updated"' _ "$FLEET_STATE"
+verdict 'the menu got one Esc and no other key' \
+  sh -c '[ "$(od -An -c "$1/MV419SKIPUPDATE.menukeys" | tr -d " \n")" = 033 ]' _ "$FLEET_STATE"
+verdict 'close the skipped-menu lane' "$FLEET" stop MV419SKIPUPDATE
+
+# A failing Codex proof (an update screen that ignores Esc) rolls back to the old row and launch files.
+jq '.MV419 as $lane | .MV419UPDATESTUCK = ($lane | .name = "MV419UPDATESTUCK")' "$FLEET_STATE/roster.json" > "$T/tmp-roster"
 mv "$T/tmp-roster" "$FLEET_STATE/roster.json"
 cp "$FLEET_STATE/roster.json" "$T/before-update"
-out=$("$FLEET" move MV419UPDATE --cli codex 2>&1) || true
+out=$("$FLEET" move MV419UPDATESTUCK --cli codex 2>&1) || true
 verdict 'failed start reports the Codex update screen' grep -q 'Codex shows its update menu' <<< "$out"
 verdict 'failed start leaves the whole roster byte-for-byte unchanged' cmp "$T/before-update" "$FLEET_STATE/roster.json"
-verdict 'failed start removes provisional launch files' test ! -e "$FLEET_STATE/launch/MV419UPDATE.sh"
-out=$("$FLEET" reopen MV419UPDATE 2>&1) || true
-verdict 'source session can still reopen after the failed move' grep -q "^OK MV419UPDATE .*session=$sid " <<< "$out"
-verdict 'close the recovered source before the interruption check' "$FLEET" stop MV419UPDATE
+verdict 'failed start removes provisional launch files' test ! -e "$FLEET_STATE/launch/MV419UPDATESTUCK.sh"
+out=$("$FLEET" reopen MV419UPDATESTUCK 2>&1) || true
+verdict 'source session can still reopen after the failed move' grep -q "^OK MV419UPDATESTUCK .*session=$sid " <<< "$out"
+verdict 'close the recovered source before the interruption check' "$FLEET" stop MV419UPDATESTUCK
 
 # Kill the manager while the child is staged. The child holds the same lock until it exits.
 jq '.MV419 as $lane | .MV419INT = ($lane | .name = "MV419INT")' "$FLEET_STATE/roster.json" > "$T/tmp-roster"
