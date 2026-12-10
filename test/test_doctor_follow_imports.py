@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """`fleet doctor install` follows nested @imports in ~/.claude/CLAUDE.md to find the fleet rules import (issue #578).
 
-Claude Code loads an @path line in CLAUDE.md and, from there, the @path lines of every imported file, up to 5 hops,
-each relative path taken from the file that holds it. A CLAUDE.md that reaches AGENTS.fleet.md through another file
+Claude Code loads an @path import in CLAUDE.md and, from there, the imports of every imported file, up to four hops
+(its memory docs), each relative path taken from the file that holds it, skipping code spans and fenced code blocks. A CLAUDE.md that reaches AGENTS.fleet.md through another file
 loads the rules, so doctor must not call the import missing. Controls: a direct import passes, a missing import
-still fails, an import cycle and a chain deeper than 5 hops end (and the over-deep one stays missing). Every case runs
+still fails, an import cycle and a chain deeper than four hops end (and the over-deep one stays missing). Every case runs
 the real `bin/fleet doctor install --json` in its own temp HOME; the real HOME is never read.
 """
 import json
@@ -67,7 +67,7 @@ class DoctorFollowsImports(unittest.TestCase):
         self.write("notes/fleet.md", "%s\n" % self.line)
         it = self.doctor()
         self.assertEqual(it["verdict"], "ok", it)
-        self.assertIn("fleet.md", it["detail"] or "")
+        self.assertIn("added by hand in ~/notes/fleet.md", it["detail"] or "")
 
     def test_nested_relative_import_ok(self):
         # a relative @path is taken from the file that holds it, not from CLAUDE.md
@@ -83,11 +83,27 @@ class DoctorFollowsImports(unittest.TestCase):
         os.symlink(real, os.path.join(self.home, ".claude", "CLAUDE.md"))
         self.assertEqual(self.doctor()["verdict"], "ok")
 
-    def test_five_hops_ok(self):
+    def test_four_hops_ok(self):
+        # CLAUDE.md -> 1 -> 2 -> 3 -> AGENTS.fleet.md: four hops, the most Claude Code follows
         self.write(".claude/CLAUDE.md", "@~/c/1.md\n")
-        for n in range(1, 5):
+        for n in range(1, 3):
             self.write("c/%d.md" % n, "@~/c/%d.md\n" % (n + 1))
-        self.write("c/5.md", "%s\n" % self.line)
+        self.write("c/3.md", "%s\n" % self.line)
+        self.assertEqual(self.doctor()["verdict"], "ok")
+
+    def test_mid_line_import_ok(self):
+        self.write(".claude/CLAUDE.md", "See @~/notes/base.md for my rules.\n")
+        self.write("notes/base.md", "Fleet rules: %s and more.\n" % self.line)
+        self.assertEqual(self.doctor()["verdict"], "ok")
+
+    def test_escaped_space_path_ok(self):
+        self.write(".claude/CLAUDE.md", "@~/my\\ notes/base.md\n")
+        self.write("my notes/base.md", "%s\n" % self.line)
+        self.assertEqual(self.doctor()["verdict"], "ok")
+
+    def test_absolute_path_import_ok(self):
+        self.write(".claude/CLAUDE.md", "@~/notes/base.md\n")
+        self.write("notes/base.md", "@%s\n" % self.rules)
         self.assertEqual(self.doctor()["verdict"], "ok")
 
     def test_nested_import_is_the_claude_footprint(self):
@@ -110,12 +126,34 @@ class DoctorFollowsImports(unittest.TestCase):
         self.write("c/b.md", "@~/c/a.md\n@~/.claude/CLAUDE.md\n")
         self.assertEqual(self.doctor()["verdict"], "missing")
 
+    def test_chain_reads_each_file_once(self):
+        # the cycle guard itself: the depth cap alone would end the loop, but read a.md and b.md twice
+        self.write(".claude/CLAUDE.md", "@~/c/a.md\n")
+        self.write("c/a.md", "@~/c/b.md\n")
+        self.write("c/b.md", "@~/c/a.md\n@~/.claude/CLAUDE.md\n")
+        code = ("import os, sys; sys.path.insert(0, %r); import fleet_doctor as d; "
+                "print([os.path.relpath(p, os.environ['HOME']) for p, _ in d.claude_md_chain("
+                "os.path.join(os.environ['HOME'], '.claude', 'CLAUDE.md'))])" % os.path.join(SRC, "lib"))
+        p = subprocess.run(["python3", "-c", code], env=dict(os.environ, HOME=self.home), stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.stdout.strip(), "['.claude/CLAUDE.md', 'c/a.md', 'c/b.md']", p.stderr)
+
     def test_over_deep_chain_terminates_missing(self):
-        # six hops: past Claude Code's limit of five, so the rules are not loaded and doctor must say so
+        # five hops: past Claude Code's limit of four, so the rules are not loaded and doctor must say so
         self.write(".claude/CLAUDE.md", "@~/c/1.md\n")
-        for n in range(1, 6):
+        for n in range(1, 4):
             self.write("c/%d.md" % n, "@~/c/%d.md\n" % (n + 1))
-        self.write("c/6.md", "%s\n" % self.line)
+        self.write("c/4.md", "%s\n" % self.line)
+        self.assertEqual(self.doctor()["verdict"], "missing")
+
+    def test_fenced_block_import_missing(self):
+        self.write(".claude/CLAUDE.md", "@~/notes/base.md\n")
+        self.write("notes/base.md", "```\n%s\n```\n" % self.line)
+        self.assertEqual(self.doctor()["verdict"], "missing")
+
+    def test_code_span_import_missing(self):
+        self.write(".claude/CLAUDE.md", "@~/notes/base.md\n")
+        self.write("notes/base.md", "write `%s` to load them\n" % self.line)
         self.assertEqual(self.doctor()["verdict"], "missing")
 
     def test_unreadable_import_skipped(self):
