@@ -316,7 +316,9 @@ class Migration(unittest.TestCase):
 
     def test_untested_desk_cli_refuses_before_writes(self):
         install, _ = self.release("v0.73.1")
-        self.start_tmux([(d, "opencode") for d in ("AUTH", "BROWSE", "DECIDE", "LEARN", "ROUTE", "WATCH")])
+        # codex: opencode and agy desks are tested since their rehearsals passed (TESTED_DESK_CLIS); the OpenCode files
+        # below still have to come through the refusal untouched.
+        self.start_tmux([(d, "codex") for d in ("AUTH", "BROWSE", "DECIDE", "LEARN", "ROUTE", "WATCH")])
         self.state_fixture()
         oc = self.home / ".config/opencode"
         (oc / "plugins").mkdir(parents=True)
@@ -335,7 +337,7 @@ class Migration(unittest.TestCase):
         baseline = snapshot(self.state)
         for args in [("--dry-run",), ()]:
             refusal = self.update(install, *args, code=1)
-            self.assertIn("desk ROUTE runs on opencode", refusal.stdout + refusal.stderr)
+            self.assertIn("desk ROUTE runs on codex", refusal.stdout + refusal.stderr)
             self.assertNotIn("files are installed", refusal.stdout + refusal.stderr)  # the old kit still is
             self.assertIn("nothing changed", refusal.stdout + refusal.stderr)
             self.assertEqual(self.git(install, "rev-parse", "HEAD"), before)
