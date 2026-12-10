@@ -3556,7 +3556,19 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   transfers; default true, a non-bool is a config error). `fleet relay peer FLEET --files off|on` sets it (#362): an
   atomic write of that one key, every other key kept, no key, token or relay call; an unknown peer or bad fleet name
   is refused with exit 1 and the file untouched; with no `--files` it prints `peer FLEET: files=on|off allow=...`.
-  `join --peer` on a rerun keeps an existing peer's `files` and replaces its `pub` and `allow`.
+  `join --peer` on a rerun keeps an existing peer's `files` and `type` and replaces its `pub` and `allow`.
+  Optional fleet type (#577): `self.type` and per peer `"type"`, each `"personal"` or `"company"`; anything else is a
+  config error, and unset counts as company (`fleet_relay.fleet_type`), shown as `company (unset)`
+  (`type_label`). `fleet relay type [personal|company]` shows or sets `self.type` (`fleet NAME: type=LABEL`) and
+  `fleet relay peer FLEET --type personal|company` sets a peer's, by the same atomic one-key write; `peer` prints
+  `peer FLEET: files=on|off allow=... type=LABEL`, `check` adds `types: NAME=LABEL, PEER=LABEL, ...` after its OK
+  line and `status` prints `fleet NAME (LABEL) via ..., peers: PEER (LABEL), ...`. Where it acts (Q854), nothing is
+  refused: a fleet whose `self.type` is `personal` delivers each message and `RELAY-FILE` notice from a company or
+  unset peer with `[company fleet] ` in front of the text (`inbound_tag`); RELAY-ACK and RELAY-FILE-ACK lines,
+  INBOX-INTAKE and LIVE-INTAKE are not tagged. `fleet relay send` and `fleet relay send-file` from a company or unset
+  fleet to a peer whose type is `personal` print `WARN: company fleet NAME is sending to personal fleet PEER; check it
+  holds no company data (it still goes)` on stderr after the send is queued, exit unchanged (`warn_crossing`);
+  `deliver()`/`peer_send`/`fleet send` to `NAME@FLEET` and the automatic routed sends print no warning.
   `LIVE-INTAKE` and `INBOX-INTAKE` are reserved lane names (#447, #495): `deliver()` and `peer_send` refuse them (ValueError), and a
   plain message to one is `refused`. Put them in a peer's `allow` only to take routed calls or routed mail and chat from it.
 - **Outbox items** (`relay/outbox.jsonl`, final when written; seq and append under one flock):
@@ -3628,7 +3640,7 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   `<drop>/.staging/<xfer>` and renamed to `<drop>/<fleet>/<xfer>` (`<drop>` = relay.json `self.files_dir`, else
   `$FLEET_RELAY_DROP`, else `relay/files`), then `index.jsonl` gets `{"xfer","from","from_lane","to_lane","files",
   "size","sha256","at","path"}`, the lane gets `RELAY-FILE <xfer> from <lane>@<fleet>: N files, B bytes, sha256
-  <16 hex> in <path>` via `deliver()` and the sender a `file-ack`. Timers (`tick`, each pump round): receiver nacks
+  <16 hex> in <path>` (with `[company fleet] ` in front when the type rule above says so) via `deliver()` and the sender a `file-ack`. Timers (`tick`, each pump round): receiver nacks
   missing chunks after `FLEET_RELAY_FILE_NACK_S` (60) quiet, or asks for the manifest when chunks came without
   one; sender resends the manifest after `FLEET_RELAY_FILE_RETRY_S` (300) with no answer; each nack or resend is a
   round, and past `FLEET_RELAY_FILE_ROUNDS` (6) the transfer fails; partials with no progress for

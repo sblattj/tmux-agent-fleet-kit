@@ -1596,7 +1596,8 @@ class TestFleetTypeCrossing(FileBase):
             fleet.configure({other.name: entry})
             if me:
                 path = os.path.join(fleet.state, "relay.json")
-                doc = json.load(open(path))
+                with open(path) as f:
+                    doc = json.load(f)
                 doc["self"]["type"] = me
                 with open(path, "w") as f:
                     json.dump(doc, f)
@@ -1625,6 +1626,9 @@ class TestFleetTypeCrossing(FileBase):
 
     def test_company_or_unset_receiver_is_not_tagged(self):
         self.assertEqual(self.inbound("plan", b_peer="company"), ["plan"])
+
+    def test_company_receiver_is_not_tagged(self):
+        self.assertEqual(self.inbound("plan", b_self="company", b_peer="company"), ["plan"])
 
     def test_relay_send_company_to_personal_warns_and_still_sends(self):
         self.types(a_self="company", a_peer="personal")
@@ -1667,6 +1671,15 @@ class TestFleetTypeCrossing(FileBase):
             notes = [t for t in self.texts(self.b, "cx") if meta["xfer"] in t]
             self.assertEqual(len(notes), 1, notes)
             self.assertTrue(notes[0].startswith(want), (b_self, notes[0]))
+
+    def test_send_file_unset_self_to_personal_warns(self):
+        self.types(a_peer="personal")
+        p = os.path.join(self.src, "a.md")
+        write(p, "hi\n")
+        r = self.fleet_cli("send-file", "bravo", p, "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertRegex(r.stdout, r"QUEUED [0-9a-f]{32} to ROUTE@bravo: ")
 
     def test_send_file_no_warn_to_company_peer(self):
         self.types(a_self="company", a_peer="company")
