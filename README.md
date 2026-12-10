@@ -1494,6 +1494,22 @@ DRY RUN fleet relay rename alpha delta: nothing is changed; run again with --app
 - **An offline peer** gets the notice from the relay on its next connect. A peer on an older kit drops the notice; its operator re-keys by hand with `fleet relay peer alpha --renamed-to delta`, which keeps every setting the same way.
 - **`fleet relay status`** shows a pending rename and what is left, the peers that have re-keyed (`peers re-keyed 1/2 (waiting: charlie)`), the old name while its alias lasts, and peers that renamed themselves.
 
+## Fleet to fleet: personal or company (`fleet relay type`)
+
+Each fleet records whether it is a personal fleet or a company fleet, for itself and for each peer (#577). Company fleets can hold work data that a personal fleet should not take in unmarked. The kit holds only the mechanism; each box sets its own values.
+
+```bash
+fleet relay type                      # fleet alpha: type=company (unset)
+fleet relay type personal             # record this fleet as personal (relay.json self.type)
+fleet relay peer bravo --type company # record a peer (relay.json peers.bravo.type)
+fleet relay peer bravo                # peer bravo: files=on allow=... type=company
+```
+
+- **Unset counts as company**, the stricter one, and shows as `company (unset)`, so a fleet nobody has marked is never treated as personal.
+- **Where it shows:** `fleet relay type`, `fleet relay peer FLEET`, `fleet relay status` (`fleet alpha (personal) via ..., peers: bravo (company)`) and `fleet relay check` (a `types:` line after the OK line).
+- **Where data crosses fleets (Q854):** a personal fleet puts `[company fleet] ` in front of every message, and every `RELAY-FILE` notice, from a peer that is company or unset, so the reader sees where it came from before acting on it. `fleet relay send` and `fleet relay send-file` from a company (or unset) fleet to a peer recorded as personal print `WARN: company fleet alpha is sending to personal fleet bravo; check it holds no company data (it still goes)` on stderr and still send, exit 0. Nothing is refused, and every other pairing (personal to personal, anything into a company or unset fleet, anything to a company or unset peer) runs as before. A `peer_send` to `NAME@FLEET` from a lane prints no warning; the tag on the receiving side still applies.
+- **What the commands change:** both commands write only that one key in relay.json and call no relay. A `join --peer` rerun keeps a peer's type. A bad value (anything but `personal` or `company`) is refused, and a relay.json that holds one fails `fleet relay check`. The running agent reads relay.json at start, so restart it (`fleet relay stop`, then `fleet relay start`) for a change to reach it; the command prints a `NOTE` when an agent is running.
+
 ## Fleet to fleet: who owns an account (`fleet relay account-owner`)
 
 Fleets on one relay can tell each other which accounts (email, phone, Teams) each of them looks after (#448). List this fleet's accounts in `$FLEET_STATE/accounts.json`, a regular file you own with mode 0600. Keep it out of source control.

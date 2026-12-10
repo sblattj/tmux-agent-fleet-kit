@@ -1584,5 +1584,98 @@ class TestCli(FileBase):
         self.assertIn("FAIL send-file", r.stderr)
 
 
+class TestFleetTypeCrossing(FileBase):
+    """#577 (Q854 a): a message from a company or unset peer into a personal fleet carries a [company fleet] tag;
+    relay send and send-file from a company fleet to a personal peer print a WARN line and still send."""
+
+    def types(self, a_self=None, a_peer=None, b_self=None, b_peer=None):
+        for fleet, other, me, peer in ((self.a, self.b, a_self, a_peer), (self.b, self.a, b_self, b_peer)):
+            entry = {"pub": other.pub(), "allow": ["cx", "DECIDE"]}
+            if peer:
+                entry["type"] = peer
+            fleet.configure({other.name: entry})
+            if me:
+                path = os.path.join(fleet.state, "relay.json")
+                doc = json.load(open(path))
+                doc["self"]["type"] = me
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+
+    def fleet_cli(self, *args):
+        env = dict(os.environ, **self.a.env())
+        env.pop("FLEET_RELAY_CONFIG", None)
+        env.pop("FLEET_NAME", None)
+        return subprocess.run([os.path.join(ROOT, "bin", "fleet"), "relay"] + list(args), env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def inbound(self, text, **types):
+        self.types(**types)
+        self.send(self.a, "alice", "cx@bravo", text)
+        self.round_trip()
+        return self.texts(self.b, "cx")
+
+    def test_company_peer_into_personal_fleet_is_tagged(self):
+        self.assertEqual(self.inbound("plan", b_self="personal", b_peer="company"), ["[company fleet] plan"])
+
+    def test_unset_peer_into_personal_fleet_is_tagged(self):
+        self.assertEqual(self.inbound("plan", b_self="personal"), ["[company fleet] plan"])
+
+    def test_personal_peer_into_personal_fleet_is_not_tagged(self):
+        self.assertEqual(self.inbound("plan", b_self="personal", b_peer="personal"), ["plan"])
+
+    def test_company_or_unset_receiver_is_not_tagged(self):
+        self.assertEqual(self.inbound("plan", b_peer="company"), ["plan"])
+
+    def test_relay_send_company_to_personal_warns_and_still_sends(self):
+        self.types(a_self="company", a_peer="personal")
+        r = self.fleet_cli("send", "cx@bravo", "hello", "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertRegex(r.stdout, r"relayed cx@bravo \(id [0-9a-f]{32}, seq 1\)")
+        self.round_trip()
+        self.assertEqual(self.texts(self.b, "cx"), ["hello"])
+
+    def test_relay_send_unset_self_to_personal_warns(self):
+        self.types(a_peer="personal")
+        r = self.fleet_cli("send", "bravo", "hello", "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+
+    def test_relay_send_no_warn_otherwise(self):
+        for a_self, a_peer in ((None, None), ("company", "company"), ("personal", "personal"), ("personal", None)):
+            self.types(a_self=a_self, a_peer=a_peer)
+            r = self.fleet_cli("send", "cx@bravo", "hello", "--from", "alice")
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            self.assertNotIn("WARN", r.stderr, (a_self, a_peer))
+
+    def test_send_file_company_to_personal_warns_and_still_queues(self):
+        self.types(a_self="company", a_peer="personal")
+        p = os.path.join(self.src, "a.md")
+        write(p, "hi\n")
+        r = self.fleet_cli("send-file", "cx@bravo", p, "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertRegex(r.stdout, r"QUEUED [0-9a-f]{32} to cx@bravo: 1 files, 3 bytes, 1 chunks")
+
+    def test_file_notice_into_personal_fleet_is_tagged(self):
+        for b_self, want in (("personal", "[company fleet] RELAY-FILE "), (None, "RELAY-FILE ")):
+            self.types(b_self=b_self)
+            p = os.path.join(self.src, "a.md")
+            write(p, "hi\n")
+            meta = self.send_file([p])
+            self.assertEqual(self.run_rounds(meta["xfer"])["state"], "delivered")
+            notes = [t for t in self.texts(self.b, "cx") if meta["xfer"] in t]
+            self.assertEqual(len(notes), 1, notes)
+            self.assertTrue(notes[0].startswith(want), (b_self, notes[0]))
+
+    def test_send_file_no_warn_to_company_peer(self):
+        self.types(a_self="company", a_peer="company")
+        p = os.path.join(self.src, "a.md")
+        write(p, "hi\n")
+        r = self.fleet_cli("send-file", "cx@bravo", p, "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("WARN", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
