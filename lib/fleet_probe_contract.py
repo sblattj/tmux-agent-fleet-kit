@@ -14,8 +14,10 @@ TURN_SEC = 20 * 60  # an open turn counts as progress for this long without new 
 DECIDED_BY_PROBE = "decide:probe"
 CHOICES = ("yes", "no", "nuke")  # every "found X, start a lane?" call offers these three (Q106)
 
-# the only verbs `fleet probe` runs (tool allowlist layer); none can write
-READ_VERBS = ("git-log", "git-show", "git-diff", "git-blame", "gh-get", "ci-status", "read", "ado-get")
+# the only verbs `fleet probe` runs (tool allowlist layer); none can write outside the probe's own throwaway clone
+# (git-fetch refreshes that clone's remote-tracking refs; the box's source clone is never written)
+READ_VERBS = ("git-log", "git-show", "git-diff", "git-blame", "git-grep", "git-fetch", "gh-get", "ci-status", "read",
+              "ado-get")
 STAT_VERBS = ("stats", "nuked", "resume")
 
 PROBE_STATUS = ("queued", "running", "done", "stalled", "failed")

@@ -1378,7 +1378,13 @@ def _stale_intake(line, out, desk):
 
 WATCH_KEYS = ("sourceKind", "source", "ref", "url", "eid")
 TASK_KINDS = ("task-candidate", "probe")  # call kinds whose yes forwards a TASK to ROUTE
-TASK_OPTIONS = ["yes: start a writing lane", "learn only", "no: drop"]
+# The middle option says what it does (it writes one note to the learn ledger and starts no lane, probe or TASK);
+# shown bare as "learn only" it read like a read-only probe. Its first word "hold" is the choice; a call opened
+# before the relabel still carries "learn only", whose choice "learn" settles the same way.
+HOLD_OPTION = "hold: only a note is kept, nothing runs"
+TASK_OPTIONS = ["yes: start a writing lane", HOLD_OPTION, "no: drop"]
+NOTE_CHOICES = ("hold", "learn")
+NOTE_TYPED = ("hold", "learn", "learn only", HOLD_OPTION)  # typed back, any of these names the note option
 PROBE_OPTION = "probe: read-only look at %s"  # issue #118: a 4th option, only when the candidate names a repo
 _REPO = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")  # fleet_probe._TARGET
 _GH_URL = re.compile(r"^https?://github\.com/([A-Za-z0-9][A-Za-z0-9._-]{0,99})/([A-Za-z0-9._-]{1,100}?)(?:\.git)?(?:[/?#]|$)",
@@ -1517,7 +1523,7 @@ def watch_event(eid):
 
 
 def choice_of(answer, options, kind):
-    """Which option an answer is: the option's first word ("yes", "no", "nuke", "learn") when it was picked or typed
+    """Which option an answer is: the option's first word ("yes", "no", "nuke", "hold", "learn") when it was picked or typed
     back exactly; "own" / "refuse" otherwise. An own answer that merely contains yes is never a yes."""
     if kind == "refuse":
         return "refuse"
@@ -1533,6 +1539,11 @@ def choice_of(answer, options, kind):
         t = mesh._norm(o["text"])
         if body and (body == t or body == t.split(" ")[0]):
             return t.split(" ")[0]
+    if body in set(mesh._norm(x) for x in NOTE_TYPED):  # an old call's "learn only" and a new call's hold are one
+        for o in options:
+            w = mesh._norm(o["text"]).split(" ")[0]
+            if w in NOTE_CHOICES:
+                return w
     return "own"
 
 
@@ -1641,7 +1652,8 @@ def _probe_hook(cid, choice, meta):
 
 def _settle_task(cid, tmeta, verbatim, kind, options):
     """Run once per task call, after it is marked answered, under the pick lock. A yes forwards the TASK to ROUTE;
-    "learn only" adds it to LEARN; anything else sends nothing. Returns (deliver result or None, notes)."""
+    hold (or "learn only" on an older call) keeps one note in the learn ledger; anything else sends nothing.
+    Returns (deliver result or None, notes)."""
     if tmeta.get("settledAt"):
         return None, []
     choice = choice_of(verbatim, options, kind)
@@ -1661,7 +1673,7 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
         got, n = _start_probe(cid, tmeta)
         fields.update(got)
         notes.extend(n)
-    elif choice == "learn" and tmeta.get("kind") == "task-candidate":
+    elif choice in NOTE_CHOICES and tmeta.get("kind") == "task-candidate":
         try:
             fields["lid"] = _learn_outside(cid, tmeta)["lid"]
         except ValueError as e:
@@ -1946,7 +1958,8 @@ def learn_this(cid=None):
 
 
 def _learn_outside(cid, tmeta):
-    """"learn only" on a task candidate: the WATCH item goes to LEARN as outside knowledge, nothing to ROUTE."""
+    """hold (once "learn only") on a task candidate: the WATCH item goes to the learn ledger as outside knowledge,
+    nothing to ROUTE, no lane, no probe."""
     fl = _learn()
     t = tmeta.get("task") or {}
     ev = watch_event(t.get("eid")) if t.get("eid") else None
