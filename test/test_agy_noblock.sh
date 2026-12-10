@@ -39,7 +39,7 @@ export FLEET_SIDE_WATCH_SPAWN=0
 STUB=$T/stub-agy
 export FLEET_AGY_BIN=$STUB
 
-. "$HERE/reap_run_procs.sh"
+. "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
   kill_own_tmux "$FLEET_TMUX_SOCKET" || rc=1
