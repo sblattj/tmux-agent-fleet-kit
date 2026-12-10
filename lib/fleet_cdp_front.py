@@ -5,8 +5,11 @@ document.visibilityState == "visible"), so a sign-in step that reads them in a b
 gives up. A browser step that reads a sign-in page in a background tab (bin/fleet-auth-claude-cdp whoami) calls
 Fronter.check on every poll:
 
-  - it fronts only a page that is http(s), fully loaded (readyState complete), hidden, and still empty (no visible
-    text, no visible input) for EMPTY_GRACE_SECS across polls, so a page that is about to draw is left alone;
+  - it fronts only a page that is http(s), fully loaded (readyState complete), hidden, and still empty for
+    EMPTY_GRACE_SECS across polls, so a page that is about to draw is left alone. Empty means no visible input and
+    either no text at all or an empty sign-in container (an element whose id or class says sign-in or login, with no
+    text and no form inside): a device-trust provider's page draws its header and footer at once but fills its
+    sign-in widget only when visible;
   - once per origin + path per step, never in a loop;
   - while holding the browser's one foreground lock (`fleet browse fg`'s), so two foreground jobs never fight;
   - for at most FLEET_AUTH_FRONT_SECS seconds (default and ceiling 5): the tab is activated, the page is polled until
@@ -20,7 +23,7 @@ git-host step needs none of this: its hidden target turns on focus emulation, wh
 fallback tab (/json/new) opens in front. Any other helper that opens a sign-in page in a background tab can use it:
 
     front = fleet_cdp_front.Fronter(cdp_base)        # once per run; front.records collects what happened
-    if page_reads_empty and front.check(target_id, evaluate):
+    if front.check(target_id, evaluate):            # on every poll; a page that draws costs one evaluate
         ...read the page again..."""
 import json
 import os
@@ -42,8 +45,12 @@ PROBE_JS = r"""/*fleet:front-probe*/(() => {
   const vis = e => !!(e && e.offsetParent !== null);
   const text = (document.body ? document.body.innerText : '').replace(/\s+/g, '');
   const inputs = [...document.querySelectorAll('input:not([type=hidden]), button, select, textarea')].filter(vis);
+  const box = /sign-?in|log-?in/i;  // a sign-in widget's container, filled only once the tab is visible
+  const gated = [...document.querySelectorAll('[id], [class]')].some(e =>
+    box.test(e.id + ' ' + (typeof e.className === 'string' ? e.className : '')) &&
+    !(e.innerText || '').trim() && !e.querySelector('input, button, select, textarea, iframe'));
   return {vis: document.visibilityState, ready: document.readyState, http: /^https?:$/.test(location.protocol),
-          origin: location.origin, path: location.pathname, empty: !text && !inputs.length};
+          origin: location.origin, path: location.pathname, empty: !inputs.length && (!text || gated)};
 })()"""
 
 

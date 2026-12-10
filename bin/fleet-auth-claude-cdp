@@ -12,7 +12,8 @@ and the kit's lib/fleet_cdp_front.py).
 The tab id is kept in $FLEET_AUTH_STEP_DIR/tab between the two calls. The kit compares the account before it ever
 calls authorize; this script never decides that itself.
 
-A consent or identity-provider page that draws nothing while its tab is hidden is brought to the front for at most
+A consent or identity-provider page that draws nothing (or leaves its sign-in container empty) while its tab is
+hidden is brought to the front for at most
 $FLEET_AUTH_FRONT_SECS (default and ceiling 5) by lib/fleet_cdp_front.py, then the human's front tab gets it back;
 the whoami line then carries "fronted" records, which the kit logs as idp-front rows (#576)."""
 import base64
@@ -208,7 +209,7 @@ def whoami():
         m = LOGGED.search(text)
         if m:
             out({"loggedInAs": " ".join(m.group(0).split())[:200]})
-        if not text.strip() and front.check(tid, ws.js):  # a login page that draws only once visible (#576)
+        if front.check(tid, ws.js):  # a sign-in page that draws (or fills its container) only once visible (#576)
             continue
         time.sleep(0.5)
     out({"loggedInAs": "", "reason": "no 'Logged in as' on the consent page within %ds (signed out?)%s"

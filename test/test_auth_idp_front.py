@@ -144,6 +144,11 @@ def serve():
                 body = b"<!doctype html><html><body></body></html>"
             elif p == "/gh-plain/":
                 body = PLAIN_HOME
+            elif p == "/container/" or (p == "/oauth/authorize" and "container=1" in self.path):
+                with open(os.path.join(FIX, "consent-login-container.html"), "rb") as f:
+                    body = f.read()
+            elif p == "/text-only/":  # a hidden page with words but no sign-in container and no form
+                body = b"<!doctype html><html><body><p>Redirecting you, one moment</p></body></html>"
             elif p == "/gh/" or (p == "/oauth/authorize" and "plain=1" not in self.path):
                 with open(os.path.join(FIX, "consent-visible-only.html"), "rb") as f:
                     body = f.read()
@@ -284,7 +289,8 @@ while ws is None and time.time() < end:
     ws = gh.WS(t[0]["webSocketDebuggerUrl"]) if t else time.sleep(0.1)
 js = lambda e: ws.call("Runtime.evaluate", {"expression": e, "returnByValue": True})["result"].get("value")
 fr, got, t0 = F.Fronter(base), False, time.time()
-while time.time() - t0 < 15 and not fr.records:
+bound = float(sys.argv[6]) if len(sys.argv) > 6 else 15
+while time.time() - t0 < bound and not fr.records:
     got = fr.check(tid, js)
     time.sleep(0.1)
 bw.call("Target.closeTarget", {"targetId": tid})
@@ -300,11 +306,11 @@ class FronterTest(FrontBrowser, unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t, True)
         self.open_human()
 
-    def front(self, path, hold=False, secs="1"):
+    def front(self, path, hold=False, secs="1", bound="15"):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "CDP_"))}
         env.update(FLEET_STATE=os.path.join(self.t, "state"), FLEET_AUTH_FRONT_SECS=secs)
         p = subprocess.run([sys.executable, "-c", FRONT_DRIVER, os.path.join(ROOT, "lib"), self.browser.base,
-                            self.web + path, "hold" if hold else "", GITHOST], env=env, capture_output=True,
+                            self.web + path, "hold" if hold else "", GITHOST, bound], env=env, capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(p.returncode, 0, p.stderr)
         return json.loads(p.stdout.strip().splitlines()[-1]), p.stderr
@@ -315,6 +321,18 @@ class FronterTest(FrontBrowser, unittest.TestCase):
         self.assertEqual([(f["idp"], f["result"], f["restored"]) for f in r["records"]],
                          [(self.web, "rendered", True)])
         self.assertEqual(self.human_state(), ["visible", 1])
+
+    def test_a_page_with_text_and_an_empty_sign_in_container_is_fronted(self):
+        r, err = self.front("/container/")  # at #576: never a candidate, the header and footer are text
+        self.assertTrue(r["got"], (r, err))
+        self.assertEqual([(f["idp"], f["result"], f["restored"]) for f in r["records"]],
+                         [(self.web, "rendered", True)])
+        self.assertEqual(self.human_state(), ["visible", 1])
+
+    def test_control_a_hidden_page_with_text_and_no_sign_in_container_is_never_fronted(self):
+        r, err = self.front("/text-only/", bound="4")
+        self.assertEqual((r["got"], r["records"]), (False, []), err)
+        self.assertEqual(self.human_state(), ["visible", 0])
 
     def test_a_page_that_never_draws_is_given_up_on_at_the_cap(self):
         r, err = self.front("/blank", secs="1")
@@ -359,6 +377,16 @@ class ClaudeFrontTest(FrontBrowser, unittest.TestCase):
                          (self.web, "rendered", True, "whoami"), rows[0])
         self.assertEqual(rows[0]["sign_in"], self.rows("started")[0]["id"])
         self.assertEqual(self.human_state(), ["visible", 2])  # whoami's front, then authorize's own (see control)
+        self.assert_clean()
+
+    def test_a_sign_in_page_with_text_and_an_empty_container_is_fronted_and_logged(self):
+        rc, out = self.run_fa("claude-login",
+                              FAKE_CLAUDE_URL=self.web + "/oauth/authorize?container=1&code=true&state=fakestate123")
+        self.assertEqual(rc, 0, out)  # at #576 alone: 3, whoami asked only when the body had no text at all
+        rows = self.rows("idp-front")
+        self.assertEqual([(r["idp"], r["result"], r["restored"], r["step"]) for r in rows],
+                         [(self.web, "rendered", True, "whoami")], self.log())
+        self.assertEqual(self.human_state(), ["visible", 2])
         self.assert_clean()
 
     def test_control_a_consent_page_that_draws_while_hidden_logs_no_front(self):
