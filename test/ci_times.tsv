@@ -405,3 +405,4 @@ test_agy_compact.sh	4.1
 test_auth_idp_front.py	20.8
 test_compact_threshold.sh	6.1
 test_opencode_compact.sh	4.4
+test_lane_config_dir.sh	6.0
