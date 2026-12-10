@@ -588,13 +588,16 @@ class More(cases.Rehearsal):
         self.verdict()
 
     def kiro_fleet(self):
-        """Desks on Kiro, INBOX too, the full fleet of the claude cases, installed at v0.74.1 (the inf fleet's release)."""
+        """Desks on Kiro, INBOX too, the full fleet of the claude cases, installed at v0.74.1."""
         f = self.claude_fleet("K", "v0.74.1", desks="kiro")
         self.assertEqual((f.kit / "VERSION").read_text().strip(), "0.74.1", "the fleet isn't on v0.74.1")
         self.target = f.publish_candidate(self.last)
         return f
 
     def kiro_after(self, f, roster, when):
+        """The bar agy has: each kept desk's live kiro-cli runs with --resume-id <its roster session id>. The rehearsal
+        runs with --no-proof, so the kit never reads the stub's lease or session.json (proof_kiro and kiro_probe don't
+        run, and check_session stops early for a CLI that isn't claude); the real kiro-cli resuming that id isn't proven."""
         now = f.roster()
         self.check(when + ": the 1.0 desks run on kiro", ["%s runs on %s" % (d, (now.get(d) or {}).get("cli"))
                                                          for d in sorted(seed.DESKS_10) if (now.get(d) or {}).get("cli") != "kiro"])

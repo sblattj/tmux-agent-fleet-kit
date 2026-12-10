@@ -400,7 +400,7 @@ exec %s "$@"
 
     def kiro_sessions(self, names):
         """What the kiro proof (proof_kiro in bin/fleet) records and --no-proof skips: each desk's session id, here from
-        the stub's kiro-sessions.txt (the session whose lease the stub wrote), merged into its roster row by the kit's own
+        the stub's kiro-sessions.txt (the id each stub started with), merged into its roster row by the kit's own
         roster code."""
         seen = {}
         p = self.log / "kiro-sessions.txt"

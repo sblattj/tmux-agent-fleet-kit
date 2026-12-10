@@ -34,7 +34,7 @@ if [ "$me" = agy ] && [ -n "$alog" ]; then  # the lines fleet reads back from ag
   if [ -n "$sid" ]; then echo "found conversation $sid" >> "$alog"
   else echo "Created conversation $("$bin/python3" -c "import uuid; print(uuid.uuid4())")" >> "$alog"; fi
 fi
-if [ "$me" = kiro-cli ] && [ "${1:-}" = chat ]; then  # the files kiro_probe in bin/fleet reads: a lease and session.json
+if [ "$me" = kiro-cli ] && [ "${1:-}" = chat ]; then  # kiro-shaped files (a lease, session.json); with --no-proof the kit never reads them
   [ -n "$sid" ] || sid=sess_$("$bin/python3" -c "import uuid; print(uuid.uuid4())")
   k=${KIRO_HOME:-$HOME/.kiro}
   mkdir -p "$k/session-leases" "$k/sessions/rehearsal/$sid"
