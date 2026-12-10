@@ -324,17 +324,26 @@ def norm_text(text):
     return " ".join(str(text or "").casefold().split())
 
 
-TASK_LEAD = re.compile(r"^(?:>\s*)*(?:[-*+]\s+)?(?:\[[ xX]\]\s*)?[*_`]*")
-TASK_SEP = re.compile(r"^[*_`]*\s*(?::|=|->|\u2192|-|\u2013|\u2014)\s*\S")
+TASK_LEAD = re.compile(r"^(?:>\s*)*\|?\s*(?:(?:[-*+]|[0-9]+[.)])\s+)?(?:\[[ xX]\]\s*)?")
+# after the task's text: `:`, `=`, `->`, an arrow, a dash, a table cell bar or an opening parenthesis, then a verdict;
+# a plain hyphen needs a space before it, so `docs-related` never answers `docs`
+TASK_SEP = re.compile(r"^\s*(?::|=|->|\u2192|\u2013|\u2014|\||\()\s*\S|^\s+-\s*\S")
+EMPHASIS = re.compile(r"[*_`~]+")
+
+
+def task_key(text):
+    """A task's or an answer line's text for matching: emphasis marks dropped, case and spacing folded (#551)."""
+    return norm_text(EMPHASIS.sub("", str(text or "")))
 
 
 def answer_lines(body):
-    """Our comment's lines with a quote, list or checkbox lead and emphasis stripped, normalized (issue #551)."""
-    return [norm_text(TASK_LEAD.sub("", line.strip())) for line in str(body or "").splitlines()]
+    """Our comment's lines with a quote, table-cell, list or checkbox lead and emphasis stripped (issue #551)."""
+    return [task_key(TASK_LEAD.sub("", line.strip())) for line in str(body or "").splitlines()]
 
 
 def answers_task(task, lines):
-    """A line of ours that starts with the task's text, then a separator and a verdict: `docs updated: not needed`.
+    """A line of ours that starts with the task's text (task_key), then a separator and a verdict:
+    `docs updated: not needed`, `1. docs updated - n/a`, `| docs updated | n/a |`, `docs updated (not needed)`.
     A bare quote of the box, or the words inside a sentence, is no answer (fail closed)."""
     return any(line.startswith(task) and TASK_SEP.match(line[len(task):]) for line in lines)
 
@@ -359,7 +368,7 @@ def task_status(snap, ids, role):
         n = norm_text(t.get("text"))
         if n and n in pinned:
             acked.append(t)
-        elif n and answers_task(n, ours):
+        elif task_key(t.get("text")) and answers_task(task_key(t.get("text")), ours):
             answered.append(t)
         else:
             left.append(t)
@@ -801,9 +810,11 @@ def fingerprint(snap, *, tracked=False):
            "threads": sorted(threads, key=lambda t: t[0]),
            "tasks": sorted(str(t.get("text") or "") for t in snap.get("tasks") or []
                            if isinstance(t, dict) and t.get("open"))}
-    if isinstance(snap.get("myCommentReview"), dict):  # issue #551; absent keeps older fingerprints unchanged
+    # issue #551: only where they can change the outcome, so fingerprints recorded before the upgrade stay valid
+    # (a COMMENT review counts only at the head; a review body only answers an open task)
+    if isinstance(snap.get("myCommentReview"), dict) and snap["myCommentReview"].get("sha") == pr.get("headSha"):
         doc["commentReview"] = snap["myCommentReview"].get("sha") or ""
-    if snap.get("myReviewBodies"):  # issue #551: a review body can answer a task
+    if snap.get("myReviewBodies") and any(isinstance(t, dict) and t.get("open") for t in snap.get("tasks") or []):
         doc["reviewBodies"] = [str(b) for b in snap["myReviewBodies"]]
     if tracked:
         doc.update(merge=[pr.get("draft"), pr.get("reviewDecision"), pr.get("mergeBlocked")],
@@ -1114,9 +1125,11 @@ def goal_doc(key, role, lane, url="", host="github", host_name=None):
             "`a: take every rec` first, then per-thread picks; each picked reply is still posted only on that answer, "
             "and each 'post nothing' thread is acked (`fleet pr-loop ack`). When the human's answer is to post no "
             "review at this head, run `fleet pr-loop ack %s SNAP.json --stamp --call <call id>` (pinned at the head "
-            "sha; a new commit raises it again); our COMMENT review at the head counts as our stamp. A PR-body "
-            "checkbox our own posted comment quotes by its text counts as answered; one the human said to leave is "
-            "`fleet pr-loop ack %s SNAP.json --task <text or n> --call <call id>` (pinned at its text)."
+            "sha; a new commit raises it again); our COMMENT review at the head counts as our stamp unless an older "
+            "request-changes stamp of ours still stands. An unticked PR-body checkbox counts as answered when one "
+            "line of our posted comment or review body is the box's text, then `:` and the verdict (`docs updated: "
+            "not needed`; a list or table row works too, a sentence that only mentions it does not); one the human "
+            "said to leave is `fleet pr-loop ack %s SNAP.json --task <text or n> --call <call id>` (pinned at its text)."
             % (key, key)) if role == "reviewer" else ""
     batch = ("never batch posts into one DECIDE call, except the reviewer's one call per PR for review-bot thread "
              "replies (a table with a rec per thread and `a: take every rec`); never send DECIDE a rollup or a "

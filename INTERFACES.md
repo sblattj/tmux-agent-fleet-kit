@@ -2110,8 +2110,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
 - `update`: evaluates the snapshot whose key matches (one object or JSONL; as the loop's recorded role) and records `state`, `reasons`, `next`, `actions`,
   `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry, plus `seenFingerprint` (#344): a
   16-hex hash of the snapshot's head sha, state, build, review state, our stamp and last reviewed sha, each thread's id,
-  resolved flag, last comment (id, time, author) and comment count, the open tasks' text, and `myCommentReview.sha` and
-  `myReviewBodies` when the snapshot has them (#551). A sweep never writes it. An unregistered key or a snapshot for
+  resolved flag, last comment (id, time, author) and comment count, the open tasks' text, `myCommentReview.sha` when it is the head,
+  and `myReviewBodies` while a task is open (#551; so fingerprints recorded before it stay valid). A sweep never writes it. An unregistered key or a snapshot for
   no snapshot for the key fails (exit 2). Prints `OK updated <key> state=<state> next: <action>`.
 - `check-ack <key> FILE <check-name>... [--call Qn]` (#350): pins each named check (in `pr.checks`, or `build` when the
   snapshot has none) at the snapshot's `pr.headSha` in the loop's registry entry `ackedChecks: {"<name>": "<sha>"}`
@@ -2214,8 +2214,9 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   `stamp-declined`, `stamp-comment`) are shown but never make the state `waiting-on-us`.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code). As reviewer
   (#551) a task one of our own non-bot comments (any thread) or `myReviewBodies` answers is `task-answered`: a line
-  that, after a quote, list or checkbox lead and emphasis are stripped and case and spacing folded, starts with the
-  task's text followed by `:`, `=`, `->`, `-` or a dash and a verdict. An acked one is `task-acked`. Both are notes,
+  that, after a quote, table-cell, list (`-`, `*`, `+`, `1.`, `1)`) or checkbox lead and emphasis are stripped and case
+  and spacing folded, starts with the task's text (emphasis dropped too) followed by `:`, `=`, `->`, an arrow, an en or
+  em dash, a spaced `-`, a table bar `|` or `(`, and a verdict (`docs-related` never answers `docs`). An acked one is `task-acked`. Both are notes,
   and the poller raises no `task:` wake for them; the author's open tasks always count.
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   None of the three, when no stamp is on the head, if `ackedStamp.sha` is the head (`stamp-declined`), or if

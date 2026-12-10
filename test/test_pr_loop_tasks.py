@@ -67,6 +67,19 @@ class TestAnsweredTasks(unittest.TestCase):
         ev = P.evaluate(reviewer_snap("tests: ran them, green", tasks=[{"open": True, "text": "tests"}]))  # control
         self.assertEqual(ev["state"], "waiting-on-them", ev)
 
+    def test_common_answer_shapes_answer(self):
+        for line in ("1. docs updated: n/a", "2) Docs Updated = n/a", "| docs updated | n/a |",
+                     "docs updated (not needed)", "**Docs** updated: n/a", "- [x] `docs updated` - fine",
+                     "docs updated -> n/a", "docs updated \u2014 n/a"):
+            ev = P.evaluate(reviewer_snap("verdicts:\n" + line, tasks=[{"open": True, "text": "Docs **updated**"}]))
+            self.assertEqual(ev["state"], "waiting-on-them", (line, ev))
+
+    def test_a_hyphenated_word_or_an_empty_cell_does_not_answer(self):
+        for task, line in (("docs", "docs-related changes look fine"), ("follow", "follow-up needed"),
+                           ("docs updated", "| docs updated |"), ("docs updated", "docs updated:")):
+            ev = P.evaluate(reviewer_snap(line, tasks=[{"open": True, "text": task}]))
+            self.assertIn("open-task", codes(ev), (task, line))
+
     def test_a_bare_quote_of_the_box_does_not_answer(self):
         ev = P.evaluate(reviewer_snap("> - [ ] %s\nplease tick this" % TASK))
         self.assertIn("open-task", codes(ev))
@@ -200,8 +213,16 @@ class TestCommentReviewStamp(unittest.TestCase):
         # the values 0295c8d2 (before #551) computed for this snapshot: recorded fingerprints stay valid
         self.assertEqual(P.fingerprint(base_snap()), "841c0e3b9c0a9183")
         self.assertEqual(P.fingerprint(base_snap(), tracked=True), "36b78122fbf32af4")
-        self.assertNotEqual(P.fingerprint(base_snap()), P.fingerprint(base_snap(myReviewBodies=["x: y"])))
+        boxed = [{"open": True, "text": "x"}]
+        self.assertNotEqual(P.fingerprint(base_snap(tasks=boxed)),
+                            P.fingerprint(base_snap(tasks=boxed, myReviewBodies=["x: y"])))
         self.assertNotEqual(P.fingerprint(base_snap()), P.fingerprint(base_snap(myCommentReview={"sha": HEAD})))
+
+    def test_fingerprint_unchanged_where_the_new_fields_cannot_matter(self):
+        # an approving review body with no open task, or a COMMENT review on an older commit, changes nothing
+        self.assertEqual(P.fingerprint(base_snap(tasks=[], myReviewBodies=["LGTM"])),
+                         P.fingerprint(base_snap(tasks=[])))
+        self.assertEqual(P.fingerprint(base_snap(myCommentReview={"sha": OLD})), "841c0e3b9c0a9183")
 
 
 class TestGithubCommentReview(StateCase):
@@ -240,6 +261,15 @@ class TestGithubCommentReview(StateCase):
         self.assertNotIn("myCommentReview", s)
         s["tasks"] = []
         self.assertIn("no-stamp", codes(P.evaluate(s)))
+
+
+class TestReviewerGoalText(unittest.TestCase):
+    def test_goal_teaches_the_answer_shape_and_the_stamp_limits(self):
+        text = json.dumps(P.goal_doc(KEY, "reviewer", "lane-x"))
+        for want in ("--stamp --call", "--task <text or n>", "`docs updated: not needed`",
+                     "a sentence that only mentions it does not", "unless an older request-changes stamp"):
+            self.assertIn(want, text)
+        self.assertNotIn("--task", json.dumps(P.goal_doc(KEY, "author", "lane-x")))
 
 
 class TestPollerTasks(unittest.TestCase):
