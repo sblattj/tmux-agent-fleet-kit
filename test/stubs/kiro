@@ -13,6 +13,16 @@
 import hashlib, json, os, signal, sys, time, uuid
 
 argv = sys.argv[1:]
+# issue #571: `chat --list-models --format json`, the model list fleet reads each model's window from. Answered first,
+# so it never records argv or env (a launch's own argv stays the one tests read). STUB_KIRO_WINDOW sets every
+# window (default 1000000, the real auto/opus/sonnet value); STUB_KIRO_LIST_FAIL=1 makes it fail.
+if argv[:1] == ["chat"] and "--list-models" in argv:
+    if os.environ.get("STUB_KIRO_LIST_FAIL"):
+        sys.exit("stub kiro: list-models failed (STUB_KIRO_LIST_FAIL)")
+    w = int(os.environ.get("STUB_KIRO_WINDOW", "1000000"))
+    print(json.dumps({"default_model": "auto", "models": [
+        {"model_id": m, "model_name": m, "context_window_tokens": w} for m in ("auto", "claude-opus-5.5", "some-model")]}))
+    sys.exit(0)
 state = os.environ.get("FLEET_STATE")
 if not state:
     sys.exit("stub kiro: FLEET_STATE unset")
