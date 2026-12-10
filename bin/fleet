@@ -495,12 +495,15 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   # key ordering, while question/plan_enter/plan_exit stay denied so --bypass never re-enables blocking QuestionTool),
   # fleet-mesh and direct MCP servers go in one OPENCODE_CONFIG_CONTENT merged last over global and project configs.
   # Role agent rules (roles/*.opencode.json) merge after top-level permission and keep their bash/edit denies.
-  # Probe lanes set no OPENCODE_CONFIG_CONTENT (their installed fleet-probe agent owns the strict read-only allowlist).
+  # Probe lanes get only the compact plugin entry (their installed fleet-probe agent owns the strict read-only allowlist).
+  # Q844: every lane's config carries the compact plugin at the roles.toml [compact] threshold (lib/fleet_opencode_compact.py).
   # Shell env overrides that could re-introduce interactive prompts or dialogs are stripped; --env after unset still wins.
   local direct perm mcp
   strip="$strip OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
   if [ "$role" = probe ]; then
+    occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< '{}') || die "--cli opencode: could not add the compact plugin"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
+    [ "$occ" = '{}' ] || exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
     return 0
   fi
   occ='{}'
@@ -513,6 +516,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   occ=$(jq -c --argjson perm "$perm" --argjson mcp "$mcp" \
     '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
     || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
+  occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: could not add the compact plugin"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
 }
 

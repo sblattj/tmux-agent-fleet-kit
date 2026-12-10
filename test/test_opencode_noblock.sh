@@ -98,8 +98,9 @@ with open(p, "w") as f:
     f.write(json.dumps(r) + "\n")
 PY
 out_prb=$("$FLEET" launch --dry-run --cli opencode --role probe --dir "$T/work" probe-1 prompt "$T/prompt.txt" 2>&1)
-t "probe dry-run passes --auto, disables autoupdate, strips overrides, and sets no OPENCODE_CONFIG_CONTENT" \
-  bash -c 'printf "%s\n" "$1" | grep -q -- "--auto --port " && printf "%s\n" "$1" | grep -q "OPENCODE_DISABLE_AUTOUPDATE=1" && ! printf "%s\n" "$1" | grep -q "OPENCODE_CONFIG_CONTENT"' _ "$out_prb"
+occ_prb=$(occ_of "$out_prb" || true)
+t "probe dry-run passes --auto, disables autoupdate, strips overrides, and its OPENCODE_CONFIG_CONTENT (if any) holds only the compact plugin (Q844)" \
+  bash -c 'printf "%s\n" "$1" | grep -q -- "--auto --port " && printf "%s\n" "$1" | grep -q "OPENCODE_DISABLE_AUTOUPDATE=1" && { [ -z "$2" ] || jq -e "keys == [\"plugin\"]" <<< "$2"; }' _ "$out_prb" "$occ_prb"
 
 # ---- (2) Role files: question/plan_* denied everywhere; upgrade & interactive CLI sign-in denied per role
 ROLES_ALL="worker route decide watch learn auth browse listen outbox inbox probe"
@@ -409,6 +410,9 @@ else
   export XDG_DATA_HOME=$L/xdg-data
   export XDG_STATE_HOME=$L/xdg-state
   export XDG_CACHE_HOME=$L/xdg-cache
+  # Q844: this part is not about compaction and its cache is cold, where a first plugin load takes ~40 s and would
+  # outlast the launch proof; the compact plugin entry is covered by test_opencode_compact.sh, so launch without it
+  export FLEET_OC_COMPACT_PLUGIN_DIR=$L/no-compact-plugin
   unset FLEET_OC_CONFIG_DIR
   export OPENCODE_DISABLE_EXTERNAL_SKILLS=1
   export OPENCODE_DISABLE_CLAUDE_CODE=1
