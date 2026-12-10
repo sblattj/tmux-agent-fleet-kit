@@ -54,6 +54,16 @@ class Case(unittest.TestCase):
         waits = mock.patch.object(panes, "WAITS", (0,))
         waits.start()
         self.addCleanup(waits.stop)
+        waited = mock.patch.object(panes, "WAITED", set())  # module state: no test sees another's
+        waited.start()
+        self.addCleanup(waited.stop)
+
+    def close_pane(self, sock, pane):
+        """Close a desk's pane. Its script ends a moment later, and a look earlier in this test that found it running
+        without a pane put it in panes.WAITED, so the next look would not wait for it again. In real use each check is
+        a new process with an empty WAITED: start from one."""
+        subprocess.run(["tmux", "-L", sock, "kill-pane", "-t", pane], check=True, timeout=20)
+        panes.WAITED.clear()
 
     def put(self, name, value):
         path = self.state / name
@@ -430,8 +440,9 @@ class SaveFile(Case):
         code, _, err = self.cli("check")
         self.assertEqual(code, 1)
         self.assertIn("more than 2 hours old and WATCH still running", err)
-        subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
-        self.assertEqual(self.cli("check")[0], 0)
+        self.close_pane(own, rows["WATCH"]["pane"])
+        with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
+            self.assertEqual(self.cli("check")[0], 0)
 
     def script(self, name, state=None):
         """A launch script that runs without a pane on the server that answers."""
@@ -461,7 +472,7 @@ class SaveFile(Case):
                     self.assertEqual(code, 1, err)
                     self.assertIn(text, err)
         self.put("roster.json", rows)
-        subprocess.run(["tmux", "-L", own, "kill-pane", "-t", pane], check=True, timeout=20)
+        self.close_pane(own, pane)
         with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
             for socket in (own, other):  # really stopped
                 with mock.patch.dict(os.environ, {"FLEET_TMUX_SOCKET": socket}):
@@ -578,7 +589,7 @@ class SaveFile(Case):
                 ctx = core.Ctx(core.Roots(), ROOT, "preview")
                 self.assertEqual(panes.desk_states(ctx, ["WATCH", "LEARN"]), {
                     "WATCH": panes.CANT_TELL, "LEARN": panes.STOPPED})
-            subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
+            self.close_pane(own, rows["WATCH"]["pane"])
             with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
                 self.assertEqual(self.cli("check")[0], 0)  # control: closed
 
@@ -599,7 +610,7 @@ class SaveFile(Case):
                     code, _, err = self.cli("check")
                     self.assertEqual(code, 1)
                     self.assertIn("WATCH may be running", err)
-            subprocess.run(["tmux", "-L", own, "kill-pane", "-t", rows["WATCH"]["pane"]], check=True, timeout=20)
+            self.close_pane(own, rows["WATCH"]["pane"])
             with mock.patch.object(panes, "WAITS", (0.5, 1, 2, 4, 0)):
                 self.assertEqual(panes.desk_states(core.Ctx(core.Roots(), ROOT, "preview"), ["WATCH"]),
                                  {"WATCH": panes.STOPPED})  # control: closed

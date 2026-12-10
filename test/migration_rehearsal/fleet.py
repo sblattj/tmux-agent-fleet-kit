@@ -265,13 +265,22 @@ exec %s "$@"
         return [c for c in ps.splitlines() if str(self.tmp) in c and ("fleet-update" in c or "fleet_update_migration" in c)]
 
     def kill_updates(self, p):
-        """kill -9 the update and the migration worker it detached, nothing else of the fleet."""
-        self._reap(only=("fleet-update", "fleet_update_migration"))
+        """kill -9 the update and the migration worker it detached, nothing else of the fleet.
+
+        The update's own group goes first, so nothing is left that can start a worker; the worker runs in a session of
+        its own, which the group kill misses, and one started after a single look would live on and hold the migration
+        lock. So look again until none runs."""
         try:
             os.killpg(p.pid, 9)
         except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group whose processes are all dead
             pass
         p.wait()
+        end = time.monotonic() + 30
+        while self.updating():
+            if time.monotonic() > end:
+                raise AssertionError("still running after kill -9: %s" % self.updating())
+            self._reap(only=("fleet-update", "fleet_update_migration"))
+            time.sleep(0.05)
 
     def git(self, where, *args, **kw):
         return self.run("git", "-C", where, *args, **kw).stdout.strip()
