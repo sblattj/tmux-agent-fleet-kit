@@ -74,7 +74,15 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    delivery the human types `sent NUMBER` or `not sent NUMBER` in DECIDE. For a copied draft DECIDE records `sent` with
    `fleet outbox mark-sent ID --version VERSION`, and `not sent` leaves it open. For an unclear delivery it records
    either answer with `fleet outbox answer ID sent|not-sent --attempt ATTEMPT`. The human's own shell may run
-   `mark-sent` too; every other caller is refused, OUTBOX included.
+   `mark-sent` too; every other caller is refused, OUTBOX included. So since OUTBOX can't run `mark-sent`, a
+   sent result is recorded in one of three places (#590): `fleet outbox send` records it itself when the adapter
+   confirms delivery (`sentBy: outbox`) and tells DECIDE; DECIDE records the human's `sent NUMBER` or
+   `not sent NUMBER` for a copied or unclear draft; and `fleet outbox sync` marks what it sees sent in the chat app.
+   OUTBOX never takes a send, drop or edit typed in its own pane (#590). A typed send gets one line pointing to
+   the card in DECIDE and runs nothing. A typed drop becomes a DECIDE call with
+   `fleet outbox drop-ask ID --pane --reason TEXT` (only OUTBOX may pass `--pane`), DECIDE records the human's
+   answer and relays it, and OUTBOX runs `fleet outbox drop` only on the human's `a` there. An edit goes to
+   the draft's owner lane. After a guard deny OUTBOX stops and tells DECIDE in one line.
    A whosaid list row can resolve an unclear attempt only when it includes a valid message ID,
    no other draft has that ID in the ledger or the same adapter list, and the draft ID has no
    collision between Fleet and whosaid. A shared ID leaves unclear drafts unclear in either row

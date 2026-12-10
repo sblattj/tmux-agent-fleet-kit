@@ -26,9 +26,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     what each draft's claims cite, when to look again and why, and the cheap ref check
                                     (no model call) that hands moved drafts on for a full re-check (#557,
                                     docs/outbox-refresh.md)
-  fleet outbox drop-ask ID --reason R [--from LANE]
+  fleet outbox drop-ask ID --reason R [--from LANE] [--pane]
                                     the owner's answer to a refresh when the draft is moot: one DECIDE call to drop it
-                                    (not a send call). Drops nothing itself (#557)
+                                    (not a send call). Drops nothing itself (#557). --pane: the human typed the drop in
+                                    OUTBOX's pane, so the call says so and DECIDE takes the answer (#590)
   fleet outbox refresh-dispatch --rows-file F|- [--json]
                                     tell each moved draft's owner lane to re-check it (OUTBOX when that lane is gone,
                                     never a new lane); an approved or staged draft turns stale. The refresh engine
@@ -1060,7 +1061,8 @@ def cmd_ll(a):
                                                  cell(",".join(x["flags"])) or "-", cell(x["line"], 60)))
     for mid in sorted(d.damaged):
         print("%-22s %-20s %-9s %5s  %-24s %s" % (cell(mid, 22), "?", "damaged", "?", "damaged", "set aside, fleet outbox show ID says where"))
-    print("%d unsent; walk them one by one: send, drop or edit" % sum(1 for m in rs if m["state"] in OPEN))
+    # issue #590: this prints in OUTBOX's pane, so it names no word for the human to type here
+    print("%d unsent; each is approved or dropped in DECIDE, on its card" % sum(1 for m in rs if m["state"] in OPEN))
     if d.damaged:
         print("%d damaged: the ledger row can't be read, so it can't be sent or changed" % len(d.damaged))
     return 0

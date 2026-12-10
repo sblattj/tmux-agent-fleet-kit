@@ -333,6 +333,9 @@ def open_drop_call(asked, mid):
 
 def cmd_drop_ask(a):
     by = a.from_ or ob.who()
+    if a.pane and (a.from_ or ob.who() != "OUTBOX"):
+        # issue #590: the call tells the human they typed drop in OUTBOX's pane, so only OUTBOX itself may say so
+        raise ob.Fail("--pane is OUTBOX's own: only the OUTBOX desk asks about a drop typed in its pane (no --from)")
     with ob.Locked():
         d = ob.load_ledger()
         m = living().host_of(d, ob.get(d, a.id))
@@ -347,21 +350,25 @@ def cmd_drop_ask(a):
         return 0
     cell = living().cell
     reason = cell(a.reason, 300)
-    q = (DROP_Q % mid + "%s, %s)? Its owner re-checked it after something it cites moved: %s"
-         % (cell(app) or "no app", cell(chat, 80) or "?", reason))
+    # issue #590: --pane is a drop the human typed in OUTBOX's pane; it goes to DECIDE like a send, never run there
+    why = "The human typed drop in OUTBOX's pane" if a.pane else "Its owner re-checked it after something it cites moved"
+    q = (DROP_Q % mid + "%s, %s)? %s: %s" % (cell(app) or "no app", cell(chat, 80) or "?", why, reason))
     res = mesh().t_decision_open({
         "from": by, "source": by, "question": q, "sendApproval": False,
         "options": [{"letter": "a", "text": "Drop it: the asker runs fleet outbox drop %s" % mid, "rec": True,
                      "downside": "the message is not sent; a new draft is needed to say it later"},
-                    {"letter": "b", "text": "Keep it: the owner updates the text, then it needs a new card and send",
-                     "downside": "it stays unsent until the owner writes the new text"}]})
+                    {"letter": "b", "text": "Keep it: it stays open as it is" if a.pane else
+                     "Keep it: the owner updates the text, then it needs a new card and send",
+                     "downside": "it stays unsent until its card gets a send" if a.pane else
+                     "it stays unsent until the owner writes the new text"}]})
     did = call_id(res)
     with ob.Locked():
         d = ob.load_ledger()
         m = living().host_of(d, ob.get(d, a.id))
         if m:
             m["dropAsk"] = {"call": did, "at": ob.iso(), "by": by}
-            rechecked(m, by, "drop-asked")
+            if not a.pane:  # a pane drop is no owner re-check; a refresh hold stays until its owner answers
+                rechecked(m, by, "drop-asked")
             ob.save_ledger(d)
             ob.log("drop-ask", m, call=did)
     print("OK %s: asked DECIDE whether to drop it (%s)" % (mid, res))
@@ -389,10 +396,11 @@ def cmd_refresh_dispatch(a):
 
 
 def add_parsers(sp):
-    x = sp.add_parser("drop-ask", help="ask DECIDE whether to drop a draft after a re-check")
+    x = sp.add_parser("drop-ask", help="ask DECIDE whether to drop a draft (after a re-check, or --pane)")
     x.add_argument("id")
     x.add_argument("--reason", required=True)
     x.add_argument("--from", dest="from_")
+    x.add_argument("--pane", action="store_true", help="the human typed the drop in OUTBOX's pane (issue #590)")
     x = sp.add_parser("refresh-dispatch", help="hand the refresh engine's recheck rows to the owners")
     x.add_argument("--rows-file", help="JSON list of recheck rows, or {\"recheck\": [...]}; - for stdin")
     x.add_argument("--json", action="store_true")

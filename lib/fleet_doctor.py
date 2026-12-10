@@ -9,11 +9,13 @@ installed one while CLAUDE_CODE_EXECUTABLE / CODEX_PATH is unset. Asks the npm r
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
   copied    a copy identical to this kit
-  stale     a copy identical to an older kit release (vX.Y.Z)
+  stale     a copy identical to an older kit release (vX.Y.Z), or a live desk running role text older than the
+            kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME)
   edited    a copy that matches neither this kit nor any release
   missing   not installed
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
-  ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin)
+  ok        present and current (the CLAUDE.md import, the desk goal file, the Claude Code plugin, a live desk's
+            role text)
   optional  not installed and not required (the fleet MCP entry: install --mesh; a desk goal file nothing needs yet,
             issue #472), or a CLI the kit is not in use for
   invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed), or a desk goal file
@@ -33,7 +35,8 @@ JSON validity, any other desk.sh under
 those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import, the bin
 links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settings that lanes inherit (rm waiver,
 issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`
-use, and roles.toml (invalid: it fails `fleet roles check`). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+use, roles.toml (invalid: it fails `fleet roles check`), and each live desk's role text against the kit's
+roles/<role>.md (desk-role, issue #590: the guard is read live on every call, the role prompt only at launch). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Issue #284: the Claude and agy items appear only for a CLI the kit is in use for: listed in FLEET_CLIS (env or
 rules.env; when set it is the whole answer), else an install marker ($FLEET_CONFIG_DIR/installed/<cli>), a roster lane
 with that cli, or the kit's own files in its config. Any other CLI with a config dir here is one `optional` cli item.
@@ -962,6 +965,95 @@ def check_roles():
     return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix that line in the file" % lines[0])]
 
 
+def launch_prompt_file(sh):
+    """The --append-system-prompt-file a Claude launch script passes (it holds the path %q-quoted), else None."""
+    try:
+        with open(sh, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if "--append-system-prompt-file" not in line:
+            continue
+        try:
+            words = shlex.split(line)
+        except ValueError:
+            continue
+        for i, w in enumerate(words[:-1]):
+            if w == "--append-system-prompt-file":
+                return words[i + 1]
+    return None
+
+
+def starts_with_file(text, path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            want = f.read()
+    except OSError:
+        return False
+    return text.startswith(want)
+
+
+def check_desk_roles():
+    """Issue #590: a live desk keeps the role text it was launched with, while its guard (roles/<role>.guard.json) is
+    read live from the kit on every tool call. After a kit update the two can disagree until the desk restarts, so each
+    live desk is stale when the kit's roles/<role>.md changed after its launch script was written (the launcher
+    rewrites $FLEET_STATE/launch/<name>.sh on every launch and resume), when its role prompt snapshot (rules scope
+    lanes) does not start with that text, or when its CLI's role install (codex, kiro, agy, opencode) holds older text.
+    The check `fleet desks restart` makes as ROLE-CURRENT after a restart (issue #172), made before anyone notices."""
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return []
+    rows = list(r.values()) if isinstance(r, dict) else (r if isinstance(r, list) else [])
+    out = []
+    for e in rows:
+        if not isinstance(e, dict) or e.get("status") != "live" or e.get("mode") != "desk":
+            continue
+        name, role, cli = e.get("name"), e.get("role"), e.get("cli") or "claude"
+        if not name or not role or not re.fullmatch(r"[A-Za-z0-9_.-]+", str(role)):
+            continue
+        want = os.path.join(ROOT, "roles", "%s.md" % role)
+        if not os.path.isfile(want):
+            continue
+        sh = os.path.join(state_dir(), "launch", "%s.sh" % name)
+        fix = "fleet desks restart %s" % name
+        if not os.path.isfile(sh):
+            out.append(item("desk-role", name, sh, "hint", None,
+                            "no launch script, so its role text can't be checked; %s starts it on the current text" % fix))
+            continue
+        why = None
+        if os.path.getmtime(want) > os.path.getmtime(sh):
+            why = "launched before the kit's roles/%s.md changed, so it still runs on the old text" % role
+        elif cli == "claude":
+            rf = launch_prompt_file(sh)
+            if rf and os.path.realpath(rf) != os.path.realpath(want):
+                try:
+                    with open(rf, encoding="utf-8") as f:
+                        got = f.read()
+                except OSError:
+                    got = None
+                if got is None or not starts_with_file(got, want):
+                    why = "its role prompt %s does not start with the kit's current roles/%s.md" % (tilde(rf), role)
+        else:
+            if HERE not in sys.path:
+                sys.path.insert(0, HERE)
+            import fleet_role_text
+            try:
+                src, got = fleet_role_text.role_text(cli, role)
+            except fleet_role_text.NoText as x:
+                src, got = str(x), None
+            if got is None or not starts_with_file(got, want):
+                why = "its %s role install (%s) does not hold the kit's current roles/%s.md" % (cli, src, role)
+                fix = "install/%s.sh, then %s" % (cli, fix)
+        if why:
+            out.append(item("desk-role", name, sh, "stale", fix, why))
+        else:
+            out.append(item("desk-role", name, sh, "ok"))
+    return out
+
+
 def check_agy_settings():
     """A malformed antigravity-cli/settings.json freezes every agy lane at 'Settings Error' on startup, even when
     fleet launch passes --settings <lane>.agy-settings.json."""
@@ -997,7 +1089,7 @@ def doctor():
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
         items += check_agy_settings()
-    return items + check_desk_goal() + check_roles()
+    return items + check_desk_goal() + check_roles() + check_desk_roles()
 
 
 def roles_main(rest):
