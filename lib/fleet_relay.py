@@ -212,6 +212,58 @@ def allowed(cfg, fleet, lane):
     return bool(peer) and lane in peer["allow"]
 
 
+FLEET_TYPES = ("personal", "company")
+
+
+def fleet_type(value):
+    """The type a fleet is treated as (#577): its recorded type, else company, the stricter one."""
+    return value if value in FLEET_TYPES else "company"
+
+
+def type_label(value):
+    """How a recorded type shows: personal, company, or `company (unset)` when nothing is recorded."""
+    return value if value in FLEET_TYPES else "company (unset)"
+
+
+COMPANY_TAG = "[company fleet] "
+
+
+def inbound_tag(cfg, fleet):
+    """The prefix for a message from peer `fleet` (#577): a personal fleet tags what comes from a company or unset
+    peer, so the reader sees it before acting on it. Every other pairing gets no tag."""
+    peer = cfg["peers"].get(fleet) or {}
+    if cfg["self"].get("type") == "personal" and fleet_type(peer.get("type")) == "company":
+        return COMPANY_TAG
+    return ""
+
+
+def crossing_warning(cfg, fleet):
+    """A WARN line when a company (or unset) fleet sends to a peer recorded as personal (#577), else None. It only
+    warns: the send still goes."""
+    peer = cfg["peers"].get(fleet) or {}
+    if fleet_type(cfg["self"].get("type")) == "company" and peer.get("type") == "personal":
+        return ("WARN: company fleet %s is sending to personal fleet %s; check it holds no company data (it still "
+                "goes)" % (cfg["self"]["name"], fleet))
+    return None
+
+
+def warn_crossing(fleet):
+    """Print crossing_warning() for `fleet` to stderr, if any. A config that can't load prints nothing here; the
+    send itself reports that."""
+    try:
+        line = crossing_warning(load_config(), fleet)
+    except RelayError:
+        return
+    if line:
+        sys.stderr.write(line + "\n")
+
+
+def _check_type(value, where):
+    if value is not None and value not in FLEET_TYPES:
+        raise RelayError("relay.json %s.type must be personal or company (got %r)" % (where, value))
+    return value
+
+
 def load_config(path=None):
     """Parse and check relay.json. Returns a dict; raises RelayError. Reads no key or token (relay_key, relay_token)."""
     path = path or config_path()
@@ -256,7 +308,7 @@ def load_config(path=None):
         if "account_claims" in p and not isinstance(account_claims, bool):
             raise RelayError("relay.json peers.%s.account_claims must be true or false" % fleet)
         peers[fleet] = {"account_claims": account_claims, "pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
-                        "files": files}
+                        "files": files, "type": _check_type(p.get("type"), "peers.%s" % fleet)}
     trust = relay.get("trust_ca_file")
     if trust is not None and (not isinstance(trust, str) or not trust):
         raise RelayError("relay.json relay.trust_ca_file must be a CA certificate file path")
@@ -283,7 +335,8 @@ def load_config(path=None):
             raise RelayError("relay.json renamed_peers.%s must be {new, at, until} for a name no peer has" % old)
         renamed[old] = {"new": rec["new"], "at": rec.get("at"), "until": rec.get("until")}
     return {"self": {"name": name, "key_file": me["key_file"], "files_dir": files_dir,
-                     "account_claims": account_claims, "previous_names": previous},
+                     "account_claims": account_claims, "previous_names": previous,
+                     "type": _check_type(me.get("type"), "self")},
             "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file"),
                       "trust_ca_file": trust},
             "peers": peers, "renamed_peers": renamed}
@@ -624,8 +677,8 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
             status, detail = "refused", "INBOX-INTAKE takes mail and chat from account routing only"
         else:
             to = mesh.orch_name() if lane == DOOR else lane
-            detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, text, message_id="relay-%s-%s" % (fleet, msg_id),
-                                  sent_at=peer_sent_at(inner))
+            detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, inbound_tag(cfg, fleet) + text,
+                                  message_id="relay-%s-%s" % (fleet, msg_id), sent_at=peer_sent_at(inner))
             status = "queued" if detail.startswith("queued") else "delivered"
     except OSError as exc:
         raise DeliveryStorageError() from exc
@@ -1522,6 +1575,7 @@ def _send_main(argv):
     text = sys.stdin.read() if a.text == "-" else a.text
     frm = a.frm or os.environ.get("FLEET_NAME") or mesh.orch_name()
     print(send_to_peer(frm, a.target, text))
+    warn_crossing(a.target.rpartition("@")[2])
     return 0
 
 
@@ -1535,6 +1589,8 @@ def main(argv):
         record_exclusions_for_inspection(cfg)
         relay_key(cfg)
         print("relay.json OK: fleet %s, peers %s" % (cfg["self"]["name"], ", ".join(cfg["peers"]) or "none"))
+        print("types: %s" % ", ".join(["%s=%s" % (cfg["self"]["name"], type_label(cfg["self"]["type"]))]
+                                      + ["%s=%s" % (f, type_label(p["type"])) for f, p in cfg["peers"].items()]))
         return 0
     if argv[:1] == ["send"]:
         return _send_main(argv[1:])

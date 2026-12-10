@@ -1145,6 +1145,111 @@ class TestRelayPeerFiles(RelayAgentBase):
         self.assertEqual(self._cfg()["peers"]["b"], {"pub": self.b.pub, "allow": ["ROUTE", "DECIDE"], "files": False})
 
 
+class TestRelayFleetType(RelayAgentBase):
+    """#577: each fleet and each peer is personal or company (relay.json self.type, peers.<fleet>.type); unset is
+    company, the stricter one. `fleet relay type` and `fleet relay peer --type` set it; status, peer and check show it."""
+
+    def _path(self):
+        return os.path.join(self.a.state, "relay.json")
+
+    def _cfg(self):
+        with open(self._path()) as f:
+            return json.load(f)
+
+    def _raw(self):
+        with open(self._path(), "rb") as f:
+            return f.read()
+
+    def _loaded(self):
+        code = ("import fleet_relay as r, json; c = r.load_config(); "
+                "print(json.dumps([c['self']['type'], c['peers']['b']['type'], r.fleet_type(c['self']['type']), "
+                "r.fleet_type(c['peers']['b']['type'])]))")
+        p = subprocess.run([sys.executable, "-c", code], env=dict(self.a.env, PYTHONPATH=LIB),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_unset_is_company_and_shown_as_unset(self):
+        self.relay.stop()  # no relay call anywhere here
+        self.assertEqual(self._loaded(), [None, None, "company", "company"])
+        p = self.a.fleet("relay", "type", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("fleet a: type=company (unset)", p.stdout)
+        p = self.a.fleet("relay", "peer", "b", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("type=company (unset)", p.stdout)
+        p = self.a.fleet("relay", "status", check=False)
+        self.assertIn("fleet a (company (unset))", p.stdout, p.stdout + p.stderr)
+        self.assertIn("b (company (unset))", p.stdout)
+        p = self.a.fleet("relay", "check", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(p.stdout.startswith("relay.json OK: fleet a, peers b"), p.stdout)
+        self.assertIn("types: a=company (unset), b=company (unset)", p.stdout)
+
+    def test_set_self_and_peer_type_keeps_other_keys_and_shows_it(self):
+        doc = self._cfg()
+        doc["note"] = "kept"
+        with open(self._path(), "w") as f:
+            json.dump(doc, f)
+        self.relay.stop()
+        p = self.a.fleet("relay", "type", "personal", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("fleet a: type=personal", p.stdout)
+        p = self.a.fleet("relay", "peer", "b", "--type", "company", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("type=company", p.stdout)
+        self.assertNotIn("(unset)", p.stdout)
+        after = self._cfg()
+        self.assertEqual(after["self"], dict(doc["self"], type="personal"))
+        self.assertEqual(after["peers"]["b"], dict(doc["peers"]["b"], type="company"))
+        for k in ("relay", "note"):
+            self.assertEqual(after[k], doc[k])
+        self.assertEqual(os.stat(self._path()).st_mode & 0o777, 0o600)
+        self.assertEqual(self._loaded(), ["personal", "company", "personal", "company"])
+        p = self.a.fleet("relay", "status", check=False)
+        self.assertIn("fleet a (personal)", p.stdout, p.stdout + p.stderr)
+        self.assertIn("b (company)", p.stdout)
+        p = self.a.fleet("relay", "check", check=False)
+        self.assertIn("types: a=personal, b=company", p.stdout, p.stdout + p.stderr)
+        # setting --files leaves the type alone, and setting --type leaves files alone
+        self.a.fleet("relay", "peer", "b", "--files", "off")
+        self.a.fleet("relay", "peer", "b", "--type", "personal")
+        self.assertEqual(self._cfg()["peers"]["b"]["files"], False)
+        self.assertEqual(self._cfg()["peers"]["b"]["type"], "personal")
+
+    def test_join_peer_rerun_keeps_the_peer_type(self):
+        doc = self._cfg()
+        doc["peers"]["b"]["type"] = "personal"
+        with open(self._path(), "w") as f:
+            json.dump(doc, f)
+        p = self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                         "--peer", "b=%s:ROUTE" % self.b.pub, check=False)
+        self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(self._cfg()["peers"]["b"]["type"], "personal")
+
+    def test_refuses_bad_values_and_leaves_the_file(self):
+        self.relay.stop()
+        before = self._raw()
+        for args, rc in ((["type", "work"], 2), (["peer", "b", "--type", "maybe"], 2),
+                         (["peer", "zz", "--type", "personal"], 1)):
+            with self.subTest(args=args):
+                p = self.a.fleet("relay", *args, check=False)
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr, p.stderr)
+                self.assertEqual(self._raw(), before)
+        for where in ("self", "peer"):
+            with self.subTest(where=where):
+                doc = json.loads(before)
+                (doc["self"] if where == "self" else doc["peers"]["b"])["type"] = "work"
+                with open(self._path(), "w") as f:
+                    json.dump(doc, f)
+                p = self.a.fleet("relay", "check", check=False)
+                self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+                self.assertIn("type must be personal or company", p.stderr)
+        with open(self._path(), "wb") as f:
+            f.write(before)
+
+
 class TestRelayJoinTools(RelayAgentBase):
     """join installs missing tools with brew/bun, hands Cloudflare sign-ins to AUTH, never logs in itself."""
 

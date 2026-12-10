@@ -11,7 +11,11 @@
   fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
                                                      (relay operator, once per fleet)
   fleet relay revoke FLEET --admin-token-file PATH
-  fleet relay peer FLEET [--files on|off]           (show a peer, or accept/refuse its file transfers; no relay call)
+  fleet relay peer FLEET [--files on|off] [--type personal|company]
+                                                     (show a peer, or accept/refuse its file transfers, or record whether
+                                                     it is a personal or company fleet; no relay call)
+  fleet relay type [personal|company]               (show or record whether this fleet is personal or company; unset
+                                                     counts as company; #577)
 
 Python 3.9+ stdlib only. The relay (lib/fleet_relay_server.py) runs on some host both fleets reach over HTTPS; neither
 fleet opens a listening socket. The local half (relay.json, the outbox, sealing, receive, dedup, order, RELAY-ACK
@@ -680,8 +684,9 @@ def cmd_status(argv):
     core = _core()
     try:
         cfg = core.load_config()
-        where = "fleet %s via %s, peers: %s" % (cfg["self"]["name"], safe_url(cfg["relay"]["endpoint"]),
-                                                ", ".join(sorted(cfg.get("peers") or {})) or "none")
+        where = "fleet %s (%s) via %s, peers: %s" % (
+            cfg["self"]["name"], core.type_label(cfg["self"]["type"]), safe_url(cfg["relay"]["endpoint"]),
+            ", ".join("%s (%s)" % (f, core.type_label(p["type"])) for f, p in sorted(cfg["peers"].items())) or "none")
     except core.RelayError as e:
         where = "relay.json: %s" % e
     old = _old_code(d, r)
@@ -1082,8 +1087,9 @@ def cmd_join(argv):
             prev = doc["peers"].get(fleet, {})
             if not isinstance(prev, dict):
                 prev = {}
-            if "files" in prev:
-                peer["files"] = prev["files"]
+            for kept in ("files", "type"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
+                if kept in prev:
+                    peer[kept] = prev[kept]
             key = base64.b64decode(peer["pub"], validate=True)
             policy = prev.get("account_claims")
             if policy is True and base64.b64decode(prev["pub"], validate=True) != key:
@@ -1151,8 +1157,9 @@ def cmd_join(argv):
 
 
 def cmd_peer(argv):
-    """fleet relay peer FLEET [--files on|off]: show a peer's settings, or turn its file transfers on or off (#362).
-    Records account exclusions and changes only peers.<fleet>.files in relay.json. Reads no secret and calls no relay."""
+    """fleet relay peer FLEET [--files on|off] [--type personal|company]: show a peer's settings, turn its file
+    transfers on or off (#362), or record whether it is a personal or company fleet (#577). Records account exclusions
+    and changes only peers.<fleet>.files and .type in relay.json. Reads no secret and calls no relay."""
     from fleet_accounts import record_exclusions_for_inspection
     core = _core()
     ap = argparse.ArgumentParser(prog="fleet relay peer")
@@ -1160,6 +1167,7 @@ def cmd_peer(argv):
     ap.add_argument("--files", choices=("on", "off"), help="accept (on, the default) or refuse (off) its file transfers")
     ap.add_argument("--renamed-to", metavar="NEW", help="re-key this peer as NEW by hand, when its rename notice can't "
                     "reach this fleet (#722); keeps allow, files and account_claims")
+    ap.add_argument("--type", choices=core.FLEET_TYPES, help="record it as a personal or company fleet (unset: company)")
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.fleet):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.fleet)
@@ -1173,16 +1181,41 @@ def cmd_peer(argv):
     if a.fleet not in cfg["peers"]:
         raise AgentError("no peer %s in relay.json (peers: %s); add it with fleet relay join --peer %s=PUB"
                          % (a.fleet, ", ".join(cfg["peers"]) or "none", a.fleet))
-    if a.files is not None:
+    if a.files is not None or a.type is not None:
         cfg_path = core.config_path()
         with open(cfg_path) as f:
             doc = json.load(f)
-        doc["peers"][a.fleet]["files"] = a.files == "on"
+        if a.files is not None:
+            doc["peers"][a.fleet]["files"] = a.files == "on"
+        if a.type is not None:
+            doc["peers"][a.fleet]["type"] = a.type
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
         cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     record_exclusions_for_inspection(cfg)
     p = cfg["peers"][a.fleet]
-    print("peer %s: files=%s allow=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none"))
+    print("peer %s: files=%s allow=%s type=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none",
+                                                 core.type_label(p["type"])))
+    return 0
+
+
+def cmd_type(argv):
+    """fleet relay type [personal|company]: show, or record in relay.json self.type, whether this fleet is a personal
+    or a company fleet (#577). Unset counts as company, the stricter one. Changes nothing else; calls no relay."""
+    core = _core()
+    ap = argparse.ArgumentParser(prog="fleet relay type")
+    ap.add_argument("type", nargs="?", choices=core.FLEET_TYPES, help="record this fleet as personal or company")
+    a = ap.parse_args(argv)
+    cfg = core.load_config()  # refuses a broken relay.json before anything is written
+    if a.type is not None:
+        cfg_path = core.config_path()
+        with open(cfg_path) as f:
+            doc = json.load(f)
+        doc["self"]["type"] = a.type
+        _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
+        cfg = core.load_config()
+        if _alive(_row(agent_dir())):
+            print("NOTE the running relay agent still uses the old setting: fleet relay stop, then fleet relay start")
+    print("fleet %s: type=%s" % (cfg["self"]["name"], core.type_label(cfg["self"]["type"])))
     return 0
 
 
@@ -1581,12 +1614,12 @@ def cmd_tick(argv):
 
 
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
-            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "tick": cmd_tick, "rename": cmd_rename}
+            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "tick": cmd_tick, "rename": cmd_rename, "type": cmd_type}
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | tick | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
-         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] | "
-         "rename OLD NEW [--apply] [--grace S] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] | "
+         "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 
 
@@ -1604,7 +1637,11 @@ def main(argv=None):
     if not argv or argv[0] not in COMMANDS:
         core_main = getattr(_core(), "main", None) if argv else None
         if core_main is not None:  # fleet_relay's own subcommands (keys, config), if it has any
-            return core_main(argv)
+            try:
+                return core_main(argv)
+            except (_core().RelayError, ValueError) as e:
+                sys.stderr.write("FAIL %s\n" % e)
+                return 1
         sys.stderr.write(USAGE)
         return 2
     core = _core()

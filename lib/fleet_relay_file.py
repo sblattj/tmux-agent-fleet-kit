@@ -1081,7 +1081,8 @@ def _finish_incoming(cfg, fleet, x, status, detail, rec):
         _ack_file(cfg, fleet, x, status, detail, once=True)
     if status == "delivered" and rec and rec["to_lane"] not in PRIVATE_LANES:
         final = os.path.join(drop_dir(cfg), fleet, x)
-        note = "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet, detail, final)
+        note = _core().inbound_tag(cfg, fleet) + "RELAY-FILE %s from %s@%s: %s in %s" % (x, rec["from_lane"], fleet,
+                                                                                         detail, final)
         res = mesh.deliver("%s@%s" % (rec["from_lane"], fleet), rec["to_lane"], note,
                            message_id="relay-file-%s-%s" % (fleet, x))
         mesh.log("relay: dropped file transfer %s from %s@%s in %s (%s)" % (x, rec["from_lane"], fleet, final, res))
@@ -1392,6 +1393,7 @@ def cli(argv):
     except (ValueError, OSError, _core().RelayError) as e:
         sys.stderr.write("FAIL send-file: %s\n" % e)
         return 1
+    _core().warn_crossing(meta["to"])
     m = meta["manifest"]
     print("QUEUED %s to %s@%s: %d files, %d bytes, %d chunks" % (meta["xfer"], meta["to_lane"], meta["to"],
                                                                  len(m["files"]), m["size"], m["chunks"]))
