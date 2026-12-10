@@ -1123,8 +1123,9 @@ def _on_manifest(cfg, fleet, inner):
     elif lane.upper() == INBOX_INTAKE:
         return _refuse(cfg, fleet, x, "%s takes mail and chat from account routing only" % INBOX_INTAKE)
     if not peer.get("files", True):
-        return _refuse(cfg, fleet, x, "fleet %s does not take files from fleet %s (relay.json peers.%s.files)" % (
-            cfg["self"]["name"], fleet, fleet))
+        return _refuse(cfg, fleet, x, "fleet %s does not take files from fleet %s (relay.json peers.%s.files; "
+                       "turn it on there with: fleet relay peer %s --files on)" % (
+                           cfg["self"]["name"], fleet, fleet, fleet))
     if lane not in peer["allow"]:
         return _refuse(cfg, fleet, x, "%s is not on fleet %s's allowlist for fleet %s" % (
             lane, cfg["self"]["name"], fleet))

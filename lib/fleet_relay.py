@@ -1048,13 +1048,15 @@ def _flush_unsent(cfg):
             mesh.log("relay: refusal %s not written yet (%s: %s)" % (name, type(e).__name__, e))
 
 
-def pump_once(cfg, client, wait=0, *, sender_retries=None):
+def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     """Push every outbox item past relay/outbox.offset, then pull, receive and ack one batch.
 
     client: send(body) -> dict, recv(after, wait) -> {"messages": [...], "cursor": c}, ack(cursor) -> dict; a
     non-200 raises RelayHTTPError(status). A 401 or 403 on send refuses that item to its sender (RELAY-ACK
     refused); 404 too (the relay does not know the fleet). Any other error stops the push and leaves the offset, so
     the next round retries. A RelayHTTPError on recv ends the round with stats["recv_error"] = status (logged).
+    reload: an optional () -> cfg called once the long poll returns, so what it brings is judged by the config as it
+    is now, not as it was when the poll started up to `wait` seconds ago (#589).
     Returns {"pushed", "refused", "received"[, "recv_error"]}."""
     key = relay_key(cfg)
     stats = {"pushed": 0, "refused": 0, "received": []}
@@ -1093,6 +1095,10 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None):
         mesh.log("relay: recv refused by the relay: HTTP %s" % e.status)
         stats["recv_error"] = e.status
         return stats
+    if reload is not None:
+        fresh = reload()
+        if fresh is not None and fresh["peers"] != cfg["peers"]:
+            cfg = dict(fresh, _live_enabled=None)
     last = None
     try:
         for w in got.get("messages") or []:

@@ -1103,12 +1103,25 @@ class TestRelayPeerFiles(RelayAgentBase):
                 self.assertNotIn("Traceback", p.stderr, p.stderr)
                 self.assertEqual(self._raw(), before)
 
-    def test_peer_notes_a_running_agent_must_restart(self):
-        p = self.a.fleet("relay", "peer", "b", "--files", "off")
-        self.assertNotIn("NOTE", p.stdout)  # control: no agent running
+    def test_running_agent_picks_up_peer_files_change_without_restart(self):
+        """#589: the running agent rereads relay.json on its next pump; neither the verb nor a hand edit needs a
+        restart, and a broken hand edit keeps the last good config."""
         self.assert_started(self.a, self.a.start())
-        p = self.a.fleet("relay", "peer", "b", "--files", "on")
-        self.assertIn("NOTE the running relay agent still uses the old setting", p.stdout)
+        wait_for(lambda: "status: ok" in self.a.log())
+        p = self.a.fleet("relay", "peer", "b", "--files", "off")
+        self.assertNotIn("NOTE", p.stdout)
+        self.assertTrue(wait_for(lambda: "relay.json reloaded: peers b(files off)" in self.a.log()), self.a.log())
+        doc = self._cfg()
+        path = os.path.join(self.a.state, "relay.json")
+        with open(path, "w") as f:
+            f.write("{ not json")
+        self.assertTrue(wait_for(lambda: "keeping the last good config" in self.a.log()), self.a.log())
+        doc["peers"]["b"]["files"] = True
+        with open(path, "w") as f:  # a hand edit, in place
+            json.dump(doc, f, indent=1)
+        self.assertTrue(wait_for(lambda: "relay.json reloaded: peers b(files on)" in self.a.log()), self.a.log())
+        self.assertIn("status: ok", self.a.log())
+        self.assertNotIn("crashed", self.a.log())
 
     def test_join_peer_rerun_keeps_files_off(self):
         doc = self._cfg()  # set by hand, so this case is red on the join bug alone
