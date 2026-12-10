@@ -104,8 +104,8 @@ def action_inputs(snapshot, evaluation):
                     comment_threads[digest(name)] = digest(tid)
                     facts[name] = (
                         "first-comment", [loops.comment_key(comment), comment.get("body")])
-    tasks = Counter(str(t.get("text") or "") for t in snapshot.get("tasks") or []
-                    if isinstance(t, dict) and t.get("open"))
+    # issue #551: a reviewer's answered or acked task is no work for it, so it raises no wake
+    tasks = Counter(str(t.get("text") or "") for t in loops.task_status(snapshot, loops._ids(snapshot), role)[0])
     for task, count in tasks.items():
         facts["task:" + task] = ("needs-work", count)
     return {digest(name): (reason, digest(value)) for name, (reason, value) in facts.items()}, comment_threads

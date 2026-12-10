@@ -853,10 +853,11 @@ does not require is a note, and when the PR has no required check at all every r
 the human chose to leave is recorded with `fleet pr-loop check-ack`, pinned at the head sha, so a new commit raises it
 again. A PR whose only red is such a check is waiting on them: its lane can GOAL WAIT and park.
 
-A reviewer loop is not held by what only the author can do (issue #551). An unticked PR-body checkbox whose text one of
-our own comments quotes is answered (a note); one the human said to leave is acked with `fleet pr-loop ack --task`,
+A reviewer loop is not held by what only the author can do (issue #551). An unticked PR-body checkbox that one of our own
+comments or review bodies answers on a line of its own (`docs updated: not needed`) is answered (a note); one the human said to leave is acked with `fleet pr-loop ack --task`,
 pinned at its text. A stamp the human declined is recorded with `fleet pr-loop ack --stamp`, pinned at the head sha,
-and our COMMENT review at the head counts as our stamp. A new commit, or an edited box, raises them again. The author's
+and our COMMENT review at the head counts as our stamp unless an older needs-work stamp of ours still stands
+(GitHub only for now). A new commit, or an edited box, raises them again. The author's
 own open tasks always count.
 
 A parked loop lane whose PR waits on us is woken by the next sweep (`WAKE`), unless nothing changed since its last

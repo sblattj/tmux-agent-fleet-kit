@@ -53,8 +53,34 @@ class TestAnsweredTasks(unittest.TestCase):
         self.assertNotIn("open-task", codes(ev))
 
     def test_match_ignores_case_and_whitespace(self):
-        ev = P.evaluate(reviewer_snap("re the box  DOCS\nupdated : fine as is"))
+        ev = P.evaluate(reviewer_snap("re the boxes:\n  DOCS   Updated :  fine as is"))
         self.assertEqual(ev["state"], "waiting-on-them", ev)
+
+    def test_a_quoted_box_with_a_verdict_answers(self):
+        ev = P.evaluate(reviewer_snap("> - [ ] **docs updated** - not needed"))
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+
+    def test_the_words_inside_a_sentence_do_not_answer(self):
+        ev = P.evaluate(reviewer_snap("I have not run the tests yet", tasks=[{"open": True, "text": "tests"}]))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("open-task", codes(ev))
+        ev = P.evaluate(reviewer_snap("tests: ran them, green", tasks=[{"open": True, "text": "tests"}]))  # control
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+
+    def test_a_bare_quote_of_the_box_does_not_answer(self):
+        ev = P.evaluate(reviewer_snap("> - [ ] %s\nplease tick this" % TASK))
+        self.assertIn("open-task", codes(ev))
+
+    def test_a_longer_box_starting_with_the_same_words_is_not_answered(self):
+        ev = P.evaluate(reviewer_snap("docs: fine", tasks=[{"open": True, "text": "docs updated"}]))
+        self.assertIn("open-task", codes(ev))
+
+    def test_our_review_body_answers(self):
+        s = reviewer_snap()
+        s["myReviewBodies"] = ["two nits inline\n\n%s: not needed" % TASK]
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        self.assertIn("task-answered", codes(ev))
 
     def test_a_comment_by_someone_else_does_not_answer(self):
         s = reviewer_snap()
@@ -124,6 +150,11 @@ class TestAckedTasksAndStamp(unittest.TestCase):
         self.assertEqual(ev["state"], "waiting-on-us", ev)
         self.assertIn("no-stamp", codes(ev))
 
+    def test_no_declined_note_when_our_stamp_is_current(self):
+        ev = P.evaluate(base_snap(ackedStamp={"sha": HEAD}))
+        self.assertEqual(ev["state"], "waiting-on-them")
+        self.assertNotIn("stamp-declined", codes(ev))
+
     def test_declined_stamp_does_not_hide_a_reply_to_us(self):
         s = base_snap(myStamp=None, lastReviewedSha=None, ackedStamp={"sha": HEAD})
         s["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T10:00:00Z", "body": "why?"})
@@ -141,10 +172,17 @@ class TestCommentReviewStamp(unittest.TestCase):
         self.assertIn("no-stamp", codes(P.evaluate(base_snap(myStamp=None))))
 
     def test_comment_review_at_head_counts_as_our_stamp(self):
-        for stamp in (None, {"value": "needs-work", "sha": OLD}):
+        for stamp in (None, {"value": "approved", "sha": OLD}):
             ev = P.evaluate(base_snap(myStamp=stamp, myCommentReview={"sha": HEAD, "at": "2026-11-22T10:00:00Z"}))
             self.assertEqual(ev["state"], "waiting-on-them", (stamp, ev))
             self.assertIn("stamp-comment", codes(ev))
+
+    def test_comment_review_never_covers_a_stale_needs_work_stamp(self):
+        # our old needs-work still blocks the author on the host: we owe a fresh stamp
+        ev = P.evaluate(base_snap(myStamp={"value": "needs-work", "sha": OLD}, myCommentReview={"sha": HEAD}))
+        self.assertEqual(ev["state"], "waiting-on-us", ev)
+        self.assertIn("stale-stamp", codes(ev))
+        self.assertNotIn("stamp-comment", codes(ev))
 
     def test_comment_review_at_an_old_head_does_not(self):
         s = base_snap(myStamp=None, lastReviewedSha=OLD, myCommentReview={"sha": OLD})
@@ -159,7 +197,10 @@ class TestCommentReviewStamp(unittest.TestCase):
         self.assertNotIn("stamp-comment", codes(ev))
 
     def test_fingerprint_unchanged_without_a_comment_review(self):
-        self.assertEqual(P.fingerprint(base_snap()), P.fingerprint(dict(base_snap())))
+        # the values 0295c8d2 (before #551) computed for this snapshot: recorded fingerprints stay valid
+        self.assertEqual(P.fingerprint(base_snap()), "841c0e3b9c0a9183")
+        self.assertEqual(P.fingerprint(base_snap(), tracked=True), "36b78122fbf32af4")
+        self.assertNotEqual(P.fingerprint(base_snap()), P.fingerprint(base_snap(myReviewBodies=["x: y"])))
         self.assertNotEqual(P.fingerprint(base_snap()), P.fingerprint(base_snap(myCommentReview={"sha": HEAD})))
 
 
@@ -199,6 +240,22 @@ class TestGithubCommentReview(StateCase):
         self.assertNotIn("myCommentReview", s)
         s["tasks"] = []
         self.assertIn("no-stamp", codes(P.evaluate(s)))
+
+
+class TestPollerTasks(unittest.TestCase):
+    """The poller's wake facts follow the same task rule: an answered or acked box raises no needs-work wake."""
+    def facts(self, snap, role):
+        import fleet_pr_poller as W
+        return W.action_inputs(snap, P.evaluate(snap, role))[0]
+
+    def test_answered_task_raises_no_wake_for_the_reviewer(self):
+        import fleet_pr_poller as W
+        task_fact = W.digest("task:" + TASK)
+        self.assertIn(task_fact, self.facts(reviewer_snap(), "reviewer"))  # control
+        self.assertNotIn(task_fact, self.facts(reviewer_snap("%s: n/a" % TASK), "reviewer"))
+        acked = dict(reviewer_snap(), ackedTasks={TASK: True})
+        self.assertNotIn(task_fact, self.facts(acked, "reviewer"))
+        self.assertIn(task_fact, self.facts(author_snap("%s: will do" % TASK), "author"))
 
 
 class TestAckCli(StateCase):
@@ -267,6 +324,22 @@ class TestAckCli(StateCase):
         r = self.fleet("ack", KEY, self.write(reviewer_snap()), "T1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("OK acked %s thread T1" % KEY, r.stdout)
+        e = P.load_registry()["loops"][KEY]
+        self.assertEqual(e["acked"], {"T1": "2026-11-20T11:00:00Z"})
+        self.assertNotIn("ackedTasks", e)
+        self.assertNotIn("OK updated", r.stdout)
+
+    def test_task_number_follows_eval_and_rejects_odd_digits(self):
+        self.loop()
+        path = self.write(reviewer_snap(tasks=[{"open": True, "text": ""}, {"open": True, "text": TASK}]))
+        r = self.fleet("ack", KEY, path, "--task", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("task %r" % TASK, r.stdout)
+        r = self.fleet("ack", KEY, path, "--task", "1")  # a box with no text cannot be pinned
+        self.assertEqual(r.returncode, 2)
+        r = self.fleet("ack", KEY, path, "--task", "\u00b2")
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
 
     def test_reviewer_lane_goal_names_task_and_stamp_acks(self):
         doc = json.dumps(P.goal_doc(KEY, "reviewer", "prl-widget-12"))

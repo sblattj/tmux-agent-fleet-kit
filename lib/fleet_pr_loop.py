@@ -324,16 +324,34 @@ def norm_text(text):
     return " ".join(str(text or "").casefold().split())
 
 
+TASK_LEAD = re.compile(r"^(?:>\s*)*(?:[-*+]\s+)?(?:\[[ xX]\]\s*)?[*_`]*")
+TASK_SEP = re.compile(r"^[*_`]*\s*(?::|=|->|\u2192|-|\u2013|\u2014)\s*\S")
+
+
+def answer_lines(body):
+    """Our comment's lines with a quote, list or checkbox lead and emphasis stripped, normalized (issue #551)."""
+    return [norm_text(TASK_LEAD.sub("", line.strip())) for line in str(body or "").splitlines()]
+
+
+def answers_task(task, lines):
+    """A line of ours that starts with the task's text, then a separator and a verdict: `docs updated: not needed`.
+    A bare quote of the box, or the words inside a sentence, is no answer (fail closed)."""
+    return any(line.startswith(task) and TASK_SEP.match(line[len(task):]) for line in lines)
+
+
 def task_status(snap, ids, role):
     """Issue #551: the open PR-body tasks as (open, answered, acked) lists of task dicts. Only a reviewer splits them:
-    a task whose text appears in one of our own non-bot comments (any thread, matched by norm_text) is answered, one
-    acked at its text (`fleet pr-loop ack --task`) is acked. The author's open tasks always stay open."""
+    a task one of our own non-bot comments (any thread) or review bodies (`myReviewBodies`) answers on a line of its
+    own (answers_task) is answered; one acked at its text (`fleet pr-loop ack --task`) is acked. The author's open
+    tasks always stay open."""
     tasks = [t for t in snap.get("tasks") or [] if isinstance(t, dict) and t.get("open")]
     if role != "reviewer":
         return tasks, [], []
-    ours = [norm_text(c.get("body")) for th in snap.get("threads") or [] if isinstance(th, dict)
-            for c in th.get("comments") or [] if isinstance(c, dict) and not is_bot(c)
-            and str(c.get("author") or "").casefold() in ids]
+    bodies = [c.get("body") for th in snap.get("threads") or [] if isinstance(th, dict)
+              for c in th.get("comments") or [] if isinstance(c, dict) and not is_bot(c)
+              and str(c.get("author") or "").casefold() in ids]
+    bodies += [b for b in snap.get("myReviewBodies") or [] if isinstance(b, str)]
+    ours = [line for b in bodies for line in answer_lines(b)]
     pins = snap.get("ackedTasks") if isinstance(snap.get("ackedTasks"), dict) else {}
     pinned = {norm_text(k) for k in pins}
     left, answered, acked = [], [], []
@@ -341,7 +359,7 @@ def task_status(snap, ids, role):
         n = norm_text(t.get("text"))
         if n and n in pinned:
             acked.append(t)
-        elif n and any(n in body for body in ours):
+        elif n and answers_task(n, ours):
             answered.append(t)
         else:
             left.append(t)
@@ -465,11 +483,13 @@ def evaluate(snap, as_=None, regex=None):
         declined = snap.get("ackedStamp") if isinstance(snap.get("ackedStamp"), dict) else {}
         commented = snap.get("myCommentReview") if isinstance(snap.get("myCommentReview"), dict) else {}
         current = bool(stamp and head and stamp.get("sha") == head)
-        if head and declined.get("sha") == head:
+        if head and not current and declined.get("sha") == head:
             q = ack_call(declined)
             why("stamp-declined", "no stamp at %s: %s (fleet pr-loop ack --stamp); a new commit raises it again" % (
                 _short(head), ("declined by human (%s)" % q) if q else "acked"))
-        elif head and not current and commented.get("sha") == head:
+        elif (head and not current and commented.get("sha") == head
+              and (not stamp or (stamp.get("value") or "") == "approved")):
+            # a stale needs-work stamp still blocks the author on the host, so a COMMENT review never covers it
             why("stamp-comment", "our COMMENT review at %s counts as our stamp; a new commit raises it again"
                 % _short(head))
         else:
@@ -783,6 +803,8 @@ def fingerprint(snap, *, tracked=False):
                            if isinstance(t, dict) and t.get("open"))}
     if isinstance(snap.get("myCommentReview"), dict):  # issue #551; absent keeps older fingerprints unchanged
         doc["commentReview"] = snap["myCommentReview"].get("sha") or ""
+    if snap.get("myReviewBodies"):  # issue #551: a review body can answer a task
+        doc["reviewBodies"] = [str(b) for b in snap["myReviewBodies"]]
     if tracked:
         doc.update(merge=[pr.get("draft"), pr.get("reviewDecision"), pr.get("mergeBlocked")],
                    reviewRevision=pr.get("reviewRevision"), vote=snap.get("myVoteRevision"),
@@ -1534,6 +1556,7 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     commented = [r for r in mine if r.get("state") == "COMMENTED" and (r.get("body") or "").strip()]
     my_comment_review = ({"sha": (commented[-1].get("commit") or {}).get("oid"), "at": commented[-1].get("submittedAt")}
                          if commented else None)
+    review_bodies = [r["body"] for r in mine if (r.get("body") or "").strip()]
     reviewers = []
     for rr in (p.get("reviewRequests") or {}).get("nodes") or []:
         who = _login((rr or {}).get("requestedReviewer"))
@@ -1580,7 +1603,8 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
                    **({"checks": checks} if checks else {})},
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp,
-            **({"myCommentReview": my_comment_review} if my_comment_review else {})}
+            **({"myCommentReview": my_comment_review} if my_comment_review else {}),
+            **({"myReviewBodies": review_bodies} if review_bodies else {})}
     if tracked:
         if roll in {"PENDING", "EXPECTED"}:
             snap["pr"]["checksPending"] = True
@@ -1740,12 +1764,12 @@ def cmd_ack(a):
                 tid, a.key, ", ".join(sorted(by_id)) or "none"), 2)
         pins[tid] = {"at": comment_key(last), "call": call} if call else comment_key(last)
     open_tasks = [str(t.get("text") or "").strip() for t in s.get("tasks") or []
-                  if isinstance(t, dict) and t.get("open") and norm_text(t.get("text"))]
+                  if isinstance(t, dict) and t.get("open")]  # numbered as eval lists them
     task_pins = {}
     for want in tasks_in:
-        hit = [t for t in open_tasks if norm_text(t) == norm_text(want)]
-        if not hit and want.strip().isdigit() and 1 <= int(want) <= len(open_tasks):
-            hit = [open_tasks[int(want) - 1]]
+        hit = [t for t in open_tasks if norm_text(t) and norm_text(t) == norm_text(want)]
+        if not hit and re.fullmatch(r"[0-9]+", want.strip()) and 1 <= int(want) <= len(open_tasks):
+            hit = [open_tasks[int(want) - 1]] if norm_text(open_tasks[int(want) - 1]) else []
         if not hit:
             _die("ack: no open task %r in the snapshot of %s (open tasks: %s)" % (
                 want, a.key, "; ".join("%d %s" % (i + 1, t) for i, t in enumerate(open_tasks)) or "none"), 2)
