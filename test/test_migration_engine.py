@@ -1377,5 +1377,78 @@ class CommandSourceNotice(Case):
                 self.assertEqual(self.notices(out), [])
 
 
+class OutboxSendNotice(Case):
+    """Issue #593: a 0.x outbox.json that sends is copied by 1.x until it has the 1.x keys and a command that reads
+    the send-time receipt. The move names what to set, in the plan and at the end, and leaves the file alone."""
+    OLD_SCRIPT = ('import json, sys\nrow = json.load(open(sys.argv[2]))\n'
+                  'if row["state"] != "staged":\n    sys.exit(1)\n')
+
+    def notices(self, text):
+        return [line for line in text.splitlines() if "NOTICE" in line and "outbox.json" in line]
+
+    def example(self, name="outbox.example.json"):
+        return json.loads((ROOT / "docs" / name).read_text())
+
+    def check(self, cfg, *expected, absent=()):
+        for mode in ({"dry_run": True}, {}):
+            with self.subTest(mode=mode):
+                self.fresh()  # a moved box plans nothing, so each mode starts from a 0.x box
+                self.put("config/outbox.json", cfg)
+                before = self.path("config/outbox.json").read_text()
+                lines = self.notices(self.run_it(**mode))
+                if not expected:
+                    self.assertEqual(lines, [])
+                    continue
+                self.assertEqual(len(lines), 1, lines)
+                for text in expected:
+                    self.assertIn(text, lines[0])
+                for text in absent:
+                    self.assertNotIn(text, lines[0])
+                self.assertEqual(self.path("config/outbox.json").read_text(), before)
+
+    def test_the_0x_whosaid_example_with_sending_on_gets_the_keys_named(self):
+        cfg = {"adapter": {"format": "whosaid", "list": ["whosaid", "drafts", "list", "--all", "--json"],
+                           "stage": ["whosaid", "drafts", "stage", "{id}"]},
+               "send": {"enabled": True, "command": ["whosaid", "drafts", "send", "{id}", "--approval-file",
+                                                     "{approval_file}"], "unconfirmed_exit": [3]}}
+        self.check(cfg, "1.x copies every draft by hand until you set send.snapshot to true", "set adapter.show",
+                   "set switches.teams to true", "WHOSAID_DRAFTS_SEND=1", "docs/outbox.example.json")
+
+    def test_a_0x_send_script_is_named_and_must_be_ported(self):
+        scratch = tempfile.TemporaryDirectory(prefix="fleet-engine-script-")  # outlives fresh()
+        self.addCleanup(scratch.cleanup)
+        script = Path(scratch.name) / "send-0x.py"
+        script.write_text(self.OLD_SCRIPT)
+        cfg = {"send": {"enabled": True, "command": ["python3", str(script), "{id}", "{approval_file}"]}}
+        self.check(cfg, "set send.snapshot to true", "(python3, send-0x.py)", "delivery-unclear, not staged",
+                   "before you set send.snapshot", absent=(scratch.name,))
+        cfg["send"]["snapshot"] = True
+        cfg["switches"] = {"teams": True}
+        self.check(cfg, "its send command still reads the 0.x approval file or wants the draft staged",
+                   "refuses every send", absent=("until you set",))
+
+    def test_a_secret_in_the_command_is_never_printed(self):
+        cfg = {"send": {"enabled": True, "command": ["env", "TOKEN=fake-secret-6e1d", "/opt/bin/sender",
+                                                     "--key=fake-secret-6e1d", "{id}"]}}
+        self.check(cfg, "set send.snapshot to true", "(sender)", absent=("fake-secret-6e1d", "/opt/bin"))
+
+    def test_1x_ready_or_sending_off_or_no_file_gets_none(self):
+        on = self.example()
+        on["send"]["enabled"], on["switches"]["teams"] = True, True
+        ledger = self.example("outbox.whosaid-ledger.example.json")
+        ledger["send"]["enabled"], ledger["switches"]["teams"] = True, True
+        for cfg in (on, ledger, self.example(), {"send": {"enabled": False, "command": ["x"]}}, None):
+            with self.subTest(cfg=cfg):
+                if cfg is None:
+                    self.path("config/outbox.json").unlink(missing_ok=True)
+                    self.assertEqual(self.notices(self.run_it(dry_run=True)), [])
+                else:
+                    self.check(cfg)
+
+    def test_an_unreadable_file_says_it_cannot_check(self):
+        self.put("config/outbox.json", "{")
+        self.assertIn("can't check outbox.json", "\n".join(self.notices(self.run_it(dry_run=True))))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

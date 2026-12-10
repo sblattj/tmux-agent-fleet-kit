@@ -988,17 +988,17 @@ fleet mcp check [NAME ..] [--role R] [--call NAME:TOOL:JSON]... [--timeout S] [-
 
 ## fleet outbox (lib/fleet_outbox.py, issue #151; docs/design/outbox-desk.md)
 State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, state, sha, stagedSha, messageId, flag,
-...}, `log.jsonl` (append-only, ids and hashes, never text), `approvals.jsonl`, `approvals/<aid>.json` (600),
+...}, `log.jsonl` (append-only, ids and hashes, never text), `approvals.jsonl`, `send-XXXXXXXX/` (700, a send's receipt while its command runs),
 `bodies/<id>.md` (600), `living.json` (reminders and questions), `parts/<sha256>.md` (merged texts). States: drafted,
 verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX_CONFIG`, else
-`${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json`); no file = no adapter and send off.
+`${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json` for whosaid drafts, `docs/outbox.whosaid-ledger.example.json` for drafts added here; both ship with sending off); no file = no adapter and send off.
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
   [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]`: `OK ID drafted (chat C ...)`. A draft that is to be
   sent needs `--app` and its full text. An open draft with text and the same `--app` and exact `--thread` takes the new one in:
   `MERGE NEW into OLD: ...` (#492). Otherwise, a chat holding another open draft: `ASK chat C already holds open draft OLD ...` on
   stdout, exit 3, nothing written. `--join OLD` drops OLD (`droppedReason: joined into ID`); `--separate` keeps both
   (`dup-chat`). New text on a staged ID: state stale.
-- `verify ID` (drafted|stale -> verified), `stage ID [--replace]` (runs `adapter.stage` with `{id}` when set; a failing command
+- `verify ID` (drafted|stale -> verified), `stage ID [--replace]` (runs `adapter.stage` with `{id}` when set, and `{stage_file}`: a JSON file `{id, app, destination, threadId, body_file, bodyHash, attachments, mentions}` that exists only while the command runs, for a draft added here (#593); a failing command
   leaves the state, exit 1; an already-staged draft is refused with `FAIL ID is already staged ...`, exit 1, nothing run,
   unless `--replace`, which runs `adapter.replace` (whosaid format default: `adapter.stage` plus `--replace`; a fleet adapter
   without one refuses `--replace`; `replace` without `stage` is a config error; on a draft that isn't staged `--replace` runs
@@ -1028,7 +1028,10 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   approval is refused.
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.
-  Spends the approval and sets `delivery-unclear` first, then runs the command. Exit 0 with a valid receipt makes it `sent`.
+  With `{stage_file}` in `adapter.stage`, a draft added here must be staged with its current text first, else `FAIL send: stage the draft ...`, exit 1, nothing spent (#593).
+  Spends the approval and sets `delivery-unclear` first, then runs the command. `{approval_file}` is the receipt,
+  written now (not at approve) and deleted when the command returns; keys and the refusal list for a custom command:
+  docs/design/outbox-desk.md, "The send receipt". The native whosaid receipt (`mid: null`) counts under either format. Exit 0 with a valid receipt makes it `sent`.
   An exit code in `send.unconfirmed_exit`, any failure or a killed process leaves it
   `delivery-unclear`, with the approval spent and no retry. An exit code in `send.not_delivered_exit` whose
   last output line is JSON with `ok` false, `sent` false and no message id means nothing went out: the draft goes back to

@@ -99,11 +99,75 @@ or `result` with `sent`, `delivered`, `success` or `succeeded`, and `ok`, `sent`
 `true`. All supplied fields must agree. A bare ID or ID-only object, unknown fields, duplicate keys, extra
 output and error-shaped IDs leave delivery unclear.
 
+### The send receipt (`{approval_file}`)
+
+`fleet outbox send` writes the receipt at send time, not at approve, into a private `outbox/send-XXXXXXXX/`
+directory (mode 700) with `approval.json`, `body` and `attachment-N` copies, and deletes the directory when the
+command returns. It exists only while the command runs: read it then, never later. By the time the command
+starts, the draft's state is already `delivery-unclear`, its `sendSnapshot` is set and its `approval` is spent.
+A command that waits for `staged`, or looks for the 0.x `outbox/approvals/<approval>.json` file written at
+approve, refuses every send (issue #593).
+
+`approval.json` is one JSON object with these keys:
+
+| key | what it holds |
+|---|---|
+| `approval` | the approval id the human's `send NUMBER` made |
+| `id`, `revision` | the draft id and the draft's send revision |
+| `hash` | what the send must match: for `format: whosaid` whosaid's opaque `adapterHash`, else the body's SHA-256 (= `bodyHash`) |
+| `bodyHash`, `body_file` | the SHA-256 of the body and the path of its snapshot copy; send exactly these bytes |
+| `app`, `destination`, `threadId` | where it goes: the app, the chat's name and the exact thread id |
+| `attachments` | `[{name, hash, path}]`: the original file name, the SHA-256 of its bytes and the snapshot copy |
+| `adapterHash`, `mentions` | whosaid drafts only |
+| `number`, `version`, `fingerprint` | the card the human saw: `send N` names `number` |
+| `words`, `by`, `decision_id`, `at`, `turn` | the human's typed words (`send N`), `human`, the DECIDE call, when, and the typed turn when `send.require_typed_turn` is on |
+| `used`, `maskedCount` | always `false` in the receipt; how many values the card masked |
+
+A custom send command (`format: fleet`) must refuse, exit non-zero and send nothing when:
+
+- the receipt can't be read, isn't one JSON object, or its `id` isn't the `{id}` it was given;
+- `words` isn't exactly `send <number>`, or `by`, `decision_id` or `approval` is empty;
+- the SHA-256 of `body_file` isn't `bodyHash`, or (for `format: fleet`) `hash` isn't `bodyHash`;
+- any attachment's bytes don't hash to its `hash`, or the set of names differs from what it would attach;
+- `app` isn't one it sends, or `threadId` or `destination` doesn't name the chat it would open;
+- the app's compose box doesn't hold exactly this draft right before the press.
+
+On success it prints one receipt on stdout and exits 0: a generic receipt with a message id and a success field
+(above), or the native whosaid receipt (below). Exit `send.unconfirmed_exit` when the press may have happened but
+wasn't confirmed, and `send.not_delivered_exit` only when it knows nothing went out.
+
+### Sending Teams through whosaid
+
+whosaid v1.64.0 or later reads this receipt with `whosaid drafts send ID --approval-file FILE`, and only with
+`WHOSAID_DRAFTS_SEND=1` in its environment, which is why both examples put `env WHOSAID_DRAFTS_SEND=1` in front
+of the command. That is safe to ship because `send.enabled` stays `false` until you turn it on.
+
+- `docs/outbox.example.json` (`format: whosaid`): drafts written and staged in whosaid, synced into the ledger.
+- `docs/outbox.whosaid-ledger.example.json` (`format: fleet`): drafts added with `fleet outbox add --thread`.
+  `adapter.stage` gets `{stage_file}`, a JSON file `{id, app, destination, threadId, body_file, bodyHash,
+  attachments: [original paths], mentions}` that exists only while the stage command runs; `whosaid drafts
+  stage-file` puts the draft in the chat's compose box and never sends. Send refuses such a draft, before the
+  approval is spent, until this exact text is staged. `whosaid drafts send ID --snapshot` then presses send for
+  the receipt alone. A send that comes back not delivered (`send.not_delivered_exit`) returns the draft to
+  `verified`, so stage it again before OUTBOX retries on the same approval. This path needs whosaid v1.65.0 or later (`drafts stage-file` and `send --snapshot` first shipped there).
+
+To turn either on: copy it to `outbox.json`, set `send.enabled` and `switches.teams` to `true`, then check
+`fleet outbox switches` says `send` for teams. `whosaid drafts send ... --dry-run` runs every check on a receipt
+without pressing.
+
+### Moving from 0.x
+
+0.x had no `send.snapshot`, no `switches`, wrote the approval file at approve and left the draft `staged` while the
+command ran. `fleet update` names each missing key and an unported send script in a `migration: NOTICE` line and
+leaves `outbox.json` alone; until it is fixed, 1.x copies every draft by hand.
+
 The native whosaid receipts from v1.60.0 and commit `c83748133` identify the approved draft, chat, thread,
 content hash and approval. They report zero exit, `ok: true`, `result: "sent"`, and `sent: true` after confirming
 that the compose box emptied and the sent message appeared. Both versions emit `mid: null`. The newer
 receipt also echoes the approved app, destination, thread, body hash, mentions and attachment digests. Fleet
 verifies the echoed fields against the spent approval and records a successful native send with no message ID.
+It takes this receipt under either format, so `whosaid drafts send --snapshot` for a ledger-only draft
+(`format: fleet`) records `sent`, not `delivery-unclear`.
 
 OUTBOX durably spends the approval and sets the state to `delivery-unclear` before releasing the ledger lock and
 starting the adapter. Failures, process termination and configured unconfirmed exits leave that state visible in
@@ -129,7 +193,7 @@ never message text; the adapter's error output is not logged either, because it 
 `outbox.json` (`$FLEET_OUTBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json`):
 
 ```json
-{"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}"],
+{"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}", "{stage_file}"],
              "replace": [argv, "{id}"], "reconcile": [argv]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
@@ -150,8 +214,9 @@ staged text, attachment paths, mentions, destination and opaque content hash. A 
 whosaid before preview. When both apps have the same ID, sync still tracks whosaid's current state and flags.
 For automated preview, approval or send, use a whosaid ID that the local ledger does not already own. The live
 whosaid draft must be staged before dispatch. The send receipt distinguishes its opaque hash from the body SHA-256.
-The example whosaid configuration stays disabled. A whosaid send adapter needs to consume the receipt snapshot or
-enforce equality of its payload and routing under its own lock. Without an outbox config, fleet uses the local
+The example whosaid configurations ship with `send.enabled: false` and every switch off; see "Sending Teams
+through whosaid" for turning one on. A send adapter needs to consume the receipt snapshot or enforce equality of its
+payload and routing under its own lock. Without an outbox config, fleet uses the local
 ledger and leaves sending off.
 
 ## Tests
