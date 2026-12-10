@@ -23,7 +23,7 @@ Note: the OpenCode v1 agent schema (`description`, `mode`, `prompt`, `tools`, `p
 `plan_enter` and `plan_exit` denies) is PROVEN on OpenCode 1.18.25 (`test/test_opencode_noblock.sh`,
 `test/test_probe_opencode_tools.sh`): every role denies `question`, `plan_enter` and `plan_exit`; non-`probe` roles deny
 `opencode upgrade*`; and every role other than `auth` (and `probe`, which denies all `bash`) denies interactive
-`opencode auth|providers|console login|logout|switch` and `opencode mcp auth*` while keeping `opencode mcp auth list*|ls*`
+`opencode auth|providers|console login|logout|switch` and `opencode mcp auth*` while keeping `opencode mcp auth list|ls`
 allowed. `install/opencode.sh` rewrites `prompt` `{file:...}` to the installed absolute path.
 
 Every role denies AskUserQuestion at launch (`--disallowed-tools`). Claude worker lanes also deny Workflow, ScheduleWakeup and ReportFindings, except tools named in the goal's `keepTools` or `--keep-tools`. Only route, or an unset `FLEET_ROLE`

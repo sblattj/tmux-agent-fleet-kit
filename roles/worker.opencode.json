@@ -52,10 +52,14 @@
       "*/opencode console switch*": "deny",
       "opencode mcp auth*": "deny",
       "*/opencode mcp auth*": "deny",
-      "opencode mcp auth list*": "allow",
-      "*/opencode mcp auth list*": "allow",
-      "opencode mcp auth ls*": "allow",
-      "*/opencode mcp auth ls*": "allow"
+      "opencode mcp auth list": "allow",
+      "opencode mcp auth list *": "allow",
+      "*/opencode mcp auth list": "allow",
+      "*/opencode mcp auth list *": "allow",
+      "opencode mcp auth ls": "allow",
+      "opencode mcp auth ls *": "allow",
+      "*/opencode mcp auth ls": "allow",
+      "*/opencode mcp auth ls *": "allow"
     },
     "question": "deny",
     "plan_enter": "deny",
