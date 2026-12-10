@@ -41,9 +41,14 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
+
+if os.path.dirname(os.path.abspath(__file__)) not in sys.path:  # loaded by file path too
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_cdp_front  # noqa: E402  the idp-front records a browser step reports
 
 A = None  # lib/fleet_auth.py, set by bind()
 
@@ -334,6 +339,8 @@ def login(ask_id="", expect_account="", expect_org=""):
         env = {"FLEET_AUTH_CLAUDE_URL": url, "FLEET_AUTH_STEP_DIR": sdir}
         opened = True
         w = _step(argv, "whoami", env)
+        for f in fleet_cdp_front.clean_records(w):  # a login page fronted because it drew nothing while hidden
+            _log("idp-front", step="whoami", sign_in=row["id"], **f)
         page = parse_logged_in(w.get("loggedInAs")) if w.get("ok") else None
         if not matches(page, email):
             seen = ("%s***@%s" % page) if page else (w.get("reason") or "no readable 'Logged in as'")

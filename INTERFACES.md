@@ -3593,7 +3593,10 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   landed on another account or org. Prints `OK|FAIL claude login: <reason>`; `--json` adds `rc`. Step: default
   `bin/fleet-auth-claude-cdp` (`CDP_BASE`), or `FLEET_AUTH_CLAUDE_DRIVER` (JSON argv) / `auth/claude-login.json`
   `{"driver"}`; actions `whoami`, `authorize`, `close` (every exit after `whoami`). Paths: `FLEET_AUTH_CLAUDE` (the
-  binary), `FLEET_AUTH_CLAUDE_JSON` (the config). Row: `claude-login`.
+  binary), `FLEET_AUTH_CLAUDE_JSON` (the config). Row: `claude-login`. A consent or sign-in page that stays empty
+  while hidden is brought to the front once, for at most `FLEET_AUTH_FRONT_SECS` (default and ceiling 5), under the
+  `fleet browse fg` lock, then the human's front tab gets it back (`lib/fleet_cdp_front.py`, #576); row `idp-front`
+  {idp (origin only), result rendered|still-empty|busy|failed, secs, restored, step, sign_in}.
 - Times: a bare `HH:MM` is UTC (the log's zone); yesterday's when today's is over an hour ahead. `trace` also
   searches the same clock time read as local when that differs, matches each row's `at` or `when`, and prints
   `searched <UTC|local|as given> reading: ... UTC = ... local (<zone>)` per window (text mode; `--json` stays a list).
