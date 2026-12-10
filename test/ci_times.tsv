@@ -80,6 +80,7 @@ test_ci_parts.py	3.0
 test_claude_md.sh	6.1
 test_codex_goal.sh	45.3
 test_codex_noblock.sh	18.1
+test_codex_update_menu.sh	24.4
 test_contracts.py	2.6
 test_cost_mode.py	47.8
 test_cost_mode_e2e.sh	62.4
@@ -90,6 +91,7 @@ test_decide_doorbell.py	12.6
 test_decide_learn_upkeep.py	3.1
 test_decide_lessons.py	389.9
 test_decide_queue.py	253.1
+test_decide_release_queue.py	4.4
 test_decide_send.py	176.8
 test_decide_send_calls.py	168.3
 test_decide_send_quiz.py	46.2
@@ -240,10 +242,13 @@ test_opencode_read.py	34.1
 test_opencode_resume.sh	14.3
 test_outbox.sh	19.1
 test_outbox_desks.sh	23.8
+test_outbox_dispatch.py	11.5
 test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_living.py	177.8
 test_outbox_living_faults.py	160.4
 test_outbox_living_unclear.py	220.0
+test_outbox_refresh.py	33.9
+test_outbox_refresh_joint.py	2.4
 test_outbox_regress.sh	144.4
 test_outbox_review.sh	72.2
 test_outbox_review_second.sh	72.2
