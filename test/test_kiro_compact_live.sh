@@ -24,7 +24,7 @@ env -u KIRO_API_KEY "$KBIN" whoami >/dev/null 2>&1 || skip "kiro-cli is not logg
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleetkcl.XXXXXX"); T=$(cd "$T" && pwd)
 export FLEET_KIRO_BIN=$KBIN
-export KIRO_HOME=$T/src-kiro  # the lanes' source home: empty, so no human MCP server starts in a test lane
+export KIRO_HOME=$T/src-kiro  # the lanes' source home: a fresh install/kiro.sh home, so no human MCP server starts in a test lane
 export FLEET_TMUX_SOCKET=fleetkcl-$$
 export FLEET_TMUX_SESSION=kclsess
 export FLEET_STATE=$T/state
@@ -38,6 +38,10 @@ export FLEET_ROLES_FILE=$T/roles.toml
 . "$HERE/live_home.sh"
 live_home_begin "$T"
 mkdir -p "$FLEET_STATE" "$KIRO_HOME/settings" "$KIRO_HOME/sessions" "$T/work"
+# seed the source as a real box has it (install/kiro.sh: fleet agents, fleet MCP, chat.disableTrustAllConfirmation);
+# the overlay mirrors it, so an unseeded home stops at kiro's trust-all dialog exactly as ~/.kiro would without an install
+FLEET_CONFIG_DIR=$T/fleet-config bash "$HERE/../install/kiro.sh" --no-desks --prefix "$T/prefix" > "$T/install.log" 2>&1 \
+  || { cat "$T/install.log"; echo "FAIL install/kiro.sh into the scratch source home"; exit 1; }
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
