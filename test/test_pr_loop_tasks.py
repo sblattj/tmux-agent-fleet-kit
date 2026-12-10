@@ -88,7 +88,10 @@ class TestAnsweredTasks(unittest.TestCase):
 
     def test_a_hyphenated_word_or_an_empty_cell_does_not_answer(self):
         for task, line in (("docs", "docs-related changes look fine"), ("follow", "follow-up needed"),
-                           ("docs updated", "| docs updated |"), ("docs updated", "docs updated:")):
+                           ("docs updated", "| docs updated |"), ("docs updated", "| docs updated | |"),
+                           ("docs updated", "| docs updated |  |"), ("docs updated", "docs updated:"),
+                           ("docs updated", "> - [ ] docs updated\n## Other notes"),
+                           ("docs updated", "### docs updated\n### tests added")):
             ev = P.evaluate(reviewer_snap(line, tasks=[{"open": True, "text": task}]))
             self.assertIn("open-task", codes(ev), (task, line))
 
@@ -259,8 +262,30 @@ class TestGithubCommentReview(StateCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
-    def review(self, state, sha, at, body=""):
-        return {"state": state, "body": body, "author": {"login": ME}, "commit": {"oid": sha}, "submittedAt": at}
+    def review(self, state, sha, at, body="", replies=None):
+        r = {"state": state, "body": body, "author": {"login": ME}, "commit": {"oid": sha}, "submittedAt": at}
+        if replies is not None:  # one inline comment per entry: True = a reply in an existing thread
+            r["comments"] = {"nodes": [{"replyTo": {"id": "c0"} if x else None} for x in replies]}
+        return r
+
+    def test_an_inline_only_comment_review_is_our_stamp(self):
+        # findings left as new inline threads with no summary body: a review pass
+        s = self.snap([self.review("COMMENTED", HEAD, "2026-11-22T10:00:00Z", replies=[True, False])])
+        self.assertEqual(s["myCommentReview"]["sha"], HEAD)
+        s["tasks"] = []
+        ev = P.evaluate(s)
+        self.assertEqual(ev["state"], "waiting-on-them", ev)
+        self.assertIn("stamp-comment", codes(ev))
+
+    def test_a_replies_only_comment_review_is_no_stamp(self):
+        s = self.snap([self.review("COMMENTED", HEAD, "2026-11-22T10:00:00Z", replies=[True, True])])
+        self.assertNotIn("myCommentReview", s)
+        s["tasks"] = []
+        self.assertIn("no-stamp", codes(P.evaluate(s)))
+
+    def test_the_query_asks_for_review_comment_threading(self):
+        self.assertIn("comments(first:20){nodes{replyTo{id}}}", P.GQL)
+        self.assertIn("comments(first:20){nodes{replyTo{id}}}", P.TRACKED_GQL)
 
     def test_origin_case_comment_review_at_head_is_our_stamp(self):
         s = self.snap([self.review("COMMENTED", HEAD, "2026-11-22T10:00:00Z", "looks fine, two nits inline")])

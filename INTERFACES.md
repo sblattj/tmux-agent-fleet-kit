@@ -2147,7 +2147,7 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
  "tasks": [{"open": true, "text": "..."}],         e.g. PR description checkboxes
  "lastReviewedSha": "sha of our last review" | null,
  "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null,
- "myCommentReview": {"sha": "sha of our latest COMMENT review with a body", "at": "ISO-8601"},   optional (#551)
+ "myCommentReview": {"sha": "sha of our latest COMMENT review pass", "at": "ISO-8601"},   optional (#551)
  "myReviewBodies": ["our submitted non-empty review bodies", ...]}   optional (#551): a review body can answer a task
 ```
 
@@ -2168,9 +2168,9 @@ CheckRun's conclusion (FAILURE, TIMED_OUT, CANCELLED, ACTION_REQUIRED, STARTUP_F
 SKIPPED -> passing; not COMPLETED -> pending) or a StatusContext's state (FAILURE/ERROR -> failing, SUCCESS -> passing,
 else pending), `required` from `isRequired(pullRequestNumber:)`, null when GitHub gives none or the list was truncated
 (`totalCount` above the rows read); no contexts, no `checks`; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
-`myStamp`, our reviews' non-empty bodies -> `myReviewBodies`, our latest COMMENTED review with a non-empty body ->
-`myCommentReview` (#551; GitHub makes a bodyless one
-for a lone inline reply, which is not read), our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
+`myStamp`, our reviews' non-empty bodies -> `myReviewBodies`, our latest COMMENTED review with a non-empty body or
+an inline comment that starts a new thread (`replyTo` null; a replies-only review is no pass) -> `myCommentReview` (#551; GitHub makes a bodyless,
+replies-only one for a lone inline reply, which is not read), our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
 repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
 
 ### Ownership
@@ -2219,7 +2219,7 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   emphasis are stripped and case and spacing folded, starts with the task's text (emphasis and a trailing `:` dropped
   too) followed by `:`, `=`, `?`, `->`, an arrow, an en or em dash, a spaced `-`, a table bar `|` or `(`, and a verdict
   (`docs-related` never answers `docs`); or the box quoted, or as a heading, with our verdict on the next line (not a
-  quote, not another checkbox); or the box ticked (`[x]`) in our reply. A quoted (`>`) line is never our verdict, and
+  quote, a checkbox or a heading); or the box ticked (`[x]`) in our reply. A quoted (`>`) line is never our verdict, and
   an unticked list repeated back answers nothing. `myReviewBodies` holds submitted reviews only, never a PENDING draft. An acked one is `task-acked`. Both are notes,
   and the poller raises no `task:` wake for them; the author's open tasks always count.
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).

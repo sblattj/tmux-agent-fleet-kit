@@ -330,7 +330,7 @@ TASK_LEAD = re.compile(r"^(?:\|\s*(?:\[[ xX]\]\s*\|\s*)?)?(?P<head>#+\s+)?(?:(?:
                        r"(?P<box>\[[ xX]\]\s*)?(?:re:?\s+)?", re.I)
 # after the task's text: `:`, `=`, `?`, `->`, an arrow, a dash, a table cell bar or an opening parenthesis, then a
 # verdict; a plain hyphen needs a space before it, so `docs-related` never answers `docs`
-TASK_SEP = re.compile(r"^\s*(?::|=|\?|->|→|–|—|\||\()\s*\S|^\s+-\s*\S")
+TASK_SEP = re.compile(r"^\s*(?::|=|\?|->|→|–|—|\()\s*\S|^\s*\|\s*[^|\s]|^\s+-\s*\S")
 EMPHASIS = re.compile(r"[*_`~]+")
 
 
@@ -360,12 +360,13 @@ def answers_task(task, lines):
     """Our own answer to a PR-body task (issue #551), fail closed:
     - a line of ours that starts with the task's text (task_key), then a separator and a verdict: `docs updated: not
       needed`, `1. docs updated - n/a`, `| docs updated | n/a |`, `docs updated (not needed)`, `docs updated? no`;
-    - the box quoted, or set as a heading, and our verdict on the next line (not a quote, not another checkbox);
+    - the box quoted, or set as a heading, and our verdict on the next line (not a quote, a checkbox or a heading);
     - the box ticked in our own reply (`- [x] docs updated`).
     A quoted line is never our verdict, an unticked list repeated back is no answer, and neither are the words inside
     a sentence."""
     def verdict_after(i):
-        return i + 1 < len(lines) and not lines[i + 1][0] and not lines[i + 1][1]
+        # the next line is ours, and neither another checkbox nor a heading
+        return i + 1 < len(lines) and not lines[i + 1][0] and not lines[i + 1][1] and not lines[i + 1][2]
 
     for i, (quoted, box, heading, text) in enumerate(lines):
         if quoted:
@@ -1481,7 +1482,7 @@ def github_checks(roll):
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid author{login}
 reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
-reviews(last:100){nodes{state body author{login} commit{oid} submittedAt}}
+reviews(last:100){nodes{state body author{login} commit{oid} submittedAt comments(first:20){nodes{replyTo{id}}}}}
 reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
 comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){totalCount
@@ -1495,7 +1496,7 @@ nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt is
 TRACKED_GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid isDraft mergeStateStatus reviewDecision author{login}
 reviewRequests(first:50){totalCount nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
-reviews(last:100){totalCount nodes{id state body author{__typename login} commit{oid} submittedAt}}
+reviews(last:100){totalCount nodes{id state body author{__typename login} commit{oid} submittedAt comments(first:20){nodes{replyTo{id}}}}}
 reviewThreads(first:100){totalCount nodes{id isResolved comments(first:100){totalCount nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
 comments(last:100){totalCount nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){totalCount
@@ -1597,8 +1598,14 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
         s = stamps[-1]
         my_stamp = {"value": "approved" if s["state"] == "APPROVED" else "needs-work",
                     "sha": (s.get("commit") or {}).get("oid")}
-    # issue #551: our latest COMMENT review with a body (an inline reply alone makes an empty one, never a stamp)
-    commented = [r for r in mine if r.get("state") == "COMMENTED" and (r.get("body") or "").strip()]
+    # issue #551: our latest COMMENT review that is a review pass: it has a body, or it starts at least one new inline
+    # thread (an inline-only review). A lone reply in an existing thread makes a bodyless one too, never a stamp.
+    def review_pass(r):
+        if (r.get("body") or "").strip():
+            return True
+        nodes = ((r.get("comments") or {}).get("nodes") or [])
+        return any(isinstance(c, dict) and not c.get("replyTo") for c in nodes)
+    commented = [r for r in mine if r.get("state") == "COMMENTED" and review_pass(r)]
     my_comment_review = ({"sha": (commented[-1].get("commit") or {}).get("oid"), "at": commented[-1].get("submittedAt")}
                          if commented else None)
     # submitted reviews only: our unsubmitted (PENDING) draft is not visible to the author
