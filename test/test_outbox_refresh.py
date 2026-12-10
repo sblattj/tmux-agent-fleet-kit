@@ -37,7 +37,9 @@ def dispatch(rows):
         f.write(json.dumps(rows) + "\n")
     if os.path.exists(os.path.join(os.environ["FIXTURE"], "dispatch-fails")):
         raise RuntimeError("down")
-    return [{"id": r["id"], "to": r.get("owners") or [], "via": "owner", "stale": False, "skipped": None} for r in rows]
+    busy = os.path.exists(os.path.join(os.environ["FIXTURE"], "dispatch-busy"))
+    return [{"id": r["id"], "to": r.get("owners") or [], "via": "owner", "stale": False,
+             "skipped": "being sent; offer it again at the next check" if busy else None} for r in rows]
 
 class Swap(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, name, path, target=None):
@@ -378,6 +380,136 @@ class Refresh(unittest.TestCase):
         self.fleet("refresh", "event", "pr-push", "o/r#12", "--no-check", at=T0 + 2 * MIN)
         self.assertIn("due now: event pr-push o/r#12", self.fleet("refresh", "plan", at=T0 + 2 * MIN))
 
+
+    def test_a_draft_being_sent_is_offered_again_on_the_next_pass(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        self.ref("12", "sha2")
+        (self.root / "dispatch-busy").touch()
+        self.check(at=T0 + 31 * MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])
+        self.check(at=T0 + 32 * MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # dispatch recorded nothing: still queued
+        (self.root / "dispatch-busy").unlink()
+        self.check(at=T0 + 33 * MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # taken this time
+        self.check(at=T0 + 34 * MIN)
+        self.assertEqual(self.dispatched()[-1], [])  # control: a taken row is not offered again
+
+    def thread(self, mid, thread, text="x\n", at=T0):
+        return self.fleet("add", mid, "--chat", "Pat", "--app", "teams", "--thread", thread, "--text-file", "-",
+                          text=text, at=at)
+
+    def test_claims_follow_a_draft_merged_into_another(self):
+        self.ref("12", "sha1"), self.ref("13", "sha1")
+        self.thread("d1", "t-1")
+        self.claims("d1", [self.pr(12)])
+        self.thread("d2", "t-2", at=T0 + MIN)
+        self.claims("d2", [self.pr(13)], at=T0 + MIN)
+        out = self.thread("d2", "t-1", text="y\n", at=T0 + 2 * MIN)  # same thread now: d2 joins d1
+        self.assertIn("MERGE d2 into d1", out)
+        res = self.check(at=T0 + 3 * MIN)
+        self.assertTrue(any("d2 merged into d1" in n for n in res["notes"]), res)
+        state = json.loads((self.odir / "refresh.json").read_text())["drafts"]
+        self.assertEqual((sorted(state), [c["id"] for c in state["d1"]["claims"]]), (["d1"], ["c1", "d2.c1"]))
+        self.ref("13", "sha2")  # d2's PR moves: the host is the draft to re-check
+        self.check(at=T0 + 40 * MIN)
+        self.assertEqual([(r["id"], r["moved"][0]["ref"]) for r in self.dispatched()[-1]], [("d1", "o/r#13")])
+
+    def test_claims_for_a_merged_away_id_sit_beside_the_hosts(self):
+        self.ref("12", "sha1"), self.ref("13", "sha1")
+        self.thread("d1", "t-1")
+        self.thread("d2", "t-1", at=T0 + MIN)  # joins d1 when it is added
+        self.claims("d1", [self.pr(12)], at=T0 + MIN)
+        self.claims("d2", [self.pr(13)], at=T0 + 2 * MIN)
+        ids = [c["id"] for c in json.loads(self.fleet("refresh", "claims", "d1", "--show"))["claims"]]
+        self.assertEqual(ids, ["c1", "d2.c1"])  # d1's own claim is still there
+        self.claims("d2", [self.pr(13, cid="c9")], at=T0 + 3 * MIN)
+        ids = [c["id"] for c in json.loads(self.fleet("refresh", "claims", "d1", "--show"))["claims"]]
+        self.assertEqual(ids, ["c1", "d2.c9"])  # d2's claims are replaced, d1's kept
+
+    def test_refs_over_the_per_pass_limit_wait_for_the_next_pass(self):
+        self.defaults(maxRefs=2)
+        for n in (1, 2, 3):
+            self.ref(str(n), "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr(1, cid="a"), self.pr(2, cid="b"), self.pr(3, cid="c")])  # the baseline is forced
+        for n in (1, 2, 3):
+            self.ref(str(n), "sha2")
+        before = len(self.checked())
+        res = self.check(at=T0 + 31 * MIN)
+        self.assertEqual(len(self.checked()) - before, 2)
+        self.assertIn("deferred", json.dumps(res["unknown"]))
+        self.assertEqual(len(self.dispatched()[-1][0]["moved"]), 2)
+        res = self.check(at=T0 + 32 * MIN)  # deferred: the timer stays due, and the ref left over is read first
+        self.assertEqual([x["ref"] for x in self.dispatched()[-1][0]["moved"]], ["o/r#3"])
+
+    def test_two_claims_on_one_ref_read_it_once_and_both_move(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr(cid="a"), self.pr(cid="b")])
+        self.ref("12", "sha2")
+        before = len(self.checked())
+        self.check(at=T0 + 31 * MIN)
+        self.assertEqual(len(self.checked()) - before, 1)
+        self.assertEqual([x["claim"] for x in self.dispatched()[-1][0]["moved"]], ["a", "b"])
+
+    def test_a_checker_that_hangs_is_unknown_after_its_timeout(self):
+        slow = self.root / "slow.sh"
+        slow.write_text("#!/bin/sh\nsleep 20\necho late\n")
+        slow.chmod(0o755)
+        self.defaults(timeout=1, checkers={"pr-head": [str(slow), "{number}"]})
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        res = self.check(at=T0 + 31 * MIN)
+        self.assertEqual(res["unknown"], {"d1": {"pr-head o/r#12": "check failed or no checker"}})
+        self.assertEqual(self.dispatched()[-1], [])
+
+    def test_override_cap_and_json_file_change_only_that_draft(self):
+        self.defaults(backoff={"after": 1, "factor": 4, "cap": 8 * HOUR})
+        self.ref("12", "sha1")
+        self.add("d1"), self.add("d2")
+        self.claims("d1", [self.pr()]), self.claims("d2", [self.pr()])
+        self.fleet("refresh", "override", "d1", "--cap", str(HOUR))
+        f = self.root / "o.json"
+        f.write_text(json.dumps({"ttl": {"pr-head": 20 * MIN}}))
+        self.fleet("refresh", "override", "d2", "--json-file", str(f))
+        for t in (T0 + 31 * MIN, T0 + 3 * HOUR):
+            self.check(at=t, force=True)
+        p = self.plan(at=T0 + 3 * HOUR)
+        self.assertEqual((p["d1"]["ttl"], p["d1"]["effectiveTtl"]), (30 * MIN, HOUR))  # 30m x 4^2 capped at 1h
+        self.assertEqual((p["d2"]["ttl"], p["d2"]["effectiveTtl"]), (20 * MIN, 320 * MIN))  # no cap override: 20m x 16
+        f.write_text('{"ttl": {"pr-hed": 1}}')
+        self.assertIn("unknown kind", self.fleet("refresh", "override", "d2", "--json-file", str(f), rc=1))
+
+    def test_local_events_name_the_drafts_that_cite_them(self):
+        decisions = self.state / "decisions.jsonl"
+        decisions.write_text(json.dumps({"id": "Q41", "status": "open"}) + "\n")
+        self.add("dep"), self.add("d1"), self.add("d2")
+        self.claims("d1", [{"id": "q", "text": "x", "cites": [{"kind": "decision", "ref": "Q41"}]}])
+        self.claims("d2", [{"id": "c", "text": "x", "cites": [{"kind": "draft", "ref": "dep"}]}])
+        for kind, ref, who in (("decision-answered", "Q41", ["d1"]), ("draft-sent", "dep", ["d2"]),
+                               ("draft-dropped", "dep", ["d2"]), ("draft-sent", "d1", [])):
+            with self.subTest(kind=kind, ref=ref):
+                out = json.loads(self.fleet("refresh", "event", kind, ref, "--json", at=T0 + MIN))
+                self.assertEqual(out["drafts"], who)
+
+    def test_spooled_pr_events_from_the_poller_mark_the_citing_drafts(self):
+        self.ref("12", "sha1"), self.ref("13", "sha1")
+        self.add("d1"), self.add("d2")
+        self.claims("d1", [self.pr(12)]), self.claims("d2", [self.pr(13)])
+        self.ref("12", "sha2"), self.ref("13", "sha2")
+        (self.odir / "refresh-events.jsonl").write_text(
+            json.dumps({"event": "pr-push", "ref": "o/r#12", "at": T0}) + "\nnot json\n"
+            + json.dumps({"event": "rumor", "ref": "o/r#13"}) + "\n")
+        res = self.check(at=T0 + MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # d2 moved too: no event, no timer yet
+        self.assertTrue(any("event pr-push o/r#12: d1" in n for n in res["notes"]), res["notes"])
+        self.assertEqual(sum("spooled event ignored" in n for n in res["notes"]), 2)
+        self.assertFalse((self.odir / "refresh-events.jsonl").exists())  # read once
+        self.check(at=T0 + 2 * MIN)
+        self.assertEqual(self.dispatched()[-1], [])
 
 if __name__ == "__main__":
     unittest.main()

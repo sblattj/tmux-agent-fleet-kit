@@ -1028,7 +1028,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   decision; draft; commit `owner/repo@sha`; pr-merged), a draft TTL that is its shortest claim TTL, backoff after unchanged
   checks up to a cap, and a cheap ref check (a checker argv's stdout hashed, no model call) that hands moved drafts to
   `fleet_outbox_dispatch.dispatch(rows)`, rows `{id, owner, owners, state, moved: [{claim, kind, ref, was, now, reason}]}`,
-  reason `moved|event|expired-no-source`. A ref that can't be read is unknown: never moved, never unchanged. `fleet outbox
+  reason `moved|event|expired-no-source` (the dispatcher treats `event` as `moved`). A ref that can't be read is unknown:
+  never moved, never unchanged. One pass reads each ref once, deferred refs first, drafts most overdue first, at most
+  `maxRefs` external reads; a row the dispatcher skips as being sent stays queued. Events also arrive as JSON lines
+  `{event, ref, at}` in `outbox/refresh-events.jsonl` (the PR poller writes `pr-push` and `pr-merge`), read and removed by
+  the next pass. Claims for a merged-away id sit on its host as `<id>.<claim>`. `fleet outbox
   tick` runs one pass (skipped while another runs) and prints `REFRESH ID needs a full re-check (N moved)`. State
   `outbox/refresh.json` under `outbox/.refresh.lock` (never taken while the ledger lock is held, except by
   `rechecked(ID, how)`, which waits at most 2s and never raises); defaults `outbox/refresh-defaults.json`
@@ -2109,7 +2113,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   The owner is `loops[key].lane` in `pr-loops.json` (with PR lanes on, the shared lane for a PR it owns, #496).
   A wake reads `PR-LOOP WAKE <key> [<event id>]: checks-red,
   first-comment`; the reasons are `first-comment`, `new-commit-after-approval`, `needs-work`, `checks-red`, `ready` and
-  `closed`, and several pending ones go out as one wake. A wake is saved before it is sent and retried, so a crash in
+  `closed`, and several pending ones go out as one wake. A new head or a merge is also appended for the OUTBOX refresh
+  engine (#557) to `outbox/refresh-events.jsonl` as `pr-push`/`pr-merge`, only when `outbox/` exists; it never fails a pass. A wake is saved before it is sent and retried, so a crash in
   between can repeat it. A closed PR is read at most every 6 hours for 14 days; a merged one is no longer read.
 - `rebind` (ROUTE or a shell with no role) moves a registered PR to another configured server and drops the old checkpoint
   and acknowledgments.

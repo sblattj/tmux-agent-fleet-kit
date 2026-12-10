@@ -50,8 +50,11 @@ Kinds and refs:
 | `commit` | `owner/repo@sha` | never: a commit can't change | none |
 | `pr-merged` | `owner/repo#N` | never: a merge can't be undone | none |
 
-Setting claims takes the first fingerprints at once (the baseline). Setting them again keeps the fingerprints of cites
-that are still there, and the draft's override.
+Setting claims takes the first fingerprints at once (the baseline, every cite read, whatever `maxRefs` says). Setting
+them again keeps the fingerprints of cites that are still there, and the draft's override.
+
+Claims for a draft that was merged into another go to the draft it merged into, beside that draft's own claims, with
+their ids prefixed by the old id (`d2.c1`). Setting them again for the same old id replaces only those.
 
 A claim with no cite is **unsourced**. Nothing can say when it went wrong, so it gets the shortest TTL and, when that
 runs out, the owner is asked to look again (`expired-no-source`). Unanswered, that backs off like any unchanged check, so
@@ -97,18 +100,24 @@ drafts wait for their timer. `--no-check` only marks them, for the next pass. An
 ticket with no checker) is itself the news: the draft goes to the full re-check with reason `event`.
 
 Local refs need no event: a dependency draft that was sent or dropped, or a DECIDE call that was answered, is seen on the
-next pass because those are read every pass. Nothing in the kit sends `pr-push` or `pr-merge` yet; a hook of your own
-(CI, a webhook relay, a cron that watches PRs) calls `fleet outbox refresh event`, and the gh timer covers the rest.
+next pass because those are read every pass.
+
+The PR poller (`fleet pr-poller`, for the PRs it follows) sends `pr-push` when it sees a new head and `pr-merge` when
+it sees the merge. It appends one JSON line `{event, ref, at}` to `$FLEET_STATE/outbox/refresh-events.jsonl` (only when
+the box has an outbox) and the next pass reads and removes the file. A PR the poller doesn't follow needs a hook of your
+own (CI, a webhook relay) that calls `fleet outbox refresh event`; the gh timer covers the rest.
 
 ## Running it
 
 - `fleet tick` runs it (inside `fleet outbox tick`). It skips a pass while another one runs, and prints
   `REFRESH ID needs a full re-check (N moved)` for each draft it hands on.
 - `fleet outbox refresh check [ID...] [--force] [--json]` runs one pass now. `--force` reads every cite, timer or not.
-- At most `maxRefs` external refs are read in one pass; the rest are `deferred` to the next pass. Each read has a
+- At most `maxRefs` external refs are read in one pass; the rest are `deferred` to the next pass, which reads them
+  first. Drafts are taken most overdue first. A ref two claims cite is read once and both claims move. Each read has a
   `timeout`.
 - Every pass hands its moved drafts to the dispatcher (an empty list when nothing moved). A draft handed on is not handed
-  on again for the same move; if the dispatcher fails, the row is kept and handed on next pass.
+  on again for the same move. If the dispatcher fails, or skips a draft because it is being sent, the row is kept and
+  handed on next pass.
 - Drafts that are sent, dropped or gone leave the refresh state. A draft merged into another moves its claims to that
   draft.
 

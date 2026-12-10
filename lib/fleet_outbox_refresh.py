@@ -405,35 +405,42 @@ def check_one(mid, rec, m, d, base, t, budget, force=False):
     timer_due = force or bool(rec["events"]) or (rec["next"] is not None and t >= rec["next"]) or rec["lastCheck"] is None
     event_refs = {(e["kind"], e["ref"]) for e in rec["events"]}
     moved, unknown, used = [], {}, 0
-    for claim in rec["claims"]:
-        for c in claim["cites"]:
-            key = cite_key(c)
-            external = c["kind"] not in LOCAL + FIXED
-            if external and not timer_due:
-                continue
+    # refs the last pass deferred go first, or a draft with more refs than the budget never gets to its last ones
+    late = {k for k, v in (rec.get("unknown") or {}).items() if str(v).startswith("deferred")}
+    pairs = sorted(((claim, c) for claim in rec["claims"] for c in claim["cites"]), key=lambda p: cite_key(p[1]) not in late)
+    before, seen = dict(rec["fp"]), {}  # one read per ref per pass; every claim that cites it compares with before
+    for claim, c in pairs:
+        key = cite_key(c)
+        external = c["kind"] not in LOCAL + FIXED
+        if external and not timer_due:
+            continue
+        if key in unknown:
+            continue
+        if key not in seen:
             if external:
                 if budget[0] <= 0:
                     unknown[key] = "deferred: refs per pass used up"
                     continue
                 budget[0] -= 1
                 used += 1
-            fp = fingerprint(c, s, d)
-            was = rec["fp"].get(key)
-            hit = (c["kind"], c["ref"]) in event_refs
-            if fp == UNKNOWN:
-                if hit:  # an event is the only news a ref we can't read gives us
-                    moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was, "now": None,
-                                  "reason": "event"})
-                else:
-                    unknown[key] = "check failed or no checker"
-                continue
-            if was is None:
-                rec["fp"][key] = fp  # first sight is the baseline
-                continue
-            if fp != was:
-                moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was, "now": fp,
-                              "reason": "moved"})
-                rec["fp"][key] = fp
+            seen[key] = fingerprint(c, s, d)
+        fp = seen[key]
+        was = before.get(key)
+        hit = (c["kind"], c["ref"]) in event_refs
+        if fp == UNKNOWN:
+            if hit:  # an event is the only news a ref we can't read gives us
+                moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was, "now": None,
+                              "reason": "event"})
+            else:
+                unknown[key] = "check failed or no checker"
+            continue
+        if was is None:
+            rec["fp"][key] = fp  # first sight is the baseline
+            continue
+        if fp != was:
+            moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was, "now": fp,
+                          "reason": "moved"})
+            rec["fp"][key] = fp
     if timer_due and rec["lastCheck"] is not None and not force and not rec["events"]:
         for claim in rec["claims"]:
             if not claim["cites"]:
@@ -528,9 +535,13 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
         out["notes"].append("defaults ignored: %s" % _defaults_cache["error"])
     with Lock(wait=wait):
         st = load_state()
+        out["notes"] += drain_spool(st, t)
         out["notes"] += sync_records(st, d, t)
         budget = [base["maxRefs"]]
-        for mid in sorted(st["drafts"]):
+        # most overdue first (never checked, then the oldest due time), so the per-pass budget can't starve a draft
+        for mid in sorted(st["drafts"], key=lambda k: (st["drafts"][k]["lastCheck"] is not None,
+                                                       st["drafts"][k]["next"] if st["drafts"][k]["next"] is not None
+                                                       else float("inf"), k)):
             if ids and mid not in ids:
                 continue
             rec = st["drafts"][mid]
@@ -551,16 +562,20 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
         queue = list(st["queue"])
         save_state(st)
     # Every pass calls dispatch, also with no rows: it re-delivers a refresh a killed pass left undelivered. A row stays
-    # queued here only while dispatch() itself fails; dispatch makes a repeat with the same refs a no-op.
+    # queued while dispatch() fails, when dispatch had no answer for it, or when it said the draft is being sent (it
+    # records nothing then and wants the row again); dispatch makes a repeat with the same refs a no-op.
     try:
         out["dispatched"] = dispatch(queue) or []
     except Exception as e:
         out["notes"].append("dispatch failed, tried again next pass: %s" % living.reason(e))
         return out
-    if queue:
+    taken = {r.get("id") for r in out["dispatched"] if isinstance(r, dict)
+             and not str(r.get("skipped") or "").startswith("being sent")}
+    done = [q for q in queue if q["id"] in taken]
+    if done:
         with Lock(wait=30):
             st = load_state()
-            st["queue"] = [q for q in st["queue"] if q not in queue]
+            st["queue"] = [q for q in st["queue"] if q not in done]
             save_state(st)
     return out
 
@@ -592,8 +607,10 @@ def rechecked(mid, how):
 def cmd_claims(a):
     t = now()
     d = read_ledger()
-    m = ob.get(d, a.id)
+    ob.get(d, a.id)  # refuses an unknown id
     m = resolve(d, a.id)
+    if not m:
+        raise ob.Fail("%s: its merge chain is broken; run fleet outbox show %s" % (a.id, a.id))
     if m["state"] not in ob.OPEN:
         raise ob.Fail("%s is %s; only an unsent draft gets claims" % (a.id, m["state"]))
     if a.show:
@@ -609,13 +626,19 @@ def cmd_claims(a):
     with Lock(wait=30):
         st = load_state()
         old = st["drafts"].get(m["id"]) or {}
+        if a.id != m["id"]:
+            # a part merged into m: its claims sit beside the host's (prefixed with its id), they don't replace them
+            mine = "%s." % a.id
+            claims = [c for c in old.get("claims") or [] if not c["id"].startswith(mine)] + \
+                     [dict(c, id=mine + c["id"]) for c in claims]
         rec = new_record(claims, m, t)
         rec["override"] = old.get("override") or {}
         # Baseline now, so a move between writing the draft and the first pass isn't lost. Same cite: same baseline.
         keep = {cite_key(c) for cl in claims for c in cl["cites"]}
         rec["fp"] = {k: v for k, v in (old.get("fp") or {}).items() if k in keep}
         st["drafts"][m["id"]] = rec
-        check_one(m["id"], rec, m, d, base, t, [base["maxRefs"]], force=True)
+        # every ref gets its baseline now: the per-pass budget is for the tick, not for a lane setting its claims
+        check_one(m["id"], rec, m, d, base, t, [sum(len(c["cites"]) for c in claims)], force=True)
         rec["unchanged"] = 0
         plain = draft_ttl(rec, settings_for(base, rec))
         rec["next"] = t + plain["seconds"] if plain["seconds"] else None
@@ -654,22 +677,67 @@ def cmd_override(a):
     return 0
 
 
-def mark_event(kind, ref, t):
-    """Make every draft that cites ref (in a kind the event covers) due now. Returns their ids."""
+def mark_in(st, kind, ref, t):
+    """mark_event on a loaded state (the caller holds the refresh lock)."""
     kinds = EVENTS[kind]
     hit = []
+    for mid, rec in st["drafts"].items():
+        cites = {(c["kind"], c["ref"]) for cl in rec["claims"] for c in cl["cites"]}
+        matched = [(k, ref) for k in kinds if (k, ref) in cites]
+        if matched:
+            for k, r in matched:
+                if not any(e["kind"] == k and e["ref"] == r for e in rec["events"]):
+                    rec["events"].append({"kind": k, "ref": r, "event": kind, "at": ob.iso(t)})
+            hit.append(mid)
+    return hit
+
+
+def mark_event(kind, ref, t):
+    """Make every draft that cites ref (in a kind the event covers) due now. Returns their ids."""
     with Lock(wait=30):
         st = load_state()
-        for mid, rec in st["drafts"].items():
-            cites = {(c["kind"], c["ref"]) for cl in rec["claims"] for c in cl["cites"]}
-            matched = [(k, ref) for k in kinds if (k, ref) in cites]
-            if matched:
-                for k, r in matched:
-                    if not any(e["kind"] == k and e["ref"] == r for e in rec["events"]):
-                        rec["events"].append({"kind": k, "ref": r, "event": kind, "at": ob.iso(t)})
-                hit.append(mid)
+        hit = mark_in(st, kind, ref, t)
         save_state(st)
     return hit
+
+
+def spool_path():
+    return os.path.join(odir(), "refresh-events.jsonl")
+
+
+def drain_spool(st, t):
+    """Events other parts of the kit appended (fleet_pr_poller.spool_refresh_event: pr-push, pr-merge), one JSON line
+    {event, ref, at} each, marked on st. The caller holds the
+    refresh lock. The file is renamed away first, so a line appended meanwhile lands in a new file for the next pass;
+    a line lost in that gap still has the timer behind it."""
+    path, notes = spool_path(), []
+    taken = "%s.%d" % (path, os.getpid())
+    try:
+        os.rename(path, taken)
+    except OSError:
+        return notes  # nothing spooled
+    try:
+        with open(taken, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    finally:
+        try:
+            os.unlink(taken)
+        except OSError:
+            pass
+    for line in lines[-1000:]:
+        try:
+            e = json.loads(line)
+            kind, ref = e["event"], e["ref"]
+        except (ValueError, KeyError, TypeError):
+            notes.append("spooled event ignored: not {event, ref} JSON")
+            continue
+        if kind not in EVENTS or not isinstance(ref, str) or not REF_RE.match(ref):
+            notes.append("spooled event ignored: %s" % str(kind)[:40])
+            continue
+        hit = mark_in(st, kind, ref, t)
+        if hit:
+            notes.append("event %s %s: %s" % (kind, ref, ", ".join(hit)))
+    return notes
 
 
 def cmd_event(a):

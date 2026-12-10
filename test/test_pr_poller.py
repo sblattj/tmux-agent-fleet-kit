@@ -2102,6 +2102,24 @@ else:
         self.assertEqual(self.fleet("once")["sent"], 2)
         self.assertEqual(self.fleet("once")["sent"], 0)
 
+    def test_a_new_head_and_a_merge_are_spooled_for_the_outbox_refresh(self):
+        # issue #557: the OUTBOX refresh engine reads outbox/refresh-events.jsonl on its next pass
+        spool = self.state / "outbox" / "refresh-events.jsonl"
+        events = lambda: [(e["event"], e["ref"]) for e in map(json.loads, spool.read_text().splitlines())] \
+            if spool.exists() else []
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.once(snapshot(FIRST))
+        self.once(snapshot(FIRST, headSha="b" * 40))
+        self.assertFalse(spool.exists())  # control: no outbox on this box, nothing written
+        (self.state / "outbox").mkdir()
+        self.once(snapshot(FIRST, headSha="b" * 40))
+        self.assertEqual(events(), [])  # the same head: no event
+        self.once(snapshot(FIRST, headSha="c" * 40))
+        self.assertEqual(events(), [("pr-push", FIRST)])
+        self.once(snapshot(FIRST, headSha="c" * 40, state="merged"))
+        self.once(snapshot(FIRST, headSha="c" * 40, state="merged"))
+        self.assertEqual(events(), [("pr-push", FIRST), ("pr-merge", FIRST)])  # the merge is spooled once
+
     def test_rate_limit_reports_degraded_and_intent_holds_are_not_faults(self):
         self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
         self.put("api-mode", {"limited": ["fixture-first"]})
