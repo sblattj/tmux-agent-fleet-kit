@@ -7,6 +7,7 @@ The inbox assertion needs the #14 watcher (lib/fleet_side_watch.py) and is skipp
 """
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -50,10 +51,10 @@ class SideRunTest(unittest.TestCase):
                 pass
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def run_side(self, *cmd, extra=()):
+    def run_side(self, *cmd, extra=(), timeout=30):
         t0 = time.monotonic()
         r = subprocess.run(["bash", FLEET, "side", "run", "--host", "stub", "--bound", "30s"] + list(extra)
-                           + ["--"] + list(cmd), capture_output=True, text=True, env=self.env, timeout=30,
+                           + ["--"] + list(cmd), capture_output=True, text=True, env=self.env, timeout=timeout,
                            stdin=subprocess.DEVNULL)
         return r, time.monotonic() - t0
 
@@ -85,21 +86,29 @@ class SideRunTest(unittest.TestCase):
             return f.read()
 
     def test_1_done_with_tokens_and_log(self):
-        # Issue #15: the run returns in under 1 s. A loaded CI runner can stretch one start (three Python starts in a
-        # row) past that, so the same run gets up to three tries at the same 1 s; a slower `side run` misses all three.
-        # That it returns without waiting for CMD is test_1a's job, which no load can turn red.
-        times = []
-        for _ in range(3):
-            r, took = self.run_side("sh", "-c", 'echo hi; echo "{\\"tokens\\":{\\"in\\":3,\\"out\\":4}}" > '
-                                    '"$FLEET_SIDE_RESULT"')
-            times.append(took)
-            if took < 1.0:
-                break
-        self.assertLess(took, 1.0, "fleet side run took %s" % ", ".join("%.2fs" % t for t in times))
-        sid, kv = self.parse_out(r)
+        # Issue #15: the run returns at once, without waiting for CMD. Checked on order, not on a clock (Q822): CMD
+        # waits for a gate file the test makes only after `side run` has returned, so a `side run` that waited for
+        # CMD never returns (TimeoutExpired, red), and no runner load can make the right one late. The row must be
+        # there and still open before the gate. The old 1 s limit went red on loaded CI runners at 1.05-1.15 s with
+        # nothing wrong (gh runs 48434576770, 48438576148, 48458872797).
+        gate = os.path.join(self.tmp, "gate")
+        held = ('i=0; while [ ! -e %s ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done; '  # self-bounded: 30 s
+                'echo hi; echo "{\\"tokens\\":{\\"in\\":3,\\"out\\":4}}" > "$FLEET_SIDE_RESULT"' % shlex.quote(gate))
+        try:
+            try:
+                r, _ = self.run_side("sh", "-c", held, timeout=20)
+            except subprocess.TimeoutExpired:
+                self.fail("fleet side run did not return while its CMD was still held: it waits for CMD")
+            sid, kv = self.parse_out(r)
+            row = next((x for x in self._rows() if x["id"] == sid), None)
+            self.assertIsNotNone(row)
+            self.assertFalse(row.get("endedAt"), "the row ended while CMD was still held: %s" % row)
+        finally:
+            with open(gate, "w"):
+                pass
         self.assertEqual(kv["log"], os.path.join(self.state, "sides", sid, "log"))
         self.assertEqual(kv["result"], os.path.join(self.state, "sides", sid, "result.json"))
-        row = self.wait_ended(sid, tokens=True)
+        row = self.wait_ended(sid, secs=15, tokens=True)
         self.assertIsNotNone(row)
         self.assertEqual(row["status"], "done", row)
         self.assertEqual(row["exit"], 0, row)

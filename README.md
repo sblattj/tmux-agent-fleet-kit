@@ -1519,7 +1519,7 @@ bash test/test_desks_default.sh               # desks by default: installer step
 bash test/test_host_roles_isolation.sh        # #255: a test that drops FLEET_* sources test/no_host_roles.sh, so the box's own roles.toml never reaches it (lint + tick case)
 env -u FLEET_ROLE python3 -m unittest test/test_no_host_tick.py  # #383: a test that runs fleet tick never reads the host's browser or home (planted host, both helpers, the relay fixtures, lint)
 bash test/test_desks_only.sh                  # desks up --only: named desks only, placement, --resume one desk, unknown name (#101)
-bash test/test_desks_restart.sh               # desks restart: a desk restarts itself from its own pane, detached, same session, ROLE-CURRENT, timeout (#161), a typed draft in the input box (#171) or a dialog on screen (#179) keeps the desk; a name held outside the pane stops nothing, one retry, the holder named (#180)
+bash test/test_desks_restart.sh               # desks restart: a desk restarts itself from its own pane, detached, same session, ROLE-CURRENT, timeout (#161), a typed draft in the input box (#171) or a dialog on screen (#179) keeps the desk; a name held outside the pane stops nothing, one retry, the holder named (#180); pane commands land whole through put_cmd (Q822)
 bash test/test_desks_restart_clis.sh          # desks restart: ROLE-CURRENT on codex, kiro, agy, opencode desks: current ok, stale or missing FAIL (#172)
 bash test/test_desks_restart_rearm.sh         # desks restart: a standing watch that stopped with the old pane runs again in the new one, from the transcript via the resume prompt; ended, stale and duplicate tasks are not re-armed (#246)
 bash test/test_desks_restart_stale_pane.sh    # desks restart: LEARN stopped inside WATCH's desks up is OK, not a false FAIL; two restarts queued at once; the verdict is the desk's pane; the desks layout lock (#228)
@@ -1586,7 +1586,7 @@ python3 -m unittest test/test_watch_rate.py   # WATCH per-source token bucket: w
 python3 -m unittest test/test_side.py   # side runs: fleet side start|end|ls|show, refusals, 20 parallel starts, idempotent end
 python3 -m unittest test/test_side_mcp.py   # side runs over MCP: side_start|end|list via fleet_mesh.py serve, refusals as isError
 python3 -m unittest test/test_side_watch.py   # side runs: watcher marks done/timeout/failed, kills past the bound, one parent message
-python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded, a paused child stays running
+python3 -m unittest test/test_side_run.py   # fleet side run -- CMD: detached, no tty, env contract, exit + tokens recorded, a paused child stays running; returns before CMD ends, checked on order, not time (Q822)
 python3 -m unittest test.test_pr_loop   # PR loops: waiting-on-us predicate, ownership, registry, GitHub producer on a stub gh, WATCH wake
 python3 -m unittest test.test_pr_sweep  # WATCH's own-work sweep on a stub gh and a stub Bitbucket server: review request, authored PR, tickets, intake forward
 bash test/test_pr_loop.sh     # PR loops end to end: sweep, idempotent start, role guard, wake, park guard, a real goal-lane start
