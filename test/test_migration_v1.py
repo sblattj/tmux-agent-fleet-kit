@@ -21,6 +21,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))  # test/run_all.py runs this file without its directory on the path
 from own_tmux import kill_own_tmux  # noqa: E402
+from migration_desks_base import end_all  # noqa: E402
 
 HOOK = ROOT / "lib/fleet_update_migration.py"
 V0_74_0 = "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
@@ -62,6 +63,9 @@ class Migration(unittest.TestCase):
         scratch = tempfile.TemporaryDirectory(prefix="fleet-v1-")
         self.addCleanup(scratch.cleanup)
         self.tmp = Path(scratch.name).resolve()
+        # After stop_tmux, before the scratch goes: the layout watcher (`desks layout enable` starts it through tmux
+        # run-shell) outlives kill-server and writes state/desk-layout.lock once more while rmtree empties state/.
+        self.addCleanup(end_all, self.tmp)
         self.state = self.tmp / "state"
         self.config = self.tmp / "config"
         self.home = self.tmp / "home"
