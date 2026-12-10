@@ -301,7 +301,7 @@ class DeliverTrigger(RearmBase):
         with open(self.goal, "w") as f:
             json.dump(d, f)
         p = subprocess.run([GOAL, "wait", self.goal], env=dict(os.environ, FLEET_NAME="lane"),
-                           stdout=subprocess.PIPE, universal_newlines=True)
+                           stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
         self.assertTrue(p.stdout.startswith("GOAL WAIT: A1 "), p.stdout)
         with open(mesh.goal_wait_path("lane")) as f:
             self.assertEqual(json.load(f)["calls"], ["A1"])
