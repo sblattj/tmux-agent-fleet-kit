@@ -483,6 +483,32 @@ print(fleet_ui.route_state()["log"][0]["verbatim"])
         self.recover("queue")
         self.assert_amended(1)
 
+    def test_amend_a_call_answered_over_the_mesh_without_a_desk_item(self):
+        # issue #594: a lane's call answered 'a' through decision_answer, never taken onto the desk, then the human
+        # switches to the other option. desk.sh amend must not stop at "no desk item".
+        self.fixture()
+        self.invoke(*self.answer("mcp", "finished"))
+        self.assertEqual(json.loads(self.goal.read_text()).get("openCalls", []), [])
+        switch = "b: No, the other option after all"
+        self.invoke(DESK, "amend", self.cid, switch)
+        self.invoke(FLEET, "send", "ASK", "[answer %s] amended: %s" % (self.cid, switch))
+        answer, = self.read_rows(self.store)
+        self.assertEqual(answer["answer"], ANSWER + " | amended: " + switch)
+        log = self.read_rows(self.log)
+        self.assertEqual(len([row for row in log if row.get("amend")]), 1, log)
+        self.assertEqual({k: log[-1].get(k) for k in ("id", "amend", "amended", "verbatim", "asker", "relayedTo")},
+                         {"id": self.cid, "amend": True, "amended": switch,
+                          "verbatim": ANSWER + " | amended: " + switch, "asker": "ASK", "relayedTo": ["ASK"]})
+        texts = [row["text"] for row in self.read_rows(self.inbox)]
+        self.assertEqual(texts, ["[answer %s] %s" % (self.cid, ANSWER),
+                                 "[answer %s] amended: %s" % (self.cid, switch)])
+        self.assertIn("Amended " + self.cid, [c["change"] for c in json.loads(self.goal.read_text())["changelog"]])
+        # an id neither the desk nor the store holds is still refused, and logs nothing
+        before = self.log.read_text()
+        out = self.invoke(DESK, "amend", "Q9999", switch, ok=1)
+        self.assertIn("no desk item or decisions.jsonl call Q9999", out.stderr)
+        self.assertEqual(self.log.read_text(), before)
+
 
 if __name__ == "__main__":
     unittest.main()
