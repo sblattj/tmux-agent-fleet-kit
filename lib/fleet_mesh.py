@@ -2339,6 +2339,11 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
 # FLEET_GOAL_REARM_QUEUED s), a plain user row holding a piece of our /goal (fails at once), or nothing at all.
 # Issue #386: a marker arms only the lane that owns its goal (lib/fleet_goal_owner.py), never a standing desk: any
 # other marker is dropped and logged, so one left by an older kit does nothing.
+# Issue #550: a `--no-compact` park sends C-c (which clears a Claude box) while a long /goal was still being typed, and
+# the tail alone was submitted as a plain prompt. The parking signal is checked before every chunk and before Enter (a
+# park that started stops the typing: SKIP, marker kept), the box is read after every chunk and must start with our
+# /goal whenever its first row is on screen, a plain prompt after Enter while parking is a SKIP, and a GOAL WAIT turn
+# not judged yet (wait_unjudged) is waited for instead of its marker dropped as "goal already active".
 
 REARM_CHUNK = 40          # chars per send-keys -l
 REARM_GAP = 0.03          # seconds between chunks (40 chars / 30 ms types as keys, measured 2.1.334)
@@ -2520,6 +2525,37 @@ def transcript_goal(sid):
     return state, cond, n_set
 
 
+def wait_unjudged(sid, marker):
+    """Issue #550: True while the lane's GOAL WAIT turn is not judged yet. `fleet-goal wait` writes its marker inside
+    the turn; the /goal judge writes its verdict (a goal_status row) only when that turn ends. Until then the goal
+    still reads "active", which is not a refused wait: the last row that set or judged the goal is older than the
+    marker. Rows or a marker with no timestamp say nothing, so they never hold a re-arm, and neither does a by-hand
+    marker (`fleet goal-rearm`), which was not written by a waiting turn."""
+    if (marker or {}).get("manual"):
+        return False
+    at = _iso_epoch((marker or {}).get("at"))
+    f = _claude_transcript(sid)
+    if at is None or not f:
+        return False
+    last = None
+    with open(f, errors="replace") as fh:
+        for line in fh:
+            if '"goal_status"' not in line and "Goal set:" not in line:
+                continue
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict):
+                continue
+            att = r.get("attachment")
+            if isinstance(att, dict) and att.get("type") == "goal_status" and att.get("sentinel"):
+                continue  # a sentinel (a compaction's) neither sets nor judges the goal
+            if (isinstance(att, dict) and att.get("type") == "goal_status") or _goal_set_row(r):
+                last = _iso_epoch(r.get("timestamp"))
+    return last is not None and last < at
+
+
 # issues #374, #378: what every wake after a stop in the middle of a turn says. The stop can hit right after a push or a
 # send and before the session wrote it down, so "go on" alone could do that step twice. Short: it is typed into an input box.
 CHECK_FIRST = ("First check the real state (git remote, sent log, the site, your goal file): a push, send, payment, submit "
@@ -2697,6 +2733,63 @@ def _after_enter(rows, want):
     return queued, plain
 
 
+def _head_seen(screen, cy, span=REARM_SPAN):
+    """Issue #550: True when the input box's first row (its prompt glyph) is on screen, so a read of the box is its
+    whole text; False for a box whose top scrolled off or under Claude's `\u2191 N more` rule (input_text reads its tail)."""
+    lines = (screen or "").split("\n")
+    if cy is None or not 0 <= cy < len(lines):
+        return False
+    for r in range(cy, max(-1, cy - span), -1):
+        t = _plain(screen_cells(lines[r])).strip()
+        if t[:1] in PROMPT_GLYPHS:
+            return True
+        if _SCROLLED_TOP.match(t) or not t or _is_rule(t):
+            return False
+    return False
+
+
+def _starts_goal(b, want):
+    """Issue #550: True when the squashed box text `b` is a start of the squashed /goal `want`. Claude draws the typed
+    command word in colour and its argument plain (captured 2026-12-09: `ESC[38;5;153m/goal ESC[39m abc`), and colour
+    reads as placeholder, so the solid read of a whole /goal starts after its command word: that is a start too."""
+    if not b:
+        return False
+    if want.startswith(b):
+        return True
+    cmd = want.split("/goal", 1)
+    return want.startswith("/goal") and cmd[1].startswith(b)
+
+
+def _head_lost(pane, want):
+    """Issue #550: why the box no longer starts with our /goal, or None. Only a box whose first row is on screen is
+    judged: it must hold a start of `want` (the TUI may still be drawing the tail, so a shorter read is fine). A
+    C-c that cleared the box mid-type leaves the later chunks alone in it, which is not a start of `want`."""
+    box, screen, cy = _box(pane, want, REARM_SPAN)
+    b = _squash(box or "")
+    if not b or not _head_seen(screen, cy):
+        return None
+    return None if _starts_goal(b, want) else "the box lost the head of the /goal (it reads %d chars that are not its start)" % len(b)
+
+
+def _type_goal(pane, text, to):
+    """Issue #550: type the /goal in chunks like _type_chunks, but stop at once when the lane's park starts (its C-c
+    clears the box) or when a read shows the box no longer starts with our text. (ok, detail, parking, typed): typed
+    is the text sent so far, which is what a clear compares the box against (a stop after a few chunks leaves far less
+    than the whole /goal)."""
+    want = _squash(text)
+    for i in range(0, len(text), REARM_CHUNK):
+        if i and lane_parking(to):
+            return False, "the lane's park started while the /goal was typed", True, text[:i]
+        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "-l", "--", tmux_literal(text[i:i + REARM_CHUNK])))
+        if not ok:
+            return False, detail, False, text[:i + REARM_CHUNK]
+        why = _head_lost(pane, want)
+        if why:
+            return False, why, lane_parking(to), text[:i + REARM_CHUNK]
+        time.sleep(_env_float("FLEET_GOAL_REARM_GAP", REARM_GAP))
+    return True, "typed", False, text
+
+
 def _type_chunks(pane, text):
     for i in range(0, len(text), REARM_CHUNK):
         # `--`: a chunk starting with `-` is text, not a send-keys flag (issue #314)
@@ -2864,6 +2957,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         return _goal_rearm_codex(to, marker, wait, alert)
     start = time.time()
     deadline = start + wait
+    idle_since = None  # issue #550: when the lane went idle with its GOAL WAIT turn still unjudged
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
     while True:
         roster = load_roster()
@@ -2875,6 +2969,22 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if pane and not_own_pane(to, entry):  # issue #388: never read or type into a pane that is not this lane's
             pane = None
         state, old_cond, n_set = transcript_goal(sid)
+        unjudged = state == "active" and not force and wait_unjudged(sid, marker)  # issue #550: going to GOAL WAIT
+        if unjudged and (lane_parking(to) or _parked_since(entry, start)):  # never hold a parked lane's flock
+            log("goal-rearm %s: the lane is being parked before its GOAL WAIT turn was judged; marker kept" % to)
+            return "skipped: %s is being parked before its wait was judged; marker kept" % to
+        if unjudged and claude_at_prompt(sid):  # a turn the judge never answered (cut short) stays unjudged forever
+            idle_since = idle_since or time.time()
+            if time.time() - idle_since > _env_float("FLEET_GOAL_REARM_JUDGE_SETTLE", 60.0):
+                unjudged = False  # idle that long with no verdict: the goal is still active, as before #550
+        elif unjudged:
+            idle_since = None
+        if unjudged:
+            if time.time() > deadline:
+                log("goal-rearm %s: its GOAL WAIT turn is not judged yet; marker kept for the next message" % to)
+                return "skipped: %s's wait is not judged yet; marker kept" % to
+            time.sleep(poll)
+            continue
         if state == "active" and not force:
             os.remove(goal_wait_path(to))
             log("goal-rearm %s: the goal is already active (the wait was not accepted, or it was re-armed); marker dropped" % to)
@@ -2937,8 +3047,13 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         if busy:
             log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
             return "skipped: pane busy (%s); marker kept" % why
-        ok, detail = _type_chunks(pane, cond)
-        want = _squash(cond)
+        ok, detail, parked_mid, sent_text = _type_goal(pane, cond, to)  # issue #550: stops when a park starts mid-type
+        want, sent = _squash(cond), _squash(sent_text)
+        if parked_mid:  # the park clears the box and stops the lane: clear what is left of ours, then skip
+            cleared = _clear_ours(pane, sent, REARM_SPAN, lossy=True, whole=lambda: claude_at_prompt(sid))
+            log("goal-rearm %s: the lane's park started while its /goal was typed; stopped, marker kept%s"
+                % (to, "" if cleared else "; part of it is still in the box"))
+            return "skipped: %s is being parked (its park started while the /goal was typed); marker kept" % to
         # A long /goal wraps over many rows and the top ones may scroll off: it landed when the box holds only our
         # text and ends with our last chunk (the Goal set row after Enter is the real proof). The TUI draws the last
         # chunks a moment after send-keys returns, so poll for that (FLEET_GOAL_REARM_LAND seconds).
@@ -2948,7 +3063,10 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         prev = None
         while True:
             box, screen, cy = _box(pane, want, REARM_SPAN)
-            landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
+            landed = bool(ok and box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:])
+                          and (_squash(box) in (want, want[len("/goal"):]) or not _head_seen(screen, cy)))  # #550
+            if ok and not landed and box and _head_seen(screen, cy) and not _starts_goal(_squash(box), want):
+                ok, detail = False, "the box lost the head of the /goal"
             if landed or time.time() > land_by:
                 break
             if not ok:
@@ -2962,7 +3080,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             left = bool(box and _squash(box))
             # C-c only while no turn runs: we sent no Enter, but a turn could start from elsewhere (#314). With text in
             # the box it clears the box and leaves a background command running (#390)
-            cleared = _clear_ours(pane, want, REARM_SPAN, lossy=True,
+            cleared = _clear_ours(pane, sent, REARM_SPAN, lossy=True,
                                   whole=lambda: claude_at_prompt(sid)) if left else True
             if left:
                 tail = "; the box was cleared" if cleared else "; text is still in the box"
@@ -2972,12 +3090,19 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
                 busy, why = pane_busy(pane)
                 tail = ("; the box could not be read back (%s): text may still be in the box" % why if busy
                         else "; the box reads empty")
+            if lane_parking(to):  # issue #550: a park C-c after the last chunk cut the box; that is the park, not a FAIL
+                log("goal-rearm %s: the lane's park started as its /goal landed%s; marker kept" % (to, tail))
+                return "skipped: %s is being parked (its park started as the /goal landed); marker kept" % to
             dump = _landing_dump(to, pane, screen, cy, len(_squash(box or "")), len(want))
             if dump:
                 tail += "; the screen it read is in %s" % dump
             _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
                 detail, len(_squash(box or "")), len(want), tail), alert)
             return "failed: typed text did not land"
+        if lane_parking(to):  # issue #550: the park started after the last chunk; never submit into it
+            _clear_ours(pane, want, REARM_SPAN, lossy=True, whole=lambda: claude_at_prompt(sid))
+            log("goal-rearm %s: the lane's park started before Enter; not submitted, marker kept" % to)
+            return "skipped: %s is being parked (its park started before Enter); marker kept" % to
         off = _transcript_size(sid)  # issue #349: only rows written after Enter say what became of it
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
     confirm = _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
@@ -2996,6 +3121,10 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             log("goal-rearm %s: Goal set; re-armed" % to)
             return "re-armed: Goal set in %s" % to
         queued, plain = _after_enter(_rows_since(sid, off), want)
+        if plain and (lane_parking(to) or _parked_since(load_roster().get(to), start)):  # issue #550: the park cut it
+            log("goal-rearm %s: the lane is being parked and its /goal ran as a plain prompt the park ends; marker kept"
+                % to)
+            return "skipped: %s is being parked (its /goal reached the session cut, as a plain prompt); marker kept" % to
         if plain:  # the session took our keys as a turn: a /goal with its head lost (issue #349)
             got = plain.rstrip()  # a cut may land on a space: keep it, so the lost count is exact
             lost = len(cond.rstrip()) - len(got) if cond.rstrip().endswith(got) else None

@@ -123,7 +123,7 @@ test_fsrs.py	0.2
 test_goal.sh	17.8
 test_goal_file_launch.sh	76.3
 test_goal_judge_live.sh	0.0
-test_goal_rearm.py	93.7
+test_goal_rearm.py	157.9
 test_guard_heredoc.py	6.2
 test_hookspath_docs.py	0.3
 test_host_roles_isolation.sh	3.2

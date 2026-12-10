@@ -45,6 +45,9 @@ spec.loader.exec_module(mesh)
 # Issue #349: $0.plain N makes Enter submit the typed text minus its first N chars as a plain user prompt (the head lost
 # while a compaction ended, the tail sent as a turn); $0.enqueue makes Enter write only the queue-operation enqueue of a
 # /goal queued behind a running turn (set later, or never); $0.onenter is a sh script Enter runs (a park landing).
+# Issue #550: $0.atchunk N runs the sh script $0.atchunk.sh before the Nth typed chunk lands (a park's C-c mid-typing);
+# Enter on typed text that does not start with `/goal ` writes it as a plain user prompt, as Claude Code would.
+# $0.color draws the typed `/goal` word in colour and the rest plain, as Claude Code does (captured 2026-12-09).
 FAKE_TMUX = r"""#!/bin/sh
 for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
@@ -52,7 +55,12 @@ drawn() {  # the input text the TUI shows now: the typed text, minus its tail wh
   if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"
   else cat "$0.typed" 2>/dev/null; fi
 }
-full() { printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; printf '\n'; }
+full() {
+  e=$(printf '\033')
+  if [ -f "$0.color" ]; then printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed "2,\$s/^/  /;1s#/goal#${e}[38;5;153m/goal${e}[39m#"
+  else printf '\342\235\257 %s' "$(drawn)" | fold -w 80 | sed '2,$s/^/  /'; fi
+  printf '\n'
+}
 box() {
   if [ -f "$0.scroll" ] && [ "$(full | wc -l)" -gt 5 ]; then
     printf '\342\224\200\342\224\200\342\224\200 \342\206\221 %d more \342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200\342\224\200' "$(( $(full | wc -l) - 5 ))"
@@ -82,6 +90,10 @@ case "$3" in
         n=$(( $(cat "$0.failat") - 1 )); echo "$n" > "$0.failat"
         if [ "$n" -le 0 ]; then rm -f "$0.failat"; echo "fake failure" >&2; exit 1; fi
       fi
+      if [ -f "$0.atchunk" ]; then  # issue #550: before the Nth typed chunk lands, run $0.atchunk.sh (a park's C-c)
+        n=$(( $(cat "$0.atchunk") - 1 )); echo "$n" > "$0.atchunk"
+        if [ "$n" -le 0 ]; then rm -f "$0.atchunk"; sh "$0.atchunk.sh"; fi
+      fi
       case "$lit" in *'\;') lit="${lit%??};" ;; *';') lit="${lit%;}" ;; esac
       if [ -f "$0.lose" ]; then rm -f "$0.lose"; lit="${lit%"${lit#?}"}${lit#??}"; fi
       [ -f "$0.drop" ] || printf '%s' "$lit" >> "$0.typed";
@@ -94,6 +106,8 @@ case "$3" in
       elif [ -f "$0.queued" ]; then  # issue #322: a /goal typed behind a running turn is queued, then set
         printf '{"type":"attachment","attachment":{"type":"goal_status","met":false,"sentinel":true}}\n' >> "$GOAL_TRANSCRIPT"
         printf '{"type":"attachment","attachment":{"type":"queued_command","prompt":"Goal set: x","commandMode":"prompt"}}\n' >> "$GOAL_TRANSCRIPT"
+      elif [ -s "$0.typed" ] && [ "$(head -c 6 "$0.typed")" != "/goal " ]; then  # issue #550: no /goal, a plain prompt
+        python3 -c 'import json,sys; print(json.dumps({"type":"user","message":{"role":"user","content":open(sys.argv[1]).read()}}))' "$0.typed" >> "$GOAL_TRANSCRIPT"
       elif [ ! -f "$0.noset" ]; then
         printf '{"type":"user","message":{"role":"user","content":"<local-command-stdout>Goal set: x</local-command-stdout>"}}\n' >> "$GOAL_TRANSCRIPT"
       fi
@@ -140,6 +154,7 @@ class RearmBase(unittest.TestCase):
                     "FLEET_ROUTE": "ROUTE", "FLEET_WAKE_SPAWN": "0", "FLEET_WAKE_QUIET": "0",
                     "FLEET_GOAL_REARM_SPAWN": "0", "FLEET_GOAL_REARM_GAP": "0", "FLEET_GOAL_REARM_POLL": "0.05",
                     "FLEET_GOAL_REARM_WAIT": "1", "FLEET_GOAL_REARM_CONFIRM": "2", "FLEET_GOAL_REARM_LAND": "1", "CLAUDECODE": "",
+                    "FLEET_GOAL_REARM_JUDGE_SETTLE": "60",
                     # the fake tmux has no set-buffer/paste-buffer arm, so a pasted wake (lane or ROUTE alert) never
                     # draws and type_wake always ends "in flight": waiting the default 2 s for that echo proves nothing
                     "FLEET_WAKE_ECHO_WAIT": "0.2",
@@ -451,8 +466,9 @@ class GoalRearm(RearmBase):
         self.wait()
         self.goal_ended()
         os.environ["FLEET_GOAL_REARM_LAND"] = "0"
-        with open(self.tmux + ".lag", "w") as f:
-            f.write("x")  # the first read is partial, every later one shows the whole text
+        cond = mesh.rearm_condition(mesh.read_goal_wait("lane"), mesh.transcript_goal(self.sid)[1])
+        with open(self.tmux + ".lag", "w") as f:  # issue #550: the box is read after every chunk too, so the lag
+            f.write("x" * (len(cond) // mesh.REARM_CHUNK + 2))  # lasts the typing; the first landing read is partial
         self.assertEqual(mesh.goal_rearm("lane"), "failed: typed text did not land")
         self.assertFalse([c for c in keys(self.tmux) if c[-1] == "Enter"])
         self.assertFalse(os.path.exists(self.tmux + ".typed"))  # C-a C-k ran: the box is empty
@@ -958,6 +974,200 @@ class ParkRace(RearmBase):
         self.assertEqual(code, 1)
         self.assertTrue(out.startswith("SKIP goal-rearm lane: skipped: the /goal is queued behind a running turn"),
                         out)
+
+class ParkMidType(RearmBase):
+    """Issue #550: a `--no-compact` park writes its signal and sends C-c (which clears a Claude box) while the re-arm
+    is still typing a long /goal. The re-arm used to check the signal only before typing, take a box holding only the
+    tail as landed, submit it as a plain prompt and report FAILED. Now a park that starts mid-type stops the typing (a
+    SKIP, marker kept, nothing submitted), a box whose head is gone is never submitted, a park in progress after Enter
+    wins over the plain-prompt case, and a wait not judged yet is waited for, not dropped."""
+
+    alerts, later = ParkRace.alerts, ParkRace.later
+
+    def park_and_clear_at(self, chunk, park=True, clear=True):
+        sig = os.path.join(self.state, "parking", "lane")
+        with open(self.tmux + ".atchunk", "w") as f:
+            f.write(str(chunk))
+        with open(self.tmux + ".atchunk.sh", "w") as f:
+            if park:
+                f.write("mkdir -p %s && echo %d > %s\n" % (os.path.dirname(sig), os.getpid(), sig))
+            if clear:
+                f.write('rm -f "%s.typed"\n' % self.tmux)  # C-c on a box holding text clears it
+
+    def park_after_typing(self, clear):
+        """The park writes its signal (and, with clear, its C-c empties the box) right after the last chunk."""
+        orig, sig = mesh._type_goal, os.path.join(self.state, "parking", "lane")
+
+        def typed_then_park(pane, text, to):
+            r = orig(pane, text, to)
+            os.makedirs(os.path.dirname(sig), exist_ok=True)
+            with open(sig, "w") as f:
+                f.write(str(os.getpid()))
+            if clear and os.path.exists(self.tmux + ".typed"):
+                os.remove(self.tmux + ".typed")
+            return r
+        mesh._type_goal = typed_then_park
+        self.addCleanup(setattr, mesh, "_type_goal", orig)
+
+    def test_a_coloured_goal_word_still_re_arms(self):
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".color", "w").close()  # the solid read starts after `/goal`: still the head of the /goal
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_park_signal_mid_type_stops_typing_before_any_c_c(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_and_clear_at(8, clear=False)  # the box is still whole: only the signal can stop the typing
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked (its park started while"), out)
+        self.assertEqual(self.enters(), [])
+        self.assertLess(len([c for c in keys(self.tmux) if "-l" in c]), 10)
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_park_signal_after_the_last_chunk_is_never_submitted(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_after_typing(clear=False)  # the whole /goal landed, then the park started before Enter
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked (its park started before Enter)"), out)
+        self.assertEqual(self.enters(), [])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_park_that_cuts_the_box_after_the_last_chunk_is_a_skip(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_after_typing(clear=True)  # its C-c empties the box before the landing read
+        os.environ["FLEET_GOAL_REARM_LAND"] = "0.3"
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked (its park started as the /goal landed)"), out)
+        self.assertEqual(self.enters(), [])
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def enters(self):
+        return [c for c in keys(self.tmux) if c[-1] == "Enter"]
+
+    def test_a_park_starting_mid_type_stops_typing_and_skips(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_and_clear_at(8)
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked"), out)
+        self.assertEqual(self.enters(), [])  # nothing submitted
+        typed = [c for c in keys(self.tmux) if "-l" in c]
+        self.assertLess(len(typed), 10)  # typing stopped at the park, not run to the end
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))  # its own text cleared
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_box_whose_head_was_cleared_is_never_submitted(self):
+        marker = self.wait()
+        self.goal_ended()
+        self.park_and_clear_at(8, park=False)  # cleared by something that is not a park: a real failure
+        out = mesh.goal_rearm("lane")
+        self.assertEqual(out, "failed: typed text did not land")
+        self.assertEqual(self.enters(), [])
+        self.assertFalse(os.path.exists(self.tmux + ".typed"))
+        a = self.alerts()
+        self.assertEqual(len(a), 1)
+        self.assertIn("did not land whole", a[0]["text"])
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_head_cleared_in_a_scrolled_box_is_never_submitted(self):
+        self.wait()
+        self.goal_ended()
+        open(self.tmux + ".scroll", "w").close()
+        self.park_and_clear_at(30, park=False)  # the head had already scrolled under the rule
+        self.assertEqual(mesh.goal_rearm("lane"), "failed: typed text did not land")
+        self.assertEqual(self.enters(), [])
+
+    def test_a_plain_prompt_while_the_lane_is_being_parked_is_a_skip(self):
+        marker = self.wait()
+        self.goal_ended()
+        with open(self.tmux + ".plain", "w") as f:
+            f.write("150")
+        sig = os.path.join(self.state, "parking", "lane")
+        with open(self.tmux + ".onenter", "w") as f:
+            f.write("mkdir -p %s && echo %d > %s\n" % (os.path.dirname(sig), os.getpid(), sig))
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked"), out)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def judged_before(self, secs):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - secs))
+        self.transcript_rows(
+            {"type": "user", "timestamp": ts,
+             "message": {"role": "user", "content": "<local-command-stdout>Goal set: x"}},
+            {"type": "attachment", "timestamp": ts,
+             "attachment": {"type": "goal_status", "met": False, "condition": "/goal x Or stop after 7 turns."}})
+
+    def verdict(self, met):
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 1))
+        self.transcript_rows({"type": "attachment", "timestamp": ts, "attachment": {
+            "type": "goal_status", "met": met, "condition": "/goal x Or stop after 7 turns."}})
+
+    def test_a_wait_not_judged_yet_keeps_its_marker(self):
+        self.judged_before(30)  # the goal was set and judged once, then the lane ran fleet-goal wait
+        marker = self.wait()
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane's wait is not judged yet"), out)
+        self.assertEqual(keys(self.tmux), [])
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.alerts(), [])
+
+    def test_a_wait_judged_while_the_re_arm_waits_then_re_arms(self):
+        self.judged_before(30)
+        self.wait()
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "10"
+        self.later(0.5, lambda: self.verdict(True))
+        self.assertEqual(mesh.goal_rearm("lane"), "re-armed: Goal set in lane")
+
+    def test_a_sentinel_row_after_the_marker_does_not_judge_the_wait(self):
+        self.judged_before(30)
+        marker = self.wait()
+        ts = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 1))
+        self.transcript_rows({"type": "attachment", "timestamp": ts,  # a compaction's, not a verdict
+                              "attachment": {"type": "goal_status", "met": False, "sentinel": True}})
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane's wait is not judged yet"), out)
+        self.assertTrue(os.path.exists(marker))
+
+    def test_a_lane_parked_while_its_wait_is_unjudged_lets_go_at_once(self):
+        self.judged_before(30)
+        marker = self.wait()
+        sig = os.path.join(self.state, "parking", "lane")
+        os.makedirs(os.path.dirname(sig), exist_ok=True)
+        with open(sig, "w") as f:
+            f.write(str(os.getpid()))
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "10"
+        t0 = time.time()
+        out = mesh.goal_rearm("lane")
+        self.assertTrue(out.startswith("skipped: lane is being parked before its wait was judged"), out)
+        self.assertLess(time.time() - t0, 5)  # never holds the lane's re-arm lock for the whole wait
+        self.assertTrue(os.path.exists(marker))
+
+    def test_an_idle_lane_whose_wait_got_no_verdict_falls_back_to_active(self):
+        self.judged_before(30)
+        marker = self.wait()
+        self.session_status("idle")  # the wait turn ended with no verdict (cut short): it will never be judged
+        os.environ["FLEET_GOAL_REARM_WAIT"] = "10"
+        os.environ["FLEET_GOAL_REARM_JUDGE_SETTLE"] = "0.3"
+        self.assertEqual(mesh.goal_rearm("lane"), "skipped: goal already active; marker dropped")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_control_a_wait_the_judge_refused_still_drops_the_marker(self):
+        self.judged_before(30)
+        marker = self.wait()
+        self.verdict(False)  # the judge did not accept the wait: the goal goes on
+        self.assertEqual(mesh.goal_rearm("lane"), "skipped: goal already active; marker dropped")
+        self.assertFalse(os.path.exists(marker))
+
 
 # issue #353: Claude's resume dialog for a session started under another account, in the live layout (tmux
 # capture-pane of three lanes on Claude Code 2.1.337, addresses made up): unnumbered options, a footer, and no input
