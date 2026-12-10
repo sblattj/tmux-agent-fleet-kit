@@ -369,7 +369,7 @@ fleet decisions lessons on|off|pause|next|status|list   lessons and quizzes in D
                                          and `[not] sent [NUMBER]` is never the quiz answer. Text for a card that
                                          is no longer on screen records nothing. A state file that can't be read or written never
                                          blocks a call. Before going back to an older kit run `lessons off`.
-fleet decisions queue mode [quiet|classic]  switch pane view (no argument toggles).
+fleet decisions queue mode [quiet|classic|toggle]  set or flip the pane view; no argument shows it and changes nothing.
 fleet decisions queue release [on|off|status] [--for DURATION] [--repo REPO]... [--lane-prefix PREFIX]...
                                          Q822 release push, any role. `on` writes `releaseQueue` {until, repos, lanes, by, at}
                                          to decisions-ui.json (default 6h, repos [tmux-agent-fleet-kit], lanes [kit-]); `off`

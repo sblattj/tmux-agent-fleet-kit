@@ -18,7 +18,7 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions snooze <id> [minutes]                           hide a call for N minutes (default 30)
   fleet decisions state [--json]                                  open cards and the Called list
   fleet decisions queue [--width N] [--receipt]                    DECIDE pane: up to two stable call cards
-  fleet decisions queue mode [quiet|classic]                      switch pane view (no argument toggles)
+  fleet decisions queue mode [quiet|classic|toggle]               set/flip the pane view (no argument shows it)
   fleet decisions queue input [--shown RECEIPT] -- "WORDS"         route the exact operator input
       [--card RECEIPT]                                            the lesson or quiz on screen (#502)
   fleet decisions lessons on|off|pause|next|status|list           lessons and quizzes in the quiet view (#502),

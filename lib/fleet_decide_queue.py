@@ -783,7 +783,15 @@ def later(cid, when, shown):
     return show(receipt=True)
 
 
+def view_name(quiet):
+    return "quiet" if quiet else "classic"
+
+
 def mode(value):
+    """Show the DECIDE view (no value, read-only), set it (quiet|classic) or flip it (toggle)."""
+    if value is None:
+        print("DECIDE view: %s" % view_name(quiet_setting(set()).get("quietQueue") is not False))
+        return 0
     decisions.human_only("change the DECIDE view")
     with queue_lock() as path:
         config_path = decisions.state_path("decisions-ui.json")
@@ -791,7 +799,7 @@ def mode(value):
             raise ValueError("Cannot change the DECIDE view through a symbolic link.")
         config = quiet_setting(set(), strict=True)
         quiet = config.get("quietQueue") is not False
-        changed = not quiet if value is None else value == "quiet"
+        changed = not quiet if value == "toggle" else value == "quiet"
         if changed != quiet or not isinstance(config.get("quietQueue", True), bool):
             config["quietQueue"] = changed
             state = mesh._read_json(path)
@@ -799,6 +807,8 @@ def mode(value):
             state["epoch"] = uuid.uuid4().hex
             mesh._atomic_write(path, json.dumps(state) + "\n")
             mesh._atomic_write(decisions.state_path("decisions-ui.json"), json.dumps(config, indent=2) + "\n")
+    print("DECIDE view: %s (%s)" % (view_name(changed),
+                                    "was " + view_name(quiet) if changed != quiet else "unchanged"))
     return show(receipt=True)
 
 
@@ -916,7 +926,8 @@ def main(args):
         return route_input(options.words, options.context, options.shown, options.send_card, options.card)
     if args[:1] == ["mode"]:
         parser = argparse.ArgumentParser(prog="fleet decisions queue mode")
-        parser.add_argument("value", choices=("quiet", "classic"), nargs="?")
+        parser.add_argument("value", choices=("quiet", "classic", "toggle"), nargs="?",
+                            help="set the view; toggle flips it; no value shows it and changes nothing")
         return mode(parser.parse_args(args[1:]).value)
     if args[:1] == ["release"]:
         parser = argparse.ArgumentParser(prog="fleet decisions queue release")
