@@ -1,6 +1,7 @@
 # Tests that only run on macOS, plus every test that exercises a kit module with a Darwin-only branch.
-# PRs and manual runs run only these on macOS (run_all.py --set test/macos_set.txt); the full macOS suite runs on
-# pushes to main, v* tags and nightly. Linux always runs the whole suite. One name per line, sorted.
+# An integ/ pull request and manual runs run only these on macOS (run_all.py --set test/macos_set.txt); other pull
+# requests run the subset in test/macos_pr_set.txt; the full macOS suite runs on pushes to main, v* tags and nightly.
+# Linux always runs the whole suite. One name per line, sorted.
 test_account_routing_faults.py
 test_account_routing_items.py
 test_app.py

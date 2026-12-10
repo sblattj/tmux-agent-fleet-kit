@@ -1,0 +1,9 @@
+# The one macOS job of a pull request (run_all.py --set test/macos_pr_set.txt --part 1/1): the tests whose macOS
+# behavior differs from Linux, picked from test/macos_set.txt. A pull request from an integ/ branch, pushes to main,
+# v* tags, the nightly run and manual runs still run all of test/macos_set.txt or the whole suite on macOS.
+# Keep it a subset of test/macos_set.txt, sorted, and small enough for one job of about 4 minutes.
+test_inbox_sources.py
+test_launch_long_text.sh
+test_messages_send.py
+test_outbox_living_unclear.py
+test_side_run.py
