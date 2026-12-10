@@ -19,7 +19,7 @@
 - quiet files: the files named in test/ci_quiet.txt (one per line, # comments allowed) run first, one run (a file
              or one of its shards) at a time; every other file starts once they are done. They hold a timing
              assertion that a busy neighbour (dozens of child processes on a 3-CPU runner, or its own shards) can
-             push over.
+             push over. --part counts a quiet file's seconds once per -j slot, since the other slots sit idle.
 - --no-shard run each python file in one process (default: a python file whose last run took over 30 s is split
              into shards of whole test methods (about 15 s each, at most -j), each in its own process; the file passes only if every shard does).
              The tests are dealt to the shards by measured seconds (longest first, each to the shard with the least so far),
@@ -134,14 +134,18 @@ def part_arg(text):
     return int(m[1]), int(m[2])
 
 
-def split_parts(names, n, times):
+def split_parts(names, n, times, quiet=(), slots=1):
     """-> n sorted lists holding every name once: longest file first, each to the part with the least time so far.
-    Depends only on its arguments, so every machine with the same commit gets the same parts."""
+    A quiet file runs one run at a time with every other slot idle, so it costs its seconds times slots (the part's
+    -j). Depends only on its arguments, so every machine with the same commit and -j gets the same parts (every
+    part of one CI run has the same -j)."""
+    def cost(x):
+        return times.get(x, PART_DEFAULT_SECS) * (slots if x in quiet else 1)
     parts, load = [[] for _ in range(n)], [0.0] * n
-    for name in sorted(names, key=lambda x: (-times.get(x, PART_DEFAULT_SECS), x)):
+    for name in sorted(names, key=lambda x: (-cost(x), x)):
         i = min(range(n), key=lambda k: (load[k], k))
         parts[i].append(name)
-        load[i] += times.get(name, PART_DEFAULT_SECS)
+        load[i] += cost(name)
     return [sorted(p) for p in parts]
 
 
@@ -437,11 +441,12 @@ def main():
         found = want
     part, parts = a.part or (1, 1)
     committed = load_times(ci_times_path())
-    names = split_parts(found, parts, committed)[part - 1] if a.part else pick(found, a.names)
+    jobs = 1 if a.serial else max(1, a.j)
+    quiet = load_quiet()
+    names = split_parts(found, parts, committed, quiet, jobs)[part - 1] if a.part else pick(found, a.names)
     if a.list:
         print("\n".join(names))
         return 0
-    jobs = 1 if a.serial else max(1, a.j)
     outdir = a.o or tempfile.mkdtemp(prefix="tafk-tests.")
     os.makedirs(outdir, exist_ok=True)
     commit = commit_id()
@@ -449,7 +454,6 @@ def main():
     times = dict(committed, **load_times())  # this machine's own last run wins; a fresh one still starts slowest first
     env = clean_env()
     units = plan(names, times, jobs, not a.no_shard, env, test_times)
-    quiet = load_quiet()
     phases = [[u for u in units if u[0] in quiet], [u for u in units if u[0] not in quiet]]
     queue = []  # the phase running now; the workers pop from it
     started = [0]  # units the workers have taken; on a signal, len(units) minus this is "not started"
