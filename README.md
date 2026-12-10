@@ -563,6 +563,9 @@ timeout = "2m"
 [cli]              # claude, codex, opencode, kiro or agy
 desks = "claude"   # workers inherit this unless worker is set
 worker = "codex"   # optional worker override
+
+[compact.codex]    # tokens at which a Codex lane or desk compacts; [compact] covers every CLI; default 200000
+threshold = 180000
 ```
 
 | Setting | Kit default (no file) | What the file changes | Where |
@@ -579,6 +582,8 @@ worker = "codex"   # optional worker override
 | `limit_resume` | `off` | `on`: a Claude lane or desk that stopped on a usage limit goes on by itself once an account works again ([Claude usage limit](#claude-usage-limit), #378) | `lib/fleet_limit_resume.py`, `bin/fleet` (launch) |
 
 Pass `--cli`, `--model` or `--effort` to override the file for a launch. For Codex desks with OUTBOX, run `fleet desks up --cli codex --only ROUTE,DECIDE,AUTH,INBOX`, then `fleet desks up --cli claude --only OUTBOX`. A desk resume uses its saved CLI and reports a conflicting `--cli` before starting desks. A lane or desk keeps its CLI and effort when it reopens or restarts. Models picked by a flag or `roles.toml` stay with the lane. Claude lanes whose model comes from the kit or cost mode follow the active cost mode on reopen. Edits to model, CLI and effort defaults in `roles.toml` apply to new launches. Pre-#418 rows resolve models using their original restart rules.
+
+**Codex compaction** (#571). Every Codex lane and desk the kit starts (`fleet launch`, `fleet desks up`, `fleet reopen`, `fleet move`) compacts when its whole context reaches the box's threshold: `[compact.codex] threshold`, else `[compact] threshold`, else 200000 tokens. In tmux the kit passes `-c model_auto_compact_token_limit=N -c model_auto_compact_token_limit_scope="total"`; with `--transport acp` the same two keys go in `CODEX_CONFIG`. Nothing is written to `~/.codex/config.toml`, and for kit lanes the flag beats a `model_auto_compact_token_limit` set there. Codex uses the smaller of N and 90% of the model's context window, so a threshold above that compacts at 90%. A reopen takes the file's current value. `python3 lib/fleet_compact_codex.py threshold` prints the value a Codex start would use.
 
 For Kiro and agy in tmux, the kit accepts `low`, `medium`, `high`, `xhigh` and `max`. Run `fleet roles get effort worker --cli kiro --source --why` to see the effective value and its source. OpenCode has no launch effort option in this kit. Kiro's v3 ACP engine and agy's ACP command have no supported launch effort option.
 
