@@ -2120,6 +2120,29 @@ else:
         self.once(snapshot(FIRST, headSha="c" * 40, state="merged"))
         self.assertEqual(events(), [("pr-push", FIRST), ("pr-merge", FIRST)])  # the merge is spooled once
 
+    def test_a_poll_killed_before_its_save_still_spooled_the_new_head(self):
+        # issue #557: the event goes out before the save, so a poll stopped between them repeats it, never loses it
+        spool = self.state / "outbox" / "refresh-events.jsonl"
+        (self.state / "outbox").mkdir()
+        self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+        self.once(snapshot(FIRST))
+        self.put("fixtures", [snapshot(FIRST, headSha="d" * 40)])
+        (self.state / "sitecustomize.py").write_text(
+            """import os, signal
+replace = os.replace
+def kill_before_checkpoint(src, dst, *args, **kwargs):
+    if str(dst).endswith('/checkpoints.json') and 'd' * 40 in open(src).read():
+        os.kill(os.getpid(), signal.SIGKILL)
+    return replace(src, dst, *args, **kwargs)
+os.replace = kill_before_checkpoint
+""")
+        proc = subprocess.run([str(FLEET), "pr-loop", "poll", "once", "--snapshots", str(self.state / "fixtures")],
+                              env=dict(self.env, PYTHONPATH=str(self.state)), capture_output=True, timeout=20)
+        self.assertEqual(proc.returncode, -9, proc.stdout + proc.stderr)  # control: killed at the save
+        self.assertNotIn("d" * 40, (self.state / "pr-poller" / "checkpoints.json").read_text())
+        lines = spool.read_text().splitlines() if spool.exists() else []
+        self.assertEqual([(e["event"], e["ref"]) for e in map(json.loads, lines)], [("pr-push", FIRST)])
+
     def test_rate_limit_reports_degraded_and_intent_holds_are_not_faults(self):
         self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
         self.put("api-mode", {"limited": ["fixture-first"]})

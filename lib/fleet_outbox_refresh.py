@@ -31,6 +31,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -58,6 +59,7 @@ DEFAULTS = {
     "backoff": {"after": 3, "factor": 2, "cap": 24 * 3600},
     "timeout": 15,             # one checker command
     "maxRefs": 20,             # external refs one pass checks; the rest wait for the next pass
+    "passSeconds": 30,         # wall time one pass spends on checker commands (fleet tick gives the outbox 60 s)
     "checkers": {
         "pr-head": GH_PR + ["headRefOid,state", "--jq", '.headRefOid + " " + .state'],
         "pr-state": GH_PR + ["state,mergedAt,isDraft", "--jq", '.state + " " + (.mergedAt // "") + " " + (.isDraft|tostring)'],
@@ -79,7 +81,7 @@ EVENTS = {"pr-push": ("pr-head", "pr-ci", "pr-threads", "pr-state"), "pr-merge":
           "draft-dropped": ("draft",)}
 PR_RE = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+)#(?P<number>[0-9]+)$")
 COMMIT_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+@[0-9a-f]{7,40}$")
-REF_RE = re.compile(r"^[^\s\x00-\x1f]{1,200}$")
+REF_RE = re.compile(r"^[^\s\x00-\x1f-][^\s\x00-\x1f]{0,199}$")  # no leading "-": a ref goes into a checker's argv
 CLAIM_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 UNKNOWN = "unknown"
 
@@ -139,7 +141,7 @@ def merge_settings(base, extra, where):
                 if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 1 or v != v:
                     raise ob.Fail("%s: backoff.%s must be a number of at least 1" % (where, k))
                 out["backoff"][k] = v if k == "factor" else int(v)
-        elif key in ("timeout", "maxRefs"):
+        elif key in ("timeout", "maxRefs", "passSeconds"):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ob.Fail("%s: %s must be a whole number of at least 1" % (where, key))
             out[key] = value
@@ -173,8 +175,9 @@ def load_defaults():
 
 
 def settings_for(base, rec):
-    """The draft's settings: the defaults with its override laid over them. A bad override falls back to the defaults
-    (the plan says so) rather than stopping every other draft."""
+    """The draft's settings: the defaults with its override laid over them. A bad override raises ob.Fail: a check
+    pass skips that draft with a note (every other draft goes on) and the plan shows it on the defaults. Overrides are
+    checked when they are written, so this takes a defaults file changed under them."""
     over = rec.get("override") or {}
     s = merge_settings(base, {k: v for k, v in over.items() if k != "draftTtl"}, "override")
     s["draftTtl"] = over.get("draftTtl")
@@ -194,7 +197,7 @@ def check_cite(c, where):
     if kind not in KINDS:
         raise ob.Fail("%s: unknown kind %r (kinds: %s)" % (where, kind, ", ".join(KINDS)))
     if not isinstance(ref, str) or not REF_RE.match(ref):
-        raise ob.Fail("%s: ref must be one word of at most 200 characters" % where)
+        raise ob.Fail("%s: ref must be one word of at most 200 characters, not starting with -" % where)
     if kind.startswith("pr-") and not PR_RE.match(ref):
         raise ob.Fail("%s: a %s ref is owner/repo#NUMBER" % (where, kind))
     if kind == "commit" and not COMMIT_RE.match(ref):
@@ -271,7 +274,11 @@ def backed_off(base, unchanged, s):
     steps = unchanged - b["after"] + 1
     if steps <= 0:
         return base
-    return int(min(max(base, b["cap"]), base * (b["factor"] ** min(steps, 64))))
+    try:
+        grown = base * (b["factor"] ** min(steps, 64))
+    except OverflowError:  # a large float factor: the cap holds
+        grown = float("inf")
+    return int(min(max(base, b["cap"]), grown))
 
 
 # ---- state -----------------------------------------------------------------------------------------------------
@@ -352,16 +359,36 @@ def fill(argv, ref):
     return [re.sub(r"\{(ref|repo|owner|name|number)\}", lambda x: parts[x.group(1)], a) for a in argv]
 
 
-def run_checker(argv, ref, timeout):
-    """sha256 of what the command printed, or UNKNOWN. Never raises; never shows the output."""
+def end_group(p):
+    """Kill the checker's whole process group (a wrapper's real gh too, not only the wrapper) and reap it."""
     try:
-        p = subprocess.run(fill(argv, ref), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-                           timeout=timeout, start_new_session=True)
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=5)
+    except subprocess.SubprocessError:
+        pass
+
+
+def run_checker(argv, ref, timeout):
+    """sha256 of what the command printed, or UNKNOWN. Never raises an Exception; never shows the output. On a timeout,
+    or a SystemExit from a stopped tick, the command's process group goes with it."""
+    try:
+        p = subprocess.Popen(fill(argv, ref), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, start_new_session=True)
     except (OSError, subprocess.SubprocessError, ValueError):
         return UNKNOWN
+    try:
+        out = p.communicate(timeout=timeout)[0]
+    except BaseException as e:
+        end_group(p)
+        if isinstance(e, Exception):
+            return UNKNOWN
+        raise
     if p.returncode != 0:
         return UNKNOWN
-    return "sha256:" + hashlib.sha256(p.stdout.strip()).hexdigest()[:32]
+    return "sha256:" + hashlib.sha256(out.strip()).hexdigest()[:32]
 
 
 def local_fp(cite, d):
@@ -384,18 +411,33 @@ def local_fp(cite, d):
     return UNKNOWN
 
 
-def fingerprint(cite, s, d):
+def fingerprint(cite, s, d, until=None):
     if cite["kind"] in LOCAL:
         return local_fp(cite, d)
     if cite["kind"] in FIXED:
         return "fixed"
     argv = s["checkers"].get(cite["kind"])
-    return run_checker(argv, cite["ref"], s["timeout"]) if argv else UNKNOWN
+    timeout = s["timeout"] if until is None else max(.1, min(s["timeout"], until - time.monotonic()))
+    return run_checker(argv, cite["ref"], timeout) if argv else UNKNOWN
+
+
+def new_budget(s, seconds=None):
+    """[refs left, monotonic deadline]: a pass stops reading external refs at either and defers the rest."""
+    return [s["maxRefs"], time.monotonic() + (s["passSeconds"] if seconds is None else seconds)]
 
 
 def new_record(claims, m, t):
     return {"claims": claims, "setFor": m.get("sha"), "setAt": ob.iso(t), "fp": {}, "unchanged": 0, "lastCheck": None,
-            "next": None, "unknown": {}, "events": [], "marker": recheck_marker(m), "override": {}}
+            "next": None, "unknown": {}, "events": [], "marker": recheck_marker(m), "override": {},
+            "noSource": {"at": t, "count": 0}}
+
+
+def no_source_due(rec, s, plain):
+    """When the claims with no source are due again: their own backoff from the last expiry or re-check, so an unknown
+    ref next to them (retried at the plain TTL) can't make them ask every plain TTL forever."""
+    ns = rec.get("noSource") or {"at": rec["lastCheck"] or 0, "count": rec["unchanged"]}
+    ttl = backed_off(plain, ns["count"], s)
+    return ns["at"] + ttl if ttl else None
 
 
 def check_one(mid, rec, m, d, base, t, budget, force=False):
@@ -403,7 +445,7 @@ def check_one(mid, rec, m, d, base, t, budget, force=False):
     s = settings_for(base, rec)
     plain = draft_ttl(rec, s)
     timer_due = force or bool(rec["events"]) or (rec["next"] is not None and t >= rec["next"]) or rec["lastCheck"] is None
-    event_refs = {(e["kind"], e["ref"]) for e in rec["events"]}
+    event_refs = {(e["kind"], e["ref"]): e.get("at") for e in rec["events"]}
     moved, unknown, used = [], {}, 0
     # refs the last pass deferred go first, or a draft with more refs than the budget never gets to its last ones
     late = {k for k, v in (rec.get("unknown") or {}).items() if str(v).startswith("deferred")}
@@ -421,16 +463,19 @@ def check_one(mid, rec, m, d, base, t, budget, force=False):
                 if budget[0] <= 0:
                     unknown[key] = "deferred: refs per pass used up"
                     continue
+                if time.monotonic() >= budget[1]:
+                    unknown[key] = "deferred: pass time used up"
+                    continue
                 budget[0] -= 1
                 used += 1
-            seen[key] = fingerprint(c, s, d)
+            seen[key] = fingerprint(c, s, d, until=budget[1] if external else None)
         fp = seen[key]
         was = before.get(key)
         hit = (c["kind"], c["ref"]) in event_refs
         if fp == UNKNOWN:
-            if hit:  # an event is the only news a ref we can't read gives us
-                moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was, "now": None,
-                              "reason": "event"})
+            if hit:  # an event is the only news a ref we can't read gives us; its time makes each event new to dispatch
+                moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was,
+                              "now": "event %s" % (event_refs[(c["kind"], c["ref"])] or ob.iso(t)), "reason": "event"})
             else:
                 unknown[key] = "check failed or no checker"
             continue
@@ -441,11 +486,15 @@ def check_one(mid, rec, m, d, base, t, budget, force=False):
             moved.append({"claim": claim["id"], "kind": c["kind"], "ref": c["ref"], "was": was, "now": fp,
                           "reason": "moved"})
             rec["fp"][key] = fp
-    if timer_due and rec["lastCheck"] is not None and not force and not rec["events"]:
-        for claim in rec["claims"]:
-            if not claim["cites"]:
-                moved.append({"claim": claim["id"], "kind": None, "ref": None, "was": None, "now": None,
-                              "reason": "expired-no-source"})
+    bare = [claim for claim in rec["claims"] if not claim["cites"]]
+    ns_due = no_source_due(rec, s, plain["seconds"]) if bare else None
+    if timer_due and rec["lastCheck"] is not None and not force and not rec["events"] and ns_due is not None \
+            and t >= ns_due:
+        for claim in bare:  # the expiry time makes each expiry new to dispatch, which drops a repeat it answered
+            moved.append({"claim": claim["id"], "kind": None, "ref": None, "was": None, "now": "expired %s" % ob.iso(t),
+                          "reason": "expired-no-source"})
+        ns = rec.setdefault("noSource", {"at": t, "count": 0})
+        ns["at"], ns["count"] = t, ns["count"] + 1  # unanswered, it backs off on its own count
     deferred = any(v.startswith("deferred") for v in unknown.values())
     rec["unknown"] = unknown
     if timer_due and not deferred:
@@ -455,9 +504,13 @@ def check_one(mid, rec, m, d, base, t, budget, force=False):
         if real:
             rec["unchanged"] = 0
         elif not unknown:
-            rec["unchanged"] += 1  # an unsourced claim's expiry backs off too, or its owner hears from us every 30m
+            rec["unchanged"] += 1
         ttl = plain["seconds"] if (real or unknown) else backed_off(plain["seconds"], rec["unchanged"], s)
         rec["next"] = t + ttl if ttl else None
+        if bare and rec["next"] is not None:  # wake for the no-source expiry, never later than it
+            later = no_source_due(rec, s, plain["seconds"])
+            if later is not None and later < rec["next"]:
+                rec["next"] = later
     elif moved:
         rec["unchanged"] = 0
         if plain["seconds"]:
@@ -488,8 +541,10 @@ def sync_records(st, d, t):
             continue
         marker = recheck_marker(m)
         if marker != rec.get("marker"):
+            ns = rec.setdefault("noSource", {"at": t, "count": 0})
             if marker[0] != (rec.get("marker") or [None])[0]:
                 rec["unchanged"] = 0  # new text: start the backoff over; a plain "nothing changed" keeps it
+                ns["count"] = 0
             # the timer counts from the full re-check: the newest recheck time, never later than now
             times = [ob.parse_iso(x) for x in (m.get("rechecks") or {}).values()]
             rec["lastCheck"] = min(t, max([x for x in times if x] + [rec["lastCheck"] or 0])) \
@@ -501,7 +556,10 @@ def sync_records(st, d, t):
                 s["draftTtl"] = None
             ttl = backed_off(draft_ttl(rec, s)["seconds"], rec["unchanged"], s)
             rec["next"] = rec["lastCheck"] + ttl if ttl else None
+            ns["at"] = rec["lastCheck"]  # the owner looked at the claims with no source too
             rec["marker"] = marker
+    # a queued row whose draft is gone or sent can never be taken: drop it, or it is offered every pass forever
+    st["queue"] = [q for q in st["queue"] if (resolve(d, q.get("id")) or {}).get("state") in ob.OPEN]
     return notes
 
 
@@ -520,7 +578,9 @@ def dispatch(rows):
     """Hand the drafts that moved to lib/fleet_outbox_dispatch.py (fleet_outbox binds it). Called with no lock held."""
     try:
         import fleet_outbox_dispatch
-    except ImportError:
+    except ModuleNotFoundError as e:
+        if e.name != "fleet_outbox_dispatch":
+            raise  # a broken dispatcher is a failed dispatch (rows stay queued), not a missing one
         return [{"id": r["id"], "skipped": "no dispatcher installed"} for r in rows]
     return fleet_outbox_dispatch.dispatch(rows)
 
@@ -535,9 +595,16 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
         out["notes"].append("defaults ignored: %s" % _defaults_cache["error"])
     with Lock(wait=wait):
         st = load_state()
-        out["notes"] += drain_spool(st, t)
+        notes, taken = drain_spool(st, t)
+        out["notes"] += notes
         out["notes"] += sync_records(st, d, t)
-        budget = [base["maxRefs"]]
+        save_state(st)  # the spooled events are in refresh.json now: only then do their files go
+        for path in taken:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        budget = new_budget(base)
         # most overdue first (never checked, then the oldest due time), so the per-pass budget can't starve a draft
         for mid in sorted(st["drafts"], key=lambda k: (st["drafts"][k]["lastCheck"] is not None,
                                                        st["drafts"][k]["next"] if st["drafts"][k]["next"] is not None
@@ -558,9 +625,9 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
                 out["unknown"][mid] = rec["unknown"]
             if row:
                 out["recheck"].append(row)
-                st["queue"] = [q for q in st["queue"] if q["id"] != mid] + [row]
+                st["queue"] = enqueue(st["queue"], row)
+            save_state(st)  # per draft: a pass stopped part way keeps what it read, and the next one goes on from there
         queue = list(st["queue"])
-        save_state(st)
     # Every pass calls dispatch, also with no rows: it re-delivers a refresh a killed pass left undelivered. A row stays
     # queued while dispatch() fails, when dispatch had no answer for it, or when it said the draft is being sent (it
     # records nothing then and wants the row again); dispatch makes a repeat with the same refs a no-op.
@@ -570,7 +637,7 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
         out["notes"].append("dispatch failed, tried again next pass: %s" % living.reason(e))
         return out
     taken = {r.get("id") for r in out["dispatched"] if isinstance(r, dict)
-             and not str(r.get("skipped") or "").startswith("being sent")}
+             and not str(r.get("skipped") or "").startswith(KEEP_QUEUED)}
     done = [q for q in queue if q["id"] in taken]
     if done:
         with Lock(wait=30):
@@ -578,6 +645,30 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
             st["queue"] = [q for q in st["queue"] if q not in done]
             save_state(st)
     return out
+
+
+# dispatch's answers that record nothing and want the row again: the draft is being sent, a fault on that row, a ledger
+# row that is damaged until it is restored, no dispatcher yet. Every other answer took it (or never can: gone, sent).
+KEEP_QUEUED = ("being sent", "failed", "damaged", "no dispatcher")
+
+
+def enqueue(queue, row):
+    """Add row to the queue. An older undelivered row for the same draft is merged in, not replaced: its moves already
+    have their new fingerprints saved, so nothing else would ever report them. Same (claim, kind, ref): the oldest was,
+    the newest now."""
+    old = [q for q in queue if q["id"] == row["id"]]
+    if not old:
+        return queue + [row]
+    merged, order = {}, []
+    for q in old + [row]:
+        for x in q["moved"]:
+            k = (x["claim"], x["kind"], x["ref"], x["reason"] == "expired-no-source")
+            if k in merged:
+                merged[k] = dict(x, was=merged[k]["was"])
+            else:
+                merged[k] = dict(x)
+                order.append(k)
+    return [q for q in queue if q["id"] != row["id"]] + [dict(row, moved=[merged[k] for k in order])]
 
 
 def rechecked(mid, how):
@@ -593,6 +684,10 @@ def rechecked(mid, how):
             if how == "updated":
                 rec["unchanged"] = 0
             rec["lastCheck"], rec["events"] = t, []
+            ns = rec.setdefault("noSource", {"at": t, "count": 0})
+            ns["at"] = t
+            if how == "updated":
+                ns["count"] = 0
             s = settings_for(load_defaults_safe(), rec)
             ttl = backed_off(draft_ttl(rec, s)["seconds"], rec["unchanged"], s)
             rec["next"] = t + ttl if ttl else None
@@ -620,8 +715,9 @@ def cmd_claims(a):
         return 0
     if not a.file:
         raise ob.Fail("claims: --file FILE (or - for stdin), or --show")
-    raw = sys.stdin.read() if a.file == "-" else open(a.file).read()
+    raw = sys.stdin.read() if a.file == "-" else read_file(a.file)
     claims = parse_claims(raw)
+    living.end_on_signal()
     base = load_defaults()
     with Lock(wait=30):
         st = load_state()
@@ -637,14 +733,26 @@ def cmd_claims(a):
         keep = {cite_key(c) for cl in claims for c in cl["cites"]}
         rec["fp"] = {k: v for k, v in (old.get("fp") or {}).items() if k in keep}
         st["drafts"][m["id"]] = rec
-        # every ref gets its baseline now: the per-pass budget is for the tick, not for a lane setting its claims
-        check_one(m["id"], rec, m, d, base, t, [sum(len(c["cites"]) for c in claims)], force=True)
+        # every ref gets its baseline now (the per-pass ref count is for the tick), within 4 x passSeconds so a hung gh
+        # can't hold the lane for cites x timeout; a ref left over gets its baseline at the first pass
+        row, _ = check_one(m["id"], rec, m, d, base, t, [sum(len(c["cites"]) for c in claims) or 1,
+                                                          time.monotonic() + 4 * base["passSeconds"]], force=True)
+        if row:  # a kept cite moved since its old baseline: that is news for the owner, not a new baseline
+            st["queue"] = enqueue(st["queue"], row)
         rec["unchanged"] = 0
         plain = draft_ttl(rec, settings_for(base, rec))
         rec["next"] = t + plain["seconds"] if plain["seconds"] else None
         save_state(st)
     print("OK %s: %d claim(s), next check %s" % (m["id"], len(claims), when(rec["next"], t)))
     return 0
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError as e:
+        raise ob.Fail("cannot read %s: %s" % (path, e.strerror or type(e).__name__))
 
 
 def cmd_override(a):
@@ -663,9 +771,13 @@ def cmd_override(a):
         if a.cap is not None:
             over.setdefault("backoff", {})["cap"] = _seconds(a.cap, "--cap")
         if a.json_file:
-            extra = json.loads(open(a.json_file).read())
+            try:
+                extra = json.loads(read_file(a.json_file))
+            except ValueError:
+                raise ob.Fail("%s: not JSON" % a.json_file)
             merge_settings(base, extra, a.json_file)  # refuse a bad one now, not at the next pass
-            over.update(extra)
+            for k, v in extra.items():  # one level deeper, so --cap and a file's backoff.factor both stay
+                over[k] = dict(over.get(k) or {}, **v) if isinstance(v, dict) and isinstance(over.get(k), dict) else v
         settings_for(base, dict(rec, override=over))
         rec["override"] = over
         plain = draft_ttl(rec, settings_for(base, rec))
@@ -707,23 +819,29 @@ def spool_path():
 
 def drain_spool(st, t):
     """Events other parts of the kit appended (fleet_pr_poller.spool_refresh_event: pr-push, pr-merge), one JSON line
-    {event, ref, at} each, marked on st. The caller holds the
-    refresh lock. The file is renamed away first, so a line appended meanwhile lands in a new file for the next pass;
-    a line lost in that gap still has the timer behind it."""
+    {event, ref, at} each, marked on st. The caller holds the refresh lock. Returns (notes, files): the caller removes
+    the files once st is saved, so a pass stopped before that leaves them for the next pass to read again (marking an
+    event twice is a no-op). The spool is renamed away first, so a line appended meanwhile lands in a new file."""
     path, notes = spool_path(), []
-    taken = "%s.%d" % (path, os.getpid())
     try:
-        os.rename(path, taken)
+        os.rename(path, "%s.%d" % (path, os.getpid()))
     except OSError:
-        return notes  # nothing spooled
+        pass  # nothing spooled
+    prefix = os.path.basename(path) + "."
     try:
-        with open(taken, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
-    finally:
+        names = sorted(x for x in os.listdir(odir()) if x.startswith(prefix) and x[len(prefix):].isdigit())
+    except OSError:
+        names = []
+    files, lines = [os.path.join(odir(), x) for x in names], []
+    for f in files:  # this pass's file and any a stopped pass left (we hold the lock: nobody else is reading them)
         try:
-            os.unlink(taken)
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                lines += fh.read().splitlines()
         except OSError:
             pass
+    if len(lines) > 1000:
+        notes.append("spooled events: kept the last 1000 lines, dropped %d older ones (the timer covers them)"
+                     % (len(lines) - 1000))
     for line in lines[-1000:]:
         try:
             e = json.loads(line)
@@ -737,12 +855,13 @@ def drain_spool(st, t):
         hit = mark_in(st, kind, ref, t)
         if hit:
             notes.append("event %s %s: %s" % (kind, ref, ", ".join(hit)))
-    return notes
+    return notes, files
 
 
 def cmd_event(a):
     if a.kind.startswith("pr-") and not PR_RE.match(a.ref):
         raise ob.Fail("event %s: the ref is owner/repo#NUMBER" % a.kind)
+    living.end_on_signal()  # a stopped run ends its checker's process group and keeps what it saved
     hit = mark_event(a.kind, a.ref, now())
     out = {"event": a.kind, "ref": a.ref, "drafts": hit}
     if hit and not a.no_check:
@@ -770,6 +889,7 @@ def print_check(out):
 def cmd_check(a):
     if not os.path.exists(ob.LEDGER):
         return 0
+    living.end_on_signal()  # a stopped run ends its checker's process group and keeps what it saved
     out = run_check(ids=set(a.id) if a.id else None, force=a.force, wait=30)
     if a.json:
         print(json.dumps(out, indent=1, sort_keys=True))
@@ -821,6 +941,13 @@ def plan_rows(st, d, base, t):
                 living.waited(ttl) if ttl >= 3600 else "%dm" % (ttl // 60), rec["unchanged"], s["backoff"]["cap"]))
         if rec["unknown"]:
             why.append("unknown, retried at the plain TTL: %s" % ", ".join(sorted(rec["unknown"])))
+        bare = [c["id"] for c in rec["claims"] if not c["cites"]]
+        if bare and plain["seconds"]:
+            due = no_source_due(rec, s, plain["seconds"])
+            if due is not None:
+                why.append("no source (%s): asks the owner %s, backing off on its own (%d expiries so far)" % (
+                    ", ".join(bare), "now" if due <= t else "at " + when(due, t),
+                    (rec.get("noSource") or {}).get("count", 0)))
         local = sorted({cite_key(c) for cl in rec["claims"] for c in cl["cites"] if c["kind"] in LOCAL})
         if local:
             why.append("read every pass: %s" % ", ".join(local))
@@ -843,8 +970,11 @@ def cmd_plan(a):
     t = now()
     base = load_defaults_safe()
     d = read_ledger() if os.path.exists(ob.LEDGER) else living.Ledger()
-    with Lock(wait=30):
-        st = load_state()
+    if os.path.exists(state_path()):
+        with Lock(wait=30):
+            st = load_state()
+    else:
+        st = copy.deepcopy(EMPTY)  # nothing tracked: the dry run creates nothing
     rows, untracked = plan_rows(st, d, base, t)
     if a.json:
         print(json.dumps({"drafts": rows, "untracked": untracked, "defaults": defaults_path(),

@@ -7,12 +7,15 @@ Everything runs through bin/fleet with scratch state, FLEET_NOW for the clock, a
 the file named after the ref, or fails when it is missing) and a fake fleet_outbox_dispatch that records what it was
 handed. Each claim has a control that must differ. usage: test_outbox_refresh.py [unittest args]
 """
+import hashlib
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +23,7 @@ sys.path.insert(0, str(HERE))
 from no_host_tick import no_host_tick  # noqa: E402
 
 FLEET = str(HERE.parent / "bin" / "fleet")
+OUTBOX_PY = str(HERE.parent / "lib" / "fleet_outbox.py")
 T0 = 1_800_000_000
 MIN = 60
 HOUR = 3600
@@ -38,8 +42,10 @@ def dispatch(rows):
     if os.path.exists(os.path.join(os.environ["FIXTURE"], "dispatch-fails")):
         raise RuntimeError("down")
     busy = os.path.exists(os.path.join(os.environ["FIXTURE"], "dispatch-busy"))
+    fault = os.path.exists(os.path.join(os.environ["FIXTURE"], "dispatch-row-fails"))
     return [{"id": r["id"], "to": r.get("owners") or [], "via": "owner", "stale": False,
-             "skipped": "being sent; offer it again at the next check" if busy else None} for r in rows]
+             "skipped": "being sent; offer it again at the next check" if busy else "failed: boom" if fault else None}
+            for r in rows]
 
 class Swap(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, name, path, target=None):
@@ -60,6 +66,8 @@ class Swap(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def create_module(self, spec):
         return None
     def exec_module(self, module):  # no dispatcher in lib/: a stand-in with the agreed names
+        if os.path.exists(os.path.join(os.environ["FIXTURE"], "dispatch-broken")):
+            raise ModuleNotFoundError("No module named 'yaml'", name="yaml")  # its own import fails
         module.dispatch = dispatch
         module.bind = lambda names: None
         module.add_parsers = lambda sp: {}
@@ -510,6 +518,284 @@ class Refresh(unittest.TestCase):
         self.assertFalse((self.odir / "refresh-events.jsonl").exists())  # read once
         self.check(at=T0 + 2 * MIN)
         self.assertEqual(self.dispatched()[-1], [])
+
+    # ---- review fixes (B1, S1, B2, PJ1, M1-M4, nits)
+
+    def script(self, name, body):
+        path = self.root / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(0o755)
+        return str(path)
+
+    def no_orphans(self, marker):
+        """No process left whose command line has marker (a checker's grandchild)."""
+        self.addCleanup(subprocess.run, ["pkill", "-f", marker], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(.3)
+        return subprocess.run(["pgrep", "-f", marker], stdout=subprocess.PIPE, encoding="utf-8").stdout.split()
+
+    def start_check(self, at):
+        """refresh check as fleet tick runs outbox code: python straight on lib/fleet_outbox.py, so a signal reaches it."""
+        return subprocess.Popen([sys.executable, OUTBOX_PY, "refresh", "check", "--json"],
+                                env=dict(self.env, FLEET_NOW=str(at)), stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding="utf-8")
+
+    def state_now(self):
+        return json.loads((self.odir / "refresh.json").read_text())
+
+    def test_a_pass_killed_part_way_keeps_the_drafts_it_already_checked(self):
+        slow = self.script("hang.sh", "sleep 30\n")
+        cfg = {"ttl": {"ticket": 30 * MIN}, "timeout": 1,
+               "checkers": {"pr-head": [self.checker, "{number}"], "ticket": [slow, "{ref}"]}}
+        self.defaults(**cfg)
+        self.ref("12", "sha1")
+        self.add("d1"), self.add("d2")
+        self.claims("d1", [self.pr()])
+        self.claims("d2", [{"id": "t", "text": "x", "cites": [{"kind": "ticket", "ref": "ABC-1"}]}])
+        self.ref("12", "sha2")
+        self.defaults(**dict(cfg, timeout=30))
+        p = self.start_check(T0 + 31 * MIN)  # d1 first (same due time, by id), then d2 hangs
+        try:
+            for _ in range(100):
+                if self.state_now()["drafts"]["d1"]["lastCheck"] == T0 + 31 * MIN:
+                    break
+                time.sleep(.1)
+            time.sleep(.3)
+        finally:
+            p.kill()  # SIGKILL: no handler, no finally
+            p.communicate()
+        self.no_orphans("sleep 30")
+        st = self.state_now()
+        self.assertEqual(st["drafts"]["d1"]["lastCheck"], T0 + 31 * MIN)  # saved before d2 was read
+        self.assertEqual([q["id"] for q in st["queue"]], ["d1"])
+        self.assertEqual(st["drafts"]["d2"]["lastCheck"], T0)  # control: d2 never finished
+        self.defaults(**dict(cfg, timeout=1))
+        self.check(at=T0 + 32 * MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # the next pass delivers what it kept
+
+    def test_a_pass_stops_reading_at_its_time_budget_and_kills_the_checkers_children(self):
+        wrapper = self.script("wrap.sh", "sleep 47.25 &\nwait\n")  # a wrapper whose real work is a child
+        self.defaults(timeout=15, passSeconds=2, checkers={"pr-head": [wrapper, "{number}"]})
+        self.add("d1"), self.add("d2")
+        self.defaults(timeout=1, passSeconds=2, checkers={"pr-head": [self.checker, "{number}"]})
+        self.claims("d1", [self.pr(12)]), self.claims("d2", [self.pr(13)])
+        self.defaults(timeout=15, passSeconds=2, checkers={"pr-head": [wrapper, "{number}"]})
+        began = time.monotonic()
+        res = self.check(at=T0 + 31 * MIN)
+        took = time.monotonic() - began
+        self.assertLess(took, 10, "the pass ran %.1fs" % took)  # not 2 x 15 s
+        self.assertEqual(res["unknown"], {"d1": {"pr-head o/r#12": "check failed or no checker"},
+                                          "d2": {"pr-head o/r#13": "deferred: pass time used up"}})
+        self.assertEqual(self.no_orphans("sleep 47.25"), [])  # the timed-out wrapper's child went too
+
+    def test_a_stopped_check_ends_its_checker_and_its_children(self):
+        wrapper = self.script("wrap.sh", "sleep 47.5 &\nwait\n")
+        self.defaults(timeout=1, checkers={"pr-head": [self.checker, "{number}"]})
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        self.defaults(timeout=30, checkers={"pr-head": [wrapper, "{number}"]})
+        p = self.start_check(T0 + 31 * MIN)
+        for _ in range(50):
+            if subprocess.run(["pgrep", "-f", "sleep 47.5"], stdout=subprocess.DEVNULL).returncode == 0:
+                break
+            time.sleep(.1)
+        p.send_signal(signal.SIGTERM)  # what fleet tick sends a slow outbox tick
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 128 + signal.SIGTERM)
+        self.assertEqual(self.no_orphans("sleep 47.5"), [])
+
+    def test_spooled_events_survive_a_pass_that_is_killed(self):
+        slow = self.script("hang.sh", "sleep 30\n")
+        self.add("d1")
+        self.claims("d1", [self.pr(99, kind="pr-state")])  # no refs/99: nobody can read it, the event is the news
+        self.defaults(timeout=30, checkers={"pr-state": [slow, "{number}"]})
+        (self.odir / "refresh-events.jsonl").write_text(json.dumps({"event": "pr-push", "ref": "o/r#99"}) + "\n")
+        p = self.start_check(T0 + MIN)
+        try:
+            for _ in range(100):
+                if self.state_now()["drafts"]["d1"]["events"]:
+                    break
+                time.sleep(.1)
+            time.sleep(.3)
+        finally:
+            p.kill()
+            p.communicate()
+        self.no_orphans("sleep 30")
+        self.assertEqual([e["event"] for e in self.state_now()["drafts"]["d1"]["events"]], ["pr-push"])
+        self.defaults()
+        self.check(at=T0 + 2 * MIN)
+        rows = self.dispatched()[-1]
+        self.assertEqual([(r["id"], r["moved"][0]["reason"]) for r in rows], [("d1", "event")])
+        self.assertEqual([x for x in os.listdir(self.odir) if x.startswith("refresh-events")], [])
+
+    def test_a_spool_left_by_a_killed_pass_is_read_by_the_next(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        self.ref("12", "sha2")
+        (self.odir / "refresh-events.jsonl.4242").write_text(json.dumps({"event": "pr-push", "ref": "o/r#12"}) + "\n")
+        self.check(at=T0 + MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])
+        self.assertFalse((self.odir / "refresh-events.jsonl.4242").exists())
+
+    def test_a_long_spool_says_how_many_lines_it_dropped(self):
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        line = json.dumps({"event": "pr-push", "ref": "o/r#5"}) + "\n"
+        (self.odir / "refresh-events.jsonl").write_text(line * 1005)
+        res = self.check(at=T0 + MIN)
+        self.assertTrue(any("dropped 5 older" in n for n in res["notes"]), res["notes"])
+
+    def test_a_claim_with_no_source_backs_off_next_to_a_ref_nobody_can_read(self):
+        cfg = {"checkers": {"ticket": None}}  # no ticket command: ABC-1 is unknown on every pass
+        self.defaults(**cfg)
+        self.add("d1"), self.add("ctl")
+        self.claims("d1", [{"id": "n", "text": "the team agreed"},
+                           {"id": "t", "text": "x", "cites": [{"kind": "ticket", "ref": "ABC-1"}]}])
+        self.claims("ctl", [{"id": "n", "text": "the team agreed"}])
+        both = {}
+        for t in range(T0 + 30 * MIN, T0 + 8 * HOUR + 1, 30 * MIN):
+            self.check(at=t)
+            for r in self.dispatched()[-1]:
+                for x in r["moved"]:
+                    if x["reason"] == "expired-no-source":
+                        both.setdefault(r["id"], []).append(((t - T0) // MIN, x["now"]))
+        self.assertEqual([m for m, _ in both["ctl"]][:4], [30, 60, 90, 150])  # control: backs off after 3
+        self.assertEqual([m for m, _ in both["d1"]], [m for m, _ in both["ctl"]])  # not every 30 minutes
+        self.assertLess(len(both["d1"]), 16)
+        nows = [n for _, n in both["d1"]]
+        self.assertEqual(len(set(nows)), len(nows))  # each expiry is new to dispatch, never "already answered"
+
+    def test_each_event_on_an_unreadable_ref_is_new_to_dispatch(self):
+        self.add("d1")
+        self.claims("d1", [{"id": "t", "text": "x", "cites": [{"kind": "ticket", "ref": "XYZ-9"}]}])
+        self.fleet("refresh", "event", "ticket", "XYZ-9", at=T0 + HOUR)
+        first = self.dispatched()[-1][0]["moved"][0]["now"]
+        self.fleet("refresh", "event", "ticket", "XYZ-9", at=T0 + 2 * HOUR)
+        second = self.dispatched()[-1][0]["moved"][0]["now"]
+        self.assertTrue(first.startswith("event ") and second.startswith("event "), (first, second))
+        self.assertNotEqual(first, second)  # the owner answered the first: the second must not look answered
+        (self.root / "dispatch-busy").touch()
+        self.fleet("refresh", "event", "ticket", "XYZ-9", at=T0 + 3 * HOUR)
+        self.check(at=T0 + 3 * HOUR + MIN)
+        replays = [rows[0]["moved"][0]["now"] for rows in self.dispatched()[-2:]]
+        self.assertEqual(replays[0], replays[1])  # control: offering the same queued row again keeps its key
+
+    def test_setting_claims_again_after_a_move_still_reports_the_move(self):
+        self.ref("12", "sha1"), self.ref("13", "sha1")
+        self.add("d1"), self.add("ctl")
+        self.claims("d1", [self.pr(12)]), self.claims("ctl", [self.pr(13)])
+        self.ref("12", "sha2")
+        self.claims("d1", [self.pr(12)], at=T0 + 5 * MIN)  # same claims again: kept cite, old baseline
+        self.check(at=T0 + 6 * MIN)
+        rows = self.dispatched()[-1]
+        self.assertEqual([(r["id"], r["moved"][0]["was"] is not None) for r in rows], [("d1", True)])
+
+    def test_a_row_dispatch_failed_on_stays_queued(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        self.ref("12", "sha2")
+        (self.root / "dispatch-row-fails").touch()
+        self.check(at=T0 + 31 * MIN)
+        self.check(at=T0 + 32 * MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # failed: offered again
+        (self.root / "dispatch-row-fails").unlink()
+        self.check(at=T0 + 33 * MIN)
+        self.check(at=T0 + 34 * MIN)
+        self.assertEqual(self.dispatched()[-1], [])  # control: taken once it went through
+
+    @unittest.skipIf((HERE.parent / "lib" / "fleet_outbox_dispatch.py").exists(),
+                     "with the dispatcher in lib/, fleet_outbox imports it at the top: a broken one fails the CLI")
+    def test_a_broken_dispatcher_is_a_failure_not_a_missing_one(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        self.ref("12", "sha2")
+        (self.root / "dispatch-broken").touch()
+        res = self.check(at=T0 + 31 * MIN)
+        self.assertTrue(any("dispatch failed" in n for n in res["notes"]), res)
+        (self.root / "dispatch-broken").unlink()
+        self.check(at=T0 + 32 * MIN)
+        self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # the row waited
+
+    def test_an_undelivered_move_is_merged_with_a_newer_one(self):
+        self.ref("12", "sha1"), self.ref("13", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr(12, cid="a"), self.pr(13, cid="b")])
+        self.ref("12", "sha2")
+        (self.root / "dispatch-busy").touch()
+        self.check(at=T0 + 31 * MIN)
+        self.ref("13", "sha2"), self.ref("12", "sha3")
+        self.check(at=T0 + 32 * MIN, force=True)
+        row = self.dispatched()[-1][0]
+        got = {x["ref"]: (x["was"], x["now"]) for x in row["moved"]}
+        self.assertEqual(sorted(got), ["o/r#12", "o/r#13"])
+        fp = lambda v: "sha256:" + hashlib.sha256(v.encode()).hexdigest()[:32]
+        self.assertEqual(got["o/r#12"], (fp("sha1"), fp("sha3")))  # the oldest was, the newest now
+
+    def test_a_queued_row_for_a_dropped_draft_is_let_go(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        self.ref("12", "sha2")
+        (self.root / "dispatch-busy").touch()
+        self.check(at=T0 + 31 * MIN)
+        self.fleet("drop", "d1", "--reason", "done")
+        self.check(at=T0 + 32 * MIN)
+        self.assertEqual(self.dispatched()[-1], [])
+
+    def test_a_ref_starting_with_a_dash_is_refused(self):
+        self.add("d1")
+        out = self.claims("d1", [{"id": "t", "text": "x", "cites": [{"kind": "ticket", "ref": "--exec=x"}]}], rc=1)
+        self.assertIn("not starting with -", out)
+        self.claims("d1", [{"id": "t", "text": "x", "cites": [{"kind": "ticket", "ref": "ABC-1"}]}])  # control
+
+    def test_missing_files_and_bad_json_are_plain_errors(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        out = self.fleet("refresh", "claims", "d1", "--file", str(self.root / "nope.json"), rc=1)
+        self.assertIn("cannot read", out)
+        self.assertNotIn("Traceback", out)
+        self.claims("d1", [self.pr()])
+        bad = self.root / "bad.json"
+        bad.write_text("{nope")
+        out = self.fleet("refresh", "override", "d1", "--json-file", str(bad), rc=1)
+        self.assertIn("not JSON", out)
+        self.assertNotIn("Traceback", out)
+
+    def test_override_cap_survives_a_file_with_other_backoff_keys(self):
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        f = self.root / "o.json"
+        f.write_text(json.dumps({"backoff": {"factor": 4}}))
+        out = self.fleet("refresh", "override", "d1", "--cap", str(HOUR), "--json-file", str(f))
+        self.assertIn('"backoff": {"cap": 3600, "factor": 4}', out)
+
+    def test_a_huge_backoff_factor_stops_at_the_cap(self):
+        self.defaults(backoff={"after": 1, "factor": 1e300, "cap": 8 * HOUR})
+        self.ref("12", "sha1")
+        self.add("d1")
+        self.claims("d1", [self.pr()])
+        for i in range(1, 4):
+            self.check(at=T0 + i * 10 * HOUR, force=True)
+        self.assertEqual(self.plan(at=T0 + 31 * HOUR)["d1"]["effectiveTtl"], 8 * HOUR)
+
+    def test_the_plan_creates_nothing_on_a_box_with_no_claims(self):
+        self.add("d1")
+        self.fleet("refresh", "plan")
+        self.assertFalse((self.odir / ".refresh.lock").exists())
+        self.assertFalse((self.odir / "refresh.json").exists())
+
+    def test_setting_claims_waits_at_most_four_pass_budgets_for_a_hung_checker(self):
+        slow = self.script("hang.sh", "sleep 20\n")
+        self.defaults(timeout=15, passSeconds=1, checkers={"pr-head": [slow, "{number}"]})
+        self.add("d1")
+        began = time.monotonic()
+        self.claims("d1", [self.pr(12, cid="a"), self.pr(13, cid="b"), self.pr(14, cid="c")])
+        took = time.monotonic() - began
+        self.no_orphans("sleep 20")
+        self.assertLess(took, 12, "claims took %.1fs" % took)  # not 3 x 15 s
 
 if __name__ == "__main__":
     unittest.main()

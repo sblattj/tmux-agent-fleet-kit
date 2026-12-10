@@ -50,15 +50,19 @@ Kinds and refs:
 | `commit` | `owner/repo@sha` | never: a commit can't change | none |
 | `pr-merged` | `owner/repo#N` | never: a merge can't be undone | none |
 
-Setting claims takes the first fingerprints at once (the baseline, every cite read, whatever `maxRefs` says). Setting
-them again keeps the fingerprints of cites that are still there, and the draft's override.
+Setting claims takes the first fingerprints at once (the baseline, every cite read, whatever `maxRefs` says, within 4 x
+`passSeconds`; a cite left over gets its baseline at the first pass). Setting them again keeps the fingerprints of cites
+that are still there, and the draft's override; a kept cite that moved since its old fingerprint is reported to the owner
+like any move. A ref never starts with `-` (it goes into a checker's argv).
 
 Claims for a draft that was merged into another go to the draft it merged into, beside that draft's own claims, with
 their ids prefixed by the old id (`d2.c1`). Setting them again for the same old id replaces only those.
 
 A claim with no cite is **unsourced**. Nothing can say when it went wrong, so it gets the shortest TTL and, when that
-runs out, the owner is asked to look again (`expired-no-source`). Unanswered, that backs off like any unchanged check, so
-it never nags every 30 minutes forever.
+runs out, the owner is asked to look again (`expired-no-source`). Unanswered, that backs off on its own count (the same
+`backoff` settings), also when an unknown ref next to it keeps the draft's timer at the plain TTL, so it never nags every
+30 minutes forever. The owner's re-check restarts that wait; new text starts its backoff over. An unsourced expiry asks
+for a look but doesn't void an approval: it never stops a send on its own (a moved ref does).
 
 ## TTL: when the timer looks again
 
@@ -97,14 +101,17 @@ fleet outbox refresh event KIND REF [--no-check] [--json]
 
 Every draft that cites REF with one of those kinds is checked at once (not just put in front of the queue); other
 drafts wait for their timer. `--no-check` only marks them, for the next pass. An event on a ref nobody can read (a
-ticket with no checker) is itself the news: the draft goes to the full re-check with reason `event`.
+ticket with no checker) is itself the news: the draft goes to the full re-check with reason `event`, and its `now` is the
+event's time, so a second event after the owner answered the first is news again.
 
 Local refs need no event: a dependency draft that was sent or dropped, or a DECIDE call that was answered, is seen on the
 next pass because those are read every pass.
 
 The PR poller (`fleet pr-poller`, for the PRs it follows) sends `pr-push` when it sees a new head and `pr-merge` when
 it sees the merge. It appends one JSON line `{event, ref, at}` to `$FLEET_STATE/outbox/refresh-events.jsonl` (only when
-the box has an outbox) and the next pass reads and removes the file. A PR the poller doesn't follow needs a hook of your
+the box has an outbox), before it saves its own checkpoint. The next pass renames the file, marks the events in
+`refresh.json`, and removes the file only after that save; a pass stopped before then leaves the file for the next one.
+A pass reads at most the last 1000 lines and says how many older ones it dropped (the timer covers them). A PR the poller doesn't follow needs a hook of your
 own (CI, a webhook relay) that calls `fleet outbox refresh event`; the gh timer covers the rest.
 
 ## Running it
@@ -112,12 +119,17 @@ own (CI, a webhook relay) that calls `fleet outbox refresh event`; the gh timer 
 - `fleet tick` runs it (inside `fleet outbox tick`). It skips a pass while another one runs, and prints
   `REFRESH ID needs a full re-check (N moved)` for each draft it hands on.
 - `fleet outbox refresh check [ID...] [--force] [--json]` runs one pass now. `--force` reads every cite, timer or not.
-- At most `maxRefs` external refs are read in one pass; the rest are `deferred` to the next pass, which reads them
-  first. Drafts are taken most overdue first. A ref two claims cite is read once and both claims move. Each read has a
-  `timeout`.
+- At most `maxRefs` external refs and `passSeconds` (default 30) of checker time go into one pass (`fleet tick` gives
+  the whole outbox tick 60 s); the rest are `deferred` to the next pass, which reads them first. Drafts are taken most
+  overdue first. A ref two claims cite is read once and both claims move. Each read gets `timeout` or the time left,
+  whichever is less; a checker that runs out, or a pass that is stopped, takes the checker's whole process group with it
+  (a wrapper's real `gh` too).
+- The pass saves after each draft, so a pass killed part way keeps what it read and queued, and the next pass goes on
+  from there.
 - Every pass hands its moved drafts to the dispatcher (an empty list when nothing moved). A draft handed on is not handed
-  on again for the same move. If the dispatcher fails, or skips a draft because it is being sent, the row is kept and
-  handed on next pass.
+  on again for the same move. If the dispatcher fails, fails on that row, or skips it because the draft is being sent,
+  the row is kept and handed on next pass. A newer move on a draft whose row is still queued is merged into that row.
+  A queued row for a draft that was sent or dropped meanwhile is let go.
 - Drafts that are sent, dropped or gone leave the refresh state. A draft merged into another moves its claims to that
   draft.
 
@@ -133,7 +145,7 @@ intro-note: untracked (no claims; the 4h reminder covers it)
 Each line says why: the TTL source, backoff (`backed off to 1h after 4 unchanged checks (cap 86400s)`), unknown refs, refs read every pass,
 pending events (`due now: event pr-push owner/repo#12`), claims set for older text, and an override. `--json` gives
 the same per draft: `ttl`, `effectiveTtl`, `claim`, `cite`, `unchanged`, `nextAt`, `next`, `why`, plus `untracked`.
-`plan` reads nothing outside the box and changes nothing.
+`plan` reads nothing outside the box and changes nothing (on a box with no claims it doesn't even create the lock file).
 
 ## Settings
 
@@ -144,7 +156,7 @@ is fixed. A full example: [`outbox-refresh.example.json`](outbox-refresh.example
 - `ttl`: kind -> seconds, or `null` for no timer.
 - `unsourced`: seconds for a claim with no cite (`null`: the shortest TTL).
 - `backoff`: `after`, `factor`, `cap`.
-- `timeout`, `maxRefs`.
+- `timeout` (one checker), `maxRefs` (external reads per pass), `passSeconds` (checker time per pass).
 - `checkers`: kind -> argv, or `null`. `{ref}`, `{repo}`, `{owner}`, `{name}`, `{number}` are filled in from the ref.
   The output (stdout) is the fingerprint; a nonzero exit or a timeout makes the ref unknown. A checker runs with no
   shell.
@@ -162,7 +174,7 @@ fleet outbox refresh override ID --clear
 
 `$FLEET_STATE/outbox/refresh.json` (written under `outbox/.refresh.lock`, never while the ledger lock is held):
 `{version, drafts: {ID: {claims, fp, unchanged, lastCheck, next, unknown, events, marker, override, setFor, setAt,
-lastRecheck}}, queue}`. Fingerprints are hashes; no draft text is stored here.
+lastRecheck, noSource: {at, count}}}, queue}`. Fingerprints are hashes; no draft text is stored here.
 
 The dispatcher reports back through `fleet_outbox_refresh.rechecked(ID, how)`, called inside the ledger lock: it waits
 at most 2 seconds for the refresh lock, never takes the ledger lock and never raises. `how` `updated` (new text) starts

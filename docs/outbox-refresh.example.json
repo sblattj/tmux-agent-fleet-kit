@@ -6,6 +6,7 @@
   "backoff": {"after": 3, "factor": 2, "cap": 86400},
   "timeout": 15,
   "maxRefs": 20,
+  "passSeconds": 30,
   "checkers": {
     "_comment": "argv, no shell; {ref} {repo} {owner} {name} {number} are filled in; stdout is the fingerprint, a nonzero exit = unknown",
     "ticket": ["jira", "issue", "view", "{ref}", "--plain"]

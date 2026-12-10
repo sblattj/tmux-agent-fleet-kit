@@ -501,13 +501,15 @@ class Poller:
                          redFacts=sorted(prior_red), comments=dict(old_comments, **comments),
                          readyUnknown=ready_state is None, observation=uuid.uuid4().hex,
                          laneFingerprint=entry.get("seenFingerprint"))
-            with self.save_lock:
-                self.records[key] = fresh
-                self.save()
+            # spool before the save: a poll stopped in between repeats an event (the refresh marks it once) rather than
+            # saving the new head with no event behind it
             if old.get("head") and head and old["head"] != head and not terminal:
                 spool_refresh_event("pr-push", key)
             if terminal == "merged" and old.get("terminalState") != "merged":
                 spool_refresh_event("pr-merge", key)
+            with self.save_lock:
+                self.records[key] = fresh
+                self.save()
             if terminal and entry.get("state") != "done":
                 loops._apply_eval(entry, ev, bound=True)
                 entry["closedAt"] = fresh["closedAt"]
