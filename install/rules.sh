@@ -40,7 +40,7 @@ want() { case ",$CLIS," in *",$1,"*) return 0 ;; *) return 1 ;; esac; }
 
 CLAUDE_MD=$HOME/.claude/CLAUDE.md
 CODEX_MD=${CODEX_HOME:-$HOME/.codex}/AGENTS.md
-OC=${FLEET_OC_CONFIG_DIR:-$HOME/.config/opencode}
+OC=${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}
 KIRO_STEER=${KIRO_HOME:-$HOME/.kiro}/steering/AGENTS.fleet.md
 AGY_RULE=${FLEET_AGY_HOME:-$HOME/.gemini}/config/rules/fleet-rules.md
 

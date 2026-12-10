@@ -490,6 +490,25 @@ check "opencode roles: mcp and plugin entries survive the merge" jq -e '.mcp.fle
 before=$(cksum < "$oj")
 FLEET_ROLES_DIR="$roles" inst "$h" opencode.sh --prefix "$h/.local" >/dev/null 2>&1
 eq "opencode roles: second run byte-identical" "$(cksum < "$oj")" "$before"
+# A custom XDG_CONFIG_HOME: opencode and the launcher (bin/fleet, oc_home) read $XDG_CONFIG_HOME/opencode, so the
+# installer, the rules refresh and the uninstall all write there, and nothing lands in ~/.config/opencode.
+h=$(newhome roles-oc-xdg); x=$h/xdg; ox=$x/opencode/opencode.json
+out=$(INST_XDG_CONFIG_HOME="$x" FLEET_ROLES_DIR="$roles" inst "$h" opencode.sh --prefix "$h/.local" 2>&1); rc=$?
+eq "opencode xdg: install exits 0" "$rc" 0
+check "opencode xdg: role agents land in \$XDG_CONFIG_HOME/opencode" jq -e '.agent["fleet-alpha"] != null and .agent["fleet-beta"] != null' "$ox"
+check "opencode xdg: nothing written to ~/.config/opencode" test ! -e "$h/.config/opencode"
+# rules scope lanes re-renders the role agents (roles_refresh) and unlists the rules; back to global lists them again
+( unset CODEX_HOME; export HOME="$h" XDG_CONFIG_HOME="$x" FLEET_ROLES_DIR="$roles"; FLEET_DECIDE= bash "$ROOT/install/rules.sh" refresh --rules-scope lanes >/dev/null 2>&1 )
+eq "opencode xdg: rules refresh --rules-scope lanes exits 0" "$?" 0
+check "opencode xdg: lanes scope re-renders the role agent in \$XDG_CONFIG_HOME/opencode" jq -e --arg p "{file:$roles/alpha.md}" '.agent["fleet-alpha"].prompt != $p' "$ox"
+check "opencode xdg: lanes scope unlists the fleet rules from \$XDG_CONFIG_HOME/opencode" jq -e '[.instructions[]? | select(endswith("AGENTS.fleet.md"))] | length == 0' "$ox"
+( unset CODEX_HOME; export HOME="$h" XDG_CONFIG_HOME="$x" FLEET_ROLES_DIR="$roles"; FLEET_DECIDE= bash "$ROOT/install/rules.sh" refresh --rules-scope global >/dev/null 2>&1 )
+eq "opencode xdg: rules refresh --rules-scope global exits 0" "$?" 0
+check "opencode xdg: global scope lists the fleet rules again in \$XDG_CONFIG_HOME/opencode" jq -e '[.instructions[]? | select(endswith("AGENTS.fleet.md"))] | length == 1' "$ox"
+check "opencode xdg: the refreshes wrote nothing to ~/.config/opencode" test ! -e "$h/.config/opencode"
+( unset CODEX_HOME; export HOME="$h" XDG_CONFIG_HOME="$x"; bash "$ROOT/install/rules.sh" uninstall >/dev/null 2>&1 )
+eq "opencode xdg: rules uninstall exits 0" "$?" 0
+check "opencode xdg: rules uninstall unlists the fleet rules from \$XDG_CONFIG_HOME/opencode" jq -e '[.instructions[]? | select(endswith("AGENTS.fleet.md"))] | length == 0' "$ox"
 h=$(newhome roles-oc-dry)
 FLEET_ROLES_DIR="$roles" inst "$h" opencode.sh --dry-run --prefix "$h/.local" >/dev/null 2>&1
 eq "opencode roles: --dry-run wrote nothing under HOME" "$(nfiles "$h")" 0

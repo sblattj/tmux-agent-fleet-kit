@@ -19,7 +19,7 @@
 #      FLEET_OC_COMPACT_LIMIT (150000, 150k, 1.5m; 0 = no forced compaction at all; unset keeps the limit already
 #        in opencode.json, else 200000). The only limit knob: it is written as the plugin option, which beats
 #        OPENCODE_COMPACT_AT_TOKENS. The goal plugin's own compactAtTokens is set to 0 (one compactor per lane).
-#      FLEET_OC_CONFIG_DIR (default ${XDG_CONFIG_HOME:-$HOME/.config}/opencode)
+#      FLEET_OC_CONFIG_DIR (default ${XDG_CONFIG_HOME:-$HOME/.config}/opencode, the dir opencode and the launcher read)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
