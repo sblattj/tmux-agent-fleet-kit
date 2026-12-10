@@ -2222,20 +2222,25 @@ opencode_mcp_auth_check() { # name port -> route any needs_auth / needs_client_r
       what="OpenCode MCP server $srv needs OAuth sign-in (fleet auth mcp-login $srv --cli opencode)"
     fi
     aid=$(opencode_auth_ask "$name" "$what")
-    echo "WARN $name: $what${aid:+ (routed to AUTH as $aid)}" >&2
-    flog "$name mcp $srv $st${aid:+ -> AUTH $aid}"
+    if [ -n "$aid" ]; then
+      echo "WARN $name: $what (routed to AUTH as $aid)" >&2
+      flog "$name mcp $srv $st -> AUTH $aid"
+    else
+      echo "WARN $name: $what (AUTH could not be asked; hand it over with: fleet auth ask --what \"$what\")" >&2
+      flog "$name mcp $srv $st (auth ask failed)"
+    fi
   done <<< "$rows"
 }
 
 opencode_screen() { # pane port [model] -> 2 Connect-a-provider sign-in, 3 RemoteAuthError login, 4 Workspace Unavailable, 1 none
-  local pane=${1:-} port=${2:-} txt= prov
+  local pane=${1:-} port=${2:-} txt= jtxt= prov
   if [ -n "$pane" ]; then
     txt=$(tm capture-pane -p -t "$pane" 2>/dev/null || true)
+    jtxt=$(tm capture-pane -p -J -t "$pane" 2>/dev/null || printf '%s' "$txt")
     if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Connect a provider[[:space:]]+esc[[:space:]│┃]*$'; then return 2; fi
-    if printf '%s\n' "$txt" | grep -q 'Authentication required for' \
-       && printf '%s\n' "$txt" | grep -q 'opencode auth login'; then return 3; fi
-    if printf '%s\n' "$txt" | grep -q 'Workspace Unavailable' \
-       && printf '%s\n' "$txt" | grep -q 'restore this session into a new workspace'; then return 4; fi
+    if printf '%s\n' "$jtxt" | grep -Eq '^Error: (Authentication required for [^[:space:]"'"'"']+|Failed to load remote config( from [^[:space:]"'"'"']+)?: the server returned a login page instead of JSON\.)$' \
+       && printf '%s\n' "$jtxt" | grep -Eq '^Run `opencode auth login( [^`]+)?` to re-authenticate\.$'; then return 3; fi
+    if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Workspace Unavailable[[:space:]]+esc[[:space:]│┃]*$'; then return 4; fi
   fi
   if [ -n "$port" ]; then
     prov=$(curl -fsS --max-time 2 "http://127.0.0.1:$port/provider" 2>/dev/null || true)
@@ -2247,15 +2252,19 @@ opencode_screen() { # pane port [model] -> 2 Connect-a-provider sign-in, 3 Remot
 }
 
 opencode_screen_die() { # code name port [pane] [model] -> route sign-in screens (2, 3) to AUTH without answering, then die
-  local code=$1 name=$2 port=$3 pane=${4:-} model=${5:-} aid what where=""
+  local code=$1 name=$2 port=$3 pane=${4:-} model=${5:-} aid what route where=""
   [ -z "$pane" ] || where=" in pane $pane"
   case $code in
     2) what="OpenCode has no connected provider${model:+ for model $model} (Connect a provider sign-in dialog)"
        aid=$(opencode_auth_ask "$name" "$what")
-       die "opencode for $name is waiting at its 'Connect a provider' sign-in dialog${where} (not answered; routed to AUTH${aid:+ as $aid}: fleet auth ask --what \"$what\"); once AUTH connects the provider, fleet stop $name and launch again" ;;
+       if [ -n "$aid" ]; then route="routed to AUTH as $aid: fleet auth ask --what \"$what\""
+       else route="AUTH could not be asked; hand it over with: fleet auth ask --what \"$what\""; fi
+       die "opencode for $name is waiting at its 'Connect a provider' sign-in dialog${where} (not answered; $route); once AUTH connects the provider, fleet stop $name and launch again" ;;
     3) what="OpenCode remote config requires sign-in (opencode auth login)"
        aid=$(opencode_auth_ask "$name" "$what")
-       die "opencode for $name exited asking for remote config sign-in${where} (routed to AUTH${aid:+ as $aid}: fleet auth ask --what \"$what\"); once AUTH signs in, fleet stop $name and launch again" ;;
+       if [ -n "$aid" ]; then route="routed to AUTH as $aid: fleet auth ask --what \"$what\""
+       else route="AUTH could not be asked; hand it over with: fleet auth ask --what \"$what\""; fi
+       die "opencode for $name exited asking for remote config sign-in${where} ($route); once AUTH signs in, fleet stop $name and launch again" ;;
     4) die "opencode for $name is waiting at its 'Workspace Unavailable' dialog${where} on resume; fleet stop $name and reopen --fresh" ;;
   esac
 }

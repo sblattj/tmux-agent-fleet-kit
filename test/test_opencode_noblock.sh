@@ -127,10 +127,14 @@ for r in worker route decide watch learn browse listen outbox inbox; do
              "opencode auth login" "opencode auth login anthropic" "/opt/bin/opencode auth logout" \
              "opencode providers login" "opencode providers logout" \
              "opencode console login" "opencode console logout" "opencode console switch" \
-             "opencode mcp auth myserver" "/usr/local/bin/opencode mcp auth myserver"; do
+             "opencode mcp auth myserver" "/usr/local/bin/opencode mcp auth myserver" \
+             "opencode mcp auth lsp" "/usr/local/bin/opencode mcp auth lsp" \
+             "opencode mcp auth listener" "/usr/local/bin/opencode mcp auth listener"; do
     eq "$r denies [$cmd]" "$(python3 "$T/match_bash.py" "$rf" "$cmd")" "deny"
   done
-  for cmd in "opencode mcp auth list" "opencode mcp auth list --json" "opencode mcp auth ls" "/usr/local/bin/opencode mcp auth ls"; do
+  for cmd in "opencode mcp auth list" "opencode mcp auth list --json" \
+             "opencode mcp auth ls" "opencode mcp auth ls --json" \
+             "/usr/local/bin/opencode mcp auth ls" "/usr/local/bin/opencode mcp auth ls --json"; do
     eq "$r allows read-only [$cmd]" "$(python3 "$T/match_bash.py" "$rf" "$cmd")" "allow"
   done
 done
@@ -155,9 +159,11 @@ with open(os.path.join(state, "dialog-stub.json")) as fh:
     cfg = json.load(fh)
 
 mode = cfg.get("mode", "ok")
-now_ms = int(time.time() * 1000)
+delay_s = float(cfg.get("session_delay", 0.0))
+start_ts = time.time()
+now_ms = int(start_ts * 1000)
 sessions = []
-if mode == "ok" and not given:
+if mode in ("ok", "quoted_history", "quoted_ws_history") and not given:
     sessions.append({"id": f"ses_OK{port}", "directory": lane_dir, "time": {"created": now_ms}})
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -171,11 +177,13 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b)
     def do_GET(self):
         if self.path == "/provider":
-            conn = [] if mode == "zero_providers" else ["mock"]
+            conn = [] if mode in ("zero_providers", "api_zero_providers") else ["mock"]
             return self.reply(200, {"all": [], "default": {}, "connected": conn})
         if self.path == "/mcp":
             return self.reply(200, cfg.get("mcp", {}))
         if self.path == "/session":
+            if delay_s > 0 and (time.time() - start_ts) < delay_s:
+                return self.reply(200, [])
             return self.reply(200, sessions)
         if self.path == "/session/status":
             if sessions:
@@ -190,17 +198,39 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(404, {})
         return self.reply(404, {})
 
-if mode != "remote_auth_exit":
+if mode not in ("remote_auth_exit", "remote_auth_v119_exit"):
     threading.Thread(target=ThreadingServer(("127.0.0.1", port), H).serve_forever, daemon=True).start()
 
 if mode in ("zero_providers", "pane_connect_provider"):
     sys.stdout.write("│  Connect a provider                                    esc  │\n│  Popular                                                    │\n")
     sys.stdout.flush()
+elif mode == "api_zero_providers":
+    sys.stdout.write("  ┃  Build auto · No provider selected\n")
+    sys.stdout.flush()
 elif mode == "remote_auth_exit":
     sys.stdout.write("Error: Authentication required for https://cfg.example.test\nRun `opencode auth login https://cfg.example.test` to re-authenticate.\n")
     sys.stdout.flush()
+elif mode == "remote_auth_v119_exit":
+    sys.stdout.write(
+        "Error: Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON.\n"
+        "Authentication is missing or has expired (the endpoint is likely behind an SSO or identity-aware proxy).\n"
+        "Run `opencode auth login https://cfg.example.test` to re-authenticate.\n"
+    )
+    sys.stdout.flush()
 elif mode == "workspace_unavailable":
-    sys.stdout.write("Workspace Unavailable\nWould you like to restore this session into a new workspace?\n")
+    sys.stdout.write("│  Workspace Unavailable                                 esc  │\n│  Would you like to restore this session into a new workspace? │\n")
+    sys.stdout.flush()
+elif mode == "quoted_history":
+    sys.stdout.write(
+        "  ┃  Prompt quotes \"Error: Authentication required for https://cfg.example.test\" and \"Run `opencode auth login https://cfg.example.test` to re-authenticate.\"\n"
+        "   Assistant: checked \"Authentication required for\" and `opencode auth login`.\n"
+    )
+    sys.stdout.flush()
+elif mode == "quoted_ws_history":
+    sys.stdout.write(
+        '  ┃  Prompt quotes "Workspace Unavailable"\n'
+        '  ┃  "Would you like to restore this session into a new workspace?"\n'
+    )
     sys.stdout.flush()
 
 time.sleep(120)
@@ -275,6 +305,77 @@ t "stub MCP needs_client_registration warns naming clientId" \
 eq "stub MCP created 2 AUTH asks for stub-mcp" \
   "$(jq -s '[.[] | select(.for=="stub-mcp" and .event=="requested")] | length' "$FLEET_STATE/auth/auth-log.jsonl")" "2"
 "$FLEET" stop stub-mcp >/dev/null 2>&1 || true
+
+# 3g. Standalone /provider zero-connected check (no Connect-a-provider modal line in pane; kills mutation M3)
+printf '{"mode":"api_zero_providers"}\n' > "$FLEET_STATE/dialog-stub.json"
+t0=$(date +%s)
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-apizero prompt "$T/prompt.txt" 2>&1); rc=$?
+dt=$(( $(date +%s) - t0 ))
+eq "stub /provider-only zero-connected fresh launch exits 1" "$rc" "1"
+t "stub /provider-only zero-connected fresh launch fails fast (<10s, took ${dt}s)" test "$dt" -lt 10
+t "stub /provider-only zero-connected fresh launch routes to AUTH" bash -c 'printf "%s" "$1" | grep -qF "routed to AUTH as A"' _ "$out"
+"$FLEET" stop stub-apizero >/dev/null 2>&1 || true
+
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-apireszero resume ses_apizero1 2>&1); rc=$?
+eq "stub /provider-only zero-connected resume exits 1" "$rc" "1"
+eq "stub /provider-only zero-connected resume clears roster session_id" "$(jq -r '."stub-apireszero".session_id // "null"' "$FLEET_STATE/roster.json")" "null"
+t "stub /provider-only zero-connected resume routes to AUTH" bash -c 'printf "%s" "$1" | grep -qF "routed to AUTH as A"' _ "$out"
+"$FLEET" stop stub-apireszero >/dev/null 2>&1 || true
+
+# 3h. OpenCode 1.18+/1.19 ConfigRemoteAuthError startup lines (wrapped at 80 cols) -> fail fast + AUTH ask
+printf '{"mode":"remote_auth_v119_exit"}\n' > "$FLEET_STATE/dialog-stub.json"
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-remcfg119 prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "stub 1.19 ConfigRemoteAuthError launch exits 1" "$rc" "1"
+t "stub 1.19 ConfigRemoteAuthError routed to AUTH" bash -c 'printf "%s" "$1" | grep -qF "routed to AUTH as A"' _ "$out"
+"$FLEET" stop stub-remcfg119 >/dev/null 2>&1 || true
+
+# 3i. B1 regression: quoted RemoteAuthError and Workspace Unavailable phrases in prompt/transcript history never trip codes 3 or 4
+asks_before_quote=$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')
+printf '{"mode":"quoted_history","session_delay":0.6}\n' > "$FLEET_STATE/dialog-stub.json"
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-quoted prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "stub quoted-history fresh launch succeeds (exit 0)" "$rc" "0"
+eq "stub quoted-history fresh launch files 0 AUTH asks" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')" "$asks_before_quote"
+"$FLEET" stop stub-quoted >/dev/null 2>&1 || true
+
+printf '{"mode":"quoted_history"}\n' > "$FLEET_STATE/dialog-stub.json"
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-quoted-res resume ses_quoted1 2>&1); rc=$?
+eq "stub quoted-history resume succeeds (exit 0)" "$rc" "0"
+eq "stub quoted-history resume preserves roster session_id" "$(jq -r '."stub-quoted-res".session_id // "null"' "$FLEET_STATE/roster.json")" "ses_quoted1"
+eq "stub quoted-history resume files 0 AUTH asks" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')" "$asks_before_quote"
+"$FLEET" stop stub-quoted-res >/dev/null 2>&1 || true
+
+printf '{"mode":"quoted_ws_history","session_delay":0.6}\n' > "$FLEET_STATE/dialog-stub.json"
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-quoted-ws prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "stub quoted-Workspace-Unavailable fresh launch succeeds (exit 0)" "$rc" "0"
+"$FLEET" stop stub-quoted-ws >/dev/null 2>&1 || true
+
+printf '{"mode":"quoted_ws_history"}\n' > "$FLEET_STATE/dialog-stub.json"
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-quoted-ws-res resume ses_quotedws1 2>&1); rc=$?
+eq "stub quoted-Workspace-Unavailable resume succeeds (exit 0)" "$rc" "0"
+eq "stub quoted-Workspace-Unavailable resume preserves roster session_id" "$(jq -r '."stub-quoted-ws-res".session_id // "null"' "$FLEET_STATE/roster.json")" "ses_quotedws1"
+"$FLEET" stop stub-quoted-ws-res >/dev/null 2>&1 || true
+
+# 3j. Failed AUTH ask must not claim "routed to AUTH"
+NOAUTH_STATE=$T/state-noauth
+mkdir -p "$NOAUTH_STATE"
+: > "$NOAUTH_STATE/auth"
+printf '{"mode":"zero_providers"}\n' > "$NOAUTH_STATE/dialog-stub.json"
+out_na2=$(FLEET_STATE="$NOAUTH_STATE" "$FLEET" launch --cli opencode --dir "$T/work" stub-noauth2 prompt "$T/prompt.txt" 2>&1); rc_na2=$?
+eq "stub failed-ask code 2 still exits 1" "$rc_na2" "1"
+t "stub failed-ask code 2 does not say routed to AUTH" bash -c '! printf "%s" "$1" | grep -qF "routed to AUTH"' _ "$out_na2"
+FLEET_STATE="$NOAUTH_STATE" "$FLEET" stop stub-noauth2 >/dev/null 2>&1 || true
+
+printf '{"mode":"remote_auth_exit"}\n' > "$NOAUTH_STATE/dialog-stub.json"
+out_na3=$(FLEET_STATE="$NOAUTH_STATE" "$FLEET" launch --cli opencode --dir "$T/work" stub-noauth3 prompt "$T/prompt.txt" 2>&1); rc_na3=$?
+eq "stub failed-ask code 3 still exits 1" "$rc_na3" "1"
+t "stub failed-ask code 3 does not say routed to AUTH" bash -c '! printf "%s" "$1" | grep -qF "routed to AUTH"' _ "$out_na3"
+FLEET_STATE="$NOAUTH_STATE" "$FLEET" stop stub-noauth3 >/dev/null 2>&1 || true
+
+printf '{"mode":"ok","mcp":{"oauthsrv":{"status":"needs_auth"}}}\n' > "$NOAUTH_STATE/dialog-stub.json"
+out_nam=$(FLEET_STATE="$NOAUTH_STATE" "$FLEET" launch --cli opencode --dir "$T/work" stub-noauthm prompt "$T/prompt.txt" 2>&1); rc_nam=$?
+eq "stub failed-ask MCP needs_auth still exits 0" "$rc_nam" "0"
+t "stub failed-ask MCP needs_auth does not say routed to AUTH" bash -c '! printf "%s" "$1" | grep -qF "routed to AUTH"' _ "$out_nam"
+FLEET_STATE="$NOAUTH_STATE" "$FLEET" stop stub-noauthm >/dev/null 2>&1 || true
 
 # ---- (4) Live isolated OpenCode verification (when real `opencode` is on PATH)
 REAL_OC=$(PATH="$REAL_HOME/.opencode/bin:$REAL_HOME/.local/bin:$PATH" command -v opencode 2>/dev/null || true)
@@ -359,6 +460,13 @@ class LLMHandler(http.server.BaseHTTPRequestHandler):
                 "function": {"name": "elicitsrv_ask_elicit", "arguments": "{}"}
             }]}
             finish = "tool_calls"
+        elif mode == "quote_dialogs":
+            resp_msg = {"role": "assistant", "content": (
+                "QUOTED_OK: \"Error: Authentication required for https://cfg.example.test\", "
+                "`opencode auth login https://cfg.example.test`, \"Workspace Unavailable\", "
+                "and \"Would you like to restore this session into a new workspace?\"."
+            )}
+            finish = "stop"
         else:
             tool_txt = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "tool"), "NO_TOOL")
             resp_msg = {"role": "assistant", "content": f"DONE ({tool_txt})"}
@@ -573,6 +681,23 @@ PY
   wait_msg "$qp" "$qsid" "DONE" >/dev/null || true
   eq "live: --bypass leaves 0 pending questions" "$(curl -fsS "http://127.0.0.1:$qp/question" 2>/dev/null | jq 'length')" "0"
   "$FLEET" stop lv-q >/dev/null 2>&1 || true
+
+  # A prompt and a saved reply can quote both dialog messages across launch and reopen.
+  write_live_cfg 'del(.mcp.oauthsrv, .mcp.elicitsrv)'
+  echo "quote_dialogs" > "$L/llm_mode"
+  live_asks_before=$([ -f "$FLEET_STATE/auth/auth-log.jsonl" ] && wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ' || echo 0)
+  qprompt='Investigate quoted "Error: Authentication required for https://cfg.example.test" and "Run `opencode auth login https://cfg.example.test` to re-authenticate." plus "Workspace Unavailable" / "Would you like to restore this session into a new workspace?"'
+  "$FLEET" launch --cli opencode --dir "$L/work" lv-quote prompt "$qprompt" >/dev/null 2>&1; rc_ql=$?
+  eq "live: quoted-history fresh launch succeeds (exit 0)" "$rc_ql" "0"
+  qlp=$(jq -r '."lv-quote".port // empty' "$FLEET_STATE/roster.json")
+  qlsid=$(jq -r '."lv-quote".session_id // empty' "$FLEET_STATE/roster.json")
+  t "live: assistant persisted the quoted dialog text before park" wait_msg "$qlp" "$qlsid" "QUOTED_OK"
+  t "live: quoted-history lane parks cleanly" "$FLEET" park --no-compact lv-quote
+  t "live: quoted-history lane reopens cleanly with quoted phrases in session history" "$FLEET" reopen lv-quote
+  eq "live: quoted-history reopen preserves session_id" "$(jq -r '."lv-quote".session_id // "null"' "$FLEET_STATE/roster.json")" "$qlsid"
+  live_asks_after=$([ -f "$FLEET_STATE/auth/auth-log.jsonl" ] && wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ' || echo 0)
+  eq "live: quoted-history launch and reopen filed 0 AUTH asks" "$live_asks_after" "$live_asks_before"
+  "$FLEET" stop lv-quote >/dev/null 2>&1 || true
 
   jq '.plugin = [] | .enabled_providers = ["unconfigured_provider"] | del(.provider, .model, .small_model)' \
     "$XDG_CONFIG_HOME/opencode/opencode.json" > "$L/oc.tmp" && mv "$L/oc.tmp" "$XDG_CONFIG_HOME/opencode/opencode.json"
