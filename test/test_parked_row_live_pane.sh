@@ -5,7 +5,7 @@
 # woken ("reopen FAILED"). (1) desks up over a parked desk row leaves it live; (2) a message to a live desk whose row
 # still says parked (an older kit wrote it) wakes it with no FAILED and heals the row, with no reopen; (3) control: a
 # parked row whose pane is really gone is still reopened; (4) issue #556: `fleet tick` heals a desk row that says parked over
-# its live pane, with no message; (5) control: a parked desk whose pane is gone stays parked through a tick. Real `fleet desks up`, `fleet cleanup` and `fleet send` on a
+# its live pane, with no message, but not a desk turned off (4b); (5) control: a parked desk whose pane is gone stays parked through a tick. Real `fleet desks up`, `fleet cleanup` and `fleet send` on a
 # private tmux server with a stub claude, temp state and homes. PARKED_LIVE_TEST_KIT runs another tree (a red run
 # against an older commit). Exit 1 on any FAIL.
 set -u
@@ -129,14 +129,27 @@ PD=$(rget DECIDE pane)
 t "(4) DECIDE's pane is alive" alive "$PD"
 jq '.DECIDE.status = "parked" | .DECIDE.parkedAt = "2026-11-30T10:00:00Z"' "$R" > "$R.t" && mv "$R.t" "$R"
 eq "(4) control: the row says parked before the tick" parked "$(rget DECIDE status)"
-out=$("$FLEET" tick 2>&1); rc=$?
-t "(4) fleet tick exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
+out=$("$FLEET" tick 2>"$T/tick.err"); rc=$?
+err=$(cat "$T/tick.err")
+t "(4) fleet tick exits 0" test $rc -eq 0 || printf '    %s\n' "$out" "$err"
 eq "(4) tick heals the desk row to live" live "$(rget DECIDE status)"
 eq "(4) and clears parkedAt" "" "$(rget DECIDE parkedAt)"
 eq "(4) same pane, nothing relaunched" "$PD" "$(rget DECIDE pane)"
-t "(4) tick says what it healed" has "$out" "healed DECIDE"
-jsn=$("$FLEET" tick --json 2>/dev/null)
-t "(4) tick --json stays JSON" jq -e . <<< "$jsn"
+t "(4) tick says what it healed, on stderr" has "$err" "healed DECIDE"
+t "(4) and not on stdout" hasnot "$out" "healed DECIDE"
+# the same heal under --json: stdout stays one JSON document
+jq '.DECIDE.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
+jsn=$("$FLEET" tick --json 2>"$T/tick.err")
+eq "(4) tick --json heals it too" live "$(rget DECIDE status)"
+t "(4) tick --json says so on stderr" grep -qF "healed DECIDE" "$T/tick.err"
+t "(4) and its stdout stays JSON" jq -e . <<< "$jsn"
+
+# ---- (4b) a desk turned off with fleet desks off is left as it is, as deliver leaves it
+jq '.DECIDE.status = "parked"' "$R" > "$R.t" && mv "$R.t" "$R"
+printf '{"DECIDE":{}}\n' > "$FLEET_STATE/desks-off.json"
+"$FLEET" tick >/dev/null 2>&1
+eq "(4b) tick leaves an off desk's parked row alone" parked "$(rget DECIDE status)"
+rm -f "$FLEET_STATE/desks-off.json"
 
 # ---- (5) control: a desk row that says parked over a dead pane stays parked through a tick
 tm kill-pane -t "$PD"

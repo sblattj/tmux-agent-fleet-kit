@@ -2087,20 +2087,21 @@ cmd_tick() {
     "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$a" >&2 || true
   done
   # issue #556: a standing desk whose row says parked over its own live lane (relaunched outside the kit, or a cleanup
-  # that raced a restart) read parked in the UI until a message happened to heal it (#337). Same check and patch as
-  # deliver; on stderr, so --json stays JSON
-  for a in $(jq -r 'to_entries[] | select((.value|type)=="object") | select(.value.status=="parked" and ((.value.role // "") | IN("route","decide","watch","learn","auth","browse","listen","outbox","inbox"))) | .key' "$ROSTER" 2>/dev/null); do
-    python3 - "$HERE/../lib" "$a" >&2 <<'PYH' || true
+  # that raced a restart) read parked in the UI until a message happened to heal it (#337). The checks deliver runs
+  # first: hold_reason (a desk turned off stays as it is), then live_despite_status and heal_live. One pass, on stderr,
+  # so --json stays JSON
+  python3 -I - "$HERE/../lib" >&2 <<'PYH' || true
 import sys
 sys.path.insert(0, sys.argv[1])
 import fleet_mesh as m
-name = sys.argv[2]
-entry = m.load_roster().get(name)
-if isinstance(entry, dict) and entry.get("status") == "parked" and m.live_despite_status(name, entry) and m.heal_live(name):
-    m.log("tick: %s row said parked, lane is live: healed" % name)
-    print("healed %s: its row said parked, its lane is live" % name)
+DESKS = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox", "inbox")
+for name, entry in sorted(m.load_roster().items()):
+    if not (isinstance(entry, dict) and entry.get("status") == "parked" and entry.get("role") in DESKS):
+        continue
+    if m.hold_reason(name, entry) is None and m.live_despite_status(name, entry) and m.heal_live(name):
+        m.log("tick: %s row said parked, lane is live: healed" % name)
+        print("healed %s: its row said parked, its lane is live" % name)
 PYH
-  done
   pyh tick ${rest[@]+"${rest[@]}"}
   # side runs (issue #19): ach runs under a lane; a dry run unless --adopt. --json keeps stdout pure JSON.
   case " ${rest[*]-} " in
