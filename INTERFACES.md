@@ -1020,7 +1020,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `merge ID [--json]` prints every text that waits to be combined and a token. `merge ID --token T --text-file F|-` stores the
   combined text as a new version (drafted). It is refused when another text arrived since that token. Until then the draft can't
   be verified, approved or sent.
-- `recheck ID [--by LANE]`: the owner looked again and nothing changed.
+- `recheck ID [--by LANE]`: the owner looked again and nothing changed. It also answers a pending refresh (#557).
 - `refresh claims ID --file F|- | --show`, `refresh override ID [--ttl S] [--cap S] [--json-file F] [--clear]`,
   `refresh event KIND REF [--no-check] [--json]` (KIND: pr-push, pr-merge, ticket, decision-answered, draft-sent,
   draft-dropped), `refresh check [ID...] [--force] [--json]`, `refresh plan [--json]` (issue #557, lib/fleet_outbox_refresh.py,
@@ -1045,6 +1045,30 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   (`docs/outbox-refresh.example.json`; unknown keys refused, `_` keys are comments). `plan` and `claims --show` read only;
   `claims` reads every cite for its baseline within 4 x `passSeconds` and queues a kept cite that moved since its old
   baseline.
+- `drop-ask ID --reason R [--from LANE]`: the owner's answer to a refresh when the draft no longer makes sense. Opens one
+  DECIDE call ("Drop OUTBOX draft ID?", options drop or keep, `sendApproval: false`, never a send call), records
+  `dropAsk {call, at, by}` and answers the refresh with `how: drop-asked`. A second ask while that call is open prints
+  `already has the drop call Qn` (found by the kept id, else by the call's question); when DECIDE's calls can't be
+  read it exits 1 (`can't read DECIDE's calls`) and opens nothing. Drops nothing; the asker runs `drop ID` on the human's yes.
+- `refresh-dispatch --rows-file F|- [--json]` (lib/fleet_outbox_dispatch.py, #557): rows
+  `[{id, owner, state, moved: [{claim, kind, ref, was, now, reason: moved|expired-no-source}]}]` (or `{"recheck": rows}`),
+  the refresh engine's list of drafts whose cited refs moved; the engine calls `fleet_outbox_dispatch.dispatch(rows)`
+  in-process on every pass, an empty list included. Per draft, under the outbox lock: skip a bad id, a draft not in the
+  outbox (a merged-away id maps to the draft that holds it), a draft not open (sent, dropped, unclear) or being sent.
+  A `moved` ref voids the approval of a verified or staged draft (state `stale`, new `sendRevision`); a drafted or
+  stale draft keeps its state. `expired-no-source` alone asks without voiding: `verify` waits for the answer, but an
+  approval already given still sends. The text is never touched. Ledger
+  `refresh {id, at, round, moved, stale, to, via, gone, delivered, done}`; the same refs again while it is pending are
+  a no-op (`skipped: already pending`), new refs add a round; once the owner answered, the same move again is
+  `skipped: already answered` (a new `now` asks again). Then, outside the lock, each owner from the ledger that is a
+  roster lane (live or parked; a parked lane is reopened by the mesh with `fleet reopen NAME --for-message`) gets one
+  inbox line `[outbox refresh <rid>] ...` (message key `outbox-refresh-<rid>-<round>-<lane>`) naming the moved refs
+  and the three answers: `add ID --text-file F` (new text), `recheck ID` (nothing changed), `drop-ask ID --reason R`.
+  An owner that is not in the roster, or whose reopen fails, hands the line to OUTBOX; the kit never launches a lane.
+  A line that was never delivered goes out at the next call (`retry: true`). `--json` prints
+  `{"dispatched": [{id, to, via, stale, skipped, retry?}]}`. While a refresh is pending `verify` is refused
+  ("waits for its owner's re-check"); `add`, `recheck` or `drop-ask` answers it. A refresh-stale draft stays `stale`
+  when `sync` sees the adapter list it as staged or verified (change `held`); `sent` and `dropped` still go through.
 - `copy ID`: a verified draft to the clipboard as rich text (`copy.command`, an argv with `{body_file}`, replaces the built-in macOS
   copy). Voids an unused approval first and names attachments to add by hand. The human sends it and types `sent NUMBER` in DECIDE.
 - `answer ID sent|not-sent --attempt A`: the live DECIDE desk only, the human's answer about an unclear delivery. `not-sent` sends

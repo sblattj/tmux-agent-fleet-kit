@@ -21,11 +21,18 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox merge ID --token T --text-file F|-
                                     the combined text as a new version (drafted). Until then nothing can be sent
   fleet outbox recheck ID [--by LANE]
-                                    the owner looked again and nothing changed
+                                    the owner looked again and nothing changed (also answers a pending refresh)
   fleet outbox refresh claims|override|event|check|plan ...
                                     what each draft's claims cite, when to look again and why, and the cheap ref check
                                     (no model call) that hands moved drafts on for a full re-check (#557,
                                     docs/outbox-refresh.md)
+  fleet outbox drop-ask ID --reason R [--from LANE]
+                                    the owner's answer to a refresh when the draft is moot: one DECIDE call to drop it
+                                    (not a send call). Drops nothing itself (#557)
+  fleet outbox refresh-dispatch --rows-file F|- [--json]
+                                    tell each moved draft's owner lane to re-check it (OUTBOX when that lane is gone,
+                                    never a new lane); an approved or staged draft turns stale. The refresh engine
+                                    calls this in-process; the verb is for tests and a hand run (#557)
   fleet outbox drop ID [--reason R] [--with-merged]
   fleet outbox mark-sent ID [--version V] [--message MID]
                                     the human says it was sent (sync does this too when the adapter says so). Only for
@@ -98,6 +105,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fleet_decide_send as desk  # noqa: E402  the card, status and who records a send (issue #503)
 import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
 import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
+import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft whose facts moved, the stale hold (#557)
 
 desk.bind(globals())
 
@@ -123,6 +131,7 @@ READY = ("verified", "staged")
 VERBS = {
     "add": (OPEN, OPEN),
     "recheck": (OPEN, OPEN),
+    "drop-ask": (OPEN, OPEN),
     "merge": ((), OPEN),
     "verify": (("drafted", "stale", "verified"), ()),
     "stage": (READY, ()),
@@ -895,6 +904,7 @@ def cmd_add(a):
             living.write_private(body_path(a.id), text.encode())
         if cur:
             living.touch(cur, a.from_ or who())
+            dispatch.rechecked(cur, a.from_ or who(), "updated")
             before = living.facts(cur)
             cur.pop("chatFrom", None)
             cur.update(chat=a.chat, topic=a.topic or cur.get("topic"), sha=sha or cur.get("sha"), **metadata)
@@ -949,7 +959,7 @@ def _transition(a, verb, to, seen=None, **extra):
 def cmd_verify(a):
     with Locked():
         m = get(load_ledger(), a.id)
-    return _transition(a, "verify", "verified", verifiedSha=m.get("sha"))
+    return _transition(a, "verify", "verified", seen=dispatch.before_verify, verifiedSha=m.get("sha"))
 
 
 def _already_staged(a, ran=False):
@@ -1153,6 +1163,8 @@ def sync_once(cfg, timeout=None, wait=None):
                 d[r["id"]] = m
                 changes.append(("new", m["id"], r["state"]))
                 log("sync-new", dict(m, sha=r.get("sha")), state=r["state"])
+            elif dispatch.holds(m, r["state"]):
+                changes.append(("held", m["id"], "stale until verified again (refresh %s)" % m["refresh"]["id"]))
             elif m["state"] != r["state"] and m["state"] != "sent":
                 changes.append(("state", m["id"], "%s -> %s" % (m["state"], r["state"])))
                 valid = receipt_message_id(r.get("messageId")) is not None  # anything else could be message text
@@ -2209,6 +2221,7 @@ def main(argv=None):
     sp.add_parser("config")
     more = living.add_parsers(sp)
     more.update(refresh.add_parsers(sp))
+    more.update(dispatch.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -2234,6 +2247,7 @@ def main(argv=None):
 
 living.bind(globals())
 refresh.bind(globals())
+dispatch.bind(globals())
 
 if __name__ == "__main__":
     sys.exit(main())

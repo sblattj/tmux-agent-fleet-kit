@@ -328,7 +328,7 @@ class Living(LivingBase):
         every = "drafted verified staged stale".split()
         # verb: the states that allow it. "+" means: other texts wait to be combined.
         unclear = ["unclear", "unclear-journal", "unclear-repaired"]
-        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "merge": ["drafted+"],
+        table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "drop-ask": every + ["drafted+"], "merge": ["drafted+"],
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
@@ -343,7 +343,7 @@ class Living(LivingBase):
         # a new verb must be put in one of the lists. refresh (#557) stays out of the torn-ledger table: claims, override and
         # plan write only refresh.json, while check and event hand moved drafts to the dispatcher, which writes the ledger
         # under its own lock (test_outbox_dispatch covers that half)
-        self.assertEqual(commands - set(table), reads | {"sync", "tick", "refresh"})
+        self.assertEqual(commands - set(table), reads | {"sync", "tick", "refresh", "refresh-dispatch"})
 
         def torn():
             with (self.odir / "approvals.jsonl").open("a") as f:
@@ -403,6 +403,7 @@ class Living(LivingBase):
                     args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
                             "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
                             "approve": ["--version", "v", "--words", "send 1"],
+                            "drop-ask": ["--reason", "moot"],
                             "drop": ["--with-merged"] if state.endswith("+") else [],
                             # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
                             "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
