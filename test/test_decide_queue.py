@@ -343,8 +343,44 @@ class TestDecideQueue(Base):
         path.write_text('{"notify":false}')
         self.assertIn("Classic DECIDE view", self.fleet("queue", "mode", "classic").stdout)
         self.assertEqual(json.loads(path.read_text()), {"notify": False, "quietQueue": False})
-        self.assertEqual(self.ids(self.fleet("queue", "mode").stdout), ["Q10"])
+        self.assertEqual(self.ids(self.fleet("queue", "mode", "toggle").stdout), ["Q10"])
         self.assertEqual(json.loads(path.read_text()), {"notify": False, "quietQueue": True})
+
+    def test_bare_mode_shows_the_view_and_writes_nothing(self):
+        self.opened("Q10")
+        self.store_rows()
+        path = Path(self.state, "decisions-ui.json")
+        path.write_text('{"notify": false, "quietQueue": false}')
+        before = path.read_bytes()
+        for _ in range(2):
+            result = self.fleet("queue", "mode")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "DECIDE view: classic")
+            self.assertEqual(path.read_bytes(), before)
+        self.assertFalse(self.slots.exists())
+        worker = self.fleet("queue", "mode", env={"FLEET_ROLE": "worker"})
+        self.assertEqual(worker.returncode, 0, worker.stderr)
+        self.assertEqual(worker.stdout.strip(), "DECIDE view: classic")
+        path.unlink()
+        self.assertEqual(self.fleet("queue", "mode").stdout.strip(), "DECIDE view: quiet")
+        self.assertFalse(path.exists())
+
+    def test_mode_set_says_what_changed_and_toggle_flips(self):
+        self.opened("Q10")
+        self.store_rows()
+        path = Path(self.state, "decisions-ui.json")
+        path.write_text('{"quietQueue": false}')
+        out = self.fleet("queue", "mode", "quiet").stdout
+        self.assertTrue(out.startswith("DECIDE view: quiet (was classic)\n"), out)
+        self.assertEqual(self.ids(out), ["Q10"])
+        out = self.fleet("queue", "mode", "quiet").stdout
+        self.assertTrue(out.startswith("DECIDE view: quiet (unchanged)\n"), out)
+        out = self.fleet("queue", "mode", "toggle").stdout
+        self.assertTrue(out.startswith("DECIDE view: classic (was quiet)\n"), out)
+        self.assertFalse(json.loads(path.read_text())["quietQueue"])
+        denied = self.fleet("queue", "mode", "toggle", env={"FLEET_ROLE": "worker"})
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertIn("only the human", denied.stderr)
 
     def test_urgent_overflow_sooner_than_shown_even_if_over_thirty_minutes(self):
         self.opened("Q10", ttl="2h")
@@ -647,7 +683,7 @@ class TestDecideQueue(Base):
         self.assertEqual(self.fleet("queue", "mode", "classic").returncode, 0)
         result = self.fleet("queue", "mode", "quiet")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "No open calls.")
+        self.assertEqual(result.stdout.strip(), "DECIDE view: quiet (was classic)\nNo open calls.")
 
     def test_mode_does_not_replace_config_symlink(self):
         path = Path(self.state, "decisions-ui.json")
@@ -905,7 +941,7 @@ class TestDecideQueue(Base):
             (["refresh", "choose", "Q10", "A"], decisions, "refresh_choose"),
             (["refresh", "confirm", "Q10"], decisions, "refresh_confirm"),
             (["queue", "--receipt"], queue, "show"),
-            (["queue", "mode"], queue, "queue_lock"),
+            (["queue", "mode", "toggle"], queue, "queue_lock"),
             (["queue", "input", "--", "a"], queue, "answer"),
         )
         actors = (("", "", True), ("lane-a", "", False), ("DECIDE", "", False),
@@ -1105,9 +1141,9 @@ class TestDecideQueue(Base):
         shown = self.receipt()
         config = Path(self.state, "decisions-ui.json")
         config.write_text('{"notify": false}')
-        self.assertIn("Classic DECIDE view", self.run_ok([FLEET, "decisions", "queue", "mode"]).stdout)
+        self.assertIn("Classic DECIDE view", self.run_ok([FLEET, "decisions", "queue", "mode", "toggle"]).stdout)
         self.assertNotEqual(self.operator_input("a", shown).returncode, 0)
-        self.assertIn("Q10", self.run_ok([FLEET, "decisions", "queue", "mode"]).stdout)
+        self.assertIn("Q10", self.run_ok([FLEET, "decisions", "queue", "mode", "toggle"]).stdout)
         self.assertEqual(json.loads(config.read_text()), {"notify": False, "quietQueue": True})
         self.assertEqual(self.operator_input("a", shown).returncode, 4)
         self.assertEqual(self.log_lines(), [])
