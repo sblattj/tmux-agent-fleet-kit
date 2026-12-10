@@ -288,7 +288,7 @@ The check can't see what only a desk's session knows, such as a standing rule yo
 - PR lanes on, when `watch.json` has a `prSweep` without `lanes`
 - live calls and their probes to INBOX, when LISTEN was in use, INBOX isn't off and you turned neither off
 
-It doesn't turn on lessons, the Teams and Messages sources, sending, account routing or the adaptive layout.
+At the end it turns the adaptive desk layout on: always on the 1.0 move, and on later updates unless you turned it off with `fleet desks layout disable`. It doesn't turn on lessons, sending or account routing, and it adds no inbox sources: the kit ships none, so a mail, chat or texts source is a `cmd` you add yourself (see `docs/inbox.example.toml`). The 1.0 move accepts the sources `inbox.toml` has at that point, except `list_cmd` ones, and INBOX asks before it reads one you add later. A fleet that moved on rc.1 to rc.4 gets an empty list on its next update instead, so INBOX asks about each source (#574).
 
 **Afterwards** ROUTE, DECIDE and INBOX each get one message if there are saved items for them (DECIDE gets INBOX's when INBOX is off or not in the roster). A saved approval is not an approval: the desk asks again.
 
