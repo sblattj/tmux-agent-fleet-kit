@@ -85,7 +85,8 @@ fc_jq_edit "$CONF/tui.json" "goal plugin in tui.json" --arg p "$plugin_ref" "$ad
 # opencode.json is [ref, {..., "compactAtTokens": 0}] (goal plugin v1.5.3: 0 turns its forcing off, and
 # plugin options seed every goal). The compact entry always carries its limit as a plugin option
 # ([ref, {"limit": N}], default 200000), and an option beats OPENCODE_COMPACT_AT_TOKENS, so
-# FLEET_OC_COMPACT_LIMIT is the only knob and the tmux server's env never decides it.
+# FLEET_OC_COMPACT_LIMIT sets it here and the tmux server's env never decides it. Kit-launched lanes override
+# it per launch from roles.toml [compact] (lib/fleet_opencode_compact.py, #571); this limit is for plain runs.
 # Both entries may be a plain string or a [ref, options] tuple; other options are kept, the slot is kept.
 oc_plugins='
   def ref: if type == "array" then .[0] else . end;
