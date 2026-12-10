@@ -156,6 +156,47 @@ class DeskTabs(unittest.TestCase):
         self.record("T1")
         self.cant_tell("settings")
 
+    def npm_wrapped(self, *below):
+        """101 runs `npm exec cdp-toolkit`: npm's process title over its argv, its environment hidden; BELOW is the chain
+        under it, ending in the server."""
+        wrapper, chain, up = 101, [101, *below], {PANE: 1, OTHER: 1}
+        for parent, pid in zip(chain, chain[1:]):
+            up[pid] = parent
+        up[wrapper] = PANE
+        self.argv[wrapper] = ["npm exec cdp-toolkit --port 0", "", "", "", "", ""]
+        self.hidden.add(wrapper)
+        tabs.procs.ppid_table = lambda: up
+
+    def test_an_npm_exec_wrapper_over_a_readable_server(self):
+        self.npm_wrapped(SERVER)
+        self.assertIsNone(self.ask())
+        self.record("T1")
+        self.assertIn("1 open browser tab (T1)", self.ask())
+
+    def test_an_npm_exec_wrapper_over_a_shell_over_the_server(self):
+        self.argv[103] = ["/bin/sh", "-c", "cdp-toolkit --port 0"]
+        self.npm_wrapped(103, SERVER)
+        self.assertIsNone(self.ask())
+        self.argv[101] = ["npx cdp-toolkit"] + [""] * 3
+        self.assertIsNone(self.ask())
+        self.record("T2")
+        self.assertIn("1 open browser tab (T2)", self.ask())
+
+    def test_an_npm_exec_wrapper_with_no_readable_server_below(self):
+        self.npm_wrapped(SERVER)
+        self.hidden.add(SERVER)
+        self.cant_tell("settings")  # the server's own settings are hidden
+        self.argv[SERVER] = ["node", "mcp.js"]
+        self.hidden.discard(SERVER)
+        self.cant_tell("settings")  # nothing below names cdp-toolkit
+        self.npm_wrapped()
+        self.cant_tell("settings")  # nothing below it at all
+
+    def test_a_hidden_process_that_is_not_npm_still_cant_be_read(self):
+        self.npm_wrapped(SERVER)
+        self.argv[101] = ["/usr/local/bin/cdp-toolkit-launcher", "cdp-toolkit"]
+        self.cant_tell("settings")
+
     def test_an_unknown_pane(self):
         for pid in (None, "", "x", 999):
             self.assertTrue(tabs.refusal("WATCH", pid).startswith("can't tell"), pid)

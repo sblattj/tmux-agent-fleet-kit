@@ -20,6 +20,7 @@ import fleet_name_holder as procs
 DEFAULT_DIR, DEFAULT_BASE = "/tmp/cdp-toolkit", "http://127.0.0.1:9222"
 OFF = ("0", "false", "no", "off")
 SHELLS = ("sh", "bash", "zsh", "dash", "fish")
+NPM = re.compile(r"(npm exec|npx) ")  # the process title npm exec and npx write over their own argv, hiding their environment
 RECORD = re.compile(r"origin-(firefox(?=-)|chrome(?:@.+)?(?=-[^-]+$))-(.+)\.json")  # an endpoint's name may have hyphens
 
 
@@ -27,9 +28,9 @@ class CantTell(Exception):
     pass
 
 
-def tree(top):
+def tree(top, up=None):
     """The pids of TOP and everything below it."""
-    up = procs.ppid_table()
+    up = procs.ppid_table() if up is None else up
     if top not in up:
         raise CantTell("its pane's process was not found")
     found, grew = {top}, True
@@ -39,13 +40,20 @@ def tree(top):
     return found
 
 
-def settings(pid):
-    """PID's environment as a dict, or None when it can't be read."""
+def names_server(args):
+    return bool(args and args[0]) and any("cdp-toolkit" in a for a in args[0])
+
+
+def settings(pid, below=()):
+    """PID's environment as a dict, or None when it can't be read. BELOW are the pids under PID."""
     args = procs.procargs(pid)
     if args and args[1]:
         return dict(kv.split("=", 1) for kv in args[1] if "=" in kv)
     # a shell that starts the server names it too, and macOS hides a system shell's environment
-    if args and args[0] and os.path.basename(args[0][0]).lstrip("-") not in SHELLS and any("cdp-toolkit" in a for a in args[0]):
+    if names_server(args) and os.path.basename(args[0][0]).lstrip("-") not in SHELLS:
+        # npm exec and npx only start the server, which is a process of its own below them and is read on its own
+        if NPM.match(args[0][0] + " ") and any(names_server(kid) and kid[1] for kid in map(procs.procargs, below)):
+            return None
         raise CantTell("the settings of its cdp-toolkit server can't be read")
     return None
 
@@ -118,8 +126,9 @@ def open_tabs(pane_pid):
     """The ids of the open tabs that would close with the pane whose process is PANE_PID. Raises CantTell."""
     if not str(pane_pid or "").strip().isdigit():
         raise CantTell("its pane's process was not found")
-    pids = tree(int(pane_pid))
-    envs = {pid: settings(pid) for pid in pids}
+    up = procs.ppid_table()
+    pids = tree(int(pane_pid), up)
+    envs = {pid: settings(pid, tree(pid, up) - {pid}) for pid in pids}
     folders = {os.environ.get("CDP_ARTIFACT_DIR", DEFAULT_DIR): []}  # for a process whose own setting is hidden
     for env in filter(None, envs.values()):
         folders.setdefault(env.get("CDP_ARTIFACT_DIR", DEFAULT_DIR), []).append(env)
