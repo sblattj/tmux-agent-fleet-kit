@@ -2,8 +2,8 @@
 # Tests for non-blocking agy launches and AUTH routing on sign-in-only screens:
 #   1. AGY_CLI_DISABLE_AUTO_UPDATE=true exported on tmux (start + resume) and ACP; explicit --env override wins
 #   2. Per-lane --settings and install/agy.sh set showFeedbackSurvey=false; symlinked --dir resolved in trustedWorkspaces
-#   3. Every roles/*.agy.md excludes ask_question and invoke_subagent; missing fleet-<role>.md materializes on launch
-#      (including lanes-scope rules), while --dry-run touches nothing; AskQuestionModel fails fast and blocks wakes
+#   3. Every roles/*.agy.md excludes ask_question and invoke_subagent; missing fleet-<role>.md warns (run install/agy.sh)
+#      and writes nothing on launch, while AskQuestionModel fails fast (pointing to install/agy.sh) and blocks wakes
 #   4. Accessing workspace:, GCP Terms and Privacy:, and Settings Error (even when -i finishes a background turn) fail
 #      fast with session_id=null; fleet doctor install flags malformed antigravity-cli/settings.json as blocks
 #   5. Silent startup OAuth refresh ("You are currently not signed in." + "Signing in...") succeeds once it clears,
@@ -218,7 +218,7 @@ kill_lane_pane() {
   [ -z "$p" ] || tmux -L "$FLEET_TMUX_SOCKET" kill-pane -t "$p" 2>/dev/null || true
 }
 
-# ================================================================ 1. Role files, auto-materialized agent, autoupdate & settings
+# ================================================================ 1. Role files, install/agy.sh agent wiring, autoupdate & settings
 t "every roles/*.agy.md excludes ask_question and invoke_subagent" python3 - "$ROOT/roles" <<'PY'
 import glob, os, sys
 files = sorted(glob.glob(os.path.join(sys.argv[1], "*.agy.md")))
@@ -237,14 +237,14 @@ out=$("$FLEET" launch --dry-run --cli agy --dir "$T/work-link" nb-dry prompt "$T
 t "dry-run without installed agent warns and writes no agent file" bash -c 'test ! -e "$2" && printf "%s" "$1" | grep -qF "warn: agy agent fleet-worker not installed"' _ "$out" "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
 t "dry-run exports AGY_CLI_DISABLE_AUTO_UPDATE=true" has "$out" "export AGY_CLI_DISABLE_AUTO_UPDATE=true"
 
-# Real launch without install/agy.sh materializes fleet-worker.md (with lanes-scope rules when configured)
+# Real launch without install/agy.sh warns with "run install/agy.sh" and writes no fleet-worker.md
 mkdir -p "$FLEET_CONFIG_DIR"
-printf 'FLEET_RULES_SCOPE=lanes\n' > "$FLEET_CONFIG_DIR/rules.env"
-printf 'LANES_SCOPE_CANARY_42\n' > "$FLEET_CONFIG_DIR/AGENTS.fleet.md"
+printf 'FLEET_RULES_SCOPE=lanes\nFLEET_HUMAN="Canary Human 42"\n' > "$FLEET_CONFIG_DIR/rules.env"
 out=$("$FLEET" launch --cli agy --dir "$T/work-link" nb-ok prompt "$T/prompt.txt" 2>&1); rc=$?
 eq "real launch without preinstalled agent exits 0" "$rc" 0
-t "real launch materialized fleet-worker.md with lanes-scope rules" grep -qF "LANES_SCOPE_CANARY_42" "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
-t "real launch passed --agent fleet-worker" grep -qx "fleet-worker" "$FLEET_STATE/nb-ok.argv"
+t "real launch without install/agy.sh warns and writes no fleet-worker.md" \
+  bash -c 'test ! -e "$2" && printf "%s" "$1" | grep -qF "run install/agy.sh"' _ "$out" "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
+t "real launch without install/agy.sh omits --agent" bash -c '! grep -qx -- "--agent" "$1"' _ "$FLEET_STATE/nb-ok.argv"
 t "real launch exported AGY_CLI_DISABLE_AUTO_UPDATE=true into agy process" grep -qx "AGY_CLI_DISABLE_AUTO_UPDATE=true" "$FLEET_STATE/nb-ok.env"
 t "per-lane settings sets showFeedbackSurvey=false and resolves symlinked --dir" \
   jq -e --arg d "$T/work" '.showFeedbackSurvey == false and .toolPermission == "always-proceed" and .artifactReviewPolicy == "always-proceed" and .allowNonWorkspaceAccess == true and (.trustedWorkspaces | index($d) != null)' \
@@ -263,8 +263,9 @@ eq "override launch exits 0" "$rc" 0
 t "--env AGY_CLI_DISABLE_AUTO_UPDATE=false overrides default" grep -qx "AGY_CLI_DISABLE_AUTO_UPDATE=false" "$FLEET_STATE/nb-ovr.env"
 kill_lane_pane nb-ovr
 
-# install/agy.sh sets showFeedbackSurvey=false idempotently, and ACP config sets AGY_CLI_DISABLE_AUTO_UPDATE=true
+# install/agy.sh installs fleet-worker.md + sets showFeedbackSurvey=false idempotently, and ACP config sets AGY_CLI_DISABLE_AUTO_UPDATE=true
 bash "$ROOT/install/agy.sh" --no-desks --prefix "$T/prefix" >/dev/null 2>&1
+t "install/agy.sh writes fleet-worker.md with lanes-scope rules" grep -qF "Canary Human 42" "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
 t "install/agy.sh writes showFeedbackSurvey=false in antigravity-cli/settings.json" \
   jq -e '.showFeedbackSurvey == false' "$FLEET_AGY_HOME/antigravity-cli/settings.json" >/dev/null
 acp_dry=$("$FLEET" launch --dry-run --transport acp --cli agy --dir "$T/work" nb-acp-dry prompt "$T/prompt.txt" 2>&1)
@@ -273,6 +274,7 @@ t "ACP config sets AGY_CLI_DISABLE_AUTO_UPDATE=true" bash -c '
 
 # ================================================================ 2. Silent token refresh passes; blocking non-auth screens fail fast
 out=$("$FLEET" launch --cli agy --dir "$T/work" --env AGY_STUB_MODE=silent-refresh nb-refresh prompt "$T/prompt.txt" 2>&1); rc=$?
+t "launch after install/agy.sh passes --agent fleet-worker" grep -qx "fleet-worker" "$FLEET_STATE/nb-refresh.argv"
 eq "silent OAuth refresh ('Signing in...') is not mistaken for a sign-in prompt" "$rc" 0
 t "silent OAuth refresh filed no AUTH ask" test ! -e "$FLEET_STATE/auth/auth-log.jsonl"
 kill_lane_pane nb-refresh

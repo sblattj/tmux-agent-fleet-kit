@@ -1414,8 +1414,6 @@ cmd_launch() {
       fi
       if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "agy agent fleet-probe not installed (run install/agy.sh); a probe lane never launches without its allowlist"
-      elif [ "$dry" = 0 ] && [ -f "$rdir/$role.agy.md" ] && agy_ensure_role_agent "$role" "$AGY_HOME" "$rdir"; then
-        selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
@@ -2293,16 +2291,6 @@ proof_kiro() { # name pane pane_pid mode resume-sid
     poll 'kiro_probe goal "$kh" "$sid" "$offset"' "$PROOF_T" \
       || die "kiro goal for $name not started: no goal workflow run_start in $kh/sessions/*/$sid/messages.jsonl after ${PROOF_T}s; look at pane $pane"
   fi
-}
-
-agy_ensure_role_agent() { # role AGY_HOME rdir -> materialize config/agents/fleet-<role>.md when missing so ask_question stays off
-  local role=$1 ah=$2 rdir=$3 dst=$2/config/agents/fleet-$1.md tmp fmd=$FLEET_CONFIG_DIR/AGENTS.fleet.md
-  head -1 "$rdir/$role.agy.md" 2>/dev/null | grep -qx -- '---' || return 1
-  mkdir -p "$ah/config/agents" 2>/dev/null || return 1
-  tmp=$dst.tmp.$$
-  { cat "$rdir/$role.agy.md"; printf '\n'; cat "$rdir/$role.md"
-    if [ "$(rules_scope)" = lanes ] && [ -f "$fmd" ]; then printf '\n'; cat "$fmd"; fi
-  } > "$tmp" 2>/dev/null && mv "$tmp" "$dst" 2>/dev/null || { rm -f "$tmp" 2>/dev/null; return 1; }
 }
 
 agy_settings() { # role.agy.json dir -> per-lane agy --settings JSON on stdout (role keys win; never saved by agy)
