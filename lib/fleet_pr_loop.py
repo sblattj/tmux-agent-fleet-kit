@@ -22,9 +22,11 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
   fleet pr-loop update <repo>#<n> [FILE|-] [--ticket-re RE]
         the loop lane records its latest snapshot evaluation (state, reasons, next) and the snapshot's fingerprint
         (seenFingerprint, issue #344) in the registry
-  fleet pr-loop ack <repo>#<n> FILE <thread-id>...
+  fleet pr-loop ack <repo>#<n> FILE [<thread-id>...] [--task TEXT|N]... [--stamp] [--call Qn]
         record threads as seen, nothing to post, at their current last comment (issue #265; local, posts nothing);
-        eval, update and sweep read it, and a new comment on the thread raises it again
+        eval, update and sweep read it, and a new comment on the thread raises it again. Reviewer loops (issue #551):
+        --task acks an open PR-body task at its text, --stamp records a stamp the human declined at the head sha;
+        both re-evaluate into the registry, and an edited task or a new head raises them again
   fleet pr-loop check-ack <repo>#<n> FILE <check-name>... [--call Qn]
         record red checks the human chose to leave red at the head sha (issue #350; local, posts nothing), then
         re-evaluate into the registry; a new head sha raises them again. No pr.checks: the aggregate is `build`
@@ -226,7 +228,8 @@ def issue_level(th):
 
 
 # Reason codes that are notes: shown by eval, but they never make the state waiting-on-us (issue #265).
-NOTE_CODES = ("thread-others", "thread-acked", "check-optional", "check-acked")
+NOTE_CODES = ("thread-others", "thread-acked", "check-optional", "check-acked", "task-answered", "task-acked",
+              "stamp-declined", "stamp-comment")
 CHECK_STATES = ("passing", "failing", "pending")
 
 
@@ -316,6 +319,35 @@ def ack_call(v):
     return str(v.get("call") or "") if isinstance(v, dict) else ""
 
 
+def norm_text(text):
+    """Task text for matching (issue #551): case-folded, whitespace collapsed."""
+    return " ".join(str(text or "").casefold().split())
+
+
+def task_status(snap, ids, role):
+    """Issue #551: the open PR-body tasks as (open, answered, acked) lists of task dicts. Only a reviewer splits them:
+    a task whose text appears in one of our own non-bot comments (any thread, matched by norm_text) is answered, one
+    acked at its text (`fleet pr-loop ack --task`) is acked. The author's open tasks always stay open."""
+    tasks = [t for t in snap.get("tasks") or [] if isinstance(t, dict) and t.get("open")]
+    if role != "reviewer":
+        return tasks, [], []
+    ours = [norm_text(c.get("body")) for th in snap.get("threads") or [] if isinstance(th, dict)
+            for c in th.get("comments") or [] if isinstance(c, dict) and not is_bot(c)
+            and str(c.get("author") or "").casefold() in ids]
+    pins = snap.get("ackedTasks") if isinstance(snap.get("ackedTasks"), dict) else {}
+    pinned = {norm_text(k) for k in pins}
+    left, answered, acked = [], [], []
+    for t in tasks:
+        n = norm_text(t.get("text"))
+        if n and n in pinned:
+            acked.append(t)
+        elif n and any(n in body for body in ours):
+            answered.append(t)
+        else:
+            left.append(t)
+    return left, answered, acked
+
+
 def _thread_status(th, ids, role="author", acked=None):
     """None when the thread waits on nobody we care about, else (code, last comment, fix-claim-sha-or-'').
     In an issue-level thread a bot's comment (a deploy preview, a CI notice) is no reply: it is dropped before the
@@ -382,9 +414,18 @@ def evaluate(snap, as_=None, regex=None):
         out.update(state="waiting-on-them", reasons=reasons, actions=[], next="nothing: not our PR")
         return out
 
-    tasks = [t for t in snap.get("tasks") or [] if isinstance(t, dict) and t.get("open")]
+    tasks, answered, acked_tasks = task_status(snap, ids, role)
     for t in tasks:
         why("open-task", "open task: %s" % (t.get("text") or "(no text)"))
+    for t in answered:
+        why("task-answered", "task %r: answered in our own comment; the author ticks it (a note, not waiting on us)"
+            % t.get("text"))
+    task_pins = {norm_text(k): v for k, v in (snap.get("ackedTasks") or {}).items()} if isinstance(
+        snap.get("ackedTasks"), dict) else {}
+    for t in acked_tasks:
+        q = ack_call(task_pins.get(norm_text(t.get("text"))))
+        why("task-acked", "task %r: %s (fleet pr-loop ack --task); a new or edited box raises it again"
+            % (t.get("text"), ("declined by human (%s)" % q) if q else "acked"))
     replies, theirs, fixes = [], [], []
     acked = snap.get("acked") if isinstance(snap.get("acked"), dict) else {}
     for th in snap.get("threads") or []:
@@ -419,14 +460,27 @@ def evaluate(snap, as_=None, regex=None):
         stamp = snap.get("myStamp")
         if snap.get("voteHeadUnknown"):
             why("vote-head-unknown", "the host did not identify the commit covered by our vote")
-        if last_rev and head and last_rev != head:
-            why("new-commits", "commits since our last review: %s -> %s" % (_short(last_rev), _short(head)))
-        if not stamp:
-            why("no-stamp", "no stamp from us (approve or needs-work)%s" % (
-                "" if last_rev else "; never reviewed"))
-        elif head and stamp.get("sha") and stamp.get("sha") != head:
-            why("stale-stamp", "our %s stamp is on %s, the head is %s" % (
-                stamp.get("value") or "stamp", _short(stamp.get("sha")), _short(head)))
+        # Issue #551: a stamp the human declined at this head (fleet pr-loop ack --stamp), or our COMMENT review at
+        # this head, covers the head: no new-commits, no-stamp or stale-stamp until a new commit
+        declined = snap.get("ackedStamp") if isinstance(snap.get("ackedStamp"), dict) else {}
+        commented = snap.get("myCommentReview") if isinstance(snap.get("myCommentReview"), dict) else {}
+        current = bool(stamp and head and stamp.get("sha") == head)
+        if head and declined.get("sha") == head:
+            q = ack_call(declined)
+            why("stamp-declined", "no stamp at %s: %s (fleet pr-loop ack --stamp); a new commit raises it again" % (
+                _short(head), ("declined by human (%s)" % q) if q else "acked"))
+        elif head and not current and commented.get("sha") == head:
+            why("stamp-comment", "our COMMENT review at %s counts as our stamp; a new commit raises it again"
+                % _short(head))
+        else:
+            if last_rev and head and last_rev != head:
+                why("new-commits", "commits since our last review: %s -> %s" % (_short(last_rev), _short(head)))
+            if not stamp:
+                why("no-stamp", "no stamp from us (approve or needs-work)%s" % (
+                    "" if last_rev else "; never reviewed"))
+            elif head and stamp.get("sha") and stamp.get("sha") != head:
+                why("stale-stamp", "our %s stamp is on %s, the head is %s" % (
+                    stamp.get("value") or "stamp", _short(stamp.get("sha")), _short(head)))
         codes = {r["code"] for r in reasons}
         if codes & {"reply-to-us", "fix-claimed", "new-commits", "no-stamp", "stale-stamp", "vote-head-unknown"}:
             # one review pass = one item = one DECIDE call: re-review, verify claimed fixes, stamp + resolve together
@@ -540,15 +594,18 @@ def _write(d):
         raise
 
 
+ACK_KEYS = ("acked", "ackedChecks", "ackedTasks", "ackedStamp")
+
+
 def with_acks(snap, loops=None):
-    """The snapshot with its loop's acked threads (issue #265) and acked checks (issue #350) from the registry; a
-    snapshot that carries its own `acked` or `ackedChecks` keeps that one."""
-    if not isinstance(snap, dict) or ("acked" in snap and "ackedChecks" in snap):
+    """The snapshot with its loop's acked threads (issue #265), acked checks (issue #350), acked tasks and declined
+    stamp (issue #551) from the registry; a snapshot that carries its own copy of one keeps that one."""
+    if not isinstance(snap, dict) or all(k in snap for k in ACK_KEYS):
         return snap
     key = (snap.get("pr") or {}).get("key")
     e = (loops if loops is not None else _read()["loops"]).get(key)
     add = {}
-    for k in ("acked", "ackedChecks"):
+    for k in ACK_KEYS:
         v = e.get(k) if isinstance(e, dict) else None
         if k not in snap and isinstance(v, dict) and v:
             add[k] = v
@@ -724,6 +781,8 @@ def fingerprint(snap, *, tracked=False):
            "threads": sorted(threads, key=lambda t: t[0]),
            "tasks": sorted(str(t.get("text") or "") for t in snap.get("tasks") or []
                            if isinstance(t, dict) and t.get("open"))}
+    if isinstance(snap.get("myCommentReview"), dict):  # issue #551; absent keeps older fingerprints unchanged
+        doc["commentReview"] = snap["myCommentReview"].get("sha") or ""
     if tracked:
         doc.update(merge=[pr.get("draft"), pr.get("reviewDecision"), pr.get("mergeBlocked")],
                    reviewRevision=pr.get("reviewRevision"), vote=snap.get("myVoteRevision"),
@@ -1031,7 +1090,12 @@ def goal_doc(key, role, lane, url="", host="github", host_name=None):
     bots = (" On this PR we only review: every review-bot thread reply goes in ONE DECIDE call per PR, a table of "
             "the threads (thread id, the bot's point, the draft reply or 'post nothing', a rec each) with option "
             "`a: take every rec` first, then per-thread picks; each picked reply is still posted only on that answer, "
-            "and each 'post nothing' thread is acked (`fleet pr-loop ack`).") if role == "reviewer" else ""
+            "and each 'post nothing' thread is acked (`fleet pr-loop ack`). When the human's answer is to post no "
+            "review at this head, run `fleet pr-loop ack %s SNAP.json --stamp --call <call id>` (pinned at the head "
+            "sha; a new commit raises it again); our COMMENT review at the head counts as our stamp. A PR-body "
+            "checkbox our own posted comment quotes by its text counts as answered; one the human said to leave is "
+            "`fleet pr-loop ack %s SNAP.json --task <text or n> --call <call id>` (pinned at its text)."
+            % (key, key)) if role == "reviewer" else ""
     batch = ("never batch posts into one DECIDE call, except the reviewer's one call per PR for review-bot thread "
              "replies (a table with a rec per thread and `a: take every rec`); never send DECIDE a rollup or a "
              "report instead of the call") if role == "reviewer" else (
@@ -1350,7 +1414,7 @@ def github_checks(roll):
 GQL = """query($owner:String!,$name:String!,$n:Int!){viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$n){
 url state merged title body headRefName headRefOid author{login}
 reviewRequests(first:50){nodes{requestedReviewer{... on User{login} ... on Team{slug}}}}
-reviews(last:100){nodes{state author{login} commit{oid} submittedAt}}
+reviews(last:100){nodes{state body author{login} commit{oid} submittedAt}}
 reviewThreads(first:100){nodes{id isResolved comments(first:100){nodes{databaseId author{__typename login} createdAt body replyTo{databaseId}}}}}
 comments(last:100){nodes{databaseId author{__typename login} createdAt body}}
 commits(last:1){nodes{commit{oid statusCheckRollup{state} checks:statusCheckRollup{contexts(first:100){totalCount
@@ -1466,6 +1530,10 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
         s = stamps[-1]
         my_stamp = {"value": "approved" if s["state"] == "APPROVED" else "needs-work",
                     "sha": (s.get("commit") or {}).get("oid")}
+    # issue #551: our latest COMMENT review with a body (an inline reply alone makes an empty one, never a stamp)
+    commented = [r for r in mine if r.get("state") == "COMMENTED" and (r.get("body") or "").strip()]
+    my_comment_review = ({"sha": (commented[-1].get("commit") or {}).get("oid"), "at": commented[-1].get("submittedAt")}
+                         if commented else None)
     reviewers = []
     for rr in (p.get("reviewRequests") or {}).get("nodes") or []:
         who = _login((rr or {}).get("requestedReviewer"))
@@ -1511,7 +1579,8 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
                    "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or "",
                    **({"checks": checks} if checks else {})},
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
-            "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp}
+            "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp,
+            **({"myCommentReview": my_comment_review} if my_comment_review else {})}
     if tracked:
         if roll in {"PENDING", "EXPECTED"}:
             snap["pr"]["checksPending"] = True
@@ -1643,7 +1712,14 @@ def cmd_update(a):
 
 def cmd_ack(a):
     """Record threads as seen-with-nothing-to-post at their current last comment (issue #265). Local only: it
-    posts nothing on the code host. A new comment on the thread voids the ack, so the next eval raises it again."""
+    posts nothing on the code host. A new comment on the thread voids the ack, so the next eval raises it again.
+    Issue #551, reviewer loops only: --task acks an open PR-body task at its text (an edited or new box raises it
+    again) and --stamp records that the human declined to stamp this head (a new head raises it again); either
+    re-evaluates the snapshot into the registry, as check-ack does."""
+    tasks_in = list(getattr(a, "task", None) or [])
+    want_stamp = bool(getattr(a, "stamp", False))
+    if not (a.threads or tasks_in or want_stamp):
+        _die("ack: name a thread id, --task TEXT|N or --stamp", 2)
     try:
         parse_key(a.key)
         snaps = [check_snap(x) for x in read_snaps(a.file, True)]
@@ -1652,7 +1728,9 @@ def cmd_ack(a):
     mine = [x for x in snaps if x["pr"]["key"] == a.key]
     if not mine:
         _die("ack: no snapshot for %s on input" % a.key, 2)
-    by_id = {str(t.get("id")): t for t in mine[-1].get("threads") or [] if isinstance(t, dict)}
+    s = mine[-1]
+    call = getattr(a, "call", None)
+    by_id = {str(t.get("id")): t for t in s.get("threads") or [] if isinstance(t, dict)}
     pins = {}
     for tid in a.threads:
         th = by_id.get(tid)
@@ -1660,31 +1738,70 @@ def cmd_ack(a):
         if not last:
             _die("ack: no thread %s with a comment in the snapshot of %s (threads: %s)" % (
                 tid, a.key, ", ".join(sorted(by_id)) or "none"), 2)
-        call = getattr(a, "call", None)
         pins[tid] = {"at": comment_key(last), "call": call} if call else comment_key(last)
+    open_tasks = [str(t.get("text") or "").strip() for t in s.get("tasks") or []
+                  if isinstance(t, dict) and t.get("open") and norm_text(t.get("text"))]
+    task_pins = {}
+    for want in tasks_in:
+        hit = [t for t in open_tasks if norm_text(t) == norm_text(want)]
+        if not hit and want.strip().isdigit() and 1 <= int(want) <= len(open_tasks):
+            hit = [open_tasks[int(want) - 1]]
+        if not hit:
+            _die("ack: no open task %r in the snapshot of %s (open tasks: %s)" % (
+                want, a.key, "; ".join("%d %s" % (i + 1, t) for i, t in enumerate(open_tasks)) or "none"), 2)
+        task_pins[hit[0]] = {"call": call} if call else True
+    head = s["pr"].get("headSha") or ""
+    if want_stamp and not head:
+        _die("ack: the snapshot of %s has no pr.headSha to pin the stamp at" % a.key, 2)
+    stamp_pin = dict({"sha": head}, **({"call": call} if call else {})) if want_stamp else None
+    reeval = bool(task_pins or stamp_pin)
 
     def f(d):
         _lanes().require_owner(d, a.key)
         e = d["loops"].get(a.key)
         if not e:
             return None
+        if reeval and e.get("as") != "reviewer":
+            return "author"
         _, bound = poller_context(a.key, e)
         if bound:
-            require_same_server(e, mine[-1]["pr"])
-        acked = e.get("acked") if isinstance(e.get("acked"), dict) else {}
-        acked.update(pins)
-        e["acked"] = acked
-        return acked
+            require_same_server(e, s["pr"])
+        if pins:
+            acked = e.get("acked") if isinstance(e.get("acked"), dict) else {}
+            acked.update(pins)
+            e["acked"] = acked
+        if task_pins:
+            acked = e.get("ackedTasks") if isinstance(e.get("ackedTasks"), dict) else {}
+            acked.update(task_pins)
+            e["ackedTasks"] = acked
+        if stamp_pin:
+            e["ackedStamp"] = stamp_pin
+        if not reeval:
+            return {}
+        ev = evaluate(with_acks(s, d["loops"]), e.get("as"), getattr(a, "ticket_re", None))
+        _apply_eval(e, ev)
+        return ev
     try:
         result = edit_registry(f)
     except (ServerMismatch, OSError, ValueError) as error:
         _die("ack: %s" % error, getattr(error, "code", 1))
     if result is None:
         _die("ack: no pr-loop for %s (fleet pr-loop start)" % a.key)
+    if result == "author":
+        _die("ack: --task and --stamp are for a reviewer loop; %s is an author loop, whose open tasks are its own "
+             "to do (nothing recorded)" % a.key, 2)
+
+    def by(k):
+        q = ack_call(k) if isinstance(k, dict) else None
+        return (", declined by human (%s)" % q) if q else ""
     for tid, k in sorted(pins.items()):
-        q = ack_call(k)
-        print("OK acked %s thread %s at comment %s%s" % (a.key, tid, ack_at(k),
-                                                         (", declined by human (%s)" % q) if q else ""))
+        print("OK acked %s thread %s at comment %s%s" % (a.key, tid, ack_at(k), by(k)))
+    for text, k in sorted(task_pins.items()):
+        print("OK acked %s task %r%s" % (a.key, text, by(k)))
+    if stamp_pin:
+        print("OK acked %s stamp at %s%s" % (a.key, _short(head), by(stamp_pin)))
+    if reeval:
+        print("OK updated %s state=%s next: %s" % (a.key, result["state"], result["next"]))
 
 
 def cmd_check_ack(a):
@@ -1923,7 +2040,8 @@ def cmd_rebind(a):
                          updated=now_iso(), reasons=[], actions=[],
                          next="refresh the snapshot on the registered server")
             for field in ("headSha", "seenFingerprint", "seenPollFingerprint", "seenPollObservation",
-                          "seenWakeEvents", "recheckedVote", "closedAt", "acked", "ackedChecks", "calls"):
+                          "seenWakeEvents", "recheckedVote", "closedAt", "acked", "ackedChecks", "ackedTasks",
+                          "ackedStamp", "calls"):
                 entry.pop(field, None)
             if entry.get("goal"):
                 text = rebound_goal(a, entry)  # before the row is written: a damaged goal changes nothing
@@ -2214,8 +2332,12 @@ def main(argv):
     p = sub.add_parser("ack")
     p.add_argument("key")
     p.add_argument("file")
-    p.add_argument("threads", nargs="+")
+    p.add_argument("threads", nargs="*")
+    p.add_argument("--task", action="append", help="reviewer: an open PR-body task, by text or 1-based number among "
+                   "the open ones, the human said to leave (issue #551; repeatable)")
+    p.add_argument("--stamp", action="store_true", help="reviewer: the human declined to stamp this head (issue #551)")
     p.add_argument("--call", help="the human's call that said post nothing on these threads (issue #276)")
+    common(p, as_=False)
     p.set_defaults(fn=cmd_ack)
     p = sub.add_parser("check-ack")
     p.add_argument("key")

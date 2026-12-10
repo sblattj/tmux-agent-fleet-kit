@@ -2036,7 +2036,7 @@ fleet pr-loop ls [--json]
 fleet pr-loop update <repo>#<n> [FILE|-] [--call Qn]...
 fleet pr-loop babysit [FILE|-] [--ticket-re RX]
 fleet pr-loop migrate [--apply]
-fleet pr-loop ack <repo>#<n> FILE <thread-id>... [--call Qn]
+fleet pr-loop ack <repo>#<n> FILE [<thread-id>...] [--task TEXT|N]... [--stamp] [--call Qn]
 fleet pr-loop check-ack <repo>#<n> FILE <check-name>... [--call Qn]
 fleet pr-loop wake <repo>#<n> [--why TEXT]
 fleet pr-loop snapshot github <owner/repo>#<n> [--me LOGIN] [--config F]
@@ -2110,7 +2110,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
 - `update`: evaluates the snapshot whose key matches (one object or JSONL; as the loop's recorded role) and records `state`, `reasons`, `next`, `actions`,
   `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry, plus `seenFingerprint` (#344): a
   16-hex hash of the snapshot's head sha, state, build, review state, our stamp and last reviewed sha, each thread's id,
-  resolved flag, last comment (id, time, author) and comment count, and the open tasks' text. A sweep never writes it. An unregistered key or a snapshot for
+  resolved flag, last comment (id, time, author) and comment count, the open tasks' text, and `myCommentReview.sha` when
+  the snapshot has one (#551). A sweep never writes it. An unregistered key or a snapshot for
   no snapshot for the key fails (exit 2). Prints `OK updated <key> state=<state> next: <action>`.
 - `check-ack <key> FILE <check-name>... [--call Qn]` (#350): pins each named check (in `pr.checks`, or `build` when the
   snapshot has none) at the snapshot's `pr.headSha` in the loop's registry entry `ackedChecks: {"<name>": "<sha>"}`
@@ -2144,7 +2145,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
               "general": true}],             optional: an issue-level (non-inline) thread, like id `conversation`
  "tasks": [{"open": true, "text": "..."}],         e.g. PR description checkboxes
  "lastReviewedSha": "sha of our last review" | null,
- "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null}
+ "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null,
+ "myCommentReview": {"sha": "sha of our latest COMMENT review with a body", "at": "ISO-8601"}}   optional (#551)
 ```
 
 Any host can produce it; the kit ships a GitHub producer. `fleet pr-loop snapshot github <owner/repo>#<n>` prints one JSON line (so snapshots append into a JSONL file)
@@ -2164,7 +2166,8 @@ CheckRun's conclusion (FAILURE, TIMED_OUT, CANCELLED, ACTION_REQUIRED, STARTUP_F
 SKIPPED -> passing; not COMPLETED -> pending) or a StatusContext's state (FAILURE/ERROR -> failing, SUCCESS -> passing,
 else pending), `required` from `isRequired(pullRequestNumber:)`, null when GitHub gives none or the list was truncated
 (`totalCount` above the rows read); no contexts, no `checks`; `- [ ]`/`- [x]` lines in the body -> tasks; our latest APPROVED or CHANGES_REQUESTED review ->
-`myStamp`, our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
+`myStamp`, our latest COMMENTED review with a non-empty body -> `myCommentReview` (#551; GitHub makes a bodyless one
+for a lone inline reply, which is not read), our latest review's commit -> `lastReviewedSha`. A `#N` ticket reads the issue's assignees with `gh api
 repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
 
 ### Ownership
@@ -2196,9 +2199,21 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   says `declined by human (Qn)`.
   eval, update, start, sweep and discover read it (a snapshot's own `acked` wins): an acked thread is reason
   `thread-acked`, a note, for either role, until a newer comment lands on it.
-- Notes (`thread-others`, `thread-acked`, `check-optional`, `check-acked`) are shown but never make the state `waiting-on-us`.
-- Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code).
+- Task and stamp acks (#551, reviewer loops only): `--task TEXT|N` (repeatable) pins an open task, matched by its text
+  (case and spacing ignored) or its 1-based number among the open tasks, in `ackedTasks: {"<text>": true}` (with
+  `--call`: `{"<text>": {"call": "Qn"}}`); `--stamp` pins the head in `ackedStamp: {"sha": "<head>"[, "call": "Qn"]}`.
+  Either one re-evaluates the snapshot into the registry as `check-ack` does and prints `OK acked <key> task '<text>'`
+  or `OK acked <key> stamp at <sha12>` (`, declined by human (Qn)` with `--call`), then `OK updated <key> state=...`.
+  An author loop exits 2 and records nothing; an unknown task, or `--stamp` with no `pr.headSha`, exits 2; `ack` with
+  no thread, `--task` or `--stamp` exits 2. `rebind` drops both, like the other acks.
+- Notes (`thread-others`, `thread-acked`, `check-optional`, `check-acked`, `task-answered`, `task-acked`,
+  `stamp-declined`, `stamp-comment`) are shown but never make the state `waiting-on-us`.
+- Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code). As reviewer
+  (#551) a task whose text appears in one of our own non-bot comments, in any thread, is `task-answered`, and an acked
+  one is `task-acked`, both notes; the author's open tasks always count.
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
+  None of the three when `ackedStamp.sha` is the head (`stamp-declined`), or when no stamp is on the head and
+  `myCommentReview.sha` is (`stamp-comment`, #551).
   Any of reply-to-us, fix-claimed, new-commits, no-stamp or stale-stamp collapses into ONE action: `re-review <sha12>
   (verify the fix claimed in <sha> on thread <T>) and draft stamp + resolve <T> as one DECIDE call`. A thread-theirs
   gets its own reply action; open tasks get one check action.

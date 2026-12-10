@@ -838,6 +838,8 @@ fleet pr-loop snapshot github acme/widget#12 | fleet pr-loop eval   # state, rea
 fleet pr-loop ls                         # KEY AS LANE STATE NEXT UPDATED
 fleet pr-loop wake acme/widget#12 --why "new comment"
 fleet pr-loop check-ack acme/widget#12 snap.json audit --call Q12   # the human left this red check as is
+fleet pr-loop ack acme/widget#12 snap.json --stamp --call Q13      # reviewer: the human chose to post no review at this head
+fleet pr-loop ack acme/widget#12 snap.json --task 2 --call Q14     # reviewer: the human said to leave this PR-body checkbox
 fleet pr-loop discover                   # PENDING / TASK-CANDIDATE lines from the prSweep hosts in watch.json
 fleet pr-loop repos ls                   # the repos the sweep acts on (prSweep.repos) and the suggestion
 fleet pr-loop repos accept acme/widget   # list a repo by hand (your shell or DECIDE only); the first one on a box with no watch.json makes it and turns PR lanes on
@@ -850,6 +852,12 @@ An author loop counts only a red REQUIRED check as a failing build (issue #350):
 does not require is a note, and when the PR has no required check at all every red check still counts. A red check
 the human chose to leave is recorded with `fleet pr-loop check-ack`, pinned at the head sha, so a new commit raises it
 again. A PR whose only red is such a check is waiting on them: its lane can GOAL WAIT and park.
+
+A reviewer loop is not held by what only the author can do (issue #551). An unticked PR-body checkbox whose text one of
+our own comments quotes is answered (a note); one the human said to leave is acked with `fleet pr-loop ack --task`,
+pinned at its text. A stamp the human declined is recorded with `fleet pr-loop ack --stamp`, pinned at the head sha,
+and our COMMENT review at the head counts as our stamp. A new commit, or an edited box, raises them again. The author's
+own open tasks always count.
 
 A parked loop lane whose PR waits on us is woken by the next sweep (`WAKE`), unless nothing changed since its last
 pass and it only waits on open DECIDE calls: then the sweep prints `SKIP acme/widget#12 idle lane=prl-widget-12 ...

@@ -259,6 +259,59 @@ out=$("$FLEET" park prl-gadget-9 --no-compact 2>&1); rc=$?
 eq "after check-ack, park takes the lane without --force" 0 "$rc"
 eq "the waived lane is parked" parked "$(jq -r '.["prl-gadget-9"].status' "$FLEET_STATE/roster.json")"
 
+# ================================================================ 4c. reviewer tasks and stamps (issue #551)
+# The origin cases: a reviewer loop answered the PR-body checkboxes in its own comment, the human declined to post a
+# review, or we posted a COMMENT review at the head. Each must reach GOAL WAIT and be parkable; an unanswered box or
+# a missing stamp must still hold it (NOT WAITING) until it is answered or acked.
+cp "$HERE/fixtures/lifecycle/claude-achieved.jsonl" "$FLEET_CLAUDE_HOME/projects/slug/$(uid 4).jsonl"
+jq --arg s "$(uid 4)" --arg d "$W" \
+  '.["prl-widget-4"] = {name:"prl-widget-4",cli:"claude",role:"worker",mode:"goal",status:"live",pane:"%901",session_id:$s,dir:$d,model:"opus",at:"2026-01-01T00:00:00Z"}' \
+  "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
+jq '.loops["acme/widget#4"] = {key:"acme/widget#4",as:"reviewer",lane:"prl-widget-4",state:"waiting-on-us",next:"x"}' \
+  "$FLEET_STATE/pr-loops.json" > "$T/p" && mv "$T/p" "$FLEET_STATE/pr-loops.json"
+G4=$T/prl-widget-4.goal.json
+python3 - "$HERE/../lib" "$G4" <<'PYT'
+import sys, json; sys.path.insert(0, sys.argv[1])
+import fleet_pr_loop as P
+d = P.goal_doc("acme/widget#4", "reviewer", "prl-widget-4")
+d.update({"reportTo": "ROUTE", "owner": "ROUTE", "createdAt": "2026-01-01T00:00:00Z", "lastReconciled": "2026-01-01T00:00:00Z",
+          "done": [], "decisions": [], "changelog": [], "openCalls": []})
+json.dump(d, open(sys.argv[2], "w"), indent=2)
+PYT
+g4wait() { FLEET_NAME=prl-widget-4 "$HERE/../bin/fleet-goal" wait "$G4" 2>&1; rm -f "$FLEET_STATE/goal-wait/prl-widget-4.json"; }
+g4state() { jq -r '.loops["acme/widget#4"].state' "$FLEET_STATE/pr-loops.json"; }
+BOX='[{"open":true,"text":"docs updated"}]'
+ANSWER='[{"id":"conversation","resolved":false,"comments":[{"id":"900","author":"me-example","at":"2026-11-22T10:00:00Z","body":"docs updated: not needed, no user-facing change"}]}]'
+QUIET_ANSWERED=$(jq -cn --argjson a "$QUIET_THREAD" --argjson b "$ANSWER" '$a + $b')
+snap acme/widget#4 dev-example '["me-example"]' open "$QUIET_THREAD" "$BOX" "$STAMP_HEAD" "$HEAD" > "$T/w4-box.json"
+"$FLEET" pr-loop update acme/widget#4 "$T/w4-box.json" >/dev/null
+eq "control: an unanswered box -> waiting-on-us" waiting-on-us "$(g4state)"
+t "control: fleet-goal wait says NOT WAITING while the box is unanswered" bash -c 'printf "%s" "$1" | grep -q "^NOT WAITING: pr-loop acme/widget#4 waits on us"' _ "$(g4wait)"
+eq "control: the lane is keep-pr-loop" keep-pr-loop "$(act prl-widget-4)"
+snap acme/widget#4 dev-example '["me-example"]' open "$QUIET_ANSWERED" "$BOX" "$STAMP_HEAD" "$HEAD" > "$T/w4-ans.json"
+out=$("$FLEET" pr-loop update acme/widget#4 "$T/w4-ans.json" 2>&1)
+t "origin case 1: the box answered in our comment -> waiting-on-them" bash -c 'printf "%s" "$1" | grep -q "state=waiting-on-them"' _ "$out"
+t "origin case 1: eval shows a task-answered note" bash -c '"$1" pr-loop eval "$2" | grep -q "reason task-answered"' _ "$FLEET" "$T/w4-ans.json"
+t "origin case 1: fleet-goal wait says GOAL WAIT" bash -c 'printf "%s" "$1" | grep -q "^GOAL WAIT"' _ "$(g4wait)"
+eq "origin case 1: the loop lane is park" park "$(act prl-widget-4)"
+"$FLEET" pr-loop update acme/widget#4 "$T/w4-box.json" >/dev/null
+out=$(FLEET_ROLE=worker "$FLEET" pr-loop ack acme/widget#4 "$T/w4-box.json" --task 1 --call Q8 2>&1); rc=$?
+t "ack --task re-evaluates to waiting-on-them" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "state=waiting-on-them"' _ "$rc" "$out"
+t "after ack --task, fleet-goal wait says GOAL WAIT" bash -c 'printf "%s" "$1" | grep -q "^GOAL WAIT"' _ "$(g4wait)"
+snap acme/widget#4 dev-example '["me-example"]' open "$QUIET_THREAD" '[]' null "" > "$T/w4-nostamp.json"
+"$FLEET" pr-loop update acme/widget#4 "$T/w4-nostamp.json" >/dev/null
+eq "control: no stamp -> waiting-on-us" waiting-on-us "$(g4state)"
+jq -c --arg h "$HEAD" '.myCommentReview={sha:$h} | .lastReviewedSha=$h' "$T/w4-nostamp.json" > "$T/w4-comment.json"
+out=$("$FLEET" pr-loop update acme/widget#4 "$T/w4-comment.json" 2>&1)
+t "origin case 3: our COMMENT review at the head -> waiting-on-them" bash -c 'printf "%s" "$1" | grep -q "state=waiting-on-them"' _ "$out"
+"$FLEET" pr-loop update acme/widget#4 "$T/w4-nostamp.json" >/dev/null
+out=$(FLEET_ROLE=worker "$FLEET" pr-loop ack acme/widget#4 "$T/w4-nostamp.json" --stamp --call Q9 2>&1); rc=$?
+t "origin case 2: ack --stamp re-evaluates to waiting-on-them" bash -c '[ "$1" = 0 ] && printf "%s" "$2" | grep -q "state=waiting-on-them"' _ "$rc" "$out"
+t "after ack --stamp, fleet-goal wait says GOAL WAIT" bash -c 'printf "%s" "$1" | grep -q "^GOAL WAIT"' _ "$(g4wait)"
+out=$("$FLEET" park prl-widget-4 --no-compact 2>&1); rc=$?
+eq "after ack --stamp, park takes the lane without --force" 0 "$rc"
+eq "the declined-stamp lane is parked" parked "$(jq -r '.["prl-widget-4"].status' "$FLEET_STATE/roster.json")"
+
 # ================================================================ 5. one real launch of a loop lane (stub claude)
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_NO_DESKS=1
 out=$("$FLEET" pr-loop start acme/real#7 --as reviewer --dir "$W" --no-proof 2>&1); rc=$?
