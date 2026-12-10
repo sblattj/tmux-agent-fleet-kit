@@ -1339,12 +1339,29 @@ class CommandSourceNotice(Case):
                 lines = self.notices(self.run_it(**mode))
                 self.assertEqual(len(lines), 2, lines)
                 renew, other = lines
-                self.assertIn("watch.json source 'auth-expiry' runs fleet auth renew --events", renew)
+                self.assertIn("watch.json source 'auth-expiry' (command: fleet)", renew)
                 self.assertIn("1.x does not run WATCH command sources", renew)
                 self.assertIn('[wake] auth = "expiry" in roles.toml', renew)
-                self.assertIn("source 'replay' runs cat events.jsonl", other)
+                self.assertIn("source 'replay' (command: cat)", other)
+                self.assertNotIn("events.jsonl", other)
                 self.assertNotIn("[wake]", other)
         self.assertEqual(self.run_it(dry_run=True), "")  # moved: nothing is planned, so nothing is said again
+
+    def test_no_argument_of_a_command_source_is_printed(self):
+        """An argument can be a secret: the notice names the program and nothing after it."""
+        secrets = ("fake-bearer-4f1c9e", "fake-token-7d2a0b")
+        leaky = {"name": "api", "kind": "command",
+                 "argv": ["/usr/bin/curl", "-H", f"Authorization: Bearer {secrets[0]}", f"--token={secrets[1]}"]}
+        self.put("state/watch.json", {"sources": [leaky]})
+        for mode in ({"dry_run": True}, {}):
+            with self.subTest(mode=mode):
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    out = self.run_it(**mode)
+                for secret in secrets:  # first: on the old notice this is the line that fails
+                    self.assertNotIn(secret, out + err.getvalue())
+                self.assertNotIn("Bearer", out)
+                self.assertIn("source 'api' (command: curl)", out)
 
     def test_a_box_without_command_sources_gets_none(self):
         self.put("state/watch.json", {"sources": [self.FEED]})
