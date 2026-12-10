@@ -8,8 +8,8 @@ import fleet_update_migration as core
 
 class Refresh(core.Unit):
     def left(self, tree):
-        """What a refresh from this tree would still write. Changes nothing."""
-        code, out, err = self.ctx.run(["bash", tree / "install/rules.sh", "refresh", "--dry-run"], 15)
+        """What a refresh from this tree would still write. Changes nothing. Saved names win, as in fleet update (#540)."""
+        code, out, err = self.ctx.run(["env", "FLEET_RULES_KEEP_SAVED=1", "bash", tree / "install/rules.sh", "refresh", "--dry-run"], 15)
         if code:
             reason = (err or out).strip() or "no reason given"
             raise core.Refusal(f"the fleet rules cannot be refreshed: {reason}; correct it and run the update again")

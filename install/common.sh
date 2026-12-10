@@ -35,7 +35,8 @@ fc_require_python() {
 }
 
 # The three names and the rules scope, each on its own: FLEET_* in the environment (for the scope also --rules-scope),
-# then rules.env (read as data, never run), then the default.
+# then rules.env (read as data, never run), then the default. With FLEET_RULES_KEEP_SAVED=1 (fleet update, issue #540)
+# rules.env comes first and the environment only fills a value it does not have.
 fc_load_names() {
   local t
   fc_mktemp; t=$FC_TMP

@@ -4,7 +4,10 @@
   fleet_rules_env.py read RULES_ENV   print human, decide, route, scope, each ended by a NUL
   fleet_rules_env.py write RULES_ENV OUT HUMAN DECIDE ROUTE SCOPE   render the new rules.env into OUT
 
-Each value on its own: a non-empty FLEET_* variable, then the saved one, then the default.
+Each value on its own: a non-empty FLEET_* variable, then the saved one, then the default. With
+FLEET_RULES_KEEP_SAVED=1 (what fleet update sets, issue #540) the saved one comes first: then the environment fills
+only a value the file does not have. A tmux server keeps its global environment, so a name set there once reaches
+every pane started later, and an update typed in one must not write that stale name over the saved one.
 A value is what a shell would get from the file, or the file is refused with the line: never a guess. So the
 file holds NAME=value lines and comments. One exception: a bare ~ is a ~, because bash 3.2's printf %q, which older kits
 saved the names with, does not escape it. Every line that does not set one of our four keys keeps its bytes.
@@ -211,11 +214,12 @@ def parse(path):
 
 
 def read(path):
-    """All four values by key."""
+    """All four values by key. FLEET_RULES_KEEP_SAVED=1: a saved value wins over the environment (issue #540)."""
     _, _, vals, bad = parse(path)
+    keep = os.environ.get("FLEET_RULES_KEEP_SAVED") == "1"
     out = {}
     for key, default in DEFAULTS.items():
-        out[key] = os.environ.get(key)
+        out[key] = (keep and key not in bad and vals.get(key)) or os.environ.get(key)
         if not out[key]:
             if key in bad:
                 raise bad[key]

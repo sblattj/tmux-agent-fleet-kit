@@ -21,7 +21,9 @@
 set -eu
 cmd=${1:-}; [ $# -gt 0 ] && shift
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
-# fc_load_names (common.sh) reads the saved names and scope (rules.env, as data); an explicit FLEET_* in the env wins
+# fc_load_names (common.sh) reads the saved names and scope (rules.env, as data); an explicit FLEET_* in the env wins,
+# except under fleet update (FLEET_RULES_KEEP_SAVED=1, or an older updater as the parent): there a saved value wins and
+# the env only fills a missing one, because a long-lived tmux server can hand every pane a stale name (issue #540)
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 CLIS=claude,codex,opencode,kiro,agy
@@ -117,6 +119,8 @@ case $cmd in
   scope) fc_require_python; printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
     fleet_python_check "FAIL " || exit $?
+    # issue #540: an older updater does not set FLEET_RULES_KEEP_SAVED, so its child refresh decides here
+    if [ "${FLEET_RULES_KEEP_SAVED:-}" != 1 ] && legacy_updater_parent; then export FLEET_RULES_KEEP_SAVED=1; fi
     refresh_migration
     if [ "${FLEET_RULES_SKIP_UNREADABLE:-0}" = 1 ] && ! (fc_load_names); then
       fc_warn "left the fleet rules as they are; correct that line, then run: fleet rules refresh"; exit 0

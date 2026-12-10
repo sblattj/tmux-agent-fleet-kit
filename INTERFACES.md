@@ -33,6 +33,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_DIR | `$PWD` | working dir for a launched lane (`--dir` overrides) |
 | FLEET_HUMAN | `the human` | who answers DECIDE calls |
 | FLEET_DECIDE / FLEET_ROUTE | `DECIDE` / `ROUTE` | desk lane names; a send to the retired `DECISIONS` / `ORCHESTRATOR` goes to `DECIDE` / `ROUTE` when the roster has the new desk and no lane under the old name |
+| FLEET_RULES_KEEP_SAVED | empty | `1`: the names and scope saved in `rules.env` win over the environment, which only fills a missing one (#540). `fleet update` sets it for its rules refresh; not for interactive use |
 | FLEET_NAME | set by the launcher inside each window | the lane's own name (fleet_mesh.py reads it as the sender) |
 | FLEET_GOAL_FILE | reserved by the launcher | absolute goal path from the condition on launch or the matching CLI and session's roster entry on resume. The path appears in the lane's first prompt. The launcher clears any inherited value and ignores old overrides saved in a launch record. |
 | FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN | `claude` / `codex` / `opencode` on PATH | binaries (tests point them at stubs). Resolution (`lib/fleet_cli_bin.sh`, all five CLIs): the variable (a name or a path), then PATH, then, for a bare name only, `~/.<cli>/bin/<name>` and `~/.local/bin/<name>`. Park refuses a live lane whose binary does not resolve (exit 1, nothing changed) and records the resolved absolute path in `resume` (issue #125) |
@@ -1918,7 +1919,11 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - Rules layer (#55): `rules/AGENTS.fleet.md` is rendered to `$FLEET_CONFIG_DIR/AGENTS.fleet.md` (default
   `~/.config/fleet`), with the placeholder values in `rules.env`. `lib/fleet_rules_env.py` reads and
   writes that file as data and never runs it. Each of `FLEET_HUMAN`, `FLEET_DECIDE` and `FLEET_ROUTE` comes from a non-empty
-  environment variable, else the saved line, else the default. Lines other than those three and `FLEET_RULES_SCOPE` keep their
+  environment variable, else the saved line, else the default. Under `fleet update` (`FLEET_RULES_KEEP_SAVED=1`, which
+  `bin/fleet-update` passes to `install/rules.sh refresh` and the migration's rules check; `rules.sh` also sets it when an older
+  updater is its parent) the saved line comes first, for `FLEET_RULES_SCOPE` too, and the environment only fills a value the
+  file does not have (#540): a tmux server keeps its global environment, so a name set there once reaches every pane started
+  later. A refused saved line still lets the environment answer. Installers and `fleet rules refresh` keep env-first. Lines other than those three and `FLEET_RULES_SCOPE` keep their
   place and bytes. Quotes, backslashes, `export`, several names on one line and values over several lines read as bash reads them,
   except that a bare `~` is a `~`. A line that only a shell can read (`FLEET_HUMAN=$USER`, a command) is refused with its line
   number, and the file stays as it was. `fleet doctor install` shows it as `invalid`, and `fleet rules uninstall` works with one.
