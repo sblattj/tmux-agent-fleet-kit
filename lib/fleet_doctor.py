@@ -469,26 +469,46 @@ def rules_values(cfg):
     return fleet_rules_env.read(os.path.join(cfg, "rules.env"))
 
 
-def claude_md_chain(cm):
-    """CLAUDE.md and the files it imports directly (one level of @ lines): [(path, text)]."""
+IMPORT_HOPS = 5  # Claude Code follows @imports this many hops deep from CLAUDE.md
+
+
+def import_paths(path, text):
+    """The files the @path lines in text name, a relative one taken from the file that holds it (and, for a symlinked
+    file, from where the link points too)."""
     out = []
-    try:
-        with open(cm) as f:
-            text = f.read()
-    except OSError:
-        return out
-    out.append((cm, text))
     for l in text.splitlines():
         l = l.strip()
-        if l.startswith("@") and len(l) > 1 and " " not in l:
-            p = os.path.expanduser(l[1:])
-            if not os.path.isabs(p):
-                p = os.path.join(os.path.dirname(os.path.realpath(cm)), p)
+        if not (l.startswith("@") and len(l) > 1 and " " not in l):
+            continue
+        p = os.path.expanduser(l[1:])
+        if os.path.isabs(p):
+            out.append(p)
+            continue
+        for d in dict.fromkeys([os.path.dirname(path), os.path.dirname(os.path.realpath(path))]):
+            out.append(os.path.join(d, p))
+    return out
+
+
+def claude_md_chain(cm, hops=IMPORT_HOPS):
+    """CLAUDE.md and every file it imports through @ lines, followed up to hops deep the way Claude Code loads them:
+    [(path, text)], each file once (a cycle ends), an unreadable or missing file skipped (issue #578)."""
+    out, seen, level = [], set(), [cm]
+    for depth in range(hops + 1):
+        nxt = []
+        for p in level:
+            real = os.path.realpath(p)
+            if real in seen:
+                continue
+            seen.add(real)
             try:
-                with open(p) as f:
-                    out.append((p, f.read()))
-            except OSError:
-                pass
+                with open(p, encoding="utf-8", errors="surrogateescape") as f:
+                    text = f.read()
+            except (OSError, ValueError):
+                continue
+            out.append((p, text))
+            if depth < hops:
+                nxt += import_paths(p, text)
+        level = nxt
     return out
 
 
@@ -551,9 +571,11 @@ def check_rules(claude=True):
                 text = f.read()
         # issue #80: a symlinked or git-tracked CLAUDE.md is the user's to edit; the one line may sit there bare
         managed = os.path.islink(cm) or git_root(os.path.realpath(cm)) != ""
-        bare = line in [l.strip() for l in text.splitlines()]
+        # issue #578: the line may sit in a file CLAUDE.md imports, any number of hops Claude Code follows
+        bare = next((p for p, t in claude_md_chain(cm) if line in [l.strip() for l in t.splitlines()]), None)
         if "<!-- fleet-rules:begin -->" not in text and bare:
-            items.append(item("import", "CLAUDE.md fleet rules import", cm, "ok", detail=line + " (added by hand)"))
+            items.append(item("import", "CLAUDE.md fleet rules import", cm, "ok",
+                              detail=line + " (added by hand%s)" % ("" if bare == cm else " in " + tilde(bare))))
         elif "<!-- fleet-rules:begin -->" not in text and managed:
             items.append(item("import", "CLAUDE.md fleet rules import", cm, "missing",
                               "add the line %s to %s (the installer leaves a symlinked or git-tracked CLAUDE.md alone)"
