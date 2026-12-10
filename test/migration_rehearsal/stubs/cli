@@ -20,6 +20,9 @@ case "$me ${1:-}" in
     exit ;;
   "codex queue"|"codex mcp"|"codex features"|"codex login"|"opencode mcp"|"kiro-cli mcp"|"kiro-cli settings"|"agy plugin") exit 0 ;;
 esac
+case " $* " in  # an OpenCode TUI with its server, when the case runs its desks on OpenCode
+  *" --port "*) [ "$me" = opencode ] && [ -f "$log/opencode-desks" ] && exec "$bin/python3" "$bin/opencode-desk" "$log" "$@" ;;
+esac
 sid=
 prev=
 alog=

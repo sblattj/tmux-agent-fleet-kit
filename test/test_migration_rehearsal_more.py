@@ -562,6 +562,15 @@ class More(cases.Rehearsal):
         self.check("agy desks: desks answer a message", checks.answers(f, seed.DESKS_10))
         self.verdict()
 
+    def test_d_opencode_desks(self):
+        """Desks on OpenCode, INBOX too, the full fleet of the claude cases: opencode is not in TESTED_DESK_CLIS, so the update refuses."""
+        f = self.claude_fleet("D", "v0.73.1", desks="opencode")
+        self.to_bridge(f)
+        seed.save(f, self.items)
+        self.refused(f, "opencode desks", "runs on opencode")
+        self.check("opencode desks: the old desks still answer", checks.desks(f, seed.KEPT + seed.RETIRED))
+        self.verdict()
+
     def test_c_kiro_desks_in_a_submodule_are_refused(self):
         self.refused_for_cli(self.other_cli("C", "v0.73.0", "kiro", submodule=True), "kiro")
 

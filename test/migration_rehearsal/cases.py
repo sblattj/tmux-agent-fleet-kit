@@ -58,14 +58,26 @@ class Rehearsal(unittest.TestCase):
                "x/config/opencode/plugins/mine.js": "export const Mine = async () => ({})\n"}
         if desks != "claude":  # INBOX, which the update starts, follows the desks' CLI
             own["config/roles.toml"] = '[cli]\ndesks = "%s"\n' % desks
+        if desks == "opencode":
+            # a desk window takes the size of the terminal attached to it; this server has none, so tmux's 80x24 would
+            # leave 39-column desks, narrower than any screen the OpenCode idle check calls idle (it says it can't tell)
+            own["home/.tmux.conf"] = "set -g default-size 200x50\n"
         for name, text in own.items():
             p = f.tmp / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(text)
         f.run("bash", f.kit / "install/claude.sh", "--prefix", f.tmp / "prefix", "--no-desks")
+        if desks == "opencode":
+            # 0.x installers write ~/.config/opencode while opencode and the launcher read $XDG_CONFIG_HOME/opencode
+            # (#555), so 0.x OpenCode desks have their role agents only where the two are one dir
+            f.env["XDG_CONFIG_HOME"] = str(f.home / ".config")
         if desks != "claude":
             f.run("bash", f.kit / ("install/%s.sh" % desks), "--prefix", f.tmp / "prefix", "--no-desks")
+        if desks == "opencode":
+            f.opencode_desks()
         f.fleet("desks", "up", "--no-proof", "--dir", f.work, "--cli", desks, timeout=300)
+        if desks == "opencode":
+            f.opencode_sessions(seed.KEPT + seed.RETIRED)
         if desks == "agy":
             f.agy_sessions(seed.KEPT + seed.RETIRED)
         for name, cli in WORKERS:

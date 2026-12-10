@@ -144,6 +144,7 @@ class Fleet:
             shutil.copy(HERE / "stubs/cli", self.bin / c)
         shutil.copy(ROOT / "test/stubs/claude-plugin", self.bin / "claude-plugin")
         shutil.copy(HERE / "stubs/cdp-toolkit", self.bin / "cdp-toolkit")
+        shutil.copy(HERE / "stubs/opencode-desk", self.bin / "opencode-desk")
         for c in OUTSIDE:
             shutil.copy(HERE / "stubs/outside", self.bin / c)
 
@@ -366,6 +367,27 @@ exec %s "$@"
                 raise AssertionError("MISSING agy conversation: no 'Created conversation' line in %s" % log)
             self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
                      "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, ids[0])
+
+    def opencode_desks(self):
+        """From now on an OpenCode launch with --port runs stubs/opencode-desk: a TUI screen and a server the kit can read."""
+        self.log.mkdir(parents=True, exist_ok=True)
+        (self.log / "opencode-desks").write_text(json.dumps({
+            "screens": str(ROOT / "test/fixtures/opencode_screens.json"), "test": str(ROOT / "test"),
+            "data": self.env["XDG_DATA_HOME"]}))
+
+    def opencode_sessions(self, names):
+        """What the opencode proof (proof_opencode in bin/fleet) records and --no-proof skips: each desk's session id, here
+        from the stub's opencode-sessions.txt, merged into its roster row by the kit's own roster code."""
+        seen = {}
+        p = self.log / "opencode-sessions.txt"
+        for ln in p.read_text().splitlines() if p.exists() else []:
+            n, _, s = ln.partition(" ")
+            seen.setdefault(n, s)
+        for n in names:
+            if n not in seen:
+                raise AssertionError("MISSING opencode session: %s never started stubs/opencode-desk (%s)" % (n, p))
+            self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
+                     "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, seen[n])
 
     def panes(self):
         """pane id -> (pid, dead, window name) of the scratch server; empty when it isn't running."""
