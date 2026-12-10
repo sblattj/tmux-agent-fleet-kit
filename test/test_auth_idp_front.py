@@ -57,7 +57,8 @@ def _load_githost():
 G = _load_githost()  # its WS client only; the step itself always runs as a subprocess
 
 
-SANDBOX_DIED = re.compile(r"No usable sandbox|setuid sandbox|Failed to move to new namespace|zygote_host_impl_linux")
+SANDBOX_DIED = re.compile(r"No usable sandbox|setuid sandbox|Failed to move to new namespace|zygote_host_impl_linux"
+                          r"|ZygoteHostImpl::Init")  # the frame that aborts when the sandbox cannot start
 
 
 def _userns_note():
@@ -81,7 +82,7 @@ class Browser:
 
     def __init__(self, binary):
         err = self._start(binary, [])
-        if err is not None and sys.platform.startswith("linux") and SANDBOX_DIED.search(err):
+        if err is not None and sys.platform.startswith("linux") and "[sandbox start failed]" in err:
             # Ubuntu 24.04 and later block unprivileged user namespaces through AppArmor, and a Chromium snapshot
             # build (no setuid chrome-sandbox, no AppArmor profile) then aborts at start: GitHub's ubuntu runners
             # ship one at /usr/bin/chromium. This throwaway instance only loads 127.0.0.1 fixture pages, so relaunch
@@ -122,9 +123,14 @@ class Browser:
                 return None
             self.close()
             with open(log, errors="replace") as f:
-                tail = f.read()[-2000:].strip()
-            return "%s %s, exit %s, stderr: %s" % (binary, " ".join(extra) or "(sandboxed)",
-                                                   "still running after 30 s" if rc is None else rc, tail or "(empty)")
+                text = f.read()
+            # A crash dump (stack trace, registers) can push the FATAL line out of any tail, so name it first and
+            # tag a sandbox death from the whole text, not the tail.
+            fatal = [ln.strip() for ln in text.splitlines() if "FATAL" in ln][:3]
+            sandbox = " [sandbox start failed]" if SANDBOX_DIED.search(text) else ""
+            return "%s %s, exit %s%s, fatal: %s, stderr tail: %s" % (
+                binary, " ".join(extra) or "(sandboxed)", "still running after 30 s" if rc is None else rc, sandbox,
+                " | ".join(fatal) or "(none)", text[-1500:].strip() or "(empty)")
         finally:
             os.unlink(log)
 
