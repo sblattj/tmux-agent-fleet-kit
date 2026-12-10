@@ -15,9 +15,10 @@ FLEET=$ROOT/bin/fleet
 WORK=${Q844_LIVE_WORKDIR:-$HOME/code/tmux-agent-fleet-kit}
 SOCK=q844live-$$
 L=$(mktemp -d "${TMPDIR:-/tmp}/q844live.XXXXXX")
+FAILED=0
 cleanup() {
   tmux -L "$SOCK" kill-server >/dev/null 2>&1 || true
-  rm -rf "${L:?}"
+  if [ "$FAILED" = 1 ]; then echo "kept $L for a look (fleet.log, launch script)"; else rm -rf "${L:?}"; fi
 }
 trap cleanup EXIT
 unset TMUX FLEET_NAME FLEET_ROLE FLEET_GOAL_FILE CLAUDE_CODE_AUTO_COMPACT_WINDOW
@@ -28,10 +29,22 @@ if [ -n "${1:-}" ]; then printf '[compact.claude]\nthreshold = %s\n' "$1" > "$FL
 echo "roles get compact threshold --cli claude: $("$FLEET" roles get compact threshold --cli claude --source | tr '\t' ' ')"
 printf '%s\n' 'Reply with just the word ready.' > "$L/prompt.txt"
 echo "launching Q844LIVE (claude, sonnet) in $WORK on tmux -L $SOCK"
-timeout 180 "$FLEET" launch --cli claude --model sonnet --dir "$WORK" Q844LIVE prompt "$L/prompt.txt" 2>&1 | tail -5
+out=$(timeout 180 "$FLEET" launch --cli claude --model sonnet --dir "$WORK" Q844LIVE prompt "$L/prompt.txt" 2>&1)
+printf '%s\n' "$out" | tail -5
+# the lane has its own window; the session's first window is a plain shell, so always target the lane's pane id
+PANE=$(printf '%s\n' "$out" | sed -n 's/.* pane=\(%[0-9]*\).*/\1/p' | tail -1)
+[ -n "$PANE" ] || PANE=$(tmux -L "$SOCK" list-panes -a -F '#{window_name} #{pane_id}' 2>/dev/null | awk '$1=="Q844LIVE"{print $2; exit}')
+echo "lane pane: ${PANE:-none}"
+fail() {
+  FAILED=1; echo "FAIL: $*"
+  echo "--- lane pane scrollback:"; tmux -L "$SOCK" capture-pane -p -S -60 -t "$PANE" 2>/dev/null | sed 's/^/   /'
+  echo "--- fleet.log:"; tail -20 "$FLEET_STATE"/log/fleet.log 2>/dev/null | sed 's/^/   /'
+  exit 1
+}
+[ -n "$PANE" ] || fail "no lane pane"
 echo "1. launch script export:"
 grep -ho 'CLAUDE_CODE_AUTO_COMPACT_WINDOW=[0-9]*' "$FLEET_STATE"/launch/Q844LIVE*.sh 2>/dev/null | sort -u | sed 's/^/   /'
-pane_pid=$(tmux -L "$SOCK" list-panes -a -F '#{pane_pid}' 2>/dev/null | head -1)
+pane_pid=$(tmux -L "$SOCK" display-message -p -t "$PANE" '#{pane_pid}' 2>/dev/null)
 desc() { local c; for c in $(pgrep -P "$1" 2>/dev/null); do echo "$c"; desc "$c"; done; }
 cpid=
 for _ in $(seq 40); do  # bounded: up to 20 s for the claude process under the pane
@@ -43,13 +56,14 @@ done
 echo "2. claude process ($(ps -o comm= -p "${cpid:-0}" 2>/dev/null || echo none), pid ${cpid:-none}) env:"
 got=$(ps eww -p "${cpid:-0}" 2>/dev/null | tr ' ' '\n' | grep '^CLAUDE_CODE_AUTO_COMPACT_WINDOW=')
 echo "   ${got:-NOT FOUND}"
+[ -n "$got" ] || fail "no CLAUDE_CODE_AUTO_COMPACT_WINDOW in a claude process under the lane pane"
 echo "3. Claude's /autocompact view:"
 for _ in $(seq 60); do  # bounded: up to 60 s for the first turn to finish (the prompt line is back)
-  tmux -L "$SOCK" capture-pane -p -t "$SOCK" 2>/dev/null | grep -q '⏺ ready' && break; sleep 1
+  tmux -L "$SOCK" capture-pane -p -t "$PANE" 2>/dev/null | grep -q '⏺ ready' && break; sleep 1
 done
-tmux -L "$SOCK" send-keys -t "$SOCK" -l '/autocompact'; sleep 1; tmux -L "$SOCK" send-keys -t "$SOCK" Enter
+tmux -L "$SOCK" send-keys -t "$PANE" -l '/autocompact'; sleep 1; tmux -L "$SOCK" send-keys -t "$PANE" Enter
 for _ in $(seq 20); do
-  tmux -L "$SOCK" capture-pane -p -t "$SOCK" 2>/dev/null | grep -qi 'auto-compact' && break; sleep 0.5
+  tmux -L "$SOCK" capture-pane -p -t "$PANE" 2>/dev/null | grep -qi 'auto-compact' && break; sleep 0.5
 done
-tmux -L "$SOCK" capture-pane -p -t "$SOCK" 2>/dev/null | grep -i -A3 'compact\|precedence\|tokens' | head -25 | sed 's/^/   /'
-tmux -L "$SOCK" send-keys -t "$SOCK" Escape
+tmux -L "$SOCK" capture-pane -p -t "$PANE" 2>/dev/null | grep -i -A3 'compact\|precedence\|tokens' | head -25 | sed 's/^/   /'
+tmux -L "$SOCK" send-keys -t "$PANE" Escape
