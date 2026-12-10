@@ -627,7 +627,10 @@ acp_agy_config() { # issue #320: agy drops permissions.deny under ACP (#301), so
     ! jq -e '(.permissions.allow // []) | length > 0' "$st" >/dev/null \
       || die "--transport acp --cli agy: $st has permissions.allow rules, which approve without asking the host, so the role's deny rules would not see those calls; remove them or use --transport tmux"
   fi
-  acpcfg=$(jq -c --argjson r "$rules" '. + {env: ({"AGY_CLI_DISABLE_AUTO_UPDATE": "true"} + (.env // {})),
+  # Q844: the host's env overlays the wrapper's, so an explicit --env AGY_CLI_AUTO_COMPACT_OVERRIDE is carried here to win
+  local ct=${agycompact:-200000} i
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != AGY_CLI_AUTO_COMPACT_OVERRIDE ] || ct=${ENVV[$i]}; done
+  acpcfg=$(jq -c --argjson r "$rules" --arg ct "$ct" '. + {env: ({"AGY_CLI_DISABLE_AUTO_UPDATE": "true", "AGY_CLI_AUTO_COMPACT_OVERRIDE": $ct} + (.env // {})),
       perm: ((.perm // {}) + {agyDeny: $r, watchUnasked: true}), requireMode: "default",
       requireModeWhy: "agy asks the host before a tool call only in mode default; the role deny rules ride on those requests"}' <<< "$acpcfg")
 }
@@ -1455,9 +1458,11 @@ cmd_launch() {
   fi
   local resume_arg=
   [ -z "$resume_text" ] || resume_arg=" $(printf '%q' "$resume_text")"
-  local agyset= agylog= agytype=
+  local agyset= agylog= agytype= agycompact=
   if [ "$cli" = agy ]; then
     agyset=$ldir/$name.agy-settings.json agylog=$STATE/log/$name.agy.log
+    # Q844: the roles.toml [compact] threshold (default 200000), exported as AGY_CLI_AUTO_COMPACT_OVERRIDE on tmux and ACP
+    agycompact=$(python3 "$ROOT/lib/fleet_agy_compact.py" threshold) || agycompact=200000
     # goal mode types /goal into the TUI: agy sends an -i first prompt as plain text, never as a slash command (PROVEN)
     [ "$mode" != goal ] || agytype=1
   fi
@@ -1525,7 +1530,8 @@ cmd_launch() {
     agy)
       # per-lane --settings (never saved): trust the dir, no prompts/surveys, role deny rules; --log-file names the conversation.
       # AGY_CLI_DISABLE_AUTO_UPDATE=true (agy checks exact lowercase "true") stops MaybeLaunchCLI from spawning --bg-update.
-      exports="export AGY_CLI_DISABLE_AUTO_UPDATE=true"
+      # AGY_CLI_AUTO_COMPACT_OVERRIDE (agy 1.5.15+): compact at the roles.toml [compact] token count (Q844); --env wins.
+      exports="export AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_AUTO_COMPACT_OVERRIDE=$agycompact"
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
       cmd="$cmd$eflag"
