@@ -66,7 +66,8 @@ update_main() {
   export GIT_TERMINAL_PROMPT=0
   if [ "$refresh" = 1 ]; then
     relink 0
-    FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || return 1
+    # issue #540: a saved name wins over the environment, which a long-lived tmux server can hold stale
+    FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || return 1
     refresh_plugin 0
     return 0
   fi
@@ -486,7 +487,8 @@ preview_git_migration() {
 refresh_rules() {
   if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer (install/rules.sh refresh)"; return 0; fi
   [ -f "$ROOT/install/rules.sh" ] || return 0
-  FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || echo "WARN: fleet rules refresh failed; rerun: fleet rules refresh" >&2
+  # issue #540: a saved name wins over the environment, which a long-lived tmux server can hold stale
+  FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || echo "WARN: fleet rules refresh failed; rerun: fleet rules refresh" >&2
 }
 
 update_git() {

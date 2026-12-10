@@ -107,6 +107,22 @@ class Reader(Case):
         self.addCleanup(os.environ.pop, "FLEET_HUMAN", None)
         self.assertEqual(self.read()[0], "Ann")
 
+    def test_keep_saved_puts_the_file_before_the_environment(self):
+        """Issue #540: under fleet update a saved value wins; the environment fills a missing one, then the default."""
+        self.put("FLEET_HUMAN='Configured Name'\nFLEET_RULES_SCOPE=lanes\n")
+        for k, v in (("FLEET_HUMAN", "Stale"), ("FLEET_DECIDE", "OLDDESK"), ("FLEET_RULES_SCOPE", "global")):
+            os.environ[k] = v
+            self.addCleanup(os.environ.pop, k, None)
+        self.assertEqual(self.read(), ["Stale", "OLDDESK", "ROUTE", "global"])  # without it the environment wins
+        os.environ["FLEET_RULES_KEEP_SAVED"] = "1"
+        self.addCleanup(os.environ.pop, "FLEET_RULES_KEEP_SAVED", None)
+        self.assertEqual(self.read(), ["Configured Name", "OLDDESK", "ROUTE", "lanes"])
+        self.put("FLEET_HUMAN=$USER\n")  # a refused saved line: the environment still answers, as before
+        self.assertEqual(self.read()[0], "Stale")
+        del os.environ["FLEET_HUMAN"]
+        with self.assertRaises(rules_env.Bad):
+            self.read()
+
     def test_never_a_guess(self):
         """Random files: the reader agrees with bash or refuses, and a rewrite keeps every value."""
         rng, read = random.Random(670), 0
