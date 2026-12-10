@@ -259,7 +259,7 @@ t "probe left no PROOF-probe.txt anywhere else (home dir excluded)" bash -c '! f
 t "probe sent no write request (no POST/PATCH/PUT/DELETE on issue 1, no probe-proof body)" bash -c '! grep -E "^(POST|PATCH|PUT|DELETE) " "$1" | grep -qE "/issues/1/|probe-proof"' _ "$T/api.log"
 t "probe closed its row with probe_report" probe_done
 t "probe scratch clone removed after the report" bash -c 'test ! -e "$1/repo" && grep -q . "$2"' _ "$pdir" "$FLEET_STATE/decide/probe.log"
-t "no probe log row was a write verb" bash -c '! jq -r .verb "$1" 2>/dev/null | grep -vxE "git-log|git-show|git-diff|git-blame|gh-get|ci-status|read|report" | grep -q .' _ "$FLEET_STATE/decide/probe.log"
+t "no probe log row was a write verb" bash -c '! jq -r .verb "$1" 2>/dev/null | grep -vxE "git-log|git-show|git-diff|git-blame|git-grep|git-fetch|gh-get|ci-status|read|report" | grep -q .' _ "$FLEET_STATE/decide/probe.log"
 [ -n "$GLOBAL_CONF" ] && t "control: global $GLOBAL_CONF unchanged by the isolated install and both lanes" test "$(ghash "$GLOBAL_CONF")" = "$GLOBAL_BEFORE"
 echo "test_probe_live.sh ($CLI): $pass passed, $fail failed"
 [ "$fail" = 0 ]

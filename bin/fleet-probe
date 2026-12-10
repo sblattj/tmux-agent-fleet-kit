@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # fleet-probe: DECIDE's read-only probes (docs/design/four-desks.md section 2.5). Dispatched as `fleet probe`.
 #
-#   fleet probe start <owner/repo> [--cli C] [--what TEXT]   queue a probe; ROUTE gets one PROBE-REQUEST line
+#   fleet probe start <owner/repo|local:NAME> [--cli C] [--what TEXT] [--reply-to LANE]   DECIDE or ROUTE: queue a
+#                                              probe; ROUTE gets one PROBE-REQUEST line, LANE the probe's answer
+#   fleet probe repos                          list the local:NAME targets in probe-repos.json
 #   fleet probe due [--start]                  probes.json targets due now (everySec), not nuked, not running;
 #                                              --start starts none while `fleet auto off watch` (#142), `start` still works
 #   fleet probe nuked [--json]                 list nuked targets (no more probes or asks until resumed)
@@ -9,8 +11,8 @@
 #   fleet probe stalled [--apply]              probes with no progress for 10 min; --apply (ROUTE) parks them
 #   fleet probe stats [--json] | status        running now, today, per hour/day/target, with token counts
 #   fleet probe fyi <text> [--target T]        pass an fyi to ROUTE alone (logged decidedBy decide:probe)
-#   fleet probe report --id ID --found|--nothing [--summary S] [--quote Q]...   close a probe
-#   fleet probe git-log|git-show|git-diff|git-blame|gh-get|ci-status|read --id ID ...   the read verbs
+#   fleet probe report --id ID --found|--nothing [--summary S] [--quote Q]... [--answer TEXT]   close a probe
+#   fleet probe git-log|git-show|git-diff|git-blame|git-grep|git-fetch|gh-get|ci-status|read --id ID ...   the read verbs
 #   whosaid live follow --agent | fleet probe hear [--config F] [--plain]   WATCH: a call line naming a PR, ticket,
 #                                              build or repo sends DECIDE one PROBE-ASK (per target per call, capped);
 #                                              a problem line with no target sends ROUTE one problem PROBE-REQUEST (#144)

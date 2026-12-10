@@ -204,13 +204,26 @@ downside), no and nuke. A fix pick forwards exactly one `TASK ... by human:<Qn>`
 Note (2026-12-01, issue #208): the live-call duty and problem probes moved from WATCH to the LISTEN desk, in window deskC. LISTEN runs `fleet probe hear`, sends ROUTE the `PROBE-REQUEST`, and `LISTEN auto off` stops it; only LISTEN, decide or the human may start a problem probe (WATCH is refused), and `fleet probe start --problem` with no live call exits 3 with `NO CALL`. WATCH now never messages ROUTE. The text above is the #144 history.
 Note (2026-12-01, issue #230): LISTEN now owns the call source (`lib/listen_sources/call.py`, moved from `lib/watch_sources/`) and the scheduled probes (`fleet probe due --start`), each gated on LISTEN's own `auto.json` entry; WATCH keeps feed polls only. A pre-#230 `auto.json` whose WATCH entry is off gets one migration copy into `listen` with a WARN. LISTEN is never parked in any preset, and every line it routes (TASK-CANDIDATE, `FYI LISTEN decided-on-call`, `FYI LISTEN uncertain`) goes to DECIDE intake, never ROUTE. OUTBOX is a default desk.
 
+**On-demand probes for a lane's question.** ROUTE may also queue a probe (`fleet probe start <target> --what
+"<question>" --reply-to <lane>`) when a lane or a TASK needs a read-only answer from git: which commit, where a name
+is used, what a branch holds. The row stores `replyTo` and `queuedBy`. The probe passes `answer` to `probe_report`, and
+the engine (never the probe, which still has no mesh write tools) sends `PROBE-ANSWER <id> <target> ...` to that lane,
+then `PROBE-DONE ... answered=<lane>` to ROUTE. Found work still opens the yes/no/nuke call; the answer is not a TASK.
+`--reply-to` is ROUTE or a worker lane on the roster, never a desk, a probe or `NAME@FLEET`, so an answer never
+goes over the relay. ROUTE probes only an `owner/repo` the human accepted (a lane's question can't pick another repo
+or borrow its owner's probe token). Only a probe with a reply-to sends `PROBE-ANSWER`.
+A target is `owner/repo` or `local:<name>`: a clone the box names in `probe-repos.json` (path or remote, never a
+credential, never an ssh or `user:token@` URL; probe git gets no ssh agent and can't read `.git/`). The engine runs `git clone --shared` from that path and `git fetch` of its origin into the probe's own
+clone, so `git-grep`, `git-log` and `git-show` see current `upstream/*` branches and the source clone is only read.
+`git-fetch` re-fetches the probe's own clone only.
+
 **How read-only is enforced, not trusted.** Today's roles use deny lists (`roles/listener.claude.json`: Edit, Write,
 `Bash(git commit:*)`, ...). A deny list cannot make Bash read-only (`python3 -c`, `gh api -X POST` and `tee` all
 write), so the `probe` role uses three layers:
 
 | Layer | What | Stops |
 |---|---|---|
-| tool allowlist | no Bash, no Edit/Write/NotebookEdit; only Read/Grep/Glob, WebFetch, and a stdlib `fleet probe` tool with fixed read verbs (`git log/show/diff/blame`, GitHub GET via WATCH's adapter, CI status, file read) | the agent cannot run an arbitrary command |
+| tool allowlist | no Bash, no Edit/Write/NotebookEdit; only Read/Grep/Glob, WebFetch, and a stdlib `fleet probe` tool with fixed read verbs (`git log/show/diff/blame/grep`, `git fetch` of its own clone, GitHub GET via WATCH's adapter, CI status, file read) | the agent cannot run an arbitrary command |
 | read-only credentials | `fleet probe` resolves a separate read-scoped token (`probe.auth` in `watch.json`, or `probe.authByOwner.<owner>` for the probe target's owner, and `probe.ado.auth` for `ado-get`; same reference rules as 3.3; issue #138); a `cmd:` reference to a broader token the operator already holds is the operator's choice, and then the guard is the probe's GET-only verbs, which only the probe's MCP server process runs; the probe never gets the human's write token | a write the server would refuse anyway |
 | throwaway checkout | probes read a fresh `git clone --depth` under `$FLEET_STATE/decide/probes/<id>/`, deleted after; never the human's worktrees | a stray local change |
 
