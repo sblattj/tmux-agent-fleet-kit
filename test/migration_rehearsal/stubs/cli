@@ -27,12 +27,20 @@ sid=
 prev=
 alog=
 for a in "$@"; do
-  case $prev in --session-id|--resume|-r|--conversation) sid=$a ;; --log-file) alog=$a ;; esac
+  case $prev in --session-id|--resume|-r|--conversation|--resume-id) sid=$a ;; --log-file) alog=$a ;; esac
   prev=$a
 done
 if [ "$me" = agy ] && [ -n "$alog" ]; then  # the lines fleet reads back from agy's --log-file (agy_logged in bin/fleet)
   if [ -n "$sid" ]; then echo "found conversation $sid" >> "$alog"
   else echo "Created conversation $("$bin/python3" -c "import uuid; print(uuid.uuid4())")" >> "$alog"; fi
+fi
+if [ "$me" = kiro-cli ] && [ "${1:-}" = chat ]; then  # the files kiro_probe in bin/fleet reads: a lease and session.json
+  [ -n "$sid" ] || sid=sess_$("$bin/python3" -c "import uuid; print(uuid.uuid4())")
+  k=${KIRO_HOME:-$HOME/.kiro}
+  mkdir -p "$k/session-leases" "$k/sessions/rehearsal/$sid"
+  jq -cn --arg pid "$$" '{pid:($pid|tonumber)}' > "$k/session-leases/$sid.lease"
+  [ -s "$k/sessions/rehearsal/$sid/session.json" ] || jq -cn --arg s "$sid" '{sessionId:$s}' > "$k/sessions/rehearsal/$sid/session.json"
+  echo "${FLEET_NAME:-} $sid" >> "$log/kiro-sessions.txt"
 fi
 if [ "$me" = claude ] && [ -n "$sid" ]; then
   d=${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/rehearsal

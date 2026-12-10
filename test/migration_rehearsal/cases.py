@@ -16,7 +16,7 @@ import time
 import unittest
 
 from . import checks, seed
-from .fleet import Fleet
+from .fleet import LAST_0X_TAG, Fleet
 
 WORKERS = (("w-claude", "claude"), ("w-codex", "codex"), ("w-opencode", "opencode"), ("w-parked", "claude"))
 
@@ -45,17 +45,24 @@ class Rehearsal(unittest.TestCase):
         self.assertFalse(self.bad, "\n" + "\n".join(self.bad))
 
     def claude_fleet(self, label, tag, python=None, held=seed.held, disk=0, desks="claude"):
-        """Desks on Claude Code (or DESKS), workers on three CLIs, one of them parked, the human's own files, pending work."""
+        """Desks on Claude Code (or DESKS), workers on three CLIs, one of them parked, the human's own files, pending work.
+        TAG v0.74.1 is the last 0.x (the bridge's tree), installed directly."""
         f = Fleet(label, tag, python=python)
         self.addCleanup(f.close)
         if disk:
             f.small_disk(disk)
         f.build_origin()
+        if tag == LAST_0X_TAG:
+            f.publish_bridge()
+            self.last = f.publish_last_0x()
         f.checkout()
         own = {"home/.claude/settings.json": json.dumps({"theme": "dark", "enabledPlugins": {"mine@local": True}}, indent=4),
                "home/.claude/skills/mine/SKILL.md": "my own skill\n", "home/.claude/CLAUDE.md": "my own rules\n",
                "home/.codex/config.toml": "# mine\nmodel = \"my-model\"\n",
                "x/config/opencode/plugins/mine.js": "export const Mine = async () => ({})\n"}
+        if desks == "kiro":  # the human's own Kiro steering and MCP server, next to the ones the installer adds
+            own["home/.kiro/steering/mine.md"] = "my own steering\n"
+            own["home/.kiro/settings/mcp.json"] = json.dumps({"mcpServers": {"mine": {"command": "mine"}}}, indent=2)
         if desks != "claude":  # INBOX, which the update starts, follows the desks' CLI
             own["config/roles.toml"] = '[cli]\ndesks = "%s"\n' % desks
         if desks == "opencode":
@@ -80,6 +87,8 @@ class Rehearsal(unittest.TestCase):
             f.opencode_sessions(seed.KEPT + seed.RETIRED)
         if desks == "agy":
             f.agy_sessions(seed.KEPT + seed.RETIRED)
+        if desks == "kiro":
+            f.kiro_sessions(seed.KEPT + seed.RETIRED)
         for name, cli in WORKERS:
             f.fleet("launch", "--no-proof", "--dir", f.work, "--cli", cli, name, "prompt", "Do the thing.")
         f.fleet("park", "w-parked", "--no-compact")
@@ -162,15 +171,18 @@ class Rehearsal(unittest.TestCase):
         self.check(when + ": the old commit is checked out", [] if f.git(f.kit, "rev-parse", "HEAD") == commit else ["it isn't"])
         f.restarted()
 
-    def undone(self):
-        """An update to 1.0 and its undo. Returns the fleet and the restart lines {desk: keys} its old desks got."""
-        f = self.claude_fleet("A", "v0.73.1")
-        self.to_bridge(f)
+    def undone(self, f=None):
+        """An update to 1.0 and its undo, of F (made ready for the update) or of a claude fleet. Returns the fleet and the
+        restart lines {desk: keys} its old desks got."""
+        if f is None:
+            f = self.claude_fleet("A", "v0.73.1")
+            self.to_bridge(f)
         seed.save(f, self.items)
         bridge, roster, panes = f.git(f.kit, "rev-parse", "HEAD"), f.roster(), f.panes()
+        old = (f.kit / "VERSION").read_text().strip()
         f.fleet("update", timeout=600)
         self.after(f, roster, panes, "1.0")
-        r = f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", "0.74.0", "--to", "1.0.0",
+        r = f.run("python3", f.kit / "lib/fleet_update_migration.py", "--from", old, "--to", "1.0.0",
                   "--install-root", f.kit, "--rollback", timeout=600)
         self.go_back(f, r.stdout + r.stderr, bridge, "undo")
         self.check("undone: the old desks are back", checks.desks(f, seed.KEPT + seed.RETIRED))

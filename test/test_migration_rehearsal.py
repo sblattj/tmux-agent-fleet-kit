@@ -48,8 +48,8 @@ class Update(cases.Rehearsal):
         self.refused(f, "a message after the save", seed.message(f, "WATCH", "seed-late"))
         self.verdict()
 
-    def test_b_kiro_desks_are_refused(self):
-        self.refused_for_cli(self.other_cli("B", "v0.71.0", "kiro", roles='[cli]\ndesks = "kiro"\n'), "kiro")
+    def test_b_codex_desks_are_refused(self):
+        self.refused_for_cli(self.other_cli("B", "v0.71.0", "codex", roles='[cli]\ndesks = "codex"\n'), "codex")
 
     def test_g_fresh_install(self):
         """Nothing to move: no migration files, no message, and an update changes nothing."""
