@@ -371,12 +371,12 @@ fleet decisions queue mode [quiet|classic]  switch pane view (no argument toggle
 fleet decisions queue release [on|off|status] [--for DURATION] [--repo REPO]... [--lane-prefix PREFIX]...
                                          Q822 release push, any role. `on` writes `releaseQueue` {until, repos, lanes, by, at}
                                          to decisions-ui.json (default 6h, repos [tmux-agent-fleet-kit], lanes [kit-]); `off`
-                                         removes it; other settings are kept. Prints `Release push on until TIME: repos ...;
-                                         lanes ...` or `Release push is off.`; a bad --for exits 1. While on and unexpired, the
+                                         removes it (and writes nothing when it is already off); other settings are kept. Prints `Release push on until TIME: repos ...;
+                                         lanes ...` or `Release push is off.`; a bad or out-of-range --for exits 1. While on and unexpired, the
                                          quiet view's redraw ranks release calls (subject repo OWNER/NAME, or NAME with any owner;
                                          or asker, source or joined asker starting with a lane prefix) and calls due within 30
                                          minutes first, frees a slot held by another call for a release call no empty slot can
-                                         take (a call due within 30 minutes keeps its slot), and prints
+                                         take (a call due within 30 minutes keeps its slot; only a release call fills it), and prints
                                          `Release push: release calls first. N others wait.` first. Answer checks and receipts are
                                          unchanged. An invalid setting warns `Invalid releaseQueue setting. Release push is off.`
 fleet decisions queue input [--shown RECEIPT] [--send-card N ID VERSION] [--context calls|quiz] [--card RECEIPT] "<words>"

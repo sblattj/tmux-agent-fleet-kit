@@ -97,7 +97,8 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
 
     During a release push (cards marked "release") and only on a redraw that fills slots, release calls and calls due
     within 30 minutes rank first. A release call no empty slot can take frees a slot held by another call (the later
-    slot first; a call due within 30 minutes keeps its slot). Answer checks never fill, so they see the shown slots."""
+    slot first; a call due within 30 minutes keeps its slot), and only a release call fills that slot. Answer checks
+    never fill, so they see the shown slots."""
     slots = [None] * SLOTS
     for i, cid in enumerate(saved[:SLOTS]):
         if isinstance(cid, str) and cid in eligible and cid not in slots:
@@ -115,16 +116,16 @@ def choose_slots(saved, eligible, blocked, fill=True, now=None):
         return (push and cid not in first, stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
                 stale.parse_iso(card["at"]) or LAST)
 
+    waiting = sorted((cid for cid in eligible if cid not in slots), key=rank)
+    slots = [cid if cid else (waiting.pop(0) if waiting else None) for cid in slots]
     if push:
-        # An empty slot takes a waiting release call first; only the rest move another card out.
-        release = sum(1 for cid, card in eligible.items() if card.get("release") and cid not in slots)
-        release -= slots.count(None)
-        for i in reversed(range(SLOTS)):
-            if release > 0 and slots[i] and slots[i] not in first:
-                slots[i], release = None, release - 1
-
-    waiting = iter(sorted((cid for cid in eligible if cid not in slots), key=rank))
-    return [cid if cid else next(waiting, None) for cid in slots]
+        # Empty slots fill first. Each release call still waiting then frees one slot (the later slot first; a call due
+        # within 30 minutes keeps its slot), and only a release call takes a freed slot.
+        release = [cid for cid in waiting if eligible[cid].get("release")]
+        freed = [i for i in reversed(range(SLOTS)) if slots[i] not in first][:len(release)]
+        for i, cid in zip(sorted(freed), release):
+            slots[i] = cid
+    return slots
 
 
 ESCAPE = re.compile(r"[\x1b\x9b](?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[ -/]*[@-Z\\-_])")
@@ -823,12 +824,18 @@ def release(action, duration=None, repos=None, lanes=None):
             span = stale.parse_duration(duration or RELEASE_FOR)
             if span is None:
                 raise ValueError("--for takes a duration such as 90m, 6h or 1d.")
+            try:
+                until = (now + span).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except OverflowError:
+                raise ValueError("--for takes a duration such as 90m, 6h or 1d.") from None
             config[RELEASE_KEY] = {
-                "until": (now + span).strftime("%Y-%m-%dT%H:%M:%SZ"), "repos": repos or RELEASE_REPOS,
+                "until": until, "repos": repos or RELEASE_REPOS,
                 "lanes": lanes or RELEASE_LANES, "by": os.environ.get("FLEET_NAME") or "human",
                 "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
         elif action == "off" and RELEASE_KEY in config:
             del config[RELEASE_KEY]
+        elif action == "off":
+            action = "status"
         if action != "status":
             mesh._atomic_write(config_path, json.dumps(config, indent=2) + "\n")
         warnings = set()

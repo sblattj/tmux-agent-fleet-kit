@@ -116,6 +116,18 @@ class TestDecideReleaseQueue(Base):
         self.run_ok([FLEET, "decisions", "pick", "Q10", "b"])
         self.assertEqual(self.ids(self.queue()), ["Q25", "Q20"])
 
+    def test_a_freed_slot_goes_only_to_a_release_call_not_an_urgent_other_call(self):
+        self.opened("Q10", ttl="2h")
+        self.opened("Q20", ttl="3h")
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        self.assertEqual(self.release("on").returncode, 0)
+        self.opened("Q30", ttl="4h", **{"from": "kit-release"})
+        self.opened("Q40", ttl="25m")  # due in 15 minutes
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q30"])
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q30"])  # a second redraw moves nothing
+
     def test_answer_to_a_card_a_redraw_moved_is_refused_and_records_nothing(self):
         self.opened("Q10", ttl="1h")
         self.opened("Q20", ttl="2h")
@@ -155,6 +167,13 @@ class TestDecideReleaseQueue(Base):
         bad = self.release("on", "--for", "soon")
         self.assertEqual(bad.returncode, 1)
         self.assertIn("--for takes a duration", bad.stderr + bad.stdout)
+        huge = self.release("on", "--for", "9999999d")
+        self.assertEqual(huge.returncode, 1)
+        self.assertIn("--for takes a duration", huge.stderr + huge.stdout)
+        self.assertNotIn("Traceback", huge.stderr + huge.stdout)
+        before = config.stat().st_mtime_ns
+        self.assertIn("Release push is off.", self.release("off").stdout)
+        self.assertEqual(config.stat().st_mtime_ns, before)  # off with nothing on writes nothing
         on = self.release("on", "--for", "90m", "--repo", "acme/widget", "--lane-prefix", "widget-",
                           name="ROUTE", role="route")
         self.assertEqual(on.returncode, 0, on.stdout + on.stderr)
