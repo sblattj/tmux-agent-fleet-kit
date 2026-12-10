@@ -38,7 +38,8 @@ import time
 
 WATCH = (".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE.md", ".claude/.credentials.json",
          ".claude/agents", ".claude/commands", ".codex/config.toml", ".codex/auth.json", ".codex/rules",
-         ".codex/AGENTS.md", ".kiro/settings", ".kiro/agents", ".kiro/steering", ".config/opencode")
+         ".codex/AGENTS.md", ".kiro/settings", ".kiro/agents", ".kiro/steering", ".config/opencode",
+         ".local/share/opencode", ".local/state/opencode")
 COPIES = "live-home-copies.json"  # in the snapshot's dir: scratch credential copies to re-hash at check
 
 
@@ -67,6 +68,8 @@ def files(root):
                 for f in fs:
                     q = os.path.join(d, f)
                     try:
+                        if not os.path.isfile(q):
+                            continue
                         out[os.path.relpath(q, root)] = [os.stat(q).st_mtime_ns, sha(q)]
                     except OSError:
                         pass

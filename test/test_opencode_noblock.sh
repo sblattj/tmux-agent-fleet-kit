@@ -198,6 +198,8 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.reply(404, {})
         return self.reply(404, {})
 
+if mode == "generic_exit":
+    sys.exit("Invalid configuration")
 if mode not in ("remote_auth_exit", "remote_auth_v119_exit"):
     threading.Thread(target=ThreadingServer(("127.0.0.1", port), H).serve_forever, daemon=True).start()
 
@@ -208,21 +210,22 @@ elif mode == "api_zero_providers":
     sys.stdout.write("  ┃  Build auto · No provider selected\n")
     sys.stdout.flush()
 elif mode == "remote_auth_exit":
-    sys.stdout.write("Error: Authentication required for https://cfg.example.test\nRun `opencode auth login https://cfg.example.test` to re-authenticate.\n")
+    sys.stdout.write("Error: Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON.\nRun `opencode auth login https://cfg.example.test` to re-authenticate.\n")
     sys.stdout.flush()
 elif mode == "remote_auth_v119_exit":
     sys.stdout.write(
-        "Error: Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON.\n"
+        "Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON.\n"
         "Authentication is missing or has expired (the endpoint is likely behind an SSO or identity-aware proxy).\n"
         "Run `opencode auth login https://cfg.example.test` to re-authenticate.\n"
     )
     sys.stdout.flush()
+    sys.exit(1)
 elif mode == "workspace_unavailable":
     sys.stdout.write("│  Workspace Unavailable                                 esc  │\n│  Would you like to restore this session into a new workspace? │\n")
     sys.stdout.flush()
 elif mode == "quoted_history":
     sys.stdout.write(
-        "  ┃  Prompt quotes \"Error: Authentication required for https://cfg.example.test\" and \"Run `opencode auth login https://cfg.example.test` to re-authenticate.\"\n"
+        "  ┃  Prompt quotes \"Error: Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON.\" and \"Run `opencode auth login https://cfg.example.test` to re-authenticate.\"\n"
         "   Assistant: checked \"Authentication required for\" and `opencode auth login`.\n"
     )
     sys.stdout.flush()
@@ -328,6 +331,16 @@ out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-remcfg119 prompt "$T/p
 eq "stub 1.19 ConfigRemoteAuthError launch exits 1" "$rc" "1"
 t "stub 1.19 ConfigRemoteAuthError routed to AUTH" bash -c 'printf "%s" "$1" | grep -qF "routed to AUTH as A"' _ "$out"
 "$FLEET" stop stub-remcfg119 >/dev/null 2>&1 || true
+
+# Reuse the lane name after an unrelated immediate failure. The old verdict must not match.
+asks_before_exit=$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl")
+printf '%s\n' '{"mode":"generic_exit"}' > "$FLEET_STATE/dialog-stub.json"
+t0=$SECONDS
+out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-remcfg119 prompt "$T/prompt.txt" 2>&1); rc=$?
+eq "stub unrelated immediate exit fails launch" "$rc" "1"
+t "stub unrelated exit returns before proof timeout" test "$((SECONDS-t0))" -lt "$FLEET_PROOF_TIMEOUT"
+t "stub unrelated exit reports a dead CLI" grep -qF 'exited before creating a session' <<< "$out"
+eq "stub unrelated exit files no new AUTH ask" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl")" "$asks_before_exit"
 
 # 3i. B1 regression: quoted RemoteAuthError and Workspace Unavailable phrases in prompt/transcript history never trip codes 3 or 4
 asks_before_quote=$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')
@@ -462,7 +475,7 @@ class LLMHandler(http.server.BaseHTTPRequestHandler):
             finish = "tool_calls"
         elif mode == "quote_dialogs":
             resp_msg = {"role": "assistant", "content": (
-                "QUOTED_OK: \"Error: Authentication required for https://cfg.example.test\", "
+                "QUOTED_OK: \"Error: Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON.\", "
                 "`opencode auth login https://cfg.example.test`, \"Workspace Unavailable\", "
                 "and \"Would you like to restore this session into a new workspace?\"."
             )}
@@ -496,6 +509,12 @@ class LLMHandler(http.server.BaseHTTPRequestHandler):
 class OAuthMCPHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
+        if self.path == "/.well-known/opencode":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html>Sign in</html>")
+            return
         if self.path.startswith("/.well-known/oauth-authorization-server"):
             p = self.server.server_address[1]
             meta = json.dumps({
@@ -686,7 +705,7 @@ PY
   write_live_cfg 'del(.mcp.oauthsrv, .mcp.elicitsrv)'
   echo "quote_dialogs" > "$L/llm_mode"
   live_asks_before=$([ -f "$FLEET_STATE/auth/auth-log.jsonl" ] && wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ' || echo 0)
-  qprompt='Investigate quoted "Error: Authentication required for https://cfg.example.test" and "Run `opencode auth login https://cfg.example.test` to re-authenticate." plus "Workspace Unavailable" / "Would you like to restore this session into a new workspace?"'
+  qprompt='Investigate quoted "Error: Failed to load remote config from https://cfg.example.test/.well-known/opencode: the server returned a login page instead of JSON." and "Run `opencode auth login https://cfg.example.test` to re-authenticate." plus "Workspace Unavailable" / "Would you like to restore this session into a new workspace?"'
   "$FLEET" launch --cli opencode --dir "$L/work" lv-quote prompt "$qprompt" >/dev/null 2>&1; rc_ql=$?
   eq "live: quoted-history fresh launch succeeds (exit 0)" "$rc_ql" "0"
   qlp=$(jq -r '."lv-quote".port // empty' "$FLEET_STATE/roster.json")
@@ -709,6 +728,16 @@ PY
   t "live: zero-provider launch routes Connect a provider to AUTH" \
     bash -c 'printf "%s" "$1" | grep -F "Connect a provider" | grep -qF "routed to AUTH"' _ "$out_z"
   "$FLEET" stop lv-zero >/dev/null 2>&1 || true
+
+  mkdir -p "$XDG_DATA_HOME/opencode"
+  jq -n --arg origin "http://127.0.0.1:$OAUTH_PORT" '{($origin):{type:"wellknown",key:"MOCK_LOGIN",token:"scratch"}}' > "$XDG_DATA_HOME/opencode/auth.json"
+  t0=$SECONDS
+  out_remote=$("$FLEET" launch --cli opencode --dir "$L/work" lv-remote prompt hi 2>&1); rc_remote=$?
+  eq "live: remote config HTML launch exits 1" "$rc_remote" "1"
+  t "live: remote config exit detected before proof timeout" test "$((SECONDS-t0))" -lt "$FLEET_PROOF_TIMEOUT"
+  t "live: remote config exit reports sign-in" grep -qF 'exited asking for remote config sign-in' <<< "$out_remote"
+  t "live: remote config files exactly one AUTH ask for this lane" jq -se \
+    '[.[] | select(.for=="lv-remote" and .event=="requested")]|length==1' "$FLEET_STATE/auth/auth-log.jsonl"
 
   if HOME=$REAL_HOME live_home_end; then pass "live: real home untouched"
   else fail "live: real home modified during test"; fi

@@ -114,6 +114,12 @@ t "stub launch: no config errors" bash -c 'jq -e "(.configErrors // [])==[]" "$1
 out=$(STUB_ACP_REJECT=mode=fleet-worker "$FLEET" launch --no-proof --cli opencode --dir "$T/work" --transport acp oc-rej prompt "$T/first.txt" 2>&1); rc=$?
 t "mode refused by the agent: the launch fails" bash -c '[ "$2" != 0 ] && ! printf "%s" "$1" | grep -q "^OK oc-rej"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 t "mode refused: the host says why (required config option mode)" grep -q "required config option mode=fleet-worker not applied" "$A/oc-rej.host.log" "$A/oc-rej.status.json"
+remote_error='Failed to load remote config: the server returned a login page instead of JSON.
+Run `opencode auth login` to re-authenticate.'
+out=$(STUB_ACP_CONFIG_ERROR="$remote_error" STUB_ACP_REJECT=mode=fleet-worker "$FLEET" launch --no-proof --cli opencode --dir "$T/work" --transport acp oc-rej prompt "$T/first.txt" 2>&1)
+t "current ACP remote-config error files an AUTH ask" grep -qF 'routed to AUTH as A1' <<< "$out"
+out=$(STUB_ACP_CONFIG_ERROR="help mentions opencode auth login" STUB_ACP_REJECT=mode=fleet-worker "$FLEET" launch --no-proof --cli opencode --dir "$T/work" --transport acp oc-rej prompt "$T/first.txt" 2>&1)
+t "old sign-in and current unrelated mention give the generic startup error" grep -qF 'did not start' <<< "$out"
 out=$(STUB_ACP_STICKY=mode "$FLEET" launch --no-proof --cli opencode --dir "$T/work" --transport acp oc-sticky prompt "$T/first.txt" 2>&1); rc=$?
 t "mode answered OK but reported back as the old value: the launch fails" bash -c '[ "$2" != 0 ] && ! printf "%s" "$1" | grep -q "^OK oc-sticky"' _ "$out" "$rc" || printf '%s\n' "$out" >&2
 out=$(STUB_ACP_REJECT=model=ferry/nope "$FLEET" launch --no-proof --cli opencode --dir "$T/work" --transport acp --model ferry/nope oc-model prompt "$T/first.txt" 2>&1); rc=$?

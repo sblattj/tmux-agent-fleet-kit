@@ -254,6 +254,8 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   never answered: `proof_opencode` fails fast on both fresh launch and resume and files a deduplicated `fleet auth ask` to AUTH;
   `Workspace Unavailable` on resume fails fast naming `fleet reopen <name> --fresh`; remote MCP servers reporting `needs_auth`
   or `needs_client_registration` on `GET /mcp` emit a warning and file a deduplicated `fleet auth ask` without blocking launch.
+  When OpenCode exits on a remote-config login page, the tmux wrapper checks its final diagnostic before the pane
+  disappears. It records the lane, pane and sign-in verdict in the fleet log. An unrelated exit ends launch proof immediately.
   Session id: a resume keeps the `<id>` it was given once
   `GET /session/<id>` serves it (#102). A fresh launch (#104) polls `GET http://127.0.0.1:<p>/session` (<= 60 s) for a
   session this launch created: a root session (no `parentID`) whose `directory` is the real path of dir, with
