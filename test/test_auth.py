@@ -866,6 +866,15 @@ class TestResolveAsk(AuthCase):
         self.assertEqual(len(self.inbox("W1")), inbox, "the asking lane was told once, by end")
         self.assertEqual(self.status()["openAsks"], [])
 
+    def test_end_names_the_served_ask_only_when_there_is_one(self):
+        rid = self.ask_w1()
+        self.ok("begin", "--what", "token", "--ask", rid, role="auth", name="AUTH")
+        self.ok("end", "A2", "--result", "cancelled", "--note", "user stopped", role="auth", name="AUTH")
+        self.assertIn("AUTH A2 cancelled (ask %s): token (user stopped)" % rid, [r.get("text") for r in self.inbox("W1")])
+        self.ok("begin", "--what", "chat app", "--for", "W1", role="auth", name="AUTH")
+        self.ok("end", "A3", "--result", "ok", role="auth", name="AUTH")
+        self.assertEqual(self.inbox("W1")[-1].get("text"), "AUTH A3 ok: chat app", "no ask, no ask id")
+
     def test_only_auth_or_human_resolves_and_secrets_refused(self):
         rid = self.ask_w1()
         self.assertIn("fleet auth ask", self.refused("resolve", rid, "--note", "x", role="worker", name="W2"))

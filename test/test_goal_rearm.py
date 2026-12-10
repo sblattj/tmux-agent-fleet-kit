@@ -284,6 +284,47 @@ class DeliverTrigger(RearmBase):
                                           self.roster["lane"]), "would re-arm (names A3)")
         self.assertIsNone(mesh.maybe_rearm("AUTH", "lane", "AUTH A30 resolved: other portal", self.roster["lane"]))
 
+    def fa(self, *args, name="AUTH", role="auth"):
+        p = subprocess.run([os.path.join(ROOT, "bin", "fleet-auth")] + list(args),
+                           env=dict(os.environ, FLEET_NAME=name, FLEET_ROLE=role),
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout)
+        return p.stdout
+
+    def wait_on_auth_ask(self):
+        """The lane asks AUTH (A1, the first id in the auth log) and waits on it alone: Q7 answered, A1 open."""
+        self.fa("ask", "--what", "bank portal session expired", name="lane", role="worker")
+        with open(self.goal) as f:
+            d = json.load(f)
+        d["openCalls"] = [{"id": "Q7", "question": "which?", "status": "answered", "blocks": []},
+                          {"id": "A1", "question": "bank portal", "status": "open", "blocks": ["P2", "G1-land"]}]
+        with open(self.goal, "w") as f:
+            json.dump(d, f)
+        p = subprocess.run([GOAL, "wait", self.goal], env=dict(os.environ, FLEET_NAME="lane"),
+                           stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertTrue(p.stdout.startswith("GOAL WAIT: A1 "), p.stdout)
+        with open(mesh.goal_wait_path("lane")) as f:
+            self.assertEqual(json.load(f)["calls"], ["A1"])
+
+    def test_end_of_a_sign_in_that_served_the_ask_rearms(self):
+        # the ask is A1, the sign-in that serves it is A2; end A2 must name A1 or the lane waits forever
+        for result in ("ok", "failed"):
+            with self.subTest(result=result):
+                self.tearDown()
+                self.setUp()
+                self.wait_on_auth_ask()
+                self.fa("begin", "--what", "bank portal", "--ask", "A1")
+                self.fa("end", "A2", "--result", result)
+                self.assertIn("goal-rearm lane: would start (names A1)", self.mesh_log())
+                with open(os.path.join(self.state, "inbox", "lane.jsonl")) as f:
+                    told = [json.loads(ln).get("text") or "" for ln in f if ln.strip()]
+                self.assertIn("AUTH A2 %s (ask A1): bank portal" % result, told)
+
+    def test_resolve_of_the_ask_rearms(self):  # control: an ask fixed with no sign-in already names its own id
+        self.wait_on_auth_ask()
+        self.fa("resolve", "A1", "--note", "helper repaired")
+        self.assertIn("goal-rearm lane: would start (names A1)", self.mesh_log())
+
     def hold_wait(self, keep_q7=False):  # issue #368: a ROUTE hold (fleet-goal wait --on ROUTE) is the only wait reason
         with open(self.goal) as f:
             d = json.load(f)

@@ -522,8 +522,11 @@ def end(rid, result, note=""):
     if lane and lane not in ("human", me()):
         try:
             mesh._check_name(lane)
-            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s %s: %s%s" % (
-                rid, result, st.get("what"), (" (%s)" % note) if note else ""))
+            # name the ask this sign-in served: a lane waiting on it (fleet-goal wait on A<n>) re-arms only on a
+            # message naming its call id, and the sign-in's own id is a different one
+            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s %s%s: %s%s" % (
+                rid, result, (" (ask %s)" % st["ask"]) if st.get("ask") else "", st.get("what"),
+                (" (%s)" % note) if note else ""))
         except (OSError, ValueError):
             res = None
     return row, res
