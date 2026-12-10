@@ -37,66 +37,21 @@ def warn(msg):
     print(f"warn: kiro compact: {msg}", file=sys.stderr)
 
 
-MIN_THRESHOLD = 10000  # the core reader's floor (lib/fleet_roles.py on the #571 core branch)
-
-
-def _int(v):
-    """Digits only, at least MIN_THRESHOLD: the same values the core reader accepts (it refuses 150_000 and 9)."""
-    if not v.isdigit() or int(v) < MIN_THRESHOLD:
-        raise ValueError(f"threshold must be a whole number of tokens, at least {MIN_THRESHOLD}, got {v!r}")
-    return int(v)
-
-
-def parse_compact(text):
-    """{'': base, 'kiro': ...} thresholds from roles.toml's [compact] and [compact.<cli>] tables only."""
-    out, table = {}, None
-    for raw in text.splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
-        if line.startswith("["):
-            name = line.strip("[]").strip().strip('"')
-            table = "" if name == "compact" else name[len("compact."):] if name.startswith("compact.") else None
-            continue
-        if table is None or "=" not in line:
-            continue
-        k, v = (s.strip() for s in line.split("=", 1))
-        if k == "threshold":
-            out[table] = _int(v)
-    return out
-
-
-def roles_file():
-    if os.environ.get("FLEET_ROLES_FILE"):
-        return os.environ["FLEET_ROLES_FILE"]
-    base = os.environ.get("FLEET_CONFIG_DIR") or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "fleet")
-    return os.path.join(base, "roles.toml")
-
-
 def threshold(cli="kiro"):
-    """(tokens, source). The core reader `fleet roles get compact threshold --cli kiro` first; until it is on this
-    box, the same rule read here: [compact.kiro] over [compact] over 200000."""
+    """(tokens, source) from the one reader, `fleet roles get compact threshold --cli kiro` (lib/fleet_roles.py):
+    [compact.kiro] over [compact] over 200000. A roles.toml the roles check rejects is ignored kit-wide; the
+    reader's warning goes through to the launch log and the default applies."""
     try:
         r = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "roles", "get", "compact", "threshold", "--cli", cli],
                            capture_output=True, text=True, timeout=20)
-        if r.returncode == 0 and r.stdout.strip().isdigit():
-            return int(r.stdout.strip()), "fleet roles get"
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    path = roles_file()
-    try:
-        with open(path) as f:
-            t = parse_compact(f.read())
-    except FileNotFoundError:
+    except (OSError, subprocess.TimeoutExpired) as e:
+        warn(f"the roles reader did not answer ({e}); using {DEFAULT_THRESHOLD}")
         return DEFAULT_THRESHOLD, "default"
-    except ValueError as e:
-        warn(f"{path}: {e}; using {DEFAULT_THRESHOLD}")
-        return DEFAULT_THRESHOLD, "default"
-    if cli in t:
-        return t[cli], f"{path} [compact.{cli}]"
-    if "" in t:
-        return t[""], f"{path} [compact]"
+    if r.stderr:
+        sys.stderr.write(r.stderr)
+    out = r.stdout.strip()
+    if r.returncode == 0 and out.isdigit() and int(out) > 0:
+        return int(out), "fleet roles get"
     return DEFAULT_THRESHOLD, "default"
 
 
