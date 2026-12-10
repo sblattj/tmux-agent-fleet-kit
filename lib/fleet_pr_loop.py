@@ -330,7 +330,7 @@ TASK_LEAD = re.compile(r"^(?:\|\s*(?:\[[ xX]\]\s*\|\s*)?)?(?P<head>#+\s+)?(?:(?:
                        r"(?P<box>\[[ xX]\]\s*)?(?:re:?\s+)?", re.I)
 # after the task's text: `:`, `=`, `?`, `->`, an arrow, a dash, a table cell bar or an opening parenthesis, then a
 # verdict; a plain hyphen needs a space before it, so `docs-related` never answers `docs`
-TASK_SEP = re.compile(r"^\s*(?::|=|\?|->|→|–|—|\()\s*\S|^\s*\|\s*[^|\s]|^\s+-\s*\S")
+TASK_SEP = re.compile(r"^\s*(?::|=|\?|->|→|–|\u2014|\()\s*\S|^\s*\|\s*[^|\s]|^\s+-\s*\S")
 EMPHASIS = re.compile(r"[*_`~]+")
 
 
