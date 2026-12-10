@@ -264,6 +264,7 @@ now_ms() { # ms epoch, floored (never rounded up, so "created at or after it" ho
   else printf '%s\n' "$(( $(date +%s) * 1000 ))"; fi
 }
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
+case $FLEET_CONFIG_DIR in /*) ;; *) FLEET_CONFIG_DIR=$PWD/$FLEET_CONFIG_DIR ;; esac  # #591: absolute, a lane cds elsewhere
 # issue #94: where the fleet rules load. global (default): each CLI's home config; lanes: only fleet lanes, per launch.
 # FLEET_RULES_SCOPE wins over the scope saved in rules.env (fleet rules refresh --rules-scope lanes|global).
 rules_scope() {
@@ -1586,6 +1587,8 @@ cmd_launch() {
   if [ "$cli" = opencode ] && [ -n "$longfile" ]; then pre=$(long_text_try "$longfile" "$longshort" "$cmd"); fi
   if [ "$cli" = opencode ]; then opencode_lane_config; fi
   [ -z "$SOCKET" ] || extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"
+  # issue #591: the launcher's config dir, never the tmux server's (its env is whatever the first launch had)
+  extra="$extra FLEET_CONFIG_DIR=$(printf '%q' "$FLEET_CONFIG_DIR")"
   [ -z "${FLEET_CODEX_BIN:-}" ] || extra="$extra FLEET_CODEX_BIN=$(printf '%q' "$FLEET_CODEX_BIN")"
   [ -z "${FLEET_KIRO_BIN:-}" ] || extra="$extra FLEET_KIRO_BIN=$(printf '%q' "$FLEET_KIRO_BIN")"
   [ -z "${KIRO_HOME:-}" ] || extra="$extra KIRO_HOME=$(printf '%q' "$KIRO_HOME")"

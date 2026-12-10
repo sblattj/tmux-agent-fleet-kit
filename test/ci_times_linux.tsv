@@ -406,3 +406,4 @@ test_auth_idp_front.py	20.8
 test_compact_threshold.sh	6.1
 test_opencode_compact.sh	4.4
 test_outbox_pane_approve.sh	2.5
+test_lane_config_dir.sh	4.0
