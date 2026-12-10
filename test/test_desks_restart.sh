@@ -35,6 +35,10 @@ t() { local label=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $label"; e
 eq() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (expected '$2', got '$3')"; FAILS=$((FAILS+1)); fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
 until_ok() { local n=$1; shift; while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.25; n=$((n-1)); done; return 1; }
+# put_cmd LANE: stdin becomes $T/cmd/LANE whole. The stub polls that path every 0.2 s and runs what it finds, so a
+# `cat > "$T/cmd/LANE"` straight there can be taken while still empty: the command never runs (Q822, CI run
+# 48461244672: "the command returns at once" red while the restart worked). Write beside it, then mv in one step.
+put_cmd() { cat > "$T/cmd/.$1.tmp" && mv "$T/cmd/.$1.tmp" "$T/cmd/$1"; }
 
 ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
@@ -117,7 +121,7 @@ t "--dry-run stopped nothing" test "$(pane DECIDE)" = "$oldp"
 
 # ---- (2) the acceptance case: DECIDE, busy in a turn, runs the restart from its own pane
 status DECIDE busy
-cat > "$T/cmd/DECIDE" <<EOS
+put_cmd DECIDE <<EOS
 export FLEET_TMUX_SOCKET=$FLEET_TMUX_SOCKET FLEET_TMUX_SESSION=$FLEET_TMUX_SESSION FLEET_STATE=$FLEET_STATE
 export FLEET_CLAUDE_HOME=$FLEET_CLAUDE_HOME FLEET_CLAUDE_BIN=$FLEET_CLAUDE_BIN FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_CDP_URL=$FLEET_CDP_URL CDP_ARTIFACT_DIR=$CDP_ARTIFACT_DIR FLEET_STOP_WAIT=0 FLEET_BG_SESSION=$FLEET_BG_SESSION
@@ -125,13 +129,15 @@ export FLEET_ROLE=decide FLEET_NAME=DECIDE
 "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 60 > "$T/self.out" 2>&1
 echo \$? > "$T/self.rc"
 EOS
-t "the command returns at once in DECIDE's pane" until_ok 40 test -s "$T/self.rc"
+# 30 s for the pane to run it on a loaded runner; still well under --timeout 60, so a restart that held the pane
+# until the turn ended (it never ends here before this check) stays red
+t "the command returns at once in DECIDE's pane" until_ok 120 test -s "$T/self.rc"
 eq "it exits 0" 0 "$(cat "$T/self.rc" 2>/dev/null)"
 so=$(cat "$T/self.out" 2>/dev/null)
 t "it says the restart is queued in the bg session" has "$so" "queued in tmux session drbg"
 t "it tells DECIDE to end its turn" has "$so" "end your turn now"
-t "the runner is a window in the bg session, not a child of DECIDE's pane" until_ok 20 bash -c 'tmux -L "$1" list-windows -t =drbg -F "#{window_name}" | grep -qx desk-restart-DECIDE' _ "$FLEET_TMUX_SOCKET"
-t "the log is tailable and says it waits for idle" until_ok 20 grep -q "waiting for DECIDE to go idle" "$LOG"
+t "the runner is a window in the bg session, not a child of DECIDE's pane" until_ok 60 bash -c 'tmux -L "$1" list-windows -t =drbg -F "#{window_name}" | grep -qx desk-restart-DECIDE' _ "$FLEET_TMUX_SOCKET"
+t "the log is tailable and says it waits for idle" until_ok 60 grep -q "waiting for DECIDE to go idle" "$LOG"
 sleep 1.5
 t "while the turn runs, DECIDE is not stopped" test "$(pane DECIDE)" = "$oldp"
 t "a second restart while one is pending is refused" bash -c '! FLEET_ROLE=decide FLEET_NAME=DECIDE "$1" desks restart DECIDE --no-proof 2>&1 | grep -q queued' _ "$FLEET"
@@ -216,7 +222,7 @@ t "DECIDE is on a new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pan
 # dialog is still there. Once the dialog is answered and the prompt is empty, the restart goes through.
 status DECIDE idle; p4=$(pane DECIDE)
 t "setup: DECIDE's new pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p4"
-cat > "$T/cmd/DECIDE" <<'EOS'
+put_cmd DECIDE <<'EOS'
 printf '\033[2J\033[H'
 printf '╭──────────────────────────────────╮\n'
 printf '│ Bash command                     │\n'
@@ -265,7 +271,7 @@ EOS
 ); rc=$?
 t "vim NORMAL mode with a draft is not idle" test $rc -eq 1 || printf '    %s\n' "$ml"
 # the dialog is answered: an empty prompt again, and the restart goes through
-printf 'printf "\\033[2J\\033[H> "\n' > "$T/cmd/DECIDE"
+printf 'printf "\\033[2J\\033[H> "\n' | put_cmd DECIDE
 t "setup: the dialog is gone" until_ok 20 bash -c '! tmux -L "$1" capture-pane -p -t "$2" | grep -q "Do you want to proceed"' _ "$FLEET_TMUX_SOCKET" "$p4"
 out=$(FLEET_ROLE=route FLEET_NAME=ROUTE "$FLEET" desks restart DECIDE --no-proof --poll 0.3 --timeout 20 --wait 2>&1); rc=$?
 t "with an empty prompt again the restart goes through" test $rc -eq 0 || printf '    %s\n' "$out"
@@ -278,7 +284,7 @@ p7=$(pane DECIDE)
 t "setup (3d): DECIDE's pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$p7"
 # the stub's own child, the way a Monitor's pipeline is a child of claude (sleep, never a busy loop)
 rm -f "$T/bg.pid"
-printf 'sleep 300 &\necho $! > %q\nwait\n' "$T/bg.pid" > "$T/cmd/DECIDE"
+printf 'sleep 300 &\necho $! > %q\nwait\n' "$T/bg.pid" | put_cmd DECIDE
 t "setup (3d): the background child is running" until_ok 20 bash -c 'test -s "$1" && kill -0 "$(cat "$1")"' _ "$T/bg.pid"
 BG=$(cat "$T/bg.pid" 2>/dev/null)
 ppid7=$(tm display-message -p -t "$p7" '#{pane_pid}')

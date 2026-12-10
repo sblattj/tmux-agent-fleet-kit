@@ -148,7 +148,8 @@ dsid=$(sid DECIDE); oldp=$(pane DECIDE)
 at=$(jq -r '.DECIDE.at' "$R"); s1=$(python3 -c 'import datetime,sys; print(int(datetime.datetime.fromisoformat(sys.argv[1].replace("Z","+00:00")).timestamp()))' "$at")
 fixture "$FLEET_CLAUDE_HOME/projects/slug/$dsid.jsonl" "$s1"
 # the standing watch runs as a child of DECIDE's pane, the way a Monitor's command does
-printf 'bash -c %q &\n' "$WCMD" > "$T/cmd/DECIDE"
+# beside it, then mv: the stub polls $T/cmd/DECIDE and could take a half-written file and run nothing (Q822)
+printf 'bash -c %q &\n' "$WCMD" > "$T/cmd/.DECIDE.tmp" && mv "$T/cmd/.DECIDE.tmp" "$T/cmd/DECIDE"
 t "setup: the standing watch runs in DECIDE's pane" until_ok 40 bash -c 'p=$(tail -1 "$1" 2>/dev/null); [ -n "$p" ] && kill -0 "$p"' _ "$T/watch.pids"
 w1=$(watchpid)
 t "setup: its heartbeat is fresh" until_ok 20 fresh_beat

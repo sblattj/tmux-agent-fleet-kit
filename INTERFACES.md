@@ -1608,6 +1608,11 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   Last log line on success: `OK restarted DESK: pane %A -> %B, same session SID, Ns`.
 - Log: `$FLEET_STATE/log/desk-restart-DESK.log` (truncated per run). One mesh message from `desk-restart` to DESK and
   ROUTE (once when DESK is ROUTE): `desk restart of DESK done: ...` or `desk restart of DESK FAILED: ...`.
+- Tests: `test/test_desks_restart.sh` and its siblings run commands "in the desk's pane" through a stub claude that
+  polls `$T/cmd/<lane>` every 0.2 s and runs what it finds. A test writes that file beside it and `mv`s it in
+  (`put_cmd`), never `cat >` straight there: the stub can take a file still empty and run nothing (Q822). The
+  self-restart's "returns at once" check waits up to 30 s for the command's exit file, under the `--timeout 60` it
+  passes, so a restart that held the caller's pane until the turn ended stays red.
 
 ### fleet auto (lib/fleet_auto.py, issue #142)
 - `fleet auto status [watch|learn|listen|all] [--json]`, `fleet auto off [watch|learn|listen|all] [--for D] [--why TEXT]`,
@@ -3232,6 +3237,9 @@ returns without waiting (well under 1 s).
   pointed at CMD before `run` prints. The #14 watcher spawned by `start` sends the one completion message.
 - Refused (stderr `FAIL <reason>`, exit 1, no row written): no command after `--`, no parent, a parent not in the
   roster, a bad bound.
+- Tests: `test/test_side_run.py`. `test_1` checks "returns without waiting" on order, not on a clock (Q822): CMD waits
+  for a gate file the test makes only after `run` has returned, and the row must exist and still be open before the
+  gate, so a `run` that waits for CMD never returns (red) while load cannot make a correct one late.
 
 ## Side runs in the roster views (lib/fleet_side_roster.py, issue #17)
 
