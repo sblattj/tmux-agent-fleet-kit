@@ -81,6 +81,7 @@ test_claude_md.sh	4.4
 test_codex_goal.sh	35.8
 test_codex_noblock.sh	18.1
 test_codex_update_menu.sh	24.4
+test_compact_codex.sh	6.0
 test_contracts.py	1.1
 test_cost_mode.py	46.0
 test_cost_mode_e2e.sh	43.1

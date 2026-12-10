@@ -645,6 +645,8 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   if [ -n "$effort" ]; then
     ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
   fi
+  # Q844: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here)
+  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json <<< "$ccfg") || die "--transport acp --cli codex: compact threshold"
   acpcfg=$(jq -c --arg cc "$ccfg" --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
       INITIAL_AGENT_MODE: "agent-full-access"}), requireMode: "agent-full-access",
       requireModeWhy: "codex keeps no mode with the session: INITIAL_AGENT_MODE must be set on every start and reopen"}' <<< "$acpcfg")
@@ -1495,6 +1497,8 @@ cmd_launch() {
       cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       [ -z "$effort" ] || cmd="$cmd -c $(printf '%q' "model_reasoning_effort=$effort")"
+      local cparg  # Q844: compact at roles.toml [compact] threshold (default 200000), per launch (lib/fleet_compact_codex.py)
+      while IFS= read -r -d '' cparg; do cmd="$cmd $(printf '%q' "$cparg")"; done < <(python3 "$ROOT/lib/fleet_compact_codex.py" args)
       cmd="$cmd -C $q_dir"
       # Keep the session writer in the pane process tree so its rollout can establish the session ID.
       if [ "$transport" = tmux ]; then
