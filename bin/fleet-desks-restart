@@ -32,6 +32,11 @@
 #      and place (an idle-parked desk is brought back too), then drops the lock. Restarts of several desks queued at
 #      once so take turns at this step and never stop a pane another desk's layout step is using. Waiting for the
 #      lock counts against --timeout; past it, nothing is stopped and the outcome is FAIL naming the holder pid.
+#   2b. (issue #569) a message that reaches DESK after the stop reopens it, holding DESK's lane lock while it waits for
+#      the layout lock, so desks up is refused "lifecycle command in progress". The runner then drops the layout lock,
+#      waits for the lane lock (FLEET_RESTART_LANE_LOCK_WAIT, 240 s), takes the layout lock again and reruns desks up,
+#      which finds DESK already live; step 3 still wants a new pane, the same session id and ROLE-CURRENT.
+#   2c. a client or window that had DESK's old pane active gets the new pane active again (the stop moved it away).
 #   3. checks the relaunch: a new live pane, the same session id, and ROLE-CURRENT. The verdict is DESK's own pane
 #      (issue #228): when desks up exits non-zero after DESK is back on a new live pane with its own session (a later
 #      layout step failed), the outcome is OK with a WARN, never "is down". ROLE-CURRENT: the role text the relaunch runs on
@@ -216,6 +221,34 @@ rearm_record() { # sid -> writes the re-arm spec and prompt; prints "N|desc; des
   rm -f "$tmp"
   jq -r '[.tasks[] | "\(.tool) \(.description // .command | .[0:80])"] | "\(length)|\(join("; "))"' "$spec"
 }
+lane_lock_wait() { # deadline -> 0 once no lifecycle command holds DESK's lane lock (lib/fleet_move.py lane_lock,
+  # issue #569); 1 past the deadline. Each probe takes the lock for an instant and lets it go at once.
+  python3 - "$STATE/move-locks/$desk.lock" "$1" <<'PY'
+import fcntl, sys, time
+path, end = sys.argv[1], int(sys.argv[2])
+while True:
+    try:
+        with open(path) as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sys.exit(0)
+    except FileNotFoundError:
+        sys.exit(0)
+    except BlockingIOError:
+        if time.time() >= end:
+            sys.exit(1)
+        time.sleep(0.25)
+PY
+}
+focus_back() { # step 2c: the new pane $newp becomes active again where the old one was (its window, attached clients)
+  local c n=0
+  [ -n "$focus_win$focus_clients" ] && pane_alive "$newp" || return 0
+  tm select-pane -t "$newp" 2>/dev/null || log "WARN could not make $desk's new pane $newp its window's active pane"
+  while IFS= read -r c; do
+    [ -n "$c" ] || continue
+    if tm switch-client -c "$c" -t "$newp" 2>/dev/null; then n=$((n + 1)); else log "WARN could not switch client $c to $newp"; fi
+  done <<< "$focus_clients"
+  log "focus: $desk's new pane $newp is active again${focus_win:+ in its window}; $n attached client(s) switched to it"
+}
 layout_lock() { # deadline -> 0 once this runner holds the desks layout lock; 1 (prints the holder) past the deadline
   local left=$(( $1 - $(date +%s) ))
   [ "$left" -ge 1 ] || left=1
@@ -270,7 +303,7 @@ PY
 }
 runner() {
   local tabs; sides=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
-  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf= relay= relaynote= upok= dlg=
+  local pane sid start dl ok=0 why up rc dir rc_line newp newsid held bgseen= rearm= lh upwarn= rr= rpf= relay= relaynote= upok= dlg= reopened= focus_win= focus_clients=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
   log "restart $desk: session $sid, pane ${pane:-none}, timeout ${timeout}s, runner pid $$"
@@ -344,6 +377,9 @@ runner() {
       log "$desk is busy again ($why); nothing stopped, waiting on"
       ok=0; desks_lock_drop $$
     done
+    # step 2c: the stop kills the pane and tmux makes another pane of its window active; note who had it active
+    [ "$(tm display-message -p -t "$pane" '#{pane_active}' 2>/dev/null)" != 1 ] || focus_win=1
+    focus_clients=$(tm list-clients -F "#{client_name}	#{pane_id}" 2>/dev/null | awk -F '\t' -v p="$pane" '$2 == p {print $1}' || true)
     env -u FLEET_ROLE -u FLEET_NAME "$FLEET" stop "$desk" 2>&1 | tee -a "$LOG" || { log "FAIL could not stop $desk"; tell "desk restart of $desk FAILED: stop failed. Log: $LOG"; return 1; }
   else
     log "$desk has no live pane: starting it"
@@ -363,6 +399,27 @@ runner() {
   log "running fleet ${up[*]}"
   local upout=$STATE/log/desk-restart-$desk.up.out why_up
   set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+  # issue #569: a message that reached DESK after the stop reopens it (fleet reopen --for-message), holding DESK's lane
+  # lock while it waits for the layout lock this runner holds, so this desks up is refused. Let go of the layout lock,
+  # wait (bounded) for the lane lock, take the layout lock again and run desks up once more: it finds DESK already live
+  # (the verdict below still wants a new pane on DESK's own session, and ROLE-CURRENT), or brings it back itself.
+  local lend=$(( $(date +%s) + ${FLEET_RESTART_LANE_LOCK_WAIT:-240} )) lh2
+  while [ "$rc" != 0 ] && grep -q "^FAIL $desk has a lifecycle command in progress" "$upout" 2>/dev/null; do
+    log "desks up met $desk's lane lock: another lifecycle command (a message's reopen?) is bringing $desk back; letting go of the desks layout lock until it is done"
+    desks_lock_drop $$
+    if ! lane_lock_wait "$lend"; then
+      log "FAIL $desk's lane lock is still held after ${FLEET_RESTART_LANE_LOCK_WAIT:-240}s"; break
+    fi
+    if ! lh2=$(layout_lock "$lend"); then
+      log "FAIL the desks layout lock is still held by pid $lh2 after $desk's lane lock came free"; break
+    fi
+    log "$desk's lane lock is free; running fleet ${up[*]} again"
+    set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
+  done
+  if [ "$rc" = 0 ] && grep -q "^$desk already live (pane " "$upout" 2>/dev/null; then
+    reopened=1
+    log "$desk was already back (another lifecycle command, such as a message's reopen, relaunched it mid-restart); checking its pane, session and role"
+  fi
   newp=$(roster_get "$desk" pane); newsid=$(roster_get "$desk" session_id)
   if [ "$rc" != 0 ] && grep -q 'already live (pid' "$upout" 2>/dev/null; then
     # issue #180: the stopped CLI may still be exiting; give it a moment and try once more
@@ -421,6 +478,11 @@ runner() {
     return 1
   fi
   rm -f "${STATE:?}/migration-1.0/restart-queued-${desk:?}"  # issue #505: without this, `fleet update` does the restart again
+  if [ -n "$reopened" ]; then  # issue #569: another lifecycle command relaunched it, so --resume-prompt never reached it
+    [ -z "$rpf" ] || rearm="; a message reopened it mid-restart, so its re-arm prompt never reached it: re-arm the ${rr%%|*} background task(s) in $STATE/desks/$desk.rearm.json now"
+    rearm="$rearm; a message reopened it mid-restart (its own launch)"
+  fi
+  focus_back
   set +e; rc_line=$(role_current); rc=$?; set -e
   log "$rc_line"
   if [ "$rc" = 1 ]; then tell "desk restart of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn$relaynote. Log: $LOG"; return 1; fi
