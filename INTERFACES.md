@@ -3380,7 +3380,9 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   optional `helpers.json` (the human's, never written by the kit; `FLEET_AUTH_HELPERS` overrides the path). Writes
   hold a `flock` on `auth/.lock`. Text that looks like a secret (`fleet_listen.is_secret`) is refused with `FAIL`
   before anything is written; an unwritable inbox or state file is `FAIL` too, never a traceback.
-- `ask --what W [--why Y]` (anyone): logs `requested` and tells AUTH (`fleet_mesh.deliver`). Prints the id.
+- `ask --what W [--why Y]` (anyone): logs `requested` and tells AUTH (`fleet_mesh.deliver`). Prints the id. It is the
+  only way a login step leaves a lane or desk: DECIDE's role text and desk skill forbid running a login command or
+  handing the human a `!` command for a fleet pane.
 - `begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>]` (role auth or unset): refused
   (exit 1) when frozen or while another slot is held. A slot older than `FLEET_AUTH_SLOT_SECS` (900) is broken first
   (`slot-broken` row, `WARN`). Sends DECIDE `AUTH heads-up: sign-in A<n>, <what> for <lane>, starting now (<flow>);

@@ -364,7 +364,7 @@ A lane can get the MCP servers its role needs straight from `fleet launch`, over
 | Role | Does | Denied |
 |---|---|---|
 | route | owns launch, park, reopen, cleanup; routes work; reads the decisions log; never edits | Edit, Write, NotebookEdit, `git commit`, `git push` |
-| decide | the only place the human answers; relays each answer to the asker and logs it; the only desk that sends work to ROUTE | route's denies plus `fleet launch`, `park`, `stop`, `reopen` |
+| decide | the only place the human answers; relays each answer to the asker and logs it; the only desk that sends work to ROUTE; sends every login step to AUTH (`fleet auth ask`), never a `!` command for the human to run in a fleet pane | route's denies plus `fleet launch`, `park`, `stop`, `reopen` |
 | watch | sweeps your review requests, authored PRs and tickets, and turns them and feed events into messages to DECIDE, never to ROUTE | same as decide |
 | learn | keeps the ledger of decisions and shipped work, quizzes the human | same as decide |
 | listen | follows live calls (the live-call Monitor, `fleet probe hear`, `fleet listen`), reports to DECIDE, starts problem probes while a call is live (#208) | same as watch: no write or edit tools |
