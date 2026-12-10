@@ -1,0 +1,14 @@
+{
+  "_comment": "Copy to $FLEET_STATE/outbox/refresh-defaults.json. Every key is optional; seconds; null = no timer. docs/outbox-refresh.md",
+  "ttl": {"pr-head": 1800, "pr-ci": 1800, "pr-state": 1800, "pr-threads": 3600, "ticket": 14400,
+          "decision": null, "draft": null, "commit": null, "pr-merged": null},
+  "unsourced": null,
+  "backoff": {"after": 3, "factor": 2, "cap": 86400},
+  "timeout": 15,
+  "maxRefs": 20,
+  "passSeconds": 30,
+  "checkers": {
+    "_comment": "argv, no shell; {ref} {repo} {owner} {name} {number} are filled in; stdout is the fingerprint, a nonzero exit = unknown",
+    "ticket": ["jira", "issue", "view", "{ref}", "--plain"]
+  }
+}

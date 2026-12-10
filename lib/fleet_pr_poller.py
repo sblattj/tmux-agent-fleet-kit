@@ -24,6 +24,25 @@ import fleet_pr_repos as repos
 INTERVAL = 180
 SENDER = "pr-poller"
 TERMINAL = {"closed", "declined", "merged"}
+
+
+def spool_refresh_event(kind, key):
+    """A new head or a merge for the OUTBOX refresh engine (issue #557): one JSON line {event, ref, at} appended to
+    outbox/refresh-events.jsonl, which its next pass reads (lib/fleet_outbox_refresh.py drain_spool). No lock, no
+    outbox import, never raises; nothing when the box has no outbox."""
+    try:
+        d = os.path.join(loops.state_dir(), "outbox")
+        if not os.path.isdir(d):
+            return False
+        line = (json.dumps({"event": kind, "ref": key, "at": int(time.time())}) + "\n").encode()
+        fd = os.open(os.path.join(d, "refresh-events.jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        return True
+    except Exception:
+        return False
 HOST_BUDGET = 120
 PASS_BUDGET = 150
 WORKERS = 8
@@ -482,6 +501,12 @@ class Poller:
                          redFacts=sorted(prior_red), comments=dict(old_comments, **comments),
                          readyUnknown=ready_state is None, observation=uuid.uuid4().hex,
                          laneFingerprint=entry.get("seenFingerprint"))
+            # spool before the save: a poll stopped in between repeats an event (the refresh marks it once) rather than
+            # saving the new head with no event behind it
+            if old.get("head") and head and old["head"] != head and not terminal:
+                spool_refresh_event("pr-push", key)
+            if terminal == "merged" and old.get("terminalState") != "merged":
+                spool_refresh_event("pr-merge", key)
             with self.save_lock:
                 self.records[key] = fresh
                 self.save()
