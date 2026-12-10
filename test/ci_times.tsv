@@ -302,9 +302,9 @@ test_reap_lint.sh	1.0
 test_refute.py	0.3
 test_rehearsal_checks.py	0.1
 test_relay.py	5.8
-test_relay_agent.py	252.4
+test_relay_agent.py	258.4
 test_relay_door.py	1.4
-test_relay_file.py	86.1
+test_relay_file.py	87.1
 test_relay_live_desk.sh	9.5
 test_relay_stale_agent.py	185.3
 test_relay_tick_restart.py	41.9

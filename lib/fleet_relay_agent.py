@@ -28,6 +28,10 @@ and a redelivery is dropped by relay/seen.
 A network failure is one failed pump: the agent backs off (1 s doubling to 30 s) and retries; status `stalled (N)` after
 3 in a row. A 401 from the relay (token revoked or wrong) stops the agent with status `auth refused`: the token is read
 once at start. The token is never in argv, env, the log, status or `fleet side ls`; the log shows scheme://host only.
+
+relay.json is reread when its mtime, size or inode changes: before each pump and again when a long poll returns, so
+peers (files, allow, pub, a new peer) take effect without a restart and the log says `relay.json reloaded`. A file that
+no longer loads keeps the last good config (one log line). self and relay settings keep their start values (#589).
 """
 import argparse
 import base64
@@ -353,7 +357,7 @@ class _StoppableRecv:
 
 
 class Agent:
-    def __init__(self, d, cfg, client, wait=DEFAULT_WAIT, sleep=time.sleep):
+    def __init__(self, d, cfg, client, wait=DEFAULT_WAIT, sleep=time.sleep, cfg_sig=None):
         self.d, self.cfg, self.wait, self.sleep = d, cfg, wait, sleep
         self.client = _StoppableRecv(client)
         from fleet_accounts import Publisher
@@ -361,6 +365,34 @@ class Agent:
         self.status = None
         self.fails = 0
         self.sender_retries = {}
+        self.cfg_sig = _cfg_sig() if cfg_sig is None else cfg_sig  # run_main takes it before the load
+
+    def reload_config(self):
+        """The config for this pump: relay.json is reread when its mtime, size or inode changed since the last read,
+        so a hand edit (say peers.X.files) takes effect without a restart (#589). A file that no longer loads keeps
+        the last good config and logs one line; self and relay settings (key, endpoint, token) keep their start
+        values, since the client was built from them."""
+        sig = _cfg_sig()
+        if sig == self.cfg_sig:
+            return self.cfg
+        self.cfg_sig = sig
+        core = _core()
+        try:
+            new = core.load_config()
+        except (core.RelayError, ValueError) as e:  # ValueError: a bad lane name in peers.X.allow
+            self.say("relay.json changed but does not load (%s); keeping the last good config" % e)
+            return self.cfg
+        except Exception as e:  # anything else a hand edit can cause must not stop the agent either
+            self.say("relay.json changed but does not load (%s); keeping the last good config" % type(e).__name__)
+            return self.cfg
+        note = ""
+        if new["self"] != self.cfg["self"] or new["relay"] != self.cfg["relay"]:
+            new = dict(new, self=self.cfg["self"], relay=self.cfg["relay"])
+            note = "; self and relay changes need fleet relay stop, then fleet relay start"
+        self.cfg = new
+        self.say("relay.json reloaded: peers %s%s" % (", ".join(
+            "%s(files %s)" % (f, "on" if p["files"] else "off") for f, p in new["peers"].items()) or "none", note))
+        return new
 
     def say(self, msg):
         print("%s relay %s" % (_now_iso(), msg), flush=True)
@@ -374,8 +406,9 @@ class Agent:
     def pump(self, wait):
         core = _core()
         with _held():
-            self.accounts.observe_policy(self.cfg)
-            stats = core.pump_once(self.cfg, self.client, wait=wait, sender_retries=self.sender_retries)
+            self.accounts.observe_policy(self.reload_config())
+            stats = core.pump_once(self.cfg, self.client, wait=wait, sender_retries=self.sender_retries,
+                                   reload=self.reload_config)
         rerr = (stats or {}).get("recv_error")
         if rerr is not None:  # pump_once swallows a recv refusal (nothing was written); the agent still acts on it
             raise core.RelayHTTPError(rerr)
@@ -422,6 +455,15 @@ class Agent:
             self.set_status("ok")
 
 
+def _cfg_sig():
+    """What says relay.json changed: (mtime_ns, size, inode), or None when it is missing or unreadable."""
+    try:
+        st = os.stat(_core().config_path())
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
+
+
 def _on_signal(signum, _frame):
     raise Stop(0)
 
@@ -440,6 +482,7 @@ def run_main(argv):
         return 1
     core = _core()
     try:
+        sig = _cfg_sig()  # before the load, so an edit landing between the two is reread on the first pump
         cfg = core.load_config()
         token = core.relay_token(cfg)
         client = HttpRelayClient(cfg["relay"]["endpoint"], token, trust_ca_file=cfg["relay"].get("trust_ca_file"))
@@ -448,7 +491,7 @@ def run_main(argv):
         return 2
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, _on_signal)
-    agent = Agent(d, cfg, client, wait=a.wait)
+    agent = Agent(d, cfg, client, wait=a.wait, cfg_sig=sig)
     code = 0
     try:
         agent.say("started: fleet %s via %s" % (cfg["self"]["name"], safe_url(client.base)))
@@ -1114,9 +1157,7 @@ def cmd_peer(argv):
             doc = json.load(f)
         doc["peers"][a.fleet]["files"] = a.files == "on"
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
-        cfg = core.load_config()
-        if _alive(_row(agent_dir())):  # the agent read relay.json at start (run_main) and keeps that copy
-            print("NOTE the running relay agent still uses the old setting: fleet relay stop, then fleet relay start")
+        cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     record_exclusions_for_inspection(cfg)
     p = cfg["peers"][a.fleet]
     print("peer %s: files=%s allow=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none"))

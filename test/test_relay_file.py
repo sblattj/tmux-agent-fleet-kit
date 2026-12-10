@@ -1456,6 +1456,107 @@ class TestRefusals(FileBase):
         self.assertIn("malformed message", st["detail"])
 
 
+class TestAgentConfigReload(FileBase):
+    """#589: a running agent rereads relay.json when it changes; a hand edit needs no restart."""
+
+    def small(self, name="a.md"):
+        p = os.path.join(self.src, name)
+        write(p, "hi\n")
+        return p
+
+    def agent_b(self):
+        d = os.path.join(self.b.state, "agentd")
+        os.makedirs(d, exist_ok=True)
+        with self.at(self.b):
+            return Agent(d, relay.load_config(), FakeClient(self.relay, self.b.token))
+
+    def rounds(self, agent, xfer, limit=40):
+        for _ in range(limit):
+            self.pump(self.a)
+            with self.at(self.b):
+                agent.pump(0)
+            if (self.state(xfer) or {}).get("state") in ("delivered", "failed"):
+                break
+        return self.state(xfer)
+
+    def hand_edit(self, files):
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path) as f:
+            doc = json.load(f)
+        doc["peers"]["alpha"]["files"] = files
+        with open(path, "w") as f:  # in place, as an editor would; not the kit's atomic writer
+            json.dump(doc, f, indent=1)
+
+    def test_hand_edit_turning_files_on_is_honored_without_a_restart(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"], "files": False}})
+        agent = self.agent_b()
+        st = self.rounds(agent, self.send_file([self.small()])["xfer"])
+        self.assertEqual(st["state"], "failed", st)
+        self.assertIn("fleet relay peer alpha --files on", st["detail"])
+        self.hand_edit(True)
+        st = self.rounds(agent, self.send_file([self.small("b.md")])["xfer"])
+        self.assertEqual(st["state"], "delivered", st)
+
+    def test_edit_landing_during_the_long_poll_is_used_for_what_that_poll_brings(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"], "files": False}})
+        agent = self.agent_b()
+        client = agent.client.client
+        recv = client.recv
+
+        def poll_then_edit(after, wait):
+            self.hand_edit(True)  # the human saves relay.json while the agent waits on the relay
+            with self.at(self.a):
+                self.send_file([self.small()])
+            self.pump(self.a)
+            return recv(after, 0)
+
+        with patch.object(client, "recv", side_effect=poll_then_edit), self.at(self.b):
+            agent.pump(0)
+        xfer = [x for x in os.listdir(os.path.join(self.a.state, "relay", "sending"))][0]
+        st = self.rounds(agent, xfer)
+        self.assertEqual(st["state"], "delivered", st)
+
+    def test_peer_added_by_hand_is_heard_without_a_restart(self):
+        self.b.configure({})
+        agent = self.agent_b()  # started knowing no peer; a message from alpha now would be dropped
+        with self.at(self.b):
+            agent.pump(0)
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"]}})
+        self.send(self.a, "alice", "cx@bravo", "after")
+        for _ in range(3):
+            self.pump(self.a)
+            with self.at(self.b):
+                agent.pump(0)
+        self.assertIn("after", self.texts(self.b, "cx"))
+
+    def test_bad_lane_name_in_a_hand_edit_keeps_the_last_good_config(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"], "files": True}})
+        agent = self.agent_b()
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["c x!"], "files": True}})  # load_config: ValueError
+        said = []
+        with patch.object(agent, "say", side_effect=said.append):
+            st = self.rounds(agent, self.send_file([self.small()])["xfer"])
+        self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(len([m for m in said if "keeping the last good" in m]), 1, said)
+
+    def test_broken_edit_keeps_the_last_good_config_and_says_so(self):
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"], "files": True}})
+        agent = self.agent_b()
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path, "w") as f:
+            f.write("{ not json")
+        said = []
+        with patch.object(agent, "say", side_effect=said.append):
+            st = self.rounds(agent, self.send_file([self.small()])["xfer"])
+            self.assertEqual(st["state"], "delivered", st)
+        self.assertEqual(len([m for m in said if "keeping the last good" in m]), 1, said)
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["cx"], "files": False}})
+        with patch.object(agent, "say", side_effect=said.append):
+            st = self.rounds(agent, self.send_file([self.small("b.md")])["xfer"])
+        self.assertEqual(st["state"], "failed", st)
+        self.assertTrue(any("relay.json reloaded" in m for m in said), said)
+
+
 class TestCli(FileBase):
     def run_cli(self, *args, fleet=None):
         env = dict(os.environ, **(fleet or self.a).env())
