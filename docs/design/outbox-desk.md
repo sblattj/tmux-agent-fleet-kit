@@ -35,7 +35,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
   rewrites a draft: a verified or staged one turns `stale` with its approval void, and only `verify` after the owner's
   answer plus a new card and approval can send it. The owner answers with new text (`add`), `recheck` (nothing
   changed) or `drop-ask` (one DECIDE call to drop it, not a send call). `sync` keeps a refresh-stale draft stale even
-  when the chat app still lists it staged. The log keeps ids, counts and hashes, never the refs or text; the ledger keeps the moved refs, never the text.
+  when the chat app still lists it staged. A claim with no source whose time ran out asks the owner but voids
+  nothing: `verify` waits for the answer, an approval already given stands, and the send goes ahead. The log keeps ids, counts and hashes, never the refs or text; the ledger keeps the moved refs, never the text.
 
 ## The send gate
 

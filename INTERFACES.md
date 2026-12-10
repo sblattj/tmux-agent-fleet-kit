@@ -1024,14 +1024,16 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `drop-ask ID --reason R [--from LANE]`: the owner's answer to a refresh when the draft no longer makes sense. Opens one
   DECIDE call ("Drop OUTBOX draft ID?", options drop or keep, `sendApproval: false`, never a send call), records
   `dropAsk {call, at, by}` and answers the refresh with `how: drop-asked`. A second ask while that call is open prints
-  `already has the drop call Qn`. Drops nothing; the asker runs `drop ID` on the human's yes.
+  `already has the drop call Qn` (found by the kept id, else by the call's question); when DECIDE's calls can't be
+  read it exits 1 (`can't read DECIDE's calls`) and opens nothing. Drops nothing; the asker runs `drop ID` on the human's yes.
 - `refresh-dispatch --rows-file F|- [--json]` (lib/fleet_outbox_dispatch.py, #557): rows
   `[{id, owner, state, moved: [{claim, kind, ref, was, now, reason: moved|expired-no-source}]}]` (or `{"recheck": rows}`),
   the refresh engine's list of drafts whose cited refs moved; the engine calls `fleet_outbox_dispatch.dispatch(rows)`
   in-process on every pass, an empty list included. Per draft, under the outbox lock: skip a bad id, a draft not in the
   outbox (a merged-away id maps to the draft that holds it), a draft not open (sent, dropped, unclear) or being sent.
   A `moved` ref voids the approval of a verified or staged draft (state `stale`, new `sendRevision`); a drafted or
-  stale draft keeps its state. `expired-no-source` alone asks without voiding. The text is never touched. Ledger
+  stale draft keeps its state. `expired-no-source` alone asks without voiding: `verify` waits for the answer, but an
+  approval already given still sends. The text is never touched. Ledger
   `refresh {id, at, round, moved, stale, to, via, gone, delivered, done}`; the same refs again while it is pending are
   a no-op (`skipped: already pending`), new refs add a round; once the owner answered, the same move again is
   `skipped: already answered` (a new `now` asks again). Then, outside the lock, each owner from the ledger that is a

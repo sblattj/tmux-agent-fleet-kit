@@ -27,6 +27,7 @@ staged draft from going out with old facts.
                   drops on its own.
 """
 import json
+import re
 import sys
 import uuid
 
@@ -294,20 +295,40 @@ def before_verify(m):
 
 
 def holds(m, state):
-    """True when sync must leave m in stale: the refresh made it stale and nobody verified it again."""
+    """True when sync must leave m in stale against an adapter state that differs: the refresh made it stale and nobody
+    verified it again. An adapter that also says stale changes nothing, so sync reports nothing for it."""
     ref = m.get("refresh")
     return (m.get("state") == "stale" and isinstance(ref, dict) and bool(ref.get("stale"))
-            and state not in ("sent", "dropped"))
+            and state not in ("sent", "dropped", "stale"))
 
 
 # ---- drop-ask ------------------------------------------------------------------------------------------------
 
-def open_call(did):
+DROP_Q = "Drop OUTBOX draft %s ("
+
+
+def call_id(res):
+    """The call id in decision_open's "opened Q12; ..." answer, else None."""
+    hit = re.match(r"opened (Q[0-9]+)(?:;|$)", str(res or ""))
+    return hit.group(1) if hit else None
+
+
+def open_drop_call(asked, mid):
+    """The id of the drop call DECIDE still has open for mid, else None. Found by the id the ledger kept, or, when that
+    id is unknown, by the call's question. A mesh that can't be read stops the verb: saying "already asked" or asking
+    twice would both be guesses."""
+    did = asked.get("call") if asked else None
     try:
-        row = mesh().get_decision(did)
-    except Exception:
-        return True  # unknown: don't ask twice
-    return isinstance(row, dict) and row.get("status") == "open"
+        if did:
+            row = mesh().get_decision(did)
+            return did if isinstance(row, dict) and row.get("status") == "open" else None
+        for row in mesh().decisions(strict=False):
+            if (isinstance(row, dict) and row.get("status") == "open"
+                    and str(row.get("question") or "").startswith(DROP_Q % mid)):
+                return row.get("id") or "?"
+    except Exception as e:
+        raise ob.Fail("can't read DECIDE's calls to check for %s's drop call (%s); try again" % (mid, type(e).__name__))
+    return None
 
 
 def cmd_drop_ask(a):
@@ -320,20 +341,21 @@ def cmd_drop_ask(a):
         ob.check(m, "drop-ask")
         asked = m.get("dropAsk") if isinstance(m.get("dropAsk"), dict) else None
         mid, app, chat = m["id"], m.get("app"), m.get("chat")
-    if asked and open_call(asked.get("call")):
-        print("OK %s: DECIDE already has the drop call %s" % (mid, asked["call"]))
+    have = open_drop_call(asked, mid) if asked else None
+    if have:
+        print("OK %s: DECIDE already has the drop call %s" % (mid, have))
         return 0
     cell = living().cell
     reason = cell(a.reason, 300)
-    q = ("Drop OUTBOX draft %s (%s, %s)? Its owner re-checked it after something it cites moved: %s"
-         % (mid, cell(app) or "no app", cell(chat, 80) or "?", reason))
+    q = (DROP_Q % mid + "%s, %s)? Its owner re-checked it after something it cites moved: %s"
+         % (cell(app) or "no app", cell(chat, 80) or "?", reason))
     res = mesh().t_decision_open({
         "from": by, "source": by, "question": q, "sendApproval": False,
         "options": [{"letter": "a", "text": "Drop it: the asker runs fleet outbox drop %s" % mid, "rec": True,
                      "downside": "the message is not sent; a new draft is needed to say it later"},
                     {"letter": "b", "text": "Keep it: the owner updates the text, then it needs a new card and send",
                      "downside": "it stays unsent until the owner writes the new text"}]})
-    did = str(res).split()[1].rstrip(";") if str(res).startswith("opened ") else None
+    did = call_id(res)
     with ob.Locked():
         d = ob.load_ledger()
         m = living().host_of(d, ob.get(d, a.id))

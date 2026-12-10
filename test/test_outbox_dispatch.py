@@ -85,6 +85,17 @@ class Dispatch(LivingBase):
         self.fleet("sync")
         self.assertEqual(self.row("d1")["state"], "sent")
 
+    def test_sync_reports_nothing_for_a_refresh_stale_draft_the_adapter_also_calls_stale(self):
+        self.ready("d1")
+        self.edit("d1", state="staged", stagedSha=self.row("d1")["sha"])
+        self.dispatch(self.row_for("d1"))
+        (self.root / "list.json").write_text(json.dumps([{"id": "d1", "state": "stale"}]))
+        self.assertNotIn("held", self.fleet("sync"))
+        self.assertEqual(self.row("d1")["state"], "stale")
+        # Control: an adapter state that differs is still held, and said so.
+        (self.root / "list.json").write_text(json.dumps([{"id": "d1", "state": "staged"}]))
+        self.assertIn("held", self.fleet("sync"))
+
     def test_control_sync_moves_a_stale_draft_without_a_refresh(self):
         self.ready("d1")
         self.edit("d1", state="stale")
@@ -203,6 +214,25 @@ class Dispatch(LivingBase):
         self.dispatch()
         self.assertEqual(len(self.inbox("lane-a", "refresh")), 1, "a delivered line is not sent again")
 
+    def test_a_new_event_on_an_unreadable_ref_asks_again_and_a_replay_of_it_does_not(self):
+        # The engine owns the key (review PJ1): an event on a ref it can't read carries now="event <time marked>", so a
+        # second event is news after the owner answered the first, and a replay of the same queued row is not.
+        ev = {"claim": "t", "kind": "ticket", "ref": "ABC-1", "was": None, "reason": "event"}
+        self.lane("lane-a")
+        self.ready("d1", FLEET_NAME="lane-a")
+        self.approve("d1")
+        self.dispatch(self.row_for("d1", dict(ev, now="event 2026-12-10T03:00:00Z")))
+        self.assertEqual(self.row("d1")["state"], "stale")
+        self.fleet("recheck", "d1", FLEET_NAME="lane-a")
+        self.fleet("verify", "d1")
+        self.approve("d1")
+        self.assertEqual(self.dispatch(self.row_for("d1", dict(ev, now="event 2026-12-10T03:00:00Z")))["d1"]["skipped"],
+                         "already answered")
+        self.assertEqual(self.row("d1")["state"], "verified")
+        self.dispatch(self.row_for("d1", dict(ev, now="event 2026-12-10T03:05:00Z")))
+        self.assertEqual((self.row("d1")["state"], len(self.inbox("lane-a", "refresh"))), ("stale", 2))
+        self.assertIn("stale", self.send("d1", rc=1))
+
     def test_settled_and_unknown_drafts_are_skipped(self):
         self.ready("d1")
         self.fleet("drop", "d1")
@@ -243,6 +273,34 @@ class Dispatch(LivingBase):
         self.assertEqual(self.row("d1")["state"], "stale")
         self.assertEqual(self.row("d1")["refresh"]["done"]["how"], "drop-asked")
         self.assertIn("already has the drop call", self.fleet("drop-ask", "d1", "--reason", "again", FLEET_NAME="lane-a"))
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_a_drop_call_whose_id_was_not_kept_is_found_by_its_question_not_asked_twice(self):
+        self.lane("lane-a")
+        self.ready("d1", FLEET_NAME="lane-a")
+        self.dispatch(self.row_for("d1"))
+        self.fleet("drop-ask", "d1", "--reason", "the PR was closed", FLEET_NAME="lane-a")
+        [q] = self.questions()
+        self.assertEqual(self.row("d1")["dropAsk"]["call"], q["id"])
+        self.edit("d1", dropAsk=dict(self.row("d1")["dropAsk"], call=None))  # decision_open answered in other words
+        self.assertIn("already has the drop call " + q["id"],
+                      self.fleet("drop-ask", "d1", "--reason", "again", FLEET_NAME="lane-a"))
+        self.assertEqual(len(self.questions()), 1)
+
+    def test_a_drop_ask_that_cannot_read_decide_says_so_and_asks_nothing(self):
+        self.lane("lane-a")
+        self.ready("d1", FLEET_NAME="lane-a")
+        self.dispatch(self.row_for("d1"))
+        self.fleet("drop-ask", "d1", "--reason", "the PR was closed", FLEET_NAME="lane-a")
+        path = self.state / "decisions.jsonl"
+        kept = path.read_bytes()
+        path.unlink()
+        path.mkdir()  # unreadable
+        out = self.fleet("drop-ask", "d1", "--reason", "again", rc=1, FLEET_NAME="lane-a")
+        self.assertIn("can't read DECIDE's calls", out)
+        self.assertNotIn("already has the drop call", out)
+        path.rmdir()
+        path.write_bytes(kept)
         self.assertEqual(len(self.questions()), 1)
 
     def test_the_log_keeps_ids_and_hashes_only(self):

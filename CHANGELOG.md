@@ -31,6 +31,8 @@
   owner lane (a parked lane is reopened, a gone one hands it to OUTBOX, no lane is ever launched); an approved or
   staged draft turns stale and the send refuses it until it is verified and approved again; the owner answers with
   new text, `fleet outbox recheck` or the new `fleet outbox drop-ask`, which opens one DECIDE call to drop it.
+  After review: `sync` no longer reports `held` when the chat app also says stale, and a second `drop-ask` finds the
+  open call by its question when its id was not kept, and stops with an error, never a guess, when DECIDE can't be read.
 
 - `fleet desks layout enable` turns the adaptive desk layout on from inside or outside tmux, moving live desks only; after a disable, `FLEET_DESK_LAYOUT=1` inside tmux points to it. `fleet desks restart` from inside tmux keeps the layout on (#446).
 
