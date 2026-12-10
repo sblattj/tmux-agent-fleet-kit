@@ -84,8 +84,11 @@ def require_shown(mid, version):
     again under the lock it records in."""
     with ob.Locked():
         m = ob.get(ob.load_ledger(), mid)
-    if (m.get("sendPreview") or {}).get("version") != version or not version:
-        raise ob.Changed("approve: that card was replaced or never shown; show the current card in DECIDE")
+    if not (m.get("sendPreview") or {}).get("version"):
+        raise ob.Changed("approve: no card was shown for this draft; show its card in DECIDE (fleet outbox preview %s "
+                         "--card), then answer that card" % mid)
+    if m["sendPreview"]["version"] != version or not version:
+        raise ob.Changed("approve: that card was replaced; show the current card in DECIDE")
     if m["state"] in ob.OPEN and m["state"] not in READY:
         raise ob.Changed("approve: the draft changed after it was shown and is %s; verify it, then show a new card in "
                          "DECIDE" % m["state"])

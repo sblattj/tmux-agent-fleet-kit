@@ -60,6 +60,8 @@ elif mode == "send":
         print((root / "receipt-stderr").read_text(), file=sys.stderr, end="")
     output = (root / "receipt-output").read_text()
     print(output.replace('"fixture-approval-file"', json.dumps(os.path.abspath(sys.argv[3]))), end="")
+    if (root / "send-rc").is_file():
+        sys.exit(int((root / "send-rc").read_text()))
 elif mode == "stage":
     (root / "stage-copy.json").write_text(Path(sys.argv[3]).read_text())
     print(draft + ": staged")
@@ -633,6 +635,39 @@ class FleetTests(unittest.TestCase):
                 self.assertEqual(self.row(draft)["state"], state)
                 self.assertEqual(self.row(draft).get("messageId"), mid if state == "sent" else None)
 
+    def test_a_whosaid_adapter_with_no_show_reads_drafts_through_whosaid_drafts_show(self):
+        # Issue #593, from a fleet on rc.5: format whosaid with sending on and no adapter.show. Preview failed with
+        # "whosaid preview requires adapter.show", so DECIDE had no card, every draft counted as "to copy", and send N
+        # failed with "that card was replaced or never shown". The whosaid format reads `whosaid drafts show ID --json`
+        # by default; approve still takes only the card that was shown.
+        thread = "19:%032x@thread.v2" % 0x5960
+        row = self.whosaid("no-show", thread=thread)
+        config = json.loads(self.config.read_text())
+        del config["adapter"]["show"]
+        self.config.write_text(json.dumps(config))
+        fake = self.root / "fake-bin"
+        fake.mkdir()
+        (fake / "whosaid").write_text('#!/bin/sh\n[ "$1 $2 $4 $#" = "drafts show --json 4" ] || exit 9\n'
+                                      'exec "%s" "%s" show "$3"\n' % (sys.executable, self.adapter))
+        (fake / "whosaid").chmod(0o755)
+        self.env["PATH"] = str(fake) + os.pathsep + self.env["PATH"]
+        self.list_rows(row)
+        teams = next(x for x in json.loads(self.run_fleet("switches", "--json")) if x["app"] == "teams")
+        self.assertEqual(teams["way"], "send", teams)
+        # The decisions queue counts these states ("Drafts: N to send" rather than "N to copy").
+        states = {d["id"]: d["state"] for d in json.loads(self.run_fleet("status", "--json"))["drafts"]}
+        self.assertEqual(states["no-show"], "waiting", states)
+        out = self.run_fleet("approve", "no-show", "--version", "fixture-version", "--words", "send 1", desk="decide", rc=4)
+        self.assertIn("no card was shown for this draft", out)
+        card = json.loads(self.run_fleet("preview", "no-show", desk="decide"))
+        self.assertEqual((card["threadId"], card["text"]), (thread, "Whosaid fixture"))
+        out = self.run_fleet("approve", "no-show", "--version", card["version"] + "0", "--words",
+                             "send %d" % card["number"], desk="decide", rc=4)
+        self.assertIn("that card was replaced", out)
+        self.run_fleet("approve", "no-show", "--version", card["version"], "--words", "send %d" % card["number"],
+                       desk="decide")
+        self.assertEqual(json.loads(self.history.read_text().splitlines()[-1])["id"], "no-show")
+
     def posted_config(self):
         config = json.loads(self.config.read_text())
         del config["adapter"]["list"]  # the check runs without a list command
@@ -721,6 +756,46 @@ class FleetTests(unittest.TestCase):
         calls = [json.loads(x) for x in (self.root / "posted-calls").read_text().splitlines()]
         self.assertEqual({c[0] for c in calls}, {"posted-copied"})
         self.assertEqual(calls[0][4], copied)
+
+    def test_a_send_whosaid_posted_twice_counts_as_sent_and_is_never_sent_again(self):
+        # Issue #593, whosaid 1.66.0: two or more copies posted is exit 3, result unconfirmed, sent true, mid null and
+        # error "posted N copies". The message went out: the draft is sent, flagged, and never sent again. Any other
+        # exit-3 receipt, or one for another draft, leaves the draft delivery-unclear.
+        config = json.loads(self.config.read_text())
+        config["send"]["unconfirmed_exit"] = [3]
+        self.config.write_text(json.dumps(config))
+        (self.root / "send-rc").write_text("3")
+        cases = ((None, None, "sent"), ("sent", False, "delivery-unclear"), ("error", "posted 1 copies", "delivery-unclear"),
+                 ("error", "box not emptied", "delivery-unclear"), ("id", "other-draft", "delivery-unclear"), ("exit", 0, "delivery-unclear"),
+                 ("mid", "1765400000040", "delivery-unclear"))
+        for index, (field, value, state) in enumerate(cases):
+            with self.subTest(field=field, value=value):
+                draft = "copies-%d" % index
+                thread = "19:%032x@thread.v2" % (index + 0x5970)
+                self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
+                card = self.approve(draft, "--decision", "fixture-decision")
+                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                receipt = {
+                    "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
+                    "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
+                    "ok": False, "result": "unconfirmed", "sent": True, "box_emptied": True, "message_shown": True,
+                    "mid": None, "attempt_at": "2026-01-01T00:00:00.000Z", "exit": 3, "error": "posted 2 copies",
+                    "approval": {"id": draft, "hash": digest, "by": "human", "words": "send %d" % card["number"],
+                                 "decision_id": "fixture-decision", "file": "fixture-approval-file", "session": None},
+                }
+                if field:
+                    receipt[field] = value
+                (self.root / "receipt-output").write_text(json.dumps(receipt))
+                out = self.run_fleet("send", draft, desk="outbox")
+                row = self.row(draft)
+                self.assertEqual(row["state"], state, out)
+                self.assertEqual(row.get("copiesPosted"), 2 if state == "sent" else None)
+                if state == "sent":
+                    self.assertIn("went out 2 times", out)
+                    self.assertEqual(row["flag"], "posted 2 copies")
+                    self.assertIsNone(row.get("messageId"))
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
 
     def test_stage_file_stages_a_ledger_only_draft_before_its_send(self):
         # Issue #593: whosaid's --snapshot sender only presses send, so a ledger-only draft is staged first through

@@ -672,6 +672,17 @@ def takes_snapshot(send):
     return bool(send["snapshot"] and any("{approval_file}" in arg for arg in send["command"] or []))
 
 
+WHOSAID_SHOW = ["whosaid", "drafts", "show", "{id}", "--json"]
+
+
+def show_argv(adapter):
+    """adapter.show, else for the whosaid format `whosaid drafts show ID --json` (issue #593: a config without it left
+    every whosaid draft on copy, with no card to approve). The fleet format never reads it."""
+    if adapter.get("show") is not None:
+        return adapter["show"]
+    return list(WHOSAID_SHOW) if adapter.get("format", "fleet") == "whosaid" else None
+
+
 def missing_settings(cfg):
     """What outbox.json still needs before its own send command can send. A 0.74 config has none of it."""
     out = []

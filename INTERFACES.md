@@ -1035,7 +1035,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   With `{stage_file}` in `adapter.stage`, a draft added here must be staged with its current text first, else `FAIL send: stage the draft ...`, exit 1, nothing spent (#593).
   Spends the approval and sets `delivery-unclear` first, then runs the command. `{approval_file}` is the receipt,
   written now (not at approve) and deleted when the command returns; keys and the refusal list for a custom command:
-  docs/design/outbox-desk.md, "The send receipt". The native whosaid receipt (`mid: null`) counts under either format. Exit 0 with a valid receipt makes it `sent`.
+  docs/design/outbox-desk.md, "The send receipt". The native whosaid receipt (`mid: null`, or a string message id from 1.66.0) counts under either format. Exit 0 with a valid receipt makes it `sent`.
+  whosaid's exit 3 with `sent: true` and `error: "posted N copies"` (N >= 2), bound to the approval, also makes it `sent`, with
+  `flag` and `copiesPosted` set and a WARN; it is never sent again (#593).
   An exit code in `send.unconfirmed_exit`, any failure or a killed process leaves it
   `delivery-unclear`, with the approval spent and no retry. An exit code in `send.not_delivered_exit` whose
   last output line is JSON with `ok` false, `sent` false and no message id means nothing went out: the draft goes back to
@@ -1113,8 +1115,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   nothing. An answer about an older attempt is refused.
 - `switches [--json]`: for teams, messages, email and slack the switch, the way (`send` or `copy`) and the reason. `send` needs
   `switches.<app>` JSON `true` (only `teams` and `messages` have one), the app in `send.apps` (default `["teams"]`) or
-  `send.builtin`, and `send.enabled`. An app in `send.apps` also needs `send.snapshot: true`, `{approval_file}` in `send.command` and,
-  with the `whosaid` format, `adapter.show`; the reason names those that are missing. With the `whosaid` format only a draft that is
+  `send.builtin`, and `send.enabled`. An app in `send.apps` also needs `send.snapshot: true` and `{approval_file}` in `send.command`
+  (the `whosaid` format reads drafts with `adapter.show`, default `whosaid drafts show ID --json`, #593); the reason names those that
+  are missing. With the `whosaid` format only a draft that is
   in whosaid can be sent.
 - `tick`: run by `fleet tick` (60 s at most, skipped with `--no-hooks`, nothing without a ledger). A draft's live owners are asked to
   refresh it 15 minutes before a line to DECIDE, which comes after 4 hours and then every 24. An unclear delivery is checked once

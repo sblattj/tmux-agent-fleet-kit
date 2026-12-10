@@ -2,7 +2,8 @@
   "adapter": {
     "format": "fleet",
     "stage": ["whosaid", "drafts", "stage-file", "{stage_file}"],
-    "replace": ["whosaid", "drafts", "stage-file", "{stage_file}", "--replace"]
+    "replace": ["whosaid", "drafts", "stage-file", "{stage_file}", "--replace"],
+    "posted": ["whosaid", "drafts", "posted", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"]
   },
   "send": {
     "enabled": false,

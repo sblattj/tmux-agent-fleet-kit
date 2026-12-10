@@ -674,7 +674,7 @@ def outbox_send_notice(path, cfg, send):
     if apps:
         todo += living.missing_settings({"send": {"snapshot": send.get("snapshot") is True, "command": argv or None},
                                          "adapter": {"format": adapter.get("format", "fleet"),
-                                                     "show": adapter.get("show")}})
+                                                     "show": living.show_argv(adapter)}})
     todo += [f"set switches.{app} to true" for app in [*apps, *builtin]
              if app in living.SWITCHED_APPS and switches.get(app) is not True]
     old = outbox_script_is_0x(argv) if argv else None

@@ -1411,8 +1411,10 @@ class OutboxSendNotice(Case):
                            "stage": ["whosaid", "drafts", "stage", "{id}"]},
                "send": {"enabled": True, "command": ["whosaid", "drafts", "send", "{id}", "--approval-file",
                                                      "{approval_file}"], "unconfirmed_exit": [3]}}
-        self.check(cfg, "1.x copies every draft by hand until you set send.snapshot to true", "set adapter.show",
-                   "set switches.teams to true", "WHOSAID_DRAFTS_SEND=1", "docs/outbox.example.json")
+        # The whosaid format reads `whosaid drafts show ID --json` when adapter.show is unset (#593).
+        self.check(cfg, "1.x copies every draft by hand until you set send.snapshot to true",
+                   "set switches.teams to true", "WHOSAID_DRAFTS_SEND=1", "docs/outbox.example.json",
+                   absent=("adapter.show",))
 
     def test_a_0x_send_script_is_named_and_must_be_ported(self):
         scratch = tempfile.TemporaryDirectory(prefix="fleet-engine-script-")  # outlives fresh()

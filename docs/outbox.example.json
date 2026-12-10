@@ -4,7 +4,8 @@
     "list": ["whosaid", "drafts", "list", "--all", "--json"],
     "show": ["whosaid", "drafts", "show", "{id}", "--json"],
     "stage": ["whosaid", "drafts", "stage", "{id}"],
-    "reconcile": ["whosaid", "drafts", "mark-sent", "--check"]
+    "reconcile": ["whosaid", "drafts", "mark-sent", "--check"],
+    "posted": ["whosaid", "drafts", "posted", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"]
   },
   "send": {
     "enabled": false,
