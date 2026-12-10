@@ -1107,6 +1107,7 @@ fleet decisions overtaken Q12 --reason "the PR was closed"   # DECIDE or you: cl
 fleet decisions ask "Ship it?" --options "yes (rec),no" --wait --timeout 30m   # from a lane: exit 0 picked, 1 refused or own answer, 2 no answer, 3 closed as overtaken
 fleet decisions queue                 # DECIDE pane: up to two stable pending calls and a remaining count
 fleet decisions queue mode quiet      # switch from classic to the quiet pane
+fleet decisions queue release on      # release push: the release's calls go first in the pane (ends by itself after 6h); off | status
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides, and the call's version to answer against; --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
@@ -1128,10 +1129,23 @@ fleet decisions report Q12 ok "merged"   # the asker says whether it acted on th
 
 DECIDE's pane uses the quiet queue by default. Empty slots fill by the existing TTL or recheck deadline, then by
 whether a worker goal marks the call as blocking unfinished work, then oldest first. Calls keep their slots across
-refreshes and desk restarts while eligible. Expired and snoozed calls stay in the full list and return to the compact
+refreshes and desk restarts while eligible (during a release push, see below, a release call can take a slot on a redraw). Expired and snoozed calls stay in the full list and return to the compact
 queue when eligible for a free slot. Type `ll` in DECIDE for the full list or include a call ID when answering, such as
 `12b`. Urgent AUTH notices appear independently. Run `fleet decisions queue mode classic` to return to the one-call-at-a-time pane
 prompt. The setting is read on the next queue command.
+
+**Release push** (Q822). While a release is being pushed, its calls should not wait behind unrelated ones. The
+release lane (or ROUTE) runs `fleet decisions queue release on` when the push starts and
+`fleet decisions queue release off` once the release is out; `--for 90m` sets how long it lasts (default 6h, after which
+it is off by itself), and `fleet decisions queue release` shows it. Any session may run it: it only orders the pane and
+never answers. A call is a release call when its pinned subject is in a release repo (`--repo OWNER/NAME` or `--repo NAME`,
+default `tmux-agent-fleet-kit`) or its asker, source or a joined asker has a release lane prefix (`--lane-prefix`, default
+`kit-`). A call ROUTE relays with no subject and no lane source is not one. While it is on, the pane starts with
+`Release push: release calls first. N others wait.`, release calls and calls due within 30 minutes rank first, and on the
+next redraw a release call no empty slot can take moves another call out (the later slot first; one due within 30
+minutes keeps its slot). Answering is unchanged: a card on screen takes its answer until the pane redraws, and an answer
+typed for a card a redraw moved is refused with the new view, as for any changed view. The switch is stored as
+`releaseQueue` in `$FLEET_STATE/decisions-ui.json`. `ll`, classic mode and the web UI are unchanged.
 
 An answer is bound to the version of the call that was shown (#457). Each call has a version token (`pickVersion`), a hash of everything on the call except who asked and pending notices. The quiet queue binds your answer to the view you saw. If the call was revised, refreshed, re-pinned or changed in any other way since then, the answer is refused with the current text, nothing is relayed, and you review the new card first. `fleet decisions pick` and `decision_answer` take the same version, and a call with a pinned subject, an irreversible option or a revision refuses an answer that has none. Lanes that open the same call (same question, options and claims, same revision) join one call instead of making copies, and the answer goes to every lane that asked (#445). A call stays valid for 2 hours when it is external and 24 hours when it is local. Set `callTtl` in `$FLEET_STATE/decisions-ui.json`, or pass `ttl` to `decision_open`, for another limit up to 366 days. A call also goes stale when a re-read of its pinned subject finds that a fact it tracks changed (on 0.x also when WATCH finds it; nothing writes `watch/stale.jsonl` on 1.x, `lib/fleet_watch.py:942`). Stale calls leave the quiet queue, and any answer but a refusal is refused until the asker runs `fleet decisions refresh-call <id>` if the call still holds, or revises it. An answer that could not be delivered is kept and retried: `fleet decisions retry <id>` retries it now, and WATCH or `fleet schedule` retries it after waits of 1, 5 and 30 minutes. `fleet decisions upkeep` runs one such pass by itself (stale and recheck notices, then answers still owed).
 

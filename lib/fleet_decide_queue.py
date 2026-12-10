@@ -25,10 +25,46 @@ SLOTS = 2
 LAST = datetime.datetime.max.replace(tzinfo=datetime.timezone.utc)
 STATE_FILE = "decisions-queue.json"
 CLASSIC = "Classic DECIDE view is enabled."
+# Q822: a release push puts its own calls first. decisions-ui.json {"releaseQueue": {"until", "repos", "lanes"}}.
+RELEASE_KEY = "releaseQueue"
+RELEASE_REPOS = ["tmux-agent-fleet-kit"]
+RELEASE_LANES = ["kit-"]
+RELEASE_FOR = "6h"
+URGENT = datetime.timedelta(minutes=30)
 
 
 class Changed(ValueError):
     pass
+
+
+def release_push(config, warnings, now):
+    """The release push from decisions-ui.json while it runs, else None. An expired push is simply off."""
+    push = config.get(RELEASE_KEY)
+    if push is None:
+        return None
+    valid = isinstance(push, dict) and all(
+        isinstance(push.get(key, []), list) and all(isinstance(value, str) and value for value in push.get(key, []))
+        for key in ("repos", "lanes"))
+    until = stale.parse_iso(push.get("until")) if valid and isinstance(push.get("until"), str) else None
+    if until is None:
+        warnings.add("Invalid releaseQueue setting. Release push is off.")
+        return None
+    return push if until > now else None
+
+
+def release_call(row, push):
+    """Whether a call belongs to the release: its subject is in a release repo, or its asker, source or a joined
+    asker is a release lane (by name prefix). A call ROUTE relays with no subject and no lane source is not one."""
+    subject = row.get("subject")
+    ref = subject.get("ref") if isinstance(subject, dict) else None
+    if isinstance(ref, str):
+        repo = ref.split("#", 1)[0].strip().lower()
+        for want in (value.lower() for value in push.get("repos") or []):
+            if repo == want or "/" not in want and repo.count("/") == 1 and repo.split("/")[1] == want:
+                return True
+    names = [row.get("from"), row.get("source"), *decisions.decision_askers(row)]
+    return any(isinstance(name, str) and name.startswith(prefix)
+               for name in names for prefix in push.get("lanes") or [])
 
 
 def blocking_calls(rows, warnings):
@@ -56,8 +92,12 @@ def blocking_calls(rows, warnings):
     return calls
 
 
-def choose_slots(saved, eligible, blocked, fill=True):
-    """Keep surviving IDs in their slots. Rank candidates when a slot frees up."""
+def choose_slots(saved, eligible, blocked, fill=True, now=None):
+    """Keep surviving IDs in their slots. Rank candidates when a slot frees up.
+
+    During a release push (cards marked "release") and only on a redraw that fills slots, release calls and calls due
+    within 30 minutes rank first. A release call no empty slot can take frees a slot held by another call (the later
+    slot first; a call due within 30 minutes keeps its slot). Answer checks never fill, so they see the shown slots."""
     slots = [None] * SLOTS
     for i, cid in enumerate(saved[:SLOTS]):
         if isinstance(cid, str) and cid in eligible and cid not in slots:
@@ -66,10 +106,22 @@ def choose_slots(saved, eligible, blocked, fill=True):
     if not fill:
         return slots
 
+    push = any("release" in card for card in eligible.values())
+    first = {cid for cid, card in eligible.items() if card.get("release") or
+             (stale.parse_iso(card["dueAt"]) or LAST) <= (now or stale.utcnow()) + URGENT} if push else set()
+
     def rank(cid):
         card = eligible[cid]
-        return (stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
+        return (push and cid not in first, stale.parse_iso(card["dueAt"]) or LAST, cid not in blocked,
                 stale.parse_iso(card["at"]) or LAST)
+
+    if push:
+        # An empty slot takes a waiting release call first; only the rest move another card out.
+        release = sum(1 for cid, card in eligible.items() if card.get("release") and cid not in slots)
+        release -= slots.count(None)
+        for i in reversed(range(SLOTS)):
+            if release > 0 and slots[i] and slots[i] not in first:
+                slots[i], release = None, release - 1
 
     waiting = iter(sorted((cid for cid in eligible if cid not in slots), key=rank))
     return [cid if cid else next(waiting, None) for cid in slots]
@@ -284,6 +336,10 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
             footer.insert(0, "No open calls.")
         return "\n".join(footer)
     prefix = ["First slot empty."] if slots[0] is None else []
+    if any("release" in card for card in cards.values()):
+        others = sum(1 for cid, card in cards.items() if cid not in shown and not card["release"])
+        held = " 1 other waits." if others == 1 else " %d others wait." % others if others else ""
+        prefix.insert(0, clip("Release push: release calls first." + held, width))
     separator = len(shown) - 1
     budget = max(len(shown) * 2, height - len(footer) - separator - len(prefix) - 1)
     full = [sum(map(len, card_lines(cards[cid], rows[cid], width))) for cid in slots if cid]
@@ -353,7 +409,7 @@ def queue_lock(warnings=None):
         yield path
 
 
-def view(store, saved, warnings=None, failed_checks=None, fill=True):
+def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
     warnings = warnings if warnings is not None else set()
     store = table.display_rows(warnings, rows=store)
     findings, desk_items = table.desk_findings(store, warnings, decisions.goal_path())
@@ -362,6 +418,9 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True):
     rows = {row["id"]: row for row in table.open_rows(store) if row["id"] not in hidden}
     now = stale.utcnow()
     cards = {cid: table.call_entry(row, now) for cid, row in rows.items()}
+    if push is not None:
+        for cid, card in cards.items():
+            card["release"] = release_call(rows[cid], push)
     add_conflicts(cards, rows, desk_items)
     ui_state = table.read_display_object(decisions.state_path("decisions-ui-state.json"), warnings,
                                          "Could not read DECIDE UI state. Snoozes are unavailable.")
@@ -381,7 +440,7 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True):
         card["stale"] = not fresh(cid)
     eligible = {cid: card for cid, card in cards.items()
                 if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
-    slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings), fill)
+    slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings), fill, now)
     return slots, rows, cards, legacy_open, warnings, hidden, now
 
 
@@ -418,9 +477,11 @@ def show(width=None, receipt=False):
             lesson = None
     with queue_lock(warnings) as locked_path:
         path = locked_path
-        if quiet_setting(warnings).get("quietQueue") is False:
+        config = quiet_setting(warnings)
+        if config.get("quietQueue") is False:
             print(CLASSIC + ("\n" + drafts if drafts else ""))
             return 0
+        push = release_push(config, warnings, stale.utcnow())
         if path is None and receipt:
             raise ValueError("Could not lock the queue to issue a view receipt.")
         path = path or decisions.state_path(STATE_FILE)
@@ -430,7 +491,7 @@ def show(width=None, receipt=False):
         state = queue_state(path, warnings)
         saved = saved_slots(state)
         slots, rows, cards, legacy_open, warnings, hidden, now = view(
-            None, saved, warnings, failed_checks(state))
+            None, saved, warnings, failed_checks(state), push=push)
         checked = check_visible_pins(slots, rows)
         if checked:
             # Remote checks run outside the decision-store lock. Read the file again
@@ -452,7 +513,7 @@ def show(width=None, receipt=False):
                     failures[cid] = version
                     warnings.add(cid + " is out of date. Run fleet decisions ll for details.")
             slots, rows, cards, legacy_open, warnings, hidden, now = view(
-                current, slots, warnings, failures, fill=False)
+                current, slots, warnings, failures, fill=False, push=push)
             if failures:
                 state["failedChecks"] = failures
             else:
@@ -740,6 +801,43 @@ def mode(value):
     return show(receipt=True)
 
 
+def release_status(push):
+    if not push:
+        return "Release push is off."
+    until = stale.parse_iso(push["until"]).astimezone().isoformat(timespec="minutes")
+    return "Release push on until %s: repos %s; lanes %s" % (
+        until, ", ".join(push.get("repos") or []) or "(none)", ", ".join(push.get("lanes") or []) or "(none)")
+
+
+def release(action, duration=None, repos=None, lanes=None):
+    """Turn the release push on or off, or show it. Any session may: it only orders the view, never answers."""
+    now = stale.utcnow()
+    with queue_lock() as path:
+        config_path = decisions.state_path("decisions-ui.json")
+        if action != "status" and (os.path.islink(config_path) or os.path.islink(path)):
+            raise ValueError("Cannot change the DECIDE view through a symbolic link.")
+        config = quiet_setting(set(), strict=True)
+        if action == "on":
+            if any(not value for value in (repos or []) + (lanes or [])):
+                raise ValueError("--repo and --lane-prefix take a non-empty value.")
+            span = stale.parse_duration(duration or RELEASE_FOR)
+            if span is None:
+                raise ValueError("--for takes a duration such as 90m, 6h or 1d.")
+            config[RELEASE_KEY] = {
+                "until": (now + span).strftime("%Y-%m-%dT%H:%M:%SZ"), "repos": repos or RELEASE_REPOS,
+                "lanes": lanes or RELEASE_LANES, "by": os.environ.get("FLEET_NAME") or "human",
+                "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        elif action == "off" and RELEASE_KEY in config:
+            del config[RELEASE_KEY]
+        if action != "status":
+            mesh._atomic_write(config_path, json.dumps(config, indent=2) + "\n")
+        warnings = set()
+        print(release_status(release_push(config, warnings, now)))
+        for warning in sorted(warnings):
+            print(warning)
+    return 0
+
+
 def call_showing(shown):
     """Whether a call on the screen could take a bare word as its answer. When in doubt, yes."""
     if shown:
@@ -813,6 +911,14 @@ def main(args):
         parser = argparse.ArgumentParser(prog="fleet decisions queue mode")
         parser.add_argument("value", choices=("quiet", "classic"), nargs="?")
         return mode(parser.parse_args(args[1:]).value)
+    if args[:1] == ["release"]:
+        parser = argparse.ArgumentParser(prog="fleet decisions queue release")
+        parser.add_argument("action", choices=("on", "off", "status"), nargs="?", default="status")
+        parser.add_argument("--for", dest="duration", metavar="DURATION", help="how long it stays on (default 6h)")
+        parser.add_argument("--repo", action="append", help="a release repo, OWNER/NAME or NAME (repeat)")
+        parser.add_argument("--lane-prefix", action="append", help="a release lane name prefix (repeat)")
+        options = parser.parse_args(args[1:])
+        return release(options.action, options.duration, options.repo, options.lane_prefix)
     parser = argparse.ArgumentParser(prog="fleet decisions queue")
     parser.add_argument("--width", type=int)
     parser.add_argument("--receipt", action="store_true")

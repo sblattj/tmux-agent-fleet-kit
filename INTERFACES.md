@@ -368,6 +368,17 @@ fleet decisions lessons on|off|pause|next|status|list   lessons and quizzes in D
                                          is no longer on screen records nothing. A state file that can't be read or written never
                                          blocks a call. Before going back to an older kit run `lessons off`.
 fleet decisions queue mode [quiet|classic]  switch pane view (no argument toggles).
+fleet decisions queue release [on|off|status] [--for DURATION] [--repo REPO]... [--lane-prefix PREFIX]...
+                                         Q822 release push, any role. `on` writes `releaseQueue` {until, repos, lanes, by, at}
+                                         to decisions-ui.json (default 6h, repos [tmux-agent-fleet-kit], lanes [kit-]); `off`
+                                         removes it; other settings are kept. Prints `Release push on until TIME: repos ...;
+                                         lanes ...` or `Release push is off.`; a bad --for exits 1. While on and unexpired, the
+                                         quiet view's redraw ranks release calls (subject repo OWNER/NAME, or NAME with any owner;
+                                         or asker, source or joined asker starting with a lane prefix) and calls due within 30
+                                         minutes first, frees a slot held by another call for a release call no empty slot can
+                                         take (a call due within 30 minutes keeps its slot), and prints
+                                         `Release push: release calls first. N others wait.` first. Answer checks and receipts are
+                                         unchanged. An invalid setting warns `Invalid releaseQueue setting. Release push is off.`
 fleet decisions queue input [--shown RECEIPT] [--send-card N ID VERSION] [--context calls|quiz] [--card RECEIPT] "<words>"
                                          DECIDE's typed line. Human or DECIDE only (exit 4 otherwise). Prints one JSON line, exit 0:
                                          {"route":"quiz"} when --context quiz; {"route":"send",number,id,version} for `send N` with
