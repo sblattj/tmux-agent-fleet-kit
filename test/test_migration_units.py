@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,6 +73,60 @@ class Contract(unittest.TestCase):
             with self.assertRaisesRegex(core.Refusal, "one.json changed outside migration"):
                 getattr(unit, action)()
         self.assertEqual(target.read_text(), "mine\n")
+
+    def inbox_unit(self, record=None, sources=("mail-a",)):
+        import fleet_migration_settings as settings
+        unit = self.again(settings.InboxAccepted(self.ctx(), "inbox-accepted", "write", {"sources": list(sources)}))
+        unit.record = dict(record or {})
+        return unit
+
+    def inbox_files(self):
+        lists = self.tmp / "state/inbox-poll"
+        accepted = json.loads((lists / "accepted.json").read_text()) if (lists / "accepted.json").exists() else None
+        log = (lists / "sources-log.jsonl").read_text().splitlines() if (lists / "sources-log.jsonl").exists() else []
+        return accepted, log
+
+    def test_inbox_accepted_list_retries_after_a_kill_and_keeps_the_humans(self):
+        at = "2026-12-01T00:00:00Z"
+        mine = {"sources": {"mail-a": at}, "conversations": {}, "declined": {}, "at": at, "by": "upgrade"}
+        row = {"at": at, "by": "upgrade", "how": "upgrade", "source": None, "added": ["mail-a"], "dropped": []}
+        # Killed after remember(at=...), before the write: the retry writes the list and one log row, then no more.
+        for _ in range(2):
+            unit = self.inbox_unit({"at": at})
+            unit.apply()
+            self.assertTrue(unit.done())
+        self.assertEqual(self.inbox_files(), (mine, [json.dumps(row, sort_keys=True)]))
+        lists = self.tmp / "state/inbox-poll"
+        self.assertEqual((lists / "accepted.json").stat().st_mode & 0o777, 0o600)
+        # Killed after the write, before the log row, with a line a kill cut short: the row is added once.
+        (lists / "sources-log.jsonl").write_text('{"at": "2026-')
+        for _ in range(2):
+            self.inbox_unit({"at": at}).apply()
+        self.assertEqual(self.inbox_files(), (mine, ['{"at": "2026-', json.dumps(row, sort_keys=True)]))
+        # The human changed the list after the write: a retry leaves it and adds no row.
+        theirs = dict(mine, sources={}, by="human:me")
+        (lists / "accepted.json").write_text(json.dumps(theirs))
+        before = self.inbox_files()
+        self.inbox_unit({"at": at}).apply()
+        self.assertEqual(self.inbox_files(), before)
+        # A first apply that finds a list (the poll wrote it after the plan) keeps it and says so.
+        unit = self.inbox_unit()
+        unit.apply()
+        self.assertEqual((self.inbox_files(), unit.record), (before, {"kept": True}))
+
+    def test_inbox_accepted_plan_knows_a_fleet_that_moved_before_it(self):
+        import fleet_migration_settings as settings
+        (self.tmp / "config/inbox.toml").write_text('[sources.mail-a]\ncmd = ["true"]\nkind = "mail"\n')
+        cases = {(None, ()): False, ("rolled-back", ("fleet_migration_save",)): False,
+                 ("applying", ("fleet_migration_save",)): True, ("complete", ("fleet_migration_save",)): True}
+        for (phase, entries), late in cases.items():
+            with self.subTest(phase=phase), mock.patch.object(core, "Journal") as journal:
+                journal.return_value.phase, journal.return_value.entries = phase, list(entries)
+                [unit] = settings.inbox_units(self.ctx())
+                self.assertEqual(unit.plan, {"sources": [] if late else ["mail-a"], "late": late})
+        (self.tmp / "state/inbox-poll").mkdir()
+        (self.tmp / "state/inbox-poll/sources-log.jsonl").write_text("")
+        self.assertEqual(settings.inbox_units(self.ctx()), [])  # a deleted list is the human's: not written again
 
     def test_all_refusals_are_reported_and_a_fault_names_its_unit(self):
         class Bad(core.Unit):
