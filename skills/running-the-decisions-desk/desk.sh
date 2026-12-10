@@ -185,7 +185,16 @@ case $cmd in
         jq -e --arg a "$a" '.status=="answered-elsewhere" and .answer==$a' <<<"$row" >/dev/null || exit 4
         record_elsewhere "$id" "$a" ;;
   amend) mesh may-answer || exit $?
-        id=$(need_gid "$1") a=$2; shift 2
+        # a call answered over the mesh (decision_answer, pick) never went through  desk.sh take, so it has no desk
+        # item: the store resolves it (and refuses an id it doesn't hold), like the desk's own items (issue #594)
+        id=$(gid "$1") a=$2
+        if [ -z "$id" ]; then
+          err=$(mesh get "$1" --desk-copy 2>&1 >/dev/null) || {
+            case $err in "no such decision"*) echo "no desk item or decisions.jsonl call $1" >&2 ;; *) echo "$err" >&2 ;; esac
+            exit 1; }
+          id=$1
+        fi
+        shift 2
         mesh amend "$id" "$a" "$(to_json "$@")" "$here/desk.sh" ;;
   _record-amend) mesh may-answer || exit $?
         id=$1 a=$2 st=$3 at=$4
