@@ -8,8 +8,9 @@
   and checks a subset (SYSTEM=N:FILE); a missing name and a file run outside the set are red; part.json holds one unit per process. One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
 - workflow: tests.yml has its triggers (push, pull request, nightly schedule, dispatch input), the matrix has exactly the
-  parts the last job expects for each macOS shape (full 5, set 5 of test/macos_set.txt) and for Linux, and that job always runs,
+  parts the last job expects for each macOS shape (full 5, set 5 of test/macos_set.txt, pr 1 of test/macos_pr_set.txt, a subset of the set) and for Linux, and that job always runs,
   needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
+  The README lists exactly the files of the set a pull request no longer runs on macOS.
 Run: python3 -m unittest test/test_ci_parts.py
 """
 import collections
@@ -432,27 +433,35 @@ def workflow_problems(text):
     on = [x for x in block(text, "on:") if not x.startswith("        description:")]
     if on != ["  pull_request:", "  push:", "    branches: [main]", "    tags: ['v*']", "  schedule:",
               "    - cron: '17 6 * * *'", "  workflow_dispatch:", "    inputs:", "      macos:", "        type: choice",
-              "        options: [set, full]", "        default: set", "      jobs:", "        type: string",
+              "        options: [set, full, pr]", "        default: set", "      jobs:", "        type: string",
               "        default: ''", "      macos_runner:", "        type: string", "        default: ''"]:
         out.append(f"triggers: {on}")
     last = block(text, "  complete:")
-    # the matrix is one expression holding both macOS shapes (each with the same Linux rows); the last job's expectation
-    # for macOS uses the same condition. Whole-expression regexes, so a changed condition or row is red.
+    # the matrix is one expression holding three macOS shapes (each with the same Linux rows): full, then pr, else
+    # set. The last job's expectation for macOS uses the same two conditions. Whole-expression regexes, so a changed
+    # condition or row is red.
     m = re.search(r"include: >-\n(.*?)\n    defaults:", text, re.S)
-    inc = re.fullmatch(r"\$\{\{ fromJSON\((\(.*\)) && '(\[.*\])' \|\| '(\[.*\])'\) \}\}", " ".join(m[1].split()) if m else "")
-    d = re.search(r"DARWIN: \$\{\{ (\(.*\)) && '([^']*)' \|\| '([^']*)' \}\}", "\n".join(last))
+    inc = re.fullmatch(r"\$\{\{ fromJSON\((\(.*\)) && '(\[.*\])' \|\| \((\(.*\)) && '(\[.*\])' \|\| '(\[.*\])'\)\) \}\}",
+                       " ".join(m[1].split()) if m else "")
+    d = re.search(r"DARWIN: \$\{\{ (\(.*\)) && '([^']*)' \|\| \((\(.*\)) && '([^']*)' \|\| '([^']*)'\) \}\}",
+                  "\n".join(last))
     if not inc or not d:
         out.append("parts: the matrix include expression or the DARWIN expectation is not in the expected form")
     else:
-        if inc[1] != d[1]:
+        if (inc[1], inc[3]) != (d[1], d[3]):
             out.append("parts: the matrix and the last job pick the macOS shape by different conditions")
         for c in ("push", "schedule", "workflow_dispatch", "inputs.macos == 'full'"):
             if c not in inc[1]:
-                out.append(f"parts: the macOS shape condition does not mention {c}")
+                out.append(f"parts: the full shape condition does not mention {c}")
+        for c in ("github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integ/')",
+                  "inputs.macos == 'pr'"):
+            if c not in inc[3]:
+                out.append(f"parts: the pr shape condition does not mention {c}")
         linux = re.search(r"--expect Linux=(\d+)", "\n".join(last))
         if '--expect "$DARWIN"' not in "\n".join(last) or not linux:
             out.append("parts: the last job does not pass --expect \"$DARWIN\" and --expect Linux=N")
-        for shape, rows, expect in (("full", inc[2], d[2]), ("set", inc[3], d[3])):
+        shapes = {}
+        for shape, rows, expect in (("full", inc[2], d[2]), ("pr", inc[4], d[4]), ("set", inc[5], d[5])):
             em = re.fullmatch(r"Darwin=(\d+)(?::(\S+))?", expect)
             try:
                 rows = json.loads(rows)
@@ -462,13 +471,16 @@ def workflow_problems(text):
                 out.append(f"parts ({shape}): unreadable matrix rows or expectation {expect!r}")
                 continue
             n, setf, nl = int(em[1]), em[2], int(linux[1])
+            shapes[shape] = (n, setf)
             want = [{"os": "macos-latest", "part": f"{i}/{n}", "id": i, **({"set": setf} if setf else {})}
                     for i in range(1, n + 1)]
             want += [{"os": "ubuntu-latest", "part": f"{i}/{nl}", "id": i} for i in range(1, nl + 1)]
             if rows != want:
                 out.append(f"parts ({shape}): the matrix has {rows}, the last job expects {want}")
-        if (inc[2] and json.loads(inc[2])[0].get("set")) or not json.loads(inc[3])[0].get("set"):
-            out.append("parts: the full shape must not use a set and the set shape must")
+        if shapes.get("full", (0, None))[1] or shapes.get("set", (0, None))[1] != "test/macos_set.txt":
+            out.append("parts: the full shape must not use a set and the set shape must use test/macos_set.txt")
+        if "pr" in shapes and shapes["pr"] != (1, "test/macos_pr_set.txt"):
+            out.append(f"parts (pr): a pull request runs one macOS job of test/macos_pr_set.txt, not {shapes['pr']}")
     if "--no-shard" in text:
         out.append("--no-shard is back")
     # whole lines, so a step's deeper-indented `if: always()` never stands in for the job's own
@@ -504,6 +516,24 @@ class Workflow(unittest.TestCase):
         self.assertEqual(run_all.load_set(os.path.join(HERE, "macos_set.txt")), names)
         self.assertIn("test/macos_set.txt", self.text)
 
+    def test_macos_pr_set_file(self):
+        with open(os.path.join(HERE, "macos_pr_set.txt")) as f:
+            names = [x.strip() for x in f.read().splitlines() if x.strip() and not x.startswith("#")]
+        whole = run_all.load_set(os.path.join(HERE, "macos_set.txt"))
+        self.assertTrue(names, "a pull request runs no macOS test")
+        self.assertEqual(names, sorted(set(names)))
+        self.assertEqual([n for n in names if n not in whole], [], "not in test/macos_set.txt")
+        self.assertEqual(run_all.load_set(os.path.join(HERE, "macos_pr_set.txt")), names)
+        self.assertIn("test/macos_pr_set.txt", self.text)
+
+    def test_readme_lists_what_a_pull_request_no_longer_runs_on_macos(self):
+        whole = run_all.load_set(os.path.join(HERE, "macos_set.txt"))
+        pr = run_all.load_set(os.path.join(HERE, "macos_pr_set.txt"))
+        with open(os.path.join(ROOT, "README.md")) as f:
+            line = [x for x in f.read().splitlines() if x.startswith("A pull request that is not from an `integ/` branch")]
+        self.assertEqual(len(line), 1, "the README paragraph is missing")
+        self.assertEqual(re.findall(r"`(test_[^`]+)`", line[0]), [n for n in whole if n not in pr])
+
     def test_workflow_is_whole(self):
         self.assertEqual(workflow_problems(self.text), [])
 
@@ -529,7 +559,18 @@ class Workflow(unittest.TestCase):
                 ("condition differs in the last job", "inputs.macos == 'full')) && 'Darwin=5'",
                  "inputs.macos == 'set')) && 'Darwin=5'", "different conditions"),
                 ("schedule removed", "  schedule:\n    - cron: '17 6 * * *'\n", "", "triggers"),
-                ("dispatch input removed", "        options: [set, full]\n", "", "triggers"),
+                ("dispatch input removed", "        options: [set, full, pr]\n", "", "triggers"),
+                ("pr input dropped", "options: [set, full, pr]", "options: [set, full]", "triggers"),
+                ("pr runs two macOS jobs", '{"os":"macos-latest","part":"1/1","id":1,"set":"test/macos_pr_set.txt"}',
+                 '{"os":"macos-latest","part":"1/2","id":1,"set":"test/macos_pr_set.txt"},'
+                 '{"os":"macos-latest","part":"2/2","id":2,"set":"test/macos_pr_set.txt"}', "parts (pr)"),
+                ("pr expect changed", "'Darwin=1:test/macos_pr_set.txt'", "'Darwin=2:test/macos_pr_set.txt'", "parts (pr)"),
+                ("pr expect loses its set", "'Darwin=1:test/macos_pr_set.txt'", "'Darwin=1'", "parts (pr)"),
+                ("pr runs the whole set", "test/macos_pr_set.txt\"}", "test/macos_set.txt\"}", "parts (pr)"),
+                ("integ PRs cut to one job", "\n          || (((github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integ/'))",
+                 "\n          || (((github.event_name == 'pull_request')", "pr shape condition"),
+                ("pr condition differs in the last job", "inputs.macos == 'pr')) && 'Darwin=1",
+                 "inputs.macos == 'set')) && 'Darwin=1", "different conditions"),
                 ("no-shard back", "python3 test/run_all.py ${JOBS", "python3 test/run_all.py --no-shard ${JOBS", "--no-shard")):
             with self.subTest(name):
                 self.assertEqual(self.text.count(old), 1, "the text to break is not there exactly once")
