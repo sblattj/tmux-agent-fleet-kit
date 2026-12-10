@@ -258,6 +258,7 @@ test_outbox_review.sh	72.2
 test_outbox_review_second.sh	72.2
 test_outbox_role_trust.sh	30.5
 test_outbox_send.sh	18.0
+test_outbox_whosaid_example.sh	3.0
 test_overtaken.py	73.9
 test_own_tmux_cleanup.sh	6.0
 test_pane_owner.py	0.2

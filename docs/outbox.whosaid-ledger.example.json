@@ -1,0 +1,18 @@
+{
+  "adapter": {
+    "format": "fleet",
+    "stage": ["whosaid", "drafts", "stage-file", "{stage_file}"],
+    "replace": ["whosaid", "drafts", "stage-file", "{stage_file}", "--replace"]
+  },
+  "send": {
+    "enabled": false,
+    "snapshot": true,
+    "require_typed_turn": false,
+    "command": ["env", "WHOSAID_DRAFTS_SEND=1", "whosaid", "drafts", "send", "{id}", "--snapshot", "--approval-file", "{approval_file}"],
+    "unconfirmed_exit": [3],
+    "apps": ["teams"],
+    "builtin": [],
+    "not_delivered_exit": []
+  },
+  "switches": {"teams": false, "messages": false}
+}

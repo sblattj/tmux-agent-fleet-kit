@@ -62,7 +62,7 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox config               the resolved config (send on or off, adapter commands)
 
 Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/outbox.json:
-  {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}"], "replace": [argv, "{id}"],
+  {"adapter": {"format": "fleet"|"whosaid", "list": [argv], "stage": [argv, "{id}", "{stage_file}"], "replace": [argv, "{id}"],
                "reconcile": [argv]},
    "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"], "unconfirmed_exit": [3],
             "apps": ["teams"], "not_delivered_exit": []},
@@ -72,8 +72,11 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   false. copy.command replaces the built-in macOS clipboard copy.
   The send command reports a message ID or explicit confirmation. A configured unconfirmed exit leaves the
   draft in delivery-unclear for reconciliation. The approval is spent before invoking the adapter.
-  {approval_file} points to the approved snapshot receipt, valid for the duration of the send command.
-  No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json has a whosaid example.
+  {approval_file} points to the approved snapshot receipt, valid for the duration of the send command; its keys
+  and what a custom command must refuse: docs/design/outbox-desk.md, "The send receipt". {stage_file} in
+  adapter.stage is the draft's routing, body file and attachment paths for a stager, while the stage command runs.
+  No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json sends whosaid drafts and
+  docs/outbox.whosaid-ledger.example.json sends drafts added here, both through whosaid.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md, and the files of
 lib/fleet_outbox_living.py: living.json, parts/<sha256>.md).
 Env: FLEET_STATE, FLEET_ROLE (can refuse, never grants), FLEET_NAME,
@@ -746,11 +749,12 @@ def run_group(argv, timeout, input=None, keep=False, **kw):
     return subprocess.CompletedProcess(argv, p.returncode, out, err)
 
 
-def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None):
+def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,), with_rc=False, pass_fds=(), timeout=None,
+                stage_file=None):
     what = "adapter command %s (%s)" % (name, argv[0])
     timeout = adapter_timeout() if timeout is None else timeout
     argv = [a.replace("{id}", mid or "").replace("{approval_file}", approval_file or "")
-            .replace("{approval}", approval or "") for a in argv]
+            .replace("{stage_file}", stage_file or "").replace("{approval}", approval or "") for a in argv]
     try:
         p = run_group(argv, timeout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=pass_fds)
     except subprocess.TimeoutExpired:
@@ -985,6 +989,35 @@ def _whosaid_staged(mid, out):
     raise Fail("%s was not staged: whosaid exited 0 without saying it staged it" % mid)
 
 
+@contextmanager
+def stage_file(m):
+    """{stage_file} in adapter.stage (issue #593): what a stager needs to put a draft that lives only in this ledger into
+    the app's compose box, since a fixed argv can't carry a list of attachments. The body is the ledger's own file,
+    the bytes the send receipt hashes later; attachments are the original files, so the app names each chip after
+    the file the receipt names. The file exists only while the command runs."""
+    if not living.local(m):
+        raise Fail("%s: {stage_file} is for drafts added with fleet outbox add; this one came from the adapter" % m["id"])
+    body = body_path(m["id"])
+    try:
+        digest = hashlib.sha256(Path(body).read_bytes()).hexdigest()
+    except OSError:
+        raise Fail("%s: cannot read its body to stage it" % m["id"])
+    if digest != m.get("sha"):
+        raise Fail("%s: its body differs from its ledger hash; refresh and verify it" % m["id"])
+    for path in m.get("attachments", []):
+        check_attachment(path)
+    folder = Path(tempfile.mkdtemp(prefix="stage-", dir=ODIR))
+    try:
+        path = folder / "stage.json"
+        path.write_text(json.dumps({
+            "id": m["id"], "app": m.get("app"), "destination": m.get("chat"), "threadId": m.get("threadId"),
+            "body_file": os.path.abspath(body), "bodyHash": digest,
+            "attachments": [os.path.abspath(p) for p in m.get("attachments", [])], "mentions": []}))
+        yield str(path)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 def cmd_stage(a):
     """Q793: a draft that is already staged is refused unless --replace, which runs the adapter's replace command; on a
     draft that isn't staged --replace runs the plain stage command, so whosaid keeps its double-send guards. A whosaid
@@ -1002,7 +1035,11 @@ def cmd_stage(a):
             raise Fail("%s: --replace needs the adapter's replace command (adapter.replace in %s); nothing was run"
                        % (a.id, cfg["path"]))
     if argv:
-        out = run_adapter(name, argv, mid=a.id)
+        if any("{stage_file}" in word for word in argv):
+            with stage_file(m) as path:
+                out = run_adapter(name, argv, mid=a.id, stage_file=path)
+        else:
+            out = run_adapter(name, argv, mid=a.id)
         if ad["format"] == "whosaid":
             _whosaid_staged(a.id, out)
     return _transition(a, "stage", "staged", seen=_already_staged(a, ran=bool(argv)), stagedSha=m.get("sha"),
@@ -1302,6 +1339,12 @@ def send_payload(m, cfg, verb):
             # whosaid only knows Teams chats, and a copy needs no thread.
             if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
                 raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
+            # A stager fed by {stage_file} fills the compose box; a sender that only presses (whosaid --snapshot)
+            # finds it empty unless this exact text was staged, so refuse before the approval is spent.
+            if (verb == "send" and app not in cfg["sendBuiltin"]
+                    and any("{stage_file}" in word for word in adapter.get("stage") or [])
+                    and (m["state"] != "staged" or m.get("stagedSha") != m.get("sha"))):
+                raise Fail("send: stage the draft (fleet outbox stage %s) before sending it" % m["id"])
             body = Path(body_path(m["id"])).read_bytes()
             text = body.decode("utf-8")
             paths = m.get("attachments", [])
@@ -2014,7 +2057,10 @@ def confirmed_message(out, adapter_format, approval, approval_file):
     except (ValueError, RecursionError):
         result = None
     if isinstance(result, dict):
-        if adapter_format == "whosaid" and whosaid_confirmed(result, approval, approval_file):
+        # whosaid's sender confirms a press by the emptied box and the shown message and names no message id. It
+        # prints this receipt for a whosaid draft and, with --snapshot, for a draft that lives only in this ledger
+        # (format fleet), so both formats take it (issue #593).
+        if whosaid_confirmed(result, approval, approval_file):
             return None
         ids = set()
         confirmed = False

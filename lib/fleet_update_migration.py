@@ -612,6 +612,95 @@ def command_source_notices(roots):
     return lines
 
 
+OUTBOX_0X_MARKERS = ("staged", "approvals/", "approval_path")  # what a 0.x send command checks or reads
+OUTBOX_1X_MARKERS = ("delivery-unclear", "bodyHash", "body_file", "sendSnapshot", "--snapshot")  # 1.0 receipt words
+
+
+def outbox_config_path(roots):
+    """The file fleet outbox reads (lib/fleet_outbox.py config_path): $FLEET_OUTBOX_CONFIG first."""
+    override = os.environ.get("FLEET_OUTBOX_CONFIG")
+    return Path(override) if override else roots.target("config", "outbox.json")
+
+
+def outbox_script_is_0x(argv):
+    """A box-local send script that still reads the 0.x approval file or wants the draft staged, and knows nothing of
+    the 1.0 receipt. Read as text only; the program in PATH (whosaid) is not looked at."""
+    for word in argv[1:]:
+        path = Path(os.path.expanduser(word))
+        if not path.is_absolute() or not path.is_file():
+            continue
+        try:
+            if path.stat().st_size > 1024 * 1024:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if any(m in text for m in OUTBOX_0X_MARKERS) and not any(m in text for m in OUTBOX_1X_MARKERS):
+            return path.name
+    return None
+
+
+def outbox_send_notices(roots):
+    """One NOTICE line when outbox.json turns sending on but 1.x would copy every draft instead: a 0.x config has no
+    send.snapshot and no app switch, and a 0.x send command reads the approval file approve wrote and wants the draft
+    staged. On 1.x the receipt ({approval_file}) is written at send time and the draft is delivery-unclear while the
+    command runs (docs/design/outbox-desk.md, "The send receipt"). A notice, not a refusal: the move leaves the file
+    alone, and `fleet outbox switches` names the same reasons after it."""
+    path = outbox_config_path(roots)
+    try:
+        cfg, image = read_object(path)
+    except Refusal as exc:
+        return [f"migration: NOTICE can't check {path.name} for a send command 1.x can't use: {exc}"]
+    send = cfg.get("send")
+    if image is None or not isinstance(send, dict) or send.get("enabled") is not True:
+        return []  # sending was off, so a copy is what this box did before
+    try:
+        return outbox_send_notice(path, cfg, send)
+    except Exception as exc:  # a notice must never stop the move it reports on
+        return [f"migration: NOTICE can't check {path.name} for a send command 1.x can't use: {type(exc).__name__}"]
+
+
+def outbox_send_notice(path, cfg, send):
+    sys.path.insert(0, str(MODULE.parent))
+    import fleet_outbox_living as living  # the predicate `fleet outbox switches` uses, so the two can't drift
+
+    command = send.get("command")
+    argv = [str(word) for word in command] if isinstance(command, list) and command else []
+    adapter = cfg.get("adapter") if isinstance(cfg.get("adapter"), dict) else {}
+    switches = cfg.get("switches") if isinstance(cfg.get("switches"), dict) else {}
+    apps = send.get("apps", ["teams"]) if isinstance(send.get("apps", ["teams"]), list) else []
+    todo = []
+    builtin = send.get("builtin") or []
+    if apps:
+        todo += living.missing_settings({"send": {"snapshot": send.get("snapshot") is True, "command": argv or None},
+                                         "adapter": {"format": adapter.get("format", "fleet"),
+                                                     "show": adapter.get("show")}})
+    todo += [f"set switches.{app} to true" for app in [*apps, *builtin]
+             if app in living.SWITCHED_APPS and switches.get(app) is not True]
+    old = outbox_script_is_0x(argv) if argv else None
+    if not todo and not old:
+        return []
+    words = argv[1:] if argv and os.path.basename(argv[0]) == "env" else argv
+    while words and "=" in words[0] and not words[0].startswith("-"):  # env's assignments
+        words = words[1:]
+    program = os.path.basename(words[0]) if words and "=" not in words[0] else "command"
+    program = "(" + program + (", " + old if old else "") + ")"
+    line = f"migration: NOTICE {path.name} turns sending on, but "
+    line += ("1.x copies every draft by hand until you " + "; ".join(todo)) if todo else \
+        "its send command still reads the 0.x approval file or wants the draft staged"
+    if any(os.path.basename(word) == "whosaid" for word in argv) and not old:
+        line += (". whosaid reads the 1.x receipt from v1.64.0 on, and only with WHOSAID_DRAFTS_SEND=1 in its "
+                 "environment: compare send.command with docs/outbox.example.json")
+    elif old or any("snapshot" in item or "approval_file" in item for item in todo):
+        line += (f". The send command {program} must read the 1.x receipt: it is written "
+                 "at send time, not at approve, and the draft is delivery-unclear, not staged, while the command runs. "
+                 "Port it to the receipt in docs/design/outbox-desk.md, or send Teams through whosaid "
+                 "(docs/outbox.example.json)")
+        line += ", before you set send.snapshot" if send.get("snapshot") is not True else \
+            ": until then it refuses every send, and each refusal spends an approval"
+    return [line]
+
+
 def require_layout_off():
     if os.environ.get("FLEET_DESK_LAYOUT") == "1":
         raise Refusal("adaptive desk layout is enabled; run fleet desks layout disable and unset FLEET_DESK_LAYOUT")
@@ -1087,7 +1176,7 @@ def operate(roots, args):
             journal.apply(ctx)
     say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
     if first:
-        for line in command_source_notices(roots):
+        for line in command_source_notices(roots) + outbox_send_notices(roots):
             say(line)
     layout_on(ctx, first)
 
@@ -1106,7 +1195,7 @@ def preview(journal, ctx):
     for unit in [*units, *fresh]:
         say(f"migration: {unit.label}")
     if is_first_move(journal):
-        for line in command_source_notices(ctx.roots):
+        for line in command_source_notices(ctx.roots) + outbox_send_notices(ctx.roots):
             say(line)
 
 

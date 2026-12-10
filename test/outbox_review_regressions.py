@@ -50,6 +50,9 @@ if mode == "send":
         print((root / "receipt-stderr").read_text(), file=sys.stderr, end="")
     output = (root / "receipt-output").read_text()
     print(output.replace('"fixture-approval-file"', json.dumps(os.path.abspath(sys.argv[3]))), end="")
+elif mode == "stage":
+    (root / "stage-copy.json").write_text(Path(sys.argv[3]).read_text())
+    print(draft + ": staged")
 elif mode == "show":
     if (root / "slow-show").exists():
         (root / "reading").touch()
@@ -566,6 +569,66 @@ class FleetTests(unittest.TestCase):
                 self.assertIsNone(self.row(draft).get("messageId"))
                 self.run_fleet("send", draft, desk="outbox", rc=1)
                 self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
+
+    def test_ledger_only_draft_takes_the_whosaid_snapshot_receipt(self):
+        # Issue #593: `whosaid drafts send ID --snapshot` sends a draft that lives only in this ledger (format fleet)
+        # and confirms the press the way it does for its own drafts: emptied box, shown message, no message id.
+        damaged = (("box_emptied", False), ("id", "other-draft"), ("hash", "wrong-hash"),
+                   ("chat", "Other Chat"), ("thread_id", "19:other@thread.v2"), ("exit", 1),
+                   ("approval.decision_id", "other-decision"), ("approval.file", "other-file"))
+        for index, (field, value) in enumerate(((None, None), *damaged)):
+            with self.subTest(field=field, value=value):
+                draft = "ledger-only-%d" % index
+                thread = "19:%032x@thread.v2" % (index + 0xabc)
+                self.draft(draft, "Fixture Chat " + draft, "--thread", thread)
+                card = self.approve(draft, "--decision", "fixture-decision")
+                digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+                receipt = {
+                    "id": draft, "chat": "Fixture Chat " + draft, "thread_id": thread, "hash": digest,
+                    "target": "fake-target", "title": "Chat | Fixture Chat | Microsoft Teams",
+                    "ok": True, "result": "sent", "sent": True, "box_emptied": True, "message_shown": True,
+                    "mid": None, "attempt_at": "2026-01-01T00:00:00.000Z", "exit": 0,
+                    "approval": {"id": draft, "hash": digest, "by": "human", "words": "send %d" % card["number"],
+                                 "decision_id": "fixture-decision", "file": "fixture-approval-file", "session": None},
+                }
+                if field:
+                    key = field.split(".")[-1]
+                    (receipt["approval"] if field.startswith("approval.") else receipt)[key] = value
+                (self.root / "receipt-output").write_text(json.dumps(receipt))
+                self.run_fleet("send", draft, desk="outbox", rc=1 if field else 0)
+                self.assertEqual(self.row(draft)["state"], "delivery-unclear" if field else "sent")
+                self.assertIsNone(self.row(draft).get("messageId"))
+                self.run_fleet("send", draft, desk="outbox", rc=1)
+                self.assertEqual((self.root / "dispatches").read_text().splitlines().count(draft), 1)
+
+    def test_stage_file_stages_a_ledger_only_draft_before_its_send(self):
+        # Issue #593: whosaid's --snapshot sender only presses send, so a ledger-only draft is staged first through
+        # adapter.stage with {stage_file}; send refuses, before the approval is spent, until this exact text is staged.
+        config = json.loads(self.config.read_text())
+        config["adapter"]["stage"] = [sys.executable, str(self.adapter), "stage", "{id}", "{stage_file}"]
+        self.config.write_text(json.dumps(config))
+        page = self.root / "fixture-page.html"
+        page.write_text("<p>Fixture</p>")
+        thread = "19:%032x@thread.v2" % 0xfeed
+        self.draft("staged-ledger", "Fixture Chat", "--thread", thread, "--attachment", str(page))
+        self.approve("staged-ledger")
+        before = self.ledger.read_bytes(), self.history.read_bytes()
+        self.assertIn("fleet outbox stage staged-ledger", self.run_fleet("send", "staged-ledger", desk="outbox", rc=1))
+        self.assertEqual((self.ledger.read_bytes(), self.history.read_bytes()), before)
+        self.assertFalse((self.root / "dispatches").exists())
+
+        self.run_fleet("stage", "staged-ledger")
+        staged = json.loads((self.root / "stage-copy.json").read_text())
+        digest = hashlib.sha256(b"Preview a fixture.\n").hexdigest()
+        self.assertEqual(staged, {
+            "id": "staged-ledger", "app": "teams", "destination": "Fixture Chat", "threadId": thread,
+            "body_file": staged["body_file"], "bodyHash": digest, "attachments": [os.path.abspath(page)], "mentions": []})
+        self.assertEqual(hashlib.sha256(Path(staged["body_file"]).read_bytes()).hexdigest(), digest)
+        self.assertEqual(sorted(p.name for p in self.odir.iterdir() if p.name.startswith("stage-")), [])
+
+        self.run_fleet("send", "staged-ledger", desk="outbox")  # the approval made before the stage still counts
+        self.assertEqual((self.root / "dispatches").read_text(), "staged-ledger\n")
+        self.assertEqual(self.row("staged-ledger")["state"], "sent")
 
     def test_whosaid_sync_requires_message_evidence_after_unconfirmed_press(self):
         # Fields consumed by Fleet from whosaid 634a153's real list row after
