@@ -693,12 +693,20 @@ def check_live_desks(ctx):
         raise Refusal("\n".join(lines))
 
 
+def is_first_move(journal):
+    """Is this run the 1.0 move: a first plan, its retry, or a plan again after a rollback (roll_back keeps `settled`)?
+    A later release's units are added to a plan that already finished, so `settled` is above 0 then (#446)."""
+    return journal.phase == "rolled-back" or (journal.settled == 0 and journal.phase != "complete")
+
+
+LAYOUT_SAFE = {"RestartLast"}  # a desk restart again: `fleet desks restart` keeps the adaptive layout (#446)
+
+
 def first_move(journal, units=()):
-    """Is this run the 1.0 move (a first plan, its retry, or a plan again after a rollback), or does it restart desks?
-    Those steps were tested with the adaptive layout off only, so they still need it off. A later release's units,
-    added to a plan that already finished (`settled`), leave the desk panes alone and don't (#446)."""
-    return (journal.settled == 0 and journal.phase != "complete") or \
-        any(unit_row(unit)["module"] == "fleet_migration_desks" for unit in units)
+    """Does this run need the adaptive layout off: the 1.0 move, or a run with desk steps that close, park and start desks
+    (tested with the layout off only)? A queued restart done again, and a later release's other units, don't (#446)."""
+    return is_first_move(journal) or any(unit_row(unit)["module"] == "fleet_migration_desks" and
+                                         unit_row(unit)["kind"] not in LAYOUT_SAFE for unit in units)
 
 
 def validate_environment(ctx, moved):
@@ -710,37 +718,87 @@ def validate_environment(ctx, moved):
 # Issue #446: every applied update ends with the adaptive desk layout on. It moves live desk panes only (break-pane,
 # join-pane) and starts or stops no desk. It runs after the migration has finished, so it can only warn.
 LAYOUT_WAIT = 60  # seconds for the desks layout lock; the command itself gets 30 more
-# A later update leaves a layout the human turned off (`fleet desks layout disable`, option 0) off. The 1.0 move turns
-# it on in any case: it refuses unless the layout is off first, so its 0 is the update's, not the human's.
+# A later update leaves a layout the human turned off (`fleet desks layout disable`: option 0, or "disabling" when it
+# was cut off) off. The 1.0 move turns it on in any case: it refuses unless the layout is off first, so its 0 is the
+# update's, not the human's. Until the 1.0 move's layout step has worked, LAYOUT_PENDING in the backup directory keeps
+# that so for the next update, which tries again (a later run with desk steps does not count, Q788).
+LAYOUT_PENDING = "layout-pending"
 
 
-def layout_on(ctx, moved):
-    """Turn the adaptive desk layout on at the end of an applied update; MOVED says this run was the 1.0 move.
-    Never raises, never fails the update."""
+def own_session(ctx):
+    """The fleet's tmux session target when a ROUTE pane started from this state's launch script runs there; None with no
+    such session, False when the session is someone else's (same name, another state). Reads tmux only."""
+    session = f"={ctx.session}"
     try:
-        session = f"={ctx.session}"
-        try:
-            if ctx.tmux("has-session", "-t", session) is None:
-                return  # no tmux server: nothing to lay out yet
-        except Refusal as exc:
-            if "can't find session" in str(exc):
-                return  # no fleet session: nothing to lay out yet
-            raise
-        owner = importlib.import_module("fleet_pane_owner")
-        snap = owner.parse(ctx.tmux("list-panes", "-s", "-t", session, "-F", owner.FORMAT))
-        if not any(owner.state("ROUTE", pane, snap, str(ctx.roots.state), no_dead=True) == owner.OWN for pane in snap):
-            return  # no ROUTE pane started from this state's launch script there: not this fleet's session to lay out
-        if not moved and ctx.tmux("show-options", "-qv", "-t", session + ":",
-                                                          "@fleet-desk-layout") == "0":
+        if ctx.tmux("has-session", "-t", session) is None:
+            return None  # no tmux server
+    except Refusal as exc:
+        if "can't find session" in str(exc):
+            return None
+        raise
+    owner = importlib.import_module("fleet_pane_owner")
+    snap = owner.parse(ctx.tmux("list-panes", "-s", "-t", session, "-F", owner.FORMAT))
+    if any(owner.state("ROUTE", pane, snap, str(ctx.roots.state), no_dead=True) == owner.OWN for pane in snap):
+        return session
+    return False
+
+
+def layout_off(ctx):
+    """A rollback puts the layout back as it was before the move, which needed it off. Never raises."""
+    with suppress(OSError):
+        (ctx.roots.work / LAYOUT_PENDING).unlink()
+    try:
+        session = own_session(ctx)
+        if not session or ctx.tmux("show-options", "-qv", "-t", session + ":", "@fleet-desk-layout") in ("", "0"):
+            return
+        ctx.env["FLEET_DESKS_LOCK_WAIT"] = str(LAYOUT_WAIT)
+        code, out, err = ctx.fleet("desks", "layout", "disable", timeout=LAYOUT_WAIT + 30)
+        if code == 0:
+            say("migration: adaptive desk layout off again, as before the update")
+            return
+        why = (err.strip() or out.strip() or f"exit {code}").splitlines()[-1]
+    except Interrupted as exc:
+        why = f"stopped by signal {exc}"
+    except Exception as exc:
+        why = str(exc) or type(exc).__name__
+    say(f"WARN migration: the adaptive desk layout is still on ({why}); the rollback is done. "
+        "Run fleet desks layout disable before you update again", sys.stderr)
+
+
+def layout_on(ctx, first):
+    """Turn the adaptive desk layout on at the end of an applied update; FIRST says this run was the 1.0 move.
+    Never raises, never fails the update."""
+    pending = ctx.roots.work / LAYOUT_PENDING
+    why = None
+    try:
+        if first:
+            with suppress(OSError):
+                pending.touch()
+        first = first or pending.exists()
+        session = own_session(ctx)
+        if session is None:
+            return
+        if session is False:
+            say("migration: adaptive desk layout not turned on: no live ROUTE of this fleet in tmux session "
+                f"{ctx.session}; fleet desks layout enable turns it on")
+            return
+        if not first and ctx.tmux("show-options", "-qv", "-t", session + ":",
+                                  "@fleet-desk-layout") in ("0", "disabling"):
             say("migration: adaptive desk layout left off (it was turned off); fleet desks layout enable turns it on")
             return
         ctx.env["FLEET_DESKS_LOCK_WAIT"] = str(LAYOUT_WAIT)
         code, out, err = ctx.fleet("desks", "layout", "enable", timeout=LAYOUT_WAIT + 30)
         if code == 0:
+            with suppress(OSError):
+                pending.unlink()
             say("migration: adaptive desk layout on (fleet desks layout disable turns it off)")
             return
         why = (err.strip() or out.strip() or f"exit {code}").splitlines()[-1]
-    except (Exception, Interrupted) as exc:  # Refusal, a timeout, a tmux that can't be asked, a stop: all only warn
+    except Interrupted as exc:
+        why = f"stopped by signal {exc}"
+    except Refusal as exc:
+        why = "fleet desks layout enable did not finish in time" if "did not finish in" in str(exc) else str(exc)
+    except Exception as exc:  # a tmux that can't be asked, anything else: all only warn
         why = str(exc) or type(exc).__name__
     say(f"WARN migration: the adaptive desk layout is not on ({why}); the update is done. "
         "Run fleet desks layout enable to try again", sys.stderr)
@@ -964,6 +1022,7 @@ def operate(roots, args):
             with migration_lock(roots):
                 Journal(roots).roll_back(Ctx(roots, args.install_root, "rollback", old))
             say("migration: rolled back")
+            layout_off(Ctx(roots, args.install_root, "apply", old))
         for line in way_back(roots, args.install_root.resolve(), True, restarted_desks(roots, args, old)):
             say(line)
         return
@@ -980,6 +1039,7 @@ def operate(roots, args):
         refuse_half_rollback(journal, args)
         ctx = Ctx(roots, args.install_root, "apply", old)
         again = journal.unfinished(ctx)
+        first = is_first_move(journal)  # before apply() changes the journal
         moved = first_move(journal, again)
         if again:
             validate_environment(ctx, moved)
@@ -998,7 +1058,7 @@ def operate(roots, args):
             journal.begin(units, entries)
             journal.apply(ctx)
     say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
-    layout_on(ctx, moved)
+    layout_on(ctx, first)
 
 
 def preview(journal, ctx):

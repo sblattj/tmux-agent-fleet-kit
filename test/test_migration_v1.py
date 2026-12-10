@@ -367,7 +367,9 @@ class Migration(unittest.TestCase):
         loops = json.loads((self.state / "pr-loops.json").read_text())
         loops["loops"]["new/project#2"] = {"lane": "worker-new"}
         write_json(self.state / "pr-loops.json", loops)  # a lane goes on working after the update
-        self.run_hook(install, "--rollback")
+        self.assertEqual(self.option(), "1")
+        rolled = self.run_hook(install, "--rollback")
+        self.assertIn("migration: adaptive desk layout off again", rolled.stdout, rolled.stderr)
         self.assertEqual(panes(), before)
         self.assertFalse((self.state / "pr-poller/schedule.json").exists())
         self.assertFalse((self.config / "browser-jobs.json").exists())
@@ -379,8 +381,9 @@ class Migration(unittest.TestCase):
                 self.assertEqual(now[path], old[path], path)
         self.run_hook(install, "--rollback")
         self.assertEqual(self.run_hook(install, "--check").stdout, "migration pending: run fleet update\n")
-        self.run_hook(install)
-        self.assertEqual(self.run_hook(install, "--check").stdout, "")
+        self.assertEqual(self.option(), "0")  # the rollback turned the layout off again, as it was before the move (#446)
+        self.run_hook(install)  # so the move again needs no disable first
+        self.assertEqual((self.run_hook(install, "--check").stdout, self.option()), ("", "1"))
 
     def waiting_hook(self):
         self.state_fixture()
@@ -685,12 +688,16 @@ def wait_at(path):
         real = desks.read_text()
         desks.write_text('#!/bin/sh\n[ "$1 $2" = "layout enable" ] && { echo "FAIL fixture layout" >&2; exit 3; }\n'
                          + real.split("\n", 1)[1])
+        self.layout("@fleet-desk-layout", "0")  # what the 1.0 move asks for first
         result = self.run_hook(tree)  # exit 0: the update is done
         self.assertIn("WARN migration: the adaptive desk layout is not on (FAIL fixture layout)", result.stderr)
         self.assertIn('"phase": "complete"', (self.work / "journal.json").read_text())
-        self.assertNotEqual(self.option(), "1")
+        self.assertEqual(self.option(), "0")
         desks.write_text(real)
-        self.assertIn("migration: adaptive desk layout on", self.run_hook(tree).stdout)  # and the rerun repairs it
+        # the next update tries again: the 0 is still the move's, not the human's
+        self.assertIn("migration: adaptive desk layout on", self.run_hook(tree).stdout)
+        self.assertEqual(self.option(), "1")
+        self.assertFalse((self.work / "layout-pending").exists())
 
     def test_layout_leaves_a_session_it_does_not_own(self):
         """Same socket and session name, but the desks run from another state's launch scripts: not this fleet's."""
@@ -706,7 +713,9 @@ def wait_at(path):
         before = (self.option(), self.desk_windows())
         result = self.run_hook(tree)
         self.assertIn("migration: finished", result.stdout)
-        self.assertNotIn("adaptive desk layout", result.stdout + result.stderr)
+        said = [line for line in (result.stdout + result.stderr).splitlines() if "adaptive desk layout" in line]
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("adaptive desk layout not turned on: no live ROUTE of this fleet", said[0])
         self.assertEqual((self.option(), self.desk_windows()), before)
         self.assertNotEqual(self.desk_windows()[rows["ROUTE"]["pane"]], self.desk_windows()[rows["DECIDE"]["pane"]])
 

@@ -63,12 +63,19 @@ class Update(cases.Rehearsal):
         f.run("bash", f.kit / "install/claude.sh", "--prefix", f.tmp / "prefix", "--no-desks")
         f.fleet("desks", "up", "--no-proof", "--dir", f.work, "--cli", "claude", timeout=300)
         self.check("fresh 1.0: no old desk", checks.desks(f, seed.KEPT, gone=seed.RETIRED))
-        before = checks.everything(f)
+        before, panes = checks.everything(f), f.panes()
         f.fleet("update", timeout=300)
         # The schedule's jobs (state/schedule/, new files in learn/, pr-sweep/, watch/) run on the supervisor's own timer, which desks up
         # started, not on the update; their first run can land in this window on a slow runner.
-        self.check("fresh 1.0: an update changes nothing", [c for c in checks.untouched(before, f)
-                                                             if "FETCH_HEAD" not in c and not checks.schedule_runtime(c)])
+        # #446: the update ends by turning the adaptive desk layout on: desk panes change window, keeping id and process.
+        self.check("fresh 1.0: an update changes nothing but the layout",
+                   [c for c in checks.untouched(before, f) if "FETCH_HEAD" not in c and not checks.schedule_runtime(c)
+                    and not c.startswith("changed pane ") and "state/desk-layout." not in c])
+        layout = f.tmux("show-options", "-qv", "-t", "fleet:", "@fleet-desk-layout", code=None).stdout.strip()
+        self.check("fresh 1.0: the update turned the adaptive desk layout on", [] if layout == "1" else [f"option is {layout!r}"])
+        self.check("fresh 1.0: the layout kept every pane and process",
+                   [f"pane {k}: {v[:2]} -> {f.panes().get(k, ('gone',))[:2]}" for k, v in panes.items()
+                    if f.panes().get(k, ("gone",))[:2] != v[:2]])
         self.check("fresh 1.0: no migration files", ["migration-1.0 is there"] if seed.save_path(f).parent.exists() else [])
         self.check("fresh 1.0: no read-back message", checks.read_back(f, {}))
         self.verdict()

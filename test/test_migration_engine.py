@@ -32,7 +32,7 @@ import fleet_migration_panes  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
 import fleet_pr_lanes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
-LAYOUT_ON = core.layout_on  # Case stubs it; LayoutGuard runs the real one
+LAYOUT_ON, LAYOUT_OFF = core.layout_on, core.layout_off  # Case stubs them; LayoutGuard runs the real ones
 sys.path.insert(0, str(ROOT / "test"))
 from own_tmux import kill_own_tmux  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
@@ -55,6 +55,7 @@ class Case(unittest.TestCase):
                    mock.patch.object(core, "pending_line", lambda root: core.PENDING),  # this checkout may have a tag
                    mock.patch.object(core, "validate_environment", lambda ctx, moved: None),
                    mock.patch.object(core, "layout_on", lambda ctx, moved: None),  # test_migration_v1.py runs it
+                   mock.patch.object(core, "layout_off", lambda ctx: None),
                    mock.patch.object(core, "way_back", lambda *args, **kw: [])]
         for patch in patches:
             patch.start()
@@ -142,14 +143,106 @@ class LayoutGuard(Case):
         with mock.patch.object(ctx, "run", record), redirect_stdout(io.StringIO()) as out, \
                 redirect_stderr(io.StringIO()) as err:
             LAYOUT_ON(ctx, True)
+            LAYOUT_OFF(ctx)  # the rollback's step
         self.assertTrue(calls, "layout_on asked tmux nothing")
         for argv in calls:
             self.assertEqual(argv[0], "tmux", f"layout_on ran {argv} for a session that is not this fleet's")
             self.assertIn(next(arg for arg in argv[1:] if not arg.startswith("-")), reads, argv)
-        self.assertEqual(out.getvalue() + err.getvalue(), "")
+        self.assertEqual((out.getvalue().split(":")[:2], err.getvalue()),
+                         (["migration", " adaptive desk layout not turned on"], ""), out.getvalue())
         self.assertEqual(subprocess.run(["tmux", "show-options", "-qv", "-t", "fleet:", "@fleet-desk-layout"], text=True,
                                         capture_output=True, timeout=10).stdout.strip(), "")
 
+
+    def own_session(self, value=None):
+        """This fleet's session on the test's own socket: ROUTE runs from this state's launch script."""
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux is required")
+        launch = self.state / "launch"
+        launch.mkdir(exist_ok=True)
+        (launch / "ROUTE.sh").write_text("exec sleep 600\n")
+        (self.state / "migration-1.0").mkdir(exist_ok=True)
+        self.addCleanup(kill_own_tmux, "default")
+        subprocess.run(["tmux", "-f", "/dev/null", "new-session", "-d", "-s", "fleet", f"bash {launch / 'ROUTE.sh'}"],
+                       check=True, timeout=10)
+        if value is not None:
+            subprocess.run(["tmux", "set-option", "-t", "fleet:", "@fleet-desk-layout", value], check=True, timeout=10)
+        return core.Ctx(core.Roots(), ROOT, "apply")
+
+    def layout(self, ctx, first, answer):
+        """Run the real layout step with `fleet desks layout enable` answered by ANSWER (a result or an exception)."""
+        asked = []
+
+        def fleet(*argv, timeout):
+            asked.append(argv)
+            if isinstance(answer, BaseException):
+                raise answer
+            return answer
+        with mock.patch.object(ctx, "fleet", fleet), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
+            LAYOUT_ON(ctx, first)
+        return asked, out.getvalue() + err.getvalue()
+
+    def test_a_disable_or_a_cut_off_disable_stays_off_on_a_later_update(self):
+        for value in ("0", "disabling"):
+            with self.subTest(value=value):
+                ctx = self.own_session(value)
+                asked, said = self.layout(ctx, False, (0, "", ""))
+                self.assertEqual(asked, [])
+                self.assertIn("adaptive desk layout left off", said)
+                asked, said = self.layout(ctx, True, (0, "", ""))  # the 1.0 move turns it on regardless
+                self.assertEqual(asked, [("desks", "layout", "enable")])
+                self.assertIn("adaptive desk layout on", said)
+                kill_own_tmux("default")
+
+    def test_a_first_move_that_did_not_turn_it_on_is_tried_again(self):
+        ctx = self.own_session("0")
+        pending = self.state / "migration-1.0" / core.LAYOUT_PENDING
+        _, said = self.layout(ctx, True, (3, "", "FAIL desk layout: no room"))
+        self.assertIn("WARN migration: the adaptive desk layout is not on (FAIL desk layout: no room)", said)
+        self.assertTrue(pending.exists())
+        asked, said = self.layout(ctx, False, (0, "", ""))  # the next update, with the option still the move's 0
+        self.assertEqual((asked, pending.exists()), ([("desks", "layout", "enable")], False))
+        self.assertIn("adaptive desk layout on", said)
+        asked, said = self.layout(ctx, False, (0, "", ""))  # once it worked, a 0 is the human's again
+        self.assertEqual(asked, [])
+        self.assertIn("left off", said)
+
+    def test_a_rollback_turns_the_layout_off_again(self):
+        ctx = self.own_session("1")
+        asked = []
+
+        def fleet(*argv, timeout):
+            asked.append(argv)
+            return answers.pop(0)
+        answers = [(0, "", ""), (3, "", "FAIL no lock")]
+        with mock.patch.object(ctx, "fleet", fleet), redirect_stdout(io.StringIO()) as out, \
+                redirect_stderr(io.StringIO()) as err:
+            LAYOUT_OFF(ctx)
+            LAYOUT_OFF(ctx)  # the option is still 1 here, the fake did not turn it off: this one fails
+            subprocess.run(["tmux", "set-option", "-t", "fleet:", "@fleet-desk-layout", "0"], check=True, timeout=10)
+            LAYOUT_OFF(ctx)  # off already: nothing to do
+        self.assertEqual(asked, [("desks", "layout", "disable")] * 2)
+        self.assertIn("migration: adaptive desk layout off again", out.getvalue())
+        self.assertIn("WARN migration: the adaptive desk layout is still on (FAIL no lock); the rollback is done",
+                      err.getvalue())
+
+    def test_a_queued_restart_again_needs_no_layout_off(self):
+        def unit(kind):
+            return type(kind, (), {"__module__": "fleet_migration_desks", "key": kind, "label": kind, "plan": None})()
+        done = SimpleNamespace(settled=5, phase="complete")
+        self.assertEqual([core.first_move(done, [unit(kind)]) for kind in ("RestartLast", "Close", "StartInbox")],
+                         [False, True, True])
+
+    def test_a_timeout_or_a_stop_only_warns_in_plain_words(self):
+        ctx = self.own_session()
+        timeout = core.Refusal("fleet desks did not finish in 90 seconds; run the update again")
+        for answer, why in ((timeout, "fleet desks layout enable did not finish in time"),
+                            (core.Interrupted(15), "stopped by signal 15")):
+            with self.subTest(why=why):
+                _, said = self.layout(ctx, False, answer)
+                self.assertIn(f"WARN migration: the adaptive desk layout is not on ({why}); the update is done", said)
+                self.assertNotIn("run the update again", said)
 
 class Run(Case):
     def test_a_command_keeps_a_lock_it_was_given(self):
@@ -402,6 +495,21 @@ class Journal(Case):
         self.run_it()
         self.put("config/browser-jobs.json", {"enabled": False})  # a choice made since: the other units stay finished
         return seen
+
+    def test_only_the_first_move_overrides_a_disable(self):
+        """Q788 a: a later run that applies desk steps needs the layout off, but does not turn a disable into an on."""
+        seen = {"first": [], "moved": []}
+        with mock.patch.object(core, "layout_on", lambda ctx, first: seen["first"].append(first)), \
+                mock.patch.object(core, "validate_environment", lambda ctx, moved: seen["moved"].append(moved)):
+            work = self.lost_unit()  # runs the 1.0 move
+            work.lost = True
+            with mock.patch.object(core, "first_move", lambda journal, units=(): True):  # as if its steps were desk steps
+                self.assertIn("finished", self.run_it())
+        self.assertEqual((seen["first"], seen["moved"][-1], work.applied), ([True, False], True, 2))
+        journal = core.Journal(core.Roots())
+        self.assertFalse(core.is_first_move(journal))
+        journal.phase = "rolled-back"
+        self.assertTrue(core.is_first_move(journal))
 
     def test_work_lost_after_the_end_is_done_again(self):
         seen = self.lost_unit()
