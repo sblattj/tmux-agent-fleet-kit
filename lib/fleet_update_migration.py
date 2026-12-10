@@ -584,6 +584,30 @@ def command_sources(cfg):
     return [repr(row.get("name") or "(unnamed)") for row in cfg.get("sources", []) if row.get("kind") == "command"]
 
 
+def command_source_notices(roots):
+    """One NOTICE line per `command` feed source the move leaves behind: 1.x has no desk that runs them.
+    A notice, not a refusal: the box keeps its file, and nothing reads it after the move."""
+    lines = []
+    try:
+        configs = watch_configs(roots)
+    except Refusal as exc:  # said after a finished move too, where a refusal would read as a failed one
+        return [f"migration: NOTICE can't check for WATCH command sources, which 1.x does not run: {exc}"]
+    for path, cfg in configs:
+        for row in cfg.get("sources", []):
+            if row.get("kind") != "command":
+                continue
+            argv = row.get("argv")
+            words = [str(word) for word in argv] if isinstance(argv, list) else str(argv or "").split()
+            line = (f"migration: NOTICE {path.name} source {row.get('name') or '(unnamed)'!r} runs "
+                    f"{shlex.join(words) if words else '(no argv)'}; 1.x does not run WATCH command sources, so it "
+                    "stops after the move")
+            if "renew" in words and any("auth" in word for word in words):
+                line += '; for the auth expiry watch set [wake] auth = "expiry" in roles.toml (fleet tick runs ' \
+                        "fleet auth renew --events at most hourly then)"
+            lines.append(line)
+    return lines
+
+
 def require_layout_off():
     if os.environ.get("FLEET_DESK_LAYOUT") == "1":
         raise Refusal("adaptive desk layout is enabled; run fleet desks layout disable and unset FLEET_DESK_LAYOUT")
@@ -1058,6 +1082,9 @@ def operate(roots, args):
             journal.begin(units, entries)
             journal.apply(ctx)
     say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
+    if first:
+        for line in command_source_notices(roots):
+            say(line)
     layout_on(ctx, first)
 
 
@@ -1074,6 +1101,9 @@ def preview(journal, ctx):
     say("migration: save a private backup before changing fleet settings or state")
     for unit in [*units, *fresh]:
         say(f"migration: {unit.label}")
+    if is_first_move(journal):
+        for line in command_source_notices(ctx.roots):
+            say(line)
 
 
 class Expired(BaseException):

@@ -1323,5 +1323,37 @@ class Settings(Case):
                 self.assertEqual(self.files(), before)
 
 
+class CommandSourceNotice(Case):
+    """1.x runs no WATCH command source: the move names each one it leaves behind, in the plan and at the end."""
+    RENEW = {"name": "auth-expiry", "kind": "command", "argv": ["fleet", "auth", "renew", "--events"]}
+    OTHER = {"name": "replay", "kind": "command", "argv": ["cat", "events.jsonl"]}
+    FEED = {"name": "github", "kind": "github"}
+
+    def notices(self, text):
+        return [line for line in text.splitlines() if "NOTICE" in line]
+
+    def test_each_command_source_gets_a_notice_before_and_after_the_move(self):
+        self.put("state/watch.json", {"sources": [self.FEED, self.RENEW, self.OTHER]})
+        for mode in ({"dry_run": True}, {}):
+            with self.subTest(mode=mode):
+                lines = self.notices(self.run_it(**mode))
+                self.assertEqual(len(lines), 2, lines)
+                renew, other = lines
+                self.assertIn("watch.json source 'auth-expiry' runs fleet auth renew --events", renew)
+                self.assertIn("1.x does not run WATCH command sources", renew)
+                self.assertIn('[wake] auth = "expiry" in roles.toml', renew)
+                self.assertIn("source 'replay' runs cat events.jsonl", other)
+                self.assertNotIn("[wake]", other)
+        self.assertEqual(self.run_it(dry_run=True), "")  # moved: nothing is planned, so nothing is said again
+
+    def test_a_box_without_command_sources_gets_none(self):
+        self.put("state/watch.json", {"sources": [self.FEED]})
+        for mode in ({"dry_run": True}, {}):
+            with self.subTest(mode=mode):
+                out = self.run_it(**mode)
+                self.assertTrue(out, "the move must still run, or the test sees nothing")
+                self.assertEqual(self.notices(out), [])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
