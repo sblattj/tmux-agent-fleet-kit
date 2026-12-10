@@ -324,28 +324,59 @@ def norm_text(text):
     return " ".join(str(text or "").casefold().split())
 
 
-TASK_LEAD = re.compile(r"^(?:>\s*)*\|?\s*(?:(?:[-*+]|[0-9]+[.)])\s+)?(?:\[[ xX]\]\s*)?")
-# after the task's text: `:`, `=`, `->`, an arrow, a dash, a table cell bar or an opening parenthesis, then a verdict;
-# a plain hyphen needs a space before it, so `docs-related` never answers `docs`
-TASK_SEP = re.compile(r"^\s*(?::|=|->|\u2192|\u2013|\u2014|\||\()\s*\S|^\s+-\s*\S")
+QUOTE_LEAD = re.compile(r"^(?:>\s*)+")
+# a table row's bars (with a checkbox cell), a heading, a list item, a checkbox, a `re:` lead
+TASK_LEAD = re.compile(r"^(?:\|\s*(?:\[[ xX]\]\s*\|\s*)?)?(?P<head>#+\s+)?(?:(?:[-*+]|[0-9]+[.)])\s+)?"
+                       r"(?P<box>\[[ xX]\]\s*)?(?:re:?\s+)?", re.I)
+# after the task's text: `:`, `=`, `?`, `->`, an arrow, a dash, a table cell bar or an opening parenthesis, then a
+# verdict; a plain hyphen needs a space before it, so `docs-related` never answers `docs`
+TASK_SEP = re.compile(r"^\s*(?::|=|\?|->|→|–|—|\||\()\s*\S|^\s+-\s*\S")
 EMPHASIS = re.compile(r"[*_`~]+")
 
 
 def task_key(text):
-    """A task's or an answer line's text for matching: emphasis marks dropped, case and spacing folded (#551)."""
-    return norm_text(EMPHASIS.sub("", str(text or "")))
+    """A task's or an answer line's text for matching: emphasis marks and a trailing colon dropped, case and spacing
+    folded (#551)."""
+    return norm_text(EMPHASIS.sub("", str(text or ""))).rstrip(":").rstrip()
 
 
 def answer_lines(body):
-    """Our comment's lines with a quote, table-cell, list or checkbox lead and emphasis stripped (issue #551)."""
-    return [task_key(TASK_LEAD.sub("", line.strip())) for line in str(body or "").splitlines()]
+    """Our comment's lines as (quoted, box, heading, text), box being "", "[ ]" or "[x]", with the quote, table, heading, list, checkbox and `re:` leads and
+    emphasis stripped (issue #551); blank lines are dropped."""
+    out = []
+    for raw in str(body or "").splitlines():
+        line = raw.strip()
+        quoted = bool(QUOTE_LEAD.match(line))
+        line = QUOTE_LEAD.sub("", line)
+        lead = TASK_LEAD.match(line)
+        box = (lead.group("box") or "").strip().lower() if lead else ""
+        text = task_key(line[lead.end():] if lead else line)
+        if text:
+            out.append((quoted, box, bool(lead and lead.group("head")), text))
+    return out
 
 
 def answers_task(task, lines):
-    """A line of ours that starts with the task's text (task_key), then a separator and a verdict:
-    `docs updated: not needed`, `1. docs updated - n/a`, `| docs updated | n/a |`, `docs updated (not needed)`.
-    A bare quote of the box, or the words inside a sentence, is no answer (fail closed)."""
-    return any(line.startswith(task) and TASK_SEP.match(line[len(task):]) for line in lines)
+    """Our own answer to a PR-body task (issue #551), fail closed:
+    - a line of ours that starts with the task's text (task_key), then a separator and a verdict: `docs updated: not
+      needed`, `1. docs updated - n/a`, `| docs updated | n/a |`, `docs updated (not needed)`, `docs updated? no`;
+    - the box quoted, or set as a heading, and our verdict on the next line (not a quote, not another checkbox);
+    - the box ticked in our own reply (`- [x] docs updated`).
+    A quoted line is never our verdict, an unticked list repeated back is no answer, and neither are the words inside
+    a sentence."""
+    def verdict_after(i):
+        return i + 1 < len(lines) and not lines[i + 1][0] and not lines[i + 1][1]
+
+    for i, (quoted, box, heading, text) in enumerate(lines):
+        if quoted:
+            if text == task and verdict_after(i):
+                return True
+            continue
+        if text == task and (box == "[x]" or (heading and verdict_after(i))):
+            return True
+        if text.startswith(task) and TASK_SEP.match(text[len(task):]):
+            return True
+    return False
 
 
 def task_status(snap, ids, role):
@@ -1128,7 +1159,8 @@ def goal_doc(key, role, lane, url="", host="github", host_name=None):
             "sha; a new commit raises it again); our COMMENT review at the head counts as our stamp unless an older "
             "request-changes stamp of ours still stands. An unticked PR-body checkbox counts as answered when one "
             "line of our posted comment or review body is the box's text, then `:` and the verdict (`docs updated: "
-            "not needed`; a list or table row works too, a sentence that only mentions it does not); one the human "
+            "not needed`; a list or table row works too, or the quoted box with the verdict on the next line; a sentence "
+            "that only mentions it, or a quote of someone else's claim, does not); one the human "
             "said to leave is `fleet pr-loop ack %s SNAP.json --task <text or n> --call <call id>` (pinned at its text)."
             % (key, key)) if role == "reviewer" else ""
     batch = ("never batch posts into one DECIDE call, except the reviewer's one call per PR for review-bot thread "
@@ -1569,7 +1601,9 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     commented = [r for r in mine if r.get("state") == "COMMENTED" and (r.get("body") or "").strip()]
     my_comment_review = ({"sha": (commented[-1].get("commit") or {}).get("oid"), "at": commented[-1].get("submittedAt")}
                          if commented else None)
-    review_bodies = [r["body"] for r in mine if (r.get("body") or "").strip()]
+    # submitted reviews only: our unsubmitted (PENDING) draft is not visible to the author
+    review_bodies = [r["body"] for r in mine if (r.get("body") or "").strip()
+                     and r.get("state") in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED")]
     reviewers = []
     for rr in (p.get("reviewRequests") or {}).get("nodes") or []:
         who = _login((rr or {}).get("requestedReviewer"))

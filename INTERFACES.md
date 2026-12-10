@@ -2111,7 +2111,8 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   `updated` (and `headSha`, `branch`, `url`, `ticket` when known) in the registry, plus `seenFingerprint` (#344): a
   16-hex hash of the snapshot's head sha, state, build, review state, our stamp and last reviewed sha, each thread's id,
   resolved flag, last comment (id, time, author) and comment count, the open tasks' text, `myCommentReview.sha` when it is the head,
-  and `myReviewBodies` while a task is open (#551; so fingerprints recorded before it stay valid). A sweep never writes it. An unregistered key or a snapshot for
+  and `myReviewBodies` while a task is open (#551; so fingerprints recorded before it stay valid, except a loop with an
+  open task and a review body of ours, which wakes once). A sweep never writes it. An unregistered key or a snapshot for
   no snapshot for the key fails (exit 2). Prints `OK updated <key> state=<state> next: <action>`.
 - `check-ack <key> FILE <check-name>... [--call Qn]` (#350): pins each named check (in `pr.checks`, or `build` when the
   snapshot has none) at the snapshot's `pr.headSha` in the loop's registry entry `ackedChecks: {"<name>": "<sha>"}`
@@ -2147,7 +2148,7 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
  "lastReviewedSha": "sha of our last review" | null,
  "myStamp": {"value": "approved|needs-work", "sha": "sha it was given on"} | null,
  "myCommentReview": {"sha": "sha of our latest COMMENT review with a body", "at": "ISO-8601"},   optional (#551)
- "myReviewBodies": ["our non-empty review bodies", ...]}   optional (#551): a review body can answer a task
+ "myReviewBodies": ["our submitted non-empty review bodies", ...]}   optional (#551): a review body can answer a task
 ```
 
 Any host can produce it; the kit ships a GitHub producer. `fleet pr-loop snapshot github <owner/repo>#<n>` prints one JSON line (so snapshots append into a JSONL file)
@@ -2214,9 +2215,12 @@ repos/<owner/repo>/issues/N`. `gh` is found on `PATH` (tests stub it).
   `stamp-declined`, `stamp-comment`) are shown but never make the state `waiting-on-us`.
 - Open tasks: reason `open-task` each (a checkbox alone never closes an item: the lane checks the code). As reviewer
   (#551) a task one of our own non-bot comments (any thread) or `myReviewBodies` answers is `task-answered`: a line
-  that, after a quote, table-cell, list (`-`, `*`, `+`, `1.`, `1)`) or checkbox lead and emphasis are stripped and case
-  and spacing folded, starts with the task's text (emphasis dropped too) followed by `:`, `=`, `->`, an arrow, an en or
-  em dash, a spaced `-`, a table bar `|` or `(`, and a verdict (`docs-related` never answers `docs`). An acked one is `task-acked`. Both are notes,
+  that, after a table (with a checkbox cell), heading, list (`-`, `*`, `+`, `1.`, `1)`), checkbox or `re:` lead and
+  emphasis are stripped and case and spacing folded, starts with the task's text (emphasis and a trailing `:` dropped
+  too) followed by `:`, `=`, `?`, `->`, an arrow, an en or em dash, a spaced `-`, a table bar `|` or `(`, and a verdict
+  (`docs-related` never answers `docs`); or the box quoted, or as a heading, with our verdict on the next line (not a
+  quote, not another checkbox); or the box ticked (`[x]`) in our reply. A quoted (`>`) line is never our verdict, and
+  an unticked list repeated back answers nothing. `myReviewBodies` holds submitted reviews only, never a PENDING draft. An acked one is `task-acked`. Both are notes,
   and the poller raises no `task:` wake for them; the author's open tasks always count.
 - Reviewer: `new-commits` (head differs from `lastReviewedSha`), `no-stamp`, `stale-stamp` (stamp sha is not the head).
   None of the three, when no stamp is on the head, if `ackedStamp.sha` is the head (`stamp-declined`), or if

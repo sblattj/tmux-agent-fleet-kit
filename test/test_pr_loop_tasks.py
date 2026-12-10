@@ -56,9 +56,19 @@ class TestAnsweredTasks(unittest.TestCase):
         ev = P.evaluate(reviewer_snap("re the boxes:\n  DOCS   Updated :  fine as is"))
         self.assertEqual(ev["state"], "waiting-on-them", ev)
 
-    def test_a_quoted_box_with_a_verdict_answers(self):
-        ev = P.evaluate(reviewer_snap("> - [ ] **docs updated** - not needed"))
+    def test_a_quoted_box_then_our_verdict_answers(self):
+        ev = P.evaluate(reviewer_snap("> - [ ] **docs updated**\n\nNot needed, no user-facing change"))
         self.assertEqual(ev["state"], "waiting-on-them", ev)
+
+    def test_a_quoted_claim_is_not_our_verdict(self):
+        # we quote the author's claim to dispute it: the answer is theirs, not ours
+        ev = P.evaluate(reviewer_snap("> docs updated: yes, added README\nWhere? I don't see it"))
+        self.assertIn("open-task", codes(ev))
+
+    def test_an_unticked_list_repeated_back_does_not_answer(self):
+        for body in ("- [ ] %s\n- [ ] tests" % TASK, "> - [ ] %s\n- [ ] tests" % TASK,
+                     "> - [ ] %s\n> - [ ] tests" % TASK, "%s\nsee above" % TASK):
+            self.assertIn("open-task", codes(P.evaluate(reviewer_snap(body))), body)
 
     def test_the_words_inside_a_sentence_do_not_answer(self):
         ev = P.evaluate(reviewer_snap("I have not run the tests yet", tasks=[{"open": True, "text": "tests"}]))
@@ -70,7 +80,9 @@ class TestAnsweredTasks(unittest.TestCase):
     def test_common_answer_shapes_answer(self):
         for line in ("1. docs updated: n/a", "2) Docs Updated = n/a", "| docs updated | n/a |",
                      "docs updated (not needed)", "**Docs** updated: n/a", "- [x] `docs updated` - fine",
-                     "docs updated -> n/a", "docs updated \u2014 n/a"):
+                     "docs updated -> n/a", "docs updated \u2014 n/a", "docs updated? not needed",
+                     "Re docs updated: fine", "| [ ] | docs updated | n/a |", "### Docs updated\nnot needed",
+                     "- [x] docs updated", "**docs updated:** n/a"):
             ev = P.evaluate(reviewer_snap("verdicts:\n" + line, tasks=[{"open": True, "text": "Docs **updated**"}]))
             self.assertEqual(ev["state"], "waiting-on-them", (line, ev))
 
@@ -81,8 +93,12 @@ class TestAnsweredTasks(unittest.TestCase):
             self.assertIn("open-task", codes(ev), (task, line))
 
     def test_a_bare_quote_of_the_box_does_not_answer(self):
-        ev = P.evaluate(reviewer_snap("> - [ ] %s\nplease tick this" % TASK))
+        ev = P.evaluate(reviewer_snap("> - [ ] %s" % TASK))
         self.assertIn("open-task", codes(ev))
+        # our line right after the quoted box is our word on it, even when it asks the author to tick it:
+        # the reviewer has done its part and the ball is with the author
+        ev = P.evaluate(reviewer_snap("> - [ ] %s\nplease tick this" % TASK))
+        self.assertIn("task-answered", codes(ev))
 
     def test_a_longer_box_starting_with_the_same_words_is_not_answered(self):
         ev = P.evaluate(reviewer_snap("docs: fine", tasks=[{"open": True, "text": "docs updated"}]))
@@ -255,6 +271,17 @@ class TestGithubCommentReview(StateCase):
         self.assertEqual(ev["state"], "waiting-on-them", ev)
         self.assertIn("stamp-comment", codes(ev))
 
+    def test_a_pending_review_body_answers_nothing(self):
+        # our unsubmitted draft review is invisible to the author: it neither answers a task nor stamps
+        s = self.snap([self.review("PENDING", HEAD, None, "%s: n/a" % TASK)])
+        self.assertNotIn("myReviewBodies", s)
+        s["tasks"] = [{"open": True, "text": TASK}]
+        self.assertIn("open-task", codes(P.evaluate(s)))
+        s = self.snap([self.review("COMMENTED", HEAD, "2026-11-22T10:00:00Z", "%s: n/a" % TASK)])  # control
+        self.assertEqual(s["myReviewBodies"], ["%s: n/a" % TASK])
+        s["tasks"] = [{"open": True, "text": TASK}]
+        self.assertIn("task-answered", codes(P.evaluate(s)))
+
     def test_an_empty_comment_review_is_no_stamp(self):
         # GitHub makes a bodyless COMMENTED review for a lone inline reply: that is not a stamp
         s = self.snap([self.review("COMMENTED", HEAD, "2026-11-22T10:00:00Z")])
@@ -267,7 +294,7 @@ class TestReviewerGoalText(unittest.TestCase):
     def test_goal_teaches_the_answer_shape_and_the_stamp_limits(self):
         text = json.dumps(P.goal_doc(KEY, "reviewer", "lane-x"))
         for want in ("--stamp --call", "--task <text or n>", "`docs updated: not needed`",
-                     "a sentence that only mentions it does not", "unless an older request-changes stamp"):
+                     "a sentence that only mentions it", "quote of someone else", "unless an older request-changes stamp"):
             self.assertIn(want, text)
         self.assertNotIn("--task", json.dumps(P.goal_doc(KEY, "author", "lane-x")))
 
