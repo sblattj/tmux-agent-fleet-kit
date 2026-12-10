@@ -820,7 +820,7 @@ def wait_at(path):
     def test_old_updater_refusal_prints_the_way_back(self):
         """An updater before 0.74.0 has no preview, so the 1.0 files are in place when the migration refuses."""
         self.state_fixture()
-        self.start_tmux([("ROUTE", "kiro")])
+        self.start_tmux([("ROUTE", "codex")])
         state = snapshot(self.state)
         for detached in (False, True):
             with self.subTest(detached=detached):
@@ -829,7 +829,7 @@ def wait_at(path):
                 self.git(install, "fetch", "-q", "--tags", "origin")
                 self.git(install, *(("checkout", "-q", "--detach") if detached else ("merge", "-q", "--ff-only")), target)
                 refusal = self.run_hook(install, code=1).stderr
-                self.assertIn("desk ROUTE runs on kiro", refusal)
+                self.assertIn("desk ROUTE runs on codex", refusal)
                 self.assertIn("the fleet's state is unchanged", refusal)
                 commands = [line for line in refusal.splitlines() if line.startswith("  ")]
                 self.assertTrue(commands[-1].endswith("/bin/fleet rules refresh"), commands)

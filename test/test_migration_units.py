@@ -107,9 +107,25 @@ class Contract(unittest.TestCase):
         core.require_tested_cli("ROUTE", "claude")
         core.require_tested_cli("ROUTE", "agy")
         core.require_tested_cli("ROUTE", "opencode")
-        for cli in ("codex", "kiro"):
+        core.require_tested_cli("ROUTE", "kiro")
+        for cli in ("codex", "cursor"):
             with self.assertRaisesRegex(core.Refusal, f"desk ROUTE runs on {cli}"):
                 core.require_tested_cli("ROUTE", cli)
+
+    def test_real_kiro_screens_for_the_idle_check(self):
+        """The rehearsal's stub kiro-cli draws a plain '> '; the restart and close idle check (restart_idle) reads a
+        real Kiro screen too. Screens captured earlier from kiro-cli: the empty prompt reads idle, typed text (cursor at the
+        end or at the start) and the /compact menu don't. No capture shows a real Kiro desk mid-turn with an empty box, so
+        that case isn't covered here."""
+        import fleet_mesh
+        screens = json.loads((ROOT / "test/fixtures/wake_screens.json").read_text())
+        empty, typed = screens["kiro_empty"], screens["kiro_typed"]
+        self.assertIsNone(fleet_mesh.restart_reason(empty["screen"], empty["cx"], empty["cy"]))
+        self.assertEqual(fleet_mesh.restart_reason(typed["screen"], typed["cx"], typed["cy"]), "typed text in the input")
+        home = screens["kiro_abc_cursor_home"]
+        self.assertEqual(fleet_mesh.restart_reason(home["screen"], home["cx"], home["cy"]), "typed text in the input")
+        menu = screens["kiro_compact_menu"]
+        self.assertRegex(fleet_mesh.restart_reason(menu["screen"], menu["cx"], menu["cy"]), "^no empty prompt at the cursor")
 
     def kit(self, text):
         (self.tmp / "kit/bin").mkdir(parents=True)

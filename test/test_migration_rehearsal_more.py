@@ -50,6 +50,7 @@ class More(cases.Rehearsal):
         r = look()
         self.check("steps: a message after the save is named, and only that one",
                    [] if r.returncode and keys(r.stdout) == [("BROWSE", "message", late)] else [(r.stdout + r.stderr)[-600:]])
+        return late
 
     def test_a_save_steps(self):
         f = self.claude_fleet("A", "v0.73.1")
@@ -586,8 +587,69 @@ class More(cases.Rehearsal):
         self.check("opencode desks: desks answer a message", checks.answers(f, seed.DESKS_10))
         self.verdict()
 
-    def test_c_kiro_desks_in_a_submodule_are_refused(self):
-        self.refused_for_cli(self.other_cli("C", "v0.73.0", "kiro", submodule=True), "kiro")
+    def kiro_fleet(self):
+        """Desks on Kiro, INBOX too, the full fleet of the claude cases, installed at v0.74.1."""
+        f = self.claude_fleet("K", "v0.74.1", desks="kiro")
+        self.assertEqual((f.kit / "VERSION").read_text().strip(), "0.74.1", "the fleet isn't on v0.74.1")
+        self.target = f.publish_candidate(self.last)
+        return f
+
+    def kiro_after(self, f, roster, when):
+        """The bar agy has: each kept desk's live kiro-cli runs with --resume-id <its roster session id>. The rehearsal
+        runs with --no-proof, so the kit never reads the stub's lease or session.json (proof_kiro and kiro_probe don't
+        run, and check_session stops early for a CLI that isn't claude); the real kiro-cli resuming that id isn't proven."""
+        now = f.roster()
+        self.check(when + ": the 1.0 desks run on kiro", ["%s runs on %s" % (d, (now.get(d) or {}).get("cli"))
+                                                         for d in sorted(seed.DESKS_10) if (now.get(d) or {}).get("cli") != "kiro"])
+        self.check(when + ": each kept desk came back on its own session", [
+            "%s: no live kiro-cli process with --resume-id %s" % (d, roster[d].get("session_id")) for d in seed.KEPT
+            if not any(c["cli"] == "kiro-cli" and c["name"] == d and checks.runs(c["pid"]) and
+                       c["argv"][c["argv"].index("--resume-id") + 1:][:1] == [roster[d].get("session_id")]
+                       for c in f.logged("cli") if "--resume-id" in c["argv"])])
+        mcp = seed.read_json(f.home / ".kiro/settings/mcp.json", {}).get("mcpServers", {})
+        self.check(when + ": the human's own Kiro MCP server stays", [] if "mine" in mcp else ["gone: %s" % sorted(mcp)])
+
+    def test_k_kiro_desks(self):
+        """From v0.74.1, the save steps, then the update typed in ROUTE's own pane: ROUTE restarts itself once the update
+        has ended, back on its own session like the other kept desks, and the claude cases' checks pass."""
+        f = self.kiro_fleet()
+        seed.add(self.items, "BROWSE", "message", self.saved_by_the_steps(f), "ROUTE")
+        self.old = checks.files(f, checks.OLD_FILES)  # the steps' late message is in BROWSE's inbox now
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        r = f.fleet("update", code=None, timeout=600, env=f.tmux_env("ROUTE"))
+        print("kiro desks: exit %d\n%s" % (r.returncode, (r.stdout + r.stderr)[-3000:]), flush=True)
+        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target, "\n".join(self.bad))
+        ended = len(f.logged("cli"))  # what the CLIs had started when the update returned
+        f.restarted()
+        late = [c for c in f.logged("cli")[ended:] if c["cli"] == "kiro-cli" and c["name"] == "ROUTE" and "--resume-id" in c["argv"]]
+        self.check("kiro desks: ROUTE restarted itself after the update ended", [] if late else ["no kiro-cli start for ROUTE after it"])
+        self.check("kiro desks: the queued restart is done",
+                   ["restart-queued-ROUTE is still there"] if (f.state / "migration-1.0/restart-queued-ROUTE").exists() else [])
+        self.after(f, roster, panes, "kiro desks")
+        self.kiro_after(f, roster, "kiro desks")
+        self.check("kiro desks: desks answer a message", checks.answers(f, seed.DESKS_10))
+        self.verdict()
+
+    def test_k_kiro_desks_undone(self):
+        """From v0.74.1 to 1.0 and back with the commands the kit prints, then forward again."""
+        f = self.kiro_fleet()
+        f, keys = self.undone(f)
+        self.check("undone: the old desks run on kiro", ["%s runs on %s" % (d, (f.roster().get(d) or {}).get("cli"))
+                                                        for d in seed.KEPT + seed.RETIRED if (f.roster().get(d) or {}).get("cli") != "kiro"])
+        for d, new in keys.items():
+            for key in new:
+                seed.add(self.items, d, "message", key, "ROUTE")
+        seed.save(f, self.items)
+        roster, panes = f.roster(), f.panes()
+        f.fleet("update", timeout=600)
+        self.check("forward again: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
+        self.kiro_after(f, roster, "forward again")
+        self.unchanged(f, "forward again")
+        self.verdict()
+
+    def test_c_codex_desks_in_a_submodule_are_refused(self):
+        self.refused_for_cli(self.other_cli("C", "v0.73.0", "codex", submodule=True), "codex")
 
     def test_f_codex_desks_are_refused(self):
         self.refused_for_cli(self.other_cli("F", "v0.73.1", "codex"), "codex")

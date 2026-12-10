@@ -402,6 +402,27 @@ exec %s "$@"
             self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
                      "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, seen[n])
 
+    def kiro_sessions(self, names):
+        """What the kiro proof (proof_kiro in bin/fleet) records and --no-proof skips: each desk's session id, here from
+        the stub's kiro-sessions.txt (the id each stub started with), merged into its roster row by the kit's own
+        roster code."""
+        seen = {}
+        p = self.log / "kiro-sessions.txt"
+        for ln in p.read_text().splitlines() if p.exists() else []:
+            n, _, s = ln.partition(" ")
+            seen.setdefault(n, s)
+        for n in names:
+            if n not in seen:
+                raise AssertionError("MISSING kiro session: %s never started a kiro-cli chat (%s)" % (n, p))
+            self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
+                     "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, seen[n])
+
+    def tmux_env(self, desk):
+        """TMUX and TMUX_PANE as a shell in DESK's pane has them: a command run with these was typed in that pane."""
+        sock = self.tmux("display-message", "-p", "#{socket_path}").stdout.strip()
+        pid = self.tmux("display-message", "-p", "#{pid}").stdout.strip()
+        return {"TMUX": "%s,%s,0" % (sock, pid), "TMUX_PANE": self.roster()[desk]["pane"]}
+
     def panes(self):
         """pane id -> (pid, dead, window name) of the scratch server; empty when it isn't running."""
         r = self.tmux("list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}\t#{pane_dead}\t#{window_name}", code=None,

@@ -8,7 +8,8 @@ from .fleet import diff, snapshot
 from .seed import DRAFT, RETIRED, jsonl, read_json, save_path
 
 USER_FILES = ("config/roles.toml", "config/outbox.json", "home/.claude/settings.json", "home/.claude/skills/mine",
-              "home/.claude/CLAUDE.md", "home/.codex/config.toml", "x/config/opencode/plugins/mine.js")
+              "home/.claude/CLAUDE.md", "home/.codex/config.toml", "x/config/opencode/plugins/mine.js",
+              "home/.kiro/steering/mine.md")
 # what the old desks leave on disk; the update reads these and changes none
 OLD_FILES = tuple("state/inbox/%s.%s" % (d, e) for d in RETIRED for e in ("jsonl", "cursor")) + (
     "state/watch/held.jsonl", "state/watch/cursors.json", "state/watch.json", "state/table", "state/pr-loops.json", "state/pr-ledger.jsonl", "state/inbox/w-codex.jsonl")

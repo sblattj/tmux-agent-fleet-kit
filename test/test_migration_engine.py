@@ -1166,9 +1166,9 @@ class LiveDesks(unittest.TestCase):
                     "worker": {"cli": "kiro", "pane": "%1"}})
         with self.assertRaisesRegex(core.Refusal, "WATCH runs on codex"):  # its row is wrong: the pane is there
             self.check({"WATCH": {"cli": "codex", "pane": "%1", "parked": True}})
-        roster = {"ROUTE": {"cli": "codex", "pane": "%1"}, "AUTH": {"cli": "kiro", "transport": "acp"}}
+        roster = {"ROUTE": {"cli": "codex", "pane": "%1"}, "AUTH": {"cli": "codex", "transport": "acp"}}
         with mock.patch.object(fleet_migration_panes, "acp_runs", lambda name: True), \
-                self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on codex.*AUTH runs on kiro"):
+                self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on codex.*AUTH runs on codex"):
             self.check(roster)
 
     def test_a_desk_that_the_answering_server_does_not_show(self):
