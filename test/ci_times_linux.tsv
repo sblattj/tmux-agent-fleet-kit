@@ -400,3 +400,4 @@ test_watch_selfrestart.py	14.2
 test_watch_serve.py	6.3
 test_watch_webhook.py	6.8
 test_watcher_check.py	30.8
+test_doctor_follow_imports.py	2.0

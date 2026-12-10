@@ -237,10 +237,11 @@ def claude_footprint():
             return "the fleet plugin keys in settings.json"
     except (OSError, ValueError, AttributeError):
         pass
-    line = "@" + tilde(os.path.join(config_dir(), "AGENTS.fleet.md"))
-    for p, t in claude_md_chain(os.path.join(home(), ".claude", "CLAUDE.md")):
-        if "<!-- fleet-rules:begin -->" in t or line in [l.strip() for l in t.splitlines()]:
-            return "the fleet rules import in %s" % tilde(p)
+    chain = claude_md_chain(os.path.join(home(), ".claude", "CLAUDE.md"))
+    p = next((p for p, t in chain if "<!-- fleet-rules:begin -->" in t), None) or \
+        imports_file(chain, os.path.join(config_dir(), "AGENTS.fleet.md"))
+    if p:
+        return "the fleet rules import in %s" % tilde(p)
     sd = os.path.join(home(), ".claude", "skills")
     if any(os.path.lexists(os.path.join(sd, n)) for n in kit_skill_names()):
         return "an old kit skill in ~/.claude/skills"
@@ -469,27 +470,70 @@ def rules_values(cfg):
     return fleet_rules_env.read(os.path.join(cfg, "rules.env"))
 
 
-def claude_md_chain(cm):
-    """CLAUDE.md and the files it imports directly (one level of @ lines): [(path, text)]."""
-    out = []
-    try:
-        with open(cm) as f:
-            text = f.read()
-    except OSError:
-        return out
-    out.append((cm, text))
+# issue #578: Claude Code's memory docs: "Imported files can recursively import other files, with a maximum depth of
+# four hops." CLAUDE.md -> a.md is one hop, so a.md's own @ lines load files at hop two, and so on.
+IMPORT_HOPS = 4
+IMPORT_RE = re.compile(r"(?:^|(?<=\s))@((?:\\ |[^\s])+)")
+
+
+def import_targets(path, text):
+    """The files the @path imports in text name, parsed the way Claude Code's docs say: anywhere in a line, a
+    backslash before each space in a path, not inside a code span or a fenced code block, not a quoted path. A relative
+    path is taken from the file that holds it (and, for a symlinked file, from where the link points too)."""
+    out, fence = [], None
     for l in text.splitlines():
-        l = l.strip()
-        if l.startswith("@") and len(l) > 1 and " " not in l:
-            p = os.path.expanduser(l[1:])
-            if not os.path.isabs(p):
-                p = os.path.join(os.path.dirname(os.path.realpath(cm)), p)
-            try:
-                with open(p) as f:
-                    out.append((p, f.read()))
-            except OSError:
-                pass
+        m = re.match(r"\s*(`{3,}|~{3,})", l)
+        if m:
+            if fence is None:
+                fence = m.group(1)
+            elif m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence) and not l.strip()[len(m.group(1)):]:
+                fence = None
+            continue
+        if fence is not None:
+            continue
+        l = re.sub(r"(`+).*?\1", " ", l)
+        for raw in IMPORT_RE.findall(l):
+            if raw[0] in "\"'":
+                continue
+            p = os.path.expanduser(raw.replace("\\ ", " "))
+            if os.path.isabs(p):
+                out.append(os.path.normpath(p))
+                continue
+            for d in dict.fromkeys([os.path.dirname(path), os.path.dirname(os.path.realpath(path))]):
+                out.append(os.path.normpath(os.path.join(d, p)))
     return out
+
+
+def claude_md_chain(cm, hops=IMPORT_HOPS):
+    """CLAUDE.md and every file it imports whose own imports Claude Code still follows within hops (so a file that
+    one of these imports is loaded): [(path, text)], each file once (a cycle ends), a missing, unreadable or
+    not-regular file skipped (issue #578)."""
+    out, seen, level = [], set(), [cm]
+    for _ in range(hops):
+        nxt = []
+        for p in level:
+            real = os.path.realpath(p)
+            if real in seen or not os.path.isfile(p):
+                continue
+            seen.add(real)
+            try:
+                with open(p, encoding="utf-8", errors="surrogateescape") as f:
+                    text = f.read()
+            except (OSError, ValueError):
+                continue
+            out.append((p, text))
+            nxt += import_targets(p, text)
+        level = nxt
+    return out
+
+
+def imports_file(chain, target):
+    """The first file in chain that imports target, or None."""
+    want = {os.path.normpath(target), os.path.realpath(target)}
+    for p, t in chain:
+        if any(q in want or os.path.realpath(q) in want for q in import_targets(p, t)):
+            return p
+    return None
 
 
 def render_rules(v):
@@ -533,8 +577,9 @@ def check_rules(claude=True):
         # issue #94: no home import wanted; fleet launch passes the rules with each lane's role prompt
         cm = os.path.join(home(), ".claude", "CLAUDE.md")
         line = "@" + tilde(md)
-        left = [p for p, t in claude_md_chain(cm)
-                if "<!-- fleet-rules:begin -->" in t or line in [l.strip() for l in t.splitlines()]]
+        chain = claude_md_chain(cm)
+        left = [p for p in [next((p for p, t in chain if "<!-- fleet-rules:begin -->" in t), None),
+                            imports_file(chain, md)] if p]
         if left:
             items.append(item("import", "CLAUDE.md fleet rules import", left[0], "stale",
                               "remove the fleet-rules block or the line %s from %s" % (line, os.path.realpath(left[0])),
@@ -547,13 +592,15 @@ def check_rules(claude=True):
         line = "@" + tilde(md)
         text = ""
         if os.path.isfile(cm):
-            with open(cm) as f:
+            with open(cm, encoding="utf-8", errors="surrogateescape") as f:
                 text = f.read()
         # issue #80: a symlinked or git-tracked CLAUDE.md is the user's to edit; the one line may sit there bare
         managed = os.path.islink(cm) or git_root(os.path.realpath(cm)) != ""
-        bare = line in [l.strip() for l in text.splitlines()]
+        # issue #578: the line may sit in a file CLAUDE.md imports, within the hops Claude Code follows
+        bare = imports_file(claude_md_chain(cm), md)
         if "<!-- fleet-rules:begin -->" not in text and bare:
-            items.append(item("import", "CLAUDE.md fleet rules import", cm, "ok", detail=line + " (added by hand)"))
+            items.append(item("import", "CLAUDE.md fleet rules import", cm, "ok",
+                              detail=line + " (added by hand%s)" % ("" if bare == cm else " in " + tilde(bare))))
         elif "<!-- fleet-rules:begin -->" not in text and managed:
             items.append(item("import", "CLAUDE.md fleet rules import", cm, "missing",
                               "add the line %s to %s (the installer leaves a symlinked or git-tracked CLAUDE.md alone)"
