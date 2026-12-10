@@ -7,6 +7,9 @@
                                         file|cost-mode|kit|unsupported; --why adds a tab and the reason (empty when none);
                                         --goal FILE: a worker's goal JSON, whose integer `complexity` the cost
                                         mode reads (issue #147)
+  fleet roles get compact threshold [--cli C]
+                                        the token count a kit-launched lane compacts at (Q844): [compact.C] threshold,
+                                        else [compact] threshold, else 200000
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with `roles.toml:LINE: key K: why`
   (`fleet doctor roles` runs the same check next to the install findings.)
 
@@ -49,6 +52,12 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   every = "30m"
   run = "~/bin/acme-register --renew"
 
+  [compact]              # Q844: every lane and desk the kit launches compacts at this many tokens (kit default 200000)
+  threshold = 200000     # whole tokens; Claude Code needs at least 100000 (CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+
+  [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
+  threshold = 150000
+
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
   worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
@@ -87,8 +96,14 @@ KIT_MODEL = {"claude": "opus"}
 # issue #345: the kit's own wake per role (unset for the rest: today's role-file duties). INBOX polls, so it needs a
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
-TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli")
+TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact")
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
+# Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
+COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
+COMPACT_KEYS = ("threshold",)
+KIT_COMPACT_THRESHOLD = 200000
+COMPACT_MIN = 10000              # below this a lane would spend its turns compacting
+CLI_COMPACT_MIN = {"claude": 100000}  # Claude Code refuses an auto-compact window under 100k (env-vars docs)
 CLI_ROLES = ("desks", "worker")
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 _KIRO_AGY_EFFORT = ("low", "medium", "high", "xhigh", "max")
@@ -231,8 +246,9 @@ def parse(text):
             if not m:
                 raise RolesError(n, s, "a table header is [name]")
             table = m.group(1)
-            if table not in TABLES + CLI_TABLES:
-                raise RolesError(n, "[%s]" % table, "unknown table (known: %s)" % ", ".join(TABLES + CLI_TABLES))
+            if table not in TABLES + CLI_TABLES + COMPACT_TABLES:
+                raise RolesError(n, "[%s]" % table, "unknown table (known: %s)" % ", ".join(
+                    TABLES + CLI_TABLES + COMPACT_TABLES))
             if table in out:
                 raise RolesError(n, "[%s]" % table, "table defined twice")
             out[table] = {}
@@ -377,6 +393,37 @@ def _check_agy_tiers(doc, s):
                              "or a model id without one" % (role, effort, model, line("model", role)))
 
 
+def _validate_compact(doc, s):
+    """Q844: [compact] and [compact.CLI] hold one key, threshold, a whole token count. The value each CLI ends up
+    with must clear that CLI's floor (Claude Code: 100000), so a low [compact] needs a [compact.claude] of its own."""
+    for name in ("compact",) + COMPACT_TABLES:
+        if name not in doc:
+            continue
+        for k, (v, n) in doc[name].items():
+            if k not in COMPACT_KEYS:
+                raise RolesError(n, "%s.%s" % (name, k), "unknown key (%s)" % ", ".join(COMPACT_KEYS))
+            if not _is_int(v) or v < COMPACT_MIN:
+                raise RolesError(n, "%s.%s" % (name, k), "a whole number of tokens, at least %d (e.g. 200000)"
+                                 % COMPACT_MIN)
+        s[name] = {k: v for k, (v, _) in doc[name].items()}
+    for cli, floor in sorted(CLI_COMPACT_MIN.items()):
+        name = "compact.%s" % cli if "threshold" in doc.get("compact.%s" % cli, {}) else "compact"
+        v, n = doc.get(name, {}).get("threshold", (None, 0))
+        if v is not None and v < floor:
+            raise RolesError(n, "%s.threshold" % name, "%s needs at least %d; %s" % (
+                cli, floor, "raise it" if name != "compact" else "raise it or add [compact.%s] threshold" % cli))
+
+
+def compact_threshold(cli=None, settings=None):
+    """(tokens, source): [compact.CLI] threshold, else [compact] threshold (source file), else 200000 (kit)."""
+    s = load()[0] if settings is None else settings
+    if cli and "threshold" in (s.get("compact.%s" % cli) or {}):
+        return s["compact.%s" % cli]["threshold"], "file"
+    if "threshold" in (s.get("compact") or {}):
+        return s["compact"]["threshold"], "file"
+    return KIT_COMPACT_THRESHOLD, "kit"
+
+
 def validate(doc):
     """The checked settings dict, or RolesError naming the first bad line and key."""
     s = {}
@@ -423,6 +470,7 @@ def validate(doc):
         s["effort"] = {k: v for k, (v, _) in t.items()}
     _validate_cli_tables(doc, s)
     _check_agy_tiers(doc, s)
+    _validate_compact(doc, s)
     if "wake" in doc:
         t = doc["wake"]
         _role_keys(t, "wake", ROLES)
@@ -628,6 +676,14 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
     """(value, source, why): the one choke point every reader goes through. source identifies the resolution layer or unsupported capability.
     value None means unset; why provides optional detail. mode: a cost_mode() dict (default: read it)."""
     s = load()[0] if settings is None else settings
+    if setting == "compact":  # Q844: `get compact threshold --cli C`; the second word is the key, not a role
+        if (role or "threshold") not in COMPACT_KEYS:
+            raise ValueError("unknown compact key %s (%s)" % (role, ", ".join(COMPACT_KEYS)))
+        if cli is not None and cli not in CLIS:
+            raise ValueError("unknown cli %s (%s)" % (cli, ", ".join(CLIS)))
+        v, src = compact_threshold(cli, settings=s)
+        return v, src, ("[compact.%s]" % cli if src == "file" and "threshold" in (s.get("compact.%s" % cli) or {})
+                        else "[compact]" if src == "file" else "")
     role = (role or "worker").lower()
     if cli is None and setting in ("model", "effort"):
         cli = resolve("cli", role, settings=s)[0]
@@ -668,6 +724,8 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
 def resolve(setting, role=None, cli=None, settings=None, goal=None, mode=None):
     """(value, source): source is "file", "cost-mode" or "kit". value None means unset."""
     s = load()[0] if settings is None else settings
+    if setting == "compact":
+        return explain(setting, role, cli=cli, settings=s)[:2]
     role = (role or "worker").lower()
     if setting in ("model", "effort", "wake", "idle_park") or setting in KIT_TOP:
         return explain(setting, role, cli=cli, settings=s, goal=goal, mode=mode)[:2]
@@ -721,6 +779,10 @@ def show(settings=None, mode=None, cli=None):
             for setting in ("model", "effort"):
                 v, src, why = explain(setting, role, cli=name, settings=s, mode=mode)
                 defaults[setting] = {"value": v, "source": src, "why": why}
+    out["compact"] = {}
+    for name in CLIS:
+        v, src = compact_threshold(name, settings=s)
+        out["compact"][name] = {"value": v, "source": src}
     out["costMode"] = {"on": mode["on"], "source": mode["source"], "since": mode["since"], "by": mode["by"],
                        "parts": list(mode_parts(mode))}
     return out
@@ -793,6 +855,8 @@ def main(argv):
                     "%s %s (%s)" % (k, _fmt(row["value"]), row["source"]) for k, row in values.items())))
         for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
+        print("compact threshold: %s" % ", ".join(
+            "%s %s (%s)" % (c, r["value"], r["source"]) for c, r in out["compact"].items()))
         cm = out["costMode"]
         print("cost mode: %s (%s; fleet cost-mode status)" % (
             "on, parts %s" % " ".join(cm["parts"]) if cm["on"] else "off",

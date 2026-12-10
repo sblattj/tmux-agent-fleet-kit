@@ -563,6 +563,12 @@ timeout = "2m"
 [cli]              # claude, codex, opencode, kiro or agy
 desks = "claude"   # workers inherit this unless worker is set
 worker = "codex"   # optional worker override
+
+[compact]          # compact a lane's context at this many tokens (default 200000)
+threshold = 200000
+
+[compact.claude]   # per CLI: claude, codex, opencode, kiro or agy; beats [compact]
+threshold = 180000
 ```
 
 | Setting | Kit default (no file) | What the file changes | Where |
@@ -577,6 +583,7 @@ worker = "codex"   # optional worker override
 | `register_renew` | none | `fleet tick` runs `run` with `sh -c` when `every` has passed since the last run, bounded by `timeout` (default 60 s), with the live lanes as JSON on stdin; output goes to `$FLEET_STATE/logs/register-renew.log`, and a failure never fails the tick | `lib/fleet_tick_hooks.py` |
 | `account_dialog` | `off` | what the kit does when a Claude lane stops at "This session belongs to another account": `off`, `fresh`, `copy` or `continue` ([Claude account dialog](#claude-account-dialog), #374) | `lib/fleet_account_dialog.py` |
 | `limit_resume` | `off` | `on`: a Claude lane or desk that stopped on a usage limit goes on by itself once an account works again ([Claude usage limit](#claude-usage-limit), #378) | `lib/fleet_limit_resume.py`, `bin/fleet` (launch) |
+| `compact` | `200000` tokens for every CLI | `[compact] threshold` sets the token count every lane and desk compacts its context at, and `[compact.CLI] threshold` overrides it for one CLI. An integer of at least 10000; Claude needs at least 100000. Claude gets it as `CLAUDE_CODE_AUTO_COMPACT_WINDOW` on every launch, desk start and reopen, and `--env CLAUDE_CODE_AUTO_COMPACT_WINDOW=N` beats it for one launch; your Claude settings are not touched. `fleet roles get compact threshold --cli C --source --why` shows the effective value (#571) | `lib/fleet_roles.py`, `bin/fleet` (launch) |
 
 Pass `--cli`, `--model` or `--effort` to override the file for a launch. For Codex desks with OUTBOX, run `fleet desks up --cli codex --only ROUTE,DECIDE,AUTH,INBOX`, then `fleet desks up --cli claude --only OUTBOX`. A desk resume uses its saved CLI and reports a conflicting `--cli` before starting desks. A lane or desk keeps its CLI and effort when it reopens or restarts. Models picked by a flag or `roles.toml` stay with the lane. Claude lanes whose model comes from the kit or cost mode follow the active cost mode on reopen. Edits to model, CLI and effort defaults in `roles.toml` apply to new launches. Pre-#418 rows resolve models using their original restart rules.
 
@@ -586,7 +593,7 @@ The schedule (below) runs no wakes: `wake` and `register_renew` run only when `f
 
 LAST-ACTIVE in `fleet tick`, which `wake`, `idle_park`, `fleet cleanup` and `fleet night` all read, is the lane's own (#401): now while a turn runs, else the newest of its launch and its CLI's session record (Claude's session status and subagent transcripts, the Codex rollout, the OpenCode server, the Kiro session, the agy transcript, an ACP lane's host status). tmux has one activity time for all panes of a window, so it is used only when those records can't say whether a turn runs; the lane then looks active rather than idle.
 
-`fleet roles show [--json]` prints the resolved settings per role and model and effort defaults per CLI. `fleet roles get SETTING [ROLE] [--cli C] [--source] [--why]` reads one setting, with its source and reason on request, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, or a `desks` list without ROUTE and DECIDE. `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.9+ without `tomllib`.
+`fleet roles show [--json]` prints the resolved settings per role and model and effort defaults per CLI. `fleet roles get SETTING [ROLE] [--cli C] [--source] [--why]` reads one setting, with its source and reason on request, and `fleet roles check` (or `fleet doctor roles`, which also prints the table) validates the file and fails with `roles.toml:LINE: key KEY: why` on a typo, an unknown key, a bad duration, `idle_park` for ROUTE, DECIDE or a worker, `expiry` for a desk other than AUTH, a `desks` list without ROUTE and DECIDE, or a `[compact]` threshold that is not an integer of at least 10000 (Claude: 100000). `fleet doctor install` lists it as one item (`invalid` is a finding). A launch, `fleet desks up` or tick that finds a bad file warns once on stderr and uses the kit defaults for every setting; it never half-applies a file. The parser is a small TOML subset (tables, strings, integers, booleans, one-line string lists, comments) that runs on python 3.9+ without `tomllib`.
 
 ### Claude account dialog
 
@@ -1548,6 +1555,7 @@ bash test/test_account_dialog_stopped.sh      # account dialog: a login change i
 python3 test/test_account_dialog.py           # account dialog: the screen, options and cursor are read by whole rows; quoted text is no dialog (#374)
 python3 test/test_watcher_check.py            # account dialog: the mesh servers start a dead watcher again, one per fleet, never with both settings off or for another FLEET_STATE, and no MCP message waits for it (#408)
 python3 test/test_account_dialog_watch.py     # account dialog: the watcher's list of stopped-lane kinds (#374); a roles.toml empty for a moment neither ends it nor presses a key (#403)
+bash test/test_compact_threshold.sh           # [compact] threshold: reader default 200000, global and per-CLI overrides, roles check, Claude launch env (#571)
 bash test/test_limit_resume.sh                # usage limit: off sends no key; goal, plain, desk and DECIDE go on once, staggered, told to check first; unsent text, a deaf dialog, a login change, a second blocked account (#378)
 python3 test/test_limit_resume.py             # usage limit: which rows are a stop, when an account is usable again, the dialog by whole rows, DECIDE's hook (#378)
 bash test/test_opencode_resume.sh             # an OpenCode resume keeps its session id and roster mode (#102)
