@@ -123,7 +123,11 @@ class Fleet:
             "CDP_BASE": "http://127.0.0.1:%d" % self.browser.server_port, "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
             "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
             "FLEET_MIGRATION_NO_PROOF": "1", "FLEET_MIGRATION_IDLE_WAIT": "30",  # stubs answer no proof question
-            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT}
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT,
+            # no auto gc: a detached `gc --auto` started by one step repacks kit/.git during the next one, and a
+            # "nothing changed" check then sees a removed pack and a new info/refs (v1.0.0-rc.2 tag run 48468254644)
+            "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "gc.auto", "GIT_CONFIG_VALUE_0": "0",
+            "GIT_CONFIG_KEY_1": "maintenance.auto", "GIT_CONFIG_VALUE_1": "false"}
         if os.environ.get("TMPDIR"):
             # run_all.py stops what names the TMPDIR it gave this file; the scratch fleet's processes name it here
             self.env["FLEET_REHEARSAL_RUNNER_TMPDIR"] = os.environ["TMPDIR"]
