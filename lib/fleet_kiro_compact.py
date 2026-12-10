@@ -162,8 +162,28 @@ def apply(home, kbin, model=""):
     return 0
 
 
+MARKER = ".fleet-kiro-source"
+
+
+def real_source(home):
+    """The home an overlay was built over. A launch from inside a kiro lane's pane inherits the overlay as KIRO_HOME
+    (a desk restarting itself, a kiro ROUTE launching a worker): follow the overlay's marker back to the real home,
+    so an overlay is never built over another overlay or over itself."""
+    home = os.path.abspath(home)
+    for _ in range(8):
+        try:
+            with open(os.path.join(home, MARKER)) as f:
+                nxt = f.read().strip()
+        except OSError:
+            return home
+        if not nxt or os.path.abspath(nxt) == home:
+            return home
+        home = os.path.abspath(nxt)
+    return home
+
+
 def overlay(lh, source, role):
-    lh, source = os.path.abspath(lh), os.path.abspath(source)
+    lh, source = os.path.abspath(lh), real_source(source)
     if lh == source:
         raise SystemExit(f"FAIL kiro overlay: the lane home is the source home ({lh})")
     os.makedirs(os.path.join(lh, "settings"), exist_ok=True)
@@ -186,6 +206,8 @@ def overlay(lh, source, role):
         elif os.path.exists(link):
             continue  # made before the source had it (kiro creates these on first use): the lane's sessions stay put
         os.symlink(target, link)
+    with open(os.path.join(lh, MARKER), "w") as f:
+        f.write(source + "\n")
     print(lh)
     return 0
 
@@ -202,6 +224,8 @@ def main(argv):
     o.add_argument("--lane-home", required=True)
     o.add_argument("--source", required=True)
     o.add_argument("--role", required=True)
+    r = sub.add_parser("source")
+    r.add_argument("home")
     t = sub.add_parser("threshold")
     t.add_argument("--cli", default="kiro")
     args = ap.parse_args(argv)
@@ -209,6 +233,9 @@ def main(argv):
         return apply(args.home, args.bin, args.model)
     if args.cmd == "overlay":
         return overlay(args.lane_home, args.source, args.role)
+    if args.cmd == "source":
+        print(real_source(args.home))
+        return 0
     tokens, src = threshold(args.cli)
     print(f"{tokens}\t{src}")
     return 0

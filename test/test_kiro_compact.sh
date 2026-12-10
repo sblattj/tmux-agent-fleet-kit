@@ -117,6 +117,33 @@ t "legacy resume runs in its overlay home" grep -qx "KIRO_HOME=$FLEET_STATE/kiro
 t "legacy resume sees the source session through the overlay" test -f "$FLEET_STATE/kiro-home/kc5/sessions/legacy/$LSID/session.json"
 eq "legacy resume gets the percent" 20 "$(pct "$FLEET_STATE/kiro-home/kc5")"
 
+# ---- (6) park + reopen through fleet's own lifecycle, run from inside the lane's pane env (KIRO_HOME = its overlay:
+# a desk restarting itself): the same overlay, the same session, the percent re-applied; never an overlay of itself
+out=$("$FLEET" park kc1 --no-compact --force 2>&1); rc=$?
+echo "$out" | sed 's/^/  | /'
+eq "kc1 park exits 0" 0 "$rc"
+eq "kc1 parked" parked "$(rj kc1 status)"
+t "the parked resume command carries the overlay home" has "$(rj kc1 resume)" "KIRO_HOME=$LH "
+jq '."compaction.autoCompactionThreshold" = 77' "$LH/settings/cli.json" > "$T/c.json" && mv "$T/c.json" "$LH/settings/cli.json"
+out=$(KIRO_HOME=$LH "$FLEET" reopen kc1 --no-proof 2>&1); rc=$?
+echo "$out" | sed 's/^/  | /'
+eq "kc1 reopen from its own overlay env exits 0" 0 "$rc"
+t "reopen resumes the same session" bash -c 'grep -qx -- --resume-id "$1" && grep -qx "$2" "$1"' _ "$FLEET_STATE/stub-kiro.argv" "$SID"
+t "reopen runs in the same overlay home" grep -qx "KIRO_HOME=$LH" "$FLEET_STATE/stub-kiro.env"
+eq "reopen re-applies the percent" 20 "$(pct "$LH")"
+eq "the overlay still records the human's home as its source" "$KIRO_HOME" "$(cat "$LH/.fleet-kiro-source")"
+eq "after the reopen the sessions still link to the human's home" "$KIRO_HOME/sessions" "$(readlink "$LH/sessions")"
+eq "roster kiroHome unchanged by the reopen" "$LH" "$(rj kc1 kiroHome)"
+
+# ---- (7) a new lane launched from a kiro lane's pane (a kiro ROUTE): built over the human's home, not the overlay
+out=$(KIRO_HOME=$LH "$FLEET" launch --cli kiro --dir "$W" kc6 prompt "$T/p.txt" 2>&1); rc=$?
+eq "kc6 launch from an overlay env exits 0" 0 "$rc"
+eq "kc6 overlay's source is the human's home" "$KIRO_HOME" "$(cat "$FLEET_STATE/kiro-home/kc6/.fleet-kiro-source")"
+eq "kc6 sessions link straight to the human's home" "$KIRO_HOME/sessions" "$(readlink "$FLEET_STATE/kiro-home/kc6/sessions")"
+t "kc6 settings come from the human's home (their MCP server)" jq -e '.mcpServers.theirs' "$FLEET_STATE/kiro-home/kc6/settings/mcp.json"
+eq "kc6 gets the percent" 20 "$(pct "$FLEET_STATE/kiro-home/kc6")"
+eq "the human's settings and agents are unchanged after (6) and (7)" "$SRC_BEFORE" "$(srcsum)"
+
 # ---- (5) an ACP kiro lane gets the percent in its own home
 export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
 out=$("$FLEET" launch --no-proof --cli kiro --dir "$W" --transport acp ka1 prompt "$T/p.txt" 2>&1); rc=$?

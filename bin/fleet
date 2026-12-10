@@ -1438,6 +1438,7 @@ cmd_launch() {
         khome=${khome:-$(launch_config_env HOME)/.kiro}
         [[ "$khome" = /* ]] || khome=$dir/$khome
       fi
+      khome=$(python3 "$ROOT/lib/fleet_kiro_compact.py" source "$khome")  # issue #571: a launch from a kiro lane's pane sees its overlay
       if [ "$transport" = tmux ]; then local -x KIRO_HOME; kiro_tmux_home; [ "$dry" = 1 ] || khome=$KIRO_HOME; fi  # issue #571: the lane's own settings
       if [ "$transport" = acp ]; then # issue #294: the lane's own KIRO_HOME gets every role agent from roles/ (acp_kiro_config)
         local krole=${FLEET_ROLES_DIR:-$rdir}/$role.kiro.json  # the file install/kiro-lane-home.sh builds the agent from
