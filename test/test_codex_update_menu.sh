@@ -144,6 +144,21 @@ with patch.object(goal.mesh, "_read_screen", return_value=(approval, 2, 5, False
 report(state == "approval prompt", "an approval screen with a chat line '1. Update now ...' is an approval prompt", state)
 got, sent = run(approval)
 report(sent == [], "that approval screen gets no key at start", f"{got}, keys={sent}")
+# The full menu quoted in the transcript (tool output, a code block) above a live approval is the approval: the
+# real menu is modal, its esc-skip footer the last line on screen.
+quoted = ("• Ran cat menu.txt\n  │ " + menu.replace("\n", "\n  │ ") + "\n\n  Would you like to run this command?\n\n"
+          "› 1. Yes, proceed\n  2. No, and tell Codex what to do differently (esc)")
+with patch.object(goal.mesh, "_read_screen", return_value=(quoted, 2, 5, False)):
+    state = goal._screen("%q")[0]
+report(state == "approval prompt", "the full menu quoted above a live approval is an approval prompt", state)
+got, sent = run(quoted)
+report(sent == [], "that quoted menu above a live approval gets no key at start", f"{got}, keys={sent}")
+quoted_bare = menu + "\n\n  Would you like to run this command?\n\n› 1. Yes, proceed\n  2. No (esc)"
+got, sent = run(quoted_bare)
+report(sent == [], "an unindented quoted menu above a live approval gets no key either", f"{got}, keys={sent}")
+quoted_tail = "• Output:\n" + menu + "\n  echo done"
+got, sent = run(quoted_tail)
+report(sent == [], "a quoted menu with any non-menu line after its footer gets no key", f"{got}, keys={sent}")
 got, sent = run(lone)
 report(sent == [] and got == "Codex shows its update menu",
        "a lone 'Update now' line (no header, no esc-skip footer) still blocks but gets no key", f"{got}, keys={sent}")

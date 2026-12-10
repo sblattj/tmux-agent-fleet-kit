@@ -202,23 +202,33 @@ def _raise_if_blocked(state):
 # Codex build that ignores the switch), Esc is the menu's own Skip ("enter continue · esc skip"); Enter would run
 # the preselected "Update now". Only the start (main(), the fleet_codex_goal.py goal|session process) skips it; a
 # goal re-arm on a live lane (fleet_mesh -> set_goal) only reports it. At most UPDATE_SKIP_TRIES Escapes per pane
-# per start, each sent under the pane lock only while the whole menu (header, Update now, esc-skip footer) is on
-# screen and nobody is typing. The redraw wait runs outside the lock. A menu that outlasts them fails the start.
+# per start, each sent under the pane lock only while the whole menu (header, Update now, esc-skip footer as the
+# last line, see _update_menu_drawn) is on screen and nobody is typing. The redraw wait runs outside the lock.
+# A menu that outlasts them fails the start.
 UPDATE_SKIP_TRIES = 2
 _update_skips = {}
 _skip_on_start = False
 _UPDATE_HEADER_RE = re.compile(r"^\s*(?:│\s*)?(?:✨\s*)?Update available\b(?!!)")
 _UPDATE_NOW_RE = re.compile(r"^\s*(?:│\s*)?(?:[›>❯]\s*)?(?:\d+[.)]\s*)?Update now\b", re.I)
 _UPDATE_FOOTER_RE = re.compile(r"\besc\s+skip\s*(?:│\s*)?$", re.I)
+_UPDATE_MENU_LINE_RE = re.compile(r"^\s*(?:[│╭╰─╮╯]|Release notes:|(?:[›>❯]\s*)?\d+[.)]\s)", re.I)
 
 
 def _update_menu_drawn(lines):
-    """The full update menu: its header, an Update now option below it, and the esc-skip footer below that."""
-    head = next((i for i, line in enumerate(lines) if _UPDATE_HEADER_RE.search(line)), None)
+    """The full update menu, anchored at the bottom: the esc-skip footer is the last non-blank line, the nearest
+    header above it starts the block, an Update now option sits between them, and every other line in the block is
+    a menu line (blank, release notes, a numbered option, a box border). Menu text quoted in the transcript above a
+    live prompt ends with that prompt, not the footer, so it never counts."""
+    body = [i for i, line in enumerate(lines) if line.strip()]
+    if not body or not _UPDATE_FOOTER_RE.search(lines[body[-1]]):
+        return False
+    foot = body[-1]
+    head = next((i for i in range(foot - 1, -1, -1) if _UPDATE_HEADER_RE.search(lines[i])), None)
     if head is None:
         return False
-    now = next((i for i in range(head + 1, len(lines)) if _UPDATE_NOW_RE.search(lines[i])), None)
-    return now is not None and any(_UPDATE_FOOTER_RE.search(line) for line in lines[now + 1:])
+    block = lines[head + 1:foot]
+    return (any(_UPDATE_NOW_RE.search(line) for line in block)
+            and all(not line.strip() or _UPDATE_MENU_LINE_RE.search(line) for line in block))
 
 
 def _skip_update_menu(pane, permitted):
