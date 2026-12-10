@@ -3,17 +3,21 @@
 # `gh workflow run tests.yml --ref <branch>`). A push to another branch runs nothing by itself: its pull request does.
 #
 # - Linux always runs the whole suite, in 26 parts.
-# - macOS has two shapes. Full (5 parts, the whole suite): pushes to main, v* tags, the nightly run, and a manual run
+# - macOS has three shapes. Full (5 parts, the whole suite): pushes to main, v* tags, the nightly run, and a manual run
 #   with the input macos=full. Set (5 parts of test/macos_set.txt: tests that only run on macOS plus tests of modules
-#   with a Darwin-only branch): pull requests and a manual run with the default macos=set.
+#   with a Darwin-only branch): a pull request from an integ/ branch and a manual run with the default macos=set. PR (1
+#   part of test/macos_pr_set.txt, the tests whose macOS behavior differs from Linux): every other pull request and a
+#   manual run with macos=pr, so a pull request holds one macOS runner, not five (README lists what it no longer runs).
 # - Each system runs the suite in parts (run_all.py --part I/N, a fixed split by the committed seconds per file:
 #   test/ci_times.tsv on macOS, test/ci_times_linux.tsv on Linux), one job per part. run_all.py also splits a slow
 #   python file into shards of whole test methods, so one big file does not set a part's time.
 # - "suite complete" is THE check. It is green only if every discovered test file ran exactly once per system, all
 #   passed, and no part failed, was cancelled, was skipped or is missing (test/check_parts.py). For macOS that means
-#   the whole suite in a full run and the files of test/macos_set.txt in a set run. To change the number of parts,
-#   change the matrix and that job's --expect together: test/test_ci_parts.py compares them, for both shapes.
-# - A manual run can set run_all.py's -j for every part (input jobs); the Linux test step prints how idle the CPUs were.
+#   the whole suite in a full run, the files of test/macos_set.txt in a set run and of test/macos_pr_set.txt in a PR
+#   run. To change the number of parts, change the matrix and that job's --expect together: test/test_ci_parts.py
+#   compares them, for all three shapes.
+# - Every part runs at -j 4, or a manual run's input jobs: the split weighs the quiet file by -j, so every part of one
+#   run needs the same -j. The Linux test step prints how idle the CPUs were.
 # - A part GitHub found no runner for shows as cancelled: "Re-run failed jobs" runs that part and the check again.
 # - Every push to main gets a finished run: pushes never cancel or replace each other (see concurrency below).
 # - Tools the tests use are installed, then checked: a missing one fails the job here instead of letting the tests
@@ -34,12 +38,12 @@ on:
   workflow_dispatch:
     inputs:
       macos:
-        description: 'macOS: the set of macOS-relevant tests, or the full suite'
+        description: 'macOS: the set of macOS-relevant tests, the full suite, or the one job a pull request runs'
         type: choice
-        options: [set, full]
+        options: [set, full, pr]
         default: set
       jobs:
-        description: 'run_all.py -j for every part (empty: its default, the runner CPU count)'
+        description: 'run_all.py -j for every part (empty: 4)'
         type: string
         default: ''
       macos_runner:
@@ -70,15 +74,18 @@ jobs:
       fail-fast: false
       matrix:
         # The macOS shape depends on the event. Full (pushes to main, v* tags, the nightly run, a manual run with
-        # macos=full): 5 parts of the whole suite, the most macOS jobs GitHub runs at once for the whole account. Set
-        # (pull requests, a manual run with the default): 5 parts of test/macos_set.txt. Linux is always the whole
+        # macos=full): 5 parts of the whole suite, the most macOS jobs GitHub runs at once for the whole account. PR
+        # (a pull request not from an integ/ branch, a manual run with macos=pr): 1 part of test/macos_pr_set.txt. Set
+        # (an integ/ pull request, a manual run with the default): 5 parts of test/macos_set.txt. Linux is always the whole
         # suite in 26 parts: with slow python files sharded by test, the longest part is about 4 to 5 minutes of tests
-        # (a .sh file cannot be split). Both shapes sit inline in this one expression, so no planning job runs first;
+        # (a .sh file cannot be split). All three shapes sit inline in this one expression, so no planning job runs first;
         # the same condition picks the macOS expectation in the last job, and test/test_ci_parts.py compares them.
         include: >-
           ${{ fromJSON((github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.macos == 'full'))
           && '[{"os":"macos-latest","part":"1/5","id":1},{"os":"macos-latest","part":"2/5","id":2},{"os":"macos-latest","part":"3/5","id":3},{"os":"macos-latest","part":"4/5","id":4},{"os":"macos-latest","part":"5/5","id":5},{"os":"ubuntu-latest","part":"1/26","id":1},{"os":"ubuntu-latest","part":"2/26","id":2},{"os":"ubuntu-latest","part":"3/26","id":3},{"os":"ubuntu-latest","part":"4/26","id":4},{"os":"ubuntu-latest","part":"5/26","id":5},{"os":"ubuntu-latest","part":"6/26","id":6},{"os":"ubuntu-latest","part":"7/26","id":7},{"os":"ubuntu-latest","part":"8/26","id":8},{"os":"ubuntu-latest","part":"9/26","id":9},{"os":"ubuntu-latest","part":"10/26","id":10},{"os":"ubuntu-latest","part":"11/26","id":11},{"os":"ubuntu-latest","part":"12/26","id":12},{"os":"ubuntu-latest","part":"13/26","id":13},{"os":"ubuntu-latest","part":"14/26","id":14},{"os":"ubuntu-latest","part":"15/26","id":15},{"os":"ubuntu-latest","part":"16/26","id":16},{"os":"ubuntu-latest","part":"17/26","id":17},{"os":"ubuntu-latest","part":"18/26","id":18},{"os":"ubuntu-latest","part":"19/26","id":19},{"os":"ubuntu-latest","part":"20/26","id":20},{"os":"ubuntu-latest","part":"21/26","id":21},{"os":"ubuntu-latest","part":"22/26","id":22},{"os":"ubuntu-latest","part":"23/26","id":23},{"os":"ubuntu-latest","part":"24/26","id":24},{"os":"ubuntu-latest","part":"25/26","id":25},{"os":"ubuntu-latest","part":"26/26","id":26}]'
-          || '[{"os":"macos-latest","part":"1/5","id":1,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"2/5","id":2,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"3/5","id":3,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"4/5","id":4,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"5/5","id":5,"set":"test/macos_set.txt"},{"os":"ubuntu-latest","part":"1/26","id":1},{"os":"ubuntu-latest","part":"2/26","id":2},{"os":"ubuntu-latest","part":"3/26","id":3},{"os":"ubuntu-latest","part":"4/26","id":4},{"os":"ubuntu-latest","part":"5/26","id":5},{"os":"ubuntu-latest","part":"6/26","id":6},{"os":"ubuntu-latest","part":"7/26","id":7},{"os":"ubuntu-latest","part":"8/26","id":8},{"os":"ubuntu-latest","part":"9/26","id":9},{"os":"ubuntu-latest","part":"10/26","id":10},{"os":"ubuntu-latest","part":"11/26","id":11},{"os":"ubuntu-latest","part":"12/26","id":12},{"os":"ubuntu-latest","part":"13/26","id":13},{"os":"ubuntu-latest","part":"14/26","id":14},{"os":"ubuntu-latest","part":"15/26","id":15},{"os":"ubuntu-latest","part":"16/26","id":16},{"os":"ubuntu-latest","part":"17/26","id":17},{"os":"ubuntu-latest","part":"18/26","id":18},{"os":"ubuntu-latest","part":"19/26","id":19},{"os":"ubuntu-latest","part":"20/26","id":20},{"os":"ubuntu-latest","part":"21/26","id":21},{"os":"ubuntu-latest","part":"22/26","id":22},{"os":"ubuntu-latest","part":"23/26","id":23},{"os":"ubuntu-latest","part":"24/26","id":24},{"os":"ubuntu-latest","part":"25/26","id":25},{"os":"ubuntu-latest","part":"26/26","id":26}]') }}
+          || (((github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integ/')) || (github.event_name == 'workflow_dispatch' && inputs.macos == 'pr'))
+          && '[{"os":"macos-latest","part":"1/1","id":1,"set":"test/macos_pr_set.txt"},{"os":"ubuntu-latest","part":"1/26","id":1},{"os":"ubuntu-latest","part":"2/26","id":2},{"os":"ubuntu-latest","part":"3/26","id":3},{"os":"ubuntu-latest","part":"4/26","id":4},{"os":"ubuntu-latest","part":"5/26","id":5},{"os":"ubuntu-latest","part":"6/26","id":6},{"os":"ubuntu-latest","part":"7/26","id":7},{"os":"ubuntu-latest","part":"8/26","id":8},{"os":"ubuntu-latest","part":"9/26","id":9},{"os":"ubuntu-latest","part":"10/26","id":10},{"os":"ubuntu-latest","part":"11/26","id":11},{"os":"ubuntu-latest","part":"12/26","id":12},{"os":"ubuntu-latest","part":"13/26","id":13},{"os":"ubuntu-latest","part":"14/26","id":14},{"os":"ubuntu-latest","part":"15/26","id":15},{"os":"ubuntu-latest","part":"16/26","id":16},{"os":"ubuntu-latest","part":"17/26","id":17},{"os":"ubuntu-latest","part":"18/26","id":18},{"os":"ubuntu-latest","part":"19/26","id":19},{"os":"ubuntu-latest","part":"20/26","id":20},{"os":"ubuntu-latest","part":"21/26","id":21},{"os":"ubuntu-latest","part":"22/26","id":22},{"os":"ubuntu-latest","part":"23/26","id":23},{"os":"ubuntu-latest","part":"24/26","id":24},{"os":"ubuntu-latest","part":"25/26","id":25},{"os":"ubuntu-latest","part":"26/26","id":26}]'
+          || '[{"os":"macos-latest","part":"1/5","id":1,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"2/5","id":2,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"3/5","id":3,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"4/5","id":4,"set":"test/macos_set.txt"},{"os":"macos-latest","part":"5/5","id":5,"set":"test/macos_set.txt"},{"os":"ubuntu-latest","part":"1/26","id":1},{"os":"ubuntu-latest","part":"2/26","id":2},{"os":"ubuntu-latest","part":"3/26","id":3},{"os":"ubuntu-latest","part":"4/26","id":4},{"os":"ubuntu-latest","part":"5/26","id":5},{"os":"ubuntu-latest","part":"6/26","id":6},{"os":"ubuntu-latest","part":"7/26","id":7},{"os":"ubuntu-latest","part":"8/26","id":8},{"os":"ubuntu-latest","part":"9/26","id":9},{"os":"ubuntu-latest","part":"10/26","id":10},{"os":"ubuntu-latest","part":"11/26","id":11},{"os":"ubuntu-latest","part":"12/26","id":12},{"os":"ubuntu-latest","part":"13/26","id":13},{"os":"ubuntu-latest","part":"14/26","id":14},{"os":"ubuntu-latest","part":"15/26","id":15},{"os":"ubuntu-latest","part":"16/26","id":16},{"os":"ubuntu-latest","part":"17/26","id":17},{"os":"ubuntu-latest","part":"18/26","id":18},{"os":"ubuntu-latest","part":"19/26","id":19},{"os":"ubuntu-latest","part":"20/26","id":20},{"os":"ubuntu-latest","part":"21/26","id":21},{"os":"ubuntu-latest","part":"22/26","id":22},{"os":"ubuntu-latest","part":"23/26","id":23},{"os":"ubuntu-latest","part":"24/26","id":24},{"os":"ubuntu-latest","part":"25/26","id":25},{"os":"ubuntu-latest","part":"26/26","id":26}]')) }}
     defaults:
       run:
         shell: bash
@@ -174,10 +181,10 @@ jobs:
         env:
           OUT: ${{ runner.temp }}/tafk-tests
           PART: ${{ matrix.part }}
-          SET: ${{ matrix.set }}  # a macOS set part only: test/macos_set.txt
-          # -j: a manual run's input, else 4 on macOS (3 CPUs, but its parts finished about 12% sooner at 4 than at 3 in
-          # December 2026), else run_all.py's default (the CPU count)
-          JOBS: ${{ inputs.jobs || (matrix.os == 'macos-latest' && '4' || '') }}
+          SET: ${{ matrix.set }}  # a macOS set or PR part only: test/macos_set.txt or test/macos_pr_set.txt
+          # -j: a manual run's input, else 4 on both systems (macOS has 3 CPUs, but its parts finished about 12% sooner
+          # at 4 than at 3 in December 2026; Linux has 4). One -j for every part: the split depends on it.
+          JOBS: ${{ inputs.jobs || '4' }}
         # On Linux the step also prints how idle the CPUs were while the tests ran (from /proc/stat), the number
         # that says whether a higher -j would fit.
         run: |
@@ -279,7 +286,7 @@ jobs:
         env:
           PARTS: ${{ runner.temp }}/parts
           RESULT: ${{ needs.suite.result }}
-          DARWIN: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.macos == 'full')) && 'Darwin=5' || 'Darwin=5:test/macos_set.txt' }}
+          DARWIN: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.macos == 'full')) && 'Darwin=5' || (((github.event_name == 'pull_request' && !startsWith(github.head_ref, 'integ/')) || (github.event_name == 'workflow_dispatch' && inputs.macos == 'pr')) && 'Darwin=1:test/macos_pr_set.txt' || 'Darwin=5:test/macos_set.txt') }}
         run: |
           mkdir -p "$PARTS" "$RUNNER_TEMP/ci-times"
           set -o pipefail
