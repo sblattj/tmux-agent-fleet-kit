@@ -1161,6 +1161,16 @@ class ParkMidType(RearmBase):
         self.assertEqual(mesh.goal_rearm("lane"), "skipped: goal already active; marker dropped")
         self.assertFalse(os.path.exists(marker))
 
+    def test_a_by_hand_marker_is_never_held_as_unjudged(self):
+        self.judged_before(30)
+        marker = self.wait()
+        with open(marker) as f:
+            m = json.load(f)
+        m["manual"] = True  # left by `fleet goal-rearm`, not by a waiting turn: nothing will judge it
+        with open(marker, "w") as f:
+            json.dump(m, f)
+        self.assertEqual(mesh.goal_rearm("lane"), "skipped: goal already active; marker dropped")
+
     def test_control_a_wait_the_judge_refused_still_drops_the_marker(self):
         self.judged_before(30)
         marker = self.wait()
