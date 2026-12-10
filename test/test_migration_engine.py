@@ -1349,10 +1349,13 @@ class CommandSourceNotice(Case):
 
     def test_no_argument_of_a_command_source_is_printed(self):
         """An argument can be a secret: the notice names the program and nothing after it."""
-        secrets = ("fake-bearer-4f1c9e", "fake-token-7d2a0b")
+        secrets = ("fake-bearer-4f1c9e", "fake-token-7d2a0b", "fake-env-91ce3d", "fake-env-list-5b7e2a")
         leaky = {"name": "api", "kind": "command",
                  "argv": ["/usr/bin/curl", "-H", f"Authorization: Bearer {secrets[0]}", f"--token={secrets[1]}"]}
-        self.put("state/watch.json", {"sources": [leaky]})
+        # A string argv the runner would refuse: its first word is an env assignment.
+        stringy = {"name": "env", "kind": "command", "argv": f"GH_TOKEN={secrets[2]} fleet auth renew --events"}
+        listy = {"name": "envlist", "kind": "command", "argv": [f"GH_TOKEN={secrets[3]}", "fleet", "auth", "renew"]}
+        self.put("state/watch.json", {"sources": [leaky, stringy, listy]})
         for mode in ({"dry_run": True}, {}):
             with self.subTest(mode=mode):
                 err = io.StringIO()
@@ -1362,6 +1365,8 @@ class CommandSourceNotice(Case):
                     self.assertNotIn(secret, out + err.getvalue())
                 self.assertNotIn("Bearer", out)
                 self.assertIn("source 'api' (command: curl)", out)
+                self.assertIn("source 'env' (command);", out)
+                self.assertIn("source 'envlist' (command);", out)
 
     def test_a_box_without_command_sources_gets_none(self):
         self.put("state/watch.json", {"sources": [self.FEED]})

@@ -599,8 +599,10 @@ def command_source_notices(roots):
             argv = row.get("argv")
             words = [str(word) for word in argv] if isinstance(argv, list) else str(argv or "").split()
             # The program's name only: an argument can carry a token (a Bearer header, --token=...).
-            program = os.path.basename(words[0]) if words else "no argv"
-            line = (f"migration: NOTICE {path.name} source {row.get('name') or '(unnamed)'!r} (command: {program}); "
+            # A string argv never ran (the runner takes a list only), and a first word NAME=secret is a token.
+            named = isinstance(argv, list) and words and "=" not in words[0]
+            label = f"(command: {os.path.basename(words[0])})" if named else "(command)"
+            line = (f"migration: NOTICE {path.name} source {row.get('name') or '(unnamed)'!r} {label}; "
                     "1.x does not run WATCH command sources, so it stops after the move")
             if "renew" in words and any("auth" in word for word in words):
                 line += '; for the auth expiry watch set [wake] auth = "expiry" in roles.toml (fleet tick runs ' \
