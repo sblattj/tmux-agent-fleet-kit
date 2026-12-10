@@ -735,9 +735,16 @@ PY
   out_remote=$("$FLEET" launch --cli opencode --dir "$L/work" lv-remote prompt hi 2>&1); rc_remote=$?
   eq "live: remote config HTML launch exits 1" "$rc_remote" "1"
   t "live: remote config exit detected before proof timeout" test "$((SECONDS-t0))" -lt "$FLEET_PROOF_TIMEOUT"
-  t "live: remote config exit reports sign-in" grep -qF 'exited asking for remote config sign-in' <<< "$out_remote"
-  t "live: remote config files exactly one AUTH ask for this lane" jq -se \
-    '[.[] | select(.for=="lv-remote" and .event=="requested")]|length==1' "$FLEET_STATE/auth/auth-log.jsonl"
+  if [ "$("$REAL_OC" --version)" = 1.18.25 ]; then
+    # This version emits just "Unexpected server error" on the terminal; its shared log has the diagnosis.
+    t "live: 1.18.25 generic exit is reported immediately" grep -qF 'exited before creating a session' <<< "$out_remote"
+    eq "live: 1.18.25 generic exit files no speculative AUTH ask" \
+      "$(jq -sc '[.[] | select(.for=="lv-remote" and .event=="requested")]|length' "$FLEET_STATE/auth/auth-log.jsonl")" 0
+  else
+    t "live: remote config exit reports sign-in" grep -qF 'exited asking for remote config sign-in' <<< "$out_remote"
+    t "live: remote config files exactly one AUTH ask for this lane" jq -se \
+      '[.[] | select(.for=="lv-remote" and .event=="requested")]|length==1' "$FLEET_STATE/auth/auth-log.jsonl"
+  fi
 
   if HOME=$REAL_HOME live_home_end; then pass "live: real home untouched"
   else fail "live: real home modified during test"; fi
