@@ -1076,13 +1076,15 @@ ASK_TTL = 30 * 60
 BY_WORD = ("decide", "human")  # sentBy values a person's word wrote; mark-unsent undoes only these
 
 
-def sent_ask(m, version=None):
-    """The open `sent N` question on this draft, or None. It lasts ASK_TTL and only for the card it was asked on."""
+def sent_ask(m, version=None, ageless=False):
+    """The open `sent N` question on this draft, or None. It holds only for the card it was asked on. A confirm is taken
+    for ASK_TTL; past that the human types sent N again. ageless: the question still holds OUTBOX's send, and `not sent N`
+    still withdraws it, however old, so an approval that outlives it can't send what the human may have sent by hand."""
     ask = m.get("sentAsk")
     if not isinstance(ask, dict) or m.get("state") not in OPEN + (UNCLEAR,):
         return None
     t = parse_iso(ask.get("at"))
-    if t is None or not 0 <= now() - t < ASK_TTL or ask.get("version") != (m.get("sendPreview") or {}).get("version"):
+    if t is None or not ageless and not 0 <= now() - t < ASK_TTL or ask.get("version") != (m.get("sendPreview") or {}).get("version"):
         return None
     return ask if version is None or ask.get("version") == version else None
 
@@ -1169,8 +1171,8 @@ def cmd_mark_unsent(a):
         log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
     print("OK %s %s (the send recorded on %s's word is undone)" % (a.id, prior, was.get("sentBy")))
     if load_config()["adapter"]["format"] == "whosaid":
-        print("WARN %s: whosaid may still list it sent; the kit no longer counts that as sent, and nothing reopens it "
-              "in whosaid" % a.id)
+        print("WARN %s: whosaid still lists it sent and nothing reopens it there, so it can't be sent from here: its card "
+              "says copy it (fleet outbox copy %s), paste it, then type sent NUMBER" % (a.id, a.id))
     return 0
 
 
@@ -1398,7 +1400,9 @@ def whosaid_payload(m, adapter, verb):
     if not isinstance(row, dict) or row.get("id") != m["id"]:
         raise Fail("whosaid adapter.show returned the wrong draft")
     spent_view = verb == "show" and m["state"] in ("sent", UNCLEAR)
-    if row.get("state") not in ("verified", "staged") and not (spent_view and row.get("state") == "sent"):
+    # #619: a draft put back with mark-unsent stays closed in whosaid; its text can still be shown and copied, never sent.
+    undone = verb != "send" and m.get("unsent") and m["state"] in OPEN and row.get("state") == "sent"
+    if row.get("state") not in ("verified", "staged") and not (spent_view and row.get("state") == "sent") and not undone:
         raise Fail("whosaid draft must be verified or staged")
     if verb == "send" and row["state"] != "staged":
         raise Fail("send: stage the draft in whosaid before sending it")
@@ -2296,7 +2300,7 @@ def cmd_send(a):
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
             desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
-            if sent_ask(m):  # issue #619: the human may have sent it by hand; one answer in DECIDE settles which
+            if sent_ask(m, ageless=True):  # issue #619: the human may have sent it by hand; one answer in DECIDE settles which
                 raise Fail("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent "
                            "or not sent in DECIDE" % (a.id, m["sentAsk"].get("number")))
             if living.for_app(current, binding["app"]) != cfg:

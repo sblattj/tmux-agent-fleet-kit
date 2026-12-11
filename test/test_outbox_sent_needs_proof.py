@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from outbox_living_base import LivingBase  # noqa: E402
 from test_outbox_hand_sent_after_approval import POSTED, NOW  # noqa: E402
+from test_outbox_close_in_whosaid import CLOSE  # noqa: E402
 
 ASK = "confirm you pasted and sent it yourself"
 
@@ -214,6 +215,48 @@ class SentNeedsProof(LivingBase):
         self.assertEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "approved")
         self.send("ap")
         self.assertEqual([s["id"] for s in self.dispatched()], ["ap"])
+
+    def test_an_old_question_still_holds_the_send_of_a_live_approval(self):
+        # The question lasts 30 minutes for a confirm, the approval 2 hours. Past 30 minutes OUTBOX still must not send
+        # what the human may have posted by hand; `not sent N` still lets it go.
+        self.ready("old", thread="19:oq@thread.v2")
+        card, _ = self.approve("old")
+        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
+        ask = self.row("old")["sentAsk"]
+        self.edit("old", sentAsk=dict(ask, at="2026-12-01T00:00:00Z"))
+        self.assertIn("was asked", self.send("old", rc=1))
+        self.assertEqual(self.dispatched(), [])
+        _, rc, out = self.say("confirm sent %d" % card["number"])
+        self.assertEqual((rc, self.row("old")["state"]), (1, "verified"), out)  # too old to confirm: ask again
+        _, rc, out = self.say("not sent %d" % card["number"])
+        self.assertEqual(rc, 0, out)
+        self.send("old")
+        self.assertEqual([s["id"] for s in self.dispatched()], ["old"])
+
+    def test_undo_with_the_whosaid_format(self):
+        # whosaid holds the draft too: a record closes it there, and its list then says sent. The undo puts the draft
+        # back here and sync keeps it back. whosaid's own copy stays closed, so from then on the draft is copied by hand.
+        self.whosaid({"id": "ws", "state": "verified", "thread_id": "19:ws@thread.v2"})
+        (self.root / "close.py").write_text(CLOSE)
+        cfg = json.loads(self.config.read_text())
+        cfg["adapter"]["close"] = [sys.executable, str(self.root / "close.py"), "{id}"]
+        self.config.write_text(json.dumps(cfg))
+        card, _ = self.approve("ws")
+        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
+        self.assertEqual(self.say("confirm sent %d" % card["number"])[1], 0)
+        self.assertEqual(self.row("ws")["state"], "sent")
+        rows = json.loads((self.root / "list.json").read_text())
+        rows[0]["state"] = "sent"
+        (self.root / "list.json").write_text(json.dumps(rows))
+        _, rc, out = self.say("not sent %d" % card["number"])
+        self.assertEqual(rc, 0, out)
+        self.assertIn("whosaid", out)  # it says the whosaid copy stays closed
+        self.assertIn("a person said it wasn't", self.fleet("sync"))
+        # whosaid can't send what it closed: the card is a copy card now, OUTBOX's send is refused, and copy works.
+        self.assertIn("It isn't sent from here: whosaid closed this draft", self.card("ws")[0])
+        self.send("ws", rc=1)
+        self.assertEqual(self.dispatched(), [])
+        self.assertIn("type sent", self.fleet("copy", "ws"))
 
     def test_send_number_after_the_question_withdraws_it_and_sends_once(self):
         self.ready("sw", thread="19:sw@thread.v2")

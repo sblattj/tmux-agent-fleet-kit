@@ -194,7 +194,9 @@ eq "#503 the draft is still open" verified "$(jq -r .m8.state "$FLEET_STATE/outb
 out=$(pane_try m8 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
 eq "#503 control: the pane-only DECIDE approves that same card" 0 "${out%% *}"
 out=$(VERB=mark-sent pane_try m8 decide env FLEET_ROLE=decide FLEET_NAME=DECIDE)
-eq "#503 control: and marks it sent" 0 "${out%% *}"
+# #619: the trusted pane is not refused (exit 1); a bare mark-sent from DECIDE asks the human first (exit 3)
+eq "#503 control: and asks before marking it sent" 3 "${out%% *}"
+t "#503 control: the ask names confirm sent" has "$out" "confirm sent"
 
 echo '{}' > "$FLEET_STATE/roster.json"
 out=$(pane_try m11 worker env -u FLEET_ROLE)

@@ -363,7 +363,7 @@ def describe(mid, m, approvals, blocked, cfg):
     if m["state"] == "sent":
         # A send recorded on a person's word can be undone with not sent N (#619); say whose word it was.
         return {**entry, "state": "sent", "sentBy": m.get("sentBy")} if ob.fresh(m.get("sentAt")) else None
-    if ob.sent_ask(m):
+    if ob.sent_ask(m, ageless=True):
         entry["sentAsk"] = True
     rows = [r for r in approvals if r["id"] == mid]
     unsettled = later_piece("unsettled") or (lambda rs: [r for r in rs if r["used"] and r.get("version")])

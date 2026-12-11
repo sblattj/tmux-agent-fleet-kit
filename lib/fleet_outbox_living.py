@@ -766,6 +766,9 @@ def way(cfg, app, m=None):
         return "copy", "the send adapter isn't ready for approved snapshots: %s in %s" % (", ".join(missing), path)
     if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("source") != "adapter":
         return "copy", "this draft isn't in whosaid, so its adapter can't send it"
+    if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("unsent"):
+        # #619: whosaid closed it when it was recorded sent, and nothing reopens it there, so whosaid can't send it.
+        return "copy", "whosaid closed this draft when it was recorded sent, and nothing reopens it there"
     return "send", "the switch is on and the adapter is set"
 
 

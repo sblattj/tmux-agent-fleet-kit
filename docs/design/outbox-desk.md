@@ -97,7 +97,8 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    OUTBOX or sync recorded from a receipt or a post. The draft goes back to the state it had (`sentPrior`; for an
    older record, verified or staged when its text is still the verified one, else drafted), the undo is kept on the
    draft (`unsent`) and logged (`unsent`), and its card, `send N` and `add` with the same id work again. Sync does not
-   flip an undone draft back to sent from the whosaid list; the whosaid copy stays closed, and mark-unsent says so.
+   flip an undone draft back to sent from the whosaid list. The whosaid copy stays closed (whosaid has no reopen),
+   so with the whosaid format an undone draft's card is a copy card from then on: copy it, paste it, type `sent N`.
    With the whosaid format a draft whose text lives in whosaid is in two stores, so each of these records also
    closes it in whosaid (`adapter.close`, default `whosaid drafts mark-sent ID`, plus `--message MID` when the
    message id is known; #608). Left open there, whosaid's `always_merge` would fold the next draft for the same chat

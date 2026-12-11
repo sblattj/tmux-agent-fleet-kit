@@ -150,7 +150,8 @@ class ReplaySends(Sends):
                 if record == "sent":  # DECIDE records it, and only for the version it just showed
                     self.assertIn(card["version"], self.desk("decide", "preview", mid, "--card"))
                     self.desk("decide", "mark-sent", mid, "--version", "0" * 32, code=4)
-                    self.desk("decide", "mark-sent", mid, "--version", card["version"])
+                    self.desk("decide", "mark-sent", mid, "--version", card["version"], code=3)  # #619: asks first
+                    self.desk("decide", "mark-sent", mid, "--version", card["version"], "--confirmed")
                 else:
                     self.fleet("outbox", "drop", mid, name="", role="")
                 self.desk("outbox", "send", mid, code=1)
