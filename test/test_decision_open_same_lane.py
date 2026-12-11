@@ -8,6 +8,7 @@ after the first was answered still opens a call.
 Every test runs on a temp FLEET_STATE (test/test_decisions.py Base). Run: python3 -m unittest test/test_decision_open_same_lane.py
 """
 import json
+import os
 import unittest
 
 from test.test_call_ttl import HEAD1, HEAD2, TD, TtlBase, mesh
@@ -86,6 +87,48 @@ class SameLaneSameQuestion(TtlBase):
         res = self.answer(first, "a")
         self.assertFalse(res["isError"], res)
         self.assertNotEqual(self.opened("lane-a"), first)
+
+    def test_a_closed_call_never_blocks_a_reask(self):
+        # only an OPEN same-lane call refuses (fleet_mesh._same_lane_open checks status == "open"); a call closed as
+        # overtaken, tabled or table-dropped lets the lane ask the same question again
+        path = os.path.join(self.state, "decisions.jsonl")
+        for status in ("overtaken", "tabled", "table-dropped"):
+            with self.subTest(status=status):
+                q = "Close then re-ask (%s)?" % status
+                first = self.opened("lane-a", q)
+                self.assertTrue(self.open("lane-a", q)["isError"], "control: still open, so refused")
+                with open(path) as f:
+                    rows = [json.loads(x) for x in f if x.strip()]
+                for r in rows:
+                    if r["id"] == first:
+                        r["status"] = status
+                with open(path, "w") as f:
+                    f.write("".join(json.dumps(r) + "\n" for r in rows))
+                self.assertNotEqual(self.opened("lane-a", q), first)
+
+    def test_a_revised_call_lets_the_lane_ask_its_old_wording_again(self):
+        first = self.opened("lane-a")
+        res = mesh.call_tool("decision_revise", {"from": "lane-a", "id": first, "why": "narrowed",
+                                                 "question": "Which icon fits the dark demo?"})
+        self.assertFalse(res["isError"], res)
+        self.assertNotEqual(self.opened("lane-a"), first)
+        # and its new wording too: the revised call is at rev 2 and a fresh ask at rev 1, so they never match
+        self.assertNotEqual(self.opened("lane-a", "Which icon fits the dark demo?"), first)
+
+    def test_a_feed_reasking_the_same_question_still_opens(self):
+        # WATCH and LISTEN re-ask on purpose (a replay after seen.db is reset) and keep their own dedupe
+        for src in ("watch", "listen", "probe"):
+            with self.subTest(source=src):
+                ids = []
+                for _ in range(2):
+                    res = mesh.call_tool("decision_open", {"from": "WATCH", "question": "Feed " + src, "options": OPTS,
+                                                           "source": src})
+                    self.assertFalse(res["isError"], res)
+                    ids.append(self.text(res).split()[1].rstrip(";"))
+                self.assertNotEqual(ids[0], ids[1])
+        # control: the same sender with no feed source is a lane call, and the repeat is refused
+        self.opened("WATCH", "Feed none")
+        self.assertTrue(self.open("WATCH", "Feed none")["isError"])
 
 
 if __name__ == "__main__":

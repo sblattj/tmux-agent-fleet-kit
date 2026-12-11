@@ -87,7 +87,8 @@ class UnlistedSender(unittest.TestCase):
 
     def test_answer_requires_the_human_shell_or_the_decide_lane(self):
         self.call("decision_open", {"question": QUESTION}, FLEET_NAME="lane-a")
-        self.call("decision_open", {"question": QUESTION}, FLEET_NAME="lane-a")
+        # Q2 needs its own wording: the same question again from lane-a is refused while Q1 is open (#606)
+        self.call("decision_open", {"question": QUESTION + " (Q2)"}, FLEET_NAME="lane-a")
         before = self.lines(self.dpath)
         for env in ({"FLEET_NAME": "DECIDE"}, {"FLEET_NAME": "lane-a", "FLEET_ROLE": "worker"}):
             with self.subTest(env=env):

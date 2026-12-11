@@ -139,7 +139,8 @@ class TestRefuteBeforeOpen(RefuteBase):
         self.assertFalse(r["isError"], r)
         self.assertNotIn("verified", self.rows()[0])
         self.assertTrue(self.inbox("DECISIONS")[0]["text"].startswith("[decision Q1 from lane-a] " + Q))
-        self.assertFalse(self.open_call([], claims=None)["isError"])
+        # a second, different question: the same one again from lane-a is refused while Q1 is open (#606)
+        self.assertFalse(self.open_call([], claims=None, question=Q + " (second ask)")["isError"])
         self.assertNotIn("verified", self.rows()[1], "an empty list is the same as none")
 
     def test_bad_verified_shapes_are_refused_before_any_write(self):

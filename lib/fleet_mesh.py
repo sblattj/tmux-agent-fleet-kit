@@ -3994,13 +3994,21 @@ def _joinable(rows, rec):
             and _revisions().current_rev(r) == _revisions().current_rev(rec)]
 
 
+FEED_SOURCES = ("probe", "listen", "watch")  # #606: machine feeds, not a lane's actors
+
+
 def _question_key(q):
     return " ".join(str(q or "").split()).casefold()
 
 
 def _same_lane_open(rows, rec):
     """Issue #606: the open call this lane already asked with the same question, or None. Two actors under one lane
-    name (a Kiro goal lane's main session and its goal workflow) must not put the same call on the desk twice."""
+    name (a Kiro goal lane's main session and its goal workflow) must not put the same call on the desk twice.
+    Calls a feed opens (source probe, listen or watch) are left alone: those desks re-ask on purpose and keep their
+    own dedupe (WATCH's seen.db and repo-ask signature), so a replay after a reset still lands as before."""
+    if rec.get("source") in FEED_SOURCES:
+        return None
+
     def key(row):  # the store's own identity (decision_equivalence), with the wording compared loosely
         return (_question_key(row.get("question")),) + decision_equivalence(row)[1:]
     want = key(rec)
