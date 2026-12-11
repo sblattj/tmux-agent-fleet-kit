@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tmux-agent-fleet-kit: run a tmux fleet of Claude Code, Codex, OpenCode, Kiro and agy coding agents</title>
+<meta name="description" content="Multi-agent orchestration for coding CLIs in tmux. A routing desk hands out work, a decisions desk is the one place you answer, and goal lanes each work one task. Works with Claude Code, Codex CLI, OpenCode, Kiro CLI and Antigravity CLI (agy). MIT.">
+<meta name="keywords" content="tmux, AI agents, multi-agent, agent orchestration, Claude Code, Codex CLI, OpenCode, Kiro CLI, Antigravity CLI, agy, coding agents, developer tools">
+<link rel="canonical" href="https://sblattj.github.io/tmux-agent-fleet-kit/">
+<meta name="robots" content="index, follow">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="tmux-agent-fleet-kit">
+<meta property="og:title" content="tmux-agent-fleet-kit: a tmux fleet of coding agents with one decisions desk">
+<meta property="og:description" content="Run many coding-agent sessions side by side in tmux: Claude Code, Codex CLI, OpenCode, Kiro CLI and Antigravity CLI (agy), with a routing desk and one place where you answer every question.">
+<meta property="og:url" content="https://sblattj.github.io/tmux-agent-fleet-kit/">
+<meta property="og:image" content="https://opengraph.githubassets.com/1/sblattj/tmux-agent-fleet-kit">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="tmux-agent-fleet-kit: a tmux fleet of coding agents with one decisions desk">
+<meta name="twitter:description" content="Multi-agent orchestration for coding CLIs in tmux: Claude Code, Codex CLI, OpenCode, Kiro CLI and Antigravity CLI (agy).">
+<meta name="twitter:image" content="https://opengraph.githubassets.com/1/sblattj/tmux-agent-fleet-kit">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": "tmux-agent-fleet-kit",
+  "alternateName": "tafk",
+  "description": "Multi-agent orchestration for coding CLIs in tmux: a routing desk, a decisions desk where the human answers every question, and goal lanes for Claude Code, Codex CLI, OpenCode, Kiro CLI and Antigravity CLI (agy).",
+  "url": "https://sblattj.github.io/tmux-agent-fleet-kit/",
+  "codeRepository": "https://github.com/sblattj/tmux-agent-fleet-kit",
+  "programmingLanguage": ["Shell", "Python"],
+  "runtimePlatform": ["tmux", "macOS", "Linux"],
+  "license": "https://opensource.org/licenses/MIT",
+  "keywords": "tmux, AI agents, multi-agent, agent orchestration, Claude Code, Codex, OpenCode, Kiro, Antigravity, agy"
+}
+</script>
+<style>
+  :root { color-scheme: light dark; --fg: #1d2330; --bg: #fbfcfd; --mut: #5b6472; --acc: #0f7b6c; --card: #eef2f5; }
+  @media (prefers-color-scheme: dark) { :root { --fg: #e6eaf0; --bg: #0f141b; --mut: #9aa4b2; --acc: #5fd4bd; --card: #18202a; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 17px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: var(--fg); background: var(--bg); }
+  main { max-width: 860px; margin: 0 auto; padding: 48px 22px 64px; }
+  h1 { font-size: 2.1rem; line-height: 1.2; margin: 0 0 12px; }
+  h2 { margin-top: 40px; font-size: 1.35rem; }
+  .lede { font-size: 1.15rem; color: var(--mut); }
+  a { color: var(--acc); }
+  pre { background: var(--card); padding: 14px 16px; border-radius: 8px; overflow-x: auto; font-size: 0.9rem; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card { background: var(--card); border-radius: 10px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 6px; font-size: 1.02rem; }
+  .card p { margin: 0; color: var(--mut); font-size: 0.95rem; }
+  .cta a { display: inline-block; margin: 8px 12px 0 0; padding: 9px 16px; border-radius: 8px; background: var(--acc); color: var(--bg); text-decoration: none; font-weight: 600; }
+  footer { margin-top: 48px; color: var(--mut); font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>tmux-agent-fleet-kit</h1>
+<p class="lede">A tmux agent fleet: multi-agent orchestration for coding CLIs. Run many coding-agent sessions side by side in one tmux session, with a routing desk that hands out work, a decisions desk that is the one place you answer, and goal lanes that each work one task from a living goal file.</p>
+<p>Works with <strong>Claude Code</strong>, <strong>Codex CLI</strong>, <strong>OpenCode</strong>, <strong>Kiro CLI</strong> and <strong>Antigravity CLI (<code>agy</code>)</strong>, alone or mixed in one fleet. Plain bash, tmux and stdlib Python. MIT licensed.</p>
+<p class="cta"><a href="https://github.com/sblattj/tmux-agent-fleet-kit">View on GitHub</a><a href="https://github.com/sblattj/tmux-agent-fleet-kit#quick-start">Quick start</a></p>
+
+<h2>What you get</h2>
+<div class="grid">
+  <div class="card"><h3>ROUTE desk</h3><p>Routes work to lanes and owns launch, park and reopen. It never edits files and never asks you anything.</p></div>
+  <div class="card"><h3>DECIDE desk</h3><p>The only place you answer. Every lane's question lands here as a numbered call, and your answer goes back to the lane that asked.</p></div>
+  <div class="card"><h3>Goal lanes</h3><p>Each worker starts inside a goal locked to a living goal file, reports to ROUTE and asks DECIDE.</p></div>
+  <div class="card"><h3>Park and reopen</h3><p>Finished lanes are parked and come back on the same session when a message or an answer arrives.</p></div>
+  <div class="card"><h3>AUTH, INBOX, OUTBOX</h3><p>One desk owns every sign-in, one reads incoming mail and chat, one holds every message draft until you approve it.</p></div>
+  <div class="card"><h3>Fleet UI and phone</h3><p>A desktop app or browser view of every lane, and attach from a phone or tablet over ssh and mosh on a private network.</p></div>
+</div>
+
+<h2>Quick start</h2>
+<pre><code>git clone https://github.com/sblattj/tmux-agent-fleet-kit
+cd tmux-agent-fleet-kit
+install/claude.sh      # or install/codex.sh, install/opencode.sh, install/kiro.sh, install/agy.sh
+fleet attach</code></pre>
+<p>Needs bash 3.2+, tmux 3.0+, jq, Python 3.9+ and the CLI you launch. Proven on macOS; the test suites also pass on Linux; no Windows. Every installer takes <code>--dry-run</code>.</p>
+
+<h2>Read more</h2>
+<ul>
+  <li><a href="https://github.com/sblattj/tmux-agent-fleet-kit#readme">README: layout, roles, lifecycle, per-CLI matrix</a></li>
+  <li><a href="https://github.com/sblattj/tmux-agent-fleet-kit#similar-tools">Similar tools, compared from their own READMEs</a></li>
+  <li><a href="https://github.com/sblattj/tmux-agent-fleet-kit/blob/main/CHANGELOG.md">Changelog</a></li>
+</ul>
+<footer>tmux-agent-fleet-kit is open source under the MIT license.</footer>
+</main>
+</body>
+</html>

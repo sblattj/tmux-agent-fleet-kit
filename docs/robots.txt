@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://sblattj.github.io/tmux-agent-fleet-kit/sitemap.xml
