@@ -24,6 +24,7 @@ while [ $# -gt 0 ]; do
 done
 
 fc_require_python
+fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
 CXH=${CODEX_HOME:-$HOME/.codex}
 CFG=$CXH/config.toml
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}

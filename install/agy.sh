@@ -30,6 +30,7 @@ while [ $# -gt 0 ]; do
 done
 
 fc_require_python
+fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
 fc_need jq
 AH=${FLEET_AGY_HOME:-$HOME/.gemini}
 CFG=$AH/config

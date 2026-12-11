@@ -21,6 +21,7 @@ while [ $# -gt 0 ]; do
 done
 
 fc_require_python
+fc_guard_inherited  # issue #615: no write to the live config through a lane-inherited override
 fc_need jq
 KH=${KIRO_HOME:-$HOME/.kiro}
 

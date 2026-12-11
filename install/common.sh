@@ -105,6 +105,53 @@ fc_check_scope() {
 }
 [ -z "$FC_RULES_SCOPE" ] || fc_check_scope "$FC_RULES_SCOPE"
 
+# issue #615: a fleet lane exports FLEET_CONFIG_DIR (bin/fleet launch) and CODEX_HOME (fleet-lifecycle, then the tmux
+# server's global env), and every installer resolves those before HOME. So an install or rules refresh run by hand in a
+# lane with a scratch HOME (a sandbox check) still wrote the live rules and configs. When HOME is not the login home but
+# one of these still points inside the login home (and not inside HOME), refuse before any write and name the variable.
+# FLEET_INSTALL_ALLOW_INHERITED=1 writes there anyway; --dry-run only warns. HOME equal to the login home (a normal
+# install in your own shell) is never checked. FLEET_LOGIN_HOME stands in for the passwd home (tests).
+FC_INHERIT_VARS="FLEET_CONFIG_DIR CODEX_HOME CLAUDE_CONFIG_DIR KIRO_HOME FLEET_AGY_HOME FLEET_OC_CONFIG_DIR XDG_CONFIG_HOME XDG_DATA_HOME XDG_STATE_HOME FLEET_STATE FLEET_PREFIX"
+fc_guard_inherited() {
+  [ "${FLEET_INSTALL_ALLOW_INHERITED:-0}" != 1 ] || return 0
+  local hits
+  # shellcheck disable=SC2086  # a word list
+  hits=$(python3 -B -c '
+import os, pwd, sys
+def real(p):
+    return os.path.realpath(os.path.expanduser(p))
+def inside(p, d):
+    return p == d or p.startswith(d.rstrip("/") + "/")
+home = os.environ.get("HOME", "")
+login = os.environ.get("FLEET_LOGIN_HOME")
+if not login:
+    try:
+        login = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:  # a uid with no passwd entry (some containers): no login home to protect
+        sys.exit(0)
+if not home or not login or real(home) == real(login):
+    sys.exit(0)
+h, l = real(home), real(login)
+for k in sys.argv[1:]:
+    v = os.environ.get(k, "")
+    if v and inside(real(v), l) and not inside(real(v), h):
+        print("%s=%s" % (k, v))
+' $FC_INHERIT_VARS) || fc_die "could not check the config variables against the login home"
+  [ -n "$hits" ] || return 0
+  local names
+  names=$(printf '%s\n' "$hits" | sed 's/=.*//' | tr '\n' ' ')
+  if [ "$FC_DRY" = 1 ]; then
+    fc_warn "HOME ($HOME) is not your login home, but ${names% } still point into it; a real run would refuse (issue #615)"
+    return 0
+  fi
+  printf 'FAIL HOME is %s, not your login home, but these still point into the login home, so this run would write the live config there:\n' "$HOME" >&2
+  printf '%s\n' "$hits" | sed 's/^/  /' >&2
+  printf 'They are usually inherited from a fleet lane. Unset them to write under HOME (env%s <command>),\n' \
+    "$(printf ' -u %s' $names)" >&2
+  printf 'or set FLEET_INSTALL_ALLOW_INHERITED=1 to write there on purpose. Nothing was written.\n' >&2
+  exit 1
+}
+
 # Render rules/AGENTS.fleet.md with the placeholder values into a temp file ($FC_TMP), no markers.
 fc_render_rules() {
   [ -f "$FC_RULES_SRC" ] || fc_die "missing $FC_RULES_SRC"

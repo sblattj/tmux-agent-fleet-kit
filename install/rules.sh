@@ -119,6 +119,7 @@ case $cmd in
   scope) fc_require_python; printf '%s\n' "$FC_RULES_SCOPE" ;;
   refresh)
     fleet_python_check "FAIL " || exit $?
+    fc_guard_inherited  # issue #615: before the migration check and any write
     refresh_migration
     # issue #540: an updater older than this one does not pass FLEET_RULES_KEEP_SAVED. From v0.74 on every updater marks
     # its rules refresh with FLEET_UPDATE_MIGRATION_HANDLED=1 (only fleet update and its migration set that); an older
@@ -164,6 +165,7 @@ case $cmd in
     ;;
   uninstall)
     fleet_python_check "FAIL " || exit $?
+    fc_guard_inherited  # issue #615: before any write
     # no name is needed to take the rules out; with an unreadable rules.env every role prompt is written without them
     OLD_SCOPE=lanes
     if (fc_load_names) 2>/dev/null; then fc_load_names; OLD_SCOPE=$FC_RULES_SCOPE; fi
