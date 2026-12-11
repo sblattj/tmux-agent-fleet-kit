@@ -1140,6 +1140,7 @@ fleet decisions queue                 # DECIDE pane: up to two stable pending ca
 fleet decisions queue mode quiet      # switch to the quiet pane (classic | toggle; bare mode shows the view)
 fleet decisions queue release on      # release push: the release's calls go first in the pane (ends by itself after 6h); off | status
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides, and the call's version to answer against; --json
+fleet decisions lc                    # the same open calls, one line each: id, age, STALE, the question clipped to the width, the rec letter and its text; --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
 ```
@@ -1553,7 +1554,7 @@ python3 -m unittest test/test_stale.py   # stale calls (#63): claim refs changed
 python3 -m unittest test/test_call_ttl.py   # call TTL, age on every surface, PR re-check before a post (#140)
 python3 -m unittest test/test_pr_policy.py   # PR action policy (#552): prefilled rec, matched row on every card, dry run, #140 refusals kept
 python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
-python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283)
+python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283); `lc`: one line each, the same ids (#612)
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state

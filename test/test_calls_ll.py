@@ -281,5 +281,136 @@ class TestLlNarrow(TD.Base):
                           and "week | " not in ln], [], out)
 
 
+def lc_rows():
+    """Issue #612 fixture: a stale call, a joined call, a call with no rec, a long question, a closed call."""
+    return [
+        {"id": "Q364", "at": iso_ago(5), "from": "pr-acme-widget-12", "status": "open",
+         "question": "Post the needs-work review on acme/widget#12 (draft attached)?",
+         "options": [{"letter": "a", "text": "post needs work", "rec": True,
+                      "downside": "the author waits on another round"},
+                     {"letter": "b", "text": "hold: do not post"}]},
+        {"id": "Q365", "at": iso_ago(3), "from": "lane-a", "askers": ["lane-e"], "status": "open",
+         "question": "Which colour for the working dot in the widget panel header?",
+         "options": [{"letter": "a", "text": "green"},
+                     {"letter": "b", "text": "mint,\n  the calm one |", "rec": True},
+                     {"letter": "c", "text": "blue"}]},
+        {"id": "Q367", "at": iso_ago(1), "from": "lane-b", "status": "open",
+         "question": "Retry the flaky migration test once, or quarantine it?",
+         "options": [{"letter": "a", "text": "retry once"}, {"letter": "b", "text": "quarantine it"}]},
+        {"id": "Q901", "at": iso_ago(0.5), "from": ASKER, "status": "open", "question": LONG_Q,
+         "options": [{"letter": "a", "text": "switch now and revoke the token after the next tag runs clean",
+                      "rec": True}, {"letter": "b", "text": "keep the token"}]},
+        {"id": "Q360", "at": iso_ago(9), "from": "lane-c", "status": "answered", "answer": "a",
+         "question": "Rename the widget lane?", "options": [{"letter": "a", "text": "yes"}]},
+    ]
+
+
+class TestLc(TD.Base):
+    """Issue #612: `fleet decisions lc`, the ll calls one line each, through the real entry point."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            for r in lc_rows():
+                f.write(json.dumps(r) + "\n")
+
+    def run_cmd(self, cmd, *args, env=None):
+        p = self.fleet(cmd, *args, env=env) if env else self.fleet(cmd, *args)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def lines(self, out):
+        return {m.group(1): ln for ln in out.splitlines() for m in [re.match(r"^(Q\d+) ", ln)] if m}
+
+    def test_lc_and_ll_list_the_same_ids_in_the_same_order(self):
+        for width in ("60", "120"):
+            ll_ids = re.findall(r"(?m)^(Q\d+) ", self.run_cmd("ll", "--width", width))
+            lc_ids = re.findall(r"(?m)^(Q\d+) ", self.run_cmd("lc", "--width", width))
+            self.assertEqual(lc_ids, ll_ids)
+            self.assertEqual(lc_ids, ["Q364", "Q365", "Q367", "Q901"])
+        ll_json = [c["id"] for c in json.loads(self.run_cmd("ll", "--json"))["calls"]]
+        self.assertEqual([c["id"] for c in json.loads(self.run_cmd("lc", "--json"))["calls"]], ll_json)
+
+    def test_one_line_per_call(self):
+        out = self.run_cmd("lc", "--width", "100")
+        calls = [ln for ln in out.splitlines() if re.match(r"^Q\d+ ", ln)]
+        self.assertEqual(len(calls), 4, out)
+        self.assertEqual(len(out.splitlines()), 5, out)
+        self.assertIn("4 open calls, oldest first; 1 STALE. Type ll for the full text.", out)
+
+    def test_stale_call_shows_age_and_stale(self):
+        got = self.lines(self.run_cmd("lc", "--width", "100"))
+        self.assertRegex(got["Q364"], r"^Q364  5h STALE  ")
+        self.assertNotIn("STALE", got["Q367"])
+        self.assertRegex(got["Q367"], r"^Q367  1h ")
+
+    def test_rec_letter_and_text_or_no_rec(self):
+        got = self.lines(self.run_cmd("lc", "--width", "120"))
+        self.assertTrue(got["Q364"].endswith("rec a: post needs work"), got["Q364"])
+        self.assertTrue(got["Q365"].endswith("rec b: mint, the calm one"), got["Q365"])
+        self.assertTrue(got["Q367"].endswith("  no rec"), got["Q367"])
+        self.assertIn("Retry the flaky migration test once, or quarantine it?", got["Q367"])
+
+    def test_joined_call_is_one_line(self):
+        out = self.run_cmd("lc", "--width", "100")
+        self.assertEqual(len(re.findall(r"(?m)^Q365 ", out)), 1, out)
+
+    def test_width_is_honored_and_key_parts_survive(self):
+        for width in (40, 60, 80, 160):
+            out = self.run_cmd("lc", "--width", str(width))
+            self.assertEqual([ln for ln in out.splitlines() if len(ln) > width], [], out)
+            got = self.lines(out)
+            self.assertIn("rec a", got["Q901"])
+            self.assertIn("no rec", got["Q367"])
+            self.assertIn("STALE", got["Q364"])
+        narrow = self.lines(self.run_cmd("lc", "--width", "60"))["Q901"]
+        self.assertIn("…", narrow)
+        self.assertTrue(narrow.startswith("Q901  30m       The widget package"), narrow)
+
+    def test_width_defaults_to_columns(self):
+        out = self.run_cmd("lc", env={"COLUMNS": "72"})
+        self.assertEqual([ln for ln in out.splitlines() if len(ln) > 72], [], out)
+        self.assertIn("Q901", out)
+
+    def test_json_shape(self):
+        d = json.loads(self.run_cmd("lc", "--json"))
+        self.assertEqual(sorted(d), ["calls", "closedOnDesk"])
+        self.assertEqual(d["closedOnDesk"], [])
+        for c in d["calls"]:
+            self.assertEqual(sorted(c), ["age", "id", "question", "rec", "recText", "stale"])
+        by = {c["id"]: c for c in d["calls"]}
+        self.assertEqual(by["Q364"], {"id": "Q364", "age": "5h", "stale": True, "rec": "a", "recText": "post needs work",
+                                      "question": "Post the needs-work review on acme/widget#12 (draft attached)?"})
+        self.assertIsNone(by["Q367"]["rec"])
+        self.assertIsNone(by["Q367"]["recText"])
+        self.assertEqual(by["Q901"]["question"], " ".join(LONG_Q.split()), "json keeps the full question")
+
+    def test_a_call_the_desk_already_closed_is_left_out(self):
+        with open(self.goal) as f:
+            g = json.load(f)
+        key = "openCalls" if "openCalls" in g else "openForHuman"
+        g[key].append({"id": "Q365", "status": "answered", "answer": "365b", "from": "lane-a"})
+        with open(self.goal, "w") as f:
+            json.dump(g, f)
+        out = self.run_cmd("lc", "--width", "80")
+        self.assertNotRegex(out, r"(?m)^Q365 ")
+        self.assertIn("already closed on the desk", out)
+        self.assertEqual(json.loads(self.run_cmd("lc", "--json"))["closedOnDesk"], ["Q365"])
+
+    def test_no_open_calls(self):
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            f.write(json.dumps(lc_rows()[4]) + "\n")
+        self.assertIn("No open calls.", self.run_cmd("lc"))
+        self.assertEqual(json.loads(self.run_cmd("lc", "--json"))["calls"], [])
+
+    def test_a_lane_can_read_it(self):
+        self.run_cmd("lc", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})
+
+    def test_bad_flag_prints_usage(self):
+        p = self.fleet("lc", "--wide")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("usage: lc [--json] [--width N]", p.stdout + p.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

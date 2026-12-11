@@ -14,6 +14,12 @@ Width: --width, else $COLUMNS, else the terminal, else the tmux pane, else 100; 
 than the width is the one exception for a name, which is never split; other long words are hard-broken).
 `--json` prints {"calls": [...], "closedOnDesk": [...]}; each option's `tradeoff` is its downside or null.
 A call whose store row is open but the desk goal file closed (a doctor "ghost") is left out and named in the footer.
+
+`fleet decisions lc` (issue #612) draws the same calls, same order, one line each:
+  Q901  5h STALE  <question, clipped to the width with …>  rec a: <rec option text, clipped>
+The id, age, STALE and the rec letter (or `no rec`) are never cut; the rec text is clipped before the question gets
+shorter than 20 columns. `--json` prints {"calls": [{id, age, stale, question, rec, recText}], "closedOnDesk": [...]}
+with the full question and rec text.
 """
 import copy
 import fcntl
@@ -373,6 +379,80 @@ def render(entries, width, hidden=()):
     if tail:
         out += _wrap(tail, width)
     return "\n".join(out)
+
+
+LC_QUESTION_MIN = 20  # issue #612: the rec text is clipped before the question drops below this many columns
+
+
+def lc_entry(e):
+    """One `lc` row (issue #612): the `ll` entry cut down to id, age, STALE, the question and the rec with its text."""
+    rec = next((o for o in e["options"] if o["letter"] == e["rec"]), None) if e["rec"] else None
+    rec_text = re.sub(r"\s+", " ", _option_text(dict(rec, rec=False))).strip() if rec else None
+    return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"], "rec": e["rec"],
+            "recText": rec_text}
+
+
+def _lc_line(r, id_w, age_w, width):
+    """`Q901  5h STALE  <question…>  rec a: <text…>`; id, age, STALE and the rec letter always stay whole."""
+    from fleet_decide_queue import clip, columns, plain
+    age = (r["age"] or "?") + (" STALE" if r["stale"] else "")
+    head = plain(r["id"]).ljust(id_w) + "  " + age.ljust(age_w) + "  "
+    question = plain(r["question"]) or "(no question)"
+    if not r["rec"]:
+        rec = "no rec"
+    else:
+        rec = "rec " + plain(r["rec"])
+        text = plain(r["recText"])
+        room = width - columns(head) - 2 - LC_QUESTION_MIN - columns(rec) - 2
+        rec += (": " + clip(text, room)) if text and room >= 4 else ""
+    room = width - columns(head) - 2 - columns(rec)
+    return head + (clip(question, room) + "  " if room >= 2 else "") + rec
+
+
+def render_lc(entries, width, hidden=()):
+    """`fleet decisions lc` (issue #612): one line per open call, the same calls and order as `ll`."""
+    from fleet_decide_queue import columns, plain
+    rows = [lc_entry(e) for e in entries]
+    tail = ("%d more open in the store but already closed on the desk, left out (%s): fleet decisions doctor --apply"
+            % (len(hidden), " ".join(hidden))) if hidden else ""
+    if not rows:
+        return "\n".join(_wrap("No open calls." + (" " + tail if tail else ""), width))
+    id_w = max(columns(plain(r["id"])) for r in rows)
+    age_w = max(columns((r["age"] or "?") + (" STALE" if r["stale"] else "")) for r in rows)
+    out = [_lc_line(r, id_w, age_w, width) for r in rows]
+    stale_n = sum(1 for r in rows if r["stale"])
+    out += _wrap("%d open call%s, oldest first%s. Type ll for the full text." % (
+        len(rows), "" if len(rows) == 1 else "s", ("; %d STALE" % stale_n) if stale_n else ""), width)
+    if tail:
+        out += _wrap(tail, width)
+    return "\n".join(out)
+
+
+def main_lc(args):
+    """lc [--json] [--width N] (issue #612)"""
+    as_json, width, i = False, None, 0
+    while i < len(args):
+        if args[i] == "--json":
+            as_json = True
+            i += 1
+        elif args[i] == "--width" and i + 1 < len(args):
+            width = int(args[i + 1])
+            i += 2
+        else:
+            raise ValueError("usage: lc [--json] [--width N]")
+    warnings = set()
+    entries, hidden = calls(warnings)
+    if as_json:
+        result = {"calls": [lc_entry(e) for e in entries], "closedOnDesk": hidden}
+        if warnings:
+            result["warnings"] = sorted(warnings)
+        print(json.dumps(result, indent=1))
+    else:
+        width = width or term_width()
+        print(render_lc(entries, width, hidden))
+        for warning in sorted(warnings):
+            print("\n".join(_wrap(warning, width)))
+    return 0
 
 
 def term_width():

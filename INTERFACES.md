@@ -414,6 +414,16 @@ fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls
                                          refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}], "closedOnDesk":[ids]}.
                                          A row open in the store but closed in the desk goal file (a doctor "ghost") is
                                          left out and named in the footer. No tty: width from the tmux pane, else 100.
+fleet decisions lc [--json] [--width N]   read-only, any role (#612): the ll calls (same set, same order, same footer
+                                         for calls closed on the desk), one line each:
+                                         "<id>  <age>[ STALE]  <question>  rec <letter>: <rec text>" or "... no rec".
+                                         Id and age columns are padded to line up. The question and the rec text are
+                                         clipped with …; the rec text goes first, so the question keeps at least 20
+                                         columns. The id, age, STALE and "rec <letter>"|"no rec" are never cut. Width as
+                                         ll. Footer: "N open calls, oldest first[; K STALE]. Type ll for the full text."
+                                         --json: {"calls":[{id, age, stale, question, rec, recText}], "closedOnDesk":[ids]},
+                                         full question and rec text (recText null with no rec). No pickVersion: answer
+                                         tokens come from ll --json.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H
