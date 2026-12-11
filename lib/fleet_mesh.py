@@ -4915,11 +4915,20 @@ def t_decision_refresh(args):
     return "refreshed %s%s; %s" % (row["id"], age_suffix(row), res)
 
 
+def check_question(q):
+    """Refuse a question no human could answer (issue #610): missing, empty, whitespace, or one token starting with
+    '-' (a flag such as -h taken as the question). A real question that starts with a dash but has spaces passes."""
+    if not isinstance(q, str) or not q.strip():
+        raise ValueError("`question` is required")
+    t = q.strip()
+    if t.startswith("-") and not any(c.isspace() for c in t):
+        raise ValueError("`question` %r looks like a flag, not a question; put the question first, in quotes" % t)
+
+
 def t_decision_open(args):
     side_refuse("open")
     q = args.get("question")
-    if not isinstance(q, str) or not q.strip():
-        raise ValueError("`question` is required")
+    check_question(q)
     asker = _sender(args)
     allow = args.get("allow")
     if allow is not None:

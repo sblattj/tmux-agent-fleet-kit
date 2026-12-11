@@ -2703,8 +2703,13 @@ def main(argv):
                                                 h.get("question"), h.get("verbatim")))
             return 0
         if cmd == "ask":
+            usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false]"
+            if rest[:1] in (["-h"], ["--help"]):  # issue #610: help, never a call whose question is "-h"
+                print(usage)
+                return 0
             if not rest:
-                raise ValueError("usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false]")
+                raise ValueError(usage)
+            mesh.check_question(rest[0])  # issue #610: refuse an empty or flag-only question before anything runs
             q, opts, allow, wait, timeout, new, src = rest[0], [], None, False, 1800.0, False, None
             send_approval = None
             i = 1

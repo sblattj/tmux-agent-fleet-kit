@@ -514,6 +514,46 @@ class TestAskFind(Base):
         self.assertIn("Q1", out)
         self.assertEqual(p.returncode, 1, "the past answer was own text, so exit 1 like a fresh own answer")
 
+    def store_bytes(self):
+        with open(os.path.join(self.state, "decisions.jsonl"), "rb") as f:
+            return f.read()
+
+    def test_ask_help_prints_usage_and_opens_nothing(self):  # issue #610: -h was the question of a real call
+        for flag in ("-h", "--help"):
+            before = self.store_bytes()
+            p = self.ask_bg(flag)
+            out, err = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, out + err)
+            self.assertIn("usage: ask", out)
+            self.assertNotIn("opened", out)
+            self.assertEqual(self.store_bytes(), before, "%s opened a call" % flag)
+
+    def test_ask_refuses_an_empty_or_flag_only_question(self):  # issue #610
+        for q in ("", "   ", "-x", "--wait", " -h "):
+            before = self.store_bytes()
+            p = self.ask_bg(q)
+            out, err = p.communicate(timeout=30)
+            self.assertNotEqual(p.returncode, 0, "%r: %s%s" % (q, out, err))
+            self.assertIn("question", err.lower(), "%r: %s%s" % (q, out, err))
+            self.assertNotIn("opened", out)
+            self.assertEqual(self.store_bytes(), before, "%r opened a call" % q)
+
+    def test_ask_still_opens_a_real_question_even_one_starting_with_a_dash(self):  # issue #610 controls
+        for n, q in ((3, "Use the new cache?"), (4, "-1 is the count?")):
+            p = self.ask_bg(q)
+            out, err = p.communicate(timeout=30)
+            self.assertEqual(p.returncode, 0, out + err)
+            self.assertIn("opened Q%d" % n, out)
+            self.assertEqual(self.rows()["Q%d" % n]["question"], q)
+
+    def test_decision_open_refuses_a_flag_only_question(self):  # issue #610: the MCP path shares the guard
+        before = self.store_bytes()
+        for q in ("-h", "--help", " -x "):
+            with self.assertRaises(ValueError):
+                mesh.t_decision_open({"from": "lane-a", "question": q})
+        self.assertEqual(self.store_bytes(), before)
+        self.assertIn("opened Q3", mesh.t_decision_open({"from": "lane-a", "question": "-1 is the count?"}))
+
 
 # ------------------------------------------------------------------ refresh all + A/B approval
 
