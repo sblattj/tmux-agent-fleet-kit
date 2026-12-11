@@ -121,10 +121,10 @@ for mode in "" --dry-run; do
   eq "newer than the release ${mode:-update}: no steps that go back" "$(printf '%s\n' "$out" | grep -c 'reset --keep')" 0
 done
 
-mkdir -p "$HOME/.config/fleet"; printf "STALE\n" > "$HOME/.config/fleet/AGENTS.fleet.md"   # an installed rules layer, out of date
+mkdir -p "$HOME/.config/fleet"; printf "STALE-RULES-SENTINEL-612\n" > "$HOME/.config/fleet/AGENTS.fleet.md"   # an installed rules layer, out of date
 # ---- newer: fast-forward to v0.9.0, tafk linked, foreign link left alone
 out=$("$F" update 2>&1); rc=$?
-t "newer: re-renders the installed AGENTS.fleet.md from the new kit" bash -c '! grep -q STALE "$1" && grep -q "extend your home instructions" "$1"' _ "$HOME/.config/fleet/AGENTS.fleet.md"
+t "newer: re-renders the installed AGENTS.fleet.md from the new kit" bash -c '! grep -q STALE-RULES-SENTINEL-612 "$1" && grep -q "extend your home instructions" "$1"' _ "$HOME/.config/fleet/AGENTS.fleet.md"
 eq "newer: exit 0" "$rc" 0
 t "newer: prints updated: v0.8.1 -> v0.9.0" has "$out" "updated: v0.8.1 -> v0.9.0"
 eq "newer: HEAD is the v0.9.0 commit" "$(g "$inst" rev-parse HEAD)" "$(g "$src" rev-parse 'v0.9.0^{commit}')"
