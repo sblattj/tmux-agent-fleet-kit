@@ -142,6 +142,16 @@ whosaid v1.64.0 or later reads this receipt with `whosaid drafts send ID --appro
 `WHOSAID_DRAFTS_SEND=1` in its environment, which is why both examples put `env WHOSAID_DRAFTS_SEND=1` in front
 of the command. That is safe to ship because `send.enabled` stays `false` until you turn it on.
 
+Both examples set `send.not_delivered_exit` to `[1, 2]`. In whosaid 1.66.0, `drafts send` exits 1 (a refusal) or 2
+(a usage error) only before it presses Send (after the press every error is exit 3), and its last stdout line then
+says `ok` false and `sent` false. So a clean refusal, like a compose box that doesn't hold the staged draft, keeps the approval: fix the cause and
+OUTBOX sends it again with no new card.
+
+When a send fails in a way that spends the approval, the error and the `send-failed` row in the outbox log carry
+the adapter's exit code and the end of its stderr, on one line and at most 200 characters. Stdout is never shown,
+and any run of 8 or more characters, or an @mention, that also occurs in the message is replaced by `[message text]`, and a run of 32 or more key-like characters
+(a token) by `[redacted]`.
+
 - `docs/outbox.example.json` (`format: whosaid`): drafts written and staged in whosaid, synced into the ledger.
 - `docs/outbox.whosaid-ledger.example.json` (`format: fleet`): drafts added with `fleet outbox add --thread`.
   `adapter.stage` gets `{stage_file}`, a JSON file `{id, app, destination, threadId, body_file, bodyHash,

@@ -12,7 +12,9 @@ ob add m4 --app teams --chat sam --text-file "$T/m4.txt" >/dev/null; ob verify m
 preview m4; t "DECIDE approves a separate draft" approve m4
 : > "$T/send-fails"
 refused "a failing adapter exits 1" send m4
-t "the failure suppresses adapter stderr" bash -c '! grep -qF "adapter details must stay private" "$1"' _ "$T/refusal"
+# #600: the failure shows the adapter's exit code and stderr tail, never the message text
+t "the failure shows the adapter's exit code and stderr" bash -c 'grep -qF "exit 1, stderr: adapter details must stay private" "$1"' _ "$T/refusal"
+t "the failure shows no message text" bash -c '! grep -qF "third message" "$1"' _ "$T/refusal"
 rm -f "$T/send-fails"
 refused "a restarted OUTBOX cannot retry an ambiguous send" send m4
 refused "replaying the human command cannot authorize another attempt" approve m4

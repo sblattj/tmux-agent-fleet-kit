@@ -164,9 +164,10 @@ class Changed(Fail):
 class AdapterFail(Fail):
     """What the adapter printed is in `detail`: it can hold message text, so only a command somebody runs by hand shows it."""
 
-    def __init__(self, text, detail=""):
+    def __init__(self, text, detail="", rc=None, stderr=""):
         super().__init__(text)
         self.detail = detail
+        self.rc, self.stderr = rc, stderr  # what the send failure shows, masked and cut by adapter_why (issue #600)
 
 
 class Unreadable(Fail):
@@ -771,7 +772,8 @@ def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,)
     except OSError as e:
         raise AdapterFail("%s can't be run: %s" % (what, e.strerror))
     if p.returncode not in ok:
-        raise AdapterFail("%s exited %d" % (what, p.returncode), (p.stderr or p.stdout).strip()[:300])
+        raise AdapterFail("%s exited %d" % (what, p.returncode), (p.stderr or p.stdout).strip()[:300], p.returncode,
+                          p.stderr or "")
     return (p.returncode, p.stdout, p.stderr) if with_rc else p.stdout
 
 
@@ -2106,6 +2108,46 @@ def confirmed_message(out, adapter_format, approval, approval_file):
     raise Fail("send adapter did not confirm delivery")
 
 
+STDERR_TAIL = 200
+STDERR_WINDOW = 2000  # masked before the final cut, so the cut never leaves a piece of the message behind
+MASK_MIN = 8  # a shorter run shared with the message is too common to hide (a word like "message")
+MASK = "[message text]"
+
+
+def flat(x):
+    return " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", x or "").split())
+
+
+def mask_message(err, text):
+    """err with every run of MASK_MIN or more characters that also occurs in the message replaced by MASK, plus each
+    @mention of the message. A chat app's refusal can quote a cut piece of the draft, a link or a name (issue #600)."""
+    body = flat(text)
+    out, i = [], 0
+    while i < len(err):
+        k = 0
+        while i + k < len(err) and err[i:i + k + 1] in body:
+            k += 1
+        if k >= MASK_MIN:
+            if not out or out[-1] != MASK:
+                out.append(MASK)
+            i += k
+        else:
+            out.append(err[i])
+            i += 1
+    err = "".join(out)
+    for name in sorted(set(re.findall(r"@\w[\w.-]*", body)), key=len, reverse=True):
+        err = err.replace(name, MASK)
+    # A token or key an adapter printed: 32 or more key-like characters in a row (#444 kept stderr out for this).
+    return re.sub(r"[A-Za-z0-9_+=-]{32,}", "[redacted]", err)
+
+
+def stderr_tail(err, text):
+    """The end of the adapter's stderr on one line, at most STDERR_TAIL characters, for a failed send (issue #600).
+    Never stdout (it can echo the body) and never the approval file; the message text is masked before the cut."""
+    tail = mask_message(flat(err)[-STDERR_WINDOW:], text)
+    return "..." + tail[-(STDERR_TAIL - 3):] if len(tail) > STDERR_TAIL else tail
+
+
 def cmd_send(a):
     require_sender("send")
     cfg = load_config()
@@ -2143,6 +2185,7 @@ def cmd_send(a):
             m["sendSnapshot"] = receipt.parent.name
             save_ledger(d)
             log("send-start", m, approval=ap["approval"], words=ap["words"])
+        rc = err = None
         try:
             rc, out, err = run_adapter("send", living.sender_argv(settings["command"]), mid=a.id, approval=ap["approval"],
                                        approval_file=str(receipt), with_rc=True,
@@ -2157,16 +2200,21 @@ def cmd_send(a):
             undelivered = living.confirmed_not_delivered(rc, out, cfg)
             if rc in cfg["notDeliveredExit"] and not undelivered:
                 raise Fail("send adapter did not confirm that nothing was sent")
-        except Fail:
+        except Fail as e:
+            if isinstance(e, AdapterFail):
+                rc, err = e.rc, e.stderr
+            tail = stderr_tail(err, text)
+            why = "%s (%s%s)" % (e, "no exit code" if rc is None else "exit %d" % rc,
+                                 ", stderr: " + tail if tail else ", no stderr")
             with Locked():
                 m = get(load_ledger(), a.id)
-                log("send-failed", m, approval=ap["approval"])
+                log("send-failed", m, approval=ap["approval"], reason=str(e), exit=rc, stderr=tail)
                 late = living.late_ids(m, noted)
                 for message in late:
                     log("maybe-sent-twice", m, approval=ap["approval"], messageId=message)
             double = "It may have gone out twice: message %s was found meanwhile" % ", ".join(late) if late else ""
             desk.tell_decide(ap, "unclear", double)
-            raise Fail("send adapter failed; approval is spent. Check whether the message arrived."
+            raise Fail("send adapter failed; approval is spent. Check whether the message arrived. Why: %s." % why
                        + (double and " " + double))
         if undelivered:
             kept = living.record_not_delivered(a.id, ap["approval"], noted)

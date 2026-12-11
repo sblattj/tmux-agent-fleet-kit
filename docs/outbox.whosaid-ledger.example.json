@@ -13,7 +13,7 @@
     "unconfirmed_exit": [3],
     "apps": ["teams"],
     "builtin": [],
-    "not_delivered_exit": []
+    "not_delivered_exit": [1, 2]
   },
   "switches": {"teams": false, "messages": false}
 }
