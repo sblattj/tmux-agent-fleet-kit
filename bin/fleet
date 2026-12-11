@@ -1050,13 +1050,15 @@ cmd_launch() {
         local gmax=${FLEET_KIRO_GOAL_MAX:-20}
         printf '%s' "$gmax" | grep -Eq '^[1-9][0-9]*$' || die "FLEET_KIRO_GOAL_MAX must be a positive integer: $gmax"
         text="/goal --max $gmax ${text#/goal }"
-        # issue #606: the workflow's step is the lane's one actor; the main session leaves the inbox to it
-        text="$text $KIRO_GOAL_ACTOR"
       fi
       [ "${#text}" -le 4000 ] || die "condition is ${#text} chars, max 4000"
       case $text in *.json*) ;; *) die "condition does not name a *.json goal file" ;; esac
       case $text in *"file wins"*) ;; *) die "condition lacks 'file wins'" ;; esac
       case $text in *"stop after"*) ;; *) die "condition has no turn bound ('or stop after N turns')" ;; esac
+      # issue #606: the workflow's step is the lane's one actor; the main session leaves the inbox to it. Added after
+      # the lint: 4000 is the kit's cap (Claude Code's /goal limit), and Kiro takes a longer /goal, so the kit's own
+      # text never makes a condition fleet-goal allowed fail to launch.
+      [ "$cli" != kiro ] || text="$text $KIRO_GOAL_ACTOR"
       if [ -n "$move_resume" ]; then
         [[ "$move_resume" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid saved session ID"
         sid=$move_resume resume=1
