@@ -88,6 +88,11 @@ class H(http.server.BaseHTTPRequestHandler):
             import os
             done = os.path.exists(sys.argv[1] + ".compacted")
             body = msgs + ([{"info": {"role": "assistant", "summary": True, "mode": "compaction", "time": {"completed": 5}}, "parts": []}] if done else [])
+        elif self.path == "/session/ses_ocfail/message":  # issue #604: an aborted compact, completed with error set
+            import os
+            failed = os.path.exists(sys.argv[1] + ".failed")
+            body = msgs + ([{"info": {"role": "assistant", "summary": True, "mode": "compaction", "time": {"completed": 5},
+                                      "error": {"name": "MessageAbortedError", "data": {}}}, "parts": []}] if failed else [])
         elif self.path.startswith("/session/") and self.path.endswith("/message"):
             body = msgs
         elif self.path.startswith("/session/") and self.path.count("/") == 2:

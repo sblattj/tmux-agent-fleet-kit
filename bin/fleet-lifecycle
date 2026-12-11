@@ -1917,14 +1917,78 @@ def compact_count(e):
             return -1
         for it in items:
             i = it.get("info") or {}
-            if i.get("role") == "assistant" and i.get("summary") is True and (i.get("time") or {}).get("completed"):
+            # issue #604: an aborted compact is a summary message with time.completed AND error set; not a compact
+            if i.get("role") == "assistant" and i.get("summary") is True and (i.get("time") or {}).get("completed") \
+                    and not i.get("error"):
                 n += 1
         return n
     return -1
 
 
+# issue #604: a line the CLI itself prints when a /compact fails or is refused, at the start of a pane row (after its
+# bullet). kiro (reproduced: '• Compaction failed', its transcript unchanged), claude (reproduced: '⎿  Not enough
+# messages to compact.'; 'Error during compaction: ...' from the binary), codex ('Error running remote compact task',
+# from the binary). agy shows none the kit knows of.
+COMPACT_FAIL_PANE = {
+    "kiro": r"Compaction failed\b.*",
+    "claude": r"(?:Error during compaction\b|Not enough messages to compact\b).*",
+    "codex": r"(?:Error running remote compact task\b|Error running local compact task\b).*",
+}
+COMPACT_FAIL_CLAUDE = re.compile(r"Error during compaction|Not enough messages to compact")
+
+
+def compact_failures(e, base=False):
+    """Issue #604: failed or refused compactions the CLI reports, as (count, last reason). Park counts them just before
+    it types /compact and fails at once when the count grows, instead of waiting out COMPACT_WAIT.
+    claude:   transcript system/local_command records saying 'Not enough messages to compact' or 'Error during compaction'
+    opencode: assistant summary messages with error set
+    + the pane's whole scrollback rows matching COMPACT_FAIL_PANE[cli] (kiro writes nothing to its transcript)
+    base: the count park takes before it types. Kiro's failure row is a toast (`any key to dismiss`) that the first
+    typed key removes and the next failure draws again in the same place (both reproduced), so a toast on screen
+    then is left out: any toast seen after /compact was typed is a new failure."""
+    cli, sid, n, why = e.get("cli"), e.get("session_id"), 0, ""
+    if cli == "claude" and sid:
+        f = claude_file(sid)
+        if f:
+            with open(f, errors="replace") as fh:
+                for line in fh:
+                    if '"local_command"' not in line or not COMPACT_FAIL_CLAUDE.search(line):
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except ValueError:
+                        continue
+                    c = r.get("content") if isinstance(r.get("content"), str) else ""
+                    if r.get("type") == "system" and r.get("subtype") == "local_command" and COMPACT_FAIL_CLAUDE.search(c):
+                        n += 1
+                        why = re.sub(r"</?local-command-std(?:out|err)>", "", c).strip()
+    if cli == "opencode" and sid:
+        for it in opencode_messages(e) or []:
+            i = it.get("info") or {}
+            if i.get("role") == "assistant" and i.get("summary") is True and i.get("error"):
+                n += 1
+                err = i.get("error")
+                why = "compaction %s" % ((err.get("name") or "error") if isinstance(err, dict) else err)
+    pat, pane = COMPACT_FAIL_PANE.get(cli), e.get("pane")
+    if pat and pane:
+        rc, out = tm("capture-pane", "-p", "-J", "-S", "-", "-t", pane)
+        if rc == 0:
+            rx = re.compile(r"^\s*(?:[•■⎿✗×!]\s*)*(" + pat + r")$")
+            for row in out.splitlines():
+                m = rx.match(row.rstrip())
+                if m and not (base and "any key to dismiss" in row):
+                    n += 1
+                    why = re.sub(r"\s{2,}.*$", "", m.group(1)).strip()  # drop Kiro's right-aligned 'any key to dismiss'
+    return n, why
+
+
 def cmd_compactcount(args):
     print(compact_count(load_roster().get(args[0]) or {}))
+
+
+def cmd_compactfails(args):
+    n, why = compact_failures(load_roster().get(args[0]) or {}, base=args[1:2] == ["base"])
+    print("%d\t%s" % (n, why.replace("\t", " ").replace("\n", " ")[:200]))
 
 
 def claude_context_tokens(sid):
@@ -2078,7 +2142,7 @@ if __name__ == "__main__":
             print(goal_state(json.load(f)[sys.argv[2]])[0])
         sys.exit()
     {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
-     "compactcount": cmd_compactcount, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
+     "compactcount": cmd_compactcount, "compactfails": cmd_compactfails, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
      "swapped": cmd_swapped}[sys.argv[1]](sys.argv[2:])
 PY
 
@@ -2139,9 +2203,17 @@ park_sides() { # name [--keep-sides]
   python3 "$HERE/../lib/fleet_side.py" stop-parent "$@" || echo "WARN could not stop side runs of $1" >&2
 }
 
+compact_settled() { # name: park's compact poll (issue #604). 0 once the compact finished (sets after) or the CLI
+  # reported a new failure (sets fnow "N<TAB>reason"); success is read first, so it wins over a failure line
+  after=$(pyh compactcount "$1")
+  [ "$after" -gt "$before" ] 2>/dev/null && return 0
+  fnow=$(pyh compactfails "$1")
+  [ "${fnow%%$'\t'*}" -gt "${fbefore%%$'\t'*}" ] 2>/dev/null
+}
+
 cmd_park() {
   local original_argv=("$@")
-  local name= compact=1 keep= force=0 night=false lose=0 v prl pane cli pid panepid clipid= facts gs last res args before after= cjson=null
+  local name= compact=1 keep= force=0 night=false lose=0 v prl pane cli pid panepid clipid= facts gs last res args before after= fbefore=0 fnow=0 cjson=null
   while [ $# -gt 0 ]; do
     case $1 in
       --no-compact) compact=0; shift ;;
@@ -2256,13 +2328,20 @@ cmd_park() {
     [ -z "$swapped" ] || die "session changed: $name's Claude now runs session $swapped, the roster has $(roster_get "$name" session_id), so a /compact can't be confirmed; not parked (fleet park $name --no-compact parks without it; its resume line keeps the roster's id)"
     before=$(pyh compactcount "$name")
     [ "$before" -ge 0 ] 2>/dev/null || die "can't read the transcript of $name to confirm a compact; not parked (fleet park $name --no-compact parks without it)"
+    fbefore=$(pyh compactfails "$name" base)  # issue #604: failures already on screen or in the transcript don't count
     # never splice /compact into text someone is typing (Q158): the mesh's guarded typer types only into an empty,
     # quiet prompt, under the per-pane wake lock, and sends Enter only once the box reads exactly /compact
     res=$(python3 "$HERE/../lib/fleet_mesh.py" type "$pane" /compact "$cli" 2>&1) \
       || die "can't type /compact into $name (${res:-no detail}); not parked, try again once its input box is clear (fleet park $name --no-compact parks without the compact)"
-    flog "$name compact requested (finished compactions before: $before)"
-    poll 'after=$(pyh compactcount "$name"); [ "$after" -gt "$before" ] 2>/dev/null' "$COMPACT_WAIT" "$COMPACT_POLL" \
+    flog "$name compact requested (finished compactions before: $before, failed before: ${fbefore%%$'\t'*})"
+    # issue #604: each read checks the finished-compaction record first, then a failure the CLI itself reports (its
+    # transcript, or a new line on its pane: Kiro writes nothing else), so a refused compact fails now, not after the bound
+    poll 'compact_settled "$name"' "$COMPACT_WAIT" "$COMPACT_POLL" \
       || die "compact of $name not confirmed in its transcript after ${COMPACT_WAIT}s; not parked (fleet park $name --no-compact parks without it)"
+    if ! [ "$after" -gt "$before" ] 2>/dev/null; then
+      flog "$name compact failed: ${fnow#*$'\t'}"
+      die "compact of $name failed: ${fnow#*$'\t'} ($cli reported it); not parked, the lane is still running (fleet park $name --no-compact parks without it)"
+    fi
     cjson=$(jq -n --arg t "$(now)" '$t')
     flog "$name compacted (finished compactions: $after)"
     echo "OK compacted $name"

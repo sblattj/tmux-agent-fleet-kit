@@ -115,6 +115,59 @@ echo "kiro menu retry park: rc=$rc out=$(printf '%s' "$out" | tail -1)"
 eq "kiro menu retry: park exits 0 with the menu already up" 0 "$rc"
 eq "kiro menu retry: exactly one new summarization tombstone" "$((before_n+1))" "$(grep -c '"kind": "summarization"' "$KF4")"
 eq "kiro menu retry: lane parked" parked "$(jq -r .kmr.status "$FLEET_STATE/roster.json")"
+# issue #604: Kiro answers a failed /compact with '• Compaction failed' on its pane and writes nothing to messages.jsonl;
+# park fails at once with that reason instead of waiting out FLEET_COMPACT_WAIT (it sat the whole 600 s)
+KD5=$(kfix kiro-goal-achieved sess_kcf); KF5=$KD5/messages.jsonl
+pane=$(mkwin kcf "python3 $HERE/stubs/compactor kirofail $KF5")
+addlane kcf kiro worker sess_kcf "$pane"
+s0=$(date +%s)
+out=$(FLEET_COMPACT_WAIT=60 "$LC" park kcf 2>&1); rc=$?
+s1=$(date +%s)
+echo "kiro compact failed park: rc=$rc in $((s1-s0))s out=$(printf '%s' "$out" | tail -1)"
+t "kiro compact failed: the stub got /compact" grep -qx /compact "$KF5.typed"
+t "kiro compact failed: park refuses" test "$rc" != 0
+t "kiro compact failed: park names Kiro's own reason" has "$out" "compact of kcf failed: Compaction failed (kiro reported it)"
+t "kiro compact failed: park did not wait out the bound" bash -c '! printf "%s" "$1" | grep -q "not confirmed"' _ "$out"
+t "kiro compact failed: park returned well inside the 60 s bound" test "$((s1-s0))" -lt 30
+t "kiro compact failed: the pane is still alive" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx "$2"' _ "$FLEET_TMUX_SOCKET" "$pane"
+eq "kiro compact failed: status not parked" live "$(jq -r '.kcf.status // "live"' "$FLEET_STATE/roster.json")"
+t "kiro compact failed: fleet.log has the reason" grep -q "kcf compact failed: Compaction failed" "$FLEET_STATE/log/fleet.log"
+# CONTROL: a failure row already on screen before /compact (and a line that only mentions one) does not stop a real compact
+KD6=$(kfix kiro-goal-achieved sess_kcs); KF6=$KD6/messages.jsonl
+before_n=$(grep -c '"kind": "summarization"' "$KF6")
+pane=$(mkwin kcs "python3 $HERE/stubs/compactor kirostale $KF6")
+addlane kcs kiro worker sess_kcs "$pane"
+t "kiro stale failure: the old row is on screen" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "Compaction failed" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+out=$(FLEET_COMPACT_WAIT=30 "$LC" park kcs 2>&1); rc=$?
+eq "kiro stale failure: park exits 0 after the tombstone" 0 "$rc"
+t "kiro stale failure: park says it compacted" has "$out" "OK compacted kcs"
+eq "kiro stale failure: exactly one new summarization tombstone" "$((before_n+1))" "$(grep -c '"kind": "summarization"' "$KF6")"
+eq "kiro stale failure: lane parked" parked "$(jq -r .kcs.status "$FLEET_STATE/roster.json")"
+# issue #604, the second park after a failure: real Kiro's failure row is a toast ('any key to dismiss') that the
+# first typed key removes and the next failure draws again in the same place, so a count of rows on screen goes
+# 1 -> 0 -> 1 and never rises above its baseline; park must still see the new failure (the stub's toast copies that)
+KD7=$(kfix kiro-goal-achieved sess_kmf); KF7=$KD7/messages.jsonl
+pane=$(mkwin kmf "python3 $HERE/stubs/kiro_menu_compactor $KF7 toast fail")
+addlane kmf kiro worker sess_kmf "$pane"
+t "kiro second failure: the first failure's toast is on screen" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "Compaction failed.*any key to dismiss" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+s0=$(date +%s)
+out=$(FLEET_COMPACT_WAIT=60 "$LC" park kmf 2>&1); rc=$?
+s1=$(date +%s)
+echo "kiro second failure park: rc=$rc in $((s1-s0))s out=$(printf '%s' "$out" | tail -1)"
+eq "kiro second failure: the stub got /compact submitted once" 1 "$(grep -cx /compact "$KF7.typed")"
+t "kiro second failure: park refuses with Kiro's reason" has "$out" "compact of kmf failed: Compaction failed (kiro reported it)"
+t "kiro second failure: park returned well inside the 60 s bound" test "$((s1-s0))" -lt 30
+eq "kiro second failure: status not parked" live "$(jq -r '.kmf.status // "live"' "$FLEET_STATE/roster.json")"
+# CONTROL: the same toast on screen before a compact that works: the key dismisses it, park waits for the tombstone
+KD8=$(kfix kiro-goal-achieved sess_kmt); KF8=$KD8/messages.jsonl
+before_n=$(grep -c '"kind": "summarization"' "$KF8")
+pane=$(mkwin kmt "python3 $HERE/stubs/kiro_menu_compactor $KF8 toast")
+addlane kmt kiro worker sess_kmt "$pane"
+t "kiro old toast: the toast is on screen" bash -c 'for i in $(seq 1 50); do tmux -L "$1" capture-pane -p -t "$2" | grep -q "Compaction failed.*any key to dismiss" && exit 0; sleep 0.1; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$pane"
+out=$(FLEET_COMPACT_WAIT=30 "$LC" park kmt 2>&1); rc=$?
+eq "kiro old toast: park exits 0 after the tombstone" 0 "$rc"
+eq "kiro old toast: exactly one new summarization tombstone" "$((before_n+1))" "$(grep -c '"kind": "summarization"' "$KF8")"
+eq "kiro old toast: lane parked" parked "$(jq -r .kmt.status "$FLEET_STATE/roster.json")"
 # agy: SYSTEM CHECKPOINT "# Resuming from a compaction" in transcript_full.jsonl
 AD=$(afix agy-goal-achieved "$(uid 66)"); AF=$AD/transcript_full.jsonl
 pane=$(mkwin apk "python3 $HERE/stubs/compactor agy $AF")

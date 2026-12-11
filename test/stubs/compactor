@@ -6,6 +6,9 @@
 #   compactor agy FILE      append a USER_INPUT /compact row then a SYSTEM CHECKPOINT "# Resuming from a compaction" row
 #   compactor touch FILE   create FILE (the opencode fake server reads it)
 #   compactor never FILE    read input, never compact
+#   compactor kirofail FILE  on /compact print Kiro's own failure row ('• Compaction failed', issue #604), write nothing
+#   compactor claudefail FILE on /compact append Claude's refusal: a system local_command 'Not enough messages to compact.'
+#   compactor kirostale FILE print that failure row (and a line that only mentions it) at start, then compact like kiro
 # Every line it reads is appended to FILE.typed, so a test can see what park typed.
 import json, sys, time
 
@@ -17,6 +20,11 @@ def prompt():  # an empty input row, so park's pane-state guard sees a prompt it
     sys.stdout.flush()
 
 
+KFAIL = "\u2022 Compaction failed                                        any key to dismiss\n"
+if mode == "kirostale":  # an old failure already on screen, and a line that only mentions one, must not fail the park
+    # a failure row left in the scrollback (no live toast) counts on both sides of park's before/after compare
+    sys.stdout.write(KFAIL.replace("any key to dismiss", "").rstrip() + "\n  the last park said Compaction failed, so retry\n")
+    mode = "kiro"
 prompt()
 for line in iter(sys.stdin.readline, ""):
     prompt()
@@ -24,6 +32,10 @@ for line in iter(sys.stdin.readline, ""):
     with open(target + ".typed", "a") as fh:
         fh.write(line + "\n")
     if line != "/compact" or mode == "never":
+        continue
+    if mode == "kirofail":  # real Kiro: the row within a second, its messages.jsonl unchanged
+        sys.stdout.write("\n" + KFAIL)
+        prompt()
         continue
     time.sleep(1)  # a real compact takes time; park must wait for the record, not for the keystroke
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -47,7 +59,10 @@ for line in iter(sys.stdin.readline, ""):
             for r in recs:
                 fh.write(json.dumps(r) + "\n")
         continue
-    if mode == "claude":
+    if mode == "claudefail":  # real Claude on a session with nothing to compact (issue #604)
+        rec = {"type": "system", "subtype": "local_command", "level": "info", "timestamp": ts,
+               "content": "<local-command-stdout>Not enough messages to compact.</local-command-stdout>"}
+    elif mode == "claude":
         rec = {"type": "system", "subtype": "compact_boundary", "content": "Conversation compacted", "timestamp": ts}
     elif mode == "codex":
         rec = {"timestamp": ts, "type": "compacted", "payload": {"message": ""}}

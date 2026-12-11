@@ -161,6 +161,27 @@ out=$("$LC" park opk 2>&1); rc=$?
 eq "opencode park exits 0 after the summary message completes" 0 "$rc"
 eq "opencode lane parked" parked "$(jq -r .opk.status "$FLEET_STATE/roster.json")"
 t "opencode park says it compacted" has "$out" "OK compacted opk"
+# issue #604: an aborted OpenCode compact is a summary message with time.completed AND error set; park used to count it
+# as a finished compact and park. It fails at once now, naming the error
+pane=$(mkwin opf "python3 $HERE/stubs/compactor touch $T/oc_port.failed")
+addlane opf opencode worker ses_ocfail "$pane" "{\"port\":$OCPORT}"
+out=$(FLEET_COMPACT_WAIT=60 "$LC" park opf 2>&1); rc=$?
+echo "opencode aborted compact park: rc=$rc out=$(printf '%s' "$out" | tail -1)"
+t "opencode aborted compact: park refuses" test "$rc" != 0
+t "opencode aborted compact: park names the error" has "$out" "compact of opf failed: compaction MessageAbortedError (opencode reported it)"
+t "opencode aborted compact: park never says it compacted" bash -c '! printf "%s" "$1" | grep -q "OK compacted"' _ "$out"
+eq "opencode aborted compact: status not parked" live "$(jq -r '.opf.status // "live"' "$FLEET_STATE/roster.json")"
+# issue #604: Claude refuses /compact with a local_command 'Not enough messages to compact.' in its transcript
+cfix claude-achieved "$(uid 38)"
+CFR=$FLEET_CLAUDE_HOME/projects/slug/$(uid 38).jsonl
+pane=$(mkwin cnf "python3 $HERE/stubs/compactor claudefail $CFR")
+addlane cnf claude worker "$(uid 38)" "$pane"
+out=$(FLEET_COMPACT_WAIT=60 "$LC" park cnf 2>&1); rc=$?
+echo "claude refused compact park: rc=$rc out=$(printf '%s' "$out" | tail -1)"
+t "claude refused compact: park refuses" test "$rc" != 0
+t "claude refused compact: park names Claude's reason" has "$out" "compact of cnf failed: Not enough messages to compact. (claude reported it)"
+t "claude refused compact: park did not wait out the bound" bash -c '! printf "%s" "$1" | grep -q "not confirmed"' _ "$out"
+eq "claude refused compact: status not parked" live "$(jq -r '.cnf.status // "live"' "$FLEET_STATE/roster.json")"
 # issue #125: park records the goal state the plugin shows (title icon), not none
 pane=$(mkwin opt)
 addlane opt opencode worker ses_ti "$pane" "{\"port\":$OCPORT}"

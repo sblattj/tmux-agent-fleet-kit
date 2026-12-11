@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # Test stub for a Kiro lane pane that draws Kiro's slash-command menu (issue #316). Raw tty, redraws per key.
-#   kiro_menu_compactor FILE
+#   kiro_menu_compactor FILE [toast] [fail]
+#     toast: start with Kiro's failure toast on screen (issue #604, a real capture: `• Compaction failed` with
+#            `any key to dismiss` at the right edge); the first key removes it, as real Kiro does
+#     fail:  Enter on the /compact menu draws that toast again and writes nothing to FILE (Kiro's failed compact)
 # Screen shape and colours copied from a real Kiro 3.8.1 capture (test/fixtures/wake_screens.json kiro_compact_menu):
 # an empty prompt row `›  ask a question ...` (grey placeholder, cursor at column 2); once the box holds a prefix of
 # /compact starting with `/`, the typed text turns purple and a menu row `/compact    Compact conversation history`
@@ -12,6 +15,9 @@ import json, os, sys, termios, time, tty
 target = sys.argv[1]
 CMD = "/compact"
 buf = ""
+toast = "toast" in sys.argv[2:]
+FAIL = "fail" in sys.argv[2:]
+TOAST = "\x1b[6;1H\u2022 Compaction failed" + " " * 40 + "\x1b[38;2;128;128;128many key to dismiss\x1b[39m"
 
 
 def menu():
@@ -32,6 +38,8 @@ def draw():
         out.append("\x1b[4;1H")  # the cursor sits on the menu row, column 0
     else:
         out.append("\x1b[39m› %s" % buf)
+    if toast:
+        out.append("\x1b[s" + TOAST + "\x1b[u")
     sys.stdout.write("".join(out))
     sys.stdout.flush()
 
@@ -57,13 +65,21 @@ try:
         ch = os.read(fd, 1).decode("utf-8", "replace")
         if not ch or ch == "\x03":
             break
+        if toast:  # any key dismisses it: erase the row first, so no redraw pushes it into the scrollback
+            toast = False
+            sys.stdout.write("\x1b[6;1H\x1b[2K")
+            sys.stdout.flush()
         if ch in ("\r", "\n"):
             line, was_menu = buf, menu()
             buf = ""
             with open(target + ".typed", "a") as fh:
                 fh.write(line + "\n")
             draw()
-            if was_menu and line == CMD:
+            if was_menu and line == CMD and FAIL:
+                time.sleep(0.3)
+                toast = True
+                draw()
+            elif was_menu and line == CMD:
                 time.sleep(1)  # a real compact takes time; park must wait for the record, not for the keystroke
                 compacted()
             continue
