@@ -160,6 +160,8 @@ The installer also installs the one pinned cdp-toolkit (`bin/fleet-cdp-toolkit i
 
 An install or `fleet rules refresh` run with a changed `HOME` (a sandbox check inside a fleet lane, say) stops before any write when a config override still points into your login home (#615). A lane exports `FLEET_CONFIG_DIR` and `CODEX_HOME`, and the installers read those before `HOME`, so the scratch `HOME` alone used to leave the live rules and codex config as the target. The check covers `FLEET_CONFIG_DIR`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `KIRO_HOME`, `FLEET_AGY_HOME`, `FLEET_OC_CONFIG_DIR`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `FLEET_STATE` and `FLEET_PREFIX`. It exits 1 naming each one and its value. Unset them to write under the new `HOME`, or set `FLEET_INSTALL_ALLOW_INHERITED=1` to write there on purpose. `--dry-run` only warns. With `HOME` equal to your login home (a normal install in your own shell) nothing changes, and an override inside the changed `HOME` is fine.
 
+`fleet update`'s 1.0 migration applies the same check to its own writes (#616), and refuses in `--dry-run` too, since `fleet update` runs that preview before it moves the kit; `--check` only reads.
+
 ### Codex CLI
 ```bash
 install/codex.sh --trust ~/work/project           # Codex rules, fleet MCP entry, trust entry, and role profiles

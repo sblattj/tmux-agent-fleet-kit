@@ -12,6 +12,7 @@ import inspect
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
@@ -70,6 +71,55 @@ def pending_line(root):
         return PENDING
     found = [int(tag.rpartition(".")[2]) for tag in tags if re.fullmatch(rf"v{re.escape(number)}-rc\.\d+", tag)]
     return PENDING + (f" --to v{number}-rc.{max(found)}" if found and f"v{number}" not in tags else "")
+
+
+# Issue #616, the rule of #615 (install/common.sh fc_guard_inherited) for the migration's own writes. A fleet lane exports
+# FLEET_STATE, FLEET_CONFIG_DIR, CODEX_HOME and the rest pointing into the login home, and Roots resolves those before
+# HOME. So an update run in a lane with a scratch HOME (a sandbox check) wrote the live backup, journal and state, and
+# stopped half way when an installer it ran refused. When HOME is not the login home but one of these still points into
+# it (and not into HOME), refuse before any write and name each one. The same list as FC_INHERIT_VARS: an installer the
+# migration runs checks all of them, so the migration refuses up front for any of them.
+INHERIT_VARS = ("FLEET_CONFIG_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "KIRO_HOME", "FLEET_AGY_HOME", "FLEET_OC_CONFIG_DIR",
+                "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "FLEET_STATE", "FLEET_PREFIX")
+
+
+def inherited(env=None):
+    """The (name, value) pairs that point into the login home while HOME is elsewhere. FLEET_LOGIN_HOME stands in for the
+    passwd home (tests). HOME equal to the login home (an update in your own shell) is never checked."""
+    env = os.environ if env is None else env
+
+    def real(path):
+        return os.path.realpath(os.path.expanduser(path))
+
+    def inside(path, folder):
+        return path == folder or path.startswith(folder.rstrip("/") + "/")
+    home, login = env.get("HOME", ""), env.get("FLEET_LOGIN_HOME")
+    if not login:
+        try:
+            login = pwd.getpwuid(os.getuid()).pw_dir
+        except KeyError:  # a uid with no passwd entry (some containers): no login home to protect
+            return []
+    if not home or not login or real(home) == real(login):
+        return []
+    mine, theirs = real(home), real(login)
+    return [(name, env[name]) for name in INHERIT_VARS
+            if env.get(name) and inside(real(env[name]), theirs) and not inside(real(env[name]), mine)]
+
+
+def guard_inherited(preview):
+    """Refuse when inherited overrides would send this run's writes into the login home. A preview refuses too: the
+    updater runs it before it moves the tree, so a warning there would let the tree move and the apply then refuse."""
+    if os.environ.get("FLEET_INSTALL_ALLOW_INHERITED") == "1":
+        return
+    hits = inherited()
+    if not hits:
+        return
+    raise Refusal(f"HOME is {os.environ.get('HOME')}, not your login home, but these still point into the login home, so "
+                  f"{'a real run would' if preview else 'this run would'} write the live fleet state and config there:\n"
+                  + "".join(f"  {name}={value}\n" for name, value in hits)
+                  + "They are usually inherited from a fleet lane. Unset them to write under HOME (env"
+                  + "".join(f" -u {name}" for name, _ in hits) + " fleet update), or set FLEET_INSTALL_ALLOW_INHERITED=1 "
+                  f"to write there on purpose. Nothing was written (issue #616).")
 
 
 def data_root(override, xdg, default):
@@ -1388,6 +1438,12 @@ def main(argv=None):
         installed = version(args.install_root)
         if not args.dry_run and installed != candidate:
             raise Refusal("migration module does not match the installed VERSION")
+        if not args.check:  # a check only reads
+            try:
+                guard_inherited(args.dry_run)
+            except Refusal as exc:
+                say(f"fleet migration: {exc}", sys.stderr)
+                return 1  # before any write, so there is no way back to print
         if args.dry_run or args.check or args.worker:
             # also a check or preview: the updater's limit stops it with TERM, a closed terminal with HUP
             stops = (signal.SIGTERM, signal.SIGINT) + (() if args.worker else (signal.SIGHUP,))

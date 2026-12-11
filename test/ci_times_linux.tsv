@@ -419,3 +419,4 @@ test_decision_open_same_lane.py	4.0
 test_kiro_goal_one_actor.py	1.0
 test_env_isolation.py	0.6
 test_install_inherited_config.py	1.5
+test_migration_inherited_config.py	15
