@@ -66,10 +66,11 @@ jobs:
     name: suite (${{ matrix.os }}, ${{ matrix.part }})
     # matrix.os stays macos-latest in job and artifact names; a manual run can put those parts on another macOS label
     runs-on: ${{ matrix.os == 'macos-latest' && inputs.macos_runner || matrix.os }}
-    # a safety net: 30 minutes on macOS (in December 2026 a full-suite part took 22 to 27 minutes), 18 on Linux (a part
+    # a safety net: 45 minutes on macOS (in December 2026 a full-suite part took 17 to 27 minutes and two tag runs hit
+    # the old 30-minute cap on a slow runner; more parts would only queue, 5 is the account's macOS limit), 18 on Linux (a part
     # is about 4 minutes with 26 parts, but run_all's per-file timeout is 900 s: above it, a hung file times out inside
     # run_all and its logs survive)
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 30 || 18 }}
+    timeout-minutes: ${{ matrix.os == 'macos-latest' && 45 || 18 }}
     strategy:
       fail-fast: false
       matrix:
