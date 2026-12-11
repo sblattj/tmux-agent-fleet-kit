@@ -412,3 +412,4 @@ test_outbox_pane_approve.sh	3.0
 test_lane_config_dir.sh	6.0
 test_role_rule_sets_agree.py	0.5
 test_whosaid_version.sh	8.0
+test_acp_start_fail_race.py	1.5

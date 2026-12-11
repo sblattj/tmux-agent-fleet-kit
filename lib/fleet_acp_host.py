@@ -665,6 +665,9 @@ class Host:
         self.asked = set()
         self.unasked = set()
         self.stopping = False
+        # issue #601: set once run() is past start_session (ready, or failed and recorded). Until then an agent that
+        # exits is the start's failure, and only the start path may end the host, after it logged FAIL and set failed
+        self.start_over = threading.Event()
         self.agent = None
         self.agent_start = None
         self.host_start = proc_start(os.getpid())
@@ -915,6 +918,11 @@ class Host:
                 q.put({"error": {"code": -32001, "message": "agent exited"}})
             self.pending.clear()
             self.qcond.notify_all()
+        # issue #601: an agent that answers session/new with an error and exits (agy's Authentication required) closes
+        # stdout while the start path still holds that answer. Ending the host here would set state stopped and
+        # os._exit before the start path logs its FAIL line, and the launcher would never see why the start failed.
+        # The pending calls were answered above, so the start path is never left waiting on this thread
+        self.start_over.wait()
         if not self.stopping:
             rc = self.agent.wait()
             self.log("agent exited rc=%s" % rc)
@@ -1281,6 +1289,7 @@ class Host:
             self.log("FAIL %s" % e)
             self.config_errors.append({"start": str(e)})
             self.write_status()
+            self.start_over.set()
             self.shutdown("start failed")
         with self.lock:
             self.state = "ready"
@@ -1291,6 +1300,7 @@ class Host:
             self.qcond.notify_all()
         self.write_status()
         self.log("ready session=%s" % self.sid)
+        self.start_over.set()  # from here an agent that exits ends the host through the reader, as before
         try:
             self.prompter()
         except Exception as e:  # noqa: BLE001 - never leave an orphaned agent behind a dead prompter

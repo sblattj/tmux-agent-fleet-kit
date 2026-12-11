@@ -211,6 +211,13 @@ fail() { echo "FAIL $1"; FAILS=$((FAILS + 1)); }
 t() { local lbl=$1; shift; if "$@"; then pass "$lbl"; else fail "$lbl"; return 1; fi; }
 eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (got '$2', expected '$3')"; fi; }
 has() { printf '%s' "$1" | grep -qF -- "$2"; }
+# issue #601: a failed ACP case prints what the launcher said and the host's own record, so a CI failure says why
+acp_said() { # name fails-before: when this case added a FAIL, print $out, the lane's host.log and status.json
+  [ "$FAILS" -gt "$2" ] || return 0
+  printf '  launcher output: %s\n' "$out"
+  sed 's/^/  host.log: /' "$FLEET_STATE/acp/$1.host.log" 2>/dev/null
+  printf '  status.json: %s\n' "$(cat "$FLEET_STATE/acp/$1.status.json" 2>/dev/null)"
+}
 
 kill_lane_pane() {
   local p
@@ -329,29 +336,35 @@ eq "AUTH desk did not self-ask in auth-log.jsonl" "$(wc -l < "$FLEET_STATE/auth/
 kill_lane_pane AUTH
 
 # ACP unsigned-in ("Authentication required") routes to AUTH
+f0=$FAILS
 out=$(FLEET_ACP_START_T=8 "$FLEET" launch --transport acp --cli agy --dir "$T/work" --env AGY_STUB_MODE=acp-noauth nb-acp-auth prompt "$T/prompt.txt" 2>&1); rc=$?
 eq "ACP unsigned-in exits 1" "$rc" 1
 t "ACP unsigned-in routes A6 to AUTH" has "$out" "routed to AUTH (fleet auth ask A6)"
 eq "auth-log.jsonl recorded A6 for nb-acp-auth" "$(tail -1 "$FLEET_STATE/auth/auth-log.jsonl" | jq -r '"\(.id):\(.by)"')" "A6:nb-acp-auth"
+acp_said nb-acp-auth "$f0"
 
 # Stale "Authentication required" in append-only acp/<name>.host.log followed by an unrelated failure must NOT file an AUTH ask
 mkdir -p "$FLEET_STATE/acp"
 printf '2026-12-09T00:00:00 FAIL session/new: -32000 Authentication required (from an earlier resolved start)\n' > "$FLEET_STATE/acp/nb-acp-stale.host.log"
 before_asks=$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')
 before_inbox=$(wc -l < "$FLEET_STATE/inbox/AUTH.jsonl" | tr -d ' ')
+f0=$FAILS
 out=$(FLEET_ACP_START_T=8 "$FLEET" launch --transport acp --cli agy --dir "$T/work" --env AGY_STUB_MODE=acp-crash nb-acp-stale prompt "$T/prompt.txt" 2>&1); rc=$?
 eq "ACP unrelated failure after stale auth log line exits 1" "$rc" 1
 t "ACP unrelated failure reports generic ACP start failure, not sign-in" bash -c '
   printf "%s" "$1" | grep -qF "the ACP host for nb-acp-stale did not start" && ! printf "%s" "$1" | grep -qF "routed to AUTH"' _ "$out"
 eq "ACP unrelated failure after stale auth log line filed no new AUTH ask" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')" "$before_asks"
 eq "ACP unrelated failure after stale auth log line sent no AUTH-ASK to AUTH inbox" "$(wc -l < "$FLEET_STATE/inbox/AUTH.jsonl" | tr -d ' ')" "$before_inbox"
+acp_said nb-acp-stale "$f0"
 
 # Control: a fresh "Authentication required" appended after prior log lines on the same lane DOES route to AUTH
+f0=$FAILS
 out=$(FLEET_ACP_START_T=8 "$FLEET" launch --transport acp --cli agy --dir "$T/work" --env AGY_STUB_MODE=acp-noauth nb-acp-stale prompt "$T/prompt.txt" 2>&1); rc=$?
 eq "ACP fresh auth failure on existing host.log exits 1" "$rc" 1
 t "ACP fresh auth failure on existing host.log routes A7 to AUTH" has "$out" "routed to AUTH (fleet auth ask A7)"
 eq "ACP fresh auth failure appended one new ask row" "$(wc -l < "$FLEET_STATE/auth/auth-log.jsonl" | tr -d ' ')" "$((before_asks + 1))"
 eq "auth-log.jsonl recorded A7 for nb-acp-stale" "$(tail -1 "$FLEET_STATE/auth/auth-log.jsonl" | jq -r '"\(.id):\(.by)"')" "A7:nb-acp-stale"
+acp_said nb-acp-stale "$f0"
 
 # ================================================================ 4. fleet_mesh blocking screens vs conversation quotes + doctor check
 t "fleet_mesh.agy_blocking_screen blocks every dialog header and ignores quoted prose above an idle input box" python3 - "$ROOT/lib" "$ROOT/test/fixtures/wake_screens.json" <<'PY'
