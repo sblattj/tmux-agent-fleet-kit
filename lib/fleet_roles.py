@@ -10,6 +10,9 @@
   fleet roles get compact threshold [--cli C]
                                         the token count a kit-launched lane compacts at (Q844): [compact.C] threshold,
                                         else [compact] threshold, else 200000
+  fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
+                                        Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
+                                        at the threshold (on a model whose window is smaller, at its window minus 33000)
   fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with `roles.toml:LINE: key K: why`
   (`fleet doctor roles` runs the same check next to the install findings.)
 
@@ -53,7 +56,7 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   run = "~/bin/acme-register --renew"
 
   [compact]              # Q844: every lane and desk the kit launches compacts at this many tokens (kit default 200000)
-  threshold = 200000     # whole tokens; Claude Code needs at least 100000 (CLAUDE_CODE_AUTO_COMPACT_WINDOW)
+  threshold = 200000     # whole tokens; Claude needs at least 67000 (the kit exports it plus Claude's 33000 buffer)
 
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
@@ -103,7 +106,15 @@ COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
 COMPACT_KEYS = ("threshold",)
 KIT_COMPACT_THRESHOLD = 200000
 COMPACT_MIN = 10000              # below this a lane would spend its turns compacting
-CLI_COMPACT_MIN = {"claude": 100000}  # Claude Code refuses an auto-compact window under 100k (env-vars docs)
+# issue #603: Claude Code reads CLAUDE_CODE_AUTO_COMPACT_WINDOW as a context window and compacts at that window minus a
+# fixed autocompact buffer. Measured on Claude Code 2.1.345 with `claude -p /context`: "Autocompact buffer 33k" at
+# windows 100000 (33.0%), 133000, 200000 (16.5%), 233000 and 300000 (11.0%), the same on opus, sonnet and haiku. So the
+# kit exports threshold + buffer, and the lane compacts at the threshold. Claude raises a window under 100000 to
+# 100000 (90000 shows "/ 100k") and caps one above the model's real window at that window.
+CLAUDE_AUTOCOMPACT_BUFFER = 33000
+CLAUDE_WINDOW_MIN = 100000
+# the floor is on the window Claude reads, so the lowest threshold whose window clears it is 100000 - 33000
+CLI_COMPACT_MIN = {"claude": CLAUDE_WINDOW_MIN - CLAUDE_AUTOCOMPACT_BUFFER}
 CLI_ROLES = ("desks", "worker")
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 _KIRO_AGY_EFFORT = ("low", "medium", "high", "xhigh", "max")
@@ -395,7 +406,8 @@ def _check_agy_tiers(doc, s):
 
 def _validate_compact(doc, s):
     """Q844: [compact] and [compact.CLI] hold one key, threshold, a whole token count. The value each CLI ends up
-    with must clear that CLI's floor (Claude Code: 100000), so a low [compact] needs a [compact.claude] of its own."""
+    with must clear that CLI's floor (Claude: 67000, whose window of 100000 is Claude Code's own minimum), so a low
+    [compact] needs a [compact.claude] of its own."""
     for name in ("compact",) + COMPACT_TABLES:
         if name not in doc:
             continue
@@ -422,6 +434,11 @@ def compact_threshold(cli=None, settings=None):
     if "threshold" in (s.get("compact") or {}):
         return s["compact"]["threshold"], "file"
     return KIT_COMPACT_THRESHOLD, "kit"
+
+
+def claude_compact_window(settings=None):
+    """issue #603: the window a Claude launch exports, the Claude threshold plus Claude Code's autocompact buffer."""
+    return compact_threshold("claude", settings=settings)[0] + CLAUDE_AUTOCOMPACT_BUFFER
 
 
 def validate(doc):
@@ -823,6 +840,9 @@ def main(argv):
     rest = [a for a in rest if a != "--json"]
     if verb == "path":
         print(path())
+        return 0
+    if verb == "claude-window":
+        print(claude_compact_window())
         return 0
     if verb == "check":
         ok, lines = check()

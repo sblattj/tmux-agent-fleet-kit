@@ -1515,10 +1515,11 @@ cmd_launch() {
       # the mode is off goes without it. Mode off: not exported.
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; cenv+=(CLAUDE_CODE_DISABLE_ARTIFACT=1); fi
       # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 200000 tokens). Claude Code reads
-      # CLAUDE_CODE_AUTO_COMPACT_WINDOW (an absolute token count, >= 100000) over any settings file. Before the --env
-      # lines, so --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... wins; a reopen reads roles.toml again.
-      local ctok; ctok=$(python3 "$ROOT/lib/fleet_roles.py" get compact threshold --cli claude 2>/dev/null) || ctok=
-      case $ctok in ''|*[!0-9]*) ctok=200000 ;; esac
+      # CLAUDE_CODE_AUTO_COMPACT_WINDOW over any settings file as a window (at least 100000) and compacts 33000 tokens
+      # under it, so the export is threshold + CLAUDE_AUTOCOMPACT_BUFFER (lib/fleet_roles.py, issue #603). Before the
+      # --env lines, so --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (a raw window) wins; a reopen reads roles.toml again.
+      local ctok; ctok=$(python3 "$ROOT/lib/fleet_roles.py" claude-window 2>/dev/null) || ctok=
+      case $ctok in ''|*[!0-9]*) ctok=233000 ;; esac  # the kit default 200000 plus the 33000 buffer
       exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
@@ -2941,7 +2942,7 @@ case $sub in
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) case ${1:-} in status|restart|off-list|layout) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
-  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check
+  roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status

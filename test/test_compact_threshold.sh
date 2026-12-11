@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Q844 (core + Claude): every lane and desk the kit launches compacts at a configurable token threshold.
 #   The reader: fleet roles get compact threshold [--cli C] -> [compact.C] threshold, else [compact] threshold, else
-#   200000. fleet roles check validates both tables (whole tokens, threshold the only key, Claude's 100000 floor).
-#   The Claude wiring: a claude lane's and desk's script exports CLAUDE_CODE_AUTO_COMPACT_WINDOW at that threshold
-#   (an --env wins; codex lanes don't get it), and the real launched process sees it. Exit 1 on any FAIL.
+#   200000. fleet roles check validates both tables (whole tokens, threshold the only key, Claude's 67000 floor).
+#   The Claude wiring (issue #603): Claude Code compacts 33000 tokens under CLAUDE_CODE_AUTO_COMPACT_WINDOW, so a
+#   claude lane's and desk's script exports that threshold plus 33000 (an --env, a raw window, wins; codex lanes don't
+#   get it), and the real launched process sees it. Exit 1 on any FAIL.
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
@@ -78,6 +79,9 @@ t "[compact.claude] alone: opencode keeps 200000" eq "$(roles get compact thresh
 t "unknown key word refused" bash -c '! "$1" roles get compact limit >/dev/null 2>&1' _ "$FLEET"
 t "roles show lists each CLI's threshold" has "$(roles show)" "compact threshold: claude 150000 (file), codex 200000 (kit)"
 t "roles show --json carries compact" eq "$(roles show --json | jq -r .compact.claude.value)" 150000
+t "#603: claude-window is the claude threshold plus 33000" eq "$(roles claude-window)" 183000
+nofile
+t "#603: no file: claude-window 233000, the threshold reader still 200000" eq "$(roles claude-window) $(roles get compact threshold --cli claude)" "233000 200000"
 
 # ---- 2. fleet roles check
 chk() { "$FLEET" roles check 2>&1; }
@@ -92,31 +96,33 @@ t "check: an unknown CLI table fails" has "$(chk)" "key [compact.nosuchcli]: unk
 put '[compact]\nthreshold = 5000\n'
 t "check: below 10000 fails" has "$(chk)" "at least 10000"
 put '[compact]\nthreshold = 50000\n'
-t "check: a [compact] under Claude's 100000 floor fails and names [compact.claude]" has "$(chk)" "claude needs at least 100000; raise it or add [compact.claude] threshold"
+t "check: a [compact] under Claude's 67000 floor fails and names [compact.claude]" has "$(chk)" "claude needs at least 67000; raise it or add [compact.claude] threshold"
 put '[compact]\nthreshold = 50000\n\n[compact.claude]\nthreshold = 100000\n'
 t "check: the same with [compact.claude] 100000 passes" bash -c '"$1" roles check >/dev/null 2>&1' _ "$FLEET"
-put '[compact.claude]\nthreshold = 99999\n'
-t "check: [compact.claude] under 100000 fails" has "$(chk)" "key compact.claude.threshold: claude needs at least 100000; raise it"
+put '[compact.claude]\nthreshold = 66999\n'
+t "check: [compact.claude] under 67000 fails" has "$(chk)" "key compact.claude.threshold: claude needs at least 67000; raise it"
+put '[compact]\nthreshold = 67000\n'
+t "#603: check: a [compact] of 67000 passes (its Claude window is 100000)" bash -c '"$1" roles check >/dev/null 2>&1' _ "$FLEET"
 put '[compact]\nthreshold = 300000\n[compact]\nthreshold = 1\n'
 t "check: a table twice fails" has "$(chk)" "table defined twice"
 
 # ---- 3. the Claude wiring (dry-run scripts)
 nofile
 dry claude C1 prompt "$T/prompt.txt"
-t "no file: claude lane exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 200000
+t "no file: claude lane exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000 (compacts at 200000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
 dry claude D1 desk
-t "no file: claude desk exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 200000
+t "no file: claude desk exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=233000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
 put '[compact]\nthreshold = 300000\n'
 dry claude C2 prompt "$T/prompt.txt"
-t "[compact] 300000: claude lane exports 300000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 300000
+t "[compact] 300000: claude lane exports 333000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 333000
 put '[compact]\nthreshold = 300000\n\n[compact.claude]\nthreshold = 180000\n'
 dry claude C3 prompt "$T/prompt.txt"
-t "[compact.claude] 180000 wins for a claude lane" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 180000
+t "[compact.claude] 180000 wins for a claude lane (exports 213000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 213000
 dry claude --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=400000 C4 prompt "$T/prompt.txt"
-t "--env CLAUDE_CODE_AUTO_COMPACT_WINDOW wins over roles.toml" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 400000
+t "--env CLAUDE_CODE_AUTO_COMPACT_WINDOW wins over roles.toml, as a raw window" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 400000
 put '[compact]\nthreshold = "bad"\n'
 dry claude C5 prompt "$T/prompt.txt"
-t "a roles.toml that fails check still launches at 200000" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 200000
+t "a roles.toml that fails check still launches at 200000 (exports 233000)" eq "$(last_export "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW)" 233000
 nofile
 dry codex X1 prompt "$T/prompt.txt"
 t "codex lane: no Claude compact env" hasnt "$OUT" CLAUDE_CODE_AUTO_COMPACT_WINDOW
@@ -125,7 +131,7 @@ t "codex lane: no Claude compact env" hasnt "$OUT" CLAUDE_CODE_AUTO_COMPACT_WIND
 put '[compact.claude]\nthreshold = 220000\n'
 RC=0; "$FLEET" launch --no-proof --cli claude --dir "$T" R1 prompt "$T/prompt.txt" >/dev/null 2>"$T/err" || RC=$?
 t "real launch exits 0" eq "$RC" 0
-t "real launch: the claude process has CLAUDE_CODE_AUTO_COMPACT_WINDOW=220000" bash -c 'printf "%s\n" "$1" | grep -qx CLAUDE_CODE_AUTO_COMPACT_WINDOW=220000' _ "$(stubenv R1)"
+t "real launch: the claude process has CLAUDE_CODE_AUTO_COMPACT_WINDOW=253000" bash -c 'printf "%s\n" "$1" | grep -qx CLAUDE_CODE_AUTO_COMPACT_WINDOW=253000' _ "$(stubenv R1)"
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL(S)"; exit 1; fi
