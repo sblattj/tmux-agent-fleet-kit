@@ -120,8 +120,8 @@ import sys; t = open(sys.argv[1]).read(); assert t.startswith(open(sys.argv[2]).
 inst "$h" kiro.sh >/dev/null 2>&1; eq "lanes: kiro.sh exits 0" "$?" 0
 check "lanes: no Kiro steering copy" test ! -e "$h/.kiro/steering/AGENTS.fleet.md"
 check "lanes: Kiro prompt equals the role, rendered rules and fleet_call text" jq -e \
-  --rawfile p "$ROOT/roles/worker.md" --rawfile r "$fmd" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" \
-  '.prompt == ($p + "\n" + $r + $s)' "$h/.kiro/agents/fleet-worker.json"
+  --rawfile p "$ROOT/roles/worker.md" --rawfile r "$fmd" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --rawfile g "$ROOT/roles/kiro-goal-workflow.txt" \
+  '.prompt == ($p + "\n" + $r + $s + $g)' "$h/.kiro/agents/fleet-worker.json"
 
 inst "$h" agy.sh >/dev/null 2>&1; eq "lanes: agy.sh exits 0" "$?" 0
 check "lanes: no agy global rule" test ! -e "$h/.gemini/config/rules/fleet-rules.md"
@@ -150,8 +150,8 @@ check "to global: opencode instructions list the rules again" jq -e --arg f "$fm
 check "to global: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "to global: the lanes dir is gone" test ! -e "$lanes"
 check "to global: Kiro updates the legacy agent with both the exact prompt and its fleet_call server" jq -e \
-  --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --arg m "$ROOT/lib/fleet_mesh.py" \
-  '.prompt == ($p + $s) and .mcpServers.fleet == {command:"python3",args:[$m,"serve","--kiro"]}' "$kagent"
+  --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --rawfile g "$ROOT/roles/kiro-goal-workflow.txt" --arg m "$ROOT/lib/fleet_mesh.py" \
+  '.prompt == ($p + $s + $g) and .mcpServers.fleet == {command:"python3",args:[$m,"serve","--kiro"]}' "$kagent"
 check "to global: rules.env records global" grep -qx 'FLEET_RULES_SCOPE=global' "$h/.config/fleet/rules.env"
 
 before=$(cat "$md")
@@ -166,8 +166,8 @@ check "to lanes: codex fleet-worker profile carries the rules" grep -qF "$CANARY
 check "to lanes: opencode instructions drop the rules" jq -e '.instructions == ["/elsewhere/mine.md"]' "$oj"
 check "to lanes: opencode fleet-worker prompt is the lane copy" jq -e --arg p "{file:$lanes/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "to lanes: Kiro prompt equals the role, rendered rules and fleet_call text" jq -e \
-  --rawfile p "$ROOT/roles/worker.md" --rawfile r "$fmd" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" \
-  '.prompt == ($p + "\n" + $r + $s)' "$kagent"
+  --rawfile p "$ROOT/roles/worker.md" --rawfile r "$fmd" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --rawfile g "$ROOT/roles/kiro-goal-workflow.txt" \
+  '.prompt == ($p + "\n" + $r + $s + $g)' "$kagent"
 check "to lanes: agy fleet-worker carries the rules" grep -qF "$CANARY" "$h/.gemini/config/agents/fleet-worker.md"
 out=$(rules "$h" refresh --rules-scope bogus 2>&1); rc=$?
 check "a bad scope fails" test "$rc" != 0
@@ -185,7 +185,7 @@ cp "$tmp/md.keep" "$md"
 rules "$h" uninstall >/dev/null 2>&1; eq "uninstall exits 0" "$?" 0
 check "uninstall: codex fleet-worker profile is the plain role file" cmp -s "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
 check "uninstall: Kiro prompt equals the role and fleet_call text" jq -e \
-  --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" '.prompt == ($p + $s)' "$kagent"
+  --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --rawfile g "$ROOT/roles/kiro-goal-workflow.txt" '.prompt == ($p + $s + $g)' "$kagent"
 check "uninstall: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "uninstall: the lanes dir is gone" test ! -e "$lanes"
 check "uninstall: rules.env is gone" test ! -e "$h/.config/fleet/rules.env"

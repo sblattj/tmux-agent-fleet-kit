@@ -609,9 +609,15 @@ check "kiro: no old fleet-rules.md steering file" test ! -e "$kh/steering/fleet-
 for r in route decide watch auth worker; do
   af=$kh/agents/fleet-$r.json
   check "kiro: agent fleet-$r valid JSON named fleet-$r" jq -e --arg n "fleet-$r" '.name == $n and .tools == ["*"] and .includeMcpJson == true' "$af"
-  check "kiro: fleet-$r prompt is exactly the role and fleet_call text" jq -e \
-    --rawfile p "$ROOT/roles/$r.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" '.prompt == ($p + $s)' "$af"
+  g=/dev/null; [ "$r" = worker ] && g=$ROOT/roles/kiro-goal-workflow.txt  # the goal-workflow text: workers only
+  check "kiro: fleet-$r prompt is exactly the role and fleet_call text (+ goal-workflow text for a worker)" jq -e \
+    --rawfile p "$ROOT/roles/$r.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --rawfile g "$g" \
+    '.prompt == ($p + $s + $g)' "$af"
 done
+check "kiro: the worker prompt says the goal workflow's step is the one actor (one-actor issue)" jq -e \
+  '.prompt | contains("this main session does not act on the goal")' "$kh/agents/fleet-worker.json"
+check "kiro: control: fleet-decide has no goal-workflow text" jq -e \
+  '.prompt | contains("this main session does not act on the goal") | not' "$kh/agents/fleet-decide.json"
 for r in worker decide watch auth; do
   for v in launch park stop reopen; do
     check "kiro: fleet-$r denies shell 'fleet $v*'" jq -e --arg g "fleet $v*" '[.permissions.rules[] | select(.capability=="shell" and .effect=="deny" and (.match | index($g)))] | length == 1' "$kh/agents/fleet-$r.json"

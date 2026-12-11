@@ -331,7 +331,7 @@ out=$(dry kiro --dir "$T" --model m1 K0 prompt "$T/prompt.txt")
 t "kiro dry-run with the agent file has --agent fleet-worker" has "$out" '--trust-workspace --agent fleet-worker --model m1 "$(cat '
 t "kiro dry-run with the agent file does not warn" bash -c '! printf "%s" "$1" | grep -q "^warn:"' _ "$out"
 out=$(dry kiro --dir "$T" K0 goal "$T/good.txt")
-t "kiro goal prompt is rewritten to /goal --max 20" bash -c 'printf "%s\n" "$1" | grep -qx "/goal --max 20 Work from goal.json; the file wins over memory, then stop after 5 turns."' _ "$out"
+t "kiro goal prompt is rewritten to /goal --max 20" bash -c 'printf "%s\n" "$1" | grep -qx "/goal --max 20 Work from goal.json; the file wins over memory, then stop after 5 turns. While this goal workflow runs you are this lane'"'"'s only actor: start every iteration with peer_inbox and act on what it holds."' _ "$out"
 out=$(FLEET_KIRO_GOAL_MAX=7 "$FLEET" launch --dry-run --cli kiro --dir "$T" K0 goal "$T/good.txt" 2>&1)
 t "FLEET_KIRO_GOAL_MAX=7 gives /goal --max 7" has "$out" '/goal --max 7 Work from goal.json'
 out=$(FLEET_KIRO_GOAL_MAX=0 "$FLEET" launch --dry-run --cli kiro --dir "$T" K0 goal "$T/good.txt" 2>&1); rc=$?

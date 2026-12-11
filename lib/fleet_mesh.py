@@ -12,6 +12,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 import datetime
 import errno
 import fcntl
+import glob
 import hashlib
 import http.client
 import io
@@ -297,6 +298,46 @@ def has_mesh(name, entry):
         ah = os.environ.get("FLEET_AGY_HOME") or os.path.join(home, ".gemini")
         return _has_fleet(_read_json(os.path.join(ah, "config", "mcp_config.json")))
     return False
+
+
+def kiro_goal_running(entry):
+    """Issue #606: the workflow id of the Kiro goal workflow working this lane's goal right now, or None. `/goal` runs
+    Kiro's bundled "goal" workflow in a wf-coder child session that has the lane's FLEET_NAME, the fleet MCP and the
+    fleet steering, so while it runs it is the lane's actor. A typed wake gives the main session a turn of its own
+    (the pane is not busy while the child works), and main then reads the inbox and works the goal too. The markers
+    are the steer rows Kiro writes into the main session's messages.jsonl: run_start opens a run, run_complete and
+    paused end it, a node_start or loop_iteration after a pause (a resume) opens it again."""
+    if entry.get("cli") != "kiro" or not entry.get("session_id"):
+        return None
+    home = entry.get("kiroHome") or os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+    files = glob.glob(os.path.join(home, "sessions", "*", entry["session_id"], "messages.jsonl"))
+    if not files:
+        return None
+    goal, running = None, None
+    try:
+        with open(files[0], errors="replace") as fh:
+            for line in fh:
+                if "_kiro/workflow/" not in line:
+                    continue
+                try:
+                    c = json.loads(line).get("payload", {}).get("content")
+                    d = json.loads(c) if isinstance(c, str) else None
+                except (ValueError, AttributeError):
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                m, wid = str(d.get("method", "")), d.get("workflowId")
+                if m == "_kiro/workflow/run_start":
+                    if d.get("workflowName") == "goal":
+                        goal = running = wid
+                elif wid and wid == goal:
+                    if m in ("_kiro/workflow/run_complete", "_kiro/workflow/paused"):
+                        running = None
+                    elif m in ("_kiro/workflow/node_start", "_kiro/workflow/loop_iteration"):
+                        running = wid
+    except OSError:
+        return None
+    return running
 
 
 def wake_note(frm, to, entry):
@@ -740,6 +781,11 @@ def wake(frm, to, text, entry):
             why = "this mesh server runs code %s, the kit on disk is %s" % st
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (stale: %s); not typed, tmux notice left" % why
+        wf = kiro_goal_running(entry)
+        if wf:  # issue #606: one actor per lane; the goal workflow's step reads the inbox, main is not typed into
+            why = "the Kiro goal workflow %s works this lane's goal; its next step reads the inbox" % wf
+            notice(to, entry, frm, unread_count(to), why)
+            return "tmux send-keys", True, "deferred (%s); not typed, tmux notice left" % why
         ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: _wake_needed(to)[0] > 0)
         if ok:
             mark_woken(to)
@@ -1813,6 +1859,11 @@ def wake_later(to):
             if need and no_type(entry):  # issue #34: the grace ran out without a SendMessage; notice, never type
                 notice(to, entry, frm, need, "role %s never gets typed keys; no SendMessage came within the grace"
                        % entry.get("role"))
+                return "notice"
+            wf = need and kiro_goal_running(entry)
+            if wf:  # issue #606: the goal workflow started while this waker waited; never type into main now
+                notice(to, entry, frm, need, "the Kiro goal workflow %s works this lane's goal; its next step reads "
+                       "the inbox" % wf)
                 return "notice"
             if need and entry.get("cli") in ("claude", "kiro", "agy") and entry.get("pane"):
                 ok, why = False, not_own_pane(to, entry)  # issue #388
@@ -3943,6 +3994,24 @@ def _joinable(rows, rec):
             and _revisions().current_rev(r) == _revisions().current_rev(rec)]
 
 
+def _question_key(q):
+    return " ".join(str(q or "").split()).casefold()
+
+
+def _same_lane_open(rows, rec):
+    """Issue #606: the open call this lane already asked with the same question, or None. Two actors under one lane
+    name (a Kiro goal lane's main session and its goal workflow) must not put the same call on the desk twice."""
+    def key(row):  # the store's own identity (decision_equivalence), with the wording compared loosely
+        return (_question_key(row.get("question")),) + decision_equivalence(row)[1:]
+    want = key(rec)
+    rev = _revisions().current_rev(rec)
+    for r in rows:
+        if (r.get("status") == "open" and r.get("laneCall") and rec["from"] in decision_askers(r)
+                and key(r) == want and _revisions().current_rev(r) == rev):
+            return r
+    return None
+
+
 def append_decision(rec, *, desk_item=None, join=False, notice=False):
     """Append a row under the lock. Tabling may restore an existing desk item under its own id."""
     identified = join and not rec.get("id") and _decision_identified(rec)
@@ -3996,6 +4065,10 @@ def append_decision(rec, *, desk_item=None, join=False, notice=False):
                                                    old["id"], rec["from"], ", ".join(old["askers"])))
                 return old
         if join and not want:
+            dup = _same_lane_open(rows, rec)
+            if dup:
+                raise Refused("%s is already open from %s with this question; nothing was written. Wait for its "
+                              "answer in your inbox, or change it with decision_revise" % (dup["id"], rec["from"]))
             rec["laneCall"] = True
         if not want:
             rec["id"] = next_decision_id(rows, damaged)

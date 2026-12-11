@@ -234,6 +234,7 @@
 set -euo pipefail
 
 SKIPVAR=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
+KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: start every iteration with peer_inbox and act on what it holds."
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
 STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH"
 
@@ -1049,6 +1050,8 @@ cmd_launch() {
         local gmax=${FLEET_KIRO_GOAL_MAX:-20}
         printf '%s' "$gmax" | grep -Eq '^[1-9][0-9]*$' || die "FLEET_KIRO_GOAL_MAX must be a positive integer: $gmax"
         text="/goal --max $gmax ${text#/goal }"
+        # issue #606: the workflow's step is the lane's one actor; the main session leaves the inbox to it
+        text="$text $KIRO_GOAL_ACTOR"
       fi
       [ "${#text}" -le 4000 ] || die "condition is ${#text} chars, max 4000"
       case $text in *.json*) ;; *) die "condition does not name a *.json goal file" ;; esac

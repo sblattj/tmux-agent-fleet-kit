@@ -660,6 +660,8 @@ fc_install_kiro_roles() {
       fleet_call=true
       cat "$FC_REPO/roles/kiro-fleet-call.txt" >> "$p"
     fi
+    # issue #606: a goal lane has one actor; while Kiro's goal workflow runs, its step works the goal, not main
+    if [ "$role" = worker ]; then cat "$FC_REPO/roles/kiro-goal-workflow.txt" >> "$p"; fi
     fc_jq_edit "$dir/fleet-$role.json" "kiro agent fleet-$role" --arg n "fleet-$role" \
       --rawfile p "$p" --slurpfile a "$f" \
       --arg m "$FC_REPO/lib/fleet_mesh.py" --arg q "$FC_REPO/lib/fleet_probe.py" --argjson fleet_call "$fleet_call" \
