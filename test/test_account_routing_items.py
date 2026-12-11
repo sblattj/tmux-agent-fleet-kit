@@ -143,6 +143,27 @@ class TestItems(RoutingBase):
         self.export(self.a, "chat", dict(chat, id="c-2"))
         self.assertEqual(([r["id"] for r in self.poll(self.a)], len(self.questions())), (["c-2"], 1))
 
+    def test_calendar_items_stay_and_ask_nothing_while_mail_is_routed(self):
+        """#596: a calendar item never goes to another fleet, whatever account it names; the mail control does."""
+        self.claim()
+        extra = "".join("[sources.%s]\ncmd = %s\n%s" % (n, json.dumps(["cat", str(Path(self.a.root, n + ".jsonl"))]),
+                                                       kind) for n, kind in (("teams-calendar", ""),
+                                                                             ("work", 'kind = "calendar"\n')))
+        self.config(self.a, extra=extra)
+        soon = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 7200))
+        for n in ("teams-calendar", "work"):
+            self.export(self.a, n, *[{"id": "%s-%d@1" % (n, i), "start": soon, "end": later, "subject": "Widget sync",
+                                      **({"account": a} if a else {})} for i, a in enumerate((THEIRS, NOBODY, None))])
+        self.export(self.a, "mail", self.mail(1, THEIRS))
+        cal = sorted("%s-%d@1" % (n, i) for n in ("teams-calendar", "work") for i in range(3))
+        self.assertEqual(sorted(r["id"] for r in self.poll(self.a)), cal)
+        self.assertEqual([d["item"]["id"] for d in self.outgoing()], ["m-1"])
+        self.relay_rounds()
+        self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-1"])
+        self.assertEqual(self.questions(), [])
+        self.assertEqual(self.files_with("Widget sync", self.a) + self.files_with("Widget sync", self.b), [])
+
     def test_near_miss_names_of_texts_stay_and_other_chats_and_mail_do_not(self):
         self.claim()
         stay = ("imessages", "messages", "message", "sms2", "mytexts", "texts3", "rcs", "my-messages", "sms-teams")

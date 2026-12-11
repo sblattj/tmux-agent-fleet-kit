@@ -155,6 +155,7 @@ test_guard_heredoc.py	4.4
 test_hookspath_docs.py	0.2
 test_host_roles_isolation.sh	2.0
 test_http_origin.py	19.4
+test_inbox_calendar.py	6.0
 test_inbox_desk.py	0.3
 test_inbox_poll.sh	9.5
 test_inbox_sources.py	90.2

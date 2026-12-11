@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Read-only INBOX intake for live calls, mail and chat.
+"""Read-only INBOX intake for live calls, mail, chat and calendars.
 
   fleet inbox poll [--source NAME|all] [--json] [--no-mark]
       Read enabled, accepted sources. Print new questions, tasks and deadlines; save routine updates privately.
   fleet inbox what-changed [--source NAME|all] [--json] [--no-mark] [--include-suppressed]
       Print saved updates and suppression counts for enabled, accepted sources. No exporters run.
-  fleet inbox source-enabled live|mail|chat
+  fleet inbox source-enabled live|mail|chat|calendar
       Exit 0 if enabled, 1 if paused, 2 on usage or config error. Live adapters can check before consuming.
+  fleet inbox calendar whosaid|busy|now
+      The calendar kind (#596): the whosaid cache adapter, the busy.json writer `fleet schedule` runs, and its reader.
   fleet inbox sources suggested|accepted|accept|drop|ask
       Inspect or manage source and conversation approval.
   fleet inbox routing status [--json] | keep-here FLEET
@@ -38,24 +40,32 @@ import fleet_roles  # noqa: E402  (config_dir: the box's own config dir)
 from fleet_watch_active import _write_private  # noqa: E402
 
 
+def _calendar():
+    import fleet_calendar
+    return fleet_calendar
+
+
 def _routing():
     import fleet_account_routing  # here, not at the top: it loads the relay, which most verbs don't need
     return fleet_account_routing
 
 
 KNOWN = ("mail", "chat")
-KINDS = ("live", "mail", "chat")
+KINDS = ("live", "mail", "chat", "calendar")
 TEXT_NAMES = {"text", "texts", "sms", "imessage"}
 CHAT_NAMES = {"chat", "chats", "slack", "teams"}
 KIND_NAMES = {
     "live": {"live"},
     "mail": {"mail", "email", "gmail", "imap", "outlook"},
     "chat": CHAT_NAMES | TEXT_NAMES,
+    "calendar": {"calendar", "calendars"},
 }
+# Calendar items never leave the fleet that reads them, like texts (#596); see is_local().
 # Wider than TEXT_NAMES, which also decides the kind: a near miss must not send texts to another fleet.
 _TEXTS = re.compile(r"(my)?(texts?|sms|imessages?|rcs)[0-9]*")
 _MESSAGES = re.compile(r"(my)?messages?[0-9]*")
 LABEL = {"mail": "subject", "chat": "chat"}
+CALENDAR_KEYS = ("kind", "start", "end", "allDay", "status", "showAs")
 DEFAULT_TIMEOUT = 60
 BODY_CUT = 200
 SHORT_CUT = 80
@@ -121,7 +131,7 @@ def parse_subset(text):
 
 def load_config(path):
     """Return configured sources and switches, with existing sources enabled by default."""
-    switches = {"live": False, "mail": True, "chat": True}
+    switches = {"live": False, "mail": True, "chat": True, "calendar": True}
     tomllib = None
     if os.environ.get("FLEET_INBOX_TOML_SUBSET") != "1":  # tests force the 3.8-3.10 path with this
         try:
@@ -147,7 +157,7 @@ def load_config(path):
     overrides = doc.get("switches", {})
     if not isinstance(overrides, dict) or any(k not in KINDS or not isinstance(v, bool)
                                              for k, v in overrides.items()):
-        raise ConfigError("%s: [switches] accepts boolean live, mail and chat values" % path)
+        raise ConfigError("%s: [switches] accepts boolean live, mail, chat and calendar values" % path)
     switches.update(overrides)
     srcs = doc.get("sources", {})
     if not isinstance(srcs, dict):
@@ -171,14 +181,16 @@ def load_config(path):
         possible = ("mail", "chat")
         if "kind" in t:
             if kind not in KINDS:
-                raise ConfigError("%s: [sources.%s] kind must be live, mail or chat" % (path, name))
+                raise ConfigError("%s: [sources.%s] kind must be live, mail, chat or calendar" % (path, name))
         else:
             parts = set(re.split(r"[-_]", name))
             matches = [k for k, labels in KIND_NAMES.items() if labels & parts]
-            if len(matches) == 1:
+            if "calendar" in matches:  # teams-calendar is a calendar: the kind that never leaves the fleet wins
+                kind = "calendar"
+            elif len(matches) == 1:
                 kind = matches[0]
             elif "live" in matches:
-                possible = KINDS
+                possible = ("live", "mail", "chat")  # a calendar is never unclear: its name always says so
         extra = sorted(set(t) - {"cmd", "list_cmd", "timeout", "kind"})
         if extra:
             raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout, kind)"
@@ -194,6 +206,11 @@ def is_texts(name, src):
     parts = set(re.split(r"[-_]", name))
     return src["kind"] in (None, "chat") and (
         any(map(_TEXTS.fullmatch, parts)) or not CHAT_NAMES & parts and any(map(_MESSAGES.fullmatch, parts)))
+
+
+def is_local(name, src):
+    """Items that never go to another fleet by account routing: live calls, texts and calendars."""
+    return src["kind"] in ("live", "calendar") or is_texts(name, src)
 
 
 def switch_status(src, switches):
@@ -339,6 +356,8 @@ def item_record(source, o):
     if "chat" in o or ("subject" not in o and LABEL.get(source) == "chat"):
         d["chat"] = o.get("chat")
     d.update({"body": o.get("body"), "thread": o.get("thread"), "link": o.get("link")})
+    if o.get("kind") == "calendar":  # an item fleet_calendar.clean() made: times only
+        d.update({k: o.get(k) for k in CALENDAR_KEYS})
     if owner_mark(o):
         d["ownerMayHave"] = owner_mark(o)
     return d
@@ -817,6 +836,10 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                 failed.add(n)
             for n, e in expire_backlogs(now):
                 report_error(n, e, as_json, out)
+        # One invite, two copies: a calendar item names the mail it came from, and that mail is not shown (#596)
+        invite_mail = _calendar().invite_mail_refs(
+            [results[n][0] for n in todo if n in active and current[n]["kind"] == "calendar"
+             and n in results and not results[n][1]], now, mark)
         for n in todo:
             if n not in active:
                 if n in current:
@@ -831,19 +854,28 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                 if current[n].get("relay"):
                     received = routing.Received(current[n]["kind"])
                     results[n] = "\n".join(map(json.dumps, received.items)), None
-                elif current[n]["kind"] != "live" and not is_texts(n, current[n]) and routing.active():
+                elif not is_local(n, current[n]) and routing.active():
                     reader = routing.Reader(sys.modules[__name__], n, current[n]["kind"], mark)
             except (OSError, ValueError) as e:
                 report_error(n, "account routing: %s; tried again at the next poll" % type(e).__name__, as_json, out)
                 continue
             text, e = results[n]
             if e:
+                if current[n]["kind"] == "calendar":
+                    e = _calendar().short_error(e)  # a calendar exporter's stderr may hold a meeting title (#596)
                 report_error(n, e, as_json, out)
                 continue
             items, bad = parse_items(text)
             if bad:
                 print("INBOX-WARN %s skipped %d bad line(s)" % (n, bad), file=err)
+            calendar = current[n]["kind"] == "calendar"
+            if calendar:
+                items = [o for o in items if not _calendar().is_coverage(o)]
             kept = [o for o in items if S.lets_through(doc, n, cfg[n], o)]
+            if current[n]["kind"] == "mail" and invite_mail:
+                kept = [o for o in kept if _calendar().mail_ref(o.get("id")) not in invite_mail]
+            if calendar:  # the kit's own cut: no title, attendee, body or link gets past this line
+                kept = [_calendar().clean(o) for o in kept]
             if len(kept) < len(items):
                 print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
                       file=err)
@@ -893,7 +925,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
                         continue
                 seen.add(o["id"])
                 if o["id"] not in pending:
-                    category, priority = category_of(cfg[n]["kind"], o)
+                    category, priority = (_calendar().category(o) if calendar
+                                          else category_of(cfg[n]["kind"], o))
                     if category in _ACTIONABLE:
                         emit(n, o, category, as_json, out)
                     elif mark and queue_available:
@@ -947,13 +980,16 @@ def main(argv):
         return fleet_inbox_sources.main(rest)
     if verb == "routing":
         return _routing().main(rest)
+    if verb == "calendar":
+        return _calendar().main(rest)
     if verb == "source-enabled":
         if len(rest) != 1 or rest[0] not in KINDS:
             return usage()
         _, switches = load_config(config_path())
         return 0 if switches[rest[0]] else 1
     if verb not in ("poll", "what-changed"):
-        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|routing|path)" % verb, file=sys.stderr)
+        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|routing|calendar|path)" % verb,
+              file=sys.stderr)
         return 2
     which, as_json, mark, include_suppressed = "all", False, True, False
     i = 0

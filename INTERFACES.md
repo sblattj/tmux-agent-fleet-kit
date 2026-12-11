@@ -1139,8 +1139,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 Config: `$FLEET_INBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml`
 (`docs/inbox.example.toml`): `[sources.NAME]` with `cmd` (non-empty list of strings, argv, no shell), optional
 `list_cmd` (the same shape, below) and `timeout` (seconds, default 60, for each of the two); optional `kind`
-(`live|mail|chat`, else from one word of the name, split at `-`/`_`, see below);
-`[switches]` booleans `live` (default false), `mail`, `chat` (default true). Other keys, a bad value or an unknown
+(`live|mail|chat|calendar`, else from one word of the name, split at `-`/`_`, see below);
+`[switches]` booleans `live` (default false), `mail`, `chat`, `calendar` (default true). Other keys, a bad value or an unknown
 top-level key: `INBOX-ERR <path>: <reason>` on stderr, exit 2. tomllib on 3.11+,
 else a subset parser (`[switches]`, `[sources.NAME]`, strings, booleans, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
 A source command prints JSONL to stdout: `id` (required; kept as a string), `time`, `from`, `subject` or `chat`, `body`,
@@ -1159,8 +1159,8 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   `INBOX-SKIP <source> nothing accepted, not run (...)`, `INBOX-SKIP <source> paused by [switches] <kind>`, `INBOX-WARN <source> skipped N bad line(s)`,
   `INBOX-WARN <source> left out N item(s) of conversations not accepted`, `INBOX-NOTE sources <what the ask did>`. Items are marked seen after they print (`--no-mark`: never). Exit 0
   when the poll ran, 2 on a usage or config error or an unreadable accepted list (nothing is polled).
-- Kinds by name (`kind` wins): `live`; `mail email gmail imap outlook`; `chat chats slack teams text texts sms imessage`.
-  Exactly one family = that kind. A source with no kind is read while every switch it could be is on, else poll skips it and
+- Kinds by name (`kind` wins): `live`; `mail email gmail imap outlook`; `chat chats slack teams text texts sms imessage`;
+  `calendar calendars` (wins over the others). Exactly one family = that kind. A source with no kind is read while every switch it could be is on, else poll skips it and
   prints `INBOX-ERR <source> source kind is unclear while <kinds> is paused; set kind to live, mail or chat`.
   A paused switch skips poll, the digest and `list_cmd` refreshes; approvals, seen ids and previews stay.
 - Poll raises (prints) an item with `category` question|task|deadline, or with none, unless a rule below saves it. It
@@ -1179,7 +1179,32 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   (lowest cue, then oldest), then the oldest. Expiry at 30 days needs two marking runs at least 86400 s apart in one clock
   reading (uptime or boot id checked); a jump resets it. `.outage` marker: a queue outage is reported once. A drop of an
   approval purges the source's previews; marking runs retry that and delete leftover `.tmp.<pid>` files.
-- `fleet inbox source-enabled live|mail|chat`: exit 0 on, 1 paused, 2 usage or config error. Prints nothing on 0 and 1.
+- `fleet inbox source-enabled live|mail|chat|calendar`: exit 0 on, 1 paused, 2 usage or config error. Prints nothing on 0 and 1.
+- Calendar sources (issue #596, `lib/fleet_calendar.py`): poll drops a line with a `coverage` object, keeps only `id`,
+  `time`, `start`, `end`, `allDay`, `status` (confirmed|tentative|cancelled; `cancelled: true` or `method: CANCEL` =
+  cancelled), `showAs` (busy|free|tentative|away) and writes `subject` from the times. A start with no zone is read in
+  `tz` (IANA) or local time. Category is the kit's: `attention` (priority 2) when the event is under way or starts
+  within 86400 s of now (`FLEET_NOW` in tests), else `update` (backlog); a start it can't read is `attention`. Never
+  account-routed. A mail-kind item whose id a calendar item names in `mail` is dropped (digests kept 30 days in
+  `inbox-poll/calendar-mail-refs.json`, 600; none written with `--no-mark`).
+- `fleet inbox calendar whosaid [--days 1..120]`: runs `$FLEET_WHOSAID_BIN|whosaid teams calendar events --json
+  --cancelled --free --from today --days N(14) --limit 0`; prints one item per event, id `EVENTID@LAST_MODIFIED`
+  (else `@v` + 12 hex of a digest of start, end, cancelled, show_as), then
+  `{"id": "coverage@whosaid", "coverage": {"from", "to", "syncedAt", "changesOnly": false}}` (from = max(window.from,
+  covers.first_start), to = min(window.to, covers.last_start); null if unknown). Exit 1 `calendar whosaid: whosaid exit
+  N` (whosaid's stderr is not shown), 2 usage.
+- `fleet inbox calendar busy`: runs each enabled, accepted calendar source; writes `$FLEET_STATE/calendar/busy.json`
+  (600) `{"version": 1, "generatedAt", "sources": {NAME: {"ok", "covers": {"from","to"}|null, "syncedAt",
+  "changesOnly", "events"} | {"ok": false, "error", "covers": null}}, "busy": [{"start", "end", "tentative"?}]}`; the
+  latest version of each event (UID before the last `@`, a `#RECURRENCE-ID` kept), not cancelled, not free. Stdout:
+  `calendar busy: N source(s), M busy block(s), F failed`. Exit 1 when every source failed. No source: an existing
+  file is rewritten empty, `calendar busy: no calendar source is on`, exit 0. `fleet schedule` job `calendar`, 300 s.
+- `fleet inbox calendar now [--json]`: `{"at", "busy", "until", "next", "covered"}`; covered is true when now is in a
+  source's window (to + 86400 s) that is not changes-only. Text: `calendar busy until T`, `calendar free now`, `calendar
+  unknown at T: no source covers now`.
+- Relay: `fleet relay send` refuses a text with a calendar item, a `calendar ...` answer line or busy.json; `send-file`
+  refuses `calendar/`, the mail refs and a calendar source's seen and backlog files (`calendar data never leaves this
+  fleet (#596)`), whatever the fleet.
 - `fleet inbox path`: the config path.
 - `fleet inbox routing status [--json] | keep-here FLEET`: account routing (issue #495, "Account routing").
   While routing is on or items wait, `poll` also reads `relay-mail` and `relay-chat`: items other fleets sent here.

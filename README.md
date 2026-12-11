@@ -762,6 +762,7 @@ On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the
 | `pr-new` | `fleet pr-loop find-new`; does nothing while PR lanes are off. Without `watch.json` it asks which repos to follow (below) | `prSweep.everyMin` minutes (15) |
 | `learn` | `fleet learn sync`; `fleet auto off learn` makes it do nothing | 30 minutes |
 | `decisions` | `fleet decisions upkeep` | 180 seconds |
+| `calendar` | `fleet inbox calendar busy`: writes `calendar/busy.json` from the accepted calendar sources; with none on it does nothing ([Calendars](#calendars-596)) | 300 seconds |
 
 ```
 fleet schedule status [--json]   # is it running, and each job's last run; exit 1 when it is down or a job's last run failed
@@ -1939,20 +1940,21 @@ fleet inbox poll --no-mark          # look without recording them seen
 
 ### Switches and filters (#449)
 
-Three switches in `inbox.toml` turn whole kinds of source on or off: `live`, `mail` and `chat`. `live` is off on a new install; the move from 0.x can turn it on. `mail` and `chat` are on, so a box that already runs INBOX sees no change. Only true or false is allowed there, and a source can say what it is with `kind`:
+Four switches in `inbox.toml` turn whole kinds of source on or off: `live`, `mail`, `chat` and `calendar` (below). `live` is off on a new install; the move from 0.x can turn it on. `mail` and `chat` are on, so a box that already runs INBOX sees no change. Only true or false is allowed there, and a source can say what it is with `kind`:
 
 ```toml
 [switches]
 live = false   # default; true takes in live call transcripts (below)
 mail = true
 chat = true
+calendar = true
 
 [sources.transcripts]
-kind = "live"  # live, mail or chat
+kind = "live"  # live, mail, chat or calendar
 cmd = ["my-read-only-transcript-export"]
 ```
 
-A source gets its kind from `kind`, or from one word of its name split at `-` and `_`: `live`; `mail`, `email`, `gmail`, `imap` or `outlook`; `chat`, `chats`, `slack`, `teams`, `text`, `texts`, `sms` or `imessage` (texts are chat). So `work-mail` is mail. Poll skips a source whose switch is off (`INBOX-SKIP <source> paused by [switches] <kind>` on stderr), and the digest and the conversation lists skip it too. Nothing is consumed or forgotten while a switch is off: approvals, seen ids and saved previews stay, so turning it back on catches up, as long as the exporter still replays recent items with the same ids. A source whose name gives no kind (such as `forum`) keeps working while every switch it could belong to is on. If a paused switch might cover it, poll skips just that source and prints `INBOX-ERR <source> source kind is unclear while <kind> is paused; set kind to live, mail or chat`; set `kind` to fix it. A bad switch, a bad `kind` or an unknown top-level key stops every read with exit 2.
+A source gets its kind from `kind`, or from one word of its name split at `-` and `_`: `live`; `mail`, `email`, `gmail`, `imap` or `outlook`; `chat`, `chats`, `slack`, `teams`, `text`, `texts`, `sms` or `imessage` (texts are chat); `calendar` or `calendars`, which wins over any other word (`teams-calendar` is a calendar). So `work-mail` is mail. Poll skips a source whose switch is off (`INBOX-SKIP <source> paused by [switches] <kind>` on stderr), and the digest and the conversation lists skip it too. Nothing is consumed or forgotten while a switch is off: approvals, seen ids and saved previews stay, so turning it back on catches up, as long as the exporter still replays recent items with the same ids. A source whose name gives no kind (such as `forum`) keeps working while every switch it could belong to is on. If a paused switch might cover it, poll skips just that source and prints `INBOX-ERR <source> source kind is unclear while <kind> is paused; set kind to live, mail or chat`; set `kind` to fix it. A bad switch, a bad `kind` or an unknown top-level key stops every read with exit 2.
 
 Poll no longer prints every new message. It prints what may need a person: items labelled `question`, `task` or `deadline` in `category` (also from no-reply senders), and items with no label. It saves, without printing, an item labelled `update`, `recruiter`, `newsletter` or `automated`, one with `for_operator: false` (an explicit `question`, `task` or `deadline` still wins), machine mail (`automated: true`, an `auto_submitted` header, `precedence: auto_reply` or a no-reply sender) and list mail (`list_id` and `list_unsubscribe` both set). List mail is still printed when `for_operator` is true or when the sender is a person by more than the display name: the address agrees with the name, accents ignored, either name order. A display name alone is never enough. With `--json`, each printed item carries its `category`.
 
@@ -1966,6 +1968,32 @@ fleet inbox source-enabled live                # exit 0 on, 1 paused, 2 usage or
 The digest lists the saved previews, ones with a deadline cue first, then a request cue (a `?` or a phrase like "can you"), then the rest. Unlabelled no-reply and list messages are listed whatever their wording. Items the exporter labelled recruiter, newsletter or automated are only counted, in `INBOX-SUMMARY <source> suppressed=N expired=M` (`--json`: `{"source": ..., "summary": {...}}`). A listed preview is consumed unless `--no-mark`. Previews cut the subject, sender and chat at 80 characters and the body at 200. A cut one ends in `[excerpt]` and its http(s) link or id, and has `"truncated": true` with `--json`.
 
 Saved previews are in `$FLEET_STATE/inbox-poll/deferred-<source>.json` (mode 600), up to 1000 per source. When full, labelled (counted) items go first, lowest cue then oldest, and listed ones only when nothing counted is left. A preview expires after 30 days: a run that marks must see it that old twice, at least a day apart, so one clock jump cannot drop it. Expired and evicted previews are counted. Dropping a source or conversation from the accepted list deletes its previews. A damaged queue is named in an `INBOX-ERR <source>` line (once per outage), readable previews are kept, and poll goes on raising fresh items.
+
+### Calendars (#596)
+
+A calendar source (`kind = "calendar"`) tells INBOX when meetings change, and feeds a busy file the fleet can check before it interrupts. It is read-only and times only: the kit keeps `id`, `time`, `start`, `end`, `allDay`, `status` and `showAs` of each item, writes its own subject from the times (`calendar 2030-01-10 15:00-16:00 UTC`), and drops a title, attendees, organizer, body or link whatever the source prints. When a calendar source fails, its `INBOX-ERR` line and `busy.json` keep only the kind of fault (`exit 3`, `timed out after 120s`), never the exporter's own stderr, which may hold a title.
+
+```toml
+[sources.teams-calendar]
+cmd = ["fleet", "inbox", "calendar", "whosaid"]   # whosaid's offline Teams calendar cache: no sign-in, no network
+```
+
+- **Ids.** Each version of an event is its own item: the whosaid adapter prints `EVENTID@LASTMODIFIED` (a digest of start, end, cancelled and show-as when whosaid has no stamp), so a move or a cancel is a new item and the unchanged event is not shown again. `UID@VERSION#RECURRENCE-ID` is one changed occurrence of a series.
+- **Where it goes.** A change to an event that is under way or starts within the next 24 hours goes to DECIDE (`attention`); every other change waits in the backlog (`update`, `fleet inbox what-changed`). The source's own `category` is never read. So a meeting moved from this afternoon to next week lands in the backlog; `busy.json` shows the move.
+- **It stays here.** A calendar item is never routed to another fleet by account routing, like texts, and the relay refuses to carry calendar data: `fleet relay send` refuses a calendar line, a busy answer or a busy file, and `fleet relay send-file` refuses `calendar/busy.json` and a calendar source's INBOX files. A personal fleet's busy/free opt-in waits on the fleet type (#577); until then nothing crosses.
+- **Times.** A start with no zone is wall time, read in the item's `tz` (an IANA zone) or else in this machine's zone, never guessed as UTC. An all-day event is `YYYY-MM-DD` with an exclusive end.
+- **One invite, two copies.** A mail exporter that also parses invites can run twice, as `[sources.mail]` and as `[sources.calendar-mail]` with `kind = "calendar"`. A calendar item that names its mail (`"mail": "<mail item id>"`) makes INBOX drop that mail item, now and for 30 days, so the invite shows once, as the calendar item. INBOX keeps digests of those ids only, in `inbox-poll/calendar-mail-refs.json` (mode 600).
+
+**busy.json.** `fleet schedule` runs `fleet inbox calendar busy` every 300 s, with no model. It runs each enabled, accepted calendar source once, marks nothing seen, and writes `$FLEET_STATE/calendar/busy.json` (mode 600): busy blocks as start and end (`tentative` when so), cancelled and free events left out, and per source the window it covers. No event id, title or person is in it, nor in the job's output, which is counts only. A source may print one line `{"id": "coverage@...", "coverage": {"from", "to", "syncedAt", "changesOnly"}}`; the whosaid adapter's window is the cache's synced range. A source of changes only (invites) covers no window.
+
+```bash
+fleet inbox calendar now          # busy until ..., free now, or unknown at ... (outside every covered window)
+fleet inbox calendar now --json   # {"at", "busy", "until", "next", "covered"}
+```
+
+Outside a covered window the answer is unknown, never free.
+
+**Fallback when the cache is stale (not built).** The cache holds only the weeks the Teams app has loaded (`whosaid teams calendar status` says which). A fresher read is possible from the Teams app started in debug mode, through cdp-toolkit's read mode (`evaluate_script` only). Starting it needs `whosaid teams launch`, which quits and restarts Teams and refuses while the mic may be in use, so the kit never does it on its own; a human who wants it runs it. Until then, outside the cached weeks the busy answer is unknown.
 
 ### What INBOX reads: suggested and accepted (#402)
 

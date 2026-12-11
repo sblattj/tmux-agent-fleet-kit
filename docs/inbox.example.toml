@@ -41,6 +41,7 @@
 live = false
 mail = true
 chat = true
+calendar = true
 
 [sources.mail]
 cmd = ["my-mail-export"]
@@ -67,3 +68,22 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # kind = "live"
 # cmd = ["my-read-only-transcript-export"]
 # A separate live adapter can check `fleet inbox source-enabled live` before reading or advancing a cursor.
+
+# Calendar sources (issue #596): kind = "calendar", or a name with calendar or calendars as a part (teams-calendar).
+# The kit keeps only id, time, start, end, allDay, status and showAs of each item and writes its own times-only
+# subject; a title, attendees, organizer, body or link a source prints is dropped. Its category is never read: a change
+# to an event under way or starting within 24 hours goes to DECIDE, the rest waits in the backlog. Give each version
+# of an event its own id (EVENTID@LASTMODIFIED), so a move or a cancel is a new item. One changed occurrence of a
+# series is UID@VERSION#RECURRENCE-ID. A start with no zone is wall time, read in the item's "tz" (an IANA zone name)
+# or else in this machine's zone. A calendar item is never routed to another fleet and never relayed.
+# An optional line {"id": "coverage@...", "coverage": {"from", "to", "syncedAt", "changesOnly"}} says what window the
+# source covers; `fleet inbox calendar busy` reads it, the poll drops it. With no window, the busy answer is unknown.
+# [sources.teams-calendar]
+# cmd = ["fleet", "inbox", "calendar", "whosaid"]   # whosaid's offline Teams calendar cache: no sign-in, no network
+#
+# A personal fleet that reads Gmail can also take invites (REQUEST and CANCEL) from mail, through the same exporter run
+# twice: the mail source as before, and the invites as calendar items. An invite shows once: a calendar item that names
+# its mail ("mail": "<mail item id>") makes INBOX drop that mail item.
+# [sources.calendar-mail]
+# kind = "calendar"
+# cmd = ["my-gmail-export", "--only", "calendar"]

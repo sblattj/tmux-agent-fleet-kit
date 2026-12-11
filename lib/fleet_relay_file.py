@@ -279,6 +279,11 @@ def collect(paths):
             raise ValueError("refused: %s is not a file or directory" % p)
     if not out:
         raise ValueError("refused: nothing to send")
+    import fleet_calendar  # calendar data never leaves this fleet (#596)
+    for _, full in out:
+        why = fleet_calendar.refuses_file(full)
+        if why:
+            raise ValueError("refused: %s: %s" % (full, why))
     for name, _ in out:
         try:
             check_name(name)

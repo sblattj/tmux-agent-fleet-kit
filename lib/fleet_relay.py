@@ -355,6 +355,10 @@ def send(frm, to, text, *, stable_id=None):
         raise ValueError("refused: only a local lane can send to another fleet (sender %r); nothing was written"
                          % (frm,))
     mesh._check_name(frm)
+    import fleet_calendar  # calendar data never leaves this fleet (#596)
+    why = fleet_calendar.refuses_text(text)
+    if why:
+        raise ValueError("refused: %s; nothing was written" % why)
     try:
         cfg = load_config()
     except RelayError as e:
