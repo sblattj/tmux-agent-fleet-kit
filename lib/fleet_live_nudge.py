@@ -662,6 +662,78 @@ def scan_intake(relay_only):
     return bool(errors)
 
 
+# --- fleet tick's live-call check (issue #605) ---
+INTAKE_STALE = 120
+
+
+def intake_stale_secs():
+    return _secs("FLEET_LIVE_INTAKE_STALE_SECS", INTAKE_STALE)
+
+
+def intake_scanned():
+    """Epoch of intake's last local scan (live-intake/local-scan.json, written on every pass), 0 when never."""
+    p = os.path.join(mesh.state_dir(), "live-intake", "local-scan.json")
+    try:
+        with open(p) as f:
+            value = json.load(f)
+        if type(value) in (int, float) and math.isfinite(value):
+            return float(value)
+    except (OSError, ValueError, RecursionError):
+        pass
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return 0.0
+
+
+def _alert_path():
+    return os.path.join(_dir(), "intake-alert.json")
+
+
+def tick(now=None):
+    """One pass for `fleet tick`, only while INBOX takes local calls ("inbox": true, local intake). The watcher that
+    runs intake is started again when it is not running and INBOX is live, the way `fleet desks up` starts it. While a
+    whosaid call is active (fresh, not ended, live switch on) and intake has not scanned for intake_stale_secs(), DECIDE
+    gets one line per stale streak. Returns the lines to print."""
+    cfg = _cfg()
+    if cfg.get("inbox") is not True or cfg.get("inboxLocal") is False:
+        return []
+    out = []
+    was_running = running()
+    if not was_running and target_live("INBOX"):
+        out.append(ensure())
+    t = time.time() if now is None else now
+    calls = [p for _, p in fresh_files(t) if not meta(p).get("ended")]
+    scanned = intake_scanned()
+    stale = bool(calls) and t - scanned > intake_stale_secs() and inbox_enabled()
+    try:
+        with open(_alert_path()) as f:
+            alert = json.load(f)
+        alert = alert if isinstance(alert, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        alert = {}
+    if not stale:
+        if alert:
+            os.remove(_alert_path())
+            mesh.log("live-nudge: tick: live intake is scanning again")
+        return out
+    if alert.get("since"):
+        return out
+    since = int(t * 1000)  # ms: two streaks within a second keep their own message id
+    ago = "has never scanned" if not scanned else "last scanned %d min ago" % ((t - scanned) // 60)
+    how = ("its watcher was not running and was started again (%s)" % out[-1]) if not was_running and out else (
+        "its watcher was not running and INBOX is not live, so it was not started" if not was_running else
+        "its watcher is running but not scanning; see `fleet watch live-nudge status` and the mesh log")
+    text = ("LIVE-INTAKE stale: %d whosaid live call%s active (%s) but live intake %s, so INBOX may not know of %s;"
+            " %s." % (len(calls), " is" if len(calls) == 1 else "s are", age_text(calls[-1], t), ago,
+                      "it" if len(calls) == 1 else "them", how))
+    res = mesh.deliver(FROM, mesh.desk_name(), text, message_id="live-intake-stale-%d" % since)
+    mesh.log("live-nudge: tick: intake stale during a live call: %s" % res.split("\n")[0][:160])
+    mesh._atomic_write(_alert_path(), json.dumps({"since": since}) + "\n")
+    out.append("live-nudge: told %s: live intake is stale during a live call" % mesh.desk_name())
+    return out
+
+
 def _pid():
     try:
         with open(os.path.join(_dir(), "run.pid")) as f:
@@ -760,6 +832,9 @@ def main(argv):
     follow.add_argument("--after", type=int, default=-1, metavar="SEQ")
     follow.add_argument("--once", action="store_true")
     follow.add_argument("--poll", type=float, default=1)
+    follow.add_argument("--max-secs", type=float, default=None, metavar="S",
+                        help="stop after S seconds with a rearm line (default $FLEET_LIVE_FOLLOW_MAX_SECS or 1500; 0: never)")
+    sp.add_parser("tick", help="fleet tick's live-call check: restart a stopped watcher, tell DECIDE of stale intake")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "intake":
@@ -777,13 +852,17 @@ def main(argv):
             print(live_intake().ingest(a.whosaid_path, a.to))
             return 0
         if a.cmd == "follow":
-            live_intake().follow(a.call_id, a.after, a.once, a.poll, inbox_enabled)
+            live_intake().follow(a.call_id, a.after, a.once, a.poll, inbox_enabled, a.max_secs)
             return 0
     except (ValueError, OSError) as exc:
         print("live-intake: %s" % exc, file=sys.stderr)
         return 1
     if a.cmd == "run":
         return run(a.once, a.poll)
+    if a.cmd == "tick":
+        for line in tick():
+            print(line)
+        return 0
     if a.cmd == "ensure":
         print(ensure())
         return 0

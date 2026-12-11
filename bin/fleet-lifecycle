@@ -1414,6 +1414,23 @@ def schedule_tick(args):
         print("WARN schedule tick: %s" % e, file=sys.stderr)
 
 
+def live_call_tick(args):
+    """Issue #605: while INBOX takes live calls, start the live-nudge watcher again when it is not running, and tell
+    DECIDE once when intake has gone stale during a whosaid call (lib/fleet_live_nudge.py tick). A line only on news
+    (stderr under --json); --no-hooks skips it. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or "--no-hooks" in args:
+        return
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_live_nudge.py"), "tick"], capture_output=True,
+                             text=True, timeout=60, env=dict(os.environ, FLEET_STATE=STATE))
+        for ln in (out.stdout + out.stderr).splitlines():
+            if ln.startswith(("live-nudge:", "WARN", "Traceback")):
+                print(ln, file=sys.stderr if "--json" in args else sys.stdout)
+    except Exception as e:  # bookkeeping: never breaks the tick
+        print("WARN live-call tick: %s" % e, file=sys.stderr)
+
+
 def cmd_tick(args):
     cmd_tick_table(args)
     tick_hooks(args)
@@ -1422,6 +1439,7 @@ def cmd_tick(args):
     outbox_tick(args)
     account_dialog_tick(args)
     schedule_tick(args)
+    live_call_tick(args)
 
 
 def cmd_tick_table(args):

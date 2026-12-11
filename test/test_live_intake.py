@@ -409,7 +409,9 @@ class TestLiveIntake(FileBase):
         self.cli("intake", "--once")
         rearm = [t for t in self.texts(self.a, "INBOX") if "re-arm" in t]
         self.assertEqual(len(rearm), 1)
-        self.assertIn("--after SEQ", rearm[0])
+        # a follower that never printed is a stall (#605): the re-arm replays the call and DECIDE hears once
+        self.assertTrue(rearm[0].endswith("follow %s" % cid), rearm[0])
+        self.assertEqual(len(self.stalls()), 1)
         doc = json.loads(meta.read_text(encoding="utf-8"))
         doc["rearmed"] = doc["announced"]
         meta.write_text(json.dumps(doc), encoding="utf-8")
@@ -1334,6 +1336,82 @@ class TestLiveIntake(FileBase):
                 with self.assertRaisesRegex(ValueError, "reserved"):
                     self.send(self.b, "alice", lane, "Synthetic text message")
                 self.assertEqual(self.texts(self.b, lane), [])
+
+    # issue #605: a stream that stops while the call goes on is caught, and DECIDE hears of it once
+    def stalls(self):
+        return [t for t in self.texts(self.a, "DECIDE") if t.startswith("LIVE-CALL stalled")]
+
+    def behind_follower(self, catch_up):
+        self.set_clock()
+        self.write_source(turn(0, 3, "First words"))
+        self.cli("intake", "--once")
+        cid = self.new_id()
+        self.assertEqual(len(self.starts()), 1)
+        last = self.following(cid)[-1]["seq"]
+        self.set_clock(10)
+        self.write_source(turn(0, 3, "First words"), turn(1, 12, "Second words"), turn(2, 14, "Third words"))
+        self.cli("intake", "--once")
+        if catch_up:
+            last = self.following(cid, "--after", str(last))[-1]["seq"]
+        self.assertEqual(self.stalls(), [])
+        self.set_clock(10 + 181)
+        self.cli("intake", "--once")
+        return cid, last
+
+    def test_stalled_stream_rearms_inbox_and_tells_decide_once(self):
+        cid, last = self.behind_follower(catch_up=False)
+        decide = self.stalls()
+        self.assertEqual(len(decide), 1, self.texts(self.a, "DECIDE"))
+        self.assertIn("seq %d" % last, decide[0])
+        rearm = [t for t in self.texts(self.a, "INBOX") if t.startswith("LIVE-CALL re-arm")]
+        self.assertEqual(len(rearm), 1)
+        self.assertIn("follow %s --after %d" % (cid, last), rearm[0])
+        self.set_clock(10 + 240)
+        self.cli("intake", "--once")
+        self.assertEqual(len(self.stalls()), 1)
+        self.assertEqual(len([t for t in self.texts(self.a, "INBOX") if t.startswith("LIVE-CALL re-arm")]), 1)
+        # one wake can wait behind unsent text in INBOX's box: the re-arm repeats each renudge interval, DECIDE's not
+        self.set_clock(10 + 181 + 601)
+        self.cli("intake", "--once")
+        rearm = [t for t in self.texts(self.a, "INBOX") if t.startswith("LIVE-CALL re-arm")]
+        self.assertEqual(len(rearm), 2)
+        self.assertIn("follow %s --after %d" % (cid, last), rearm[1])
+        self.assertEqual(len(self.stalls()), 1)
+
+    def test_follower_that_never_started_is_a_stall_without_after(self):
+        self.set_clock()
+        self.write_source(turn(0, 3, "First words"))
+        self.cli("intake", "--once")
+        cid = self.new_id()
+        self.set_clock(120)
+        self.cli("intake", "--once")
+        self.assertEqual(self.stalls(), [])
+        self.set_clock(181)
+        self.cli("intake", "--once")
+        decide = self.stalls()
+        self.assertEqual(len(decide), 1, self.texts(self.a, "DECIDE"))
+        self.assertIn("has reported nothing", decide[0])
+        rearm = [t for t in self.texts(self.a, "INBOX") if t.startswith("LIVE-CALL re-arm")]
+        self.assertEqual(len(rearm), 1)
+        self.assertIn("has shown nothing yet", rearm[0])
+        self.assertTrue(rearm[0].endswith("follow %s" % cid), rearm[0])
+
+    def test_caught_up_stream_is_not_a_stall(self):
+        self.behind_follower(catch_up=True)
+        self.assertEqual(self.stalls(), [])
+        self.assertEqual([t for t in self.texts(self.a, "INBOX") if t.startswith("LIVE-CALL re-arm")], [])
+
+    def test_follower_stops_before_the_monitor_cap_with_its_resume_command(self):
+        self.write_source(turn(0, 3, "Words"))
+        self.cli("intake", "--once")
+        cid = self.new_id()
+        self.assertIn("timeout_ms 1800000", self.starts()[0])
+        lines = [json.loads(line) for line in
+                 self.cli("follow", cid, "--poll", "0.05", "--max-secs", "0.3").splitlines()]
+        self.assertEqual(lines[-1]["event"], "rearm")
+        self.assertNotIn("seq", lines[-1])
+        self.assertEqual(lines[-1]["after"], lines[-2]["seq"])
+        self.assertIn("follow %s --after %d" % (cid, lines[-2]["seq"]), lines[-1]["command"])
 
 
 if __name__ == "__main__":

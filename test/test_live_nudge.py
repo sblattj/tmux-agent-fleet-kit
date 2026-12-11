@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NUDGE = os.path.join(ROOT, "lib", "fleet_live_nudge.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_mesh import FAKE_TMUX, FLEET_FAKE, calls, keys  # noqa: E402
+from no_host_tick import no_host_tick  # noqa: E402
 
 TMUX = FAKE_TMUX.replace("  list-panes)", "  new-window|new-session) printf '%%77\\n' ;;\n"
                          "  has-session) if [ -f \"$0.nobg\" ]; then exit 1; fi ;;\n  list-panes)", 1)
@@ -49,7 +50,8 @@ class TestLiveNudge(unittest.TestCase):
             with open(p, "w") as f:
                 f.write(body)
             os.chmod(p, 0o755)
-        self.env = dict(os.environ, FLEET_STATE=self.state, FLEET_TMUX_SOCKET="testsock", FLEET_TMUX_SESSION="fleet",
+        # `tick` (issue #605) runs the same check as `fleet tick`: keep it off the host's home and browser
+        self.env = dict(no_host_tick(dict(os.environ), self.tmp), FLEET_STATE=self.state, FLEET_TMUX_SOCKET="testsock", FLEET_TMUX_SESSION="fleet",
                         FLEET_LIVE_GLOB=os.path.join(self.live, "*.jsonl"), FLEET_BIN=self.fleet,
                         FLEET_CLAUDE_JSON=os.path.join(self.tmp, "claude.json"),
                         CODEX_HOME=os.path.join(self.tmp, "codex"), KIRO_HOME=os.path.join(self.tmp, "kiro"),
@@ -422,6 +424,64 @@ class TestLiveNudge(unittest.TestCase):
         out = self.nudge("run", "--once")
         self.assertNotIn("pending", out)
         self.assertEqual(self.lines_of("LISTEN"), [])
+
+    # issue #605: fleet tick's live-call check
+    def tick_setup(self, inbox=True, switch=0, ended=False, scanned_ago=3600):
+        with open(os.path.join(self.state, "live-nudge.json"), "w") as f:
+            json.dump({"inbox": inbox}, f)
+        sw = os.path.join(self.bin, "switch")
+        with open(sw, "w") as f:
+            f.write('#!/bin/sh\n[ "$*" = "inbox source-enabled live" ] || exit 99\nexit %d\n' % switch)
+        os.chmod(sw, 0o755)
+        self.env["FLEET_BIN"] = sw
+        with open(os.path.join(self.state, "roster.json")) as f:
+            roster = json.load(f)
+        roster["INBOX"] = {"name": "INBOX", "cli": "claude", "mode": "desk", "pane": "%6", "status": "live",
+                           "session_id": "u-inbox", "port": None}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(roster, f)
+        self.panes("%1\n%5\n%6\n")
+        with open(os.path.join(self.live, "call.jsonl"), "w") as f:
+            f.write(json.dumps({"meta": {"started": time.time() - 120, "ended": ended}}) + "\n")
+            f.write(json.dumps({"n": 0, "t": 3, "who": "them", "text": "words"}) + "\n")
+        self.scanned(scanned_ago)
+
+    def scanned(self, ago):
+        d = os.path.join(self.state, "live-intake")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "local-scan.json"), "w") as f:
+            f.write(json.dumps(time.time() - ago) + "\n")
+
+    def stale_lines(self):
+        p = os.path.join(self.state, "inbox", "DECIDE.jsonl")
+        if not os.path.exists(p):
+            return []
+        return [m["text"] for m in map(json.loads, open(p).read().splitlines()) if m["text"].startswith("LIVE-INTAKE")]
+
+    def test_tick_restarts_the_watcher_and_tells_decide_once_per_stale_streak(self):
+        self.tick_setup()
+        out = self.nudge("tick")
+        self.assertIn("live-nudge: started", out)
+        self.assertEqual(len(self.stale_lines()), 1, out)
+        self.assertIn("60 min", self.stale_lines()[0])
+        self.nudge("tick")
+        self.assertEqual(len(self.stale_lines()), 1)
+        self.scanned(1)
+        self.nudge("tick")
+        self.assertEqual(len(self.stale_lines()), 1)
+        self.scanned(600)
+        self.nudge("tick")
+        self.assertEqual(len(self.stale_lines()), 2)
+
+    def test_tick_is_quiet_without_an_active_call_or_with_intake_off(self):
+        for kw in ({"ended": True}, {"switch": 1}, {"scanned_ago": 5}):
+            with self.subTest(**kw):
+                self.tick_setup(**kw)
+                self.nudge("tick")
+                self.assertEqual(self.stale_lines(), [])
+        self.tick_setup(inbox=False)
+        self.assertNotIn("started", self.nudge("tick"))
+        self.assertEqual(self.stale_lines(), [])
 
 
 if __name__ == "__main__":

@@ -27,9 +27,36 @@ STALE_SECONDS = 900  # whosaid live.STALE_SECONDS
 FORWARD_MAX_WAIT = 3600
 RELAY_STALE_SECONDS = 6 * 3600
 STATE_MAX_BYTES = 1 << 20
+# issue #605: a Claude Monitor stops after 30 minutes at most, so a follower stops by itself before that and names the
+# command that resumes it; INBOX re-arms on its Monitor's end, with no wake needed. <= 0: no bound.
+FOLLOW_MAX_SECONDS = 1500
+MONITOR_TIMEOUT_MS = 1800000
+# issue #605: a stream that has printed nothing this long while the stored call ran past its last printed seq stalled
+STALL_SECONDS = 180
 CONTENT_ERRORS = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
 UTC = dt.timezone.utc
 STAMP = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z\Z")
+
+
+def _env_secs(name, default):
+    try:
+        value = float(os.environ.get(name) or default)
+    except ValueError:
+        return float(default)
+    return value if math.isfinite(value) else float(default)
+
+
+def follow_max_secs():
+    return _env_secs("FLEET_LIVE_FOLLOW_MAX_SECS", FOLLOW_MAX_SECONDS)
+
+
+def stall_secs():
+    return _env_secs("FLEET_LIVE_STALL_SECS", STALL_SECONDS)
+
+
+def follow_command(call_id, after):
+    command = "%s %s" % (FOLLOW, call_id)
+    return command if after < 0 else "%s --after %d" % (command, after)
 
 
 def as_uuid(value):
@@ -263,6 +290,20 @@ class Intake:
 
     def _heartbeat(self, call_id):
         return self.root / "heartbeats" / call_id
+
+    def _progress_path(self, call_id):
+        return self.root / "progress" / call_id
+
+    def _progress(self, call_id):
+        """(the last seq a follower printed, when) or (-1, 0) before any follower printed (issue #605)."""
+        try:
+            value = self._json(self._progress_path(call_id), None)
+        except CONTENT_ERRORS:
+            value = None
+        if (isinstance(value, dict) and type(value.get("seq")) is int and type(value.get("at")) in (int, float)
+                and math.isfinite(value["at"])):
+            return value["seq"], float(value["at"])
+        return -1, 0.0
 
     def _meta(self, call_id):
         value = self._json(self._meta_path(call_id), {})
@@ -585,6 +626,7 @@ class Intake:
     def _delete_call(self, call_id, meta=None):
         self._call_path(call_id).unlink(missing_ok=True)
         self._heartbeat(call_id).unlink(missing_ok=True)
+        self._progress_path(call_id).unlink(missing_ok=True)
         self._meta_path(call_id).unlink(missing_ok=True)
         source_key = (meta or {}).get("source_key")
         if source_key and relay_file.SHA.fullmatch(source_key):
@@ -645,10 +687,10 @@ class Intake:
         cli = mesh.load_roster().get(TARGET, {}).get("cli")
         command = "%s %s" % (FOLLOW, call_id)
         if announced and resumed <= noticed:
-            if cli == "claude":
+            if not self._stalled(call_id, meta, rows, now, cli) and cli == "claude":
                 self._rearm(call_id, meta, command)
             return
-        how = "Run this in Monitor" if cli == "claude" else "Run this poller"
+        how = ("Run this in Monitor (timeout_ms %d)" % MONITOR_TIMEOUT_MS) if cli == "claude" else "Run this poller"
         prefix = "LIVE-CALL start %s." % call_id
         if announced:
             kind = "update" if end else "resume"
@@ -671,6 +713,58 @@ class Intake:
         meta.update(announced=now, announced_seq=resumed)
         self._save(call_id, meta)
 
+    def _stalled(self, call_id, meta, rows, now, cli=None):
+        """Issue #605: True once INBOX's stream has printed nothing for stall_secs() while the stored call ran past the
+        last seq it printed (or a follower never printed at all). Then INBOX gets a re-arm naming that seq, with a wake,
+        again every renudge interval while the stall lasts (one wake can wait behind unsent text in its box), and
+        DECIDE one line per stall."""
+        seq, printed = self._progress(call_id)
+        last = rows[-1]["seq"]
+        if not printed:
+            try:  # a follower from before #605 beats its heartbeat but records no progress: it is not a stall
+                if now - self._heartbeat(call_id).stat().st_mtime < stall_secs():
+                    return False
+            except OSError:
+                pass
+        if seq >= last:
+            if "behind_since" in meta or "stalled" in meta:
+                meta.pop("behind_since", None)
+                meta.pop("stalled", None)
+                self._save(call_id, meta)
+            return False
+        since = meta.get("behind_since")
+        if type(since) not in (int, float) or not math.isfinite(since) or since > now:
+            announced = meta.get("announced")  # the call was owed to INBOX from its notice on
+            since = announced if type(announced) in (int, float) and math.isfinite(announced) and announced <= now else now
+            meta["behind_since"] = since
+            self._save(call_id, meta)
+        quiet = now - max(since, printed)
+        if quiet < stall_secs():
+            return False
+        repeat = meta.get("stalled") == since
+        rearmed = meta.get("rearmed", 0)
+        if repeat and type(rearmed) in (int, float) and now - rearmed < self.renudge:
+            return True
+        if not self.target_live(TARGET):
+            return repeat
+        command = follow_command(call_id, seq)
+        how = ("Resume in Monitor (timeout_ms %d) with" % MONITOR_TIMEOUT_MS) if cli == "claude" else "Resume with"
+        shown = "stopped at seq %d" % seq if seq >= 0 else "has shown nothing yet"
+        mesh.deliver(SENDER, TARGET, "LIVE-CALL re-arm %s. Your stream %s while the call reached seq %d. %s %s"
+                     % (call_id, shown, last, how, command))
+        if not repeat:
+            reported = ("last reported seq %d" % seq) if seq >= 0 else "has reported nothing"
+            mesh.deliver(SENDER, mesh.desk_name(),
+                         "LIVE-CALL stalled: INBOX's stream on live call %s %s for %d min while the call reached seq"
+                         " %d. The kit sent INBOX a re-arm and repeats it every %d min while the stall lasts; if"
+                         " INBOX's input box holds unsent text, the wake waits on it."
+                         % (call_id, reported, int(quiet // 60), last, max(1, int(self.renudge // 60))),
+                         message_id="live-stall-%s-%d" % (call_id, int(since)))
+        mesh.log("live-intake: call %s stream %s of %d; re-arm sent" % (call_id, shown, last))
+        meta.update(stalled=since, rearmed=now)
+        self._save(call_id, meta)
+        return True
+
     def _rearm(self, call_id, meta, command):
         latest = max(meta["announced"], meta.get("rearmed", 0))
         try:
@@ -689,8 +783,8 @@ class Intake:
         rows = self._rows(call_id)
         if not rows or rows[-1]["event"] == "end":
             return
-        mesh.deliver(SENDER, TARGET, "LIVE-CALL re-arm %s. Resume in Monitor with %s --after SEQ "
-                     "(the last sequence you applied)." % (call_id, command), record_only=True)
+        mesh.deliver(SENDER, TARGET, "LIVE-CALL re-arm %s. Resume in Monitor (timeout_ms %d) with %s --after SEQ "
+                     "(the last sequence you applied)." % (call_id, MONITOR_TIMEOUT_MS, command), record_only=True)
         meta["rearmed"] = now
         self._save(call_id, meta)
 
@@ -867,13 +961,26 @@ class Intake:
                 paused.unlink(missing_ok=True)
         return errors
 
-    def follow(self, call_id, after, once, poll, enabled):
+    def follow(self, call_id, after, once, poll, enabled, max_secs=None):
         as_uuid(call_id)
         if after < -1 or not math.isfinite(poll) or poll <= 0:
             raise ValueError("expected --after >= -1 and a positive --poll")
+        max_secs = follow_max_secs() if max_secs is None else max_secs
+        if not math.isfinite(max_secs):
+            raise ValueError("expected a finite --max-secs")
+        stop_at = time.monotonic() + max_secs if max_secs > 0 else None
         heartbeat = self._heartbeat(call_id)
         beat_due = 0
+        reported = None
         while True:
+            if stop_at is not None and not once and time.monotonic() >= stop_at:
+                # issue #605: stop before the Monitor's cap, with the command that resumes where this one stopped
+                print(json.dumps({"event": "rearm", "call_id": call_id, "after": after,
+                                  "command": follow_command(call_id, after),
+                                  "why": "this follower stops on a time bound (under Claude Monitor's 30-minute cap);"
+                                         " run the command now, in a new Monitor with timeout_ms %d if you use"
+                                         " Monitor" % MONITOR_TIMEOUT_MS}), flush=True)
+                return
             if not enabled():
                 if once:
                     return
@@ -889,6 +996,9 @@ class Intake:
             for record in rows[after + 1:]:
                 print(json.dumps(record), flush=True)
                 after = record["seq"]
+            if reported != after:  # issue #605: what this stream has shown, for the stall check
+                self._write(self._progress_path(call_id), json.dumps({"seq": after, "at": time.time()}) + "\n")
+                reported = after
             if once or rows[-1]["event"] == "end":
                 return
             if time.monotonic() >= beat_due:
