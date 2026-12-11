@@ -469,7 +469,10 @@ class NoWatchJson(FinderBase):
 
     def find_with_real_gh(self, hosts_yml=None, **kw):
         """find-new with the real gh (FLEET_TEST_GH, else the PATH's) and a gh config of its own, as on a CI runner."""
-        real = os.environ.get("FLEET_TEST_GH") or shutil.which("gh", path=os.environ.get("PATH", ""))
+        # a lane's PATH starts with the fleet's gh shim (lib/pr-shim): that is no real gh, so skip it (issue #617)
+        path = os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                               if os.path.basename(os.path.realpath(d)) != "pr-shim")
+        real = os.environ.get("FLEET_TEST_GH") or shutil.which("gh", path=path)
         if not real:
             self.skipTest("no gh on this PATH")
         os.unlink(self.path("bin/gh"))
