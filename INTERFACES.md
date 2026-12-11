@@ -44,7 +44,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_WAKE_DEFER_MAX | `900` | seconds a deferred typed wake keeps retrying before it leaves a notice instead (see Typed wakes) |
 | FLEET_WAKE_BACKOFF | `2` | first retry gap of a deferred wake, in seconds; doubles, capped at 30 |
 | FLEET_WAKE_ECHO_WAIT | `2` | seconds a typed wake waits for its text to show in the box; still empty after that means in flight, and the text is never typed again (issue #150) |
-| FLEET_WAKE_INFLIGHT_MAX | `30` | seconds a pointer paste whose echo was never seen blocks another pointer paste into that pane (issue #150) |
+| FLEET_WAKE_INFLIGHT_MAX | `30` | seconds an unseen paste blocks another paste into that pane when its lane is unknown; a lane's pointer is held until the lane reads its inbox, the pane runs another process or the lane gets another session, and is dropped after this long only when nothing is unread (issues #150, #618) |
 | FLEET_WAKE_SUBMIT_WAIT | `3` | seconds after Enter for the box to stop holding the pointer; after that the kit clears it, so no unsent text stays behind (issue #150) |
 | FLEET_WAKE_QUIET | `3` | a pane that got keys from an attached client this many seconds ago counts as busy; `0` turns the check off |
 | FLEET_NO_TYPE_ROLES | `decide` | roles (comma or space separated, roster `role`) whose pane never gets typed keys: native `SendMessage` or a tmux notice only (issue #34); empty allows typing everywhere |
@@ -838,8 +838,8 @@ through the same guard (`fleet_mesh.py type <pane> /compact <cli>`; a Claude pan
 when the box is busy. Without a cli argument, `type` pastes into a pane whose cursor row starts with `❯`.
 **No unsent pointer stays behind (issue #150).** A busy TUI can draw a paste seconds late. An input that still reads
 empty `FLEET_WAKE_ECHO_WAIT` after the paste means the paste is in flight, not eaten: the kit never pastes again in
-that call, marks the pane (`wake/pane-<id>.inflight`, for `FLEET_WAKE_INFLIGHT_MAX`) so no other sender pastes a
-second pointer meanwhile, and leaves the rest to the detached waker. Other text (the park step's `/compact`) has no
+that call, marks the pane (`wake/pane-<id>.inflight`, with the lane, its read cursor, its session and the pane's pid) so no other sender pastes a
+second pointer until the lane reads its inbox, the pane runs another process or the roster gives the lane another session (when nothing is unread and the paste never drew within `FLEET_WAKE_INFLIGHT_MAX` the waker drops the hold, #618; text typed without a lane keeps the time limit), and leaves the rest to the detached waker. Other text (the park step's `/compact`) has no
 waker, so `type` waits up to `FLEET_WAKE_INFLIGHT_MAX` for its echo before it gives up. Only a fragment it actually read is cleared and
 retried. Whether the lane still has unread lines is asked again under the pane lock, before the paste and before
 Enter: with 0 unread no pointer is typed (`typed wake skipped (0 unread at fire time)`), and a pointer already in the
@@ -1065,7 +1065,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   when the first one would have); the refused attempt is settled `not-sent` by `adapter`. A draft whose thread got another
   text meanwhile, or whose earlier text the chat app said went out while the send ran (a `sentOutside` note), loses the
   approval and needs a new card. whosaid v1.60.1 and later exit 1 only when they refused before
-  pressing Send (a press that may have happened exits 3), so `"not_delivered_exit": [1]` is safe with them; older whosaid
+  pressing Send (a press that may have happened exits 3), so `"not_delivered_exit": [1, 2]` (the shipped examples) is safe with them; older whosaid
   also exits 1 after a press, so leave the list empty there. Exit 4: the way in `outbox.json` is no longer the one the card showed (a switch was
   turned off, for example), and nothing was sent. Writes DECIDE `[outbox result APPROVAL] Draft N (ID): sent|unclear|not sent`.
 - `send.builtin` (default `[]`, only `messages`, #512): apps the kit sends itself, with `lib/fleet_messages_send.py APPROVAL_FILE`
@@ -3534,7 +3534,7 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - `number NN [A<n>]` (auth or unset): prints `MATCH THIS NUMBER (...)` and a 5-row block banner of the digits, logs
   `number-shown` (id, at, for, match), sends DECIDE `AUTH A<n>: match NN now (...)`. Refused with no open sign-in.
 - `end A<n> --result ok|failed|cancelled [--note N]` (auth or unset): logs `ended`, frees the slot, tells the lane.
-  `ok` is `assumed-expected` (v0.15.0, #74): the lane is told `AUTH A<n> ok: <what>`, and nothing goes to DECIDE.
+  `ok` is `assumed-expected` (v0.15.0, #74): the lane is told `AUTH A<n> ok (ask A<k>): <what>` when the sign-in served ask A<k>, else `AUTH A<n> ok: <what>`, and nothing goes to DECIDE.
   On an ask id it is refused with a pointer to `resolve`.
 - `resolve A<n> --note N` (auth or unset; v0.16.0): closes an open ask fixed with no sign-in. Logs `resolved` (the
   ask's id, `for` = the asking lane, `note` required), drops it from `openAsks`, tells the lane `AUTH A<n> resolved:
