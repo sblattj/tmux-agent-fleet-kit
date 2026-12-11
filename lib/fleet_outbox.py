@@ -239,6 +239,10 @@ def load_config():
         raise Fail("outbox config %s: adapter.format must be fleet or whosaid" % p)
     if ad.get("replace") is not None and ad.get("stage") is None:
         raise Fail("outbox config %s: adapter.replace needs adapter.stage" % p)
+    close = ad.get("close")
+    if close is not None and close is not False and not (
+            isinstance(close, list) and close and all(isinstance(x, str) for x in close) and any("{id}" in x for x in close)):
+        raise Fail("outbox config %s: adapter.close must be an argv list with {id}, or false" % p)
     posted = ad.get("posted")
     if posted is not None and not (isinstance(posted, list) and posted and all(isinstance(x, str) for x in posted)
                                    and all(any(f in x for x in posted) for f in ("{thread}", "{since}", "{body_file}"))):
@@ -254,7 +258,7 @@ def load_config():
         raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
             "list": ad.get("list"), "show": living.show_argv(ad), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile"),
-            "posted": ad.get("posted")},
+            "posted": ad.get("posted"), "close": close},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True},
@@ -1059,8 +1063,10 @@ def cmd_drop(a):
 
 def cmd_mark_sent(a):
     by = desk.recorder(a)
-    return _transition(a, "mark-sent", "sent", seen=desk.as_shown(a.version),
-                       messageId=a.message, sentAt=iso(), sentBy=by)
+    rc = _transition(a, "mark-sent", "sent", seen=desk.as_shown(a.version),
+                     messageId=a.message, sentAt=iso(), sentBy=by)
+    living.close_in_whosaid(a.id, a.message)
+    return rc
 
 
 def flags(m, d):
@@ -2261,6 +2267,8 @@ def cmd_send(a):
             raise Fail("%s; but that couldn't be written down (%s). Don't send %s again: check fleet outbox show %s"
                        % ("the adapter says the message was sent" if rc == 0 else "the delivery is unclear", e.strerror,
                           a.id, a.id))
+    if rc == 0 or copies:
+        living.close_in_whosaid(a.id, mid)
     if copies:
         print("WARN sent %s, but it went out %d times; it is not sent again, so delete the extra copies in the chat"
               % (a.id, copies))

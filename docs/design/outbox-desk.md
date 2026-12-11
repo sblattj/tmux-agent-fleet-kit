@@ -83,6 +83,10 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    `sent` never picks an approved draft, since no card asked about it), and sync's chat check below settles it from
    the human's own post. Either way the draft is `sent`, so OUTBOX's `send` of it is refused. A send already under
    way shows as sending or unclear, not approved, and goes through the unclear answer as before.
+   With the whosaid format a draft whose text lives in whosaid is in two stores, so each of these records also
+   closes it in whosaid (`adapter.close`, default `whosaid drafts mark-sent ID`, plus `--message MID` when the
+   message id is known; #608). Left open there, whosaid's `always_merge` would fold the next draft for the same chat
+   into the sent one. The close only records: a failure is logged and printed, and nothing sends or retries it.
    OUTBOX never takes a send, drop or edit typed in its own pane (#590). A typed send gets one line pointing to
    the card in DECIDE and runs nothing. A typed drop becomes a DECIDE call with
    `fleet outbox drop-ask ID --pane --reason TEXT` (only OUTBOX may pass `--pane`), DECIDE records the human's

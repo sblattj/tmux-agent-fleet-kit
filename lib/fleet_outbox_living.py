@@ -684,6 +684,53 @@ def show_argv(adapter):
     return list(WHOSAID_SHOW) if adapter.get("format", "fleet") == "whosaid" else None
 
 
+def close_argv(adapter):
+    """How a draft whose text lives in whosaid is closed there once this ledger records it sent (issue #608):
+    adapter.close, else the program adapter.show runs with `drafts mark-sent {id}` when that is whosaid's
+    `drafts show`; false turns it off. None for the fleet format, whose drafts aren't in whosaid's store."""
+    if adapter.get("format", "fleet") != "whosaid" or adapter.get("close") is False:
+        return None
+    if adapter.get("close") is not None:
+        return adapter["close"]
+    show = show_argv(adapter)
+    return [show[0], "drafts", "mark-sent", "{id}"] if show and list(show[1:3]) == ["drafts", "show"] else None
+
+
+def close_in_whosaid(mid, message=None):
+    """Close a draft whose text lives in whosaid in whosaid's own store, after this ledger recorded it sent, so whosaid
+    never keeps it open and folds the next draft for the chat into it (issue #608). Runs outside the lock. It only
+    records: nothing is sent, a failure is logged and printed, and nothing tries it again. With a message id whosaid
+    refuses, it closes once without one."""
+    try:
+        argv = close_argv(ob.load_config()["adapter"])
+    except ob.Fail:
+        return
+    if not argv:
+        return
+    with ob.Locked():
+        m = ob.load_ledger().get(mid)
+    if not m or m["state"] != "sent" or m.get("source") != "adapter":
+        return
+    message = message or ob.receipt_message_id(m.get("messageId"))
+    tries = [argv + ["--message", message], argv] if isinstance(message, str) and message.strip() else [argv]
+    for each in tries:
+        try:
+            ob.run_adapter("close", each, mid=mid)
+            ob.log("whosaid-closed", m, messageId=message if each is not argv else None)
+            return
+        except ob.Fail as e:
+            said = " ".join(str(getattr(e, "detail", "") or "").split())[:200]
+            if re.search(r"\bis already sent\b", said):
+                ob.log("whosaid-closed", m, reason="already sent in whosaid")
+                return
+            failed = str(e)
+    # The log keeps the command and its exit only: what whosaid printed can name a person.
+    ob.log("whosaid-close-failed", m, reason=failed)
+    print("WARN %s is sent here but still open in whosaid (%s: %s); it is not sent again. Close it there: whosaid "
+          "drafts mark-sent %s%s" % (mid, failed, said or "no output", mid,
+                                     " --message %s" % message if len(tries) > 1 else ""))
+
+
 def missing_settings(cfg):
     """What outbox.json still needs before its own send command can send. A 0.74 config has none of it."""
     out = []
@@ -1030,6 +1077,8 @@ def cmd_answer(a):
     ob.require_sender("answer")
     words = "sent" if a.answer == "sent" else "not sent"
     print("OK " + settle(a.id, a.attempt, a.answer, "human"))
+    if a.answer == "sent":
+        close_in_whosaid(a.id)
     try:
         row = find_question(a.id, a.attempt)
         if row and row.get("status") == "open":
@@ -1372,6 +1421,7 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
             found.setdefault(mid, []).append(c)
     if not found:
         return changes
+    closing = []
     with ob.Locked(wait):
         d = ob.load_ledger()
         claimed = {ob.receipt_message_id(m.get("messageId")) for m in d.values()}
@@ -1398,7 +1448,10 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
             ob.log("sent", m, settledBy="sync", messageId=mid, **({"attempt": c["attempt"]} if c["attempt"] else {}),
                    **({"approval": c["approval"], "sentByHand": True} if c["approval"] else {}))
             changes.append(("state", m["id"], "%s -> sent (message %s is in the chat)" % (c["state"], mid)))
+            closing.append((m["id"], mid))
         ob.save_ledger(d)
+    for mid, message in closing:
+        close_in_whosaid(mid, message)
     return changes
 
 

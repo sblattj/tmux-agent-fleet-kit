@@ -5,6 +5,7 @@
     "show": ["whosaid", "drafts", "show", "{id}", "--json"],
     "stage": ["whosaid", "drafts", "stage", "{id}"],
     "reconcile": ["whosaid", "drafts", "mark-sent", "--check"],
+    "close": ["whosaid", "drafts", "mark-sent", "{id}"],
     "posted": ["whosaid", "drafts", "posted", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"]
   },
   "send": {

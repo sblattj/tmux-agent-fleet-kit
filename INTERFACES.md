@@ -1015,7 +1015,16 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `compose:<chat>` row, dropped when the box is empty. With `adapter.posted` (argv with `{thread}`, `{since}` and
   `{body_file}`; whosaid 1.66.0 `drafts posted ... --json`) it also settles a delivery-unclear or hand-copied Teams draft
   as sent (`sentBy: sync`) when exactly one of the human's own posts since the send or copy matches its body: exit 0,
-  `match.count` 1, `mine` and `matches` true; anything else changes nothing (#595). Read only: it never stages or sends.
+  `match.count` 1, `mine` and `matches` true; anything else changes nothing (#595). It also checks an approved draft
+  (live approval, unused) from the approval time, a whosaid-held one with its text from `adapter.show` (#607). Read
+  only: it never stages or sends.
+- `adapter.close` (format `whosaid` only; argv with `{id}`, or `false` for off; default: the program `adapter.show`
+  runs, when that is `drafts show`, with `drafts mark-sent {id}`): after `send`, `mark-sent`, `answer ... sent` or sync's
+  chat check records a whosaid-held draft (`source: adapter`) as sent, the kit runs it with `--message MID` when the
+  message id is known, so whosaid's own store closes the draft too (#608). Refused with the id, it runs once without
+  it; `already sent` counts as closed. A failure is logged (`whosaid-close-failed`, command and exit only) and printed
+  as a WARN; the draft stays sent here and nothing sends or retries it. Log events `whosaid-closed`,
+  `whosaid-close-failed`.
   Last line `OK outbox sync: N change(s), M adapter message(s)`.
 - `preview ID [--card]`: the live DECIDE desk only. JSON by default: `{id, number, version, app, destination, threadId, text,
   maskedCount, attachments, mentions?, fullTextCommand?, maskNotice?, delivery: {way, reason}, copiedAt?, earlierTextSent?, sameChat?}`.

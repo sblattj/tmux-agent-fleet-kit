@@ -19,7 +19,7 @@ D="$T/drafts"; P="$T/press"; FX="$T/fixture"
 case "\${2:-}" in
   list) jq -s 'map(del(.text))' "\$D"/*.json; exit 0 ;;
   show) cat "\$D/\$3.json"; exit 0 ;;
-  mark-sent) exit 0 ;;
+  mark-sent) shift 2; echo "\$*" >> "\$FX/mark-sent.calls"; exit 0 ;;
   send) ;;
   *) exit 2 ;;
 esac
@@ -80,6 +80,7 @@ out=$(send wsx1 2>&1); rc=$?
 eq "send as OUTBOX exits 0" 0 "$rc"
 eq "ledger state is sent" sent "$(state wsx1)"
 eq "the press marker exists once" 1 "$(presses)"
+eq "the sent draft is closed in whosaid too (#608)" wsx1 "$(grep -v -- --check "$T/fixture/mark-sent.calls" 2>/dev/null)"
 FX=$T/fixture/wsx1.receipt.json
 want=$(printf '%s\n' approval id revision hash bodyHash app destination threadId attachments adapterHash mentions number version fingerprint words by decision_id at used maskedCount body_file | sort)
 got=$(jq -r 'keys[]' "$FX" 2>/dev/null | sort)

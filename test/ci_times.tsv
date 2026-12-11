@@ -246,6 +246,7 @@ test_opencode_park_unknown.sh	68.0
 test_opencode_read.py	34.1
 test_opencode_resume.sh	14.3
 test_outbox.sh	19.1
+test_outbox_close_in_whosaid.py	8.0
 test_outbox_desks.sh	23.8
 test_outbox_dispatch.py	11.5
 test_outbox_failed_send_keeps_approval.py	11.4
