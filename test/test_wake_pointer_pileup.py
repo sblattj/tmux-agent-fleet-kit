@@ -1,0 +1,227 @@
+"""At most one unsent wake pointer per pane (issue #618).
+
+A lane's pane took every pasted `[fleet] message from X: run peer_inbox to read it` into its input box, but the box
+read empty to the kit, so each paste was logged "in flight, not typed again" and, once the 30 s in-flight hold ran
+out, the waker pasted another. Thirty-one pointers sat in the box and reached the lane later as one message.
+
+Real tmux on a private socket (`tmux -L fleetpile-<pid>-<n>`), never the live fleet's server, and a scratch
+FLEET_STATE. The pane runs test/stubs/hidden-box-prompt: while its HIDDEN file exists the box takes keys without
+drawing them, and when HIDDEN goes away the box is submitted as one line. Every paste it takes is logged.
+"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from own_tmux import kill_own_tmux  # noqa: E402
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
+STUB = os.path.join(ROOT, "test", "stubs", "hidden-box-prompt")
+POINTER = "[fleet] message from alpha: run peer_inbox to read it"
+
+spec = importlib.util.spec_from_file_location("fleet_mesh", MESH)
+mesh = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mesh)
+
+_N = [0]
+
+
+def _wait(pred, timeout=8.0, step=0.1):
+    end = time.time() + timeout
+    while time.time() < end:
+        v = pred()
+        if v:
+            return v
+        time.sleep(step)
+    return pred()
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class WakePointerPileupTest(unittest.TestCase):
+    def setUp(self):
+        _N[0] += 1
+        self.sock = "fleetpile-%d-%d" % (os.getpid(), _N[0])
+        self.tmp = tempfile.mkdtemp(prefix="wakepile-")
+        self.state = os.path.join(self.tmp, "state")
+        os.makedirs(self.state)
+        self.log = os.path.join(self.tmp, "box.log")
+        self.hidden = os.path.join(self.tmp, "hidden")
+        open(self.log, "w").close()
+        self.env = {"FLEET_STATE": self.state, "FLEET_TMUX_SOCKET": self.sock, "FLEET_NAME": "alpha",
+                    "FLEET_DECIDE": "DECISIONS", "FLEET_ROUTE": "ORCHESTRATOR",
+                    "FLEET_CLAUDE_JSON": os.path.join(self.tmp, "claude.json"),
+                    # short clocks: the old in-flight hold (1 s) runs out several times while the box is hidden
+                    "FLEET_WAKE_DEFER_MAX": "8", "FLEET_WAKE_BACKOFF": "0.2", "FLEET_WAKE_QUIET": "0",
+                    "FLEET_WAKE_INFLIGHT_MAX": "1", "FLEET_WAKE_ECHO_WAIT": "0.3", "FLEET_WAKE_SUBMIT_WAIT": "1",
+                    "FLEET_NATIVE_GRACE": "120", "CLAUDECODE": "", "FLEET_WAKE_SPAWN": "1"}
+        self._saved = {k: os.environ.get(k) for k in self.env}
+        os.environ.update(self.env)
+        self.addCleanup(kill_own_tmux, self.sock)  # registered before the server starts, so setUp failures reap too
+        subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-s", "w", "-x", "160",
+                        "-y", "30", self.lane_cmd()], check=True)
+        self.pane = self.tm("display-message", "-p", "-t", "w", "#{pane_id}").strip()
+        roster = {"cl": {"name": "cl", "cli": "claude", "mode": "prompt", "pane": self.pane,
+                         "session_id": "u-1", "port": None, "status": "running"}}
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(roster, f)
+        self.assertTrue(_wait(lambda: self.cursor_line().startswith("❯")), "control: stub prompt never drew")
+
+    def tearDown(self):
+        for k, v in self._saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.stop_wakers()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def opt(self, name):
+        p = subprocess.run(["tmux", "-L", self.sock, "show-options", "-p", "-v", "-t", self.pane, name],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, universal_newlines=True)
+        return p.stdout.strip()
+
+    def wakers(self):
+        """pids of this test's detached wakers: matched by this test's own FLEET_STATE in their environment."""
+        out = subprocess.run(["pgrep", "-f", "fleet_mesh.py wake-later cl"], stdout=subprocess.PIPE,
+                             universal_newlines=True).stdout.split()
+        mine = []
+        for pid in out:
+            env = subprocess.run(["ps", "eww", "-o", "command=", "-p", pid], stdout=subprocess.PIPE,
+                                 universal_newlines=True).stdout
+            if ("FLEET_STATE=%s " % self.state) in env:
+                mine.append(pid)
+        return mine
+
+    def stop_wakers(self):
+        for pid in self.wakers():
+            subprocess.run(["kill", pid], stderr=subprocess.DEVNULL)
+
+    def lane_cmd(self):
+        """The pane command, started from the lane's own launch script the way the launcher does (issue #388)."""
+        script = os.path.join(self.state, "launch", "cl.sh")
+        os.makedirs(os.path.dirname(script), exist_ok=True)
+        with open(script, "w") as f:
+            f.write("exec env LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 python3 '%s' '%s' '%s'\n"
+                    % (STUB, self.log, self.hidden))
+        return "bash '%s'" % script
+
+    def tm(self, *args):
+        return subprocess.run(["tmux", "-L", self.sock] + list(args), stdout=subprocess.PIPE,
+                              universal_newlines=True, check=True).stdout
+
+    def cursor_line(self):
+        cy = self.tm("display-message", "-p", "-t", self.pane, "#{cursor_y}").strip()
+        return self.tm("capture-pane", "-p", "-t", self.pane, "-S", cy, "-E", cy).rstrip("\n").rstrip()
+
+    def lines(self, kind):
+        with open(self.log) as f:
+            return [ln[len(kind) + 1:].rstrip("\n") for ln in f if ln.startswith(kind + ":")]
+
+    def inbox_lines(self):
+        with open(os.path.join(self.state, "inbox", "cl.jsonl")) as f:
+            return [json.loads(ln)["text"] for ln in f if ln.strip()]
+
+    def hide(self):
+        open(self.hidden, "w").close()
+
+    def show(self):
+        os.remove(self.hidden)
+
+    def test_busy_box_gets_one_pointer_not_one_per_retry(self):
+        self.hide()
+        for i in range(5):
+            mesh.deliver("alpha", "cl", "message %d" % i)
+            time.sleep(0.4)
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: no pointer was ever pasted")
+        time.sleep(4.0)  # several of the old 1 s in-flight holds run out while the box stays hidden
+        pastes = self.lines("PASTE")
+        self.show()  # the turn ends: whatever the box holds goes in as one message
+        sub = _wait(lambda: self.lines("SUBMIT"), timeout=5)
+        joined = sub[0] if sub else ""
+        n = joined.count(POINTER)
+        print("RESULT busy-box: pastes=%d pointers-in-submitted-message=%d" % (len(pastes), n))
+        self.assertEqual(len(pastes), 1, "the box took %d pointers while it read empty, not one" % len(pastes))
+        self.assertEqual(n, 1, "the lane got %d pointers in one message, not one: %r" % (n, joined[:200]))
+        self.assertEqual(self.inbox_lines(), ["message %d" % i for i in range(5)], "a real message was lost")
+
+        # the lane reads its inbox; a message that comes later wakes it at once, with one pointer
+        self.assertEqual(len(mesh.read_inbox("cl", False)), 5)
+        open(self.log, "w").close()
+        mesh.deliver("alpha", "cl", "later")
+        later = _wait(lambda: self.lines("SUBMIT"), timeout=5)
+        print("RESULT later-message: submitted=%r" % (later,))
+        self.assertTrue(len(later) == 1 and later[0].count(POINTER) == 1,
+                        "a message after the box cleared did not wake the lane once: %r" % (later,))
+
+    def test_a_box_hidden_past_the_bound_gets_a_notice_not_a_second_pointer(self):
+        os.environ["FLEET_WAKE_DEFER_MAX"] = "2"
+        self.hide()
+        for i in range(3):
+            mesh.deliver("alpha", "cl", "message %d" % i)
+            time.sleep(0.3)
+        self.assertTrue(self.wakers(), "control: no waker of this test was found running before the bound")
+        badge = _wait(lambda: self.opt("@fleet_unread"), timeout=10)
+        gone = _wait(lambda: not self.wakers(), timeout=10)
+        pastes = self.lines("PASTE")
+        print("RESULT past-bound: pastes=%d @fleet_unread=%r wakers-left=%r" % (len(pastes), badge, self.wakers()))
+        self.assertEqual(len(pastes), 1, "the box took %d pointers before the bound, not one" % len(pastes))
+        self.assertTrue(badge, "no notice was left once the bound passed")
+        self.assertTrue(gone, "a waker still runs after the bound")
+
+    def test_nothing_unread_releases_the_hold_without_an_inbox_read(self):
+        """A SendMessage copy of every line reached the lane (nothing unread, the read cursor never moved): once the
+        paste had its time to draw, the hold ends, so the next message wakes the lane at once."""
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: no pointer was pasted")
+        with open(os.path.join(self.state, "inbox", "cl.jsonl")) as f:
+            ids = [json.loads(ln)["id"] for ln in f if ln.strip()]
+        os.makedirs(os.path.dirname(mesh._native_path("cl")), exist_ok=True)
+        with open(mesh._native_path("cl"), "a") as f:
+            f.write("".join("read:%s\n" % i for i in ids))
+        released = _wait(lambda: not os.path.exists(mesh._inflight_path(self.pane)), timeout=8)
+        self.assertTrue(released, "the hold outlived a lane with nothing unread")
+        self.stop_wakers()
+        self.show()
+        _wait(lambda: self.lines("SUBMIT"), timeout=5)
+        open(self.log, "w").close()
+        res = mesh.deliver("alpha", "cl", "second")
+        sub = _wait(lambda: self.lines("SUBMIT"), timeout=5)
+        print("RESULT native-read: deliver=%r submitted=%r" % (res, sub))
+        self.assertTrue(len(sub) == 1 and sub[0].count(POINTER) == 1, "the next message did not wake the lane once")
+
+    def test_idle_lane_is_woken_at_once(self):
+        t0 = time.time()
+        res = mesh.deliver("alpha", "cl", "hello")
+        sub = _wait(lambda: self.lines("SUBMIT"), timeout=5)
+        print("RESULT idle: deliver=%r submitted=%r after %.1fs" % (res, sub, time.time() - t0))
+        self.assertTrue(len(sub) == 1 and sub[0].count(POINTER) == 1, "an idle lane was not woken with one pointer")
+        self.assertIn("wake via tmux send-keys ok", res)
+
+    def test_hold_does_not_outlive_the_pane_process(self):
+        """Pane ids get reused: a hold left by a paste into the old process never silences the new one."""
+        self.hide()
+        mesh.deliver("alpha", "cl", "first")
+        self.assertTrue(_wait(lambda: self.lines("PASTE"), timeout=5), "control: no pointer was pasted")
+        self.stop_wakers()
+        os.remove(self.hidden)
+        self.tm("respawn-pane", "-k", "-t", self.pane, self.lane_cmd())
+        self.assertTrue(_wait(lambda: self.cursor_line() == "❯"), "control: respawned stub never drew")
+        open(self.log, "w").close()
+        res = mesh.deliver("alpha", "cl", "second")
+        sub = _wait(lambda: self.lines("SUBMIT"), timeout=5)
+        print("RESULT respawned: deliver=%r submitted=%r" % (res, sub))
+        self.assertTrue(len(sub) == 1 and sub[0].count(POINTER) == 1,
+                        "a hold from the pane's old process blocked the new one's wake: %r" % (sub,))
+        self.assertNotIn("in flight", res, "the new pane process waited on the old one's hold")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

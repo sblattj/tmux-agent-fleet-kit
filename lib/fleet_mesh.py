@@ -786,7 +786,7 @@ def wake(frm, to, text, entry):
             why = "the Kiro goal workflow %s works this lane's goal; its next step reads the inbox" % wf
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (%s); not typed, tmux notice left" % why
-        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: _wake_needed(to)[0] > 0)
+        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: _wake_needed(to)[0] > 0, lane=to)
         if ok:
             mark_woken(to)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
@@ -1408,20 +1408,61 @@ def _inflight_path(pane):
     return os.path.join(state_dir(), "wake", "pane-%s.inflight" % re.sub(r"[^A-Za-z0-9_-]", "_", pane))
 
 
-def _inflight(pane):
-    """Seconds since a paste into `pane` went out without its echo being seen yet, or None (issue #150)."""
+def _pane_pid(pane):
+    out = (_tmux_out("display-message", "-p", "-t", pane, "#{pane_pid}") or "").strip()
+    return int(out) if out.isdigit() else None
+
+
+def _inflight(pane, lane=None, read_ends=True):
+    """Seconds since a paste into `pane` went out without its echo being seen yet, or None (issue #150).
+
+    Issue #618: a hold set for a lane's pointer lasts until something shows the pointer is done with: the lane reads
+    its inbox (its read cursor moves past where it was at the paste), the pane runs another process, or the roster
+    gives the lane another session. Never on time alone: a box that takes the paste but reads empty (a busy turn, a
+    screen the reader can't parse) let a pointer in every INFLIGHT_MAX and they reached the lane as one message.
+    The paths that see the pointer in the box (submit, clear, skip) drop the hold too, and settle_box drops it when
+    nothing is unread and the paste never drew within INFLIGHT_MAX. A paste whose lane is not known (another
+    caller's text) keeps the time limit. read_ends=False (settle_box): an inbox read does not end the hold, so a
+    waker still watches for a paste that draws late and clears it (issue #150)."""
+    path = _inflight_path(pane)
     try:
-        age = time.time() - os.path.getmtime(_inflight_path(pane))
+        age = time.time() - os.path.getmtime(path)
+        with open(path) as f:
+            raw = f.read()
     except OSError:
         return None
-    return age if age < _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX) else None
+    try:
+        hold = json.loads(raw)
+    except ValueError:
+        hold = None
+    if not isinstance(hold, dict) or not hold.get("lane"):
+        return age if age < _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX) else None
+    why = None
+    pid = _pane_pid(pane)
+    if hold.get("pid") and pid and pid != hold["pid"]:
+        why = "the pane runs another process now"
+    elif lane and lane != hold["lane"]:
+        why = "the pane belongs to %s now, not %s" % (lane, hold["lane"])
+    elif read_ends and read_cursor(hold["lane"]) > int(hold.get("cursor") or 0):
+        why = "%s read its inbox" % hold["lane"]
+    elif hold.get("sid") and (load_roster().get(hold["lane"]) or {}).get("session_id") not in (None, hold["sid"]):
+        why = "%s runs another session now" % hold["lane"]
+    if why:
+        _set_inflight(pane, False)
+        log("inflight %s: hold from %ds ago released (%s)" % (pane, age, why))
+        return None
+    return age
 
 
-def _set_inflight(pane, on):
+def _set_inflight(pane, on, lane=None):
     path = _inflight_path(pane)
     try:
         if on:
-            _atomic_write(path, "%d\n" % time.time())
+            hold = {"at": int(time.time())}
+            if lane:
+                hold.update(lane=lane, cursor=read_cursor(lane), pid=_pane_pid(pane),
+                            sid=(load_roster().get(lane) or {}).get("session_id"))
+            _atomic_write(path, json.dumps(hold) + "\n")
         elif os.path.exists(path):
             os.remove(path)
     except OSError as e:
@@ -1430,19 +1471,21 @@ def _set_inflight(pane, on):
 
 TYPE_TRIES = 3  # attempts per typed wake when the box ends up holding a fragment of it (issue #38)
 ECHO_WAIT = 2.0  # seconds to wait for a paste to show in the box before calling it in flight
-INFLIGHT_MAX = 30  # seconds a paste whose echo was never seen blocks another paste into that pane (issue #150)
+INFLIGHT_MAX = 30  # seconds an unseen paste blocks another paste when its lane is unknown (issue #150, #618)
 SUBMIT_WAIT = 3.0  # seconds after Enter for the box to empty before our text is cleared (issue #150)
 
 
-def type_wake(pane, note, cli=None, still=None):
+def type_wake(pane, note, cli=None, still=None, lane=None):
     """Type `note` + Enter only into an empty, quiet prompt. Returns (True|False, detail), or (None, why) if busy.
     cli: the lane's CLI when known; "claude" (or an unknown CLI on a `❯` prompt row) gets a bracketed paste.
     still: for a wake pointer, a callable that says whether the lane still has unread lines; it is asked under the
-    pane lock before the paste and again before Enter, and False means no pointer (detail starts "skipped")."""
+    pane lock before the paste and again before Enter, and False means no pointer (detail starts "skipped").
+    lane: the lane whose pointer this is; a paste that never shows holds the pane until that lane reads its inbox
+    (issue #618), so a busy box gets one pointer, not one per retry."""
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
-        return _type_wake_locked(pane, note, cli, still)
+        return _type_wake_locked(pane, note, cli, still, lane)
 
 
 def _squash(text):
@@ -1584,7 +1627,7 @@ def _skip(pane, want, why):
     return True, "skipped (%s)%s" % (why, "; cleared an unsent pointer" if cleared else "; nothing typed")
 
 
-def _type_wake_locked(pane, note, cli=None, still=None):
+def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
     want = _squash(note)
     is_ptr = bool(_POINTER.match(want))
     busy, why = pane_busy(pane)
@@ -1612,7 +1655,9 @@ def _type_wake_locked(pane, note, cli=None, still=None):
             return _submit(pane, want)
     if busy:
         return None, why
-    if is_ptr and _inflight(pane) is not None:  # an earlier paste is not drawn yet: never paste a second one
+    if is_ptr and _inflight(pane, lane) is not None:  # an earlier paste is not drawn yet: never paste a second one
+        if still is not None and not still():
+            return _skip(pane, want, "0 unread at fire time")
         return None, "an earlier pointer paste into %s is still in flight" % pane
     if still is not None and not still():
         return _skip(pane, want, "0 unread at fire time")
@@ -1643,7 +1688,7 @@ def _type_wake_locked(pane, note, cli=None, still=None):
         if got is not None and not _squash(got):
             # nothing drawn yet: the paste is in flight, not eaten. Pasting again is how two pointers piled up in one
             # box (issue #150); the next look (a waker, or the leftover path above) submits or clears it instead
-            _set_inflight(pane, True)
+            _set_inflight(pane, True, lane if is_ptr else None)
             log("type_wake %s: the input still reads empty %gs after typing; in flight, not typed again"
                 % (pane, _env_float("FLEET_WAKE_ECHO_WAIT", ECHO_WAIT)))
             return None, "typed, but the input has not drawn it yet (in flight); not typed again"
@@ -1680,7 +1725,16 @@ def settle_box(to, entry=None):
             return False
         n = _pointer_count(pane)
         if not n:
-            return _inflight(pane) is None
+            age = _inflight(pane, to, read_ends=False)
+            if age is None:
+                return True
+            if not _wake_needed(to)[0] and age >= _env_float("FLEET_WAKE_INFLIGHT_MAX", INFLIGHT_MAX):
+                # issue #618: nothing is unread (the lane read its inbox, or a SendMessage copy reached it) and the
+                # paste never drew in the time a late echo takes; the hold ends here, or the next message would wait
+                _set_inflight(pane, False)
+                log("settle %s: nothing unread and the paste never drew; hold released" % to)
+                return True
+            return False
         _set_inflight(pane, False)
         need = _wake_needed(to)[0]
         got, _, _ = _box(pane, "")
@@ -1869,7 +1923,7 @@ def wake_later(to):
                 ok, why = False, not_own_pane(to, entry)  # issue #388
                 if not why:
                     ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
-                                        still=lambda: _wake_needed(to)[0] > 0)
+                                        still=lambda: _wake_needed(to)[0] > 0, lane=to)
                 if ok:
                     mark_woken(to)
                     if why.startswith("skipped"):

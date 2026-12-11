@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Stub prompt for test/test_wake_pointer_pileup.py: a pane whose input box takes keys but, while it is "hidden",
+does not draw them.
+
+It draws a rule and a `❯ ` prompt row like Claude Code's input box and reads the tty a byte at a time (bracketed
+paste on, the paste markers dropped). Enter submits the box: one `SUBMIT:<text>` line in LOG. C-a C-k, C-u and C-c
+clear the box.
+
+While the file HIDDEN exists the box keeps taking keys but draws only `❯ `, the cursor right after the glyph, so a
+reader of the screen sees an empty prompt while the box fills up. That is what a lane's pane showed live: every
+pasted fleet pointer read as "still empty 2s after typing", and the whole pile went in later as one message. When
+HIDDEN goes away the turn is over: whatever the box holds is submitted as ONE line, the way the pile reached the lane.
+Every paste the box takes is also counted in LOG as a `PASTE:<text>` line.
+
+usage: hidden-box-prompt LOG HIDDEN
+"""
+import os
+import select
+import sys
+import termios
+import tty
+
+LOG, HIDDEN = sys.argv[1], sys.argv[2]
+PASTE_ON, PASTE_OFF = b"\x1b[200~", b"\x1b[201~"
+
+
+def out(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+
+def log(line):
+    with open(LOG, "a") as f:
+        f.write(line + "\n")
+
+
+def draw(box, hidden):
+    out("\r\x1b[2K❯ " + ("" if hidden else box))
+
+
+def main():
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setraw(fd)
+    try:
+        out("\x1b[?2004h")
+        out("─" * 40 + "\r\n")
+        box, raw, pasting, paste = "", b"", False, ""
+        hidden = os.path.exists(HIDDEN)
+        draw(box, hidden)
+        while True:
+            now_hidden = os.path.exists(HIDDEN)
+            if hidden and not now_hidden:  # the turn ended: the box goes in as one message
+                if box:
+                    log("SUBMIT:" + box)
+                    box = ""
+                out("\r\n" + "─" * 40 + "\r\n")
+            hidden = now_hidden
+            draw(box, hidden)
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if not r:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                return
+            raw += chunk
+            while raw:
+                if raw.startswith(PASTE_ON):
+                    raw, pasting, paste = raw[len(PASTE_ON):], True, ""
+                    continue
+                if raw.startswith(PASTE_OFF):
+                    raw, pasting = raw[len(PASTE_OFF):], False
+                    log("PASTE:" + paste)
+                    box += paste
+                    continue
+                if raw[:1] == b"\x1b" and len(raw) < len(PASTE_ON) and PASTE_ON.startswith(raw):
+                    break  # a split paste marker: wait for the rest
+                ch, n = None, 0
+                for k in (1, 2, 3, 4):  # one UTF-8 character (the prompt glyph and the pointer are text)
+                    try:
+                        ch = raw[:k].decode("utf-8")
+                        n = k
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                if not n:
+                    break
+                raw = raw[n:]
+                if pasting:
+                    paste += ch
+                elif ch in ("\r", "\n"):
+                    log("SUBMIT:" + box)
+                    box = ""
+                    out("\r\n" + "─" * 40 + "\r\n")
+                elif ch in ("\x01",):  # C-a: the cursor is always at the end here; C-k clears
+                    pass
+                elif ch in ("\x0b", "\x15", "\x03"):  # C-k, C-u, C-c
+                    box = ""
+                elif ch == "\x7f":
+                    box = box[:-1]
+                elif ch >= " ":
+                    box += ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+if __name__ == "__main__":
+    main()

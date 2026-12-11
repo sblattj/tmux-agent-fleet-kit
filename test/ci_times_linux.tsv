@@ -388,6 +388,7 @@ test_update_migration_preview.sh	83.1
 test_update_migration_real.sh	89.8
 test_update_plugin_doctor.sh	10.6
 test_update_to.sh	24.0
+test_wake_pointer_pileup.py	16.0
 test_wake_splice.py	38.8
 test_watch.py	17.8
 test_watch_active.py	0.3
