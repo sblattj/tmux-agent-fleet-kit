@@ -31,7 +31,9 @@
 Each file gets its own TMPDIR (so every mktemp in it lands in a private dir) and runs with the calling fleet's
 FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches the live fleet. Secret-shaped variables
 (a TOKEN, SECRET, KEY, PASSWORD, PAT, AUTH or CREDENTIAL part, see secret_env_name) are removed too, unless named in
-TAFK_TEST_KEEP_ENV, and the runner and every file run under umask 077 (issue #321). The slowest files
+TAFK_TEST_KEEP_ENV, and the runner and every file run under umask 077 (issue #321). So are the per-user config
+overrides in USER_CONFIG_VARS (CODEX_HOME, XDG_*_HOME, CLAUDE_CONFIG_DIR, KIRO_HOME, OPENCODE_CONFIG*): each beats HOME
+in the kit's installers, so a test's own scratch HOME decides every config path (issue #613). The slowest files
 from the last run start first (timings cached in ~/.cache/tafk-tests/timings.tsv), which keeps the tail short.
 Ends with one line per failed or timed-out file and a PASS/FAIL summary; exits 1 if any file failed or timed out.
 
@@ -177,6 +179,13 @@ def save_times(new):
 SECRET_PARTS = {"TOKEN", "TOKENS", "SECRET", "SECRETS", "KEY", "KEYS", "APIKEY", "PASSWORD", "PASSWD", "PAT", "AUTH",
                 "CREDENTIAL", "CREDENTIALS"}
 SECRET_WORDS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "APIKEY", "CREDENTIAL")
+# issue #613: per-user config locations the kit (installers, rules refresh, launcher) reads before HOME, e.g.
+# install/rules.sh CODEX_HOME, XDG_CONFIG_HOME and KIRO_HOME. Passed through, a lane's CODEX_HOME sent a scratch-HOME
+# test's refresh into the real ~/.codex. Same list as no_host_tick's non-FLEET_ drops, plus OpenCode's two config
+# overrides; FLEET_* (FLEET_CONFIG_DIR, FLEET_CLAUDE_HOME, FLEET_AGY_HOME, FLEET_OC_CONFIG_DIR) go with the FLEET_ filter.
+# test/scrub_secret_env.sh unsets the same names for a file run directly; test_env_isolation.py checks the two agree.
+USER_CONFIG_VARS = ("CODEX_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+                    "CLAUDE_CONFIG_DIR", "KIRO_HOME", "OPENCODE_CONFIG", "OPENCODE_CONFIG_DIR")
 KEEP_VAR = "TAFK_TEST_KEEP_ENV"  # comma or space list of secret-shaped names a run really needs (opt-in, empty)
 
 
@@ -188,7 +197,7 @@ def secret_env_name(name):
 def clean_env():
     keep = set(os.environ.get(KEEP_VAR, "").replace(",", " ").split())
     env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_") and k not in ("TMUX", "TMUX_PANE")
-           and (k in keep or not secret_env_name(k))}
+           and (k in keep or (not secret_env_name(k) and k not in USER_CONFIG_VARS))}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     # issue #143: never read the box's own roles.toml (a test that wants one sets FLEET_ROLES_FILE)
     env["FLEET_ROLES_FILE"] = os.path.join(tempfile.gettempdir(), "tafk-tests-no-roles", "roles.toml")

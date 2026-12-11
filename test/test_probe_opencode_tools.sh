@@ -21,7 +21,7 @@ t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo
 OCENV=(env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state")
 
 mkdir -p "$T/xdg/opencode" "$T/data"; echo '{}' > "$T/xdg/opencode/opencode.json"
-t "isolated install --bypass exits 0" "${OCENV[@]}" XDG_CONFIG_HOME="$T/xdg" FLEET_OC_CONFIG_DIR="$T/xdg/opencode" \
+t "isolated install --bypass exits 0" "${OCENV[@]}" HOME="$T/install-home" FLEET_CONFIG_DIR="$T/xdg/fleet" XDG_CONFIG_HOME="$T/xdg" FLEET_OC_CONFIG_DIR="$T/xdg/opencode" \
   bash "$ROOT/install/opencode.sh" --bypass --prefix "$T/prefix"
 C=$T/xdg/opencode/opencode.json
 # pre-fix copy for the controls: the same config with every per-agent fleet-probe_* deny removed

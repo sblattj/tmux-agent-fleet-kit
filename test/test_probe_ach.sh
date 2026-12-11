@@ -216,14 +216,14 @@ setup_cli() { # CLI -> 0 ready
       dh=${XDG_DATA_HOME:-$HOME/.local/share}
       for pl in opencode-goal-pro-max-complete-plugin opencode-compact-at-token-limit; do [ -d "$dh/$pl" ] && cp -R "$dh/$pl" "$T/data/"; done
       t "opencode: fleet agents installed into the isolated $T/xdg" env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT \
-        XDG_CONFIG_HOME="$T/xdg" FLEET_OC_CONFIG_DIR="$T/xdg/opencode" XDG_DATA_HOME="$T/data" bash "$ROOT/install/opencode.sh" --bypass --prefix "$T/prefix" || return 1
+        HOME="$T/install-home" FLEET_CONFIG_DIR="$T/xdg/fleet" XDG_CONFIG_HOME="$T/xdg" FLEET_OC_CONFIG_DIR="$T/xdg/opencode" XDG_DATA_HOME="$T/data" bash "$ROOT/install/opencode.sh" --bypass --prefix "$T/prefix" || return 1
       for r in probe worker; do
         t "opencode: isolated config has agent fleet-$r" jq -e --arg a "fleet-$r" '.agent[$a] != null' "$T/xdg/opencode/opencode.json" || return 1
         printf '{"default_agent":"fleet-%s"}\n' "$r" > "$T/xdg/overlay-$r.json"
       done ;;
     kiro)
       mkdir -p "$T/kiro"
-      t "kiro: fleet agents installed into the isolated $T/kiro" env KIRO_HOME="$T/kiro" bash "$ROOT/install/kiro.sh" --prefix "$T/prefix" || return 1
+      t "kiro: fleet agents installed into the isolated $T/kiro" env HOME="$T/install-home" FLEET_CONFIG_DIR="$T/install-home/.config/fleet" KIRO_HOME="$T/kiro" bash "$ROOT/install/kiro.sh" --prefix "$T/prefix" || return 1
       t "kiro: isolated KIRO_HOME has agents/fleet-probe.json and fleet-worker.json" test -f "$T/kiro/agents/fleet-probe.json" -a -f "$T/kiro/agents/fleet-worker.json" || return 1 ;;
   esac
 }

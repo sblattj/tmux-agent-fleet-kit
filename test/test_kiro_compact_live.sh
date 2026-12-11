@@ -40,7 +40,7 @@ live_home_begin "$T"
 mkdir -p "$FLEET_STATE" "$KIRO_HOME/settings" "$KIRO_HOME/sessions" "$T/work"
 # seed the source as a real box has it (install/kiro.sh: fleet agents, fleet MCP, chat.disableTrustAllConfirmation);
 # the overlay mirrors it, so an unseeded home stops at kiro's trust-all dialog exactly as ~/.kiro would without an install
-FLEET_CONFIG_DIR=$T/fleet-config bash "$HERE/../install/kiro.sh" --no-desks --prefix "$T/prefix" > "$T/install.log" 2>&1 \
+HOME=$T/install-home FLEET_CONFIG_DIR=$T/fleet-config bash "$HERE/../install/kiro.sh" --no-desks --prefix "$T/prefix" > "$T/install.log" 2>&1 \
   || { cat "$T/install.log"; echo "FAIL install/kiro.sh into the scratch source home"; exit 1; }
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {

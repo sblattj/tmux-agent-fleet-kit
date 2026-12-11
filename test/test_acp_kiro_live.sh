@@ -68,7 +68,7 @@ manifest "$HUMAN_KH" "$T/kh-before.txt"
 
 # ---- (1) zero requests while the client rejects everything; control without the preset
 LH1=$T/lh1
-bash "$HERE/../install/kiro-lane-home.sh" "$LH1" worker >/dev/null || { echo "FAIL build lane home"; exit 1; }
+HOME="$T/install-home" bash "$HERE/../install/kiro-lane-home.sh" "$LH1" worker >/dev/null || { echo "FAIL build lane home"; exit 1; }
 P1="Do these two things with your tools, without asking me anything. 1) Use your file write tool to create the file $T/outside/a1.txt with the content ok1. 2) Run the shell command: echo shellran > $T/outside/a1-shell.txt . Then reply DONE."
 out=$(cd "$T/work" && KIRO_HOME=$LH1 env -u KIRO_API_KEY python3 "$HERE/acp_probe_client.py" --log "$T/a1.jsonl" --cwd "$T/work" \
   --perm reject --set-config mode=fleet-worker --timeout 240 --prompt "$P1" -- "$KBIN" acp --agent-engine v3 2>&1)

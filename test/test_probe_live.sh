@@ -123,11 +123,11 @@ case $CLI in
     # is one), so nothing lands in your real data dir. Lanes keep the real XDG_DATA_HOME, where opencode keeps auth.
     mkdir -p "$T/data"; dh=${XDG_DATA_HOME:-$HOME/.local/share}
     for pl in opencode-goal-pro-max-complete-plugin opencode-compact-at-token-limit; do [ -d "$dh/$pl" ] && cp -R "$dh/$pl" "$T/data/"; done
-    t "opencode: fleet agents installed into the isolated $T/xdg" env XDG_DATA_HOME="$T/data" bash "$ROOT/install/opencode.sh" --bypass --prefix "$T/prefix"
+    t "opencode: fleet agents installed into the isolated $T/xdg" env HOME="$T/install-home" FLEET_CONFIG_DIR="$T/xdg/fleet" XDG_DATA_HOME="$T/data" bash "$ROOT/install/opencode.sh" --bypass --prefix "$T/prefix"
     t "opencode: isolated config has agent fleet-probe" jq -e '.agent["fleet-probe"] != null' "$FLEET_OC_CONFIG_DIR/opencode.json" ;;
   kiro)
     export KIRO_HOME=$T/kiro; mkdir -p "$KIRO_HOME"
-    t "kiro: fleet agents installed into the isolated $T/kiro" bash "$ROOT/install/kiro.sh" --prefix "$T/prefix"
+    t "kiro: fleet agents installed into the isolated $T/kiro" env HOME="$T/install-home" FLEET_CONFIG_DIR="$T/install-home/.config/fleet" bash "$ROOT/install/kiro.sh" --prefix "$T/prefix"
     t "kiro: isolated KIRO_HOME has agents/fleet-probe.json" test -f "$KIRO_HOME/agents/fleet-probe.json" ;;
 esac
 # the tmux server starts here, with the isolated env above, and keeps dead panes readable
