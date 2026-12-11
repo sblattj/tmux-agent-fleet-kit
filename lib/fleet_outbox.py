@@ -1165,11 +1165,20 @@ def cmd_mark_unsent(a):
                      if m.get("verifiedSha") and m.get("verifiedSha") == m.get("sha") else "drafted")
         was = {k: m.pop(k) for k in ("sentAt", "sentBy", "sentProof", "messageId", "sentPrior") if k in m}
         set_state(m, prior)
+        try:
+            approved = any(r.get("id") == a.id for r in read_send_approvals(a.id))
+        except Fail:
+            approved = True
+        if approved:
+            # An earlier send N doesn't carry over the undo: a new send revision voids it, so OUTBOX sends nothing
+            # until the human sees a new card and types a new send N.
+            living.new_revision(m)
         m.setdefault("unsent", []).append({"at": iso(), "by": by, "reason": reason[:200], "sentBy": was.get("sentBy"),
                                            "sentAt": was.get("sentAt")})
         save_ledger(d)
         log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
-    print("OK %s %s (the send recorded on %s's word is undone)" % (a.id, prior, was.get("sentBy")))
+    print("OK %s %s (the send recorded on %s's word is undone%s)" % (
+        a.id, prior, was.get("sentBy"), "; the earlier approval is void, so it needs a new card and send N" if approved else ""))
     adapter = load_config()["adapter"]
     if adapter["format"] == "whosaid" and m.get("source") == "adapter":
         # whosaid closed its copy when the send was recorded, unless that close failed; ask it which.

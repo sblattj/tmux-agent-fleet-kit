@@ -209,11 +209,21 @@ class SentNeedsProof(LivingBase):
         self.assertEqual(self.row("ap")["state"], "sent")
         self.send("ap", rc=1)
         self.assertEqual(self.dispatched(), [])
-        # Undo: back to approved, and OUTBOX's send goes out once.
+        # Undo: the earlier send N is void. OUTBOX sends nothing, even the old send N is refused, until the human
+        # sees a new card and types its send N; then it goes out once.
         _, rc, out = self.say("not sent %d" % number)
         self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "approved")
+        self.assertIn("approval is void", out)
+        self.assertNotEqual(json.loads(self.fleet("status", "--json"))["drafts"][0]["state"], "approved")
+        self.send("ap", rc=1)
+        self.assertEqual(self.dispatched(), [])
+        self.assertNotEqual(self.say("send %d" % number, (number, "ap", card["version"]))[1], 0)
+        self.send("ap", rc=1)
+        self.assertEqual(self.dispatched(), [])
+        fresh, _ = self.approve("ap")
+        self.assertNotEqual(fresh["number"], number)
         self.send("ap")
+        self.send("ap", rc=1)
         self.assertEqual([s["id"] for s in self.dispatched()], ["ap"])
 
     def test_an_old_question_still_holds_the_send_of_a_live_approval(self):
@@ -272,7 +282,7 @@ class SentNeedsProof(LivingBase):
 
     def test_undo_where_whosaid_never_closed_it_still_sends(self):
         # control for the copy card: when the close failed, whosaid still holds the draft open, so after the undo the
-        # card stays a send card and OUTBOX sends it once.
+        # card stays a send card, and OUTBOX sends it once on a new send N.
         self.whosaid({"id": "wo", "state": "staged", "thread_id": "19:wo@thread.v2"})
         (self.root / "close.py").write_text(CLOSE)
         (self.root / "close-answer.json").write_text(json.dumps({"rc": 1, "err": "no such draft"}))
@@ -287,6 +297,9 @@ class SentNeedsProof(LivingBase):
         self.assertNotIn("WARN", out)
         self.assertFalse(self.row("wo").get("whosaidClosed"))
         self.assertNotIn("It isn't sent from here", self.card("wo")[0])
+        self.send("wo", rc=1)  # the earlier send N was voided by the undo
+        self.assertEqual(self.dispatched(), [])
+        self.approve("wo")
         self.send("wo")
         self.assertEqual([x["id"] for x in self.dispatched()], ["wo"])
 

@@ -1081,7 +1081,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   question for that card exits 1.
 - `mark-unsent ID --reason R`: DECIDE (on `not sent N`) or the human's own shell (#619). Undoes a send recorded on a
   person's word (`sentBy` decide or human): the draft goes back to its earlier state, the undo is kept in `unsent` and
-  logged as `unsent`. On a draft with an open `sent N` question it withdraws the question. Exit 1 otherwise, also for a
+  logged as `unsent`. An earlier `send N` is void (a new send revision): OUTBOX sends nothing until the human sees a
+  new card and types its `send N`. On a draft with an open `sent N` question it withdraws the question. Exit 1 otherwise, also for a
   send OUTBOX or sync recorded.
 - `merge ID [--json]` prints every text that waits to be combined and a token. `merge ID --token T --text-file F|-` stores the
   combined text as a new version (drafted). It is refused when another text arrived since that token. Until then the draft can't
