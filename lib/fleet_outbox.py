@@ -1170,9 +1170,22 @@ def cmd_mark_unsent(a):
         save_ledger(d)
         log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
     print("OK %s %s (the send recorded on %s's word is undone)" % (a.id, prior, was.get("sentBy")))
-    if load_config()["adapter"]["format"] == "whosaid":
-        print("WARN %s: whosaid still lists it sent and nothing reopens it there, so it can't be sent from here: its card "
-              "says copy it (fleet outbox copy %s), paste it, then type sent NUMBER" % (a.id, a.id))
+    adapter = load_config()["adapter"]
+    if adapter["format"] == "whosaid" and m.get("source") == "adapter":
+        # whosaid closed its copy when the send was recorded, unless that close failed; ask it which.
+        try:
+            row = json.loads(run_adapter("show", living.show_argv(adapter), mid=a.id))
+            closed = isinstance(row, dict) and row.get("state") == "sent"
+        except (ValueError, RecursionError, TypeError, Fail):
+            closed = True  # can't tell: copying by hand is the safe way
+        with Locked():
+            d = load_ledger()
+            if d.get(a.id) and d[a.id]["state"] in OPEN:
+                d[a.id]["whosaidClosed"] = closed
+                save_ledger(d)
+        if closed:
+            print("WARN %s: whosaid still lists it sent and nothing reopens it there, so it can't be sent from here: its "
+                  "card says copy it (fleet outbox copy %s), paste it, then type sent NUMBER" % (a.id, a.id))
     return 0
 
 
@@ -1317,6 +1330,8 @@ def sync_once(cfg, timeout=None, wait=None):
             if m and r["state"] != "sent" and (
                     m["state"] in (UNCLEAR, "sent") or (m["state"] == "dropped" and m.get("droppedReason"))):
                 continue
+            if m and r["state"] != "sent" and "whosaidClosed" in m:
+                m.pop("whosaidClosed")  # whosaid holds it open again, so it can send it
             if not m:
                 m = {"id": r["id"], "createdAt": r.get("updatedAt") or iso(), "state": r["state"], "source": "adapter"}
                 d[r["id"]] = m
@@ -1325,6 +1340,7 @@ def sync_once(cfg, timeout=None, wait=None):
             elif dispatch.holds(m, r["state"]):
                 changes.append(("held", m["id"], "stale until verified again (refresh %s)" % m["refresh"]["id"]))
             elif r["state"] == "sent" and m.get("unsent") and m["state"] in OPEN:
+                m["whosaidClosed"] = whosaid  # #619: whosaid can't send what it lists sent; the card says copy
                 changes.append(("held", m["id"], "the chat app lists it sent; a person said it wasn't (mark-unsent)"))
             elif m["state"] != r["state"] and m["state"] != "sent":
                 changes.append(("state", m["id"], "%s -> %s" % (m["state"], r["state"])))
@@ -1401,7 +1417,7 @@ def whosaid_payload(m, adapter, verb):
         raise Fail("whosaid adapter.show returned the wrong draft")
     spent_view = verb == "show" and m["state"] in ("sent", UNCLEAR)
     # #619: a draft put back with mark-unsent stays closed in whosaid; its text can still be shown and copied, never sent.
-    undone = verb != "send" and m.get("unsent") and m["state"] in OPEN and row.get("state") == "sent"
+    undone = verb != "send" and m.get("whosaidClosed") and m["state"] in OPEN and row.get("state") == "sent"
     if row.get("state") not in ("verified", "staged") and not (spent_view and row.get("state") == "sent") and not undone:
         raise Fail("whosaid draft must be verified or staged")
     if verb == "send" and row["state"] != "staged":

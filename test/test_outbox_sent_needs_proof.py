@@ -257,6 +257,38 @@ class SentNeedsProof(LivingBase):
         self.send("ws", rc=1)
         self.assertEqual(self.dispatched(), [])
         self.assertIn("type sent", self.fleet("copy", "ws"))
+        # pasted by hand: sent N asks, confirm records it; closing a row whosaid already lists sent is no failure
+        n = self.card("ws")[1]
+        self.assertEqual(self.say("sent %d" % n)[1], 3)
+        _, rc, out = self.say("confirm sent %d" % n)
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("WARN", out)
+        self.assertEqual(self.row("ws")["state"], "sent")
+        self.assertNotIn("held", self.fleet("sync"))
+        for _ in range(2):
+            self.tick()
+        self.assertEqual((self.row("ws")["state"], self.questions()), ("sent", []))
+        self.assertEqual(self.dispatched(), [])
+
+    def test_undo_where_whosaid_never_closed_it_still_sends(self):
+        # control for the copy card: when the close failed, whosaid still holds the draft open, so after the undo the
+        # card stays a send card and OUTBOX sends it once.
+        self.whosaid({"id": "wo", "state": "staged", "thread_id": "19:wo@thread.v2"})
+        (self.root / "close.py").write_text(CLOSE)
+        (self.root / "close-answer.json").write_text(json.dumps({"rc": 1, "err": "no such draft"}))
+        cfg = json.loads(self.config.read_text())
+        cfg["adapter"]["close"] = [sys.executable, str(self.root / "close.py"), "{id}"]
+        self.config.write_text(json.dumps(cfg))
+        card, _ = self.approve("wo")
+        self.assertEqual(self.say("sent %d" % card["number"])[1], 3)
+        self.assertEqual(self.say("confirm sent %d" % card["number"])[1], 0)
+        _, rc, out = self.say("not sent %d" % card["number"])
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("WARN", out)
+        self.assertFalse(self.row("wo").get("whosaidClosed"))
+        self.assertNotIn("It isn't sent from here", self.card("wo")[0])
+        self.send("wo")
+        self.assertEqual([x["id"] for x in self.dispatched()], ["wo"])
 
     def test_send_number_after_the_question_withdraws_it_and_sends_once(self):
         self.ready("sw", thread="19:sw@thread.v2")
