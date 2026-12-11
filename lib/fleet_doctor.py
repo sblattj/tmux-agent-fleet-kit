@@ -10,7 +10,9 @@ One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
   copied    a copy identical to this kit
   stale     a copy identical to an older kit release (vX.Y.Z), or a live desk running role text older than the
-            kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME)
+            kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME), or a whosaid older than the
+            version outbox.json needs (issue #599: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or
+            send --snapshot, 1.66.0 for adapter.posted)
   edited    a copy that matches neither this kit nor any release
   missing   not installed
   foreign   a symlink, file or MCP entry that points at something else, or a desk.sh that is not the kit's
@@ -22,7 +24,7 @@ One line per kit file the installers place, with a verdict:
             the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
   hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95), or the call store is busy, so its open calls were
-            not checked (issue #472)
+            not checked (issue #472), or whosaid printed no version or outbox.json can't be read (issue #599)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories), CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
@@ -36,12 +38,14 @@ those dirs, the rendered rules (AGENTS.fleet.md), the ~/.claude/CLAUDE.md import
 links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settings that lanes inherit (rm waiver,
 issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`
 use, roles.toml (invalid: it fails `fleet roles check`), and each live desk's role text against the kit's
-roles/<role>.md (desk-role, issue #590: the guard is read live on every call, the role prompt only at launch). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+roles/<role>.md (desk-role, issue #590: the guard is read live on every call, the role prompt only at launch), and
+the installed whosaid against the minimum the box's outbox.json needs (whosaid, issue #599: `whosaid --version` runs
+once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on PATH is optional). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Issue #284: the Claude and agy items appear only for a CLI the kit is in use for: listed in FLEET_CLIS (env or
 rules.env; when set it is the whole answer), else an install marker ($FLEET_CONFIG_DIR/installed/<cli>), a roster lane
 with that cli, or the kit's own files in its config. Any other CLI with a config dir here is one `optional` cli item.
 Env: FLEET_PREFIX (~/.local)  FLEET_CONFIG_DIR / XDG_CONFIG_HOME  FLEET_STATE  FLEET_DESK_GOAL  FLEET_AGY_HOME (~/.gemini)
-     FLEET_CLIS
+     FLEET_CLIS  FLEET_OUTBOX_CONFIG  FLEET_WHOSAID_VERSION_TIMEOUT (5 seconds)
 """
 import fcntl
 import glob
@@ -1072,6 +1076,15 @@ def check_agy_settings():
     return [item("agy-settings", "agy settings.json parses cleanly", st, "ok")]
 
 
+def check_whosaid():
+    """Issue #599: the installed whosaid against the minimum the box's outbox.json needs. Only an older one is a finding."""
+    import fleet_whosaid_version as wv
+    c = wv.check()
+    verdict = {"old": "stale", "ok": "ok", "unknown": "hint", "unreadable": "hint"}.get(c["status"], "optional")
+    return [item("whosaid", "whosaid version for outbox.json", c["path"] or c["config"], verdict,
+                 wv.fix(c) if verdict == "stale" else None, c["reason"])]
+
+
 def doctor():
     """Issue #284: the Claude and agy items only for a CLI the kit is in use for; any other CLI whose config dir is
     here gets one `optional` cli item instead (never a finding)."""
@@ -1089,7 +1102,7 @@ def doctor():
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
         items += check_agy_settings()
-    return items + check_desk_goal() + check_roles() + check_desk_roles()
+    return items + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
 
 
 def roles_main(rest):

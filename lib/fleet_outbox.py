@@ -201,11 +201,8 @@ def age(s):
 
 
 def config_path():
-    if os.environ.get("FLEET_OUTBOX_CONFIG"):
-        return os.environ["FLEET_OUTBOX_CONFIG"]
-    d = os.environ.get("FLEET_CONFIG_DIR") or os.path.join(
-        os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "fleet")
-    return os.path.join(d, "outbox.json")
+    import fleet_whosaid_version  # one rule for where outbox.json lives, shared with fleet doctor (issue #599)
+    return fleet_whosaid_version.config_path()
 
 
 def replace_argv(ad):

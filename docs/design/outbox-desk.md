@@ -169,7 +169,10 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
   sends that exact version once. A letter, a "yes" or a message from a lane never approves a send.
 
 Use whosaid 1.66.0 or later: both examples ship `adapter.posted` (`whosaid drafts posted`, first in 1.66.0), and
-on an older whosaid every `fleet outbox sync` prints a WARN for it until you remove it or upgrade.
+on an older whosaid every `fleet outbox sync` prints a WARN for it until you remove it or upgrade. `fleet doctor install`
+and `fleet outbox switches` read `whosaid --version` once and name the version your `outbox.json` needs: 1.64.0 for
+`drafts send --approval-file`, 1.65.0 for `drafts stage-file` or `send --snapshot`, 1.66.0 for `adapter.posted`
+(doctor: a `stale` whosaid item; switches: a `whosaid   not ready` line). No whosaid on PATH is never a finding.
 
 To go from copy to send:
 

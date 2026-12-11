@@ -31,7 +31,7 @@ stubs=$tmp/stubs; mkdir -p "$stubs"
 cp "$SRC/test/stubs/claude-plugin" "$stubs/claude"
 export HOME=$H PATH="$stubs:$PATH" FLEET_STATE=$tmp/state XDG_CONFIG_HOME=$H/.config FLEET_PREFIX=$H/.local
 export FLEET_CDP_INSTALL=0 FLEET_AGY_HOME=$H/.gemini FLEET_AGY_BIN=/nonexistent
-unset CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR FLEET_ROLE FLEET_NAME FLEET_GOAL_BIN FLEET_MESH_PY
+unset CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT FLEET_CONFIG_DIR FLEET_DESK_GOAL FLEET_HUMAN FLEET_DECIDE FLEET_ROUTE XDG_STATE_HOME CLAUDE_CONFIG_DIR FLEET_ROLE FLEET_NAME FLEET_GOAL_BIN FLEET_MESH_PY FLEET_OUTBOX_CONFIG  # issue #599: never the host outbox.json
 mkdir -p "$FLEET_STATE"
 bash "$KIT/install/claude.sh" --prefix "$H/.local" --no-desks > "$tmp/install.log" 2>&1 \
   && pass "install/claude.sh ran in the scratch HOME" || { fail "install/claude.sh ran (see below)"; cat "$tmp/install.log"; }

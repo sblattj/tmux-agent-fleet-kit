@@ -410,3 +410,4 @@ test_opencode_compact.sh	4.4
 test_outbox_pane_approve.sh	2.5
 test_lane_config_dir.sh	4.0
 test_role_rule_sets_agree.py	0.5
+test_whosaid_version.sh	8.0

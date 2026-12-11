@@ -730,12 +730,24 @@ def cmd_switches(a):
         out.append({"app": app, "switch": cfg["switches"].get(app),
                     "adapter": app in SWITCHED_APPS and ready and cfg["send"]["enabled"],
                     "way": how, "reason": why})
+    # issue #599: whosaid --version once, against what the raw outbox.json needs. A note, never a change of way: the
+    # kit still tries the send, and a whosaid without the feature refuses it.
+    import fleet_whosaid_version as wv
+    ver = wv.check()
+    if ver["status"] != "none":
+        for x in out:
+            if x["app"] == "teams":
+                x["whosaid"] = {k: ver[k] for k in ("status", "have", "need", "by", "path", "reason")}
     if a.json:
         print(json.dumps(out, indent=1))
         return 0
     for x in out:
         print("%-9s switch %-4s way %-5s %s" % (x["app"], {True: "on", False: "off", None: "none"}[x["switch"]],
                                                x["way"], x["reason"]))
+    if ver["status"] == "old":
+        print("whosaid   not ready: %s: %s" % (ver["reason"], wv.fix(ver)))
+    elif ver["status"] in ("unknown", "absent"):
+        print("whosaid   version not checked: %s" % ver["reason"])
     return 0
 
 
