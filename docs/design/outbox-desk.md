@@ -78,6 +78,11 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    sent result is recorded in one of three places (#590): `fleet outbox send` records it itself when the adapter
    confirms delivery (`sentBy: outbox`) and tells DECIDE; DECIDE records the human's `sent NUMBER` or
    `not sent NUMBER` for a copied or unclear draft; and `fleet outbox sync` marks what it sees sent in the chat app.
+   An approved draft the human sends by hand before OUTBOX does (#607) is recorded the same two ways, never by a
+   second send: `sent NUMBER` for the approved card's number runs `mark-sent ID --version VERSION` (the bare
+   `sent` never picks an approved draft, since no card asked about it), and sync's chat check below settles it from
+   the human's own post. Either way the draft is `sent`, so OUTBOX's `send` of it is refused. A send already under
+   way shows as sending or unclear, not approved, and goes through the unclear answer as before.
    OUTBOX never takes a send, drop or edit typed in its own pane (#590). A typed send gets one line pointing to
    the card in DECIDE and runs nothing. A typed drop becomes a DECIDE call with
    `fleet outbox drop-ask ID --pane --reason TEXT` (only OUTBOX may pass `--pane`), DECIDE records the human's
@@ -229,8 +234,13 @@ sends again by itself. After `not sent` the same draft needs a new card and a ne
 `fleet outbox sync` also asks, read only, whether the human's own post in the chat already settles a draft. With
 `adapter.posted` set (whosaid 1.66.0: `whosaid drafts posted --thread {thread} --since {since} --body-file
 {body_file} --json`) it looks at two kinds of Teams draft added here with a thread: a `delivery-unclear` draft, from
-the time of the spent approval, and a verified or staged draft copied by hand (`copy`), from the copy time while the
-text is still the copied one. A draft settles as `sent` (`sentBy: sync`, the post's id as `messageId`) only when
+the time of the spent approval, a verified or staged draft copied by hand (`copy`), from the copy time while the
+text is still the copied one, and (#607) a verified or staged draft with a live approval OUTBOX hasn't sent yet, from
+the time of that approval, since the human may have sent it by hand. For an approved draft whose text lives in
+whosaid (the `whosaid` format, `source: adapter`), the check reads whosaid's text through `adapter.show` into a
+private file that exists only while the check runs. Under the lock the draft must still hold that same unused
+approval with no send in progress; an approval spent, voided or replaced while the chat was read changes nothing,
+and the send path settles it. A draft settles as `sent` (`sentBy: sync`, the post's id as `messageId`) only when
 the command exits 0 with `match.count` 1, and the one matched post is the signed-in user's (`mine: true`),
 `matches: true`, at or after that time, with a message id that is a real id. A near-miss, someone else's identical
 post, an older post, two copies, an error or output that doesn't parse changes nothing. An id that two drafts

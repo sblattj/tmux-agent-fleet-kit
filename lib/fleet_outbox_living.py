@@ -14,6 +14,7 @@ the next tick sends what is due as one line, with no catch-up.
 
 State beside the ledger: living.json (reminder times, asked questions, the line being delivered), parts/, .tick.lock.
 """
+from contextlib import contextmanager
 import fcntl
 import html
 import json
@@ -1260,29 +1261,68 @@ def apply_answer(st, waiting, this, q):
 POSTED_TIMEOUT = 60  # one adapter.posted run
 
 
+def live_approval(m, rows):
+    """The approval of the card m shows that nobody has used or voided yet, or None (issue #607)."""
+    shown = m.get("sendPreview") or {}
+    live = [r for r in rows if r.get("id") == m["id"] and r.get("version") and r["version"] == shown.get("version")
+            and not r.get("used") and not r.get("voided") and r.get("revision") == m.get("sendRevision")
+            and shown.get("way") == "send"]
+    return live[-1] if live else None
+
+
 def posted_candidates(d, cfg):
     """Drafts a look at the chat can settle, issue #595: unclear after a spent send, or copied by hand while the copied
-    text is still the current text. Only Teams drafts whose text lives in this ledger, with a thread. Each comes with
-    the time its post can count from: when the spent approval was given, or when it was copied."""
+    text is still the current text; and, issue #607, approved but not sent yet, which the human may have sent by hand
+    before OUTBOX did. Only Teams drafts with a thread whose text this box can read: its own file, or for an approved
+    whosaid draft whosaid's text (adapter.show). Each comes with the time its post can count from: when the spent or
+    live approval was given, or when it was copied."""
     out = []
+    whosaid = cfg["adapter"].get("format") == "whosaid"
     for m in d.values():
         thread = m.get("threadId")
-        if (m.get("orphan") or m.get("merge") or m.get("source") == "adapter" or app_of(m) != "teams"
-                or "teams" in cfg["sendBuiltin"] or not (isinstance(thread, str) and thread.strip())
-                or not os.path.isfile(ob.body_path(m["id"]))):
+        if (m.get("orphan") or m.get("merge") or m.get("source") == "compose" or app_of(m) != "teams"
+                or "teams" in cfg["sendBuiltin"] or not (isinstance(thread, str) and thread.strip())):
             continue
-        if m["state"] == ob.UNCLEAR:
+        mine = os.path.isfile(ob.body_path(m["id"])) and m.get("source") != "adapter"
+        theirs = whosaid and m.get("source") == "adapter" and not m.get("whosaidCollision")
+        if not (mine or theirs):
+            continue
+        approval = None
+        if m["state"] == ob.UNCLEAR and mine:
             rows = ob.read_send_approvals(m["id"])
             this = attempt(m, rows)
             since = next((r.get("at") for r in rows if r.get("approval") == this), None)
-        elif m["state"] in ob.READY and m.get("copiedAt") and m.get("copiedWhat") == ob.desk.what(m):
+        elif m["state"] in ob.READY and mine and m.get("copiedAt") and m.get("copiedWhat") == ob.desk.what(m):
             this, since = None, m["copiedAt"]
+        elif m["state"] in ob.READY and not ob.snapshot_active(m):
+            live = live_approval(m, ob.read_send_approvals(m["id"]))
+            if not live:
+                continue
+            this, since, approval = None, live.get("at"), live["approval"]
         else:
             continue
         if isinstance(since, str) and ob.parse_iso(since) is not None:
             out.append({"id": m["id"], "state": m["state"], "attempt": this, "thread": thread, "since": since,
-                        "sha": m.get("sha"), "copiedAt": m.get("copiedAt")})
+                        "sha": m.get("sha"), "copiedAt": m.get("copiedAt"), "approval": approval,
+                        "whosaid": not mine})
     return out
+
+
+@contextmanager
+def posted_body(c, cfg):
+    """The body file the check compares posts with: the draft's own file, or whosaid's current text of it in a
+    private file that exists only while the check runs."""
+    if not c["whosaid"]:
+        yield ob.body_path(c["id"])
+        return
+    with ob.Locked():
+        m = dict(ob.get(ob.load_ledger(), c["id"]))
+    text = ob.whosaid_payload(m, {**cfg["adapter"], "show": show_argv(cfg["adapter"])}, "preview")[3]
+    with tempfile.TemporaryDirectory(prefix="outbox-posted-") as folder:
+        path = os.path.join(folder, "body.md")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        yield path
 
 
 def posted_match(out, since):
@@ -1321,9 +1361,9 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
     changes, found = [], {}
     for c in todo:
         try:
-            rc, out, _ = ob.run_adapter("posted", argv, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
-                                        fields={"thread": c["thread"], "since": c["since"],
-                                                "body_file": ob.body_path(c["id"])})
+            with posted_body(c, cfg) as body:
+                rc, out, _ = ob.run_adapter("posted", argv, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
+                                            fields={"thread": c["thread"], "since": c["since"], "body_file": body})
         except ob.Fail as e:
             changes.append(("WARN", c["id"], "the chat couldn't be checked: %s" % e))
             continue
@@ -1347,11 +1387,16 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
             if c["state"] == ob.UNCLEAR:
                 if attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m):
                     continue
+            elif c["approval"]:
+                live = live_approval(m, ob.read_send_approvals(m["id"]))
+                if not live or live["approval"] != c["approval"] or ob.snapshot_active(m):
+                    continue  # spent, voided or replaced while the chat was read: the send path settles it
             elif m.get("copiedAt") != c["copiedAt"] or m.get("copiedWhat") != ob.desk.what(m):
                 continue
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy="sync", messageId=mid)
-            ob.log("sent", m, settledBy="sync", messageId=mid, **({"attempt": c["attempt"]} if c["attempt"] else {}))
+            ob.log("sent", m, settledBy="sync", messageId=mid, **({"attempt": c["attempt"]} if c["attempt"] else {}),
+                   **({"approval": c["approval"], "sentByHand": True} if c["approval"] else {}))
             changes.append(("state", m["id"], "%s -> sent (message %s is in the chat)" % (c["state"], mid)))
         ob.save_ledger(d)
     return changes

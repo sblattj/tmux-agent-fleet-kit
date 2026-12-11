@@ -479,6 +479,11 @@ def sent_route(words, state_dir, call_showing):
     asked = [d for d in found["drafts"] if d["state"] in ("copy", "unclear") and d.get("card") == d["state"]
              or d["state"] in ("copy", "waiting", "expired") and d.get("copied") and d.get("card")]
     numbered = [d for d in asked if type(d["number"]) is int]
+    # Issue #607: an approved draft the human then sent by hand before OUTBOX did. Only by its number: the bare word
+    # answers a card that asked, and nothing asked about this one. Recording it closes the draft, so OUTBOX's send of it
+    # is refused; a send already under way shows as sending or unclear, never as approved.
+    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired") and type(d.get("number")) is int
+            and d.get("version") and d not in asked]
     if number is None:
         if not asked:
             return None
@@ -494,10 +499,10 @@ def sent_route(words, state_dir, call_showing):
             raise ValueError("Which draft? Type the number: %s." % ", ".join(
                 "%s %d (%s)" % ("sent" if arrived else "not sent", d["number"], d["id"]) for d in asked))
     else:
-        asked = [d for d in numbered if d["number"] == number]
+        asked = [d for d in numbered + hand if d["number"] == number]
         if not asked:
-            raise ValueError("No copied or unclear draft is shown as %d, so nothing was recorded. Run fleet outbox "
-                             "status, then show its card." % number)
+            raise ValueError("No copied, unclear or approved draft is shown as %d, so nothing was recorded. Run fleet "
+                             "outbox status, then show its card." % number)
         # Numbers are never reused, so two drafts with one number mean a damaged list, whatever state the other is in.
         same = [d["id"] for d in found["drafts"] if type(d.get("number")) is int and d["number"] == number]
         if len(same) > 1:
