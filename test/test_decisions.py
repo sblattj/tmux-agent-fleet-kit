@@ -554,6 +554,19 @@ class TestAskFind(Base):
         self.assertEqual(self.store_bytes(), before)
         self.assertIn("opened Q3", mesh.t_decision_open({"from": "lane-a", "question": "-1 is the count?"}))
 
+    def test_desk_add_refuses_a_flag_only_question(self):  # issue #610: desk.sh add writes through decision append
+        before = self.store_bytes()
+        for q in ("-h", "--help"):
+            p = subprocess.run([DESK, "add", "-", "lane-a", q, "lane-a"], env=self.env, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, universal_newlines=True)
+            self.assertNotEqual(p.returncode, 0, "%r: %s%s" % (q, p.stdout, p.stderr))
+            self.assertIn("flag", p.stderr)
+        self.assertEqual(self.store_bytes(), before)
+        p = subprocess.run([DESK, "add", "-", "lane-a", "-1 is the count?", "lane-a"], env=self.env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.rows()[p.stdout.strip()]["question"], "-1 is the count?")
+
 
 # ------------------------------------------------------------------ refresh all + A/B approval
 

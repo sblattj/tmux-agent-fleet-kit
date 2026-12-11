@@ -6778,6 +6778,7 @@ def decision_cli(args):
             rec = json.loads(sys.stdin.read() or "{}")
             if not isinstance(rec, dict) or not rec.get("question"):
                 raise ValueError("append needs a JSON object with a question")
+            check_question(rec["question"])  # issue #610: desk.sh add takes its question from argv
             rec.setdefault("at", now())
             rec.setdefault("status", "open")
             rec.setdefault("answer", None)
