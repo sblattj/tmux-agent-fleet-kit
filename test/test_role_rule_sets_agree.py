@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix="rule-sets-import-") as scratch, \
     import fleet_role_guard as guard  # noqa: E402
 
 ROLES = sorted(p.name[:-len(".guard.json")] for p in (ROOT / "roles").glob("*.guard.json"))
-OUTBOX_VERBS = ("status", "ll", "add", "verify", "preview", "approve", "answer", "mark-sent", "drop", "stage", "send")
+OUTBOX_VERBS = ("status", "ll", "add", "verify", "preview", "approve", "answer", "mark-sent", "mark-unsent", "drop", "stage", "send")
 PREFIXES = ("fleet", "tafk", "/opt/kit/bin/fleet")
 
 
@@ -73,7 +73,7 @@ class RuleSetsAgree(unittest.TestCase):
 
     def test_decide_runs_its_outbox_verbs_and_never_sends(self):
         """#503: DECIDE shows, approves, records and answers; OUTBOX sends. Every rule set says so, -h included."""
-        for verb in ("status", "preview", "approve", "answer", "mark-sent"):
+        for verb in ("status", "preview", "approve", "answer", "mark-sent", "mark-unsent"):  # mark-unsent: #619
             self.assertTrue(all(verdicts("decide", "fleet outbox %s d1 -h" % verb).values()), verb)
         self.assertFalse(any(verdicts("decide", "fleet outbox send d1 -h").values()))
 

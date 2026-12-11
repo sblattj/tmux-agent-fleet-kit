@@ -62,7 +62,8 @@ class CloseInWhosaid(LivingBase):
         self.fleet("mark-sent", "c-mark", "--message", "1765400000101", desk="human")
         # DECIDE's `sent N` for an approved card (#607): no message id.
         card, _ = self.approve("c-word")
-        self.typed("sent %d" % card["number"])
+        self.typed("sent %d" % card["number"], run_rc=3)  # #619: no post of the human's yet, so it asks
+        self.typed("confirm sent %d" % card["number"])
         # A confirmed adapter send.
         self.approve("c-send")
         self.answer_with('{"sent":true,"mid":"1765400000103"}')

@@ -516,17 +516,20 @@ class Living(LivingBase):
                     self.assertIn("If you already pasted and sent it, type sent %d instead" % number, out)
                 self.assertIsNone(self.typed("not sent %d" % number)["run"])
                 self.assertEqual(self.row(mid)["state"], "verified")
-                self.typed("sent %d" % number)
+                self.typed("sent %d" % number, run_rc=3)  # #619: the kit asks first, and records on the confirm
+                self.assertEqual(self.row(mid)["state"], "verified")
+                self.typed("confirm sent %d" % number)
                 self.assertEqual((self.row(mid)["state"], self.row(mid)["sentBy"]), ("sent", "decide"))
         # controls, with the switch on: never copied, and copied before the text changed
         self.ready("d1")
-        self.typed("sent %d" % self.card("d1")[1], rc=1)
+        self.typed("sent %d" % self.card("d1")[1], run_rc=3)  # #619: asks, records nothing
+        self.assertEqual(self.row("d1")["state"], "verified")
         self.fleet("copy", "d1")
         self.add("d1", "Another text.")
         self.fleet("verify", "d1")
         out, number = self.card("d1")
         self.assertNotIn("already pasted", out)
-        self.typed("sent %d" % number, rc=1)
+        self.typed("sent %d" % number, run_rc=3)
         self.assertEqual((self.row("d1")["state"], self.sent()), ("verified", []))
 
     def test_a_bare_sent_needs_a_card_that_said_copied(self):
@@ -538,8 +541,11 @@ class Living(LivingBase):
             self.assertIn("Type the number: %s %d (d1)" % (words, number), self.typed(words, rc=1))
         self.assertEqual(self.row("d1")["state"], "verified")
         self.assertEqual(self.typed("not sent %d" % number)["id"], "d1")  # control: the number still works
-        self.assertIn("already pasted", self.card("d1")[0])
-        self.typed("sent")
+        out, number = self.card("d1")
+        self.assertIn("already pasted", out)
+        self.typed("sent", run_rc=3)
+        self.assertEqual(self.row("d1")["state"], "verified")
+        self.typed("confirm sent %d" % number)
         self.assertEqual((self.row("d1")["state"], self.row("d1")["sentBy"], self.sent()), ("sent", "decide", []))
 
     def test_a_bare_sent_with_a_damaged_card_number_closes_nothing(self):
@@ -559,10 +565,12 @@ class Living(LivingBase):
                 self.typed("sent %d" % numbers["d1"], rc=1)
                 self.assertEqual(self.typed("not sent %d" % numbers["d2"])["id"], "d2")
         self.assertEqual([self.row(mid)["state"] for mid in numbers], ["verified", "verified"])
-        self.typed("sent %d" % numbers["d2"])
+        self.typed("sent %d" % numbers["d2"], run_rc=3)
+        self.typed("confirm sent %d" % numbers["d2"])
         self.assertIn("The card number of d1 is damaged", self.typed("sent", rc=1))  # also when it's the only one
         self.edit("d1", sendPreview=shown)  # control: the same draft with its number back
-        self.typed("sent")
+        self.typed("sent", run_rc=3)
+        self.typed("confirm sent %d" % numbers["d1"])
         self.assertEqual([self.row(mid)["state"] for mid in numbers], ["sent", "sent"])
 
     def test_a_number_two_drafts_have_closes_neither(self):
@@ -582,7 +590,8 @@ class Living(LivingBase):
                                   % (other, numbers[other]), out)
                 self.assertEqual([self.row(mid)["state"] for mid in numbers], ["verified"] * 3)
         self.edit("d1", sendPreview=shown)  # control: each has its own number again
-        self.typed("sent %d" % numbers["d2"])
+        self.typed("sent %d" % numbers["d2"], run_rc=3)
+        self.typed("confirm sent %d" % numbers["d2"])
         self.assertEqual([self.row(mid)["state"] for mid in numbers], ["verified", "sent", "verified"])
 
     def test_a_damaged_card_number_is_refused_by_approve_and_left_out_by_copy(self):

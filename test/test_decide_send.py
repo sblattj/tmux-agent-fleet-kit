@@ -506,7 +506,11 @@ class Desks(Base):
         self.desk("decide", "outbox", "mark-sent", "d1", rc=1)
         self.desk("decide", "outbox", "mark-sent", "d1", "--version", "0" * 32, rc=4)
         self.assertEqual(self.state_of(), "copy")
-        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version)
+        # Issue #619: on DECIDE's word alone the kit asks first, and records only once the human confirms.
+        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version, "--confirmed", rc=1)
+        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version, rc=3)
+        self.assertEqual(self.state_of(), "copy")
+        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version, "--confirmed")
         self.assertEqual((self.ledger()["d1"]["sentBy"], self.sent(), self.approvals()), ("decide", [], []))
         self.draft("d2")
         self.run_("human", "outbox", "mark-sent", "d2")
@@ -517,11 +521,13 @@ class Desks(Base):
         self.draft()
         _, version, _ = self.card()
         self.edit_ledger(lambda rows: rows["d1"].update(sendRevision="after-a-copy", copiedAt="2026-12-08T00:00:00Z"))
-        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version)
+        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version, rc=3)
+        self.desk("decide", "outbox", "mark-sent", "d1", "--version", version, "--confirmed")
         self.draft("d2")
         _, version, _ = self.card("d2")
+        self.desk("decide", "outbox", "mark-sent", "d2", "--version", version, rc=3)
         self.draft("d2", text="Other words\n")
-        self.desk("decide", "outbox", "mark-sent", "d2", "--version", version, rc=4)
+        self.desk("decide", "outbox", "mark-sent", "d2", "--version", version, "--confirmed", rc=4)
 
 
 class Unclear(Base):

@@ -1398,15 +1398,16 @@ def posted_match(out, since):
     return mid
 
 
-def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
+def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None):
     """Settle a draft as sent when exactly one post of the human's in its thread is its text (adapter.posted). It only
     reads: nothing is sent, staged or typed, and the post's text is never logged. The adapter runs outside the lock;
-    the draft is checked again under it."""
+    the draft is checked again under it. only: just that draft, for DECIDE's `sent N` (#619), recorded as DECIDE's with
+    the post as its proof, and only while the card shown as version is still the draft's."""
     argv = cfg["adapter"].get("posted")
     if not argv:
         return []
     with ob.Locked(wait):
-        todo = posted_candidates(ob.load_ledger(), cfg)
+        todo = [c for c in posted_candidates(ob.load_ledger(), cfg) if only is None or c["id"] == only]
     changes, found = [], {}
     for c in todo:
         try:
@@ -1443,8 +1444,14 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None):
                     continue  # spent, voided or replaced while the chat was read: the send path settles it
             elif m.get("copiedAt") != c["copiedAt"] or m.get("copiedWhat") != ob.desk.what(m):
                 continue
+            if only is not None and (m.get("sendPreview") or {}).get("version") != version:
+                continue
+            prior = m["state"]
             ob.set_state(m, "sent")
             m.update(sentAt=ob.iso(), sentBy="sync", messageId=mid)
+            if only is not None:
+                m.update(sentBy="decide", sentProof="chat", sentPrior=prior)
+                m.pop("sentAsk", None)
             ob.log("sent", m, settledBy="sync", messageId=mid, **({"attempt": c["attempt"]} if c["attempt"] else {}),
                    **({"approval": c["approval"], "sentByHand": True} if c["approval"] else {}))
             changes.append(("state", m["id"], "%s -> sent (message %s is in the chat)" % (c["state"], mid)))

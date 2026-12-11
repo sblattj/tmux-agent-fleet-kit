@@ -83,6 +83,21 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
    `sent` never picks an approved draft, since no card asked about it), and sync's chat check below settles it from
    the human's own post. Either way the draft is `sent`, so OUTBOX's `send` of it is refused. A send already under
    way shows as sending or unclear, not approved, and goes through the unclear answer as before.
+   Issue #619: `sent NUMBER` alone is not proof. A human who means `send 18` and types `sent 18` on a copy-only
+   card must not close a draft nothing posted. So `mark-sent` from DECIDE first looks in the chat for exactly one post
+   of the human's own with the draft's text (`adapter.posted`) and records it on that (`sentProof: chat`). With no
+   such post it records nothing, saves an open question on the draft (`sentAsk`, 30 minutes, for that card's
+   version) and prints `ASK sent N: confirm you pasted and sent it yourself`, exit 3. Only `confirm sent N`
+   (`mark-sent ID --version V --confirmed`) records it then (`sentProof: confirmed`). While the question is open
+   OUTBOX's `send` refuses the draft; `send N` (an approval) or `not sent N` withdraws it. This covers every card
+   that is not an unclear delivery: copy-only, copied, approved, expired, and one whose `send N` was refused or
+   never typed. The human's own shell still records directly (`sentProof: human`).
+   `fleet outbox mark-unsent ID --reason R` undoes a send recorded on a person's word (`sentBy` decide or human),
+   run by DECIDE on `not sent N` or by the human's own shell; every other caller is refused, and so is a send
+   OUTBOX or sync recorded from a receipt or a post. The draft goes back to the state it had (`sentPrior`; for an
+   older record, verified or staged when its text is still the verified one, else drafted), the undo is kept on the
+   draft (`unsent`) and logged (`unsent`), and its card, `send N` and `add` with the same id work again. Sync does not
+   flip an undone draft back to sent from the whosaid list; the whosaid copy stays closed, and mark-unsent says so.
    With the whosaid format a draft whose text lives in whosaid is in two stores, so each of these records also
    closes it in whosaid (`adapter.close`, default `whosaid drafts mark-sent ID`, plus `--message MID` when the
    message id is known; #608). Left open there, whosaid's `always_merge` would fold the next draft for the same chat

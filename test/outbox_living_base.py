@@ -168,8 +168,8 @@ class LivingBase(unittest.TestCase):
         out = self.fleet("preview", mid, "--card", desk="decide")
         return out, int(re.search(r"^Send card: (\d+) ", out, re.M).group(1))
 
-    def typed(self, words, rc=0):
-        """What the human types in DECIDE: the queue names the command, and DECIDE runs it."""
+    def typed(self, words, rc=0, run_rc=0):
+        """What the human types in DECIDE: the queue names the command, and DECIDE runs it (run_rc: its exit code)."""
         argv = self.argv(desk="decide")[:-1] + ["decisions", "queue", "input", "--", words]
         p = subprocess.run(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8",
                            timeout=90)
@@ -177,7 +177,7 @@ class LivingBase(unittest.TestCase):
         route = json.loads(p.stdout) if rc == 0 else {}
         if route.get("run"):
             self.assertEqual(route["run"][:2], ["fleet", "outbox"])
-            self.fleet(*route["run"][2:], desk="decide")
+            self.fleet(*route["run"][2:], desk="decide", rc=run_rc)
         return route or p.stdout
 
     def ready(self, mid, text="The report is done.\n", **kw):

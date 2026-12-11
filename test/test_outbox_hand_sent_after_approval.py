@@ -77,10 +77,14 @@ class HandSentAfterApproval(LivingBase):
         route = self.typed("not sent %d" % card["number"])
         self.assertIsNone(route["run"])
         self.assertEqual(self.ledger(), before)
-        route = self.typed("sent %d" % card["number"])
+        # Issue #619: `sent N` alone records nothing; with no post of the human's to match, the kit asks first.
+        route = self.typed("sent %d" % card["number"], run_rc=3)
         self.assertEqual(route["run"], ["fleet", "outbox", "mark-sent", "hand-1", "--version", card["version"]])
+        self.assertEqual(self.status("hand-1")["state"], "approved")
+        route = self.typed("confirm sent %d" % card["number"])
+        self.assertEqual(route["run"][-1], "--confirmed")
         row = self.row("hand-1")
-        self.assertEqual((row["state"], row["sentBy"]), ("sent", "decide"))
+        self.assertEqual((row["state"], row["sentBy"], row["sentProof"]), ("sent", "decide", "confirmed"))
         self.no_second_send("hand-1")
 
     def test_outbox_still_cannot_record_a_send(self):

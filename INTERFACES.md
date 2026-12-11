@@ -385,8 +385,8 @@ fleet decisions queue input [--shown RECEIPT] [--send-card N ID VERSION] [--cont
                                          DECIDE's typed line. Human or DECIDE only (exit 4 otherwise). Prints one JSON line, exit 0:
                                          {"route":"quiz"} when --context quiz; {"route":"send",number,id,version} for `send N` with
                                          a matching --send-card (else exit 1); {"route":"sent",number,id,version,run,note} for
-                                         `sent [N]` or `not sent [N]` (`run` is a `fleet outbox` argv or null, nothing recorded here;
-                                         exit 1 when no copied or unclear draft is shown as N, and without
+                                         `sent [N]`, `confirm sent N` or `not sent [N]` (`run` is a `fleet outbox` argv or null, nothing recorded here;
+                                         exit 1 when no copied, unclear, approved or waiting draft is shown as N (for `not sent N`: also none sent on a word), and without
                                          N when several drafts or a call are showing, the queue file can't be read, or the draft was
                                          copied after its card); {"route":"decision"} for any other
                                          words (the caller handles them). `Q3`, `3` or `Q3?` open that call; `later [Q3] [until T]`
@@ -1074,8 +1074,15 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   new row in the Messages database. Exit 3: nothing was sent, `{"ok": false, "sent": false, "reason": CODE}`. Exit 4: unclear.
   `FLEET_MESSAGES_PROOF_WAIT` shortens the 20 s wait for proof (tests). The card of a Messages draft also has
   `Goes to: one person` or `Goes to: a group`, when the chat's id says which.
-- `mark-sent ID [--version V] [--message MID]`: the live DECIDE desk, which must pass the shown version, or the human's own shell.
-  `--by` is accepted and ignored. Exit 4: the draft changed since the card.
+- `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
+  human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
+  one post of the human's own in the chat (`sentProof: chat`) or with `--confirmed` after its question (#619); otherwise it
+  saves the question on the draft, prints `ASK sent N: ...`, records nothing and exits 3. `--confirmed` with no open
+  question for that card exits 1.
+- `mark-unsent ID --reason R`: DECIDE (on `not sent N`) or the human's own shell (#619). Undoes a send recorded on a
+  person's word (`sentBy` decide or human): the draft goes back to its earlier state, the undo is kept in `unsent` and
+  logged as `unsent`. On a draft with an open `sent N` question it withdraws the question. Exit 1 otherwise, also for a
+  send OUTBOX or sync recorded.
 - `merge ID [--json]` prints every text that waits to be combined and a token. `merge ID --token T --text-file F|-` stores the
   combined text as a new version (drafted). It is refused when another text arrived since that token. Until then the draft can't
   be verified, approved or sent.

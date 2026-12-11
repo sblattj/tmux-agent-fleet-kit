@@ -216,20 +216,21 @@ def unclear_card(a, cfg):
 
 # ---- who may record a send ----------------------------------------------------------------------------------
 
-def recorder(a):
-    """Who records this mark-sent: "decide" or "human". Everyone else is refused, OUTBOX included: the desk that sends
-    must not also declare an unclear send delivered."""
+def recorder(a, verb="mark-sent"):
+    """Who records this mark-sent (or mark-unsent, #619): "decide" or "human". Everyone else is refused, OUTBOX
+    included: the desk that sends must not also declare an unclear send delivered, or undo one."""
     role = ob.caller_role()
     try:
         kind, why = ob.resolve_caller()
     except (OSError, subprocess.SubprocessError):
-        raise ob.Fail("mark-sent: could not resolve the caller")
+        raise ob.Fail("%s: could not resolve the caller" % verb)
     if kind not in ("decide", "human") or (role and (role != "decide" or kind != "decide")):
-        raise ob.Fail("mark-sent: only DECIDE, after the human typed sent NUMBER, or the human's own shell records a send "
-                      "(%s)" % (why if kind not in ("decide", "human") else "FLEET_ROLE is " + role))
-    if kind == "decide" and not a.version:
+        raise ob.Fail("%s: only DECIDE, after the human typed %s NUMBER, or the human's own shell records %s (%s)" % (
+            verb, "sent" if verb == "mark-sent" else "not sent", "a send" if verb == "mark-sent" else "that",
+            why if kind not in ("decide", "human") else "FLEET_ROLE is " + role))
+    if verb == "mark-sent" and kind == "decide" and not a.version:
         raise ob.Fail("mark-sent: DECIDE passes the --version of the card it showed")
-    if a.by:
+    if getattr(a, "by", None):
         print("WARN --by is ignored; the caller is recorded as %s" % kind, file=sys.stderr)
     return kind
 
@@ -360,7 +361,10 @@ def describe(mid, m, approvals, blocked, cfg):
     if shown.get("cardCopied") is True:
         entry["cardCopied"] = True
     if m["state"] == "sent":
-        return {**entry, "state": "sent"} if ob.fresh(m.get("sentAt")) else None
+        # A send recorded on a person's word can be undone with not sent N (#619); say whose word it was.
+        return {**entry, "state": "sent", "sentBy": m.get("sentBy")} if ob.fresh(m.get("sentAt")) else None
+    if ob.sent_ask(m):
+        entry["sentAsk"] = True
     rows = [r for r in approvals if r["id"] == mid]
     unsettled = later_piece("unsettled") or (lambda rs: [r for r in rs if r["used"] and r.get("version")])
     spent = unsettled(rows)
@@ -464,17 +468,55 @@ def drafts_line(state_dir):
     return "Drafts: %s." % ", ".join(parts) if parts else ""
 
 
+def sent_on_a_word(state_dir, number):
+    """Sent drafts recorded on a person's word whose card was `number`, read from the ledger itself: the status list
+    drops a send after AUTHORITY_TTL, and an old wrong record must still be undone with `not sent N` (#619). Card numbers
+    are never reused, so the number names one draft."""
+    try:
+        with open(os.path.join(state_dir, "outbox", "ledger.json"), encoding="utf-8") as f:
+            rows = json.load(f)
+        hits = [{"id": mid, "version": (m.get("sendPreview") or {}).get("version"), "number": number, "state": "sent"}
+                for mid, m in rows.items() if isinstance(m, dict) and m.get("state") == "sent"
+                and m.get("sentBy") in ("decide", "human") and (m.get("sendPreview") or {}).get("number") == number]
+    except (OSError, ValueError, AttributeError):
+        return []
+    return hits if len(hits) == 1 else []
+
+
 def sent_route(words, state_dir, call_showing):
-    """The route for `sent 3`, `not sent 3`, or the bare words; None when they're ordinary input. It records nothing."""
-    typed = re.fullmatch(r"(not\s+)?sent(?:\s+([1-9]\d*))?", words.strip(), re.I)
-    if not typed:
+    """The route for `sent 3`, `not sent 3`, `confirm sent 3`, or the bare words; None when they're ordinary input. It
+    records nothing. Issue #619: `sent N` alone never records a send. Its `run` asks the kit, which records it on one
+    post of the human's own in the chat or else asks `confirm sent N`; `not sent N` undoes a send recorded on a word."""
+    typed = re.fullmatch(r"(confirm\s+)?(not\s+)?sent(?:\s+([1-9]\d*))?", words.strip(), re.I)
+    if not typed or typed[1] and typed[2]:
         return None
-    arrived, number = not typed[1], int(typed[2]) if typed[2] else None
+    confirm, arrived, number = bool(typed[1]), not typed[2], int(typed[3]) if typed[3] else None
     found = ask_status(state_dir)
     if found is None:
-        if number is None:
+        if number is None and not confirm:
             return None
         raise ValueError("The draft list can't be read, so nothing was recorded. Run fleet outbox status.")
+    if confirm:
+        if number is None:
+            raise ValueError("Confirm which draft? Type confirm sent NUMBER.")
+        hit = [d for d in found["drafts"] if d.get("sentAsk") and d.get("number") == number]
+        if len(hit) != 1:
+            raise ValueError("No sent %d question is open, so nothing was recorded. Type sent %d first." % (number, number))
+        d = hit[0]
+        return {"route": "sent", "text": words, "words": "confirm sent %d" % number, "number": number, "id": d["id"],
+                "version": d["version"], "run": ["fleet", "outbox", "mark-sent", d["id"], "--version", d["version"],
+                                                 "--confirmed"], "note": ""}
+    if number is not None and not arrived:
+        # Undo a send recorded on a person's word, or withdraw an open question about it.
+        recorded = [d for d in found["drafts"] if d.get("number") == number
+                    and (d["state"] == "sent" and d.get("sentBy") in ("decide", "human") or d.get("sentAsk"))]
+        if not recorded:
+            recorded = sent_on_a_word(state_dir, number)
+        if len(recorded) == 1:
+            d = recorded[0]
+            return {"route": "sent", "text": words, "words": "not sent %d" % number, "number": number, "id": d["id"],
+                    "version": d["version"], "run": ["fleet", "outbox", "mark-unsent", d["id"], "--reason",
+                                                     "not sent %d, the human said in DECIDE" % number], "note": ""}
     # A draft that could be sent from here may have been copied and sent by hand all the same.
     asked = [d for d in found["drafts"] if d["state"] in ("copy", "unclear") and d.get("card") == d["state"]
              or d["state"] in ("copy", "waiting", "expired") and d.get("copied") and d.get("card")]
@@ -482,7 +524,8 @@ def sent_route(words, state_dir, call_showing):
     # Issue #607: an approved draft the human then sent by hand before OUTBOX did. Only by its number: the bare word
     # answers a card that asked, and nothing asked about this one. Recording it closes the draft, so OUTBOX's send of it
     # is refused; a send already under way shows as sending or unclear, never as approved.
-    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired") and type(d.get("number")) is int
+    # Issue #619: a card whose send N was refused or never typed ("waiting") too; the kit asks before it records.
+    hand = [d for d in found["drafts"] if d["state"] in ("approved", "expired", "waiting") and type(d.get("number")) is int
             and d.get("version") and d not in asked]
     if number is None:
         if not asked:

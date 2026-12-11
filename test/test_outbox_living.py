@@ -332,7 +332,8 @@ class Living(LivingBase):
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
-                 "repair-approvals": None}
+                 # #619: only a send recorded on a person's word, or an open sent N question, is undone; none here
+                 "mark-unsent": [], "repair-approvals": None}
         code = ("import json, sys; sys.path.insert(0, %r); import fleet_outbox as o; "
                 "print(json.dumps([sorted(o.VERBS), o.STATES]))" % str(HERE.parent / "lib"))
         verbs, states = json.loads(subprocess.check_output([sys.executable, "-c", code], env=self.env, timeout=30))
@@ -403,12 +404,12 @@ class Living(LivingBase):
                     args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
                             "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
                             "approve": ["--version", "v", "--words", "send 1"],
-                            "drop-ask": ["--reason", "moot"],
+                            "drop-ask": ["--reason", "moot"], "mark-unsent": ["--reason", "moot"],
                             "drop": ["--with-merged"] if state.endswith("+") else [],
                             # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
                             "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
                     desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox",
-                            "mark-sent": "human"}.get(verb)
+                            "mark-sent": "human", "mark-unsent": "human"}.get(verb)
                     if ok and verb == "approve":
                         card = self.preview("d1")
                         args = ["--version", card["version"], "--words", "send %d" % card["number"]]

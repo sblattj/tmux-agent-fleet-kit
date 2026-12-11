@@ -35,9 +35,16 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     never a new lane); an approved or staged draft turns stale. The refresh engine
                                     calls this in-process; the verb is for tests and a hand run (#557)
   fleet outbox drop ID [--reason R] [--with-merged]
-  fleet outbox mark-sent ID [--version V] [--message MID]
+  fleet outbox mark-sent ID [--version V] [--message MID] [--confirmed]
                                     the human says it was sent (sync does this too when the adapter says so). Only for
-                                    DECIDE, with the version it showed, and for the human's own shell
+                                    DECIDE, with the version it showed, and for the human's own shell. From DECIDE a word
+                                    alone records nothing (#619): one post of the human's own in the chat records it
+                                    (adapter.posted), else it asks `sent N: confirm you pasted and sent it yourself`,
+                                    exit 3, and records only with --confirmed after the human typed confirm sent N
+  fleet outbox mark-unsent ID --reason R
+                                    undo a send recorded on a person's word (DECIDE's sent N or the human's shell): the
+                                    draft goes back to its earlier state, so its card and send N work again; or withdraw
+                                    an open sent N question. Only DECIDE and the human's own shell; logged (#619)
   fleet outbox status [--json]      each draft's number and state: waiting, approved, expired, sending, unclear, copy,
                                     sent. Read-only, for everyone, no recipients and no text
   fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only)
@@ -144,6 +151,7 @@ VERBS = {
     "approve": (READY, ()),
     "send": (READY, ()),
     "mark-sent": (OPEN + (UNCLEAR,), ()),
+    "mark-unsent": (OPEN + ("sent",), ()),
     "drop": (OPEN + (UNCLEAR,), OPEN),
     "answer": ((UNCLEAR,), (UNCLEAR,)),
     "repair-approvals": (OPEN, OPEN),
@@ -1061,12 +1069,109 @@ def cmd_drop(a):
     return _transition(a, "drop", "dropped", droppedReason=a.reason or "dropped", reason=a.reason or "dropped")
 
 
+# Issue #619: a person's word records a send only with proof. The human's own shell is the human; DECIDE relays a typed
+# `sent N`, which can be a slip for `send N`, so from DECIDE it records on one post of the human's own in the chat, or on
+# `confirm sent N` typed after the kit asked. Words that record a send stay undoable with mark-unsent.
+ASK_TTL = 30 * 60
+BY_WORD = ("decide", "human")  # sentBy values a person's word wrote; mark-unsent undoes only these
+
+
+def sent_ask(m, version=None):
+    """The open `sent N` question on this draft, or None. It lasts ASK_TTL and only for the card it was asked on."""
+    ask = m.get("sentAsk")
+    if not isinstance(ask, dict) or m.get("state") not in OPEN + (UNCLEAR,):
+        return None
+    t = parse_iso(ask.get("at"))
+    if t is None or not 0 <= now() - t < ASK_TTL or ask.get("version") != (m.get("sendPreview") or {}).get("version"):
+        return None
+    return ask if version is None or ask.get("version") == version else None
+
+
 def cmd_mark_sent(a):
     by = desk.recorder(a)
-    rc = _transition(a, "mark-sent", "sent", seen=desk.as_shown(a.version),
-                     messageId=a.message, sentAt=iso(), sentBy=by)
+    proof = "human" if by == "human" else None
+    if by == "decide" and a.confirmed:
+        def confirmed(m):
+            if not sent_ask(m, a.version):
+                raise Fail("mark-sent: no open sent N question for this card, so nothing was recorded; type sent N "
+                           "again and answer its question")
+        proof = "confirmed"
+    elif by == "decide":
+        matched = living.posted_once(load_config(), only=a.id, version=a.version)
+        with Locked():
+            m = get(load_ledger(), a.id)
+        if m["state"] == "sent" and m.get("sentProof") == "chat":
+            print("OK %s sent (message %s is in the chat)" % (a.id, m.get("messageId")))
+            return 0
+        for kind, mid, what in matched:
+            if kind == "WARN":
+                print("WARN %s: %s" % (mid, what))
+        return ask_sent(a)
+
+    def seen(m):
+        desk.as_shown(a.version)(m)
+        if proof == "confirmed":
+            confirmed(m)
+        if m["state"] in OPEN + (UNCLEAR,):
+            m["sentPrior"] = m["state"]
+        m.pop("sentAsk", None)
+    rc = _transition(a, "mark-sent", "sent", seen=seen, messageId=a.message, sentAt=iso(), sentBy=by, sentProof=proof)
     living.close_in_whosaid(a.id, a.message)
     return rc
+
+
+def ask_sent(a):
+    """Record the open question and print it. Nothing is recorded as sent, and OUTBOX's send waits while it is open."""
+    with Locked():
+        d = load_ledger()
+        m = get(d, a.id)
+        desk.as_shown(a.version)(m)
+        check(m, "mark-sent")
+        number = (m.get("sendPreview") or {}).get("number")
+        m["sentAsk"] = {"version": a.version, "number": number, "at": iso()}
+        save_ledger(d)
+        log("sent-ask", m, number=number)
+    n = number if type(number) is int else "N"
+    print("ASK sent %s: confirm you pasted and sent it yourself. Type confirm sent %s if you did, or not sent %s if you "
+          "didn't (send %s sends it). Nothing was recorded." % (n, n, n, n))
+    return 3
+
+
+def cmd_mark_unsent(a):
+    by = desk.recorder(a, "mark-unsent")
+    reason = (a.reason or "").strip()
+    if not reason:
+        raise Fail("mark-unsent: --reason is required")
+    with Locked():
+        d = load_ledger()
+        m = get(d, a.id)
+        check(m, "mark-unsent")
+        if m["state"] != "sent":
+            if not m.get("sentAsk"):
+                raise Fail("%s is %s and has no open sent N question; nothing to undo" % (a.id, m["state"]))
+            m.pop("sentAsk")
+            save_ledger(d)
+            log("sent-ask-withdrawn", m, reason=reason, by=by)
+            print("OK %s: the sent question is withdrawn; it stays %s" % (a.id, m["state"]))
+            return 0
+        if m.get("sentBy") not in BY_WORD:
+            raise Fail("mark-unsent: %s was recorded sent by %s, not on a person's word; nothing was changed"
+                       % (a.id, m.get("sentBy") or "an unknown recorder"))
+        prior = m.get("sentPrior")
+        if prior not in OPEN + (UNCLEAR,):  # recorded before #619 kept it
+            prior = (("staged" if m.get("stagedSha") and m.get("stagedSha") == m.get("sha") else "verified")
+                     if m.get("verifiedSha") and m.get("verifiedSha") == m.get("sha") else "drafted")
+        was = {k: m.pop(k) for k in ("sentAt", "sentBy", "sentProof", "messageId", "sentPrior") if k in m}
+        set_state(m, prior)
+        m.setdefault("unsent", []).append({"at": iso(), "by": by, "reason": reason[:200], "sentBy": was.get("sentBy"),
+                                           "sentAt": was.get("sentAt")})
+        save_ledger(d)
+        log("unsent", m, reason=reason, by=by, was=was.get("sentBy"))
+    print("OK %s %s (the send recorded on %s's word is undone)" % (a.id, prior, was.get("sentBy")))
+    if load_config()["adapter"]["format"] == "whosaid":
+        print("WARN %s: whosaid may still list it sent; the kit no longer counts that as sent, and nothing reopens it "
+              "in whosaid" % a.id)
+    return 0
 
 
 def flags(m, d):
@@ -1217,6 +1322,8 @@ def sync_once(cfg, timeout=None, wait=None):
                 log("sync-new", dict(m, sha=r.get("sha")), state=r["state"])
             elif dispatch.holds(m, r["state"]):
                 changes.append(("held", m["id"], "stale until verified again (refresh %s)" % m["refresh"]["id"]))
+            elif r["state"] == "sent" and m.get("unsent") and m["state"] in OPEN:
+                changes.append(("held", m["id"], "the chat app lists it sent; a person said it wasn't (mark-unsent)"))
             elif m["state"] != r["state"] and m["state"] != "sent":
                 changes.append(("state", m["id"], "%s -> %s" % (m["state"], r["state"])))
                 valid = receipt_message_id(r.get("messageId")) is not None  # anything else could be message text
@@ -1895,9 +2002,20 @@ def cmd_approve(a):
                 row["turn"] = a.turn
             record_approval(row)
             log("approve", m, approval=aid, words=words, approvedBy=row["by"])
+    withdraw_ask(a.id, "send %d" % shown["number"])
     print("OK %s %s for %s: %s" % ("already approved," if earlier else "approval", row["approval"], a.id, words))
     desk.tell_outbox(row)
     return 0
+
+
+def withdraw_ask(mid, words):
+    """A send N typed for this card answers an open sent N question: the human wants it sent (#619)."""
+    with Locked():
+        d = load_ledger()
+        m = d.get(mid)
+        if m and m.pop("sentAsk", None) is not None:
+            save_ledger(d)
+            log("sent-ask-withdrawn", m, reason=words)
 
 
 def live_approval(mid, shown, fingerprint, require_typed_turn):
@@ -2178,6 +2296,9 @@ def cmd_send(a):
             if not shown:
                 raise Fail("send: show the current preview in DECIDE first")
             desk.require_way(current, binding["app"], m, shown, "send")  # first, so the refusal names the setting
+            if sent_ask(m):  # issue #619: the human may have sent it by hand; one answer in DECIDE settles which
+                raise Fail("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent "
+                           "or not sent in DECIDE" % (a.id, m["sentAsk"].get("number")))
             if living.for_app(current, binding["app"]) != cfg:
                 raise Fail("send: %s changed just now; run it again" % cfg["path"])
             if shown["fingerprint"] != fingerprint:
@@ -2335,7 +2456,12 @@ def main(argv=None):
     x.add_argument("id")
     x.add_argument("--message")
     x.add_argument("--version", help="the version on the card DECIDE showed; DECIDE must pass it")
+    x.add_argument("--confirmed", action="store_true",
+                   help="the human typed confirm sent N after the kit asked (DECIDE only)")
     x.add_argument("--by", help="ignored; the checked caller is recorded")
+    x = sp.add_parser("mark-unsent")
+    x.add_argument("id")
+    x.add_argument("--reason", required=True)
     x = sp.add_parser("ll")
     x.add_argument("--all", action="store_true")
     x.add_argument("--json", action="store_true")
@@ -2371,6 +2497,7 @@ def main(argv=None):
         print(__doc__)
         return 2
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
+          "mark-unsent": cmd_mark_unsent,
           "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
           "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
           "status": desk.cmd_status, **more}[a.verb]
