@@ -25,14 +25,13 @@ me=${BASH_SOURCE[0]}
 here=$(cd "${me%/*}" 2>/dev/null && pwd -P) || here=
 name=${me##*/}
 
-# PATH without this directory (compared resolved, so a symlinked or relative entry is dropped too)
+# PATH without this directory, by -ef (same dir, so a symlinked, relative or /var vs /private/var spelling is dropped
+# too, with no subshell per entry). A string compare missed a link to the shim in a dir PATH spells another way, and
+# the shim then found and exec'd itself forever (issue #617).
 newpath= IFS_OLD=$IFS
 IFS=:
 for d in $PATH; do
-  [ -n "$here" ] && [ "$d" = "$here" ] && continue
-  case ${d%/} in  # only an entry named like this dir is worth resolving (no subshell per PATH entry)
-    *pr-shim) r=$( cd "$d" 2>/dev/null && pwd -P ) || r=$d; [ -n "$here" ] && [ "$r" = "$here" ] && continue ;;
-  esac
+  [ -n "$here" ] && [ -n "$d" ] && [ "$d" -ef "$here" ] && continue
   newpath=${newpath:+$newpath:}$d
 done
 IFS=$IFS_OLD

@@ -248,6 +248,20 @@ for d in /usr/bin /bin; do for f in "$d"/*; do b=${f##*/}; [ "$b" = gh ] || [ -e
 out=$(FLEET_NAME=cx PATH=$SHIM:$NOGH gh pr create 2>&1); rs=$?
 eq "no real gh: exit 127" "$rs" 127
 
+# issue #617: a gh (or glab) linked to the shim from a dir PATH spells another way (macOS /var is a link to
+# /private/var) is the shim's own dir: it is dropped, so the shim never finds and execs itself forever
+mkdir -p "$T/linked-real"; ln -s linked-real "$T/linked"
+ln -s "$SHIM/gh" "$T/linked-real/gh"; ln -s "$SHIM/glab" "$T/linked-real/glab"
+for n in gh:"other: api x" glab:"merge_requests/5"; do
+  want=${n#*:} n=${n%%:*}
+  # bounded by a parent that kills the child: an alarm set before exec does not stop the shim's loop
+  out=$(PATH=$T/linked:$BASEPATH perl -e '$p = fork; if (!$p) { exec @ARGV; exit 127 }
+    $SIG{ALRM} = sub { kill 9, $p; waitpid $p, 0; exit 124 }; alarm 20; waitpid $p, 0; exit($? >> 8)' \
+    "$T/linked/$n" api x 2>/dev/null); rs=$?
+  eq "$n linked to the shim via another spelling of its dir: exit 0, no self-exec loop" "$rs" 0
+  has "$n linked to the shim via another spelling of its dir: the real $n ran" "$out" "$want"
+done
+
 # ---- (3) issue #238: a codex lane's login shell, against the user's own login PATH
 if [ -z "$ZSH" ]; then echo "SKIP (3) codex zsh login shell: no zsh on this box"; else
 roster pr-cx-probe codex "$(sid 50)" pr-cx-alt codex "$(sid 51)" pr-cx-nowrap codex "$(sid 52)"
