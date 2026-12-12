@@ -3255,6 +3255,42 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
 - Going back to an older kit with items in `account-routing/out`, `in` or `kept` leaves them unread: run `keep-here` for each
   fleet, then one `fleet inbox poll` with the mail and chat switches on, first.
 
+## fleet calendar ingest (lib/fleet_calendar_ingest.py, issue #651, the ingest part)
+
+The primary fleet's side of the fleet calendar forward; its INBOX runs it when a transfer's `RELAY-FILE` or `CAL-EVENT` notice arrives (this verb has no timer or hook of its own; one way: nothing goes back to the sending fleets). The record shape and the notice are under "CAL-EVENT" (the
+sender part owns that section); this section only says what the home fleet does with them.
+
+- `fleet calendar ingest XFER|PATH [--drop DIR] [--dry-run] [--json]` applies one dropped relay transfer that
+  carries `cal-events.jsonl`. XFER is the transfer id from the `RELAY-FILE` or `CAL-EVENT` notice; PATH is the
+  transfer dir (`<drop>/<fleet>/<xfer>`) or its `cal-events.jsonl`. The transfer is looked up in `<drop>/index.jsonl`
+  (`<drop>` = `--drop`, else `$FLEET_RELAY_DROP`, else relay.json `self.files_dir`, else `relay/files`), and the
+  sending fleet is the index row's `from`, never the record's `fleet`: a record whose `fleet` differs is refused.
+- Opt-in: inbox.toml `[calendar_forward]` (the shared table; off by default): `enabled = true`, `primary = "FLEET"` (the designated primary fleet; unless it is set and equals relay.json `self.name`, every line is refused), `ingest_fleets =
+  ["FLEET", ...]` (a fleet not named is refused, every line) and `ingest_token = "REF"`, a credential reference
+  (`env:`, `keychain:` or `cmd:`; a literal is refused, exit 2) that gives a Google OAuth access token with the one
+  scope `https://www.googleapis.com/auth/calendar.app.created`. INBOX's loader accepts the table and ignores it. The
+  primary fleet's own name (relay.json `self.name`) is refused: its own times stay in busy.json, which the conflict
+  check reads as fleet `here`.
+- Per line: exactly the CAL-EVENT v1 keys (a key outside them, `v` other than 1, a bad uid, time, title, attendee
+  list, or a cancel with more than `v, fleet, uid, op, updated`: refused). A record whose `updated` is not newer than
+  the stored one for that uid is skipped, so a replayed file sends no request; a cancel is kept, so a late older
+  upsert cannot bring the event back.
+- Google (`FLEET_CALENDAR_GOOGLE_API`, the #650 endpoint variable): the fleet's sub-calendar `Fleet FLEET` is created
+  (calendars.insert) when the state has none. An upsert inserts with the uid as the event id (64 lowercase hex is valid
+  base32hex) or updates it when it is live; a 409 on insert becomes an update. Every event is `visibility: private`,
+  no reminders, no Google attendees (first names go in the description as `With: ...`), written with
+  `sendUpdates=none`; busy maps to `transparency: opaque`, free to `transparent`, tentative to `status: tentative`;
+  all-day records write `date` bodies (end exclusive). A cancel deletes the event; 404 or 410 counts as done.
+- Store: `$FLEET_STATE/calendar/fleet-events/<fleet>.jsonl`, mode 0600, the latest applied record per uid as it came
+  (cancels as `op: cancel`); the conflict check reads that dir. State: `$FLEET_STATE/calendar/forward/state.json`
+  (the sub-calendar id per fleet) and `ingest.jsonl` (per line: transfer, line number, uid, result, refusal reason;
+  never a title, time or attendee), both 0600.
+- `--dry-run` validates and prints `would-create-calendar`, `would-create`, `would-update`, `would-delete` or
+  `skipped`; it sends no request and writes no store, state or log.
+- Exit: 0 every line applied or skipped; 1 a line refused or a provider error; 2 usage or config; 3 the token was
+  refused (401/403) or did not resolve: the line names the scope, and the lane hands it to AUTH with
+  `fleet auth ask`. The kit never starts a sign-in.
+
 ## Four desks (docs/design/four-desks.md, v0.2.0)
 
 - `bin/fleet` dispatches `watch|learn|probe` to `bin/fleet-watch`, `bin/fleet-learn`, `bin/fleet-probe` (no role guard;

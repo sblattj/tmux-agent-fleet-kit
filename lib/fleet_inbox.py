@@ -92,7 +92,7 @@ def config_path():
 
 
 def parse_subset(text):
-    """Parse [switches] and [sources.NAME] on Python versions without tomllib."""
+    """Parse [switches], [sources.NAME] and [calendar_forward] on Python versions without tomllib."""
     doc, cur = {}, None
     for n, raw in enumerate(text.splitlines(), 1):
         s = fleet_roles._strip_comment(raw)
@@ -110,10 +110,15 @@ def parse_subset(text):
                 raise ValueError("line %d: duplicate switches table" % n)
             cur = doc["switches"] = {}
             continue
+        if re.fullmatch(r"\[\s*calendar_forward\s*\]", s):
+            if "calendar_forward" in doc:
+                raise ValueError("line %d: duplicate calendar_forward table" % n)
+            cur = doc["calendar_forward"] = {}
+            continue
         if s.startswith("["):
-            raise ValueError("line %d: only [switches] and [sources.NAME] tables are known here" % n)
+            raise ValueError("line %d: only [switches], [sources.NAME] and [calendar_forward] tables are known here" % n)
         if "=" not in s or cur is None:
-            raise ValueError("line %d: expected key = value under [switches] or [sources.NAME]" % n)
+            raise ValueError("line %d: expected key = value under [switches], [sources.NAME] or [calendar_forward]" % n)
         k, v = (x.strip() for x in s.split("=", 1))
         if k in cur:
             raise ValueError("line %d: duplicate config key" % n)
@@ -151,7 +156,8 @@ def load_config(path):
         return {}, switches
     except (OSError, ValueError) as e:
         raise ConfigError("%s: %s" % (path, e)) from e
-    unknown = sorted(set(doc) - {"switches", "sources"})
+    # [calendar_forward] is the fleet calendar forward's opt-in table (read by fleet_calendar_ingest); INBOX ignores it
+    unknown = sorted(set(doc) - {"switches", "sources", "calendar_forward"})
     if unknown:
         raise ConfigError("%s: unknown top-level config key(s): %s" % (path, ", ".join(unknown)))
     overrides = doc.get("switches", {})
