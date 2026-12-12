@@ -127,12 +127,16 @@ inst "$h" agy.sh >/dev/null 2>&1; eq "lanes: agy.sh exits 0" "$?" 0
 check "lanes: no agy global rule" test ! -e "$h/.gemini/config/rules/fleet-rules.md"
 check "lanes: agy fleet-worker body carries the rules" grep -qF "$CANARY" "$h/.gemini/config/agents/fleet-worker.md"
 
-# ======================================================= a global-only install: refresh and uninstall leave role files alone
+# ======================================================= a global-only install: refresh renews role files (#625), uninstall leaves them alone
 g=$tmp/ghome; mkdir -p "$g/.claude" "$g/.codex"; : > "$g/.claude/CLAUDE.md"
 inst "$g" codex.sh >/dev/null 2>&1; inst "$g" claude.sh >/dev/null 2>&1
 printf '# hand edit\n' >> "$g/.codex/fleet-worker.config.toml"; gck=$(cksum < "$g/.codex/fleet-worker.config.toml")
 rules "$g" refresh >/dev/null 2>&1; eq "global: refresh exits 0" "$?" 0
-eq "global: refresh does not rewrite a codex role profile" "$(cksum < "$g/.codex/fleet-worker.config.toml")" "$gck"
+# issue #625: refresh (and so fleet update) brings a global role profile back to the kit's text; the hand edit is kept
+# in the run's .fleet-bak copy, as an installer rerun does
+eq "global: refresh rewrites a hand-edited codex role profile to the kit's" "$(grep -c '# hand edit' "$g/.codex/fleet-worker.config.toml")" 0
+eq "global: the hand edit is kept in a .fleet-bak copy" "$(cat "$g"/.codex/fleet-worker.config.toml.fleet-bak.* 2>/dev/null | grep -c '# hand edit')" 1
+printf '# hand edit\n' >> "$g/.codex/fleet-worker.config.toml"; gck=$(cksum < "$g/.codex/fleet-worker.config.toml")
 check "global: rules.env records global" grep -qx 'FLEET_RULES_SCOPE=global' "$g/.config/fleet/rules.env"
 rules "$g" uninstall >/dev/null 2>&1
 eq "global: uninstall does not rewrite a codex role profile" "$(cksum < "$g/.codex/fleet-worker.config.toml")" "$gck"

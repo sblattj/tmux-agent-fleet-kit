@@ -7,6 +7,11 @@
 - `fleet-auth-githost whoami` could answer "the browser is not signed in" for a signed-in browser: it read the page's login and its load state in two separate reads, so a first read taken while the page was still loading, followed by a second one after it finished, looked like a loaded page with no login. Both now come from one read. This was the `test_auth_idp_front` flake (#621).
 - Test fix: `test_migration_v1.py` could read its writer-pid file between its creation and the pid being written, and fail on an empty pid. The file is now written whole and swapped in, and read once (#622).
 - `fleet doctor install` matches installed skill copies against rc tags too, so a copy a release candidate left behind reads as stale and names that rc, not as edited with local changes; a final release is still named ahead of its own rcs (#624).
+- `fleet update` (and `fleet rules refresh`) now refreshes the Antigravity skill copies, so an agy desk no longer keeps an old release's skills after an update, and re-renders the installed role files of every CLI (Codex profiles, OpenCode, Kiro and agy agents) in global rules scope too, not only in lanes scope. Only CLIs that have them are touched; an agy `--link` install stays linked. A hand edit to a role file is rewritten, as an installer rerun does, and kept in its `.fleet-bak.<run>` copy. The refresh runs from the new release, so updating from v1.0.0 picks it up (fixes #625).
+
+### Changed
+
+- `fleet update` now rewrites a hand-edited fleet role file (Codex profile, OpenCode, Kiro or agy agent) in global rules scope too, the same as an installer rerun. Your edit is kept in its `.fleet-bak.<run>` copy next to the file; put it back by hand if you still want it (#625).
 
 ## v1.0.0 (2026-12-11)
 

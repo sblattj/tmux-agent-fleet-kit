@@ -12,7 +12,8 @@
 #   Both: the updater checks the staged migration before replacing the installed kit, then applies it before
 #     refreshing installers. A failure exits nonzero. Rerun fleet update after fixing the cause.
 #     Then the bin symlinks in $FLEET_PREFIX/bin (default ~/.local/bin)
-#     that already point into ROOT are refreshed, and `tafk` is added next to a `fleet` link that points here, the rules layer is re-rendered,
+#     that already point into ROOT are refreshed, and `tafk` is added next to a `fleet` link that points here, the rules layer is re-rendered
+#     (install/rules.sh refresh, from the new tree: also the installed role files of every CLI and the agy skill copies, issue #625),
 #     and the Claude Code plugin is checked (issue #284): when the fleet-kit marketplace in
 #     ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json is a directory that no longer exists (the checkout was moved or
 #     deleted), it is re-pointed here (install/claude.sh --plugin-only: `claude plugin marketplace add ROOT`); when it
@@ -485,7 +486,7 @@ preview_git_migration() {
 }
 
 refresh_rules() {
-  if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer (install/rules.sh refresh)"; return 0; fi
+  if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer, the installed role files and the agy skill copies (install/rules.sh refresh)"; return 0; fi
   [ -f "$ROOT/install/rules.sh" ] || return 0
   # issue #540: a saved name wins over the environment, which a long-lived tmux server can hold stale
   FLEET_RULES_KEEP_SAVED=1 FLEET_UPDATE_MIGRATION_HANDLED=1 bash "$ROOT/install/rules.sh" refresh || echo "WARN: fleet rules refresh failed; rerun: fleet rules refresh" >&2

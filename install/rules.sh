@@ -3,8 +3,10 @@
 #   refresh    re-render ~/.config/fleet/AGENTS.fleet.md from this kit with the names saved at install
 #              (rules.env), and refresh the copies that are merged rather than imported: the Codex block, the
 #              Kiro steering file and the Antigravity rule, each only where it is already installed
-#              Then the role prompts that carry the rules in lanes scope (issue #94) are re-rendered where they
-#              are installed: the Codex role profiles, the OpenCode fleet agents, the Kiro and agy fleet agents.
+#              Then the fleet role files are re-rendered where they are installed, in either scope (issue #625;
+#              in lanes scope they carry the rules, issue #94): the Codex role profiles, the OpenCode fleet
+#              agents, the Kiro and agy fleet agents. Last the agy skill copies, where any kit skill is installed
+#              there (a --link install stays linked; issue #625)
 #              --rules-scope lanes|global saves a new scope and moves the rules: lanes takes out the home-config
 #              copies (Claude import, Codex block, OpenCode instructions entry, Kiro steering, agy rule); global
 #              puts back the ones that refresh can (Codex block, OpenCode entry, Claude import) and says which
@@ -50,19 +52,44 @@ has_block() { [ -f "$1" ] && grep -q 'fleet-rules:begin' "$1"; }
 CODEX_HOME_DIR=${CODEX_HOME:-$HOME/.codex}
 KIRO_AGENTS=${KIRO_HOME:-$HOME/.kiro}/agents
 AGY_AGENTS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/agents
+AGY_SKILLS=${FLEET_AGY_HOME:-$HOME/.gemini}/config/skills
 some() { local f; for f in "$@"; do [ -e "$f" ] && return 0; done; return 1; }
 oc_agents() { [ -f "$OC/opencode.json" ] && jq -e '(.agent // {}) | keys | any(startswith("fleet-"))' "$OC/opencode.json" >/dev/null 2>&1; }
 
 # issue #94: the role prompts that carry the rules in lanes scope, re-rendered where a CLI's fleet roles are installed
 # (in global scope this writes them without the rules, so a move back to global cleans them up)
+# issue #625: `roles_refresh every` (refresh) runs in every scope. The role files are copies of the kit's roles/ (the
+# Codex profiles, the Kiro agents with the role text inline, the agy agents, the OpenCode agent entries), so a global
+# install that skipped this kept the old release's roles after fleet update. A hand edit is rewritten, as an installer
+# rerun does, and kept in the .fleet-bak.<run> copy fc_commit makes. Without `every` (uninstall) only when lanes scope
+# is involved, and the lanes-scope prompt dir is removed only on a move out of lanes scope.
 roles_refresh() {
-  # only when lanes scope is involved (now or before): a global-only install keeps its role files untouched
-  [ "$FC_RULES_SCOPE" = lanes ] || [ "$OLD_SCOPE" = lanes ] || return 0
+  local lanes=0
+  if [ "$FC_RULES_SCOPE" = lanes ] || [ "$OLD_SCOPE" = lanes ]; then lanes=1; fi
+  [ "$lanes" = 1 ] || [ "${1:-}" = every ] || return 0
   if want codex && some "$CODEX_HOME_DIR"/fleet-*.config.toml; then fc_install_codex_roles; fi
   if want opencode && oc_agents; then fc_install_opencode_roles "$OC/opencode.json"; fi
   if want kiro && some "$KIRO_AGENTS"/fleet-*.json; then fc_install_kiro_roles "$KIRO_AGENTS"; fi
   if want agy && some "$AGY_AGENTS"/fleet-*.md; then fc_install_agy_roles "$AGY_AGENTS"; fi
-  if [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] && { want opencode || ! oc_agents; }; then fc_rm_dir "$FC_LANES_DIR"; fi
+  if [ "$lanes" = 1 ] && [ "$FC_RULES_SCOPE" != lanes ] && [ -d "$FC_LANES_DIR" ] && { want opencode || ! oc_agents; }; then fc_rm_dir "$FC_LANES_DIR"; fi
+}
+# issue #625: agy is the one CLI that gets the kit skills as copies (install/agy.sh, fc_copy_skills); the Claude plugin
+# loads them from the checkout. Refresh them where any kit skill is installed, so fleet update moves them too, new
+# skills included. A --link install (every kit skill there a symlink) stays linked; a symlink to another tree is
+# left alone. Never fatal: a refusal (the dir is in a git repo, issue #81) is a WARN with the rerun command.
+skills_refresh() {
+  want agy || return 0
+  local d n any=0 link=1
+  for d in "$FC_REPO"/skills/*/; do
+    [ -d "$d" ] || continue
+    n=$(basename "$d")
+    if [ -L "$AGY_SKILLS/$n" ]; then any=1
+    elif [ -e "$AGY_SKILLS/$n" ]; then any=1; link=0
+    fi
+  done
+  [ "$any" = 1 ] || return 0
+  ( FC_LINK=$link; fc_guard_skills "$AGY_SKILLS"; fc_copy_skills "$AGY_SKILLS" ) \
+    || fc_warn "the agy skills in $AGY_SKILLS were not refreshed; rerun: fleet install agy --no-desks (add --allow-git-dir for a dir in a git repo)"
 }
 fc_rm_dir() {
   if [ "$FC_DRY" = 1 ]; then fc_say "would remove: lanes-scope prompts ($1)"; return 0; fi
@@ -160,7 +187,8 @@ case $cmd in
         if want agy && [ -f "$AGY_RULE" ]; then agy_render; fi
       fi
     fi
-    roles_refresh
+    roles_refresh every
+    skills_refresh
     fc_say "done: fleet rules refreshed ($FC_FLEET_MD, scope $FC_RULES_SCOPE)"
     ;;
   uninstall)
