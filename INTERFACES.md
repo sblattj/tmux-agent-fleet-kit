@@ -1289,6 +1289,27 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   refuses `calendar/`, the mail refs and a calendar source's seen and backlog files (`calendar data never leaves this
   fleet (#596)`), whatever the fleet.
 - `fleet inbox path`: the config path.
+- `fleet inbox calendar conflicts [--json] [--no-mark]` (`lib/fleet_calendar_conflicts.py`, refs #651): the
+  fleet calendar forward's conflict check, primary fleet only (the personal fleet the work fleets forward to). Off unless `conflicts = true` under `[calendar_forward]`
+  in inbox.toml (keys of this part: `conflicts` false, `conflict_free` false, `conflict_tentative` true; a non-boolean
+  is exit 2; off prints `calendar conflicts: off ...` on stderr, nothing on stdout, exit 0). Reads the merged calendar:
+  the CAL-EVENT records (see "CAL-EVENT") in `$FLEET_STATE/calendar/fleet-events/<fleet>.jsonl`, the latest per
+  (fleet, uid) by `updated` then file order, `op: cancel` removing it, a line with an unknown key, `v` other than 1, a
+  bad fleet, uid, busy or time skipped (`calendar conflicts: skipped N bad record(s)` on stderr), fleet `here`
+  refused; plus this fleet's own busy blocks from `busy.json` as fleet `here`, uid 16 hex of their times, no title.
+  A bare date reads as local midnight; an all-day event with no end is one day. Two events conflict when
+  `a.start < b.end and b.start < a.end` (back-to-back does not), both count (busy always, tentative and free by the
+  switches), neither ended before now, and they are not the same meeting on two fleets (same start, end and title,
+  case folded). Stdout, oldest first: `CAL-CONFLICT <key>[ changed] <A> x <B> options=keep|move|decline-draft`,
+  each event `START..END[ all-day] "TITLE"|(times only) fleet=FLEET` (title folded to one line, quotes and
+  backslashes dropped, cut at 120); then `CAL-CONFLICT-CLEAR <key>` for a stored pair no longer found that has not
+  ended. `--json`: `{"type": "conflict", "key", "changed", "events": [{fleet, uid, start, end, allDay, busy,
+  title}] x2}` or `{"type": "clear", "key"}`. Key `cc-` + 12 hex of sha256 over the two sorted `fleet:uid` names. A
+  pair prints again only when either event's start, end, allDay, busy or title changes. State
+  `$FLEET_STATE/calendar/conflicts.json` (600, `{"version": 1, "pairs": {key: {"sig", "end", "at"}}}`, no titles);
+  unreadable: exit 1, nothing printed. `--no-mark` writes nothing. INBOX forwards the lines to DECIDE, which keeps
+  one call per key (roles/inbox.md, roles/decide.md). `fleet relay send` refuses a text with a CAL-CONFLICT line and
+  `send-file` refuses the state file (under `calendar/`).
 - `fleet inbox routing status [--json] | keep-here FLEET`: account routing (issue #495, "Account routing").
   While routing is on or items wait, `poll` also reads `relay-mail` and `relay-chat`: items other fleets sent here.
 - Live transcript intake (lib/listen_sources/live_intake.py, issue #447) runs only while the `live` switch is on (default

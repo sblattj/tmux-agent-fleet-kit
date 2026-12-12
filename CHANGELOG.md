@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Calendar conflicts on the primary fleet (refs #651): `fleet inbox calendar conflicts` reads the merged calendar (every fleet's forwarded CAL-EVENT records plus this fleet's own busy blocks) and prints one `CAL-CONFLICT` line per pair of overlapping events, naming both with their time, scrubbed title and fleet, and the options keep, move and decline-draft. A pair prints once, again only when either event changes, and a cancel or a move apart prints `CAL-CONFLICT-CLEAR`. Back-to-back events are not a conflict; all-day events count; tentative counts and free does not unless `[calendar_forward]` says otherwise. Off by default: `conflicts = true` under `[calendar_forward]` in inbox.toml. INBOX forwards the lines to DECIDE, which opens one call per pair; a decline draft goes through OUTBOX. The lines and the state file never leave the fleet.
+
 ## v1.0.7 (2026-12-12)
 
 ### Upgrade
