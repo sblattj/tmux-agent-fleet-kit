@@ -146,18 +146,21 @@ class KeptApproval(LivingBase):
         out = self.fleet("approve", "d1", "--version", card["version"], "--words", "send %d" % card["number"], desk="decide")
         self.assertIn("already approved, %s" % kept, out)
 
-    def test_another_text_for_the_same_thread_voids_the_kept_approval(self):
+    def test_another_text_for_the_same_thread_stays_apart_and_keeps_the_approval(self):
+        # #628: a draft for d1's thread no longer folds into d1 on a not-sent return, so what was approved is still what goes
         self.ready("d1")
         self.approve("d1")
-        self.add("d2", "and one more thing", thread="t-2")
-        self.edit("d2", threadId="t-1")  # as if it came for d1's thread while d1 was being sent
+        self.assertIn("stays apart from d1", self.add("d2", "and one more thing"))
         self.answer_with(PROOF, 1)
         out = self.send("d1", rc=1)
-        self.assertIn("new preview", out)
-        self.assertFalse(any(r.get("retryOf") for r in self.approvals("d1")))
+        self.assertIn("send it again", out)
+        self.assertNotIn("new preview", out)
+        self.assertEqual((self.row("d2")["state"], "mergedInto" in self.row("d2")), ("drafted", False))
+        self.assertNotIn("merge", self.row("d1"))
+        self.assertTrue(any(r.get("retryOf") is None and r.get("outcome") == "not-sent" for r in self.approvals("d1")))
         self.answer_with(SENT)
-        self.send("d1", rc=1)
-        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("OK sent d1", self.send("d1"))
+        self.assertEqual(len(self.sent()), 2)
 
     def test_a_crash_between_the_journal_and_the_ledger_ends_the_same_way(self):
         site = self.root / "site2"

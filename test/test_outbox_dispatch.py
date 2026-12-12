@@ -176,7 +176,7 @@ class Dispatch(LivingBase):
         self.lane("lane-a")
         self.lane("lane-b")
         self.add("d1", "one\n", FLEET_NAME="lane-a")
-        self.add("d2", "two\n", chat="Pat (work)", FLEET_NAME="lane-b")
+        self.add("d2", "two\n", "--join", "d1", chat="Pat (work)", FLEET_NAME="lane-b")
         got = self.dispatch(self.row_for("d2"))  # a merged-away id follows the draft that holds its text
         self.assertEqual(sorted(got["d1"]["to"]), ["lane-a", "lane-b"])
         self.assertEqual((len(self.inbox("lane-a", "refresh")), len(self.inbox("lane-b", "refresh"))), (1, 1))

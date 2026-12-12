@@ -10,7 +10,8 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
         record a draft (state drafted). With text, the body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
         refused with an ASK line, exit 3, instead of overwriting it: --join OLD drops OLD into ID, --separate keeps
-        both. An open draft with the same --app and the same exact --thread takes the new one in instead (MERGE line).
+        both. Drafts with the same --app and the same exact --thread stay separate (NOTE line); --join OLD merges ID
+        with OLD only and keeps both texts (MERGE line), for fleet outbox merge to combine (#628).
         Re-adding an open ID with new text records the new hash (staged -> stale)
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
   fleet outbox stage ID [--replace] runs the adapter's stage command when one is set (it fills a compose box; it never
@@ -886,17 +887,13 @@ def cmd_add(a):
         app, thread = (metadata.get(k, (cur or {}).get(k)) for k in ("app", "threadId"))
         has_text = text is not None or (cur and living.local(cur) and os.path.isfile(body_path(a.id)))
         twins = [x["id"] for x in living.twins(d, a.id, app, thread)] if has_text else []
-        if twins and a.separate:
-            raise Fail("%s waits for the same %s thread, so %s can't stay separate; add it without --separate and they "
-                       "become one draft" % (twins[0], app, a.id))
-        if twins and a.join and a.join not in twins:
-            raise Fail("--join %s: %s waits for the same %s thread; add it without --join and they become one draft"
-                       % (a.join, twins[0], app))
         if text is not None:
             living.check_body_name(d, a.id)
-        others = open_in_chat(d, app, thread, a.chat, but=a.id)
-        if twins:
-            a.join = None  # the same app and thread: merged below, where no text is dropped
+        # the same app and thread: kept apart unless --join names one, which is merged below with no text dropped (#628)
+        others = [o for o in open_in_chat(d, app, thread, a.chat, but=a.id) if o["id"] not in twins]
+        join = a.join if a.join in twins else None
+        if join:
+            a.join = None
         elif a.join:
             for m in (cur, d.get(a.join)):
                 if m and (m.get("merge") or m.get("mergedFrom")):
@@ -919,7 +916,7 @@ def cmd_add(a):
                 return 3
             print("ASK chat %s already holds open draft %s (%s, %s, %s): ask the human whether this one joins it "
                   "(--join %s) or stays separate (--separate); nothing was written. %s: only drafts with the same --app and "
-                  "--thread and a text here are merged"
+                  "--thread and a text here keep both texts when joined"
                   % (a.chat, o["id"], o["state"], o.get("topic") or "no topic", age(o.get("createdAt")), o["id"],
                      "Both have the same thread id" if thread and o.get("threadId") == thread else
                      "It isn't certain that both go to the same place"))
@@ -945,11 +942,11 @@ def cmd_add(a):
             set_state(old, "dropped")
             old["droppedReason"] = "joined into %s" % a.id
             log("drop", old, reason=old["droppedReason"])
-        host = living.fold(d, m, new=ev == "add") if twins else None
+        host = living.fold(d, m, join, new=ev == "add") if join else None
         save_ledger(d)
         log(ev, m)
         if host:
-            for mid in [a.id] + twins:
+            for mid in (a.id, join):
                 if mid != host["id"]:
                     living.say_merged(mid, host)
             return 0

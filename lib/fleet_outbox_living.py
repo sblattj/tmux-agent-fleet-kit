@@ -343,16 +343,17 @@ def wait_for_text(host, parts):
     ob.set_state(host, "drafted")
 
 
-def fold(d, m, new=False, back=False):
-    """Merge every open draft with m's app and thread into the one that waited longest. Returns it, or None. The newest
-    chat label counts for all of it: m's, unless m came back from a send, because the others were added after that."""
+def fold(d, m, other, new=False):
+    """Merge m and the open draft other (the --join one), which share m's app and thread, into the one that waited
+    longest. Returns it, or None. Drafts for the thread that nobody named stay apart (#628). m's chat label, the newest,
+    counts for all of it."""
     key = merge_key(m)
-    group = sorted((x for x in d.values() if key and merge_key(x) == key),
+    group = sorted((x for x in d.values() if key and merge_key(x) == key and (x is m or x["id"] == other)),
                    key=lambda x: (new and x is m, x.get("createdAt") or "", x["id"]))
     if len(group) < 2:
         return None
     host = group[0]
-    newest = max((x for x in group if x is not m), key=lambda x: x.get("updatedAt") or "") if back else m
+    newest = m
     if newest is not host:
         host["merge"] = host.get("merge") or {"at": ob.iso(), "parts": [part_of(host)]}  # with the label it had
         host["chat"] = newest.get("chat")
@@ -454,7 +455,9 @@ def kept_apart(d, m):
                 or (o.get("threadId"), o.get("app") or "teams") != (m["threadId"], m.get("app"))):
             continue
         why = ("its delivery is unclear" if o["state"] == ob.UNCLEAR else
-               "the chat app owns it" if not local(o) else "one of them has no text here")
+               "the chat app owns it" if not local(o) else
+               "drafts merge only when asked; add with --join %s to merge them" % o["id"]
+               if merge_key(o) and merge_key(o) == merge_key(m) else "one of them has no text here")
         print("NOTE %s stays apart from %s for the same thread: %s" % (m["id"], o["id"], why))
 
 
@@ -991,8 +994,8 @@ def not_sent(d, m, by, keep=None):
     keep is the approval row of an attempt the adapter proved sent nothing (never a person's answer, never an unclear
     end). Its card still counts: a successor row with a new id (retry_id) and the same binding, words, decision and
     time carries it on, so the retry needs no new approval but is its own attempt, and still expires when the first
-    approval would have. If another draft for the same thread folds into this one, what was approved isn't what would
-    go out, and the approval goes as before. Returns (host, kept approval id or None)."""
+    approval would have. Other drafts for the same thread stay apart (#628), so what was approved is what would go
+    out. Returns (host, kept approval id or None); host is None now that nothing folds in here."""
     rows = ob.read_send_approvals(m["id"])
     this = attempt(m, rows)
     for row in unsettled(rows, m["id"]):
@@ -1001,7 +1004,7 @@ def not_sent(d, m, by, keep=None):
     revision = uuid.uuid4().hex
     reopen(m, this, by, ob.iso(), revision, kept=kept)
     m["waitingSince"] = ob.iso(now())
-    host = fold(d, m, back=True)
+    host = None  # other drafts for the same thread stay apart; only an add with --join merges (#628)
     if kept and (host is not None or m.get("merge") or m["state"] not in ob.OPEN):
         m.pop("sendPreview", None)
         m["sendRevision"] = revision

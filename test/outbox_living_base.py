@@ -249,7 +249,7 @@ class LivingBase(unittest.TestCase):
     def merged(self, mid, *extra):
         """mid and mid-2 combined into mid, verified and approved."""
         self.add(mid, "one", *extra, thread=mid, chat=mid)
-        self.add(mid + "-2", "two", thread=mid, chat=mid)
+        self.add(mid + "-2", "two", "--join", mid, thread=mid, chat=mid)
         self.combine(mid, "one and two")
         self.fleet("verify", mid)
         self.approve(mid)

@@ -25,7 +25,7 @@ class Living(LivingBase):
         a, b = self.root / "a.txt", self.root / "b.txt"
         a.write_text("a"), b.write_text("b")
         self.add("d1", one, "--attachment", str(a), FLEET_NAME="lane-a")
-        self.assertIn("MERGE d2 into d1", self.add("d2", two, "--attachment", str(b), chat="Pat (work)", FLEET_NAME="lane-b"))
+        self.assertIn("MERGE d2 into d1", self.add("d2", two, "--attachment", str(b), "--join", "d1", chat="Pat (work)", FLEET_NAME="lane-b"))
         self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("drafted", "dropped"))
         shown = self.parts("d1")
         self.assertEqual([(p["id"], p["from"], p["text"]) for p in shown["parts"]],
@@ -62,9 +62,14 @@ class Living(LivingBase):
         self.assertEqual(self.ledger(), before)
         self.add("name", "two", "--separate", thread=None)
         self.assertEqual([m["state"] for m in self.ledger().values()], ["drafted"] * 4)
-        # control: the exact thread can't be kept apart
-        self.assertIn("same teams thread", self.add("again", "two", "--separate", rc=1))
-        self.assertIn("MERGE again into d1", self.add("again", "two"))
+        # the exact thread stays apart too, unless the add names the draft to join (#628)
+        out = self.add("e1", "two", chat="Sam")
+        self.assertIn("stays apart from d1", out)
+        self.assertIn("--join d1", out)
+        self.assertNotIn("MERGE", out)
+        self.assertIn("stays apart from d1", self.add("sep", "two", "--separate", chat="Sam"))
+        self.assertEqual([self.row(x)["state"] for x in ("d1", "e1", "sep")], ["drafted"] * 3)
+        self.assertIn("MERGE e1 into d1", self.add("e1", "two", "--join", "d1", chat="Sam"))
 
     def test_being_sent_unclear_and_sent_drafts_take_nothing_in(self):
         self.ready("d1")
@@ -79,12 +84,12 @@ class Living(LivingBase):
         self.assertEqual(self.sent(), [{"id": "d1", "text": "The report is done.\n"}])
         self.assertEqual((self.row("d1")["state"], self.row("d2")["state"]), ("sent", "drafted"))
         # control: d2 is waiting, so it does take one in
-        self.assertIn("MERGE d3 into d2", self.add("d3", "later"))
+        self.assertIn("MERGE d3 into d2", self.add("d3", "later", "--join", "d2"))
 
     def test_an_approval_from_before_a_merge_sends_nothing(self):
         self.ready("d1")
         card, _ = self.approve("d1")
-        self.add("d2", "more")
+        self.add("d2", "more", "--join", "d1")
         self.assertIn("aren't combined yet", self.send("d1", rc=1))
         self.combine("d1", "The report is done, and more.\n")
         self.send("d1", rc=1)
@@ -109,18 +114,18 @@ class Living(LivingBase):
                 host, new, thread = "h%d" % n, "n%d" % n, "crash-%d" % n
                 self.ready(host, "old text", thread=thread, chat=thread)
                 self.approve(host)
-                self.add(new, "new text", thread=thread, chat=thread, rc=None, CRASH=crash, **site)
+                self.add(new, "new text", "--join", host, thread=thread, chat=thread, rc=None, CRASH=crash, **site)
                 merged = crash == "after:ledger.json"
                 self.assertEqual("merge" in self.row(host), merged)
                 self.assertEqual((self.odir / "bodies" / (host + ".md")).read_text(), "old text")
-                self.add(new, "new text", thread=thread, chat=thread)  # the lane runs its command again
+                self.add(new, "new text", "--join", host, thread=thread, chat=thread)  # the lane runs its command again
                 self.assertEqual([p["text"] for p in self.parts(host)["parts"]], ["old text", "new text"])
                 self.send(host, rc=1)
         for crash in ("before:bodies/", "after:bodies/", "before:ledger.json", "after:ledger.json"):
             with self.subTest(step="combine", crash=crash):
                 mid = "c" + crash.replace(":", "-").replace("/", "").replace(".", "")
                 self.add(mid, "old text", thread=mid, chat=mid)
-                self.add(mid + "-2", "new text", thread=mid, chat=mid)
+                self.add(mid + "-2", "new text", "--join", mid, thread=mid, chat=mid)
                 token = self.parts(mid)["token"]
                 self.combine(mid, "combined", token, rc=None, CRASH=crash, **site)
                 if crash == "after:ledger.json":
@@ -134,15 +139,16 @@ class Living(LivingBase):
         self.assertEqual(self.sent(), [])
 
     def test_drafts_added_at_once(self):
+        self.add("p0", "text 0")
         procs = []
-        for n in range(6):
+        for n in range(1, 6):
             body = self.root / ("body-%d" % n)
             body.write_text("text %d" % n)
             procs.append(subprocess.Popen(self.argv("add", "p%d" % n, "--chat", "Pat", "--app", "teams", "--thread", "t-1",
-                                                    "--text-file", str(body)), env=self.env, stdout=subprocess.PIPE,
+                                                    "--join", "p0", "--text-file", str(body)), env=self.env, stdout=subprocess.PIPE,
                                           stderr=subprocess.STDOUT, encoding="utf-8"))
         outs = [p.communicate(timeout=60)[0] for p in procs]
-        self.assertEqual([p.returncode for p in procs], [0] * 6, outs)
+        self.assertEqual([p.returncode for p in procs], [0] * 5, outs)
         waiting = [m["id"] for m in self.ledger().values() if m["state"] == "drafted"]
         self.assertEqual(len(waiting), 1)
         self.assertEqual(sorted(p["text"] for p in self.parts(waiting[0])["parts"]), ["text %d" % n for n in range(6)])
@@ -150,11 +156,11 @@ class Living(LivingBase):
 
     def test_texts_that_arrive_late_or_twice(self):
         self.add("d1", "one")
-        self.add("d2", "two")
+        self.add("d2", "two", "--join", "d1")
         token = self.parts("d1")["token"]
         self.assertIn("unchanged", self.add("d2", "two"))
         self.assertEqual(self.parts("d1")["token"], token)
-        self.add("d3", "three")
+        self.add("d3", "three", "--join", "d1")
         self.assertIn("another text arrived", self.combine("d1", "one two", token, rc=1))
         self.assertEqual(len(self.parts("d1")["parts"]), 3)
         self.combine("d1", "one two three")
@@ -173,7 +179,7 @@ class Living(LivingBase):
 
     def test_the_chat_app_sent_one_of_the_texts(self):
         self.add("d1", "one")
-        self.add("d2", "two")
+        self.add("d2", "two", "--join", "d1")
         (self.root / "list.json").write_text(json.dumps([{"id": "d2", "state": "sent", "messageId": "m-2"}]))
         token = self.parts("d1")["token"]
         self.fleet("sync")
@@ -257,7 +263,7 @@ class Living(LivingBase):
         use = lambda *names: [x for n in names for x in ("--attachment", str(path[n]))]  # noqa: E731
         have = lambda *names: [str(path[n]) for n in names]  # noqa: E731
         self.add("d1", "one", *use("a", "both"))
-        self.add("d2", "two", *use("b", "both"))
+        self.add("d2", "two", "--join", "d1", *use("b", "both"))
         token = self.parts("d1")["token"]
         # while the merge waits: the files change, and a text written for the old ones is refused
         self.assertIn("changed", self.add("d2", "two", *use("new", "both")))
@@ -288,10 +294,10 @@ class Living(LivingBase):
         for name in path:
             path[name].write_text(name)
         self.add("d1", "one", "--attachment", str(path["a"]))
-        self.add("d2", "two", "--attachment", str(path["b"]))
+        self.add("d2", "two", "--join", "d1", "--attachment", str(path["b"]))
         self.combine("d1", "both")
         self.assertEqual(self.row("d1")["attachments"], [str(path["a"]), str(path["b"])])  # control: b was there
-        self.add("d3", "three")
+        self.add("d3", "three", "--join", "d1")
         self.add("d2", "two", "--attachment", str(path["c"]))
         self.combine("d1", "all three")
         self.assertEqual(self.row("d1")["attachments"], [str(path["a"]), str(path["c"])])
@@ -315,7 +321,7 @@ class Living(LivingBase):
 
     def test_a_lost_part_file_comes_back_with_the_same_text(self):
         self.add("d1", "one")
-        self.add("d2", "two")
+        self.add("d2", "two", "--join", "d1")
         lost, = [p for p in (self.odir / "parts").iterdir() if p.read_text() == "two"]
         lost.unlink()
         self.assertIn("cannot read the text of d2", self.fleet("merge", "d1", rc=1))
@@ -370,7 +376,7 @@ class Living(LivingBase):
             if kind == "sent":
                 self.send("d1")
             if plus:
-                self.add("d2", "two")
+                self.add("d2", "two", "--join", "d1")
             if kind in ("unclear-repaired", "unclear"):
                 torn()
             if kind == "dropped":
@@ -474,7 +480,7 @@ class Living(LivingBase):
     def test_an_unclear_draft_with_waiting_texts_stays_unclear_until_answered(self):
         self.ready("d1", "one")
         self.approve("d1")
-        self.add("d2", "two")
+        self.add("d2", "two", "--join", "d1")
         with (self.odir / "approvals.jsonl").open("a") as f:
             f.write("garbage\n")
         self.fleet("repair-approvals")

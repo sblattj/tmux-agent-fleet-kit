@@ -584,7 +584,8 @@ class Living(LivingBase):
         said[0].encode("utf-8")
         self.assertEqual(len(self.inbox("ROUTE", "damage")), 1)
 
-    def test_the_newest_label_counts_when_a_draft_comes_back(self):
+    def test_a_draft_that_comes_back_keeps_its_label_and_takes_nothing_in(self):
+        # #628: a not-sent return folds nothing; d2, added for the same thread under a newer label, stays its own draft
         self.unclear("d1", thread="t", chat="Old")
         self.assertIn("delivery unclear for d1", self.add("d2", "two", thread="t", chat="New", rc=3))  # one chat, two names
         self.add("d2", "two", "--separate", thread="t", chat="New")
@@ -592,8 +593,8 @@ class Living(LivingBase):
         self.decide(self.questions()[0]["id"], "b")
         self.tick()
         self.assertEqual((self.row("d1")["state"], self.row("d1")["chat"], self.row("d2")["state"]),
-                         ("drafted", "New", "dropped"))
-        self.assertEqual({p["id"]: p["chat"] for p in self.parts("d1")["parts"]}, {"d1": "Old", "d2": "New"})
+                         ("verified", "Old", "drafted"))  # d1 is back as it was approved: nothing folded in
+        self.assertEqual(("merge" in self.row("d1"), "mergedInto" in self.row("d2")), (False, False))
 
     def test_the_newest_label_counts_when_a_draft_moves_in(self):
         for n, stamps in enumerate((("2026-01-01T00:00:00Z",) * 2, ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z"),
@@ -604,7 +605,7 @@ class Living(LivingBase):
                 self.add(b, "two", thread=b, chat="Other %d" % n)
                 for mid, stamp in zip((a, b), stamps):
                     self.edit(mid, createdAt=stamp)
-                self.add(b, "two", thread=a, chat="New %d" % n)
+                self.add(b, "two", "--join", a, thread=a, chat="New %d" % n)
                 host = b if stamps[1] < stamps[0] else a
                 self.assertEqual((self.row(host)["chat"], self.row(b if host == a else a)["state"]), ("New %d" % n, "dropped"))
                 self.assertEqual({p["id"]: p["chat"] for p in self.parts(host)["parts"]},

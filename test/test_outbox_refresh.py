@@ -405,9 +405,9 @@ class Refresh(unittest.TestCase):
         self.check(at=T0 + 34 * MIN)
         self.assertEqual(self.dispatched()[-1], [])  # control: a taken row is not offered again
 
-    def thread(self, mid, thread, text="x\n", at=T0):
-        return self.fleet("add", mid, "--chat", "Pat", "--app", "teams", "--thread", thread, "--text-file", "-",
-                          text=text, at=at)
+    def thread(self, mid, thread, text="x\n", at=T0, join=None):
+        return self.fleet("add", mid, "--chat", "Pat", "--app", "teams", "--thread", thread, *(["--join", join] if join else []),
+                          "--text-file", "-", text=text, at=at)
 
     def test_claims_follow_a_draft_merged_into_another(self):
         self.ref("12", "sha1"), self.ref("13", "sha1")
@@ -415,7 +415,7 @@ class Refresh(unittest.TestCase):
         self.claims("d1", [self.pr(12)])
         self.thread("d2", "t-2", at=T0 + MIN)
         self.claims("d2", [self.pr(13)], at=T0 + MIN)
-        out = self.thread("d2", "t-1", text="y\n", at=T0 + 2 * MIN)  # same thread now: d2 joins d1
+        out = self.thread("d2", "t-1", text="y\n", at=T0 + 2 * MIN, join="d1")  # same thread now: d2 joins d1
         self.assertIn("MERGE d2 into d1", out)
         res = self.check(at=T0 + 3 * MIN)
         self.assertTrue(any("d2 merged into d1" in n for n in res["notes"]), res)
@@ -428,7 +428,7 @@ class Refresh(unittest.TestCase):
     def test_claims_for_a_merged_away_id_sit_beside_the_hosts(self):
         self.ref("12", "sha1"), self.ref("13", "sha1")
         self.thread("d1", "t-1")
-        self.thread("d2", "t-1", at=T0 + MIN)  # joins d1 when it is added
+        self.thread("d2", "t-1", at=T0 + MIN, join="d1")  # joins d1 when it is added
         self.claims("d1", [self.pr(12)], at=T0 + MIN)
         self.claims("d2", [self.pr(13)], at=T0 + 2 * MIN)
         ids = [c["id"] for c in json.loads(self.fleet("refresh", "claims", "d1", "--show"))["claims"]]

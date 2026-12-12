@@ -371,7 +371,7 @@ class Living(LivingBase):
         for mid in ("d1", "d2", "pending"):
             self.ready(mid, thread=mid, chat=mid)
             self.approve(mid)
-        self.add("more", "another text", thread="pending", chat="pending")
+        self.add("more", "another text", "--join", "pending", thread="pending", chat="pending")
         with (self.odir / "approvals.jsonl").open("a") as f:
             f.write("garbage\n")
         self.fleet("repair-approvals")

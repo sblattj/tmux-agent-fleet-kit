@@ -1004,10 +1004,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json` for whosaid drafts, `docs/outbox.whosaid-ledger.example.json` for drafts added here; both ship with sending off); no file = no adapter and send off.
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
   [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]`: `OK ID drafted (chat C ...)`. A draft that is to be
-  sent needs `--app` and its full text. An open draft with text and the same `--app` and exact `--thread` takes the new one in:
-  `MERGE NEW into OLD: ...` (#492). Otherwise, a chat holding another open draft: `ASK chat C already holds open draft OLD ...` on
-  stdout, exit 3, nothing written. `--join OLD` drops OLD (`droppedReason: joined into ID`); `--separate` keeps both
-  (`dup-chat`). New text on a staged ID: state stale.
+  sent needs `--app` and its full text. An open draft with text and the same `--app` and exact `--thread` stays separate:
+  `NOTE ID stays apart from OLD ...` (#628); `--join OLD` merges ID with OLD only and keeps both texts: `MERGE NEW into OLD: ...`
+  (#492). A send that comes back not sent takes no other draft in. Otherwise, a chat holding another open draft: `ASK chat C
+  already holds open draft OLD ...` on stdout, exit 3, nothing written. `--join OLD` drops OLD (`droppedReason: joined into
+  ID`); `--separate` keeps both (`dup-chat`). New text on a staged ID: state stale.
 - `verify ID` (drafted|stale -> verified), `stage ID [--replace]` (runs `adapter.stage` with `{id}` when set, and `{stage_file}`: a JSON file `{id, app, destination, threadId, body_file, bodyHash, attachments, mentions}` that exists only while the command runs, for a draft added here (#593); a failing command
   leaves the state, exit 1; an already-staged draft is refused with `FAIL ID is already staged ...`, exit 1, nothing run,
   unless `--replace`, which runs `adapter.replace` (whosaid format default: `adapter.stage` plus `--replace`; a fleet adapter
