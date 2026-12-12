@@ -486,7 +486,9 @@ def put_image(path, image):
 def wait_at(path):
     roots = Roots()
     if path.name == "browser-jobs.json" and (roots.state / "pause").exists():
-        (roots.state / "writer-pid").write_text(str(os.getpid()))
+        # Whole or not there: write_text creates the file before it writes the pid, and a reader in that gap gets ''.
+        (roots.state / "writer-pid.tmp").write_text(str(os.getpid()))
+        os.replace(roots.state / "writer-pid.tmp", roots.state / "writer-pid")
         while (roots.state / "pause").exists():
             __import__("time").sleep(0.02)
 """)
@@ -494,8 +496,10 @@ def wait_at(path):
     def await_file(self, path, expected=None):
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            if path.is_file() and (expected is None or expected in path.read_text()):
-                return path.read_text()
+            with suppress(FileNotFoundError):
+                text = path.read_text()  # one read: the text checked is the text returned
+                if expected is None or expected in text:
+                    return text
             time.sleep(0.02)
         self.fail(f"timed out waiting for {path}")
 
