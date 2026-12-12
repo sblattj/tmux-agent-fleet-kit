@@ -30,6 +30,17 @@ MIN_WIDTH = 80
 MIN_ROUTE_WIDTH = 20
 MIN_HEIGHT = 18
 POPUP_HEIGHT = 6
+# Issue #644: roles.toml deska_burn_pane = "on" puts the burn pane (`fleet burn-pane --watch 30`) where ROUTE sits in
+# deskA and ROUTE in a window of its own, hidden-route, still live. Only a CLI entry reads roles.toml (resolve_burn);
+# the switch, the pane and the swap are session options, so the watcher reads tmux only.
+BURN = "@fleet-desk-burn"
+BURN_PANE = "@fleet-desk-burn-pane"
+ROUTE_SHOWN = "@fleet-desk-route-shown"
+BURN_KEY = "@fleet-desk-burn-key"
+SWAP_KEY = "R"  # prefix R: unbound in a stock tmux
+BURN_OPTIONS = (BURN, BURN_PANE, ROUTE_SHOWN, BURN_KEY)
+HIDDEN_ROUTE = "hidden-route"
+HIDDEN_BURN = "hidden-burn"
 
 
 def tm(*args, stdin=None):
@@ -56,9 +67,9 @@ def group(width, height, left, top, children, vertical=False):
     return f"{width}x{height},{left},{top}{start}{','.join(children)}{end}"
 
 
-def plan(width, height, desks, requested):
-    """Return the desired pane order and serialized tmux geometry."""
-    route, decide = desks["ROUTE"], desks["DECIDE"]
+def plan(width, height, desks, requested, left_pane=None):
+    """Return the desired pane order and serialized tmux geometry. LEFT_PANE takes ROUTE's cell (the burn pane, #644)."""
+    route, decide = left_pane or desks["ROUTE"], desks["DECIDE"]
     columns = MIN_WIDTH + MIN_ROUTE_WIDTH + 1
     needs_full_height = width >= MIN_WIDTH + 2 and MIN_HEIGHT <= height < MIN_HEIGHT + 2
     if width < columns and height >= 3 and not needs_full_height:
@@ -331,6 +342,134 @@ def live_desks():
             and owner.state(name, entry.get("pane"), snapshot, no_dead=name != BROWSER_JOBS) == owner.OWN}
 
 
+def burn_panes(target):
+    """(known, live) for the burn pane (#644): KNOWN is its pane id while that pane exists (dead or not), LIVE the same
+    id only while the switch is on and its command still runs. A dead or missing pane is never respawned here: ROUTE
+    takes its cell back, and only a CLI entry (resolve_burn) starts a new one."""
+    pane = option(target, BURN_PANE)
+    if not pane.startswith("%"):
+        return None, None
+    try:
+        found, dead = fmt(pane, "#{pane_id} #{pane_dead}").split()
+    except (subprocess.CalledProcessError, ValueError):
+        return None, None
+    if found != pane:
+        return None, None
+    return pane, pane if option(target, BURN) == "1" and dead == "0" else None
+
+
+def burn_command():
+    command = os.environ.get("FLEET_BURN_PANE_COMMAND")
+    if command:
+        return command
+    fleet = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
+    return shlex.join([fleet, "burn-pane", "--watch", "30"])
+
+
+def burn_env():
+    env = {"FLEET_STATE": owner.state_dir(),
+           "FLEET_TMUX_SOCKET": os.environ.get("FLEET_TMUX_SOCKET", ""),
+           "FLEET_TMUX_SESSION": os.environ.get("FLEET_TMUX_SESSION", "fleet")}
+    for name in ("FLEET_CONFIG_DIR", "FLEET_ROLES_FILE"):
+        if os.environ.get(name):
+            env[name] = os.environ[name]
+    return env
+
+
+def ensure_burn_pane(target):
+    known, live = burn_panes(target)
+    if live:
+        return live
+    if known:  # a dead pane kept by remain-on-exit: make room for the new one
+        tm("kill-pane", "-t", known)
+    indexes, _ = session_windows()
+    dest = allocate(indexes, target)
+    flags = [arg for key, value in burn_env().items() for arg in ("-e", f"{key}={value}")]
+    pane = tm("new-window", "-d", "-P", "-F", "#{pane_id}", "-t", dest, "-n", HIDDEN_BURN, *flags, burn_command())
+    tm("set-option", "-t", target, BURN_PANE, pane)
+    return pane
+
+
+def swap_binding(target):
+    command = shlex.join(["env", *(f"{k}={v}" for k, v in burn_env().items()),
+                          sys.executable, os.path.abspath(__file__), "swap-route"]) + " >/dev/null 2>&1 || :"
+    return ["if-shell", "-F", "#{==:#{session_id}," + target + "}",
+            "run-shell -b " + tmux_quote(command.replace("#", "##")),
+            "display-message " + tmux_quote("prefix " + SWAP_KEY + " swaps ROUTE and the burn pane in the fleet session")]
+
+
+def bind_swap(target):
+    """prefix R swaps ROUTE and the burn pane back and forth. Key tables are server-wide: a key bound to something
+    else is left alone (fleet desks layout swap-route still works), and only a binding the kit made is taken out."""
+    try:
+        current = tm("list-keys", "-T", "prefix", SWAP_KEY)
+    except subprocess.CalledProcessError:
+        current = ""
+    if current and "swap-route" not in current:
+        if option(target, BURN_KEY) != "taken":
+            note(f"prefix {SWAP_KEY} is bound to something else; fleet desks layout swap-route swaps ROUTE back")
+            tm("set-option", "-t", target, BURN_KEY, "taken")
+        return
+    tm("bind-key", "-T", "prefix", SWAP_KEY, *swap_binding(target))
+    if option(target, BURN_KEY) != "1":
+        tm("set-option", "-t", target, BURN_KEY, "1")
+
+
+def unbind_swap(target):
+    if option(target, BURN_KEY) == "1":
+        try:
+            if "swap-route" in tm("list-keys", "-T", "prefix", SWAP_KEY):
+                tm("unbind-key", "-T", "prefix", SWAP_KEY)
+        except subprocess.CalledProcessError:
+            pass
+    if option(target, BURN_KEY):
+        tm("set-option", "-u", "-t", target, BURN_KEY)
+
+
+def resolve_burn(target):
+    """Read roles.toml deska_burn_pane at a CLI entry and persist it for the watcher. An unreadable file keeps what the
+    session has."""
+    try:
+        import fleet_roles
+        on = fleet_roles.resolve("deska_burn_pane")[0] == "on"
+    except Exception as err:  # fleet_roles.RolesError and friends: keep the session's state
+        note(f"roles.toml deska_burn_pane not read ({err}); burn pane left as it was")
+        return
+    want = "1" if on else "0"
+    if option(target, BURN) != want:
+        tm("set-option", "-t", target, BURN, want)
+    if on:
+        ensure_burn_pane(target)
+        bind_swap(target)
+    else:
+        unbind_swap(target)
+
+
+def drop_burn(target):
+    """With the switch off, end a burn pane once reconcile has moved it out of deskA."""
+    if option(target, BURN) == "1":
+        return
+    known, _ = burn_panes(target)
+    if known:
+        desks = live_desks()
+        decide = desks.get("DECIDE")
+        if decide and fmt(known, "#{window_id}") == fmt(decide, "#{window_id}"):
+            return
+        tm("kill-pane", "-t", known)
+    if option(target, BURN_PANE):
+        tm("set-option", "-u", "-t", target, BURN_PANE)
+    if option(target, ROUTE_SHOWN):
+        tm("set-option", "-u", "-t", target, ROUTE_SHOWN)
+
+
+def swap_route(target):
+    if not burn_panes(target)[1]:
+        raise ValueError("no burn pane runs (roles.toml deska_burn_pane = \"on\" and fleet desks layout refresh start it)")
+    shown = option(target, ROUTE_SHOWN) == "1"
+    tm("set-option", "-t", target, ROUTE_SHOWN, "0" if shown else "1")
+    return not shown
+
+
 def note(message):
     logging.warning("%s", message)
 
@@ -380,12 +519,14 @@ def reconcile(target, action, desk):
             else:
                 tm("set-option", "-t", target, BROWSER_REQUEST, "0")
         decide, route = desks["DECIDE"], desks["ROUTE"]
+        burn_known, burn = burn_panes(target)
+        anchor = burn if burn and option(target, ROUTE_SHOWN) != "1" else route
         window, width, height, zoom, base, previous = fmt(
             decide, "#{window_id} #{window_width} #{window_height} #{window_zoomed_flag} "
             "#{pane-base-index} #{window_layout}").split()
         current = panes_in(window)
-        wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys())
-        unrelated = set(current) - {desks[n] for n in ("ROUTE", "DECIDE", *OPTIONAL) if n in desks}
+        wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys(), anchor)
+        unrelated = set(current) - {desks[n] for n in ("ROUTE", "DECIDE", *OPTIONAL) if n in desks} - {burn_known}
         if unrelated:
             if option(target, "@fleet-desk-layout-extra-pane") != "1":
                 note("deskA has an extra or dead pane; layout skipped")
@@ -400,18 +541,24 @@ def reconcile(target, action, desk):
         indexes, groups = session_windows()
         remaining, recovery = {}, {}
         affected = {window}
-        for name in OPTIONAL:
-            pane = desks.get(name)
+        # ROUTE leaves deskA for the burn pane and the burn pane for ROUTE (#644) the way an optional desk does, except
+        # that nobody's focus follows them: a session on ROUTE stays in deskA, on DECIDE.
+        movable = [(name, desks.get(name)) for name in OPTIONAL]
+        movable += [("ROUTE", route), ("BURN", burn_known)]
+        for name, pane in movable:
             if pane is None or pane in wanted:
                 continue
             home = fmt(pane, "#{window_id}")
-            hidden_name = BROWSER_JOBS if name == BROWSER_JOBS else "hidden-" + name.lower()
+            hidden_name = {BROWSER_JOBS: BROWSER_JOBS, "ROUTE": HIDDEN_ROUTE,
+                           "BURN": HIDDEN_BURN}.get(name, "hidden-" + name.lower())
             affected.add(home)
             if can_break(remaining, home):
                 dest = allocate(indexes, target)
                 commands.append(["break-pane", "-d", "-s", pane, "-t", dest,
                                  "-n", hidden_name])
                 for session, (active_window, selected) in focus.items():
+                    if name in ("ROUTE", "BURN"):
+                        break
                     if (active_window, selected) != (home, pane) or session not in indexes:
                         continue
                     mirror = dest
@@ -423,7 +570,7 @@ def reconcile(target, action, desk):
             elif fmt(pane, "#{window_name}") != hidden_name:
                 commands.append(["rename-window", "-t", home, hidden_name])
         followers = set()
-        for pane in [route, *(pane for pane in wanted if pane != route)]:
+        for pane in [anchor, *(pane for pane in wanted if pane != anchor)]:
             if pane in current:
                 continue
             src = fmt(pane, "#{window_id}")
@@ -433,7 +580,7 @@ def reconcile(target, action, desk):
                     continue
                 select_join_destination(commands, recovery, indexes, groups, session, src, pane, window)
                 followers.add(session)
-            join_target = route if pane in (desks.get("AUTH"), browser) else decide
+            join_target = anchor if pane in (desks.get("AUTH"), browser) else decide
             joins.append(["join-pane", "-d", "-f", "-v", "-l", "1", "-s", pane, "-t", join_target])
 
         occupants = {pane for session, (active_window, pane) in focus.items()
@@ -531,6 +678,21 @@ def plan_restore(target):
     indexes, groups = session_windows()
     affected = set()
     joins, remaining, recovery = [], {}, {}
+    # #644: the burn pane goes and ROUTE comes back beside DECIDE first, so AUTH's join below finds ROUTE in deskA.
+    decide_window = fmt(desks["DECIDE"], "#{window_id}")
+    burn_known, _ = burn_panes(target)
+    if burn_known:
+        affected.add(fmt(burn_known, "#{window_id}"))
+        commands.append(["kill-pane", "-t", burn_known])
+    route = desks["ROUTE"]
+    route_window = fmt(route, "#{window_id}")
+    if route_window != decide_window:
+        affected.update((route_window, decide_window))
+        for session, selection in focus.items():
+            if selection == (route_window, route) and session in indexes:
+                select_join_destination(commands, recovery, indexes, groups, session, route_window, route,
+                                        decide_window)
+        joins.append(["join-pane", "-d", "-h", "-b", "-s", route, "-t", desks["DECIDE"]])
     for name, (hosts, window_name) in OPTIONAL_DESKS.items():
         pane = desks.get(name)
         if not pane:
@@ -540,7 +702,7 @@ def plan_restore(target):
         host_name = next((key for key in hosts if key in desks), None)
         if host_name:
             host = desks[host_name]
-            dest = fmt(host, "#{window_id}")
+            dest = decide_window if host_name == "ROUTE" else fmt(host, "#{window_id}")
             affected.add(dest)
             if source != dest:
                 watching = {selected for session, (window, selected) in focus.items()
@@ -645,6 +807,7 @@ def disable(target):
 
 
 def finish_disable(target, desks, prior):
+    unbind_swap(target)
     restore_deska(target, desks)
     for index, hosts in enumerate((("ROUTE", "DECIDE", "AUTH"), ("WATCH", "LEARN", "INBOX"),
                                    ("LISTEN", "BROWSE", "OUTBOX"))):
@@ -657,7 +820,7 @@ def finish_disable(target, desks, prior):
             commands.append(["set-option", "-t", target, name, prior[name]])
         else:
             commands.append(["set-option", "-u", "-t", target, name])
-    for name in (SAVED, SUMMARY, "@fleet-desk-layout-extra-pane",
+    for name in (SAVED, SUMMARY, "@fleet-desk-layout-extra-pane", *BURN_OPTIONS,
                  *(REQUEST + d.lower() for d in OPTIONAL)):
         commands.append(["set-option", "-u", "-t", target, name])
     commands.append(["set-option", "-t", target, ENABLED, "0"])
@@ -675,7 +838,9 @@ def watch(target, state, server_pid):
     # A request can arrive and unzoom before the watcher samples either
     # zoom transition. Include request options so that pass still runs.
     requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL if name != BROWSER_JOBS)
-    template = "#{pid}/#{" + ENABLED + "}\t#{" + BROWSER_REQUEST + "}\t" + requests + "/" + focus + windows
+    burn = "/".join("#{" + name + "}" for name in (BURN, BURN_PANE, ROUTE_SHOWN))
+    template = ("#{pid}/#{" + ENABLED + "}\t#{" + BROWSER_REQUEST + "}\t" + requests + "/" + burn + "/" + focus +
+                windows)
     with open(os.path.join(state, "desk-layout.watch.lock"), "a") as watcher:
         try:
             fcntl.flock(watcher, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -716,14 +881,15 @@ def watch(target, state, server_pid):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("enable", "disable", "show", "hide", "refresh", "watch", "place"))
+    parser.add_argument("action", choices=("enable", "disable", "show", "hide", "refresh", "watch", "place",
+                                           "swap-route"))
     parser.add_argument("value", nargs="?")
     parser.add_argument("index", nargs="?", type=int)
     args = parser.parse_args()
     desk = args.value if args.action in ("show", "hide") else None
     if (args.action in ("show", "hide") and (desk not in OPTIONAL or args.index is not None)
             or args.action in ("place", "watch") and (not args.value or args.index is None)
-            or args.action in ("disable", "enable", "refresh") and args.value):
+            or args.action in ("disable", "enable", "refresh", "swap-route") and args.value):
         parser.error("unexpected arguments for " + args.action)
     session = os.environ.get("FLEET_TMUX_SESSION", "fleet")
     state = owner.state_dir()
@@ -752,7 +918,15 @@ def main():
             elif not enabled:
                 raise ValueError("adaptive desk layout is off; fleet desks layout enable turns it on")
             ensure_watcher(target)
+            if args.action == "swap-route":
+                route_in = swap_route(target)
+                reconcile(target, "refresh", None)
+                print("deskA: " + ("ROUTE" if route_in else "burn pane") +
+                      f" ({'burn pane' if route_in else 'ROUTE'} in its own window; prefix {SWAP_KEY} swaps back)")
+                return 0
+            resolve_burn(target)
             reconcile(target, args.action, desk)
+            drop_burn(target)
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         message = (getattr(err, "stderr", None) or str(err)).strip()
         if args.action == "watch":

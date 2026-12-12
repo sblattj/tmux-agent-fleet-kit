@@ -10,7 +10,8 @@
 #                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
 #                                                       items=N BUNDLED-NO-REASON (issue #152)
 #   fleet lane-view [--full|--json] [--width N]         live lane tasks, waits and desk failures
-#   fleet attach                                        tmux attach to the fleet session
+#   fleet attach [NAME]                                 tmux attach to the fleet session; NAME (a desk or lane, e.g.
+#                                                       ROUTE in its hidden-route window, #644) selects its window first
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
 #   fleet layout                                        print the tmux window/pane map
@@ -2732,7 +2733,17 @@ cost_ls_line() { # issue #147: the cost-mode footer of fleet ls (`cost mode: on 
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_night.py" ls-line 2>/dev/null || true  # issue #269: `night mode: on (...)`
 }
 
-cmd_attach() { if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" attach -t "=$SESSION"; else tmux attach -t "=$SESSION"; fi; }
+cmd_attach() { # [NAME]: select NAME's window and pane first (#644: ROUTE hidden by the burn pane); inside tmux, switch to it
+  local pane= win
+  if [ -n "${1:-}" ]; then
+    pane=$(roster_get "$1" pane 2>/dev/null || true)
+    [ -n "$pane" ] && [ "$pane" != null ] || die "no pane for $1 in the roster"
+    win=$(tm display-message -p -t "$pane" '#{window_id}' 2>/dev/null) || die "$1's pane $pane is gone"
+    tm select-window -t "=$SESSION:$win" && tm select-pane -t "$pane" || die "can't select $1's window"
+    if [ -n "${TMUX:-}" ]; then tm switch-client -t "=$SESSION:$win"; return; fi
+  fi
+  if [ -n "$SOCKET" ]; then tmux -L "$SOCKET" attach -t "=$SESSION"; else tmux attach -t "=$SESSION"; fi
+}
 
 cmd_layout() {
   tm has-session -t "=$SESSION" 2>/dev/null || { echo "(no tmux session $SESSION)"; return 0; }
@@ -2918,7 +2929,7 @@ case $sub in
     stop_lane_pane "$1" "$2" ;;
   ls) cmd_ls; migration_line ;;  # the lanes never wait for it
   lane-view) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_lane_view.py" "$@" ;;
-  attach) cmd_attach ;;
+  attach) cmd_attach "$@" ;;
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
   stop) cmd_stop "$@" ;;

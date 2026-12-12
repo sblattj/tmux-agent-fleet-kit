@@ -113,6 +113,7 @@ test_desks_layout.sh	47.1
 test_desks_layout_attached.sh	106.8
 test_desks_layout_batch_order.sh	0.1
 test_desks_layout_browser.sh	26.8
+test_desks_layout_burn.sh	30.0
 test_desks_layout_recovery.sh	6.0
 test_desks_layout_rollback.sh	78.5
 test_desks_listen.sh	73.9

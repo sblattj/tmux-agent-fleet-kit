@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The burn pane in deskA (#644). roles.toml `deska_burn_pane = "on"` puts `fleet burn-pane --watch 30` where ROUTE sits in the adaptive layout's deskA, with AUTH over it, and moves ROUTE to its own `hidden-route` window, still live. `fleet desks layout swap-route` and tmux prefix `R` swap ROUTE and the burn pane back and forth, and `fleet attach ROUTE` goes straight to ROUTE's pane. A burn pane whose command ends gives ROUTE its spot back and is not restarted behind your back; off, or `fleet desks layout disable`, puts ROUTE back and ends it. An applied `fleet update` adds `deska_burn_pane = "on"` to roles.toml (only that line, the earlier file kept, a rollback takes it out), unless the file already sets the key. `fleet desks up` places deskA by DECIDE's window, so a hidden ROUTE never takes index 0.
+
 ## v1.0.5 (2026-12-12)
 
 A feature patch on v1.0.4: `fleet overnight` shows, read-only, what will do work before morning: desks, lanes and what they wait on, tabled items that come back, timer jobs, recent tokens, and the box's own launchd or systemd jobs that fire in the window.

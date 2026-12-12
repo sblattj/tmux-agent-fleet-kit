@@ -294,12 +294,13 @@ class Step:
 # last), fleet_migration_readback. fleet_migration_settings:inbox_units (INBOX's accepted sources, #574) came after rc.4;
 # it sits before late_units, so the list is there before that turns the services back on.
 # fleet_migration_settings:roles_units (the retired desks out of roles.toml's desks line, #620) came after 1.0.0; it sits
-# before late_units too, which may close the pane the update was typed in.
+# before late_units too, which may close the pane the update was typed in. fleet_migration_settings:burn_units (roles.toml
+# deska_burn_pane = "on", #644) came after 1.0.5, before late_units for the same reason.
 # The backup names the entries it was made from. An entry that a later release adds runs once on a fleet that already
 # finished, so a correction to a released unit is a new entry, for example fleet_migration_settings:second_units.
 UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migration_desks", "fleet_migration_settings",
                 "fleet_migration_settings:inbox_units", "fleet_migration_settings:roles_units",
-                "fleet_migration_desks:late_units", "fleet_migration_readback")
+                "fleet_migration_settings:burn_units", "fleet_migration_desks:late_units", "fleet_migration_readback")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
 TESTED_DESK_CLIS = ("claude", "agy", "opencode", "kiro")

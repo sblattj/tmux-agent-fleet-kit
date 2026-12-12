@@ -24,6 +24,7 @@ from own_tmux import kill_own_tmux  # noqa: E402
 from migration_desks_base import end_all  # noqa: E402
 
 HOOK = ROOT / "lib/fleet_update_migration.py"
+BURN = '''deska_burn_pane = "on"  # issue #644: the burn pane in ROUTE's deskA spot, ROUTE in window hidden-route\n'''
 V0_74_0 = "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
 TREE = ("bin", "bootstrap.sh", "install", "lib", "roles", "rules")
 BRIDGE = ("bin/fleet-update", "bootstrap.sh", "install/common.sh", "install/rules.sh",
@@ -234,6 +235,7 @@ class Migration(unittest.TestCase):
         schedule = self.state / "pr-poller/schedule.json"
         write_json(browser, {"enabled": False})
         write_json(schedule, {"intervalSec": 240})
+        (self.config / "roles.toml").write_text('deska_burn_pane = "off"  # mine\n')  # #644: the human's off stays
         browser.chmod(0o640)
         before = snapshot(self.config), snapshot(schedule.parent)
         self.run_hook(candidate)
@@ -329,8 +331,8 @@ class Migration(unittest.TestCase):
         changes nothing."""
         old = self.hook_tree().rename(self.tmp / "v1.0.0")  # 1.0.0's list of entries: without the roles step
         source = (old / "lib/fleet_update_migration.py").read_text()
-        source, count = re.subn(r'"fleet_migration_settings:roles_units",\s*', "", source)
-        self.assertEqual(count, 1)
+        source, count = re.subn(r'"fleet_migration_settings:(roles|burn)_units",\s*', "", source)
+        self.assertEqual(count, 2)
         (old / "lib/fleet_update_migration.py").write_text(source)
         self.state_fixture()
         text = '# mine\ndesks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN"]  # 0.x\n\n[cli]\ndesks = "claude"\n'
@@ -345,14 +347,51 @@ class Migration(unittest.TestCase):
         out = self.run_hook(candidate).stdout
         self.assertIn("migration: roles.toml desks: took out WATCH, LEARN, BROWSE, LISTEN, retired in 1.0; INBOX takes "
                       "the place of WATCH and LISTEN", out)
-        self.assertEqual((self.config / "roles.toml").read_text(),
-                         '# mine\ndesks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]  # 0.x\n\n[cli]\ndesks = "claude"\n')
+        desks = '# mine\ndesks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]  # 0.x\n\n'
+        self.assertEqual((self.config / "roles.toml").read_text(), desks + BURN + '[cli]\ndesks = "claude"\n')
         self.assertEqual((self.work / "units/roles-desks/roles.toml").read_text(), text)
-        self.assertEqual(json.loads((self.work / "backup.json").read_text())["entries"][-1],
-                         "fleet_migration_settings:roles_units")
+        self.assertEqual((self.work / "units/roles-burn-pane/roles.toml").read_text(), desks + '[cli]\ndesks = "claude"\n')
+        self.assertEqual(json.loads((self.work / "backup.json").read_text())["entries"][-2:],
+                         ["fleet_migration_settings:roles_units", "fleet_migration_settings:burn_units"])
         after = (self.config / "roles.toml").read_bytes()
         self.assertNotIn("roles.toml desks", self.run_hook(candidate).stdout)
         self.assertEqual((self.config / "roles.toml").read_bytes(), after)
+
+    def test_fleet_on_1_0_5_gets_the_deska_burn_pane_switch(self):
+        """Issue #644: a box that moved before 1.0.6 gets roles.toml deska_burn_pane = "on" on its next update, among the
+        top-level keys (before the first table), with the earlier file kept; the dry run names the step, a rerun
+        changes nothing, and a rollback puts the earlier file back. With no roles.toml the step writes one with only
+        that line, and a rollback takes it out again."""
+        old = self.hook_tree().rename(self.tmp / "v1.0.5")  # 1.0.5's list of entries: without the burn pane step
+        source = (old / "lib/fleet_update_migration.py").read_text()
+        source, count = re.subn(r'"fleet_migration_settings:burn_units",\s*', "", source)
+        self.assertEqual(count, 1)
+        (old / "lib/fleet_update_migration.py").write_text(source)
+        self.state_fixture()
+        text = '# mine\ncost_tag = "x"\n[model]\ndefault = "sonnet"\n'
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "roles.toml").write_text(text)
+        self.run_hook(old)
+        self.assertEqual((self.config / "roles.toml").read_text(), text)  # 1.0.5 left it as it was
+        candidate = self.hook_tree()
+        self.assertIn("put the burn pane in ROUTE's deskA spot", self.run_hook(candidate, "--dry-run").stdout)
+        self.assertEqual((self.config / "roles.toml").read_text(), text)  # a preview writes nothing
+        out = self.run_hook(candidate).stdout
+        self.assertIn('migration: roles.toml: deska_burn_pane = "on", so the burn pane sits in ROUTE\'s deskA spot', out)
+        after = '# mine\ncost_tag = "x"\n' + BURN + '[model]\ndefault = "sonnet"\n'
+        self.assertEqual((self.config / "roles.toml").read_text(), after)
+        self.assertEqual((self.work / "units/roles-burn-pane/roles.toml").read_text(), text)
+        self.assertEqual(self.command(candidate / "bin/fleet", "roles", "get", "deska_burn_pane", "route").stdout, "on\n")
+        self.assertNotIn("deska_burn_pane", self.run_hook(candidate).stdout)
+        self.assertEqual((self.config / "roles.toml").read_text(), after)
+        self.run_hook(candidate, "--rollback")
+        self.assertEqual((self.config / "roles.toml").read_text(), text)
+
+        (self.config / "roles.toml").unlink()
+        self.run_hook(candidate)
+        self.assertEqual((self.config / "roles.toml").read_text(), BURN)
+        self.run_hook(candidate, "--rollback")
+        self.assertFalse((self.config / "roles.toml").exists())
 
     def test_claude_off_tag_fast_forward_then_restore_exact_commit(self):
         install, target = self.release("v0.70.1", off_tag=True)
@@ -477,12 +516,14 @@ class Migration(unittest.TestCase):
         self.assertFalse(self.work.exists())
         self.command(*self.tmux, "set-option", "-t", "fixture", "@fleet-desk-layout", "0")
 
-        def panes():
-            return self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}").stdout
+        def panes():  # without the burn pane the layout starts (#644); a rollback ends it
+            burn = self.command(*self.tmux, "show-options", "-qv", "-t", "fixture", "@fleet-desk-burn-pane").stdout.strip()
+            rows = self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}").stdout.splitlines()
+            return "".join(row + "\n" for row in rows if not burn or row.split()[0] != burn)
         before = panes()
         self.update(install)
         self.assertEqual(panes(), before)
-        self.assertEqual((self.config / "roles.toml").read_text(), '[cli]\nworker = "kiro"\n')
+        self.assertEqual((self.config / "roles.toml").read_text(), BURN + '[cli]\nworker = "kiro"\n')
         loops = json.loads((self.state / "pr-loops.json").read_text())
         loops["loops"]["new/project#2"] = {"lane": "worker-new"}
         write_json(self.state / "pr-loops.json", loops)  # a lane goes on working after the update
@@ -492,6 +533,7 @@ class Migration(unittest.TestCase):
         self.assertEqual(panes(), before)
         self.assertFalse((self.state / "pr-poller/schedule.json").exists())
         self.assertFalse((self.config / "browser-jobs.json").exists())
+        self.assertEqual((self.config / "roles.toml").read_text(), '[cli]\nworker = "kiro"\n')
         del loops["lanesUsed"]
         self.assertEqual(json.loads((self.state / "pr-loops.json").read_text()), loops)
         now = snapshot(self.state)
