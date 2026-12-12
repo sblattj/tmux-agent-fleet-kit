@@ -51,6 +51,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_DECIDE_UNREAD_MIN | `10` | minutes an ask may sit unread in a no-type lane's inbox before `fleet tick` prints `WARN unread: ...` and ROUTE gets one `DECIDE-UNREAD` line (issue #119); fractions allowed |
 | FLEET_REWAKE_MAX | `82800` | seconds DECIDE's inbox doorbell (`fleet_mesh.py rewake`) waits before one quiet re-arm wake; under its hook `timeout` (86400), since a timed-out hook dies silently (issue #119) |
 | FLEET_TICK_NO_UNREAD | unset | `1`: `fleet tick` skips the unread alarm |
+| FLEET_TICK_READONLY | unset | `1`: `fleet tick` skips its two roster-writing passes (the OpenCode session lookup and the parked-desk heal); `fleet overnight` sets it (issue #642) |
 | FLEET_NATIVE_GRACE | `120` | seconds a Claude to Claude `peer_send` waits for the sender's `SendMessage` before the typed fallback |
 | FLEET_NATIVE | `1` | `0` turns the Claude to Claude native route off (every Claude target gets the guarded typed wake) |
 | FLEET_WAKE_SPAWN | `1` | `0` never starts a detached waker (unit tests); a busy pane then just keeps its unread message |
