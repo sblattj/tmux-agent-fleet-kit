@@ -576,3 +576,108 @@ def roles_units(ctx):
         units.append(RolesDesks(ctx, unit_key, label, {"key": key, "before": found[1], "after": after,
                                                        "dropped": dropped, "inbox": inbox}))
     return units
+
+
+# Issue #644: roles.toml deska_burn_pane, which puts the burn pane where ROUTE sits in deskA (lib/fleet_desk_layout.py).
+BURN_KEY = "deska_burn_pane"
+BURN_LINE = 'deska_burn_pane = "on"  # issue #644: the burn pane in ROUTE\'s deskA spot, ROUTE in window hidden-route'
+
+
+def with_burn_line(text):
+    """TEXT with BURN_LINE among the top-level keys: before the first [table] header, else at the end."""
+    lines = text.splitlines(keepends=True)
+    for index, line in enumerate(lines):
+        if re.match(r"[ \t]*\[", line):
+            return "".join(lines[:index]) + BURN_LINE + "\n" + "".join(lines[index:])
+    return text + ("" if not text or text.endswith("\n") else "\n") + BURN_LINE + "\n"
+
+
+class RolesBurnPane(core.Unit):
+    """Adds the line deska_burn_pane = "on" to roles.toml (#644), or writes a roles.toml with only that line. Only that
+    line changes, so a unit before it that rewrites another line of the same file (roles_units) keeps its work. The
+    earlier file is kept in this unit's private directory next to the migration backup. An undo takes out only the line
+    it wrote (and the file it wrote, when that line is all that is left); a deska_burn_pane the human set is theirs.
+
+    plan: created (no roles.toml when the update looked).
+    """
+
+    @property
+    def path(self):
+        return self.ctx.roots.target("config", "roles.toml")
+
+    def current(self):
+        """(text, mode, ours: the line this unit writes is there, theirs: another deska_burn_pane line is)."""
+        text, mode = read_text(self.path)
+        if text is None:
+            return None, mode, False, False
+        ours = BURN_LINE in text.splitlines()
+        roles = importlib.import_module("fleet_roles")
+        try:
+            theirs = not ours and BURN_KEY in roles.parse(text)["top"]
+        except roles.RolesError as exc:
+            raise core.Refusal(f"{self.path}: {exc}; correct it (fleet roles check) and run the update again") from exc
+        return text, mode, ours, theirs
+
+    def note(self):
+        earlier = self.record.get("saved", "in the migration backup") if not self.plan.get("created") else "none"
+        return (f'roles.toml: deska_burn_pane = "on", so the burn pane sits in ROUTE\'s deskA spot and ROUTE in window '
+                f'{"hidden-route"} (prefix R or fleet desks layout swap-route swaps them; "off" puts ROUTE back); the '
+                f"earlier file is {earlier}")
+
+    def preflight(self):
+        self.current()
+
+    def apply(self):
+        text, mode, ours, theirs = self.current()
+        if ours or theirs:
+            return
+        if text is None:
+            core.mkdir_durable(self.path.parent)
+        elif "saved" not in self.record:
+            saved = self.ctx.private(self) / "roles.toml"
+            core.atomic_file(saved, text.encode("utf-8"), 0o600)
+            self.remember(saved=str(saved))
+        core.atomic_file(self.path, with_burn_line(text or "").encode("utf-8"), mode)
+
+    def done(self):
+        _, _, ours, theirs = self.current()
+        return ours or theirs
+
+    def undo(self):
+        text, mode, ours, _ = self.current()
+        if not ours:
+            return
+        lines = text.splitlines(keepends=True)
+        rest = "".join(line for line in lines if line.rstrip("\r\n") != BURN_LINE)
+        if not rest and self.plan.get("created"):
+            os.unlink(self.path)
+            core.fsync_dir(self.path.parent)
+        else:
+            core.atomic_file(self.path, rest.encode("utf-8"), mode)
+
+    def undone(self):
+        return not self.current()[2]
+
+
+def burn_units(ctx):
+    """Added after 1.0.5 (#644): one unit that turns the deskA burn pane on, unless roles.toml already says
+    deska_burn_pane (the human's choice, on or off) or $FLEET_ROLES_FILE names another file."""
+    path = roles_file(ctx)
+    if path is None:
+        return []
+    text = read_text(path)[0]
+    roles = importlib.import_module("fleet_roles")
+    try:
+        doc = roles.parse(text or "")
+        old = roles.validate(doc)
+    except roles.RolesError as exc:
+        raise core.Refusal(f"{path}: {exc}; correct it (fleet roles check) and run the update again") from exc
+    if BURN_KEY in doc["top"]:
+        return []
+    after = with_burn_line(text or "")
+    new = roles.validate(roles.parse(after))
+    if new.get(BURN_KEY) != "on" or {k: v for k, v in new.items() if k != BURN_KEY} != old:
+        raise core.Refusal(f"{path}: can't add {BURN_KEY} = \"on\"; add it by hand at the top of the file and run the "
+                           "update again")
+    return [RolesBurnPane(ctx, "roles-burn-pane", 'put the burn pane in ROUTE\'s deskA spot (roles.toml '
+                          'deska_burn_pane = "on"; "off" puts ROUTE back)', {"created": text is None})]

@@ -28,6 +28,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   account_dialog = "continue"                    # issue #374: off (kit default) | fresh | copy | continue: fleet account-dialog
   limit_resume = "on"                            # issue #378: off (kit default) | on: lanes stopped on the usage limit go on
+  deska_burn_pane = "on"                         # issue #644: off (kit default) | on: the burn pane sits in ROUTE's deskA
+                                                 # spot, ROUTE in window hidden-route (fleet desks layout swap-route)
 
   [model]                # existing Claude role keys, plus CLI-wide defaults
   default = "sonnet"     # every role without its own line
@@ -125,7 +127,8 @@ CLI_TABLES = tuple("model.%s" % c for c in CLIS if c != "claude") + tuple("effor
 _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
-       "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume")
+       "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume",
+       "deska_burn_pane")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -146,7 +149,7 @@ COST_DEFAULT_PARTS = ("wake", "idle_park", "auto")
 COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
            "cost_source": None, "night_desks": KIT_NIGHT_DESKS, "night_lane_idle": "15m",
-           "account_dialog": "off", "limit_resume": "off"}
+           "account_dialog": "off", "limit_resume": "off", "deska_burn_pane": "off"}
 _DUR = re.compile(r"^([1-9][0-9]*)([mhd])$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9._:/\[\]@-]+$")
@@ -327,7 +330,14 @@ def _validate_cost_keys(top, s):
 
 
 def _validate_night_keys(top, s):
-    """issue #269: fleet night's top-level keys; issue #374: account_dialog; issue #378: limit_resume."""
+    """issue #269: fleet night's top-level keys; issue #374: account_dialog; issue #378: limit_resume; issue #644:
+    deska_burn_pane."""
+    k = "deska_burn_pane"
+    if k in top:
+        v, n = top[k]
+        if v not in ("off", "on"):
+            raise RolesError(n, k, "off or on (the burn pane takes ROUTE's place in deskA, ROUTE its own window)")
+        s[k] = v
     k = "limit_resume"
     if k in top:
         v, n = top[k]

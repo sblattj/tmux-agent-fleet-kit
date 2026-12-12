@@ -8,6 +8,8 @@
 #   fleet desks layout enable    turn the adaptive layout on for this tmux session, inside tmux too; moves live desks only
 #                                and starts none (every fleet update turns it on, unless a disable says otherwise)
 #   fleet desks layout refresh   reconcile the adaptive layout
+#   fleet desks layout swap-route   with roles.toml deska_burn_pane = "on" (#644): ROUTE back in deskA and the burn pane
+#                                in its own window, or the other way round (tmux prefix R does the same)
 #   fleet desks layout disable   restore the previous desk layout (also FLEET_DESK_LAYOUT=0 fleet desks up)
 #   fleet desks status   one line per desk: live or down (its roster pane; parked when it was idle-parked: `parked
 #                        (roles.toml idle_park|cost mode idle_park|idle-parked): a message reopens it`),
@@ -215,7 +217,7 @@ if [ "${1:-}" = layout ]; then
   esac
   case $verb:$role:${3:-} in
     show::|hide::) usage ;;
-    show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|disable::*|disable:route:*|enable::*|enable:route:*)
+    show::*|hide::*|show:route:*|hide:route:*|show:decide:*|hide:decide:*|    show:auth:AUTH|hide:auth:AUTH|show:inbox:INBOX|hide:inbox:INBOX|show:outbox:OUTBOX|hide:outbox:OUTBOX|    refresh::*|refresh:route:*|swap-route::|swap-route:route:|swap-route:decide:|disable::*|disable:route:*|enable::*|enable:route:*)
       shift
       if [ "$verb" = disable ] || [ "$verb" = enable ]; then
         [ "$#" -eq 1 ] || usage
@@ -223,7 +225,7 @@ if [ "${1:-}" = layout ]; then
       fi
       desk_layout "$@"
       exit ;;
-    show:*|hide:*|refresh:*|disable:*|enable:*) die "role $role can't desks layout $verb ${3:-}" ;;
+    show:*|hide:*|refresh:*|swap-route:*|disable:*|enable:*) die "role $role can't desks layout $verb ${3:-}" ;;
     *) usage ;;
   esac
 fi
@@ -951,7 +953,7 @@ if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home"
 active=
 [ "$dry" = 1 ] || active=$(tm display-message -p -t "=$SESSION:" '#{window_id}' 2>/dev/null || true)
 if [ "$adaptive" = 1 ]; then
-  slot deskA 0 ROUTE DECIDE
+  slot deskA 0 DECIDE ROUTE  # DECIDE first: with the burn pane on (#644) ROUTE sits in its own hidden-route window
   new_set || slot deskB 1 $(still_here WATCH LEARN)
 else
   slot deskA 0 ROUTE DECIDE AUTH

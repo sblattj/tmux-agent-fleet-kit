@@ -26,6 +26,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_CLIS | empty | the CLIs the kit is in use for on this box, spaces or commas (`claude codex`); env, else `rules.env`. When set, `fleet doctor install` checks only these (issue #284); empty: install markers, roster lanes and kit files decide |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per Git network call, Git archive extraction, API request or read-only `fleet update` migration hook (the tarball download gets six times this; applying a migration has no limit) |
 | FLEET_NODE_PROBE_TIMEOUT | `5` | seconds the node lookup may take in total, for `$SHELL` and the account's own shell together. Anything but a number above 0 means the default (#473) |
+| FLEET_BURN_PANE_COMMAND | empty | the command the adaptive layout runs in the deskA burn pane instead of `fleet burn-pane --watch 30` (roles.toml `deska_burn_pane`, #644); for tests |
 | FLEET_DESK_LAYOUT | empty | `1` on `fleet desks up` turns the adaptive desk layout on for that tmux session, `0` turns it off again (#446); empty keeps what the session has. An applied `fleet update` and `fleet desks layout enable` turn it on without this variable |
 | FLEET_BROWSE_IDLE_SECS | `1800` | seconds after which `fleet browse tabs sweep` tries to park an idle reserved tab: it closes it only when cdp-toolkit 3.15.0 or later shows nothing in it can be lost, else records why it stays open (#451) |
 | FLEET_UPDATE_REPO | `sblattj/tmux-agent-fleet-kit` | the GitHub repo a copied tree updates from |
@@ -210,7 +211,7 @@ fleet launch [--cli claude|codex|opencode|kiro|agy] [--role R] [--model M] [--di
              <name> goal <condition.txt> | prompt <text|file> | desk [text|file] | resume <session-id>
 fleet ls                      roster + liveness (pane alive?) + mesh=yes|no, one line per lane; items=N bundle="R" or
                               items=N BUNDLED-NO-REASON when the goal names 2+ issue/PR refs (issue #152)
-fleet attach                  tmux attach -t $FLEET_TMUX_SESSION
+fleet attach [NAME]           tmux attach -t $FLEET_TMUX_SESSION; NAME selects that desk or lane's window and pane first (#644)
 fleet layout                  print the tmux window/pane map
 fleet stop <name>             kill that pane (asks nothing; used by tests and retire)
 fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41): mode kitty, symbols or text, then one
@@ -1748,11 +1749,29 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   on every rollback run, so a rollback run again after a stop still turns it off.
   The layout-off refusal applies only to the 1.0 move and to runs with desk units other than `RestartLast` (a queued
   restart done again), not to a later release's other units on a finished plan.
-- `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `disable`. Roles: `route` and `decide` may show and hide
+- `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `swap-route`, `disable`. Roles: `route` and `decide` may show and hide
   any of the three desks, `auth`, `inbox` and `outbox` only their own; `enable`, `refresh` and `disable` are for `route` and a
   shell with no role. `BROWSER-JOBS` (the browser supervisor's pane) is for a shell with no role, and needs a live browser pane.
 - Requests are tmux session options, cleared by `disable`. A requested pane shows once its desk is live and there is room; the
   status row reads `Shown: ... | Waiting: ...`. Hiding is `break-pane -d` into a `hidden-<name>` window.
+- Burn pane (#644): roles.toml top level `deska_burn_pane` = `off` (kit default) | `on`. Only a CLI entry (`enable`,
+  `refresh`, `show`, `hide`) reads it and keeps it in session options (`@fleet-desk-burn`, the pane id in
+  `@fleet-desk-burn-pane`, `@fleet-desk-route-shown`, `@fleet-desk-burn-key`), so the watcher reads tmux only. On, it starts
+  `fleet burn-pane --watch 30` (`FLEET_BURN_PANE_COMMAND` replaces it, for tests) in a window `hidden-burn` and the layout puts
+  that pane in ROUTE's cell; ROUTE goes to a window `hidden-route` (`break-pane -d`, same pane and process), and AUTH and
+  BROWSER-JOBS sit over the burn pane. Nobody's focus follows ROUTE out: a session on ROUTE stays in deskA, on DECIDE.
+  ROUTE stays reachable: messages, `fleet attach ROUTE` (selects its window and pane, then attaches; inside tmux it
+  switches the client), and `fleet desks layout swap-route` (roles `route`, `decide` and a shell with no role), which
+  puts ROUTE back in deskA and the burn pane in `hidden-burn`, or the other way round, and prints
+  `deskA: ROUTE|burn pane (...)`. tmux prefix `R` runs the same swap in the fleet session; it is bound only while the
+  switch is on and the key is free (a key bound to anything else stays, noted as `@fleet-desk-burn-key` `taken`), and
+  unbound when the switch goes off or on `disable`. A burn pane that ends gives ROUTE its cell back and is not started again by
+  the watcher; the next CLI entry starts a new one. Off, the next CLI entry moves ROUTE back and ends the burn pane.
+  `disable` ends it too and joins ROUTE back left of DECIDE before AUTH, in the same guarded batch. `fleet desks up` places
+  deskA at index 0 by DECIDE's window, so a hidden ROUTE never takes that slot. An applied `fleet update` adds
+  `deska_burn_pane = "on"` to roles.toml (lib/fleet_migration_settings.py `burn_units`, after `roles_units`): only that line,
+  before the first table, the earlier file kept under the unit's backup directory; a file that already has the key, or
+  `$FLEET_ROLES_FILE` naming another file, is left alone. Its rollback takes out only that line (or the file it wrote).
 - Geometry: from 101 columns ROUTE is left of DECIDE, and DECIDE keeps 80 columns by 18 rows. Below that ROUTE is one row above a
   full-width DECIDE, except at 18 or 19 rows with 82 columns or more, where they stay side by side.
 
