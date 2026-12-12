@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Backtick is the fleet tmux server's second prefix (fixes #647). `fleet desks up` sets tmux `prefix2` to a backtick on the fleet server and binds backtick in the prefix table to `send-prefix -2`, so backtick then a key works as C-b then that key, and backtick twice types one literal backtick. C-b stays the prefix. On a `FLEET_TMUX_SOCKET` of its own the option is global there; on a shared default server only the fleet session gets it. A `prefix2` you set yourself, or a backtick you bound to something else, stays yours (with backtick taken the kit sets no `prefix2`, so backtick twice always types a backtick). roles.toml `tmux_prefix2 = "off"` takes out only what the kit set. `prefix ?` lists the binding. An applied `fleet update` puts it on a live fleet server once (`fleet_migration_settings:prefix2_units`, no file changes; a rollback takes out what it set). Helper: `lib/fleet_tmux_prefix2.py apply|status`.
+
+### Tests
+
+- `test/test_tmux_prefix2.py` (#647): on private tmux servers, prefix2 and the binding are set, two backticks typed through a real attached client give one, a second run changes nothing, off restores, a human prefix2 and a human backtick binding stay, the shared-server case sets the fleet session only, roles.toml values, `fleet desks up --dry-run` lists the step, and the update unit applies, reruns and undoes.
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.

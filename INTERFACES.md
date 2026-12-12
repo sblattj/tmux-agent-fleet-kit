@@ -1772,6 +1772,16 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `deska_burn_pane = "on"` to roles.toml (lib/fleet_migration_settings.py `burn_units`, after `roles_units`): only that line,
   before the first table, the earlier file kept under the unit's backup directory; a file that already has the key, or
   `$FLEET_ROLES_FILE` naming another file, is left alone. Its rollback takes out only that line (or the file it wrote).
+- tmux prefix2 (#647, lib/fleet_tmux_prefix2.py ``apply [--dry-run] [--want '`'|off]``, `status`): roles.toml top level
+  `tmux_prefix2` = `` ` `` (kit default) | `off`. `fleet desks up` runs `apply` after the passthrough step on every run. On:
+  ``set-option <scope> prefix2 ` ``, ``set-option <scope> @fleet-prefix2 ` ``, and ``bind-key -N <note> -T prefix ` send-prefix -2``
+  when backtick is unbound there. Scope: `-g` with `FLEET_TMUX_SOCKET`, `-t =$FLEET_TMUX_SESSION:` without it (the shared
+  default server). It sets prefix2 only when unset (`None`) at that scope, and on a shared server only when the global
+  prefix2 is unset too; a prefix2 without the marker is the human's and stays (printed `kept`). The binding goes in first; a backtick
+  bound to anything but `send-prefix -2` stays, and then no prefix2 is set (printed `not set`). `off`: only with the marker, unsets prefix2 if it is still backtick, unbinds a `send-prefix -2`
+  binding, drops the marker. No fleet server or session: nothing. An applied `fleet update` runs the unit
+  `fleet_migration_settings:prefix2_units` (key `tmux-prefix2`, after `burn_units`, before `late_units`): no file changes,
+  done with no server, its undo takes out only what it set.
 - Geometry: from 101 columns ROUTE is left of DECIDE, and DECIDE keeps 80 columns by 18 rows. Below that ROUTE is one row above a
   full-width DECIDE, except at 18 or 19 rows with 82 columns or more, where they stay side by side.
 

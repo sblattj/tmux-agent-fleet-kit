@@ -826,6 +826,11 @@ def wait_at(path):
         result = self.run_hook(tree)
         self.assertIn("migration: adaptive desk layout on", result.stdout, result.stderr)
         self.assertEqual(self.option(), "1")
+        # #647: the update put backtick on the live fixture server as its second prefix, with its literal binding
+        self.assertIn("migration: OK tmux prefix2 backtick on the fleet server", result.stdout, result.stderr)
+        self.assertEqual(self.command(*self.tmux, "show-options", "-gv", "prefix2").stdout.strip(), "`")
+        self.assertEqual(" ".join(self.command(*self.tmux, "list-keys", "-T", "prefix", "`").stdout.split()),
+                         "bind-key -T prefix ` send-prefix -2")
         windows = self.desk_windows()
         self.assert_burn_pane_in_route_spot(rows, windows)
         self.assertNotEqual(windows[rows["ROUTE"]["pane"]], windows[rows["worker-owned"]["pane"]])
