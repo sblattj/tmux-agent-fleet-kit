@@ -214,10 +214,12 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
 - **Send**: DECIDE shows the draft as a numbered card, the human types `send NUMBER` for that card, and OUTBOX
   sends that exact version once. A letter, a "yes" or a message from a lane never approves a send.
 
-Use whosaid 1.66.0 or later: both examples ship `adapter.posted` (`whosaid drafts posted`, first in 1.66.0), and
+Use whosaid 1.68.0 or later: both examples ship `adapter.posted` (`whosaid drafts posted`, first in 1.66.0) and
+`adapter.arrived` (`whosaid drafts arrived`, first in 1.68.0), and
 on an older whosaid every `fleet outbox sync` prints a WARN for it until you remove it or upgrade. `fleet doctor install`
 and `fleet outbox switches` read `whosaid --version` once and name the version your `outbox.json` needs: 1.64.0 for
-`drafts send --approval-file`, 1.65.0 for `drafts stage-file` or `send --snapshot`, 1.66.0 for `adapter.posted`
+`drafts send --approval-file`, 1.65.0 for `drafts stage-file` or `send --snapshot`, 1.66.0 for `adapter.posted`,
+1.68.0 for `adapter.arrived`
 (doctor: a `stale` whosaid item; switches: a `whosaid   not ready` line). No whosaid on PATH is never a finding.
 
 To go from copy to send:
@@ -277,6 +279,28 @@ the command exits 0 with `match.count` 1, and the one matched post is the signed
 post, an older post, two copies, an error or output that doesn't parse changes nothing. An id that two drafts
 match, or that another draft already holds, settles neither and prints a WARN. The check never stages, types or
 sends, and the post text is never written to the ledger or the log. It runs without `adapter.list` too.
+
+**`adapter.arrived` and the tick (issue #634).** `adapter.arrived` (whosaid 1.68.0: `whosaid drafts arrived --thread
+{thread} --since {since} --body-file {body_file} --json`) reads the chat as rendered on the Teams page that is already
+open, read only, and prints the same JSON as `drafts posted`. The check runs `adapter.posted` first and
+`adapter.arrived` when posted is missing, fails or finds nothing; posted's own "none" is never proof, since the
+desktop cache can lag. `fleet tick` runs the check by itself, each draft at most every 5 minutes, for a
+`delivery-unclear` draft (from any send attempt, also one whose text lives in whosaid) and for a draft copied by hand;
+`fleet outbox sync` runs it for every kind above. What it records:
+
+| answer | unclear send | copied by hand |
+|---|---|---|
+| exit 0, one matching post (rules above) | `sent`, `sentBy: sync`, the post's id as `messageId`; no question | the same |
+| arrived exit 1: the chat is open back to the send, no post is the text, no near miss, and the draft has no mentions | not sent (`notSent[].by: chat`): it needs a new card and a new send | nothing changes |
+| exit 3, a near miss, or exit 1 for a draft with mentions | asked at once ("the chat was checked and doesn't confirm it") | nothing changes |
+| arrived exit 4, an error, output that doesn't parse | asked after the 30 minute grace ("the chat couldn't be checked") | nothing changes |
+
+A record never sends: a `sent` closes the draft, and a not sent spends the approval like the human's `not sent`, and
+DECIDE gets one line saying so, since the human typed `send N` for it. The tick applies typed answers before it looks,
+so a look never throws an answer away; it starts no look after 10 seconds (the rest wait for the next tick), and a tick
+between two looks goes by the last one, so "can't tell" still waits out the grace. A whosaid-held draft is read with
+the `show` verb, since whosaid holds an unconfirmed send as `sent`. DECIDE's `sent N` uses the same check but never
+records not sent.
 A drop is refused while delivery is in progress. OUTBOX cleans up an interrupted snapshot on a subsequent send or
 inspection once its adapter has released the lease. Preview, approve and send read adapter data and attachments outside the
 ledger lock and then recheck the ledger version under the lock.
@@ -299,7 +323,7 @@ never message text; the adapter's error output is not logged either, because it 
 ```json
 {"adapter": {"format": "fleet" | "whosaid", "list": [argv], "show": [argv, "{id}"], "stage": [argv, "{id}", "{stage_file}"],
              "replace": [argv, "{id}"], "reconcile": [argv],
-             "posted": [argv, "{thread}", "{since}", "{body_file}"]},
+             "posted": [argv, "{thread}", "{since}", "{body_file}"], "arrived": [argv, "{thread}", "{since}", "{body_file}"]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
  "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}

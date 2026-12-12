@@ -5,6 +5,7 @@ The outbox sends Teams drafts through whosaid features that first shipped in a g
   1.64.0  `drafts send ID --approval-file FILE` (send.command with --approval-file, read only with WHOSAID_DRAFTS_SEND=1)
   1.65.0  `drafts stage-file` (adapter.stage / adapter.replace) and `drafts send --snapshot` (send.command)
   1.66.0  `drafts posted` (adapter.posted)
+  1.68.0  `drafts arrived` (adapter.arrived, issue #634)
 `fleet doctor install` and `fleet outbox switches` read `whosaid --version` once, with a timeout, and compare it with the
 highest minimum the raw outbox.json names. The raw file, not fleet_outbox.load_config: that one drops send.command while
 send.enabled is false, and an old whosaid should show up before the first refused send. No whosaid command in
@@ -31,6 +32,7 @@ SEND_FILE = ((1, 64, 0), "send.command", "drafts send --approval-file")
 STAGE_FILE = ((1, 65, 0), "adapter.%s", "drafts stage-file")
 SEND_SNAPSHOT = ((1, 65, 0), "send.command", "drafts send --snapshot")
 POSTED = ((1, 66, 0), "adapter.posted", "drafts posted")
+ARRIVED = ((1, 68, 0), "adapter.arrived", "drafts arrived")
 
 
 def config_path():
@@ -65,7 +67,7 @@ def needs(cfg):
     ad = cfg.get("adapter") if isinstance(cfg.get("adapter"), dict) else {}
     sd = cfg.get("send") if isinstance(cfg.get("send"), dict) else {}
     found, prog = [], None
-    for key in ("list", "show", "stage", "replace", "reconcile", "posted"):
+    for key in ("list", "show", "stage", "replace", "reconcile", "posted", "arrived"):
         p, rest = program(ad.get(key))
         if not is_whosaid(p):
             continue
@@ -75,6 +77,8 @@ def needs(cfg):
             found.append((m, k % key, f))
         if key == "posted":
             found.append(POSTED)
+        if key == "arrived":
+            found.append(ARRIVED)
     p, rest = program(sd.get("command"))
     if is_whosaid(p):
         prog = prog or p

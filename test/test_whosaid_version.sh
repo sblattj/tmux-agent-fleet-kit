@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Issue #599: `fleet doctor install` and `fleet outbox switches` read `whosaid --version` once and compare it with the
 # minimum the box's outbox.json needs: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or send
-# --snapshot, 1.66.0 for adapter.posted. A stub whosaid (first on PATH) prints STUB_VERSION and counts its calls.
+# --snapshot, 1.66.0 for adapter.posted, 1.68.0 for adapter.arrived (#634). A stub whosaid (first on PATH) prints STUB_VERSION and counts its calls.
 # Scratch HOME, config dir, state and tmux socket name; never reads the host's outbox.json or whosaid.
 # WHOSAID_TEST_KIT runs it against an older tree for a red run. One PASS/FAIL line per assertion; exit 1 on any FAIL.
 set -u
@@ -51,12 +51,15 @@ LEDGER=$KIT/docs/outbox.whosaid-ledger.example.json
 # name | the config | the version it needs
 jq '.send.enabled=true | .switches.teams=true' "$EX" > "$T/whosaid.json"
 jq '.send.enabled=true | .switches.teams=true' "$LEDGER" > "$T/ledger.json"
-jq '.send.enabled=true | .switches.teams=true | del(.adapter.posted)' "$EX" > "$T/whosaid-noposted.json"
-jq '.send.enabled=true | .switches.teams=true | del(.adapter.posted)' "$LEDGER" > "$T/ledger-noposted.json"
-for row in "whosaid 1.66.0" "ledger 1.66.0" "whosaid-noposted 1.64.0" "ledger-noposted 1.65.0"; do
+jq '.send.enabled=true | .switches.teams=true | del(.adapter.arrived)' "$EX" > "$T/whosaid-noarrived.json"
+jq '.send.enabled=true | .switches.teams=true | del(.adapter.arrived)' "$LEDGER" > "$T/ledger-noarrived.json"
+jq '.send.enabled=true | .switches.teams=true | del(.adapter.posted, .adapter.arrived)' "$EX" > "$T/whosaid-noposted.json"
+jq '.send.enabled=true | .switches.teams=true | del(.adapter.posted, .adapter.arrived)' "$LEDGER" > "$T/ledger-noposted.json"
+for row in "whosaid 1.68.0" "ledger 1.68.0" "whosaid-noarrived 1.66.0" "ledger-noarrived 1.66.0" "whosaid-noposted 1.64.0" \
+           "ledger-noposted 1.65.0"; do
   set -- $row; name=$1; need=$2
   cp "$T/$name.json" "$CFG"
-  for have in 1.63.0 1.64.0 1.65.0 1.66.0; do
+  for have in 1.63.0 1.64.0 1.65.0 1.66.0 1.67.0 1.68.0; do
     export STUB_VERSION=$have
     want=ok; finding=false
     if [ "$(printf '%s\n%s\n' "$have" "$need" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" != "$need" ]; then
@@ -83,7 +86,8 @@ for row in "whosaid 1.66.0" "ledger 1.66.0" "whosaid-noposted 1.64.0" "ledger-no
     fi
   done
 done
-has "doctor names the setting behind 1.66.0" "$(cp "$T/whosaid.json" "$CFG"; STUB_VERSION=1.65.0 doc; W detail)" "adapter.posted (drafts posted)"
+has "doctor names the setting behind 1.68.0" "$(cp "$T/whosaid.json" "$CFG"; STUB_VERSION=1.67.0 doc; W detail)" "adapter.arrived (drafts arrived)"
+has "doctor names the setting behind 1.66.0" "$(cp "$T/whosaid-noarrived.json" "$CFG"; STUB_VERSION=1.65.0 doc; W detail)" "adapter.posted (drafts posted)"
 has "doctor names the settings behind 1.65.0" "$(cp "$T/ledger-noposted.json" "$CFG"; STUB_VERSION=1.64.0 doc; W detail)" "send.command (drafts send --snapshot)"
 
 # ---- optional, never a finding: no outbox.json, no whosaid in it, no whosaid on PATH
@@ -131,7 +135,7 @@ eq "FLEET_OUTBOX_CONFIG: doctor reads that file" stale "$(W verdict)"
 # ---- a bad FLEET_WHOSAID_VERSION_TIMEOUT falls back to 5 seconds and never breaks an outbox command
 cp "$T/whosaid.json" "$CFG"
 out=$(FLEET_WHOSAID_VERSION_TIMEOUT=abc STUB_VERSION=1.63.0 sw)
-has "a bad timeout value: switches still checks the version" "$out" "whosaid   not ready: whosaid 1.63.0 is older than 1.66.0"
+has "a bad timeout value: switches still checks the version" "$out" "whosaid   not ready: whosaid 1.63.0 is older than 1.68.0"
 hasnot "a bad timeout value: no traceback" "$out" "Traceback"
 
 echo "whosaid version: $FAILS failure(s)"

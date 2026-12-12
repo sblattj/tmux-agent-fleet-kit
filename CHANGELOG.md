@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- OUTBOX finds out by itself whether a Teams draft went out, instead of asking you (#634). `fleet tick` reads the chat for a send that ended `delivery-unclear` (also for a draft whose text lives in whosaid) and for a draft you copied and sent by hand: `adapter.posted` first, then the new `adapter.arrived` (`whosaid drafts arrived`, whosaid 1.68.0, read only), which both example configs now set. One post of yours with the text records it sent with its message id. The open chat reaching back to the send without it records an unclear send as not sent (it needs a new card and a new send) and tells DECIDE; a copied draft just waits. An answer you typed is applied before the look. Two copies or a near miss still asks you at once, and "can't tell" (exit 4) still asks after the grace. A record never sends anything.
+
 ## v1.0.2 (2026-12-12)
 
 A patch on v1.0.1: DECIDE holds non-urgent calls while your calendar says busy, `fleet update` takes the retired desks out of roles.toml, its dry run lists every step, OUTBOX sends local Teams drafts through whosaid, keeps drafts for one thread apart and retries a send refused before anything was typed, and `fleet inbox calendar whosaid` works on Linux. Behavior changes, see Changed: restart your DECIDE and OUTBOX desks after the update.

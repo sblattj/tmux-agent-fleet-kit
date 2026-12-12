@@ -1038,7 +1038,13 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   as sent (`sentBy: sync`) when exactly one of the human's own posts since the send or copy matches its body: exit 0,
   `match.count` 1, `mine` and `matches` true; anything else changes nothing (#595). It also checks an approved draft
   (live approval, unused) from the approval time, a whosaid-held one with its text from `adapter.show` (#607). Read
-  only: it never stages or sends.
+  only: it never stages or sends. `adapter.arrived` (same fields; whosaid 1.68.0 `drafts arrived ... --json`, the chat
+  open on the Teams page) runs when `adapter.posted` is missing, fails or finds nothing (#634): exit 0 as above; exit 1
+  with no near miss and no mentions records a delivery-unclear draft not sent (`notSent[].by: chat`, a new card and a
+  new send); exit 3 or a near miss asks the human at once; exit 4 asks after the grace. `fleet outbox tick` runs this
+  check by itself for delivery-unclear drafts (any send attempt, whosaid-held too) and hand-copied ones, each at most
+  every 5 minutes (`living.json` `looked`, the last answer in `lookedAs`), after it applies typed answers and starting
+  no look after 10 seconds; a not sent from the chat is told to DECIDE (`[outbox not sent ...]`).
 - `adapter.close` (format `whosaid` only; argv with `{id}`, or `false` for off; default: the program `adapter.show`
   runs, when that is `drafts show`, with `drafts mark-sent {id}`): after `send`, `mark-sent`, `answer ... sent` or sync's
   chat check records a whosaid-held draft (`source: adapter`) as sent, the kit runs it with `--message MID` when the

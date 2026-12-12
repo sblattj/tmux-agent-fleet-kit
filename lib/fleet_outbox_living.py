@@ -1180,7 +1180,8 @@ def state_ok(st):
                 and apply(x.get("apply")))
 
     return (isinstance(st, dict) and table(st.get("drafts"), draft) and table(st.get("questions"), question)
-            and table(st.get("told"), text) and table(st.get("out"), line))
+            and table(st.get("told"), text) and table(st.get("out"), line) and table(st.get("looked", {}), number)
+            and table(st.get("lookedAs", {}), text))
 
 
 def load_state():
@@ -1381,7 +1382,7 @@ def posted_candidates(d, cfg):
         if not (mine or theirs):
             continue
         approval = None
-        if m["state"] == ob.UNCLEAR and mine:
+        if m["state"] == ob.UNCLEAR:  # any send attempt, also of a draft whose text lives in whosaid (#634)
             rows = ob.read_send_approvals(m["id"])
             this = attempt(m, rows)
             since = next((r.get("at") for r in rows if r.get("approval") == this), None)
@@ -1410,7 +1411,10 @@ def posted_body(c, cfg):
         return
     with ob.Locked():
         m = dict(ob.get(ob.load_ledger(), c["id"]))
-    text = ob.whosaid_payload(m, {**cfg["adapter"], "show": show_argv(cfg["adapter"])}, "preview")[3]
+    # after an unconfirmed send whosaid holds the draft as sent, which only the show verb reads (#634)
+    verb = "show" if m["state"] == ob.UNCLEAR else "preview"
+    payload = ob.whosaid_payload(m, {**cfg["adapter"], "show": show_argv(cfg["adapter"])}, verb)
+    text, c["mentions"] = payload[3], payload[5].get("mentions") or []
     with tempfile.TemporaryDirectory(prefix="outbox-posted-") as folder:
         path = os.path.join(folder, "body.md")
         with open(path, "w", encoding="utf-8") as f:
@@ -1442,33 +1446,106 @@ def posted_match(out, since):
     return mid
 
 
-def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None):
-    """Settle a draft as sent when exactly one post of the human's in its thread is its text (adapter.posted). It only
-    reads: nothing is sent, staged or typed, and the post's text is never logged. The adapter runs outside the lock;
-    the draft is checked again under it. only: just that draft, for DECIDE's `sent N` (#619), recorded as DECIDE's with
-    the post as its proof, and only while the card shown as version is still the draft's."""
-    argv = cfg["adapter"].get("posted")
-    if not argv:
+def arrived_absent(out, c):
+    """whosaid drafts arrived's exit 1 proves the text isn't in the chat only with no near miss, no message without an
+    id, and every mention the draft starts with known to it (the argv passes none)."""
+    try:
+        data = json.loads(out, object_pairs_hook=ob.unique_receipt)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(data, dict) or data.get("result") != "not_found" or data.get("exit") != 1:
+        return False
+    match = data.get("match")
+    return (isinstance(match, dict) and type(match.get("count")) is int and match["count"] == 0
+            and match.get("near") == [] and not match.get("unidentified") and not c.get("mentions"))
+
+
+def read_chat(c, cfg, body, timeout):
+    """One look at the chat for draft c (#634): adapter.posted (whosaid's Teams cache) first, then adapter.arrived (the
+    chat open on the Teams page, whosaid 1.68.0) when posted is missing, failed or found nothing. ("sent", message id),
+    ("absent", None) only from arrived, ("unsure", None) for two copies or a near miss: a person checks the chat,
+    ("unknown", why) when it couldn't be read, or None: nothing learned."""
+    fields = {"thread": c["thread"], "since": c["since"], "body_file": body}
+    posted, arrived = cfg["adapter"].get("posted"), cfg["adapter"].get("arrived")
+    verdict = None
+    if posted:
+        try:
+            rc, out, _ = ob.run_adapter("posted", posted, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
+                                        fields=fields)
+            mid = posted_match(out, c["since"]) if rc == 0 else None
+            if mid:
+                return "sent", mid
+            if rc == 3:
+                return "unsure", None
+        except ob.Fail as e:
+            verdict = ("unknown", "%s" % e)
+    if not arrived:
+        return verdict
+    try:
+        rc, out, _ = ob.run_adapter("arrived", arrived, mid=c["id"], ok=(0, 1, 3, 4), with_rc=True, timeout=timeout,
+                                    fields=fields)
+    except ob.Fail as e:
+        return "unknown", "%s" % e
+    if rc == 4:
+        return "unknown", "whosaid can't tell from the open chat"
+    mid = posted_match(out, c["since"]) if rc == 0 else None
+    if mid:
+        return "sent", mid
+    if rc == 1 and arrived_absent(out, c):
+        return "absent", None
+    return "unsure", None
+
+
+def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None, pick=None, looks=None, deadline=None,
+                before=None, reopened=None):
+    """Settle a draft as sent when exactly one post of the human's in its thread is its text (adapter.posted, then
+    adapter.arrived, #634), and an unclear send as not sent when the open chat reaches back to the send without it
+    (arrived only). It only reads: nothing is sent, staged or typed, and the post's text is never logged. The adapter
+    runs outside the lock; the draft is checked again under it. only: just that draft, for DECIDE's `sent N` (#619),
+    recorded as DECIDE's with the post as its proof, and only while the card shown as version is still the draft's; it
+    never records not sent. For the tick: pick says which candidates to look at, no look starts after deadline
+    (time.monotonic), before(c) runs before each look, looks gets {id: verdict}, reopened the drafts recorded not sent."""
+    if not (cfg["adapter"].get("posted") or cfg["adapter"].get("arrived")):
         return []
     with ob.Locked(wait):
-        todo = [c for c in posted_candidates(ob.load_ledger(), cfg) if only is None or c["id"] == only]
-    changes, found = [], {}
+        todo = [c for c in posted_candidates(ob.load_ledger(), cfg)
+                if (only is None or c["id"] == only) and (pick is None or pick(c))]
+    changes, found, absent = [], {}, []
     for c in todo:
+        if deadline is not None and time.monotonic() >= deadline:
+            break  # the rest wait for a later tick
+        if before:
+            before(c)
         try:
             with posted_body(c, cfg) as body:
-                rc, out, _ = ob.run_adapter("posted", argv, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
-                                            fields={"thread": c["thread"], "since": c["since"], "body_file": body})
+                verdict = read_chat(c, cfg, body, timeout)
         except ob.Fail as e:
-            changes.append(("WARN", c["id"], "the chat couldn't be checked: %s" % e))
+            verdict = ("unknown", "%s" % e)
+        if verdict is None:
             continue
-        mid = posted_match(out, c["since"]) if rc == 0 else None
-        if mid:
-            found.setdefault(mid, []).append(c)
-    if not found:
+        if looks is not None:
+            looks[c["id"]] = verdict[0]
+        if verdict[0] == "unknown" and (pick is None or c["state"] == ob.UNCLEAR):  # a copied draft just waits
+            changes.append(("WARN", c["id"], "the chat couldn't be checked: %s" % verdict[1]))
+        elif verdict[0] == "sent":
+            found.setdefault(verdict[1], []).append(c)
+        elif verdict[0] == "absent" and c["state"] == ob.UNCLEAR and only is None:
+            absent.append(c)
+    if not (found or absent):
         return changes
     closing = []
     with ob.Locked(wait):
         d = ob.load_ledger()
+        for c in absent:
+            m = d.get(c["id"])
+            if (not m or m["state"] != ob.UNCLEAR or m.get("sha") != c["sha"] or m.get("merge")
+                    or attempt(m, ob.read_send_approvals(m["id"])) != c["attempt"] or ob.snapshot_active(m)):
+                continue
+            not_sent(d, m, "chat")
+            if reopened is not None:
+                reopened.append(m)
+            changes.append(("state", m["id"], "%s -> %s (the open chat reaches back to the send and the text isn't "
+                                              "there; it needs a new card and a new send)" % (ob.UNCLEAR, m["state"])))
         claimed = {ob.receipt_message_id(m.get("messageId")) for m in d.values()}
         for mid, cs in found.items():
             if len(cs) > 1 or mid in claimed:
@@ -1506,7 +1583,47 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None)
     return changes
 
 
-def ask_unclear(st, waiting, t):
+LOOK_EVERY = 5 * 60    # a tick reads one draft's chat again after this
+LOOK_BUDGET = 10       # a tick starts no new look at a chat after this many seconds (one look: two adapter runs)
+
+
+def look_at_chats(st, t):
+    """Issue #634: the tick reads the chat itself for an unclear send and for a copied draft the human may have pasted
+    and sent by hand (posted_once), each draft at most every LOOK_EVERY. {id: verdict} of the drafts it looked at."""
+    cfg = ob.load_config()
+    if not (cfg["adapter"].get("posted") or cfg["adapter"].get("arrived")):
+        return {}
+    seen, last, looks, reopened = st.setdefault("looked", {}), st.setdefault("lookedAs", {}), {}, []
+
+    def pick(c):
+        return ((c["state"] == ob.UNCLEAR or (c["copiedAt"] and not c["approval"]))
+                and not 0 <= t - seen.get(c["id"], t - LOOK_EVERY) < LOOK_EVERY)
+
+    def before(c):  # saved first: a tick killed during the look doesn't look at the same chat again at once
+        seen[c["id"]] = t
+        save_state(st)
+
+    for kind, mid, what in posted_once(cfg, TICK_ADAPTER_TIMEOUT, TICK_LOCK_WAIT, pick=pick, looks=looks,
+                                       deadline=time.monotonic() + LOOK_BUDGET, before=before, reopened=reopened):
+        print("%s %s: %s" % ("WARN" if kind == "WARN" else "outbox", mid, what))
+    for m in reopened:  # the human typed send N: say which way it went
+        try:
+            say(st, mesh().desk_name(), "not sent", "draft %s for %s wasn't sent: the open chat reaches back to the "
+                "send and the text isn't there. Nothing is sent again by itself; it needs a new card and a new send"
+                % (m["id"], cell(m.get("chat"), 80) or "?"))
+        except Exception as e:
+            print("WARN DECIDE wasn't told that %s wasn't sent: %s" % (m["id"], reason(e)))
+    last.update(looks)
+    for mid in [x for x in seen if t - seen[x] >= LOOK_EVERY * 12]:
+        del seen[mid]
+    for mid in [x for x in last if x not in seen]:
+        del last[mid]
+    save_state(st)
+    return dict(last)  # a tick between looks goes by the last one: "can't tell" still waits out the grace
+
+
+def ask_unclear(st, waiting, t, looks=None):
+    looks = looks or {}
     todo = [this for this in waiting if not st["questions"].get(this, {}).get("asked")]
     if not todo:
         return
@@ -1542,7 +1659,8 @@ def ask_unclear(st, waiting, t):
         # The adapter doesn't look at these chats, so there is nothing to wait for. send.builtin may have changed since the
         # send, so a Messages draft the adapter didn't list wasn't checked either.
         unchecked = m.get("app") in own or (listed is not None and m.get("app") == "messages" and m["id"] not in listed)
-        known = unchecked or (seen and m["id"] not in odd_rows)
+        # #634: whosaid couldn't read the chat (exit 4): asked after the grace, as when the list fails
+        known = unchecked or (seen and m["id"] not in odd_rows and looks.get(m["id"]) != "unknown")
         if not known and t - q["first"] < CHECK_GRACE:
             continue  # it may work at the next tick
         try:
@@ -1554,6 +1672,7 @@ def ask_unclear(st, waiting, t):
                     "never sent again by itself. `not sent` sends nothing: the draft then needs a new preview and a new "
                     "send." % (marker(m["id"], this), m["id"], cell(m.get("chat"), 80) or "?", m.get("app") or "the chat app",
                                "the fleet can't check this chat" if unchecked else
+                               "the chat was checked and doesn't confirm it" if looks.get(m["id"]) == "unsure" else
                                checked if known else "the chat couldn't be checked"))})
             q["asked"] = True
         except Exception as e:
@@ -1724,8 +1843,15 @@ def refresh_job():
 
 def unclear_jobs(st, d, t):
     waiting, unknown = unclear_rows(d)
-    apply_answers(st, waiting, unknown)
-    ask_unclear(st, waiting, t)
+    apply_answers(st, waiting, unknown)  # a person's answer first: a look at the chat never throws one away
+    try:
+        looks = look_at_chats(st, t)
+    except Exception as e:  # the look failing never stops the questions
+        looks = {}
+        print("WARN outbox chat look, tried again next time: %s" % reason(e))
+    if looks:
+        waiting, unknown = unclear_rows(read_ledger())
+    ask_unclear(st, waiting, t, looks)
     for this in [x for x, q in st["questions"].items() if q.get("done") and x not in waiting]:
         del st["questions"][this]
 

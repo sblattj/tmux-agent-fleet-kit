@@ -40,8 +40,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     the human says it was sent (sync does this too when the adapter says so). Only for
                                     DECIDE, with the version it showed, and for the human's own shell. From DECIDE a word
                                     alone records nothing (#619): one post of the human's own in the chat records it
-                                    (adapter.posted), else it asks `sent N: confirm you pasted and sent it yourself`,
-                                    exit 3, and records only with --confirmed after the human typed confirm sent N
+                                    (adapter.posted, else adapter.arrived), else it asks `sent N: confirm you pasted
+                                    and sent it yourself`, exit 3, and records only with --confirmed after the human
+                                    typed confirm sent N
   fleet outbox mark-unsent ID --reason R
                                     undo a send recorded on a person's word (DECIDE's sent N or the human's shell): the
                                     draft goes back to its earlier state, so its card and send N work again; or withdraw
@@ -255,10 +256,12 @@ def load_config():
     if close is not None and close is not False and not (
             isinstance(close, list) and close and all(isinstance(x, str) for x in close) and any("{id}" in x for x in close)):
         raise Fail("outbox config %s: adapter.close must be an argv list with {id}, or false" % p)
-    posted = ad.get("posted")
-    if posted is not None and not (isinstance(posted, list) and posted and all(isinstance(x, str) for x in posted)
-                                   and all(any(f in x for x in posted) for f in ("{thread}", "{since}", "{body_file}"))):
-        raise Fail("outbox config %s: adapter.posted must be an argv list with {thread}, {since} and {body_file}" % p)
+    for key in ("posted", "arrived"):  # arrived: whosaid drafts arrived, 1.68.0 (#634)
+        look = ad.get(key)
+        if look is not None and not (isinstance(look, list) and look and all(isinstance(x, str) for x in look)
+                                     and all(any(f in x for x in look) for f in ("{thread}", "{since}", "{body_file}"))):
+            raise Fail("outbox config %s: adapter.%s must be an argv list with {thread}, {since} and {body_file}"
+                       % (p, key))
     # send is on only for a literal true: "true", 1 or "yes" leave it off
     enabled = sd.get("enabled") is True
     cmd = sd.get("command")
@@ -270,7 +273,7 @@ def load_config():
         raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
             "list": ad.get("list"), "show": living.show_argv(ad), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile"),
-            "posted": ad.get("posted"), "close": close},
+            "posted": ad.get("posted"), "arrived": ad.get("arrived"), "close": close},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True},
@@ -1288,7 +1291,7 @@ def cmd_show(a):
 def cmd_sync(a):
     cfg = load_config()
     ad = cfg["adapter"]
-    if not ad["list"] and not ad["posted"]:
+    if not ad["list"] and not ad["posted"] and not ad["arrived"]:
         print("outbox sync: no adapter.list in %s; the ledger is the whole list" % cfg["path"])
         return 0
     changes, msgs = sync_once(cfg) if ad["list"] else ([], [])
