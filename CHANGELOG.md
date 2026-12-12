@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet desks restart` no longer sleeps a fixed second after its stamp (#614). ROLE-CURRENT now compares the relaunched launch script's mtime with the stamp at full resolution, where bash 3.2's `-nt` compared whole seconds, so every desk restart is a second shorter and a script rewritten in the stamp's own second is no longer reported as not rewritten. The move to 1.0 keeps the restart's two idle reads 3 s apart: on that path they are the only idle check before a live desk is stopped.
+
 ### Tests
 
 - `test_roles_tick_hooks.py`'s RENEW timeout case could fail with `rc=-15` instead of 124 when the suite ran in parallel. `test_outbox_refresh.py` cleaned up with a box-wide `pkill -f "sleep 30"` (and `"sleep 20"`), which also matched other test files' `sh -c "sleep 30 & ..."`. Its markers are now unique to its own process and matched as the whole command line, with a self-test that a foreign `sleep 30` is never matched. No product change (#638).

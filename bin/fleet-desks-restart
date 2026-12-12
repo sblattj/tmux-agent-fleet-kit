@@ -171,6 +171,10 @@ foreign_holders() { # pane -> `PID<TAB>ARGV` lines for live processes of this fl
   python3 "$ROOT/lib/fleet_name_holder.py" --state "$STATE" --name "$desk" --all --claude-home "$CHOME" \
     ${pp:+--exclude-tree "$pp"} 2>/dev/null || true
 }
+newer() { # A B -> 0 when A's mtime is later than B's, at the filesystem's full resolution (issue #614: bash 3.2's
+  # -nt compares whole seconds, so a script rewritten within the stamp's second read as not rewritten)
+  python3 -c 'import os, sys; sys.exit(os.stat(sys.argv[1]).st_mtime_ns <= os.stat(sys.argv[2]).st_mtime_ns)' "$1" "$2" 2>/dev/null
+}
 role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 when unverified (issue #172)
   local sh=$STATE/launch/$desk.sh rf want cli n src got flag tf hint=
   cli=$(roster_get "$desk" cli); cli=${cli:-claude}
@@ -178,7 +182,7 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
   case $cli in claude|codex|kiro|agy|opencode) ;; *) echo "ROLE-CURRENT unverified ($cli: no known role install to check)"; return 2 ;; esac
   [ -f "$want" ] || { echo "ROLE-CURRENT unverified ($cli: the kit has no $want)"; return 2; }
   [ -f "$sh" ] || { echo "ROLE-CURRENT FAIL no launch script $sh"; return 1; }
-  [ "$sh" -nt "$LOCK/started" ] || { echo "ROLE-CURRENT FAIL launch script $sh was not rewritten by this restart"; return 1; }
+  newer "$sh" "$LOCK/started" || { echo "ROLE-CURRENT FAIL launch script $sh was not rewritten by this restart"; return 1; }
   n=$(wc -c < "$want" | tr -d ' ')
   if [ "$cli" = claude ]; then
     rf=$(grep -o -- "--append-system-prompt-file [^ ]*" "$sh" | head -1 | cut -d' ' -f2-)
@@ -533,7 +537,7 @@ if ! mkdir "$LOCK" 2>/dev/null; then
   if [ -n "$op" ] && kill -0 "$op" 2>/dev/null; then die "a restart of $desk is already pending (runner pid $op, log $LOG)"; fi
   rm -rf "${LOCK:?}"; mkdir "$LOCK" || die "could not take the lock $LOCK"
 fi
-touch "$LOCK/started"; sleep 1  # the relaunched launch script must be newer than this stamp (ROLE-CURRENT)
+touch "$LOCK/started"  # the relaunched launch script must be newer than this stamp (ROLE-CURRENT, compared by newer())
 : > "$LOG"
 if [ "$wait" = 1 ]; then echo $$ > "$LOCK/pid"; runner; exit $?; fi
 
