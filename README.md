@@ -1557,6 +1557,19 @@ A test that runs `fleet tick` calls `no_host_tick` first (#383): `test/no_host_t
 
 A test never reaches the human's screen. Code that notifies (a tmux `display-message -c`, an `osascript` notification) runs against the test's own tmux socket or a stub; with no `FLEET_TMUX_SOCKET` it would reach the default tmux server, which is the human's. `test/test_auth_githost_step.py` stubs `FLEET_AUTH_TMUX` and `FLEET_AUTH_OSASCRIPT` for the whole module and fails if a `tmux` or `osascript` spy on PATH is called (#317).
 
+### Local release gate: the Linux leg (#646)
+
+`test/release_gate_linux_leg.sh SHA LOGDIR` runs the Linux suite for one exact commit (a full 40-character id) inside an OrbStack Linux machine on this Mac. It uses `orb` and `orbctl` only, never Docker. It exits 0 only when the suite passed, and its last line is `GATE-LEG linux PASS|FAIL SHA <secs>s` on every path, a kill included. The local release gate runs it as its `linux` leg.
+
+- **The machine.** `tafk-gate-ubuntu2604` (`TAFK_GATE_MACHINE`), made once with `orb create --isolated -u tafk ubuntu:26.04` and then reused. It is isolated: no file sharing with the Mac, so nothing the suite starts can reach the Mac's tmux servers, browser or fleet state.
+- **The tools.** `test/release_gate_linux_provision.sh` runs as root through `orb -u root`, never `sudo`, and is idempotent. It installs the CI job's apt packages (tmux, jq, zsh, sqlite3 from the same Ubuntu release) and git from the git-core PPA, as the runner image does. It installs node 24.22.3 and bun 1.4.5, the versions CI's "Check tools" step printed, each checked against its vendor's SHASUMS256.txt. `out/tools.txt` holds the same version lines as CI.
+- **The commit.** A git bundle of the commit and every tag goes in over stdin. The bundle is built from a throwaway bare repo that borrows this repo's objects, so no ref is written here. It is cloned fresh inside, and tests that compare against old tags find them.
+- **The run.** `test/release_gate_linux_leg_inner.sh` runs under `env -i`, so no Mac or `FLEET_*` variable gets in, with `CI=true`, the same as a runner. It runs 26 parts of `run_all.py -j 4 --part I/26`, CI's Linux split from `test/ci_times_linux.tsv`, one part at a time (`TAFK_GATE_CONCURRENCY`). The verdict comes from `check_parts.py --expect Linux=26`, CI's "suite complete" check. `TAFK_GATE_TESTS="test_a.py test_b.sh"` runs just those files. The suite is bounded by `TAFK_GATE_TIMEOUT` (6600 s).
+- **The logs.** `out/` comes back into LOGDIR as a tarball, checked against the sha256 the machine printed, next to `LOGDIR/leg.log`. The fetch waits a second before it ends and retries on a mismatch, because `orb` run's stdout can lose its tail when the command exits at once.
+- **Arch.** On Apple silicon the machine is arm64, while the Linux CI job runs on x86_64, so this leg is not the amd64 confirmation: the GitHub Actions run on the tag still is. The log says so. `TAFK_GATE_ARCH=amd64` makes an amd64 machine under its own name, through Rosetta and slower.
+
+`test/test_release_gate_linux_leg.sh` checks the arguments, exit codes and last line against a fake `orb` (`test/stubs/orb-gate-fake.py`), so it runs without OrbStack. `TAFK_GATE_REAL=1` adds one real run of two small files in the machine.
+
 ### ROUTE lane eval (live, opt-in)
 
 `test/eval_route_lanes.py` measures ROUTE's lane judgment from the outside: does a task become the right number of lanes? It is a live eval that spends model calls (Opus, the ROUTE desk's model, by default), so it is opt-in and not part of `run_all.py`.

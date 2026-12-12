@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The local release gate's Linux leg (refs #646): `test/release_gate_linux_leg.sh SHA LOGDIR` runs the Linux suite for one exact commit in an isolated OrbStack Ubuntu 26.04 machine (never Docker), with the CI job's tool versions, CI's 26-part Linux split and its `check_parts` verdict, and ends with `GATE-LEG linux PASS|FAIL SHA <secs>s`. The machine is arm64 on Apple silicon, so GitHub Actions on the tag stays the amd64 confirmation. README, "Local release gate: the Linux leg".
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.
