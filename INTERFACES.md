@@ -1971,6 +1971,42 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `{available: false, why: "not available"}` and the text line `box agents: not available`; a raising call:
   `why: "list_agents failed: ..."`.
 
+### fleet burn-pane (lib/fleet_burn_pane.py, issue #644)
+
+- `fleet burn-pane [--watch SECS] [--json] [--width N]`, any role, read-only (no model call, no write: a test checks
+  the state tree byte for byte, also under `--watch`). `--width` below 40, `--watch` below 1 or `--watch` with `--json`
+  exits 2. FLEET_BURN_NOW (ISO) overrides now.
+- Reads in process: `fleet_burn.report(now)`; per live lane `fleet_lane_view.goal_details(name, row, root)` (task,
+  nextAction, the GOAL WAIT reason: file-only, no tmux); the goal file's phases and done (counted as
+  `fleet_burn.estimate()` does) and open `openCalls`; DECIDE's open calls through `fleet_mesh.decisions(repair=False)`.
+- Pinned: every roster lane (not done or archived) with a `goal-wait/<name>.json` marker that `goal_details` finds
+  valid, parked lanes included; its calls are the open `openCalls` whose id leads a part of the reason. Order: calls on
+  DECIDE or AUTH, then ROUTE, then the rest (a PR wait); longest `wait_age_s` first, then name. 6 lines, then
+  `+N more waiting`. Names over the column are cut in the middle (head, `…`, tail).
+- Lane state: burn's state (`work`, `dlg` at a dialog, `idle`, `stop`, `?`), or `WAIT` when lane-view's wait reason is
+  set and burn's state is not parked or stopped. A call's holder is its `on`, else its id letter: Q DECIDE, A AUTH, R ROUTE.
+- Ranking: `h1.out` descending, unknown last, then name. Bar: 20 cells of 8k out (SCALE 160000); used = `total.out`,
+  rest = `estimate.tokens.out`, band = `projected_high` past the rest. ASCII terminals get `# = - .`.
+- `fleet_burn_extra` (guarded import): `collect(now, state_dir[, report]) -> {lane: {projected_rest, projected_low,
+  projected_high, projection_basis, wait_age_s, so_far_total}, "_fleet": {claude_weekly_share_left,
+  fits_before_reset, reset_at}}`. The view takes token values as an int of out tokens or a
+  `{in, cacheWrite, cacheRead, out}` dict, `wait_age_s` as seconds, the share as percent 0 to 100, `fits_before_reset`
+  as a bool, `reset_at` as ISO or epoch. A missing module, a raising `collect()`, a bool where a number is due, or any
+  other shape is unknown (`?`, null). A `collect()` with a `report` parameter gets fleet burn's report (one transcript
+  scan per frame). `projected_rest` given replaces burn's estimate; `projection_basis` (burn's sentence, optionally
+  `; band: ...`) is cut at `;` and shortened like burn's own basis; the bracket is capped at half the width. Fleet so
+  far: `_fleet.so_far_total` (lower bound when `so_far_lanes_unknown` is non-zero), else the sum of the shown lanes'
+  `so_far_total` (lower bound when one is unknown), else null.
+- `--json`: `{at, scale, cells, extra: {available, why}, pinned: [{name, parked, reason, ageSecs, calls: [{id, question, on}]}],
+  lanes: [{name, cli, state, burnState, h1Out, h24Out, h24CacheRead, soFarOut, rest: {out, low, high}, closing, basis,
+  basisLabel, phases: null|{done, total}, doing, wait (bool), readable}],
+  parked: {count, h24Out, h24CacheRead}, desks: [{name, state, h1Out, h24Out, doing}], fleet: {h1, h24, soFarOut, soFarLowerBound,
+  restOut, restLowerBound, weekly: {claude|codex: {leftPercent, resetsAt, lasts, atReset, why, source}},
+  fitsBeforeReset}}`.
+- `--watch`: hides the cursor, then per frame writes `ESC[H`, each line followed by `ESC[K`, then `ESC[J` (no full
+  clear); the frame is cut to the terminal's rows minus one, folding the lowest lanes into `+N more lanes`. A failed
+  read draws one error line and retries. SIGTERM or Ctrl-C shows the cursor again and exits 0.
+
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 
 - `fleet lane-view [--full | --json] [--width N]`: read-only, writes no file. `--width` applies to the compact view. States: `working`, `waiting`, `stuck`, `idle`, `starting`, `unknown`, from the pane or the ACP host's `status` verb. A live tmux lane on OpenCode, Kiro or agy is `unknown` unless its goal is waiting.
