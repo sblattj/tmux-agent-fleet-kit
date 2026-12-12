@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Tests
+
+- The tests that only covered the move from 0.x to 1.0 are gone, since every fleet is past it (#645). Removed whole: the ten `test_migration_desks*.py` files but `_queued.py` (and `migration_desks_inbox_base.py`), `test_migration_full.py`, `test_migration_readback.py`, `test_migration_rehearsal_resume.py`, `_undo.py` and `_more.py`, and `test_update_claude_install.sh`. Split: `test_migration_rehearsal.py` keeps only a fresh 1.x fleet's update, `test_migration_v1.py` drops the cases that install a 0.7x release or convert 0.x settings, and `test_migration_engine.py` drops the 0.x settings conversion and the first-move notices; `test/migration_rehearsal/` lost the code only those cases used. Kept: everything a 1.x update still runs (the journal, lock, backup, rollback, `--record-start`, `--check`, the units later releases append, the queued restart redo, the pane checks and the updater's hook calls). Their rows left `ci_times*.tsv` and `ci_test_times*.tsv`, and `test_migration_rehearsal_more.py` left `test/macos_set.txt` and the README list. The macOS suite's committed seconds go from 23,366 to 18,171 (about 4,694 to 3,655 per full-run part), Linux from 17,470 to 14,012, before the split files' own savings show in the times.
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.

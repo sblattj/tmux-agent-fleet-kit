@@ -22,7 +22,6 @@ test_learn_serve.py
 test_learn_zoom.py
 test_messages_send.py
 test_migration_engine.py
-test_migration_rehearsal_more.py
 test_outbox_living_unclear.py
 test_relay_agent.py
 test_relay_file.py

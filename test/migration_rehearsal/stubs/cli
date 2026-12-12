@@ -20,9 +20,6 @@ case "$me ${1:-}" in
     exit ;;
   "codex queue"|"codex mcp"|"codex features"|"codex login"|"opencode mcp"|"kiro-cli mcp"|"kiro-cli settings"|"agy plugin") exit 0 ;;
 esac
-case " $* " in  # an OpenCode TUI with its server, when the case runs its desks on OpenCode
-  *" --port "*) [ "$me" = opencode ] && [ -f "$log/opencode-desks" ] && exec "$bin/python3" "$bin/opencode-desk" "$log" "$@" ;;
-esac
 sid=
 prev=
 alog=
@@ -53,7 +50,7 @@ fi
 printf '> '
 while IFS= read -r line; do
   jq -cn --arg cli "$me" --arg name "${FLEET_NAME:-}" --arg line "$line" '{cli:$cli,name:$name,line:$line}' >> "$log/typed.jsonl"
-  case $line in  # what a test may type: a turn of N seconds, no reaction to C-c, agy's survey, and a toolkit server with an open tab
+  case $line in  # what a test may type: a turn of N seconds, no reaction to C-c, agy's survey
     "turn "*)
       printf 'working (esc to interrupt)\n'
       echo "start ${FLEET_NAME:-}" >> "$log/turns.txt"
@@ -71,7 +68,6 @@ while IFS= read -r line; do
       until IFS= read -rsn1 k && [ "$k" = 0 ]; do :; done
       echo "skipped ${FLEET_NAME:-}" >> "$log/survey.txt"
       printf '\033[H\033[2J' ;;
-    "tab "*) CDP_ARTIFACT_DIR=$(dirname "$bin")/cdp "$bin/python3" "$bin/cdp-toolkit" "${line#tab }" & ;;
   esac
   printf '> '
 done

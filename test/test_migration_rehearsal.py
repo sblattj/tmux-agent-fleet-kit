@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
-"""The update to 1.0, its refusals and a fresh install. See migration_rehearsal/cases.py."""
-import copy
+"""A fresh install. See migration_rehearsal/cases.py."""
 import os
 import sys
-import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,45 +10,6 @@ from migration_rehearsal.fleet import Fleet  # noqa: E402
 
 
 class Update(cases.Rehearsal):
-    def test_a_update_with_a_save_file(self):
-        f = self.claude_fleet("A", "v0.73.1")
-        self.to_bridge(f)
-        seed.save(f, self.items)
-        roster, panes, saved = f.roster(), f.panes(), seed.save_path(f).read_bytes()
-        f.fleet("update", timeout=600)
-        self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
-        self.after(f, roster, panes, "1.0")
-        self.check("1.0: the save file is the same", [] if seed.save_path(f).read_bytes() == saved else ["it changed"])
-        before = checks.everything(f)
-        f.fleet("update", timeout=300)
-        # state/schedule/*.json is rewritten on the schedule's own timer once the migration has started it
-        self.check("a second update does nothing", [c for c in checks.untouched(before, f) if not checks.schedule_runtime(c)])
-        self.check("1.0: desks answer a message", checks.answers(f, seed.DESKS_10))
-        self.verdict()
-
-    def test_a_refused_without_a_complete_save_file(self):
-        f = self.claude_fleet("A", "v0.73.1")
-        self.to_bridge(f)
-        before = checks.everything(f)
-        time.sleep(3)
-        self.check("control: an idle fleet doesn't change by itself", checks.untouched(before, f))
-        self.refused(f, "no save file", str(seed.save_path(f)))
-        for desk, rows in self.items.items():
-            for i, row in enumerate(rows):
-                if row["source"] != "session":
-                    less = copy.deepcopy(self.items)
-                    del less[desk][i]
-                    seed.save(f, less)
-                    self.refused(f, "%s %s not saved" % (desk, row["kind"]), row["source"])
-        seed.save(f, self.items, age_min=125)
-        self.refused(f, "save file too old", str(seed.save_path(f)))
-        seed.save(f, self.items)
-        self.refused(f, "a message after the save", seed.message(f, "WATCH", "seed-late"))
-        self.verdict()
-
-    def test_b_codex_desks_are_refused(self):
-        self.refused_for_cli(self.other_cli("B", "v0.71.0", "codex", roles='[cli]\ndesks = "codex"\n'), "codex")
-
     def test_g_fresh_install(self):
         """Nothing to move: no migration files, no message, and an update changes nothing."""
         f = Fleet("G", "v0.73.1")

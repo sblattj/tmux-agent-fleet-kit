@@ -1,7 +1,8 @@
 """Part of #505: the desks in the move to 1.0, on a real scratch fleet (private tmux server, stub claude, a copy of the kit
 at 1.0.0) and through core's own journal, each run in its own process so it can be killed.
 
-The shared part of the test_migration_desks*.py files; it has no tests of its own."""
+The shared part of test_migration_desks_queued.py and test_migration_v1.py (end_all); it has no tests of its own. The
+other test_migration_desks*.py files covered only the move from 0.x and went with #645."""
 import json
 import os
 from contextlib import suppress
