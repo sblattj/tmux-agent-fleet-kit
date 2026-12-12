@@ -946,6 +946,7 @@ def reopen(m, this, by, at, revision, kept=None):
     """Back to a draft that can go on. With kept (the successor approval of a proven non-delivery) the card and its
     revision stay, so that approval still matches; without it they go, and the next send needs a new card."""
     m.setdefault("notSent", []).append({"attempt": this, "sha": m.get("sha"), "at": at, "by": by,
+                                        **({"nothingTyped": True} if by == "adapter" else {}),
                                         **({"kept": kept} if kept else {})})
     for key in ("approval", "sendSnapshot") if kept else ("sendPreview", "approval", "sendSnapshot"):
         m.pop(key, None)
@@ -1000,7 +1001,9 @@ def not_sent(d, m, by, keep=None):
     this = attempt(m, rows)
     for row in unsettled(rows, m["id"]):
         ob.record_approval({**row, "outcome": NOT_SENT, "outcomeBy": by, "outcomeAt": ob.iso()})
-    kept = retry_id(this) if keep and keep.get("approval") == this and not m.get("merge") else None
+    # one retry (issue #630): the retry's own refusal spends the approval
+    kept = (retry_id(this) if keep and keep.get("approval") == this and not keep.get("retryOf") and not m.get("merge")
+            else None)
     revision = uuid.uuid4().hex
     reopen(m, this, by, ob.iso(), revision, kept=kept)
     m["waitingSince"] = ob.iso(now())
@@ -1014,7 +1017,8 @@ def not_sent(d, m, by, keep=None):
         successor = {k: v for k, v in keep.items() if k not in ("outcome", "outcomeBy", "outcomeAt")}
         successor.update(approval=kept, used=False, retryOf=this)
         ob.record_approval(successor)
-    ob.log("not-sent", m, attempt=this, settledBy=by, **({"kept": kept} if kept else {}))
+    ob.log("not-sent", m, attempt=this, settledBy=by, **({"nothingTyped": True} if by == "adapter" else {}),
+           **({"kept": kept} if kept else {}))
     return host, kept
 
 
@@ -1060,15 +1064,20 @@ def settle(mid, this, answer, by, wait=None):
 def confirmed_not_delivered(rc, out, cfg):
     """All three facts: the exit code is configured as "not delivered", the process ended by itself (run_adapter raises
     on a timeout, and a signal is never a code above 0), and its last line says ok false and sent false."""
-    if rc not in cfg["notDeliveredExit"]:
+    listed = rc in cfg["notDeliveredExit"]
+    # Issue #630: with no list at all, the receipt has to say it by itself: result not_sent and its own exit code.
+    alone = (not cfg["notDeliveredExit"] and type(rc) is int and rc > 0
+             and rc not in (cfg["send"].get("unconfirmed_exit") or []))
+    if not (listed or alone):
         return False
-    lines = [x for x in out.splitlines() if x.strip()]
+    lines = [x for x in (out or "").splitlines() if x.strip()]
     try:
         last = json.loads(lines[-1], object_pairs_hook=ob.unique_receipt) if lines else None
     except (ValueError, RecursionError):
         return False
     return (isinstance(last, dict) and last.get("ok") is False and last.get("sent") is False
-            and all(last.get(key) is None for key in ob.RECEIPT_IDS))
+            and all(last.get(key) is None for key in ob.RECEIPT_IDS)
+            and (listed or (last.get("result") == "not_sent" and type(last.get("exit")) is int and last["exit"] == rc)))
 
 
 def record_not_delivered(mid, approval, noted=None):

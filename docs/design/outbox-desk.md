@@ -171,8 +171,11 @@ of the command. That is safe to ship because `send.enabled` stays `false` until 
 
 Both examples set `send.not_delivered_exit` to `[1, 2]`. In whosaid 1.66.0, `drafts send` exits 1 (a refusal) or 2
 (a usage error) only before it presses Send (after the press every error is exit 3), and its last stdout line then
-says `ok` false and `sent` false. So a clean refusal, like a compose box that doesn't hold the staged draft, keeps the approval: fix the cause and
-OUTBOX sends it again with no new card.
+says `ok` false, `sent` false and `result` `"not_sent"`. So a clean refusal, like a compose box that doesn't hold the staged draft, is recorded as
+not sent, nothing typed and keeps the approval for one retry: fix the cause and OUTBOX sends it again with no new card. If
+that retry is refused too, the approval is spent and the draft needs a new card. An `outbox.json` with no list (unset
+or `[]`, from before these examples) gets the same through the receipt alone: `result` `"not_sent"` and an `exit`
+equal to the real exit code (#630).
 
 When a send fails in a way that spends the approval, the error and the `send-failed` row in the outbox log carry
 the adapter's exit code and the end of its stderr, on one line and at most 200 characters. Stdout is never shown,
@@ -191,7 +194,7 @@ and any run of 8 or more characters, or an @mention, that also occurs in the mes
   stage-file` puts the draft in the chat's compose box and never sends. Send refuses such a draft, before the
   approval is spent, until this exact text is staged. `whosaid drafts send ID --snapshot` then presses send for
   the receipt alone. If a retry after a not-delivered send (`send.not_delivered_exit`) is refused with
-  that stage message, stage the draft again: the refusal spends nothing, and the kept approval still counts. This path needs whosaid v1.65.0 or later (`drafts stage-file` and `send --snapshot` first shipped there).
+  that stage message, stage the draft again: the refusal spends nothing, and the kept approval still counts for its one retry. This path needs whosaid v1.65.0 or later (`drafts stage-file` and `send --snapshot` first shipped there).
 
 ### Turning Teams sending on
 

@@ -78,7 +78,9 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
    "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
   A send needs the app's switch, send.enabled and the app in send.apps (the apps the send command can reach).
   not_delivered_exit: exit codes that mean "nothing was sent" when the last output line is JSON with ok false and sent
-  false. copy.command replaces the built-in macOS clipboard copy.
+  false. With no list, that line must also say result "not_sent" and exit with its own code (whosaid does). Such a
+  refusal is recorded as not sent, nothing typed, and the approval gets one retry. copy.command replaces the built-in
+  macOS clipboard copy.
   The send command reports a message ID or explicit confirmation. A configured unconfirmed exit leaves the
   draft in delivery-unclear for reconciliation. The approval is spent before invoking the adapter.
   {approval_file} points to the approved snapshot receipt, valid for the duration of the send command; its keys
@@ -786,8 +788,10 @@ def run_adapter(name, argv, mid=None, approval=None, approval_file=None, ok=(0,)
     except OSError as e:
         raise AdapterFail("%s can't be run: %s" % (what, e.strerror))
     if p.returncode not in ok:
-        raise AdapterFail("%s exited %d" % (what, p.returncode), (p.stderr or p.stdout).strip()[:300], p.returncode,
-                          p.stderr or "")
+        fail = AdapterFail("%s exited %d" % (what, p.returncode), (p.stderr or p.stdout).strip()[:300], p.returncode,
+                           p.stderr or "")
+        fail.stdout = p.stdout  # a send's refusal receipt (issue #630)
+        raise fail
     return (p.returncode, p.stdout, p.stderr) if with_rc else p.stdout
 
 
@@ -2378,9 +2382,15 @@ def cmd_send(a):
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         rc = err = None
         try:
-            rc, out, err = run_adapter("send", living.sender_argv(command), mid=a.id, approval=ap["approval"],
-                                       approval_file=str(receipt), with_rc=True,
-                                       ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,), timeout=timeout)
+            try:
+                rc, out, err = run_adapter("send", living.sender_argv(command), mid=a.id,
+                                           approval=ap["approval"], approval_file=str(receipt), with_rc=True,
+                                           ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,),
+                                           timeout=timeout)
+            except AdapterFail as e:  # issue #630: no send.not_delivered_exit, but the receipt itself may prove it
+                if not living.confirmed_not_delivered(e.rc, getattr(e, "stdout", ""), cfg):
+                    raise
+                rc, out, err = e.rc, e.stdout, e.stderr
             mid = copies = None
             if rc == 0:
                 if err.strip():
@@ -2411,13 +2421,14 @@ def cmd_send(a):
             kept = living.record_not_delivered(a.id, ap["approval"], noted)
             why = living.why_not_sent(settings["command"], out)
             if kept:
-                desk.tell_decide(ap, "not sent", "%s; the approval still counts, so OUTBOX can send it again with no new "
-                                 "card" % (why[0].upper() + why[1:]))
-                raise Fail("%s wasn't sent: %s. The approval still counts: send it again (fleet outbox " "send %s)"
-                           % (a.id, why, a.id))
+                desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. The approval still counts for one retry, "
+                                 "so OUTBOX can send it again with no new card" % why)
+                raise Fail("%s: not sent, nothing typed (%s). The approval still counts for one retry: send it again "
+                           "(fleet outbox send %s)" % (a.id, why, a.id))
             if kept is not None:
-                desk.tell_decide(ap, "not sent", "%s; it needs a new card and a new send" % (why[0].upper() + why[1:]))
-                raise Fail("%s wasn't sent: %s. It needs a new preview and a new send" % (a.id, why))
+                desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. It needs a new card and a new send"
+                                 % why)
+                raise Fail("%s: not sent, nothing typed (%s). It needs a new preview and a new send" % (a.id, why))
             desk.tell_decide(ap, "not sent", "That is what the adapter says, but the draft was settled meanwhile")
             raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
                        % (a.id, a.id))

@@ -387,6 +387,8 @@ def describe(mid, m, approvals, blocked, cfg):
             and r["version"] == shown.get("version") and r.get("revision") == m.get("sendRevision")
             and shown.get("way") == "send"]
     if live and not blocked & {None, mid}:
+        if live[-1].get("retryOf"):
+            entry["notSent"] = "nothing typed"  # the adapter refused before typing; this is its one retry (#630)
         if ob.fresh(live[-1].get("at")):
             return {**entry, "state": "approved", "until": clock(live[-1]["at"])}
         return {**entry, "state": "expired"}
@@ -429,6 +431,8 @@ def cmd_status(a):
         return 0
     for entry in entries:
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
+        if entry.get("notSent"):
+            state += "; not sent, nothing typed" + (": one retry left" if entry["state"] == "approved" else "")
         number = entry["number"] if type(entry["number"]) is int else "-"
         print("%4s  %-30s %s" % (number, plain(entry["id"])[0], state))
     for warning in warnings:

@@ -140,7 +140,9 @@ class ShippedExamplesKeepARefusedApproval(LivingBase):
                 (self.root / "stub-out").write_text('{"sent":true,"mid":"m-%d"}\n' % n)
                 self.assertIn("OK sent %s" % mid, self.send(mid))
 
-    def test_control_an_empty_not_delivered_list_spends_it(self):
+    def test_an_empty_not_delivered_list_still_trusts_whosaids_own_receipt(self):
+        # issue #630: with no list, whosaid's receipt (result not_sent, its own exit) is the proof; the
+        # unclear controls are in test_outbox_refused_retry_once.py
         self.use_example(EXAMPLES[0])
         self.configure(send={**json.loads(self.config.read_text())["send"], "not_delivered_exit": []})
         (self.root / "stub-rc").write_text("1")
@@ -148,8 +150,8 @@ class ShippedExamplesKeepARefusedApproval(LivingBase):
         (self.root / "stub-out").write_text(WHOSAID_REFUSAL + "\n")
         self.ready("d1", text=TEXT)
         self.approve("d1")
-        self.assertIn("approval is spent", self.send("d1", rc=1))
-        self.assertEqual(self.row("d1")["state"], "delivery-unclear")
+        self.assertIn("not sent, nothing typed", self.send("d1", rc=1))
+        self.assertNotEqual(self.row("d1")["state"], "delivery-unclear")
 
 
 if __name__ == "__main__":

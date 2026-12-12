@@ -1065,10 +1065,16 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `flag` and `copiesPosted` set and a WARN; it is never sent again (#593).
   An exit code in `send.unconfirmed_exit`, any failure or a killed process leaves it
   `delivery-unclear`, with the approval spent and no retry. An exit code in `send.not_delivered_exit` whose
-  last output line is JSON with `ok` false, `sent` false and no message id means nothing went out: the draft goes back to
-  `verified` (`drafted` when a local draft isn't verified) and keeps its card and approval, so OUTBOX can send it again with no new approval, and the command exits 1. The
+  last output line is JSON with `ok` false, `sent` false and no message id means nothing went out. With no list (unset or
+  `[]`), that last line must also say `result` `"not_sent"` and carry `exit` equal to the real exit code, which isn't in
+  `send.unconfirmed_exit` (whosaid 1.60.1 and later print exactly that, and only before the press; older whosaid never
+  prints `not_sent`). Such a refusal is recorded as not sent, nothing typed (`nothingTyped` on the draft's `notSent`
+  entry and on the `not-sent` log row; `fleet outbox status` adds `notSent: "nothing typed"` and says so on the line),
+  and the command exits 1. The first time the draft goes back to
+  `verified` (`drafted` when a local draft isn't verified) and keeps its card and approval, so OUTBOX can send it again once with no new approval. The
   retry runs on a successor approval row (`retryOf` names the refused attempt, same binding, words and time, so it expires
-  when the first one would have); the refused attempt is settled `not-sent` by `adapter`. A draft whose thread got another
+  when the first one would have); the refused attempt is settled `not-sent` by `adapter`. A proven refusal of that retry
+  spends the approval: a new card and a new send N (#630). A draft whose thread got another
   text meanwhile, or whose earlier text the chat app said went out while the send ran (a `sentOutside` note), loses the
   approval and needs a new card. whosaid v1.60.1 and later exit 1 only when they refused before
   pressing Send (a press that may have happened exits 3), so `"not_delivered_exit": [1, 2]` (the shipped examples) is safe with them; older whosaid

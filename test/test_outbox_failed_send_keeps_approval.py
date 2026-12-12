@@ -74,10 +74,14 @@ class KeptApproval(LivingBase):
         self.send("d1", rc=1)
         self.assertEqual(len(self.sent()), 2)
 
-    def test_two_proven_refusals_in_a_row_both_keep_it(self):
+    def test_only_one_retry_keeps_it(self):
+        # issue #630: the retry's own proven refusal spends the approval; a new card and send N are needed
         self.refused("d1")
-        self.send("d1", rc=1)
+        self.assertIn("needs a new preview", self.send("d1", rc=1))
         self.answer_with(SENT)
+        self.send("d1", rc=1)
+        self.assertEqual(len(self.sent()), 2)
+        self.approve("d1")
         self.send("d1")
         self.assertEqual((len(self.sent()), self.row("d1")["state"]), (3, "sent"))
 
