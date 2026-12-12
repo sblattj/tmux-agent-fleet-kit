@@ -7,6 +7,8 @@ git-host step needs none of it (its tabs are already visible); its cases are con
 
 Every case runs against its own headless browser (own profile and debug port, --use-mock-keychain
 --password-store=basic, killed in tearDownClass) and pages served from 127.0.0.1; the human's browser is never touched.
+A fresh browser is used only once its built-in content blocker (if any) filters, since until then it holds requests
+and then reloads the tabs that made them (#635).
 A "human" tab is opened in front first; it counts how often it went hidden, so a case can tell whether the step took
 the front at all (control: never) and whether it gave it back (fronted: once, and visible again after).
 
@@ -69,6 +71,20 @@ def _userns_note():
         return "no apparmor_restrict_unprivileged_userns sysctl"
 
 
+# One snapshot of a background page (#621: never two reads). uBlock Origin's vAPI.net installs its filtering listener
+# (suspendableListener) only once its lists are loaded (webRequest.start), and that is when it reloads the tabs whose
+# requests it held; its suspendDepth is no signal, since it reads 0 both before the hold and after it.
+BLOCKER_STATE_JS = r"""(() => {
+  // a background page first holds an initial blank document that reads complete before its own page loads
+  if (location.protocol !== 'chrome-extension:' || document.readyState !== 'complete') return 'loading';
+  if (!self.vAPI) return 'none';
+  const n = self.vAPI.net;
+  if (!n) return 'starting';  // uBO builds vAPI.net after the page's load event
+  if (!('suspendableListener' in n)) return 'none';  // a uBO without the field: nothing here to wait on
+  return typeof n.suspendableListener === 'function' ? 'filtering' : 'starting';
+})()"""
+
+
 def find_browser():
     for c in [os.environ.get("FLEET_TEST_BROWSER") or ""] + list(BROWSERS):
         p = c if os.path.isabs(c) else (shutil.which(c) if c else "")
@@ -95,6 +111,34 @@ class Browser:
                                    "--no-sandbox:\n%s" % (err, err2))
         elif err is not None:
             raise RuntimeError("the test browser opened no debug port: " + err)
+        try:
+            self.wait_blocker_ready()
+        except Exception:
+            self.close()
+            raise
+
+    def wait_blocker_ready(self, secs=30):
+        """Wait until a built-in content blocker (Helium ships uBlock Origin as a component, so --disable-extensions
+        keeps it) filters requests. Until then a fresh profile holds requests, and when it is ready it reloads every
+        tab that made one meanwhile: an Authorize click's navigation was cancelled and its consent page reloaded
+        (#635). A browser with no such background page waits for nothing."""
+        pages = [t for t in G.cdp_http(self.base, "/json/list") if t.get("type") == "background_page"
+                 and t.get("url", "").startswith("chrome-extension://")]
+        for t in pages:
+            end, state = time.time() + secs, ""
+            while time.time() < end:
+                ws = G.WS(t["webSocketDebuggerUrl"])
+                try:
+                    state = ws.call("Runtime.evaluate", {"expression": BLOCKER_STATE_JS, "returnByValue": True})[
+                        "result"].get("value")
+                finally:
+                    ws.close()
+                if state in ("filtering", "none"):
+                    break
+                time.sleep(0.05)
+            else:
+                raise RuntimeError("the test browser's content blocker %s did not start filtering within %ds (last "
+                                   "state %r)" % (t["url"].split("/")[2], secs, state))
 
     def _start(self, binary, extra):
         """Start the browser; None once its debug port answers, else a line naming why (exit code, stderr tail)."""
@@ -445,6 +489,44 @@ class ClaudeFrontTest(FrontBrowser, unittest.TestCase):
         self.assertEqual(self.rows("idp-front"), [])
         self.assertEqual(self.human_state(), ["visible", 1])  # only authorize's own Page.bringToFront
         self.assert_clean()
+
+
+class FreshBrowserTest(unittest.TestCase):
+    """A test browser is handed over only once its built-in content blocker filters (#635): at 6c552bdb the real step
+    run at once on a fresh browser lost its Authorize click in 8 of 30 runs (the blocker held the callback request,
+    cancelled it and reloaded the consent tab), the ClaudeFrontTest control's flake."""
+
+    def test_the_step_on_a_just_started_browser_gets_its_callback_code(self):
+        binary = find_browser()
+        if not binary:
+            self.skipTest("no Chromium-family browser (FLEET_TEST_BROWSER)")
+        browser = Browser(binary)
+        self.addCleanup(browser.close)
+        for t in G.cdp_http(browser.base, "/json/list"):
+            if t.get("type") == "background_page" and t.get("url", "").startswith("chrome-extension://"):
+                ws = G.WS(t["webSocketDebuggerUrl"])
+                try:
+                    state = ws.call("Runtime.evaluate", {"expression": BLOCKER_STATE_JS, "returnByValue": True})[
+                        "result"].get("value")
+                finally:
+                    ws.close()
+                self.assertIn(state, ("filtering", "none"), t["url"])
+        srv, web = serve()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        d = tempfile.mkdtemp(prefix="idp-front-fresh.")
+        self.addCleanup(shutil.rmtree, d, True)
+        code = os.path.join(d, "code")
+        open(code, "w").close()
+        env = dict(os.environ, CDP_BASE=browser.base, FLEET_AUTH_CDP_WAIT="20", FLEET_AUTH_STEP_DIR=d,
+                   FLEET_AUTH_CODE_FILE=code,
+                   FLEET_AUTH_CLAUDE_URL=web + "/oauth/authorize?plain=1&code=true&state=fakestate123")
+        step = os.path.join(ROOT, "bin", "fleet-auth-claude-cdp")
+        for action in ("whoami", "authorize"):
+            r = subprocess.run([sys.executable, step, action], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, (action, r.stdout, r.stderr))
+        with open(code) as f:
+            self.assertEqual(f.read(), "FAKECODE0123456789abcdefXYZ#fakestate123")
 
 
 class CleanRecordsTest(unittest.TestCase):
