@@ -932,6 +932,29 @@ def layout_off(ctx):
         "Run fleet desks layout disable before you update again", sys.stderr)
 
 
+def layout_note(ctx, first):
+    """What layout_on() would do, said without doing it: the dry run lists the layout step too (#626).
+    Never raises, never fails the update."""
+    pending = ctx.roots.work / LAYOUT_PENDING
+    first = first or pending.exists()
+    try:
+        session = own_session(ctx)
+        if session is None:
+            return
+        if session is False:
+            say("migration: adaptive desk layout not turned on: no live ROUTE of this fleet in tmux session "
+                f"{ctx.session}; fleet desks layout enable turns it on")
+            return
+        if not first and ctx.tmux("show-options", "-qv", "-t", session + ":",
+                                  "@fleet-desk-layout") in ("0", "disabling"):
+            say("migration: adaptive desk layout left off (it was turned off); fleet desks layout enable turns it on")
+            return
+    except Exception as exc:  # a tmux that can't be asked: say why, as the apply does
+        say(f"WARN migration: the adaptive desk layout is not on ({str(exc) or type(exc).__name__})", sys.stderr)
+        return
+    say("migration: adaptive desk layout on (fleet desks layout disable turns it off)")
+
+
 def layout_on(ctx, first):
     """Turn the adaptive desk layout on at the end of an applied update; FIRST says this run was the 1.0 move.
     Never raises, never fails the update."""
@@ -1195,7 +1218,9 @@ def operate(roots, args):
         return
     refuse_half_rollback(journal, args)
     if not pending:
-        if not args.dry_run and version(args.install_root)[0] >= 1:
+        if args.dry_run:  # #626: the dry run lists the layout step the real update would run
+            layout_note(Ctx(roots, args.install_root, "preview", old), False)
+        elif version(args.install_root)[0] >= 1:
             layout_on(Ctx(roots, args.install_root, "apply", old), False)
         return
     if args.dry_run:
@@ -1203,6 +1228,7 @@ def operate(roots, args):
         return
     with migration_lock(roots):
         journal = Journal(roots)
+        finished_before = {key for key, state in journal.units.items() if state.get("state") == "finished"}
         refuse_half_rollback(journal, args)
         ctx = Ctx(roots, args.install_root, "apply", old)
         again = journal.unfinished(ctx)
@@ -1224,7 +1250,9 @@ def operate(roots, args):
             preflight_all(units)
             journal.begin(units, entries)
             journal.apply(ctx)
-    say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
+    ran = sum(1 for key, state in journal.units.items()
+              if state.get("state") == "finished" and key not in finished_before)
+    say(f"migration: finished, {ran} steps; the backup is in {roots.work}")
     if first:
         for line in command_source_notices(roots) + outbox_send_notices(roots):
             say(line)
@@ -1247,6 +1275,7 @@ def preview(journal, ctx):
     if is_first_move(journal):
         for line in command_source_notices(ctx.roots) + outbox_send_notices(ctx.roots):
             say(line)
+    layout_note(ctx, is_first_move(journal))
 
 
 class Expired(BaseException):
