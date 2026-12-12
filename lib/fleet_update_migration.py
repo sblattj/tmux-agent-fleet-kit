@@ -932,6 +932,39 @@ def layout_off(ctx):
         "Run fleet desks layout disable before you update again", sys.stderr)
 
 
+LAYOUT_ON_LINE = "migration: adaptive desk layout on (fleet desks layout disable turns it off)"
+
+
+def layout_plan(ctx, first):
+    """What layout_on() does with FIRST, read only (#626): (False, None) for nothing to say, (False, line) when it leaves
+    the layout as it is, (True, line) when it turns it on. layout_on() acts on it and the dry run prints it."""
+    first = first or (ctx.roots.work / LAYOUT_PENDING).exists()
+    session = own_session(ctx)
+    if session is None:
+        return False, None
+    if session is False:
+        return False, ("migration: adaptive desk layout not turned on: no live ROUTE of this fleet in tmux session "
+                       f"{ctx.session}; fleet desks layout enable turns it on")
+    if not first and ctx.tmux("show-options", "-qv", "-t", session + ":", "@fleet-desk-layout") in ("0", "disabling"):
+        return False, "migration: adaptive desk layout left off (it was turned off); fleet desks layout enable turns it on"
+    return True, LAYOUT_ON_LINE
+
+
+def preview_layout(ctx, first):
+    """The dry run's line for the layout step at the end of the update. Never raises: the real update runs this preview
+    first, and a layout it can't read only warns there too."""
+    try:
+        turn_on, line = layout_plan(ctx, first)
+    except Interrupted:
+        raise
+    except Exception as exc:
+        return f"migration: at the end: the adaptive desk layout step, which can't tell now what it will do " \
+               f"({str(exc) or type(exc).__name__})"
+    if turn_on:
+        return "migration: at the end: turn on the adaptive desk layout (fleet desks layout disable turns it off)"
+    return line and "migration: at the end: " + line.removeprefix("migration: ")
+
+
 def layout_on(ctx, first):
     """Turn the adaptive desk layout on at the end of an applied update; FIRST says this run was the 1.0 move.
     Never raises, never fails the update."""
@@ -941,24 +974,17 @@ def layout_on(ctx, first):
         if first:
             with suppress(OSError):
                 pending.touch()
-        first = first or pending.exists()
-        session = own_session(ctx)
-        if session is None:
-            return
-        if session is False:
-            say("migration: adaptive desk layout not turned on: no live ROUTE of this fleet in tmux session "
-                f"{ctx.session}; fleet desks layout enable turns it on")
-            return
-        if not first and ctx.tmux("show-options", "-qv", "-t", session + ":",
-                                  "@fleet-desk-layout") in ("0", "disabling"):
-            say("migration: adaptive desk layout left off (it was turned off); fleet desks layout enable turns it on")
+        turn_on, line = layout_plan(ctx, first)
+        if not turn_on:
+            if line:
+                say(line)
             return
         ctx.env["FLEET_DESKS_LOCK_WAIT"] = str(LAYOUT_WAIT)
         code, out, err = ctx.fleet("desks", "layout", "enable", timeout=LAYOUT_WAIT + 30)
         if code == 0:
             with suppress(OSError):
                 pending.unlink()
-            say("migration: adaptive desk layout on (fleet desks layout disable turns it off)")
+            say(LAYOUT_ON_LINE)
             return
         why = (err.strip() or out.strip() or f"exit {code}").splitlines()[-1]
     except Interrupted as exc:
@@ -1113,7 +1139,8 @@ class Journal:
         return [unit for unit in units if self.state(unit.key) != "finished"]
 
     def apply(self, ctx):
-        units = self.load_units(ctx)
+        """Apply the units not finished yet. Returns how many it applied."""
+        units, ran = self.load_units(ctx), 0
         preflight_all(self.left(units))
         for unit in self.left(units):
             unit.started = True
@@ -1122,6 +1149,7 @@ class Journal:
             if not unit_call(unit, "done"):
                 raise Refusal(f"{unit.key}: the result is not there after this step; run the update again")
             self.mark(unit, "finished")
+            ran += 1
         lost = [unit for unit in units[self.settled:] if not unit_call(unit, "done")]
         for unit in lost:
             self.mark(unit, "started")
@@ -1129,6 +1157,7 @@ class Journal:
             raise Refusal(f"{', '.join(unit.key for unit in lost)}: changed during the migration; run the update again")
         self.phase, self.settled = "complete", len(units)
         self.write()
+        return ran
 
     def roll_back(self, ctx):
         units = [unit for unit in reversed(self.load_units(ctx)) if self.state(unit.key) in ("started", "finished")]
@@ -1194,12 +1223,12 @@ def operate(roots, args):
             say(line)
         return
     refuse_half_rollback(journal, args)
-    if not pending:
-        if not args.dry_run and version(args.install_root)[0] >= 1:
-            layout_on(Ctx(roots, args.install_root, "apply", old), False)
+    if args.dry_run:  # the real update installs this tree before its run, so the version check below holds there
+        preview(journal, Ctx(roots, args.install_root, "preview", old), pending)
         return
-    if args.dry_run:
-        preview(journal, Ctx(roots, args.install_root, "preview", old))
+    if not pending:
+        if version(args.install_root)[0] >= 1:
+            layout_on(Ctx(roots, args.install_root, "apply", old), False)
         return
     with migration_lock(roots):
         journal = Journal(roots)
@@ -1208,6 +1237,7 @@ def operate(roots, args):
         again = journal.unfinished(ctx)
         first = is_first_move(journal)  # before apply() changes the journal
         moved = first_move(journal, again)
+        ran = 0
         if again:
             validate_environment(ctx, moved)
             preflight_all(again)
@@ -1215,38 +1245,55 @@ def operate(roots, args):
         if journal.phase == "applying":
             moved |= first_move(journal, journal.left(journal.load_units(ctx)))
             validate_environment(ctx, moved)
-            journal.apply(ctx)
-        entries = journal.missing() if journal.phase == "complete" else list(UNIT_MODULES)
+            ran += journal.apply(ctx)
+        entries = new_entries(journal)
         if entries:
             units = planned_units(ctx, entries)
             moved |= first_move(journal, units)
             validate_environment(ctx, moved)
             preflight_all(units)
             journal.begin(units, entries)
-            journal.apply(ctx)
-    say(f"migration: finished, {len(journal.rows)} steps; the backup is in {roots.work}")
+            ran += journal.apply(ctx)
+    # #626: the steps this run applied, the count of the lines the dry run lists; the backup also keeps earlier ones
+    earlier = f", {len(journal.rows) - ran} earlier ones in the backup" if len(journal.rows) > ran else ""
+    say(f"migration: finished, {ran} {'step' if ran == 1 else 'steps'}{earlier}; the backup is in {roots.work}")
     if first:
         for line in command_source_notices(roots) + outbox_send_notices(roots):
             say(line)
     layout_on(ctx, first)
 
 
-def preview(journal, ctx):
-    units = []
-    if journal.phase == "applying":
-        units = journal.left(journal.load_units(ctx))
-    units += journal.unfinished(ctx)
-    entries = list(UNIT_MODULES) if journal.phase in (None, "rolled-back") else journal.missing()
-    fresh = planned_units(ctx, entries)
-    validate_environment(ctx, first_move(journal, [*units, *fresh]))
-    preflight_all([*units, *fresh])
-    require_space(ctx.roots, len(json_bytes([unit_row(unit) for unit in fresh])))
-    say("migration: save a private backup before changing fleet settings or state")
-    for unit in [*units, *fresh]:
-        say(f"migration: {unit.label}")
-    if is_first_move(journal):
-        for line in command_source_notices(ctx.roots) + outbox_send_notices(ctx.roots):
-            say(line)
+def new_entries(journal):
+    """The entries a run plans after the saved plan's own units are done: all of them for a first plan or one after a
+    rollback, else those this release added. Apply asks once its journal is complete again; the dry run asks first."""
+    return list(UNIT_MODULES) if journal.phase in (None, "rolled-back") else journal.missing()
+
+
+def saved_units(journal, ctx):
+    """The units of the saved plan that a run applies (again): those not finished yet, or those whose work was lost."""
+    units = journal.left(journal.load_units(ctx)) if journal.phase == "applying" else []
+    return units + journal.unfinished(ctx)
+
+
+def preview(journal, ctx, pending):
+    """Print what operate() would do, from the same choices (#626): every unit it applies, then the layout step.
+    A real update runs this first, so it refuses where apply would."""
+    first = False
+    if pending:
+        units, fresh = saved_units(journal, ctx), planned_units(ctx, new_entries(journal))
+        validate_environment(ctx, first_move(journal, [*units, *fresh]))
+        preflight_all([*units, *fresh])
+        require_space(ctx.roots, len(json_bytes([unit_row(unit) for unit in fresh])))
+        say("migration: save a private backup before changing fleet settings or state")
+        for unit in [*units, *fresh]:
+            say(f"migration: {unit.label}")
+        first = is_first_move(journal)
+        if first:
+            for line in command_source_notices(ctx.roots) + outbox_send_notices(ctx.roots):
+                say(line)
+    line = preview_layout(ctx, first)
+    if line:
+        say(line)
 
 
 class Expired(BaseException):

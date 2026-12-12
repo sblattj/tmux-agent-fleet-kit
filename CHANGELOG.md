@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet update --dry-run` lists every step the update will run, from the same plan code, and now also the adaptive desk layout step at the end (turn on, left off, or not possible). The update's `migration: finished, N steps` counts the steps it applied, not every row its backup has held since the 1.0 move (#626).
+
 ## v1.0.1 (2026-12-12)
 
 A patch on v1.0.0: `fleet update` now refreshes every installed copy of the kit (agy skills, every CLI's role files), `fleet doctor` names rc copies right, and three flaky test failures are fixed. One behavior change: a role file you edited by hand is rewritten by `fleet update` (your edit is kept in `.fleet-bak.<run>`), see Changed.

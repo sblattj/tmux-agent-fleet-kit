@@ -223,6 +223,7 @@ test_migration_desks_server.py	439.2
 test_migration_desks_server_resume.py	79.3
 test_migration_desks_session.py	227.1
 test_migration_desks_side.py	168.4
+test_migration_dryrun_plan.py	1.7
 test_migration_engine.py	56.1
 test_migration_full.py	117.5
 test_migration_readback.py	9.7

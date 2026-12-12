@@ -55,6 +55,7 @@ class Full(desks.Case):
         code, out = self.fleet("update", "--dry-run")
         self.assertEqual(code, 0, out)
         self.assertIn("close WATCH", out)
+        self.assertIn("migration: at the end: turn on the adaptive desk layout", out)  # #626: the step apply ends with
         self.assertEqual({desk: row["pane"] for desk, row in self.roster().items()}, panes)
 
         code, out = self.fleet("update")
