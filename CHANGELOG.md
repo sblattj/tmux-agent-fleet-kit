@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A resumed Codex lane whose history quotes a sign-in row (`1. Sign in with ChatGPT`) could be taken for a sign-in screen, closed, and reported to AUTH with a bogus ask. This also made `test_codex_noblock.sh` flake on macOS. The screen reader took the cursor and the screen from two tmux calls, so a first frame drawn in between paired the blank pane's cursor with the drawn history. Both now come from one tmux call, which reads one frame, for every reader of a pane's screen (Claude, Codex, agy, the account dialog, limit resume). New tests force the first frame to land mid-read, and check on a pane that keeps redrawing that each read pairs the cursor with its own frame (#637).
+
 ## v1.0.3 (2026-12-12)
 
 A patch on v1.0.2: OUTBOX reads the Teams chat itself to find out whether an unclear send or a draft you sent by hand went out, instead of asking you, and two auth tests stop failing on a test browser that was still starting. Behavior changes, see Changed: the chat read needs whosaid 1.68.0 and `adapter.arrived` in outbox.json, and restart your OUTBOX desk after the update.
