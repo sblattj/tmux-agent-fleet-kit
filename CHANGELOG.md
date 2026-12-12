@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- The burn pane's new data (refs #644): `lib/fleet_burn_extra.py` `collect(now, state_dir)` reads, per lane, a low and high band around `fleet burn`'s estimate of what a goal still uses (the lane's own cheapest and dearest timed phase, or p25 to p75 of the finished lanes the median comes from), with its basis in words, how long it has waited (its GOAL WAIT marker, else its oldest open call) and the calls it waits on, its so far total (a desk's current session since it started), and for the fleet the so far sum, the Claude weekly share left, its reset, out tokens per weekly percent and whether the live Claude lanes' rest fits before the reset. Any value it can't know is null. Read-only, no model call, tokens only.
+- `fleet burn weekly record --account claude` with status-line JSON also saves the reading as `claude-limits.json` (numbers only), the file `fleet burn` reads for the Claude share, and adds a history row only when the reading changed, so a status line command can pipe every refresh into it.
+
 ## v1.0.5 (2026-12-12)
 
 A feature patch on v1.0.4: `fleet overnight` shows, read-only, what will do work before morning: desks, lanes and what they wait on, tabled items that come back, timer jobs, recent tokens, and the box's own launchd or systemd jobs that fire in the window.

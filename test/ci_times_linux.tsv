@@ -64,6 +64,7 @@ test_browser_job.py	272.5
 test_browser_launch_flags.py	0.2
 test_bundle_launch.sh	13.6
 test_burn.py	11.6
+test_burn_extra.py	1.5
 test_call_probes.py	65.2
 test_call_probes_damage.py	128.0
 test_call_probes_repos.py	69.5
