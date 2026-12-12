@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.4 (2026-12-12)
+
 A patch on v1.0.3: `fleet desks restart` drops its fixed one-second wait, and a resumed Codex lane is no longer closed because a torn screen read made it look like a sign-in screen. The rest makes the test suite faster and steadier.
 
 ### Fixed
