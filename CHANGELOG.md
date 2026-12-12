@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+A patch on v1.0.3: `fleet desks restart` drops its fixed one-second wait, and a resumed Codex lane is no longer closed because a torn screen read made it look like a sign-in screen. The rest makes the test suite faster and steadier.
+
 ### Fixed
 
 - `fleet desks restart` no longer sleeps a fixed second after its stamp (#614). ROLE-CURRENT now compares the relaunched launch script's mtime with the stamp at full resolution, where bash 3.2's `-nt` compared whole seconds, so every desk restart is a second shorter and a script rewritten in the stamp's own second is no longer reported as not rewritten. The move to 1.0 keeps the restart's two idle reads 3 s apart: on that path they are the only idle check before a live desk is stopped.
@@ -10,6 +12,9 @@
 ### Tests
 
 - `test_roles_tick_hooks.py`'s RENEW timeout case could fail with `rc=-15` instead of 124 when the suite ran in parallel. `test_outbox_refresh.py` cleaned up with a box-wide `pkill -f "sleep 30"` (and `"sleep 20"`), which also matched other test files' `sh -c "sleep 30 & ..."`. Its markers are now unique to its own process and matched as the whole command line, with a self-test that a foreign `sleep 30` is never matched. No product change (#638).
+- The suite speedups from #611 reach main (#639). Fixed waits in the slowest tests are shorter: test-only env knobs (defaults unchanged, listed in INTERFACES.md and checked by `test_speed_knob_defaults.py`) cover the desks restart poll, the migration idle gap, the account dialog window, the account routing lock, the ACP TERM grace, the browse sweep timeouts, the decide lessons lock, the outbox tick timeouts, the PR grant db timeout and the relay agent backoff. Sleeps that waited for an event now poll it with a bound, and `LateTurn.test_it_gets_to_its_end` runs as one test per place so shards run them side by side. No behavior change at the defaults.
+- Test teardown kills a tmux server that a process of the test started on its own private socket after the first kill, where it used to miss it and print the old pid's LEAK line, and `run_all.py` now reaps the server a killed `migration_desks` run left behind (#640). `test_own_tmux_cleanup.sh` covers both twins. No product change.
+- `test_opencode_noblock.sh` seeds opencode's config-dir plugin deps before its first live launch, so a live boot never waits on an npm install of the plugin and misses the 35 s launch proof under load (#641). A 30-run loop, 2 at a time: 13 of 30 failed before, 0 of 30 after. No product change.
 
 ## v1.0.3 (2026-12-12)
 
