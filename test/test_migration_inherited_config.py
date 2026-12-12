@@ -14,6 +14,9 @@ copy of the kit tree, run through the module's own entry point.
 - controls: HOME equal to the login home (an update in your own shell) migrates; a scratch HOME inside the login home
   with its roots inside that HOME migrates there and leaves the rest of the login home alone; --check reports as before.
 - parity: the variable list is install/common.sh FC_INHERIT_VARS.
+
+This release refuses to move a 0.x fleet (#645), so the kit copy plans that move with the fixture units of
+test/migration_fixture_units.py.
 """
 import hashlib
 import json
@@ -26,6 +29,8 @@ import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(ROOT, "lib"), os.path.join(ROOT, "test")]
+import migration_fixture_units  # noqa: E402
 TREE = ("VERSION", "bin", "bootstrap.sh", "install", "lib", "roles", "rules")
 MARK = "issue #616"
 
@@ -58,6 +63,7 @@ class MigrationInherited(unittest.TestCase):
                                 ignore=shutil.ignore_patterns("__pycache__"))
             else:
                 shutil.copy(src, os.path.join(cls.kit, name))
+        migration_fixture_units.first_move_tree(os.path.join(cls.kit, "lib"))
 
     @classmethod
     def tearDownClass(cls):
@@ -168,7 +174,6 @@ class MigrationInherited(unittest.TestCase):
     def test_the_variable_list_is_the_installers_list(self):
         with open(os.path.join(ROOT, "install", "common.sh")) as f:
             shell = re.search(r'^FC_INHERIT_VARS="([^"]*)"', f.read(), re.M).group(1).split()
-        sys.path.insert(0, os.path.join(ROOT, "lib"))
         import fleet_update_migration as core
         self.assertEqual(list(core.INHERIT_VARS), shell)
 

@@ -1,0 +1,281 @@
+{
+  "entries": [
+    "fleet_migration_save",
+    "fleet_migration_install",
+    "fleet_migration_desks",
+    "fleet_migration_settings",
+    "fleet_migration_settings:inbox_units",
+    "fleet_migration_settings:roles_units",
+    "fleet_migration_desks:late_units",
+    "fleet_migration_readback"
+  ],
+  "previous": null,
+  "roots": {
+    "config": "@CONFIG@",
+    "state": "@STATE@"
+  },
+  "schema": 2,
+  "units": [
+    {
+      "key": "save-check",
+      "kind": "SaveCheck",
+      "label": "check that the old desks' open work is saved, and keep a copy",
+      "module": "fleet_migration_save",
+      "plan": {}
+    },
+    {
+      "key": "install-refresh",
+      "kind": "Refresh",
+      "label": "refresh the fleet command links, rules and role texts",
+      "module": "fleet_migration_install",
+      "plan": {}
+    },
+    {
+      "key": "restart-DECIDE",
+      "kind": "Restart",
+      "label": "restart DECIDE on its own session",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desk": "DECIDE",
+        "pane": "%1",
+        "session": "session-1"
+      }
+    },
+    {
+      "key": "restart-ROUTE",
+      "kind": "Restart",
+      "label": "restart ROUTE on its own session",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desk": "ROUTE",
+        "pane": "%0",
+        "session": "session-0"
+      }
+    },
+    {
+      "key": "browser-jobs",
+      "kind": "Added",
+      "label": "turn browser jobs on",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "add": {
+          "enabled": true
+        },
+        "at": [],
+        "comments": false,
+        "name": "browser-jobs.json",
+        "new": {
+          "enabled": true
+        },
+        "root": "config"
+      }
+    },
+    {
+      "key": "pr-schedule",
+      "kind": "Added",
+      "label": "set the PR poll interval",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "add": {
+          "intervalSec": 180
+        },
+        "at": [],
+        "comments": false,
+        "name": "pr-poller/schedule.json",
+        "new": {
+          "intervalSec": 180
+        },
+        "root": "state"
+      }
+    },
+    {
+      "key": "pr-lanes-mark",
+      "kind": "RegistryMark",
+      "label": "mark PR lanes as used",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "add": {
+          "lanesUsed": true
+        },
+        "at": [],
+        "comments": false,
+        "name": "pr-loops.json",
+        "new": {
+          "lanesUsed": true,
+          "loops": {}
+        },
+        "root": "state"
+      }
+    },
+    {
+      "key": "pr-lanes",
+      "kind": "PrLanes",
+      "label": "turn PR lanes on",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "add": {
+          "lanes": {
+            "author": "shared",
+            "rebuildAfter": 5,
+            "reviewer": "dedicated",
+            "state": "on"
+          }
+        },
+        "at": [
+          "prSweep"
+        ],
+        "comments": true,
+        "name": "watch.json",
+        "new": null,
+        "root": "state"
+      }
+    },
+    {
+      "key": "inbox-live",
+      "kind": "TomlSwitch",
+      "label": "let INBOX take live calls",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "add": {
+          "live": true
+        },
+        "at": [
+          "switches"
+        ],
+        "comments": false,
+        "name": "inbox.toml",
+        "new": {
+          "switches": {
+            "live": true
+          }
+        },
+        "root": "config"
+      }
+    },
+    {
+      "key": "live-calls",
+      "kind": "Added",
+      "label": "send live calls to INBOX",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "add": {
+          "inbox": true,
+          "inboxProbes": true
+        },
+        "at": [],
+        "comments": false,
+        "name": "live-nudge.json",
+        "new": {
+          "inbox": true,
+          "inboxProbes": true
+        },
+        "root": "state"
+      }
+    },
+    {
+      "key": "inbox-accepted",
+      "kind": "InboxAccepted",
+      "label": "write INBOX's accepted sources from inbox.toml",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "late": false,
+        "sources": [
+          "mail-a"
+        ]
+      }
+    },
+    {
+      "key": "roles-desks",
+      "kind": "RolesDesks",
+      "label": "take WATCH, LISTEN out of roles.toml's desks line, INBOX in their place",
+      "module": "fleet_migration_settings",
+      "plan": {
+        "after": "desks = [\"ROUTE\", \"DECIDE\", \"AUTH\", \"INBOX\"]",
+        "before": "desks = [\"ROUTE\", \"DECIDE\", \"AUTH\", \"WATCH\", \"LISTEN\"]",
+        "dropped": [
+          "WATCH",
+          "LISTEN"
+        ],
+        "inbox": true,
+        "key": "desks"
+      }
+    },
+    {
+      "key": "close-WATCH",
+      "kind": "Close",
+      "label": "close WATCH",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desk": "WATCH"
+      }
+    },
+    {
+      "key": "close-LEARN",
+      "kind": "Close",
+      "label": "close LEARN",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desk": "LEARN"
+      }
+    },
+    {
+      "key": "close-LISTEN",
+      "kind": "Close",
+      "label": "close LISTEN",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desk": "LISTEN"
+      }
+    },
+    {
+      "key": "close-BROWSE",
+      "kind": "Close",
+      "label": "close BROWSE",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desk": "BROWSE"
+      }
+    },
+    {
+      "key": "schedule",
+      "kind": "Schedule",
+      "label": "start the schedule",
+      "module": "fleet_migration_desks",
+      "plan": {}
+    },
+    {
+      "key": "start-INBOX",
+      "kind": "StartInbox",
+      "label": "start INBOX, unless it is turned off or left out",
+      "module": "fleet_migration_desks",
+      "plan": {}
+    },
+    {
+      "key": "restart-last",
+      "kind": "RestartLast",
+      "label": "restart the desk this update runs in, if it is one, after everything else",
+      "module": "fleet_migration_desks",
+      "plan": {
+        "desks": [
+          {
+            "desk": "DECIDE",
+            "pane": "%1",
+            "session": "session-1"
+          },
+          {
+            "desk": "ROUTE",
+            "pane": "%0",
+            "session": "session-0"
+          }
+        ]
+      }
+    },
+    {
+      "key": "save-readback",
+      "kind": "ReadBack",
+      "label": "tell ROUTE, DECIDE and INBOX about their saved work",
+      "module": "fleet_migration_readback",
+      "plan": {}
+    }
+  ]
+}

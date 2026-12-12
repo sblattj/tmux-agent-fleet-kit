@@ -221,7 +221,7 @@ test_migration_desks_queued.py	135.3
 test_migration_dryrun_plan.py	1.7
 test_migration_engine.py	56.1
 test_migration_rehearsal.py	191.1
-test_migration_save.py	8.3
+test_migration_save.py	1.0
 test_migration_units.py	1.4
 test_migration_v1.py	60.3
 test_move_cli.sh	24.6
@@ -420,3 +420,5 @@ test_env_isolation.py	0.6
 test_install_inherited_config.py	1.5
 test_migration_inherited_config.py	15
 test_speed_knob_defaults.py	0.5
+test_migration_panes.py	4.5
+test_migration_after_0x.py	0.5

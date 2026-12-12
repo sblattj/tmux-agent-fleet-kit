@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable."""
+"""The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable.
+
+This release refuses a first plan on a 0.x fleet (#645), so the journal tests plan one with FIRST_MOVE patched to True
+and the fixture units of test/migration_fixture_units.py; test_migration_after_0x.py has the refusal itself."""
 
 import fcntl
 import importlib
@@ -24,12 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 sys.dont_write_bytecode = True
 import fleet_desk_tabs  # noqa: E402
-import fleet_migration_install  # noqa: E402
 import fleet_migration_panes  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
 LAYOUT_ON, LAYOUT_OFF = core.layout_on, core.layout_off  # Case stubs them; LayoutGuard runs the real ones
 sys.path.insert(0, str(ROOT / "test"))
+import migration_fixture_units as fixture_units  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
 
@@ -43,11 +46,12 @@ def snapshot(root):
 
 
 class Case(unittest.TestCase):
-    modules = ("fleet_migration_settings",)
+    modules = (fixture_units.NAME,)
 
     def setUp(self):
         self.fresh()
         patches = [mock.patch.object(core, "UNIT_MODULES", self.modules),
+                   mock.patch.object(core, "FIRST_MOVE", True),  # a first plan, with the fixture units
                    mock.patch.object(core, "pending_line", lambda root: core.PENDING),  # this checkout may have a tag
                    mock.patch.object(core, "validate_environment", lambda ctx, moved: None),
                    mock.patch.object(core, "layout_on", lambda ctx, moved: None),  # test_migration_v1.py runs it
@@ -1049,10 +1053,7 @@ class List(Case):
             for name in ("bin", "lib"):
                 shutil.copytree(ROOT / name, tree / name, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
             (tree / "VERSION").write_text("1.0.0\n")
-            engine = tree / "lib/fleet_update_migration.py"  # with the same units as run_it
-            source, count = re.subn(r"(?ms)^UNIT_MODULES = \(.*?\)$", f"UNIT_MODULES = {self.modules!r}", engine.read_text())
-            self.assertEqual(count, 1)
-            engine.write_text(source)
+            fixture_units.first_move_tree(tree / "lib", self.modules)  # with the same units as run_it
         command = [str(tree / "bin/fleet"), "ls"]
         env = {**os.environ, "FLEET_TMUX_SOCKET": "none-" + self.state.parent.name, "TMUX_TMPDIR": str(self.state.parent)}
         if not terminal:
@@ -1098,38 +1099,6 @@ class List(Case):
                 self.assertIn("ROUTE cli=", text)
                 self.assertEqual((text.count(core.PENDING), "Traceback" in text), (lines, False))
                 self.assertLess(text.index("ROUTE cli="), text.find(core.PENDING) if lines else len(text))
-
-
-class Refresh(Case):
-    modules = ("fleet_migration_install",)
-
-    def test_outdated_rules_are_seen_and_refreshed(self):
-        home = self.state.parent
-        kit = home / "kit"
-        shutil.copytree(ROOT, kit, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "test", "docs"))
-        rules = self.config / "AGENTS.fleet.md"
-        os.environ["FLEET_PREFIX"] = str(home / ".local")
-        (home / ".local/bin").mkdir(parents=True)
-        self.put("config/rules.env", "FLEET_HUMAN='A Person'\nFLEET_DECIDE='DECIDE'\nFLEET_ROUTE='ROUTE'\n")
-        rules.write_text("outdated\n")
-        unit, = fleet_migration_install.units(core.Ctx(core.Roots(), kit, "apply"))
-        unit.preflight()
-        self.assertFalse(unit.done())
-        self.assertEqual(rules.read_text(), "outdated\n")
-        unit.apply()
-        self.assertTrue(unit.done())
-        self.assertIn("A Person", rules.read_text())
-        rules.write_text("outdated\n")
-        self.assertFalse(unit.done())
-
-    def test_unreadable_name_refuses_before_any_change(self):
-        self.put("config/rules.env", "FLEET_HUMAN=$(touch ran)\n")
-        (self.config / "AGENTS.fleet.md").write_text("outdated\n")
-        before = self.files()
-        with self.assertRaisesRegex(core.Refusal, "rules.env"):
-            self.run_it()
-        self.assertEqual(self.files(), before)
-        self.assertFalse(self.path("state/migration-1.0/backup.json").exists())
 
 
 class LiveDesks(unittest.TestCase):

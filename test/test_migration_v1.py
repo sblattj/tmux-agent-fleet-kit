@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Isolated release-update and crash recovery fixtures for the 1.0 migration."""
+"""Isolated release-update and crash recovery fixtures for the 1.0 migration.
+
+This release refuses to move a 0.x fleet (#645). A tree that plays the release that moved it plans that move with the
+fixture units of test/migration_fixture_units.py; a tree that plays a later release keeps the refusal on.
+"""
+import ast
 
 from contextlib import suppress
 import json
@@ -21,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "test"))  # test/run_all.py runs this file without its directory on the path
 from own_tmux import kill_own_tmux  # noqa: E402
 from migration_desks_base import end_all  # noqa: E402
+sys.path.insert(0, str(ROOT / "lib"))
+import migration_fixture_units  # noqa: E402
 
 HOOK = ROOT / "lib/fleet_update_migration.py"
 BURN = '''deska_burn_pane = "on"  # issue #644: the burn pane in ROUTE's deskA spot, ROUTE in window hidden-route\n'''
@@ -43,11 +50,18 @@ def copy_tree(target):
                         ignore=shutil.ignore_patterns("__pycache__"))
 
 
-def without_desks(hook):
-    """These desks are only a `sleep` in a pane, which can't be restarted, so the desk modules are left out."""
-    source, count = re.subn(r'"fleet_migration_desks(:late_units)?",\s*', "", Path(hook).read_text())
-    assert count in (0, 2), count  # 0: a hook that hook_tree() wrote
-    return source
+def without_desks(hook, first=True):
+    """These desks are only a `sleep` in a pane, which can't be restarted, so the desk modules are left out. FIRST: the
+    tree moves a 0.x fleet, with the fixture units in front."""
+    source = Path(hook).read_text()
+    entries = ast.literal_eval(re.search(r"(?ms)^UNIT_MODULES = (\(.*?\))$", source).group(1))
+    kept = tuple(name for name in entries if not name.startswith("fleet_migration_desks"))
+    assert len(entries) - len(kept) in (0, 1), entries  # 0: a hook that hook_tree() wrote
+    if first:
+        kept = (migration_fixture_units.NAME, *kept)
+        source, count = re.subn(r"(?m)^FIRST_MOVE = False$", "FIRST_MOVE = True", source)
+        assert count == 1
+    return migration_fixture_units.with_modules(source, kept)
 
 
 def snapshot(root):
@@ -101,11 +115,13 @@ class Migration(unittest.TestCase):
                             "--from", "legacy", "--to", "v0.1.0", "--install-root", install or root,
                             *mode, code=code)
 
-    def hook_tree(self, version="1.0.0", patch=""):
+    def hook_tree(self, version="1.0.0", patch="", first=True):
+        """FIRST: a release that moves a 0.x fleet. Without it, a later release, which refuses that move (#645)."""
         root = self.tmp / version
         copy_tree(root)
         (root / "VERSION").write_text(version + "\n")
-        source = without_desks(HOOK).replace('if __name__ == "__main__":', patch + '\nif __name__ == "__main__":')
+        shutil.copy(ROOT / "test/migration_fixture_units.py", root / "lib")
+        source = without_desks(HOOK, first).replace('if __name__ == "__main__":', patch + '\nif __name__ == "__main__":')
         (root / "lib/fleet_update_migration.py").write_text(source)
         return root
 
@@ -198,7 +214,7 @@ class Migration(unittest.TestCase):
         self.run_hook(old)
         self.assertFalse((self.state / "inbox-poll").exists())
         self.inbox_toml("mail-a", "mail-later")
-        candidate = self.hook_tree()
+        candidate = self.hook_tree(first=False)
         self.assertIn("none yet, the next poll asks about each", self.run_hook(candidate, "--dry-run").stdout)
         self.run_hook(candidate)
         self.assertEqual(self.inbox_accepted(candidate)["sources"], {})
@@ -222,7 +238,7 @@ class Migration(unittest.TestCase):
         (self.config / "roles.toml").write_text(text)
         self.run_hook(old)
         self.assertEqual((self.config / "roles.toml").read_text(), text)  # 1.0.0 left it as it was
-        candidate = self.hook_tree()
+        candidate = self.hook_tree(first=False)
         self.assertIn("take WATCH, LEARN, BROWSE, LISTEN out of roles.toml's desks line, INBOX in their place",
                       self.run_hook(candidate, "--dry-run").stdout)
         self.assertEqual((self.config / "roles.toml").read_text(), text)  # a preview writes nothing
@@ -562,11 +578,11 @@ def wait_at(path):
         tree = self.hook_tree()
         self.state_fixture()
         self.run_hook(tree)
-        loops = json.loads((self.state / "pr-loops.json").read_text())
-        loops["loops"]["org/project#1"]["lane"] = "prs-authored"
-        write_json(self.state / "pr-loops.json", loops)
+        # the first unit's file, which a rollback undoes last: every other unit would be undone before it got there
+        (self.config / "browser-jobs.json").write_text("{")
         before = snapshot(self.state), snapshot(self.config)
-        self.assertIn("fleet pr-lanes off", self.run_hook(tree, "--rollback", code=1).stderr)
+        self.assertIn(f"invalid JSON object in {self.config / 'browser-jobs.json'}",
+                      self.run_hook(tree, "--rollback", code=1).stderr)
         self.assertEqual((snapshot(self.state), snapshot(self.config)), before)
 
     def test_rollback_retries_after_writer_kill(self):

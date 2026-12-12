@@ -273,33 +273,17 @@ Each finding names the file and the command that fixes it. Exit 0 means nothing 
 
 ### Moving to 1.0
 
-`fleet update` to 1.0 also moves the fleet's settings and state. It looks at everything first. If something is in the way, it lists the reasons it finds and changes no settings or state. After you fix them, a later check can name more.
+Every fleet is on 1.x now, so this release no longer moves a 0.x fleet to 1.0 (#645). The move lives in the releases up to v1.0.6. On a 0.x fleet, or one whose move stopped half way or was rolled back, `fleet update` and `fleet update --dry-run` change nothing and say:
 
-**Which fleets can move.** For now only fleets whose running desks each run on Claude Code, Antigravity CLI (`agy`), OpenCode or Kiro (`kiro-cli`). With a running desk on another CLI the update refuses until a later release has been tested there. An OpenCode desk waiting on a permission prompt or a question counts as busy: the update waits, then stops before it closes or restarts that desk, leaves the desk running and names the prompt; answer it and run the update again. Only a desk that 0.x started without `install/opencode.sh --bypass` can sit on a permission prompt; desks installed with `--bypass`, and every lane `fleet launch --cli opencode` starts, run unattended. Worker lanes may use any CLI. The adaptive desk layout has to be off for the move itself (`fleet desks layout disable`, and no `FLEET_DESK_LAYOUT`); the update turns it back on at the end. Later updates don't need it off, unless they close, park or start desks; an update that only does a failed ROUTE restart again doesn't.
-
-**Come from v0.74.0 or later.** That updater asks 1.0 first and leaves the kit alone when 1.0 refuses. An older one installs the 1.0 files before it asks. If 1.0 then refuses, it still prints `updated:` and exits 0, so go by the migration's own lines: `migration: finished` means it's done (the adaptive desk layout line after it only warns). After a refusal the 1.0 files are installed and the fleet's state is unchanged, and 1.0 prints the commands that bring the earlier files back.
-
-**WATCH command sources stop.** 1.x runs no `"kind": "command"` source from `watch.json` or `sources.json`. The update names each one (`migration: NOTICE ...`) in its dry run and at the end, and leaves those sources in the file. If one ran `fleet auth renew --events`, set `[wake] auth = "expiry"` in roles.toml instead: `fleet tick` then runs that check at most hourly.
-
-**Save the old desks' work first.** 1.0 has other owners for the work of WATCH, LEARN, LISTEN and BROWSE. What they have open goes into `migration-1.0/saved-work.json` in the fleet's state directory, and the update refuses until that file covers everything it finds: unread messages, saved waits, PR loops, feeds and problem probes. A running desk writes down its own work, ROUTE does it for a stopped one, and one agent writes the file (format: INTERFACES.md, "fleet saved-work"). While an old desk is running, the file may be at most 2 hours old. To see what is missing before the update, run the check from an unpacked 1.0 tree. It writes nothing:
-
-```bash
-python3 -B TREE/lib/fleet_migration_save.py check          # one line per open thing that isn't saved; ends with "ok: ..." when all is
-python3 -B TREE/lib/fleet_migration_save.py check --raw    # also prints each message
+```text
+fleet migration: this release can't move a 0.x fleet; go back to v0.74.1 and run fleet update --to v1.0.6. The fleet's state is unchanged; a fleet on a release before v0.74.1 updates to v0.74.1 first
 ```
 
-The check can't see what only a desk's session knows, such as a standing rule you gave it. Those go into the file too, as items with the source `session`.
+`fleet ls` in a terminal shows the same text. An updater from v0.74.0 on asks first and leaves the kit as it was. An older one installs the new files before it asks; it then still prints `updated:` and exits 0, and the refusal is followed by the commands that put the v0.74.1 files back. To move such a fleet, put the v0.74.1 files back and run `fleet update --to v1.0.6` from there, then update as usual. The kit decides from the fleet's state (its `migration-1.0/` journal, roster and settings), never from the version you came from.
 
-**What the update changes.** It saves a private backup in `migration-1.0/` first. Then it adds these settings where they are missing; one you have set stays as it is:
+**A fleet that already moved** keeps updating as before. Its backup in `migration-1.0/` in the fleet's state directory names the steps it was moved with, and a later release's own steps run once on it, in the order they came out: INBOX's accepted sources (#574, for a fleet that moved on rc.1 to rc.4), the retired desks out of roles.toml's `desks` line (#620) and `deska_burn_pane = "on"` (#644). A ROUTE restart that the update queued and lost is done again. At the end the update turns the adaptive desk layout on, unless you turned it off with `fleet desks layout disable`. `fleet update --dry-run` lists every step it will run, this layout step last (`migration: at the end: ...`), and `migration: finished, N steps` counts the steps that ran (#626). If an update stops half way, run `fleet update` again; `fleet ls` says `migration pending: run fleet update` until it is finished.
 
-- browser jobs on
-- the PR poll interval, 180 seconds
-- PR lanes on, when `watch.json` has a `prSweep` without `lanes`
-- live calls and their probes to INBOX, when LISTEN was in use, INBOX isn't off and you turned neither off
-
-At the end it turns the adaptive desk layout on: always on the 1.0 move, and on later updates unless you turned it off with `fleet desks layout disable`. `fleet update --dry-run` lists every step the update will run from the same plan, this layout step last (`migration: at the end: ...`), and the update's `migration: finished, N steps` counts the steps that run applied; earlier ones in the backup are named apart (#626). It doesn't turn on lessons, sending or account routing, and it adds no inbox sources: the kit ships none, so a mail, chat or texts source is a `cmd` you add yourself (see `docs/inbox.example.toml`). The 1.0 move accepts the sources `inbox.toml` has at that point, except `list_cmd` ones, and INBOX asks before it reads one you add later. A fleet that moved on rc.1 to rc.4 gets an empty list on its next update instead, so INBOX asks about each source (#574).
-
-**Afterwards** ROUTE, DECIDE and INBOX each get one message if there are saved items for them (DECIDE gets INBOX's when INBOX is off or not in the roster). A saved approval is not an approval: the desk asks again.
+**Saved work from the move.** What the old desks had open went into `migration-1.0/saved-work.json`. Those items stay where they are:
 
 ```bash
 fleet saved-work list --to ROUTE --open    # what a desk took over and hasn't finished
@@ -307,13 +291,7 @@ fleet saved-work done ID...                # mark items done
 fleet saved-work receipt                   # counts only
 ```
 
-The update can turn PR lanes on, but it moves no PR. ROUTE looks at the plan with `fleet pr-lanes adopt`, then runs `fleet pr-lanes adopt --apply`.
-
-A feed of kind `command` isn't moved by the update. It goes on once INBOX has a source for it in `inbox.toml`; after INBOX has read it once, mark its item with `fleet saved-work done ID --polled`.
-
-The update works without a UTF-8 locale too (`LC_ALL=C`): the kit's tmux calls pass `-u`, and the desk layout is read in any locale. If the update stops halfway, run `fleet update` again. `fleet ls` in a terminal says `migration pending: run fleet update` until it is finished.
-
-**Going back:** `python3 -B KIT/lib/fleet_update_migration.py --from legacy --to v1.0.0 --install-root KIT --rollback`, with `KIT` the kit's directory. It takes out what the migration added, then prints the commands that bring earlier kit files back. Run those yourself, and before any other `fleet update`: while the 1.0 files are installed, an update starts the migration again. In a git checkout that was on a released 0.x version, they go to v0.74.1 when origin has that tag, not to the version you had. It refuses before the first change when newer work would be lost, for example while PR lanes are in use (`fleet pr-lanes off` first).
+**Going back.** This release can't undo the move itself: `--rollback` on a finished move refuses with `this release can't undo this step; roll back with the release that made it` and changes nothing. To undo it, use the release that made the move, v1.0.6 or earlier.
 
 Try anything first with `fleet launch --dry-run ...` (prints the window script, first prompt and tmux command, touches nothing).
 

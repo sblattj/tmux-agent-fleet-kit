@@ -32,6 +32,14 @@ MODULE = Path(__file__).resolve()
 RETIRED_DESKS = {"WATCH", "LEARN", "LISTEN", "BROWSE"}
 DESKS = {"ROUTE", "DECIDE", "AUTH", "OUTBOX", "INBOX"} | RETIRED_DESKS
 LAST_0X = "v0.74.1"  # where a fleet that cannot move yet should stay
+# The last release that still moves a 0.x fleet to 1.x (#645). The release lane checks it against the last tag before
+# this ships.
+LAST_MOVE = "v1.0.6"
+# A release that can still move 0.x sets True. This one has no units for that move, so it refuses one; tests set True,
+# with their own fixture units, to reach the journal, lock and backup through a first plan.
+FIRST_MOVE = False
+MOVE_GONE = (f"this release can't move a 0.x fleet; go back to {LAST_0X} and run fleet update --to {LAST_MOVE}. "
+             f"The fleet's state is unchanged; a fleet on a release before {LAST_0X} updates to {LAST_0X} first")
 PENDING = "migration pending: run fleet update"
 SCHEMA = 2  # of backup and journal; 1 was never released, so there is no way up from it
 SPARE = 64 * 1024 * 1024  # bytes that must stay free next to the backup
@@ -288,19 +296,18 @@ class Step:
 
 # The unit contract. An entry is MODULE or MODULE:FUNCTION; the function (default units) takes ctx and returns its units
 # in order. Core runs them in that order, and in reverse for a rollback. An entry that cannot be loaded refuses the
-# migration. The order, each name added with its module: fleet_migration_save, fleet_migration_install (links, rules and
-# role texts), fleet_migration_desks (restart the kept desks), fleet_migration_settings (some switches act at once, so
-# they come after the restarts), fleet_migration_desks:late_units (services on, old desks closed, the invoking pane
-# last), fleet_migration_readback. fleet_migration_settings:inbox_units (INBOX's accepted sources, #574) came after rc.4;
-# it sits before late_units, so the list is there before that turns the services back on.
-# fleet_migration_settings:roles_units (the retired desks out of roles.toml's desks line, #620) came after 1.0.0; it sits
-# before late_units too, which may close the pane the update was typed in. fleet_migration_settings:burn_units (roles.toml
-# deska_burn_pane = "on", #644) came after 1.0.5, before late_units for the same reason.
+# migration. The 1.0 move itself (save, install, desk restarts, settings, closing the old desks, read-back) ran on
+# releases up to LAST_MOVE and is gone from this one (#645): its finished rows load as Gone. What stays is what a fleet
+# that finished the move on an earlier 1.x still needs. fleet_migration_settings:inbox_units (INBOX's accepted sources,
+# #574) came after rc.4 and fleet_migration_settings:roles_units (the retired desks out of roles.toml's desks line,
+# #620) after 1.0.0 and fleet_migration_settings:burn_units (roles.toml deska_burn_pane = "on", #644) after 1.0.5:
+# each runs once on a fleet whose backup lacks it, before late_units, which may close the pane the update was typed in.
+# fleet_migration_desks:late_units holds the queued restart of the desk an update ran in (RestartLast), which a later
+# update does again when it was lost.
 # The backup names the entries it was made from. An entry that a later release adds runs once on a fleet that already
 # finished, so a correction to a released unit is a new entry, for example fleet_migration_settings:second_units.
-UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migration_desks", "fleet_migration_settings",
-                "fleet_migration_settings:inbox_units", "fleet_migration_settings:roles_units",
-                "fleet_migration_settings:burn_units", "fleet_migration_desks:late_units", "fleet_migration_readback")
+UNIT_MODULES = ("fleet_migration_settings:inbox_units", "fleet_migration_settings:roles_units",
+                "fleet_migration_settings:burn_units", "fleet_migration_desks:late_units")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
 TESTED_DESK_CLIS = ("claude", "agy", "opencode", "kiro")
@@ -638,122 +645,6 @@ def watch_configs(roots):
 
 def command_sources(cfg):
     return [repr(row.get("name") or "(unnamed)") for row in cfg.get("sources", []) if row.get("kind") == "command"]
-
-
-def command_source_notices(roots):
-    """One NOTICE line per `command` feed source the move leaves behind: 1.x has no desk that runs them.
-    A notice, not a refusal: the box keeps its file, and nothing reads it after the move."""
-    lines = []
-    try:
-        configs = watch_configs(roots)
-    except Refusal as exc:  # said after a finished move too, where a refusal would read as a failed one
-        return [f"migration: NOTICE can't check for WATCH command sources, which 1.x does not run: {exc}"]
-    for path, cfg in configs:
-        for row in cfg.get("sources", []):
-            if row.get("kind") != "command":
-                continue
-            argv = row.get("argv")
-            words = [str(word) for word in argv] if isinstance(argv, list) else str(argv or "").split()
-            # The program's name only: an argument can carry a token (a Bearer header, --token=...).
-            # A string argv never ran (the runner takes a list only), and a first word NAME=secret is a token.
-            named = isinstance(argv, list) and words and "=" not in words[0]
-            label = f"(command: {os.path.basename(words[0])})" if named else "(command)"
-            line = (f"migration: NOTICE {path.name} source {row.get('name') or '(unnamed)'!r} {label}; "
-                    "1.x does not run WATCH command sources, so it stops after the move")
-            if "renew" in words and any("auth" in word for word in words):
-                line += '; for the auth expiry watch set [wake] auth = "expiry" in roles.toml (fleet tick runs ' \
-                        "fleet auth renew --events at most hourly then)"
-            lines.append(line)
-    return lines
-
-
-OUTBOX_0X_MARKERS = ("staged", "approvals/", "approval_path")  # what a 0.x send command checks or reads
-OUTBOX_1X_MARKERS = ("delivery-unclear", "bodyHash", "body_file", "sendSnapshot", "--snapshot")  # 1.0 receipt words
-
-
-def outbox_config_path(roots):
-    """The file fleet outbox reads (lib/fleet_outbox.py config_path): $FLEET_OUTBOX_CONFIG first."""
-    override = os.environ.get("FLEET_OUTBOX_CONFIG")
-    return Path(override) if override else roots.target("config", "outbox.json")
-
-
-def outbox_script_is_0x(argv):
-    """A box-local send script that still reads the 0.x approval file or wants the draft staged, and knows nothing of
-    the 1.0 receipt. Read as text only; the program in PATH (whosaid) is not looked at."""
-    for word in argv[1:]:
-        path = Path(os.path.expanduser(word))
-        if not path.is_absolute() or not path.is_file():
-            continue
-        try:
-            if path.stat().st_size > 1024 * 1024:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        if any(m in text for m in OUTBOX_0X_MARKERS) and not any(m in text for m in OUTBOX_1X_MARKERS):
-            return path.name
-    return None
-
-
-def outbox_send_notices(roots):
-    """One NOTICE line when outbox.json turns sending on but 1.x would copy every draft instead: a 0.x config has no
-    send.snapshot and no app switch, and a 0.x send command reads the approval file approve wrote and wants the draft
-    staged. On 1.x the receipt ({approval_file}) is written at send time and the draft is delivery-unclear while the
-    command runs (docs/design/outbox-desk.md, "The send receipt"). A notice, not a refusal: the move leaves the file
-    alone, and `fleet outbox switches` names the same reasons after it."""
-    path = outbox_config_path(roots)
-    try:
-        cfg, image = read_object(path)
-    except Refusal as exc:
-        return [f"migration: NOTICE can't check {path.name} for a send command 1.x can't use: {exc}"]
-    send = cfg.get("send")
-    if image is None or not isinstance(send, dict) or send.get("enabled") is not True:
-        return []  # sending was off, so a copy is what this box did before
-    try:
-        return outbox_send_notice(path, cfg, send)
-    except Exception as exc:  # a notice must never stop the move it reports on
-        return [f"migration: NOTICE can't check {path.name} for a send command 1.x can't use: {type(exc).__name__}"]
-
-
-def outbox_send_notice(path, cfg, send):
-    sys.path.insert(0, str(MODULE.parent))
-    import fleet_outbox_living as living  # the predicate `fleet outbox switches` uses, so the two can't drift
-
-    command = send.get("command")
-    argv = [str(word) for word in command] if isinstance(command, list) and command else []
-    adapter = cfg.get("adapter") if isinstance(cfg.get("adapter"), dict) else {}
-    switches = cfg.get("switches") if isinstance(cfg.get("switches"), dict) else {}
-    apps = send.get("apps", ["teams"]) if isinstance(send.get("apps", ["teams"]), list) else []
-    todo = []
-    builtin = send.get("builtin") or []
-    if apps:
-        todo += living.missing_settings({"send": {"snapshot": send.get("snapshot") is True, "command": argv or None},
-                                         "adapter": {"format": adapter.get("format", "fleet"),
-                                                     "show": living.show_argv(adapter)}})
-    todo += [f"set switches.{app} to true" for app in [*apps, *builtin]
-             if app in living.SWITCHED_APPS and switches.get(app) is not True]
-    old = outbox_script_is_0x(argv) if argv else None
-    if not todo and not old:
-        return []
-    words = argv[1:] if argv and os.path.basename(argv[0]) == "env" else argv
-    while words and "=" in words[0] and not words[0].startswith("-"):  # env's assignments
-        words = words[1:]
-    program = os.path.basename(words[0]) if words and "=" not in words[0] else "command"
-    program = "(" + program + (", " + old if old else "") + ")"
-    line = f"migration: NOTICE {path.name} turns sending on, but "
-    line += ("1.x copies every draft by hand until you " + "; ".join(todo)) if todo else \
-        "its send command still reads the 0.x approval file or wants the draft staged"
-    if any(os.path.basename(word) == "whosaid" for word in argv) and not old:
-        line += (". whosaid reads the 1.x receipt from v1.64.0 on, and only with WHOSAID_DRAFTS_SEND=1 in its "
-                 "environment: compare send.command with docs/outbox.example.json")
-    elif old or any("snapshot" in item or "approval_file" in item for item in todo):
-        line += (f". The send command {program} must read the 1.x receipt: it is written "
-                 "at send time, not at approve, and the draft is delivery-unclear, not staged, while the command runs. "
-                 "Port it to the receipt in docs/design/outbox-desk.md, or send Teams through whosaid "
-                 "(docs/outbox.example.json)")
-        line += ", before you set send.snapshot" if send.get("snapshot") is not True else \
-            ": until then it refuses every send, and each refusal spends an approval"
-    return [line]
 
 
 def require_layout_off():
@@ -1205,9 +1096,25 @@ def release_number(text):
     return tuple(map(int, match.groups())) if match else None
 
 
+def cannot_move(roots, journal):
+    """Is this the move from 0.x, which this release no longer makes (#645)? From the state, never from --from: a fleet
+    with no journal that needs it, or a journal of the move that is not finished (half applied, rolling back or rolled
+    back). A finished move, and a later release's units added to it, go on."""
+    if FIRST_MOVE:
+        return False
+    return migration_needed(roots) if journal.phase is None else is_first_move(journal)
+
+
 def operate(roots, args):
     old = release_number(args.source)
     journal = Journal(roots)
+    # Before any write and before the lock. A rollback of an unfinished move needs that move's units too; with no backup,
+    # or after a finished rollback, it says what it always said.
+    if (not args.rollback or journal.phase in ("applying", "rolling-back")) and cannot_move(roots, journal):
+        if args.check:
+            say(MOVE_GONE)
+            return
+        raise Refusal(MOVE_GONE)
     if journal.phase is None:
         pending = migration_needed(roots)
     else:
@@ -1267,9 +1174,6 @@ def operate(roots, args):
     for unit in journal.applied:
         if callable(getattr(unit, "note", None)):
             say(f"migration: {unit.note()}")
-    if first:
-        for line in command_source_notices(roots) + outbox_send_notices(roots):
-            say(line)
     layout_on(ctx, first)
 
 
@@ -1298,9 +1202,6 @@ def preview(journal, ctx, pending):
         for unit in [*units, *fresh]:
             say(f"migration: {unit.label}")
         first = is_first_move(journal)
-        if first:
-            for line in command_source_notices(ctx.roots) + outbox_send_notices(ctx.roots):
-                say(line)
     line = preview_layout(ctx, first)
     if line:
         say(line)
