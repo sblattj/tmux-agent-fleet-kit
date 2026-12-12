@@ -21,6 +21,8 @@ class Resume(cases.Rehearsal):
         roster, panes, kills = f.roster(), f.panes(), []
         journal = f.state / "migration-1.0/journal.json"
         for n in range(6):
+            said = f.log / "started.txt"
+            mark = said.stat().st_size if said.exists() else 0
             p, end = f.start("update"), time.monotonic() + 120
             while n % 2 == 0 and time.monotonic() < end and p.poll() is None and not journal.exists():
                 time.sleep(0.01)  # every second kill counts from the first journal, the others from the start
@@ -28,7 +30,7 @@ class Resume(cases.Rehearsal):
             try:
                 code = p.wait(wait)
                 self.check("seed %d: an update that ends before its kill ends well" % rnd,
-                           [] if code == 0 else ["update %d exited %s before its kill" % (n + 1, code)])
+                           [] if code == 0 else [self.early_end(f, n, code, said.read_bytes()[mark:])])
                 break  # it got to its end before the kill
             except subprocess.TimeoutExpired:
                 kills.append("%.2fs, journal: %s" % (wait, seed.read_json(journal, {}).get("phase")))
@@ -40,6 +42,15 @@ class Resume(cases.Rehearsal):
         f.fleet("update", timeout=600)
         self.after(f, roster, panes, "seed %d, resumed" % rnd)
         self.verdict()
+
+    @staticmethod
+    def early_end(f, n, code, said):
+        """What an update that ended early said, and which processes of the fleet were still running then: a command
+        that a killed update had started (a park, a desks restart) is not one of the kills (issue #643)."""
+        ps = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, errors="replace").stdout
+        left = [line.strip()[:400] for line in ps.splitlines() if str(f.tmp) in line]
+        return "update %d exited %s before its kill, it said:\n%s\nstill running then:\n%s" % (
+            n + 1, code, said.decode(errors="replace")[-3000:] or "(nothing)", "\n".join(left) or "(nothing)")
 
     def test_e_local_commits_and_stopped_desks(self):
         py = cases.python310()
