@@ -1,0 +1,449 @@
+"""Issue #651: the calendar forward sender. Scrubbed CAL-EVENT records go from a work fleet to the primary fleet's INBOX.
+
+Every sender run is the real `bin/fleet inbox calendar forward` in a subprocess, with its own temp state, config and
+inbox.toml, a fixed calendar clock (FLEET_NOW) and a fake whosaid printing a made-up calendar of hostile events (emails,
+phone numbers, Teams and Zoom links, meeting ids, last names, a blocklisted project word). Body, location, organizer
+and join link hold SENTINEL strings that must never leave. The relay runs in process (test/relay_fake.py), so a run is
+followed through to the file and the notice landing in the primary fleet's INBOX.
+
+  OffTest       off by default: one skipped line, no source run, no state; no relay.json; this fleet being the primary
+  ConfigTest    [calendar_forward] keys and values, the tomllib and subset parsers, enabled needs primary
+  ScrubTest     the scrubber on hostile titles and names ("Last, First", "Dr.", an email as a name, a bare zoom link)
+  AdapterTest   FLEET_CALENDAR_FORWARD=1 makes the whosaid adapter add title and display names, nothing else
+  RoundTripTest the file and the CAL-EVENT notice reach INBOX@primary; records pass the check; nothing private in them
+  DeltaTest     a second run sends nothing; an edit keeps its uid; cancels (source, gone, failed source, over); full resend
+  ResendTest    a transfer that failed sends its records again
+  GateTest      the relay refuses a cal-events.jsonl that is off, malformed or unscrubbed, and still refuses calendar/
+  ScheduleTest  `fleet schedule job calendar-forward` runs it and stays green while off
+Run: python3 -m unittest test/test_calendar_forward.py
+"""
+import calendar
+import json
+import os
+import re
+import subprocess
+import sys
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+LIB = os.path.join(ROOT, "lib")
+FLEET = os.path.join(ROOT, "bin", "fleet")
+sys.path.insert(0, LIB)
+sys.path.insert(0, HERE)
+
+import fleet_relay as relay  # noqa: E402
+import fleet_relay_file as rfile  # noqa: E402
+from test_relay import RelayBase  # noqa: E402
+
+NOW = calendar.timegm((2030, 1, 10, 12, 0, 0))
+WHOSAID = """#!/bin/sh
+d=$(dirname "$0")
+echo run >> "$d/whosaid.runs"
+[ ! -e "$d/whosaid.fail" ] || { echo "cannot read SENTINEL-STDERR" >&2; exit 3; }
+cat "$d/calendar.json"
+"""
+SECRET = {"organizer": "SENTINEL-ORGANIZER", "body": "SENTINEL-BODY call +1 555 010 9999",
+          "location": "SENTINEL-ROOM", "join_url": "https://example.com/SENTINEL-LINK"}
+
+
+def ev(i, start, end, subject, attendees=(), last_modified="2030-01-09T10:00:00Z", **kw):
+    e = dict(SECRET, id="ev-%s" % i, source="outlook", start=start, end=end, show_as="busy", cancelled=False,
+             response="accepted", kind="meeting", last_modified=last_modified, subject=subject,
+             attendees=list(attendees))
+    e.update(kw)
+    return e
+
+
+TEAMS = ev("teams", "2030-01-10T15:00:00Z", "2030-01-10T16:00:00Z",
+           "Sync with Jane Doe re: launch https://teams.microsoft.com/l/meetup-join/19%3ameeting_abc "
+           "Meeting ID: 123 456 789 012 Passcode: x9Yz",
+           [{"name": "Doe, Jane", "email": "jane.doe@example.com"},
+            {"name": "Dr. Omar Haddad", "email": "omar@example.com"},
+            {"name": "carol.white@example.com", "email": "carol.white@example.com"}])
+ZOOM = ev("zoom", "2030-01-11T09:00:00Z", "2030-01-11T09:30:00Z",
+          "Vendor call +1 (555) 010-4477 zoom.us/j/98765432100 pwd=abc123 dial-in 8005550100",
+          [{"name": "Priya Raman (Guest)", "email": "priya@example.com"}], show_as="tentative")
+FALCON = ev("falcon", "2030-01-12T14:00:00Z", "2030-01-12T15:00:00Z",
+            "Project Falcon review, ask bob@example.com", [{"name": "Bob Stone"}])
+DAY = ev("day", "2030-01-13", "2030-01-14", "Offsite", all_day=True, show_as="oof")
+FREE = ev("free", "2030-01-14T09:00:00Z", "2030-01-14T09:30:00Z", "Focus time", show_as="free")
+GONE = ev("gone", "2030-01-15T10:00:00Z", "2030-01-15T11:00:00Z", "Planning", cancelled=True)
+ALL = (TEAMS, ZOOM, FALCON, DAY, FREE, GONE)
+# never in a sent title or name; the first five never anywhere on the primary fleet (uids and xfer ids are hex, so
+# the number-like words are checked against the text fields only)
+PRIVATE = ("SENTINEL", "example.com", "Doe", "Haddad", "Raman", "@", "Stone", "White", "carol", "Falcon",
+           "teams.microsoft", "zoom.us", "123", "x9Yz", "abc123", "555", "Passcode", "4477", "pwd", "dial")
+
+
+def doc(*events, synced="2030-01-10T11:00:00Z"):
+    starts = sorted(e["start"] for e in events) or [None]
+    return {"events": list(events), "covers": {"first_start": starts[0], "last_start": starts[-1],
+                                               "events": len(events)},
+            "window": {"from": "2030-01-10T00:00:00Z", "to": "2030-01-24T00:00:00Z"}, "synced_at": synced}
+
+
+class Base(RelayBase):
+    def setUp(self):
+        RelayBase.setUp(self)
+        for k in ("FLEET_RELAY_FILE_NACK_S", "FLEET_RELAY_FILE_RETRY_S", "FLEET_RELAY_FILE_ROUNDS",
+                  "FLEET_RELAY_FILE_MAX", "FLEET_RELAY_DROP", "FLEET_RELAY_FILE_WINDOW", "FLEET_INBOX_CONFIG",
+                  "FLEET_CONFIG_DIR", "FLEET_NOW"):
+            os.environ.pop(k, None)  # RelayBase.tearDown puts the host's environment back
+        self.a.configure({"bravo": {"pub": self.b.pub(), "allow": ["INBOX", "ROUTE"]}})
+        self.b.configure({"alpha": {"pub": self.a.pub(), "allow": ["INBOX", "ROUTE"]}})
+        self.src = os.path.join(self.tmp, "src")
+        self.cfgdir = os.path.join(self.tmp, "config")
+        for d in (self.src, self.cfgdir, os.path.join(self.tmp, "home")):
+            os.makedirs(d)
+        with open(os.path.join(self.src, "whosaid"), "w") as f:
+            f.write(WHOSAID)
+        os.chmod(os.path.join(self.src, "whosaid"), 0o755)
+        self.calendar(*ALL)
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\nblocklist = ["Project Falcon", "Falcon"]\n')
+        self.now = NOW
+
+    def calendar(self, *events):
+        with open(os.path.join(self.src, "calendar.json"), "w") as f:
+            json.dump(doc(*events), f)
+
+    def toml(self, extra, source=True):
+        text = ('[sources.teams-calendar]\ncmd = ["%s", "inbox", "calendar", "whosaid"]\n' % FLEET if source else "")
+        with open(os.path.join(self.cfgdir, "inbox.toml"), "w") as f:
+            f.write(text + extra)
+
+    def env(self, **kw):
+        e = dict(self.a.env(), PATH=os.environ["PATH"], HOME=os.path.join(self.tmp, "home"),
+                 FLEET_CONFIG_DIR=self.cfgdir, FLEET_INBOX_CONFIG=os.path.join(self.cfgdir, "inbox.toml"),
+                 FLEET_NOW=str(self.now), FLEET_WHOSAID_BIN=os.path.join(self.src, "whosaid"), FLEET_ROLE="",
+                 FLEET_SCHEDULE_SPAWN="0", FLEET_COST_MODE="off", LANG="en_US.UTF-8", USER="tester")
+        e.pop("FLEET_BIN", None)
+        e.update(kw)
+        return e
+
+    def forward(self, *args, code=0, **kw):
+        r = subprocess.run([FLEET, "inbox", "calendar", "forward"] + list(args), env=self.env(**kw),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, code, r.stdout + r.stderr)
+        return r
+
+    def sent(self):
+        """Pump both fleets until the newest transfer lands; return (records, INBOX texts on the primary)."""
+        with self.at(self.a):
+            names = sorted(os.listdir(rfile.sending_dir()), key=lambda n: os.path.getmtime(rfile.sending_dir(n)))
+        xfer = names[-1]
+        for _ in range(20):
+            self.pump(self.a)
+            self.pump(self.b)
+            with self.at(self.a):
+                if (rfile.transfer_state(xfer) or {}).get("state") == "delivered":
+                    break
+        self.pump(self.a)
+        p = os.path.join(self.b.state, "relay", "files", "alpha", xfer, "cal-events.jsonl")
+        with open(p) as f:
+            recs = [json.loads(line) for line in f]
+        return xfer, recs, [m["text"] for m in self.b.inbox("INBOX")]
+
+    def state(self):
+        with open(os.path.join(self.a.state, "calendar", "forward-state.json")) as f:
+            return json.load(f)
+
+    def py(self, code, **kw):
+        r = subprocess.run([sys.executable, "-c", "import sys, json; sys.path.insert(0, %r)\n" % LIB + code],
+                           env=self.env(**kw), capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+
+class OffTest(Base):
+    def test_off_by_default(self):
+        self.toml("")
+        r = self.forward()
+        self.assertEqual(r.stdout.strip(), "calendar forward: skipped: off ([calendar_forward] enabled = true in "
+                                           "inbox.toml turns it on)")
+        self.assertFalse(os.path.exists(os.path.join(self.src, "whosaid.runs")), "a source ran while off")
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "calendar")), "state written while off")
+        self.toml('[calendar_forward]\nenabled = false\nprimary = "bravo"\n')
+        self.assertIn("skipped: off", self.forward().stdout)
+
+    def test_no_relay_and_primary_self(self):
+        os.unlink(os.path.join(self.a.state, "relay.json"))
+        self.assertEqual(self.forward().stdout.strip(), "calendar forward: skipped: no relay.json")
+        self.a.configure({"bravo": {"pub": self.b.pub()}})
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "alpha"\n')
+        self.assertEqual(self.forward().stdout.strip(), "calendar forward: skipped: this fleet is the primary fleet")
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "charlie"\n')
+        r = self.forward(code=1)
+        self.assertIn("primary fleet charlie is not a relay peer", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.src, "whosaid.runs")))
+
+
+class ConfigTest(Base):
+    def check(self, extra, subset=False):
+        self.toml(extra, source=False)
+        kw = {"FLEET_INBOX_TOML_SUBSET": "1"} if subset else {}
+        return subprocess.run([sys.executable, "-c", "import sys, json; sys.path.insert(0, %r)\nimport fleet_inbox as I\n"
+                               "try:\n    print(json.dumps(I.forward_config(I.config_path()), sort_keys=True))\n"
+                               "except I.ConfigError as e:\n    print('ERR', e)\n"
+                               "I.load_config(I.config_path())\n" % LIB],
+                              env=self.env(**kw), capture_output=True, text=True, timeout=60)
+
+    def test_defaults_and_keys_both_parsers(self):
+        for subset in (False, True):
+            r = self.check("", subset)
+            got = json.loads(r.stdout)
+            self.assertEqual((got["enabled"], got["primary"], got["days"], got["full_every_hours"],
+                              got["ingest_fleets"], got["conflicts"], got["conflict_tentative"]),
+                             (False, None, 14, 24, [], False, True))
+            r = self.check('[calendar_forward]\nenabled = true\nprimary = "bravo"\nblocklist = ["Acme", ]\n'
+                           'days = 30\nfull_every_hours = 6\ningest_fleets = ["alpha"]\ningest_token = "ref:cal"\n'
+                           'conflicts = true\nconflict_free = false\nconflict_tentative = false\n', subset)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            got = json.loads(r.stdout)
+            self.assertEqual((got["primary"], got["blocklist"], got["days"], got["ingest_fleets"]),
+                             ("bravo", ["Acme"], 30, ["alpha"]), subset)
+
+    def test_bad_values(self):
+        for extra, why in (('[calendar_forward]\nenabled = true\n', "needs primary"),
+                           ('[calendar_forward]\nhome = "bravo"\n', "unknown key(s) home"),
+                           ('[calendar_forward]\nprimary = "Bravo Fleet"\n', "primary must be a fleet name"),
+                           ('[calendar_forward]\ndays = 0\n', "days must be a whole number"),
+                           ('[calendar_forward]\nenabled = "yes"\n', "enabled must be true or false"),
+                           ('[calendar_forward]\nblocklist = "Acme"\n', "blocklist must be a list")):
+            r = self.check(extra)
+            self.assertIn(why, r.stdout, extra)
+        self.toml('[calendar_forward]\nenabled = true\n')
+        self.assertIn("needs primary", self.forward(code=2).stderr)
+
+
+class ScrubTest(Base):
+    def scrub(self, code):
+        return json.loads(self.py("import fleet_calendar_forward as F\nprint(json.dumps(%s))" % code))
+
+    def test_names(self):
+        got = self.scrub("[F.first_name(n) for n in ['Doe, Jane', 'Dr. Omar Haddad', 'carol@example.com', "
+                         "'Priya Raman (Guest)', 'Mx. Lee', '  ', '12345', \"O'Neil Smith\", 'Anne-Marie Lopez']]")
+        self.assertEqual(got, ["Jane", "Omar", None, "Priya", "Lee", None, None, "O'Neil", "Anne-Marie"])
+
+    def test_titles(self):
+        got = self.scrub("[F.scrub_title(t, n, b) for t, n, b in ["
+                         "('1:1 Jane Doe', ['Jane Doe'], []),"
+                         "('Standup https://example.com/x?y=1', [], []),"
+                         "('Call 555-010-4477 now', [], []),"
+                         "('Join www.example.com/j/1 Meeting ID: 9988 7766', [], []),"
+                         "('Acme kickoff', [], ['acme']),"
+                         "('mail me at a@b.example.com', [], []),"
+                         "('', [], []), (None, [], []), ('Q3 review (draft)', [], []),"
+                         "('Pin the release, tel 5550100', [], []), ('Room 4 pwd=abc', [], [])]]")
+        self.assertEqual(got, ["1:1 Jane", "Standup", "Call now", "Join", "kickoff", "mail me at", "busy", "busy",
+                               "Q3 review (draft)", "Pin the release", "Room 4"])
+
+    def test_fail_closed(self):
+        got = self.scrub("[F.leftover('x 1234567'), F.leftover('a://b'), F.leftover('fine title'), "
+                         "F.check_record({'v': 1, 'fleet': 'alpha', 'uid': '0' * 64, 'op': 'upsert', "
+                         "'start': '2030-01-10T15:00:00Z', 'end': '2030-01-10T16:00:00Z', 'allDay': False, "
+                         "'busy': 'busy', 'title': 'ping x@example.com', 'attendees': [], "
+                         "'updated': '2030-01-10T12:00:00Z'})]")
+        self.assertEqual(got, [True, True, False, "title is not scrubbed"])
+
+
+class AdapterTest(Base):
+    def adapter(self, **kw):
+        r = subprocess.run([FLEET, "inbox", "calendar", "whosaid"], env=self.env(**kw), capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return {o["id"].split("@")[0]: o for o in map(json.loads, r.stdout.splitlines()) if "coverage" not in o}
+
+    def test_forward_mode_adds_title_and_names_only(self):
+        plain = self.adapter()
+        self.assertFalse(any("title" in o or "attendees" in o for o in plain.values()), plain)
+        self.assertNotIn("Jane", json.dumps(plain))
+        fwd = self.adapter(FLEET_CALENDAR_FORWARD="1")
+        self.assertEqual(fwd["ev-teams"]["attendees"], ["Doe, Jane", "Dr. Omar Haddad"])
+        self.assertTrue(fwd["ev-teams"]["title"].startswith("Sync with Jane Doe"))
+        self.assertEqual({k: {f: v for f, v in o.items() if f not in ("title", "attendees")} for k, o in fwd.items()},
+                         plain)
+        self.assertNotIn("SENTINEL", json.dumps(fwd))
+        self.assertNotIn("@", json.dumps([o.get("attendees") for o in fwd.values()]))
+
+
+class RoundTripTest(Base):
+    def test_file_and_notice_reach_primary_inbox(self):
+        r = self.forward()
+        self.assertRegex(r.stdout.strip(), r"^calendar forward: 6 record\(s\) \(5 upsert, 1 cancel\), 1 source\(s\), "
+                                           r"0 failed to INBOX@bravo \(xfer [0-9a-f]{32}\)$")
+        xfer, recs, texts = self.sent()
+        self.assertEqual(len(recs), 6)
+        notice = [t for t in texts if t.startswith("CAL-EVENT ")]
+        self.assertEqual(notice, ["CAL-EVENT %s cal-events.jsonl from alpha: 6 records (5 upsert, 1 cancel)" % xfer])
+        self.assertTrue(any(t.startswith("RELAY-FILE %s from INBOX@alpha" % xfer) for t in texts), texts)
+        with self.at(self.a):
+            import fleet_calendar_forward as F
+            for rec in recs:
+                self.assertIsNone(F.check_record(rec), rec)
+        ups = {r["title"]: r for r in recs if r["op"] == "upsert"}
+        self.assertEqual(sorted(ups), sorted(["Sync with Jane re: launch", "Vendor call", "review, ask", "Offsite",
+                                              "Focus time"]))
+        self.assertEqual(ups["Sync with Jane re: launch"]["attendees"], ["Jane", "Omar"])
+        self.assertEqual(ups["Vendor call"]["attendees"], ["Priya"])
+        self.assertEqual(ups["Vendor call"]["busy"], "tentative")
+        self.assertEqual(ups["Focus time"]["busy"], "free")
+        self.assertEqual((ups["Offsite"]["allDay"], ups["Offsite"]["start"], ups["Offsite"]["end"],
+                          ups["Offsite"]["busy"]), (True, "2030-01-13", "2030-01-14", "busy"))
+        self.assertEqual(ups["Sync with Jane re: launch"]["start"], "2030-01-10T15:00:00Z")
+        self.assertTrue(all(r["fleet"] == "alpha" and re.fullmatch(r"[0-9a-f]{64}", r["uid"]) for r in recs))
+        fields = json.dumps([(x.get("title"), x.get("attendees")) for x in recs])
+        blob = json.dumps(recs) + "\n".join(texts) + r.stdout + r.stderr
+        for word in PRIVATE:
+            self.assertNotIn(word, fields, word)
+        for word in PRIVATE[:5]:
+            self.assertNotIn(word, blob, word)
+        for root, _, files in os.walk(self.b.state):
+            for fn in files:
+                with open(os.path.join(root, fn), "rb") as f:
+                    self.assertNotIn(b"SENTINEL", f.read().replace(b"tok-alpha-SENTINEL", b"").replace(
+                        b"tok-bravo-SENTINEL", b""), fn)
+        st = self.state()
+        self.assertEqual(oct(os.stat(os.path.join(self.a.state, "calendar", "forward-state.json")).st_mode & 0o777),
+                         "0o600")
+        self.assertNotIn("ev-", json.dumps(st))  # hashes and times only, no source id or title
+        self.assertNotIn("Jane", json.dumps(st))
+        self.assertEqual(os.listdir(os.path.join(self.a.state, "cal-forward-out")), [])
+
+    def test_dry_run_sends_nothing(self):
+        r = self.forward("--dry-run")
+        self.assertIn("calendar forward: dry run: 6 record(s) (5 upsert, 1 cancel), 1 source(s), 0 failed; "
+                      "nothing sent", r.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "relay", "sending")))
+        self.assertFalse(os.path.exists(os.path.join(self.a.state, "calendar", "forward-state.json")))
+
+
+class DeltaTest(Base):
+    def uids(self, recs):
+        return {r["title"] if r["op"] == "upsert" else "cancel": r["uid"] for r in recs}
+
+    def test_changes_only_stable_uid_and_cancels(self):
+        self.forward()
+        _, first, _ = self.sent()
+        before = self.uids(first)
+        r = self.forward()
+        self.assertIn("0 record(s) (0 upsert, 0 cancel), 1 source(s), 0 failed; nothing changed", r.stdout)
+        # an edit: new title and stamp, same event id: one upsert, same uid
+        moved = dict(ZOOM, subject="Vendor call moved", start="2030-01-11T10:00:00Z", end="2030-01-11T10:30:00Z",
+                     last_modified="2030-01-10T11:30:00Z")
+        self.calendar(TEAMS, moved, FALCON, DAY, FREE, GONE)
+        self.now += 300
+        self.forward()
+        _, recs, _ = self.sent()
+        self.assertEqual([(r["op"], r["title"], r["start"]) for r in recs],
+                         [("upsert", "Vendor call moved", "2030-01-11T10:00:00Z")])
+        self.assertEqual(recs[0]["uid"], before["Vendor call"])
+        # the source fails, then FALCON is gone: no cancel while the source fails, one once it reads again
+        open(os.path.join(self.src, "whosaid.fail"), "w").close()
+        self.calendar(TEAMS, moved, DAY, FREE, GONE)
+        r = self.forward(code=1)
+        self.assertIn("0 record(s) (0 upsert, 0 cancel), 1 source(s), 1 failed", r.stdout)
+        self.assertNotIn("SENTINEL", r.stdout + r.stderr)
+        os.unlink(os.path.join(self.src, "whosaid.fail"))
+        self.forward()
+        _, recs, _ = self.sent()
+        self.assertEqual([(r["op"], r["uid"]) for r in recs], [("cancel", before["review, ask"])])
+        self.assertEqual(sorted(recs[0]), ["fleet", "op", "uid", "updated", "v"])
+        # the earliest event goes too: it is still ahead, so it is cancelled, not taken as aged out
+        self.calendar(moved, DAY, FREE, GONE)
+        self.forward()
+        _, recs, _ = self.sent()
+        self.assertEqual([(r["op"], r["uid"]) for r in recs], [("cancel", before["Sync with Jane re: launch"])])
+        # days pass, FREE is over and drops out of the cache: forgotten, no cancel (this run is also the daily full
+        # resend, so the two live events go again)
+        self.now = calendar.timegm((2030, 1, 14, 12, 0, 0))
+        self.calendar(moved, DAY, GONE)
+        r = self.forward()
+        self.assertIn("2 record(s) (2 upsert, 0 cancel)", r.stdout)
+        self.assertNotIn(before["Focus time"], json.dumps(self.state()))
+
+    def test_full_resend(self):
+        self.toml('[calendar_forward]\nenabled = true\nprimary = "bravo"\nfull_every_hours = 1\n'
+                  'blocklist = ["Falcon"]\n')
+        self.forward()
+        self.sent()
+        self.now += 1800
+        self.assertIn("nothing changed", self.forward().stdout)
+        self.now += 1800
+        r = self.forward()
+        self.assertIn("5 record(s) (5 upsert, 0 cancel)", r.stdout)  # a cancel already sent is not repeated
+
+
+class ResendTest(Base):
+    def test_failed_transfer_is_sent_again(self):
+        self.forward()
+        with self.at(self.a):
+            xfer = os.listdir(rfile.sending_dir())[0]
+            p = os.path.join(rfile.sending_dir(xfer), "meta.json")
+        with open(p) as f:
+            meta = json.load(f)
+        meta["state"] = "failed"
+        with open(p, "w") as f:
+            json.dump(meta, f)
+        self.now += 60
+        r = self.forward()
+        self.assertIn("6 record(s) (5 upsert, 1 cancel)", r.stdout)  # all of it, the cancel too
+        self.assertNotIn(xfer, self.state()["pending"])
+
+
+class GateTest(Base):
+    def collect(self, text, name="cal-events.jsonl", **kw):
+        d = os.path.join(self.tmp, "out")
+        os.makedirs(d, exist_ok=True)
+        p = os.path.join(d, name)
+        with open(p, "w") as f:
+            f.write(text)
+        return self.py("import fleet_relay_file as F\ntry:\n    F.collect([%r]); print('sent')\n"
+                       "except ValueError as e:\n    print('refused', e)\n" % p, **kw).strip()
+
+    GOOD = {"v": 1, "fleet": "alpha", "uid": "a" * 64, "op": "upsert", "start": "2030-01-10T15:00:00Z",
+            "end": "2030-01-10T16:00:00Z", "allDay": False, "busy": "busy", "title": "Design review",
+            "attendees": ["Jane"], "updated": "2030-01-10T12:00:00Z"}
+
+    def test_events_file_gate(self):
+        good = json.dumps(self.GOOD) + "\n"
+        self.assertEqual(self.collect(good), "sent")
+        for bad, why in ((dict(self.GOOD, title="call jane@example.com"), "title is not scrubbed"),
+                         (dict(self.GOOD, title="Falcon sync"), "title is not scrubbed"),
+                         (dict(self.GOOD, attendees=["Jane Doe"]), "attendees must be first names"),
+                         (dict(self.GOOD, body="x"), "keys must be exactly"),
+                         (dict(self.GOOD, start="2030-01-10 15:00"), "start or end malformed")):
+            self.assertIn(why, self.collect(json.dumps(bad) + "\n"), bad)
+        self.assertIn("is not JSON", self.collect("not json\n"))
+        self.toml('[calendar_forward]\nenabled = false\nprimary = "bravo"\n')
+        self.assertIn("calendar forward is off", self.collect(good))
+        self.assertEqual(self.collect(good, name="other.jsonl"), "sent")  # only that file name is the forward's
+
+    def test_calendar_dir_still_refused(self):
+        self.forward()
+        out = self.py("import fleet_relay_file as F\nfor p in %r:\n    try:\n        F.collect([p]); print('sent')\n"
+                      "    except ValueError as e:\n        print('refused', e)\n"
+                      % ([os.path.join(self.a.state, "calendar", n) for n in ("forward-state.json", "forward-salt")],))
+        self.assertEqual([x.split()[0] for x in out.splitlines()], ["refused", "refused"], out)
+        self.assertIn("calendar data never leaves this fleet", out)
+        with self.at(self.a):
+            import fleet_calendar as C
+            self.assertIsNone(C.refuses_text("CAL-EVENT %s cal-events.jsonl from alpha: 6 records (5 upsert, 1 cancel)"
+                                             % ("0" * 32)))
+
+
+class ScheduleTest(Base):
+    def test_job_runs_and_is_green_while_off(self):
+        self.toml("")
+        r = subprocess.run([FLEET, "schedule", "job", "calendar-forward"], env=self.env(FLEET_BIN=FLEET),
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(self.a.state, "schedule", "calendar-forward.json")) as f:
+            got = json.load(f)
+        self.assertEqual(got.get("result"), "ok", got)
+        with open(os.path.join(self.a.state, "schedule", "calendar-forward.out")) as f:
+            self.assertIn("calendar forward: skipped: off", f.read())
+
+
+if __name__ == "__main__":
+    unittest.main()

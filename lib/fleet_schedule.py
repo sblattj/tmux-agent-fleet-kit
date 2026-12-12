@@ -17,6 +17,9 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
   decisions  fleet decisions upkeep       every 180 s
   calendar   fleet inbox calendar busy    every 300 s: runs the accepted calendar sources (inbox.toml kind = "calendar")
                                           and writes calendar/busy.json, times only; with none it does nothing (#596)
+  calendar-forward  fleet inbox calendar forward   every 300 s: opt-in ([calendar_forward] in inbox.toml, off by
+                                          default), scrubbed CAL-EVENT records to the primary fleet's INBOX; off, no
+                                          relay.json or this being the primary fleet: one skipped line (#651)
 
 The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
 that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.
@@ -61,6 +64,7 @@ JOBS = {
     "learn": ("learn", "sync", "--json"),
     "decisions": ("decisions", "upkeep"),
     "calendar": ("inbox", "calendar", "busy"),
+    "calendar-forward": ("inbox", "calendar", "forward"),
 }
 PR_JOBS = ("pr-lanes", "pr-poll", "pr-new")
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
@@ -130,7 +134,7 @@ def interval(job):
         return scaled(1800)
     if job == "decisions":
         return scaled(INTERVAL)
-    if job == "calendar":
+    if job in ("calendar", "calendar-forward"):
         return scaled(300)
     if job == "pr-new":
         return scaled(60 * _every_min())
@@ -146,7 +150,7 @@ def interval(job):
 def limit(job):
     """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane."""
     return scaled({"pr-lanes": 3600, "pr-poll": 1800, "pr-new": 1800, "decisions": 600,
-                   "calendar": 600}.get(job) or 300 * (_sources() + 1))
+                   "calendar": 600, "calendar-forward": 600}.get(job) or 300 * (_sources() + 1))
 
 
 # ---------------------------------------------------------------- locks: who runs

@@ -786,6 +786,7 @@ On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the
 | `learn` | `fleet learn sync`; `fleet auto off learn` makes it do nothing | 30 minutes |
 | `decisions` | `fleet decisions upkeep` | 180 seconds |
 | `calendar` | `fleet inbox calendar busy`: writes `calendar/busy.json` from the accepted calendar sources; with none on it does nothing ([Calendars](#calendars-596)) | 300 seconds |
+| `calendar-forward` | `fleet inbox calendar forward`: opt-in, off by default; sends scrubbed calendar records to the primary fleet's INBOX ([docs/calendar-forward.md](docs/calendar-forward.md)) | 300 seconds |
 
 ```
 fleet schedule status [--json]   # is it running, and each job's last run; exit 1 when it is down or a job's last run failed
@@ -2030,7 +2031,7 @@ cmd = ["fleet", "inbox", "calendar", "whosaid"]   # whosaid's offline Teams cale
 
 - **Ids.** Each version of an event is its own item: the whosaid adapter prints `EVENTID@LASTMODIFIED` (a digest of start, end, cancelled and show-as when whosaid has no stamp), so a move or a cancel is a new item and the unchanged event is not shown again. `UID@VERSION#RECURRENCE-ID` is one changed occurrence of a series.
 - **Where it goes.** A change to an event that is under way or starts within the next 24 hours goes to DECIDE (`attention`); every other change waits in the backlog (`update`, `fleet inbox what-changed`). The source's own `category` is never read. So a meeting moved from this afternoon to next week lands in the backlog; `busy.json` shows the move.
-- **It stays here.** A calendar item is never routed to another fleet by account routing, like texts, and the relay refuses to carry calendar data: `fleet relay send` refuses a calendar line, a busy answer or a busy file, and `fleet relay send-file` refuses `calendar/busy.json` and a calendar source's INBOX files. A personal fleet's busy/free opt-in waits on the fleet type (#577); until then nothing crosses.
+- **It stays here.** A calendar item is never routed to another fleet by account routing, like texts, and the relay refuses to carry calendar data: `fleet relay send` refuses a calendar line, a busy answer or a busy file, and `fleet relay send-file` refuses `calendar/busy.json` and a calendar source's INBOX files. The one exception is the opt-in calendar forward (#651): a work fleet with `[calendar_forward] enabled = true` sends scrubbed records (times, busy, a cleaned title, first names) to the primary fleet's INBOX, and the relay refuses any such file that fails the scrub check. See [docs/calendar-forward.md](docs/calendar-forward.md).
 - **Times.** A start with no zone is wall time, read in the item's `tz` (an IANA zone) or else in this machine's zone, never guessed as UTC. An all-day event is `YYYY-MM-DD` with an exclusive end.
 - **One invite, two copies.** A mail exporter that also parses invites can run twice, as `[sources.mail]` and as `[sources.calendar-mail]` with `kind = "calendar"`. A calendar item that names its mail (`"mail": "<mail item id>"`) makes INBOX drop that mail item, now and for 30 days, so the invite shows once, as the calendar item. INBOX keeps digests of those ids only, in `inbox-poll/calendar-mail-refs.json` (mode 600).
 

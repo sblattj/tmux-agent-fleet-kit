@@ -13,11 +13,17 @@
       as start and end only, and the window each source covers. No model, no seen ids marked. `fleet schedule` runs it.
   fleet inbox calendar now [--json]
       Read busy.json: busy now, until when, the next block, and whether now is inside a covered window.
+  fleet inbox calendar forward [--dry-run|status]
+      Issue #651, opt-in ([calendar_forward] in inbox.toml, off by default): scrubbed CAL-EVENT records to the
+      primary fleet's INBOX over the relay (lib/fleet_calendar_forward.py).
 
 A calendar item from any source is cut down by the kit to id, time, start, end, allDay, status and showAs; its
 title, attendees, organizer, body and links are dropped here, whatever the source printed. A line with a
 `coverage` object ({"from", "to", "syncedAt", "changesOnly"}) is not an item: the poll drops it, the busy job reads it.
 Outside a source's covered window the answer is unknown, never free.
+The one way calendar data leaves the fleet is the opt-in forward (#651): `fleet inbox calendar forward` runs the
+sources with FLEET_CALENDAR_FORWARD=1 (the whosaid adapter then adds `title` and attendee names, nothing else), scrubs
+them on this side and sends only a `cal-events.jsonl` whose every line is a scrubbed CAL-EVENT record.
 Clock: FLEET_NOW (epoch seconds, tests), else the wall clock.
 """
 import datetime
@@ -158,8 +164,19 @@ def whosaid_bin():
     return os.environ.get("FLEET_WHOSAID_BIN") or "whosaid"
 
 
-def from_whosaid(doc):
-    """Map `whosaid teams calendar events --json` to calendar items plus one coverage line."""
+def _attendee_names(ev):
+    """Display names only (never an email) for the opt-in forward; the sender's scrubber cuts them to first names."""
+    out = []
+    for a in ev.get("attendees") or []:
+        name = a.get("name") if isinstance(a, dict) else a
+        if isinstance(name, str) and name.strip() and "@" not in name:  # an email shown as a name is no name
+            out.append(name.strip())
+    return out
+
+
+def from_whosaid(doc, forward=False):
+    """Map `whosaid teams calendar events --json` to calendar items plus one coverage line. With `forward` (the #651
+    sender sets FLEET_CALENDAR_FORWARD=1) each item also carries `title` and `attendees` (names) for its scrubber."""
     lines = []
     for ev in doc.get("events") or []:
         if not isinstance(ev, dict) or not ev.get("id") or not ev.get("start"):
@@ -174,6 +191,9 @@ def from_whosaid(doc):
                       "status": "cancelled" if ev.get("cancelled") else (
                           "tentative" if str(ev.get("response") or "").lower().startswith("tentative") else "confirmed"),
                       "showAs": show_as_of({"showAs": ev.get("show_as")})})
+        if forward:
+            lines[-1]["title"] = ev.get("subject") if isinstance(ev.get("subject"), str) else ""
+            lines[-1]["attendees"] = _attendee_names(ev)
     win, cov = doc.get("window") or {}, doc.get("covers") or {}
     lo = [t for t in (parse_time(win.get("from")), parse_time(cov.get("first_start"))) if t is not None]
     hi = [t for t in (parse_time(win.get("to")), parse_time(cov.get("last_start"))) if t is not None]
@@ -229,7 +249,7 @@ def cmd_whosaid(argv):
     except (ValueError, UnicodeDecodeError):
         print("calendar whosaid: whosaid printed no JSON object", file=sys.stderr)
         return 1
-    for line in from_whosaid(doc):
+    for line in from_whosaid(doc, forward=os.environ.get("FLEET_CALENDAR_FORWARD") == "1"):
         print(json.dumps(line))
     return 0
 
@@ -433,8 +453,14 @@ def private_paths():
 
 
 def refuses_file(path):
-    """Why a relay send-file must refuse PATH, or None."""
+    """Why a relay send-file must refuse PATH, or None. A `cal-events.jsonl` goes only while the forward is on and
+    only when every line is a scrubbed CAL-EVENT record (#651)."""
     real = os.path.realpath(path)
+    if os.path.basename(real) == "cal-events.jsonl":
+        import fleet_calendar_forward as F
+        why = F.refuses_events_file(real)
+        if why:
+            return why
     for p in private_paths():
         rp = os.path.realpath(p)
         if real == rp or real.startswith(rp.rstrip(os.sep) + os.sep) or real.startswith(rp + "."):
@@ -480,7 +506,10 @@ def main(argv):
             return 2
     if verb == "now":
         return cmd_now(rest)
-    print("fleet inbox calendar: unknown verb %s (whosaid|busy|now)" % verb, file=sys.stderr)
+    if verb == "forward":
+        import fleet_calendar_forward
+        return fleet_calendar_forward.main(rest)
+    print("fleet inbox calendar: unknown verb %s (whosaid|busy|now|forward)" % verb, file=sys.stderr)
     return 2
 
 

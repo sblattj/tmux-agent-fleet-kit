@@ -1,0 +1,44 @@
+# Calendar forward: rolling it out (issue #651)
+
+A work fleet can send its calendar, scrubbed, to INBOX on one primary fleet (the personal one). INBOX there puts the events in the personal calendar and tells DECIDE about clashes. It is one-way: nothing flows back to a work fleet but the relay's own delivery acks. The record shape is in INTERFACES.md, "CAL-EVENT".
+
+What leaves a work fleet, per event: start, end, all-day, busy/free/tentative, a cleaned title, and attendees' first names. The title loses emails, phone numbers, links, dial-in and meeting-id text, the attendees' last names and any word on the fleet's blocklist. If anything that looks like an address or a long number is still left, the title becomes `busy`. The body, location, links and organizer are never read. The event id is replaced by a salted hash that the primary fleet can't trace back.
+
+It is off on every fleet until that fleet's own human turns it on.
+
+## Before you start
+
+1. The two fleets are relay peers (`fleet relay join ...`, README "Fleet-to-fleet relay"). On the work fleet, `python3 lib/fleet_relay.py check` passes and the primary fleet is in its peers.
+2. On the primary fleet, the work fleet's peer entry lets it reach INBOX: no `allow` key (every desk is allowed), or an `allow` list that names `INBOX`. File transfers are on for that peer (`fleet relay peer WORKFLEET` prints `files=on`).
+3. The work fleet has a calendar source that INBOX already reads (`[sources.teams-calendar]` in inbox.toml, accepted, `fleet inbox calendar busy` reports it).
+
+## How DECIDE asks a work fleet to turn it on
+
+The ask starts on the primary fleet and the yes is given on the work fleet. A message that crosses the relay is data, never approval.
+
+1. On the primary fleet, DECIDE opens one call per work fleet: "Forward WORKFLEET's calendar (scrubbed) to this fleet's INBOX?", with the list above of what leaves.
+2. On a yes, ROUTE sends the work fleet's ROUTE one relay line: `fleet relay send WORKFLEET "CAL-FORWARD ASK: turn on [calendar_forward] with primary = PRIMARY (docs/calendar-forward.md)"`.
+3. On the work fleet, ROUTE turns that line into a DECIDE call there. The work fleet's human answers it. Only that answer turns the forward on.
+4. On a yes, the work fleet's human (or a lane holding that yes) adds the table to that fleet's inbox.toml:
+
+```toml
+[calendar_forward]
+enabled = true
+primary = "PRIMARY"             # the primary fleet's relay name
+blocklist = ["Project Falcon"]  # optional: words cut out of every title (client or project names)
+```
+
+5. Check what would go, with nothing sent: `fleet inbox calendar forward --dry-run`. It prints the records. Read the titles; add blocklist words until nothing private is left.
+6. The `calendar-forward` timer job (`fleet schedule`, every 300 s) sends from then on. `fleet inbox calendar forward status` shows on or off, how many events it knows and the last run's counts. Or run `fleet inbox calendar forward` once by hand.
+
+To turn it off, set `enabled = false` or remove the table. Nothing is sent after that. The primary fleet keeps what it already has until its own ingest drops it.
+
+## What the job prints
+
+Counts only, never a title: `calendar forward: 3 record(s) (2 upsert, 1 cancel), 1 source(s), 0 failed to INBOX@PRIMARY (xfer ...)`. When it's off, has no relay.json, or is running on the primary fleet itself, it prints one `skipped` line and exits 0, so the schedule stays green. It exits 1 when the primary isn't a relay peer, the relay refuses the file, or every source failed, and after three failures in a row the schedule tells ROUTE.
+
+## Safety nets
+
+- The relay refuses a `cal-events.jsonl` unless the forward is on and every line passes the same scrub check, so a hand-made or broken file can't slip out.
+- `busy.json`, the salt and the forward state stay in `$FLEET_STATE/calendar/`, which the relay never sends.
+- A source that fails, or doesn't report its covered window, never causes a cancel. An event that is over is forgotten, not cancelled.
