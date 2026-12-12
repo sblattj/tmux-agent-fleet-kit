@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.0.1 (2026-12-12)
+
+A patch on v1.0.0: `fleet update` now refreshes every installed copy of the kit (agy skills, every CLI's role files), `fleet doctor` names rc copies right, and three flaky test failures are fixed. One behavior change: a role file you edited by hand is rewritten by `fleet update` (your edit is kept in `.fleet-bak.<run>`), see Changed.
+
 ### Fixed
 
 - `fleet-auth-githost whoami` could answer "the browser is not signed in" for a signed-in browser: it read the page's login and its load state in two separate reads, so a first read taken while the page was still loading, followed by a second one after it finished, looked like a loaded page with no login. Both now come from one read. This was the `test_auth_idp_front` flake (#621).
