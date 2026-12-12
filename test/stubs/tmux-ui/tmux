@@ -3,7 +3,8 @@
 
 State: $FLEET_UI_TMUX_FIXTURE, a JSON map pane id -> {"lines": [...], "cols", "rows", "cursor": [x, y]}; this stub
 rewrites it as text lands in a pane. Every call is appended to $FLEET_UI_TMUX_LOG as one JSON line {"argv": [...]}.
-Handled: capture-pane, display-message -p, list-panes -a, list-clients, send-keys [-l], set-buffer, paste-buffer.
+Handled: capture-pane, display-message -p, list-panes -a, list-clients, send-keys [-l], set-buffer, paste-buffer, and
+commands joined by a lone ";" argument (run in order, each logged as its own call).
 Text typed or pasted is appended to the cursor row (the input box); Enter submits it: the row is moved up into the
 screen as "> <text>" and the box is emptied. A pane missing from the fixture answers like tmux: exit 1."""
 import json
@@ -75,6 +76,23 @@ def main(argv):
         argv = argv[2:]
     elif argv[:1] == ["-u"]:
         argv = argv[1:]
+    # A lone ";" argument joins commands, as in tmux: each runs in order, logged as its own call, until one fails.
+    cmds, cur = [], []
+    for a in argv:
+        if a == ";":
+            cmds.append(cur)
+            cur = []
+        else:
+            cur.append(a)
+    cmds.append(cur)
+    for one in cmds:
+        rc = run(one)
+        if rc:
+            return rc
+    return 0
+
+
+def run(argv):
     log = os.environ.get("FLEET_UI_TMUX_LOG")
     if log:
         with open(log, "a", encoding="utf-8") as f:

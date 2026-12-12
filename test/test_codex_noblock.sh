@@ -8,7 +8,8 @@
 #      and wait past frame-1 "Waiting for startup" splash screens.
 #   4. Stalled non-auth modals in goal, prompt and resume close the pane cleanly with zero keys sent and no AUTH ask;
 #      sign-in-only screens close the pane with zero keys sent and route an ask (A<n>) to AUTH (except role auth).
-#   5. Archived sessions are detected and unarchived automatically before resume.
+#   5. Archived sessions are detected and unarchived automatically before resume. A resumed lane whose history quotes
+#      sign-in rows stays live even when its first frame lands between a cursor read and a screen read (issue #637).
 #   6. When a real codex binary is installed, validates launch-args under --strict-config and confirms
 #      request_user_input / request_user_input_async are omitted from debug prompt-input (zero network/token spend).
 set -eu
@@ -378,6 +379,12 @@ def draw():
     visible = [*header, *comp, "  ? for shortcuts"]
     print("\x1b[2J\x1b[H" + "\r\n".join(visible) + f"\x1b[{cur_y};{cur_x}H", end="", flush=True)
 
+# 4i (issue #637): hold the first frame until the tmux stall shim has answered a cursor read of this blank pane.
+gate = os.environ.get("STUB_CX_DRAW_GATE")
+if gate:
+    until = time.monotonic() + 10
+    while not os.path.exists(gate) and time.monotonic() < until:
+        time.sleep(0.02)
 draw()
 dec = codecs.getincrementaldecoder("utf-8")()
 while True:
@@ -557,6 +564,65 @@ PY
 fi
 verdict 'wake on goal lane with whole-line history rows re-arms without closing pane or asking AUTH' hist_wake_clean
 "$FLEET" stop NBHISTGOAL >/dev/null 2>&1 || true
+
+# 4i (issue #637): the same resume, with its first frame forced to land between the cursor read and the screen read.
+# A tmux shim answers the first cursor read of the lane's still-blank pane, then opens the stub's draw gate and holds
+# that answer until the frame is on screen. A reader that takes the cursor and the screen from two tmux calls then
+# pairs the blank pane's cursor (outside the composer) with the drawn history rows and reports a sign-in screen; one
+# call takes both from the same frame. The shim's log proves the frame did land mid-read.
+STALL_DIR="$T/stall-shim"
+mkdir -p "$STALL_DIR"
+cat > "$STALL_DIR/tmux" <<'PY'
+#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+
+real, lane, gate, log = (os.environ[k] for k in ("STALL_REAL_TMUX", "STALL_LANE", "STALL_GATE", "STALL_LOG"))
+if not os.path.isabs(real) or os.path.samefile(real, __file__):
+    sys.exit("stall shim: STALL_REAL_TMUX must be the real tmux, not this shim")
+argv = sys.argv[1:]
+got = subprocess.run([real, *argv], capture_output=True)
+if (got.returncode == 0 and "display-message" in argv and any("#{cursor_x}" in a for a in argv)
+        and not os.path.exists(gate)):
+    pane = argv[argv.index("-t") + 1]
+    sock = argv[:argv.index("display-message")]
+    try:
+        with open(os.path.join(os.environ["FLEET_STATE"], "roster.json")) as f:
+            mine = (json.load(f).get(lane) or {}).get("pane") == pane
+    except (OSError, ValueError):
+        mine = False
+
+    def drawn():
+        cap = subprocess.run([real, *sock, "capture-pane", "-p", "-t", pane], capture_output=True, text=True)
+        return ">_ OpenAI Codex" in cap.stdout
+
+    if mine and not drawn():
+        open(gate, "w").close()
+        until = time.monotonic() + 5
+        while not drawn() and time.monotonic() < until:
+            time.sleep(0.02)
+        with open(log, "a") as f:
+            f.write("stalled %s drawn=%d\n" % (pane, drawn()))
+sys.stdout.buffer.write(got.stdout)
+sys.stderr.buffer.write(got.stderr)
+sys.exit(got.returncode)
+PY
+chmod +x "$STALL_DIR/tmux"
+SID_STALL="00000000-0000-4000-8000-000000000666"
+REAL_TMUX=$(command -v tmux)  # looked up before PATH puts the shim first
+out=$(PATH="$STALL_DIR:$PATH" STALL_REAL_TMUX="$REAL_TMUX" STALL_LANE=NBHISTSTALL \
+  STALL_GATE="$T/stall.gate" STALL_LOG="$T/stall.log" \
+  "$FLEET" launch --cli codex --env STUB_CX_HISTORY=1 --env STUB_CX_DRAW_GATE="$T/stall.gate" \
+  --dir "$T/.wt/my.repo/sub.dir" NBHISTSTALL resume "$SID_STALL" 2>&1) || true
+verdict 'forced: the resumed pane drew its first frame between a cursor read and the next read' \
+  grep -q '^stalled .* drawn=1$' "$T/stall.log"
+verdict 'forced: resumed lane with history rows succeeds when its first frame lands mid-read' \
+  grep -q "^OK NBHISTSTALL .*session=$SID_STALL " <<< "$out"
+grep -q "^OK NBHISTSTALL " <<< "$out" || sed 's/^/  launch: /' <<< "$out"
+stall_live_and_clean() {
+  ! no_live_pane NBHISTSTALL && [ "$("$FLEET" auth status --json | jq '.openAsks | length')" = "$expected_asks" ]
+}
+verdict 'forced: that lane stays live and files no AUTH ask' stall_live_and_clean
+"$FLEET" stop NBHISTSTALL >/dev/null 2>&1 || true
 
 # ---- (5) Zero-token real codex binary check (strict-config + tool stripping), skipped when codex is absent
 REAL_CODEX=$(PATH="${PATH}" command -v codex 2>/dev/null || true)

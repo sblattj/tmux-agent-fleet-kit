@@ -1186,11 +1186,17 @@ def tmux_new_pane(*args, retry=None):
 
 
 def _read_screen(pane):
-    """(screen, cx, cy, in_mode) for pane, or None when tmux can't read it."""
-    info = _tmux_out("display-message", "-p", "-t", pane, "#{cursor_x}\t#{cursor_y}\t#{pane_in_mode}")
-    screen = _tmux_out("capture-pane", "-p", "-e", "-t", pane)
+    """(screen, cx, cy, in_mode) for pane, or None when tmux can't read it.
+
+    Issue #637: the cursor and the screen come from one tmux call (two commands joined by `;`), which the server runs
+    without reading the pane's output in between, so both describe the same frame. Two calls let a redraw land between
+    them: a Codex resume's pre-draw cursor (outside the composer) paired with its first frame made a history row
+    "1. Sign in with ChatGPT" read as a sign-in screen, and the healthy lane was closed with a bogus AUTH ask."""
+    out = _tmux_out("display-message", "-p", "-t", pane, "#{cursor_x}\t#{cursor_y}\t#{pane_in_mode}",
+                    ";", "capture-pane", "-p", "-e", "-t", pane)
     try:
-        cx, cy, mode = info.strip("\n").split("\t")
+        info, screen = out.split("\n", 1)
+        cx, cy, mode = info.split("\t")
         return screen, int(cx), int(cy), mode not in ("", "0")
     except (AttributeError, ValueError):
         return None
