@@ -75,7 +75,8 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # to an event under way or starting within 24 hours goes to DECIDE, the rest waits in the backlog. Give each version
 # of an event its own id (EVENTID@LASTMODIFIED), so a move or a cancel is a new item. One changed occurrence of a
 # series is UID@VERSION#RECURRENCE-ID. A start with no zone is wall time, read in the item's "tz" (an IANA zone name)
-# or else in this machine's zone. A calendar item is never routed to another fleet and never relayed.
+# or else in this machine's zone. A calendar item is never routed to another fleet and never relayed, except by the
+# opt-in forward below (#651).
 # An optional line {"id": "coverage@...", "coverage": {"from", "to", "syncedAt", "changesOnly"}} says what window the
 # source covers; `fleet inbox calendar busy` reads it, the poll drops it. With no window, the busy answer is unknown.
 # [sources.teams-calendar]
@@ -100,3 +101,13 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # [sources.calendar-mail]
 # kind = "calendar"
 # cmd = ["my-gmail-export", "--only", "calendar"]
+
+# Calendar forward (issue #651, docs/calendar-forward.md): off by default. On a work fleet, sends scrubbed calendar
+# records (times, busy, a cleaned title, first names) to INBOX on the primary fleet, one-way. The primary fleet itself
+# skips sending. The conflict keys belong to the primary fleet's conflict check.
+# [calendar_forward]
+# enabled = true
+# primary = "personal"            # the primary fleet's relay name
+# blocklist = ["Project Falcon"]  # words cut out of every title
+# days = 14
+# full_every_hours = 24

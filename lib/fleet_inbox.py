@@ -92,7 +92,7 @@ def config_path():
 
 
 def parse_subset(text):
-    """Parse [switches] and [sources.NAME] on Python versions without tomllib."""
+    """Parse [switches], [calendar_forward] and [sources.NAME] on Python versions without tomllib."""
     doc, cur = {}, None
     for n, raw in enumerate(text.splitlines(), 1):
         s = fleet_roles._strip_comment(raw)
@@ -105,15 +105,16 @@ def parse_subset(text):
                 raise ValueError("line %d: duplicate source table" % n)
             cur = sources[m.group(1)] = {}
             continue
-        if re.fullmatch(r"\[\s*switches\s*\]", s):
-            if "switches" in doc:
-                raise ValueError("line %d: duplicate switches table" % n)
-            cur = doc["switches"] = {}
+        m = re.fullmatch(r"\[\s*(switches|calendar_forward)\s*\]", s)
+        if m:
+            if m.group(1) in doc:
+                raise ValueError("line %d: duplicate %s table" % (n, m.group(1)))
+            cur = doc[m.group(1)] = {}
             continue
         if s.startswith("["):
-            raise ValueError("line %d: only [switches] and [sources.NAME] tables are known here" % n)
+            raise ValueError("line %d: only [switches], [calendar_forward] and [sources.NAME] tables are known here" % n)
         if "=" not in s or cur is None:
-            raise ValueError("line %d: expected key = value under [switches] or [sources.NAME]" % n)
+            raise ValueError("line %d: expected key = value under [switches], [calendar_forward] or [sources.NAME]" % n)
         k, v = (x.strip() for x in s.split("=", 1))
         if k in cur:
             raise ValueError("line %d: duplicate config key" % n)
@@ -151,7 +152,7 @@ def load_config(path):
         return {}, switches
     except (OSError, ValueError) as e:
         raise ConfigError("%s: %s" % (path, e)) from e
-    unknown = sorted(set(doc) - {"switches", "sources"})
+    unknown = sorted(set(doc) - {"switches", "sources", "calendar_forward"})
     if unknown:
         raise ConfigError("%s: unknown top-level config key(s): %s" % (path, ", ".join(unknown)))
     overrides = doc.get("switches", {})
@@ -198,6 +199,68 @@ def load_config(path):
         out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to), "kind": kind,
                      "possible_kinds": possible, "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
     return out, switches
+
+
+# [calendar_forward] (issue #651): one shared opt-in table, off by default. The sender owns enabled, primary, blocklist,
+# days and full_every_hours; ingest reads primary, ingest_fleets (the fleets it takes records from) and ingest_token (a
+# credential reference, never the credential); the conflict check reads conflicts, conflict_free and conflict_tentative.
+FORWARD_DEFAULTS = {"enabled": False, "primary": None, "blocklist": [], "days": 14, "full_every_hours": 24,
+                    "ingest_fleets": [], "ingest_token": None,
+                    "conflicts": False, "conflict_free": False, "conflict_tentative": True}
+_FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+
+
+def forward_config(path):
+    """The [calendar_forward] table with defaults filled in. ConfigError for a bad key or value; no file or no table
+    is the defaults (off)."""
+    out = dict(FORWARD_DEFAULTS, blocklist=[], ingest_fleets=[])
+    tomllib = None
+    if os.environ.get("FLEET_INBOX_TOML_SUBSET") != "1":
+        try:
+            import tomllib
+        except ImportError:
+            pass
+    try:
+        if tomllib:
+            with open(path, "rb") as f:
+                doc = tomllib.load(f)
+        else:
+            with open(path, encoding="utf-8") as f:
+                doc = parse_subset(f.read())
+    except FileNotFoundError as e:
+        if os.path.lexists(path):
+            raise ConfigError("%s: %s" % (path, e)) from e
+        return out
+    except (OSError, ValueError) as e:
+        raise ConfigError("%s: %s" % (path, e)) from e
+    t = doc.get("calendar_forward", {})
+    if not isinstance(t, dict):
+        raise ConfigError("%s: calendar_forward must be a table" % path)
+    extra = sorted(set(t) - set(FORWARD_DEFAULTS))
+    if extra:
+        raise ConfigError("%s: [calendar_forward]: unknown key(s) %s (known: %s)"
+                          % (path, ", ".join(extra), ", ".join(FORWARD_DEFAULTS)))
+    for k in ("enabled", "conflicts", "conflict_free", "conflict_tentative"):
+        if k in t and not isinstance(t[k], bool):
+            raise ConfigError("%s: [calendar_forward] %s must be true or false" % (path, k))
+    if "primary" in t and not (isinstance(t["primary"], str) and _FLEET.match(t["primary"])):
+        raise ConfigError("%s: [calendar_forward] primary must be a fleet name (lowercase letters, digits, -)" % path)
+    bl = t.get("blocklist", [])
+    if not (isinstance(bl, list) and all(isinstance(w, str) and w.strip() for w in bl)):
+        raise ConfigError("%s: [calendar_forward] blocklist must be a list of non-empty strings" % path)
+    fl = t.get("ingest_fleets", [])
+    if not (isinstance(fl, list) and all(isinstance(f, str) and _FLEET.match(f) for f in fl)):
+        raise ConfigError("%s: [calendar_forward] ingest_fleets must be a list of fleet names" % path)
+    if "ingest_token" in t and not (isinstance(t["ingest_token"], str) and t["ingest_token"].strip()):
+        raise ConfigError("%s: [calendar_forward] ingest_token must be a non-empty credential reference" % path)
+    for k, lo, hi in (("days", 1, 120), ("full_every_hours", 1, 720)):
+        if k in t and (isinstance(t[k], bool) or not isinstance(t[k], int) or not lo <= t[k] <= hi):
+            raise ConfigError("%s: [calendar_forward] %s must be a whole number from %d to %d" % (path, k, lo, hi))
+    out.update(t)
+    out["blocklist"] = [w.strip() for w in bl]
+    if out["enabled"] and not out["primary"]:
+        raise ConfigError("%s: [calendar_forward] enabled = true needs primary = \"<primary fleet>\"" % path)
+    return out
 
 
 def is_texts(name, src):

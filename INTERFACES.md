@@ -1217,9 +1217,10 @@ Config: `$FLEET_INBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.c
 (`docs/inbox.example.toml`): `[sources.NAME]` with `cmd` (non-empty list of strings, argv, no shell), optional
 `list_cmd` (the same shape, below) and `timeout` (seconds, default 60, for each of the two); optional `kind`
 (`live|mail|chat|calendar`, else from one word of the name, split at `-`/`_`, see below);
-`[switches]` booleans `live` (default false), `mail`, `chat`, `calendar` (default true). Other keys, a bad value or an unknown
+`[switches]` booleans `live` (default false), `mail`, `chat`, `calendar` (default true); `[calendar_forward]` (issue
+#651, see "CAL-EVENT"). Other keys, a bad value or an unknown
 top-level key: `INBOX-ERR <path>: <reason>` on stderr, exit 2. tomllib on 3.11+,
-else a subset parser (`[switches]`, `[sources.NAME]`, strings, booleans, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
+else a subset parser (`[switches]`, `[calendar_forward]`, `[sources.NAME]`, strings, booleans, numbers, one-line lists; `FLEET_INBOX_TOML_SUBSET=1` forces it).
 A source command prints JSONL to stdout: `id` (required; kept as a string), `time`, `from`, `subject` or `chat`, `body`,
 `thread`, `link`. A line that is not a JSON object with an id is a bad line.
 State: `$FLEET_STATE/inbox-poll/` (dir 700; not `inbox/`, the mesh mailboxes): `seen-<source>.jsonl` (600) one `{"id", "at"}` per seen message, ids only;
@@ -1284,7 +1285,57 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   unknown at T: no source covers now`.
 - Relay: `fleet relay send` refuses a text with a calendar item, a `calendar ...` answer line or busy.json; `send-file`
   refuses `calendar/`, the mail refs and a calendar source's seen and backlog files (`calendar data never leaves this
-  fleet (#596)`), whatever the fleet.
+  fleet (#596)`), whatever the fleet. The one exception is the opt-in forward (#651, "CAL-EVENT"): a file named
+  `cal-events.jsonl` goes only while `[calendar_forward] enabled = true` and only when every line passes the CAL-EVENT
+  check; else it is refused too.
+
+### CAL-EVENT (lib/fleet_calendar_forward.py, issue #651; the sender part owns this section)
+
+A work fleet that opts in sends its calendar, scrubbed, to INBOX on one primary (personal) fleet. One-way: nothing comes
+back but the relay's own acks. Ingest (primary INBOX) and the conflict check build on this section and point here.
+
+- **Opt-in.** `[calendar_forward]` in inbox.toml, every key optional, the whole table off by default:
+  `enabled` (bool, false), `primary` (the primary fleet's relay name; required when `enabled = true`), `blocklist`
+  (list of words cut from titles, []), `days` (1..120, 14), `full_every_hours` (1..720, 24); ingest's `ingest_fleets`
+  (list of fleet names, []) and `ingest_token` (a credential reference, never the credential); the conflict check's
+  `conflicts` (false), `conflict_free` (false), `conflict_tentative` (true). Any other key or a bad value:
+  `INBOX-ERR`, exit 2. Python: `fleet_inbox.forward_config(path) -> dict` (defaults filled in).
+- **Record.** `cal-events.jsonl`, one JSON object per line, exactly these keys:
+  `{"v":1,"fleet","uid","op":"upsert","start","end","allDay","busy","title","attendees","updated"}` or
+  `{"v":1,"fleet","uid","op":"cancel","updated"}`. `uid`: 64 hex, sha256 of a per-fleet random salt
+  (`$FLEET_STATE/calendar/forward-salt`, 0600, never sent), the source name and `fleet_calendar.event_key(item id)`
+  (the version cut off), so it is stable across edits and unlinkable to the source id. `start`/`end`:
+  `YYYY-MM-DDTHH:MM:SSZ` (UTC); with `allDay` true, `YYYY-MM-DD` dates as the calendar names them, `end` exclusive.
+  `busy`: `busy|free|tentative` (away counts as busy). `title`: scrubbed, 1..120 characters, `busy` when the scrub
+  can't clear it. `attendees`: first names, unique, at most 20. `updated`: when the sender built the record; the
+  receiver keeps the latest `updated` per (fleet, uid). `fleet` must equal the relay sender's fleet; the receiver takes
+  the fleet from the envelope and drops a line whose `fleet` differs, an unknown key or a `v` other than 1.
+- **Scrub (sender side).** Title: emails, URLs (any scheme, `www.`, bare `host.tld/path`), dial-in and meeting-id text
+  (`meeting id`, `conference id`, `passcode`, `pwd`, `pin`, `tel`, `dial-in` and the token after), phone numbers (a
+  run of 7+ digits and separators), any 6+ digit run, the attendees' other name parts, and the blocklist words; then
+  checked again (`@`, `://`, an email, a URL, 6+ digits or a blocklist word left: the title is `busy`). Attendees:
+  display names only (`Last, First` gives First; `Dr.` and bracketed tags dropped; an email is dropped). Never read:
+  body, location, links, organizer. The relay check (`refuses_events_file`) applies the same rules to every line.
+- **What is sent.** A record whose content (all keys but `updated`) changed since the last send; a cancel the source
+  reports (once); a cancel for an event gone from a source that ran fine and whose covered window reaches the event's
+  start (up to `to` + 1 day). A failed source or one with no covered window cancels nothing; an event that is over is
+  forgotten, not cancelled; one past the window is kept as unknown. Every `full_every_hours` all live upserts go again. Records are deltas: the receiver
+  never infers a cancel from absence. A transfer that failed, or whose spool is gone before its delivered ack, is sent
+  again on the next run. State: `$FLEET_STATE/calendar/forward-state.json` (0600; per uid a content hash, source and
+  start and end; transfers in flight; the last run's counts), inside `calendar/`, which the relay never sends.
+- **Wire.** `send_file("INBOX", "INBOX@<primary>", [cal-events.jsonl])` from a 0600 spool in
+  `$FLEET_STATE/cal-forward-out/` (removed once the relay has its copy), then one relay message from INBOX to
+  `INBOX@<primary>`: `CAL-EVENT <xfer> cal-events.jsonl from <fleet>: N records (U upsert, C cancel)`. The notice and
+  the file's `RELAY-FILE <xfer> ...` may arrive in either order; `<xfer>` joins them.
+- **CLI.** `fleet inbox calendar forward` (exit 0; 1 when the primary is not a relay peer, relay.json is bad, the send
+  is refused or every source failed; 2 on a config error), `--dry-run` (prints the records, sends nothing, keeps
+  state), `status`. Off, no relay.json, this fleet being the primary, or no calendar source on: `calendar forward:
+  skipped: <why>`, exit 0. Output is counts only: `calendar forward: N record(s) (U upsert, C cancel), S source(s), F
+  failed[ to INBOX@P (xfer X)|; nothing changed]`. The sources run as `calendar busy` runs them, with
+  `FLEET_CALENDAR_FORWARD=1` added to their env; then the whosaid adapter adds `title` (whosaid's `subject`) and
+  `attendees` (display names, no email) to each item. `fleet schedule` job `calendar-forward`, every 300 s, limit 600 s.
+- **The primary fleet** does not forward to itself. Ingest stores only records other fleets send; the conflict check
+  reads the primary's own times from `busy.json` as fleet `here`. Roll-out: `docs/calendar-forward.md`.
 - `fleet inbox path`: the config path.
 - `fleet inbox routing status [--json] | keep-here FLEET`: account routing (issue #495, "Account routing").
   While routing is on or items wait, `poll` also reads `relay-mail` and `relay-chat`: items other fleets sent here.
