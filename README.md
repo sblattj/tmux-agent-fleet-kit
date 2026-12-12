@@ -734,6 +734,8 @@ fleet burn-pane --json          # the data the frame is drawn from; null is unkn
 - **Long names** are cut in the middle (`kit-bu…ne-view`), so two lanes with one long prefix still read apart.
 - **The fleet total** has the last hour and 24 hours of out and cache reads, so far (a lower bound when some row can't be read), the rest of all goals (a lower bound when some lane has no estimate), the weekly share left per account and whether the rest fits before the reset.
 - **Unknown is `?`, never zero.** The error band, how long a lane has waited, the fleet's so far, Claude's weekly share without the status line file, and the fits line come from `lib/fleet_burn_extra.py` when it is installed; without it they are `?` and the last line says so.
+- **It fits its pane** (#649): it reads the pane's width from its tty each frame and redraws at once when the pane is resized or moved (SIGWINCH), so no row wraps. Below 60 columns lane names shorten, then the bar narrows, then the 1h column goes, so the `so far+rest` label stays. `--width` overrides.
+- **Color on a terminal:** the design's palette as 256-color SGR (state, bar, new data). `NO_COLOR` (any value), `TERM=dumb`, or output to a pipe or file gives plain text.
 - It reads in process and writes nothing: no model call, no state file, no lock.
 
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
