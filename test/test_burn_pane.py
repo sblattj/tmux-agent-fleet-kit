@@ -125,6 +125,12 @@ class Base(unittest.TestCase):
         # a long name and a wide-character nextAction, 6k out in the last hour
         self.lane(LONG, "s6", goalFile=self.goal(LONG, ["P1", "P2"], ["P1"], action=WIDE))
         self.usage("s6", (1800, 6000, 0))
+        # a parked lane that ended on GOAL WAIT (the kit parks those): still pinned
+        g = self.goal("parked-waiter", ["P1", "P2"], ["P1"], action="P2: ship it",
+                      calls=[{"id": "Q20", "question": "ship it now?", "status": "open"},
+                             {"id": "Q21", "question": "answered already", "status": "answered"}])
+        self.lane("parked-waiter", "s8", status="parked", goalFile=g)
+        self.wait_marker("parked-waiter", g, ["Q20"])
         # a parked lane with use in the last 24 hours
         self.lane("old-done", "s7", status="parked", goalState="achieved")
         self.usage("s7", (20000, 9000, 40000))
@@ -156,7 +162,7 @@ class Base(unittest.TestCase):
         return p.stdout
 
     def lane_order(self, text, names):
-        at = {n: text.index(n[:12]) for n in names}
+        at = {n: text.index(n[:6]) for n in names}  # a long name is cut in the middle
         return sorted(names, key=at.get)
 
 
@@ -209,8 +215,12 @@ class Text(Base):
     def test_waiting_lanes_pinned_on_top(self):
         head = self.out[:self.out.index("sofar+rest")]
         self.assertIn("WAITING ON SOMEONE (pinned)", head)
-        self.assertRegex(head, r"pr-review-118\s+Q12 approve or needs work\?\s+DECIDE \?")
-        self.assertRegex(head, r"release-prep\s+R1 PUBLISH GO\s+ROUTE \?")
+        self.assertRegex(head, r"(?m)pr-review-118\s+Q12 approve or needs work\?\s+DECIDE (\?|\d+[mh])$")
+        self.assertRegex(head, r"(?m)release-prep\s+R1 PUBLISH GO\s+ROUTE (\?|\d+[mh])$")
+        self.assertRegex(head, r"(?m)parked-waiter\s+Q20 ship it now\?\s+DECIDE (\?|\d+[mh])$")
+        # the human's calls (DECIDE) before ROUTE's
+        self.assertLess(head.index("parked-waiter"), head.index("release-prep"))
+        self.assertNotIn("parked-waiter", self.out[self.out.index("sofar+rest"):])  # parked: not in the ranking
         self.assertIn(" WAIT ", self.line("pr-review-118 "))
         self.assertNotIn("WAIT", self.line("cache-bench "))
 
@@ -219,11 +229,23 @@ class Text(Base):
         self.assertRegex(self.line("ROUTE "), r"ROUTE\s+idle\s+12k\s+12k Route work")
         self.assertIn("0 calls open", self.line("DECIDE "))
         # out 1h: 24k + 2k + 400 + 6k + 12k (ROUTE) + 10k (DECIDE) = 54.4k; 24h adds 37k+31k+87.6k+12k+9k
-        self.assertIn("FLEET  1h 54k out  24h 231k out  so far ?", self.out)
+        # so far is new data (fleet_burn_extra): ? without the module, a figure with it; the in-process tests pin it
+        self.assertRegex(self.out, r"FLEET  1h 54k out  24h 231k out  so far (\?|\S+ \(lower bound\))\n")
         # rest: api 61k, pr-review 1/2 of its 33k since createdAt = 16.5k, the long lane 6k; cache-bench has none
         self.assertIn("rest of all goals ~84k out (lower bound)", self.out)
         self.assertIn("WEEK claude ? needs status line file", self.out)
         self.assertIn("fits? ?", self.out)
+
+
+class Names(Base):
+    def test_two_lanes_with_one_long_prefix_stay_apart(self):
+        self.lane("kit-burn-pane-view", "s9")
+        self.lane("kit-burn-pane-new-data", "s10")
+        out = self.run_pane("--width", "60")
+        rows = [ln.split()[0] for ln in out.splitlines() if ln.startswith("kit-")]
+        self.assertEqual(len(rows), 2, out)
+        self.assertNotEqual(rows[0], rows[1])
+        self.assertEqual(sorted(r[-4:] for r in rows), ["data", "view"])
 
 
 class Json(Base):
@@ -238,8 +260,10 @@ class Json(Base):
         self.assertEqual(r["api-retry-fix"]["phases"], {"done": 2, "total": 4})
         self.assertIsNone(r["ui-sketch"]["h1Out"])
         self.assertEqual(r["cache-bench"]["h1Out"], 0)
-        self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
-        self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE"}])
+        self.assertEqual([p["name"] for p in d["pinned"]], ["parked-waiter", "pr-review-118", "release-prep"])
+        self.assertEqual([p["parked"] for p in d["pinned"]], [True, False, False])
+        self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE"}])
+        self.assertEqual(d["pinned"][1]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE"}])
         self.assertEqual(d["scale"], 160000)
         self.assertNotIn(SECRET, json.dumps(d))
 
@@ -357,6 +381,7 @@ class Extra(Base):
         self.assertEqual(m["extra"], {"available": False, "why": "not available"})
         self.assertIsNone(m["pinned"][0]["ageSecs"])
         self.assertIsNone(m["fleet"]["soFarOut"])
+        self.assertIn("so far ?", self.draw(m))
         self.assertIn("new data: not available", self.draw(m))
 
     def test_fake_module_fills_the_new_fields(self):
@@ -365,7 +390,8 @@ class Extra(Base):
         def collect(now, state_dir):
             seen.append((now, state_dir))
             return {"api-retry-fix": {"projected_rest": 40000, "projected_low": 32000, "projected_high": {"out": 56000},
-                                      "projection_basis": "phases 2/4 +30%", "wait_age_s": None,
+                                      "projection_basis": "2 of 4 phases done, the rest at the same cost each; "
+                                                          "band: cheapest to dearest phase", "wait_age_s": None,
                                       "so_far_total": 61000},
                     "pr-review-118": {"wait_age_s": 720, "so_far_total": {"out": 33000}},
                     "release-prep": {"wait_age_s": 2460, "so_far_total": 88000},
@@ -379,19 +405,50 @@ class Extra(Base):
         text = self.draw(m)
         # used 61k = 8 cells, rest 40k: 101k = 13 cells so 5, high 56k: 117k = 15 cells so 2 band cells
         self.assertIn("█" * 8 + "▓" * 5 + "░" * 2 + "·" * 5 + " 61k+~40k", text)
-        self.assertIn("[phases 2/4 +30% 32k-56k]", text)
+        self.assertIn("[phases 2/4 32k-56k]", text)
         self.assertRegex(text, r"pr-review-118\s+Q12 approve or needs work\?\s+DECIDE 12m")
         self.assertRegex(text, r"release-prep\s+R1 PUBLISH GO\s+ROUTE 41m")
-        self.assertIn("so far ?", text)  # ui-sketch's so far is unknown, so the fleet sum is too
+        # no fleet figure from the module: the known lanes' sum, 61k+33k+88k+12k+6k; ui-sketch's is unknown
+        self.assertIn("so far 200k (lower bound)", text)
         self.assertIn("WEEK claude " + "█" * 12 + "·" * 13 + " 48% left", text)
         self.assertIn("fits? yes", text)
         self.assertNotIn("new data:", text)
+
+    def test_report_is_passed_when_collect_takes_it(self):
+        seen = []
+
+        def collect(now, state_dir, report=None):
+            seen.append(report)
+            return {"_fleet": {"so_far_total": {"in": 1, "cacheWrite": 2, "cacheRead": 3, "out": 2600000},
+                               "so_far_lanes_unknown": 0}}
+        self.fake(collect)
+        m = self.pane.build(NOW)
+        self.assertEqual(len(seen), 1)
+        self.assertEqual({r["name"] for r in seen[0]["lanes"]} >= {"api-retry-fix", "cache-bench"}, True)
+        self.assertEqual((m["fleet"]["soFarOut"], m["fleet"]["soFarLowerBound"]), (2600000, False))
+        self.assertIn("so far 2.6M\n", self.draw(m) + "\n")
+
+    def test_long_basis_keeps_the_doing_text(self):
+        self.fake(lambda now, sd: {"api-retry-fix": {"projected_rest": 40000, "projection_basis": "x" * 300}})
+        text = self.draw(self.pane.build(NOW))
+        nxt = [ln for ln in text.splitlines() if ln.startswith("  P3: add a retry")]
+        self.assertEqual(len(nxt), 1, text)
+        self.assertLessEqual(cols(nxt[0]), 60)
+
+    def test_many_waits_fold(self):
+        sys.modules["fleet_burn_extra"] = None
+        m = self.pane.build(NOW)
+        m["pinned"] = [dict(m["pinned"][0], name="w%d" % i) for i in range(9)]
+        text = self.draw(m)
+        self.assertIn("+3 more waiting", text)
+        self.assertEqual(sum(1 for ln in text.splitlines() if ln.startswith("w")), 6)
 
     def test_fleet_so_far_sums_when_every_lane_is_known(self):
         self.fake(lambda now, sd: {n: {"so_far_total": 1000} for n in
                                    ("api-retry-fix", "pr-review-118", "release-prep", "cache-bench", "ui-sketch",
                                     LONG)})
-        self.assertEqual(self.pane.build(NOW)["fleet"]["soFarOut"], 6000)
+        f = self.pane.build(NOW)["fleet"]
+        self.assertEqual((f["soFarOut"], f["soFarLowerBound"]), (6000, False))
 
     def test_raising_collect_is_unknown_not_a_crash(self):
         self.fake(lambda now, sd: 1 / 0)

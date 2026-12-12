@@ -744,10 +744,11 @@ fleet burn-pane --width 60      # a fixed width (at least 40)
 fleet burn-pane --json          # the data the frame is drawn from; null is unknown
 ```
 
-- **Waiting lanes are pinned on top:** a lane whose goal waits on a call (`Q` on DECIDE, `A` on AUTH, `R` on ROUTE) is listed with the call and who holds it, so a lane that burns little while it waits on you never sinks out of sight.
+- **Waiting lanes are pinned on top:** a lane whose goal waits on a call (`Q` on DECIDE, `A` on AUTH, `R` on ROUTE) is listed with the call and who holds it, parked or not (the kit parks a lane once it ends on GOAL WAIT), so a lane that waits on you never sinks out of sight. Your calls come first, then ROUTE's; past 6 the rest fold into `+N more waiting`.
 - **Lanes are ranked by out tokens in the last hour**, two lines each. The first has the state (`WAIT` when its goal waits on someone), the last hour, a bar and `so far+rest`. The bar is on a fixed scale, a full bar is 160k out: `█` is used so far, `▓` the projected rest, `░` its error band, `>` at the end means it is past the scale. The second line is what the lane does (its goal's `nextAction`, else the goal) and the projection basis: `phases n/m`, `median N` (finished lanes), `closing only` (label `done`), `no basis yet` (label `+?`) or `no reader` (opencode, kiro, agy: no bar).
 - **Parked lanes** fold into one line. **Desks** show the last hour and 24 hours and what they do (DECIDE: its open calls). A desk has no goal, so no bar.
-- **The fleet total** has the last hour and 24 hours of out and cache reads, the rest of all goals (a lower bound when some lane has no estimate), the weekly share left per account and whether the rest fits before the reset.
+- **Long names** are cut in the middle (`kit-bu…ne-view`), so two lanes with one long prefix still read apart.
+- **The fleet total** has the last hour and 24 hours of out and cache reads, so far (a lower bound when some row can't be read), the rest of all goals (a lower bound when some lane has no estimate), the weekly share left per account and whether the rest fits before the reset.
 - **Unknown is `?`, never zero.** The error band, how long a lane has waited, the fleet's so far, Claude's weekly share without the status line file, and the fits line come from `lib/fleet_burn_extra.py` when it is installed; without it they are `?` and the last line says so.
 - It reads in process and writes nothing: no model call, no state file, no lock.
 

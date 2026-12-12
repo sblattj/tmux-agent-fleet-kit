@@ -22,9 +22,11 @@ the pane's height. --json prints the same data the text is drawn from. --width N
 terminal's, at least 40). Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
 """
 import argparse
+import inspect
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import sys
@@ -42,6 +44,7 @@ from fleet_probe import to_epoch  # noqa: E402
 
 SCALE = 160000          # out tokens for a full bar; fixed so a bar means the same from one refresh to the next
 BAR = 20                # cells
+PINNED = 6              # pinned wait lines before "+N more waiting"
 MIN_WIDTH = 40
 CALL_DESK = {"Q": "DECIDE", "A": "AUTH", "R": "ROUTE"}
 STATE = {"working": "work", "waiting": "dlg", "idle": "idle", "stopped": "stop", "parked": "park", "unknown": "?"}
@@ -66,14 +69,20 @@ def _out(v):
     return None if n is None or n < 0 else int(round(n))
 
 
-def load_extra(now, state_dir):
-    """fleet_burn_extra.collect(now, state_dir), guarded: (data, why). data is {} when it is missing or fails."""
+def load_extra(now, state_dir, report=None):
+    """fleet_burn_extra.collect(now, state_dir[, report]), guarded: (data, why). data is {} when it is missing or
+    fails. A collect() that takes `report` gets fleet burn's report, so one frame scans the transcripts once."""
     try:
         import fleet_burn_extra
     except ImportError:
         return {}, "not available"
     try:
-        d = fleet_burn_extra.collect(now, state_dir)
+        collect = fleet_burn_extra.collect
+        try:
+            takes = "report" in inspect.signature(collect).parameters
+        except (TypeError, ValueError):
+            takes = False
+        d = collect(now, state_dir, report=report) if takes else collect(now, state_dir)
     except Exception as e:  # a sibling part must never take the pane down
         return {}, "collect failed: %s" % type(e).__name__
     if not isinstance(d, dict):
@@ -138,13 +147,13 @@ def lane_row(r, entry, root, extra):
     if _out(x.get("projected_rest")) is not None:
         rest = _out(x["projected_rest"])
         if isinstance(x.get("projection_basis"), str) and x["projection_basis"].strip():
-            label = lane_view.clean(x["projection_basis"])
+            # the sibling writes burn's sentence, then "; band: ..." or "; no band ..."
+            label = basis_label(lane_view.clean(x["projection_basis"]).split(";")[0].strip(), cli, phases)
     total = r.get("total")
     state = STATE.get(r.get("state"), "?")
     waiting = bool(wait) and r.get("state") not in ("parked", "stopped")
     if waiting:
         state = "WAIT"
-    age = _number(x.get("wait_age_s"))
     return {
         "name": name, "cli": cli, "state": state, "burnState": r.get("state"),
         "h1Out": _out(r.get("h1")), "h24Out": _out(r.get("h24")), "h24CacheRead": (r.get("h24") or {}).get("cacheRead"),
@@ -152,11 +161,45 @@ def lane_row(r, entry, root, extra):
         "rest": {"out": rest, "low": _out(x.get("projected_low")), "high": _out(x.get("projected_high"))},
         "closing": label == "closing only", "basis": basis, "basisLabel": label, "phases": phases,
         "doing": action or task,
-        "wait": {"reason": wait, "ageSecs": age if age is None or age >= 0 else None,
-                 "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
-                            "on": call_on(c)} for c in calls]} if waiting else None,
+        "wait": waiting,
         "readable": not (r.get("why") or "").startswith("fleet can't read"),
     }
+
+
+def wait_age(x):
+    age = _number(x.get("wait_age_s")) if isinstance(x, dict) else None
+    return age if age is None or age >= 0 else None
+
+
+def pinned_rows(root, roster, extra, live):
+    """Every lane whose goal waits on someone (a valid goal-wait marker, as lane-view reads it), parked ones too:
+    the kit parks a lane once it ends on GOAL WAIT, so a pin only on live lanes would almost never show."""
+    out = []
+    try:
+        names = sorted(f[:-5] for f in os.listdir(root / "goal-wait") if f.endswith(".json"))
+    except OSError:
+        return out
+    for name in names:
+        entry = roster.get(name)
+        if not isinstance(entry, dict) or entry.get("status") in ("done", "archived"):
+            continue
+        try:
+            wait = lane_view.goal_details(name, entry, root)[2]
+            _, calls = goal_facts(entry.get("goalFile"))
+        except lane_view.RECORD_ERRORS:
+            continue
+        if not wait:
+            continue
+        # lane-view writes the reason as "ID question, ID question" for the marker's calls
+        calls = [c for c in calls if c.get("id") and re.search(r"(?:^|, )%s(?: |,|$)" % re.escape(str(c["id"])), wait)]
+        out.append({"name": name, "parked": name not in live, "reason": wait, "ageSecs": wait_age(extra.get(name)),
+                    "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
+                               "on": call_on(c)} for c in calls]})
+    # the human's calls first (DECIDE, AUTH), then ROUTE's, then the rest; the longest wait first
+    rank = {"DECIDE": 0, "AUTH": 0, "ROUTE": 1}
+    out.sort(key=lambda p: (min([rank.get(c["on"], 2) for c in p["calls"]] or [3]),
+                            -(p["ageSecs"] if p["ageSecs"] is not None else -1), p["name"]))
+    return out
 
 
 def decide_open():
@@ -200,7 +243,7 @@ def build(now):
     """The pane's data: everything the text is drawn from, also what --json prints."""
     root = Path(mesh.state_dir())
     d = burn.report(now)
-    extra, extra_why = load_extra(now, str(root))
+    extra, extra_why = load_extra(now, str(root), d)
     roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
     rows = [lane_row(r, roster.get(r["name"], {}), root, extra) for r in d["lanes"] if r["state"] != "parked"]
     parked = [r for r in d["lanes"] if r["state"] == "parked"]
@@ -208,20 +251,23 @@ def build(now):
     fx = extra.get("_fleet") if isinstance(extra.get("_fleet"), dict) else {}
     so_far = [_out((extra.get(r["name"]) or {}).get("so_far_total")) if isinstance(extra.get(r["name"]), dict)
               else None for r in rows]
+    fleet_so_far, so_far_low = _out(fx.get("so_far_total")), bool(_number(fx.get("so_far_lanes_unknown")))
+    if fleet_so_far is None and any(v is not None for v in so_far):
+        fleet_so_far, so_far_low = sum(v for v in so_far if v is not None), None in so_far
     rests = [x["rest"]["out"] for x in rows if x["rest"]["out"] is not None]
     fits = fx.get("fits_before_reset")
     t = d["totals"]
     return {
         "at": d["at"], "scale": SCALE, "cells": BAR,
         "extra": {"available": not extra_why, "why": extra_why},
-        "pinned": [{"name": x["name"], **x["wait"]} for x in rows if x["wait"]],
+        "pinned": pinned_rows(root, roster, extra, {x["name"] for x in rows}),
         "lanes": rows,
         "parked": {"count": len(parked), "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
                    "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked)},
         "desks": [desk_row(r) for r in d["desks"]],
         "fleet": {
             "h1": t["h1"], "h24": t["h24"],
-            "soFarOut": sum(so_far) if rows and all(v is not None for v in so_far) else None,
+            "soFarOut": fleet_so_far, "soFarLowerBound": so_far_low if fleet_so_far is not None else False,
             "restOut": sum(rests) if rests else None,
             "restLowerBound": len(rests) < len([x for x in rows if not x["closing"]]),
             "weekly": {n: weekly(d["account"].get(n), n, fx) for n in ("claude", "codex")},
@@ -244,6 +290,15 @@ def pad(text, width, g, right=False):
     text = fit(text, width, g)
     gap = " " * max(0, width - width_of(text))
     return gap + text if right else text + gap
+
+
+def name_cell(name, width, g):
+    """A lane name in width columns, cut in the middle so two lanes with one long prefix still differ."""
+    if width_of(name) <= width:
+        return pad(name, width, g)
+    head = (width - 1) // 2
+    tail = width - 1 - head
+    return name[:head] + g["ell"] + name[-tail:]
 
 
 def k(n):
@@ -302,11 +357,13 @@ def render(m, width, g, rows=None):
     pinned = []
     if m["pinned"]:
         pinned.append(fit("WAITING ON SOMEONE (pinned) ", width, g).ljust(width, g["rule"]))
-        for p in m["pinned"]:
+        for p in m["pinned"][:PINNED]:
             on = ",".join(sorted({c["on"] for c in p["calls"]})) or ""
             tail = " %s %s" % (on, age(p["ageSecs"])) if on else " " + age(p["ageSecs"])
             what = p["reason"] or ", ".join(c["id"] for c in p["calls"])
-            pinned.append(pad("%s %s" % (pad(p["name"], name_w, g), what), width - width_of(tail), g) + tail)
+            pinned.append(pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail)
+    if len(m["pinned"]) > PINNED:
+        pinned.append(fit("+%d more waiting" % (len(m["pinned"]) - PINNED), width, g))
     lanes = [fit("%s %-4s %5s %-*s %s" % (pad("lane", name_w, g), "st", "1h", BAR, "used+rest", "sofar+rest"),
                  width, g), rule]
     blocks = []
@@ -316,8 +373,8 @@ def render(m, width, g, rows=None):
             mid, lab = pad("no usage reader", BAR, g), "?"
         else:
             mid, lab = (b if b is not None else pad("?", BAR, g)), label(r)
-        one = fit("%s %-4s %5s %s %s" % (pad(r["name"], name_w, g), r["state"], k(r["h1Out"]), mid, lab), width, g)
-        tag = " [%s]" % basis_text(r)
+        one = fit("%s %-4s %5s %s %s" % (name_cell(r["name"], name_w, g), r["state"], k(r["h1Out"]), mid, lab), width, g)
+        tag = " [%s]" % fit(basis_text(r), max(8, width // 2 - 3), g)
         two = pad("  " + (r["doing"] or ""), width - width_of(tag), g) + tag
         blocks.append([one, fit(two, width, g)])
     p = m["parked"]
@@ -328,12 +385,13 @@ def render(m, width, g, rows=None):
         desks = [fit("%s %-4s %5s %5s %s" % (pad("desk", name_w, g), "st", "1h", "24h", "doing / waits"), width, g),
                  rule]
         for d in m["desks"]:
-            desks.append(fit("%s %-4s %5s %5s %s" % (pad(d["name"], name_w, g), d["state"], k(d["h1Out"]),
+            desks.append(fit("%s %-4s %5s %5s %s" % (name_cell(d["name"], name_w, g), d["state"], k(d["h1Out"]),
                                                     k(d["h24Out"]), d["doing"]), width, g))
     f = m["fleet"]
     h1, h24 = f["h1"] or {}, f["h24"] or {}
     foot = [dbl,
-            fit("FLEET  1h %s out  24h %s out  so far %s" % (k(h1.get("out")), k(h24.get("out")), k(f["soFarOut"])),
+            fit("FLEET  1h %s out  24h %s out  so far %s%s" % (k(h1.get("out")), k(h24.get("out")), k(f["soFarOut"]),
+                                                             " (lower bound)" if f["soFarLowerBound"] else ""),
                 width, g),
             fit("       1h %s c.read  24h %s c.read" % (k(h1.get("cacheRead")), k(h24.get("cacheRead"))), width, g),
             fit("rest of all goals %s out%s" % ("~" + k(f["restOut"]) if f["restOut"] is not None else "?",
