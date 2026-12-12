@@ -1659,8 +1659,10 @@ esac
     def test_desks_restart_resumes_existing_tab(self):
         key, opts = self.prepare_live_desk()
         tmux = self.root / "bin" / "tmux"
-        # The restart verifies the old pane is idle and the new pane has a different ID.
+        # The restart verifies the old pane is idle and the new pane has a different ID. _read_screen reads the cursor
+        # and the screen in one call joined by ";" (#637), so that form answers both, cursor line first.
         tmux.write_text(tmux.read_text().replace("case \"$*\" in\n", """case "$*" in
+  *cursor_x*\\;*capture-pane*) printf '2\\t0\\t0\\n❯ \\n' ;;
   *capture-pane*) printf '❯ \\n' ;;
   *cursor_x*) printf '2\\t0\\t0\\n' ;;
 """, 1).replace("%%88", "%%89"))
