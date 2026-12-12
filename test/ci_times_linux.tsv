@@ -145,6 +145,7 @@ test_explain.py	1.2
 test_feed.py	29.0
 test_fleet.sh	95.5
 test_fleet_accounts.py	32.8
+test_fleet_overnight_agents.py	0.2
 test_fleet_send.py	1.1
 test_forget.sh	2.7
 test_fsrs.py	0.3
@@ -269,6 +270,7 @@ test_outbox_send.sh	12.6
 test_outbox_send_adapter_error_text.py	10.4
 test_outbox_thread_no_automerge.py	3.0
 test_outbox_whosaid_example.sh	3.0
+test_overnight.py	6.0
 test_overtaken.py	81.1
 test_own_tmux_cleanup.sh	5.2
 test_pane_owner.py	0.2

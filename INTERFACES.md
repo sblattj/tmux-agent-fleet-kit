@@ -51,6 +51,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_DECIDE_UNREAD_MIN | `10` | minutes an ask may sit unread in a no-type lane's inbox before `fleet tick` prints `WARN unread: ...` and ROUTE gets one `DECIDE-UNREAD` line (issue #119); fractions allowed |
 | FLEET_REWAKE_MAX | `82800` | seconds DECIDE's inbox doorbell (`fleet_mesh.py rewake`) waits before one quiet re-arm wake; under its hook `timeout` (86400), since a timed-out hook dies silently (issue #119) |
 | FLEET_TICK_NO_UNREAD | unset | `1`: `fleet tick` skips the unread alarm |
+| FLEET_TICK_READONLY | unset | `1`: `fleet tick` skips its two roster-writing passes (the OpenCode session lookup and the parked-desk heal); `fleet overnight` sets it (issue #642) |
 | FLEET_NATIVE_GRACE | `120` | seconds a Claude to Claude `peer_send` waits for the sender's `SendMessage` before the typed fallback |
 | FLEET_NATIVE | `1` | `0` turns the Claude to Claude native route off (every Claude target gets the guarded typed wake) |
 | FLEET_WAKE_SPAWN | `1` | `0` never starts a detached waker (unit tests); a busy pane then just keeps its unread message |
@@ -1943,6 +1944,33 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - off: `fleet desks on` for each recorded desk whose desks-off entry is still `by: night`; `fleet reopen` for each
   recorded lane still parked with `nightParked: true` (a reopen merge sets it false); auto entries still `by: night`
   are restored from autoPrior. Models are never written. Both flips log `{"kind": "night", "on", ...}`.
+### fleet overnight (lib/fleet_overnight.py, issue #642)
+- `fleet overnight [--until TIME] [--json]`, any role, read-only: no model call, no message, no file or directory
+  created or changed. `--until`: none = the next 08:00 local; `HH:MM` = its next time; `Nm|Nh|Nd` from now; an ISO time
+  with a zone. Anything else, or a time not in the future, prints `FAIL ...` on stderr and exits 2. FLEET_NOW (epoch
+  seconds) overrides now.
+- Lane facts: one `fleet tick --json --no-hooks` with FLEET_TICK_NO_UNREAD=1, FLEET_SCHEDULE_SPAWN=0 and
+  FLEET_TICK_READONLY=1 (no hook, no schedule start; READONLY skips tick's two passes that can write the roster: the
+  OpenCode session lookup of #479 and the parked-desk heal of #556). The night preview is `fleet_night.plan()` over those same facts; night already on gives
+  `wouldOn: null` and a `why`.
+- `--json`: `{at, until, untilLocal, tick, desksSource, desks: [{name, state (live|parked|off|down|not launched|unknown),
+  offBy, idlePark, idleParkSource, idleParkSecs, nightDesk, action}], night: {on, since, desksOff, lanesParked, why,
+  wouldOn: null|{source, desksOff, desksKept: [{name, why}], lanesParked, lanesKept: [{name, why}], autoOff, models}},
+  lanes: [{name, cli, role, status, paneAlive, goalState, action, parkDue, waitsOn: null|[{id, on, what}]}],
+  table: [{id, kind, owner, title, trigger "KIND:REF", at, returns (now|before until|after until|on event)}],
+  timers: {schedule: {running, why, jobs: [{job, command, everySec, lastStart, result, fails, nextRun, runsBefore,
+  skip}]}, probes: {why, targets: [{target, everySec, lastStart, state, nextDue, dueBefore}]}},
+  tokens: {why, rows: [{name, kind (lane|desk), cli, state, h1, h24, why}]}, agents: {available, why, agents}}`.
+  `waitsOn` null = no readable goal file. `h1`/`h24` are fleet burn's `{in, cacheWrite, cacheRead, out}`, null when
+  unknown. The schedule is read without `fleet_schedule.path()` while `$FLEET_STATE/schedule/` is missing (it would
+  create it); table calls come from `fleet_mesh.decisions(repair=False)`.
+- Box agents: `list_agents(now, until)` from `lib/fleet_overnight_agents.py` (guarded import), called with aware local
+  datetimes; it keeps a job whose next_fire is before until, plus a KeepAlive job (schedule `always`), sorted by
+  next_fire with nulls last. Each row is cut to `{label, source (launchd|systemd), schedule, next_fire (ISO|null),
+  last_exit (int|null), state}`. Missing module:
+  `{available: false, why: "not available"}` and the text line `box agents: not available`; a raising call:
+  `why: "list_agents failed: ..."`.
+
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 
 - `fleet lane-view [--full | --json] [--width N]`: read-only, writes no file. `--width` applies to the compact view. States: `working`, `waiting`, `stuck`, `idle`, `starting`, `unknown`, from the pane or the ACP host's `status` verb. A live tmux lane on OpenCode, Kiro or agy is `unknown` unless its goal is waiting.
