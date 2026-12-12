@@ -180,6 +180,11 @@ and any run of 8 or more characters, or an @mention, that also occurs in the mes
 (a token) by `[redacted]`.
 
 - `docs/outbox.example.json` (`format: whosaid`): drafts written and staged in whosaid, synced into the ledger.
+  A Teams draft added here with `fleet outbox add --thread` goes out with it too (#629): on `send NUMBER` OUTBOX
+  first checks the approval for the card shown, then runs `whosaid drafts stage-file` (the program `adapter.show`
+  runs) to put that exact text in the chat's compose box, then sends it once with `send.command` plus `--snapshot`,
+  whose compose-box checks must match the receipt. A failed stage presses nothing and spends nothing, so the same
+  `send NUMBER` still counts. The draft never enters whosaid's store, so nothing closes it there.
 - `docs/outbox.whosaid-ledger.example.json` (`format: fleet`): drafts added with `fleet outbox add --thread`.
   `adapter.stage` gets `{stage_file}`, a JSON file `{id, app, destination, threadId, body_file, bodyHash,
   attachments: [original paths], mentions}` that exists only while the stage command runs; `whosaid drafts
@@ -201,7 +206,8 @@ Every Teams draft goes out one of two ways, and `fleet outbox switches` says whi
   4. the adapter isn't ready: `send.snapshot` isn't `true`, `send.command` has no `{approval_file}`, or a
      `format: whosaid` config has no way to read the draft (`adapter.show`, which defaults to
      `whosaid drafts show ID --json`);
-  5. with `format: whosaid`, the draft was added here and isn't in whosaid.
+  5. with `format: whosaid`, the draft isn't in whosaid and OUTBOX can't stage it there: it isn't a Teams draft
+     with a thread, `adapter.show` isn't whosaid's `drafts show`, or `send.command` isn't whosaid's `drafts send`.
 - **Send**: DECIDE shows the draft as a numbered card, the human types `send NUMBER` for that card, and OUTBOX
   sends that exact version once. A letter, a "yes" or a message from a lane never approves a send.
 

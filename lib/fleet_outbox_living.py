@@ -731,6 +731,33 @@ def close_in_whosaid(mid, message=None):
                                      " --message %s" % message if len(tries) > 1 else ""))
 
 
+def stage_file_argv(adapter):
+    """`whosaid drafts stage-file {stage_file}` for the whosaid format, from the program adapter.show runs when that is
+    whosaid's `drafts show` (issue #629). It stages a draft kept outside whosaid's store and never sends. None: no way
+    to derive it."""
+    show = show_argv(adapter)
+    if adapter.get("format", "fleet") != "whosaid" or not show or list(show[1:3]) != ["drafts", "show"]:
+        return None
+    return [show[0], "drafts", "stage-file", "{stage_file}"]
+
+
+def snapshot_command(command):
+    """The send command for a draft whosaid staged from a stage file: whosaid's `drafts send` with --snapshot, which
+    sends the approved receipt and never reads whosaid's store. Unchanged when it already has it."""
+    return command if "--snapshot" in command else command + ["--snapshot"]
+
+
+def stages_on_send(cfg, m):
+    """Issue #629: under the whosaid format a Teams draft that lives only in this ledger has no whosaid draft to send,
+    so on send N OUTBOX stages that exact text with `drafts stage-file`, then sends it with `drafts send --snapshot`
+    through whosaid's compose-box checks. Only for whosaid's own `drafts send` and a draft with a thread."""
+    command = cfg["send"]["command"] or []
+    return bool(m is not None and cfg["adapter"]["format"] == "whosaid" and local(m) and m.get("app") == "teams"
+                and m.get("app") not in cfg["sendBuiltin"] and isinstance(m.get("threadId"), str)
+                and m["threadId"].strip() and stage_file_argv(cfg["adapter"])
+                and any(command[i:i + 2] == ["drafts", "send"] for i in range(len(command))))
+
+
 def missing_settings(cfg):
     """What outbox.json still needs before its own send command can send. A 0.74 config has none of it."""
     out = []
@@ -765,6 +792,8 @@ def way(cfg, app, m=None):
     if missing:
         return "copy", "the send adapter isn't ready for approved snapshots: %s in %s" % (", ".join(missing), path)
     if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("source") != "adapter":
+        if stages_on_send(cfg, m):
+            return "send", "the switch is on: on send N OUTBOX stages this exact text in whosaid and sends it there"
         return "copy", "this draft isn't in whosaid, so its adapter can't send it"
     if m is not None and cfg["adapter"]["format"] == "whosaid" and m.get("unsent") and m.get("whosaidClosed"):
         # #619: whosaid closed it when it was recorded sent, and nothing reopens it there, so whosaid can't send it.

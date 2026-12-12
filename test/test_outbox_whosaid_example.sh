@@ -118,8 +118,8 @@ eq "send without the env prefix exits 1" 1 "$rc"
 eq "no press marker without the env prefix" "$before" "$(presses)"
 eq "the kit spent the approval: delivery-unclear" delivery-unclear "$(state wsx2)"
 
-# ---- (6) under format whosaid a draft added locally is not in whosaid, so it is copied
-#      (docs/outbox.whosaid-ledger.example.json sends those; outbox_review_regressions.py tests it)
+# ---- (6) under format whosaid a draft added locally is not in whosaid's store: OUTBOX stages it with stage-file on
+#      send N and sends it with --snapshot (issue #629; test_outbox_local_draft_sends_via_whosaid.sh runs the send)
 setcfg
 printf 'A local draft.\n' > "$T/local.txt"
 t "a local teams draft is added" ob add wsx3 --app teams --chat "Test Person" --thread "$THREAD" --text-file "$T/local.txt"
@@ -127,8 +127,8 @@ sw=$(ob switches --json); way3=$(jq -r '.[] | select(.app=="teams") | .way' <<<"
 eq "app-level way is still send" send "$way3"
 ob verify wsx3 >/dev/null
 as_decide preview wsx3 > "$T/card3.json" 2>&1
-eq "the local draft's card says way copy" copy "$(jq -r .delivery.way "$T/card3.json" 2>/dev/null)"
-t "the reason says it isn't in whosaid" grep -q "isn.t in whosaid" "$T/card3.json"
+eq "the local draft's card says way send (#629)" send "$(jq -r .delivery.way "$T/card3.json" 2>/dev/null)"
+t "the reason says OUTBOX stages it in whosaid" grep -q "stages this exact text in whosaid" "$T/card3.json"
 
 echo
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; exit 0; else echo "$FAILS FAILED"; exit 1; fi

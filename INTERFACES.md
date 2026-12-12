@@ -1052,6 +1052,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.
   With `{stage_file}` in `adapter.stage`, a draft added here must be staged with its current text first, else `FAIL send: stage the draft ...`, exit 1, nothing spent (#593).
+  With `format: whosaid`, a Teams draft added here (with a thread) is staged by the send itself (#629): after the same approval
+  checks, `whosaid drafts stage-file` (the program `adapter.show` runs) puts that exact text in the compose box, then
+  `send.command` runs with `--snapshot`. A failed or unproven stage (its last line must be JSON with `staged` true and the
+  draft's `bodyHash`) is `FAIL send: ... was not staged in whosaid`, exit 1, nothing spent; whosaid refuses a compose box
+  that already holds text, so clear it in Teams before sending again. Log event `whosaid-staged`.
   Spends the approval and sets `delivery-unclear` first, then runs the command. `{approval_file}` is the receipt,
   written now (not at approve) and deleted when the command returns; keys and the refusal list for a custom command:
   docs/design/outbox-desk.md, "The send receipt". The native whosaid receipt (`mid: null`, or a string message id from 1.66.0) counts under either format. Exit 0 with a valid receipt makes it `sent`.

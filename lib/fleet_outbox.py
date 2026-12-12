@@ -83,7 +83,8 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   {approval_file} points to the approved snapshot receipt, valid for the duration of the send command; its keys
   and what a custom command must refuse: docs/design/outbox-desk.md, "The send receipt". {stage_file} in
   adapter.stage is the draft's routing, body file and attachment paths for a stager, while the stage command runs.
-  No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json sends whosaid drafts and
+  No file: no adapter (the ledger alone) and sending off. docs/outbox.example.json sends whosaid drafts, and Teams
+  drafts added here by staging them with whosaid drafts stage-file on send N, then send --snapshot (issue #629);
   docs/outbox.whosaid-ledger.example.json sends drafts added here, both through whosaid.
 State: $FLEET_STATE/outbox/ (ledger.json, log.jsonl, approvals.jsonl, bodies/<id>.md, and the files of
 lib/fleet_outbox_living.py: living.json, parts/<sha256>.md).
@@ -2301,6 +2302,42 @@ def stderr_tail(err, text):
     return "..." + tail[-(STDERR_TAIL - 3):] if len(tail) > STDERR_TAIL else tail
 
 
+def stage_for_send(a, cfg):
+    """Issue #629: put a ledger-only Teams draft in whosaid's compose box before its send, with `drafts stage-file`.
+    It runs only for a live approval of the card shown (the same checks cmd_send makes again under the lock before it
+    spends anything), outside the lock, and never sends. A failed stage raises before the approval is spent, so the
+    same send N still counts. True: staged, so the send must take --snapshot."""
+    with Locked():
+        if not living.stages_on_send(cfg, get(load_ledger(), a.id)):
+            return False
+    with checked_payload(a.id, cfg, "send") as (_, m, (binding, _text, _files, fingerprint)):
+        shown = m.get("sendPreview")
+        if not shown:
+            raise Fail("send: show the current preview in DECIDE first")
+        desk.require_way(cfg, binding["app"], m, shown, "send")
+        if sent_ask(m, ageless=True):
+            raise Fail("send: the human was asked whether they sent %s by hand (sent %s); it waits for confirm sent "
+                       "or not sent in DECIDE" % (a.id, m["sentAsk"].get("number")))
+        if shown["fingerprint"] != fingerprint:
+            raise Fail("send: draft changed; show a fresh preview in DECIDE")
+        live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+    try:
+        with stage_file(m) as path:
+            out = run_adapter("stage", living.stage_file_argv(cfg["adapter"]), mid=a.id, stage_file=path)
+        result = json.loads((out.strip().splitlines() or [""])[-1])
+    except (Fail, ValueError) as e:
+        # whosaid's stager refuses a compose box that holds any text, the text of an earlier try included: clearing a
+        # box the human may have typed in is theirs to do, never this send's.
+        raise Fail("send: %s was not staged in whosaid, so nothing was sent and the approval still counts (%s). If "
+                   "the chat's compose box still holds text, from an earlier try too, clear it in Teams, then send "
+                   "again" % (a.id, e))
+    if not (isinstance(result, dict) and result.get("staged") is True and result.get("bodyHash") == m.get("sha")):
+        raise Fail("send: whosaid did not confirm it staged this exact text of %s; nothing was sent and the approval "
+                   "still counts" % a.id)
+    log("whosaid-staged", m)
+    return True
+
+
 def cmd_send(a):
     require_sender("send")
     cfg = load_config()
@@ -2316,6 +2353,7 @@ def cmd_send(a):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
     timeout = adapter_timeout()
+    command = living.snapshot_command(settings["command"]) if stage_for_send(a, cfg) else settings["command"]
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
@@ -2343,7 +2381,7 @@ def cmd_send(a):
             log("send-start", m, approval=ap["approval"], words=ap["words"])
         rc = err = None
         try:
-            rc, out, err = run_adapter("send", living.sender_argv(settings["command"]), mid=a.id, approval=ap["approval"],
+            rc, out, err = run_adapter("send", living.sender_argv(command), mid=a.id, approval=ap["approval"],
                                        approval_file=str(receipt), with_rc=True,
                                        ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,), timeout=timeout)
             mid = copies = None

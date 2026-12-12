@@ -252,6 +252,7 @@ test_outbox_desks.sh	23.8
 test_outbox_dispatch.py	11.5
 test_outbox_failed_send_keeps_approval.py	11.4
 test_outbox_hand_sent_after_approval.py	10.0
+test_outbox_local_draft_sends_via_whosaid.sh	5.0
 test_outbox_sent_needs_proof.py	25.0
 test_outbox_living.py	177.8
 test_outbox_living_faults.py	160.4
