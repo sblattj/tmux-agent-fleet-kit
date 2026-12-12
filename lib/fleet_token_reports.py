@@ -155,6 +155,25 @@ def sample_row(sample):
             "resetsAt": burn.iso(resets)}
 
 
+def save_claude_latest(sample, now, parser):
+    """Save a status-line reading as the latest Claude share (claude-limits.json, numbers only; refs #644), the file
+    fleet burn reads. True when it differs from the one saved before it."""
+    path = os.environ.get("FLEET_BURN_LIMITS") or os.path.join(mesh.state_dir(), "claude-limits.json")
+    before = burn.claude_limit_sample()
+    _, used, resets = sample
+    body = {"rate_limits": {"seven_day": {"used_percentage": used, "resets_at": int(resets)}}}
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump(body, f)
+        os.utime(tmp, (now, now))
+        os.replace(tmp, path)
+    except OSError:
+        parser.error("cannot write the Claude weekly share; check FLEET_STATE permissions")
+    return before is None or before[1:] != (float(used), float(int(resets)))
+
+
 def record(account, now, parser):
     if not ACCOUNT_NAME.fullmatch(account):
         parser.error("--account must be a lowercase account label; see --help")
@@ -163,10 +182,14 @@ def record(account, now, parser):
     except (UnicodeError, ValueError):
         parser.error("expected a JSON reading on stdin; see --help")
     sample = account_sample(row)
+    statusline = False
     if sample is None and account == "claude" and isinstance(row, dict):
         sample = burn.statusline_sample(row, int(now))
+        statusline = sample is not None
     if sample is None or not sample[2] - burn.WEEK <= sample[0] <= min(sample[2], now):
         parser.error("expected a weekly used percentage, a reading time and a weekly reset; see --help")
+    if statusline and not save_claude_latest(sample, now, parser):
+        return  # the status line repeats an unchanged reading many times a minute: one history row is enough
     try:
         mesh._append_line(store_path(), json.dumps(dict(sample_row(sample), account=account)))
     except OSError:
@@ -332,7 +355,9 @@ def main(argv, now):
     if mode == "weekly" and rest[:1] == ["record"]:
         parser = argparse.ArgumentParser(prog="fleet burn weekly record",
                                          description="Append one numeric weekly reading from JSON stdin.")
-        parser.add_argument("--account", required=True, help="source label; claude also accepts status-line JSON")
+        parser.add_argument("--account", required=True,
+                            help="source label; claude also accepts status-line JSON, saved as the latest share "
+                                 "(claude-limits.json) and added to the history only when it changed")
         args = parser.parse_args(rest[1:])
         record(args.account, now, parser)
         return 0
