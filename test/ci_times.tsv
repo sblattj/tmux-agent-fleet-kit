@@ -326,7 +326,7 @@ test_relay_live_desk.sh	9.5
 test_relay_stale_agent.py	185.3
 test_relay_tick_restart.py	41.9
 test_relay_trust_ca.py	5.7
-test_release_gate_linux_leg.sh	4.0
+test_release_gate_linux_leg.sh	8.5
 test_remote.sh	4.8
 test_replay_accounts.py	86.5
 test_replay_base.py	22.1

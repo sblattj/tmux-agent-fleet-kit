@@ -18,6 +18,10 @@ OUT="$RUN/out"
 mkdir -p "$OUT"
 cd "$RUN" || exit 1
 export CI=true
+# the leg starts this under setsid, so the whole run is one session the leg can stop; the lock says a run is live
+ps -o sid= -p "$$" | tr -d " " > "$RUN/sid"
+exec 9> "$HOME/tafk-gate/lock"
+flock -n 9 || { echo "inner: another run holds $HOME/tafk-gate/lock"; echo 1 > "$OUT/rc"; exit 1; }
 
 finish() {  # $1 = verdict exit code
   echo "$1" > "$OUT/rc"
@@ -31,6 +35,7 @@ finish() {  # $1 = verdict exit code
   echo "note: the Linux CI job runs on x86_64; a leg on aarch64 is not the amd64 confirmation (GitHub Actions on the tag is)"
   bash --version | head -1; python3 --version; tmux -V; jq --version; zsh --version
   node --version; bun --version; git --version
+  gh --version | head -1; lsof -v 2>&1 | grep -m1 revision; chromium --version 2>&1 | head -1
 } > "$OUT/tools.txt" 2>&1
 cat "$OUT/tools.txt"
 

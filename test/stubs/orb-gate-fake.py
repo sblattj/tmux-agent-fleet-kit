@@ -4,13 +4,17 @@ PATH; it keeps its state in $FAKE_ORB_DIR (machines.json, calls.log, home/ as th
 VM. It acts out each command release_gate_linux_leg.sh sends, matched by its text:
 
 - orbctl list -f json: machines.json ([] when absent); FAKE_LIST_RC fails it. orbctl start NAME: marks it running.
-- orb create ... DISTRO NAME: records a running machine; FAKE_CREATE_RC fails it.
+  orbctl info NAME -f json: its record, config.isolated and config.isolate_network from machines.json (default true).
+- orb create ... DISTRO NAME: records a running machine (isolate_network only with --isolate-network); FAKE_CREATE_RC
+  fails it.
+- the lock step (`flock`): removes leftover home/tafk-gate/run-* dirs and prints FREE, or with FAKE_BUSY=1 "BUSY: run-x" until a `reap` step has run.
 - orb -m M -u root ...: provisioning; reads stdin, exits FAKE_PROVISION_RC (default 0).
 - the upload (`cat > up.tar`): stores stdin under home/RUNREL, prints its sha256, unpacks it, logs the bundle's heads.
 - the inner run (inner.sh): logs its args and whether it is under env -i, checks the bundle holds SHA, writes out/rc
-  (FAKE_SUITE_RC, default 0), packs out.tgz and prints OUT_SHA; FAKE_NO_OUTSHA=1 leaves that line out.
+  (FAKE_SUITE_RC, default 0), packs out.tgz and prints OUT_SHA; FAKE_NO_OUTSHA=1 leaves that line out;
+  FAKE_INNER_SLEEP=N sleeps N seconds first.
 - the fetch (`cat ... out.tgz`): prints out.tgz; the first FAKE_TRUNCATE_FETCHES fetches lose their second half.
-- the cleanup (`rm -rf`): removes home/RUNREL.
+- the stop (`pkill -TERM -s`): removes home/RUNREL.
 Every call is appended to calls.log as one line.
 """
 import hashlib
@@ -63,6 +67,13 @@ def orbctl(args):
         if rc("FAKE_LIST_RC"):
             sys.exit(rc("FAKE_LIST_RC"))
         print(json.dumps(machines()))
+    elif args[:1] == ["info"]:
+        for m in machines():
+            if m["name"] == args[1]:
+                print(json.dumps({"record": {"name": m["name"], "state": m["state"], "config": {
+                    "isolated": m.get("isolated", True), "isolate_network": m.get("isolate_network", True)}}}))
+                return
+        sys.exit("fake orbctl: no machine " + args[1])
     elif args[:1] == ["start"]:
         ms = machines()
         for m in ms:
@@ -85,7 +96,8 @@ def run(args):
         log("orb " + " ".join(args))
         if rc("FAKE_CREATE_RC"):
             sys.exit(rc("FAKE_CREATE_RC"))
-        save(machines() + [{"name": args[-1], "state": "running"}])
+        save(machines() + [{"name": args[-1], "state": "running", "isolated": "--isolated" in args,
+                            "isolate_network": "--isolate-network" in args}])
         return
     if user == "root":
         sys.stdin.buffer.read()
@@ -96,6 +108,26 @@ def run(args):
     script, rest = args[2], args[4:]
     runrel = rest[0]
     run_dir = os.path.join(HOME, runrel)
+    if "flock -n 9" in script:
+        reaped = os.path.join(D, "reaped")
+        if runrel == "reap":
+            open(reaped, "w").close()
+            print("REAPED")
+            res = "REAPED"
+        elif os.environ.get("FAKE_BUSY") == "1" and not os.path.exists(reaped):
+            res = "BUSY: run-x"
+            print(res)
+        else:
+            base = os.path.join(D, "home", "tafk-gate")
+            for d in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+                if d.startswith("run-"):
+                    shutil.rmtree(os.path.join(base, d), ignore_errors=True)
+                    print("removed leftover " + d)
+                    log("leftover removed " + d)
+            res = "FREE"
+            print(res)
+        log(f"lock m={machine} {runrel} -> {res}")
+        return
     if "cat > up.tar" in script:
         data = sys.stdin.buffer.read()
         os.makedirs(run_dir, exist_ok=True)
@@ -108,7 +140,10 @@ def run(args):
             sorted(h.split(" ", 1)[1] for h in heads if h)))
     elif "inner.sh" in script:
         sha, tests = rest[1], rest[6:]
-        log(f"inner m={machine} envi={'env -i' in script} args=" + " ".join(rest[1:]))
+        log(f"inner m={machine} envi={'env -i' in script} setsid={'setsid -w' in script} args=" + " ".join(rest[1:]))
+        if os.environ.get("FAKE_INNER_SLEEP"):
+            import time
+            time.sleep(float(os.environ["FAKE_INNER_SLEEP"]))
         heads = subprocess.run(["git", "bundle", "list-heads", os.path.join(run_dir, "kit.bundle")],
                                capture_output=True, text=True).stdout
         out = os.path.join(run_dir, "out")
@@ -130,8 +165,8 @@ def run(args):
         if n < rc("FAKE_TRUNCATE_FETCHES"):
             blob = blob[: len(blob) // 2]
         sys.stdout.buffer.write(blob)
-    elif "rm -rf" in script:
-        log(f"cleanup m={machine} runrel={runrel}")
+    elif "pkill -TERM -s" in script:
+        log(f"stop m={machine} runrel={runrel}")
         shutil.rmtree(run_dir, ignore_errors=True)
     else:
         sys.exit("fake orb: unknown script " + script)

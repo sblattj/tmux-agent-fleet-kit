@@ -45,7 +45,7 @@ run_leg() {
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
   OUT=$(env -u TAFK_GATE_TESTS -u TAFK_GATE_MACHINE -u TAFK_GATE_ARCH -u TAFK_GATE_PARTS -u TAFK_GATE_JOBS \
-    -u TAFK_GATE_CONCURRENCY -u TAFK_GATE_TIMEOUT -u TAFK_GATE_KEEP_RUN \
+    -u TAFK_GATE_CONCURRENCY -u TAFK_GATE_TIMEOUT -u TAFK_GATE_KEEP_RUN -u TAFK_GATE_REAP \
     PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" ${envs[@]+"${envs[@]}"} bash "$LEG" "$@" 2>&1)
   RC=$?
   LAST=$(printf '%s\n' "$OUT" | grep -v '^$' | tail -n 1)
@@ -60,14 +60,14 @@ run_leg -- "$SHA" "$T/logs-first"
 LOGDIR="$T/logs-first"
 check "pass: exit 0" '[ "$RC" -eq 0 ]'
 check "pass: last line PASS with the full sha" pass_line
-check "pass: machine created isolated as ubuntu 26.04, user tafk" 'has "orb create --isolated -u tafk ubuntu:26.04 tafk-gate-ubuntu2604"'
-check "pass: provisioned as root with the CI node and bun" 'has "provision m=tafk-gate-ubuntu2604 bash -s -- 24.22.3 1.4.5"'
+check "pass: machine created isolated, network too, as ubuntu 26.04, user tafk" 'has "orb create --isolated --isolate-network -u tafk ubuntu:26.04 tafk-gate-ubuntu2604"'
+check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'has "provision m=tafk-gate-ubuntu2604 bash -s -- 24.22.3 1.4.5 1.65.2"'
 check "pass: the bundle holds the commit and the tag" 'has "refs/heads/gate,refs/tags/v0.0.1"'
-check "pass: inner run under env -i with 26 parts at -j 4, one at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True args=$SHA 26 4 1 6600"'
+check "pass: inner run under env -i in its own session, with 26 parts at -j 4, one at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True setsid=True args=$SHA 26 4 1 6600"'
 check "pass: logs fetched into LOGDIR/out" '[ "$(cat "$LOGDIR/out/rc")" = 0 ] && [ -s "$LOGDIR/leg.log" ]'
 check "pass: leg.log ends with the same GATE-LEG line" '[ -n "$LAST" ] && [ "$(tail -n 1 "$LOGDIR/leg.log")" = "$LAST" ]'
 check "pass: the log says the leg is not the amd64 confirmation" 'grep -q "GitHub Actions on the tag stays the amd64 confirmation" "$LOGDIR/leg.log"'
-check "pass: run dir removed inside the machine" 'has "cleanup m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+check "pass: run dir removed inside the machine" 'has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 check "pass: the source repo got no new ref" '[ "$(git -C "$REPO" for-each-ref | wc -l | tr -d " ")" = 2 ]'
 
 # 2. an existing running machine is reused; a stopped one is started
@@ -126,7 +126,7 @@ run_leg TAFK_GATE_TESTS="test_a.py test_b.sh" TAFK_GATE_JOBS=2 -- "$SHA" "$T/log
 check "subset: names passed to the inner run" '[ "$RC" -eq 0 ] && has "args=$SHA 26 2 1 6600 test_a.py test_b.sh"'
 run_leg TAFK_GATE_PARTS=8 TAFK_GATE_CONCURRENCY=2 TAFK_GATE_ARCH=amd64 -- "$SHA" "$T/logs-knobs"
 check "knobs: amd64 machine under its own name, 8 parts, 2 at a time" \
-  'has "orb create --isolated -u tafk -a amd64 ubuntu:26.04 tafk-gate-ubuntu2604-amd64" && has "args=$SHA 8 4 2 6600"'
+  'has "orb create --isolated --isolate-network -u tafk -a amd64 ubuntu:26.04 tafk-gate-ubuntu2604-amd64" && has "args=$SHA 8 4 2 6600"'
 
 # 11. a TERM (the gate runner's timeout) still ends with the FAIL line
 FAKE_ORB_DIR="$T/box-term"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
@@ -145,13 +145,48 @@ kill -TERM -- "-$pid"; wait "$pid"; RC=$?
 LAST=$(grep -v '^$' "$T/term.out" | tail -n 1)
 check "TERM to the group: exit 1 and FAIL" '[ "$RC" -ne 0 ] && fail_line "$SHA"'
 
+# 12. a TERM while the suite runs stops the run inside the machine too (killing orb does not)
+FAKE_ORB_DIR="$T/box-term2"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
+set -m
+PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" FAKE_INNER_SLEEP=30 bash "$LEG" "$SHA" "$T/logs-term2" > "$T/term2.out" 2>&1 &
+pid=$!
+set +m
+for _ in $(seq 1 150); do grep -q "^inner " "$FAKE_ORB_DIR/calls.log" 2>/dev/null && break; sleep 0.1; done
+kill -TERM -- "-$pid"; wait "$pid"; RC=$?
+LAST=$(grep -v '^$' "$T/term2.out" | tail -n 1); CALLS=$(cat "$FAKE_ORB_DIR/calls.log")
+check "TERM mid-suite: FAIL, the run's session stopped and its dir removed" \
+  '[ "$RC" -ne 0 ] && fail_line "$SHA" && has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+
+# 13. a failure after the upload stops and removes the run as well
+run_leg FAKE_NO_OUTSHA=1 -- "$SHA" "$T/logs-nosha2"
+check "failed run: stopped and removed inside the machine" \
+  'has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+run_leg FAKE_NO_OUTSHA=1 TAFK_GATE_KEEP_RUN=1 -- "$SHA" "$T/logs-keep"
+check "TAFK_GATE_KEEP_RUN=1: the failed run dir stays" \
+  '[ "$RC" -eq 1 ] && ! has "stop m=" && [ -n "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
+SAME_BOX=1 run_leg -- "$SHA" "$T/logs-after-keep"
+check "next leg: removes the leftover run dir and passes" '[ "$RC" -eq 0 ] && has "leftover removed run-" && pass_line'
+
+# 14. a machine made without --isolate-network is refused, never deleted
+FAKE_ORB_DIR="$T/box-open"; export FAKE_ORB_DIR; mkdir -p "$FAKE_ORB_DIR/home"
+echo '[{"name": "tafk-gate-ubuntu2604", "state": "running", "isolated": true, "isolate_network": false}]' > "$FAKE_ORB_DIR/machines.json"
+SAME_BOX=1 run_leg -- "$SHA" "$T/logs-open"
+check "open network: FAIL, says orb delete, no create, no provision" \
+  '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "orb delete tafk-gate-ubuntu2604" "$T/logs-open/leg.log" && ! has "orb create" && ! has "provision m=" && ! has "orb delete"'
+
+# 15. one run per machine: a live run FAILs a second leg, unless TAFK_GATE_REAP=1
+run_leg FAKE_BUSY=1 -- "$SHA" "$T/logs-busy"
+check "busy machine: FAIL before the upload" '[ "$RC" -eq 1 ] && fail_line "$SHA" && grep -q "another run is live" "$T/logs-busy/leg.log" && ! has "upload "'
+SAME_BOX=1 run_leg FAKE_BUSY=1 TAFK_GATE_REAP=1 -- "$SHA" "$T/logs-reap"
+check "busy machine, TAFK_GATE_REAP=1: stops it, then PASS" '[ "$RC" -eq 0 ] && pass_line && has "lock m=tafk-gate-ubuntu2604 reap -> REAPED"'
+
 # opt-in: one real run in the OrbStack machine, two small files
 if [ "${TAFK_GATE_REAL:-}" = 1 ]; then
   real=$(git -C "$HERE/.." rev-parse HEAD)
-  OUT=$(TAFK_GATE_TESTS="test_ci_parts.py test_account_dialog.py" TAFK_GATE_JOBS=2 bash "$LEG" "$real" "$T/logs-real" 2>&1); RC=$?
+  OUT=$(TAFK_GATE_TESTS="test_ci_parts.py test_auth_idp_front.py" TAFK_GATE_JOBS=2 bash "$LEG" "$real" "$T/logs-real" 2>&1); RC=$?
   LAST=$(printf '%s\n' "$OUT" | tail -n 1)
   check "real: PASS in the machine" '[ "$RC" -eq 0 ] && [[ "$LAST" =~ ^GATE-LEG\ linux\ PASS\ $real\ [0-9]+s$ ]]'
-  check "real: CI tool versions" 'grep -q "^Python 3.14.4" "$T/logs-real/out/tools.txt" && grep -q "^tmux 3.6" "$T/logs-real/out/tools.txt" && grep -q "^v24.22.3" "$T/logs-real/out/tools.txt"'
+  check "real: CI tool versions" 'grep -q "^Python 3.14.4" "$T/logs-real/out/tools.txt" && grep -q "^tmux 3.6" "$T/logs-real/out/tools.txt" && grep -q "^v24.22.3" "$T/logs-real/out/tools.txt" && grep -q "^gh version" "$T/logs-real/out/tools.txt" && grep -qE "Chromium|Chrome for Testing" "$T/logs-real/out/tools.txt"'
 else
   echo "SKIP real run in the OrbStack machine: set TAFK_GATE_REAL=1"
 fi

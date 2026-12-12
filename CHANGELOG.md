@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The local release gate's Linux leg (refs #646): `test/release_gate_linux_leg.sh SHA LOGDIR` runs the Linux suite for one exact commit in an isolated OrbStack Ubuntu 26.04 machine (never Docker), with the CI job's tool versions, CI's 26-part Linux split and its `check_parts` verdict, and ends with `GATE-LEG linux PASS|FAIL SHA <secs>s`. The machine is arm64 on Apple silicon, so GitHub Actions on the tag stays the amd64 confirmation. README, "Local release gate: the Linux leg".
+- The local release gate's Linux leg (refs #646): `test/release_gate_linux_leg.sh SHA LOGDIR` runs the Linux suite for one exact commit in an isolated OrbStack Ubuntu 26.04 machine (never Docker), with the CI job's tool versions, CI's 26-part Linux split and its `check_parts` verdict, and ends with `GATE-LEG linux PASS|FAIL SHA <secs>s`. The machine is arm64 on Apple silicon, so GitHub Actions on the tag stays the amd64 confirmation. The machine is made with `--isolate-network` too (the leg refuses one without it), it gets `gh`, `lsof` and Playwright's Chromium for the tests that need them, and a killed leg stops its run inside the machine. README, "Local release gate: the Linux leg".
 
 ## v1.0.6 (2026-12-12)
 
