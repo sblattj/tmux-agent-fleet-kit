@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -27,6 +28,21 @@ OUTBOX_PY = str(HERE.parent / "lib" / "fleet_outbox.py")
 T0 = 1_800_000_000
 MIN = 60
 HOUR = 3600
+
+
+def sleep_for(secs):
+    """#638: a `sleep` command line no other process on the box has: SECS with this process's pid in its fraction
+    (`sleep 30.4711`, `sleep 47.254711`). no_orphans pkills its marker box-wide, and a generic `sleep 30` there SIGTERMed
+    other test files' `sh -c "sleep 30 & ..."` running in the same run_all pool."""
+    return "sleep %s%s%d" % (secs, "" if "." in secs else ".", os.getpid())
+
+
+def marker_pattern(marker):
+    """The pgrep/pkill -f pattern for a sleep_for() marker: the whole command line, so `sleep 30.47` never matches
+    `sleep 30.471` or `sh -c "sleep 30.47 & wait"`."""
+    assert re.fullmatch(r"sleep [0-9.]+", marker), marker  # only what sleep_for() makes: a dot is the one ERE metachar
+    return "^" + marker.replace(".", "\\.") + "$"
+
 
 # Prints refs/<number or ref>, or exits 3 when there is none: a fingerprint that moves when the file changes.
 CHECKER = '#!/bin/sh\necho "$1" >> "$FIXTURE/checked"\ncat "$FIXTURE/refs/$1" 2>/dev/null || exit 3\n'
@@ -528,10 +544,34 @@ class Refresh(unittest.TestCase):
         return str(path)
 
     def no_orphans(self, marker):
-        """No process left whose command line has marker (a checker's grandchild)."""
-        self.addCleanup(subprocess.run, ["pkill", "-f", marker], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        """No process left whose command line is marker, a sleep_for() line (a checker's grandchild). Matched whole
+        (marker_pattern), never a substring: the cleanup pkill is box-wide (#638)."""
+        pat = marker_pattern(marker)
+        self.addCleanup(subprocess.run, ["pkill", "-f", pat], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(.3)
-        return subprocess.run(["pgrep", "-f", marker], stdout=subprocess.PIPE, encoding="utf-8").stdout.split()
+        return subprocess.run(["pgrep", "-f", pat], stdout=subprocess.PIPE, encoding="utf-8").stdout.split()
+
+    def test_the_orphan_marker_matches_only_its_own_sleep(self):
+        """#638: the cleanup pkill reaches no other process: not a foreign `sleep 30`, not a shell whose argv names
+        the marker, only the sleep_for() line itself."""
+        mine = sleep_for("30")
+        foreign = [subprocess.Popen(["sleep", "30"]), subprocess.Popen(["sh", "-c", mine + " & wait"])]
+        own = subprocess.Popen(mine.split())
+        self.addCleanup(subprocess.run, ["pkill", "-f", marker_pattern(mine)])  # the sh's own child, last
+        for p in foreign + [own]:
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        seen = []
+        for _ in range(50):
+            seen = subprocess.run(["pgrep", "-f", marker_pattern(mine)], stdout=subprocess.PIPE,
+                                  encoding="utf-8").stdout.split()
+            if str(own.pid) in seen:
+                break
+            time.sleep(.1)
+        self.assertIn(str(own.pid), seen)  # control: the marker does find its own sleep
+        self.assertNotIn(str(foreign[0].pid), seen)
+        self.assertNotIn(str(foreign[1].pid), seen)
+        self.assertRegex(mine, r"^sleep 30\.%d$" % os.getpid())
 
     def start_check(self, at):
         """refresh check as fleet tick runs outbox code: python straight on lib/fleet_outbox.py, so a signal reaches it."""
@@ -543,7 +583,7 @@ class Refresh(unittest.TestCase):
         return json.loads((self.odir / "refresh.json").read_text())
 
     def test_a_pass_killed_part_way_keeps_the_drafts_it_already_checked(self):
-        slow = self.script("hang.sh", "sleep 30\n")
+        slow = self.script("hang.sh", sleep_for("30") + "\n")
         cfg = {"ttl": {"ticket": 30 * MIN}, "timeout": 1,
                "checkers": {"pr-head": [self.checker, "{number}"], "ticket": [slow, "{ref}"]}}
         self.defaults(**cfg)
@@ -563,7 +603,7 @@ class Refresh(unittest.TestCase):
         finally:
             p.kill()  # SIGKILL: no handler, no finally
             p.communicate()
-        self.no_orphans("sleep 30")
+        self.no_orphans(sleep_for("30"))
         st = self.state_now()
         self.assertEqual(st["drafts"]["d1"]["lastCheck"], T0 + 31 * MIN)  # saved before d2 was read
         self.assertEqual([q["id"] for q in st["queue"]], ["d1"])
@@ -573,7 +613,7 @@ class Refresh(unittest.TestCase):
         self.assertEqual([r["id"] for r in self.dispatched()[-1]], ["d1"])  # the next pass delivers what it kept
 
     def test_a_pass_stops_reading_at_its_time_budget_and_kills_the_checkers_children(self):
-        wrapper = self.script("wrap.sh", "sleep 47.25 &\nwait\n")  # a wrapper whose real work is a child
+        wrapper = self.script("wrap.sh", sleep_for("47.25") + " &\nwait\n")  # a wrapper whose real work is a child
         self.defaults(timeout=15, passSeconds=2, checkers={"pr-head": [wrapper, "{number}"]})
         self.add("d1"), self.add("d2")
         self.defaults(timeout=1, passSeconds=2, checkers={"pr-head": [self.checker, "{number}"]})
@@ -585,26 +625,26 @@ class Refresh(unittest.TestCase):
         self.assertLess(took, 10, "the pass ran %.1fs" % took)  # not 2 x 15 s
         self.assertEqual(res["unknown"], {"d1": {"pr-head o/r#12": "check failed or no checker"},
                                           "d2": {"pr-head o/r#13": "deferred: pass time used up"}})
-        self.assertEqual(self.no_orphans("sleep 47.25"), [])  # the timed-out wrapper's child went too
+        self.assertEqual(self.no_orphans(sleep_for("47.25")), [])  # the timed-out wrapper's child went too
 
     def test_a_stopped_check_ends_its_checker_and_its_children(self):
-        wrapper = self.script("wrap.sh", "sleep 47.5 &\nwait\n")
+        wrapper = self.script("wrap.sh", sleep_for("47.5") + " &\nwait\n")
         self.defaults(timeout=1, checkers={"pr-head": [self.checker, "{number}"]})
         self.add("d1")
         self.claims("d1", [self.pr()])
         self.defaults(timeout=30, checkers={"pr-head": [wrapper, "{number}"]})
         p = self.start_check(T0 + 31 * MIN)
         for _ in range(50):
-            if subprocess.run(["pgrep", "-f", "sleep 47.5"], stdout=subprocess.DEVNULL).returncode == 0:
+            if subprocess.run(["pgrep", "-f", marker_pattern(sleep_for("47.5"))], stdout=subprocess.DEVNULL).returncode == 0:
                 break
             time.sleep(.1)
         p.send_signal(signal.SIGTERM)  # what fleet tick sends a slow outbox tick
         p.communicate(timeout=10)
         self.assertEqual(p.returncode, 128 + signal.SIGTERM)
-        self.assertEqual(self.no_orphans("sleep 47.5"), [])
+        self.assertEqual(self.no_orphans(sleep_for("47.5")), [])
 
     def test_spooled_events_survive_a_pass_that_is_killed(self):
-        slow = self.script("hang.sh", "sleep 30\n")
+        slow = self.script("hang.sh", sleep_for("30") + "\n")
         self.add("d1")
         self.claims("d1", [self.pr(99, kind="pr-state")])  # no refs/99: nobody can read it, the event is the news
         self.defaults(timeout=30, checkers={"pr-state": [slow, "{number}"]})
@@ -619,7 +659,7 @@ class Refresh(unittest.TestCase):
         finally:
             p.kill()
             p.communicate()
-        self.no_orphans("sleep 30")
+        self.no_orphans(sleep_for("30"))
         self.assertEqual([e["event"] for e in self.state_now()["drafts"]["d1"]["events"]], ["pr-push"])
         self.defaults()
         self.check(at=T0 + 2 * MIN)
@@ -788,13 +828,13 @@ class Refresh(unittest.TestCase):
         self.assertFalse((self.odir / "refresh.json").exists())
 
     def test_setting_claims_waits_at_most_four_pass_budgets_for_a_hung_checker(self):
-        slow = self.script("hang.sh", "sleep 20\n")
+        slow = self.script("hang.sh", sleep_for("20") + "\n")
         self.defaults(timeout=15, passSeconds=1, checkers={"pr-head": [slow, "{number}"]})
         self.add("d1")
         began = time.monotonic()
         self.claims("d1", [self.pr(12, cid="a"), self.pr(13, cid="b"), self.pr(14, cid="c")])
         took = time.monotonic() - began
-        self.no_orphans("sleep 20")
+        self.no_orphans(sleep_for("20"))
         self.assertLess(took, 12, "claims took %.1fs" % took)  # not 3 x 15 s
 
 if __name__ == "__main__":
