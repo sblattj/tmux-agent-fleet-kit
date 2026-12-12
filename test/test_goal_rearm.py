@@ -949,10 +949,12 @@ class ParkRace(RearmBase):
         self.goal_ended()
         with open(self.tmux + ".plain", "w") as f:
             f.write("150")
-        os.environ["FLEET_GOAL_REARM_CONFIRM"] = "20"
+        # issue #648: the clock covers the chunked typing too (about 7 s on the macOS runner), so the bound sits
+        # well clear of it and well under the confirm window the plain prompt row must cut short
+        os.environ["FLEET_GOAL_REARM_CONFIRM"] = "60"
         t0 = time.time()
         self.assertEqual(mesh.goal_rearm("lane"), "failed: the /goal ran as a plain prompt")
-        self.assertLess(time.time() - t0, 10)  # no 20 s wait: the plain prompt row settles it
+        self.assertLess(time.time() - t0, 40)  # no 60 s wait: the plain prompt row settles it
         a = self.alerts()
         self.assertEqual(len(a), 1)
         self.assertIn("reached the session as a plain prompt, not a /goal", a[0]["text"])
