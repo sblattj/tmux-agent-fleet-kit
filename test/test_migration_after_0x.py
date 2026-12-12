@@ -3,7 +3,7 @@
 is refused before any write, with the text that names the last release that still moves one (core.LAST_MOVE). A fleet
 that finished the move on an earlier 1.x goes on: its journal (from test/fixtures/migration_journals, written by a
 real move on 1.0.5 or 1.0.6, or an rc.4 one) loads, a queued restart is done again, and a release's later entries
-are added to it.
+are added to it (1.0.7 adds #647's prefix2 entry, so even the 1.0.6 journal gets one).
 
 In this process, on a scratch fleet. The text is read from the module, so a new LAST_MOVE needs no change here."""
 import contextlib
@@ -25,6 +25,8 @@ sys.path.insert(0, str(ROOT / "lib"))
 sys.dont_write_bytecode = True
 import fleet_update_migration as core  # noqa: E402
 from fleet_migration_settings import BURN_LINE  # noqa: E402
+
+AFTER_1_0_6 = ["fleet_migration_settings:prefix2_units"]  # the entries this release added after 1.0.6's (#647)
 
 
 class Case(unittest.TestCase):
@@ -144,8 +146,30 @@ class After0x(Case):
     def journal_units(self):
         return json.loads((FIXTURES / "v1.0.6/journal.json").read_text())["units"]
 
-    def test_a_finished_move_has_nothing_to_do(self):  # c
+    def current(self):
+        """The v1.0.6 journal, brought up to this release by one update: the entries added after 1.0.6 (#647's prefix2,
+        with no fleet tmux server here, so it changes nothing there) are in its backup."""
         self.journal("v1.0.6")
+        code, out, err = self.run_it()
+        self.assertEqual((code, err), (0, ""), out)
+        self.assertEqual(json.loads((self.state / "migration-1.0/backup.json").read_text())["entries"][-len(AFTER_1_0_6):],
+                         AFTER_1_0_6)
+        self.layout.clear()
+
+    def test_a_move_finished_on_1_0_6_gets_the_prefix2_entry(self):  # d
+        self.journal("v1.0.6")
+        before = json.loads((self.state / "migration-1.0/backup.json").read_text())
+        self.assertNotIn("fleet_migration_settings:prefix2_units", before["entries"])
+        self.assertEqual(self.run_it("--check")[1].strip(), core.PENDING)
+        code, out, err = self.run_it()
+        self.assertEqual((code, err), (0, ""), out)
+        after = json.loads((self.state / "migration-1.0/backup.json").read_text())
+        self.assertEqual(after["entries"], before["entries"] + AFTER_1_0_6)
+        self.assertEqual([row["key"] for row in after["units"][len(before["units"]):]], ["tmux-prefix2"])
+        self.assertEqual(self.run_it("--check"), (0, "", ""))
+
+    def test_a_finished_move_has_nothing_to_do(self):  # c
+        self.current()
         before = self.files()
         self.assertEqual(self.run_it("--check"), (0, "", ""))
         code, out, err = self.run_it()
@@ -155,7 +179,7 @@ class After0x(Case):
         self.assertEqual(self.layout, [False])  # the end of every applied update
 
     def test_a_lost_queued_restart_is_pending(self):  # c
-        self.journal("v1.0.6")
+        self.current()
         self.put(self.state / "roster.json", {"ROUTE": {"role": "route", "cli": "claude", "pane": "%0", "status": "live",
                                                         "session_id": "session-0"}})
         self.assertEqual(self.run_it("--check"), (0, "", ""))  # the control: no queued restart
@@ -171,16 +195,16 @@ class After0x(Case):
         self.assertEqual((code, err), (0, ""), out)
         after = json.loads((self.state / "migration-1.0/backup.json").read_text())
         late = ["fleet_migration_settings:inbox_units", "fleet_migration_settings:roles_units",
-                "fleet_migration_settings:burn_units"]
+                "fleet_migration_settings:burn_units", *AFTER_1_0_6]
         self.assertEqual(after["entries"], before["entries"] + late)
         self.assertEqual(after["units"][:len(before["units"])], before["units"])
         self.assertEqual([row["key"] for row in after["units"][len(before["units"]):]],
-                         ["inbox-accepted", "roles-desks", "roles-burn-pane"])
+                         ["inbox-accepted", "roles-desks", "roles-burn-pane", "tmux-prefix2"])
         progress = json.loads((self.state / "migration-1.0/journal.json").read_text())
         self.assertEqual((progress["phase"], progress["settled"]), ("complete", len(after["units"])))
         self.assertEqual({k: v["state"] for k, v in progress["units"].items()},
                          {**{k: v["state"] for k, v in doc["units"].items()}, "inbox-accepted": "finished",
-                          "roles-desks": "finished", "roles-burn-pane": "finished"})
+                          "roles-desks": "finished", "roles-burn-pane": "finished", "tmux-prefix2": "finished"})
         self.assertEqual((self.config / "roles.toml").read_text(),
                          'desks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]\n' + BURN_LINE + "\n")
         self.assertEqual(self.run_it("--check"), (0, "", ""))
@@ -193,8 +217,8 @@ class After0x(Case):
         code, out, err = self.run_it()
         self.assertEqual((code, err), (0, ""), out)
         after = json.loads((self.state / "migration-1.0/backup.json").read_text())
-        self.assertEqual(after["entries"], before["entries"] + ["fleet_migration_settings:burn_units"])
-        self.assertEqual([row["key"] for row in after["units"][len(before["units"]):]], ["roles-burn-pane"])
+        self.assertEqual(after["entries"], before["entries"] + ["fleet_migration_settings:burn_units", *AFTER_1_0_6])
+        self.assertEqual([row["key"] for row in after["units"][len(before["units"]):]], ["roles-burn-pane", "tmux-prefix2"])
         self.assertEqual((self.config / "roles.toml").read_text(), BURN_LINE + '\n[cli]\ndesks = "claude"\n')
         self.assertEqual(self.run_it("--check"), (0, "", ""))
 

@@ -26,6 +26,10 @@
 
 - `test/test_tmux_prefix2.py` (#647): on private tmux servers, prefix2 and the binding are set, two backticks typed through a real attached client give one, a second run changes nothing, off restores, a human prefix2 and a human backtick binding stay, the shared-server case sets the fleet session only, roles.toml values, `fleet desks up --dry-run` lists the step, and the update unit applies, reruns and undoes.
 
+- `test/test_isolation_guard.py` (#646): no test may reach the live fleet's processes, tmux server, browser or profile. It scans every file under `test/` for a `pkill` not by parent pid, `killall`, a `pgrep`- or `xargs`-fed kill, port 9222, a real browser profile path, a `tmux` call with no `-L`/`-S` in a file that does not move the default socket into its own `TMUX_TMPDIR` and drop `TMUX`, a browser started with no profile dir of its own, and a `fleet tick` with no browser shield. A safe hit is allowed by file, rule and line text with a reason, and an allow entry that excuses nothing fails. It fixed three offenders: `test_migration_engine.py`'s cleanup `pkill -f` now matches its own sleep's whole command line, `test_lifecycle.sh`'s `pkill -f` prefixes refuse an empty `FLEET_STATE`, and `test_acp_opencode.sh`'s live part runs `fleet tick` with the browser shielded. The Linux leg's in-machine `pkill -s` calls are allowed: they run inside the isolated OrbStack machine, by the run's own session id.
+
+- `test_migration_after_0x.py` (#645, #647): the v1.0.6, v1.0.5 and rc.4 journals each also get the prefix2 entry this release adds, and a new case checks that a move finished on v1.0.6 is pending until that entry is in.
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.
