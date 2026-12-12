@@ -18,8 +18,12 @@ Layout, top to bottom:
   FLEET                1h and 24h out and cache reads, so far, the rest of all goals, the weekly share per account
 
 --watch SECS redraws in place every SECS seconds (cursor home, erase each line, no full clear) and cuts the frame to
-the pane's height. --json prints the same data the text is drawn from. --width N sets the width (default: the
-terminal's, at least 40). Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
+the pane's height. It reads the pane's size from its tty each frame and redraws at once on a resize (SIGWINCH), with
+the data it last read, so a pane that is moved or shrunk never shows a frame wider than itself (#649). --json prints
+the same data the text is drawn from. --width N sets the width (at least 40; default: the pane's own width, whatever
+it is). Below 60 columns lane names shorten, then the bar narrows, then the 1h column goes, so the used+rest label
+stays. On a terminal it draws in design 5's colors (256-color SGR); NO_COLOR (any value), TERM=dumb or output that
+is not a tty draw plain text. Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
 """
 import argparse
 import inspect
@@ -27,6 +31,7 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import signal
 import sys
@@ -45,7 +50,11 @@ from fleet_probe import to_epoch  # noqa: E402
 SCALE = 160000          # out tokens for a full bar; fixed so a bar means the same from one refresh to the next
 BAR = 20                # cells
 PINNED = 6              # pinned wait lines before "+N more waiting"
-MIN_WIDTH = 40
+MIN_WIDTH = 40          # the least --width takes
+DESIGN = 60             # at and above this the layout is the full one
+TINY = 12               # below this the frame is one clipped line
+LABEL = 9               # least columns kept for a used+rest label such as 115k+~61k (more when a label is wider)
+HOT = SCALE // BAR      # 1h out at or past one bar cell (8k) is drawn hot, as design 5 marks 24k and 18k, not 2k
 CALL_DESK = {"Q": "DECIDE", "A": "AUTH", "R": "ROUTE"}
 STATE = {"working": "work", "waiting": "dlg", "idle": "idle", "stopped": "stop", "parked": "park", "unknown": "?"}
 UNICODE = {"used": "█", "rest": "▓", "band": "░", "empty": "·", "clip": ">", "rule": "-", "double": "=", "ell": "…"}
@@ -296,6 +305,8 @@ def name_cell(name, width, g):
     """A lane name in width columns, cut in the middle so two lanes with one long prefix still differ."""
     if width_of(name) <= width:
         return pad(name, width, g)
+    if width < 3:
+        return fit(name, width, g)
     head = (width - 1) // 2
     tail = width - 1 - head
     return name[:head] + g["ell"] + name[-tail:]
@@ -305,21 +316,41 @@ def k(n):
     return "?" if n is None else burn.human(n)
 
 
-def cells(n):
-    return int(round(n * BAR / SCALE))
+def cells(n, size=BAR):
+    return int(round(n * size / SCALE))
 
 
-def bar(row, g):
+def bar(row, g, size=BAR):
+    """size cells on the fixed scale: a full bar is SCALE out tokens however narrow the pane."""
     used, rest, high = row["soFarOut"], row["rest"]["out"], row["rest"]["high"]
     if used is None:
         return None
-    u = cells(used)
-    r = cells(used + rest) - u if rest is not None else 0
-    e = max(0, cells(used + high) - u - r) if high is not None and rest is not None else 0
+    u = cells(used, size)
+    r = cells(used + rest, size) - u if rest is not None else 0
+    e = max(0, cells(used + high, size) - u - r) if high is not None and rest is not None else 0
     s = g["used"] * u + g["rest"] * r + g["band"] * e
-    if len(s) > BAR:
-        return s[:BAR - 1] + g["clip"]
-    return s + g["empty"] * (BAR - len(s))
+    if len(s) > size:
+        return s[:size - 1] + g["clip"]
+    return s + g["empty"] * (size - len(s))
+
+
+def layout(width, label_w=LABEL):
+    """(name columns, bar cells, show the 1h column) for a frame width columns wide (#649).
+
+    At DESIGN and above: the full layout. Below it, in this order, so the used+rest label is the last thing to go:
+    shorten lane names (down to 8), narrow the bar (down to 8), drop the 1h column, then narrow both further."""
+    name_w = max(8, min(30, width - 46))
+    if width >= DESIGN:
+        return name_w, BAR, True
+    fixed = 1 + 4 + 1 + 1 + label_w        # spaces, state, the space before the label, the label
+    bar_w = min(BAR, width - name_w - fixed - 6)
+    if bar_w >= 8:
+        return name_w, bar_w, True
+    bar_w = min(BAR, width - name_w - fixed)
+    if bar_w >= 8:
+        return name_w, bar_w, False
+    name_w = max(3, min(8, width - fixed - 4))
+    return name_w, max(1, width - name_w - fixed), False
 
 
 def label(row):
@@ -346,79 +377,227 @@ def basis_text(row):
     return t
 
 
-def render(m, width, g, rows=None):
-    """The frame as lines, none wider than width; rows cuts the lane list to fit a pane that tall."""
-    name_w = max(8, min(30, width - 46))
+# ---------------------------------------------------------------- color (#649, design 5's palette)
+
+def _xterm256(hexcode):
+    """The nearest xterm 256-color index to #rrggbb: the 6x6x6 cube or the 24-step gray ramp, whichever is closer."""
+    rgb = [int(hexcode[i:i + 2], 16) for i in (1, 3, 5)]
+    steps = [0, 95, 135, 175, 215, 255]
+    cube = [min(range(6), key=lambda i: abs(steps[i] - c)) for c in rgb]
+    cube_rgb = [steps[i] for i in cube]
+    gray = min(23, max(0, int(round((sum(rgb) / 3 - 8) / 10))))
+    gray_rgb = [8 + 10 * gray] * 3
+    dist = lambda a: sum((x - y) ** 2 for x, y in zip(a, rgb))  # noqa: E731
+    return 16 + 36 * cube[0] + 6 * cube[1] + cube[2] if dist(cube_rgb) <= dist(gray_rgb) else 232 + gray
+
+
+# design 5 (ranked table with runway bars): class -> (#fg, bold, #bg)
+PALETTE = {"dim": ("#6e7681", False, None), "work": ("#3fb950", False, None), "wait": ("#d29922", True, None),
+           "idle": ("#8b949e", False, None), "faint": ("#484f58", False, None), "hot": ("#f85149", True, None),
+           "acc": ("#79c0ff", False, None), "b": ("#e6edf3", True, None), "new": ("#ff7b72", False, None),
+           "inv": ("#0d1117", False, "#c9d1d9"), "used": ("#58a6ff", False, None), "rest": ("#d29922", False, None),
+           "band": ("#6e5418", False, None)}
+SGR = {name: "\x1b[%s38;5;%d%sm" % ("1;" if bold else "", _xterm256(fg), ";48;5;%d" % _xterm256(bg) if bg else "")
+       for name, (fg, bold, bg) in PALETTE.items()}
+RESET = "\x1b[0m"
+STATE_STYLE = {"work": "work", "WAIT": "wait", "dlg": "wait", "idle": "idle", "stop": "idle", "park": "faint"}
+
+
+def use_color(stream=None):
+    """Color only on a terminal, and never with NO_COLOR set to anything (no-color.org) or TERM=dumb."""
+    stream = stream or sys.stdout
+    if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
+        return False
+    try:
+        return stream.isatty()
+    except (AttributeError, ValueError):
+        return False
+
+
+class Line(str):
+    """A frame line that knows what it is, so paint() can color it after every width cut is made on plain text."""
+    kind, data = "plain", None
+
+
+def tag(kind, text, data=None):
+    out = Line(text)
+    out.kind, out.data = kind, data
+    return out
+
+
+def paint(line, g):
+    """line with SGR added: styles are set per character on the plain, already cut text, so the visible width is
+    the plain width whatever the escapes."""
+    text, kind, data = str(line), getattr(line, "kind", "plain"), getattr(line, "data", None) or {}
+    st = [None] * len(text)
+
+    def span(a, b, style):
+        for i in range(max(0, a), min(len(text), b)):
+            st[i] = style
+
+    def glyph_runs(a, b):
+        by = {g["used"]: "used", g["rest"]: "rest", g["band"]: "band", g["empty"]: "faint", g["clip"]: "hot"}
+        for i in range(max(0, a), min(len(text), b)):
+            st[i] = by.get(text[i], st[i])
+    if kind == "title":
+        span(0, len("FLEET BURN"), "inv")
+        span(len("FLEET BURN"), len(text) - 6, "dim")
+        span(len(text) - 6, len(text), "acc")
+    elif kind == "legend":
+        span(0, len(text), "dim")
+        glyph_runs(0, len(text))
+    elif kind in ("wait-head", "wait-more"):
+        span(0, len(text), "wait")
+    elif kind == "wait-row":
+        n, tail = data["name_w"], data["tail"]
+        span(0, n, "b")
+        span(n, len(text) - tail, "wait")
+        span(len(text) - tail, len(text), "new" if data.get("aged") else "dim")
+    elif kind in ("head", "rule", "double", "detail", "park", "more", "dim"):
+        span(0, len(text), "dim")
+    elif kind == "lane":
+        n, show_h1, bar_w = data["name_w"], data["show_h1"], data["bar_w"]
+        span(0, n, "b")
+        span(n + 1, n + 5, STATE_STYLE.get(data["state"], "dim"))
+        at = n + 5
+        if show_h1:
+            span(at, at + 6, "hot" if data["hot"] else "dim")
+            at += 6
+        span(at + 1, at + 1 + bar_w, "dim")
+        glyph_runs(at + 1, at + 1 + bar_w)
+        span(at + 1 + bar_w, len(text), "rest" if data["projected"] else "dim")
+    elif kind == "desk":
+        n = data["name_w"]
+        span(n + 1, n + 5, STATE_STYLE.get(data["state"], "dim"))
+        span(n + 18, len(text), "wait" if data["waits"] else "dim")
+    elif kind == "fleet":
+        span(0, len(text), "b")
+    elif kind == "rest":
+        span(0, len(text), "rest")
+    elif kind == "week":
+        span(0, 4, "inv")
+        glyph_runs(5, len(text))
+        if data.get("unknown"):
+            span(12, len(text), "new")
+    elif kind == "reset":
+        span(0, len(text), "hot" if data.get("short") else "dim")
+    elif kind == "fits":
+        span(0, len(text), "dim")
+        span(6, len(text), "work" if data.get("fits") else "hot" if data.get("fits") is False else "new")
+    out, cur = [], None
+    for ch, style in zip(text, st):
+        if style != cur:
+            out.append(RESET if style is None else (RESET if cur else "") + SGR[style])
+            cur = style
+        out.append(ch)
+    if cur:
+        out.append(RESET)
+    return "".join(out)
+
+
+def render(m, width, g, rows=None, color=False):
+    """The frame as lines, none wider than width (visible columns; color adds escapes only); rows cuts the lane list
+    to fit a pane that tall."""
+    lines = _render(m, width, g, rows)
+    return [paint(ln, g) for ln in lines] if color else [str(ln) for ln in lines]
+
+
+def _render(m, width, g, rows=None):
+    if width < TINY:
+        return [fit("FLEET BURN", width, g)]
+    labels = [label(r) for r in m["lanes"] if r["readable"]]
+    name_w, bar_w, show_h1 = layout(width, max([LABEL] + [min(12, width_of(t)) for t in labels]))
     rule, dbl = g["rule"] * width, g["double"] * width
     stamp = time.strftime("%H:%M", time.localtime(to_epoch(m["at"])))
-    head = [pad("FLEET BURN  out tokens, ranked by last hour", width - 6, g) + pad(stamp, 6, g, right=True),
-            fit("bar: used %s rest %s error %s  full bar = %s out" % (g["used"], g["rest"], g["band"], k(SCALE)),
-                width, g)]
+    title = "FLEET BURN  out tokens, ranked by last hour"
+    if width - 6 < len(title):
+        title = "FLEET BURN  by 1h out"
+    legend = "bar: used %s rest %s error %s  full bar = %s out" % (g["used"], g["rest"], g["band"], k(SCALE))
+    if width < len(legend):
+        legend = "%s used %s rest %s error, full %s" % (g["used"], g["rest"], g["band"], k(SCALE))
+    head = [tag("title", pad(title, width - 6, g) + pad(stamp, 6, g, right=True)), tag("legend", fit(legend, width, g))]
+
+    def h1(text):
+        return " %5s" % text if show_h1 else ""
     pinned = []
     if m["pinned"]:
-        pinned.append(fit("WAITING ON SOMEONE (pinned) ", width, g).ljust(width, g["rule"]))
+        pinned.append(tag("wait-head", fit("WAITING ON SOMEONE (pinned) ", width, g).ljust(width, g["rule"])))
         for p in m["pinned"][:PINNED]:
             on = ",".join(sorted({c["on"] for c in p["calls"]})) or ""
             tail = " %s %s" % (on, age(p["ageSecs"])) if on else " " + age(p["ageSecs"])
             what = p["reason"] or ", ".join(c["id"] for c in p["calls"])
-            pinned.append(pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail)
+            row = pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail
+            tail_n = len(" " + age(p["ageSecs"]))  # the age at the end of the row
+            pinned.append(tag("wait-row", fit(row, width, g),
+                              {"name_w": name_w, "tail": tail_n, "aged": p["ageSecs"] is not None}))
     if len(m["pinned"]) > PINNED:
-        pinned.append(fit("+%d more waiting" % (len(m["pinned"]) - PINNED), width, g))
-    lanes = [fit("%s %-4s %5s %-*s %s" % (pad("lane", name_w, g), "st", "1h", BAR, "used+rest", "sofar+rest"),
-                 width, g), rule]
+        pinned.append(tag("wait-more", fit("+%d more waiting" % (len(m["pinned"]) - PINNED), width, g)))
+    lanes = [tag("head", fit("%s %-4s%s %s %s" % (pad("lane", name_w, g), "st", h1("1h"), pad("used+rest", bar_w, g),
+                                                  "sofar+rest"), width, g)),
+             tag("rule", rule)]
     blocks = []
     for r in m["lanes"]:
-        b = bar(r, g)
+        b = bar(r, g, bar_w)
         if not r["readable"]:
-            mid, lab = pad("no usage reader", BAR, g), "?"
+            mid, lab = pad("no usage reader", bar_w, g), "?"
         else:
-            mid, lab = (b if b is not None else pad("?", BAR, g)), label(r)
-        one = fit("%s %-4s %5s %s %s" % (name_cell(r["name"], name_w, g), r["state"], k(r["h1Out"]), mid, lab), width, g)
-        tag = " [%s]" % fit(basis_text(r), max(8, width // 2 - 3), g)
-        two = pad("  " + (r["doing"] or ""), width - width_of(tag), g) + tag
-        blocks.append([one, fit(two, width, g)])
+            mid, lab = (b if b is not None else pad("?", bar_w, g)), label(r)
+        one = tag("lane", fit("%s %-4s%s %s %s" % (name_cell(r["name"], name_w, g), r["state"], h1(k(r["h1Out"])),
+                                                  mid, lab), width, g),
+                  {"name_w": name_w, "bar_w": bar_w, "show_h1": show_h1, "state": r["state"],
+                   "hot": (_number(r["h1Out"]) or 0) >= HOT,
+                   "projected": not r["closing"] and "?" not in lab})
+        basis = " [%s]" % fit(basis_text(r), max(8, width // 2 - 3), g)
+        two = pad("  " + (r["doing"] or ""), width - width_of(basis), g) + basis
+        blocks.append([one, tag("detail", fit(two, width, g))])
     p = m["parked"]
-    park = [fit("+%d parked lanes  24h %s out  %s c.read" % (p["count"], k(p["h24Out"]), k(p["h24CacheRead"])),
-                width, g)] if p["count"] else []
+    parked = "+%d parked lanes  24h %s out  %s c.read" % (p["count"], k(p["h24Out"]), k(p["h24CacheRead"]))
+    park = [tag("park", fit(parked, width, g))] if p["count"] else []
     desks = []
     if m["desks"]:
-        desks = [fit("%s %-4s %5s %5s %s" % (pad("desk", name_w, g), "st", "1h", "24h", "doing / waits"), width, g),
-                 rule]
+        desks = [tag("head", fit("%s %-4s %5s %5s %s" % (pad("desk", name_w, g), "st", "1h", "24h", "doing / waits"),
+                                 width, g)), tag("rule", rule)]
         for d in m["desks"]:
-            desks.append(fit("%s %-4s %5s %5s %s" % (name_cell(d["name"], name_w, g), d["state"], k(d["h1Out"]),
-                                                    k(d["h24Out"]), d["doing"]), width, g))
+            waits = bool(re.match(r"[1-9]\d* calls? open", d["doing"] or ""))
+            desks.append(tag("desk", fit("%s %-4s %5s %5s %s" % (name_cell(d["name"], name_w, g), d["state"],
+                                                                k(d["h1Out"]), k(d["h24Out"]), d["doing"]), width, g),
+                             {"name_w": name_w, "state": d["state"], "waits": waits}))
     f = m["fleet"]
     h1, h24 = f["h1"] or {}, f["h24"] or {}
-    foot = [dbl,
-            fit("FLEET  1h %s out  24h %s out  so far %s%s" % (k(h1.get("out")), k(h24.get("out")), k(f["soFarOut"]),
-                                                             " (lower bound)" if f["soFarLowerBound"] else ""),
-                width, g),
-            fit("       1h %s c.read  24h %s c.read" % (k(h1.get("cacheRead")), k(h24.get("cacheRead"))), width, g),
-            fit("rest of all goals %s out%s" % ("~" + k(f["restOut"]) if f["restOut"] is not None else "?",
-                                                " (lower bound)" if f["restLowerBound"] else ""), width, g)]
+    foot = [tag("double", dbl),
+            tag("fleet", fit("FLEET  1h %s out  24h %s out  so far %s%s" % (
+                k(h1.get("out")), k(h24.get("out")), k(f["soFarOut"]),
+                " (lower bound)" if f["soFarLowerBound"] else ""),
+                width, g)),
+            tag("dim", fit("       1h %s c.read  24h %s c.read" % (k(h1.get("cacheRead")), k(h24.get("cacheRead"))),
+                           width, g)),
+            tag("rest", fit("rest of all goals %s out%s" % ("~" + k(f["restOut"]) if f["restOut"] is not None else "?",
+                                                " (lower bound)" if f["restLowerBound"] else ""), width, g))]
     for n in ("claude", "codex"):
         w = f["weekly"][n]
         if w["leftPercent"] is None:
-            foot.append(fit("WEEK %-6s ? %s" % (n, w["why"]), width, g))
+            foot.append(tag("week", fit("WEEK %-6s ? %s" % (n, w["why"]), width, g), {"unknown": True}))
             continue
         full = int(round(w["leftPercent"] * 25 / 100))
-        foot.append(fit("WEEK %-6s %s%s %g%% left" % (n, g["used"] * full, g["empty"] * (25 - full), w["leftPercent"]),
-                        width, g))
+        foot.append(tag("week", fit("WEEK %-6s %s%s %g%% left" % (n, g["used"] * full, g["empty"] * (25 - full),
+                                                              w["leftPercent"]), width, g)))
         if w["resetsAt"]:
             reset = time.strftime("%a %H:%M", time.localtime(to_epoch(w["resetsAt"])))
             when = ("lasts to the %s reset" if w["lasts"] else "runs out before the %s reset" if w["lasts"] is False
                     else "resets %s") % reset
-            foot.append(fit("            " + when + (" (~%g%% used then)" % w["atReset"]
-                                                     if _number(w["atReset"]) is not None else ""), width, g))
+            foot.append(tag("reset", fit("            " + when + (" (~%g%% used then)" % w["atReset"]
+                                                                  if _number(w["atReset"]) is not None else ""),
+                                         width, g), {"short": w["lasts"] is False}))
     fits = f["fitsBeforeReset"]
-    foot.append(fit("fits? %s" % ("yes" if fits else "no" if fits is False else "?"), width, g))
+    foot.append(tag("fits", fit("fits? %s" % ("yes" if fits else "no" if fits is False else "?"), width, g),
+                    {"fits": fits}))
     if not m["extra"]["available"]:
-        foot.append(fit("? = unknown; new data: %s" % m["extra"]["why"], width, g))
+        foot.append(tag("dim", fit("? = unknown; new data: %s" % m["extra"]["why"], width, g)))
 
     def frame(n):
         lines = head + pinned + lanes + [ln for b in blocks[:n] for ln in b]
         if n < len(blocks):
-            lines.append(fit("+%d more lanes" % (len(blocks) - n), width, g))
+            lines.append(tag("more", fit("+%d more lanes" % (len(blocks) - n), width, g)))
         return lines + park + desks + foot
     n = len(blocks)
     if rows:
@@ -443,6 +622,24 @@ def now_epoch():
     return to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time()
 
 
+def pane_size():
+    """(columns, lines) of the tty stdout writes to, read now; an inherited $COLUMNS goes stale on a resize, so the
+    tty wins and shutil (which reads $COLUMNS first) is only the fallback when stdout is not a tty."""
+    try:
+        size = os.get_terminal_size(sys.__stdout__.fileno())
+        if size.columns > 0:
+            return size.columns, size.lines
+    except (OSError, ValueError, AttributeError):
+        pass
+    size = shutil.get_terminal_size(fallback=(60, 49))
+    return size.columns, size.lines
+
+
+def frame_width(width_arg, columns):
+    """--width when given, else the pane's own width, never wider (#649: a 40-column floor wrapped a narrower pane)."""
+    return width_arg or max(1, columns)
+
+
 def watch(secs, width_arg):
     g = glyphs()
     out = sys.stdout
@@ -450,20 +647,55 @@ def watch(secs, width_arg):
     def stop(*_):
         raise SystemExit(0)
     signal.signal(signal.SIGTERM, stop)
+    # A resize wakes the wait through a pipe: a handler alone would not cut a sleep short (PEP 475 resumes it), and
+    # one that raised could land inside build() and read as a failed read.
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def winch(*_):
+        try:
+            os.write(wake_w, b"w")
+        except OSError:
+            pass
+
+    def drain():
+        try:
+            while os.read(wake_r, 4096):
+                pass
+        except OSError:
+            pass
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, winch)
     out.write("\x1b[?25l\x1b[H\x1b[J")
     out.flush()
+    model, failed, due = None, None, 0.0
+    color = use_color(out)
     try:
         while True:
-            size = shutil.get_terminal_size(fallback=(60, 49))
-            width = width_arg or max(MIN_WIDTH, size.columns)
+            if time.monotonic() >= due:  # new data on the --watch cadence only; a resize redraws what it has
+                try:
+                    model, failed = build(now_epoch()), None
+                except Exception as e:  # one bad read must not end the pane
+                    model, failed = None, e
+                due = time.monotonic() + secs
+            columns, rows = pane_size()
+            width = frame_width(width_arg, columns)
             try:
-                lines = render(build(now_epoch()), width, g, rows=max(5, size.lines - 1))
-            except Exception as e:  # one bad read must not end the pane
+                if model is None:
+                    raise failed or RuntimeError("no data")
+                lines = render(model, width, g, rows=max(5, rows - 1), color=color)
+            except Exception as e:
                 lines = [fit("fleet burn-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
                              width, g)]
             out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
             out.flush()
-            time.sleep(secs)
+            ready, _, _ = select.select([wake_r], [], [], max(0.0, due - time.monotonic()))
+            if ready:  # a drag sends a burst: wait until it settles (bounded), then draw once at the final size
+                drain()
+                settle = time.monotonic() + 1.0
+                while time.monotonic() < settle and select.select([wake_r], [], [], 0.1)[0]:
+                    drain()
     except KeyboardInterrupt:
         pass
     finally:
@@ -491,8 +723,7 @@ def main(argv):
     if a.json:
         print(json.dumps(m, indent=1))
         return 0
-    width = a.width or max(MIN_WIDTH, shutil.get_terminal_size(fallback=(60, 49)).columns)
-    print("\n".join(render(m, width, glyphs())))
+    print("\n".join(render(m, frame_width(a.width, pane_size()[0]), glyphs(), color=use_color())))
     return 0
 
 

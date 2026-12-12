@@ -7,14 +7,19 @@ through sys.modules, so these tests hold before and after it lands.
 Run: python3 -m unittest test/test_burn_pane.py
 """
 import hashlib
+import fcntl
 import json
 import os
+import pty
+import re
 import select
 import shutil
 import signal
 import subprocess
 import sys
+import struct
 import tempfile
+import termios
 import time
 import types
 import unicodedata
@@ -141,7 +146,8 @@ class Base(unittest.TestCase):
         self.usage("d2", (2000, 10000, 20000))
 
     def env(self, **kw):
-        e = {a: b for a, b in os.environ.items() if not a.startswith(("FLEET_", "CODEX_", "TMUX", "CLAUDE_"))}
+        e = {a: b for a, b in os.environ.items() if not a.startswith(("FLEET_", "CODEX_", "TMUX", "CLAUDE_"))
+             and a not in ("COLUMNS", "LINES", "NO_COLOR")}  # #649: the tty sets width and color, not the caller
         e.update({"HOME": self.dir, "FLEET_STATE": self.state, "FLEET_CLAUDE_HOME": self.claude,
                   "CODEX_HOME": self.codex, "FLEET_CONFIG_DIR": os.path.join(self.dir, "cfg"),
                   "FLEET_ROLES_FILE": os.path.join(self.dir, "roles.toml"),
@@ -474,6 +480,242 @@ class Extra(Base):
         self.assertLessEqual(len(lines), 26)
         self.assertTrue(any(ln.startswith("+") and ln.endswith("more lanes") for ln in lines), lines)
         self.assertTrue(any(ln.startswith("FLEET ") for ln in lines))  # the total stays on screen
+
+
+# ---------------------------------------------------------------- #649: the frame fits the pane it runs in
+
+SGR_RE = re.compile("\x1b\\[[0-9;]*m")
+COLOR = "\x1b[38;5;"
+
+
+def winsize(fd, cols, rows=50):
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+class Pty:
+    """`fleet burn-pane` on a pty that is its controlling tty, so a TIOCSWINSZ on the master makes the kernel send it
+    SIGWINCH, as tmux does when it resizes a pane. Reads the master all the time (a full pty blocks the child)."""
+
+    def __init__(self, test, args, cols, **env):
+        test.write_roster()
+        self.master, slave = pty.openpty()
+        winsize(slave, cols)
+
+        def ctty():
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        self.p = subprocess.Popen([FLEET, "burn-pane"] + list(args), env=test.env(TERM="xterm", **env), stdin=slave,
+                                  stdout=slave, stderr=slave, start_new_session=True, preexec_fn=ctty, close_fds=True)
+        os.close(slave)
+        self.buf = b""
+        test.addCleanup(self.close)
+
+    def frames(self):
+        """Every finished frame so far, as lists of lines (the pty turns \n into \r\n)."""
+        text = SGR_RE.sub("", self.buf.decode("utf-8", "replace"))  # widths are visible columns, not escape bytes
+        out = [[ln.lstrip("\r\n") for ln in body.split("\x1b[J")[0].split("\x1b[K")][:-1]
+               for body in text.split("\x1b[H")[1:] if "\x1b[J" in body]
+        return [f for f in out if f]  # the first \x1b[H is the setup clear, not a frame
+
+    def until(self, ok, bound):
+        deadline = time.time() + bound
+        while time.time() < deadline:
+            if ok(self.frames()):
+                return True
+            r, _, _ = select.select([self.master], [], [], 0.5)
+            if r:
+                try:
+                    chunk = os.read(self.master, 65536)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                self.buf += chunk
+        return ok(self.frames())
+
+    def close(self):
+        if self.p.poll() is None:
+            self.p.send_signal(signal.SIGTERM)
+            deadline = time.time() + 30
+            while self.p.poll() is None and time.time() < deadline:  # keep reading so its last write can't block
+                if select.select([self.master], [], [], 0.2)[0]:
+                    try:
+                        os.read(self.master, 65536)
+                    except OSError:
+                        break
+            if self.p.poll() is None:
+                self.p.kill()
+            self.p.wait(timeout=30)
+        try:
+            os.close(self.master)
+        except OSError:
+            pass
+
+
+def widest(frame):
+    return max(cols(ln) for ln in frame) if frame else 0
+
+
+class Fit(Extra):
+    """In process: a frame drawn for N columns is never wider than N, and the used+rest label survives a narrow pane."""
+
+    def test_no_line_past_the_width_at_40_46_60_120(self):
+        m = self.pane.build(NOW)
+        for w in (40, 46, 60, 120):
+            lines = self.pane.render(m, w, self.pane.UNICODE)
+            self.assertEqual([ln for ln in lines if cols(ln) > w], [], w)
+
+    def test_narrow_pane_keeps_the_label(self):
+        m = self.pane.build(NOW)
+        for w, cells in ((46, 16), (40, 10)):
+            row = [ln for ln in self.pane.render(m, w, self.pane.UNICODE) if ln.startswith("api")][0]
+            self.assertTrue(row.endswith(" 61k+~61k"), (w, row))  # not cut at the edge
+            self.assertIn(" 24k ", row, (w, row))  # 1h still shown at 40
+            bar = re.search("[█▓░·>]+", row).group(0)
+            self.assertEqual(len(bar), cells, (w, row))
+            # the scale stays: 61k of 160k used, 122k with the rest
+            self.assertEqual(bar.count("█"), int(round(61000 * cells / 160000)), row)
+
+    def test_a_wide_label_is_kept_whole(self):
+        # 10 and more columns: 1.2M used and ~800k left; the bar gives way, the label does not
+        m = self.pane.build(NOW)
+        big = json.loads(json.dumps([r for r in m["lanes"] if r["name"] == "api-retry-fix"][0]))
+        big.update({"name": "big-spender", "soFarOut": 1200000})
+        big["rest"]["out"] = 800000
+        m["lanes"].insert(0, big)
+        for w in (40, 46, 59):
+            lines = self.pane.render(m, w, self.pane.UNICODE)
+            row = [ln for ln in lines if ln.startswith("big")][0]
+            self.assertTrue(row.endswith(" 1.2M+~800k"), (w, row))
+            self.assertEqual([ln for ln in lines if cols(ln) > w], [], w)
+
+    def test_hot_is_a_big_hour_not_any_hour(self):
+        p = self.pane
+        lines = p.render(p.build(NOW), 60, p.UNICODE, color=True)
+        hot = "\x1b[1;38;5;%dm" % p._xterm256("#f85149")
+        row = lambda name: [ln for ln in lines if name in ln and "█" in ln][0]  # noqa: E731
+        self.assertIn(hot + "   24k", row("api-retry-fix"))   # 24k: hot, as the design
+        self.assertNotIn(hot, row("pr-review-118"))           # 2k: plain, as the design's 2.0k
+        self.assertNotIn(hot, row("release-prep"))            # 400
+
+    def test_very_narrow_drops_the_1h_column_then_one_line(self):
+        m = self.pane.build(NOW)
+        row = [ln for ln in self.pane.render(m, 30, self.pane.UNICODE) if ln.startswith("api")][0]
+        self.assertNotIn("24k", row)
+        self.assertTrue(row.endswith(" 61k+~61k"), row)
+        for w in (8, 12, 20, 30):
+            self.assertEqual([ln for ln in self.pane.render(m, w, self.pane.UNICODE) if cols(ln) > w], [], w)
+        self.assertEqual(self.pane.render(m, 8, self.pane.UNICODE), ["FLEET B…"])
+
+    def test_color_adds_escapes_only(self):
+        # #649 color: design 5's palette as 256-color SGR; with the escapes taken out it is the plain frame exactly
+        m = self.pane.build(NOW)
+        for w in (30, 40, 46, 60, 120):
+            plain = self.pane.render(m, w, self.pane.UNICODE)
+            painted = self.pane.render(m, w, self.pane.UNICODE, color=True)
+            self.assertEqual([SGR_RE.sub("", ln) for ln in painted], plain, w)
+            self.assertEqual([ln for ln in painted if cols(SGR_RE.sub("", ln)) > w], [], w)
+            self.assertTrue(all(ln.endswith("\x1b[0m") or "\x1b[" not in ln for ln in painted), w)  # no style leaks
+            self.assertFalse(any("\x1b" in ln for ln in plain), w)
+
+    def test_color_follows_the_design(self):
+        p = self.pane
+        sgr = lambda hexcode, bold=False: "\x1b[%s38;5;%dm" % ("1;" if bold else "", p._xterm256(hexcode))  # noqa
+        self.assertEqual(p._xterm256("#3fb950"), 71)   # work green
+        self.assertEqual(p._xterm256("#d29922"), 172)  # wait amber
+        self.assertEqual(p._xterm256("#58a6ff"), 75)   # used so far
+        lines = p.render(p.build(NOW), 60, p.UNICODE, color=True)
+        wait = [ln for ln in lines if "WAITING ON SOMEONE" in ln][0]
+        self.assertTrue(wait.startswith(sgr("#d29922", True)), repr(wait))
+        row = [ln for ln in lines if "api-retry-fix" in ln and "24k" in ln][0]
+        self.assertIn(sgr("#58a6ff") + "█" * 8, row)          # used: blue
+        self.assertIn(sgr("#d29922") + "▓" * 7, row)          # projected rest: amber
+        self.assertIn(sgr("#d29922") + " 61k+~61k", row)      # the label has a projection
+        self.assertIn(sgr("#f85149", True) + "   24k", row)   # 1h out is hot
+        self.assertTrue(lines[0].startswith("\x1b[38;5;%d;48;5;%dmFLEET BURN" % (p._xterm256("#0d1117"),
+                                                                                 p._xterm256("#c9d1d9"))), lines[0])
+        done = [ln for ln in lines if "release-prep" in ln and "done" in ln][0]
+        self.assertIn(sgr("#6e7681") + " 88k+done", done)     # nothing left to project: dim
+
+    def test_use_color_rules(self):
+        class Tty:
+            def isatty(self):
+                return True
+
+        class Pipe:
+            def isatty(self):
+                return False
+        saved = {k: os.environ.pop(k, None) for k in ("NO_COLOR", "TERM")}
+
+        def restore():
+            for k, v in saved.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+        self.assertTrue(self.pane.use_color(Tty()))
+        self.assertFalse(self.pane.use_color(Pipe()))
+        os.environ["NO_COLOR"] = "1"
+        self.assertFalse(self.pane.use_color(Tty()))
+        os.environ["NO_COLOR"] = ""  # no-color.org: an empty value does not turn color off
+        self.assertTrue(self.pane.use_color(Tty()))
+        os.environ["TERM"] = "dumb"
+        self.assertFalse(self.pane.use_color(Tty()))
+
+    def test_full_layout_from_60(self):
+        m = self.pane.build(NOW)
+        row = [ln for ln in self.pane.render(m, 60, self.pane.UNICODE) if ln.startswith("api")][0]
+        self.assertEqual(len(re.search("[█▓░·>]+", row).group(0)), 20, row)
+
+
+class FitWatch(Base):
+    """On a real pty: the pane's own width with no --width, a resize followed at once, --width still wins."""
+
+    def test_resize_is_followed_before_the_next_refresh(self):
+        # --watch 60: on main the next frame comes a minute later, so a frame at the new width within 15s is the fix
+        t = Pty(self, ("--watch", "60"), 100)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
+        self.assertEqual(widest(t.frames()[0]), 100)  # the rule runs the pane's full width
+        winsize(t.master, 46)
+        ok = t.until(lambda fs: len(fs) >= 2 and widest(fs[-1]) == 46, 15)
+        self.assertTrue(ok, [widest(f) for f in t.frames()])
+        self.assertEqual([ln for ln in t.frames()[-1] if cols(ln) > 46], [])
+        self.assertTrue(t.frames()[-1][0].startswith("FLEET BURN"), t.frames()[-1][:2])
+
+    def test_pane_under_40_columns_gets_its_own_width(self):
+        t = Pty(self, ("--watch", "60"), 32)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
+        self.assertEqual(widest(t.frames()[0]), 32)
+
+    def test_width_overrides_the_pane(self):
+        t = Pty(self, ("--watch", "60", "--width", "50"), 100)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
+        self.assertEqual(widest(t.frames()[0]), 50)
+        winsize(t.master, 70)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 2, 15), len(t.frames()))
+        self.assertEqual(widest(t.frames()[-1]), 50)
+
+    def test_color_on_a_tty_not_with_no_color_or_a_pipe(self):
+        t = Pty(self, ("--watch", "60"), 60)
+        self.assertTrue(t.until(lambda fs: len(fs) >= 1, 60), t.buf[-2000:])
+        self.assertIn(COLOR.encode(), t.buf)
+        self.assertEqual(widest(t.frames()[0]), 60)  # the escapes do not count as columns
+        n = Pty(self, ("--watch", "60"), 60, NO_COLOR="1")
+        self.assertTrue(n.until(lambda fs: len(fs) >= 1, 60), n.buf[-2000:])
+        self.assertNotIn(COLOR.encode(), n.buf)
+        self.assertNotIn("\x1b[", self.run_pane("--width", "60"))  # a pipe: plain text
+
+    def test_a_stale_columns_does_not_win_over_the_tty(self):
+        # one frame, and --watch: $COLUMNS from the shell that started the pane says 200, the pane is 46
+        t = Pty(self, (), 46, COLUMNS="200")
+        t.until(lambda fs: t.p.poll() is not None, 60)  # keep reading: a small pty buffer blocks the child
+        t.until(lambda fs: False, 1)  # and what is left after it exits
+        self.assertEqual(t.p.wait(timeout=30), 0)
+        lines = [ln.rstrip("\r") for ln in SGR_RE.sub("", t.buf.decode("utf-8", "replace")).split("\n") if ln.strip()]
+        self.assertTrue(lines and lines[0].startswith("FLEET BURN"), lines[:2])
+        self.assertEqual(max(cols(ln) for ln in lines), 46)
+        w = Pty(self, ("--watch", "60"), 46, COLUMNS="200")
+        self.assertTrue(w.until(lambda fs: len(fs) >= 1, 60), w.buf[-2000:])
+        self.assertEqual(widest(w.frames()[0]), 46)
 
 
 if __name__ == "__main__":

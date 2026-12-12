@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- The burn pane fits its pane (fixes #649). `fleet burn-pane --watch` drew a frame for the width the pane had when the frame began, and the desk layout starts the pane in a full-size window before it moves into its deskA cell, so every row wrapped until the next redraw (30 seconds later). It now redraws at once on a resize (SIGWINCH) with the data it last read, reads the width from its tty (an inherited `$COLUMNS` no longer wins), and with no `--width` uses the pane's own width, never more: the 40-column floor that wrapped a narrower pane is gone (`--width` still takes at least 40). Below 60 columns lane names shorten, the bar narrows and then the 1h column goes, so the used+rest label stays. At 60 columns and above the frame is unchanged.
+- The burn pane draws in color (refs #649). It was black and white; design 5's palette is now drawn as 256-color SGR: the lane state (working green, waiting amber, idle gray), the runway bar (used blue, projected rest amber, error band dark amber), a 1h figure that is not zero, new data such as a wait's age, the accent on the clock. Color only on a terminal: `NO_COLOR` (any value), `TERM=dumb` or output to a pipe or file draw plain text. The width is counted on the visible characters, so color never makes a row wrap.
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.
