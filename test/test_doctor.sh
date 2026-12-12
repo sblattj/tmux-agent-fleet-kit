@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# test_doctor.sh: `fleet doctor install` (issue #83) against a scratch kit with two release tags and a scratch HOME
+# test_doctor.sh: `fleet doctor install` (issue #83) against a scratch kit with release and rc tags and a scratch HOME
 # installed by the real install/claude.sh and install/agy.sh. One PASS/FAIL line per assertion; exits 1 on any FAIL. Never touches the
 # real HOME. Also checks the one-desk.sh entry point (`fleet decisions desk`, `desk-path`).
 set -u
@@ -14,16 +14,22 @@ eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (want '$3' got '$2')"; 
 command -v jq >/dev/null 2>&1 || { echo "FAIL jq is required for this test"; exit 1; }
 command -v git >/dev/null 2>&1 || { echo "FAIL git is required for this test"; exit 1; }
 
-# ---- a scratch kit: this tree (tracked files plus the working changes) as v0.1.0, then a skill edit as v0.2.0
+# ---- a scratch kit: this tree (tracked files plus the working changes) as v0.1.0 (also tagged v0.1.0-rc.1), then a
+# skill edit only the v0.2.0-rc.1 tag has, then a different edit as v0.2.0 (issue #624: rc tags count as releases)
 KIT=$tmp/kit; mkdir -p "$KIT"
 (cd "$SRC" && tar -cf - --exclude .git --exclude __pycache__ --exclude '*.pyc' .) | (cd "$KIT" && tar -xf -)
 g() { git -C "$KIT" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false -c tag.gpgsign=false "$@" >/dev/null 2>&1; }
 echo 0.1.0 > "$KIT/VERSION"
-g init -q; g add -A; g commit -q -m v0.1.0; g tag -a v0.1.0 -m v0.1.0
+g init -q; g add -A; g commit -q -m v0.1.0; g tag -a v0.1.0 -m v0.1.0; g tag -a v0.1.0-rc.1 -m v0.1.0-rc.1
+cp "$KIT/skills/launching-a-goal-lane/SKILL.md" "$tmp/goal-lane.v0.1.0"
+printf '\nA line only v0.2.0-rc.1 has.\n' >> "$KIT/skills/launching-a-goal-lane/SKILL.md"
+echo 0.2.0-rc.1 > "$KIT/VERSION"
+g add -A; g commit -q -m v0.2.0-rc.1; g tag -a v0.2.0-rc.1 -m v0.2.0-rc.1
+cp "$tmp/goal-lane.v0.1.0" "$KIT/skills/launching-a-goal-lane/SKILL.md"
 printf '\nA line added in v0.2.0.\n' >> "$KIT/skills/launching-a-goal-lane/SKILL.md"
 echo 0.2.0 > "$KIT/VERSION"
 g add -A; g commit -q -m v0.2.0; g tag -a v0.2.0 -m v0.2.0
-eq "scratch kit has two release tags" "$(git -C "$KIT" tag | tr '\n' ' ')" "v0.1.0 v0.2.0 "
+eq "scratch kit has release and rc tags" "$(git -C "$KIT" tag | tr '\n' ' ')" "v0.1.0 v0.1.0-rc.1 v0.2.0 v0.2.0-rc.1 "
 
 # ---- a scratch HOME installed by the real installer (stub claude on PATH)
 H=$tmp/home; mkdir -p "$H/.claude"
@@ -309,6 +315,7 @@ eq "linked skill" "$(v skill 'agy skill checking-a-peer-before-relaying')" linke
 eq "copy identical to this kit" "$(v skill 'agy skill refuting-claims-before-opening-a-call')" copied
 eq "copy of the v0.1.0 skill: stale" "$(v skill 'agy skill launching-a-goal-lane')" stale
 eq "stale names the release" "$(jq -r '.items[] | select(.name == "agy skill launching-a-goal-lane") | .detail' "$tmp/doc.json")" "identical to the v0.1.0 release"
+# (v0.1.0-rc.1 has the same tree: the final release is named ahead of its own rc, issue #624)
 eq "drifted desk.sh: the desk skill is edited" "$(v skill 'agy skill running-the-decisions-desk')" edited
 eq "removed skill: missing" "$(v skill 'agy skill retiring-the-fleet-into-handoffs')" missing
 eq "forked desk skill: foreign desk.sh" "$(v desk.sh 'agy skill running-the-decisions-desk-fork')" foreign
@@ -326,6 +333,21 @@ eq "read-only: HOME file list unchanged" "$after_ls" "$before_ls"
 "$KIT/bin/fleet" doctor install > "$tmp/doc.txt" 2>&1
 if grep -q '^foreign  desk.sh' "$tmp/doc.txt" && grep -q 'doctor install: 8 finding(s)' "$tmp/doc.txt"; then
   pass "text output names the foreign desk.sh and the count"; else fail "text output (got: $(tail -1 "$tmp/doc.txt"))"; fi
+
+# ---- issue #624: a copy identical to an rc release (one no final release has) is stale, named for that rc
+mkdir -p "$tmp/rc"; git -C "$KIT" archive v0.2.0-rc.1 skills/launching-a-goal-lane | tar -xf - -C "$tmp/rc"
+for d in "$S" "$C"; do rm -rf "${d:?}/launching-a-goal-lane"; cp -R "$tmp/rc/skills/launching-a-goal-lane" "$d/"; done
+doc
+eq "rc copy: agy stale" "$(v skill 'agy skill launching-a-goal-lane')" stale
+eq "rc copy: agy names the rc" "$(jq -r '.items[] | select(.name == "agy skill launching-a-goal-lane") | .detail' "$tmp/doc.json")" "identical to the v0.2.0-rc.1 release"
+eq "rc copy: claude stale" "$(v skill 'claude skill launching-a-goal-lane')" stale
+case $(jq -r '.items[] | select(.name == "claude skill launching-a-goal-lane") | .detail' "$tmp/doc.json") in
+  *"the same as the v0.2.0-rc.1 release"*) pass "rc copy: claude names the rc" ;;
+  *) fail "rc copy: claude detail lacks the rc name" ;;
+esac
+eq "control: the drifted desk skill is still edited" "$(v skill 'agy skill running-the-decisions-desk')" edited
+rm -rf "${S:?}/launching-a-goal-lane" "${C:?}/launching-a-goal-lane"; mkdir -p "$S/launching-a-goal-lane"
+cp -R "$tmp/skills/launching-a-goal-lane/." "$S/launching-a-goal-lane/"; cp -R "$KIT/skills/launching-a-goal-lane" "$C/"
 
 # ---- rules rendered by an older release: stale by header
 sed -i.bak '1s/v0\.2\.0,/v0.1.0,/' "$H/.config/fleet/AGENTS.fleet.md"; rm -f "$H/.config/fleet/AGENTS.fleet.md.bak"

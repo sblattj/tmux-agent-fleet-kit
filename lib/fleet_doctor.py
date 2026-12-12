@@ -9,7 +9,7 @@ installed one while CLAUDE_CODE_EXECUTABLE / CODEX_PATH is unset. Asks the npm r
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
   copied    a copy identical to this kit
-  stale     a copy identical to an older kit release (vX.Y.Z), or a live desk running role text older than the
+  stale     a copy identical to an older kit release (vX.Y.Z or an rc), or a live desk running role text older than the
             kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME), or a whosaid older than the
             version outbox.json needs (issue #599: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or
             send --snapshot, 1.66.0 for adapter.posted)
@@ -137,14 +137,17 @@ _TAGS = None
 
 
 def release_tags():
-    """vX.Y.Z tags of this checkout, newest first; [] for a copied tree (no .git) or no git."""
+    """Every version tag the kit ships (vX.Y.Z and its pre-releases such as vX.Y.Z-rc.N), newest first, with a final
+    release ahead of its own rcs, so a tree the same in v1.0.0 and v1.0.0-rc.17 is named v1.0.0 (issue #624: an
+    old-rc copy reads as stale, named for its rc, not as edited); [] for a copied tree (no .git) or no git."""
     global _TAGS
     if _TAGS is None:
         if git("rev-parse", "--git-dir") is None:
             _TAGS = []
         else:
-            out = git("tag", "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname") or ""
-            _TAGS = [t for t in out.split() if "-" not in t]
+            # versionsort.suffix=- sorts vX.Y.Z-anything before vX.Y.Z, whatever the user's git config says
+            out = git("-c", "versionsort.suffix=-", "tag", "--list", "v[0-9]*.[0-9]*.[0-9]*", "--sort=-v:refname") or ""
+            _TAGS = out.split()
     return _TAGS
 
 

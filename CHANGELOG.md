@@ -6,6 +6,7 @@
 
 - `fleet-auth-githost whoami` could answer "the browser is not signed in" for a signed-in browser: it read the page's login and its load state in two separate reads, so a first read taken while the page was still loading, followed by a second one after it finished, looked like a loaded page with no login. Both now come from one read. This was the `test_auth_idp_front` flake (#621).
 - Test fix: `test_migration_v1.py` could read its writer-pid file between its creation and the pid being written, and fail on an empty pid. The file is now written whole and swapped in, and read once (#622).
+- `fleet doctor install` matches installed skill copies against rc tags too, so a copy a release candidate left behind reads as stale and names that rc, not as edited with local changes; a final release is still named ahead of its own rcs (#624).
 
 ## v1.0.0 (2026-12-11)
 
