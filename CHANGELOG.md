@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Tests
+
+- `test_roles_tick_hooks.py`'s RENEW timeout case could fail with `rc=-15` instead of 124 when the suite ran in parallel. `test_outbox_refresh.py` cleaned up with a box-wide `pkill -f "sleep 30"` (and `"sleep 20"`), which also matched other test files' `sh -c "sleep 30 & ..."`. Its markers are now unique to its own process and matched as the whole command line, with a self-test that a foreign `sleep 30` is never matched. No product change (#638).
+
 ## v1.0.3 (2026-12-12)
 
 A patch on v1.0.2: OUTBOX reads the Teams chat itself to find out whether an unclear send or a draft you sent by hand went out, instead of asking you, and two auth tests stop failing on a test browser that was still starting. Behavior changes, see Changed: the chat read needs whosaid 1.68.0 and `adapter.arrived` in outbox.json, and restart your OUTBOX desk after the update.
