@@ -126,7 +126,7 @@ class TestPreset(Base):
             self.assertEqual(self.get("idle_park", r), ("off", "kit"), r)
         # untouched by the preset
         self.assertEqual(self.get("cost_tag", "route"), ("", "kit"))
-        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX", "kit"))
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH OUTBOX INBOX", "kit"))  # #587
         self.assertEqual(self.get("register_renew"), ("", "kit"))
         # the model preset is Claude only
         self.assertEqual(self.get("model", "route", "--cli", "codex"), ("", "kit"))
@@ -600,9 +600,10 @@ class TestCompat(Base):
                 a = self.py(old, *(c + extra))
                 b = self.py(ROLES_PY, *(c + extra))
                 want = a.stdout
-                if c[:2] == ["get", "desks"]:  # #208 adds LISTEN, #230 OUTBOX: the intended changes to the default desks
-                    self.assertIn("BROWSE", want, c + extra)
-                    want = want.replace("BROWSE", "BROWSE LISTEN OUTBOX", 1)
+                if c[:2] == ["get", "desks"]:  # #587: the default is the 1.x desks, no longer v0.38's (plus #208, #230)
+                    self.assertIn("ROUTE DECIDE AUTH WATCH LEARN BROWSE\t" if extra else "ROUTE DECIDE AUTH WATCH LEARN BROWSE\n",
+                                  want, c + extra)
+                    want = want.replace("ROUTE DECIDE AUTH WATCH LEARN BROWSE", "ROUTE DECIDE AUTH OUTBOX INBOX", 1)
                 if c == ["get", "model", "worker", "--cli", "codex"]:
                     self.assertEqual(want, "\tkit\n" if extra else "\n", c + extra)
                     want = "gpt-6.2-sol" + want

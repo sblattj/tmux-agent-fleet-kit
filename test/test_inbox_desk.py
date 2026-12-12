@@ -85,10 +85,14 @@ class TestRolesEntry(Base):
         self.assertIn("inbox", self.roles_mod.ROLES)
         self.assertIn("INBOX", self.roles_mod.DESKS)
 
-    def test_inbox_is_opt_in_never_a_kit_desk(self):
-        self.assertIn("INBOX", self.roles_mod.OPT_IN_DESKS)
-        self.assertNotIn("INBOX", self.roles_mod.KIT_DESKS)
-        self.assertNotIn("INBOX", self.resolve("desks")[0])
+    def test_kit_desks_are_the_1x_desks(self):
+        """Issue #587: the kit default is what 1.x `fleet desks up` starts with no desks line, INBOX included."""
+        self.assertEqual(self.resolve("desks"), (["ROUTE", "DECIDE", "AUTH", "OUTBOX", "INBOX"], "kit"))
+        self.assertEqual(self.resolve("night_desks"), (["OUTBOX"], "kit"))
+        for desk in ("WATCH", "LEARN", "BROWSE", "LISTEN"):
+            self.assertNotIn(desk, self.roles_mod.KIT_DESKS)
+            self.assertNotIn(desk, self.roles_mod.KIT_NIGHT_DESKS)
+        self.assertEqual(self.roles_mod.show()["desksRetired"], [])  # a kit default is never flagged
 
     def test_control_outbox_is_still_a_kit_desk(self):
         self.assertIn("OUTBOX", self.resolve("desks")[0])

@@ -323,6 +323,37 @@ class Migration(unittest.TestCase):
         self.command(candidate / "bin/fleet", "inbox", "sources", "accept", "mail-a")
         self.assertEqual(sorted(self.inbox_accepted(candidate)["sources"]), ["mail-a"])
 
+    def test_fleet_already_on_1_0_takes_the_retired_desks_out_of_roles_toml(self):
+        """Issue #620: a box that moved on 1.0.0 kept WATCH, LEARN, BROWSE and LISTEN in its roles.toml desks line. Its
+        next update takes them out, puts INBOX in for WATCH and LISTEN, says so, keeps the earlier file, and a rerun
+        changes nothing."""
+        old = self.hook_tree().rename(self.tmp / "v1.0.0")  # 1.0.0's list of entries: without the roles step
+        source = (old / "lib/fleet_update_migration.py").read_text()
+        source, count = re.subn(r'"fleet_migration_settings:roles_units",\s*', "", source)
+        self.assertEqual(count, 1)
+        (old / "lib/fleet_update_migration.py").write_text(source)
+        self.state_fixture()
+        text = '# mine\ndesks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN"]  # 0.x\n\n[cli]\ndesks = "claude"\n'
+        self.config.mkdir(parents=True, exist_ok=True)
+        (self.config / "roles.toml").write_text(text)
+        self.run_hook(old)
+        self.assertEqual((self.config / "roles.toml").read_text(), text)  # 1.0.0 left it as it was
+        candidate = self.hook_tree()
+        self.assertIn("take WATCH, LEARN, BROWSE, LISTEN out of roles.toml's desks line, INBOX in their place",
+                      self.run_hook(candidate, "--dry-run").stdout)
+        self.assertEqual((self.config / "roles.toml").read_text(), text)  # a preview writes nothing
+        out = self.run_hook(candidate).stdout
+        self.assertIn("migration: roles.toml desks: took out WATCH, LEARN, BROWSE, LISTEN, retired in 1.0; INBOX takes "
+                      "the place of WATCH and LISTEN", out)
+        self.assertEqual((self.config / "roles.toml").read_text(),
+                         '# mine\ndesks = ["ROUTE", "DECIDE", "AUTH", "INBOX"]  # 0.x\n\n[cli]\ndesks = "claude"\n')
+        self.assertEqual((self.work / "units/roles-desks/roles.toml").read_text(), text)
+        self.assertEqual(json.loads((self.work / "backup.json").read_text())["entries"][-1],
+                         "fleet_migration_settings:roles_units")
+        after = (self.config / "roles.toml").read_bytes()
+        self.assertNotIn("roles.toml desks", self.run_hook(candidate).stdout)
+        self.assertEqual((self.config / "roles.toml").read_bytes(), after)
+
     def test_claude_off_tag_fast_forward_then_restore_exact_commit(self):
         install, target = self.release("v0.70.1", off_tag=True)
         self.state_fixture()

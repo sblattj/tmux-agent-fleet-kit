@@ -117,7 +117,7 @@ class TestRolesSettings(unittest.TestCase):
         self.assertEqual(self.get("wake", "watch"), ("", "kit"))
         self.assertEqual(self.get("cost_tag"), ("", "kit"))
         self.assertEqual(self.get("register_renew"), ("", "kit"))
-        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX", "kit"))  # OUTBOX since #230
+        self.assertEqual(self.get("desks"), ("ROUTE DECIDE AUTH OUTBOX INBOX", "kit"))  # OUTBOX since #230, the 1.x desks since #587
         p = self.run_("roles", "check")
         self.assertEqual(p.returncode, 0)
         self.assertIn("the kit defaults apply", p.stdout)
@@ -140,7 +140,10 @@ class TestRolesSettings(unittest.TestCase):
         rr = json.loads(self.get("register_renew")[0])
         self.assertEqual(rr, {"every": "30m", "run": "acme-register --renew # not a comment"})
         p = self.run_("roles", "check")
-        self.assertEqual((p.returncode, p.stdout.strip()), (0, "%s: valid" % self.file))
+        lines = p.stdout.strip().splitlines()
+        self.assertEqual((p.returncode, lines[0]), (0, "%s: valid" % self.file))
+        self.assertEqual([ln.split(" is retired")[0].rsplit(": ", 2)[1:] for ln in lines[1:]],
+                         [["key desks", "WARN WATCH"]])  # #587: a retired desk is a warning, the file stays valid
 
     def test_per_role_values_for_one_cli(self):
         self.write(PER_CLI)

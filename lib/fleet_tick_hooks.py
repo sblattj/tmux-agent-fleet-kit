@@ -178,7 +178,8 @@ def _src_word(src):
 
 def _inbox_opted_in(settings):
     """Issue #345: INBOX is opt-in. True when the desks line names it or roster.json has a lane with role inbox."""
-    if "INBOX" in (fleet_roles.resolve("desks", settings=settings)[0] or []):
+    v, src = fleet_roles.resolve("desks", settings=settings)
+    if src == "file" and "INBOX" in (v or []):  # #587: the kit default names INBOX now; only the file's line opts in
         return True
     r = _read_json(os.path.join(_state(), "roster.json"), {})
     return isinstance(r, dict) and any(isinstance(v, dict) and v.get("role") == "inbox" for v in r.values())

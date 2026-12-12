@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #269: `fleet night on|off|status`. On turns the night desks off (#268; default WATCH LEARN LISTEN OUTBOX,
+# Issue #269: `fleet night on|off|status`. On turns the night desks off (#268; default OUTBOX since #587,
 # roles.toml night_desks), parks each idle pr-loop lane (a busy one, with a young unread message, stays up) and turns
 # WATCH, LEARN and LISTEN auto off after saving them. A message to a night-parked lane is held, with no reopen. Every
 # roster model stays as it was. Off brings back exactly what on took down, on their own session ids, and restores auto;

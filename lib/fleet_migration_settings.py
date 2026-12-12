@@ -399,3 +399,180 @@ def inbox_units(ctx):
     label = ("write INBOX's accepted sources: none yet, the next poll asks about each" if late else
              "write INBOX's accepted sources from inbox.toml")
     return [InboxAccepted(ctx, "inbox-accepted", label, {"sources": sources, "late": late})]
+
+
+# Issue #620: roles.toml's desks line, which a 0.x box may still have with the desks 1.0 retired.
+STANDS_IN = ("WATCH", "LISTEN")  # a desks line naming either one starts INBOX (fleet_desks_retired.inbox_runs)
+
+
+def roles_file(ctx):
+    """roles.toml in the config root, or None when $FLEET_ROLES_FILE points at another file, which is the human's."""
+    path = ctx.roots.target("config", "roles.toml")
+    named = importlib.import_module("fleet_roles").path()
+    return path if os.path.realpath(named) == os.path.realpath(path) else None
+
+
+def list_tokens(body):
+    """The items of a one-line TOML list body as written (quotes and case kept), as fleet_roles._split_list splits them."""
+    items, cur, quote = [], [], None
+    for char in body:
+        if quote:
+            cur.append(char)
+            if char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+            cur.append(char)
+        elif char == ",":
+            items.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(char)
+    items.append("".join(cur).strip())
+    if items and items[-1] == "":
+        items.pop()  # a trailing comma
+    return items
+
+
+def desks_line(text, path, key="desks"):
+    """(index, line without its end) of the top-level KEY line (desks or night_desks), or None. Refuses a file
+    `fleet roles check` refuses."""
+    roles = importlib.import_module("fleet_roles")
+    try:
+        doc = roles.parse(text)
+        roles.validate(doc)
+    except roles.RolesError as exc:
+        raise core.Refusal(f"{path}: {exc}; correct it (fleet roles check) and run the update again") from exc
+    if key not in doc["top"]:
+        return None
+    index = doc["top"][key][1] - 1
+    return index, text.splitlines()[index]
+
+
+def without_retired(line, key="desks"):
+    """(the KEY line without the retired desks, the names dropped, INBOX put in). In a desks line INBOX takes the place
+    of the first WATCH or LISTEN when the line does not name it, so the same desks start; a night_desks line gets no
+    INBOX, which runs through the night on 1.x unless the line names it (#587). The comment and spacing stay."""
+    roles = importlib.import_module("fleet_roles")
+    retired = importlib.import_module("fleet_desks_retired").RETIRED
+    code = roles._strip_comment(line)
+    lead = len(line) - len(line.lstrip())
+    if line[lead:lead + len(code)] != code or not code.endswith("]") or "[" not in code:
+        raise core.Refusal(f"roles.toml: can't read its {key} line; take out " + ", ".join(retired) + " by hand and run "
+                           "the update again")
+    start = code.index("[") + 1
+    body = code[start:-1]
+    tokens = list_tokens(body)
+    names = [str(roles._scalar(token, 0, key)).upper() for token in tokens]
+    inbox = key == "desks" and "INBOX" not in names and any(name in STANDS_IN for name in names)
+    kept, dropped = [], []
+    for token, name in zip(tokens, names):
+        if name not in retired:
+            kept.append(token)
+            continue
+        dropped.append(name)
+        if inbox and name in STANDS_IN and not any(t[1:-1] == "INBOX" for t in kept):
+            kept.append(token[0] + "INBOX" + token[0])
+    inner = body[:len(body) - len(body.lstrip())] + ", ".join(kept) + ("," if body.rstrip().endswith(",") else "") + \
+        body[len(body.rstrip()):]
+    new = code[:start] + inner + "]"
+    return line[:lead] + new + line[lead + len(code):], dropped, inbox
+
+
+def with_line(text, index, line):
+    lines = text.splitlines(keepends=True)
+    end = lines[index][len(lines[index].rstrip("\r\n")):]
+    lines[index] = line + end
+    return "".join(lines)
+
+
+class RolesDesks(core.Unit):
+    """Takes the retired desks out of roles.toml's desks line (#620), or its night_desks line (#587). Only that line
+    changes. The whole earlier file is
+    kept in this unit's private directory next to the migration backup, and an undo puts the earlier line back while the
+    line is still the one this unit wrote; a line the human changed since is theirs and stays.
+
+    plan: key (desks or night_desks), before, after (the line), dropped (the names taken out), inbox (INBOX was put in).
+    """
+
+    @property
+    def path(self):
+        return self.ctx.roots.target("config", "roles.toml")
+
+    @property
+    def line_key(self):
+        return self.plan.get("key", "desks")
+
+    def current(self):
+        """(text, mode, index, KEY line), or (None, mode, None, None) without a file or that line."""
+        text, mode = read_text(self.path)
+        found = desks_line(text, self.path, self.line_key) if text is not None else None
+        return (text, mode, *found) if found else (text, mode, None, None)
+
+    def note(self):
+        more = "; INBOX takes the place of WATCH and LISTEN, so the same desks start" if self.plan["inbox"] else ""
+        return (f"roles.toml {self.line_key}: took out {', '.join(self.plan['dropped'])}, retired in 1.0{more}; the earlier file is "
+                f"{self.record.get('saved', 'in the migration backup')}")
+
+    def preflight(self):
+        line = self.current()[3]
+        if line != self.plan["before"] and not (self.started and line == self.plan["after"]):
+            raise core.Refusal(f"{self.path}: the {self.line_key} line changed since the update looked at it; run the update "
+                               "again")
+
+    def apply(self):
+        text, mode, index, line = self.current()
+        if line == self.plan["after"]:
+            return
+        if line != self.plan["before"]:
+            raise core.Refusal(f"{self.path}: the {self.line_key} line changed since the update looked at it; run the update "
+                               "again")
+        if "saved" not in self.record:
+            saved = self.ctx.private(self) / "roles.toml"
+            core.atomic_file(saved, text.encode("utf-8"), 0o600)
+            self.remember(saved=str(saved))
+        new = with_line(text, index, self.plan["after"])
+        if desks_line(new, self.path, self.line_key)[1] != self.plan["after"]:
+            raise core.Refusal(f"{self.path}: can't rewrite its {self.line_key} line; take out {', '.join(self.plan['dropped'])} "
+                               "by hand and run the update again")
+        core.atomic_file(self.path, new.encode("utf-8"), mode)
+
+    def done(self):
+        return self.current()[3] == self.plan["after"]
+
+    def undo(self):
+        text, mode, index, line = self.current()
+        if line == self.plan["after"]:
+            core.atomic_file(self.path, with_line(text, index, self.plan["before"]).encode("utf-8"), mode)
+
+    def undone(self):
+        return self.current()[3] != self.plan["after"]
+
+
+def roles_units(ctx):
+    """Added after 1.0.0 (#620, #587), so a fleet that already moved gets them on its next update: one unit for the
+    desks line and one for the night_desks line, each when its line names a retired desk."""
+    path = roles_file(ctx)
+    text = read_text(path)[0] if path else None
+    if text is None:
+        return []
+    roles = importlib.import_module("fleet_roles")
+    units = []
+    for key, unit_key in (("desks", "roles-desks"), ("night_desks", "roles-night-desks")):
+        found = desks_line(text, path, key)
+        if not found:
+            continue
+        after, dropped, inbox = without_retired(found[1], key)
+        if not dropped:
+            continue
+        old, new = roles.parse(text), roles.parse(with_line(text, found[0], after))
+        kept = [d for d in roles.validate(old)[key] if d not in dropped] + (["INBOX"] if inbox else [])
+        want = [d for d in roles.DESKS if d in kept] if key == "desks" else kept  # validate sorts desks, not night_desks
+        if roles.validate(new).get(key) != want or \
+                {**old, "top": {**old["top"], key: None}} != {**new, "top": {**new["top"], key: None}}:
+            raise core.Refusal(f"{path}: can't rewrite its {key} line; take out {', '.join(dropped)} by hand and run "
+                               "the update again")
+        label = f"take {', '.join(dropped)} out of roles.toml's {key} line" + (", INBOX in their place" if inbox else "")
+        units.append(RolesDesks(ctx, unit_key, label, {"key": key, "before": found[1], "after": after,
+                                                       "dropped": dropped, "inbox": inbox}))
+    return units

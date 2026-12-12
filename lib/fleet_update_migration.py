@@ -293,10 +293,13 @@ class Step:
 # they come after the restarts), fleet_migration_desks:late_units (services on, old desks closed, the invoking pane
 # last), fleet_migration_readback. fleet_migration_settings:inbox_units (INBOX's accepted sources, #574) came after rc.4;
 # it sits before late_units, so the list is there before that turns the services back on.
+# fleet_migration_settings:roles_units (the retired desks out of roles.toml's desks line, #620) came after 1.0.0; it sits
+# before late_units too, which may close the pane the update was typed in.
 # The backup names the entries it was made from. An entry that a later release adds runs once on a fleet that already
 # finished, so a correction to a released unit is a new entry, for example fleet_migration_settings:second_units.
 UNIT_MODULES = ("fleet_migration_save", "fleet_migration_install", "fleet_migration_desks", "fleet_migration_settings",
-                "fleet_migration_settings:inbox_units", "fleet_migration_desks:late_units", "fleet_migration_readback")
+                "fleet_migration_settings:inbox_units", "fleet_migration_settings:roles_units",
+                "fleet_migration_desks:late_units", "fleet_migration_readback")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
 TESTED_DESK_CLIS = ("claude", "agy", "opencode", "kiro")
@@ -414,7 +417,8 @@ class Ctx:
 
 
 class Unit:
-    """One step of the migration. Nothing in it prints: the label is the only text core shows.
+    """One step of the migration. Nothing in it prints: core shows the label in a preview, and after a run that applied
+    it the line from note(), when the unit has one.
 
     plan holds everything the unit decided while it was made, as plain JSON. Core saves it before the first change
     and, after a kill, makes the unit again from it with the same constructor. units(ctx) is not called again then,
@@ -1019,6 +1023,7 @@ class Journal:
         self.backup_path = roots.work / "backup.json"
         self.path = roots.work / "journal.json"
         self.entries, self.rows, self.units = [], [], {}
+        self.applied = []  # the units this run applied, for their notes
         self.phase = self.digest = None
         self.settled = 0
         check_workspace(roots)
@@ -1150,6 +1155,7 @@ class Journal:
                 raise Refusal(f"{unit.key}: the result is not there after this step; run the update again")
             self.mark(unit, "finished")
             ran += 1
+            self.applied.append(unit)
         lost = [unit for unit in units[self.settled:] if not unit_call(unit, "done")]
         for unit in lost:
             self.mark(unit, "started")
@@ -1257,6 +1263,9 @@ def operate(roots, args):
     # #626: the steps this run applied, the count of the lines the dry run lists; the backup also keeps earlier ones
     earlier = f", {len(journal.rows) - ran} earlier ones in the backup" if len(journal.rows) > ran else ""
     say(f"migration: finished, {ran} {'step' if ran == 1 else 'steps'}{earlier}; the backup is in {roots.work}")
+    for unit in journal.applied:
+        if callable(getattr(unit, "note", None)):
+            say(f"migration: {unit.note()}")
     if first:
         for line in command_source_notices(roots) + outbox_send_notices(roots):
             say(line)

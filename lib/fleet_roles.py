@@ -88,8 +88,10 @@ MODEL_ROLES = ROLES + ("probe",)  # [model] also takes probe (a probe lane resol
 DESKS = ("ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN", "OUTBOX", "INBOX")
 # issue #230: OUTBOX is a default desk now (it was opt-in under #151); a roles.toml desks line still picks the set.
 # issue #345: INBOX (mail and chat) is opt-in: only a desks line or `fleet desks up --only INBOX` starts it
-OPT_IN_DESKS = ("INBOX",)
-KIT_DESKS = tuple(d for d in DESKS if d not in OPT_IN_DESKS)
+OPT_IN_DESKS = ("INBOX",)  # 0.x only: on 1.x INBOX is a default desk (bin/fleet-desks wanted)
+# issue #587: the kit default is the 1.x desks, what `fleet desks up` starts with no desks line. Only a desks line in
+# roles.toml changes what starts (bin/fleet-desks and bin/fleet-lifecycle read the file's line, never this default).
+KIT_DESKS = ("ROUTE", "DECIDE", "AUTH", "OUTBOX", "INBOX")
 REQUIRED_DESKS = ("ROUTE", "DECIDE")
 # ROUTE runs the tick, DECIDE is where the human answers, and LISTEN (issue #230) follows live calls: never parked
 PARKABLE = ("auth", "watch", "learn", "browse", "outbox", "inbox")
@@ -126,7 +128,8 @@ TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_
        "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
-KIT_NIGHT_DESKS = ["WATCH", "LEARN", "LISTEN", "OUTBOX"]
+# issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
+KIT_NIGHT_DESKS = ["OUTBOX"]
 # issue #147: the cost-mode preset, the layer between roles.toml and the kit. Only these keys; never cost_tag, desks
 # or register_renew. Model is Claude only, as [model] is.
 COST_PRESET = {
@@ -341,7 +344,7 @@ def _validate_night_keys(top, s):
     if k in top:
         v, n = top[k]
         if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
-            raise RolesError(n, k, "a list of desk names, e.g. [\"WATCH\", \"LEARN\"]")
+            raise RolesError(n, k, "a list of desk names, e.g. [\"OUTBOX\", \"INBOX\"]")
         up = [x.upper() for x in v]
         for x in up:
             if x not in DESKS:
@@ -784,6 +787,7 @@ def show(settings=None, mode=None, cli=None):
     for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
         v, src = resolve(k, settings=s)
         out[k] = {"value": v, "source": src}
+    out["desksRetired"] = retired_desks(out["desks"]["value"]) if out["desks"]["source"] == "file" else []
     out["cli"] = {}
     for role in CLI_ROLES:
         v, src, why = explain("cli", role, settings=s)
@@ -805,6 +809,40 @@ def show(settings=None, mode=None, cli=None):
     return out
 
 
+RETIRED_DESKS = ("WATCH", "LEARN", "BROWSE", "LISTEN")  # fleet_desks_retired.RETIRED, without its imports
+
+
+def retired_desks(desks):
+    """Issue #620: the desks of a roles.toml desks line that 1.0 retired. Nothing starts them."""
+    return [d for d in desks if d in RETIRED_DESKS]
+
+
+TAKEN_OVER = {"WATCH": "pr-loop lanes follow PRs, INBOX reads mail and chat", "LEARN": "DECIDE keeps the lessons of "
+              "answered calls", "LISTEN": "INBOX watches live calls", "BROWSE": "worker lanes with --needs browser, or "
+              "fleet browser-job request, do browser work"}  # README "Roles"
+
+
+def retired_warnings(p, doc):
+    """Issue #587: one `roles.toml:LINE: key K: WARN ...` line per retired desk in the desks or night_desks line. A
+    warning, never invalid: nothing starts a retired desk, so the file still means what it says for every other desk."""
+    out = []
+    for key in ("desks", "night_desks"):
+        v, n = doc["top"].get(key, (None, 0))
+        for d in retired_desks([str(x).upper() for x in v] if isinstance(v, list) else []):
+            out.append("%s:%s: key %s: WARN %s is retired in 1.0 (%s); take it out of the line (fleet update does it "
+                       "once)" % (p, n, key, d, TAKEN_OVER[d]))
+    return out
+
+
+def retired_line(names, desks):
+    """The `fleet roles show` line for a desks line DESKS that still names the retired NAMES."""
+    inbox = [d for d in names if d in ("WATCH", "LISTEN")] if "INBOX" not in desks else []
+    more = ("; while the line names %s and not INBOX, INBOX starts in their place, so put INBOX in when you take them "
+            "out" % " or ".join(inbox)) if inbox else ""
+    return ("desks: RETIRED %s: retired in 1.0, nothing starts them; take them out of the desks line (fleet update "
+            "does it once)%s" % (", ".join(names), more))
+
+
 def check():
     """(ok, lines): lines name the file, then each finding as `roles.toml:LINE: key K: why`."""
     p = path()
@@ -812,12 +850,13 @@ def check():
         return True, ["no %s: the kit defaults apply" % p]
     try:
         with open(p) as f:
-            validate(parse(f.read()))
+            doc = parse(f.read())
+        validate(doc)
     except RolesError as e:
         return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why)]
     except (OSError, UnicodeDecodeError) as e:
         return False, ["%s: can't read: %s" % (p, e)]
-    return True, ["%s: valid" % p]
+    return True, ["%s: valid" % p] + retired_warnings(p, doc)
 
 
 def _fmt(v):
@@ -875,6 +914,8 @@ def main(argv):
                     "%s %s (%s)" % (k, _fmt(row["value"]), row["source"]) for k, row in values.items())))
         for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
             print("%s: %s (%s)" % (k, _fmt(out[k]["value"]), out[k]["source"]))
+            if k == "desks" and out["desksRetired"]:
+                print(retired_line(out["desksRetired"], out["desks"]["value"]))
         print("compact threshold: %s" % ", ".join(
             "%s %s (%s)" % (c, r["value"], r["source"]) for c, r in out["compact"].items()))
         cm = out["costMode"]

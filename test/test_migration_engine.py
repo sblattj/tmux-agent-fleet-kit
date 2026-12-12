@@ -1323,6 +1323,157 @@ class Settings(Case):
                 self.assertEqual(self.files(), before)
 
 
+class RetiredDesksInRoles(Case):
+    """Issue #620: the move takes the desks 1.0 retired out of roles.toml's desks line, and the same desks start."""
+    modules = ("fleet_migration_settings:roles_units",)
+
+    def roles(self):
+        return self.path("config/roles.toml").read_text()
+
+    def plan(self):
+        return settings.roles_units(core.Ctx(core.Roots(), ROOT, "preview"))
+
+    def test_retired_names_go_with_a_note_a_backup_and_a_rollback(self):
+        text = ('# my fleet\ncost_tag = "x"\ndesks = ["ROUTE", "DECIDE", "AUTH", "WATCH", "LEARN", "BROWSE", "LISTEN"]'
+                '  # the 0.x set\n\n[cli]\ndesks = "claude"  # not this desks\n')
+        self.put("config/roles.toml", text)
+        out = self.run_it()
+        self.assertEqual(self.roles(), text.replace('"WATCH", "LEARN", "BROWSE", "LISTEN"', '"INBOX"'))
+        saved = self.state / "migration-1.0/units/roles-desks/roles.toml"
+        self.assertEqual(saved.read_text(), text)
+        self.assertEqual(oct(saved.stat().st_mode & 0o777), "0o600")
+        self.assertIn(f"migration: roles.toml desks: took out WATCH, LEARN, BROWSE, LISTEN, retired in 1.0; INBOX takes the "
+                      f"place of WATCH and LISTEN, so the same desks start; the earlier file is {saved}\n", out)
+        self.assertEqual(self.plan(), [])
+        self.run_it(rollback=True)
+        self.assertEqual(self.roles(), text)
+
+    def test_only_live_desks_is_left_byte_for_byte(self):
+        for text in (None, 'cost_tag = "x"\n', 'desks = ["ROUTE", "DECIDE", "AUTH", "OUTBOX", "INBOX"]  # mine\n',
+                     "desks = [ 'route','decide' ,]\r\n[cli]\ndesks = \"claude\"\n"):
+            with self.subTest(text=text):
+                self.fresh()
+                if text is not None:
+                    self.put("config/roles.toml", text)
+                self.assertEqual(self.plan(), [])
+                before = self.files()
+                out = self.run_it()
+                self.assertEqual(self.files(), before)
+                self.assertNotIn("roles.toml", out)
+
+    def test_the_same_desks_start(self):
+        retired = importlib.import_module("fleet_desks_retired")
+        cases = (('["ROUTE", "DECIDE", "WATCH"]', '["ROUTE", "DECIDE", "INBOX"]'),
+                 ('["ROUTE", "DECIDE", "LISTEN", "AUTH"]', '["ROUTE", "DECIDE", "INBOX", "AUTH"]'),
+                 ('["ROUTE", "LEARN", "DECIDE", "BROWSE"]', '["ROUTE", "DECIDE"]'),
+                 ('["INBOX", "ROUTE", "WATCH", "DECIDE", "LISTEN"]', '["INBOX", "ROUTE", "DECIDE"]'),
+                 ("[ 'route', 'decide', 'learn', 'watch', ]", "[ 'route', 'decide', 'INBOX', ]"),
+                 ('["ROUTE","DECIDE","BROWSE"]', '["ROUTE", "DECIDE"]'))
+        for line, wanted in cases:
+            for off in ({}, {"INBOX": {}}):
+                with self.subTest(line=line, off=off):
+                    self.fresh()
+                    self.put("state/desks-off.json", off)
+                    self.put("config/roles.toml", f"desks = {line}\n")
+                    roles = importlib.import_module("fleet_roles")
+                    before = roles.load(warn=False)[0]["desks"]
+                    self.run_it()
+                    self.assertEqual(self.roles(), f"desks = {wanted}\n")
+                    after = roles.load(warn=False)[0]["desks"]
+                    self.assertFalse(set(after) & set(retired.RETIRED))
+                    self.assertEqual(retired.inbox_runs(after, off), retired.inbox_runs(before, off))
+                    self.assertEqual(set(after) - {"INBOX"}, set(before) - set(retired.RETIRED) - {"INBOX"})
+
+    def test_a_line_the_human_changed_since_is_theirs(self):
+        text = 'desks = ["ROUTE", "DECIDE", "WATCH"]\n'
+        self.put("config/roles.toml", text)
+        self.run_it()
+        self.put("config/roles.toml", 'desks = ["ROUTE", "DECIDE", "AUTH"]\n')
+        self.run_it(rollback=True)  # not refused: the undo leaves their line
+        self.assertEqual(self.roles(), 'desks = ["ROUTE", "DECIDE", "AUTH"]\n')
+
+    def test_a_roles_file_elsewhere_is_left_alone(self):
+        elsewhere = self.path("other/roles.toml")
+        elsewhere.write_text('desks = ["ROUTE", "DECIDE", "WATCH"]\n')
+        self.put("config/roles.toml", 'desks = ["ROUTE", "DECIDE", "WATCH"]\n')
+        with mock.patch.dict(os.environ, {"FLEET_ROLES_FILE": str(elsewhere)}):
+            self.assertEqual(self.plan(), [])
+
+    def test_a_file_the_check_refuses_refuses_the_move(self):
+        self.put("config/roles.toml", 'desks = ["ROUTE", "WATCH"]\n')  # DECIDE is required
+        with self.assertRaisesRegex(core.Refusal, "fleet roles check"):
+            self.plan()
+
+    def test_roles_show_flags_what_is_left(self):
+        roles = importlib.import_module("fleet_roles")
+        for line, flagged, hint in (('["ROUTE", "DECIDE", "LEARN", "WATCH"]', ["WATCH", "LEARN"], True),
+                                    ('["ROUTE", "DECIDE", "INBOX", "LISTEN"]', ["LISTEN"], False),
+                                    ('["ROUTE", "DECIDE", "INBOX"]', [], False)):
+            with self.subTest(line=line):
+                self.put("config/roles.toml", f"desks = {line}\n")
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    roles.main(["show"])
+                self.assertEqual(roles.show()["desksRetired"], flagged)
+                text = out.getvalue()
+                self.assertEqual("desks: RETIRED " + ", ".join(flagged) in text, bool(flagged))
+                self.assertEqual("put INBOX in" in text, hint)
+        self.path("config/roles.toml").unlink()
+        self.assertEqual(roles.show()["desksRetired"], [])  # the kit default is not the human's line
+
+    def test_night_desks_lose_the_retired_desks_and_get_no_inbox(self):
+        """Issue #587's acceptance: night_desks = ["LISTEN", "OUTBOX"] lists only OUTBOX after the move."""
+        text = 'cost_tag = "x"\nnight_desks = ["LISTEN", "OUTBOX"]  # quiet hours\n'
+        self.put("config/roles.toml", text)
+        self.assertEqual([u.label for u in self.plan()], ["take LISTEN out of roles.toml's night_desks line"])
+        out = self.run_it()
+        self.assertEqual(self.roles(), 'cost_tag = "x"\nnight_desks = ["OUTBOX"]  # quiet hours\n')
+        saved = self.state / "migration-1.0/units/roles-night-desks/roles.toml"
+        self.assertEqual(saved.read_text(), text)
+        self.assertIn(f"migration: roles.toml night_desks: took out LISTEN, retired in 1.0; the earlier file is {saved}\n",
+                      out)
+        self.assertEqual(self.plan(), [])
+        self.run_it(rollback=True)
+        self.assertEqual(self.roles(), text)
+
+    def test_both_lines_in_one_move_and_one_rollback(self):
+        text = 'desks = ["ROUTE", "DECIDE", "WATCH"]\nnight_desks = ["WATCH", "LEARN"]\n'
+        self.put("config/roles.toml", text)
+        self.assertEqual([u.key for u in self.plan()], ["roles-desks", "roles-night-desks"])
+        self.run_it()
+        # an emptied night_desks line stays: [] is no night desks, as the retired names did nothing on 1.x
+        self.assertEqual(self.roles(), 'desks = ["ROUTE", "DECIDE", "INBOX"]\nnight_desks = []\n')
+        night = importlib.import_module("fleet_night")
+        self.assertEqual(night.night_desks(), ([], "roles.toml night_desks"))
+        self.run_it(rollback=True)
+        self.assertEqual(self.roles(), text)
+
+    def test_roles_check_warns_and_names_who_took_over(self):
+        """Issue #587's acceptance: the check warns for each retired desk in either line, and the file stays valid."""
+        roles = importlib.import_module("fleet_roles")
+        self.put("config/roles.toml", 'desks = ["ROUTE", "DECIDE", "WATCH", "BROWSE", "LISTEN"]\n'
+                                      'night_desks = ["LISTEN", "OUTBOX"]\n')
+        ok, lines = roles.check()
+        self.assertTrue(ok, lines)
+        warns = [ln.split(": ", 1)[1] for ln in lines if "WARN" in ln]
+        self.assertEqual([w.split(" is retired")[0] for w in warns],
+                         ["key desks: WARN WATCH", "key desks: WARN BROWSE", "key desks: WARN LISTEN",
+                          "key night_desks: WARN LISTEN"])
+        for w, who in zip(warns, ("pr-loop lanes", "worker lanes", "INBOX", "INBOX")):
+            self.assertIn("(" + who, w)
+        self.put("config/roles.toml", 'desks = ["ROUTE", "DECIDE", "INBOX"]\nnight_desks = ["OUTBOX"]\n')
+        self.assertEqual(roles.check(), (True, [f"{roles.path()}: valid"]))
+
+    def test_the_kit_night_desks_keep_an_old_desk_the_fleet_still_runs(self):
+        night = importlib.import_module("fleet_night")
+        self.put("state/roster.json", {"ROUTE": {}, "INBOX": {}})  # a 1.x fleet
+        self.assertEqual(night.night_desks(), (["OUTBOX"], "kit"))
+        self.put("state/roster.json", {"ROUTE": {}, "WATCH": {"name": "WATCH", "role": "watch", "mode": "desk"}})
+        self.assertEqual(night.night_desks(), (["OUTBOX", "WATCH"], "kit"))  # not moved yet: down at night, as on 0.x
+        self.put("state/desks-off.json", {"WATCH": {"retired": True, "prior": None}})
+        self.assertEqual(night.night_desks(), (["OUTBOX"], "kit"))
+
+
 class CommandSourceNotice(Case):
     """1.x runs no WATCH command source: the move names each one it leaves behind, in the plan and at the end."""
     RENEW = {"name": "auth-expiry", "kind": "command", "argv": ["fleet", "auth", "renew", "--events"]}

@@ -7,7 +7,7 @@
   fleet night status [--json]                               read-only, any role
   python3 lib/fleet_night.py ls-line                        the `night mode: on (...)` footer of fleet ls
 
-The night desks: --desks, else roles.toml night_desks, else WATCH LEARN LISTEN OUTBOX. ROUTE, DECIDE and AUTH are
+The night desks: --desks, else roles.toml night_desks, else OUTBOX (issue #587; 0.x: WATCH LEARN LISTEN OUTBOX). ROUTE, DECIDE and AUTH are
 never night desks (ROUTE runs the tick, DECIDE is where answers are typed, AUTH answers sign-ins at any hour); naming
 one refuses the whole run before anything changes. Only a desk that is live goes off: one already down (off by hand,
 idle-parked, never launched) is left alone, so `off` leaves it down too.
@@ -39,7 +39,7 @@ import fleet_auto  # noqa: E402
 import fleet_desks_off  # noqa: E402
 import fleet_roles  # noqa: E402
 
-DEFAULT_DESKS = ("WATCH", "LEARN", "LISTEN", "OUTBOX")
+DEFAULT_DESKS = tuple(fleet_roles.KIT_NIGHT_DESKS)  # issue #587: one list, in fleet_roles
 NEVER = {"ROUTE": "ROUTE runs the tick", "DECIDE": "DECIDE is where answers are typed",
          "AUTH": "AUTH answers sign-ins at any hour"}
 DEFAULT_LANE_IDLE = "15m"
@@ -92,18 +92,30 @@ def _roster():
     return fleet_desks_off._roster()
 
 
+def _in_use(desk):
+    """A retired DESK this fleet still runs: no retired record yet and a roster row (lib/fleet_desks_retired.gone)."""
+    try:
+        import fleet_desks_retired
+        return not fleet_desks_retired.gone(desk)
+    except Exception:  # a damaged desks-off.json: nothing starts the old desks, so none is in use
+        return False
+
+
 def night_desks(flag=None):
     """(desks, source). Raises ValueError for a desk that is unknown or one of ROUTE, DECIDE, AUTH."""
     if flag:
         ds, src = [x.strip().upper() for x in flag.split(",") if x.strip()], "--desks"
     else:
         v, s = fleet_roles.resolve("night_desks")
-        ds, src = [str(x).upper() for x in (v or DEFAULT_DESKS)], ("roles.toml night_desks" if s == "file" else "kit")
+        if s == "file":  # #587: the line as written, so [] (a line the update emptied of retired desks) is none
+            ds, src = [str(x).upper() for x in v or []], "roles.toml night_desks"
+        else:  # plus a retired desk still in use on a fleet the update has not moved yet, as the 0.x default had it
+            ds, src = list(DEFAULT_DESKS) + [d for d in fleet_roles.RETIRED_DESKS if _in_use(d)], "kit"
     for d in ds:
         if d in NEVER:
             raise ValueError("%s is never a night desk (%s)" % (d, NEVER[d]))
         if d not in fleet_desks_off.DESKS:
-            raise ValueError("unknown desk %s (night desks: %s)" % (d, " ".join(DEFAULT_DESKS + ("BROWSE",))))
+            raise ValueError("unknown desk %s (night desks: %s)" % (d, " ".join(x for x in fleet_desks_off.DESKS if x not in NEVER and x not in fleet_roles.RETIRED_DESKS)))
     return ds, src
 
 
