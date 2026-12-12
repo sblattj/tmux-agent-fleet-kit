@@ -17,14 +17,13 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_panes import LIST_PANES  # noqa: E402
+from fake_panes import LIST_PANES, SPLIT_JOINED  # noqa: E402
 from no_host_tick import no_host_tick  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REPLY_BOUND = 60  # seconds one reply may take; a poll bound (read() returns as soon as the line is there), not a wait
 
-FAKE_TMUX = r"""#!/bin/sh
-for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
+FAKE_TMUX = r"""#!/bin/sh@SPLIT_JOINED@for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
 case "$3" in
   capture-pane)
@@ -38,7 +37,7 @@ case "$3" in
   paste-buffer) { printf '\342\235\257 '; cat "$0.buf"; printf '\n'; } > "$0.typed"; rm -f "$0.buf" ;;
   list-panes)@LIST_PANES@
 esac
-""".replace("@LIST_PANES@", LIST_PANES)
+""".replace("@LIST_PANES@", LIST_PANES).replace("@SPLIT_JOINED@", SPLIT_JOINED)
 
 
 def h12(path):

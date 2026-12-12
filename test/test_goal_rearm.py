@@ -16,7 +16,7 @@ import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_panes import LIST_PANES  # noqa: E402
+from fake_panes import LIST_PANES, SPLIT_JOINED  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -48,8 +48,7 @@ spec.loader.exec_module(mesh)
 # Issue #550: $0.atchunk N runs the sh script $0.atchunk.sh before the Nth typed chunk lands (a park's C-c mid-typing);
 # Enter on typed text that does not start with `/goal ` writes it as a plain user prompt, as Claude Code would.
 # $0.color draws the typed `/goal` word in colour and the rest plain, as Claude Code does (captured 2026-12-09).
-FAKE_TMUX = r"""#!/bin/sh
-for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
+FAKE_TMUX = r"""#!/bin/sh@SPLIT_JOINED@for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
 drawn() {  # the input text the TUI shows now: the typed text, minus its tail while a lag is pending
   if [ -s "$0.typed" ] && [ -s "$0.lag" ]; then head -c "$(( $(wc -c < "$0.typed") - 10 ))" "$0.typed"
@@ -119,7 +118,7 @@ case "$3" in
     fi ;;
   list-panes)@LIST_PANES@
 esac
-""".replace("@LIST_PANES@", LIST_PANES)
+""".replace("@LIST_PANES@", LIST_PANES).replace("@SPLIT_JOINED@", SPLIT_JOINED)
 
 def calls(path):
     try:

@@ -12,7 +12,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import loopback_httpd  # noqa: E402
-from fake_panes import LIST_PANES  # noqa: E402
+from fake_panes import LIST_PANES, SPLIT_JOINED  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MESH = os.path.join(ROOT, "lib", "fleet_mesh.py")
@@ -27,8 +27,7 @@ FAKE = "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done >> \"$0.argv\
 # a fake tmux that behaves like an idle prompt: capture-pane shows `❯ ` (or $0.screen), display-message reports the
 # cursor right after the glyph, `send-keys -l` (or set-buffer + paste-buffer) makes the input row read the typed
 # text, Enter clears it
-FAKE_TMUX = r"""#!/bin/sh
-for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
+FAKE_TMUX = r"""#!/bin/sh@SPLIT_JOINED@for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
 printf -- '--END--\n' >> "$0.argv"
 case "$3" in
   capture-pane)
@@ -44,7 +43,7 @@ case "$3" in
   paste-buffer) { printf '\342\235\257 '; cat "$0.buf"; printf '\n'; } > "$0.typed"; rm -f "$0.buf" ;;
   list-panes)@LIST_PANES@
 esac
-""".replace("@LIST_PANES@", LIST_PANES)
+""".replace("@LIST_PANES@", LIST_PANES).replace("@SPLIT_JOINED@", SPLIT_JOINED)
 
 
 def keys(path):

@@ -18,3 +18,22 @@ LIST_PANES = r"""
         if [ -n "$row" ]; then printf '%s\n' "$row"; else printf '%s\t0\t0\t0\t\n' "$id"; fi
       done < "$0.panes"
     elif [ -n "$own" ]; then printf '%s\n' "$own"; fi ;;"""
+
+# SPLIT_JOINED: the head of a sh fake of tmux, right after its #! line. tmux runs commands joined by a lone ";"
+# argument in order, and _read_screen (lib/fleet_mesh.py) reads the cursor and the screen that way, in one call
+# (issue #637). This runs each joined command as its own call of the fake, with the same socket flags (-uL SOCK or -u),
+# so each is logged and answered just as when they came in two calls; the first one that fails ends the run.
+SPLIT_JOINED = r"""
+for a in "$@"; do [ "$a" = ";" ] && sj=1; done
+if [ -n "${sj:-}" ]; then
+  if [ "$1" = "-uL" ]; then sp1=$1; sp2=$2; sp='"$sp1" "$sp2"'; shift 2; else sp1=$1; sp='"$sp1"'; shift; fi
+  si=0
+  while [ $# -gt 0 ]; do
+    sc=""
+    while [ $# -gt 0 ] && [ "$1" != ";" ]; do si=$((si + 1)); eval "sa$si=\$1"; sc="$sc \"\$sa$si\""; shift; done
+    [ $# -gt 0 ] && shift
+    eval "\"\$0\" $sp $sc" || exit $?
+  done
+  exit 0
+fi
+"""

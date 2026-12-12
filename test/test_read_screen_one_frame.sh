@@ -9,6 +9,7 @@ HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$HERE/.." && pwd -P)
 unset TMUX TMUX_PANE
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+. "$HERE/no_host_roles.sh"
 
 T=$(mktemp -d "${TMPDIR:-/tmp}/read-screen-frame.XXXXXX")
 . "$HERE/reap_run_procs.sh"
