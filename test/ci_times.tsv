@@ -436,3 +436,4 @@ test_env_isolation.py	0.6
 test_install_inherited_config.py	1.5
 test_migration_inherited_config.py	15
 test_speed_knob_defaults.py	0.5
+test_isolation_guard.py	1.5
