@@ -145,6 +145,7 @@ test_explain.py	1.4
 test_feed.py	30.0
 test_fleet.sh	98.7
 test_fleet_accounts.py	75.5
+test_fleet_overnight_agents.py	0.2
 test_fleet_send.py	1.2
 test_forget.sh	5.0
 test_fsrs.py	0.2
