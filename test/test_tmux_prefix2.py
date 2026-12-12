@@ -16,11 +16,15 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
 HELPER = os.path.join(LIB, "fleet_tmux_prefix2.py")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from own_tmux import kill_own_tmux  # noqa: E402
+
 NOTE = "fleet: backtick twice types a literal backtick (#647)"
 
 
@@ -44,18 +48,23 @@ class Base(unittest.TestCase):
                if k not in ("TMUX", "TMUX_PANE", "CODEX_HOME") and not k.startswith("FLEET_")}
         # a short TMUX_TMPDIR of its own: run_all's TMPDIR is too long for a tmux socket path
         self.tmuxdir = tempfile.mkdtemp(prefix="p2-", dir="/tmp")
-        env.update(TMUX_TMPDIR=self.tmuxdir, FLEET_CONFIG_DIR=self.config, FLEET_STATE=os.path.join(self.tmp, "state"),
+        os.makedirs(os.path.join(self.tmp, "home"))
+        env.update(HOME=os.path.join(self.tmp, "home"), TMUX_TMPDIR=self.tmuxdir, FLEET_CONFIG_DIR=self.config,
+                   FLEET_STATE=os.path.join(self.tmp, "state"),
                    FLEET_TMUX_SESSION="p2fleet", PYTHONDONTWRITEBYTECODE="1")
         self.env = env
         self.servers = []
 
     def tearDown(self):
-        for sock in self.servers:  # always a named socket: -L, or -S for the mktemp TMUX_TMPDIR default
-            argv = ["tmux", "-L", sock] if sock else ["tmux", "-S", os.path.join(self.tmuxdir, "tmux-%d" % os.getuid(),
-                                                                                 "default")]
-            subprocess.run(argv + ["kill-server"], env=self.env, capture_output=True)
-        shutil.rmtree(self.tmp, ignore_errors=True)
-        shutil.rmtree(self.tmuxdir, ignore_errors=True)
+        # kill_own_tmux (#305) kills by -L name under os.environ's TMUX_TMPDIR, so point it at this test's own dir;
+        # the shared-server case's server is the default socket there, `-L default`. A server left behind fails here.
+        try:
+            with mock.patch.dict(os.environ, {"TMUX_TMPDIR": self.tmuxdir}):
+                os.environ.pop("TMUX", None)
+                kill_own_tmux(*[sock or "default" for sock in self.servers])
+        finally:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+            shutil.rmtree(self.tmuxdir, ignore_errors=True)
 
     def tmux_argv(self, sock):
         return ["tmux", "-f", "/dev/null"] + (["-L", sock] if sock else [])

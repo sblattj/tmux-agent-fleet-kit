@@ -90,7 +90,8 @@ sha256() { if command -v shasum >/dev/null; then shasum -a 256 "$1"; else sha256
 
 [ "$#" -eq 2 ] || { echo "usage: $0 SHA LOGDIR" >&2; exit 1; }
 case "$SHA" in
-  *[!0-9a-f]*|"") fail "SHA must be a full 40-character lowercase commit id, got '$SHA'" ;;
+  # the letters spelled out: in a locale like en_US.UTF-8 the range a-f collates as aAbBcCdDeEf, so A to E got in
+  *[!0123456789abcdef]*|"") fail "SHA must be a full 40-character lowercase commit id, got '$SHA'" ;;
 esac
 [ "${#SHA}" -eq 40 ] || fail "SHA must be a full 40-character commit id, got '$SHA'"
 mkdir -p "$LOGDIR" || fail "cannot make LOGDIR $LOGDIR"

@@ -11,7 +11,14 @@ trap 'rm -rf "${T:?}"' EXIT
 fails=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
-check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+# a failed check says what the leg did, so a red under load explains itself
+check() {
+  if eval "$2"; then ok "$1"; else
+    bad "$1"
+    printf '     rc=%s last=%s\n' "${RC:-}" "${LAST:-}"
+    printf '%s\n' "${CALLS:-}" | head -n 3 | sed 's/^/     call: /'
+  fi
+}
 
 # a small repo with two commits and a tag, so the bundle must carry the commit and the tags
 REPO="$T/repo"
@@ -102,6 +109,10 @@ run_leg -- "${SHA:0:12}" "$T/logs-short"
 check "short sha: exit 1 and FAIL" '[ "$RC" -eq 1 ] && fail_line "${SHA:0:12}" && [ -z "$CALLS" ]'
 run_leg -- "$(printf '%s' "$SHA" | tr 'a-f' 'A-F')" "$T/logs-upper"
 check "upper-case sha: exit 1" '[ "$RC" -eq 1 ] && [[ "$LAST" == "GATE-LEG linux FAIL "* ]] && [ -z "$CALLS" ]'
+# an upper-case sha with no F: under en_US.UTF-8 collation the range a-f takes in A to E, so the check must spell the
+# letters out; it is refused as not lowercase, before the commit lookup
+run_leg -- "$(printf '%s' "$SHA" | tr 'a-f' 'A-F' | tr F E)" "$T/logs-upper-nof"
+check "upper-case sha with no F: refused as not lowercase, even under en_US.UTF-8" '[ "$RC" -eq 1 ] && [[ "$LAST" == "GATE-LEG linux FAIL "* ]] && [ -z "$CALLS" ] && [[ "$OUT" == *"lowercase commit id"* ]]'
 run_leg -- 0123456789012345678901234567890123456789 "$T/logs-unknown"
 check "sha not in the repo: exit 1 and FAIL" '[ "$RC" -eq 1 ] && fail_line 0123456789012345678901234567890123456789 && [ -z "$CALLS" ]'
 
