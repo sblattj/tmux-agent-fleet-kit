@@ -17,6 +17,7 @@ from itertools import combinations
 import fleet_calls_table as table
 import fleet_decide_send
 import fleet_decide_lessons
+import fleet_decide_hold as hold
 import fleet_decisions as decisions
 import fleet_mesh as mesh
 import fleet_stale as stale
@@ -319,6 +320,9 @@ def render_view(slots, cards, rows, legacy_open, warnings, width, hidden=(), hei
     shown = {cid for cid in slots if cid}
     count = overflow(cards, shown, now or stale.utcnow())
     footer = wrap(count, width)
+    held = [stale.parse_iso(card["heldUntil"]) for cid, card in cards.items() if card.get("heldUntil") and cid not in shown]
+    if held:
+        footer += wrap(hold.footer(len(held), max(held)), width)
     for cid in slots:
         if cid and cards[cid].get("conflict"):
             footer.append(clip("Warning: " + plain(cards[cid]["conflict"]), width))
@@ -441,6 +445,14 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
         card["stale"] = not fresh(cid)
     eligible = {cid: card for cid, card in cards.items()
                 if not card["stale"] and (stale.parse_iso(snoozed.get(cid)) or now) <= now}
+    if fill:
+        # Issue #633: while the calendar says busy, a free slot takes only urgent calls; the rest wait for the block's
+        # end. Computed on every render and never stored, so a cancelled block or a stale calendar holds nothing.
+        until = hold.busy_until(now)
+        kept = {cid for cid in saved[:SLOTS] if isinstance(cid, str)}
+        for cid in hold.held((rows[cid] for cid in eligible), until) - kept:
+            cards[cid]["heldUntil"] = stale.iso(until)
+            del eligible[cid]
     slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings), fill, now)
     return slots, rows, cards, legacy_open, warnings, hidden, now
 

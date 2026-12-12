@@ -948,7 +948,8 @@ class Engine:
         errors = []
         for task, run in (("stale notice recovery", lambda: self._stale([], now, result, hits=hits)),
                           ("decision recovery", mesh.retry_pending_decision_deliveries),
-                          ("owed messages", self._owed)):
+                          ("owed messages", self._owed),
+                          ("calendar hold wake", lambda: self._held_back(now))):
             try:
                 run()
             except Exception as e:
@@ -957,6 +958,13 @@ class Engine:
             result["upkeepErrors"] = errors
             for message in errors:
                 wlog(self.state, message, now)
+
+    def _held_back(self, now):
+        """Issue #633: once a busy block no longer holds calls, wake DECIDE once to redraw them."""
+        import fleet_decide_hold
+        line = fleet_decide_hold.wake_after_block(now, _send)
+        if line:
+            wlog(self.state, line, now)
 
     def _owed(self):
         """Part of issue #505: messages that waited for a damaged desks-off.json."""

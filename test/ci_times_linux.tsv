@@ -91,6 +91,7 @@ test_cost_mode_parts.sh	3.9
 test_decide_doorbell.py	13.0
 test_decide_learn_upkeep.py	2.8
 test_decide_lessons.py	307.9
+test_decide_calendar_hold.py	4.0
 test_decide_queue.py	95.4
 test_decide_release_queue.py	4.4
 test_decide_send.py	130.9

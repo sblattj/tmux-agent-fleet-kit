@@ -689,7 +689,7 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   `gh pr view N -R owner/repo --json headRefOid,state,reviewDecision,updatedAt` (`$FLEET_GH_BIN` overrides gh). When gh
   says N is not a PullRequest the subject is an issue (#313): it is read with `gh issue view N --json state,updatedAt`,
   has no `headSha` or `reviewDecision`, and is compared on `state` alone (a hand-passed head on an issue pin is
-  ignored). Any other failed read, or a number that is neither, refuses the call. Stored row fields: `ttl`, `external`, `subject {ref, host?, headSha, state, reviewDecision, updatedAt,
+  ignored). Any other failed read, or a number that is neither, refuses the call. Stored row fields: `ttl`, `external`, `urgent` (#633, only when true), `subject {ref, host?, headSha, state, reviewDecision, updatedAt,
   pinnedAt}`, and once refreshed `refreshedAt`, `refreshedBy`, `refreshes[] {at, by, note?, subject?}`. Options may carry
   `irreversible: bool`. `decision_open` also takes `pr` (PR facts) and options may carry `action`; with a
   `pr-policy.json` they prefill the rec and store `pr` and `policy` on the row (#552, "PR action policy").
@@ -705,6 +705,14 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   A failed read, or an answer with no state or no head on an open PR, refuses and names that host. A failed GitHub read
   that was only the default also says to pass `subject.host`. A `subject.host` that is empty, blank, over 200 characters or
   has a newline is refused and nothing is read; leave it out to keep the call's host (#471).
+- Calendar hold (issue #633, `lib/fleet_decide_hold.py`): while `$FLEET_STATE/calendar/busy.json` is at most 15
+  minutes old, covers now and has a busy block now, `fleet decisions queue` fills a free slot only with urgent calls: an
+  AUTH ask (`from`, `source` or an asker is `$FLEET_AUTH`, else AUTH), a row with `urgent: true`, or an `external` call
+  whose deadline (`recheckAfter`, else TTL end) is at or before the block's end. Others get no slot and count in the
+  footer line `Busy until HH:MM: N calls wait for then. Urgent calls still show.` Nothing is stored: every render
+  recomputes it, a slot already holding a call keeps it, and answer checks never fill. Call upkeep keeps
+  `$FLEET_STATE/decide-hold.json {until, held[]}` while a block holds calls and, once none are held, sends DECIDE one
+  `HELD-CALLS: ...` line naming the calls still open, then removes the file.
 - Kind: `external` when `external` is true, a subject is pinned, or an option is irreversible (explicit flag, else its
   text names a post: post, approve, needs work, request changes, reply, comment, resolve, merge, push, rebase, force,
   send, publish, close, reopen, delete, tag, release, deploy, file an issue; an option starting `no`/`not`/`hold`/`skip`/

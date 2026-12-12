@@ -4280,6 +4280,12 @@ def _open_fields(args, rec):
         if not isinstance(ext, bool):
             raise ValueError("`external` must be true or false")
         rec["external"] = ext
+    urgent = args.get("urgent")  # issue #633: shows at once even while the calendar says busy
+    if urgent is not None:
+        if not isinstance(urgent, bool):
+            raise ValueError("`urgent` must be true or false")
+        if urgent:
+            rec["urgent"] = True
     rec["source"] = _clean_source(args.get("source")) or rec.get("from")
     send_approval = args.get("sendApproval")
     if send_approval is not None and not isinstance(send_approval, bool):
@@ -6235,6 +6241,10 @@ TOOLS = [
                       "else 24h. Past it the call shows STALE and you are pinged to decision_refresh it"},
               "external": {"type": "boolean", "description": "optional: true when a pick acts outside the fleet "
                            "(short TTL); default: inferred from the subject and the option wording"},
+              "urgent": {"type": "boolean", "description": "optional: true only for a breakage (something is "
+                         "broken now and can't wait): the call shows at once even while the human's calendar says "
+                         "busy. Other calls wait for the busy block's end, except AUTH asks and outside-the-fleet "
+                         "calls due before it ends"},
               "subject": {"type": "object", "description": "the PR or issue the call is about, pinned now: "
                           "ref owner/repo#12 plus headSha, state, reviewDecision (read when left out; an "
                           "issue has state only). host: github, bitbucket, gitlab, ado or a prSweep host name, when "
