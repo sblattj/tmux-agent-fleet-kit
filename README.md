@@ -2073,6 +2073,31 @@ Or name it all on the line: `--provider graph|google --calendar-id ID --token RE
 - **Sign-ins stay with AUTH.** A token that does not resolve, or a 401 or 403, exits 3 with the scope it needs and the line to hand to AUTH: `fleet auth ask --what "calendar NAME (graph) needs a token with scope Calendars.ReadWrite"`. The kit never starts a sign-in.
 - **Nothing kept.** It writes no fleet state; the title goes only to the caller's own output.
 
+### Taking other fleets' calendars in (#651, the ingest part)
+
+On the primary fleet (the personal one other fleets forward to), `fleet calendar ingest` writes the CAL-EVENT records a work fleet relays into the human's Google calendar: one private sub-calendar per fleet, `Fleet NAME`, created on first use. INBOX runs it when a `cal-events.jsonl` transfer's notice arrives (the verb has no timer of its own); nothing goes back to the sending fleet.
+
+```bash
+fleet calendar ingest x0042 --dry-run   # checks every line, prints would-create / would-update / would-delete, sends nothing
+fleet calendar ingest x0042             # created / updated / deleted / skipped / refused, one line per record
+```
+
+It is off until `inbox.toml` turns it on:
+
+```toml
+[calendar_forward]
+enabled = true
+primary = "home"                      # the primary fleet (this fleet's relay name); unset or another name: every line refused
+ingest_fleets = ["work"]              # the fleets whose events are written; any other fleet is refused
+ingest_token = "keychain:google-calendar-forward"   # env:, keychain: or cmd:, never the token itself
+```
+
+- **The token's one scope** is `https://www.googleapis.com/auth/calendar.app.created`: it makes the sub-calendars and writes only on them. A token that does not resolve, or a 401 or 403, exits 3 with that scope; hand it to AUTH (`fleet auth ask`).
+- **Idempotent.** Each event's Google id is its CAL-EVENT uid. A record not newer than the stored one for its uid is skipped, so a replayed file sends no request, and a cancel is kept so an older copy cannot bring the event back.
+- **Strict.** The sending fleet is the one the relay recorded; a record naming another fleet, a field outside the CAL-EVENT schema, or a bad time, uid, title or attendee list is refused and logged by line number and reason, never by content. The other lines still apply.
+- **Private.** Every event is `visibility: private`, with no Google attendees (first names go in the description), no reminders, and no update mail.
+- **Kept for the conflict check.** The latest record per uid is in `$FLEET_STATE/calendar/fleet-events/<fleet>.jsonl` (0600). The primary fleet's own times are never stored there; they stay in busy.json.
+
 ### What INBOX reads: suggested and accepted (#402)
 
 INBOX has two lists, like WATCH's repos. The suggested list is what it could read and has no effect by itself. The accepted list is what it does read, and only the human writes it.

@@ -5,6 +5,7 @@
 ### Added
 
 - `fleet calendar add` writes one event to a Microsoft Graph or Google calendar: it skips an event with the same title and times, reads the write back and fails on a miss, and `--dry-run` writes nothing. `--private` maps to each provider's private field. The token is a credential reference; a refused one exits 3 with the scope to hand to AUTH. `fleet calendar list` shows the named calendars. The read path stays read-only (#650).
+- `fleet calendar ingest XFER|PATH [--dry-run] [--json]`, the primary fleet's part of the fleet calendar forward (refs #651), run by INBOX: it writes the CAL-EVENT records another fleet relays into a private Google sub-calendar per fleet (`Fleet FLEET`), keyed by uid, applying updates and cancels. A replayed or older record sends no request, a record outside the schema or from a fleet that differs from the relay's is refused and logged without its content, and only fleets named in inbox.toml `[calendar_forward] ingest_fleets` (off by default) are written. The latest record per uid is kept in `calendar/fleet-events/<fleet>.jsonl` for the conflict check. The token's one scope is `calendar.app.created`.
 
 ## v1.0.7 (2026-12-12)
 
