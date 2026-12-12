@@ -707,10 +707,12 @@ Call TTL and subject (issue #140, `lib/fleet_stale.py` + `lib/fleet_mesh.py`):
   has a newline is refused and nothing is read; leave it out to keep the call's host (#471).
 - Calendar hold (issue #633, `lib/fleet_decide_hold.py`): while `$FLEET_STATE/calendar/busy.json` is at most 15
   minutes old, covers now and has a busy block now, `fleet decisions queue` fills a free slot only with urgent calls: an
-  AUTH ask (`from`, `source` or an asker is `$FLEET_AUTH`, else AUTH), a row with `urgent: true`, or an `external` call
-  whose deadline (`recheckAfter`, else TTL end) is at or before the block's end. Others get no slot and count in the
-  footer line `Busy until HH:MM: N calls wait for then. Urgent calls still show.` Nothing is stored: every render
-  recomputes it, a slot already holding a call keeps it, and answer checks never fill. Call upkeep keeps
+  AUTH ask (`from`, `source` or an asker is `$FLEET_AUTH`, else AUTH), a row with `urgent: true`, a call whose deadline
+  (`recheckAfter`, else TTL end) is at or before the block's end, or an `external` call with no deadline. Others get no
+  slot and count in the footer line `Busy until HH:MM: N calls wait for then. Urgent calls still show.` Nothing is
+  stored: every render recomputes it, a slot already holding a call keeps it unless an urgent call has no free slot
+  (then the later non-urgent card moves out), and answer checks never fill. Tentative, away and all-day blocks hold
+  like busy ones, as `fleet inbox calendar now` counts them. The classic view lists no cards and is not held. Call upkeep keeps
   `$FLEET_STATE/decide-hold.json {until, held[]}` while a block holds calls and, once none are held, sends DECIDE one
   `HELD-CALLS: ...` line naming the calls still open, then removes the file.
 - Kind: `external` when `external` is true, a subject is pinned, or an option is irreversible (explicit flag, else its

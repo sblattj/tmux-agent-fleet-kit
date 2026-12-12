@@ -1170,6 +1170,13 @@ queue when eligible for a free slot. Type `ll` in DECIDE for the full list or in
 `12b`. Urgent AUTH notices appear independently. Run `fleet decisions queue mode classic` to return to the one-call-at-a-time pane
 prompt. The setting is read on the next queue command.
 
+**Busy hold** (#633). While `fleet inbox calendar now` says busy (busy.json at most 15 minutes old and covering now),
+the pane fills a free slot only with urgent calls: AUTH asks, calls opened with `urgent: true` (a breakage: lanes set it
+on `decision_open` only when something is broken now), and calls whose deadline falls inside the block. The rest wait
+for the block's end and the footer says `Busy until HH:MM: N calls wait for then.` An urgent call with no free slot moves
+the later non-urgent card out. A missing, stale or uncovered calendar holds nothing. When the block no longer holds
+them, call upkeep sends DECIDE one `HELD-CALLS` line so it redraws.
+
 **Release push** (Q822). While a release is being pushed, its calls should not wait behind unrelated ones. The
 release lane (or ROUTE) runs `fleet decisions queue release on` when the push starts and
 `fleet decisions queue release off` once the release is out; `--for 90m` sets how long it lasts (default 6h, after which

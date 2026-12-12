@@ -450,10 +450,22 @@ def view(store, saved, warnings=None, failed_checks=None, fill=True, push=None):
         # end. Computed on every render and never stored, so a cancelled block or a stale calendar holds nothing.
         until = hold.busy_until(now)
         kept = {cid for cid in saved[:SLOTS] if isinstance(cid, str)}
-        for cid in hold.held((rows[cid] for cid in eligible), until) - kept:
+        held = hold.held((rows[cid] for cid in eligible), until)
+        for cid in held - kept:
             cards[cid]["heldUntil"] = stale.iso(until)
-            del eligible[cid]
-    slots = choose_slots(saved, eligible, blocking_calls(rows.values(), warnings), fill, now)
+    else:
+        held, kept = set(), set()
+    blocked = blocking_calls(rows.values(), warnings)
+    slots = choose_slots(saved, {cid: card for cid, card in eligible.items() if cid not in held - kept}, blocked,
+                         fill, now)
+    if held:  # an urgent call still waiting moves a held-kind card out, so it shows at once (#633)
+        waiting = choose_slots([], eligible, blocked, True, now) + sorted(eligible)
+        slots = hold.make_room(slots, waiting, lambda cid: cid not in held)
+        for cid in slots:
+            if cid:
+                cards[cid].pop("heldUntil", None)
+        for cid in held - set(slots):
+            cards[cid]["heldUntil"] = stale.iso(until)
     return slots, rows, cards, legacy_open, warnings, hidden, now
 
 

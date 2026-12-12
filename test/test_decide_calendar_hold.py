@@ -30,7 +30,7 @@ class TestDecideCalendarHold(Base):
     def now(self):
         return datetime.datetime.now(datetime.timezone.utc)
 
-    def calendar(self, start=-10, end=50, generated=0, covered=True):
+    def calendar(self, start=-10, end=50, generated=0, covered=True, tentative=False):
         """busy.json with one block from START to END minutes from now, written GENERATED minutes from now."""
         n = self.now()
         cal = Path(self.state, "calendar")
@@ -42,7 +42,7 @@ class TestDecideCalendarHold(Base):
             "version": 1, "generatedAt": stamp(n + datetime.timedelta(minutes=generated)),
             "sources": {"cal": {"ok": True, "covers": covers, "changesOnly": False}},
             "busy": [{"start": stamp(n + datetime.timedelta(minutes=start)),
-                      "end": stamp(n + datetime.timedelta(minutes=end))}]}))
+                      "end": stamp(n + datetime.timedelta(minutes=end)), **({"tentative": True} if tentative else {})}]}))
 
     def test_busy_holds_an_ordinary_call_and_says_until_when(self):
         self.opened("Q10")
@@ -98,6 +98,44 @@ class TestDecideCalendarHold(Base):
         out = self.queue()
         self.assertEqual(self.ids(out), ["Q10"], out)
         self.assertIn("1 call waits for then.", out)
+
+    def test_urgent_call_moves_a_non_urgent_card_out_when_both_slots_are_full(self):
+        self.opened("Q10")
+        self.opened("Q20", offset=1)
+        self.store_rows()
+        self.assertEqual(self.ids(self.queue()), ["Q10", "Q20"])
+        self.calendar()
+        self.opened("Q30", offset=2, **{"from": "AUTH"})
+        self.store_rows()
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10", "Q30"], out)
+        self.assertIn("1 call waits for then.", out)
+
+    def test_a_local_call_due_inside_the_block_shows(self):
+        self.opened("Q10", ttl="40m")  # opened 10 minutes ago: due in 30, the block ends in 50
+        self.opened("Q20", offset=1, ttl="24h")
+        self.store_rows()
+        self.calendar()
+        out = self.queue()
+        self.assertEqual(self.ids(out), ["Q10"], out)
+        self.assertIn("1 call waits for then.", out)
+
+    def test_a_tentative_block_holds_like_a_busy_one(self):
+        self.opened("Q10")
+        self.store_rows()
+        self.calendar(tentative=True)
+        self.assertEqual(self.ids(self.queue()), [])
+
+    def test_upkeep_never_announces_a_card_already_shown(self):
+        self.opened("Q10")
+        self.store_rows()
+        self.calendar()
+        self.run_ok([FLEET, "decisions", "upkeep"])
+        Path(self.state, "decisions-queue.json").write_text(json.dumps({"slots": ["Q10", None]}))
+        self.calendar(start=-60, end=-1)
+        self.run_ok([FLEET, "decisions", "upkeep"])
+        self.assertFalse([m for m in self.inbox("DECISIONS") if "HELD-CALLS" in m.get("text", "")])
+        self.assertFalse(Path(self.state, MARK).exists())
 
     def test_upkeep_wakes_decide_once_when_the_block_ends(self):
         self.opened("Q10")

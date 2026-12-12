@@ -3993,7 +3993,7 @@ def decision_equivalence(row):
             row.get("claims") or [], row.get("verified") or [], row.get("allow"),
             row.get("watch"), row.get("external"), row.get("ttl"), row.get("recheckAfter"),
             source if source != row.get("from") else None, bool(row.get("sendApproval")),
-            is_send_call(row), row.get("outboxDraftId"))
+            is_send_call(row), row.get("outboxDraftId"), row.get("urgent") is True)
 
 
 def _decision_identified(row):

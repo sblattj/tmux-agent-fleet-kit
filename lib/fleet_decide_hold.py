@@ -3,8 +3,10 @@
   busy_until(now)        the end of the busy block now, or None: no hold. busy.json missing, unreadable, older than
                          FRESH seconds, or now outside every covered window all mean None, so calls show as before.
   urgent(row, until)     a call that shows at once even while busy: an AUTH ask, a call its asker marked urgent (a
-                         breakage, decision_open `urgent: true`), or a call whose pick acts outside the fleet and whose
-                         deadline (TTL end or recheckAfter) falls before the block ends.
+                         breakage, decision_open `urgent: true`), or a call whose deadline (TTL end or recheckAfter)
+                         falls at or before the block's end, so a hold never outlives a call. An outside-the-fleet call
+                         with no deadline shows too.
+  make_room(slots, ...)  an urgent call no free slot can take moves a non-urgent card out (the later slot first).
   held(rows, until)      the open call ids a busy block holds.
   wake_after_block(now, send)
                          call upkeep (every 180 s): while a block holds calls, note its end in decide-hold.json; once
@@ -60,10 +62,21 @@ def urgent(row, until):
     names = [row.get("from"), row.get("source")] + (list(askers(row)) if askers else list(row.get("askers") or []))
     if any(isinstance(name, str) and name.split("@", 1)[0] == auth for name in names):
         return True
-    if stale.call_kind(row) == "external":
-        due = stale.due_at(row)
-        return due is None or due <= until
-    return False
+    due = stale.due_at(row)
+    if due is None:
+        return stale.call_kind(row) == "external"
+    return due <= until
+
+
+def make_room(slots, waiting, is_urgent):
+    """Put urgent calls that are still waiting into slots held by non-urgent cards, the later slot first."""
+    slots = list(slots)
+    for cid in [c for c in dict.fromkeys(waiting) if c and c not in slots and is_urgent(c)]:
+        free = [i for i in reversed(range(len(slots))) if slots[i] is None or not is_urgent(slots[i])]
+        if not free:
+            break
+        slots[free[0]] = cid
+    return slots
 
 
 def held(rows, until):
@@ -110,11 +123,11 @@ def wake_after_block(now, send, rows=None):
     except (OSError, ValueError):
         mark = {}
     was = set(mark.get("held") or []) if isinstance(mark, dict) else set()
-    back = sorted(was & {row["id"] for row in rows if row.get("id")})
-    message = None
-    if back:
-        message = ("HELD-CALLS: the busy block is over; %d call(s) held for it are back (%s). "
-                   "Run fleet decisions queue --receipt and show them." % (len(back), ", ".join(back)))
-        send(mesh.desk_name(), message)
-    os.remove(path)
+    back = sorted((was & {row["id"] for row in rows if row.get("id")}) - shown_slots())
+    os.remove(path)  # first, so a refused or failed send never makes every later upkeep pass fail the same way
+    if not back:
+        return None
+    message = ("HELD-CALLS: the busy block is over; %d call(s) held for it are back (%s). "
+               "Run fleet decisions queue --receipt and show them." % (len(back), ", ".join(back)))
+    send(mesh.desk_name(), message)
     return message

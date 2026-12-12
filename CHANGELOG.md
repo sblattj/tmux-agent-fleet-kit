@@ -16,9 +16,9 @@
 - `fleet inbox calendar whosaid` takes `--cache DIR` (or `FLEET_WHOSAID_TEAMS_CACHE`) and hands it to whosaid as `WHOSAID_TEAMS_CACHE`, so a Linux box can read Chrome's Teams web calendar store with no env wrapper around the source; `docs/inbox.example.toml` documents that source and its limits. Still offline and times only (#632).
 - DECIDE holds non-urgent calls while the calendar says busy (#633). While `fleet inbox calendar now` says busy (a fresh
   busy.json, at most 15 minutes old, covering now), a free slot in the two-card view takes only urgent calls: AUTH asks,
-  calls marked `urgent: true` on `decision_open` (a breakage) and outside-the-fleet calls due before the block ends. The
-  rest wait for the block's end, and the footer says `Busy until HH:MM: N calls wait for then.` Cards already shown keep
-  their slots. A missing, stale or uncovered calendar holds nothing. When the block no longer holds them, call upkeep
+  calls marked `urgent: true` on `decision_open` (a breakage) and calls due before the block ends. The rest wait for the
+  block's end, and the footer says `Busy until HH:MM: N calls wait for then.` Cards already shown keep their slots,
+  except that an urgent call with no free slot moves the later non-urgent card out. A missing, stale or uncovered calendar holds nothing. When the block no longer holds them, call upkeep
   sends DECIDE one `HELD-CALLS` line so it redraws.
 
 ## v1.0.1 (2026-12-12)
