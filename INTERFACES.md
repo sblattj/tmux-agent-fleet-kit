@@ -60,6 +60,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_GFX | `auto` | `fleet show` mode: `auto`, `kitty`, `symbols` or `text` (see Graphics in panes in the README) |
 | FLEET_CHAFA_BIN | `chafa` | chafa binary `fleet show` runs (tests point it at a stub); missing means text only |
 | FLEET_SHOW_COLORS | `full` | chafa color mode for `fleet show` block art |
+| FLEET_RELEASE_GATE_MAC_LEG | unset | path that replaces the mac leg of `fleet release-gate` (tests); called with `<sha> <logdir>` |
+| FLEET_RELEASE_GATE_LINUX_LEG | unset | the same for the linux leg (default `test/release_gate_linux_leg.sh` of the kit) |
 | FLEET_DESK_PASSTHROUGH | `1` | unset or `1`: `fleet launch` and `fleet desks up` run `set-option -g allow-passthrough on` on the fleet server (every pane, live desks too); never `off`, never `-u`, never `all`. Anything else (`0` to opt out): no passthrough call, the v0.8.0 behavior |
 | FLEET_LINK_DESK_SESSIONS | `1` | `fleet launch` links each new lane window (`link-window -d`) into every other tmux session that links the fleet session's `deskA` window, so a mirror session sees new lanes (issue #96); a failed link is a WARN, never a failed launch. `0` turns it off |
 
@@ -94,6 +96,8 @@ inbox/<name>.native    ids of "native":"pending" lines whose SendMessage the mir
 wake/<name>.woken      inbox line count covered by the last typed pointer (the deferred waker never types twice for them)
 wake/<name>.lock       flock held by the one deferred waker of a lane (`fleet_mesh.py wake-later <name>`)
 wake/pane-<id>.lock    flock held while one wake (or park's /compact) checks, types, verifies and sends Enter
+release-gate/<sha>.json  the local release gate record for one commit (`fleet release-gate`, issue #646; see `## bin/fleet-release-gate`)
+release-gate/logs/     per-run leg logs, `<sha>-<stamp>/<leg>.log`
 status-label           the saved `status-left` format of the fleet session, verbatim, no added newline (`fleet status-label FORMAT`; `--reset` deletes it)
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 inbox-poll/seen-<source>.jsonl  ids `fleet inbox poll` printed, per source (issue #346; see `## fleet inbox`)
@@ -1444,6 +1448,22 @@ cdp-toolkit's default endpoint (`CDP_ENDPOINTS_FILE`, `CDP_ENDPOINTS`, `CDP_BASE
 - `fleet browse port`: exit 0 when the CDP port answers, else `DOWN` and exit 1.
 - `fleet tick` appends `; leases: LANE N, ..., unlabelled N` (or `; leases: none` when the origin count is shown) to
   its `chrome tabs:` line.
+
+## bin/fleet-release-gate (`fleet release-gate`, issue #646)
+
+```
+fleet release-gate run [--commit SHA] [--legs mac,linux] [--repo DIR] [--timeout SECS] [--logdir DIR]
+fleet release-gate status SHA [--repo DIR] [--json]
+```
+- Repo: `--repo DIR`, else the git checkout of the current directory. `run` refuses (exit 2, nothing written) uncommitted changes to tracked files (`git status --porcelain --untracked-files=no`), a SHA that is not a commit, a gate worktree whose HEAD is not the SHA, a bad `--legs`, and a second run for the same SHA while one runs (`<sha>.lock`, a stale lock whose pid is gone is taken over).
+- Worktree: `git worktree add --detach <tmp>/wt <sha>`, removed (`git worktree remove --force`, `prune`) when the run ends, on a refusal or a signal too.
+- Legs run in parallel, each `<command> <sha> <logdir>` with the worktree as cwd and `TAFK_GATE_REPO` set to the release checkout (the linux leg reads the commit's objects there, not from the kit that runs the gate), in its own process group, output to `<logdir>/<leg>.log`. mac: `fleet-release-gate mac-leg` (checks HEAD is the SHA, runs `python3 test/run_all.py -j min(cpu,16) -o <logdir>/mac-run_all`, prints `GATE-LEG mac PASS|FAIL <sha> <secs>s`). linux: `bash ROOT/test/release_gate_linux_leg.sh` of the kit that runs the gate. `FLEET_RELEASE_GATE_MAC_LEG` / `FLEET_RELEASE_GATE_LINUX_LEG` replace a command (tests).
+- Verdict: PASS only on exit 0 and a last non-empty line `GATE-LEG <leg> PASS <sha>` with the leg's own name and the same full SHA; otherwise FAIL with a `reason`: `stopped by a signal`, `timed out` (`--timeout`, default 7200 s), `did not start`, `killed by signal N`, `exit N, no GATE-LEG last line`, `last line names leg X`, `sha mismatch: leg tested X`, `exit N`, `leg reported FAIL`, `could not start ...`.
+- Stop: a leg over `--timeout`, and every leg when the gate gets TERM, INT or HUP, gets TERM to its process group. The gate waits for the group to drain (not only the leader: run_all stops its test files on TERM, within its 20 s watchdog), and KILLs a group still alive 30 s later. The same drain runs after a normal exit.
+- stdout: `GATE-LEG <leg> PASS|FAIL <sha> <secs>s <log>` per leg as it ends, then `GATE PASS|FAIL <sha> <record>` (`(no result for <leg>)` when a leg has never run for that SHA). Exit 0 when every leg run passed, 1 otherwise.
+- Record `$FLEET_STATE/release-gate/<sha>.json`, written atomically: `{"sha","legs":{"mac"|"linux":{"verdict","secs","log","started","ended","rc","reason"}},"overall","updated"}`. Legs not run keep their earlier entry for the SHA. `overall` = PASS iff both legs are PASS.
+- `status`: SHA is a full id, else resolved in the repo. Prints one `GATE-LEG` line per leg (`MISSING` when absent, the reason in parentheses) and the `GATE` line, or the record with `--json`; `overall` is recomputed from the legs. Exit 0 overall PASS, 1 FAIL or incomplete, 3 no record (`GATE NONE <sha> ...`).
+- Logs default to `$FLEET_STATE/release-gate/logs/<sha>-<YYYYmmddTHHMMSS>/`.
 
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 

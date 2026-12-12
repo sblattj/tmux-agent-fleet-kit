@@ -1,0 +1,329 @@
+"""fleet release-gate (issue #646): the local release gate runs its legs in parallel for one exact commit.
+
+Every case builds its own scratch git repo, FLEET_STATE and stub legs under one mktemp dir; no case runs the real
+suite, OrbStack or the live fleet. Cases: both legs pass (lines, record keys, status exit 0, legs ran in parallel in a
+clean detached worktree of that SHA, worktree removed after); a failing leg; a crash (killed by a signal, and exit 0
+with no GATE-LEG line); a leg reporting another SHA; a PASS line with a non-zero exit; the linux leg script missing;
+a leg over --timeout (its child is killed too, and run_all gets time to stop its own test files); SIGTERM to the gate stops
+every leg and removes the worktree and lock; a dirty tree, an unknown --commit and a bad --legs are refused with
+no record; --legs mac alone is never an overall PASS, and a later --legs linux run for the same SHA completes it;
+status with no record exits 3; the real mac leg runs test/run_all.py -j min(cpu,16) for that commit; bin/fleet
+dispatches `release-gate`; the README playbook makes the gate the blocking check before the tag push.
+Run: python3 -m unittest test/test_release_gate.py
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+GATE = os.path.join(ROOT, "bin", "fleet-release-gate")
+FLEET = os.path.join(ROOT, "bin", "fleet")
+
+STUB = """#!/usr/bin/env bash
+# stub leg: $1 sha, $2 logdir; mode from STUB_MODE_<leg>
+leg=%(leg)s
+sha=$1
+mode_var=STUB_MODE_$leg
+mode=${!mode_var:-pass}
+{ printf 'pwd=%%s\\n' "$(pwd -P)"; printf 'head=%%s\\n' "$(git rev-parse HEAD)"; printf 'repo=%%s\\n' "$TAFK_GATE_REPO"; } > "$STUB_OUT/$leg.info"
+: > "$STUB_OUT/$leg.started"
+if [ -n "${STUB_RENDEZVOUS:-}" ]; then  # wait, bounded, until the other leg has started too
+  other=mac; [ "$leg" = mac ] && other=linux
+  i=0; while [ ! -e "$STUB_OUT/$other.started" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+  [ -e "$STUB_OUT/$other.started" ] && echo met=1 >> "$STUB_OUT/$leg.info"
+fi
+echo "running $leg"
+case $mode in
+  pass) echo "GATE-LEG $leg PASS $sha 1s" ;;
+  fail) echo "GATE-LEG $leg FAIL $sha 1s"; exit 1 ;;
+  crash) kill -9 $$ ;;
+  noline) exit 0 ;;
+  othersha) echo "GATE-LEG $leg PASS 0000000000000000000000000000000000000000 1s" ;;
+  passrc) echo "GATE-LEG $leg PASS $sha 1s"; exit 3 ;;
+  hang) sleep 300 & echo $! > "$STUB_OUT/$leg.child"; wait ;;
+esac
+"""
+
+SLOW_STOP_RUN_ALL = """import os, signal, subprocess, sys, time
+out = os.environ["STUB_OUT"]
+gc = subprocess.Popen(["sleep", "300"], start_new_session=True)
+open(os.path.join(out, "grandchild"), "w").write(str(gc.pid))
+def stop(*_):
+    time.sleep(1)
+    gc.kill()
+    gc.wait()
+    open(os.path.join(out, "cleaned"), "w").write("1")
+    sys.exit(143)
+signal.signal(signal.SIGTERM, stop)
+while True:
+    time.sleep(0.1)
+"""
+
+FAKE_RUN_ALL = """import json, os, sys
+out = os.environ["FAKE_RUN_ALL_OUT"]
+with open(out, "w") as f:
+    json.dump({"argv": sys.argv[1:], "cwd": os.getcwd()}, f)
+sys.exit(int(os.environ.get("FAKE_RUN_ALL_RC", "0")))
+"""
+
+
+def slurp(path):
+    with open(path) as f:
+        return f.read()
+
+
+class ReleaseGate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="test_release_gate.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = os.path.join(self.tmp, "repo")
+        self.state = os.path.join(self.tmp, "state")
+        self.out = os.path.join(self.tmp, "out")
+        os.makedirs(os.path.join(self.repo, "test"))
+        os.makedirs(self.out)
+        with open(os.path.join(self.repo, "test", "run_all.py"), "w") as f:
+            f.write(FAKE_RUN_ALL)
+        with open(os.path.join(self.repo, "README"), "w") as f:
+            f.write("scratch\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "README", "test/run_all.py")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "one")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.stubs = {}
+        for leg in ("mac", "linux"):
+            p = os.path.join(self.tmp, f"stub_{leg}.sh")
+            with open(p, "w") as f:
+                f.write(STUB % {"leg": leg})
+            os.chmod(p, 0o755)
+            self.stubs[leg] = p
+
+    def git(self, *args):
+        return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
+                              text=True).stdout.strip()
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "STUB_"))}
+        env.update(FLEET_STATE=self.state, STUB_OUT=self.out,
+                   FLEET_RELEASE_GATE_MAC_LEG=self.stubs["mac"], FLEET_RELEASE_GATE_LINUX_LEG=self.stubs["linux"])
+        env.update(extra)
+        return env
+
+    def gate(self, *args, timeout=120, **extra):
+        return subprocess.run([sys.executable, GATE, *args], cwd=self.repo, env=self.env(**extra),
+                              capture_output=True, text=True, timeout=timeout)
+
+    def record(self):
+        with open(os.path.join(self.state, "release-gate", f"{self.sha}.json")) as f:
+            return json.load(f)
+
+    def info(self, leg):
+        with open(os.path.join(self.out, f"{leg}.info")) as f:
+            return dict(l.split("=", 1) for l in f.read().split())
+
+    def leg_line(self, out, leg):
+        m = re.search(rf"^GATE-LEG {leg} (PASS|FAIL) (\S+) (\d+)s (\S+)$", out, re.M)
+        self.assertIsNotNone(m, f"no GATE-LEG {leg} line in:\n{out}")
+        return m
+
+    def test_both_pass(self):
+        p = self.gate("run", STUB_RENDEZVOUS="1")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        for leg in ("mac", "linux"):
+            m = self.leg_line(p.stdout, leg)
+            self.assertEqual((m.group(1), m.group(2)), ("PASS", self.sha))
+            self.assertTrue(os.path.isfile(m.group(4)))
+        self.assertRegex(p.stdout, rf"(?m)^GATE PASS {self.sha} ")
+        rec = self.record()
+        self.assertEqual(rec["sha"], self.sha)
+        self.assertEqual(rec["overall"], "PASS")
+        for leg in ("mac", "linux"):
+            for k in ("verdict", "secs", "log", "started", "ended"):
+                self.assertIn(k, rec["legs"][leg])
+        # parallel: each leg saw the other one running before it ended
+        mi, li = self.info("mac"), self.info("linux")
+        self.assertEqual((mi.get("met"), li.get("met")), ("1", "1"))
+        # a clean detached worktree of that SHA, not the repo itself, and gone afterwards
+        self.assertEqual(mi["head"], self.sha)
+        self.assertEqual(os.path.realpath(mi["repo"]), os.path.realpath(self.repo))  # where the linux leg reads objects
+        self.assertNotEqual(os.path.realpath(mi["pwd"]), os.path.realpath(self.repo))
+        self.assertFalse(os.path.exists(mi["pwd"]))
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
+        s = self.gate("status", self.sha)
+        self.assertEqual(s.returncode, 0, s.stdout)
+        self.assertRegex(s.stdout, rf"(?m)^GATE PASS {self.sha} ")
+        self.assertEqual(self.gate("status", "HEAD").returncode, 0)
+
+    def assert_leg_fails(self, mode, reason, leg="linux"):
+        p = self.gate("run", **{f"STUB_MODE_{leg}": mode})
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self.leg_line(p.stdout, leg).group(1), "FAIL")
+        other = "mac" if leg == "linux" else "linux"
+        self.assertEqual(self.leg_line(p.stdout, other).group(1), "PASS")
+        rec = self.record()
+        self.assertEqual(rec["overall"], "FAIL")
+        self.assertIn(reason, rec["legs"][leg]["reason"])
+        self.assertEqual(self.gate("status", self.sha).returncode, 1)
+
+    def test_fail(self):
+        self.assert_leg_fails("fail", "exit 1")
+
+    def test_crash_signal(self):
+        self.assert_leg_fails("crash", "signal 9", leg="mac")
+
+    def test_crash_no_line(self):
+        self.assert_leg_fails("noline", "no GATE-LEG last line")
+
+    def test_mismatched_sha(self):
+        self.assert_leg_fails("othersha", "sha mismatch")
+
+    def test_pass_line_nonzero_exit(self):
+        self.assert_leg_fails("passrc", "exit 3")
+
+    def test_missing_linux_script(self):
+        p = self.gate("run", FLEET_RELEASE_GATE_LINUX_LEG=os.path.join(self.tmp, "nope.sh"))
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self.leg_line(p.stdout, "linux").group(1), "FAIL")
+        self.assertEqual(self.record()["overall"], "FAIL")
+
+    def test_timeout_kills_the_leg_group(self):
+        p = self.gate("run", "--timeout", "2", STUB_MODE_linux="hang")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("timed out", self.record()["legs"]["linux"]["reason"])
+        with open(os.path.join(self.out, "linux.child")) as f:
+            child = int(f.read())
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"leg child {child} outlived the timeout")
+
+    def wait_for(self, cond, secs=20):
+        deadline = time.time() + secs
+        while time.time() < deadline:
+            if cond():
+                return True
+            time.sleep(0.05)
+        return False
+
+    def gone(self, pid):
+        try:
+            os.kill(pid, 0)
+            return False
+        except ProcessLookupError:
+            return True
+
+    def test_timeout_lets_run_all_finish_its_cleanup(self):
+        # The real mac leg under a timeout: the leg wrapper dies on TERM at once, but run_all (same group) needs a
+        # moment to stop a test file it started in its own session. The gate must wait for the group, not the leader.
+        with open(os.path.join(self.repo, "test", "run_all.py"), "w") as f:
+            f.write(SLOW_STOP_RUN_ALL)
+        self.git("add", "test/run_all.py")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "slow stop")
+        self.sha = self.git("rev-parse", "HEAD")
+        p = self.gate("run", "--legs", "mac", "--timeout", "2", FLEET_RELEASE_GATE_MAC_LEG="")
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("timed out", self.record()["legs"]["mac"]["reason"])
+        with open(os.path.join(self.out, "grandchild")) as f:
+            gc = int(f.read())
+        self.assertTrue(os.path.exists(os.path.join(self.out, "cleaned")), "run_all was killed before its cleanup")
+        self.assertTrue(self.wait_for(lambda: self.gone(gc)), f"test file {gc} outlived the gate")
+
+    def test_sigterm_stops_every_leg_and_cleans_up(self):
+        g = subprocess.Popen([sys.executable, GATE, "run"], cwd=self.repo, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True,
+                             env=self.env(STUB_MODE_mac="hang", STUB_MODE_linux="hang"))
+        self.addCleanup(lambda: g.poll() is None and g.kill())
+        kids = [os.path.join(self.out, f"{l}.child") for l in ("mac", "linux")]
+        self.assertTrue(self.wait_for(lambda: all(os.path.exists(k) and slurp(k).strip() for k in kids)))
+        pwd = self.info("mac")["pwd"]
+        g.send_signal(signal.SIGTERM)
+        out, _ = g.communicate(timeout=60)
+        self.assertEqual(g.returncode, 1, out)
+        rec = self.record()
+        self.assertEqual(rec["overall"], "FAIL")
+        for leg in ("mac", "linux"):
+            self.assertEqual(rec["legs"][leg]["reason"], "stopped by a signal")
+        for k in kids:
+            pid = int(slurp(k))
+            self.assertTrue(self.wait_for(lambda: self.gone(pid)), f"leg child {pid} outlived the gate")
+        self.assertFalse(os.path.exists(pwd))
+        self.assertEqual(len(self.git("worktree", "list").splitlines()), 1)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "release-gate", f"{self.sha}.lock")))
+
+    def test_refusals_write_no_record(self):
+        with open(os.path.join(self.repo, "README"), "a") as f:
+            f.write("dirty\n")
+        p = self.gate("run")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("uncommitted", p.stderr)
+        self.git("checkout", "--", "README")
+        p = self.gate("run", "--commit", "f" * 40)
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertIn("not a commit", p.stderr)
+        p = self.gate("run", "--legs", "windows")
+        self.assertEqual(p.returncode, 2, p.stdout + p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.state, "release-gate", f"{self.sha}.json")))
+        self.assertFalse(os.path.exists(os.path.join(self.out, "mac.info")))
+        s = self.gate("status", self.sha)
+        self.assertEqual(s.returncode, 3, s.stdout)
+
+    def test_one_leg_is_not_a_release_pass(self):
+        p = self.gate("run", "--legs", "mac")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("GATE-LEG linux", p.stdout)
+        self.assertRegex(p.stdout, rf"(?m)^GATE FAIL {self.sha} .*no result for linux")
+        self.assertEqual(self.record()["overall"], "FAIL")
+        self.assertEqual(self.gate("status", self.sha).returncode, 1)
+        p = self.gate("run", "--legs", "linux", "--commit", self.sha)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, rf"(?m)^GATE PASS {self.sha} ")
+        self.assertEqual(sorted(self.record()["legs"]), ["linux", "mac"])
+        self.assertEqual(self.gate("status", self.sha).returncode, 0)
+
+    def test_real_mac_leg_runs_run_all_for_that_commit(self):
+        fake = os.path.join(self.tmp, "run_all.json")
+        env = dict(FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="")
+        p = self.gate("run", "--legs", "mac", **env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "PASS")
+        with open(fake) as f:
+            got = json.load(f)
+        jobs = str(min(os.cpu_count() or 1, 16))
+        self.assertEqual(got["argv"][:2], ["-j", jobs])
+        self.assertNotEqual(os.path.realpath(got["cwd"]), os.path.realpath(self.repo))
+        p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_RC="1", **env)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "FAIL")
+
+    def test_fleet_dispatch(self):
+        p = subprocess.run(["bash", FLEET, "release-gate", "status", self.sha], cwd=self.repo, env=self.env(),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
+        self.assertIn(f"GATE NONE {self.sha}", p.stdout)
+
+    def test_playbook_blocks_the_tag_push_on_the_gate(self):
+        with open(os.path.join(ROOT, "README.md")) as f:
+            readme = f.read()
+        m = re.search(r"^## Releasing the kit\n(.*?)(?=^## )", readme, re.M | re.S)
+        self.assertIsNotNone(m, "README has no 'Releasing the kit' section")
+        sec = m.group(1)
+        self.assertIn("fleet release-gate run", sec)
+        self.assertIn("fleet release-gate status", sec)
+        self.assertLess(sec.index("fleet release-gate status"), sec.index("git push"))
+        self.assertIn("GitHub Actions", sec)
+
+
+if __name__ == "__main__":
+    unittest.main()
