@@ -509,6 +509,18 @@ status ROUTE idle
 # the outcome lines of the restarts above went to ROUTE's inbox, and a wake typed into its pane is not an empty prompt:
 # no typed wakes into ROUTE from here, and a fresh empty prompt on its screen
 export FLEET_NO_TYPE_ROLES="decide route"
+# #627: that export reaches only senders from here on. A deferred waker (`fleet_mesh.py wake-later ROUTE`) spawned by
+# a send above keeps its own env, where ROUTE is typeable, and retries every 30 s for up to 900 s; it typed its pointer
+# and Enter into ROUTE's first fresh pane below, sometimes right after the control's clear, and the second restart
+# then read "no empty prompt" for 60 s. Read ROUTE's inbox, so nothing is left to wake for, and wait for that waker
+# to let go of ROUTE's wake lock.
+MESH=$(dirname "$FLEET")/../lib/fleet_mesh.py
+python3 "$MESH" inbox ROUTE >/dev/null 2>&1
+t "setup (7): no waker for ROUTE is still running" until_ok 240 python3 -c '
+import fcntl, os, sys
+os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)
+fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' "$FLEET_STATE/wake/ROUTE.lock"
+idle_pane() { python3 "$MESH" restart-idle "$1" ROUTE; }  # the restart's own screen check, not just a `>` row
 # a control-mode client (no tty needed) attached to the fleet session, its current pane ROUTE's
 : > "$T/cc.src"; mkfifo "$T/cc.in"; ( tail -f "$T/cc.src" > "$T/cc.in" & echo $! > "$T/cc.hold" )  # $T in the holder's argv, so reap_run_procs finds it
 ( tmux -L "$FLEET_TMUX_SOCKET" -C attach -t "=$FLEET_TMUX_SESSION" < "$T/cc.in" > "$T/cc.out" 2>&1 & )
@@ -517,7 +529,7 @@ cl=$(tm list-clients -F '#{client_name}' | head -1)
 tm switch-client -c "$cl" -t "$pr" 2>/dev/null
 eq "setup (7): the client's current pane is ROUTE's" "$pr" "$(tm display-message -p -c "$cl" '#{pane_id}')"
 tm send-keys -t "$pr" C-u; printf 'printf "\\033[2J\\033[H> "\n' | put_cmd ROUTE
-t "setup (7): ROUTE's pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$pr"
+t "setup (7): ROUTE's pane shows its prompt" until_ok 20 idle_pane "$pr"
 tm select-pane -t "$pr"
 eq "setup (7): ROUTE's pane is its window's active pane" "$pr" "$(active_in "$pr")"
 out=$("$FLEET" desks restart ROUTE --no-proof --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
@@ -530,7 +542,7 @@ eq "focus: the attached client's current pane is ROUTE's new pane" "$nr" "$(tm d
 # control: AUTH active and the client on AUTH; a ROUTE restart leaves both on AUTH
 tm select-pane -t "$pa"; tm switch-client -c "$cl" -t "$pa" 2>/dev/null
 tm send-keys -t "$nr" C-u; printf 'printf "\\033[2J\\033[H> "\n' | put_cmd ROUTE
-t "setup (7): ROUTE's new pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$nr"
+t "setup (7): ROUTE's new pane shows its prompt" until_ok 20 idle_pane "$nr"
 out=$("$FLEET" desks restart ROUTE --no-proof --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 t "focus control: the second ROUTE restart exits 0" test $rc -eq 0 || printf '    %s\n' "$out"
 t "focus control: ROUTE is on another new pane" bash -c 'test -n "$1" && test "$1" != "$2"' _ "$(pane ROUTE)" "$nr"
