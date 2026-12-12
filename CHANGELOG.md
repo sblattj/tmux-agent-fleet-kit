@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.7 (2026-12-12)
+
 ### Upgrade
 
 - This release no longer moves a 0.x fleet to 1.0 (#645); v1.0.6 is the last one that does. On a 0.x fleet, or one whose move stopped half way or was rolled back, `fleet update` and its dry run change nothing and say `this release can't move a 0.x fleet; go back to v0.74.1 and run fleet update --to v1.0.6`; `fleet ls` shows the same. A fleet that already moved updates as before.
