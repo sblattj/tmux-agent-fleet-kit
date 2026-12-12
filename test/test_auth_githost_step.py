@@ -3,7 +3,9 @@
 The device flow runs against a fake GitHub (device code, token endpoint and GET /user on 127.0.0.1, through
 FLEET_AUTH_GIT_WEB and FLEET_AUTH_GIT_API), a fake page (FakeTab: the github pages the step reads, as a state machine),
 the fake gh (test/fixtures/githost/fake_gh), a fake keychain tool (fake_security) and a fake injector MCP server on
-stdio (fake_injector_mcp). No browser is started, no real gh store or keychain is touched, and nothing signs in."""
+stdio (fake_injector_mcp). No real gh store or keychain is touched, and nothing signs in. One case
+(FreshProfileBlockerCase, #636) starts a headless test browser on its own throwaway profile and feeds it 127.0.0.1
+pages only; every other case starts no browser."""
 import http.server
 import io
 import importlib.machinery
@@ -1245,6 +1247,82 @@ class TabCase(unittest.TestCase):
         self.assertEqual([m for m, _ in self.calls("ws://b/page/H1")].count("Runtime.evaluate"), 1)
         self.assertEqual(self.http.count(("GET", "/json/list")), 1)  # no reconnect
         tab.close()
+
+
+# What an extension sees of a request from 127.0.0.1, recorded inside its own background page: path, tabId, type.
+RECORDER_JS = r"""(() => {
+  self.__fleetSeen = [];
+  chrome.webRequest.onBeforeRequest.addListener(d => {
+    if (d.url.startsWith('http://127.0.0.1:')) self.__fleetSeen.push([new URL(d.url).pathname, d.tabId, d.type]);
+  }, {urls: ['<all_urls>']});
+  return 'on';
+})()"""
+
+
+class FreshProfileBlockerCase(unittest.TestCase):
+    """The one case here that starts a real browser (#636): a headless FreshBrowser on its own throwaway profile, fed
+    pages from 127.0.0.1 only. Helium ships uBlock Origin as a component; in a fresh profile it holds every request
+    whose tabId is a real tab while its lists load, then reloads those tabs, which lost #635's Authorize click. mint
+    drives its fresh profile right after start, and is safe because its Tab is a hidden target: an extension sees its
+    requests with tabId -1, which uBO never holds or reloads. A visible /json/new tab is the control: the recorder
+    must see it with a real tab id, or the check could not fail."""
+
+    def test_the_built_in_blocker_sees_the_steps_tab_as_no_tab(self):
+        binary = S.find_browser(os.environ.get("FLEET_TEST_BROWSER") or "")
+        if not binary:
+            self.skipTest("no Chromium-family browser (FLEET_TEST_BROWSER)")
+        try:
+            br = S.FreshBrowser(binary)
+        except S.StepError as ex:  # e.g. a Linux Chromium that cannot start its sandbox; the step has no relaunch
+            self.skipTest("the test browser did not start: %s" % ex)
+        self.addCleanup(br.close)
+        bg, end = None, time.time() + 10
+        while not bg and time.time() < end:
+            bg = next((t for t in S.cdp_http(br.base, "/json/list") if t.get("type") == "background_page"
+                       and t.get("url", "").startswith("chrome-extension://")), None)
+            if not bg:
+                time.sleep(0.1)
+        if not bg:
+            self.skipTest("%s starts no extension background page: no built-in blocker" % os.path.basename(binary))
+
+        class Page(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = b"1;" if self.path.endswith(".js") else b"<html><head><script src=/s.js></script></head></html>"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = loopback_httpd.ThreadingServer(("127.0.0.1", 0), Page)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        web = "http://127.0.0.1:%d" % srv.server_address[1]
+        ws = S.WS(bg["webSocketDebuggerUrl"])
+        self.addCleanup(ws.close)
+
+        def ev(expr):
+            return ws.call("Runtime.evaluate", {"expression": expr, "returnByValue": True})["result"].get("value")
+        if ev(RECORDER_JS) != "on":
+            self.skipTest("%s's extension page has no webRequest: no blocker to check" % os.path.basename(binary))
+        tab = S.Tab(br.base, "about:blank")  # what a_mint makes, then sign_in's first navigation
+        self.addCleanup(tab.close)
+        tab.goto(web + "/login")
+        S.cdp_http(br.base, "/json/new?" + web + "/control", "PUT")
+        want = {"/login", "/control"}
+        end, seen = time.time() + 20, []
+        while time.time() < end:
+            seen = ev("self.__fleetSeen") or []
+            if want <= {p for p, _, kind in seen if kind == "main_frame"}:
+                break
+            time.sleep(0.1)
+        frames = {p: tab_id for p, tab_id, kind in seen if kind == "main_frame"}
+        self.assertTrue(want <= set(frames), seen)
+        self.assertGreaterEqual(frames["/control"], 0, seen)  # the control: a real tab has a real id
+        self.assertEqual(frames["/login"], -1, seen)  # the step's tab is no tab, so the blocker leaves it alone
 
 
 if __name__ == "__main__":
