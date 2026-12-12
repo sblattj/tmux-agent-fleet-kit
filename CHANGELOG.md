@@ -2,12 +2,25 @@
 
 ## Unreleased
 
+## v1.0.6 (2026-12-12)
+
+A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.
+
+### Upgrade
+
+- The update turns the burn pane on. An applied `fleet update` to 1.0.6 adds `deska_burn_pane = "on"` to roles.toml when the file does not set that key, so the burn pane takes ROUTE's spot in deskA and ROUTE moves to window `hidden-route`, the same pane and process. To keep the old layout, set `deska_burn_pane = "off"` in roles.toml before you update: the update leaves a key that is already set alone. To reach ROUTE: `fleet desks layout swap-route` or tmux prefix `R` swaps ROUTE and the burn pane, and `fleet attach ROUTE` goes to ROUTE's pane. The update changes only that one line and keeps the earlier file, and a rollback of the migration (README, "Going back") takes the line out again, or the whole file when the update made it.
+
 ### Added
 
 - The burn pane's new data (refs #644): `lib/fleet_burn_extra.py` `collect(now, state_dir)` reads, per lane, a low and high band around `fleet burn`'s estimate of what a goal still uses (the lane's own cheapest and dearest timed phase, or p25 to p75 of the finished lanes the median comes from), with its basis in words, how long it has waited (its GOAL WAIT marker, else its oldest open call) and the calls it waits on, its so far total (a desk's current session since it started), and for the fleet the so far sum, the Claude weekly share left, its reset, out tokens per weekly percent and whether the live Claude lanes' rest fits before the reset. Any value it can't know is null. Read-only, no model call, tokens only.
 - `fleet burn weekly record --account claude` with status-line JSON also saves the reading as `claude-limits.json` (numbers only), the file `fleet burn` reads for the Claude share, and adds a history row only when the reading changed, so a status line command can pipe every refresh into it.
 - `fleet burn-pane [--watch SECS] [--json] [--width N]`: the burn pane (design 5), a read-only terminal view of token use. Lanes ranked by out tokens in the last hour, each with a runway bar on a fixed scale (used so far, projected rest, error band) and its projection basis; lanes waiting on a call pinned on top; parked lanes on one line; desks; the fleet total and weekly share. `--watch` redraws in place and fits the pane's height. Fields the kit has no data for yet read from `lib/fleet_burn_extra.py` when it is there, else show `?`. It writes nothing; a test checks the state tree byte for byte (#644).
 - The burn pane in deskA (#644). roles.toml `deska_burn_pane = "on"` puts `fleet burn-pane --watch 30` where ROUTE sits in the adaptive layout's deskA, with AUTH over it, and moves ROUTE to its own `hidden-route` window, still live. `fleet desks layout swap-route` and tmux prefix `R` swap ROUTE and the burn pane back and forth, and `fleet attach ROUTE` goes straight to ROUTE's pane. A burn pane whose command ends gives ROUTE its spot back and is not restarted behind your back; off, or `fleet desks layout disable`, puts ROUTE back and ends it. An applied `fleet update` adds `deska_burn_pane = "on"` to roles.toml (only that line, the earlier file kept, a rollback takes it out), unless the file already sets the key. `fleet desks up` places deskA by DECIDE's window, so a hidden ROUTE never takes index 0.
+
+### Tests
+
+- `test_migration_rehearsal_resume`: an update that ends before its kill now prints what it said and which processes still ran, so the next time seed 670's update exits early the log shows why (refs #643, which stays open).
+- The 1.0 migration tests expect the burn pane: `test_migration_v1`'s layout tests stub the burn pane command and check that ROUTE is in `hidden-route` with the burn pane in DECIDE's window, and the rehearsal's check that the human's files are the same allows exactly the one `deska_burn_pane` line after a finished update (#644).
 
 ## v1.0.5 (2026-12-12)
 
