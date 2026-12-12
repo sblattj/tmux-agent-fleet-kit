@@ -48,13 +48,18 @@ def running_scripts(ctx):
     Also one whose script is gone, if the state directory may have been moved. Not what a deleted fleet left behind.
     """
     from fleet_update_migration import Refusal  # here, because that module uses this one
+    why = None
     try:
         pids = procs.ppid_table(timeout=LIMIT)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        pids = {}
-    if os.getpid() not in pids or not procs.procargs(os.getpid()):
-        raise Refusal("cannot tell which desks run: the process list can't be read; make sure that ps works here, "
-                      "then run the update again")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        pids, why = {}, f"ps failed: {type(error).__name__}: {error}"
+    if os.getpid() not in pids:
+        why = why or ("ps listed no process" if not pids else "ps did not list this process")
+    elif not procs.procargs(os.getpid()):
+        why = "the arguments of this process can't be read"
+    if why:  # the reason, so that a refusal that comes and goes says what failed
+        raise Refusal(f"cannot tell which desks run: the process list can't be read ({why}); make sure that ps works "
+                      "here, then run the update again")
     mine, names = ctx.roots.state / "launch", set()
     for argv, _ in filter(None, map(procs.procargs, pids)):
         if len(argv) == 2 and os.path.basename(argv[0]) == "bash" and argv[1].endswith(".sh"):

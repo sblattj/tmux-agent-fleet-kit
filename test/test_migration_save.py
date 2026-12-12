@@ -455,9 +455,12 @@ class SaveFile(Case):
         child = subprocess.Popen(["bash", str(path)], start_new_session=True)
 
         def end():
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child.pid, 9)
-            child.wait()
+            """Safe to call again: once the script is reaped, its group may hold only the zombie of its sleep for a
+            moment, and macOS answers a signal to that group with EPERM, not ESRCH."""
+            if child.returncode is None:
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(child.pid, 9)
+                child.wait()
         self.addCleanup(end)
         self.wait_for(path)
         return end
@@ -499,7 +502,9 @@ class SaveFile(Case):
 
     def test_a_script_that_ends_after_its_pane(self):
         end = self.script("WATCH")
-        with mock.patch.object(panes, "WAITS", (0, 0)), mock.patch.object(panes.time, "sleep", lambda _: end()):
+        # only the module's own sleeps: panes.time is the time module, and subprocess sleeps while it waits for ps
+        mine = mock.Mock(wraps=time, sleep=lambda _: end())
+        with mock.patch.object(panes, "WAITS", (0, 0)), mock.patch.object(panes, "time", mine):
             self.assertEqual(panes.desk_states(self.ctx(), ["WATCH"]), {"WATCH": panes.STOPPED})
 
     def test_waits_once_for_a_script_that_stays(self):
@@ -522,7 +527,9 @@ class SaveFile(Case):
     def test_waits_again_after_the_desk_was_seen(self):
         """Can't tell, then running on the right server, then closed: its script gets its time to end."""
         ctx, end = self.ctx(), self.script("WATCH")
-        with mock.patch.object(panes, "WAITS", (0, 0)), mock.patch.object(panes.time, "sleep") as sleep:
+        sleep = mock.Mock()  # only the module's own sleeps, as above
+        with mock.patch.object(panes, "WAITS", (0, 0)), \
+                mock.patch.object(panes, "time", mock.Mock(wraps=time, sleep=sleep)):
             self.assertEqual(panes.desk_states(ctx, ["WATCH"])["WATCH"], panes.CANT_TELL)
             self.live("WATCH")
             self.assertEqual(panes.desk_states(ctx, ["WATCH"])["WATCH"], panes.RUNNING)
@@ -623,10 +630,14 @@ class SaveFile(Case):
     def test_process_list_that_cannot_be_read(self):
         self.live("WATCH")
         self.saved()
-        for broken in (mock.Mock(return_value={}), mock.Mock(side_effect=FileNotFoundError("ps"))):
+        for broken, why in ((mock.Mock(return_value={}), "(ps listed no process)"),
+                            (mock.Mock(return_value={1: 0}), "(ps did not list this process)"),
+                            (mock.Mock(side_effect=FileNotFoundError("ps")), "(ps failed: FileNotFoundError: ps)")):
             with mock.patch.object(panes.procs, "ppid_table", broken):
-                self.refused("the process list can't be read")
+                self.refused("the process list can't be read " + why)
                 self.assertEqual(panes.desk_states(self.ctx(), ["WATCH"]), {"WATCH": panes.RUNNING})  # tmux is enough
+        with mock.patch.object(panes.procs, "procargs", return_value=None):
+            self.refused("the process list can't be read (the arguments of this process can't be read)")
         self.accepted()
 
     def test_a_desk_without_a_pane_answers_from_its_own_records(self):

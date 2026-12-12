@@ -8,6 +8,7 @@
 - Test fix: `test_migration_v1.py` could read its writer-pid file between its creation and the pid being written, and fail on an empty pid. The file is now written whole and swapped in, and read once (#622).
 - `fleet doctor install` matches installed skill copies against rc tags too, so a copy a release candidate left behind reads as stale and names that rc, not as edited with local changes; a final release is still named ahead of its own rcs (#624).
 - `fleet update` (and `fleet rules refresh`) now refreshes the Antigravity skill copies, so an agy desk no longer keeps an old release's skills after an update, and re-renders the installed role files of every CLI (Codex profiles, OpenCode, Kiro and agy agents) in global rules scope too, not only in lanes scope. Only CLIs that have them are touched; an agy `--link` install stays linked. A hand edit to a role file is rewritten, as an installer rerun does, and kept in its `.fleet-bak.<run>` copy. The refresh runs from the new release, so updating from v1.0.0 picks it up (fixes #625).
+- The 1.0 migration's "the process list can't be read" refusal now says which check failed (`ps failed: ...`, `ps listed no process`, `ps did not list this process`, or `the arguments of this process can't be read`). Two save tests no longer patch the global `time.sleep`, which let subprocess's wait for `ps` run their cleanup (refs #623).
 
 ### Changed
 
