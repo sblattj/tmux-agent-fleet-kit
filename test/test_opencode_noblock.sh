@@ -607,6 +607,18 @@ PY
   printf 'export default async () => ({})\n' > "$XDG_DATA_HOME/opencode-compact-at-token-limit/index.js"
 
   t "live: install/opencode.sh (no --bypass) exits 0" bash "$ROOT/install/opencode.sh" --no-desks --prefix "$L/prefix"
+  # Every boot first installs @opencode-ai/plugin into each config dir from the npm registry and waits for it
+  # (opencode 1.19 Config.waitForDependencies); a lane stopped mid-install leaves node_modules with no lock entry, so the
+  # next boot installs again. Under load that ran past the launch proof: "never answered on port" or "never served
+  # session". Opencode skips the install once node_modules exists and package-lock.json lists every dependency, so seed
+  # that offline: no registry calls, and a boot never waits on the network.
+  OCD=$XDG_CONFIG_HOME/opencode
+  ocv=$("$REAL_OC" --version)
+  mkdir -p "$OCD/node_modules/@opencode-ai/plugin"
+  printf '{"dependencies":{"@opencode-ai/plugin":"%s"}}\n' "$ocv" > "$OCD/package.json"
+  printf '{"name":"opencode","lockfileVersion":3,"requires":true,"packages":{"":{"dependencies":{"@opencode-ai/plugin":"%s"}},"node_modules/@opencode-ai/plugin":{"version":"%s"}}}\n' "$ocv" "$ocv" > "$OCD/package-lock.json"
+  printf '{"name":"@opencode-ai/plugin","version":"%s"}\n' "$ocv" > "$OCD/node_modules/@opencode-ai/plugin/package.json"
+  seed_lock=$(cksum < "$OCD/package-lock.json")
   write_live_cfg() {
     printf '{}\n' > "$XDG_CONFIG_HOME/opencode/tui.json"
     jq --arg u "http://127.0.0.1:$LLM_PORT/v1" --arg ou "http://127.0.0.1:$OAUTH_PORT/mcp" --arg el "$L/elicit_mcp.py" '
@@ -749,6 +761,10 @@ PY
     t "live: remote config files exactly one AUTH ask for this lane" jq -se \
       '[.[] | select(.for=="lv-remote" and .event=="requested")]|length==1' "$FLEET_STATE/auth/auth-log.jsonl"
   fi
+
+  # if a newer opencode stops trusting the seed, it installs again: say so here, not as a launch flake
+  eq "live: opencode ran no registry install into its config dir (seeded package-lock.json unchanged)" "$(cksum < "$OCD/package-lock.json")" "$seed_lock"
+  eq "live: no node_modules outside the seeded config dir" "$(find "$L" -path "$OCD/node_modules" -prune -o -type d -name node_modules -print | wc -l | tr -d ' ')" "0"
 
   if HOME=$REAL_HOME live_home_end; then pass "live: real home untouched"
   else fail "live: real home modified during test"; fi
