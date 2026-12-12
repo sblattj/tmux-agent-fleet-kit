@@ -133,6 +133,10 @@ class Case(unittest.TestCase):
         stub.chmod(0o755)
         self.sock = "mdesks-" + uuid.uuid4().hex[:8]
         self.env = no_host_tick({"PATH": os.environ["PATH"], "TMPDIR": str(self.tmp), "LC_ALL": "en_US.UTF-8"}, str(self.tmp))
+        if os.environ.get("TMPDIR"):
+            # #640: the dir is under /tmp (short socket paths) and TMPDIR above is the test's own, so nothing the fleet
+            # starts names the runner's TMPDIR. run_all.py's reap_tmp finds a killed run's server and stubs by this.
+            self.env["FLEET_TEST_RUNNER_TMPDIR"] = os.environ["TMPDIR"]
         if "TMUX_TMPDIR" in os.environ:
             self.env["TMUX_TMPDIR"] = os.environ["TMUX_TMPDIR"]  # else kill_own_tmux looks for the server somewhere else
         self.env.update(FLEET_STATE=str(self.state), FLEET_CONFIG_DIR=str(self.tmp / "config"), FLEET_TMUX_SOCKET=self.sock,

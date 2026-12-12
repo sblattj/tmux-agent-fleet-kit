@@ -8,14 +8,16 @@
 #      (so the check can fail).
 #   3. kill_own_tmux (python, test/own_tmux.py): raises a LEAK AssertionError when the kill is refused, kills when not.
 #   4. lint: every test file that starts a tmux server or kills one tears down through kill_own_tmux.
+#   5. (#640) both twins kill a new server that a process of the test starts on the socket right after the kill, and
+#      say LEAK (a new server) when one keeps coming back.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d /tmp/own305.XXXXXX)
-SOCK=own305py-$$
+SOCK=own305py-$$ SOCK5=own640-$$
 . "$(dirname "$0")/reap_run_procs.sh"
 cleanup() {
   local rc=$?
-  kill_own_tmux "$SOCK" || rc=1  # part 3 already killed it; this only matters if part 3 failed half way
+  kill_own_tmux "$SOCK" "$SOCK5" || rc=1  # parts 3 and 5 already killed them; this only matters if one failed half way
   reap_run_procs "$T"; rm -rf "${T:?}"
   exit "$rc"
 }
@@ -105,6 +107,51 @@ else no "lint fixture: a part counts its common file's kill_own_tmux, and only t
 bad=$(own_tmux_lint "$ROOT/test")
 if [ -z "$bad" ]; then ok "lint: every test that starts or kills a tmux server tears down through kill_own_tmux"
 else no "lint: these start or kill a tmux server without kill_own_tmux:$bad"; fi
+
+# 5 (#640): a process of the test that outlives the kill can start a new server on the same private socket (anything
+# that runs new-session there). Before #640 both twins saw "a server answers", never killed it, and printed the old
+# pid's LEAK line after OWN_TMUX_WAIT. Now a new server on our own socket is killed the same way, by socket. The stub
+# makes the race certain: right after each kill-server it starts a new server on that socket itself, once (the
+# replacement case) or after every kill (the control: one that keeps coming back is still a LEAK, inside the bound).
+# The real tmux is resolved before PATH changes, and the stub refuses to exec itself.
+REAL_TMUX=$(command -v tmux)
+mkdir -p "$T/respawn"
+{
+  echo '#!/usr/bin/env bash'
+  printf 'real=%q; mode=%q\n' "$REAL_TMUX" "$T/respawn.mode"
+  echo '[ "$real" -ef "$0" ] && { echo "respawn stub: refusing to exec itself" >&2; exit 97; }'
+  echo 'kill=; for a in "$@"; do [ "$a" = kill-server ] && kill=1; done'
+  echo '[ -n "$kill" ] || exec "$real" "$@"'
+  echo '"$real" "$@"; rc=$?'
+  echo 'm=$(cat "$mode" 2>/dev/null)'
+  echo 'if [ "$m" = once ] || [ "$m" = forever ]; then [ "$m" = once ] && : > "$mode"'
+  echo '  "$real" -L "$2" -f /dev/null new-session -d -s again "sleep 300"; fi'
+  echo 'exit "$rc"'
+} > "$T/respawn/tmux"
+chmod +x "$T/respawn/tmux"
+py_kill() { (cd "$ROOT" && python3 -c 'import sys; sys.path.insert(0, "test"); from own_tmux import kill_own_tmux
+kill_own_tmux(sys.argv[1], tmux=sys.argv[2])' "$1" "$T/respawn/tmux" 2>&1); }
+sh_kill() { (PATH="$T/respawn:$PATH"; kill_own_tmux "$1" 2>&1); }
+for twin in sh py; do
+  tmux -L "$SOCK5" -f /dev/null new-session -d -s own640 "sleep 300"
+  echo once > "$T/respawn.mode"
+  out=$("${twin}_kill" "$SOCK5"); rc=$?
+  left=no; tmux -L "$SOCK5" list-sessions >/dev/null 2>&1 && left=yes
+  if [ "$rc" = 0 ] && [ "$left" = no ] && [ ! -s "$T/respawn.mode" ]; then ok "$twin kill_own_tmux kills a new server started on its socket after the kill"
+  else no "$twin kill_own_tmux kills a new server started on its socket after the kill (rc=$rc, left=$left): $out"; fi
+  : > "$T/respawn.mode"; tmux -L "$SOCK5" kill-server 2>/dev/null
+  tmux -L "$SOCK5" -f /dev/null new-session -d -s own640 "sleep 300"
+  echo forever > "$T/respawn.mode"
+  t0=$SECONDS
+  out=$(OWN_TMUX_WAIT=1 "${twin}_kill" "$SOCK5"); rc=$?
+  took=$((SECONDS - t0))
+  : > "$T/respawn.mode"
+  case $rc:$out in [1-9]*"LEAK tmux -L $SOCK5: a new server (pid "*)
+      if [ "$took" -le 10 ]; then ok "control: $twin says LEAK, a new server, when one keeps coming back (${took}s)"
+      else no "control: $twin says LEAK, but only after ${took}s"; fi;;
+    *) no "control: $twin says LEAK, a new server, when one keeps coming back (rc=$rc): $out";; esac
+  tmux -L "$SOCK5" kill-server 2>/dev/null
+done
 
 echo "---"
 if [ "$FAILS" = 0 ]; then echo "ALL PASS"; else echo "$FAILS FAIL"; exit 1; fi
