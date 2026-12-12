@@ -1292,13 +1292,14 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   `cmd:` reference (a literal: exit 2, value never echoed). T is ISO; with no offset it is wall time in `--tz` (an IANA
   zone, required then). Title: one line, at most 255 characters. Steps: Graph `GET {cal}/calendarView` (`Prefer:
   outlook.timezone="UTC"`) or Google `GET calendars/ID/events?singleEvents=true` over [start, end]; an event not cancelled
-  with the same title and start and end instants (within 1 s) gives `skipped`, exit 0, no write. `--dry-run` prints the
+  with the same title and start and end instants (within 1 s) gives `skipped`, exit 0, no write. An event not cancelled whose
+  times cannot be read: exit 1, nothing written. `--dry-run` prints the
   body, exit 0, no write. Else `POST {cal}/events` (Graph; `{cal}` = `/me/calendar` for id `default`, else
   `/me/calendars/ID`; UTC times, `showAs: busy`, no attendees, `sensitivity: private` with `--private`) or `POST
   calendars/ID/events?sendUpdates=none` (Google; `transparency: opaque`, `visibility: private` with `--private`), then
   `GET` it by id (Graph `/me/events/ID`): missing, or title, times or private flag differ, exit 1. Text lines:
   `calendar add: added ...`, `skipped ...`, `dry run, would write ...`, `FAILED ...`. `--json`: `{"result":
-  "added"|"skipped"|"dry-run"|"failed"|"auth", "calendar", "provider", "start", "end", "private", "id"?, "readBack"?,
+  "added"|"skipped"|"dry-run"|"failed"|"auth", "calendar", "provider", "start", "end", "private", "window"?: {"events", "notCancelled", "unreadable"}, "id"?, "readBack"?,
   "body"?, "why"?, "scope"?, "authAsk"?}`. Exit 3 when the reference gives no token or the provider answers 401/403:
   `scope` is `Calendars.ReadWrite` or `https://www.googleapis.com/auth/calendar.events`, `authAsk` the text for
   `fleet auth ask --what`. Other HTTP errors exit 1. Usage or config exit 2. Endpoints `FLEET_CALENDAR_GRAPH_API`,

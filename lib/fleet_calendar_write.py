@@ -15,7 +15,8 @@ The read path (`fleet inbox calendar`, #596) stays read-only and times-only; thi
   T               ISO time. With no offset it is wall time in --tz (an IANA zone; required then).
 
 Steps: list the window [start, end] and skip when an event that is not cancelled has the same title and the same
-start and end instants (exit 0, `skipped`); else write it (shown as busy, no attendees, Google sends no updates;
+start and end instants (exit 0, `skipped`); an event that is not cancelled and whose times cannot be read
+fails closed (exit 1, nothing written); else write it (shown as busy, no attendees, Google sends no updates;
 --private sets Graph sensitivity private and Google visibility private), then read it back by id and fail when it
 is missing or its title or times differ. --dry-run lists the window and prints what it would write; it sends no
 write. Nothing is written to fleet state; the title is printed only to the caller.
@@ -391,7 +392,16 @@ def cmd_add(argv):
     try:
         token = resolve_token(cal["token"])
         p = provider_for(cal["provider"], cal["id"], token)
-        existing = [e for e in p.window(start, end) if same(e, a["title"], start, end)]
+        win = p.window(start, end)
+        live = [e for e in win if not e["cancelled"]]
+        unreadable = [e for e in live if e["start"] is None or e["end"] is None]
+        seen = {"events": len(win), "notCancelled": len(live), "unreadable": len(unreadable)}
+        base["window"] = seen
+        if unreadable:
+            # fail closed: a duplicate it cannot read would be written again on every run
+            raise ProviderError("%d event(s) in the window have times it cannot read; wrote nothing"
+                                % len(unreadable))
+        existing = [e for e in live if same(e, a["title"], start, end)]
         if existing:
             out = dict(base, result="skipped", id=existing[0]["id"], why="an event with this title and times is there")
             emit(a, out, "calendar add: skipped %s %s-%s on %s: already there (id %s)"
@@ -399,8 +409,9 @@ def cmd_add(argv):
             return 0
         body = p.body(a["title"], start, end, a["private"])
         if a["dry_run"]:
-            emit(a, dict(base, result="dry-run", body=body), "calendar add: dry run, would write to %s %s: %s"
-                 % (cal["provider"], label, json.dumps(body)))
+            emit(a, dict(base, result="dry-run", body=body),
+                 "calendar add: dry run, window has %d event(s), none the same; would write to %s %s: %s"
+                 % (seen["notCancelled"], cal["provider"], label, json.dumps(body)))
             return 0
         made = p.insert(body)
         if not made.get("id"):

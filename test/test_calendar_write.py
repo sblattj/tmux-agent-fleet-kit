@@ -199,6 +199,22 @@ class ProviderCases:
         self.assertEqual(rc, 0, err)
         self.assertEqual(json.loads(out)["result"], "added")
 
+    def test_unreadable_times_in_the_window_fail_closed(self):
+        ev = self.existing(title="Block")
+        ev["start"] = {"dateTime": "not a time", "timeZone": "UTC"}
+        self.stub.events.append(ev)
+        rc, out, err = self.add()
+        self.assertEqual(rc, 1, out + err)
+        doc = json.loads(out)
+        self.assertEqual((doc["result"], doc["window"]["unreadable"]), ("failed", 1))
+        self.assertEqual(self.stub.writes(), [])
+
+    def test_dry_run_counts_the_window(self):
+        self.stub.events.append(self.existing(title="Other"))
+        rc, out, err = self.add("--dry-run")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["window"], {"events": 1, "notCancelled": 1, "unreadable": 0})
+
     def test_read_back_miss_fails(self):
         self.stub.lose_writes = True
         rc, out, err = self.add()
