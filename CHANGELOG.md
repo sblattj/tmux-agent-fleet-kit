@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet calendar add` writes one event to a Microsoft Graph or Google calendar: it skips an event with the same title and times, reads the write back and fails on a miss, and `--dry-run` writes nothing. `--private` maps to each provider's private field. The token is a credential reference; a refused one exits 3 with the scope to hand to AUTH. `fleet calendar list` shows the named calendars. The read path stays read-only (#650).
+
 ## v1.0.7 (2026-12-12)
 
 ### Upgrade
