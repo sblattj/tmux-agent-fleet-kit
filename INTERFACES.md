@@ -71,7 +71,6 @@ byte for byte, and each is read in one place (`test/test_speed_knob_defaults.py`
 | Var | Default | Read in | What it shortens |
 |---|---|---|---|
 | FLEET_DESKS_RESTART_POLL | `3` | bin/fleet-desks-restart | `--poll`'s default: the gap between the runner's two idle reads |
-| FLEET_MIGRATION_IDLE_GAP | unset: `min(3, FLEET_MIGRATION_IDLE_WAIT / 10)` | lib/fleet_migration_desks.py | the gap between `wait_idle`'s two idle reads in the move to 1.0 |
 | FLEET_ACCOUNT_DIALOG_WINDOW | `25` | lib/fleet_account_dialog.py | seconds one try at answering the account dialog has (passed into the watcher's pane) |
 | FLEET_ACCOUNT_ROUTING_LOCK_SECONDS | `10` | lib/fleet_account_routing.py | seconds a reader waits on a held routing lock |
 | FLEET_ACP_TERM_GRACE | `3.0` | lib/fleet_acp_host.py | seconds `kill_agent` waits after TERM before KILL (`HOST_GRACE` still counts 3) |
@@ -1467,39 +1466,33 @@ fleet version                         git describe --tags, else v$(cat VERSION),
 
 ## The move to 1.0 (lib/fleet_update_migration.py, part of issue #505)
 
-`fleet update` runs it as the migration hook; `--check` reports a pending one and never refuses.
+`fleet update` runs it as the migration hook on every update. The move from 0.x itself ran on the releases up to
+`LAST_MOVE` (v1.0.6) and is gone from this one (#645).
 
-- Needed, when no migration has run yet (no journal):
-  - with `started-on-1.json`: only when the roster has WATCH, LEARN, LISTEN or BROWSE;
-  - without it: when the roster has any row, when the old desks left work (WATCH owns a PR loop, `watch/pr-sweep.json` exists, or
-    there is an `inbox/` file of WATCH, LEARN, LISTEN or BROWSE), or when a roster file exists, even an empty one, and the settings
-    have `prSweep` or a command feed. Without a roster file, those settings alone don't count.
-  `--from` doesn't count. A `started-on-1.json` that can't be read, or has no valid version in it, makes the update refuse and say
-  what to write or delete.
-- `$FLEET_STATE/migration-1.0/` (mode 700): `lock`, `backup.json` (the plan, with the keys to add), `journal.json` (phase
-  applying | complete | rolling-back | rolled-back, and what was really added), `units/` (`save-check/` has a copy of the saved work), `saved-work.json`, and `earlier-N/` after a rollback and a new
-  start. The backup needs free space of 3 times its size plus 64 MB.
-- It refuses before any change. Desk CLIs, the layout and unreadable settings are checked in this order, and each stops the check;
-  the reasons of the steps after that, saved work included, come together: a desk with a pane or on ACP whose CLI is not `claude`, `agy`, `opencode` or `kiro` (`TESTED_DESK_CLIS`: a CLI joins only after a full-fleet rehearsal of the move on its desks passed; parked desks
-  don't count; when tmux shows no server, every desk that is not parked counts as running), the adaptive layout, a settings file it can't read, another migration running, or saved work that isn't complete
-  (next section).
-- Order: check the saved work, refresh links, rules and role texts, settings, messages to the desks that take over. Each step is
-  checked after it ran, and a rerun goes on after the last finished one. A desk is told once about
-  the same saved items, also by a second update after a rollback, and once more when they changed.
-- Settings, each only when missing: `browser-jobs.json` `enabled`; `pr-poller/schedule.json` `intervalSec` 180; `prSweep.lanes`
-  in `watch.json` (`state` on, `author` shared, `reviewer` dedicated, `rebuildAfter` 5) and `lanesUsed` in `pr-loops.json`;
-  `[switches] live` in `inbox.toml` with `inbox` and `inboxProbes` in `live-nudge.json`. Comments and order stay.
-- Going back: `python3 -B KIT/lib/fleet_update_migration.py --from legacy --to v1.0.0 --install-root KIT --rollback`, with `KIT` the
-  kit's directory (`fleet update` has no `--rollback`). It undoes the steps in reverse and refuses before the first one when newer work would be lost. Of the settings it takes
-  out only added keys that still have the migration's value. It prints the commands back to earlier kit files (v0.74.1 for a git
-  checkout that was on a released 0.x version, when origin has that tag), ending in `bin/fleet rules refresh`, and runs none of them. While a rollback is half done, an update refuses and prints the rollback command.
-- `fleet ls` prints `migration pending: run fleet update` when stdout and stderr are terminals.
+- Refused, from the state and never from `--from`: no journal and the fleet still needs the move (`migration_needed`:
+  with `started-on-1.json`, a roster with WATCH, LEARN, LISTEN or BROWSE; without it, any roster row, work the old desks
+  left, or a roster file with `prSweep` or a command feed in the settings), or a journal of the move that is not finished
+  (phase `applying` or `rolling-back` with nothing settled, or `rolled-back`). Apply and `--dry-run` print
+  `fleet migration: this release can't move a 0.x fleet; go back to v0.74.1 and run fleet update --to v1.0.6. The
+  fleet's state is unchanged; a fleet on a release before v0.74.1 updates to v0.74.1 first` on stderr and exit 1, before the lock and
+  any write; `--rollback` of a half-done move says the same. `--check` prints the same text on stdout and exits 0. When the new files are already installed (a pre-0.74
+  updater installs them first), the refusal is followed by the commands back to v0.74.1 (`way_back`). The
+  text is `MOVE_GONE`, built from `LAST_0X` and `LAST_MOVE`.
+- A finished move goes on. `$FLEET_STATE/migration-1.0/` (mode 700) keeps `lock`, `backup.json` (the plan and the entries
+  it was made from), `journal.json` (phase applying | complete | rolling-back | rolled-back) and `units/`. `UNIT_MODULES`
+  lists `fleet_migration_settings:inbox_units` (#574), `fleet_migration_settings:roles_units` (#620),
+  `fleet_migration_settings:burn_units` (#644) and `fleet_migration_desks:late_units` (the queued ROUTE restart,
+  `RestartLast`). An entry the backup lacks runs once and is appended; a lost queued restart is done again. A finished row
+  of a unit this release no longer has loads as done. The backup needs free space of 3 times its size plus 64 MB.
+- `--check` prints `migration pending: run fleet update` while there is work, and `fleet ls` prints it when stdout and
+  stderr are terminals.
+- Going back: `--rollback` on a finished move refuses before any change (`this release can't undo this step; roll back
+  with the release that made it`), since its first steps have no units here. A rollback with no backup, or after a
+  finished one, says what it always said.
 
 ## fleet saved-work (lib/fleet_migration_save.py, part of issue #505)
 
 ```
-fleet saved-work check [--desk D] [--raw]          open work of WATCH, LEARN, LISTEN and BROWSE that is not saved; writes nothing.
-                                                   From an unpacked tree: python3 -B TREE/lib/fleet_migration_save.py check
 fleet saved-work list [--to D] [--open] [--json]   the saved items
 fleet saved-work done ID... [--polled]             marks in migration-1.0/saved-work-done.json
 fleet saved-work receipt [--json]                  counts only
@@ -1509,12 +1502,10 @@ Exit 1 on a refusal; `list`, `done` and `receipt` also when there is no saved fi
 - `$FLEET_STATE/migration-1.0/saved-work.json`: a regular file of this user, mode 600, at most 4 MiB:
   `{"schema": 1, "savedAt": ISO time with zone, "settings": [], "desks": {"WATCH": {"items": []}, "LEARN": ..., "LISTEN": ..., "BROWSE": ...}}`.
   All four desks have to be there, and no other.
-- Item: `id` (`[A-Za-z0-9._-]{1,64}`, unique), `kind` (message | wait | pr | feed | probe | task), `source` (a key as `check` prints
-  it, a list of keys, or `session`), `what` and `next` (1000 characters each), `to` (ROUTE | DECIDE | INBOX). A feed also has
+- Item: `id` (`[A-Za-z0-9._-]{1,64}`, unique), `kind` (message | wait | pr | feed | probe | task), `source` (a key as the move's
+  check printed it, a list of keys, or `session`), `what` and `next` (1000 characters each), `to` (ROUTE | DECIDE | INBOX). A feed also has
   `script` (its command's path or null) and `lastEvent` (its value in `watch/cursors.json` or null).
-- The update refuses while an open key isn't in the file, when an old desk is running (or tmux can't show whether it is) and the
-  file is missing, older than 2 hours or dated in the future, and when a built-in source reports through `filters` in `watch.json` (INBOX can't read it; `command` and
-  `call` sources are exempt). It prints keys and paths, never message text.
+- The file was written for the move to 1.0; this release reads it and never asks for it.
 - A `done` mark belongs to the item's content: an item that changed, or a new one with the same `id`, is open again.
 - `done` for a feed with a script that goes to INBOX needs `--polled`: INBOX has read it once.
 
@@ -1748,7 +1739,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   0. `fleet update --rollback` of the move runs `fleet desks layout disable` the same way (own session only, warn-only),
   on every rollback run, so a rollback run again after a stop still turns it off.
   The layout-off refusal applies only to the 1.0 move and to runs with desk units other than `RestartLast` (a queued
-  restart done again), not to a later release's other units on a finished plan.
+  restart done again). This release has neither (#645), so no update refuses for the layout.
 - `fleet desks layout show|hide AUTH|INBOX|OUTBOX|BROWSER-JOBS`, `enable`, `refresh`, `swap-route`, `disable`. Roles: `route` and `decide` may show and hide
   any of the three desks, `auth`, `inbox` and `outbox` only their own; `enable`, `refresh` and `disable` are for `route` and a
   shell with no role. `BROWSER-JOBS` (the browser supervisor's pane) is for a shell with no role, and needs a live browser pane.

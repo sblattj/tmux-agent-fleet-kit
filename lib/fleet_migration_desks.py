@@ -1,41 +1,31 @@
 """The desks in the move to 1.0 (part of issue #505). Python 3.9+.
 
-units(): the kept desks restart on the new code, each on its own session. late_units(): the four old desks are closed,
-the schedule (lib/fleet_schedule.py) and INBOX start, and last the desk whose pane the update runs in gets its restart.
-
-A closed desk keeps its roster row, its session and its files. What makes it retired is its entry in desks-off.json
-(lib/fleet_desks_retired.py), which also keeps the entry from before, so going back knows whether the human had already
-turned the desk off.
+The move itself (the kept desks restarted on their own session, the old desks closed, the schedule and INBOX started)
+ran on releases up to fleet_update_migration.LAST_MOVE and is gone from this one (#645). What stays is late_units():
+the restart of the desk whose pane the update ran in, queued until the update has ended. A later update does it again
+when it was lost.
 """
 import glob
 import json
 import os
 import re
-import shlex
 import subprocess
 import time
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import suppress
 from pathlib import Path
 
 import fleet_desk_tabs
-import fleet_desks_off
 import fleet_live_nudge
 import fleet_migration_panes as panes
-import fleet_migration_save as save
-import fleet_move
 import fleet_pane_owner as owner
-import fleet_roles
-import fleet_roster
 import fleet_side
 import fleet_side_lifecycle
 import fleet_update_migration as core
-from fleet_desks_retired import RETIRED, inbox_runs
+from fleet_desks_retired import RETIRED
 
 KEPT = ("DECIDE", "OUTBOX", "INBOX", "AUTH", "ROUTE")  # in this order
 AGAIN = "then run the update again"
 DOWN = ("parked", "archived", "done")
-# the gap between wait_idle's two idle reads; unset: min(3, idle_limit() / 10). tests shorten it: FLEET_MIGRATION_IDLE_GAP (issue #611)
-IDLE_GAP = float(os.environ["FLEET_MIGRATION_IDLE_GAP"]) if os.environ.get("FLEET_MIGRATION_IDLE_GAP") else None
 
 
 def idle_limit():
@@ -44,31 +34,8 @@ def idle_limit():
 
 
 def lane_limit():
-    """Seconds to wait for another lifecycle command of a desk. end_pane() gives a park or stop 180."""
+    """Seconds to wait for another lifecycle command of a desk."""
     return float(os.environ.get("FLEET_MIGRATION_LANE_WAIT") or 240)
-
-
-@contextmanager
-def lane(desk, again=AGAIN):
-    """Hold DESK's lane lock, which park, stop, launch and reopen also take. Yields its descriptor for end_pane().
-
-    An update that was killed can leave its park running. That park still has the lock, so this waits for it, and the
-    caller reads the desk's state only after that. Leave this before restart(), which takes the lock itself.
-    """
-    end = time.monotonic() + lane_limit()
-    with ExitStack() as held:
-        while True:
-            try:
-                fd = held.enter_context(fleet_move.lane_lock(desk))
-                break
-            except fleet_move.Refused as exc:
-                if time.monotonic() >= end:
-                    raise core.Refusal(f"another fleet command is still closing, starting or moving {desk}; "
-                                       f"wait for it, {again}") from exc
-            time.sleep(0.2)
-        if fleet_move.pending(desk):
-            raise core.Refusal(f"{desk} has an unfinished CLI move; run fleet move {desk} --recover, {again}")
-        yield fd
 
 
 def again(ctx):
@@ -84,8 +51,8 @@ def row(ctx, desk):
 
 def pane_state(ctx, desk, strays=True):
     """own: DESK runs in the pane its row names. gone: it doesn't run, on any tmux server. unknown: it runs somewhere else.
-    An INBOX in another pane of this server is gone too, for StartInbox.strays(), which refuses or closes it. Without STRAYS it
-    is unknown, like any other desk: before a restart, which would open a second one."""
+    With STRAYS an INBOX in another pane of this server is gone too, as the 1.0 move's INBOX start counted it. Without
+    STRAYS it is unknown, like any other desk: before a restart, which would open a second one."""
     for wait in panes.WAITS:  # a restart writes the row a moment after it opened the pane
         pane = row(ctx, desk).get("pane")
         state = panes.desk_states(ctx, {desk, *KEPT, *RETIRED})[desk]  # all of them, so that they share one wait
@@ -101,17 +68,6 @@ def pane_state(ctx, desk, strays=True):
 
 def off_entries(ctx):
     return core.read_object(ctx.roots.target("state", "desks-off.json"))
-
-
-def put_entry(ctx, desk, entry):
-    """Set DESK's entry in desks-off.json, or remove it with None. The other desks' entries stay as they are."""
-    entries, image = off_entries(ctx)
-    if entries.get(desk) == entry:
-        return
-    entries.pop(desk, None)
-    if entry is not None:
-        entries[desk] = entry
-    core.atomic_file(ctx.roots.target("state", "desks-off.json"), core.json_bytes(entries), image["mode"] if image else 0o600)
 
 
 def side_run(desk, state):
@@ -164,42 +120,6 @@ def no_proof():
     return ["--no-proof"] if os.environ.get("FLEET_MIGRATION_NO_PROOF") == "1" else []  # stub CLIs in tests
 
 
-class Busy(core.Refusal):
-    """The desk is in the middle of something. It was left alone."""
-
-
-def read_idle(ctx, desk, again=AGAIN):
-    """One idle read, with the check `fleet desks restart` uses. Raises Busy."""
-    code, out, _ = ctx.run([ctx.install_root / "bin/fleet-desks-restart", "_idle", desk], 60)
-    if code:
-        raise Busy(f"{desk} is still busy ({out.strip() or 'no reason given'}) and was not closed; let it finish, {again}")
-
-
-def wait_idle(ctx, desk, again=AGAIN, end=None):
-    """Two idle reads in a row. Nothing is stopped while the desk is busy. There is nothing to wait for once its pane is
-    closed."""
-    end, idle = end or time.monotonic() + idle_limit(), 0
-    while idle < 2 and is_live(ctx, desk):
-        try:
-            read_idle(ctx, desk, again)
-            idle += 1
-        except Busy:
-            idle = 0
-            if time.monotonic() >= end:
-                raise
-        if idle < 2:
-            time.sleep(min(3, idle_limit() / 10) if IDLE_GAP is None else IDLE_GAP)
-
-
-def end_pane(ctx, desk, fd, *command, again=AGAIN):
-    """Run a park or stop under the lock from lane(). The command keeps the lock when the update is killed."""
-    code, out, err = ctx.run(["env", "FLEET_BROWSE_KEEP_TABS=1", "FLEET_PARK_IF_IDLE=1", f"FLEET_LIFECYCLE_LOCK={desk}:{fd}",
-                              ctx.install_root / "bin/fleet", *command], 180, fds=(fd,))
-    if code:
-        kind = Busy if code == 75 else core.Refusal
-        raise kind(f"{desk} could not be closed: {(err or out).strip()}; {again}")
-
-
 def restart(ctx, desk, *args, env=()):
     """`fleet desks restart`: it waits until DESK is idle, looks for open tabs once more, stops it and checks that the same
     session is back. A desk that is down is only started."""
@@ -232,10 +152,6 @@ def wait_restart(ctx, desk, pending=False):
         if time.monotonic() >= end:
             raise core.Refusal(f"a restart of {desk} is still running (pid {found[0]}); wait for it, {again(ctx)}")
         time.sleep(0.5)
-
-
-def same_session(ctx, desk, session):
-    return pane_state(ctx, desk) == owner.OWN and row(ctx, desk).get("session_id") == session
 
 
 def processes():
@@ -313,83 +229,6 @@ def queued(ctx, desk):
     return ctx.roots.work / f"restart-queued-{desk}"
 
 
-class Restart(core.Unit):
-    """Restart one kept desk. The one the update runs in is left for RestartLast, also when an earlier try ran elsewhere."""
-
-    def preflight(self):
-        desk, found = self.plan["desk"], row(self.ctx, self.plan["desk"])
-        live = is_live(self.ctx, desk, strays=False)  # first: a row can say parked while the desk runs on another tmux server
-        if stays_down(self.ctx, desk):
-            return
-        core.require_tested_cli(desk, found.get("cli") or "claude", self.ctx.old)
-        if found.get("session_id") != self.plan["session"]:
-            raise core.Refusal(f"{desk} is on another session than when the update began; run fleet update --rollback, "
-                               "then the update again")
-        if live:
-            check_session(self.ctx, desk)
-        why = running_work(self.ctx, desk)
-        if why:
-            raise core.Refusal(f"{why}, {AGAIN}")
-
-    def apply(self):
-        desk = self.plan["desk"]
-        if not stays_down(self.ctx, desk) and not started_here(self.ctx, desk):
-            restart_now(self.ctx, desk)
-        self.remember(back=True)
-
-    def done(self):
-        """`fleet desks restart` has checked the pane and the session. Later the human may turn the desk off."""
-        return bool(self.record.get("back"))
-
-    def other_session(self):
-        """Why the desk is not on its own session, or None. Once its restart was finished, the human may have moved it to a new
-        one. A session whose transcript is gone can't come back, so then any session will do."""
-        desk, session = self.plan["desk"], self.plan["session"]
-        if self.record.get("back") and not queued(self.ctx, desk).exists():
-            session = self.record.get("undo_session")
-        found = row(self.ctx, desk)
-        if not session or (found.get("cli") or "claude") == "claude" and not has_transcript(self.ctx, session):
-            return None
-        runs = pane_sessions(self.ctx, desk, claude_home(self.ctx)) if is_live(self.ctx, desk, strays=False) else set()
-        if found.get("session_id") == session and (not runs or session in runs):
-            return None
-        return (f"{desk} is on another session than its own, {session}; run fleet stop {desk}, put that session_id in its row "
-                f"in {self.ctx.roots.state / 'roster.json'}, then run the rollback again")
-
-    def preflight_undo(self):
-        desk = self.plan["desk"]
-        down = stays_down(self.ctx, desk)  # first: it reads desks-off.json, and refuses when that can't be read
-        is_live(self.ctx, desk, strays=False)
-        why = not down and self.other_session()
-        if why:
-            raise core.Refusal(why)
-
-    def undo(self):
-        """A live desk stays as it is. One that is down, maybe from a restart that was cut off, comes back."""
-        desk = self.plan["desk"]
-        wait_restart(self.ctx, desk)
-        with lane(desk, "then run the rollback again"):
-            if stays_down(self.ctx, desk):
-                return
-            why = self.other_session()
-            if why:
-                raise core.Refusal(why)
-            if is_live(self.ctx, desk, strays=False):
-                return
-            self.remember(undo_session=self.record.get("undo_session") or row(self.ctx, desk).get("session_id"))
-        code, why = restart(self.ctx, desk, "--wait")
-        if code and is_live(self.ctx, desk, strays=False):
-            raise core.Refusal(f"{desk} has a pane again, but its restart failed: {why}; look at the pane (fleet attach {desk}), "
-                               "then run the rollback again")
-        if code and not stays_down(self.ctx, desk):
-            raise core.Refusal(f"{desk} is down and did not come back: {why}; run fleet desks up --only {desk} --resume, or "
-                               f"fleet desks off {desk} if it should stay down, then run the rollback again")
-
-    def undone(self):
-        desk = self.plan["desk"]
-        return stays_down(self.ctx, desk) or (is_live(self.ctx, desk, strays=False) and not self.other_session())
-
-
 def restart_now(ctx, desk):
     wait_restart(ctx, desk, pending=True)
     if is_live(ctx, desk, strays=False):
@@ -428,7 +267,7 @@ class RestartLast(core.Unit):
         return False
 
     def preflight(self):
-        """On a resume Restart may be finished, and then nothing else has looked at these desks."""
+        """Nothing else looks at these desks before this restarts them."""
         for plan in self.plan["desks"]:
             if is_live(self.ctx, plan["desk"]) and plan["desk"] in self.waiting():
                 why = running_work(self.ctx, plan["desk"])
@@ -454,323 +293,6 @@ class RestartLast(core.Unit):
         return bool(self.record.get("back"))
 
 
-class Close(core.Unit):
-    """Retire one old desk: the record first, so new messages go to its successor, then its pane."""
-
-    @property
-    def desk(self):
-        return self.plan["desk"]
-
-    def check(self):
-        """True when there is a pane to close. Refuses when it must not be closed now."""
-        desk = self.desk
-        if not is_live(self.ctx, desk):
-            return False
-        found = row(self.ctx, desk)
-        if found.get("status") in DOWN:
-            raise core.Refusal(f"{desk} is marked {found['status']} but its pane is still open; close that pane, {AGAIN}")
-        if started_here(self.ctx, desk):
-            raise core.Refusal(f"the update closes {desk} and was started in its pane; start it in a plain shell or in ROUTE")
-        check_session(self.ctx, desk)
-        why = running_work(self.ctx, desk)
-        if why:
-            raise core.Refusal(f"{why}, {AGAIN}")
-        return True
-
-    def preflight(self):
-        off_entries(self.ctx)
-        self.check()
-
-    def mark(self):
-        """Record the desk as retired. An entry the human made, also one made since the last try, is kept in it."""
-        now = off_entries(self.ctx)[0].get(self.desk)
-        if not self.record.get("mark") or now != self.record["mark"]:
-            prior = now.get("prior") if isinstance(now, dict) and now.get("retired") is True else now
-            self.remember(mark={"since": fleet_desks_off.now_iso(), "by": "fleet update", "retired": True,
-                                "why": "retired by the move to 1.0", "prior": prior})
-        put_entry(self.ctx, self.desk, self.record["mark"])
-
-    def apply(self):
-        with lane(self.desk) as fd:
-            self.close(fd)
-
-    def close(self, fd):
-        desk, end = self.desk, time.monotonic() + idle_limit()
-        while self.check():
-            wait_idle(self.ctx, desk, end=end)
-            # what the desk had read by now is done. A message it takes from here on may be cut off, so it counts as open
-            self.remember(live=True, session=row(self.ctx, desk).get("session_id"),
-                          since=save.snapshot(self.ctx.roots.state, desk))
-            self.mark()
-            try:
-                save.check_desk(self.ctx, desk)
-                self.check()
-                read_idle(self.ctx, desk)  # a turn may have started since
-                self.park(fd)
-            except core.Refusal as why:
-                self.stays_open()
-                if not isinstance(why, Busy) or time.monotonic() >= end:
-                    raise
-        self.mark()
-        if self.record.get("live") and row(self.ctx, desk).get("status") not in DOWN:
-            self.park(fd)  # its pane closed some other way
-        save.check_desk(self.ctx, desk, since=self.record.get("since"))
-
-    def park(self, fd):
-        # --force: its Monitors and background commands end with it, and its PR loops are in the save file
-        end_pane(self.ctx, self.desk, fd, "park", self.desk, "--no-compact", "--force")
-
-    def stays_open(self):
-        """The desk has to get its own messages again. If it's down on the next try, the update didn't close it."""
-        state = pane_state(self.ctx, self.desk)
-        if state in (owner.OWN, owner.UNKNOWN):
-            put_entry(self.ctx, self.desk, self.record["mark"]["prior"])
-        if state == owner.OWN:
-            self.remember(live=False, since=None)
-
-    def done(self):
-        found, mark = row(self.ctx, self.desk), self.record.get("mark")
-        return (bool(mark) and off_entries(self.ctx)[0].get(self.desk) == mark and not is_live(self.ctx, self.desk)
-                and (not self.record.get("live")
-                     or (found.get("status") == "parked" and found.get("session_id") == self.record["session"])))
-
-    def comes_back(self):
-        """Only a desk that the update closed, and not one the human had turned off or has turned off since."""
-        mark = self.record.get("mark")
-        return bool(self.record.get("live") and mark and mark["prior"] is None
-                    and off_entries(self.ctx)[0].get(self.desk) in (None, mark))
-
-    def preflight_undo(self):
-        off_entries(self.ctx)
-        is_live(self.ctx, self.desk)
-        if self.comes_back() and row(self.ctx, self.desk).get("session_id") != self.record["session"]:
-            raise core.Refusal(f"{self.desk}'s roster row has another session than the one the update closed; "
-                               f"correct it, then run the rollback again")
-
-    def undo(self):
-        mark = self.record.get("mark")
-        with lane(self.desk, "then run the rollback again"):
-            if mark and off_entries(self.ctx)[0].get(self.desk) == mark:
-                put_entry(self.ctx, self.desk, mark["prior"])
-            down = self.comes_back() and not is_live(self.ctx, self.desk)
-        if down:
-            code, why = restart(self.ctx, self.desk, "--wait")
-            if code:
-                raise core.Refusal(f"{self.desk} did not come back: {why}; run the rollback again")
-
-    def undone(self):
-        mark = self.record.get("mark")
-        return ((not mark or off_entries(self.ctx)[0].get(self.desk) != mark)
-                and (not self.comes_back() or same_session(self.ctx, self.desk, self.record["session"])))
-
-
-def fleet_is_down(ctx):
-    """No lane runs, on any tmux server. Refuses when lanes run and the server that answers here shows none of them."""
-    roster = ctx.roster()
-    states = panes.desk_states(ctx, roster)
-    # a lane without a pane says nothing about the tmux server
-    shown = any(state == panes.RUNNING and not (isinstance(roster[name], dict) and roster[name].get("transport") == "acp")
-                for name, state in states.items())
-    if panes.CANT_TELL in states.values() and not shown:
-        raise core.Refusal(f"can't tell whether the fleet is up: a lane can't be reached; {panes.UNCLEAR}; {again(ctx)}")
-    return panes.RUNNING not in states.values()
-
-
-class Schedule(core.Unit):
-    """Start the schedule. When no lane runs the fleet is down, and its first `fleet tick` or `desks up` starts it."""
-
-    def up(self):
-        out = self.ctx.fleet("schedule", "status", "--json", reads=True)[1]
-        try:
-            return json.loads(out)["running"]
-        except (ValueError, KeyError) as exc:
-            raise core.Refusal(f"fleet schedule status gave no answer; {AGAIN}") from exc
-
-    def preflight(self):
-        fleet_is_down(self.ctx)
-
-    def apply(self):
-        if fleet_is_down(self.ctx):
-            with suppress(FileNotFoundError):
-                (self.ctx.roots.state / "schedule/hold").unlink()  # left by an earlier rollback
-            return
-        code, out, err = self.ctx.fleet("schedule", "start")
-        if code:
-            raise core.Refusal(f"the schedule did not start: {(err or out).strip()}; {AGAIN}")
-
-    def done(self):
-        return fleet_is_down(self.ctx) or self.up()
-
-    def undo(self):
-        code, out, err = self.ctx.fleet("schedule", "stop", timeout=90)
-        if code:
-            raise core.Refusal(f"the schedule did not stop: {(err or out).strip()}; run the rollback again")
-
-    def undone(self):
-        return not self.up()
-
-
-class StartInbox(core.Unit):
-    """Start INBOX, which 1.0 runs by default, before the read-back writes to it. It comes after the schedule, because
-    `fleet desks up` would start that one too. No source is accepted or turned on. A live INBOX stays as it is; `desks up`
-    then only sees to the call watcher, which the settings may just have given to it."""
-    BACK = "then run the rollback again"
-
-    def wanted(self):
-        """Not on a fleet that is down: there the next `fleet desks up` starts it."""
-        return inbox_runs(self.ctx.roles().get("desks"), off_entries(self.ctx)[0]) and not fleet_is_down(self.ctx)
-
-    def marked(self):
-        """INBOX's row names a stray: clear() is closing it or was killed there. With the pid, because pane ids come again."""
-        found = row(self.ctx, "INBOX")
-        return bool(self.record.get("stray")) and self.record["stray"] == [found.get("pane"), found.get("pid")]
-
-    def strays(self, again):
-        """{pane: pid} of the panes that run INBOX without its roster row. A launch that is killed after tmux opened the pane
-        and before it wrote the row leaves one. No fleet command sees it, and the next start would open a second or refuse.
-        Refuses when INBOX also runs in the pane of its row: somebody started that one, and only they know which to keep."""
-        snap = owner.snapshot()
-        if snap is None:
-            raise core.Refusal(f"tmux can't show whether INBOX runs; look at it, {again}")
-        found = {pane: snap[pane].pid for pane in snap
-                 if owner.state("INBOX", pane, snap, str(self.ctx.roots.state), no_dead=True) == owner.OWN}
-        mine = None if self.marked() else row(self.ctx, "INBOX").get("pane")
-        others = {pane: pid for pane, pid in found.items() if pane != mine}
-        if others and mine in found and "started" in self.record:
-            raise core.Refusal(f"INBOX runs twice: in pane {mine}, which the roster has, and in {', '.join(others)}, left by a "
-                               f"start that was cut off. Nothing was closed. {self.by_hand(others)}, {again}")
-        return others
-
-    def by_hand(self, strays):
-        tmux = f"tmux -L {shlex.quote(self.ctx.socket)}" if self.ctx.socket else "tmux"
-        return "Once nothing in it is needed, run " + " and ".join(f"{tmux} kill-pane -t {pane}" for pane in strays)
-
-    def put_row_back(self, before):
-        def change(roster):
-            roster.pop("INBOX", None)
-            if before is not None:
-                roster["INBOX"] = before
-            return roster
-        fleet_roster.update(change, str(self.ctx.roots.state))
-
-    def clear(self, fd, again):
-        """Close what a killed start left, as carefully as undo() closes INBOX. Only once this unit has begun to start INBOX,
-        and under its lane lock. The checks and the stop command read the roster, so the stray has INBOX's row for that time."""
-        self.unmark()  # what a kill in here left
-        for pane, pid in self.strays(again).items():
-            # The mark comes first: after a kill, this row must not pass for a started INBOX.
-            self.remember(stray=[pane, pid], under=self.ctx.roster().get("INBOX"))
-            # with its CLI: a kill leaves this row, and the next run's checks refuse a desk row without one
-            fleet_roster.merge("INBOX", {"pane": pane, "pid": pid, "session_id": None, "cli": self.cli()},
-                               str(self.ctx.roots.state))
-            try:
-                self.close_stray(fd, again)
-            except core.Refusal as exc:
-                raise core.Refusal(f"INBOX runs in pane {pane}, left by a start that was cut off, and was not closed: {exc}. "
-                                   f"Or close it yourself. {self.by_hand([pane])}, {again}") from exc
-            finally:
-                self.unmark()
-
-    def close_stray(self, fd, again):
-        if started_here(self.ctx, "INBOX"):
-            raise core.Refusal("this command runs in it; use a plain shell or ROUTE")
-        sessions = pane_sessions(self.ctx, "INBOX", claude_home(self.ctx))
-        if len(sessions) != 1:
-            raise core.Refusal("can't tell whether it is busy, because Claude's files don't name one session for it")
-        fleet_roster.merge("INBOX", {"session_id": sessions.pop()}, str(self.ctx.roots.state))
-        self.close(fd, again)
-
-    def unmark(self):
-        if self.marked():
-            self.put_row_back(self.record["under"])
-        if self.record.get("stray"):
-            self.remember(stray=None, under=None)
-
-    def close(self, fd, again):
-        if not is_live(self.ctx, "INBOX"):
-            return
-        wait_idle(self.ctx, "INBOX", again)
-        self.check_work(again)  # also after preflight_undo(): it may have begun something since
-        end_pane(self.ctx, "INBOX", fd, "stop", "INBOX", again=again)  # park refuses a standing desk
-
-    def after_a_kill(self, again):
-        """The same tmux server as before, and no `fleet desks up` still at work that a killed update left running."""
-        if self.record["socket"] != self.ctx.socket:
-            was = self.record["socket"] or "(unset)"
-            raise core.Refusal(f"INBOX was started with FLEET_TMUX_SOCKET={was}; set it like that, {again}")
-        end = time.monotonic() + lane_limit()
-        while True:
-            try:
-                holder = os.readlink(self.ctx.roots.state / "locks/desks-layout")  # lib/fleet_desks_lock.sh
-            except FileNotFoundError:
-                return
-            if not holder.isdigit() or not fleet_side.pid_alive(int(holder)):
-                return
-            if time.monotonic() >= end:
-                raise core.Refusal(f"a fleet desks command is still running (pid {holder}); wait for it, {again}")
-            time.sleep(0.2)
-
-    def preflight(self):
-        if self.wanted():
-            found = self.strays(AGAIN)
-            if found and "started" not in self.record:
-                raise core.Refusal(f"INBOX runs in pane {next(iter(found))}, which the roster doesn't have; close it, {AGAIN}")
-            core.require_tested_cli("INBOX", self.cli(), self.ctx.old)
-
-    def cli(self):
-        return row(self.ctx, "INBOX").get("cli") or fleet_roles.resolve("cli", "desks", settings=self.ctx.roles())[0]
-
-    def apply(self):
-        if self.record.get("started"):
-            self.after_a_kill(AGAIN)
-            with lane("INBOX") as fd:
-                self.clear(fd, AGAIN)
-        if self.wanted():
-            if "started" not in self.record:
-                self.remember(started=not is_live(self.ctx, "INBOX"), row=self.ctx.roster().get("INBOX"),
-                              socket=self.ctx.socket)
-            where = row(self.ctx, "ROUTE").get("dir")
-            code, out, err = self.ctx.fleet("desks", "up", "--only", "INBOX", "--resume", *no_proof(),
-                                            *(["--dir", where] if where and os.path.isdir(where) else []), timeout=1200)
-            # parked: roles.toml idle_park did that, and a message reopens it
-            if code or not (is_live(self.ctx, "INBOX") or stays_down(self.ctx, "INBOX")):
-                raise core.Refusal(f"INBOX did not start: {(err.strip() or out.strip()).split(chr(10))[-1]}; {AGAIN}")
-        self.remember(up=True)
-
-    def done(self):
-        return bool(self.record.get("up"))
-
-    def preflight_undo(self):
-        if not self.record.get("started"):
-            return
-        self.strays(self.BACK)
-        if not is_live(self.ctx, "INBOX"):
-            return
-        if started_here(self.ctx, "INBOX"):
-            raise core.Refusal("the rollback closes INBOX and was started in its pane; start it in a plain shell or in ROUTE")
-        self.check_work(self.BACK)
-
-    def check_work(self, again):
-        why = running_work(self.ctx, "INBOX")
-        if why:
-            raise core.Refusal(f"{why}, {again}")
-
-    def undo(self):
-        """Close it and put its row back as it was. Without a row before, it goes: `fleet desks up` of 0.x would start INBOX
-        for it. Its messages stay on disk."""
-        if not self.record.get("started"):
-            return
-        self.after_a_kill(self.BACK)
-        with lane("INBOX", self.BACK) as fd:
-            self.clear(fd, self.BACK)
-            self.close(fd, self.BACK)
-            self.put_row_back(self.record["row"])
-
-    def undone(self):
-        return not self.record.get("started") or (not is_live(self.ctx, "INBOX") and not self.strays(self.BACK)
-                                                  and ("INBOX" in self.ctx.roster()) == (self.record["row"] is not None))
-
-
 def kept(ctx):
     """The kept desks that are running. One that is off, parked or down stays as it is. Asks about all desks at once first:
     on the wrong tmux server each one would take its time."""
@@ -780,13 +302,8 @@ def kept(ctx):
             for desk in KEPT if desk in roster and is_live(ctx, desk)]
 
 
-def units(ctx):
-    return [Restart(ctx, f"restart-{plan['desk']}", f"restart {plan['desk']} on its own session", plan) for plan in kept(ctx)]
-
-
 def late_units(ctx):
-    return [*(Close(ctx, f"close-{desk}", f"close {desk}", {"desk": desk}) for desk in RETIRED),
-            Schedule(ctx, "schedule", "start the schedule"),
-            StartInbox(ctx, "start-INBOX", "start INBOX, unless it is turned off or left out"),
-            RestartLast(ctx, "restart-last", "restart the desk this update runs in, if it is one, after everything else",
+    """Planned only with a first plan, which this release refuses (#645); kept so that a finished restart-last row loads
+    as RestartLast and a lost queued restart is done again."""
+    return [RestartLast(ctx, "restart-last", "restart the desk this update runs in, if it is one, after everything else",
                         {"desks": kept(ctx)})]

@@ -1,0 +1,171 @@
+{
+  "backupSha256": "755bc628dc0865a86e9f5c05170a3aae8a477c2c265720f6057b9cc709e1c359",
+  "phase": "complete",
+  "schema": 2,
+  "settled": 20,
+  "units": {
+    "browser-jobs": {
+      "record": {
+        "added": {
+          "enabled": true
+        },
+        "created": true
+      },
+      "state": "finished"
+    },
+    "close-BROWSE": {
+      "record": {
+        "mark": {
+          "by": "fleet update",
+          "prior": null,
+          "retired": true,
+          "since": "2026-12-12T19:08:56Z",
+          "why": "retired by the move to 1.0"
+        }
+      },
+      "state": "finished"
+    },
+    "close-LEARN": {
+      "record": {
+        "mark": {
+          "by": "fleet update",
+          "prior": null,
+          "retired": true,
+          "since": "2026-12-12T19:08:55Z",
+          "why": "retired by the move to 1.0"
+        }
+      },
+      "state": "finished"
+    },
+    "close-LISTEN": {
+      "record": {
+        "mark": {
+          "by": "fleet update",
+          "prior": null,
+          "retired": true,
+          "since": "2026-12-12T19:08:55Z",
+          "why": "retired by the move to 1.0"
+        }
+      },
+      "state": "finished"
+    },
+    "close-WATCH": {
+      "record": {
+        "mark": {
+          "by": "fleet update",
+          "prior": null,
+          "retired": true,
+          "since": "2026-12-12T19:08:55Z",
+          "why": "retired by the move to 1.0"
+        }
+      },
+      "state": "finished"
+    },
+    "inbox-accepted": {
+      "record": {
+        "at": "2026-12-12T19:08:55Z"
+      },
+      "state": "finished"
+    },
+    "inbox-live": {
+      "record": {
+        "added": {
+          "live": true
+        },
+        "created": false
+      },
+      "state": "finished"
+    },
+    "install-refresh": {
+      "record": {},
+      "state": "finished"
+    },
+    "live-calls": {
+      "record": {
+        "added": {
+          "inbox": true,
+          "inboxProbes": true
+        },
+        "created": true
+      },
+      "state": "finished"
+    },
+    "pr-lanes": {
+      "record": {
+        "added": {
+          "lanes": {
+            "author": "shared",
+            "rebuildAfter": 5,
+            "reviewer": "dedicated",
+            "state": "on"
+          }
+        },
+        "created": false
+      },
+      "state": "finished"
+    },
+    "pr-lanes-mark": {
+      "record": {
+        "added": {
+          "lanesUsed": true
+        },
+        "created": false
+      },
+      "state": "finished"
+    },
+    "pr-schedule": {
+      "record": {
+        "added": {
+          "intervalSec": 180
+        },
+        "created": true
+      },
+      "state": "finished"
+    },
+    "restart-DECIDE": {
+      "record": {
+        "back": true
+      },
+      "state": "finished"
+    },
+    "restart-ROUTE": {
+      "record": {
+        "back": true
+      },
+      "state": "finished"
+    },
+    "restart-last": {
+      "record": {
+        "back": true
+      },
+      "state": "finished"
+    },
+    "roles-desks": {
+      "record": {
+        "saved": "@STATE@/migration-1.0/units/roles-desks/roles.toml"
+      },
+      "state": "finished"
+    },
+    "save-check": {
+      "record": {
+        "digest": "009f6504f4641cd7799129d5e55676fee3d808847e3a60d8181969f2281ec33c",
+        "undone": false
+      },
+      "state": "finished"
+    },
+    "save-readback": {
+      "record": {},
+      "state": "finished"
+    },
+    "schedule": {
+      "record": {},
+      "state": "finished"
+    },
+    "start-INBOX": {
+      "record": {
+        "up": true
+      },
+      "state": "finished"
+    }
+  }
+}

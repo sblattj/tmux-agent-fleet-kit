@@ -1,9 +1,8 @@
-"""A scratch fleet built from a real old release, with its own origin, HOME, XDG dirs, state, config and tmux server.
+"""A scratch fleet built from a release tag, with its own origin, HOME, XDG dirs, state, config and tmux server.
 
 Nothing here reads the calling lane's environment: every process starts from Fleet.env, and Fleet.run refuses to start
 when a path in it leaves the scratch dir. The release server is a bare repo in the scratch dir.
 """
-import errno
 import functools
 import hashlib
 import http.server
@@ -18,7 +17,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from unittest import mock
 import uuid
 
@@ -50,7 +48,7 @@ def _on_stop():
 
 
 BRIDGE_TAG, BRIDGE_COMMIT = "v0.74.0", "ae4dd94edf4931ee4379717cc2329f2fbfc04c9d"
-CANDIDATE_TAG, LAST_0X_TAG = "v1.0.0", "v0.74.1"
+CANDIDATE_TAG = "v1.0.0"
 CLIS = ("claude", "codex", "opencode", "kiro-cli", "agy")
 OUTSIDE = ("gh", "glab", "curl", "wget", "osascript", "open", "xdg-open", "npm", "npx", "bun", "bunx", "ssh", "whosaid",
            "launchctl", "systemctl")
@@ -107,7 +105,7 @@ class Fleet:
         for d in (self.home, self.state, self.config, self.bin, self.log, self.work, self.tmp / "t", self.tmp / "x"):
             d.mkdir()
         self.socket = "fr-" + uuid.uuid4().hex[:10]
-        self.python, self.disk = python or sys.executable, False
+        self.python = python or sys.executable
         self._tools()
         self._browser()
         x = self.tmp / "x"
@@ -123,8 +121,8 @@ class Fleet:
             "CDP_BASE": "http://127.0.0.1:%d" % self.browser.server_port, "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
             "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
             "FLEET_MIGRATION_NO_PROOF": "1", "FLEET_MIGRATION_IDLE_WAIT": "30",  # stubs answer no proof question
-            # issue #611: shorter idle-read gaps (the new kit's; an old kit ignores them)
-            "FLEET_MIGRATION_IDLE_GAP": "0.3", "FLEET_DESKS_RESTART_POLL": "0.3",
+            # issue #611: a shorter idle-read gap (the new kit's; an old kit ignores it)
+            "FLEET_DESKS_RESTART_POLL": "0.3",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT,
             # no auto gc: a detached `gc --auto` started by one step repacks kit/.git during the next one, and a
             # "nothing changed" check then sees a removed pack and a new info/refs (v1.0.0-rc.2 tag run 48468254644)
@@ -149,8 +147,6 @@ class Fleet:
         for c in CLIS:
             shutil.copy(HERE / "stubs/cli", self.bin / c)
         shutil.copy(ROOT / "test/stubs/claude-plugin", self.bin / "claude-plugin")
-        shutil.copy(HERE / "stubs/cdp-toolkit", self.bin / "cdp-toolkit")
-        shutil.copy(HERE / "stubs/opencode-desk", self.bin / "opencode-desk")
         for c in OUTSIDE:
             shutil.copy(HERE / "stubs/outside", self.bin / c)
 
@@ -167,79 +163,6 @@ class Fleet:
     def tabs(self, *ids):
         """These tabs are open in the browser."""
         (self.tmp / "browser/json/list").write_text(json.dumps([{"id": i} for i in ids]))
-
-    def open_tab(self, desk):
-        """DESK's toolkit server opens the only tab. Returns the tab's id and the server's pid."""
-        tab = uuid.uuid4().hex.upper()  # as Chrome's ids look
-        self.tmux("send-keys", "-t", self.roster()[desk]["pane"], "tab " + tab, "Enter")
-        path, end = self.tmp / ("cdp/origin-chrome-%s.json" % tab), time.time() + 30
-        while not path.exists():
-            if time.time() > end:
-                raise AssertionError("%s's toolkit server didn't start" % desk)
-            time.sleep(0.2)
-        self.tabs(tab)
-        return tab, json.loads(path.read_text())["pid"]
-
-    def restarted(self):
-        """Wait for queued desk restarts: `fleet desks restart` returns before the desk is stopped."""
-        end = time.time() + 180
-        while True:
-            locks = [p.name for p in self.state.glob("locks/desk-restart-*")]
-            if not locks:
-                return
-            if time.time() > end:
-                raise AssertionError("still pending: %s" % locks)
-            time.sleep(0.5)
-
-    def turn_after_idle(self, desk, seconds):
-        """DESK starts a turn right after the update read it as idle for the second time."""
-        q, count, turns = shlex.quote, self.log / ("idle-%s.txt" % desk), self.log / "turns.txt"
-        (self.bin / "python3").write_text("""#!/bin/sh
-case "$*" in
-  *" restart-idle "*" %s")
-    %s "$@"
-    code=$?
-    [ $code = 0 ] && echo idle >> %s
-    if [ $code = 0 ] && [ "$(wc -l < %s)" -eq 2 ]; then
-      %s -L %s send-keys -t "$3" 'turn %d' Enter
-      n=0
-      until grep -q 'start %s' %s 2>/dev/null || [ $n -ge 100 ]; do sleep 0.1; n=$((n + 1)); done
-    fi
-    exit $code ;;
-esac
-exec %s "$@"
-""" % (desk, q(self.python), q(str(count)), q(str(count)), q(str(self.bin / "tmux")), self.socket, seconds, desk,
-            q(str(turns)), q(self.python)))
-
-    def turns(self):
-        p = self.log / "turns.txt"
-        return p.read_text().splitlines() if p.exists() else []
-
-    def closing(self, desk):
-        """Command lines of this fleet's running commands that close DESK."""
-        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, errors="replace").stdout
-        return [c for c in ps.splitlines() if str(self.tmp) in c and " park %s " % desk in c]
-
-    def small_disk(self, mb):
-        """Put the state on a disk image of its own, so that a test can fill it up. macOS only."""
-        image = self.tmp / "disk.dmg"
-        for argv in (["hdiutil", "create", "-quiet", "-size", "%dm" % mb, "-fs", "HFS+", "-volname", self.socket, str(image)],
-                     ["hdiutil", "attach", "-quiet", "-nobrowse", "-mountpoint", str(self.state), str(image)]):
-            subprocess.run(argv, check=True, timeout=120, stdin=subprocess.DEVNULL)
-        self.disk = True
-
-    def fill(self):
-        """Write until nothing more fits. Returns the file to delete."""
-        p = self.state / "filler"
-        with open(p, "wb", buffering=0) as out:
-            for size in (2**20, 4096, 1):
-                try:
-                    while True:
-                        out.write(b"x" * size)
-                except OSError as e:
-                    if e.errno != errno.ENOSPC:
-                        raise
-        return p
 
     def inside(self):
         for k in ("HOME", "TMPDIR", "TMUX_TMPDIR", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME",
@@ -258,36 +181,6 @@ exec %s "$@"
             raise AssertionError("exit %d, expected %d: %s\n%s%s" % (
                 r.returncode, code, " ".join(map(str, argv)), r.stdout[-4000:], r.stderr[-4000:]))
         return r
-
-    def start(self, *args):
-        """A fleet command in its own session, for a test that kills it."""
-        self.inside()
-        with open(self.log / "started.txt", "a") as out:
-            return subprocess.Popen([str(self.kit / "bin/fleet"), *args], env=self.env, cwd=self.work, text=True,
-                                    stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
-
-    def updating(self):
-        """Command lines of this fleet's running updates and migration workers."""
-        ps = subprocess.run(["ps", "-axo", "command="], capture_output=True, text=True, errors="replace").stdout
-        return [c for c in ps.splitlines() if str(self.tmp) in c and ("fleet-update" in c or "fleet_update_migration" in c)]
-
-    def kill_updates(self, p):
-        """kill -9 the update and the migration worker it detached, nothing else of the fleet.
-
-        The update's own group goes first, so nothing is left that can start a worker; the worker runs in a session of
-        its own, which the group kill misses, and one started after a single look would live on and hold the migration
-        lock. So look again until none runs."""
-        try:
-            os.killpg(p.pid, 9)
-        except (ProcessLookupError, PermissionError):  # macOS says EPERM for a group whose processes are all dead
-            pass
-        p.wait()
-        end = time.monotonic() + 30
-        while self.updating():
-            if time.monotonic() > end:
-                raise AssertionError("still running after kill -9: %s" % self.updating())
-            self._reap(only=("fleet-update", "fleet_update_migration"))
-            time.sleep(0.05)
 
     def git(self, where, *args, **kw):
         return self.run("git", "-C", where, *args, **kw).stdout.strip()
@@ -332,10 +225,6 @@ exec %s "$@"
         self.git(self.origin, "update-ref", "refs/heads/main", sha)
         return sha
 
-    def publish_last_0x(self):
-        """v0.74.1, which a fleet that can't move yet goes back to: the bridge with another VERSION."""
-        return self.made(self.bridge(), LAST_0X_TAG, self.bridge())
-
     def made(self, src, tag, parent):
         """A release in the scratch origin: the tree of SRC with TAG's number in VERSION, on top of PARENT."""
         env = {"GIT_INDEX_FILE": str(self.tmp / (tag + ".index"))}
@@ -349,19 +238,9 @@ exec %s "$@"
         self.git(self.origin, "update-ref", "refs/tags/" + tag, sha)
         return sha
 
-    def checkout(self, submodule=False):
-        if not submodule:
-            self.run("git", "clone", "-q", "file://%s" % self.origin, self.kit)
-            self.git(self.kit, "reset", "-q", "--hard", self.tag)
-            return
-        # inside somebody's dotfiles repo, on a detached HEAD, as `git submodule update` leaves it
-        top = self.tmp / "dotfiles"
-        self.run("git", "init", "-q", top)
-        self.git(top, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", "file://%s" % self.origin, "kit")
-        self.kit = top / "kit"
-        self.git(self.kit, "-c", "advice.detachedHead=false", "checkout", "-q", "--detach", self.tag)
-        self.git(top, "add", "kit", ".gitmodules")
-        self.git(top, "commit", "-q", "-m", "kit at %s" % self.tag)
+    def checkout(self):
+        self.run("git", "clone", "-q", "file://%s" % self.origin, self.kit)
+        self.git(self.kit, "reset", "-q", "--hard", self.tag)
 
     # ---- what is there now
 
@@ -370,60 +249,6 @@ exec %s "$@"
             return json.loads((self.state / "roster.json").read_text())
         except FileNotFoundError:
             return {}
-
-    def agy_sessions(self, names):
-        """What the agy proof (proof_agy in bin/fleet) records and --no-proof skips: each desk's conversation id from its
-        --log-file, merged into its roster row by the kit's own roster code."""
-        for n in names:
-            log = self.state / "log" / (n + ".agy.log")
-            ids = [ln.split()[2] for ln in (log.read_text().splitlines() if log.exists() else [])
-                   if ln.startswith("Created conversation ")]
-            if not ids:
-                raise AssertionError("MISSING agy conversation: no 'Created conversation' line in %s" % log)
-            self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
-                     "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, ids[0])
-
-    def opencode_desks(self):
-        """From now on an OpenCode launch with --port runs stubs/opencode-desk: a TUI screen and a server the kit can read."""
-        self.log.mkdir(parents=True, exist_ok=True)
-        (self.log / "opencode-desks").write_text(json.dumps({
-            "screens": str(ROOT / "test/fixtures/opencode_screens.json"), "test": str(ROOT / "test"),
-            "data": self.env["XDG_DATA_HOME"]}))
-
-    def opencode_sessions(self, names):
-        """What the opencode proof (proof_opencode in bin/fleet) records and --no-proof skips: each desk's session id, here
-        from the stub's opencode-sessions.txt, merged into its roster row by the kit's own roster code."""
-        seen = {}
-        p = self.log / "opencode-sessions.txt"
-        for ln in p.read_text().splitlines() if p.exists() else []:
-            n, _, s = ln.partition(" ")
-            seen.setdefault(n, s)
-        for n in names:
-            if n not in seen:
-                raise AssertionError("MISSING opencode session: %s never started stubs/opencode-desk (%s)" % (n, p))
-            self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
-                     "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, seen[n])
-
-    def kiro_sessions(self, names):
-        """What the kiro proof (proof_kiro in bin/fleet) records and --no-proof skips: each desk's session id, here from
-        the stub's kiro-sessions.txt (the id each stub started with), merged into its roster row by the kit's own
-        roster code."""
-        seen = {}
-        p = self.log / "kiro-sessions.txt"
-        for ln in p.read_text().splitlines() if p.exists() else []:
-            n, _, s = ln.partition(" ")
-            seen.setdefault(n, s)
-        for n in names:
-            if n not in seen:
-                raise AssertionError("MISSING kiro session: %s never started a kiro-cli chat (%s)" % (n, p))
-            self.run("python3", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import fleet_roster; "
-                     "fleet_roster.merge(sys.argv[2], {'session_id': sys.argv[3]})", self.kit / "lib", n, seen[n])
-
-    def tmux_env(self, desk):
-        """TMUX and TMUX_PANE as a shell in DESK's pane has them: a command run with these was typed in that pane."""
-        sock = self.tmux("display-message", "-p", "#{socket_path}").stdout.strip()
-        pid = self.tmux("display-message", "-p", "#{pid}").stdout.strip()
-        return {"TMUX": "%s,%s,0" % (sock, pid), "TMUX_PANE": self.roster()[desk]["pane"]}
 
     def panes(self):
         """pane id -> (pid, dead, window name) of the scratch server; empty when it isn't running."""
@@ -434,10 +259,6 @@ exec %s "$@"
     def live(self):
         panes = self.panes()
         return {n for n, e in self.roster().items() if panes.get(e.get("pane"), ("", "1"))[1] == "0"}
-
-    def logged(self, name):
-        p = self.log / (name + ".jsonl")
-        return [json.loads(ln) for ln in p.read_text().splitlines()] if p.exists() else []
 
     # ---- end
 
@@ -450,8 +271,6 @@ exec %s "$@"
             self._reap()
             self.browser.shutdown()
             self.browser.server_close()
-            if self.disk:
-                subprocess.run(["hdiutil", "detach", "-quiet", "-force", str(self.state)], timeout=120, check=True)
             if not os.environ.get("FLEET_REHEARSAL_KEEP"):
                 shutil.rmtree(str(self.tmp), ignore_errors=True)
 

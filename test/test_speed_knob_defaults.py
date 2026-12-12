@@ -23,7 +23,6 @@ PY = [
     ("fleet_outbox_living", "TICK_LOCK_WAIT", "FLEET_OUTBOX_TICK_LOCK_WAIT", 5),
     ("fleet_pr_grant", "DB_BUSY_TIMEOUT", "FLEET_PR_GRANT_DB_TIMEOUT", 5),
     ("fleet_relay_agent", "BACKOFF_START", "FLEET_RELAY_AGENT_BACKOFF_START", 1.0),
-    ("fleet_migration_desks", "IDLE_GAP", "FLEET_MIGRATION_IDLE_GAP", None),  # None: min(3, idle_limit() / 10) as before
 ]
 SH = [("bin/fleet-desks-restart", "FLEET_DESKS_RESTART_POLL", "3")]
 

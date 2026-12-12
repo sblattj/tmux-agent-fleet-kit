@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable."""
+"""The 1.0 migration's journal and settings, in this process. A stop at every single write has to be recoverable.
+
+This release refuses a first plan on a 0.x fleet (#645), so the journal tests plan one with FIRST_MOVE patched to True
+and the fixture units of test/migration_fixture_units.py; test_migration_after_0x.py has the refusal itself."""
 
 import fcntl
 import importlib
@@ -23,18 +26,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 sys.dont_write_bytecode = True
-import fleet_browser_job  # noqa: E402
-import fleet_call_probes  # noqa: E402
 import fleet_desk_tabs  # noqa: E402
-import fleet_inbox  # noqa: E402
-import fleet_live_nudge  # noqa: E402
-import fleet_migration_install  # noqa: E402
 import fleet_migration_panes  # noqa: E402
 import fleet_migration_settings as settings  # noqa: E402
-import fleet_pr_lanes  # noqa: E402
 import fleet_update_migration as core  # noqa: E402
 LAYOUT_ON, LAYOUT_OFF = core.layout_on, core.layout_off  # Case stubs them; LayoutGuard runs the real ones
 sys.path.insert(0, str(ROOT / "test"))
+import migration_fixture_units as fixture_units  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
 
@@ -48,11 +46,12 @@ def snapshot(root):
 
 
 class Case(unittest.TestCase):
-    modules = ("fleet_migration_settings",)
+    modules = (fixture_units.NAME,)
 
     def setUp(self):
         self.fresh()
         patches = [mock.patch.object(core, "UNIT_MODULES", self.modules),
+                   mock.patch.object(core, "FIRST_MOVE", True),  # a first plan, with the fixture units
                    mock.patch.object(core, "pending_line", lambda root: core.PENDING),  # this checkout may have a tag
                    mock.patch.object(core, "validate_environment", lambda ctx, moved: None),
                    mock.patch.object(core, "layout_on", lambda ctx, moved: None),  # test_migration_v1.py runs it
@@ -687,11 +686,6 @@ class Journal(Case):
         self.put("state/roster.json", {"WATCH": {}})
         self.assertEqual(self.run_it("legacy", check=True), core.PENDING + "\n")
 
-    def test_0_x_to_2_x_still_migrates(self):
-        real = core.version
-        with mock.patch.object(core, "version", lambda root: (2, 1, 0) if root == ROOT else real(root)):
-            self.assertIn("finished", self.run_it("v0.74.0"))
-
     def test_backup_with_a_missing_part_is_a_plain_message(self):
         self.run_it()
         backup = self.get("state/migration-1.0/backup.json")
@@ -1059,10 +1053,7 @@ class List(Case):
             for name in ("bin", "lib"):
                 shutil.copytree(ROOT / name, tree / name, symlinks=True, ignore=shutil.ignore_patterns("__pycache__"))
             (tree / "VERSION").write_text("1.0.0\n")
-            engine = tree / "lib/fleet_update_migration.py"  # with the same units as run_it
-            source, count = re.subn(r"(?ms)^UNIT_MODULES = \(.*?\)$", f"UNIT_MODULES = {self.modules!r}", engine.read_text())
-            self.assertEqual(count, 1)
-            engine.write_text(source)
+            fixture_units.first_move_tree(tree / "lib", self.modules)  # with the same units as run_it
         command = [str(tree / "bin/fleet"), "ls"]
         env = {**os.environ, "FLEET_TMUX_SOCKET": "none-" + self.state.parent.name, "TMUX_TMPDIR": str(self.state.parent)}
         if not terminal:
@@ -1108,38 +1099,6 @@ class List(Case):
                 self.assertIn("ROUTE cli=", text)
                 self.assertEqual((text.count(core.PENDING), "Traceback" in text), (lines, False))
                 self.assertLess(text.index("ROUTE cli="), text.find(core.PENDING) if lines else len(text))
-
-
-class Refresh(Case):
-    modules = ("fleet_migration_install",)
-
-    def test_outdated_rules_are_seen_and_refreshed(self):
-        home = self.state.parent
-        kit = home / "kit"
-        shutil.copytree(ROOT, kit, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "test", "docs"))
-        rules = self.config / "AGENTS.fleet.md"
-        os.environ["FLEET_PREFIX"] = str(home / ".local")
-        (home / ".local/bin").mkdir(parents=True)
-        self.put("config/rules.env", "FLEET_HUMAN='A Person'\nFLEET_DECIDE='DECIDE'\nFLEET_ROUTE='ROUTE'\n")
-        rules.write_text("outdated\n")
-        unit, = fleet_migration_install.units(core.Ctx(core.Roots(), kit, "apply"))
-        unit.preflight()
-        self.assertFalse(unit.done())
-        self.assertEqual(rules.read_text(), "outdated\n")
-        unit.apply()
-        self.assertTrue(unit.done())
-        self.assertIn("A Person", rules.read_text())
-        rules.write_text("outdated\n")
-        self.assertFalse(unit.done())
-
-    def test_unreadable_name_refuses_before_any_change(self):
-        self.put("config/rules.env", "FLEET_HUMAN=$(touch ran)\n")
-        (self.config / "AGENTS.fleet.md").write_text("outdated\n")
-        before = self.files()
-        with self.assertRaisesRegex(core.Refusal, "rules.env"):
-            self.run_it()
-        self.assertEqual(self.files(), before)
-        self.assertFalse(self.path("state/migration-1.0/backup.json").exists())
 
 
 class LiveDesks(unittest.TestCase):
@@ -1213,115 +1172,6 @@ class LiveDesks(unittest.TestCase):
             with self.assertRaisesRegex(core.Refusal, f"{name} runs on codex"):
                 self.check({name: {"cli": "codex", "pane": "%1", "role": role}})
         self.check({"HUB": {"cli": "codex", "pane": "%1", "role": "worker"}})
-
-    def test_names_the_newer_0_x_release_only_where_to_exists(self):
-        roster = {"ROUTE": {"cli": "codex", "pane": "%1"}}
-        for old, named in ((None, False), ((0, 74, 0), False), ((0, 74, 1), True), ((1, 0, 0), False)):
-            with self.assertRaises(core.Refusal) as caught:
-                self.check(roster, old)
-            self.assertEqual("fleet update --to TAG" in str(caught.exception), named, old)
-
-
-class Settings(Case):
-    def readers(self):
-        switches = fleet_inbox.load_config(str(self.config / "inbox.toml"))
-        live = switches["switches"]["live"] if isinstance(switches, dict) else switches[1]["live"]
-        return {"browser": fleet_browser_job.enabled(), "lanes": fleet_pr_lanes.setup().state, "live": live,
-                "intake": fleet_live_nudge._cfg().get("inbox") is True, "probes": fleet_call_probes.switched_on()}
-
-    def test_the_1_0_readers_see_them_on_and_off_again(self):
-        self.put("state/watch.json", {"prSweep": {"everyMin": 15}})
-        self.put("config/inbox.toml", "[switches]\nmail = false\n")
-        before = self.files()
-        off = {"browser": False, "lanes": "off", "live": False, "intake": False, "probes": False}
-        self.assertEqual(self.readers(), off)
-        self.run_it()
-        self.assertEqual(self.readers(), {"browser": True, "lanes": "on", "live": True, "intake": True, "probes": True})
-        self.assertEqual(self.get("state/pr-poller/schedule.json"), {"intervalSec": 180})
-        written = " ".join(self.files())
-        for never in ("outbox", "account", "lessons", "teams", "messages"):
-            self.assertNotIn(never, written)
-        self.run_it(rollback=True)
-        self.assertEqual((self.readers(), self.files()), (off, before))
-
-    def test_a_choice_is_kept(self):
-        self.put("state/watch.json", {"prSweep": {"lanes": {"state": "draining"}}})
-        self.put("config/browser-jobs.json", {"enabled": False, "idle": "5m"})
-        self.put("state/pr-poller/schedule.json", {"intervalSec": 600})
-        self.put("config/inbox.toml", "[switches]\nlive = false\n")
-        before = self.files()
-        self.run_it()
-        self.assertEqual(self.files(), before)
-
-    def test_live_calls_follow_what_the_human_had(self):
-        self.put("config/inbox.toml", "")
-        for name, value in (("state/roster.json", {"ROUTE": {}}), ("state/desks-off.json", {"LISTEN": {}}),
-                            ("state/desks-off.json", {"INBOX": {}}), ("state/auto.json", {"listen": {"on": False}}),
-                            ("state/live-nudge.json", {"inbox": False})):
-            with self.subTest(name=name, value=value):
-                self.fresh()
-                self.put(name, value)
-                keys = [unit.key for unit in settings.units(core.Ctx(core.Roots(), ROOT, "preview"))]
-                self.assertNotIn("inbox-live", keys)
-                self.assertNotIn("live-calls", keys)
-                self.assertIn("browser-jobs", keys)
-
-    def test_live_calls_go_only_to_an_inbox_that_runs(self):
-        for more, runs in (("", False), (', "LISTEN"', True), (', "WATCH"', True), (', "INBOX"', True)):
-            with self.subTest(more=more):
-                self.fresh()
-                self.put("config/roles.toml", f'desks = ["ROUTE", "DECIDE", "AUTH"{more}]\n')
-                keys = [unit.key for unit in settings.units(core.Ctx(core.Roots(), ROOT, "preview"))]
-                self.assertEqual(("inbox-live" in keys, "live-calls" in keys), (runs, runs))
-
-    def test_without_a_pr_sweep_nothing_is_turned_on(self):
-        for text in (None, '{"sources": []}', '{"prSweep": null}'):
-            with self.subTest(text=text):
-                self.fresh()
-                if text:
-                    self.put("state/watch.json", text)
-                self.run_it()
-                self.assertEqual(fleet_pr_lanes.setup().state, "off")
-                self.assertFalse(self.path("state/pr-loops.json").exists())
-
-    def test_comments_order_and_strings_stay(self):
-        text = ('{\n  // "prSweep": {"old": 1}\n  "note": "\\"prSweep\\": {",\n'
-                '  "prSweep": {\n    // often\n    "everyMin": 15\n  }\n}\n')
-        toml = "# top\n\n[ switches ] # mine\nchat = false"
-        self.put("state/watch.json", text)
-        self.put("config/inbox.toml", toml)
-        self.run_it()
-        new = self.path("state/watch.json").read_text()
-        for line in text.split("\n"):
-            self.assertIn(line.strip(), new)
-        self.assertEqual(fleet_pr_lanes.setup().state, "on")
-        self.assertIn("# top\n\n[ switches ] # mine\n", self.path("config/inbox.toml").read_text())
-        self.run_it(rollback=True)
-        self.assertEqual(self.path("state/watch.json").read_text(), text)
-        self.assertEqual(self.path("config/inbox.toml").read_text(), toml)
-
-    def test_rollback_keeps_what_came_later(self):
-        self.put("state/watch.json", {"prSweep": {"everyMin": 15}})
-        self.run_it()
-        nudge = self.get("state/live-nudge.json")
-        self.put("state/live-nudge.json", {**nudge, "glob": "~/calls/*"})
-        self.put("config/browser-jobs.json", {"enabled": False})
-        self.run_it(rollback=True)
-        self.assertEqual(self.get("state/live-nudge.json"), {"glob": "~/calls/*"})
-        self.assertEqual(self.get("config/browser-jobs.json"), {"enabled": False})
-
-    def test_unreadable_settings_refuse_with_their_path(self):
-        for name, text in (("config/browser-jobs.json", "{"), ("state/pr-poller/schedule.json", "[]"),
-                           ("state/watch.json", "{"), ("config/inbox.toml", "[switches\n"),
-                           ("state/live-nudge.json", "[]")):
-            with self.subTest(name=name):
-                self.fresh()
-                self.put(name, text)
-                before = self.files()
-                with self.assertRaisesRegex(core.Refusal, os.path.basename(name)):
-                    self.run_it()
-                self.assertEqual(self.files(), before)
-
 
 class RetiredDesksInRoles(Case):
     """Issue #620: the move takes the desks 1.0 retired out of roles.toml's desks line, and the same desks start."""
@@ -1472,135 +1322,6 @@ class RetiredDesksInRoles(Case):
         self.assertEqual(night.night_desks(), (["OUTBOX", "WATCH"], "kit"))  # not moved yet: down at night, as on 0.x
         self.put("state/desks-off.json", {"WATCH": {"retired": True, "prior": None}})
         self.assertEqual(night.night_desks(), (["OUTBOX"], "kit"))
-
-
-class CommandSourceNotice(Case):
-    """1.x runs no WATCH command source: the move names each one it leaves behind, in the plan and at the end."""
-    RENEW = {"name": "auth-expiry", "kind": "command", "argv": ["fleet", "auth", "renew", "--events"]}
-    OTHER = {"name": "replay", "kind": "command", "argv": ["cat", "events.jsonl"]}
-    FEED = {"name": "github", "kind": "github"}
-
-    def notices(self, text):
-        return [line for line in text.splitlines() if "NOTICE" in line]
-
-    def test_each_command_source_gets_a_notice_before_and_after_the_move(self):
-        self.put("state/watch.json", {"sources": [self.FEED, self.RENEW, self.OTHER]})
-        for mode in ({"dry_run": True}, {}):
-            with self.subTest(mode=mode):
-                lines = self.notices(self.run_it(**mode))
-                self.assertEqual(len(lines), 2, lines)
-                renew, other = lines
-                self.assertIn("watch.json source 'auth-expiry' (command: fleet)", renew)
-                self.assertIn("1.x does not run WATCH command sources", renew)
-                self.assertIn('[wake] auth = "expiry" in roles.toml', renew)
-                self.assertIn("source 'replay' (command: cat)", other)
-                self.assertNotIn("events.jsonl", other)
-                self.assertNotIn("[wake]", other)
-        self.assertEqual(self.run_it(dry_run=True), "")  # moved: nothing is planned, so nothing is said again
-
-    def test_no_argument_of_a_command_source_is_printed(self):
-        """An argument can be a secret: the notice names the program and nothing after it."""
-        secrets = ("fake-bearer-4f1c9e", "fake-token-7d2a0b", "fake-env-91ce3d", "fake-env-list-5b7e2a")
-        leaky = {"name": "api", "kind": "command",
-                 "argv": ["/usr/bin/curl", "-H", f"Authorization: Bearer {secrets[0]}", f"--token={secrets[1]}"]}
-        # A string argv the runner would refuse: its first word is an env assignment.
-        stringy = {"name": "env", "kind": "command", "argv": f"GH_TOKEN={secrets[2]} fleet auth renew --events"}
-        listy = {"name": "envlist", "kind": "command", "argv": [f"GH_TOKEN={secrets[3]}", "fleet", "auth", "renew"]}
-        self.put("state/watch.json", {"sources": [leaky, stringy, listy]})
-        for mode in ({"dry_run": True}, {}):
-            with self.subTest(mode=mode):
-                err = io.StringIO()
-                with redirect_stderr(err):
-                    out = self.run_it(**mode)
-                for secret in secrets:  # first: on the old notice this is the line that fails
-                    self.assertNotIn(secret, out + err.getvalue())
-                self.assertNotIn("Bearer", out)
-                self.assertIn("source 'api' (command: curl)", out)
-                self.assertIn("source 'env' (command);", out)
-                self.assertIn("source 'envlist' (command);", out)
-
-    def test_a_box_without_command_sources_gets_none(self):
-        self.put("state/watch.json", {"sources": [self.FEED]})
-        for mode in ({"dry_run": True}, {}):
-            with self.subTest(mode=mode):
-                out = self.run_it(**mode)
-                self.assertTrue(out, "the move must still run, or the test sees nothing")
-                self.assertEqual(self.notices(out), [])
-
-
-class OutboxSendNotice(Case):
-    """Issue #593: a 0.x outbox.json that sends is copied by 1.x until it has the 1.x keys and a command that reads
-    the send-time receipt. The move names what to set, in the plan and at the end, and leaves the file alone."""
-    OLD_SCRIPT = ('import json, sys\nrow = json.load(open(sys.argv[2]))\n'
-                  'if row["state"] != "staged":\n    sys.exit(1)\n')
-
-    def notices(self, text):
-        return [line for line in text.splitlines() if "NOTICE" in line and "outbox.json" in line]
-
-    def example(self, name="outbox.example.json"):
-        return json.loads((ROOT / "docs" / name).read_text())
-
-    def check(self, cfg, *expected, absent=()):
-        for mode in ({"dry_run": True}, {}):
-            with self.subTest(mode=mode):
-                self.fresh()  # a moved box plans nothing, so each mode starts from a 0.x box
-                self.put("config/outbox.json", cfg)
-                before = self.path("config/outbox.json").read_text()
-                lines = self.notices(self.run_it(**mode))
-                if not expected:
-                    self.assertEqual(lines, [])
-                    continue
-                self.assertEqual(len(lines), 1, lines)
-                for text in expected:
-                    self.assertIn(text, lines[0])
-                for text in absent:
-                    self.assertNotIn(text, lines[0])
-                self.assertEqual(self.path("config/outbox.json").read_text(), before)
-
-    def test_the_0x_whosaid_example_with_sending_on_gets_the_keys_named(self):
-        cfg = {"adapter": {"format": "whosaid", "list": ["whosaid", "drafts", "list", "--all", "--json"],
-                           "stage": ["whosaid", "drafts", "stage", "{id}"]},
-               "send": {"enabled": True, "command": ["whosaid", "drafts", "send", "{id}", "--approval-file",
-                                                     "{approval_file}"], "unconfirmed_exit": [3]}}
-        # The whosaid format reads `whosaid drafts show ID --json` when adapter.show is unset (#593).
-        self.check(cfg, "1.x copies every draft by hand until you set send.snapshot to true",
-                   "set switches.teams to true", "WHOSAID_DRAFTS_SEND=1", "docs/outbox.example.json",
-                   absent=("adapter.show",))
-
-    def test_a_0x_send_script_is_named_and_must_be_ported(self):
-        scratch = tempfile.TemporaryDirectory(prefix="fleet-engine-script-")  # outlives fresh()
-        self.addCleanup(scratch.cleanup)
-        script = Path(scratch.name) / "send-0x.py"
-        script.write_text(self.OLD_SCRIPT)
-        cfg = {"send": {"enabled": True, "command": ["python3", str(script), "{id}", "{approval_file}"]}}
-        self.check(cfg, "set send.snapshot to true", "(python3, send-0x.py)", "delivery-unclear, not staged",
-                   "before you set send.snapshot", absent=(scratch.name,))
-        cfg["send"]["snapshot"] = True
-        cfg["switches"] = {"teams": True}
-        self.check(cfg, "its send command still reads the 0.x approval file or wants the draft staged",
-                   "refuses every send", absent=("until you set",))
-
-    def test_a_secret_in_the_command_is_never_printed(self):
-        cfg = {"send": {"enabled": True, "command": ["env", "TOKEN=fake-secret-6e1d", "/opt/bin/sender",
-                                                     "--key=fake-secret-6e1d", "{id}"]}}
-        self.check(cfg, "set send.snapshot to true", "(sender)", absent=("fake-secret-6e1d", "/opt/bin"))
-
-    def test_1x_ready_or_sending_off_or_no_file_gets_none(self):
-        on = self.example()
-        on["send"]["enabled"], on["switches"]["teams"] = True, True
-        ledger = self.example("outbox.whosaid-ledger.example.json")
-        ledger["send"]["enabled"], ledger["switches"]["teams"] = True, True
-        for cfg in (on, ledger, self.example(), {"send": {"enabled": False, "command": ["x"]}}, None):
-            with self.subTest(cfg=cfg):
-                if cfg is None:
-                    self.path("config/outbox.json").unlink(missing_ok=True)
-                    self.assertEqual(self.notices(self.run_it(dry_run=True)), [])
-                else:
-                    self.check(cfg)
-
-    def test_an_unreadable_file_says_it_cannot_check(self):
-        self.put("config/outbox.json", "{")
-        self.assertIn("can't check outbox.json", "\n".join(self.notices(self.run_it(dry_run=True))))
 
 
 if __name__ == "__main__":

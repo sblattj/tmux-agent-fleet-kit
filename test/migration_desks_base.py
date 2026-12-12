@@ -1,7 +1,8 @@
 """Part of #505: the desks in the move to 1.0, on a real scratch fleet (private tmux server, stub claude, a copy of the kit
 at 1.0.0) and through core's own journal, each run in its own process so it can be killed.
 
-The shared part of the test_migration_desks*.py files; it has no tests of its own."""
+The shared part of test_migration_desks_queued.py and test_migration_v1.py (end_all); it has no tests of its own. The
+other test_migration_desks*.py files covered only the move from 0.x and went with #645."""
 import json
 import os
 from contextlib import suppress
@@ -52,6 +53,7 @@ kit = sys.argv[1]
 sys.path.insert(0, kit + "/lib")
 import fleet_update_migration as core
 core.UNIT_MODULES = tuple(os.environ["MODULES"].split())
+core.FIRST_MOVE = True  # this release refuses a first plan (#645); these tests reach the journal through one
 core.way_back = lambda *a, **k: []
 def at(word, act, after=False):
     real = core.Ctx.run
@@ -114,7 +116,7 @@ def end_all(tmp, rounds=3):
 
 
 class Case(unittest.TestCase):
-    modules = "fleet_migration_save fleet_migration_desks:late_units"
+    modules = "fleet_migration_desks:late_units"
     desks = "route,decide,watch,learn,listen,browse"
     claude = CLAUDE
 
@@ -144,7 +146,7 @@ class Case(unittest.TestCase):
                         FLEET_CLAUDE_BIN=str(stub), FLEET_SIDE_WATCH_SPAWN="0", FLEET_STOP_WAIT="0", FLEET_RESTART_SETTLE="1",
                         FLEET_MIGRATION_IDLE_WAIT="30", FLEET_MIGRATION_NO_PROOF="1",
                         # issue #611: shorter idle-read gaps; IDLE_WAIT stays the busy limit
-                        FLEET_MIGRATION_IDLE_GAP="0.3", FLEET_DESKS_RESTART_POLL="0.3",
+                        FLEET_DESKS_RESTART_POLL="0.3",
                         FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
         self.addCleanup(kill_own_tmux, self.sock)
         self.addCleanup(self.fleet, "schedule", "stop")
@@ -267,7 +269,7 @@ def refusal(desk, pane_pid):
 
 
 class RestartCase(Case):
-    modules = "fleet_migration_save fleet_migration_desks fleet_migration_desks:late_units"
+    modules = "fleet_migration_desks:late_units"
     desks = "route,decide,auth,outbox"
 
     def panes_of(self):
