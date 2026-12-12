@@ -42,6 +42,9 @@
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
 #   fleet burn-pane [--watch SECS] [--json] [--width N] the burn pane: lanes ranked by 1h out with runway bars, pinned
 #                                                       waits, desks, fleet total, weekly share; read-only (lib/fleet_burn_pane.py, #644)
+#   fleet calendar add (--calendar NAME | --provider graph|google --calendar-id ID --token REF) --start T --end T
+#                      [--tz ZONE] --title TEXT [--private] [--dry-run] [--json]   write one event (Graph or Google):
+#                                                       skip a duplicate, read it back; calendar list (lib/fleet_calendar_write.py, #650)
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,
@@ -2978,6 +2981,7 @@ case $sub in
   browse) exec python3 "$ROOT/lib/fleet_browse.py" "$@" ;;
   browser-job) exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_browser_job.py" "$@" ;;  # issue #483
   outbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_outbox.py" "$@" ;;  # OUTBOX (issue #151): add|verify|stage|drop|ll|show|sync|status|preview|approve|send|mark-sent|log|config  # BROWSE (issue #84): claim|release|leases|sweep|reap|relaunch|fg|port
+  calendar) exec python3 "$ROOT/lib/fleet_calendar_write.py" "$@" ;;  # issue #650: calendar add|list, the write path (the read path is fleet inbox calendar)
   inbox) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_inbox.py" "$@" ;;  # INBOX sources (issue #346): poll|path, read-only toward mail and chat
   who-opened) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_ledger.py" who-opened "$@" ;;  # issue #213: PR -> lane session, read-only
   pr-grant) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_pr_grant.py" "$@" ;;

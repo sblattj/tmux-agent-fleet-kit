@@ -2047,6 +2047,33 @@ Outside a covered window the answer is unknown, never free.
 
 **Fallback when the cache is stale (not built).** The cache holds only the weeks the Teams app has loaded (`whosaid teams calendar status` says which). A fresher read is possible from the Teams app started in debug mode, through cdp-toolkit's read mode (`evaluate_script` only). Starting it needs `whosaid teams launch`, which quits and restarts Teams and refuses while the mic may be in use, so the kit never does it on its own; a human who wants it runs it. Until then, outside the cached weeks the busy answer is unknown.
 
+### Writing a calendar event (#650)
+
+The calendar sources above only read. `fleet calendar add` is a separate write path: it puts one event on one calendar on Microsoft Graph (Microsoft 365 / Outlook) or Google Calendar, and nothing else.
+
+```bash
+fleet calendar add --calendar work --start 2030-03-06T10:00 --end 2030-03-06T11:00 --tz America/Los_Angeles \
+  --title Block --private --dry-run     # lists the window, prints what it would write, writes nothing
+fleet calendar add --calendar work --start 2030-03-06T10:00 --end 2030-03-06T11:00 --tz America/Los_Angeles \
+  --title Block --private               # added ... read back, or skipped: already there
+fleet calendar list                     # the named calendars: name, provider, id (never the token)
+```
+
+Named calendars live in `calendars.json` in the config dir (`FLEET_CALENDARS_CONFIG` names another file):
+
+```json
+{"calendars": {"work": {"provider": "graph", "id": "default", "token": "cmd:print-my-graph-token"},
+               "home": {"provider": "google", "id": "primary", "token": "keychain:google-calendar-token"}}}
+```
+
+Or name it all on the line: `--provider graph|google --calendar-id ID --token REF`. `id` is `default` (Graph) or `primary` (Google) for the account's own calendar, else the calendar's id. The token is a credential reference (`env:`, `keychain:` or `cmd:`, as in watch.json), never a literal, and must give an OAuth access token with the write scope: Graph `Calendars.ReadWrite`, Google `https://www.googleapis.com/auth/calendar.events`.
+
+- **Skip, never twice.** It first lists the window and skips when an event that is not cancelled has the same title and the same start and end instants (exit 0, `skipped`). A cancelled copy or another title is not a match.
+- **Read back.** After the write it fetches the event by id and fails (exit 1) when it is missing or its title, times or private flag differ.
+- **What it writes.** The title and the times, shown as busy, no attendees, no reminder; Google is told to send no updates. `--private` sets Graph `sensitivity: private` and Google `visibility: private`. Times go out in UTC; a time with no offset is wall time in `--tz`, which is then required.
+- **Sign-ins stay with AUTH.** A token that does not resolve, or a 401 or 403, exits 3 with the scope it needs and the line to hand to AUTH: `fleet auth ask --what "calendar NAME (graph) needs a token with scope Calendars.ReadWrite"`. The kit never starts a sign-in.
+- **Nothing kept.** It writes no fleet state; the title goes only to the caller's own output.
+
 ### What INBOX reads: suggested and accepted (#402)
 
 INBOX has two lists, like WATCH's repos. The suggested list is what it could read and has no effect by itself. The accepted list is what it does read, and only the human writes it.

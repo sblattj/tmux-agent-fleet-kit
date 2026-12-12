@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `fleet calendar add` writes one event to a Microsoft Graph or Google calendar: it skips an event with the same title and times, reads the write back and fails on a miss, and `--dry-run` writes nothing. `--private` maps to each provider's private field. The token is a credential reference; a refused one exits 3 with the scope to hand to AUTH. `fleet calendar list` shows the named calendars. The read path stays read-only (#650).
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.

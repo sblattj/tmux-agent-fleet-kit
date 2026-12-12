@@ -1285,6 +1285,25 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
 - Relay: `fleet relay send` refuses a text with a calendar item, a `calendar ...` answer line or busy.json; `send-file`
   refuses `calendar/`, the mail refs and a calendar source's seen and backlog files (`calendar data never leaves this
   fleet (#596)`), whatever the fleet.
+- `fleet calendar add (--calendar NAME | --provider graph|google --calendar-id ID --token REF) --start T --end T
+  [--tz ZONE] --title TEXT [--private] [--dry-run] [--json]` (issue #650, `lib/fleet_calendar_write.py`): the write path,
+  separate from the read-only calendar sources. NAME comes from `$FLEET_CALENDARS_CONFIG`, else
+  `<config dir>/calendars.json`, `{"calendars": {NAME: {"provider", "id", "token"}}}`; `token` is an `env:`/`keychain:`/
+  `cmd:` reference (a literal: exit 2, value never echoed). T is ISO; with no offset it is wall time in `--tz` (an IANA
+  zone, required then). Title: one line, at most 255 characters. Steps: Graph `GET {cal}/calendarView` (`Prefer:
+  outlook.timezone="UTC"`) or Google `GET calendars/ID/events?singleEvents=true` over [start, end]; an event not cancelled
+  with the same title and start and end instants (within 1 s) gives `skipped`, exit 0, no write. `--dry-run` prints the
+  body, exit 0, no write. Else `POST {cal}/events` (Graph; `{cal}` = `/me/calendar` for id `default`, else
+  `/me/calendars/ID`; UTC times, `showAs: busy`, no attendees, `sensitivity: private` with `--private`) or `POST
+  calendars/ID/events?sendUpdates=none` (Google; `transparency: opaque`, `visibility: private` with `--private`), then
+  `GET` it by id (Graph `/me/events/ID`): missing, or title, times or private flag differ, exit 1. Text lines:
+  `calendar add: added ...`, `skipped ...`, `dry run, would write ...`, `FAILED ...`. `--json`: `{"result":
+  "added"|"skipped"|"dry-run"|"failed"|"auth", "calendar", "provider", "start", "end", "private", "id"?, "readBack"?,
+  "body"?, "why"?, "scope"?, "authAsk"?}`. Exit 3 when the reference gives no token or the provider answers 401/403:
+  `scope` is `Calendars.ReadWrite` or `https://www.googleapis.com/auth/calendar.events`, `authAsk` the text for
+  `fleet auth ask --what`. Other HTTP errors exit 1. Usage or config exit 2. Endpoints `FLEET_CALENDAR_GRAPH_API`,
+  `FLEET_CALENDAR_GOOGLE_API` (https or loopback http, else exit 2); redirects to another host are not followed. No
+  fleet state is written. `fleet calendar list [--json]`: `[{"name", "provider", "id"}]`, never the token.
 - `fleet inbox path`: the config path.
 - `fleet inbox routing status [--json] | keep-here FLEET`: account routing (issue #495, "Account routing").
   While routing is on or items wait, `poll` also reads `relay-mail` and `relay-chat`: items other fleets sent here.
