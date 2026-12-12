@@ -1636,6 +1636,7 @@ bash test/test_opencode_fresh.sh              # a fresh OpenCode launch records 
 bash test/test_opencode_compact.sh            # every OpenCode launch (tmux, ACP, desk, resume, probe) gets the compact plugin at the roles.toml [compact] threshold; a missing plugin warns (#571)
 bash test/test_opencode_noblock.sh            # OpenCode start and resume never stall on interactive prompts, and sign-in/MCP OAuth needs_auth route to AUTH (#548)
 bash test/test_show.sh                        # fleet show: every mode, mosh viewer, shim drops chafa's set-option, FLEET_DESK_PASSTHROUGH default on, =0 opt-out, never off
+python3 -m unittest test/test_release_gate.py  # fleet release-gate: legs in parallel, pass, fail, crash, sha mismatch, missing linux leg, timeout, refusals, one leg is not a release pass, the real mac leg, the playbook
 FLEET_PROBE_LIVE=1 test/test_probe_live.sh --cli claude   # launches 2 real lanes: the probe can't shell or write, a worker can
 FLEET_PROBE_ACH=1 test/test_probe_ach.sh                  # the same bar through ach on claude, opencode and kiro (model calls)
 bash test/test_probe_opencode_tools.sh                     # OpenCode offers the fleet-probe verbs to fleet-probe only (FLEET_PROBE_OC_LIVE=1: live)
@@ -2091,6 +2092,37 @@ Other open-source tools also run several coding agents at once. Each row below c
 | [Jedward23/Tmux-Orchestrator](https://github.com/Jedward23/Tmux-Orchestrator) | tmux | Claude | a feature branch per task, by convention | you talk to the orchestrator agent | an orchestrator over project managers and engineers |
 | [johannesjo/parallel-code](https://github.com/johannesjo/parallel-code) | a desktop app, with phone access | Claude Code, Codex, OpenCode, Copilot, Antigravity | yes | a board that sorts tasks by what they need from you | not stated |
 | [manaflow-ai/cmux](https://github.com/manaflow-ai/cmux) | a native macOS terminal app, no tmux | any terminal agent; names Claude Code, Codex, OpenCode, Gemini CLI, Kiro and more | not stated | panes and tabs light up when an agent needs you | runs Claude Code's teammate mode (`cmux claude-teams`) |
+
+## Releasing the kit
+
+A kit release is gated on this box, not on GitHub Actions (#646). `fleet release-gate` runs the whole suite for the exact release commit on this Mac and in an OrbStack Linux machine at the same time, and the tag goes out only when both passed. GitHub Actions still runs on the `v*` tag push, as a confirmation after the fact.
+
+```
+fleet release-gate run [--commit SHA] [--legs mac,linux] [--repo DIR] [--timeout SECS] [--logdir DIR]
+fleet release-gate status SHA [--json]
+```
+
+- `run` checks the commit (default `HEAD`) out in a clean detached worktree under a temp dir and runs two legs there in parallel. The mac leg is `test/run_all.py -j min(cpu,16)`. The linux leg is `test/release_gate_linux_leg.sh <sha> <logdir>`, which runs the Linux suite for that commit inside an OrbStack machine (never Docker). Each leg prints one line as it ends, then the gate prints the overall line:
+
+  ```
+  GATE-LEG mac PASS 3f2a...e91c 842s ~/.local/state/fleet/release-gate/logs/3f2a...e91c-20261212T191000/mac.log
+  GATE-LEG linux PASS 3f2a...e91c 911s ~/.local/state/fleet/release-gate/logs/3f2a...e91c-20261212T191000/linux.log
+  GATE PASS 3f2a...e91c ~/.local/state/fleet/release-gate/3f2a...e91c.json
+  ```
+
+- A leg passes only when it exits 0 and its last line is `GATE-LEG <leg> PASS <the same full SHA>`. A non-zero exit, a crash, a missing leg script, a different SHA or a leg over `--timeout` (default 7200 s) is a FAIL.
+- It refuses a tree with uncommitted changes to tracked files, a `--commit` that is not a commit, and a gate worktree that is not at that commit (exit 2, nothing recorded).
+- The result goes to `$FLEET_STATE/release-gate/<sha>.json`: `sha`, `legs.mac` and `legs.linux` (each `verdict`, `secs`, `log`, `started`, `ended`, plus `rc` and `reason`), and `overall`. `overall` is PASS only when both legs passed for that SHA. `--legs linux` reruns one leg and keeps the other leg's earlier result for the same SHA.
+- `status SHA` prints the record and exits 0 only on an overall PASS (1 for FAIL or a missing leg, 3 for no record).
+
+The order for a release:
+
+1. Land everything for the release on `main` and pull it into the release checkout, with a clean tree.
+2. Make the release commit and the annotated tag locally (the `cut-release` script does this and stops before the push).
+3. Gate that commit: `fleet release-gate run --commit "$(git rev-parse HEAD)"`. A FAIL means fix, amend the release commit, move the local tag to it and gate again.
+4. The blocking check: `fleet release-gate status "$(git rev-parse vX.Y.Z^{commit})"` must exit 0 for the commit the tag points at. Do not push without it.
+5. Push the branch and the tag (`git push origin main`, `git push origin vX.Y.Z`), then create the GitHub Release.
+6. GitHub Actions runs the suite on the tag. That is the confirmation: a red run there after a green local gate is a new bug in the gate or the runners, so open an issue for it.
 
 ## Contributing: issue first
 

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet release-gate run|status` (#646): the local release gate. It runs the whole suite for one exact commit on this Mac (`run_all -j min(cpu,16)`) and in an OrbStack Linux machine in parallel, in a clean detached worktree of that SHA, prints `GATE-LEG <mac|linux> PASS|FAIL <sha> <secs>s <log>` per leg and records `$FLEET_STATE/release-gate/<sha>.json`. `status SHA` exits 0 only when both legs passed. README "Releasing the kit" makes it the blocking check before the tag push; GitHub Actions confirms after the tag.
+
 ## v1.0.6 (2026-12-12)
 
 A feature patch on v1.0.5: the burn pane. `fleet burn-pane` is an always-on, read-only view of token use, with lanes ranked by the last hour and runway bars. With roles.toml `deska_burn_pane = "on"` it takes ROUTE's spot in deskA, and ROUTE moves to its own window, `hidden-route`.
