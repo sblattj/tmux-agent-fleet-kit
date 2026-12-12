@@ -1770,7 +1770,7 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   task(s) that stopped with the old pane (...)`. No transcript, a read error or an empty list: a `re-arm: ...` log line,
   no prompt, and the outcome line keeps `re-arm any standing Monitor or watch now`; it never fails the restart.
   Checks: a new live pane, the same `session_id`, and `ROLE-CURRENT ok|FAIL|unverified`: the launch script was
-  rewritten by this run, and the role text the relaunch runs on starts with the kit's `roles/<role>.md`. claude: the
+  rewritten by this run (its mtime is later than the run's stamp, compared at full resolution, issue #614), and the role text the relaunch runs on starts with the kit's `roles/<role>.md`. claude: the
   script's `--append-system-prompt-file`. codex, kiro, agy, opencode (issue #172): the script passes the role
   (`-p fleet-<role>`, else `--agent fleet-<role>`) and `lib/fleet_role_text.py CLI ROLE` reads the text from that
   CLI's role install (codex `$CODEX_HOME/fleet-<role>.config.toml` `developer_instructions`; kiro

@@ -202,6 +202,7 @@ def restart(ctx, desk, *args, env=()):
     """`fleet desks restart`: it waits until DESK is idle, looks for open tabs once more, stops it and checks that the same
     session is back. A desk that is down is only started."""
     limit = int(idle_limit())
+    # no --poll: its two idle reads 3 s apart are the only idle check before a live desk is stopped here (issue #614)
     # a restart that has to start the tmux server would leave these in that server's environment
     keep = [] if not is_live(ctx, desk, strays=False) else ["FLEET_BROWSE_KEEP_TABS=1", "FLEET_RESTART_CHECK_TABS=1"]
     code, out, err = ctx.run(["env", "-u", "FLEET_UPDATE_MIGRATION_HANDLED", *keep, *env, ctx.install_root / "bin/fleet", "desks",

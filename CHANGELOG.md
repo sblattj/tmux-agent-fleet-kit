@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet desks restart` no longer sleeps a fixed second after its stamp (#614). ROLE-CURRENT now compares the relaunched launch script's mtime with the stamp at full resolution, where bash 3.2's `-nt` compared whole seconds, so every desk restart is a second shorter and a script rewritten in the stamp's own second is no longer reported as not rewritten. The move to 1.0 keeps the restart's two idle reads 3 s apart: on that path they are the only idle check before a live desk is stopped.
+
 ## v1.0.3 (2026-12-12)
 
 A patch on v1.0.2: OUTBOX reads the Teams chat itself to find out whether an unclear send or a draft you sent by hand went out, instead of asking you, and two auth tests stop failing on a test browser that was still starting. Behavior changes, see Changed: the chat read needs whosaid 1.68.0 and `adapter.arrived` in outbox.json, and restart your OUTBOX desk after the update.

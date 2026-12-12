@@ -340,6 +340,39 @@ out=$(FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK/bin/fleet-desks-restart" DECID
 t "control: a role prompt that is not the kit's current text fails ROLE-CURRENT" has "$out" "ROLE-CURRENT FAIL"
 t "control: that run exits 1" test $rc -eq 1
 
+# ---- (4b) issue #614: no fixed `sleep 1` after the stamp, and ROLE-CURRENT compares mtimes at full resolution. A fake kit
+# with the real role texts whose `fleet` wrapper, right after the relaunch's desks up, puts the stamp and the new launch
+# script in one whole second: script 0.5 s after the stamp is "rewritten" (bash 3.2's whole-second -nt said not), and the
+# control, script 0.5 s before the stamp, still FAILs. A `sleep` shim logs every sleep the restart itself runs.
+status DECIDE idle
+FK2=$T/kit614; mkdir -p "$FK2/bin" "$T/shim"; cp "$HERE/../bin/fleet-desks-restart" "$FK2/bin/"; ln -s "$HERE/../lib" "$FK2/lib"
+ln -s "$HERE/../roles" "$FK2/roles"
+cat > "$FK2/bin/fleet" <<EOS
+#!/usr/bin/env bash
+$(printf %q "$HERE/../bin/fleet") "\$@"; rc=\$?
+if [ "\$1 \$2" = "desks up" ] && [ -n "\${MT614:-}" ]; then
+  python3 -c 'import os, sys, time
+st, sh, order = sys.argv[1:]
+s = int(time.time()) - 3
+a, b = (s * 10**9 + 100_000_000, s * 10**9 + 600_000_000)
+os.utime(st, ns=(a, a) if order == "after" else (b, b)); os.utime(sh, ns=(b, b) if order == "after" else (a, a))' \
+    "$FLEET_STATE/locks/desk-restart-DECIDE/started" "$FLEET_STATE/launch/DECIDE.sh" "\$MT614"
+fi
+exit \$rc
+EOS
+chmod +x "$FK2/bin/fleet"
+printf '#!/usr/bin/env bash\nprintf "%%s|%%s\\n" "$*" "$(ps -o command= -p $PPID)" >> %q\nexec /bin/sleep "$@"\n' "$T/sleeps" > "$T/shim/sleep"; chmod +x "$T/shim/sleep"
+: > "$T/sleeps"
+out=$(MT614=after PATH="$T/shim:$PATH" FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK2/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --wait 2>&1); rc=$?
+t "#614: a script rewritten in the stamp's own second passes ROLE-CURRENT" has "$out" "ROLE-CURRENT ok DECIDE" || printf '    %s\n' "$out"
+t "#614: that run exits 0" test $rc -eq 0
+t "#614 proof: the sleep shim saw the restart's poll sleeps" grep -q '^0\.2|.*fleet-desks-restart DECIDE' "$T/sleeps"
+t "#614: the restart runs no fixed sleep 1" bash -c '! grep -q "^1|.*fleet-desks-restart DECIDE" "$1"' _ "$T/sleeps" || grep 'fleet-desks-restart' "$T/sleeps" | sed 's/^/    /'
+status DECIDE idle
+out=$(MT614=before FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK2/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --wait 2>&1); rc=$?
+t "#614 control: a script older than the stamp in the same second still FAILs ROLE-CURRENT" has "$out" "ROLE-CURRENT FAIL launch script"
+t "#614 control: that run exits 1" test $rc -eq 1
+
 # ---- (5) issue #180: another process holds the desk's name. The relaunch would FAIL "already live" and leave the desk
 # down, so the runner checks first and stops nothing; a holder that appears after the stop gets one retry, and a
 # relaunch that still fails names the holder.
