@@ -311,6 +311,27 @@ class TestAgentsSection(Fixture):
         import fleet_overnight
         return fleet_overnight
 
+    def test_real_module_end_to_end(self):
+        """The CLI imports the real lib/fleet_overnight_agents.py and calls it; HOME is the test's own."""
+        agents = os.path.join(self.home, "Library", "LaunchAgents")
+        os.makedirs(agents)
+        with open(os.path.join(agents, "com.example.ovn-decoy.plist"), "w") as f:
+            f.write('<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>'
+                    '<key>Label</key><string>com.example.ovn-decoy</string>'
+                    '<key>StartInterval</key><integer>600</integer></dict></plist>\n')
+        a = self.report("--until", "1h")["agents"]
+        self.assertTrue(a["available"], a)
+        for row in a["agents"]:
+            self.assertEqual(set(row), {"label", "source", "schedule", "next_fire", "last_exit", "state"})
+        if sys.platform == "darwin":
+            got = {r["label"]: r for r in a["agents"]}
+            self.assertEqual(got["com.example.ovn-decoy"]["schedule"], "every 600s")
+            fire = dt.datetime.fromisoformat(got["com.example.ovn-decoy"]["next_fire"].replace("Z", "+00:00"))
+            self.assertIsNotNone(fire.utcoffset())
+            self.assertAlmostEqual(fire.timestamp(), NOW + 600, delta=1)
+        rc, out, _ = self.run_fleet("--until", "1h")
+        self.assertNotIn("box agents: not available", out)
+
     def test_missing_module_says_not_available(self):
         ov = self.load()
         saved = sys.modules.get("fleet_overnight_agents")
