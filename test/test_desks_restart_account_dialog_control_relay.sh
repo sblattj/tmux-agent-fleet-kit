@@ -21,7 +21,7 @@ t "D: ROUTE hears done with the desks up WARN" bash -c 'grep "desk restart of OU
 
 echo "== (F) proof on, the resume never registers (no dialog, no OK line)"
 fresh; : > "$T/noreg"
-out=$("$FLEET" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
+out=$(FLEET_PROOF_TIMEOUT=4 "$FLEET" desks restart OUTBOX --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 rm -f "$T/noreg"
 t "F: the restart exits 1" test "$rc" -eq 1 || printf '    %s\n' "$(tail -6 "$LOG")"
 t "F: ROUTE hears FAILED, a live pane whose launch proof failed" grep -q "desk restart of OUTBOX FAILED.*live but its launch proof failed" "$IN" || sed 's/^/    inbox: /' "$IN"

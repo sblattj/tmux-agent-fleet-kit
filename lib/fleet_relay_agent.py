@@ -60,6 +60,8 @@ from fleet_kit_code import kit_fingerprint  # noqa: E402
 
 STALL_AFTER = 3
 BACKOFF_MAX = 30.0
+BACKOFF_START = float(os.environ["FLEET_RELAY_AGENT_BACKOFF_START"]) \
+    if os.environ.get("FLEET_RELAY_AGENT_BACKOFF_START") else 1.0  # first retry wait, doubling to BACKOFF_MAX; tests shorten it: FLEET_RELAY_AGENT_BACKOFF_START (issue #611)
 DEFAULT_WAIT = 25
 HTTP_SLACK = 10  # seconds of read timeout on top of a held recv
 
@@ -417,7 +419,7 @@ class Agent:
 
     def run(self):
         core = _core()
-        backoff = 1.0
+        backoff = BACKOFF_START
         first = True
         while True:
             try:
@@ -451,7 +453,7 @@ class Agent:
                 backoff = min(BACKOFF_MAX, backoff * 2)
                 continue
             self.fails = 0
-            backoff = 1.0
+            backoff = BACKOFF_START
             self.set_status("ok")
 
 

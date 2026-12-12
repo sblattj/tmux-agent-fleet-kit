@@ -110,7 +110,7 @@ out=$("$FLEET" launch --cli opencode --dir "$W" SAME1 prompt "$T/same.txt" 2>&1)
 eq "same prompt as a lane still starting: its own status decides" "ses_MINE$(port SAME1)" "$(sid SAME1)"
 tm kill-pane -t "$(jq -r .SAME1.pane "$R")"
 stub '{"OC_STUB_EARLY": "1", "OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0", "OC_STUB_SAME": "EARLY"}'
-out=$("$FLEET" launch --cli opencode --dir "$W" SAME2 prompt "$T/same.txt" 2>&1); rc=$?
+out=$(FLEET_PROOF_TIMEOUT=4 "$FLEET" launch --cli opencode --dir "$W" SAME2 prompt "$T/same.txt" 2>&1); rc=$?
 t "same prompt and no status: the launch fails instead of guessing" test $rc -eq 1
 eq "and it records no session" "" "$(sid SAME2)"
 tm kill-pane -t "$(jq -r .SAME2.pane "$R")"; tm kill-pane -t "$twinpane"
@@ -119,7 +119,7 @@ eq "control: with the other lane gone the same session is taken" "ses_EARLY$(por
 
 # ---- (3) the only candidate is held by a live lane: the launch fails naming both lanes, the roster keeps no copy
 stub '{"OC_STUB_NOMINE": "1", "OC_STUB_STATUS": "0", "OC_STUB_SAME": "ses_NEWEST"}'
-out=$("$FLEET" launch --cli opencode --dir "$W" HELD prompt "$T/prompt.txt" 2>&1); rc=$?
+out=$(FLEET_PROOF_TIMEOUT=4 "$FLEET" launch --cli opencode --dir "$W" HELD prompt "$T/prompt.txt" 2>&1); rc=$?
 t "fresh launch whose only candidate is held exits 1" test $rc -eq 1
 t "it says FAIL naming HELD, OTHER and ses_NEWEST" bash -c 'printf "%s" "$1" | grep "^FAIL " | grep "HELD" | grep "OTHER" | grep -q "ses_NEWEST"' _ "$out" \
   || printf '    %s\n' "$out"
@@ -128,7 +128,7 @@ t "HELD's roster does not hold ses_NEWEST" test "$(sid HELD)" != ses_NEWEST
 # ---- (3b) guard on the fresh path: the lane's own /session/status names a session a live lane holds. The launch
 # fails naming both lanes instead of quietly falling back to some other session.
 stub '{"OC_STUB_STATUS_ID": "ses_NEWEST"}'
-out=$("$FLEET" launch --cli opencode --dir "$W" CLASH prompt "$T/prompt.txt" 2>&1); rc=$?
+out=$(FLEET_PROOF_TIMEOUT=4 "$FLEET" launch --cli opencode --dir "$W" CLASH prompt "$T/prompt.txt" 2>&1); rc=$?
 t "fresh launch whose status names OTHER's session exits 1" test $rc -eq 1
 t "it says FAIL naming CLASH, OTHER and ses_NEWEST (the guard)" bash -c 'printf "%s" "$1" | grep "^FAIL " | grep "already held" | grep "CLASH" | grep "OTHER" | grep -q "ses_NEWEST"' _ "$out" \
   || printf '    %s\n' "$out"

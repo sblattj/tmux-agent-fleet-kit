@@ -123,6 +123,8 @@ class Fleet:
             "CDP_BASE": "http://127.0.0.1:%d" % self.browser.server_port, "CDP_ARTIFACT_DIR": str(self.tmp / "cdp"), "FLEET_CDP_INSTALL": "0", "FLEET_SIDE_WATCH_SPAWN": "0",
             "FLEET_STOP_WAIT": "0", "FLEET_BG_SESSION": "fleet-bg", "FLEET_UPDATE_TIMEOUT": "60",
             "FLEET_MIGRATION_NO_PROOF": "1", "FLEET_MIGRATION_IDLE_WAIT": "30",  # stubs answer no proof question
+            # issue #611: shorter idle-read gaps (the new kit's; an old kit ignores them)
+            "FLEET_MIGRATION_IDLE_GAP": "0.3", "FLEET_DESKS_RESTART_POLL": "0.3",
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "PYTHONDONTWRITEBYTECODE": "1", **IDENT,
             # no auto gc: a detached `gc --auto` started by one step repacks kit/.git during the next one, and a
             # "nothing changed" check then sees a removed pack and a new info/refs (v1.0.0-rc.2 tag run 48468254644)

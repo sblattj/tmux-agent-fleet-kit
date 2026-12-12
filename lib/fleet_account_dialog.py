@@ -77,6 +77,7 @@ POLL = 10
 MAX_FAILS = 3
 OFF_FOR = 5  # seconds the setting must read off, with no other reading in between, before the watcher ends (issue #403)
 WOKE = 30  # seconds the one message to a stopped session has to show an effect; FLEET_ACCOUNT_DIALOG_WOKE overrides
+ANSWER_WINDOW = mesh._env_float("FLEET_ACCOUNT_DIALOG_WINDOW", 25)  # seconds one try at answering a dialog has; tests shorten it: FLEET_ACCOUNT_DIALOG_WINDOW (issue #611)
 COPY_WAIT = 10  # seconds Copy has to register its new session id in sessions/<pid>.json; FLEET_ACCOUNT_DIALOG_COPY_WAIT overrides
 MODES = ("fresh", "copy", "continue")
 DESK_ORDER = ("AUTH", "ROUTE", "DECIDE") + tuple(d for d in fleet_roles.DESKS if d not in ("AUTH", "ROUTE", "DECIDE"))
@@ -85,6 +86,7 @@ PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_RO
             "XDG_CONFIG_HOME", "MACSUB_HOME", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR",
             "FLEET_CLAUDE_BIN", "FLEET_BIN", "FLEET_ROUTE", "FLEET_DECIDE", "FLEET_PROOF_TIMEOUT",
             "FLEET_ACCOUNT_DIALOG_POLL", "FLEET_ACCOUNT_DIALOG_WOKE", "FLEET_ACCOUNT_DIALOG_COPY_WAIT",
+            "FLEET_ACCOUNT_DIALOG_WINDOW",
             "FLEET_GH_BIN") + limit.PASS_ENV
 
 
@@ -296,7 +298,7 @@ def press(pane, sid, want):
 
 
 def _answer(pane, want, gate):
-    end, confirmed, last = time.time() + 25, False, SLOW
+    end, confirmed, last = time.time() + ANSWER_WINDOW, False, SLOW
     while time.time() < end:
         d, busy = _look(pane)
         if not d:

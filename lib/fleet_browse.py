@@ -73,6 +73,10 @@ REAP = os.path.join(BDIR, "reap.jsonl")
 SWEPT = os.path.join(BDIR, "swept.json")  # lane:target:nonce of dead-holder leases already handed to the reap list
 RESERVATIONS = os.path.join(BDIR, "tab-reservations.json")
 MISSING_TICK_GAP = 60
+SWEEP_INSPECT_TIMEOUT = float(os.environ["FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT"]) \
+    if os.environ.get("FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT") else 5  # tests shorten it: FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT (issue #611)
+SWEEP_CLOSE_TIMEOUT = float(os.environ["FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT"]) \
+    if os.environ.get("FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT") else 8  # tests shorten it: FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT (issue #611)
 TOKEN_RE = re.compile(r"^(chrome@[A-Za-z0-9_]+|chrome|firefox):(.+):([0-9a-f]{24})$")
 GONE_STATUS = ("parked", "done", "archived")
 
@@ -1420,10 +1424,10 @@ def park_tab(row, tab, idle, env):
     if now - row.get("triedAt", 0) < idle:
         return row.get("reason") or "kept at the last try"
     row["triedAt"] = now
-    unsafe = unsafe_close(env, timeout=5)
+    unsafe = unsafe_close(env, timeout=SWEEP_INSPECT_TIMEOUT)
     if unsafe:
         return unsafe
-    done, _, why = close_untouched(env, row["target"], call=private_cdp_json, timeout=8)
+    done, _, why = close_untouched(env, row["target"], call=private_cdp_json, timeout=SWEEP_CLOSE_TIMEOUT)
     if not done:
         return why
     live = targets()

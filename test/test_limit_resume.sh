@@ -61,7 +61,8 @@ stop_lanes lim-goal lim-plain lim-nodlg AUTH
 
 # --- (E)
 block a 8; echo "half a thought" > "$LIM_STUB/lim-draft.draft"
-lane lim-draft >/dev/null; until_ok 40 at_limit lim-draft; sleep 8; unblock a
+block_over() { [ "$(date +%s)" -ge "$(cat "$LIM_STUB/blocked.acct-$1")" ]; }  # the reset time the dialog shows has passed
+lane lim-draft >/dev/null; until_ok 40 at_limit lim-draft; until_ok 80 block_over a || echo "block a did not run out"; unblock a
 t "E: ROUTE hears about the unsent text" until_ok 60 told_once lim-draft
 settle 4
 t "E: the text is still in the box, unsent" shows lim-draft "half a thought"

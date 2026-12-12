@@ -1340,6 +1340,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
 
     def test_locked_receipts_can_be_retried(self):
         self.grant()
+        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "1"
         db = sqlite3.connect(self.state / "pr-grants.sqlite3")
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -1351,6 +1352,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
 
     def test_locked_authority_reports_retry_for_every_command(self):
         self.grant()
+        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "1"
         commands = (
             ("status", PR), ("log", PR), ("grant", PR, "--call", "Q1"), ("stop", PR),
             ("run", PR, "approve", "--head", HEAD, "--request-id", "approve"),
@@ -1400,6 +1402,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.release.touch()
 
     def cli_with_late_lock(self, args, endpoint, database, *, read_only=False):
+        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "1"
         with self.held_cli(args, endpoint) as pending:
             with closing(sqlite3.connect(self.state / database)) as locker:
                 if read_only:

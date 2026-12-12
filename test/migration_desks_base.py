@@ -143,6 +143,8 @@ class Case(unittest.TestCase):
                         FLEET_TMUX_SESSION="md", FLEET_BG_SESSION="md-restarts", FLEET_CLAUDE_HOME=str(self.tmp / "claude"),
                         FLEET_CLAUDE_BIN=str(stub), FLEET_SIDE_WATCH_SPAWN="0", FLEET_STOP_WAIT="0", FLEET_RESTART_SETTLE="1",
                         FLEET_MIGRATION_IDLE_WAIT="30", FLEET_MIGRATION_NO_PROOF="1",
+                        # issue #611: shorter idle-read gaps; IDLE_WAIT stays the busy limit
+                        FLEET_MIGRATION_IDLE_GAP="0.3", FLEET_DESKS_RESTART_POLL="0.3",
                         FLEET_LIVE_GLOB=str(self.tmp / "live/*.jsonl"))
         self.addCleanup(kill_own_tmux, self.sock)
         self.addCleanup(self.fleet, "schedule", "stop")
@@ -272,13 +274,14 @@ class RestartCase(Case):
         return {desk: row["pane"] for desk, row in self.roster().items()}
 
     def in_route(self, hook=""):
-        """Run the update in ROUTE's pane as a background command. Like bin/fleet-update it has a step of its own after it."""
+        """Run the update in ROUTE's pane as a background command. Like bin/fleet-update it has a step of its own after it
+        (relink, rules, plugin check). The queued restart waits for this script's process to end, not for a length of time."""
         self.status("ROUTE", "shell")
         (self.tmp / "drive.py").write_text(DRIVE)
         script = self.tmp / "fleet-update"
         script.write_text(f"""export HOOK={shlex.quote(hook)} MODULES={shlex.quote(self.modules)}
 {shlex.quote(sys.executable)} -B {self.tmp}/drive.py {self.kit} > {self.tmp}/out 2>&1; rc=$?
-sleep 8; echo $rc > {self.tmp}/rc
+sleep 1; echo $rc > {self.tmp}/rc
 """)
         (self.tmp / "rc").unlink() if (self.tmp / "rc").exists() else None
         (self.tmp / "cmd/ROUTE").write_text(f"bash {script} &\n")

@@ -30,6 +30,8 @@ SHA = re.compile(r"[a-f0-9]{40}")
 YES = "Yes, grant standing PR actions"
 ACTIONS = ("comment", "reply", "review", "approve", "merge", "push-base")
 WRITES_BASE = ("merge", "push-base")
+DB_BUSY_TIMEOUT = (float(os.environ["FLEET_PR_GRANT_DB_TIMEOUT"])
+                   if os.environ.get("FLEET_PR_GRANT_DB_TIMEOUT") else 5)  # seconds a locked database is waited for; tests shorten it: FLEET_PR_GRANT_DB_TIMEOUT (issue #611)
 
 
 class Refused(ValueError):
@@ -294,7 +296,7 @@ def open_database(path, schema, seed=None):
             os.unlink(scratch)
     if path.stat().st_size == 0:
         raise Refused(f"PR grant database is empty ({path.name})")
-    db = sqlite3.connect(f"file:{quote(str(path.absolute()))}?mode=rw", timeout=5, uri=True)
+    db = sqlite3.connect(f"file:{quote(str(path.absolute()))}?mode=rw", timeout=DB_BUSY_TIMEOUT, uri=True)
     db.row_factory = sqlite3.Row
     return db
 

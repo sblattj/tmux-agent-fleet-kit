@@ -28,7 +28,8 @@ import fleet_mesh as mesh
 
 CARD_EVERY = 5  # answered calls between two cards
 DEADLINE = datetime.timedelta(minutes=30)  # the queue's own limit for a call that is due soon
-LOCK_WAIT = 2  # seconds
+LOCK_WAIT = float(os.environ["FLEET_DECIDE_LESSONS_LOCK_WAIT"]) \
+    if os.environ.get("FLEET_DECIDE_LESSONS_LOCK_WAIT") else 2  # seconds; tests shorten it: FLEET_DECIDE_LESSONS_LOCK_WAIT (issue #611)
 READ_LIMIT = 5  # seconds for one read of the learning ledger
 LIST_MAX = 20
 STATE_FILE = "decisions-lessons.json"

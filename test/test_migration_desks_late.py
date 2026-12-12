@@ -60,17 +60,23 @@ def turn():
     time.sleep(0.5)
 at({place!r}, turn, after={"_idle" in place})"""
 
+    def gets_to_its_end(self, place):
+        with self.subTest(place):
+            self.ok(hook=self.starts_at(place))
+            self.assertTrue((self.tmp / "finished").exists())
+            self.assertNotIn("WATCH", json.loads((self.tmp / "off").read_text()))  # its messages were its own again
+            self.assertEqual((self.live("WATCH"), self.roster()["WATCH"]["status"]), (False, "parked"))
+            self.ok("rollback")
+            (self.state / "inbox/WATCH.jsonl").unlink()  # the restart's own message, which the stub never reads
+            for name in ("started", "finished", "off"):
+                (self.tmp / name).unlink()
+
+    # one test per place, so that shards run them side by side (issue #611)
     def test_it_gets_to_its_end(self):
-        for place in ("_idle WATCH", " park WATCH"):  # after the second idle read, and when the park command starts
-            with self.subTest(place):
-                self.ok(hook=self.starts_at(place))
-                self.assertTrue((self.tmp / "finished").exists())
-                self.assertNotIn("WATCH", json.loads((self.tmp / "off").read_text()))  # its messages were its own again
-                self.assertEqual((self.live("WATCH"), self.roster()["WATCH"]["status"]), (False, "parked"))
-                self.ok("rollback")
-                (self.state / "inbox/WATCH.jsonl").unlink()  # the restart's own message, which the stub never reads
-                for name in ("started", "finished", "off"):
-                    (self.tmp / name).unlink()
+        self.gets_to_its_end("_idle WATCH")  # after the second idle read
+
+    def test_it_gets_to_its_end_in_the_park(self):
+        self.gets_to_its_end(" park WATCH")  # when the park command starts
 
     def test_refused_when_it_takes_too_long(self):
         self.refused("WATCH .*busy", hook=self.starts_at(" park WATCH"), FLEET_MIGRATION_IDLE_WAIT="2")
@@ -108,7 +114,14 @@ at("WATCH --no-compact", lambda: threading.Thread(target=kill).start())""")
         self.assertEqual(code, -9, out)
         pid = int((self.state / "parking/WATCH").read_text().split()[0])
         self.assertIn("fleet-lifecycle", processes()[pid][1])
+        self.park = pid, processes()[pid][1]
         self.assertTrue(self.live("WATCH"))
+
+    def park_left(self):
+        """The park that was left running, and any fleet-lifecycle of this test's fleet still running with it."""
+        table = processes()
+        pid, command = self.park
+        return [p for p, (_, c) in table.items() if (p == pid and c == command) or (f"{self.tmp}/" in c and "fleet-lifecycle" in c)]
 
     def test_run_again_at_once(self):
         self.killed()
@@ -120,7 +133,10 @@ at("WATCH --no-compact", lambda: threading.Thread(target=kill).start())""")
     def test_rolled_back_at_once(self):
         self.killed()
         self.ok("rollback")
-        time.sleep(15)  # longer than the park that was left running would need
+        end = time.time() + 30  # the park that was left running has ended (it took up to 15 s); then nothing it does is left
+        while self.park_left():
+            self.assertLess(time.time(), end, f"the park left running still runs: {self.park_left()}")
+            time.sleep(0.2)
         self.assertEqual((self.live("WATCH"), self.sessions(), self.get("desks-off.json")), (True, self.before, {}))
 
     def test_gives_up_after_its_limit(self):

@@ -380,7 +380,8 @@ class TestFaults(items.TestItems):
         fcntl.flock(fd, fcntl.LOCK_EX)
         self.export(self.a, "mail", self.mail(1, OURS), self.mail(2, NOBODY), self.mail(3, THEIRS), self.mail(4, NOBODY))
         begin = time.monotonic()
-        self.assertEqual(self.rows(self.a)[0], ["m-1", "m-2", "m-4"])
+        with patch.dict(os.environ, FLEET_ACCOUNT_ROUTING_LOCK_SECONDS="1"):  # only the < 25 s bound is asserted, not the 10 s wait
+            self.assertEqual(self.rows(self.a)[0], ["m-1", "m-2", "m-4"])
         self.assertLess(time.monotonic() - begin, 25)
         fcntl.flock(fd, fcntl.LOCK_UN)
         self.assertEqual((self.rows(self.a)[0], len(self.outgoing())), ([], 1))

@@ -216,7 +216,7 @@ got=$(env -i HOME="$H" FLEET_ACCOUNT_SHELL=/bin/bash PATH="$BASE" python3 "$KIT/
 eq "SHELL unset: the account's shell is asked" "$UN" "$got"
 got=$(env -i HOME="$H" SHELL="$T/no-such-shell" FLEET_ACCOUNT_SHELL="$T/no-such-shell" PATH="$BASE" python3 "$KIT/lib/fleet_login_node.py")
 eq "neither shell can be run: /bin/sh is asked" "$(cd "$(dirname "${sysnode:?}")" && pwd -P)" "$got"
-SH=$T/sh-hang LIMIT=15; out=$(start A5); LIMIT=2
+SH=$T/sh-hang LIMIT=6; out=$(start A5); LIMIT=2
 eq "a SHELL that hangs: the account's shell still gets its turn" "$UN/node" "$(seen A5 node)"
 SH=$T/sh-none; out=$(start A6)
 eq "a SHELL that finds none: the account's shell is asked" "$UN/node" "$(seen A6 node)"

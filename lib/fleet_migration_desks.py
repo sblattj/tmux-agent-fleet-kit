@@ -34,6 +34,8 @@ from fleet_desks_retired import RETIRED, inbox_runs
 KEPT = ("DECIDE", "OUTBOX", "INBOX", "AUTH", "ROUTE")  # in this order
 AGAIN = "then run the update again"
 DOWN = ("parked", "archived", "done")
+# the gap between wait_idle's two idle reads; unset: min(3, idle_limit() / 10). tests shorten it: FLEET_MIGRATION_IDLE_GAP (issue #611)
+IDLE_GAP = float(os.environ["FLEET_MIGRATION_IDLE_GAP"]) if os.environ.get("FLEET_MIGRATION_IDLE_GAP") else None
 
 
 def idle_limit():
@@ -186,7 +188,7 @@ def wait_idle(ctx, desk, again=AGAIN, end=None):
             if time.monotonic() >= end:
                 raise
         if idle < 2:
-            time.sleep(min(3, idle_limit() / 10))
+            time.sleep(min(3, idle_limit() / 10) if IDLE_GAP is None else IDLE_GAP)
 
 
 def end_pane(ctx, desk, fd, *command, again=AGAIN):
