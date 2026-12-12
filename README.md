@@ -2075,7 +2075,7 @@ Or name it all on the line: `--provider graph|google --calendar-id ID --token RE
 
 ### Taking other fleets' calendars in (#651, the ingest part)
 
-On the primary fleet (the personal one other fleets forward to), `fleet calendar ingest` writes the CAL-EVENT records a work fleet relays into the human's Google calendar: one private sub-calendar per fleet, `Fleet NAME`, created on first use. INBOX runs it when a `cal-events.jsonl` transfer's notice arrives (the verb has no timer of its own); nothing goes back to the sending fleet.
+On the primary fleet (the personal one other fleets forward to), `fleet calendar ingest` writes the CAL-EVENT records a work fleet relays into the human's Google calendar: one private sub-calendar per fleet, `Fleet NAME`, created on first use. INBOX's `fleet inbox poll` runs it on each new `cal-events.jsonl` transfer, then the conflict check (the verb has no timer of its own); nothing goes back to the sending fleet.
 
 ```bash
 fleet calendar ingest x0042 --dry-run   # checks every line, prints would-create / would-update / would-delete, sends nothing

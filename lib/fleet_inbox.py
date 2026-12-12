@@ -18,6 +18,9 @@
 
 --no-mark previews without consuming items or opening a source approval call.
 A failing exporter produces INBOX-ERR (a JSON error object with --json). Other sources still run.
+poll --source all also runs the calendar forward's step on the primary fleet (lib/fleet_calendar_trigger.py, #651):
+it ingests each cal-events.jsonl transfer a peer dropped on INBOX, then prints the conflict check's CAL-CONFLICT lines.
+Off (the default) it prints nothing.
 Config errors return 2. An unreadable backlog reports a source error; other sources still run.
 """
 import datetime
@@ -1076,7 +1079,11 @@ def main(argv):
         names = list(KNOWN) + sorted(n for n in cfg if n not in KNOWN) + sorted(_routing().sources(cfg))
     if verb == "what-changed":
         return what_changed(names, as_json, mark, include_suppressed, sys.stdout, sys.stderr)
-    return poll(cfg, names, switches, as_json, mark)
+    rc = poll(cfg, names, switches, as_json, mark)
+    if which == "all":  # the calendar forward on the primary fleet: ingest what peers dropped, then conflicts (#651)
+        import fleet_calendar_trigger
+        fleet_calendar_trigger.run(as_json, mark)
+    return rc
 
 
 if __name__ == "__main__":

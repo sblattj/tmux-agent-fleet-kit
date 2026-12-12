@@ -3352,7 +3352,7 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
 
 ## fleet calendar ingest (lib/fleet_calendar_ingest.py, issue #651, the ingest part)
 
-The primary fleet's side of the fleet calendar forward; its INBOX runs it when a transfer's `RELAY-FILE` or `CAL-EVENT` notice arrives (this verb has no timer or hook of its own; one way: nothing goes back to the sending fleets). The record shape and the notice are under "CAL-EVENT" (the
+The primary fleet's side of the fleet calendar forward; INBOX's `fleet inbox poll` runs it on each new transfer ("Calendar forward trigger" below; this verb has no timer of its own; one way: nothing goes back to the sending fleets). The record shape and the notice are under "CAL-EVENT" (the
 sender part owns that section); this section only says what the home fleet does with them.
 
 - `fleet calendar ingest XFER|PATH [--drop DIR] [--dry-run] [--json]` applies one dropped relay transfer that
@@ -3386,6 +3386,26 @@ sender part owns that section); this section only says what the home fleet does 
 - Exit: 0 every line applied or skipped; 1 a line refused or a provider error; 2 usage or config; 3 the token was
   refused (401/403) or did not resolve: the line names the scope, and the lane hands it to AUTH with
   `fleet auth ask`. The kit never starts a sign-in.
+
+### Calendar forward trigger (lib/fleet_calendar_trigger.py, issue #651)
+
+- `fleet inbox poll` (`--source all`, the default) ends with the calendar forward's step on the primary fleet,
+  after its sources and whatever their result: `fleet_calendar_trigger.run(as_json, mark)`. The poll's exit code is
+  its sources' code; this step never changes it.
+- Ingest: only with `enabled = true`, `primary` equal to relay.json `self.name` and a non-empty `ingest_fleets`.
+  Each row of `<drop>/index.jsonl` (the dir `fleet calendar ingest` reads) with `to_lane` `INBOX`, `from` in
+  `ingest_fleets` (not this fleet) and a `cal-events.jsonl` file is ingested once, by its transfer dir, in index order.
+  It goes by the index, not the `RELAY-FILE` or `CAL-EVENT` notice text (peer data; either may be missing or late).
+  Stderr per transfer: `INBOX-NOTE calendar-forward ingested <fleet>/<xfer>: N applied, S skipped, R refused`.
+  State `$FLEET_STATE/calendar/forward/trigger.json` (0600, a flock beside it): `{"done": {"<dir>": {"at", "code"}}}`;
+  exit 0 or 1 of ingest marks it done (a refused line is not retried). Auth (`INBOX-ERR calendar-forward ingest
+  <fleet>/<xfer>: ...; hand it to AUTH ...`, the rest wait) and provider or usage errors leave it for the next poll.
+- Conflicts: with `conflicts = true`, the conflict check runs and marks as `fleet inbox calendar conflicts` does; its
+  lines go on the poll's stdout as printed, or with `--json` as `{"source": "calendar-conflicts", "line", "conflict"}`.
+- Off is silent (no table, `enabled = false`, no or another `primary`, no `ingest_fleets`): no read of the drop index,
+  no state, no output. A bad `[calendar_forward]` table: one `INBOX-ERR calendar-forward <why>` (with `--json`
+  `{"source": "calendar-forward", "error"}`), nothing else runs. `--no-mark` ingests nothing and runs the conflict
+  check without marking. A crash in a step is one `INBOX-ERR` line naming the step.
 
 ## Four desks (docs/design/four-desks.md, v0.2.0)
 

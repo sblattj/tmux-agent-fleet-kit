@@ -3,7 +3,7 @@
 
   fleet calendar ingest XFER|PATH [--drop DIR] [--dry-run] [--json]
 
-The sender side and the record schema are under 'CAL-EVENT' in INTERFACES.md. This is the primary fleet's side (INBOX runs it when a transfer's notice arrives; no timer or hook here): a relay
+The sender side and the record schema are under 'CAL-EVENT' in INTERFACES.md. This is the primary fleet's side (INBOX's `fleet inbox poll` runs it on each new transfer, lib/fleet_calendar_trigger.py; no timer here): a relay
 file transfer (a RELAY-FILE notice) carries cal-events.jsonl, one CAL-EVENT record per line, and this verb applies
 it. XFER is the transfer id from the notice; PATH is the dropped transfer dir the notice names (<drop>/<fleet>/<xfer>)
 or its cal-events.jsonl. Either way the transfer is looked up in <drop>/index.jsonl, and the sending fleet is the one
