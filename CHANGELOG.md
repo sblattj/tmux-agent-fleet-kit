@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet burn-pane [--watch SECS] [--json] [--width N]`: the burn pane (design 5), a read-only terminal view of token use. Lanes ranked by out tokens in the last hour, each with a runway bar on a fixed scale (used so far, projected rest, error band) and its projection basis; lanes waiting on a call pinned on top; parked lanes on one line; desks; the fleet total and weekly share. `--watch` redraws in place and fits the pane's height. Fields the kit has no data for yet read from `lib/fleet_burn_extra.py` when it is there, else show `?`. It writes nothing; a test checks the state tree byte for byte (#644).
+
 ## v1.0.5 (2026-12-12)
 
 A feature patch on v1.0.4: `fleet overnight` shows, read-only, what will do work before morning: desks, lanes and what they wait on, tabled items that come back, timer jobs, recent tokens, and the box's own launchd or systemd jobs that fire in the window.

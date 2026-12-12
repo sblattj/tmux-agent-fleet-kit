@@ -39,6 +39,8 @@
 #   fleet burn [--all] [--json]                         tokens per lane and desk: last hour, 24 hours, so far, and an estimate of
 #                                                       what is left; read-only, no model call (lib/fleet_burn.py, #415)
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
+#   fleet burn-pane [--watch SECS] [--json] [--width N] the burn pane: lanes ranked by 1h out with runway bars, pinned
+#                                                       waits, desks, fleet total, weekly share; read-only (lib/fleet_burn_pane.py, #644)
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,
@@ -2954,6 +2956,7 @@ case $sub in
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
   burn) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn.py" "$@" ;;  # issue #415: token use per lane and desk, read-only
+  burn-pane) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn_pane.py" "$@" ;;  # issue #644: the burn pane (design 5), read-only, any role
   overnight) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_overnight.py" "$@" ;;  # issue #642: what works before morning, read-only, any role
   watch|learn|probe|auth) # desk engines (docs/design/four-desks.md sections 2.5, 3, 4; docs/design/auth-desk.md)
     [ -f "$BINDIR/fleet-$sub" ] || die "fleet-$sub missing"

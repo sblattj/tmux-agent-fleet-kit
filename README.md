@@ -733,6 +733,24 @@ Text and JSON show up to 30 recent changes per account. Identical consecutive re
 
 The weekly share is unknown without a reading from the current reset cycle in the requested history. Reset times within one minute of the earliest observed reset in a cycle are treated as that same reset. Interleaved Codex rollouts can report stale quota readings. A drop of at most one percentage point is ignored for the current share and estimate. A larger drop starts a new segment. The run-out estimate uses the change between the first and latest readings in that segment. It gives a time if the measured rate would exhaust the share before reset, or says the share lasts until the reset. In JSON, `estimate.status` is `runs_out_before_reset`, `lasts_until_reset`, `exhausted`, or `unknown`. `estimate.runOutAt` has a timestamp for `runs_out_before_reset`. For a historical report, the selected end time is the point at which the share is evaluated.
 
+### The burn pane (`fleet burn-pane`)
+
+An always-on view of the same numbers, sized for a terminal pane (#644): who burns the most right now, and how far each goal still has to go.
+
+```bash
+fleet burn-pane                 # one frame at the terminal's width
+fleet burn-pane --watch 30      # redraw in place every 30 seconds, cut to the pane's height
+fleet burn-pane --width 60      # a fixed width (at least 40)
+fleet burn-pane --json          # the data the frame is drawn from; null is unknown
+```
+
+- **Waiting lanes are pinned on top:** a lane whose goal waits on a call (`Q` on DECIDE, `A` on AUTH, `R` on ROUTE) is listed with the call and who holds it, so a lane that burns little while it waits on you never sinks out of sight.
+- **Lanes are ranked by out tokens in the last hour**, two lines each. The first has the state (`WAIT` when its goal waits on someone), the last hour, a bar and `so far+rest`. The bar is on a fixed scale, a full bar is 160k out: `█` is used so far, `▓` the projected rest, `░` its error band, `>` at the end means it is past the scale. The second line is what the lane does (its goal's `nextAction`, else the goal) and the projection basis: `phases n/m`, `median N` (finished lanes), `closing only` (label `done`), `no basis yet` (label `+?`) or `no reader` (opencode, kiro, agy: no bar).
+- **Parked lanes** fold into one line. **Desks** show the last hour and 24 hours and what they do (DECIDE: its open calls). A desk has no goal, so no bar.
+- **The fleet total** has the last hour and 24 hours of out and cache reads, the rest of all goals (a lower bound when some lane has no estimate), the weekly share left per account and whether the rest fits before the reset.
+- **Unknown is `?`, never zero.** The error band, how long a lane has waited, the fleet's so far, Claude's weekly share without the status line file, and the fits line come from `lib/fleet_burn_extra.py` when it is installed; without it they are `?` and the last line says so.
+- It reads in process and writes nothing: no model call, no state file, no lock.
+
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 
 Turn one desk off until you turn it back on (issue #268):
