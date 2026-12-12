@@ -125,7 +125,8 @@ t "refresh: ROUTE hidden again" route_hidden
 tm unbind-key -T prefix R
 tm bind-key -T prefix R display-message mine
 layout refresh || exit 1
-eq "taken key: the human's prefix R stays" "bind-key -T prefix R display-message mine" "$(key)"
+# some tmux builds pad list-keys columns (bind-key  -T prefix R ..., seen on the macOS CI runner): squeeze blanks
+eq "taken key: the human's prefix R stays" "bind-key -T prefix R display-message mine" "$(key | tr -s '[:blank:]' ' ')"
 eq "taken key: noted" taken "$(sopt @fleet-desk-burn-key)"
 tm unbind-key -T prefix R
 layout refresh || exit 1
