@@ -61,6 +61,26 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_DESK_PASSTHROUGH | `1` | unset or `1`: `fleet launch` and `fleet desks up` run `set-option -g allow-passthrough on` on the fleet server (every pane, live desks too); never `off`, never `-u`, never `all`. Anything else (`0` to opt out): no passthrough call, the v0.8.0 behavior |
 | FLEET_LINK_DESK_SESSIONS | `1` | `fleet launch` links each new lane window (`link-window -d`) into every other tmux session that links the fleet session's `deskA` window, so a mirror session sees new lanes (issue #96); a failed link is a WARN, never a failed launch. `0` turns it off |
 
+### Test-only speed knobs (issue #611)
+
+Tests set these to shorten fixed waits; nothing else should. Unset, each keeps the value the code had before the knob,
+byte for byte, and each is read in one place (`test/test_speed_knob_defaults.py` checks both).
+
+| Var | Default | Read in | What it shortens |
+|---|---|---|---|
+| FLEET_DESKS_RESTART_POLL | `3` | bin/fleet-desks-restart | `--poll`'s default: the gap between the runner's two idle reads |
+| FLEET_MIGRATION_IDLE_GAP | unset: `min(3, FLEET_MIGRATION_IDLE_WAIT / 10)` | lib/fleet_migration_desks.py | the gap between `wait_idle`'s two idle reads in the move to 1.0 |
+| FLEET_ACCOUNT_DIALOG_WINDOW | `25` | lib/fleet_account_dialog.py | seconds one try at answering the account dialog has (passed into the watcher's pane) |
+| FLEET_ACCOUNT_ROUTING_LOCK_SECONDS | `10` | lib/fleet_account_routing.py | seconds a reader waits on a held routing lock |
+| FLEET_ACP_TERM_GRACE | `3.0` | lib/fleet_acp_host.py | seconds `kill_agent` waits after TERM before KILL (`HOST_GRACE` still counts 3) |
+| FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT | `5` | lib/fleet_browse.py | the sweep's cdp-toolkit inspect call |
+| FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT | `8` | lib/fleet_browse.py | the sweep's cdp-toolkit close call |
+| FLEET_DECIDE_LESSONS_LOCK_WAIT | `2` | lib/fleet_decide_lessons.py | seconds a lessons write waits for its lock |
+| FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT | `15` | lib/fleet_outbox_living.py | one adapter command inside an outbox tick |
+| FLEET_OUTBOX_TICK_LOCK_WAIT | `5` | lib/fleet_outbox_living.py | seconds a tick waits for the ledger lock |
+| FLEET_PR_GRANT_DB_TIMEOUT | `5` | lib/fleet_pr_grant.py | sqlite busy timeout on the grant database |
+| FLEET_RELAY_AGENT_BACKOFF_START | `1.0` | lib/fleet_relay_agent.py | the relay agent's first retry wait (doubles to `BACKOFF_MAX`) |
+
 ## State layout ($FLEET_STATE)
 
 ```

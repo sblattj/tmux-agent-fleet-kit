@@ -428,6 +428,8 @@ os.read(r, 1)
 
         def reason_after(now, **settings):
             began = time.monotonic()
+            # no assertion here depends on the 5 s / 8 s defaults; the slow stub sleeps 60 s, so 2 s still times out
+            settings = dict(FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT="2", FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT="2", **settings)
             self.command("sweep", now=NOW + now, **settings)
             self.assertLess(time.monotonic() - began, 15)
             self.assertEqual(self.targets(), {"A"})

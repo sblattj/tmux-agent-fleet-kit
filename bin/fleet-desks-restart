@@ -63,6 +63,7 @@ BINDIR=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
 FLEET=$BINDIR/fleet
 CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
+poll_default=${FLEET_DESKS_RESTART_POLL:-3}  # --poll's default; tests shorten it: FLEET_DESKS_RESTART_POLL (issue #611)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
@@ -76,7 +77,7 @@ now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 run_mode=0 sides=
 if [ "${1:-}" = _run ]; then run_mode=1; shift
 elif [ "${1:-}" = _idle ]; then run_mode=2 sides=1; shift; fi  # the move to 1.0 asks before it closes a desk: one read, 0 when idle
-desk= timeout=900 poll=3 noproof=0 wait=0 dry=0
+desk= timeout=900 poll=$poll_default noproof=0 wait=0 dry=0
 while [ $# -gt 0 ]; do
   case $1 in
     --timeout) [ $# -ge 2 ] || usage; timeout=$2; shift 2 ;;

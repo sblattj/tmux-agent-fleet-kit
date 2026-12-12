@@ -64,11 +64,17 @@ up() { # name stubborn-mode prompt-bytes [command]: launch, set HPID and APID, a
   HPID=$(jq -r .hostPid "$A/$name.status.json"); APID=$(jq -r .agentPid "$A/$name.status.json")
   PIDS="$PIDS $HPID $APID"
   for i in $(seq 50); do [ "$(jq -r .prompts "$A/$name.status.json" 2>/dev/null)" = 1 ] && break; sleep 0.1; done
-  sleep 0.5
+  case $2 in
+    reads|late) # the agent reads its prompt and the turn ends: that is the event (lastStop is set)
+      for i in $(seq 50); do [ "$(jq -r .lastStop "$A/$name.status.json" 2>/dev/null)" != null ] && break; sleep 0.1; done
+      [ "$(jq -r .lastStop "$A/$name.status.json" 2>/dev/null)" != null ] || { echo "FAIL $name: the prompt's turn did not end"; FAILS=$((FAILS+1)); } ;;
+    *) sleep 0.5 ;; # stuck, pause: the turn never ends, there is no event to wait for: the host's write is under way
+  esac
 }
 ended() { t "$1: the host is gone" gone "$HPID"; t "$1: the agent is gone" gone "$APID"; }
 
 export FLEET_ACP_STOP_WAIT=1 FLEET_STOP_WAIT=1 FLEET_SIDE_WATCH_SPAWN=0
+export FLEET_ACP_TERM_GRACE=0.5 # the late stub ignores TERM: no assertion here depends on how long the host waits for it (issue #611)
 row() { jq -r --arg n "$1" '.[$n].status' "$FLEET_STATE/roster.json"; }
 mark() { jq --arg n "$1" --arg s "$2" '.[$n].status = $s' "$FLEET_STATE/roster.json" > "$T/row" && cp "$T/row" "$FLEET_STATE/roster.json"; }
 

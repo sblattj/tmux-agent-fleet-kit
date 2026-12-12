@@ -233,6 +233,8 @@ def alive(name, timeout=3.0):
 # ---------------------------------------------------------------- ending a lane's processes (issue #494)
 
 HOST_GRACE = 7.0  # what Host.shutdown may take beyond FLEET_ACP_STOP_WAIT: cancel 1, stdin 1, TERM 3, KILL 1, reap 1
+# how long kill_agent waits for the agent's group to end after TERM, before KILL; tests shorten it: FLEET_ACP_TERM_GRACE (issue #611)
+TERM_GRACE = float(os.environ["FLEET_ACP_TERM_GRACE"]) if os.environ.get("FLEET_ACP_TERM_GRACE") else 3.0
 
 
 def proc_table():
@@ -1200,7 +1202,7 @@ class Host:
         except subprocess.TimeoutExpired:
             pass
         # the agent leads its own process group (start_new_session): adapters spawn the real CLI, so end the group
-        for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
+        for sig, grace in ((signal.SIGTERM, TERM_GRACE), (signal.SIGKILL, 1.0)):
             try:
                 os.killpg(a.pid, sig)
             except (ProcessLookupError, PermissionError):

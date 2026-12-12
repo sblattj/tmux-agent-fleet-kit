@@ -37,8 +37,10 @@ FIRST_REMINDER = 4 * 3600     # a draft has waited this long: the first line to 
 REPEAT_REMINDER = 24 * 3600   # then one line this often until it is sent or dropped
 OWNER_GRACE = 15 * 60         # the owner is asked to refresh the draft this long before a line
 CHECK_GRACE = 30 * 60         # an unclear delivery whose chat can't be checked is asked about after this
-TICK_ADAPTER_TIMEOUT = 15     # one adapter command inside a tick
-TICK_LOCK_WAIT = 5            # a tick waits this long for the ledger, then leaves it to the next one
+TICK_ADAPTER_TIMEOUT = (float(os.environ["FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT"])
+                        if os.environ.get("FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT") else 15)  # one adapter command inside a tick; tests shorten it: FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT (issue #611)
+TICK_LOCK_WAIT = (float(os.environ["FLEET_OUTBOX_TICK_LOCK_WAIT"])
+                  if os.environ.get("FLEET_OUTBOX_TICK_LOCK_WAIT") else 5)  # a tick waits this long for the ledger, then leaves it to the next one; tests shorten it: FLEET_OUTBOX_TICK_LOCK_WAIT (issue #611)
 
 SWITCHED_APPS = ("teams", "messages")
 SENDER = "OUTBOX"

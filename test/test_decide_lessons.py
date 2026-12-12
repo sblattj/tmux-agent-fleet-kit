@@ -782,6 +782,7 @@ class TestDecideLessons(Base):
         self.assertEqual(number, 11)  # only a true `wait` holds the card back
 
     def test_busy_locks_give_up_and_keep_the_card(self):
+        self.env["FLEET_DECIDE_LESSONS_LOCK_WAIT"] = "0.2"  # the test asserts no bound on the 2 s default
         screen = self.quiz()
         with (self.learn / ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
@@ -796,6 +797,7 @@ class TestDecideLessons(Base):
         self.assertEqual(self.fleet("decisions", "lessons", "status"), "Lessons are off.\n")
 
     def test_redraw_during_a_busy_state_opens_the_answer_commands(self):
+        self.env["FLEET_DECIDE_LESSONS_LOCK_WAIT"] = "0.2"  # the test asserts no bound on the 2 s default
         self.quiz()
         with Path(str(self.lessons) + ".lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

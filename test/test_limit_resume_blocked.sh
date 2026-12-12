@@ -6,7 +6,9 @@ setting 'limit_resume = "on"'  # (B) set it in the original; (F) relied on it
 
 # --- (F)
 block a 8; touch "$LIM_STUB/lim-deaf.deaf"; echo NOESC > "$LIM_STUB/lim-noesc.menu"
-lane lim-deaf >/dev/null; lane lim-noesc >/dev/null; until_ok 40 at_limit lim-noesc; sleep 6; unblock a
+lane lim-deaf >/dev/null; lane lim-noesc >/dev/null; until_ok 40 at_limit lim-noesc
+block_over() { [ "$(date +%s)" -ge "$(cat "$LIM_STUB/blocked.acct-$1")" ]; }  # the reset time the dialog shows has passed
+until_ok 80 block_over a || echo "block a did not run out"; unblock a
 t "F: a dialog without Esc: ROUTE hears it" until_ok 80 told_once lim-noesc
 t "F: a deaf dialog: ROUTE hears it after the tries" until_ok 200 told_once lim-deaf
 settle 4

@@ -43,7 +43,9 @@ HOLD_KEEP = 86400
 STATE_MAX_BYTES = 4 << 20
 OFF = "account routing is off"
 NOT_OURS = "this fleet does not list the account"
-LOCK_SECONDS, LOCK_PAUSE = 10, 30
+LOCK_SECONDS = float(os.environ["FLEET_ACCOUNT_ROUTING_LOCK_SECONDS"]) \
+    if os.environ.get("FLEET_ACCOUNT_ROUTING_LOCK_SECONDS") else 10  # tests shorten it: FLEET_ACCOUNT_ROUTING_LOCK_SECONDS (issue #611)
+LOCK_PAUSE = 30
 WAIT_SECONDS = 120  # before DECIDE hears that an owner is not taking its items
 RETRY_SECONDS, RETRY_MAX = 30, 3600
 IN_FLIGHT = 3  # per owner; a receiver takes files.MAX_PARTIALS transfers per peer, calls included

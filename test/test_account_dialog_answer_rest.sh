@@ -2,6 +2,7 @@
 # Part 2 of 3 of the issue #374 account dialog tests: (D), (E), (F), (G). Setup is in account_dialog_answer_common.sh.
 . "$(dirname "$0")/account_dialog_answer_common.sh"
 setting continue  # the state (C2) left in part 1
+export FLEET_ACCOUNT_DIALOG_WINDOW=8  # one try at a dialog; the stub takes keys at once, and (G) has three tries (issue #611)
 # The first launch in a fresh state brings the desks up (ROUTE, DECIDE, AUTH, INBOX, OUTBOX) under the login of now. In
 # the whole file that was (A)'s, under login a; without it here (D)'s launch under login x would start them under an
 # account outside the vault, and the later picks would come from desks the kit refused (the desks part,

@@ -164,7 +164,7 @@ class Living(LivingBase):
         self.addCleanup(clean)
         self.unclear("d1")
         self.configure(adapter={"list": [hang]})
-        self.assertIn("was stopped", self.tick())
+        self.assertIn("was stopped", self.tick(FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT="2"))
         self.ready("d2", thread="b", chat="B")
         self.configure(send={"command": [hang, "{approval_file}"]})
         self.approve("d2")
@@ -616,7 +616,7 @@ class Living(LivingBase):
         self.old("d1", t)
         with open(self.odir / ".lock", "a") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
-            self.assertIn("busy", self.tick(t + 5 * HOUR, rc=None))
+            self.assertIn("busy", self.tick(t + 5 * HOUR, rc=None, FLEET_OUTBOX_TICK_LOCK_WAIT="1"))
         self.assertEqual((self.inbox("DECIDE"), self.inbox("ROUTE")), ([], []))
         self.tick(t + 5 * HOUR)
         self.assertEqual(len(self.inbox("DECIDE", "reminder")), 1)
@@ -626,6 +626,7 @@ class Living(LivingBase):
         self.unclear("stuck", thread="t-2", chat="Sam")
         self.old("d1", t - 5 * HOUR)
         self.env.pop("FLEET_NOW", None)
+        self.env["FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT"] = "2"
         run = lambda *args: subprocess.run([FLEET, "tick", *args], env=self.env, stdout=subprocess.PIPE,  # noqa: E731
                                            stderr=subprocess.STDOUT, encoding="utf-8", timeout=110)
         self.assertEqual(run("--no-hooks").returncode, 0)

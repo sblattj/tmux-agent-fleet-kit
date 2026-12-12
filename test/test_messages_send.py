@@ -723,12 +723,12 @@ class Messages(Scratch):
                 self.assertEqual((self.state_of(), len(self.presses())), ("verified", 1))
 
     def test_a_timeout_during_the_press_is_unclear_and_one_before_it_is_stopped(self):
-        self.env["FLEET_OUTBOX_TIMEOUT"] = "10"
+        self.env["FLEET_OUTBOX_TIMEOUT"] = "3"
         (self.root / "hold").touch()
         self.unclear(rc=1)
         (self.root / "hold").unlink()
         self.setUp()
-        self.env["FLEET_OUTBOX_TIMEOUT"] = "10"
+        self.env["FLEET_OUTBOX_TIMEOUT"] = "3"
         self.mode(**{"find-slow": True})
         self.go(rc=1)
         self.assertEqual((self.state_of(), self.presses()), ("delivery-unclear", []))

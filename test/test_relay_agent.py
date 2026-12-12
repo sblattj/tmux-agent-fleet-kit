@@ -491,6 +491,7 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(sum(" refused " in msg["text"] for msg in self.a.acks("ROUTE")), 1)
 
     def test_agent_backs_off_until_relay_state_can_be_read_and_written(self):
+        self.b.env["FLEET_RELAY_AGENT_BACKOFF_START"] = "0.25"  # only deadlines are asserted, not the 1 s default
         self.assert_started(self.a, self.a.start())
         seen = os.path.join(self.b.state, "relay", "seen", "a.jsonl")
         os.makedirs(os.path.dirname(seen), exist_ok=True)
