@@ -441,7 +441,7 @@ t "cleanup --apply --kill-orphans leaves another fleet's env-less holder alive (
 out=$(FLEET_ROLE=listener "$LC" cleanup --apply 2>&1); rc=$?
 t "role guard: a listener cannot cleanup --apply" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "role listener can.t cleanup"' _ "$rc" "$out"
 kill "$GPID" "$OPID" "$OCPID" "$LPID" "$SPID" "$OSPID" "$OAPID" 2>/dev/null
-pkill -f "$OS/launch/run.sh" 2>/dev/null; pkill -f "$FLEET_STATE/launch/run.sh" 2>/dev/null
+pkill -f "${OS:?}/launch/run.sh" 2>/dev/null; pkill -f "${FLEET_STATE:?}/launch/run.sh" 2>/dev/null  # :? (#646): never an empty prefix
 
 # ---- cleanup (7) STALE (#97): finished worker rows whose pane is gone and that went quiet are forgotten
 reset_state

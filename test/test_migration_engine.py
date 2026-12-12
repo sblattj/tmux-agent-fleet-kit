@@ -315,7 +315,8 @@ def operate(roots, args):
 core.operate = operate
 sys.exit(core.main(["--from", "v1.0.0", "--to", "v1.0.0", "--install-root", {str(ROOT)!r}, sys.argv[1]]))
 """
-        self.addCleanup(subprocess.run, ["pkill", "-f", f"sleep {mark}"], check=False)
+        # #646: the whole command line, dot escaped, so the cleanup never reaches a foreign `sleep 31.<pid><more>`
+        self.addCleanup(subprocess.run, ["pkill", "-f", "^sleep " + re.escape(mark) + "$"], check=False)
         for mode in ("--check", "--dry-run"):
             for sig in (signal.SIGTERM, signal.SIGHUP):
                 with self.subTest(mode=mode, signal=sig.name):

@@ -32,6 +32,7 @@ export FLEET_ACP_AGENT_CMD="python3 $HERE/stubs/acp-agent"
 export FLEET_OPENCODE_BIN=$HERE/stubs/opencode
 export XDG_CONFIG_HOME=$T/xdg-config XDG_DATA_HOME=$T/xdg-data XDG_STATE_HOME=$T/xdg-state
 export OPENCODE_CONFIG=$T/shell-opencode.json  # what the user's shell exports; a lane must not inherit it
+export FLEET_CDP_URL=http://127.0.0.1:1 CDP_ARTIFACT_DIR=$T/cdp  # #646: the live part ticks; its tick never reads the browser on the live port
 unset OPENCODE_CONFIG_CONTENT OPENCODE_PERMISSION
 mkdir -p "$FLEET_STATE" "$STUB_ACP_STORE" "$XDG_CONFIG_HOME/opencode" "$T/work"
 # sw DEST: the one way this test writes a file (stdin to DEST). DEST must not be a link and its real path must sit under

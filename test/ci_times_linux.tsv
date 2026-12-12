@@ -424,3 +424,4 @@ test_migration_inherited_config.py	15
 test_speed_knob_defaults.py	0.5
 test_migration_panes.py	4.5
 test_migration_after_0x.py	0.5
+test_isolation_guard.py	1.5
