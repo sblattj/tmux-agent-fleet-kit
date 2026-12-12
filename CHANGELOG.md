@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet overnight [--until TIME] [--json]`: a read-only view of what will do work before morning (default the next 08:00 local): each desk with its `idle_park` and night desk mark, night mode and what `fleet night on` would change, each lane's goal state, what it waits on and whether tick has it due to park, tabled calls and work that come back in the window, the timer jobs and probe targets with their next runs, recent tokens per lane and desk from `fleet burn`, and the box's own scheduled jobs (launchd agents on macOS, systemd user timers on Linux) that fire before then. It writes nothing; a test checks the state tree byte for byte (#642).
+
 ## v1.0.4 (2026-12-12)
 
 A patch on v1.0.3: `fleet desks restart` drops its fixed one-second wait, and a resumed Codex lane is no longer closed because a torn screen read made it look like a sign-in screen. The rest makes the test suite faster and steadier.

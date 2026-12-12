@@ -270,6 +270,7 @@ test_outbox_send.sh	18.0
 test_outbox_send_adapter_error_text.py	10.4
 test_outbox_thread_no_automerge.py	3.0
 test_outbox_whosaid_example.sh	3.0
+test_overnight.py	6.0
 test_overtaken.py	73.9
 test_own_tmux_cleanup.sh	6.0
 test_pane_owner.py	0.2

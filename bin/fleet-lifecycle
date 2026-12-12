@@ -2171,6 +2171,8 @@ cmd_tick() {
   need python3
   local a adopt= rest=()
   for a in "$@"; do case $a in --adopt) adopt=--apply ;; *) rest+=("$a") ;; esac; done
+  # issue #642: FLEET_TICK_READONLY=1 (fleet overnight) skips the two passes below, which can write the roster
+  if [ "${FLEET_TICK_READONLY:-}" != 1 ]; then
   # issue #479: OpenCode lanes launched without finding their session; on stderr, so --json stays JSON
   for a in $(jq -r 'to_entries[] | select((.value|type)=="object") | select(.value.cli=="opencode" and .value.status=="live" and .value.sidSince and (.value.session_id // "")=="") | .key' "$ROSTER" 2>/dev/null); do
     "${FLEET_BIN:-$HERE/fleet}" opencode-sid "$a" >&2 || true
@@ -2191,6 +2193,7 @@ for name, entry in sorted(m.load_roster().items()):
         m.log("tick: %s row said parked, lane is live: healed" % name)
         print("healed %s: its row said parked, its lane is live" % name)
 PYH
+  fi
   pyh tick ${rest[@]+"${rest[@]}"}
   # side runs (issue #19): ach runs under a lane; a dry run unless --adopt. --json keeps stdout pure JSON.
   case " ${rest[*]-} " in

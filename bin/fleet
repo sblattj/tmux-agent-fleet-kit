@@ -41,6 +41,8 @@
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
+#   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,
+#                                                       tokens, box agents, a night on dry run; read-only (lib/fleet_overnight.py, #642)
 #   fleet desks status   each desk live/down/off + WATCH/LEARN auto (any role)
 #   fleet desks off DESK [--why T] [--yes] | on DESK | off-list   turn one desk off until `on` (lib/fleet_desks_off.py, #268)
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
@@ -2952,6 +2954,7 @@ case $sub in
     exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_night.py" "$@" ;;
   cost-mode) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_cost_mode.py" "$@" ;;  # issue #147: cost saving preset on|off|status
   burn) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_burn.py" "$@" ;;  # issue #415: token use per lane and desk, read-only
+  overnight) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_overnight.py" "$@" ;;  # issue #642: what works before morning, read-only, any role
   watch|learn|probe|auth) # desk engines (docs/design/four-desks.md sections 2.5, 3, 4; docs/design/auth-desk.md)
     [ -f "$BINDIR/fleet-$sub" ] || die "fleet-$sub missing"
     exec bash "$BINDIR/fleet-$sub" "$@" ;;

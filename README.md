@@ -757,6 +757,18 @@ fleet night status [--json]
 
 The night desks default to OUTBOX, plus an old WATCH, LEARN or LISTEN the fleet still runs because `fleet update` has not moved it yet (#587); `night_desks = []` means none. INBOX runs through the night unless `night_desks` names it (roles.toml `night_desks`; ROUTE, DECIDE and AUTH are never night desks). A pr-loop lane is parked when nothing in its inbox is unread under an hour old, no background command runs in its session and it has been quiet for `night_lane_idle` (default `15m`); a busy one stays up and the run says why. A message to a night-parked lane waits in its inbox until morning. `off` leaves alone a desk that was already down before `on`, or that someone turned back on or off by hand meanwhile, and keeps any `fleet auto` change made overnight. `fleet ls` shows `night mode: on` while it lasts.
 
+## What runs overnight (`fleet overnight`)
+
+What will do work, or may, before morning, in one read (#642). Any role can run it: it changes nothing, makes no model call and sends no message.
+
+```bash
+fleet overnight                  # until the next 08:00 local time
+fleet overnight --until 06:30    # the next 06:30; also a span (8h, 90m, 1d) or an ISO time with a zone
+fleet overnight --json           # the same facts for other tools; null is unknown, never 0
+```
+
+It shows each desk (live, parked, off and by whom, not launched; its `idle_park`; whether it is a night desk), night mode and what `fleet night on` would change right now (its dry-run plan), each lane with its goal state, the open items its goal file waits on (`Q<n>` on DECIDE, `A<n>` on AUTH, `R<n>` on ROUTE) and whether `fleet tick` has it due to park, the tabled calls and work that come back before `--until` (an event trigger returns at no known time, so it is listed as "on event"), the timer jobs with each one's next run and how many runs fall before `--until`, the probe targets with their next due time, the last hour and 24 hours of tokens per lane and desk from `fleet burn`, and the box's own scheduled jobs (launchd agents on macOS, systemd user timers on Linux: those that fire before `--until`, plus any kept alive all the time).
+
 ## Timer jobs (`fleet schedule`)
 
 On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the jobs that need a timer, with no desk and no model:
