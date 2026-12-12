@@ -87,6 +87,9 @@ class Migration(unittest.TestCase):
             "FLEET_TMUX_SOCKET": self.socket, "FLEET_TMUX_SESSION": "fixture",
             "TMUX_TMPDIR": "/tmp",
             "FLEET_UPDATE_TIMEOUT": "30", "PYTHONDONTWRITEBYTECODE": "1",
+            # #644: an applied update writes roles.toml deska_burn_pane = "on", so the layout starts a burn pane. A stub
+            # that stays up, so ROUTE really moves out (the real `fleet burn-pane --watch 30` would read this box).
+            "FLEET_BURN_PANE_COMMAND": "sleep 600",
         }
         self.work = self.state / "migration-1.0"
 
@@ -788,6 +791,17 @@ def wait_at(path):
     def option(self):
         return self.command(*self.tmux, "show-options", "-qv", "-t", "fixture:", "@fleet-desk-layout").stdout.strip()
 
+    def assert_burn_pane_in_route_spot(self, rows, windows):
+        """#644: after an applied update, the burn pane sits in DECIDE's window (ROUTE's deskA spot) and ROUTE's own
+        pane, the same process, in window hidden-route."""
+        burn = self.command(*self.tmux, "show-options", "-qv", "-t", "fixture:", "@fleet-desk-burn-pane").stdout.strip()
+        self.assertIn(burn, windows)
+        self.assertEqual(windows[burn], windows[rows["DECIDE"]["pane"]])
+        self.assertNotEqual(windows[rows["ROUTE"]["pane"]], windows[rows["DECIDE"]["pane"]])
+        name = self.command(*self.tmux, "display-message", "-p", "-t", rows["ROUTE"]["pane"], "#{window_name}")
+        self.assertEqual(name.stdout.strip(), "hidden-route")
+        return burn
+
     def desk_windows(self):
         out = self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{window_id}").stdout.split()
         return dict(zip(out[::2], out[1::2]))
@@ -813,10 +827,10 @@ def wait_at(path):
         self.assertIn("migration: adaptive desk layout on", result.stdout, result.stderr)
         self.assertEqual(self.option(), "1")
         windows = self.desk_windows()
-        self.assertEqual(windows[rows["ROUTE"]["pane"]], windows[rows["DECIDE"]["pane"]])
+        self.assert_burn_pane_in_route_spot(rows, windows)
         self.assertNotEqual(windows[rows["ROUTE"]["pane"]], windows[rows["worker-owned"]["pane"]])
         self.assertEqual(self.command(*self.tmux, "list-panes", "-a", "-F", "#{pane_id} #{pane_pid}").stdout
-                         .split().__len__(), pids.split().__len__())
+                         .split().__len__(), pids.split().__len__() + 2)  # one more pane (pane id, pid): the burn pane
         for pane in pids.split()[::2]:
             self.assertIn(pane, windows)  # moved, never restarted
         # Again with nothing to do: the same answer, the same panes.
@@ -896,7 +910,7 @@ def wait_at(path):
         self.assertIn("migration: adaptive desk layout on", result.stdout, result.stderr)
         self.assertEqual(self.option(), "1")
         windows = self.desk_windows()
-        self.assertEqual(windows[rows["ROUTE"]["pane"]], windows[rows["DECIDE"]["pane"]])
+        self.assert_burn_pane_in_route_spot(rows, windows)
 
     def test_rollback_after_a_partial_apply(self):
         tree = self.killed_after_first_change()

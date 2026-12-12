@@ -105,7 +105,7 @@ class More(cases.Rehearsal):
             "exit %d, journal: %s, so this test proves nothing" % (code, phase)])
         self.check("disk full: no traceback", ["there is one"] if "Traceback" in said else [])
         filler.unlink()
-        self.unchanged(f, "disk full")
+        self.unchanged(f, "disk full", burn=None)
         f.fleet("update", timeout=600)
         self.assertEqual(f.git(f.kit, "rev-parse", "HEAD"), self.target)
         self.after(f, roster, panes, "with room again")
@@ -403,7 +403,7 @@ class More(cases.Rehearsal):
         seed.save(f, self.items)
         f.fleet("update", timeout=600)
         self.check("forward again: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
-        self.unchanged(f, "forward again")
+        self.unchanged(f, "forward again", burn=True)
         self.verdict()
 
     def inbox_rule(self, when, inbox, desks=None):
@@ -645,7 +645,7 @@ class More(cases.Rehearsal):
         f.fleet("update", timeout=600)
         self.check("forward again: the desks are the 1.0 set", checks.desks(f, seed.DESKS_10, gone=seed.RETIRED))
         self.kiro_after(f, roster, "forward again")
-        self.unchanged(f, "forward again")
+        self.unchanged(f, "forward again", burn=True)
         self.verdict()
 
     def test_c_codex_desks_in_a_submodule_are_refused(self):

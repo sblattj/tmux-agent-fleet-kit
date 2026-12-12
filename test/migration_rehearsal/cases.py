@@ -111,9 +111,11 @@ class Rehearsal(unittest.TestCase):
         self.unchanged(f, "v0.74.0")
         self.target = f.publish_candidate()
 
-    def unchanged(self, f, when):
+    def unchanged(self, f, when, burn=False):
+        """BURN: True after a finished 1.0.6+ update (roles.toml gains its one deska_burn_pane line, #644), None after
+        one that stopped half way, False everywhere else (see checks.without_burn)."""
         self.check(when + ": calls, draft and lane PR stay in place", checks.in_place(f))
-        self.check(when + ": the human's files are the same", checks.same(self.user, f, checks.USER_FILES))
+        self.check(when + ": the human's files are the same", checks.same(self.user, f, checks.USER_FILES, burn))
         self.check(when + ": the old desks' files are the same", checks.same(self.old, f, checks.OLD_FILES))
         self.check(when + ": nothing was sent, no PR touched", checks.outside(f))
         self.check(when + ": nothing but learn sync read the feed", checks.feed(f))
@@ -206,6 +208,6 @@ class Rehearsal(unittest.TestCase):
         self.check(when + ": the old desks are recorded as retired", checks.retired(f))
         self.check(when + ": the schedule runs", checks.schedule(f))
         self.check(when + ": lanes go on", checks.lanes(roster, panes, f, [n for n, _ in WORKERS]))
-        self.unchanged(f, when)
+        self.unchanged(f, when, burn=True)
         self.check(when + ": one read-back message per desk", checks.read_back(f, self.items, inbox))
         self.check(when + ": the receipt counts the seeds", checks.receipt(f, self.items))

@@ -1,10 +1,11 @@
 """What is looked at after each step. Every check returns the problems it found, one line each; [] means it holds."""
+import ast
 import json
 import os
 import re
 import time
 
-from .fleet import diff, snapshot
+from .fleet import ROOT, diff, snapshot
 from .seed import DRAFT, RETIRED, jsonl, read_json, save_path
 
 USER_FILES = ("config/roles.toml", "config/outbox.json", "home/.claude/settings.json", "home/.claude/skills/mine",
@@ -27,8 +28,46 @@ def files(fleet, names):
     return out
 
 
-def same(before, fleet, names):
-    return diff(before, files(fleet, names))
+ROLES = "config/roles.toml"
+
+
+def burn_line():
+    """The one roles.toml line a finished update adds (#644, fleet_migration_settings.BURN_LINE), read from the kit
+    under test so this check never drifts from it."""
+    text = (ROOT / "lib/fleet_migration_settings.py").read_text(encoding="utf-8")
+    return ast.literal_eval(re.search(r"^BURN_LINE = (.+)$", text, re.M).group(1))
+
+
+def without_burn(before, after, burn):
+    """(AFTER with the #644 deska_burn_pane line taken out of roles.toml, problems). BURN False: the line may not be
+    there (it is left in, so the diff names the file). True: it must be there exactly once, added by the update, with
+    every other byte of the file as it was; a file that held only that line counts as not there. None: either (an
+    update stopped half way)."""
+    if burn is False:
+        return after, []
+    want, line = burn_line(), None
+    mode, data = after.get(ROLES, (None, None))
+    lines = data.decode("utf-8").splitlines(keepends=True) if data is not None else []
+    hits = [n for n in lines if n.rstrip("\r\n") == want]
+    if before.get(ROLES) and want in before[ROLES][1].decode("utf-8").splitlines():
+        return after, []  # the human's own line: left as it was, the diff checks that
+    if not hits:
+        return after, ["%s: no deska_burn_pane line from the update" % ROLES] if burn else []
+    if len(hits) > 1:
+        line = ["%s: the deska_burn_pane line is there %d times" % (ROLES, len(hits))]
+    rest = "".join(n for n in lines if n.rstrip("\r\n") != want).encode("utf-8")
+    out = dict(after)
+    if rest or ROLES in before:
+        out[ROLES] = (mode, rest)
+    else:
+        del out[ROLES]
+    return out, line or []
+
+
+def same(before, fleet, names, burn=False):
+    """[] when the files NAMES are as BEFORE. BURN: see without_burn."""
+    after, bad = without_burn(before, files(fleet, names), burn) if ROLES in names else (files(fleet, names), [])
+    return bad + diff(before, after)
 
 
 OBJECTS = re.compile(r"(?:^|/)\.git/(?:modules/.+/)?objects/(.*)$")
