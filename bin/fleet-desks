@@ -110,6 +110,10 @@
 # `tmux set-option -g allow-passthrough on` on the fleet server, so every pane it holds (desks, the WATCH status
 # pane, lanes) can draw real images with `fleet show`. Never off, never -u, never `all`. Any other value (0 to opt
 # out): no passthrough call, the v0.8.0 default.
+# roles.toml tmux_prefix2 (default "`", issue #647): every run (live desks too) sets tmux prefix2 to a backtick on the
+# fleet server (-g on its own socket, the fleet session only on a shared server) and binds ` to send-prefix -2, so `
+# twice types a backtick; C-b stays the prefix. A prefix2 or ` binding the human set stays. "off" takes out only what
+# the kit set (lib/fleet_tmux_prefix2.py).
 # ---
 set -euo pipefail
 
@@ -867,6 +871,13 @@ passthrough_desks() { # FLEET_DESK_PASSTHROUGH unset or 1 (default): allow-passt
   fi
 }
 
+prefix2_desks() { # issue #647: roles.toml tmux_prefix2 (default `): backtick as the fleet server's second tmux prefix
+  local a=(apply)
+  [ "$dry" = 1 ] && a+=(--dry-run)
+  FLEET_TMUX_SOCKET=$SOCKET FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_tmux_prefix2.py" "${a[@]}" \
+    || echo "WARN tmux prefix2 not applied (python3 lib/fleet_tmux_prefix2.py apply)"
+}
+
 # Validate every selected launch before bringing up the first desk. Existing live or parked desks
 # do not get this invocation's flags.
 for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
@@ -944,6 +955,7 @@ live_nudge
 [ "$dry" = 1 ] || FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION python3 "$BINDIR/../lib/fleet_schedule.py" ensure \
   | grep -E '^(WARN|schedule: started)' || true
 passthrough_desks
+prefix2_desks
 
 # fleet launch opened the session with a `home` window; drop it once the desk windows exist
 if [ "$created" = 1 ] && [ "$dry" = 0 ]; then tm kill-window -t "=$SESSION:home" 2>/dev/null || true; fi

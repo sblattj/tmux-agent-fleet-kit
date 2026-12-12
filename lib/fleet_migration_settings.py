@@ -385,3 +385,87 @@ def burn_units(ctx):
                            "update again")
     return [RolesBurnPane(ctx, "roles-burn-pane", 'put the burn pane in ROUTE\'s deskA spot (roles.toml '
                           'deska_burn_pane = "on"; "off" puts ROUTE back)', {"created": text is None})]
+
+
+# Issue #647: backtick as the fleet tmux server's second prefix (lib/fleet_tmux_prefix2.py). fleet desks up applies it on
+# every run; this unit applies it once to a fleet whose server is live when it updates, so nobody has to rerun desks up.
+class TmuxPrefix2(core.Unit):
+    """Applies roles.toml tmux_prefix2 (default `) to the live fleet tmux server: prefix2 ` and ` bound to send-prefix
+    -2, unless the human set a prefix2 there (theirs stays). No file changes. No server running: nothing to do, done.
+    An undo takes out only what this unit set (record: set).
+
+    plan: want (` or off, roles.toml as the update read it).
+    """
+
+    def prefix2(self):
+        return importlib.import_module("fleet_tmux_prefix2")
+
+    def server(self):
+        def run(argv):
+            try:
+                return self.ctx.run(argv, 10)
+            except FileNotFoundError as exc:
+                return 127, "", str(exc)
+        return self.prefix2().Server(self.ctx.socket, self.ctx.session, run=run)
+
+    def state(self):
+        """None without a live fleet server, else (prefix2 where the kit sets it, global prefix2, marker, binding)."""
+        server = self.server()
+        return server.read() if server.live() else None
+
+    def note(self):
+        return self.record.get("line", "tmux prefix2 left as it was")
+
+    def apply(self):
+        """Best effort: a convenience key must never stop an update (fleet desks up sets it again on every run), so a
+        tmux that fails or keeps nothing gives a WARN note, not a refusal."""
+        try:
+            status, line = self.prefix2().apply(self.server(), self.plan["want"])
+            if not self.matches():
+                status, line = "warn", ("WARN tmux prefix2 not confirmed on the fleet server; fleet desks up sets it "
+                                        "again")
+        except Exception as exc:  # a tmux that can't be read or run
+            status, line = "warn", f"WARN tmux prefix2 not applied ({exc}); fleet desks up sets it again"
+        self.remember(line=line, set=bool(self.record.get("set")) or (status == "set" and self.plan["want"] != "off"))
+
+    def done(self):
+        return "line" in self.record or self.matches()
+
+    def matches(self):
+        state = self.state()
+        if state is None:
+            return True
+        here, glob, mark, keys = state
+        p2 = self.prefix2()
+        if self.plan["want"] == p2.OFF:
+            return mark != p2.KEY
+        if mark == p2.KEY and here == p2.KEY:
+            return True
+        theirs = not p2.unset(here) or (not self.ctx.socket and not p2.unset(glob))  # the human's prefix2 stays
+        taken = bool(keys) and not p2.ours_binding(keys)  # a backtick bound to something else: no prefix2 (#647)
+        return theirs or taken
+
+    def undo(self):
+        if self.record.get("set"):
+            try:
+                self.prefix2().apply(self.server(), self.prefix2().OFF)
+            except Exception:  # best effort, as apply
+                pass
+
+    def undone(self):
+        if not self.record.get("set"):
+            return True
+        try:
+            state = self.state()
+        except Exception:  # best effort, as apply
+            return True
+        return state is None or state[2] != self.prefix2().KEY
+
+
+def prefix2_units(ctx):
+    """Added after 1.0.6 (#647): one unit that puts roles.toml tmux_prefix2 on the live fleet tmux server."""
+    roles = importlib.import_module("fleet_roles")
+    want = roles.resolve("tmux_prefix2", settings=ctx.roles())[0] or "`"
+    label = ("set tmux prefix2 to backtick on the live fleet server (roles.toml tmux_prefix2; \"off\" takes it out)"
+             if want != "off" else "take the kit's tmux prefix2 off the live fleet server (roles.toml tmux_prefix2 = \"off\")")
+    return [TmuxPrefix2(ctx, "tmux-prefix2", label, {"want": want})]

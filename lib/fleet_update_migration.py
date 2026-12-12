@@ -300,14 +300,16 @@ class Step:
 # releases up to LAST_MOVE and is gone from this one (#645): its finished rows load as Gone. What stays is what a fleet
 # that finished the move on an earlier 1.x still needs. fleet_migration_settings:inbox_units (INBOX's accepted sources,
 # #574) came after rc.4 and fleet_migration_settings:roles_units (the retired desks out of roles.toml's desks line,
-# #620) after 1.0.0 and fleet_migration_settings:burn_units (roles.toml deska_burn_pane = "on", #644) after 1.0.5:
+# #620) after 1.0.0, fleet_migration_settings:burn_units (roles.toml deska_burn_pane = "on", #644) after 1.0.5 and
+# fleet_migration_settings:prefix2_units (roles.toml tmux_prefix2 on the live fleet tmux server, #647) after 1.0.6:
 # each runs once on a fleet whose backup lacks it, before late_units, which may close the pane the update was typed in.
 # fleet_migration_desks:late_units holds the queued restart of the desk an update ran in (RestartLast), which a later
 # update does again when it was lost.
 # The backup names the entries it was made from. An entry that a later release adds runs once on a fleet that already
 # finished, so a correction to a released unit is a new entry, for example fleet_migration_settings:second_units.
 UNIT_MODULES = ("fleet_migration_settings:inbox_units", "fleet_migration_settings:roles_units",
-                "fleet_migration_settings:burn_units", "fleet_migration_desks:late_units")
+                "fleet_migration_settings:burn_units", "fleet_migration_settings:prefix2_units",
+                "fleet_migration_desks:late_units")
 
 # CLIs whose desks a passed migration rehearsal covers. Only such a rehearsal adds a name here.
 TESTED_DESK_CLIS = ("claude", "agy", "opencode", "kiro")

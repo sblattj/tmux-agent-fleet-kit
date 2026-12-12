@@ -150,6 +150,8 @@ out=$(fp desks up --no-proof --dir "$T" --handoff "$H" --dry-run 2>&1); rc=$?
 t "desks up --handoff --dry-run names each pickup" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -q "^ROUTE picks up handoff .*/ORCHESTRATOR.md" && printf "%s" "$2" | grep -q "^DECIDE picks up handoff .*/DECIDE.md"' _ "$rc" "$out"
 out=$(fp desks up --no-proof --dir "$T" --handoff "$H" 2>&1); rc=$?
 t "desks up --handoff exits 0" test "$rc" = 0
+# issue #647: a real desks up puts backtick on the fleet server as its second prefix, with its literal binding
+t "desks up sets tmux prefix2 to a backtick on the fleet server (#647)" bash -c 'test "$(tmux -L "$1" show-options -gv prefix2)" = "\`" && tmux -L "$1" list-keys -T prefix "\`" | grep -q "send-prefix -2" && printf "%s" "$2" | grep -q "^OK tmux prefix2 backtick on the fleet server"' _ "$PS" "$out"
 t "ROUTE starts on its predecessor ORCHESTRATOR's handoff" bash -c 'grep -q "predecessor.s handoff is .*/handoffs/ORCHESTRATOR.md: read it first" "$1/launch/ROUTE.txt"' _ "$P"
 t "DECIDE starts on DECIDE.md (own name wins)" bash -c 'grep -q "handoffs/DECIDE.md: read it first" "$1/launch/DECIDE.txt"' _ "$P"
 t "AUTH and OUTBOX have no handoff in DIR: plain brief" bash -c '! grep -q "predecessor" "$1/launch/AUTH.txt" && ! grep -q "predecessor" "$1/launch/OUTBOX.txt"' _ "$P"
