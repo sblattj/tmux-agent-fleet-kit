@@ -338,7 +338,10 @@ STATE_JS = r"""/*fleet:state*/(() => {
   else if (/incorrect username or password/i.test(txt)) kind = 'bad-password';
   else if (q('input[type=password]').length && q('input[name="login"], #login_field').length) kind = 'signin';
   else if (/passkey/i.test(txt) && /(ask me later|not now|skip)/i.test(txt)) kind = 'nudge';
+  // ready is read in the same snapshot as login: a second read could see the page finish after this one saw it
+  // still loading, with its login not written yet (#621)
   return {path: p, login: m ? (m.content || '') : '', kind: kind, blank: !/^https?:$/.test(location.protocol),
+          ready: document.readyState === 'complete',
           reason: new URLSearchParams(location.search).get('reason') || '',
           text: kind === 'unknown' ? txt.replace(/^\s*skip to content\s*/i, '').trim().slice(0, 300) : ''};
 })()"""
@@ -1111,7 +1114,7 @@ def device_flow(tab, host, owner, scopes, sudo=None):
 def a_whoami(o):
     tab = Tab(o.cdp, web_base(o.host) + "/")
     try:
-        s = wait_until(tab, lambda s: s.get("login") or tab.js("/*fleet:ready*/document.readyState") == "complete")
+        s = wait_until(tab, lambda s: s.get("login") or s.get("ready"))  # one snapshot, never two reads (#621)
         if s["kind"] == "timeout":
             return {"login": "", "reason": "github did not load within %ds" % wait_secs()}
         if s.get("login"):

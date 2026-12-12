@@ -197,7 +197,7 @@ class FakeTab:
                 return {"path": "/login/device/failure", "login": self.login, "kind": "unknown", "reason": "not_found",
                         "text": "Uh oh, we couldn't find anything Please make sure you entered the user code correctly."}
             return {"path": self.path, "login": self.login if shown else "",
-                    "kind": "unknown" if self.kind == "home" else self.kind}
+                    "kind": "unknown" if self.kind == "home" else self.kind, "ready": True}
         if tag == "click":
             texts = json.loads(expr[expr.rindex("})(") + 3:-1])
             for t in texts:
@@ -784,6 +784,16 @@ class StepCase(unittest.TestCase):
         tab.stale = [{"path": "blank", "login": "", "kind": "unknown", "blank": True}] * 3
         s = S.wait_until(tab, lambda s: True)
         self.assertEqual(s["login"], "alice")
+
+    def test_whoami_never_reads_a_page_still_loading_as_signed_out(self):
+        # #621: the state read caught the page loading (its user-login meta not written yet) and a second read then
+        # saw readyState complete, so whoami answered "not signed in" for a signed-in browser.
+        tab = FakeTab(self.srv)
+        tab.goto("https://github.com/")
+        tab.stale = [{"path": "/", "login": "", "kind": "unknown", "ready": False}]
+        with mock.patch.object(S, "Tab", return_value=tab):
+            r = S.a_whoami(types.SimpleNamespace(cdp="http://b", host=HOST))
+        self.assertEqual(r, {"login": "alice"})
 
     def test_a_page_still_up_after_a_click_is_not_read_as_the_next_one(self):
         tab = FakeTab(self.srv)

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet-auth-githost whoami` could answer "the browser is not signed in" for a signed-in browser: it read the page's login and its load state in two separate reads, so a first read taken while the page was still loading, followed by a second one after it finished, looked like a loaded page with no login. Both now come from one read. This was the `test_auth_idp_front` flake (#621).
+
 ## v1.0.0 (2026-12-11)
 
 DECIDE is where you answer calls and approve messages, each bound to exactly what it showed. Message drafts are merged per thread, PRs can have one owning lane and a standing grant, and INBOX can take live calls, mail and chat. What posts, sends or routes ships switched off.
