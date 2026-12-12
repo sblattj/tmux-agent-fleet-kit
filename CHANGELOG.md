@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+## v1.0.2 (2026-12-12)
+
+A patch on v1.0.1: DECIDE holds non-urgent calls while your calendar says busy, `fleet update` takes the retired desks out of roles.toml, its dry run lists every step, OUTBOX sends local Teams drafts through whosaid, keeps drafts for one thread apart and retries a send refused before anything was typed, and `fleet inbox calendar whosaid` works on Linux. Behavior changes, see Changed: restart your DECIDE and OUTBOX desks after the update.
+
+### Added
+
+- DECIDE holds non-urgent calls while the calendar says busy (#633). While `fleet inbox calendar now` says busy (a fresh
+  busy.json, at most 15 minutes old, covering now), a free slot in the two-card view takes only urgent calls: AUTH asks,
+  calls marked `urgent: true` on `decision_open` (a breakage) and calls due before the block ends. The rest wait for the
+  block's end, and the footer says `Busy until HH:MM: N calls wait for then.` Cards already shown keep their slots,
+  except that an urgent call with no free slot moves the later non-urgent card out. A missing, stale or uncovered calendar holds nothing. When the block no longer holds them, call upkeep
+  sends DECIDE one `HELD-CALLS` line so it redraws.
+
+### Changed
+
+- On a box already on 1.0, `fleet update` refuses when roles.toml is not valid, since it now rewrites the file's `desks` and `night_desks` lines: correct it (`fleet roles check`) and run the update again (#620).
+- A hand-written `night_desks = []` now means no night desks; it used to mean the kit default (#587).
+- DECIDE's role files (`roles/decide.md`, `roles/decide.codex.toml`) changed: restart the DECIDE desk after the update so it holds calls while busy. `decision_open` takes an optional `urgent` field (#633).
+- OUTBOX's role files (`roles/outbox.md`, `roles/outbox.codex.toml`) changed: restart the OUTBOX desk after the update so it stops expecting drafts for one thread to merge (#628).
+
 ### Fixed
 
 - `fleet update --dry-run` lists every step the update will run, from the same plan code, and now also the adaptive desk layout step at the end (turn on, left off, or not possible). The update's `migration: finished, N steps` counts the steps it applied, not every row its backup has held since the 1.0 move (#626).
@@ -14,12 +34,6 @@
   - With a list set, the refusal used to keep the approval for every later refusal too. Now the retry's own refusal spends it.
   - Anything unclear still spends the approval on the first try.
 - `fleet inbox calendar whosaid` takes `--cache DIR` (or `FLEET_WHOSAID_TEAMS_CACHE`) and hands it to whosaid as `WHOSAID_TEAMS_CACHE`, so a Linux box can read Chrome's Teams web calendar store with no env wrapper around the source; `docs/inbox.example.toml` documents that source and its limits. Still offline and times only (#632).
-- DECIDE holds non-urgent calls while the calendar says busy (#633). While `fleet inbox calendar now` says busy (a fresh
-  busy.json, at most 15 minutes old, covering now), a free slot in the two-card view takes only urgent calls: AUTH asks,
-  calls marked `urgent: true` on `decision_open` (a breakage) and calls due before the block ends. The rest wait for the
-  block's end, and the footer says `Busy until HH:MM: N calls wait for then.` Cards already shown keep their slots,
-  except that an urgent call with no free slot moves the later non-urgent card out. A missing, stale or uncovered calendar holds nothing. When the block no longer holds them, call upkeep
-  sends DECIDE one `HELD-CALLS` line so it redraws.
 
 ## v1.0.1 (2026-12-12)
 
