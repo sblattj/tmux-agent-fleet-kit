@@ -396,6 +396,23 @@ class OptInTest(Base):
         self.assertEqual(self.stub.requests, [])
         self.assertIsNone(self.store())
 
+    def test_one_table_holds_every_part_s_keys(self):
+        """ingest reads the shared [calendar_forward] table through the one validator: the sender's and the conflict
+        check's keys beside its own are fine, and a bad value of theirs is a config error (exit 2) here too."""
+        full = ('[calendar_forward]\nenabled = true\nprimary = "home"\nblocklist = ["Falcon"]\ndays = 14\nfull_every_hours = 24\n'
+              'ingest_fleets = ["alpha"]\ningest_token = "env:CALINGEST_TOKEN"\n'
+              'conflicts = true\nconflict_free = false\nconflict_tentative = true\n')
+        self.config(full)
+        code, doc, err = self.ingest(self.transfer([up(UID_A, "2030-01-10T12:00:00Z")]))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.results(doc), ["created-calendar", "created"])
+        for bad, why in (("conflict_free = false", 'conflict_free = "no"'), ("days = 14", "days = 999"),
+                         ("full_every_hours = 24", "bogus = 1")):
+            self.config(full.replace(bad, why))
+            code, _, err = self.ingest(self.transfer([up(UID_B, "2030-01-10T12:00:00Z")]))
+            self.assertEqual(code, 2, err)
+            self.assertIn("[calendar_forward]", err)
+
     def test_literal_token_refused(self):
         self.config('[calendar_forward]\nenabled = true\ningest_fleets = ["alpha"]\ningest_token = "ya29.literal"\n')
         code, _, err = self.ingest(self.transfer([up(UID_A, "2030-01-10T12:00:00Z")]))

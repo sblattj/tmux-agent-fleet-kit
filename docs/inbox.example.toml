@@ -43,13 +43,6 @@ mail = true
 chat = true
 calendar = true
 
-# The fleet calendar forward (issue #651), off by default. The conflict check, on the primary fleet only:
-# `fleet inbox calendar conflicts` finds overlapping events in every fleet's forwarded calendar plus this one's.
-# [calendar_forward]
-# conflicts = true             # default false
-# conflict_tentative = true    # tentative events count (default true)
-# conflict_free = false        # free events count (default false)
-
 [sources.mail]
 cmd = ["my-mail-export"]
 timeout = 60   # seconds; on timeout the command's whole process group is killed and poll prints INBOX-ERR mail
@@ -109,12 +102,19 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # kind = "calendar"
 # cmd = ["my-gmail-export", "--only", "calendar"]
 
-# Calendar forward (issue #651, docs/calendar-forward.md): off by default. On a work fleet, sends scrubbed calendar
-# records (times, busy, a cleaned title, first names) to INBOX on the primary fleet, one-way. The primary fleet itself
-# skips sending. The conflict keys belong to the primary fleet's conflict check.
+# Calendar forward (issue #651, docs/calendar-forward.md): off by default. One table for all three parts, checked
+# as one (an unknown key or a bad value is a config error for each of them). On a work fleet the sender sends scrubbed
+# calendar records (times, busy, a cleaned title, first names) to INBOX on the primary fleet, one-way. On the primary
+# fleet INBOX's poll writes them into a private Google sub-calendar per fleet (ingest) and then looks for overlaps
+# (the conflict check); the primary fleet itself skips sending.
 # [calendar_forward]
-# enabled = true
-# primary = "personal"            # the primary fleet's relay name
-# blocklist = ["Project Falcon"]  # words cut out of every title
-# days = 14
-# full_every_hours = 24
+# enabled = true                  # default false
+# primary = "personal"            # the primary fleet's relay name; needed when enabled
+# blocklist = ["Project Falcon"]  # sender: words cut out of every title
+# days = 14                       # sender: days ahead to send (1..120)
+# full_every_hours = 24           # sender: send every live event again this often (1..720)
+# ingest_fleets = ["work"]        # primary: the fleets whose records it writes (default none)
+# ingest_token = "env:CAL_TOKEN"  # primary: a credential reference (env:, keychain: or cmd:), never the token
+# conflicts = true                # primary: run the conflict check (default false)
+# conflict_tentative = true       # primary: tentative events count (default true)
+# conflict_free = false           # primary: free events count (default false)

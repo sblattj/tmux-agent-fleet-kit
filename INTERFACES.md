@@ -1314,8 +1314,8 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
 - `fleet inbox path`: the config path.
 - `fleet inbox calendar conflicts [--json] [--no-mark]` (`lib/fleet_calendar_conflicts.py`, refs #651): the
   fleet calendar forward's conflict check, primary fleet only (the personal fleet the work fleets forward to). Off unless `conflicts = true` under `[calendar_forward]`
-  in inbox.toml (keys of this part: `conflicts` false, `conflict_free` false, `conflict_tentative` true; a non-boolean
-  is exit 2; off prints `calendar conflicts: off ...` on stderr, nothing on stdout, exit 0). Reads the merged calendar:
+  in inbox.toml (keys of this part: `conflicts` false, `conflict_free` false, `conflict_tentative` true; a non-boolean,
+  or any bad `[calendar_forward]` key of another part, is exit 2; off prints `calendar conflicts: off ...` on stderr, nothing on stdout, exit 0). Reads the merged calendar:
   the CAL-EVENT records (see "CAL-EVENT") in `$FLEET_STATE/calendar/fleet-events/<fleet>.jsonl`, the latest per
   (fleet, uid) by `updated` then file order, `op: cancel` removing it, a line with an unknown key, `v` other than 1, a
   bad fleet, uid, busy or time skipped (`calendar conflicts: skipped N bad record(s)` on stderr), fleet `here`
@@ -1365,7 +1365,9 @@ back but the relay's own acks. Ingest (primary INBOX) and the conflict check bui
   (list of words cut from titles, []), `days` (1..120, 14), `full_every_hours` (1..720, 24); ingest's `ingest_fleets`
   (list of fleet names, []) and `ingest_token` (a credential reference, never the credential); the conflict check's
   `conflicts` (false), `conflict_free` (false), `conflict_tentative` (true). Any other key or a bad value:
-  `INBOX-ERR`, exit 2. Python: `fleet_inbox.forward_config(path) -> dict` (defaults filled in).
+  `INBOX-ERR`, exit 2, in every part: one validator checks the whole table for all three. Python:
+  `fleet_inbox.forward_config(path, require_primary=True) -> dict` (defaults filled in); ingest and the conflict check
+  pass `require_primary=False` and fail closed on their own when `enabled = true` has no `primary`.
 - **Record.** `cal-events.jsonl`, one JSON object per line, exactly these keys:
   `{"v":1,"fleet","uid","op":"upsert","start","end","allDay","busy","title","attendees","updated"}` or
   `{"v":1,"fleet","uid","op":"cancel","updated"}`. `uid`: 64 hex, sha256 of a per-fleet random salt
@@ -3361,7 +3363,8 @@ sender part owns that section); this section only says what the home fleet does 
 - Opt-in: inbox.toml `[calendar_forward]` (the shared table; off by default): `enabled = true`, `primary = "FLEET"` (the designated primary fleet; unless it is set and equals relay.json `self.name`, every line is refused), `ingest_fleets =
   ["FLEET", ...]` (a fleet not named is refused, every line) and `ingest_token = "REF"`, a credential reference
   (`env:`, `keychain:` or `cmd:`; a literal is refused, exit 2) that gives a Google OAuth access token with the one
-  scope `https://www.googleapis.com/auth/calendar.app.created`. INBOX's loader accepts the table and ignores it. The
+  scope `https://www.googleapis.com/auth/calendar.app.created`. The table is checked by `fleet_inbox.forward_config` ("CAL-EVENT"), so a
+  bad sender or conflict key is exit 2 here too. The
   primary fleet's own name (relay.json `self.name`) is refused: its own times stay in busy.json, which the conflict
   check reads as fleet `here`.
 - Per line: exactly the CAL-EVENT v1 keys (a key outside them, `v` other than 1, a bad uid, time, title, attendee

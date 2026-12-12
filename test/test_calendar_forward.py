@@ -196,7 +196,7 @@ class ConfigTest(Base):
                               got["ingest_fleets"], got["conflicts"], got["conflict_tentative"]),
                              (False, None, 14, 24, [], False, True))
             r = self.check('[calendar_forward]\nenabled = true\nprimary = "bravo"\nblocklist = ["Acme", ]\n'
-                           'days = 30\nfull_every_hours = 6\ningest_fleets = ["alpha"]\ningest_token = "ref:cal"\n'
+                           'days = 30\nfull_every_hours = 6\ningest_fleets = ["alpha"]\ningest_token = "env:CAL_TOKEN"\n'
                            'conflicts = true\nconflict_free = false\nconflict_tentative = false\n', subset)
             self.assertEqual(r.returncode, 0, r.stderr)
             got = json.loads(r.stdout)

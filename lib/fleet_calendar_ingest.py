@@ -105,54 +105,20 @@ def log_path():
     return os.path.join(state_root(), "ingest.jsonl")
 
 
-def read_table(path):
-    """The [calendar_forward] table of inbox.toml ({} when the file or the table is missing)."""
-    import fleet_inbox
-    tomllib = None
-    if os.environ.get("FLEET_INBOX_TOML_SUBSET") != "1":
-        try:
-            import tomllib
-        except ImportError:
-            pass
-    try:
-        if tomllib:
-            with open(path, "rb") as f:
-                doc = tomllib.load(f)
-        else:
-            with open(path, encoding="utf-8") as f:
-                doc = fleet_inbox.parse_subset(f.read())
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as e:
-        raise W.Usage("inbox.toml is unreadable: %s" % type(e).__name__)
-    t = doc.get("calendar_forward", {})
-    if not isinstance(t, dict):
-        raise W.Usage("inbox.toml calendar_forward must be a table")
-    return t
-
-
 def load_forward():
-    """{"token": REF, "fleets": [names]}, or None when forwarding is off."""
+    """{"token": REF, "fleets": [names], "primary": name}, or None when forwarding is off. The table is checked by
+    fleet_inbox.forward_config, the one check for every [calendar_forward] key."""
     import fleet_inbox
-    t = read_table(fleet_inbox.config_path())
-    en = t.get("enabled", False)
-    if not isinstance(en, bool):
-        raise W.Usage("[calendar_forward] enabled must be true or false")
-    if not en:
+    try:
+        t = fleet_inbox.forward_config(fleet_inbox.config_path(), require_primary=False)
+    except fleet_inbox.ConfigError as e:
+        raise W.Usage(str(e))
+    if not t["enabled"]:
         return None
-    fleets = t.get("ingest_fleets", [])
-    if not isinstance(fleets, list) or not all(isinstance(n, str) and n for n in fleets):
-        raise W.Usage("[calendar_forward] ingest_fleets must be a list of fleet names")
-    primary = t.get("primary")
-    if primary is not None and (not isinstance(primary, str) or not primary):
-        raise W.Usage("[calendar_forward] primary must be a fleet name")
-    import fleet_watch_contract as C
-    tok = t.get("ingest_token")
-    if fleets and not C.is_credential_ref(tok):
-        # never echo the value: it may be the token itself
+    if t["ingest_fleets"] and not t["ingest_token"]:
         raise W.Usage("[calendar_forward] ingest_token must be a credential reference (env:, keychain: or cmd:), "
                       "not a literal")
-    return {"token": tok, "fleets": list(fleets), "primary": primary}
+    return {"token": t["ingest_token"], "fleets": list(t["ingest_fleets"]), "primary": t["primary"]}
 
 
 def drop_root(arg):

@@ -124,6 +124,28 @@ class OptInTest(Base):
                                env=dict(self.env, FLEET_INBOX_TOML_SUBSET=subset), timeout=60)
             self.assertEqual(r.returncode, 0, r.stderr)
 
+    def test_one_table_holds_every_part_s_keys(self):
+        """The sender's, ingest's and this part's keys share one [calendar_forward] table, checked by one validator
+        (fleet_inbox.forward_config): every key together runs, and an unknown key or another part's bad value is a
+        usage error here too."""
+        full = ('[calendar_forward]\nenabled = true\nprimary = "home"\nblocklist = ["Falcon"]\ndays = 14\nfull_every_hours = 24\n'
+              'ingest_fleets = ["alpha"]\ningest_token = "env:CALINGEST_TOKEN"\n'
+              'conflicts = true\nconflict_free = false\nconflict_tentative = true\n')
+        for subset in ("0", "1"):
+            self.config(full)
+            r = self.ok("--no-mark", FLEET_INBOX_TOML_SUBSET=subset)
+            self.assertEqual(len(r.stdout.splitlines()), 1, r.stdout + r.stderr)
+            for bad, why in (("days = 14\nfull", "unknown key(s) bogus"), ("days = 14", "days must be a whole number")):
+                self.config(full.replace(bad, "bogus = 1\nfull" if "full" in bad else "days = 0"))
+                r = self.run_(FLEET_INBOX_TOML_SUBSET=subset)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn(why, r.stderr)
+            self.config(full.replace("env:CALINGEST_TOKEN", "ya29.literal"))
+            r = self.run_(FLEET_INBOX_TOML_SUBSET=subset)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("credential reference", r.stderr)
+            self.assertNotIn("ya29.literal", r.stderr)
+
     def test_subset_parser_reads_the_table(self):
         r = self.ok(FLEET_INBOX_TOML_SUBSET="1")
         self.assertEqual(len(r.stdout.splitlines()), 1, r.stdout + r.stderr)

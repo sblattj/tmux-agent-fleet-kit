@@ -219,32 +219,13 @@ FORWARD_DEFAULTS = {"enabled": False, "primary": None, "blocklist": [], "days": 
 _FLEET = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
 
 
-def forward_config(path):
-    """The [calendar_forward] table with defaults filled in. ConfigError for a bad key or value; no file or no table
-    is the defaults (off)."""
+def forward_config(path, require_primary=True):
+    """The [calendar_forward] table with defaults filled in: the one check of every key, for all three parts (the
+    sender, ingest and the conflict check). ConfigError for an unknown key or a bad value; no file or no table is the
+    defaults (off). require_primary=False leaves out the one cross-key rule (enabled = true needs primary), for ingest
+    and the conflict check, which fail closed on their own without a primary."""
     out = dict(FORWARD_DEFAULTS, blocklist=[], ingest_fleets=[])
-    tomllib = None
-    if os.environ.get("FLEET_INBOX_TOML_SUBSET") != "1":
-        try:
-            import tomllib
-        except ImportError:
-            pass
-    try:
-        if tomllib:
-            with open(path, "rb") as f:
-                doc = tomllib.load(f)
-        else:
-            with open(path, encoding="utf-8") as f:
-                doc = parse_subset(f.read())
-    except FileNotFoundError as e:
-        if os.path.lexists(path):
-            raise ConfigError("%s: %s" % (path, e)) from e
-        return out
-    except (OSError, ValueError) as e:
-        raise ConfigError("%s: %s" % (path, e)) from e
-    t = doc.get("calendar_forward", {})
-    if not isinstance(t, dict):
-        raise ConfigError("%s: calendar_forward must be a table" % path)
+    t = read_doc(path).get("calendar_forward", {})
     extra = sorted(set(t) - set(FORWARD_DEFAULTS))
     if extra:
         raise ConfigError("%s: [calendar_forward]: unknown key(s) %s (known: %s)"
@@ -260,14 +241,18 @@ def forward_config(path):
     fl = t.get("ingest_fleets", [])
     if not (isinstance(fl, list) and all(isinstance(f, str) and _FLEET.match(f) for f in fl)):
         raise ConfigError("%s: [calendar_forward] ingest_fleets must be a list of fleet names" % path)
-    if "ingest_token" in t and not (isinstance(t["ingest_token"], str) and t["ingest_token"].strip()):
-        raise ConfigError("%s: [calendar_forward] ingest_token must be a non-empty credential reference" % path)
+    if "ingest_token" in t:
+        import fleet_watch_contract  # here, not at the top: only a table with a token needs it
+        if not fleet_watch_contract.is_credential_ref(t["ingest_token"]):
+            # never echo the value: it may be the token itself
+            raise ConfigError("%s: [calendar_forward] ingest_token must be a credential reference (env:, keychain: "
+                              "or cmd:), not a literal" % path)
     for k, lo, hi in (("days", 1, 120), ("full_every_hours", 1, 720)):
         if k in t and (isinstance(t[k], bool) or not isinstance(t[k], int) or not lo <= t[k] <= hi):
             raise ConfigError("%s: [calendar_forward] %s must be a whole number from %d to %d" % (path, k, lo, hi))
     out.update(t)
     out["blocklist"] = [w.strip() for w in bl]
-    if out["enabled"] and not out["primary"]:
+    if require_primary and out["enabled"] and not out["primary"]:
         raise ConfigError("%s: [calendar_forward] enabled = true needs primary = \"<primary fleet>\"" % path)
     return out
 

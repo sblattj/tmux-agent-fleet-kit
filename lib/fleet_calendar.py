@@ -515,10 +515,11 @@ def main(argv):
     if verb == "conflicts":
         import fleet_inbox as I
         import fleet_calendar_conflicts as X
+        path = I.config_path()
         try:
-            table = I.read_doc(I.config_path()).get("calendar_forward")
-        except I.ConfigError as e:
-            print("calendar conflicts: inbox config unreadable: %s" % short_error(e), file=sys.stderr)
+            table = I.forward_config(path, require_primary=False)  # the one [calendar_forward] check
+        except I.ConfigError as e:  # the check's own words (a key name, never a value) after the path
+            print("calendar conflicts: inbox config: %s" % str(e).replace(path + ": ", "", 1), file=sys.stderr)
             return 2
         return X.cmd_conflicts(rest, table)
     print("fleet inbox calendar: unknown verb %s (whosaid|busy|now|forward|conflicts)" % verb, file=sys.stderr)
