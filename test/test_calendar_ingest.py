@@ -26,6 +26,9 @@ import threading
 import unittest
 import urllib.parse
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loopback_httpd  # noqa: E402  binds without the getfqdn lookup (#367)
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
 FLEET = os.path.join(ROOT, "bin", "fleet")
@@ -95,7 +98,7 @@ class Stub:
 
             do_GET = do_POST = do_PUT = do_DELETE = _do
 
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.server = loopback_httpd.ThreadingServer(("127.0.0.1", 0), H)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.url = "http://127.0.0.1:%d/calendar/v3" % self.server.server_address[1]
