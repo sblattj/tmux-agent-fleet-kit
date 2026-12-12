@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """INBOX calendar kind (issue #596): a read-only calendar, times only, that never leaves this fleet.
 
-  fleet inbox calendar whosaid [--days N]
+  fleet inbox calendar whosaid [--days N] [--cache DIR]
       Adapter: read whosaid's offline Teams calendar cache (`whosaid teams calendar events --json`, no sign-in, no
       network) and print one JSONL item per event with id EVENTID@LASTMODIFIED, so a move or a cancel is a new item,
-      plus one coverage line. FLEET_WHOSAID_BIN names another whosaid (tests).
+      plus one coverage line. FLEET_WHOSAID_BIN names another whosaid (tests). --cache DIR, else
+      FLEET_WHOSAID_TEAMS_CACHE, names the IndexedDB dir whosaid reads (issue #632; on Linux, Chrome's Teams web store
+      <profile>/Default/IndexedDB/https_teams.cloud.microsoft_0.indexeddb.leveldb); it reaches whosaid as
+      WHOSAID_TEAMS_CACHE. With neither, whosaid keeps its own default (WHOSAID_TEAMS_CACHE or the Teams app's).
   fleet inbox calendar busy
       Run every enabled, accepted calendar source once and write $FLEET_STATE/calendar/busy.json (0600): busy blocks
       as start and end only, and the window each source covers. No model, no seen ids marked. `fleet schedule` runs it.
@@ -185,19 +188,34 @@ def from_whosaid(doc):
 
 
 def cmd_whosaid(argv):
-    days = DEFAULT_DAYS
+    days, cache = DEFAULT_DAYS, None
     i = 0
     while i < len(argv):
         if argv[i] == "--days" and i + 1 < len(argv) and argv[i + 1].isdigit() and 0 < int(argv[i + 1]) <= 120:
             days = int(argv[i + 1])
             i += 2
             continue
-        print("fleet inbox calendar whosaid: unknown argument %s (--days 1..120)" % argv[i], file=sys.stderr)
+        if argv[i] == "--cache" and i + 1 < len(argv) and argv[i + 1].strip():
+            cache = argv[i + 1]
+            i += 2
+            continue
+        print("fleet inbox calendar whosaid: unknown argument %s (--days 1..120, --cache DIR)" % argv[i],
+              file=sys.stderr)
         return 2
+    if cache is None:
+        cache = os.environ.get("FLEET_WHOSAID_TEAMS_CACHE", "").strip() or None
+    env = None
+    if cache is not None:
+        # issue #632: a source cmd is argv with no shell, so the kit expands ~ and hands whosaid the dir itself
+        cache = os.path.expanduser(cache)
+        if not os.path.isdir(cache):
+            print("calendar whosaid: cache %s is not a directory" % cache, file=sys.stderr)
+            return 1
+        env = dict(os.environ, WHOSAID_TEAMS_CACHE=cache)
     argv = [whosaid_bin(), "teams", "calendar", "events", "--json", "--cancelled", "--free",
             "--from", "today", "--days", str(days), "--limit", "0"]
     try:
-        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=120)
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=120, env=env)
     except (OSError, subprocess.SubprocessError) as e:
         print("calendar whosaid: cannot run whosaid: %s" % type(e).__name__, file=sys.stderr)
         return 1

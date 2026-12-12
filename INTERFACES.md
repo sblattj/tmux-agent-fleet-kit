@@ -1226,8 +1226,11 @@ compacted to the newest 20000 past 40000. `.lock`: flock held while printing and
   within 86400 s of now (`FLEET_NOW` in tests), else `update` (backlog); a start it can't read is `attention`. Never
   account-routed. A mail-kind item whose id a calendar item names in `mail` is dropped (digests kept 30 days in
   `inbox-poll/calendar-mail-refs.json`, 600; none written with `--no-mark`).
-- `fleet inbox calendar whosaid [--days 1..120]`: runs `$FLEET_WHOSAID_BIN|whosaid teams calendar events --json
-  --cancelled --free --from today --days N(14) --limit 0`; prints one item per event, id `EVENTID@LAST_MODIFIED`
+- `fleet inbox calendar whosaid [--days 1..120] [--cache DIR]`: runs `$FLEET_WHOSAID_BIN|whosaid teams calendar events
+  --json --cancelled --free --from today --days N(14) --limit 0`, with `WHOSAID_TEAMS_CACHE=DIR` in its env when
+  `--cache DIR` (else a non-empty `FLEET_WHOSAID_TEAMS_CACHE`) is given, a leading `~` expanded (#632); with neither,
+  the inherited env is untouched. A DIR that is not a directory exits 1 `calendar whosaid: cache DIR is not a
+  directory` before whosaid runs. Prints one item per event, id `EVENTID@LAST_MODIFIED`
   (else `@v` + 12 hex of a digest of start, end, cancelled, show_as), then
   `{"id": "coverage@whosaid", "coverage": {"from", "to", "syncedAt", "changesOnly": false}}` (from = max(window.from,
   covers.first_start), to = min(window.to, covers.last_start); null if unknown). Exit 1 `calendar whosaid: whosaid exit

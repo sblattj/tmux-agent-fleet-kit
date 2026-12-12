@@ -13,6 +13,7 @@
   - With `send.not_delivered_exit` unset or `[]` (an `outbox.json` from before #602), whosaid's receipt alone is the proof. Before this, the refusal was `delivery-unclear` with the approval spent.
   - With a list set, the refusal used to keep the approval for every later refusal too. Now the retry's own refusal spends it.
   - Anything unclear still spends the approval on the first try.
+- `fleet inbox calendar whosaid` takes `--cache DIR` (or `FLEET_WHOSAID_TEAMS_CACHE`) and hands it to whosaid as `WHOSAID_TEAMS_CACHE`, so a Linux box can read Chrome's Teams web calendar store with no env wrapper around the source; `docs/inbox.example.toml` documents that source and its limits. Still offline and times only (#632).
 
 ## v1.0.1 (2026-12-12)
 

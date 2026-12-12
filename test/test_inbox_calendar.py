@@ -7,6 +7,7 @@ no file the kit writes and no line it prints may hold one.
 
   KindTest      kind = "calendar", the name rule, the switch, source-enabled
   AdapterTest   id EVENTID@LASTMODIFIED, a digest when whosaid has no stamp, the coverage line, whosaid's own argv
+  CacheTest     --cache DIR or FLEET_WHOSAID_TEAMS_CACHE reaches whosaid as WHOSAID_TEAMS_CACHE (#632), no env wrapper
   PollTest      a change within 24 hours goes to DECIDE, the rest to the backlog; a move or cancel is a new item
   BusyTest      busy.json is 0600, times and covered windows only; `now` says unknown outside the window
   ScheduleTest  `fleet schedule job calendar` writes busy.json and prints counts only
@@ -32,6 +33,7 @@ NOW = calendar.timegm((2030, 1, 10, 12, 0, 0))  # 2030-01-10T12:00:00Z
 WHOSAID = """#!/bin/sh
 d=$(dirname "$0")
 echo "$@" >> "$d/whosaid.argv"
+echo "${WHOSAID_TEAMS_CACHE-<unset>}" >> "$d/whosaid.cache"
 [ ! -e "$d/whosaid.fail" ] || { echo "cannot read SENTINEL-TITLE-STDERR" >&2; exit 3; }
 cat "$d/calendar.json"
 """
@@ -194,6 +196,86 @@ class AdapterTest(Base):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(self.leaks(r.stdout, r.stderr), [])
         self.assertIn("whosaid exit 3", r.stderr)
+
+
+class CacheTest(Base):
+    """Issue #632: a Linux box points whosaid at Chrome's Teams web store, with no env wrapper around the source."""
+
+    def setUp(self):
+        super().setUp()
+        self.dir = os.path.join(self.t, "chrome", "Default", "IndexedDB",
+                                "https_teams.cloud.microsoft_0.indexeddb.leveldb")
+        os.makedirs(self.dir)
+        self.env.pop("WHOSAID_TEAMS_CACHE", None)
+        self.env.pop("FLEET_WHOSAID_TEAMS_CACHE", None)
+
+    def seen(self):
+        with open(self.src("whosaid.cache")) as f:
+            return f.read().splitlines()
+
+    def argv(self):
+        with open(self.src("whosaid.argv")) as f:
+            return f.read().splitlines()
+
+    def test_flag_reaches_whosaid(self):
+        self.ok("inbox", "calendar", "whosaid", "--cache", self.dir)
+        self.assertEqual(self.seen(), [self.dir])
+
+    def test_flag_after_days_and_tilde(self):
+        rel = os.path.relpath(self.dir, self.env["HOME"])
+        self.ok("inbox", "calendar", "whosaid", "--days", "7", "--cache", "~/" + rel)
+        self.ok("inbox", "calendar", "whosaid", "--cache", self.dir, "--days", "7")
+        self.assertEqual(self.seen(), [os.path.join(self.env["HOME"], rel), self.dir])
+        self.assertEqual([a.split()[a.split().index("--days") + 1] for a in self.argv()], ["7", "7"])
+
+    def test_env_var_reaches_whosaid(self):
+        self.ok("inbox", "calendar", "whosaid", FLEET_WHOSAID_TEAMS_CACHE=self.dir)
+        self.assertEqual(self.seen(), [self.dir])
+
+    def test_flag_wins_over_env_var_and_whosaid_own_var(self):
+        other = os.path.join(self.t, "other")
+        os.makedirs(other)
+        self.ok("inbox", "calendar", "whosaid", "--cache", self.dir, FLEET_WHOSAID_TEAMS_CACHE=other,
+                WHOSAID_TEAMS_CACHE=other)
+        self.ok("inbox", "calendar", "whosaid", FLEET_WHOSAID_TEAMS_CACHE=self.dir, WHOSAID_TEAMS_CACHE=other)
+        self.assertEqual(self.seen(), [self.dir, self.dir])
+
+    def test_control_nothing_set_and_old_wrapper_still_work(self):
+        self.ok("inbox", "calendar", "whosaid")
+        self.ok("inbox", "calendar", "whosaid", FLEET_WHOSAID_TEAMS_CACHE="")
+        self.ok("inbox", "calendar", "whosaid", WHOSAID_TEAMS_CACHE=self.dir)
+        self.assertEqual(self.seen(), ["<unset>", "<unset>", self.dir])
+        self.assertEqual(self.argv()[0].split(), ["teams", "calendar", "events", "--json", "--cancelled", "--free",
+                                                  "--from", "today", "--days", "14", "--limit", "0"])
+
+    def test_bad_cache_values(self):
+        for args, code in ((["--cache"], 2), (["--cache", ""], 2), (["--cache", os.path.join(self.t, "nope")], 1)):
+            r = self.fleet("inbox", "calendar", "whosaid", *args)
+            self.assertEqual(r.returncode, code, (args, r.stdout, r.stderr))
+            self.assertEqual(r.stdout, "")
+        r = self.fleet("inbox", "calendar", "whosaid", FLEET_WHOSAID_TEAMS_CACHE=os.path.join(self.t, "nope"))
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("not a directory", r.stderr)
+        self.assertFalse(os.path.exists(self.src("whosaid.cache")), "whosaid ran on a bad cache")
+
+    def test_configured_source_needs_no_wrapper(self):
+        self.config('[sources.teams-calendar]\ncmd = ["%s", "inbox", "calendar", "whosaid", "--cache", "%s"]\n'
+                    % (FLEET, self.dir))
+        r = self.ok("inbox", "calendar", "busy")
+        self.assertRegex(r.stdout, r"^calendar busy: 1 source\(s\), 3 busy block\(s\), 0 failed\n$")
+        self.assertEqual(self.seen(), [self.dir])
+        self.assertEqual(self.leaks(r.stdout, r.stderr), [])
+
+    def test_configured_source_with_a_missing_dir_is_unknown_not_free(self):
+        self.config('[sources.teams-calendar]\ncmd = ["%s", "inbox", "calendar", "whosaid", "--cache", "%s"]\n'
+                    % (FLEET, os.path.join(self.t, "nope")))
+        r = self.fleet("inbox", "calendar", "busy")
+        self.assertIn("1 failed", r.stdout)
+        self.assertFalse(self.busy()["sources"]["teams-calendar"]["ok"])
+        a = json.loads(self.ok("inbox", "calendar", "now", "--json").stdout)
+        self.assertFalse(a["covered"])
+        self.assertIn("unknown", self.ok("inbox", "calendar", "now").stdout)
+        self.assertFalse(os.path.exists(self.src("whosaid.cache")), "whosaid ran on a missing cache")
 
 
 class PollTest(Base):

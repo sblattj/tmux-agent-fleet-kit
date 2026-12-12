@@ -81,6 +81,19 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # [sources.teams-calendar]
 # cmd = ["fleet", "inbox", "calendar", "whosaid"]   # whosaid's offline Teams calendar cache: no sign-in, no network
 #
+# On Linux there is no Teams desktop app, so whosaid's default cache path is missing. Teams web in Chrome keeps the
+# same calendar store in the browser profile; point the adapter at it with --cache DIR (or FLEET_WHOSAID_TEAMS_CACHE,
+# --cache wins), which reaches whosaid as WHOSAID_TEAMS_CACHE, so the source needs no env wrapper (issue #632).
+# The dir is <chrome profile>/Default/IndexedDB/https_teams.cloud.microsoft_0.indexeddb.leveldb (or
+# https_teams.microsoft.com_0.indexeddb.leveldb). The cmd is argv with no shell: the kit expands a leading ~, nothing
+# else. It is still offline and times only. It covers only the weeks Teams web has synced and stays fresh only while a
+# Teams web tab runs in that profile now and then; whosaid copies the store before reading, so Chrome's files are
+# never locked. A dir that does not exist fails the source (exit 1), and the busy answer for it stays unknown.
+# Use this block in place of the one above, not beside it.
+# [sources.teams-calendar-linux]
+# cmd = ["fleet", "inbox", "calendar", "whosaid", "--days", "14",
+#        "--cache", "~/.config/google-chrome/Default/IndexedDB/https_teams.cloud.microsoft_0.indexeddb.leveldb"]
+#
 # A personal fleet that reads Gmail can also take invites (REQUEST and CANCEL) from mail, through the same exporter run
 # twice: the mail source as before, and the invites as calendar items. An invite shows once: a calendar item that names
 # its mail ("mail": "<mail item id>") makes INBOX drop that mail item.
