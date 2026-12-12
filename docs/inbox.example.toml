@@ -43,6 +43,13 @@ mail = true
 chat = true
 calendar = true
 
+# The fleet calendar forward (issue #651), off by default. The conflict check, on the primary fleet only:
+# `fleet inbox calendar conflicts` finds overlapping events in every fleet's forwarded calendar plus this one's.
+# [calendar_forward]
+# conflicts = true             # default false
+# conflict_tentative = true    # tentative events count (default true)
+# conflict_free = false        # free events count (default false)
+
 [sources.mail]
 cmd = ["my-mail-export"]
 timeout = 60   # seconds; on timeout the command's whole process group is killed and poll prints INBOX-ERR mail

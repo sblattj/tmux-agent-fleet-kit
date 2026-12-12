@@ -130,9 +130,8 @@ def parse_subset(text):
     return doc
 
 
-def load_config(path):
-    """Return configured sources and switches, with existing sources enabled by default."""
-    switches = {"live": False, "mail": True, "chat": True, "calendar": True}
+def read_doc(path):
+    """The parsed inbox.toml, {} when there is none. ConfigError when it can't be read or has an unknown table."""
     tomllib = None
     if os.environ.get("FLEET_INBOX_TOML_SUBSET") != "1":  # tests force the 3.8-3.10 path with this
         try:
@@ -149,12 +148,22 @@ def load_config(path):
     except FileNotFoundError as e:
         if os.path.lexists(path):
             raise ConfigError("%s: %s" % (path, e)) from e
-        return {}, switches
+        return {}
     except (OSError, ValueError) as e:
         raise ConfigError("%s: %s" % (path, e)) from e
+    # [calendar_forward]: the fleet calendar forward's one opt-in table; forward_config() checks every key
     unknown = sorted(set(doc) - {"switches", "sources", "calendar_forward"})
     if unknown:
         raise ConfigError("%s: unknown top-level config key(s): %s" % (path, ", ".join(unknown)))
+    if not isinstance(doc.get("calendar_forward", {}), dict):
+        raise ConfigError("%s: calendar_forward must be a table ([calendar_forward])" % path)
+    return doc
+
+
+def load_config(path):
+    """Return configured sources and switches, with existing sources enabled by default."""
+    switches = {"live": False, "mail": True, "chat": True, "calendar": True}
+    doc = read_doc(path)
     overrides = doc.get("switches", {})
     if not isinstance(overrides, dict) or any(k not in KINDS or not isinstance(v, bool)
                                              for k, v in overrides.items()):

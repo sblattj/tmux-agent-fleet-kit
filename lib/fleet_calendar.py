@@ -16,6 +16,8 @@
   fleet inbox calendar forward [--dry-run|status]
       Issue #651, opt-in ([calendar_forward] in inbox.toml, off by default): scrubbed CAL-EVENT records to the
       primary fleet's INBOX over the relay (lib/fleet_calendar_forward.py).
+  fleet inbox calendar conflicts [--json] [--no-mark]
+      Overlapping busy events of the merged calendar as CAL-CONFLICT lines for DECIDE (lib/fleet_calendar_conflicts.py).
 
 A calendar item from any source is cut down by the kit to id, time, start, end, allDay, status and showAs; its
 title, attendees, organizer, body and links are dropped here, whatever the source printed. A line with a
@@ -470,7 +472,8 @@ def refuses_file(path):
 
 _TEXT_MARKS = (re.compile(r'"kind"\s*:\s*"calendar"'),
                re.compile(r"\bcalendar (?:\d{4}-\d{2}-\d{2} |busy until |free now|unknown at )"),
-               re.compile(r'"busy"\s*:\s*\[.*"generatedAt"|"generatedAt".*"busy"\s*:\s*\[', re.S))
+               re.compile(r'"busy"\s*:\s*\[.*"generatedAt"|"generatedAt".*"busy"\s*:\s*\[', re.S),
+               re.compile(r"\bCAL-CONFLICT(?:-CLEAR)? cc-[0-9a-f]{12}\b"))
 
 
 def refuses_text(text):
@@ -509,7 +512,16 @@ def main(argv):
     if verb == "forward":
         import fleet_calendar_forward
         return fleet_calendar_forward.main(rest)
-    print("fleet inbox calendar: unknown verb %s (whosaid|busy|now|forward)" % verb, file=sys.stderr)
+    if verb == "conflicts":
+        import fleet_inbox as I
+        import fleet_calendar_conflicts as X
+        try:
+            table = I.read_doc(I.config_path()).get("calendar_forward")
+        except I.ConfigError as e:
+            print("calendar conflicts: inbox config unreadable: %s" % short_error(e), file=sys.stderr)
+            return 2
+        return X.cmd_conflicts(rest, table)
+    print("fleet inbox calendar: unknown verb %s (whosaid|busy|now|forward|conflicts)" % verb, file=sys.stderr)
     return 2
 
 
