@@ -6,6 +6,10 @@
 
 - `test_lc_tui.py` and `test_burn_pane.py` pass on Linux (fixes #682). Their pty helper stopped at the first EIO from the pty master and checked once whether the pane had exited. On Linux that EIO comes while the child is still exiting, so the check could fail at once. The helper now waits for the child for the rest of the bound once the pty closes. A regression test in each file closes the tty before exiting.
 
+### Changed
+
+- Faster tests, part of #678 (groups B and E). The decisions-desk group restores a copy of its built desk state instead of rebuilding it per test, and long per-case loops in the decisions, outbox, relay, messages and routing tests are now one test method per case, so `run_all.py` can shard them. No assertion is weaker. New test-only knobs, each defaulting to the old value: `FLEET_DECIDE_LESSONS_READ_LIMIT` (5), `FLEET_OUTBOX_LOOK_BUDGET` (10) and `FLEET_RELAY_STORAGE_RETRY_MAX_S` (300), listed in INTERFACES.md.
+
 ## v1.0.10 (2026-12-12)
 
 v1.0.9 was never tagged; this release carries its changes.

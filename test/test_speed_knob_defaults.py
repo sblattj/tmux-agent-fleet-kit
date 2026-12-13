@@ -19,6 +19,7 @@ PY = [
     ("fleet_browse", "SWEEP_INSPECT_TIMEOUT", "FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT", 5),
     ("fleet_browse", "SWEEP_CLOSE_TIMEOUT", "FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT", 8),
     ("fleet_decide_lessons", "LOCK_WAIT", "FLEET_DECIDE_LESSONS_LOCK_WAIT", 2),
+    ("fleet_decide_lessons", "READ_LIMIT", "FLEET_DECIDE_LESSONS_READ_LIMIT", 5),
     ("fleet_outbox_living", "TICK_ADAPTER_TIMEOUT", "FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT", 15),
     ("fleet_outbox_living", "LOOK_BUDGET", "FLEET_OUTBOX_LOOK_BUDGET", 10),
     ("fleet_outbox_living", "TICK_LOCK_WAIT", "FLEET_OUTBOX_TICK_LOCK_WAIT", 5),

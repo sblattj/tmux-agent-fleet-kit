@@ -85,6 +85,7 @@ byte for byte, and each is read in one place (`test/test_speed_knob_defaults.py`
 | FLEET_BROWSE_SWEEP_INSPECT_TIMEOUT | `5` | lib/fleet_browse.py | the sweep's cdp-toolkit inspect call |
 | FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT | `8` | lib/fleet_browse.py | the sweep's cdp-toolkit close call |
 | FLEET_DECIDE_LESSONS_LOCK_WAIT | `2` | lib/fleet_decide_lessons.py | seconds a lessons write waits for its lock |
+| FLEET_DECIDE_LESSONS_READ_LIMIT | `5` | lib/fleet_decide_lessons.py | seconds one read of the learning ledger may take |
 | FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT | `15` | lib/fleet_outbox_living.py | one adapter command inside an outbox tick |
 | FLEET_OUTBOX_LOOK_BUDGET | `10` | lib/fleet_outbox_living.py | seconds a tick keeps starting new chat looks |
 | FLEET_OUTBOX_TICK_LOCK_WAIT | `5` | lib/fleet_outbox_living.py | seconds a tick waits for the ledger lock |
