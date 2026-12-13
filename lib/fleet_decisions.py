@@ -682,6 +682,8 @@ def rewake(frm, to, text):
     retired that line is in its successor's inbox, or the update saved it for the successor."""
     if to in fleet_desks_retired.RETIRED:
         to = mesh.live_name(to, sure=True)
+    if mesh.quiet_reason(frm, to) == "self":  # issue #698: a lane never wakes itself
+        return "delivered %s -> %s (inbox written; no wake: sent to itself)" % (frm, to)
     entry = mesh.load_roster().get(to)
     if not entry:
         return "queued (no live lane): %s -> %s" % (frm, to)

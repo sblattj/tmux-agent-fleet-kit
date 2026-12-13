@@ -139,13 +139,57 @@ def agy_brain(sid, text):
         f.write(json.dumps({"type": "USER_INPUT", "source": "USER", "content": body}) + "\n")
 
 
+def _read_keys(add=None):
+    """Inbox rows this stub has taken from a wake pointer: a cursor kept in the store, so a reopened stub (a new
+    process on the same lane) does not read an old row again, as the mesh's own inbox cursor would not."""
+    path = os.path.join(STORE, "inbox-read.json")
+    try:
+        with open(path) as f:
+            keys = set(tuple(k) for k in json.load(f))
+    except (OSError, ValueError):
+        keys = set()
+    if add is not None:
+        keys.add(add)
+        os.makedirs(STORE, exist_ok=True)
+        with open(path + ".tmp", "w") as f:
+            json.dump(sorted(keys), f)
+        os.replace(path + ".tmp", path)
+    return keys
+
+
+def from_inbox(text):
+    """A mesh wake is the pointer `[fleet] message from X: run peer_inbox to read it` (#698, Q994): do what an agent
+    does and read the inbox, here the oldest row from X not taken yet. The inbox is the one the pointer names, else
+    $FLEET_STATE/inbox/$FLEET_NAME.jsonl, else every inbox in $FLEET_STATE (a stub run with no lane name)."""
+    frm = text[len("[fleet] message from "):].split(":", 1)[0]
+    named = text.rsplit("read ", 1)[1].rstrip(")") if "(no peer_inbox tool? read " in text else None
+    st, me = os.environ.get("FLEET_STATE") or "", os.environ.get("FLEET_NAME") or ""
+    d = os.path.join(st, "inbox")
+    paths = [named] if named else [os.path.join(d, me + ".jsonl")] if me else \
+        [os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".jsonl")] if st and os.path.isdir(d) else []
+    for path in paths:
+        try:
+            with open(path) as f:
+                rows = [json.loads(line) for line in f if line.strip()]
+        except (OSError, ValueError):
+            continue
+        taken = _read_keys()
+        for r in rows:
+            key = (path, str(r.get("id")), str(r.get("at")), r.get("text") or "")
+            if r.get("from") == frm and key not in taken:
+                _read_keys(key)
+                return r.get("text") or ""
+    return text
+
+
 def prompt(mid, p):
     sid = p["sessionId"]
     text = full = "".join(b.get("text", "") for b in p.get("prompt", []) if b.get("type") == "text")
     nonce = None
     agy_brain(sid, text)
-    if text.startswith("[fleet message from ") and "] " in text:  # a mesh wake: the command follows the prefix
-        text = text.split("] ", 1)[1]
+    if text.startswith("[fleet] message from ") and "run peer_inbox" in text:  # a mesh wake: the command is in the inbox
+        with store_lock:  # prompts run in threads: one reader of the cursor at a time
+            text = from_inbox(text)
     words = text.split()
     stop = "end_turn"
     if words[:1] == ["reply"]:

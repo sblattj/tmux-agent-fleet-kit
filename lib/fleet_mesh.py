@@ -860,7 +860,9 @@ def acp_wake(frm, to, text, entry):
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import fleet_acp_host
     try:
-        ans = fleet_acp_host.request(to, {"verb": "prompt", "text": "[fleet message from %s] %s" % (frm, text)}, 10.0)
+        # Q994 (#698): the pointer, never the message text: the lane reads the row with peer_inbox, so a raw text
+        # queued as a prompt can never be taken for the human's words or run twice
+        ans = fleet_acp_host.request(to, {"verb": "prompt", "text": wake_note(frm, to, entry)}, 10.0)
     except (OSError, ValueError) as e:
         return "acp socket", False, "no ACP host for %s: %s" % (to, e)
     if ans.get("ok"):
@@ -921,7 +923,8 @@ def wake(frm, to, text, entry):
     if cli == "codex":
         binary = os.environ.get("FLEET_CODEX_BIN") or "codex"
         thread = entry.get("session_id") or to  # thread uuid when known, else the /rename name (both PROVEN)
-        argv = [binary, "queue", "--thread", thread, "--message", "[fleet message from %s] %s" % (frm, text)]
+        # Q994 (#698): `codex queue` gets the inbox pointer, not the message text (it landed in the composer as if typed)
+        argv = [binary, "queue", "--thread", thread, "--message", wake_note(frm, to, entry)]
         hit = _wake_signin(to, entry, cli)  # issue #691: `codex queue` types nothing; the sign-in still goes to AUTH
         ok, detail = _run(argv)
         if hit:
@@ -2040,7 +2043,7 @@ def _wake_needed(to):
             rec = json.loads(ln)
         except ValueError:
             rec = {}
-        if _delivered(rec, done):
+        if _delivered(rec, done) or _quiet_row(rec):
             continue
         if rec.get("native") == "pending":
             if time.time() - _parse_ts(rec.get("at")) < grace:
@@ -2210,7 +2213,7 @@ def _rewake_lines(to):
             rec = json.loads(ln)
         except ValueError:
             rec = {}
-        if _delivered(rec, done) or rec.get("from") == to:
+        if _delivered(rec, done) or rec.get("from") == to or _quiet_row(rec):
             continue
         if rec.get("native") == "pending" and time.time() - _parse_ts(rec.get("at")) < grace:
             wait = True
@@ -2257,7 +2260,7 @@ def unread_asks(to):
             rec = json.loads(ln)
         except ValueError:
             continue
-        if _delivered(rec, done) or rec.get("from") == to:
+        if _delivered(rec, done) or rec.get("from") == to or _quiet_row(rec):
             continue
         out.append(rec)
     return out
@@ -2559,6 +2562,21 @@ def _deliver_or_owe(frm, to, text, **how):
     return fleet_owed.send(deliver, frm, to, text, **how)
 
 
+def quiet_reason(frm, to, record_only=False):
+    """Issue #698: why a message to `to` gets its inbox row and no wake at all, or None. A lane never wakes itself: a
+    call or answer the desk records for itself comes back as its own row (a retired desk name counts as its
+    successor). A record-only note (issue #244: a refresh, revise or lifecycle notice) asks nothing of the lane. Both
+    stay unread and are read once, at the lane's next peer_inbox, with whatever wakes it next."""
+    if isinstance(frm, str) and frm and (frm == to or live_name(frm) == to):
+        return "self"
+    return "record-only" if record_only else None
+
+
+def _quiet_row(rec):
+    """Issue #698: an inbox row written with no wake: the deferred waker, the doorbell and the unread watch skip it."""
+    return bool(rec.get("quiet"))
+
+
 def hold_reason(to, entry):
     """Why a message to <to> is held in its inbox with no reopen and no wake, or None. Issue #268: a desk turned off
     with `fleet desks off` stays off until `fleet desks on`. Issue #269: a lane `fleet night on` parked (roster
@@ -2607,9 +2625,11 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
 
     A parked or done target, or a stopped one (live row, pane gone, issue #131), is reopened first
     (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
-    act on) to a parked, done or stopped lane writes the inbox line and stops, with no reopen and no wake; the lane
-    reads it when it next opens. A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets
-    the inbox line only, the same way (hold_reason). A retired desk name
+    act on) writes the inbox line and stops, with no reopen and no wake of any kind, live lane or not (issue #698); the
+    lane reads it at its next peer_inbox. So does a message a lane sends itself (quiet_reason), such as a call or an
+    answer the desk records for itself. The row carries `quiet` so no waker, doorbell or unread watch acts on it.
+    A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets the inbox line only, the same
+    way (hold_reason). A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name.
 
     NAME@FLEET (issue #93) goes to fleet_relay.send(): the relay outbox, never a local inbox. An unknown fleet is
@@ -2651,8 +2671,11 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     entry = roster.get(to)
     is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
+    quiet = quiet_reason(frm, to, record_only)
+    if quiet:
+        rec["quiet"] = quiet  # issue #698: no wake now, and none later from a waker, the doorbell or the unread watch
     native_requested = ((native_ok or (steps is None and _MCP_CALL[0])) and not is_stopped and not held
-                        and native_route(frm, to, entry, roster))
+                        and not quiet and native_route(frm, to, entry, roster))
     native = False
     if native_requested:
         rec["native"] = "pending"
@@ -2681,7 +2704,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             return "delivered %s -> %s (inbox already read or native wake confirmed)" % (frm, to)
         if not entry or (held and "CLI move in progress" not in held):
             steps["wakeStopped"] = True
-            _wake_after_repair(to, held, record_only)
+            _wake_after_repair(to, held, bool(quiet))
             return "queued (inbox written; %s): %s -> %s" % (held or "no live lane", frm, to)
     if frm != to and not move_pending(to):
         maybe_rearm(frm, to, text, entry, record_only)  # issue #259: a message that can unblock a GOAL WAIT re-arms
@@ -2691,10 +2714,10 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         is_stopped = stopped(entry, to)
         held = hold_reason(to, entry)
     if held:
-        _wake_after_repair(to, held, record_only)
+        _wake_after_repair(to, held, bool(quiet))
         log("deliver %s -> %s held: %s" % (frm, to, held))
         return "delivered %s -> %s (inbox written; %s)" % (frm, to, held)
-    if no_type(entry) and frm != to:  # issue #119: ROUTE hears when this ask sits unread past the limit
+    if no_type(entry) and not quiet:  # issue #119: ROUTE hears when this ask sits unread past the limit
         spawn_unread_watch(to)
     if native:
         spawn_waker(to)  # safety net: a typed wake after the grace, once the input is empty, if no SendMessage came
@@ -2714,14 +2737,22 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
         return "queued (no live lane): %s -> %s" % (frm, to)
     prefix = ""
     if entry.get("status") in ("parked", "done") or is_stopped:
-        if record_only:
+        if quiet:
             why = "stopped" if is_stopped else entry.get("status")
-            log("deliver %s -> %s record-only, %s: not reopened" % (frm, to, why))
-            return "delivered %s -> %s (inbox written; %s is %s, not reopened for a record-only note)" % (
-                frm, to, to, why)
+            log("deliver %s -> %s %s, %s: not reopened" % (frm, to, quiet, why))
+            if steps is not None:
+                steps["wake"] = True
+            return "delivered %s -> %s (inbox written; %s is %s, not reopened for a %s)" % (
+                frm, to, to, why, "record-only note" if quiet == "record-only" else "message to itself")
         prefix, entry, r_detail = reopen_or_heal(frm, to, entry)
         if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, r_detail)
+    elif quiet:  # issue #698: the row is written; no typed keys, queue, post, prompt, native request or waker
+        if steps is not None:
+            steps["wake"] = True  # settled: an answer to the desk itself is never retried as a missing wake
+        log("deliver %s -> %s inbox only (%s): no wake" % (frm, to, quiet))
+        return "delivered %s -> %s (inbox written; no wake: %s)" % (
+            frm, to, "a record-only note" if quiet == "record-only" else "sent to itself")
     how, ok, detail = wake(frm, to, text, entry)
     if steps is not None:
         steps["wake"] = bool(ok and not detail.startswith("deferred"))
@@ -4494,13 +4525,16 @@ def t_peer_send(args):
     to, text = args.get("to"), args.get("text")
     if not to or not isinstance(text, str) or not text:
         raise ValueError("`to` and `text` are required")
+    passive = args.get("passive", False)
+    if not isinstance(passive, bool):
+        raise ValueError("`passive` must be true or false")
     sr = side_run()
     if sr:
         sid, parent = sr
         if to != parent:
             raise ValueError("side run %s can send only to its parent lane %s, not %s" % (sid, parent, to))
-        return deliver("%s/%s" % (parent, sid), to, text)
-    return deliver(_sender(args), to, text)
+        return deliver("%s/%s" % (parent, sid), to, text, record_only=passive)
+    return deliver(_sender(args), to, text, record_only=passive)
 
 
 def t_peer_inbox(args):
@@ -6141,7 +6175,7 @@ def overtaken_fence(verb="close a call as overtaken"):
 
 def inbox_note(frm, to, text):
     """Write one inbox line and stop: no reopen, no wake, no typed pointer, no goal re-arm, whatever state the lane is
-    in (deliver's record_only still wakes a live lane). The lane reads it at its next peer_inbox."""
+    in. The lane reads it at its next peer_inbox. deliver(record_only=True) also leaves a live lane unwoken (#698)."""
     if "@" in str(to):
         return "not told: %s is on another fleet" % to
     _check_name(to)
@@ -6526,7 +6560,10 @@ PR_FACTS_SCHEMA = {"type": "object", "description": "optional, PR review/merge/t
 TOOLS = [
     ("peer_list", "List roster lanes with unread inbox counts.", _schema({}), t_peer_list),
     ("peer_send", "Send a message to another lane (inbox plus wake).",
-     _schema({"to": _S, "text": _S, "from": _S}, ["to", "text"]), t_peer_send),
+     _schema({"to": _S, "text": _S, "from": _S,
+              "passive": {"type": "boolean", "description": "optional: true for an FYI the lane need not act on: "
+                          "one inbox row, no wake; it is read at the lane's next peer_inbox (issue #698)"}},
+             ["to", "text"]), t_peer_send),
     ("peer_inbox", "Read unread messages (advances cursor); all=true returns everything.",
      _schema({"name": _S, "all": {"type": "boolean"}}), t_peer_inbox),
     ("decision_open", "Open a decision and deliver it to the decisions desk.",

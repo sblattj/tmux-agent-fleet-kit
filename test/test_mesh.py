@@ -219,7 +219,7 @@ class TestDelivery(MeshBase):
         res = mesh.deliver("alpha", "cx", "hello")
         self.assertTrue(os.path.exists(self.codex + ".argv"), "control: fake codex never ran")
         self.assertEqual(calls(self.codex),
-                         [["queue", "--thread", "thr-1", "--message", "[fleet message from alpha] hello"]])
+                         [["queue", "--thread", "thr-1", "--message", mesh.wake_note("alpha", "cx", mesh.load_roster()["cx"])]])
         self.assertIn("codex queue", res)
         self.assertIn("ok", res)
         line = self.inbox_lines("cx")[0]
@@ -606,7 +606,7 @@ class TestReopen(MeshBase):
         self.assertIn("reopened", res)
         self.assertIn("codex queue", res)
         self.assertEqual(calls(self.codex),
-                         [["queue", "--thread", "thr-1", "--message", "[fleet message from alpha] wake up"]])
+                         [["queue", "--thread", "thr-1", "--message", mesh.wake_note("alpha", "cx", mesh.load_roster()["cx"])]])
         self.assertEqual(self.inbox_lines("cx")[0]["text"], "wake up")
 
     def test_done_is_reopened_too(self):
@@ -674,9 +674,13 @@ class TestReopen(MeshBase):
         self.assertFalse(os.path.exists(self.fleet + ".argv"), "a revise note must not reopen the parked asker")
         self.assertTrue(self.inbox_lines("cx")[-1]["text"].startswith("[revised Q1 rev 2 by "))
 
-    def test_record_only_note_to_a_live_lane_is_still_woken(self):
+    def test_record_only_note_to_a_live_lane_is_not_woken(self):
+        """#698: a record-only note asks nothing of a live lane either: one inbox row, no post, read at peer_inbox."""
         res = mesh.deliver("alpha", "oc", "fyi", record_only=True)
-        self.assertNotIn("not reopened", res)
+        self.assertIn("no wake: a record-only note", res)
+        self.assertEqual(len(self.srv.posts), 0)
+        self.assertEqual(self.inbox_lines("oc")[-1]["text"], "fyi")
+        mesh.deliver("alpha", "oc", "act on this")  # control: an ordinary message still posts
         self.assertEqual(len(self.srv.posts), 1)
 
     def test_record_only_note_to_a_done_lane_waits_in_its_inbox(self):
@@ -942,8 +946,10 @@ class TestDecisions(MeshBase):
         self.assertTrue(rows[0]["answeredAt"])
         self.assertEqual(rows[1]["status"], "open")
         # codex asker was woken
-        self.assertIn("[fleet message from DECISIONS] [answer Q1] yes",
-                      [c[-1] for c in calls(self.codex)])
+        # Q994 (#698): the codex wake is the inbox pointer; the answer itself is in the inbox row
+        self.assertTrue(any(c[-1].startswith("[fleet] message from DECISIONS: run peer_inbox") for c in calls(self.codex)),
+                        calls(self.codex))
+        self.assertNotIn("[answer Q1] yes", " ".join(c[-1] for c in calls(self.codex)), "no raw text in a codex wake")
         listed = mesh.call_tool("decision_list", {"status": "open"})["content"][0]["text"]
         self.assertIn("Q2", listed)
         self.assertNotIn("Q1", listed)
@@ -1159,7 +1165,7 @@ class TestStdio(MeshBase):
         self.assertIn("alpha", roster["content"][0]["text"])
         self.assertFalse(send["isError"])
         self.assertEqual(calls(self.codex),
-                         [["queue", "--thread", "thr-1", "--message", "[fleet message from alpha] via kiro"]])
+                         [["queue", "--thread", "thr-1", "--message", mesh.wake_note("alpha", "cx", mesh.load_roster()["cx"])]])
         self.assertEqual(json.loads(describe["content"][0]["text"])["inputSchema"], mesh.TOOL_MAP["peer_send"][2])
         self.assertTrue(bad["isError"])
 
@@ -1204,7 +1210,7 @@ class TestStdio(MeshBase):
             self.assertFalse(r["result"]["isError"], r)
             self.assertEqual(r["result"]["content"][0]["type"], "text")
             self.assertEqual(calls(self.codex),
-                             [["queue", "--thread", "thr-1", "--message", "[fleet message from alpha] via mcp"]])
+                             [["queue", "--thread", "thr-1", "--message", mesh.wake_note("alpha", "cx", mesh.load_roster()["cx"])]])
             r = rpc({"jsonrpc": "2.0", "id": 6, "method": "bogus/method"})
             self.assertEqual(r["error"]["code"], -32601)
             self.assertEqual(r["id"], 6)

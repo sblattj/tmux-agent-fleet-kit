@@ -103,7 +103,8 @@ roster.json            {"<name>": {"name","cli","mode","pane","session_id","port
                        cli: claude|codex|opencode|kiro|agy ; pane: tmux pane id like "%12" ; port: int or null ;
                        session_id: claude uuid | codex thread uuid | opencode "ses_..." | kiro "sess_<uuid>" | agy conversation uuid | null until known
 inbox/<name>.jsonl     one JSON per line: {"id","at","from","to","text"} (+ "via":"native" for a mirror copy,
-                       + "native":"pending" for a Claude to Claude peer_send waiting for its SendMessage)
+                       + "native":"pending" for a Claude to Claude peer_send waiting for its SendMessage,
+                       + "quiet":"self"|"record-only" for a row written with no wake, issue #698)
 inbox/<name>.native    ids of "native":"pending" lines whose SendMessage the mirror hook saw (no typed wake for them)
 wake/<name>.woken      inbox line count covered by the last typed pointer (the deferred waker never types twice for them)
 wake/<name>.lock       flock held by the one deferred waker of a lane (`fleet_mesh.py wake-later <name>`)
@@ -698,7 +699,7 @@ not reach it on its own. Each server writes `$FLEET_STATE/mesh/<pid>.json` (`pid
 - `fleet tick` prints the `stale` lines after the table (`FLEET_TICK_NO_MESH_SCAN=1` skips the ps scan). A server from
   before this change has no record; it is listed when it started before the file's mtime, its lane read from its
   `FLEET_NAME` env or the roster pane it runs under.
-MCP tools: `peer_list {}`, `peer_send {to, text, from?}`, `peer_inbox {name?, all?}`,
+MCP tools: `peer_list {}`, `peer_send {to, text, from?, passive?}`, `peer_inbox {name?, all?}`,
 `decision_open {question, options?: [str], from?}` (appends decisions.jsonl and delivers to $FLEET_DECIDE),
 `decision_list {status?}`, `decision_answer {id, answer}` (marks answered, delivers to every asking lane; see Messaging routing),
 `decision_report {id, ok, note?}`, `decision_find {text}` (see DECISIONS UI). `decision_open` also takes `allow?: [pick|edit|own|snooze|refuse]`.
@@ -813,7 +814,8 @@ as "not a fleet lane" (the error names no way around it), and a sender that is n
 names map first) is refused with nothing written. In-process callers (`fleet decisions ask` as `human`, WATCH, LISTEN,
 probe, AUTH) keep the plain rule; a side run's sender is always `<parent>/<side id>`.
 Delivery (`deliver(frm, to, text)`): always append to inbox/<to>.jsonl, then wake by the target's roster `cli`:
-- codex: `$FLEET_CODEX_BIN queue --thread <to> --message "[fleet message from <frm>] <text>"` (PROVEN wakes an idle TUI)
+- codex: `$FLEET_CODEX_BIN queue --thread <to> --message "[fleet] message from <frm>: run peer_inbox to read it"` (PROVEN wakes an idle TUI). The pointer, never the message text (#698, Q994): the text is read from the inbox. A lane with no fleet MCP gets ` (no peer_inbox tool? read <inbox file>)` added, as typed wakes do.
+- ACP transport (any cli): the host's `prompt` verb with the same pointer (#698, Q994), never the message text.
 - opencode: `POST http://127.0.0.1:<port>/session/<session_id>/prompt_async` JSON `{"agent":"<launch agent>","parts":[{"type":"text","text":"[fleet message from <frm>] <text>"},{"type":"text","text":"(fleet: run peer_inbox now for any other unread messages)"}]}` (PROVEN, 204). `agent` is the `--agent` that follows `--port N` on the CLI's own line of `$FLEET_STATE/launch/<name>.sh` (the last line naming a `--port`), and is left out when no valid one is found there (#554). A lane with no fleet MCP gets ` (no peer_inbox tool? read <inbox file>)` added to the second part, as typed wakes do. The first part counts as read (#476), so the hint asks only for the others. Without `agent` the turn runs as OpenCode's default `build` agent, without the role's prompt and deny rules, and OpenCode 1.19.0 answers 204 to an agent it lacks and drops the message, so the kit never guesses one from the role. A POST that lands mid-turn queues and keeps its agent (PROVEN on 1.19.0).
 - claude, sent through an MCP tool (`peer_send`, `decision_open`, `decision_answer`) by a live fleet Claude lane's own
   MCP server (`CLAUDECODE=1`, `FLEET_NAME` = sender, roster cli claude) to a live (not parked, not done) Claude lane:
@@ -867,6 +869,7 @@ sends ROUTE `DECIDE-UNREAD DECIDE has N unread ask(s), oldest Xm (from F); ...` 
 (`wake/<name>.unread-alerted`). `fleet tick` runs `fleet_mesh.py unread-tick`: the same check for every live no-type
 lane, a `WARN unread: ...` line, and the same once-only ROUTE message.
 A line that already reached the lane natively (a `via: native` mirrored copy, or a `peer_send` line the mirror hook linked in `inbox/<name>.native`) counts as read: it is left out of the unread count, the wake count and any notice, and `peer_inbox` still returns it (issue #70). The notice shows once per unread count (`inbox/<name>.noticed`); reading the inbox clears it.
+A lane never wakes itself, and a record-only note wakes nobody (issue #698): when the sender is the recipient (a retired desk name counts as its successor, so a call or answer the desk records for itself) or `deliver` gets `record_only=True` (a refresh or revise note, a lifecycle or store notice, a `peer_send` with `passive: true`), the inbox row is written with `"quiet"` and nothing else happens on any CLI: no typed pointer or tmux notice, no `codex queue`, no OpenCode post, no ACP prompt, no SendMessage request, no reopen, no waker and no unread watch. The deferred waker, the asyncRewake doorbell and the unread watch skip quiet rows; the row stays unread and `peer_inbox` returns it once. An answer delivered to its own sender counts as woken, so it is never retried.
 
 An OpenCode wake carries the full text (#476). Its line counts as read once the session's message log shows a reply by the session's own model (a `step-start` part plus text, reasoning or a tool call) to that prompt or a later one (`read:<id>` rows in `inbox/<name>.native`). An accepted POST, a `!` shell command or a running subtask does not count. A log that can't be read within 3 seconds, or is over 64 MiB, leaves the line unread. `peer_inbox` leaves out a line proven read and keeps one still queued as a prompt unread; `all` lists everything. `fleet tick` does not list an OpenCode worker for `park` in the middle of a turn.
 
