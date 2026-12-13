@@ -878,10 +878,13 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   lane name and its roster session id. Every other command and a shell outside a lane get the real gh untouched (while PR lanes are on, the shim first refuses a write to a PR another lane owns, see below); a
   claude lane leaves the row to its hook, so each PR gets one row. A `gh pr create` from a terminal (a codex PTY
   command) runs under `script(1)`, so gh still has its terminal, and is recorded too (issue #238). A lane picks it up
-  on its next launch or reopen. Codex lanes keep their login shell setup: they get
-  `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`, whose startup files run your own (from your `ZDOTDIR`, else `$HOME`) and then
-  put the shim back in front, since macOS path_helper, your `.zprofile` and the `.zshrc` codex's shell snapshot
-  sources would put the real gh ahead of it. `FLEET_PR_SHIM=0` (at launch or in the
+  on its next launch or reopen. Lanes keep their login shell setup (codex runs every command as `zsh -lc`; any lane
+  may run `zsh -l` or `bash -l`): every lane gets `ZDOTDIR=<kit>/lib/pr-shim/zdotdir`, whose startup files run your
+  own (from your `ZDOTDIR`, else `$HOME`) and then put the shim back in front, since macOS path_helper, your
+  `.zprofile` and the `.zshrc` codex's shell snapshot sources would put the real gh and tmux ahead of it. A dir that
+  was ahead of the shim when the shell started (a test's `PATH="$stub:$PATH" zsh -lc ...`) stays ahead of it. Bash
+  gets the same from `BASH_ENV=<kit>/lib/pr-shim/bash-env.sh`, which bash reads after the login profile (your own
+  `BASH_ENV` runs first); there a stub dir ahead of the shim does end up behind your profile's dirs (issue #673). `FLEET_PR_SHIM=0` (at launch or in the
   lane) turns the recording off; it doesn't turn off the PR lanes check.
 - The same dir holds a tmux guard (issue #285). Inside a lane `$TMUX` names the fleet server and wins over
   `TMUX_TMPDIR`, so a bare `tmux kill-server` in a cleanup script meant for a sandbox server kills every lane and
@@ -893,6 +896,14 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   exits 1; every other tmux command runs untouched. Safe forms: `tmux -L <own name> kill-server`,
   `tmux -S <own path> ...`, or `env -u TMUX` with your own `TMUX_TMPDIR`. The dir stays on a lane's PATH unless both
   `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0`; `FLEET_TMUX_GUARD=0` turns the guard off.
+- On a fleet that runs on the default socket (no `FLEET_TMUX_SOCKET`) every lane also gets a private `TMUX_TMPDIR`
+  (`/tmp/fleet-lt-<uid>/<lane>`, issue #673), so a tmux that gets past
+  the guard with `TMUX` unset (one called by its full path, a `/bin/sh -l`) finds an empty dir, never the default
+  socket the fleet may run on. The fleet's own value is kept in `FLEET_SERVER_TMUX_TMPDIR`; `fleet` and the mesh
+  server put it back for the kit's own tmux calls, and a `TMUX_TMPDIR` you set yourself is kept. `test/run_all.py`
+  gives each test file a private `TMUX_TMPDIR` the same way. `fleet doctor install` checks that a lane's `zsh -lc`
+  and `bash -lc` find the guard with your own profile (`tmux-guard` items). Still not covered: a tmux by its full
+  path while `$TMUX` is set; on codex lanes a PreToolUse hook covers that (#672).
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
 

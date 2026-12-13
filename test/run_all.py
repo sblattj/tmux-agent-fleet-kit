@@ -28,7 +28,8 @@
              time; with no file at all the tests are split evenly. On Python 3.12+ every python file runs with `--durations 0`
              and part.json records `tests` ({id: secs}), which check_parts.py --write-times turns into those files.
 
-Each file gets its own TMPDIR (so every mktemp in it lands in a private dir) and runs with the calling fleet's
+Each file gets its own TMPDIR (so every mktemp in it lands in a private dir) and its own short TMUX_TMPDIR under /tmp
+(so a tmux that reaches no -L/-S finds an empty dir, never the fleet's default socket, issue #673) and runs with the calling fleet's
 FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches the live fleet. Secret-shaped variables
 (a TOKEN, SECRET, KEY, PASSWORD, PAT, AUTH or CREDENTIAL part, see secret_env_name) are removed too, unless named in
 TAFK_TEST_KEEP_ENV, and the runner and every file run under umask 077 (issue #321). So are the per-user config
@@ -394,7 +395,12 @@ def run_one(unit, outdir, timeout, base_env):
         if STOPPING:
             return None
         tmp = tempfile.mkdtemp(prefix=f"tafk-{os.path.splitext(name)[0]}.")
-        env = dict(base_env, TMPDIR=tmp + "/")
+        # issue #673: a private TMUX_TMPDIR too, so a bare tmux in a test (a login shell's tmux ahead of the guard,
+        # `env -u TMUX`, a tmux by full path) finds an empty dir, never the default socket the fleet may run on. Short
+        # and under /tmp: a socket path over 104 bytes fails on macOS, and TMPDIR there is long. Its servers carry
+        # TMPDIR too, so reap_tmp(tmp) reaches them; a test that wants another dir sets its own.
+        ttmp = tempfile.mkdtemp(prefix="tafk-tm.", dir="/tmp")
+        env = dict(base_env, TMPDIR=tmp + "/", TMUX_TMPDIR=ttmp)
         out = open(log, "wb")
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
                              start_new_session=True)
@@ -414,8 +420,9 @@ def run_one(unit, outdir, timeout, base_env):
     secs = time.monotonic() - t0
     if group_alive(p):  # a passing file can still leave members of its group behind
         stop_groups([p])
-    reap_tmp(tmp)
+    reap_tmp(tmp, ttmp)
     shutil.rmtree(tmp, ignore_errors=True)
+    shutil.rmtree(ttmp, ignore_errors=True)
     tests = {}
     if name.endswith(".py"):
         try:

@@ -50,9 +50,11 @@ echo $? > "$tmp/$case.rc"
 EOF
 chmod +x "$runner"
 
-# start the private server from an empty environment: its global env (and so every pane's) is only what we name here
+# start the private server from an empty environment: its global env (and so every pane's) is only what we name here.
+# TMUX_TMPDIR rides along (#673: run_all gives each file a private one), so this tmux -L and every later one share a dir
 h=$tmp/home; mkdir -p "$h/.config/fleet" "$h/state" "$h/.local/bin"
 env -i HOME="$h" PATH="$PATH" TERM=xterm-256color LANG="${LANG:-en_US.UTF-8}" TMPDIR="$tmp" \
+  ${TMUX_TMPDIR:+TMUX_TMPDIR="$TMUX_TMPDIR"} \
   FLEET_STATE="$h/state" FLEET_CONFIG_DIR="$h/.config/fleet" FLEET_PREFIX="$h/.local" FLEET_NO_DESKS=1 \
   FLEET_TMUX_SOCKET="$SOCK" FLEET_TMUX_SESSION=keepsess FLEET_ROLES_FILE="$FLEET_ROLES_FILE" FLEET_CDP_INSTALL=0 \
   tmux -L "$SOCK" -f /dev/null new-session -d -s keepsess -x 120 -y 30 || { echo "FAIL could not start tmux -L $SOCK"; exit 1; }

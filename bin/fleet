@@ -251,6 +251,11 @@ KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: s
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
 STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH"
 
+# issue #673: inside a lane TMUX_TMPDIR is the lane's private dir (see the lane script); the kit's own tmux calls use
+# the fleet's again. A TMUX_TMPDIR the caller set itself (a test's sandbox) is kept.
+if [ -n "${FLEET_LANE_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$FLEET_LANE_TMUX_TMPDIR" ]; then
+  if [ -n "${FLEET_SERVER_TMUX_TMPDIR:-}" ]; then export TMUX_TMPDIR=$FLEET_SERVER_TMUX_TMPDIR; else unset TMUX_TMPDIR; fi
+fi
 SESSION=${FLEET_TMUX_SESSION:-fleet}
 SOCKET=${FLEET_TMUX_SOCKET:-}
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
@@ -1721,10 +1726,28 @@ export FLEET_TMUX_GUARD=0"
   # user's own startup files put dirs ahead of the shim. ZDOTDIR points zsh at lib/pr-shim/zdotdir, whose startup
   # files run the user's own (from their ZDOTDIR, kept in FLEET_USER_ZDOTDIR, else $HOME) and then move the shim
   # back to the front of PATH, so the login shell is kept and PATH is otherwise the user's own.
-  if [ "$shimdir" != 0 ] && [ "$cli" = codex ]; then
-    local q_zd; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir")
+  # issue #673: every CLI, not only codex: a claude, opencode, kiro or agy lane's `zsh -l` or `bash -l` lost the tmux
+  # guard the same way, and a bare kill-server from one reached the fleet server. BASH_ENV is the bash twin: bash reads
+  # it after the login profile, and lib/pr-shim/bash-env.sh moves the shim back to the front (the user's own BASH_ENV,
+  # kept in FLEET_USER_BASH_ENV, runs first).
+  if [ "$shimdir" != 0 ]; then
+    local q_zd q_be; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir"); q_be=$(printf '%q' "$ROOT/lib/pr-shim/bash-env.sh")
     prpath="$prpath
-[ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }"
+[ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }
+[ \"\${BASH_ENV:-}\" = $q_be ] || { [ -z \"\${BASH_ENV:-}\" ] || export FLEET_USER_BASH_ENV=\"\$BASH_ENV\"; export BASH_ENV=$q_be; }"
+  fi
+  # issue #673: on a fleet that runs on the default socket, a private TMUX_TMPDIR for the lane, so a tmux that gets past
+  # the guard (one called by its full path, a /bin/sh -l, a profile the hooks above miss) with TMUX unset finds an
+  # empty dir under /tmp, never the fleet's server. A fleet on its own -L socket needs none (a bare tmux there names
+  # `default`, not the fleet), and a lane's `tmux -L $FLEET_TMUX_SOCKET` keeps working. Short and under /tmp: a socket
+  # path over 104 bytes fails on macOS. The fleet's own value goes in FLEET_SERVER_TMUX_TMPDIR, and bin/fleet and
+  # lib/fleet_mesh.py put it back for the kit's own tmux calls while TMUX_TMPDIR is still the lane's. A --env
+  # TMUX_TMPDIR=... is exported after this, so it wins; FLEET_TMUX_GUARD=0 leaves TMUX_TMPDIR alone.
+  if [ "${FLEET_TMUX_GUARD:-1}" != 0 ] && [ -z "$SOCKET" ]; then
+    prpath="$prpath
+[ -n \"\${FLEET_LANE_TMUX_TMPDIR:-}\" ] && [ \"\${TMUX_TMPDIR:-}\" = \"\$FLEET_LANE_TMUX_TMPDIR\" ] || export FLEET_SERVER_TMUX_TMPDIR=\"\${TMUX_TMPDIR:-}\"
+export FLEET_LANE_TMUX_TMPDIR=/tmp/fleet-lt-\$(id -u)/$(printf '%q' "$name")
+(umask 077; mkdir -p \"\$FLEET_LANE_TMUX_TMPDIR\") && export TMUX_TMPDIR=\"\$FLEET_LANE_TMUX_TMPDIR\""
   fi
   # issue #473: a pane gets the PATH of the process that ran fleet. When that has no node (ssh -T, a scheduled job), add
   # the dir of the node the login shell finds, else the first of node_candidates (an fnm or nvm set up only in .zshrc).

@@ -1,0 +1,25 @@
+# fleet lane BASH_ENV (issue #673): every lane exports BASH_ENV=<kit>/lib/pr-shim/bash-env.sh. bash reads BASH_ENV in
+# every non-interactive shell, and in a login shell (bash -lc, bash -l script) only after /etc/profile and the user's
+# ~/.bash_profile have run. Those put dirs ahead of the shim (macOS path_helper, a Homebrew line), so the real gh and
+# tmux would come before the PR shim and the tmux guard. Here:
+# - the user's own BASH_ENV runs first (FLEET_USER_BASH_ENV, kept by fleet launch when the lane had one);
+# - a login shell gets lib/pr-shim (this file's dir) back in front of PATH; nothing else moves. A non-login shell keeps
+#   the PATH it got, so a test's `PATH="$stub:$PATH" bash -c ...` stub still wins there.
+# Not covered: a dir that was ahead of the shim before a bash login shell started (a test's stub) ends up behind the
+# profile's dirs, since bash has no hook before the profile (zsh has one: zdotdir/.zshenv). /bin/sh -l (bash in POSIX
+# mode) never reads BASH_ENV; the lane's private TMUX_TMPDIR covers a tmux it finds with TMUX unset.
+# FLEET_PR_SHIM=0 and FLEET_TMUX_GUARD=0 together leave PATH alone. This file prints nothing and sets no options.
+if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:-}" ] && [ -r "$FLEET_USER_BASH_ENV" ]; then
+  . "$FLEET_USER_BASH_ENV"
+fi
+if shopt -q login_shell 2>/dev/null && { [ "${FLEET_PR_SHIM:-1}" != 0 ] || [ "${FLEET_TMUX_GUARD:-1}" != 0 ]; }; then
+  _fleet_s=${BASH_SOURCE[0]:-${BASH_ENV:-}}
+  _fleet_s=${_fleet_s%/*}
+  if [ -n "$_fleet_s" ] && [ -x "$_fleet_s/tmux" ]; then
+    _fleet_p=":$PATH:"
+    while case $_fleet_p in *":$_fleet_s:"*) true ;; *) false ;; esac; do _fleet_p=${_fleet_p//":$_fleet_s:"/:}; done
+    _fleet_p=${_fleet_p#:}; _fleet_p=${_fleet_p%:}
+    PATH=$_fleet_s${_fleet_p:+:$_fleet_p}
+  fi
+  unset _fleet_s _fleet_p
+fi

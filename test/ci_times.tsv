@@ -370,6 +370,7 @@ test_status_label.sh	10.8
 test_subject_hosts.py	99.1
 test_subject_issue.py	20.3
 test_tabling.py	34.3
+test_tmux_guard_login_shell.sh	4.4
 test_tmux_guard.sh	3.3
 test_tmux_guard_private_socket.sh	1.7
 test_tmux_literal.py	1.2

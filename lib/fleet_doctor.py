@@ -41,7 +41,9 @@ issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`
 use, roles.toml (invalid: it fails `fleet roles check`), and each live desk's role text against the kit's
 roles/<role>.md (desk-role, issue #590: the guard is read live on every call, the role prompt only at launch), and
 the installed whosaid against the minimum the box's outbox.json needs (whosaid, issue #599: `whosaid --version` runs
-once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on PATH is optional). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on PATH is optional), and the lane
+login shells (tmux-guard, issue #673: a `zsh -lc` and a `bash -lc` with the lane's PATH, ZDOTDIR and BASH_ENV and
+your own profile must find lib/pr-shim/tmux; a profile that puts another tmux first blocks). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Issue #284: the Claude and agy items appear only for a CLI the kit is in use for: listed in FLEET_CLIS (env or
 rules.env; when set it is the whole answer), else an install marker ($FLEET_CONFIG_DIR/installed/<cli>), a roster lane
 with that cli, or the kit's own files in its config. Any other CLI with a config dir here is one `optional` cli item.
@@ -667,6 +669,62 @@ def check_mcp():
                  "runs %s, not this kit" % " ".join([srv.get("command") or ""] + (srv.get("args") or [])))]
 
 
+def lane_shell_env(base=None):
+    """issue #673: the environment fleet launch gives a lane's shells: lib/pr-shim first on PATH, the zsh and bash
+    login hooks (ZDOTDIR, BASH_ENV, the user's own kept in FLEET_USER_*) and a private TMUX_TMPDIR. TMUX is dropped:
+    the check only resolves a name, it never talks to a server."""
+    env = dict(os.environ if base is None else base)
+    shim = os.path.join(ROOT, "lib", "pr-shim")
+    rest = [d for d in env.get("PATH", "").split(os.pathsep)
+            if d and os.path.realpath(d) != os.path.realpath(shim)]
+    env["PATH"] = os.pathsep.join([shim] + rest)
+    zd, be = os.path.join(shim, "zdotdir"), os.path.join(shim, "bash-env.sh")
+    if env.get("ZDOTDIR") and env["ZDOTDIR"] != zd:
+        env["FLEET_USER_ZDOTDIR"] = env["ZDOTDIR"]
+    if env.get("BASH_ENV") and env["BASH_ENV"] != be:
+        env["FLEET_USER_BASH_ENV"] = env["BASH_ENV"]
+    env.update(ZDOTDIR=zd, BASH_ENV=be)
+    for k in ("TMUX", "TMUX_PANE", "FLEET_PR_SHIM", "FLEET_TMUX_GUARD"):
+        env.pop(k, None)
+    return env
+
+
+def check_tmux_guard_login():
+    """issue #673: a login shell built like a lane's (zsh -lc, bash -lc, with the user's own profile) must find the
+    kit's tmux guard first, not a tmux the profile puts ahead of it. FLEET_TMUX_GUARD=0 here skips it."""
+    if os.environ.get("FLEET_TMUX_GUARD", "1") == "0":
+        return [item("tmux-guard", "lane login shells find the tmux guard", "environment", "optional",
+                     detail="FLEET_TMUX_GUARD=0: the guard is off")]
+    guard = os.path.join(ROOT, "lib", "pr-shim", "tmux")
+    env = lane_shell_env()
+    out = []
+    for sh in ("zsh", "bash"):
+        exe = None
+        for d in env["PATH"].split(os.pathsep)[1:]:
+            c = os.path.join(d, sh)
+            if os.path.isfile(c) and os.access(c, os.X_OK):
+                exe = c
+                break
+        name = "%s -lc finds the tmux guard" % sh
+        if not exe:
+            out.append(item("tmux-guard", name, sh, "optional", detail="no %s on PATH" % sh))
+            continue
+        try:
+            r = subprocess.run([exe, "-lc", "command -v tmux"], env=env, stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=20)
+            got = (r.stdout.strip().splitlines() or [""])[-1]
+        except (OSError, subprocess.TimeoutExpired) as e:
+            out.append(item("tmux-guard", name, exe, "hint", detail="could not run it: %s" % e))
+            continue
+        if got and os.path.realpath(got) == os.path.realpath(guard):
+            out.append(item("tmux-guard", name, exe, "ok"))
+        else:
+            out.append(item("tmux-guard", name, exe, "blocks",
+                            "file an issue on the kit with this line: a lane's %s -lc would bypass the guard" % sh,
+                            "found %s, not the guard %s" % (got or "no tmux", tilde(guard))))
+    return out
+
+
 def claude_settings_paths():
     """The user and managed Claude settings files every lane inherits."""
     cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
@@ -1145,7 +1203,7 @@ def doctor():
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
         items += check_agy_settings()
-    return items + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
+    return items + check_tmux_guard_login() + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
 
 
 def roles_main(rest):

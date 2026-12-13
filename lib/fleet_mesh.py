@@ -32,6 +32,14 @@ import unicodedata
 import urllib.request
 import uuid
 
+# issue #673: inside a lane TMUX_TMPDIR is the lane's private dir (set by the lane script); the kit's own tmux calls
+# (this MCP server, the hooks) use the fleet's again. A TMUX_TMPDIR the caller set itself (a test's sandbox) is kept.
+if os.environ.get("FLEET_LANE_TMUX_TMPDIR") and os.environ.get("TMUX_TMPDIR") == os.environ["FLEET_LANE_TMUX_TMPDIR"]:
+    if os.environ.get("FLEET_SERVER_TMUX_TMPDIR"):
+        os.environ["TMUX_TMPDIR"] = os.environ["FLEET_SERVER_TMUX_TMPDIR"]
+    else:
+        os.environ.pop("TMUX_TMPDIR", None)
+
 # Some callers load this file by absolute path rather than as a package.
 _lib = os.path.dirname(os.path.abspath(__file__))
 if _lib not in sys.path:

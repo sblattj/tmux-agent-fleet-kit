@@ -166,7 +166,8 @@ out=$("$F" launch --dry-run --cli codex --dir "$T" pr-codex resume "$(sid 2)" 2>
 hasnt "codex resume: login shell kept" "$(script_of "$out")" "allow_login_shell"
 has "codex resume: ZDOTDIR wrapper too" "$(script_of "$out")" "export ZDOTDIR=$ZD"
 out=$("$F" launch --dry-run --cli opencode --dir "$T" pr-opencode prompt "$T/prompt.txt" 2>&1)
-hasnt "control: opencode gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
+has "opencode lane script points ZDOTDIR at the wrapper dir too (#673: every CLI)" "$(script_of "$out")" "export ZDOTDIR=$ZD"
+has "opencode lane script sets the BASH_ENV hook (#673)" "$(script_of "$out")" "export BASH_ENV=$SRC/lib/pr-shim/bash-env.sh"
 out=$(FLEET_PR_SHIM=0 FLEET_TMUX_GUARD=0 "$F" launch --dry-run --cli codex --dir "$T" pr-codex prompt "$T/prompt.txt" 2>&1)
 hasnt "FLEET_PR_SHIM=0 and FLEET_TMUX_GUARD=0: codex gets no ZDOTDIR" "$(script_of "$out")" "ZDOTDIR"
 out=$(FLEET_PR_SHIM=0 FLEET_TMUX_GUARD=0 "$F" launch --dry-run --cli kiro --dir "$T" pr-kiro prompt "$T/prompt.txt" 2>&1)

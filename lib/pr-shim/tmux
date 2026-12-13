@@ -18,8 +18,13 @@
 #   Safe forms: `tmux -L <own name> kill-server`, `tmux -S <own path> kill-server`, or `env -u TMUX` with your own
 #   TMUX_TMPDIR.
 # - FLEET_TMUX_GUARD=0 in the lane's environment turns the guard off. A logging failure never changes the outcome.
+# - Login shells (issue #673): a profile that prepends dirs would put the real tmux ahead of this guard, so every lane
+#   gets ZDOTDIR=lib/pr-shim/zdotdir (zsh -l) and BASH_ENV=lib/pr-shim/bash-env.sh (bash -l), which put this dir back
+#   in front after the profile runs. On a default-socket fleet every lane also gets a private TMUX_TMPDIR, so a tmux
+#   that skips the guard with TMUX unset (`env -u TMUX /path/to/tmux ...`, /bin/sh -l) finds an empty dir, not the
+#   fleet's server.
 # - Not covered: tmux commands run from a config file, a control-mode client or run-shell inside the server, and a
-#   tmux binary called by its full path.
+#   tmux binary called by its full path while $TMUX is set (a codex lane's PreToolUse hook covers that one, #672).
 me=${BASH_SOURCE[0]}
 
 # the real tmux comes from the PATH entries after the first one whose tmux is this guard (issue #286). A PATH entry is
