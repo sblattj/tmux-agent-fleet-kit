@@ -39,9 +39,39 @@ wait_for() { # pane text seconds : poll the pane until text shows
   return 1
 }
 
+# Issue #688: the UI redraws by clearing the screen and writing the whole frame (fleet_listen.ui_loop), about once a
+# second, so one capture can land mid-redraw and hold no complete URL. Poll until one shows; print it.
+page_url() { # pane seconds
+  local i=0 u
+  while [ $i -lt $(( $2 * 4 )) ]; do
+    u=$(cap "$1" | grep -o 'http://127\.0\.0\.1:[0-9][0-9]*/' | head -1)
+    [ -n "$u" ] && { printf '%s\n' "$u"; return 0; }
+    sleep 0.25; i=$((i+1))
+  done
+  return 1
+}
+
 # ---- control: the harness reports a failing check
 ctl=$(FAILS=0; check "inner" false; echo "n=$FAILS")
 check "control: a failing check prints FAIL and counts it" bash -c 'case "$1" in *"FAIL inner"*n=1*) ;; *) exit 1;; esac' _ "$ctl"
+
+# ---- control (#688): a capture that lands mid-redraw. The first two captures are half-drawn frames (cut inside the
+# port, then blank right after the clear); the third is whole. One scrape gets no URL; page_url gets the whole one.
+half=$( (
+  n=$T/cap.n; : > "$n"
+  cap() {
+    echo x >> "$n"
+    local k; k=$(wc -l < "$n" | tr -d ' ')
+    if [ "$k" = 1 ]; then printf '| routed: 1 ask, 2 actions | unsure: 0 | page: http://127.0.0.1:51'
+    elif [ "$k" = 2 ]; then :
+    else printf '| routed: 1 ask, 2 actions | unsure: 0 | page: http://127.0.0.1:51234/ | page http://127.0.0.1:51234/ |\n'
+    fi
+  }
+  one=$(cap p | grep -o 'http://127\.0\.0\.1:[0-9]*/' | head -1); : > "$n"  # the pre-#688 scrape, verbatim
+  echo "one=[$one] poll=[$(page_url p 2)]"
+) )
+check "control (#688): one capture of a half-drawn frame holds no URL" test "${half%% *}" = "one=[]"
+check "control (#688): page_url waits for the whole frame and reads the URL" test "${half#* }" = "poll=[http://127.0.0.1:51234/]"
 
 cat > "$T/c.json" <<'EOF'
 {"me": "Human_Example", "title": "weekly sync", "batchSec": 0,
@@ -122,8 +152,11 @@ check "cleanup dry run does not list the listener window as an orphan" bash -c '
 # ---- (3) [o] serves the explainer page on loopback, [m] marks, [q] quits
 tm send-keys -t "$p2" o
 check "[o] shows the page URL in the status bar" wait_for "$p2" "page: http://127.0.0.1:" 5
-url=$(cap "$p2" | grep -o 'http://127\.0\.0\.1:[0-9]*/' | head -1)
-check "page serves state.json" bash -c 'curl -fsS --max-time 5 "$1state.json" | jq -e ".say and .routed and .explainer" >/dev/null' _ "$url"
+url=$(page_url "$p2" 5)
+check "a complete page URL is read from the pane (#688)" test -n "$url"
+st=$(curl -fsS --max-time 5 "${url}state.json" 2>"$T/curl.err"); crc=$?
+[ "$crc" = 0 ] || echo "  page fetch: url=[$url] curl rc=$crc: $(tr '\n' ' ' < "$T/curl.err")"
+check "page serves state.json" bash -c 'printf "%s" "$1" | jq -e ".say and .routed and .explainer" >/dev/null' _ "$st"
 tm send-keys -t "$p2" m
 check "[m] marks the moment" wait_for "$p2" "MARK " 5
 tm send-keys -t "$p2" q
