@@ -14,7 +14,7 @@
 #   fleet remote verify               unprivileged: sshd listening, the drop-in, ssh localhost tmux -V, mosh-server, firewall
 #   fleet remote ssh-path [--check|--brew-bin]   tmux and mosh-server on the non-interactive ssh PATH; the dir to add
 #   fleet remote add-key KEY|FILE [--dry-run]    append a phone key to ~/.ssh/authorized_keys (no sudo)
-#   fleet remote attach-line [--read-only] [--ip ADDR]   just the attach command
+#   fleet remote attach-line [--read-only] [--ip ADDR] [--blink]   just the attach command; --blink: Blink Shell host fields, one per row
 #
 # NEVER expose the tmux socket over raw TCP (socat, ncat, port forwards): anyone who reaches that port runs commands
 # as you, with no authentication. Use ssh/mosh only; they run tmux as you after key auth.
@@ -176,16 +176,34 @@ ssh_path_report() { # prints ok/warn lines for tmux and mosh-server on the non-i
 }
 
 
-attach_cmd() { # attach_cmd <ip> <readonly 0|1>
-  local ip=$1 ro=$2 user tmuxbin server='' tmx
-  user=$(id -un)
+attach_parts() { # attach_parts <readonly 0|1>: sets ATTACH_USER, ATTACH_SERVER (mosh-server path, empty = the bare
+  # name on the default ssh PATH), ATTACH_CMD (what mosh runs on the host). attach_cmd and --blink both print these,
+  # so the line and the Blink fields never drift (issue #718).
+  local ro=$1 tmuxbin tmx
+  ATTACH_USER=$(id -un)
   tmuxbin=$(command -v tmux 2>/dev/null || echo tmux)
   mosh_paths || true
-  [ "$MOSH_ON_DEFAULT_PATH" = 1 ] || [ -z "$MOSH_LINK" ] || server="--server=$MOSH_LINK "
+  ATTACH_SERVER=
+  [ "$MOSH_ON_DEFAULT_PATH" = 1 ] || ATTACH_SERVER=$MOSH_LINK
   case $(dirname "$tmuxbin") in /usr/bin|/bin) tmx=tmux ;; *) tmx=$tmuxbin ;; esac
   [ -z "$SOCKET" ] || tmx="$tmx -L $SOCKET"
-  local ro_flag=; [ "$ro" = 1 ] && ro_flag=" -r"
-  printf 'mosh %s%s@%s -- %s attach -t %s%s\n' "$server" "$user" "$ip" "$tmx" "$SESSION" "$ro_flag"
+  ATTACH_CMD="$tmx attach -t $SESSION"
+  [ "$ro" = 1 ] && ATTACH_CMD="$ATTACH_CMD -r"
+  return 0
+}
+attach_cmd() { # attach_cmd <ip> <readonly 0|1>
+  attach_parts "$2"
+  local server=; [ -z "$ATTACH_SERVER" ] || server="--server=$ATTACH_SERVER "
+  printf 'mosh %s%s@%s -- %s\n' "$server" "$ATTACH_USER" "$1" "$ATTACH_CMD"
+}
+attach_blink() { # attach_blink <ip> <readonly 0|1>: Blink Shell's host fields (config > Hosts), one per row, labeled
+  # as Blink's host screen labels them: HostName and User under SSH, Server and Command under MOSH. Blink runs Command
+  # on the host's non-interactive ssh PATH, the same as the line's `-- ...`, so it keeps the full tmux path.
+  attach_parts "$2"
+  printf 'SSH HostName: %s\n' "$1"
+  printf 'SSH User: %s\n' "$ATTACH_USER"
+  printf 'MOSH Server: %s\n' "${ATTACH_SERVER:-mosh-server}"
+  printf 'MOSH Command: %s\n' "$ATTACH_CMD"
 }
 
 add_key() { # add_key <KEY|FILE|empty>: append an ssh public key to ~/.ssh/authorized_keys once (dir 700, file 600)
@@ -414,6 +432,7 @@ cmd_qr() {
   if command -v qrencode >/dev/null 2>&1; then qrencode -t ANSIUTF8 -- "$cmd"
   else echo "(install qrencode for a scannable QR code of this command)"; fi
   echo "Blink Shell: paste it at the blink> prompt. Termius: new host, Use Mosh on, startup command after the --."
+  echo "Blink Shell host fields, one per row: fleet remote attach-line --blink"
   [ "$ro" = 1 ] || echo "read-only attach: fleet remote qr --read-only"
 }
 
@@ -474,17 +493,18 @@ cmd_add_key() {
   add_key "$k"
 }
 cmd_attach_line() {
-  local ro=0
+  local ro=0 blink=0
   while [ $# -gt 0 ]; do
     case $1 in
       --read-only|-r) ro=1; shift ;;
+      --blink) blink=1; shift ;;
       --ip) [ $# -ge 2 ] || die "--ip needs ADDR"; IP_ARG=$2; shift 2 ;;
       -h|--help) usage ;;
       *) die "attach-line: unknown arg $1" ;;
     esac
   done
   local oi ip; oi=$(overlay_ip); ip=${oi% *}; [ -n "$ip" ] || ip='<overlay-ip>'
-  attach_cmd "$ip" "$ro"
+  if [ "$blink" = 1 ]; then attach_blink "$ip" "$ro"; else attach_cmd "$ip" "$ro"; fi
 }
 
 # ---------------------------------------------------------------- root-script (fleet bootstrap's sudo half)

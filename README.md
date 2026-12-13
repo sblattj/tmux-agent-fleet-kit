@@ -1551,22 +1551,26 @@ The script does what `fleet remote setup` does as root, in the same safe order: 
 
 **Blink Shell (iOS) host.** In Blink, `config` > Hosts > New:
 
-| Field | Value |
-|---|---|
-| Alias | a short name, for example `fleet` |
-| Hostname | the host's ZeroTier or Tailscale IP (`fleet remote status` prints it) |
-| Port | `22` |
-| User | your login on the host (`id -un`) |
-| Key | a key generated in Blink (Keys > New); copy its public half to the host and run `fleet bootstrap --pubkey '<key>'` |
-| Mosh Server | the full `mosh-server` path, for example `/opt/homebrew/bin/mosh-server` (`fleet remote attach-line` shows it) |
+`fleet remote attach-line --blink` prints the four fields to fill in, one per row, labeled as Blink's host screen labels them, with the same values the plain attach line uses (add `--read-only` for a read-only attach):
 
-Then `mosh fleet` from Blink, and attach with the line bootstrap prints last (`fleet remote attach-line`):
-
-```bash
-tmux -L fleet attach -t fleet
+```text
+SSH HostName: 192.0.2.10
+SSH User: alice
+MOSH Server: /opt/homebrew/bin/mosh-server
+MOSH Command: /opt/homebrew/bin/tmux -L fleet attach -t fleet
 ```
 
-(An older fleet still on the default socket: `tmux attach -t fleet`. `fleet remote attach-line` prints the right one.)
+| Section | Field | Value |
+|---|---|---|
+| | Alias | a short name, for example `fleet` |
+| SSH | HostName | the host's ZeroTier or Tailscale IP (the `SSH HostName` row; `fleet remote status` prints it too) |
+| SSH | Port | leave it at `22` |
+| SSH | User | your login on the host (the `SSH User` row) |
+| SSH | Key | a key generated in Blink (Keys > New); copy its public half to the host and run `fleet bootstrap --pubkey '<key>'` |
+| MOSH | Server | the full `mosh-server` path (the `MOSH Server` row) |
+| MOSH | Command | the tmux attach (the `MOSH Command` row): the full tmux path, since mosh runs it on the non-interactive ssh PATH, plus `-L fleet` on a fleet with its own socket. An older fleet still on the default socket gets no `-L` |
+
+Then `mosh fleet` from Blink attaches straight to the fleet session. Without a MOSH Command, `mosh fleet` gives you a shell, and you attach with the command after the `--` in `fleet remote attach-line`, for example `tmux -L fleet attach -t fleet` (on an older fleet still on the default socket, `tmux attach -t fleet`).
 
 With `window-size latest` (setup sets it), the window follows whichever device typed last, so the laptop can stay attached while you type on the phone. Tip: to keep a phone from resizing the window for everyone else, attach it with `tmux -L fleet attach -f ignore-size -t fleet` instead.
 

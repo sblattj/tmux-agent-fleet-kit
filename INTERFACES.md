@@ -1808,6 +1808,7 @@ fleet remote verify                                              unprivileged; o
 fleet remote ssh-path [--check|--brew-bin]                       --check: `ok: T on the non-interactive ssh PATH: P` or `missing: T ...`, exit 1 if any missing
 fleet remote add-key KEY|FILE [--dry-run]                        append once to ~/.ssh/authorized_keys (dir 700, file 600)
 fleet remote attach-line [--read-only] [--ip ADDR]               exactly one line, the attach command
+fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exactly four rows, `SSH HostName: IP`, `SSH User: USER`, `MOSH Server: P` (`mosh-server` when the line has no --server), `MOSH Command: TMUX [-L SOCK] attach -t SESSION [-r]`; each the matching part of the plain line (one attach_parts() builds both)
 ```
 - Drop-in: `/etc/ssh/sshd_config.d/010-fleet-remote-keyonly.conf` (PubkeyAuthentication yes, PasswordAuthentication no,
   KbdInteractiveAuthentication no, PermitRootLogin no). Written before sshd is switched on, validated with `sshd -t` and

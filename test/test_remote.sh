@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #22: fleet remote setup|status|qr|off. Everything runs in a sandbox: scratch HOME, FLEET_STATE and sshd dir,
+# Issue #22: fleet remote setup|status|qr|off (and #718: attach-line --blink). Everything runs in a sandbox: scratch HOME, FLEET_STATE and sshd dir,
 # a private tmux socket, stub sudo/sshd/systemsetup/socketfilterfw/launchctl/nc/ssh-keygen/ifconfig/pmset, and a
 # tripwire PATH that fails any call to a real privileged tool. Nothing here runs sudo or touches this host's sshd,
 # firewall or ~/.ssh. Exit 1 on any FAIL.
@@ -224,6 +224,40 @@ out=$(R qr --read-only)
 t "qr --read-only adds -r to the attach" bash -c 'printf "%s\n" "$1" | head -1 | grep -q "attach -t $2 -r$"' _ "$out" "$FLEET_TMUX_SESSION"
 out=$(R attach-line)
 t "attach-line prints only the attach command" test "$(printf "%s\n" "$out" | wc -l | tr -d " ")" = 1
+# ---- (5b) attach-line --blink (issue #718): Blink Shell's host fields, one per row, each the matching part of the
+# plain attach line (mosh [--server=PATH ]USER@IP -- COMMAND), so the two never drift
+blink_field() { printf '%s\n' "$1" | sed -n "s/^$2: //p"; } # blink_field OUT 'SSH HostName'
+plain_cmd() { printf '%s\n' "$1" | sed -n 's/^mosh .* -- //p'; }
+plain_user() { printf '%s\n' "$1" | sed -n 's/^mosh \(--server=[^ ]* \)\{0,1\}\([^@ ]*\)@.*/\2/p'; }
+plain_server() { printf '%s\n' "$1" | sed -n 's/^mosh --server=\([^ ]*\) .*/\1/p'; }
+check_blink() { # check_blink LABEL [attach-line args...]: --blink with the same args matches the plain line part by part
+  local label=$1; shift
+  local plain blink; plain=$(R attach-line "$@"); blink=$(R attach-line --blink "$@")
+  t "$label: --blink exits 0" R attach-line --blink "$@"
+  t "$label: --blink prints exactly four rows" test "$(printf '%s\n' "$blink" | wc -l | tr -d ' ')" = 4
+  t "$label: row labels in Blink's order" test "$(printf '%s\n' "$blink" | sed 's/: .*//' | tr '\n' '|')" = 'SSH HostName|SSH User|MOSH Server|MOSH Command|'
+  t "$label: SSH User = the plain line's user" test "$(blink_field "$blink" 'SSH User')" = "$(plain_user "$plain")"
+  t "$label: SSH User is this login" test "$(blink_field "$blink" 'SSH User')" = "$(id -un)"
+  t "$label: MOSH Server = the plain line's --server" test "$(blink_field "$blink" 'MOSH Server')" = "$(plain_server "$plain")"
+  t "$label: MOSH Command = everything after the plain line's --" test "$(blink_field "$blink" 'MOSH Command')" = "$(plain_cmd "$plain")"
+  t "$label: MOSH Command is not empty" test -n "$(plain_cmd "$plain")"
+  BLINK_OUT=$blink
+}
+check_blink "blink, own socket"
+t "blink, own socket: SSH HostName is the overlay address" test "$(blink_field "$BLINK_OUT" 'SSH HostName')" = 192.0.2.10
+t "blink, own socket: MOSH Server is the off-PATH mosh-server" test "$(blink_field "$BLINK_OUT" 'MOSH Server')" = "$T/path/mosh-server"
+t "blink, own socket: MOSH Command names the socket and session" has "$(blink_field "$BLINK_OUT" 'MOSH Command')" "-L $FLEET_TMUX_SOCKET attach -t $FLEET_TMUX_SESSION"
+t "blink, own socket: MOSH Command ends at the session (no -r)" bash -c 'case $1 in *" attach -t $2") exit 0 ;; *) exit 1 ;; esac' _ "$(blink_field "$BLINK_OUT" 'MOSH Command')" "$FLEET_TMUX_SESSION"
+check_blink "blink --read-only" --read-only
+t "blink --read-only: MOSH Command ends with -r" bash -c 'case $1 in *" attach -t $2 -r") exit 0 ;; *) exit 1 ;; esac' _ "$(blink_field "$BLINK_OUT" 'MOSH Command')" "$FLEET_TMUX_SESSION"
+check_blink "blink --ip" --ip 198.51.100.7
+t "blink --ip: SSH HostName is the given address" test "$(blink_field "$BLINK_OUT" 'SSH HostName')" = 198.51.100.7
+out=$(FLEET_TMUX_SOCKET=default R attach-line)
+blink=$(FLEET_TMUX_SOCKET=default R attach-line --blink)
+t "blink, default socket: MOSH Command = the plain line's command" test "$(blink_field "$blink" 'MOSH Command')" = "$(plain_cmd "$out")"
+t "blink, default socket: no -L in MOSH Command" hasnt "$(blink_field "$blink" 'MOSH Command')" " -L "
+t "blink, default socket: MOSH Command attaches the session" has "$(blink_field "$blink" 'MOSH Command')" "attach -t $FLEET_TMUX_SESSION"
+t "attach-line unknown arg still refused" bash -c '! "$1" remote attach-line --bogus >/dev/null 2>&1' _ "$FLEET"
 printf '#!/bin/sh\necho "QR[$*]"\n' > "$T/path/qrencode"; chmod +x "$T/path/qrencode"
 out=$(R qr)
 t "qr pipes the command to qrencode when present" has "$out" "QR[-t ANSIUTF8 -- mosh "
