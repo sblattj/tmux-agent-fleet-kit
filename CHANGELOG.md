@@ -27,6 +27,7 @@
 - The burn pane's parked count line (info pane view 1) names all three numbers: `93 parked lanes, 25 still waiting (shown), 68 hidden`, so it no longer reads as if every parked lane is listed below it. When the pane is narrow the counts keep their own line and the 24h figures move to the next; `--json` adds `parked.shown` and `parked.hidden` (fixes #710).
 - ROUTE's role text and the fleet rules now say what to do with follow-ups in a finished lane's report that need the human's yes: ROUTE opens one `decision_open` per follow-up, with a recommended option, before it parks the lane, and launches nothing for them until the human says yes (fixes #699). The worker close step is unchanged.
 - CI: a release commit's push to main (head commit subject starting "release v") runs Linux only; its `v*` tag still runs the whole suite on macOS and Linux, so the tag run no longer waits for macOS runners the main run holds. A manual run with `macos=none` gives the same shape (#702).
+- The cdp-toolkit pin goes from 3.15.0 to 3.15.2 (fixes #656). A sign-in page that fills its sign-in box only while the tab is visible no longer loads blank in a background tab: `navigate_page` and `wait_for` make it draw by focus emulation, with no tab raised, and report `hiddenForm`; a page that still draws nothing gets a hint naming `CDP_HIDDEN_FORM_RAISE=1`. After `fleet update`, run `bin/fleet-cdp-toolkit install` to install the new pin.
 
 ### Fixed
 
