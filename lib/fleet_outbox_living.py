@@ -1586,7 +1586,8 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
 
 
 LOOK_EVERY = 5 * 60    # a tick reads one draft's chat again after this
-LOOK_BUDGET = 10       # a tick starts no new look at a chat after this many seconds (one look: two adapter runs)
+LOOK_BUDGET = (float(os.environ["FLEET_OUTBOX_LOOK_BUDGET"])
+                if os.environ.get("FLEET_OUTBOX_LOOK_BUDGET") else 10)  # a tick starts no new look at a chat after this many seconds (one look: two adapter runs); tests shorten it: FLEET_OUTBOX_LOOK_BUDGET
 
 
 def look_at_chats(st, t):

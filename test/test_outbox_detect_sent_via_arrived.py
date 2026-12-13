@@ -214,8 +214,11 @@ class DetectSentViaArrived(LivingBase):
             self.unclear(mid, thread="19:%s@thread.v2" % mid, chat=mid)
         (self.root / "arrived-hangs").touch()
         start = time.monotonic()
-        self.tick()
-        self.assertLess(time.monotonic() - start, 45)
+        # The hung look is cut off at the tick's adapter timeout (2 s), which is past the look budget (1 s): no second look
+        # starts. Without the tick's cut it falls to the plain adapter timeout, 60 s here, so the bound below fails it; the
+        # fleet call's own 90 s timeout stops it from hanging.
+        self.tick(FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT="2", FLEET_OUTBOX_LOOK_BUDGET="1", FLEET_OUTBOX_TIMEOUT="60")
+        self.assertLess(time.monotonic() - start, 30)
         self.assertEqual(len(self.calls("arrived")), 1)  # no new look starts once the budget is spent
         hung = self.calls("arrived")[0]["argv"][1].split(":")[1].split("@")[0]
         asked = sorted(q["question"].split("Draft ")[1].split()[0] for q in self.questions())

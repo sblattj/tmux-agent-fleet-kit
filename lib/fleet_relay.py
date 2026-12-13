@@ -44,7 +44,19 @@ STATUSES = ("delivered", "queued", "refused")
 DETAIL_CAP = 300
 RETRY_MAX_ITEMS = 128         # per peer, including texts waiting behind another text to the same lane
 RETRY_EXPIRE_S = 6 * 3600
-RETRY_MAX_DELAY_S = 300
+
+
+def _retry_max_delay():
+    """The longest wait between two storage retries: 300 s, or FLEET_RELAY_STORAGE_RETRY_MAX_S when that is a positive
+    number (a test shortens it; a bad value keeps 300)."""
+    try:
+        v = float(os.environ.get("FLEET_RELAY_STORAGE_RETRY_MAX_S", ""))
+    except ValueError:
+        return 300
+    return v if math.isfinite(v) and v > 0 else 300
+
+
+RETRY_MAX_DELAY_S = _retry_max_delay()
 HEADER = fleet_seal.HEADER_FIELDS
 MAX_SEQUENCE = (1 << 63) - 1
 # Both the SQLite relay and the Cloudflare relay use 20 decimal digits.

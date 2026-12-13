@@ -217,9 +217,10 @@ class CfRelay(Relay):
 class Fleet:
     """One fleet: its own FLEET_STATE, roster, X25519 key, relay token and relay.json."""
 
-    def __init__(self, root, name, relay, lanes):
+    def __init__(self, root, name, relay, lanes, wait=2):
         import fleet_seal
         self.name = name
+        self.wait = wait  # the agent's long-poll seconds: latency only, every wait on it is a wait_for ceiling
         self.state = os.path.join(root, "fleet-" + name)
         os.makedirs(os.path.join(self.state, "inbox"), mode=0o700)
         self.secrets = os.path.join(root, "secrets-" + name)
@@ -268,8 +269,9 @@ class Fleet:
     def admit(self):
         return self.fleet("relay", "admit", "--admin-token-file", self.relay.admin_file)
 
-    def start(self):
-        return self.fleet("relay", "start", "--wait", "2", "--bound", "10m", check=False)
+    def start(self, wait=None):
+        wait = self.wait if wait is None else wait
+        return self.fleet("relay", "start", "--wait", str(wait), "--bound", "10m", check=False)
 
     def stop(self):
         return self.fleet("relay", "stop", check=False)
@@ -333,13 +335,14 @@ class Fleet:
 
 class RelayAgentBase(BoundedCase):
     RELAY = Relay
+    AGENT_WAIT = 2  # long-poll seconds of the agents a test starts; this file's own classes take 1
 
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix="tafk-relay-agent-")
         self.relay = self.RELAY(self.root)
         self.additional_peers = []
-        self.a = Fleet(self.root, "a", self.relay, {"ROUTE": "live"})
-        self.b = Fleet(self.root, "b", self.relay, {"ROUTE": "live", "worker-1": "parked"})
+        self.a = Fleet(self.root, "a", self.relay, {"ROUTE": "live"}, wait=self.AGENT_WAIT)
+        self.b = Fleet(self.root, "b", self.relay, {"ROUTE": "live", "worker-1": "parked"}, wait=self.AGENT_WAIT)
         self.a.configure([(self.b, ["ROUTE"])])
         self.b.configure([(self.a, ["ROUTE", "worker-1"])])
         self.relay.admit(self.a)
@@ -361,6 +364,8 @@ class RelayAgentBase(BoundedCase):
 
 
 class TestRelayAgent(RelayAgentBase):
+    AGENT_WAIT = 1  # an idle sender pushes a new outbox line when its poll ends: 1 s, not 2
+
     def test_case1_parked_lane_gets_message_and_sender_gets_ack_through_both_agents(self):
         text = "case1 hello from a " + os.urandom(4).hex()
         pa, pb = self.a.start(), self.b.start()
@@ -551,7 +556,9 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(len(self.delivered(self.b, "ROUTE", third)), 1)
 
     def test_held_mailbox_survives_restart_and_other_destinations_keep_moving(self):
-        peer = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        # storage retries at most 0.25 s apart, not 2, 4, 8 s: the inbox comes back writable at an untimed point
+        self.b.env["FLEET_RELAY_STORAGE_RETRY_MAX_S"] = "0.25"
+        peer = Fleet(self.root, "c", self.relay, {"ROUTE": "live"}, wait=self.AGENT_WAIT)
         self.additional_peers.append(peer)
         self.relay.admit(peer)
         peer.configure([(self.b, ["ROUTE"])])
@@ -613,7 +620,7 @@ class TestRelayAgent(RelayAgentBase):
         self.assertEqual(len(self.delivered(self.b, "ROUTE", text)), 1)
 
     def test_admit_cli_registers_fleet_from_relay_json(self):
-        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"}, wait=self.AGENT_WAIT)
         self.addCleanup(c.stop)
         c.configure([(self.a, ["ROUTE"])])
         self.assertNotIn("c", self.relay.roster(self.a.token))
@@ -626,7 +633,7 @@ class TestRelayAgent(RelayAgentBase):
         self.assertTrue(wait_for(lambda: c.status() == "ok", 30), c.status() + c.log())
 
     def test_init_then_admit_by_sha_then_messages_flow(self):
-        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"})
+        c = Fleet(self.root, "c", self.relay, {"ROUTE": "live"}, wait=self.AGENT_WAIT)
         self.addCleanup(c.stop)
         p = c.fleet("relay", "init", "--name", "c", "--endpoint", self.relay.url)
         kv = dict(ln.split("=", 1) for ln in p.stdout.splitlines() if "=" in ln and " " not in ln.split("=", 1)[0])
@@ -891,6 +898,7 @@ class _DropProxy:
 class TestRelayAgentFiles(RelayAgentBase):
     """`fleet relay send-file` (#335) between two fleets through real agents and the real relay: 1 MiB in chunks
     under the 64 KiB cap, and the same with one chunk lost on the wire (asked for again, resent, never partial)."""
+    AGENT_WAIT = 1  # latency only: NACK_S=4 and EXPIRE_S=5 stay as they are
 
     def tree(self, total=1024 * 1024):
         src = os.path.join(self.root, "src", "call-0001")
@@ -947,6 +955,7 @@ class TestRelayAgentFiles(RelayAgentBase):
         self.assertEqual(self.dropped(xfer), {})
 
     def test_read_only_file_drop_retries_without_blocking_text_or_losing_chunks(self):
+        self.b.env["FLEET_RELAY_STORAGE_RETRY_MAX_S"] = "0.25"  # a retry soon after the chmod, not 2 or 4 s later
         src, want = self.tree(total=65536)
         drop = os.path.join(self.b.state, "relay", "files")
         os.makedirs(drop, mode=0o500)
@@ -1054,6 +1063,7 @@ def _fake_installer(bindir, tool):
 
 class TestRelayPeerFiles(RelayAgentBase):
     """#362: `fleet relay peer FLEET --files off|on` sets peers.<fleet>.files; join --peer keeps it on a rerun."""
+    AGENT_WAIT = 1
 
     def _cfg(self):
         with open(os.path.join(self.a.state, "relay.json")) as f:

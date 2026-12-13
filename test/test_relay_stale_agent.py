@@ -60,6 +60,8 @@ def pump_once(*a, **k):
 
 
 class StaleBase(ra.RelayAgentBase):
+    AGENT_WAIT = 1  # the agents a test starts long-poll 1 s (latency only); a tick's restart keeps its own 25
+
     def setUp(self):
         super().setUp()
         self.kit = copy_kit(os.path.join(self.root, "kit"))
@@ -188,6 +190,7 @@ class TestTick(StaleBase):
         self.assertEqual(got, texts)
 
     def test_a_file_transfer_in_progress_finishes(self):
+        self.a.wait = self.b.wait = 2  # the restarts must land before the transfer ends: keep the 2 s poll it had
         self.a.env["FLEET_RELAY_FILE_WINDOW"] = "64"
         self.started(self.a, self.b)
         src = os.path.join(self.root, "big.bin")
@@ -213,6 +216,12 @@ class TestTick(StaleBase):
 class TestIdentity(StaleBase):
     """Issue #494: pids get reused, so a saved pid alone never ends the agent."""
 
+    def row(self):
+        """The agent's row in sides.jsonl, as it is now."""
+        with open(self.path(self.b, "side.json")) as f:
+            sid = json.load(f)["id"]
+        return [r for r in ra._lines(os.path.join(self.b.state, "sides.jsonl")) if r["id"] == sid][0]
+
     def edit_row(self, **kv):
         """Change the agent's row in sides.jsonl (a None removes the key); returns the row as it was."""
         with open(self.path(self.b, "side.json")) as f:
@@ -230,8 +239,21 @@ class TestIdentity(StaleBase):
         return was
 
     def other(self):
-        time.sleep(1.2)  # a start has 1 s resolution on macOS
-        p = subprocess.Popen(["sleep", "120"], start_new_session=True)
+        """A process that is not the agent: its start differs from the agent's saved pidStart, so the two share only
+        the pid once edit_row gives it. A start has 1 s resolution on macOS: one spawned in the agent's second is
+        ended and spawned again. The start is read the way lib reads it (fleet_acp_host.proc_start)."""
+        import fleet_acp_host as host
+        agent = self.row().get("pidStart")
+        end = time.monotonic() + 10
+        while True:
+            p = subprocess.Popen(["sleep", "120"], start_new_session=True)
+            start = host.proc_start(p.pid)
+            if start is not None and start != agent:
+                break
+            p.kill()
+            p.wait()
+            self.assertLess(time.monotonic(), end, "every spawn started with the agent (%r)" % agent)
+            time.sleep(0.05)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         return p

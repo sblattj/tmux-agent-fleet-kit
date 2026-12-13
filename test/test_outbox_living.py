@@ -18,6 +18,16 @@ from outbox_living_base import HERE, HOUR, LivingBase  # noqa: E402
 
 
 class Living(LivingBase):
+    # The case lists. The methods that run them are generated after the class, from these.
+    EVERY = "drafted verified staged stale".split()
+    UNCLEAR_STATES = ["unclear", "unclear-journal", "unclear-repaired"]
+    STATES = EVERY + UNCLEAR_STATES + ["sent", "dropped", "drafted+", "unclear+", "dropped+"]
+    CRASH_ADD = ("after:bodies/", "after:parts/", "before:ledger.json", "after:ledger.json")
+    CRASH_COMBINE = ("before:bodies/", "after:bodies/", "before:ledger.json", "after:ledger.json")
+    CHANGES = ("text", "destination", "thread", "app", "attachment")
+    CHANGED_FILE = ("file", "clear", "label", "bytes", "same")
+    KINDS = ("merged", "single")
+
     # ---- merging
 
     def test_two_drafts_for_one_thread_become_one_and_no_text_is_lost(self):
@@ -107,35 +117,36 @@ class Living(LivingBase):
         self.send("d1")
         self.assertEqual([x["id"] for x in self.sent()], ["c1", "d1"])
 
-    def test_a_crash_between_the_steps_of_a_merge(self):
+    # one method per crash point (generated after the class); each case builds its own drafts, so none relies on another
+    def crash_in_add(self, n, crash):
         site = dict(PYTHONPATH=str(self.root / "site"))
-        for n, crash in enumerate(("after:bodies/", "after:parts/", "before:ledger.json", "after:ledger.json")):
-            with self.subTest(step="add", crash=crash):
-                host, new, thread = "h%d" % n, "n%d" % n, "crash-%d" % n
-                self.ready(host, "old text", thread=thread, chat=thread)
-                self.approve(host)
-                self.add(new, "new text", "--join", host, thread=thread, chat=thread, rc=None, CRASH=crash, **site)
-                merged = crash == "after:ledger.json"
-                self.assertEqual("merge" in self.row(host), merged)
-                self.assertEqual((self.odir / "bodies" / (host + ".md")).read_text(), "old text")
-                self.add(new, "new text", "--join", host, thread=thread, chat=thread)  # the lane runs its command again
-                self.assertEqual([p["text"] for p in self.parts(host)["parts"]], ["old text", "new text"])
-                self.send(host, rc=1)
-        for crash in ("before:bodies/", "after:bodies/", "before:ledger.json", "after:ledger.json"):
-            with self.subTest(step="combine", crash=crash):
-                mid = "c" + crash.replace(":", "-").replace("/", "").replace(".", "")
-                self.add(mid, "old text", thread=mid, chat=mid)
-                self.add(mid + "-2", "new text", "--join", mid, thread=mid, chat=mid)
-                token = self.parts(mid)["token"]
-                self.combine(mid, "combined", token, rc=None, CRASH=crash, **site)
-                if crash == "after:ledger.json":
-                    self.assertNotIn("merge", self.row(mid))
-                else:
-                    self.assertEqual([p["text"] for p in self.parts(mid)["parts"]], ["old text", "new text"])
-                    self.fleet("verify", mid, rc=1)
-                    self.combine(mid, "combined", token)
-                self.fleet("verify", mid)
-                self.assertEqual(self.preview(mid)["text"], "combined")
+        host, new, thread = "h%d" % n, "n%d" % n, "crash-%d" % n
+        self.ready(host, "old text", thread=thread, chat=thread)
+        self.approve(host)
+        self.add(new, "new text", "--join", host, thread=thread, chat=thread, rc=None, CRASH=crash, **site)
+        merged = crash == "after:ledger.json"
+        self.assertEqual("merge" in self.row(host), merged)
+        self.assertEqual((self.odir / "bodies" / (host + ".md")).read_text(), "old text")
+        self.add(new, "new text", "--join", host, thread=thread, chat=thread)  # the lane runs its command again
+        self.assertEqual([p["text"] for p in self.parts(host)["parts"]], ["old text", "new text"])
+        self.send(host, rc=1)
+        self.assertEqual(self.sent(), [])
+
+    def crash_in_combine(self, crash):
+        site = dict(PYTHONPATH=str(self.root / "site"))
+        mid = "c" + crash.replace(":", "-").replace("/", "").replace(".", "")
+        self.add(mid, "old text", thread=mid, chat=mid)
+        self.add(mid + "-2", "new text", "--join", mid, thread=mid, chat=mid)
+        token = self.parts(mid)["token"]
+        self.combine(mid, "combined", token, rc=None, CRASH=crash, **site)
+        if crash == "after:ledger.json":
+            self.assertNotIn("merge", self.row(mid))
+        else:
+            self.assertEqual([p["text"] for p in self.parts(mid)["parts"]], ["old text", "new text"])
+            self.fleet("verify", mid, rc=1)
+            self.combine(mid, "combined", token)
+        self.fleet("verify", mid)
+        self.assertEqual(self.preview(mid)["text"], "combined")
         self.assertEqual(self.sent(), [])
 
     def test_drafts_added_at_once(self):
@@ -194,7 +205,8 @@ class Living(LivingBase):
 
     # ---- changed facts
 
-    def test_every_change_voids_the_approval_and_a_recheck_does_not(self):
+    # one method per change (generated after the class); each change readies its own draft
+    def change_voids_the_approval(self, name):
         extra = self.root / "file.txt"
         extra.write_text("x")
         changes = {"text": lambda m: self.add(m, "changed", thread=m, chat=m),
@@ -202,58 +214,59 @@ class Living(LivingBase):
                    "thread": lambda m: self.add(m, "The report is done.\n", thread=m + "-b", chat=m),
                    "app": lambda m: self.add(m, "The report is done.\n", thread=m, chat=m, app="messages"),
                    "attachment": lambda m: self.add(m, "The report is done.\n", "--attachment", str(extra), thread=m, chat=m)}
+        self.assertEqual(sorted(changes), sorted(self.CHANGES))
         self.configure(send={"apps": ["teams", "messages"]})
-        for name, change in changes.items():
-            with self.subTest(name):
-                self.ready(name, thread=name, chat=name)
-                self.approve(name)
-                change(name)
-                self.send(name, rc=1)
-                self.fleet("verify", name)
-                self.assertIn("draft changed", self.send(name, rc=1))
+        self.ready(name, thread=name, chat=name)
+        self.approve(name)
+        changes[name](name)
+        self.send(name, rc=1)
+        self.fleet("verify", name)
+        self.assertIn("draft changed", self.send(name, rc=1))
         self.assertEqual(self.sent(), [])
+
+    def test_every_change_voids_the_approval_and_a_recheck_does_not_same(self):
+        self.configure(send={"apps": ["teams", "messages"]})
         self.ready("same", thread="same", chat="same")
         self.approve("same")
         self.fleet("recheck", "same")
         self.send("same")
         self.assertEqual(len(self.sent()), 1)
 
-    def test_a_changed_file_or_label_voids_a_merged_draft_like_any_other(self):
+    # one method per case and kind (generated after the class); each case has its own id and files
+    def changed_file_or_label(self, name, kind):
         wrong, right = self.root / "wrong.pdf", self.root / "right.pdf"
         wrong.write_text("wrong"), right.write_text("right")
         old, new = ("--attachment", str(wrong)), ("--attachment", str(right))
         # name: (add arguments, label, the files that go out after a fresh preview)
         cases = {"file": (new, None, ["right"]), "clear": (("--clear-attachments",), None, []),
                  "label": ((), "Other", ["wrong"]), "bytes": (None, None, ["changed"]), "same": ((), None, None)}
-        for name, (extra, label, files) in cases.items():
-            for kind in ("merged", "single"):
-                mid = "%s-%s" % (name, kind)
-                with self.subTest(mid):
-                    wrong.write_text("wrong")
-                    if kind == "merged":
-                        self.merged(mid, *old)
-                    else:
-                        self.add(mid, "one", *old, thread=mid, chat=mid)
-                        self.fleet("verify", mid)
-                        self.approve(mid)
-                    before = len(self.sent())
-                    if extra is None:
-                        wrong.write_text("changed")  # the same path, and nobody runs add
-                    else:
-                        self.add(mid, "one", *extra, thread=mid, chat=label or mid)
-                    if files is None:  # control: nothing changed, so the approval still counts
-                        self.send(mid)
-                        self.assertEqual(self.files()[-1], ["wrong"])
-                        continue
-                    self.assertEqual(self.row(mid)["state"], "verified" if extra is None else "stale")
-                    self.send(mid, rc=1)
-                    self.fleet("verify", mid)
-                    self.assertIn("draft changed", self.send(mid, rc=1))
-                    self.assertEqual(len(self.sent()), before)
-                    card, _ = self.approve(mid)
-                    self.assertEqual(card["destination"], label or mid)
-                    self.send(mid)
-                    self.assertEqual(self.files()[-1], files)
+        self.assertEqual(sorted(cases), sorted(self.CHANGED_FILE))
+        extra, label, files = cases[name]
+        mid = "%s-%s" % (name, kind)
+        if kind == "merged":
+            self.merged(mid, *old)
+        else:
+            self.add(mid, "one", *old, thread=mid, chat=mid)
+            self.fleet("verify", mid)
+            self.approve(mid)
+        before = len(self.sent())
+        if extra is None:
+            wrong.write_text("changed")  # the same path, and nobody runs add
+        else:
+            self.add(mid, "one", *extra, thread=mid, chat=label or mid)
+        if files is None:  # control: nothing changed, so the approval still counts
+            self.send(mid)
+            self.assertEqual(self.files()[-1], ["wrong"])
+            return
+        self.assertEqual(self.row(mid)["state"], "verified" if extra is None else "stale")
+        self.send(mid, rc=1)
+        self.fleet("verify", mid)
+        self.assertIn("draft changed", self.send(mid, rc=1))
+        self.assertEqual(len(self.sent()), before)
+        card, _ = self.approve(mid)
+        self.assertEqual(card["destination"], label or mid)
+        self.send(mid)
+        self.assertEqual(self.files()[-1], files)
 
     def test_each_text_keeps_its_own_files(self):
         path = {}
@@ -330,16 +343,19 @@ class Living(LivingBase):
 
     # ---- which state allows which verb
 
-    def test_each_verb_against_each_state(self):
-        every = "drafted verified staged stale".split()
+    def verb_table(self):
+        every, unclear = self.EVERY, self.UNCLEAR_STATES
         # verb: the states that allow it. "+" means: other texts wait to be combined.
-        unclear = ["unclear", "unclear-journal", "unclear-repaired"]
         table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "drop-ask": every + ["drafted+"], "merge": ["drafted+"],
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
                  # #619: only a send recorded on a person's word, or an open sent N question, is undone; none here
                  "mark-unsent": [], "repair-approvals": None}
+        return every, unclear, table, self.STATES
+
+    def test_each_verb_against_each_state(self):
+        every, unclear, table, names = self.verb_table()
         code = ("import json, sys; sys.path.insert(0, %r); import fleet_outbox as o; "
                 "print(json.dumps([sorted(o.VERBS), o.STATES]))" % str(HERE.parent / "lib"))
         verbs, states = json.loads(subprocess.check_output([sys.executable, "-c", code], env=self.env, timeout=30))
@@ -351,6 +367,14 @@ class Living(LivingBase):
         # plan write only refresh.json, while check and event hand moved drafts to the dispatcher, which writes the ledger
         # under its own lock (test_outbox_dispatch covers that half)
         self.assertEqual(commands - set(table), reads | {"sync", "tick", "refresh", "refresh-dispatch"})
+        self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
+        self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
+        self.assertEqual(sorted(x for x in dir(self) if x.startswith("test_each_verb_against_state_")),
+                         sorted("test_each_verb_against_state_" + _slug(n.replace("+", "_plus")) for n in names))
+
+    # one method per state (generated after the class); each rebuilds the state from an empty one, so none relies on another
+    def each_verb_in_state(self, state):
+        every, unclear, table, names = self.verb_table()
 
         def torn():
             with (self.odir / "approvals.jsonl").open("a") as f:
@@ -382,59 +406,56 @@ class Living(LivingBase):
             if kind == "dropped":
                 self.fleet("drop", "d1", *(["--with-merged"] if plus else []))
 
-        names = every + unclear + ["sent", "dropped", "drafted+", "unclear+", "dropped+"]
-        self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
-        for state in names:
-            shutil.rmtree(str(self.state))
-            self.state.mkdir()
-            self.answer_with('{"sent":true,"mid":"first-mid"}')
-            make(state)
-            self.answer_with('{"sent":true,"mid":"first-mid"}')
-            real = json.loads(self.fleet("show", "d1", "--json"))
-            word = {"unclear": "delivery-unclear"}.get(state.rstrip("+").split("-")[0], state.rstrip("+"))
-            self.assertEqual((real["state"], bool(real.get("merge"))), (word, state.endswith("+")), state)
-            kept = self.root / "kept"
-            shutil.copytree(str(self.state), str(kept))
-            token = (real.get("merge") or {}).get("token", "0" * 12)
-            attempt = json.loads(self.fleet("show", "d1", "--json")).get("approval") or "ap-none"
-            if state.startswith("unclear"):
-                self.tick(int(time.time()) + 2 * HOUR)
-                attempt = re.match(r"\[outbox d1 (\S+)\]", self.questions()[-1]["question"]).group(1)
-            for verb, allowed in table.items():
-                if allowed is None:
-                    continue
-                with self.subTest(state=state, verb=verb):
-                    shutil.rmtree(str(self.state))
-                    shutil.copytree(str(kept), str(self.state))
-                    ok = state in allowed
-                    args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
-                            "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
-                            "approve": ["--version", "v", "--words", "send 1"],
-                            "drop-ask": ["--reason", "moot"], "mark-unsent": ["--reason", "moot"],
-                            "drop": ["--with-merged"] if state.endswith("+") else [],
-                            # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
-                            "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
-                    desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox",
-                            "mark-sent": "human", "mark-unsent": "human"}.get(verb)
-                    if ok and verb == "approve":
-                        card = self.preview("d1")
-                        args = ["--version", card["version"], "--words", "send %d" % card["number"]]
-                    if ok and verb == "send":
-                        self.approve("d1")
-                    rc = 0 if ok else 1
-                    if not ok and verb == "approve":  # its card was shown, so only the state is left to refuse it
-                        self.edit("d1", sendPreview=dict(self.row("d1").get("sendPreview") or {}, version="v"))
-                        rc = 4 if word in ("drafted", "stale") else 1  # 4: changed since the card, show a new one
-                    before = self.tree()
-                    out = self.fleet(verb, "d1", *args, desk=desk, rc=rc, text="other text")
-                    if ok:
-                        self.assertNotEqual(self.tree(), before)
-                    else:
-                        why = ("a previous attempt is spent" if verb == "send" and state in unclear else
-                               "aren't combined yet" if state == "drafted+" and verb not in ("answer", "approve") else word)
-                        self.assertIn(why, out)  # refused because of the state, not the desk or the usage
-                        self.assertEqual(self.tree(), before)
-            shutil.rmtree(str(kept))
+        shutil.rmtree(str(self.state))
+        self.state.mkdir()
+        self.answer_with('{"sent":true,"mid":"first-mid"}')
+        make(state)
+        self.answer_with('{"sent":true,"mid":"first-mid"}')
+        real = json.loads(self.fleet("show", "d1", "--json"))
+        word = {"unclear": "delivery-unclear"}.get(state.rstrip("+").split("-")[0], state.rstrip("+"))
+        self.assertEqual((real["state"], bool(real.get("merge"))), (word, state.endswith("+")), state)
+        kept = self.root / "kept"
+        shutil.copytree(str(self.state), str(kept))
+        token = (real.get("merge") or {}).get("token", "0" * 12)
+        attempt = json.loads(self.fleet("show", "d1", "--json")).get("approval") or "ap-none"
+        if state.startswith("unclear"):
+            self.tick(int(time.time()) + 2 * HOUR)
+            attempt = re.match(r"\[outbox d1 (\S+)\]", self.questions()[-1]["question"]).group(1)
+        for verb, allowed in table.items():
+            if allowed is None:
+                continue
+            with self.subTest(state=state, verb=verb):
+                shutil.rmtree(str(self.state))
+                shutil.copytree(str(kept), str(self.state))
+                ok = state in allowed
+                args = {"add": ["--chat", "Pat", "--app", "teams", "--thread", "t-1", "--text-file", "-"],
+                        "merge": ["--token", token, "--text-file", "-"], "answer": ["not-sent", "--attempt", attempt],
+                        "approve": ["--version", "v", "--words", "send 1"],
+                        "drop-ask": ["--reason", "moot"], "mark-unsent": ["--reason", "moot"],
+                        "drop": ["--with-merged"] if state.endswith("+") else [],
+                        # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
+                        "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
+                desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox",
+                        "mark-sent": "human", "mark-unsent": "human"}.get(verb)
+                if ok and verb == "approve":
+                    card = self.preview("d1")
+                    args = ["--version", card["version"], "--words", "send %d" % card["number"]]
+                if ok and verb == "send":
+                    self.approve("d1")
+                rc = 0 if ok else 1
+                if not ok and verb == "approve":  # its card was shown, so only the state is left to refuse it
+                    self.edit("d1", sendPreview=dict(self.row("d1").get("sendPreview") or {}, version="v"))
+                    rc = 4 if word in ("drafted", "stale") else 1  # 4: changed since the card, show a new one
+                before = self.tree()
+                out = self.fleet(verb, "d1", *args, desk=desk, rc=rc, text="other text")
+                if ok:
+                    self.assertNotEqual(self.tree(), before)
+                else:
+                    why = ("a previous attempt is spent" if verb == "send" and state in unclear else
+                           "aren't combined yet" if state == "drafted+" and verb not in ("answer", "approve") else word)
+                    self.assertIn(why, out)  # refused because of the state, not the desk or the usage
+                    self.assertEqual(self.tree(), before)
+        shutil.rmtree(str(kept))
 
     def test_a_merged_away_id_follows_the_state_of_the_draft_that_holds_its_text(self):
         for state in ("open", "unclear", "sent", "dropped"):
@@ -544,6 +565,37 @@ class Living(LivingBase):
         self.approve("w2")
         self.send("w2")
         self.assertEqual([x["text"] for x in self.sent()], ["Text of w2."])
+
+
+# One method per case, so the runner can spread them over shards. Each body is a helper above; the case lists are defined once.
+def _slug(text):
+    return re.sub(r"\W+", "_", text).strip("_")
+
+
+def _add_cases():
+    def make(call, *args):
+        return lambda self: call(self, *args)
+
+    def put(name, call, *args):
+        method = make(call, *args)
+        method.__name__ = name
+        setattr(Living, name, method)
+
+    for n, crash in enumerate(Living.CRASH_ADD):
+        put("test_a_crash_between_the_steps_of_a_merge_add_" + _slug(crash), Living.crash_in_add, n, crash)
+    for crash in Living.CRASH_COMBINE:
+        put("test_a_crash_between_the_steps_of_a_merge_combine_" + _slug(crash), Living.crash_in_combine, crash)
+    for name in Living.CHANGES:
+        put("test_every_change_voids_the_approval_and_a_recheck_does_not_" + name, Living.change_voids_the_approval, name)
+    for name in Living.CHANGED_FILE:
+        for kind in Living.KINDS:
+            put("test_a_changed_file_or_label_voids_a_merged_draft_like_any_other_%s_%s" % (name, kind),
+                Living.changed_file_or_label, name, kind)
+    for state in Living.STATES:
+        put("test_each_verb_against_state_" + _slug(state.replace("+", "_plus")), Living.each_verb_in_state, state)
+
+
+_add_cases()
 
 
 if __name__ == "__main__":

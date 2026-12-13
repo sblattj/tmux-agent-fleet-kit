@@ -86,9 +86,11 @@ byte for byte, and each is read in one place (`test/test_speed_knob_defaults.py`
 | FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT | `8` | lib/fleet_browse.py | the sweep's cdp-toolkit close call |
 | FLEET_DECIDE_LESSONS_LOCK_WAIT | `2` | lib/fleet_decide_lessons.py | seconds a lessons write waits for its lock |
 | FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT | `15` | lib/fleet_outbox_living.py | one adapter command inside an outbox tick |
+| FLEET_OUTBOX_LOOK_BUDGET | `10` | lib/fleet_outbox_living.py | seconds a tick keeps starting new chat looks |
 | FLEET_OUTBOX_TICK_LOCK_WAIT | `5` | lib/fleet_outbox_living.py | seconds a tick waits for the ledger lock |
 | FLEET_PR_GRANT_DB_TIMEOUT | `5` | lib/fleet_pr_grant.py | sqlite busy timeout on the grant database |
 | FLEET_RELAY_AGENT_BACKOFF_START | `1.0` | lib/fleet_relay_agent.py | the relay agent's first retry wait (doubles to `BACKOFF_MAX`) |
+| FLEET_RELAY_STORAGE_RETRY_MAX_S | `300` | lib/fleet_relay.py | the longest wait between two local storage retries of a held text or file (`RETRY_MAX_DELAY_S`; the wait doubles up to it) |
 
 ## State layout ($FLEET_STATE)
 

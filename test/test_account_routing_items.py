@@ -606,46 +606,54 @@ class TestItems(RoutingBase):
         self.relay_rounds()
         self.assertEqual((self.outgoing(), len(self.poll(self.b))), ([], 1))
 
-    def test_kill_at_every_step_of_the_relay(self):
+    def kill_at_every_step_of_the_relay(self, side):
         self.claim()
-        for side in ("send", "receive", "receipt"):
-            for at in range(1, 120):
-                name = "%s%d" % (side, at)
-                self.export(self.a, "mail", self.mail(name, THEIRS))
-                self.poll(self.a)
-                if side != "send":
-                    self.pump(self.a)
-                if side == "receipt":
-                    self.pump(self.b)
-                left = [at]
+        for at in range(1, 120):
+            name = "%s%d" % (side, at)
+            self.export(self.a, "mail", self.mail(name, THEIRS))
+            self.poll(self.a)
+            if side != "send":
+                self.pump(self.a)
+            if side == "receipt":
+                self.pump(self.b)
+            left = [at]
 
-                def step(real):
-                    def call(*a, **k):
-                        left[0] -= 1
-                        if left[0] == 0:
-                            raise Killed()
-                        return real(*a, **k)
-                    return call
+            def step(real):
+                def call(*a, **k):
+                    left[0] -= 1
+                    if left[0] == 0:
+                        raise Killed()
+                    return real(*a, **k)
+                return call
 
-                try:
-                    with patch.object(os, "replace", step(os.replace)), patch.object(os, "unlink", step(os.unlink)):
-                        self.pump(self.b if side == "receive" else self.a)
-                except Killed:
-                    pass
-                doc = self.outgoing()
+            try:
+                with patch.object(os, "replace", step(os.replace)), patch.object(os, "unlink", step(os.unlink)):
+                    self.pump(self.b if side == "receive" else self.a)
+            except Killed:
+                pass
+            doc = self.outgoing()
+            self.relay_rounds()
+            if self.outgoing():  # a transfer cut off half way runs into its retry time
+                self.edit_owner(next=0)
+                with self.at(self.a):
+                    relay_file.stop_transfer(self.outgoing()[0]["xfers"][-1], "no answer")
+                self.pump(self.a)
+                self.edit_owner(next=0)
                 self.relay_rounds()
-                if self.outgoing():  # a transfer cut off half way runs into its retry time
-                    self.edit_owner(next=0)
-                    with self.at(self.a):
-                        relay_file.stop_transfer(self.outgoing()[0]["xfers"][-1], "no answer")
-                    self.pump(self.a)
-                    self.edit_owner(next=0)
-                    self.relay_rounds()
-                self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-" + name], doc)
-                self.assertEqual((self.outgoing(), self.poll(self.a)), ([], []))
-                if left[0] > 0:
-                    break
-            self.assertGreater(at, 2, side)
+            self.assertEqual([r["id"].split("~")[0] for r in self.poll(self.b)], ["m-" + name], doc)
+            self.assertEqual((self.outgoing(), self.poll(self.a)), ([], []))
+            if left[0] > 0:
+                break
+        self.assertGreater(at, 2, side)
+
+    def test_kill_at_every_step_of_the_relay_send(self):
+        self.kill_at_every_step_of_the_relay("send")
+
+    def test_kill_at_every_step_of_the_relay_receive(self):
+        self.kill_at_every_step_of_the_relay("receive")
+
+    def test_kill_at_every_step_of_the_relay_receipt(self):
+        self.kill_at_every_step_of_the_relay("receipt")
 
 
 if __name__ == "__main__":

@@ -20,9 +20,11 @@ PY = [
     ("fleet_browse", "SWEEP_CLOSE_TIMEOUT", "FLEET_BROWSE_SWEEP_CLOSE_TIMEOUT", 8),
     ("fleet_decide_lessons", "LOCK_WAIT", "FLEET_DECIDE_LESSONS_LOCK_WAIT", 2),
     ("fleet_outbox_living", "TICK_ADAPTER_TIMEOUT", "FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT", 15),
+    ("fleet_outbox_living", "LOOK_BUDGET", "FLEET_OUTBOX_LOOK_BUDGET", 10),
     ("fleet_outbox_living", "TICK_LOCK_WAIT", "FLEET_OUTBOX_TICK_LOCK_WAIT", 5),
     ("fleet_pr_grant", "DB_BUSY_TIMEOUT", "FLEET_PR_GRANT_DB_TIMEOUT", 5),
     ("fleet_relay_agent", "BACKOFF_START", "FLEET_RELAY_AGENT_BACKOFF_START", 1.0),
+    ("fleet_relay", "RETRY_MAX_DELAY_S", "FLEET_RELAY_STORAGE_RETRY_MAX_S", 300),
 ]
 SH = [("bin/fleet-desks-restart", "FLEET_DESKS_RESTART_POLL", "3")]
 

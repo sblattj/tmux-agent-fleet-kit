@@ -180,8 +180,10 @@ class Scratch(unittest.TestCase):
         self.env.update(FLEET_STATE=str(self.state), FLEET_OUTBOX_CONFIG=str(self.config), FLEET_OUTBOX_TIMEOUT="20",
                         FIXTURE=str(self.root), HOME=str(self.home), TMUX_TMPDIR=str(self.root / "tmux"),
                         FLEET_TMUX_SOCKET="messages-send-%d" % os.getpid(), PYTHONDONTWRITEBYTECODE="1",
-                        PYTHONPATH=str(self.root / "site"), FLEET_MESSAGES_PROOF_WAIT="1",
+                        PYTHONPATH=str(self.root / "site"), FLEET_MESSAGES_PROOF_WAIT="0",
                         PATH=str(self.root / "bin") + os.pathsep + self.env["PATH"])
+        # No wait for a late row: the fake osascript commits its row before it exits, so the one check made right after
+        # the press sees it. A test that wants the wait itself sets "1" (see test_a_row_that_proves_nothing_is_unclear_an_old_row).
         # The public layout of the tables, only the columns the sender reads.
         with sqlite3.connect(str(self.db)) as db:
             db.executescript(
@@ -532,14 +534,25 @@ class Messages(Scratch):
         self.assertIn("the fleet can't check this chat", q["question"])
         self.assertNotIn("the chat was checked", q["question"])
 
-    def test_a_row_that_proves_nothing_is_unclear(self):
-        other = "iMessage;-;+15555550199"
-        for mode in ({"is-sent": 0}, {"error": 22}, {"from-me": 0}, {"text": "Something else"}, {"lands-in": other},
-                     {"lands-in": GROUP}, {"lands-in": SMS}, {"rows": 2}, {"age": 3600}):
-            with self.subTest(mode):
-                self.setUp()
-                self.chats(PERSON, GROUP, other, SMS)  # SMS: the same number, but not the chat that was pressed
-                self.unclear(**mode)
+    def proves_nothing(self, mode):
+        self.chats(PERSON, GROUP, OTHER, SMS)  # SMS: the same number, but not the chat that was pressed
+        self.unclear(**mode)
+
+    def test_a_row_that_proves_nothing_is_unclear_an_old_row(self):
+        # The one no-proof press that keeps the real wait: the sender must wait the bound out before it gives up.
+        self.env["FLEET_MESSAGES_PROOF_WAIT"] = "1"
+        self.chats(PERSON, GROUP, OTHER, SMS)
+        self.mode(age=3600)
+        self.ready("m1")
+        self.approve("m1")
+        out = self.send("m1")
+        # From the press (the fake touches "pressed" once its row is in) to the end of the send: the wait itself.
+        waited = time.time() - (self.root / "pressed").stat().st_mtime
+        self.assertGreaterEqual(waited, 1.0, "the proof wait was skipped")
+        self.assertEqual((self.state_of("m1"), len(self.presses())), ("delivery-unclear", 1))
+        self.assertNotIn("private", out)
+        self.send("m1", rc=1)
+        self.assertEqual(len(self.presses()), 1)
 
     def test_a_press_error_with_a_row_is_sent_and_without_one_is_unclear(self):
         self.mode(**{"press-error": True})
@@ -589,19 +602,16 @@ class Messages(Scratch):
             db.commit()
             db.close()
 
-    def test_an_unreadable_database_is_refused_before_the_press(self):
-        for how in ("locked out", "missing", "garbage", "another layout"):
-            with self.subTest(how):
-                self.setUp()
-                self.ready("m1")
-                self.approve("m1")
-                self.break_database(how)
-                out = self.send("m1", rc=4)
-                self.assertIn("Full Disk Access", out)
-                self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
-                self.assertEqual(self.preview("m1")["delivery"], {"way": "copy", "reason": sender.REASONS["no-database"]})
-                self.fleet("copy", "m1")
-                self.assertEqual((self.root / "clipboard").read_text(), "Lunch at one?")
+    def refuses_an_unreadable_database(self, how):
+        self.ready("m1")
+        self.approve("m1")
+        self.break_database(how)
+        out = self.send("m1", rc=4)
+        self.assertIn("Full Disk Access", out)
+        self.assertEqual((self.lines("argv"), self.state_of()), ([], "verified"))
+        self.assertEqual(self.preview("m1")["delivery"], {"way": "copy", "reason": sender.REASONS["no-database"]})
+        self.fleet("copy", "m1")
+        self.assertEqual((self.root / "clipboard").read_text(), "Lunch at one?")
 
     def test_a_failed_chat_lookup_is_a_copy_and_uses_up_no_approval(self):
         self.ready("m1", thread=HANDLE)
@@ -691,43 +701,41 @@ class Messages(Scratch):
             self.send("m1", rc=1)
             self.assertEqual(len(self.presses()), count)
 
-    def test_a_press_that_outlives_the_outbox_still_counts_as_running(self):
-        for count in (1, 2):  # the outbox alone, then the outbox and the sender
-            with self.subTest(count):
-                self.setUp()
-                self.mode(rows=0)
-                self.ready("m1")
-                self.approve("m1")
-                hold = self.root / "hold"
-                hold.touch()
-                self.addCleanup(lambda path=hold: path.exists() and path.unlink())
-                p = living.LivingBase.start(self, "send", "m1", desk="outbox", signal="pressed")
-                pids = json.loads((self.root / "pids").read_text())
-                for pid in pids[:count]:
-                    os.kill(pid, signal.SIGKILL)
-                p.communicate(timeout=30)
-                os.kill(pids[2], 0)  # osascript still runs
-                this = self.row("m1")["approval"]
-                answer = ("answer", "m1", "not-sent", "--attempt", this)
-                self.assertIn("is being sent right now", self.fleet(*answer, desk="decide", rc=1))
-                self.tick()
-                self.assertEqual(self.questions(), [])
-                self.send("m1", rc=1)
-                self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", 1))
-                hold.unlink()
-                due = time.monotonic() + 20
-                while time.monotonic() < due and subprocess.run(["ps", "-p", ",".join(map(str, pids))],
-                                                                stdout=subprocess.DEVNULL).returncode == 0:
-                    time.sleep(.05)
-                self.fleet(*answer, desk="decide")  # the control: nothing runs any more
-                self.assertEqual((self.state_of(), len(self.presses())), ("verified", 1))
+    def press_outlives(self, count):  # the outbox alone, then the outbox and the sender
+        self.mode(rows=0)
+        self.ready("m1")
+        self.approve("m1")
+        hold = self.root / "hold"
+        hold.touch()
+        self.addCleanup(lambda path=hold: path.exists() and path.unlink())
+        p = living.LivingBase.start(self, "send", "m1", desk="outbox", signal="pressed")
+        pids = json.loads((self.root / "pids").read_text())
+        for pid in pids[:count]:
+            os.kill(pid, signal.SIGKILL)
+        p.communicate(timeout=30)
+        os.kill(pids[2], 0)  # osascript still runs
+        this = self.row("m1")["approval"]
+        answer = ("answer", "m1", "not-sent", "--attempt", this)
+        self.assertIn("is being sent right now", self.fleet(*answer, desk="decide", rc=1))
+        self.tick()
+        self.assertEqual(self.questions(), [])
+        self.send("m1", rc=1)
+        self.assertEqual((self.state_of(), len(self.presses())), ("delivery-unclear", 1))
+        hold.unlink()
+        due = time.monotonic() + 20
+        while time.monotonic() < due and subprocess.run(["ps", "-p", ",".join(map(str, pids))],
+                                                        stdout=subprocess.DEVNULL).returncode == 0:
+            time.sleep(.05)
+        self.fleet(*answer, desk="decide")  # the control: nothing runs any more
+        self.assertEqual((self.state_of(), len(self.presses())), ("verified", 1))
 
-    def test_a_timeout_during_the_press_is_unclear_and_one_before_it_is_stopped(self):
+    def test_a_timeout_during_the_press_is_unclear(self):
         self.env["FLEET_OUTBOX_TIMEOUT"] = "3"
         (self.root / "hold").touch()
         self.unclear(rc=1)
         (self.root / "hold").unlink()
-        self.setUp()
+
+    def test_a_timeout_before_the_press_is_stopped(self):
         self.env["FLEET_OUTBOX_TIMEOUT"] = "3"
         self.mode(**{"find-slow": True})
         self.go(rc=1)
@@ -784,6 +792,36 @@ class Messages(Scratch):
                 first.result()
             self.assertEqual(second, (4, ""))  # while another one presses, "nothing was sent" would be untrue
         self.assertEqual(len(self.presses()), 2)
+
+
+# One method per case, so that each runs from a fresh setUp and the test shards balance.
+OTHER = "iMessage;-;+15555550199"
+NOTHING_PROVED = (("is_sent_0", {"is-sent": 0}), ("error_22", {"error": 22}), ("not_from_me", {"from-me": 0}),
+                  ("other_text", {"text": "Something else"}), ("lands_in_another_person", {"lands-in": OTHER}),
+                  ("lands_in_the_group", {"lands-in": GROUP}), ("lands_in_sms", {"lands-in": SMS}), ("two_rows", {"rows": 2}))
+# The ninth mode, {"age": 3600}, is test_a_row_that_proves_nothing_is_unclear_an_old_row (it keeps the proof wait).
+UNREADABLE = ("locked out", "missing", "garbage", "another layout")
+OUTLIVES = ((1, "the_outbox_alone"), (2, "the_outbox_and_the_sender"))
+
+
+def _nothing(mode):
+    return lambda self: self.proves_nothing(mode)
+
+
+def _unreadable(how):
+    return lambda self: self.refuses_an_unreadable_database(how)
+
+
+def _outlives(count):
+    return lambda self: self.press_outlives(count)
+
+
+for _name, _mode in NOTHING_PROVED:
+    setattr(Messages, "test_a_row_that_proves_nothing_is_unclear_" + _name, _nothing(_mode))
+for _how in UNREADABLE:
+    setattr(Messages, "test_an_unreadable_database_is_refused_before_the_press_" + _how.replace(" ", "_"), _unreadable(_how))
+for _count, _name in OUTLIVES:
+    setattr(Messages, "test_a_press_that_outlives_the_outbox_still_counts_as_running_" + _name, _outlives(_count))
 
 
 class OtherSystem(Scratch):
