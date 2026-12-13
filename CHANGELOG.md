@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## v1.0.10 (2026-12-12)
+
+v1.0.9 was never tagged; this release carries its changes.
+
 ### Added
 
 - The info pane (fixes #659). `fleet info-pane` is the burn pane grown into one full-height pane with five views: `1` lanes (the burn lanes, plus the selected lane's status line pieces: dir and branch with its file counts, model, effort and mode, subagents, unread inbox, a waiting dialog, context, tokens with the cache hit share, sandbox, and tasks, artifacts and editor mode as `?`), `2` calls (the `lc --tui` groups and answers, the same code), `3` outbox (drafts, read-only), `4` desks (with unread inbox and park policy) and `5` usage (fleet totals, weekly bars, top burners, 5h and 7d per account from `ach`, the active account, the other accounts). Two header lines, a view bar, the list, the selected row's detail in the bottom third, a status line and a key line. Every piece is on, and roles.toml `info_pieces_off` turns any of them off by id. `fleet info-pane --json` adds the pieces. `fleet burn-pane` and `deska_burn_pane` stay as aliases; deskA runs `fleet info-pane --watch 30`, and the pane titles itself `INFO`. Tokens only.
