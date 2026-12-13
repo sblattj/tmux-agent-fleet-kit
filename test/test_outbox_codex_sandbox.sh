@@ -54,6 +54,7 @@ t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1"
 # ---- the stub chat: a local listener that logs one line per request path
 cat > "$T/listener.py" <<'EOS'
 import http.server, sys
+from loopback_httpd import Server  # copied next to this file: no reverse DNS lookup at bind (#367)
 log, portfile = sys.argv[1], sys.argv[2]
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
@@ -62,10 +63,11 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *a):
         pass
-s = http.server.HTTPServer(("127.0.0.1", 0), H)
+s = Server(("127.0.0.1", 0), H)
 open(portfile + ".tmp", "w").write(str(s.server_port)); __import__("os").rename(portfile + ".tmp", portfile)
 s.serve_forever()
 EOS
+cp "$HERE/loopback_httpd.py" "$T/"
 python3 "$T/listener.py" "$T/chat.log" "$T/port" & LPID=$!
 t "the stub chat is listening" wait_for "$T/port"
 PORT=$(cat "$T/port")

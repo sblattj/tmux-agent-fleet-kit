@@ -8,7 +8,11 @@ reason, the command's output). Prints its port on stdout, then serves until kill
 """
 import json
 import os
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import sys
+from http.server import BaseHTTPRequestHandler
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loopback_httpd import ThreadingServer  # no reverse DNS lookup at bind (#367)
 
 CMD = os.environ["STUB_CMD"]
 LOG = os.environ["STUB_LOG"]
@@ -59,6 +63,6 @@ class Handler(BaseHTTPRequestHandler):
             {"type": "response.completed", "response": {"id": rid, "usage": usage}}]))
 
 
-srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+srv = ThreadingServer(("127.0.0.1", 0), Handler)
 print(srv.server_address[1], flush=True)
 srv.serve_forever()
