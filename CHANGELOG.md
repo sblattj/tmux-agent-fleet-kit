@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `test_lc_tui.py` and `test_burn_pane.py` pass on Linux (fixes #682). Their pty helper stopped at the first EIO from the pty master and checked once whether the pane had exited. On Linux that EIO comes while the child is still exiting, so the check could fail at once. The helper now waits for the child for the rest of the bound once the pty closes. A regression test in each file closes the tty before exiting.
+
 ## v1.0.10 (2026-12-12)
 
 v1.0.9 was never tagged; this release carries its changes.

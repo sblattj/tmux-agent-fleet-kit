@@ -553,12 +553,22 @@ class Pty:
             if r:
                 try:
                     chunk = os.read(self.master, 65536)
-                except OSError:
-                    break
+                except OSError:  # Linux: EIO once the last slave fd closes
+                    chunk = b""
                 if not chunk:
+                    self.reap(deadline)
                     break
                 self.buf += chunk
         return ok(self.frames())
+
+    def reap(self, deadline):
+        """The pty has closed, so nothing more will be drawn. Wait for the child with what is left of the bound: on
+        Linux the master reads EIO while the child is still exiting, before poll() can see it, so an exit check
+        made at that moment would fail long before its bound (#682)."""
+        try:
+            self.p.wait(timeout=max(0.0, deadline - time.time()))
+        except subprocess.TimeoutExpired:
+            pass
 
     def close(self):
         if self.p.poll() is None:
@@ -1259,6 +1269,16 @@ class Proxied(Base):
         self.usage("dw", (900, 3000, 0))
         out = self.run_pane("--width", "100")
         self.assertRegex(out, r"(?m)^WATCH\s.*retired desk$")
+
+
+class PtyExit(Base):
+    """#682: a child that closes its tty and exits a moment later. On Linux the master reads EIO at the close, and an
+    exit check made right then used to fail at once."""
+
+    def test_an_exit_check_outlives_the_tty_closing_first(self):
+        t = Pty(self, [], 40, rows=10, argv=["/bin/sh", "-c", "exec 0<&- 1>&- 2>&-; sleep 1; exit 0"])
+        self.assertTrue(t.until(lambda fs: t.p.poll() is not None, 20))
+        self.assertEqual(t.p.wait(timeout=10), 0)
 
 
 if __name__ == "__main__":
