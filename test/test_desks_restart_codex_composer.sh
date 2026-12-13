@@ -30,8 +30,12 @@ t "setup: INBOX is up on codex with the launch proof" test "$rc:$(pane INBOX | c
 t "control: the stub dropped the first /rename Enter, as Codex can" grep -qx "/rename INBOX" "$FLEET_STATE/INBOX.dropped-enter"
 t "after desks up: the box holds no text the kit typed" box_empty || printf '    %s\n' "$(idle 2>&1)"
 
+# issue #701: a resume of a session that already has its name types nothing (test_codex_resume_no_rename.sh). The
+# restarts here drop the name first, as for an old session or one renamed elsewhere, so the resume still types
+# /rename and #567's path runs.
+unname() { rm -f "${CODEX_HOME:?}/session_index.jsonl"; }
 for n in 1 2; do
-  p0=$(pane INBOX); : > "$FLEET_STATE/INBOX.dropped-enter"
+  p0=$(pane INBOX); : > "$FLEET_STATE/INBOX.dropped-enter"; unname
   out=$("$FLEET" desks restart INBOX --poll 0.2 --timeout 15 --wait 2>&1); rc=$?
   t "restart $n: exits 0, not blocked by the box" test $rc -eq 0 || printf '    %s\n' "$out" | tail -5
   t "restart $n: never waited on the box" bash -c '! printf "%s" "$1" | grep -qE "still busy|typed text in the input|more input lines"' _ "$out"
@@ -55,7 +59,7 @@ t "a person's text: still in the box" box_has "my own note"
 tm send-keys -t "$(pane INBOX)" C-u
 t "setup: the person cleared their text" box_empty
 echo " and more" > "$FLEET_STATE/stub-codex.startup-draft-extra"
-k0=$(keys_len)
+k0=$(keys_len); unname
 out=$("$FLEET" desks restart INBOX --poll 0.2 --timeout 15 --wait 2>&1); rc=$?
 t "other text: the restart itself goes on" test $rc -eq 0 || printf '    %s\n' "$out" | tail -5
 t "other text: still in the box" box_has "/rename INBOX and more"

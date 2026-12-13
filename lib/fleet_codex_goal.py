@@ -617,7 +617,12 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
                 return expected_sid
             if not moving:
                 raise RuntimeError("the session already has a different active goal")
-            _submit(pane, "/goal clear", wait, permitted)
+            try:
+                _submit(pane, "/goal clear", wait, permitted)
+            except RuntimeError as err:  # issue #701: first submit of a named resume, as below
+                if CLEARED_OWN not in str(err):
+                    raise
+                _submit(pane, "/goal clear", wait, permitted)
             if not _poll(lambda: goal_row(name, expected_sid) is None, confirm):
                 raise RuntimeError("the archived Codex session did not clear its prior goal")
 
@@ -630,7 +635,15 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
         return permitted() and (not expected_sid or pane_session(name, pane) == expected_sid)
 
     try:
-        _submit(pane, command, wait, same_session)
+        try:
+            _submit(pane, command, wait, same_session)
+        except RuntimeError as err:
+            # Issue #701: a resume whose thread already has its name types no /rename, so /goal can be the first
+            # submit into Codex's startup composer and meet the dropped Enter #567 found. _submit cleared exactly our
+            # own command (CLEARED_OWN), so Codex has not taken it: type it once more.
+            if CLEARED_OWN not in str(err):
+                raise
+            _submit(pane, command, wait, same_session)
     except RuntimeError as error:
         if expected_sid and permitted() and pane_session(name, pane) != expected_sid:
             raise RuntimeError("the Codex pane switched away from the roster session during re-arm") from error
@@ -749,16 +762,76 @@ def _reported_ui(pane, owned, wait, hard=None, name=None):
     raise RuntimeError(why + ("; last screen in %s" % saved if saved else ""))
 
 
-def _rename(pane, name, wait, retry_wait, owned):
-    """Type /rename NAME. Issue #567: when Codex leaves it unsent, _submit clears it (it is exactly ours) and it is typed
-    once more, waiting up to retry_wait for the box (by then Codex's startup composer has handed over). A second miss
-    is cleared the same way and raises."""
+def _db_names(name, sid):
+    """(name, title) of thread `sid` in Codex's state db, or None when it has no row or can't be read. Read only."""
+    db = codex_home(name) / "state_5.sqlite"
+    if not db.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
+            row = conn.execute("select name, title from threads where id=?", (sid,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return tuple(str(v or "").strip() for v in row) if row else None
+
+
+def indexed_name(name, sid):
+    """Newest non-empty name for thread `sid` in $CODEX_HOME/session_index.jsonl, or None. Read only."""
+    try:
+        lines = (codex_home(name) / "session_index.jsonl").read_text(errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and entry.get("id") == sid:
+            got = str(entry.get("thread_name") or "").strip()
+            if got:
+                return got
+    return None
+
+
+def already_named(name, sid):
+    """Issue #701: True when Codex already has thread `sid` named `name`, so a resume by id needs no /rename. Codex
+    keeps names per thread id, not per process. /rename (trimmed, codex-rs/tui/src/chatwidget.rs normalize_thread_name)
+    writes the state db's threads row (`name`, or `title` for a legacy thread) and appends {id, thread_name,
+    updated_at} to session_index.jsonl (codex-rs/thread-store/src/local/update_thread_metadata.rs, rollout/src/
+    session_index.rs append_thread_name). A resume reads the db row first and the index only when the row has no name (thread-store
+    read_thread.rs thread_name_from_metadata, read_thread_from_rollout_path), so this checks in that order. Any doubt
+    is False: the kit types /rename as before."""
+    want = name.strip()
+    if not sid or not want:
+        return False
+    row = _db_names(name, sid)
+    if row and any(row):
+        return want in row
+    return indexed_name(name, sid) == want
+
+
+def _rename(pane, name, wait, retry_wait, owned, sid=None):
+    """Type /rename NAME, unless thread `sid` already has that name (issue #701: a resume by id keeps its name, so it
+    types nothing into a box the person may be using). Issue #567: when Codex leaves it unsent, _submit clears it (it
+    is exactly ours) and it is typed once more, waiting up to retry_wait for the box (by then Codex's startup composer
+    has handed over). A second miss is cleared the same way and raises."""
+    if already_named(name, sid):
+        _note("%s: session %s already named %s; no /rename typed" % (pane, sid, name))
+        return False
     try:
         _submit(pane, "/rename " + name, wait, owned)
     except RuntimeError as err:
         if CLEARED_OWN not in str(err):
             raise
         _submit(pane, "/rename " + name, retry_wait, owned)
+    return True
+
+
+def _check_named(pane, name, sid, wait):
+    """After a /rename the box took, check Codex recorded the name for `sid` (already_named). Log only: the name is
+    cosmetic, and stdout and stderr are the launcher's answer."""
+    if sid and not _poll(lambda: already_named(name, sid), wait):
+        _note("%s: Codex took /rename %s but session %s does not have that name" % (pane, name, sid))
 
 
 def main(argv):
@@ -789,9 +862,13 @@ def main(argv):
 
     try:
         if action == "session":
+            # issue #701: a resume passes the session id it asked for; a resume whose thread already has the name
+            # types nothing
+            resumed = extra[0] if extra and extra[0] else None
+            typed = False
             if _reported_ui(pane, owned, float(wait), name=name) == "empty":
                 try:
-                    _rename(pane, name, 0, float(wait), owned)
+                    typed = _rename(pane, name, 0, float(wait), owned, sid=resumed)
                 except RuntimeError as err:
                     if str(err).startswith(("Codex requires sign-in:", "Codex shows its ")):
                         raise
@@ -808,11 +885,14 @@ def main(argv):
                 raise RuntimeError("Codex UI exited before session discovery finished")
             _check_blocked(pane, _screen(pane)[0], owned)
             if sid:
+                if typed:
+                    _check_named(pane, name, sid, 2)
                 print(sid)
         else:
             condition_file, confirm, *saved = extra
-            _rename(pane, name, float(wait), float(wait), owned)
             expected = saved[0] if saved and saved[0] else None
+            if _rename(pane, name, float(wait), float(wait), owned, sid=expected) and expected:
+                _check_named(pane, name, expected, 2)
             print(set_goal(name, pane, Path(condition_file).read_text(), float(wait), float(confirm), owned,
                            expected_sid=expected, moving=bool(stage)))
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:

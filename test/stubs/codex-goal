@@ -5,6 +5,7 @@ import json
 import os
 import pathlib
 import re
+import select
 import sqlite3
 import subprocess
 import sys
@@ -84,8 +85,19 @@ try:
     startup_extra = (state / "stub-codex.startup-draft-extra").read_text().strip("\n")
 except OSError:
     startup_extra = ""
-startup_mode = startup_drop > 0
+# $FLEET_STATE/stub-codex.footer-gap draws that blank row without dropping Enters (test_codex_resume_no_rename.sh)
+startup_mode = startup_drop > 0 or (state / "stub-codex.footer-gap").exists()
 switched = False
+# Issue #701: $FLEET_STATE/stub-codex.person-draft holds text a person types into this process's box, landing
+# stub-codex.person-draft-delay seconds (default 1) after start: a draft the kit must never touch. Read once per start.
+try:
+    person_text = (state / "stub-codex.person-draft").read_text().strip("\n")
+except OSError:
+    person_text = ""
+try:
+    person_at = time.monotonic() + float((state / "stub-codex.person-draft-delay").read_text().strip() or 1)
+except (OSError, ValueError):
+    person_at = time.monotonic() + 1
 
 
 def draw():
@@ -127,6 +139,14 @@ if startup:
 
 decode = codecs.getincrementaldecoder("utf-8")()
 while True:
+    if person_text:
+        wait = person_at - time.monotonic()
+        if wait <= 0 or not select.select([sys.stdin.fileno()], [], [], wait)[0]:
+            draft += person_text
+            (state / f"{name}.person-typed").write_text(person_text)
+            person_text = ""
+            draw()
+            continue
     raw = os.read(sys.stdin.fileno(), 4096)
     if not raw:
         break
@@ -166,9 +186,17 @@ while True:
                 dropped.write(draft + "\n")
             draft += startup_extra
             continue  # the Enter is dropped, the text stays (see startup_drop above)
+        with (state / f"{name}.submitted").open("a") as submitted:
+            submitted.write(draft + "\n")  # issue #701: every line Codex took, to prove a person's draft never went
         if draft.startswith("/rename "):
             with (state / f"{name}.renamed").open("a") as renamed:
                 renamed.write(draft[8:] + "\n")
+            # issue #701: Codex keeps the name per thread id in $CODEX_HOME/session_index.jsonl, newest entry wins
+            # (codex-rs/rollout/src/session_index.rs append_thread_name)
+            if draft[8:].strip():
+                with (home / "session_index.jsonl").open("a") as index:
+                    index.write(json.dumps({"id": sid, "thread_name": draft[8:].strip(),
+                                            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
         if draft.startswith("/goal ") and not missing:
             with sqlite3.connect(home / "goals_1.sqlite") as db:
                 if draft == "/goal clear":

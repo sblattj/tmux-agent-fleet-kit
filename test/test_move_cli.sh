@@ -163,8 +163,23 @@ for need in browser monitor; do
 done
 python3 "$HERE/../lib/fleet_roster.py" merge MV419 '{"needs":null}'
 
+# issue #701: the Codex session already has the lane's name, so the return types no /rename and /goal is the first
+# submit; with Codex's startup composer dropping that Enter (#567, stub-codex.startup-draft) the kit types it again
+# The goal is blocked, so the return re-arms it with /goal resume (an active goal with the same objective types nothing).
+block_codex_goal() {
+  python3 -c 'import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("update thread_goals set status=? where thread_id=?", ("blocked", sys.argv[2]))' "$CODEX_HOME/goals_1.sqlite" "$codex_sid"
+}
+k0=$(wc -c < "$FLEET_STATE/MV419.keys" | tr -d ' ')
+block_codex_goal
+echo 1 > "$FLEET_STATE/stub-codex.startup-draft"
 out=$("$FLEET" move MV419 --back 2>&1) || true
+rm -f "$FLEET_STATE/stub-codex.startup-draft"
 verdict 'return also reuses the archived Codex session' grep -q "^OK moved .*to=codex session=$codex_sid goal=active" <<< "$out"
+verdict 'control: the return dropped the first Enter of the start' grep -q "^/goal " "$FLEET_STATE/MV419.dropped-enter"
+verdict 'return to a named Codex session types no /rename' bash -c '! tail -c +"$(( $1 + 1 ))" "$2" | grep -q /rename' _ "$k0" "$FLEET_STATE/MV419.keys"
+verdict 'control: the first move to Codex named the session' grep -qx MV419 "$FLEET_STATE/MV419.renamed"
 verdict 'return explicitly wakes Codex to read its updated handoff' \
   jq -e --arg sid "$codex_sid" \
   'select(.[0:3] == ["queue","--thread",$sid] and (.[4] | contains("updated CLI handoff")))' "$FLEET_STATE/stub-codex.queue.jsonl"
@@ -172,6 +187,28 @@ verdict 'park Codex before the failure cases' "$FLEET" park MV419 --force --no-c
 # The failure controls below need a parked source on the other CLI.
 verdict 'restore Claude as the source of the failure controls' "$FLEET" move MV419 --back
 verdict 'park Claude before the failure cases' "$FLEET" park MV419 --force --no-compact
+
+# issue #701: a person types into the box while the kit's /goal waits after a dropped Enter. Whatever the kit then
+# does, Codex never takes a line holding their text, and no goal is recorded with it. A failed start rolls back to the
+# parked Claude row the failure cases below need.
+echo 1 > "$FLEET_STATE/stub-codex.startup-draft"
+echo "my own note" > "$FLEET_STATE/stub-codex.person-draft"
+echo 1 > "$FLEET_STATE/stub-codex.person-draft-delay"
+rm -f "$FLEET_STATE/MV419.person-typed"
+block_codex_goal
+out=$("$FLEET" move MV419 --back 2>&1) || true
+verdict 'control: the person typed into the Codex box' poll_file "$FLEET_STATE/MV419.person-typed"
+rm -f "$FLEET_STATE/stub-codex.startup-draft" "$FLEET_STATE/stub-codex.person-draft" "$FLEET_STATE/stub-codex.person-draft-delay"
+verdict 'a person'"'"'s draft is never submitted' bash -c '! grep -q "my own note" "$1" 2>/dev/null' _ "$FLEET_STATE/MV419.submitted"
+verdict 'no goal recorded with the person'"'"'s draft' python3 -c 'import sqlite3, sys
+sys.exit(any("my own note" in (r[0] or "") for r in sqlite3.connect(sys.argv[1]).execute("select objective from thread_goals")))' "$CODEX_HOME/goals_1.sqlite"
+if ! grep -q '"status": *"parked"' <<< "$(jq '.MV419' "$FLEET_STATE/roster.json")" || [ "$(jq -r '.MV419.cli' "$FLEET_STATE/roster.json")" != claude ]; then
+  "$FLEET" park MV419 --force --no-compact >/dev/null 2>&1 || true
+  "$FLEET" move MV419 --back >/dev/null 2>&1 || true
+  "$FLEET" park MV419 --force --no-compact >/dev/null 2>&1 || true
+fi
+verdict 'the source is parked Claude again for the failure cases' \
+  test "$(jq -r '.MV419 | "\(.cli) \(.status)"' "$FLEET_STATE/roster.json")" = "claude parked"
 
 # Q822: an update menu that shows anyway is skipped with Esc, never Enter, and the move goes on.
 jq '.MV419 as $lane | .MV419SKIPUPDATE = ($lane | .name = "MV419SKIPUPDATE")' "$FLEET_STATE/roster.json" > "$T/tmp-roster"

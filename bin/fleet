@@ -2218,7 +2218,8 @@ proof_codex() { # name pane dir mode requested-session condition-file [move-stag
       codex_fail_die "$name" "$pane" goal "$crole" "$sid"
     fi
   else
-    if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" session "$name" "$pane" "$ui" 2>&1); then
+    # issue #701: a resume passes its session id, so a thread that already has the name gets no /rename typed
+    if ! sid=$(python3 "$ROOT/lib/fleet_codex_goal.py" session "$name" "$pane" "$ui" "$([ "$mode" = resume ] && printf '%s' "$expected")" 2>&1); then
       why=$sid
       if [ "$why" = "Codex shows its workspace trust" ]; then
         why="Codex shows its workspace trust (codex asks to trust $dir; run: install/codex.sh --trust $dir)"
