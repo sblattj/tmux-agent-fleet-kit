@@ -1366,6 +1366,13 @@ cmd_launch() {
     codex_home=$(python3 -c 'from pathlib import Path; import sys; print((Path(sys.argv[1]) / sys.argv[2]).resolve())' \
       "$dir" "${codex_home:-$lane_home/.codex}")
     [ "$transport" != tmux ] || env_add "CODEX_HOME=$codex_home" "Codex home"
+    # issue #669: an older codex-cli refuses a newer model at the first turn; ask this binary's catalog
+    # (codex debug models: no turn) with the lane's own CODEX_HOME. A warning, never a refusal; it fails open.
+    # ACP lanes run the adapter's bundled codex (lib/acp-adapters.json), not $bin, so only tmux lanes are checked; a
+    # dry run skips it (debug models refreshes the catalog cache in CODEX_HOME).
+    if [ "$dry" = 0 ] && [ "$transport" = tmux ] && [ -n "$model" ] && [ -n "$bin" ]; then
+      python3 "$ROOT/lib/fleet_codex_model.py" check --bin "$bin" --model "$model" --codex-home "$codex_home" || true
+    fi
   fi
   # issue #99: CA bundle variables from the launching shell, else from FLEET_ENV_FILE (KEY=VALUE lines, read as text, never
   # sourced; only these keys). Kept in CAK/CAV, not ENVK, so launch.json never stores them; --env and the hook win.

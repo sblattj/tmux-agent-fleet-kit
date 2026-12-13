@@ -9,7 +9,8 @@ installed one while CLAUDE_CODE_EXECUTABLE / CODEX_PATH is unset. Asks the npm r
 One line per kit file the installers place, with a verdict:
   linked    a symlink into this kit checkout (always current)
   copied    a copy identical to this kit
-  stale     a copy identical to an older kit release (vX.Y.Z or an rc), or a live desk running role text older than the
+  stale     a copy identical to an older kit release (vX.Y.Z or an rc), a codex CLI whose catalog lacks the model a
+            codex lane would get (issue #669), or a live desk running role text older than the
             kit's roles/<role>.md (issue #590: fix with fleet desks restart NAME), or a whosaid older than the
             version outbox.json needs (issue #599: 1.64.0 for send --approval-file, 1.65.0 for drafts stage-file or
             send --snapshot, 1.66.0 for adapter.posted)
@@ -47,7 +48,10 @@ once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on 
 login shells (tmux-guard, issue #673: a `zsh -lc` and a `bash -lc` with the lane's PATH, ZDOTDIR and BASH_ENV and
 your own profile must find lib/pr-shim/tmux; a profile that puts another tmux first blocks), and the tmux socket (tmux-socket, issue
 #680: ok on the fleet's own tmux -L socket, where a full-path, env -i and /bin/sh -l tmux with a lane's env each
-miss the fleet session; hint on an old default-socket fleet; blocks when both servers hold the session). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+miss the fleet session; hint on an old default-socket fleet; blocks when both servers hold the session). Issue #669: on a box that runs codex lanes,
+one codex item per model a codex lane would get, from that codex binary's own catalog (`codex debug models`, no turn,
+lib/fleet_codex_model.py): ok when it lists the model, stale when it does not (an older codex-cli refuses a newer
+model at the first turn), hint when it could not tell (FLEET_CODEX_MODEL_CHECK=0 skips it). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Issue #284: the Claude and agy items appear only for a CLI the kit is in use for: listed in FLEET_CLIS (env or
 rules.env; when set it is the whole answer), else an install marker ($FLEET_CONFIG_DIR/installed/<cli>), a roster lane
 with that cli, or the kit's own files in its config. Any other CLI with a config dir here is one `optional` cli item.
@@ -1144,6 +1148,56 @@ def check_desk_layout():
                  "server?): no burn pane, hidden-route or prefix R until it is on" % session)]
 
 
+def codex_bin():
+    """The codex binary a lane would run (lib/fleet_cli_bin.sh order): FLEET_CODEX_BIN, PATH, ~/.codex/bin, ~/.local/bin."""
+    import shutil
+    name = os.environ.get("FLEET_CODEX_BIN") or "codex"
+    hit = shutil.which(name)
+    if hit or "/" in name:
+        return hit
+    for d in (os.path.join(home(), ".codex", "bin"), os.path.join(home(), ".local", "bin")):
+        f = os.path.join(d, name)
+        if os.path.isfile(f) and os.access(f, os.X_OK):
+            return f
+    return None
+
+
+def check_codex_model():
+    """Issue #669: for a box that runs codex lanes (a role resolves to codex, FLEET_CLIS lists it, or with no FLEET_CLIS
+    a codex lane is in the roster), one item per model a codex lane would get: ok when `codex debug models` lists it, stale when it does
+    not (an older codex-cli refuses that model at the first turn), hint when it could not tell. Nothing otherwise."""
+    if os.environ.get("FLEET_CODEX_MODEL_CHECK", "1") == "0":
+        return []
+    import fleet_roles
+    import fleet_codex_model
+    try:
+        rows = fleet_roles.show()["roles"]  # issue #676: a bad key drops only itself, so this is what lanes get
+        on_codex = [r for r in rows if (r.get("cli") or {}).get("value") == "codex"]
+        listed = setting_clis()  # issue #284: FLEET_CLIS, when set, is the whole answer; else the roster
+        in_use = ("codex" in listed) if listed is not None else ("codex" in roster_clis())
+        if not on_codex and not in_use:
+            return []
+        if not on_codex:  # codex is in use but no role defaults to it: the model a --cli codex launch gets
+            on_codex = fleet_roles.show(cli="codex")["roles"]
+        models = list(dict.fromkeys(m for m in ((r.get("model") or {}).get("value") for r in on_codex) if m))
+    except Exception as e:  # never let this check break doctor install
+        return [item("codex", "model", "roles.toml", "hint", detail="codex models not resolved (%s)" % e)]
+    if not models:
+        return []
+    b = codex_bin()
+    if not b:
+        return [item("codex", "model", os.environ.get("FLEET_CODEX_BIN") or "codex", "hint",
+                     detail="no codex binary found, so %s not checked" % ", ".join(models))]
+    out = []
+    for m in models:
+        r = fleet_codex_model.probe(b, m)
+        verdict = {"ok": "ok", "absent": "stale"}.get(r["verdict"], "hint")
+        out.append(item("codex", "model %s" % m, b, verdict,
+                        "codex update (or set FLEET_CODEX_BIN to a newer codex)" if verdict == "stale" else None,
+                        fleet_codex_model.line(r)))
+    return out
+
+
 def launch_prompt_file(sh):
     """The --append-system-prompt-file a Claude launch script passes (it holds the path %q-quoted), else None."""
     try:
@@ -1352,7 +1406,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_desk_roles() + check_desk_doorbell() + check_whosaid()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_doorbell() + check_whosaid()
 
 
 def roles_main(rest):

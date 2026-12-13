@@ -47,6 +47,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_CODEX_UI_WAIT | `30` | seconds a codex start waits for its UI to draw (never more than `FLEET_PROOF_TIMEOUT`); a screen with no startup progress fails here (issue #679) |
 | FLEET_CODEX_UI_MAX | `120` | the hard bound, in seconds, for a codex start whose screen still shows startup progress (`Waiting for startup`, MCP servers booting, loading): it keeps waiting past `FLEET_CODEX_UI_WAIT` up to this (issue #679) |
 | FLEET_REOPEN_WAIT | `180` | seconds a sender (`peer_send`, `fleet send`) waits on a message's automatic reopen (`fleet reopen NAME --for-message`, run by `deliver` in `lib/fleet_mesh.py`). A reopen that takes longer is not killed: it goes on in its own session, logging to `$FLEET_STATE/log/reopen/`, the send reports it as still running, and a follower sends the lane one inbox pointer once it is live again (issue #679) |
+| FLEET_CODEX_MODEL_CHECK | on | `0` turns off the codex model check of `fleet launch`, `fleet desks up` and `fleet doctor install` (issue #669, `lib/fleet_codex_model.py`; timeouts FLEET_CODEX_VERSION_TIMEOUT 3 s, FLEET_CODEX_MODELS_TIMEOUT 15 s) |
 | FLEET_KIRO_BIN | `kiro-cli` | Kiro binary (tests point it at a stub) |
 | KIRO_HOME | `~/.kiro` | Kiro's global dir (sessions, leases, agents, settings, steering); passed to kiro lanes when set; read by install/kiro.sh and bin/fleet-lifecycle |
 | FLEET_KIRO_GOAL_MAX | `20` | kiro goal mode rewrites `/goal ` to `/goal --max N `; positive integer (Kiro's own default is 5, DOC) |

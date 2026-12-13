@@ -16,6 +16,8 @@ import uuid
 state = pathlib.Path(os.environ["FLEET_STATE"])
 home = pathlib.Path(os.environ["CODEX_HOME"])
 argv = sys.argv[1:]
+if argv[:1] in (["--version"], ["debug"]):  # issue #669: the launch model check; no catalog here
+    sys.exit(0)
 if argv[:1] == ["queue"]:
     with (state / "stub-codex.queue.jsonl").open("a") as log:
         log.write(json.dumps(argv) + "\n")
