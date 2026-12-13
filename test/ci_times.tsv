@@ -339,6 +339,7 @@ test_replay_prs.py	10.2
 test_replay_sends.py	27.6
 test_replay_tabs.py	21.8
 test_restore.sh	62.6
+test_retired_desk_role_files.sh	45.0
 test_revisions.py	28.1
 test_rm_dialog_gate.py	4.3
 test_roles.sh	88.5

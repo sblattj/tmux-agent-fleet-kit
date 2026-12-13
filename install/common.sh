@@ -548,15 +548,44 @@ fc_trust_dir() {
 # their installed files and agent entries, whose prompts point at roles/*.md files that no longer exist.
 FC_RETIRED_ROLES="desk orchestrator listener"
 
-# fc_retire_role_files <dir> <suffix> <label>: move $dir/fleet-<old><suffix> aside to a .fleet-bak copy.
+# Issue #653: the desks 1.0 retired (WATCH, LEARN, LISTEN, BROWSE). One that is gone (lib/fleet_desks_retired.py gone:
+# retired by fleet update, or never run by this fleet on a 1.x kit) gets no role file from an install or a refresh, and
+# the files earlier runs wrote for it are moved aside like the v0.2.0 renames. One that still has a roster row and no
+# retired record (the update not applied yet, or rolled back) keeps its files, since it can still be restarted. While
+# desks-off.json can't be read nothing can start the four, so none is written, and none is moved aside either.
+FC_DESK_ROLES_1X="watch learn listen browse"
+# fc_gone_roles: set FC_GONE_ROLES (lowercase role names to skip) and FC_GONE_RETIRE (the ones to move aside), once.
+fc_gone_roles() {
+  [ -z "${FC_GONE_DONE:-}" ] || return 0
+  FC_GONE_DONE=1
+  local out
+  if out=$(python3 "$FC_REPO/lib/fleet_desks_retired.py" gone 2>/dev/null); then
+    FC_GONE_ROLES=$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]'); FC_GONE_RETIRE=$FC_GONE_ROLES
+  else
+    FC_GONE_ROLES=$FC_DESK_ROLES_1X; FC_GONE_RETIRE=
+    fc_warn "can't tell which 1.0 desks are retired (fleet desks up says why); writing no role file for WATCH, LEARN, LISTEN or BROWSE and moving none aside"
+  fi
+}
+# fc_role_gone <role>: true when <role> is a retired 1.0 desk that is gone (fc_gone_roles)
+fc_role_gone() {
+  fc_gone_roles
+  case " $FC_GONE_ROLES " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+# fc_retire_role_files <dir> <suffix> <label>: move $dir/fleet-<old><suffix> aside to a .fleet-bak copy, for the
+# v0.2.0 renames and the gone 1.0 desks (issue #653).
 fc_retire_role_files() {
-  local dir=$1 suffix=$2 label=$3 r f
-  for r in $FC_RETIRED_ROLES; do
+  local dir=$1 suffix=$2 label=$3 r f why
+  fc_gone_roles
+  for r in $FC_RETIRED_ROLES $FC_GONE_RETIRE; do
     f=$dir/fleet-$r$suffix
     [ -e "$f" ] || continue
-    if [ "$FC_DRY" = 1 ]; then fc_say "would retire: stale $label fleet-$r ($f)"; continue; fi
+    why="renamed in v0.2.0"
+    case " $FC_DESK_ROLES_1X " in *" $r "*) why="desk retired in 1.0" ;; esac
+    if [ "$FC_DRY" = 1 ]; then fc_say "would retire: stale $label fleet-$r ($f, $why)"; continue; fi
     mv "$f" "$f.fleet-bak.$FC_RUN_ID"
-    fc_say "retired: stale $label fleet-$r ($f, renamed in v0.2.0)"
+    fc_say "retired: stale $label fleet-$r ($f, $why)"
   done
 }
 
@@ -568,6 +597,7 @@ fc_install_codex_roles() {
     [ -f "$f" ] || continue
     found=1
     role=$(basename "$f" .codex.toml)
+    if fc_role_gone "$role"; then continue; fi  # issue #653: a retired 1.0 desk
     fc_mktemp; t=$FC_TMP; cp "$f" "$t"
     fc_codex_fill_root "$t" || fc_die "$f: the kit path $FC_REPO can't go in the role guard hook (a quote, backslash or newline in it)"
     if [ "$FC_RULES_SCOPE" = lanes ]; then fc_codex_add_rules "$t" || fc_die "$f: no developer_instructions = \"\"\"...\"\"\" to add the fleet rules to"; fi
@@ -642,14 +672,15 @@ PY
 }
 
 # Merge each roles/<role>.opencode.json into .agent["fleet-<role>"] of $1 (opencode.json), rewriting
-# "{file:./roles/<role>.md}" to the absolute roles dir. Idempotent. Drops the agents of retired roles
-# (FC_RETIRED_ROLES), and fails when any {file:...} it writes, or any left on a fleet-* agent, is missing:
+# "{file:./roles/<role>.md}" to the absolute roles dir. Idempotent. Skips a gone 1.0 desk (fc_role_gone, issue #653) and drops the agents of retired roles
+# (FC_RETIRED_ROLES, and FC_GONE_RETIRE), and fails when any {file:...} it writes, or any left on a fleet-* agent, is missing:
 # OpenCode rejects the whole config over one bad {file:} path, so every lane on it would exit 1.
 # one agent's own permission with fleet-probe_* denied (see fc_install_opencode_roles); a jq filter on the agent object
 FC_OC_PROBE_DENY='(.permission = (((.permission // {}) | if type == "string" then {"*": .} else . end) + {"fleet-probe_*": "deny"}))'
 fc_install_opencode_roles() {
   local target=$1 f role found=0 ref missing old pdir
-  old=$(for r in $FC_RETIRED_ROLES; do printf '"fleet-%s",' "$r"; done); old="[${old%,}]"
+  fc_gone_roles
+  old=$(for r in $FC_RETIRED_ROLES $FC_GONE_RETIRE; do printf '"fleet-%s",' "$r"; done); old="[${old%,}]"
   if [ -f "$target" ] && jq -e --argjson o "$old" '(.agent // {}) | keys | any(. as $k | $o | index($k))' "$target" >/dev/null 2>&1; then
     fc_jq_edit "$target" "retired opencode agents $(jq -r --argjson o "$old" '[(.agent // {}) | keys[] | select(. as $k | $o | index($k))] | join(", ")' "$target")" \
       --argjson o "$old" '.agent |= with_entries(select(.key as $k | $o | index($k) | not))'
@@ -658,6 +689,7 @@ fc_install_opencode_roles() {
     [ -f "$f" ] || continue
     found=1
     role=$(basename "$f" .opencode.json)
+    if fc_role_gone "$role"; then continue; fi  # issue #653: a retired 1.0 desk
     jq -e . "$f" >/dev/null 2>&1 || fc_die "$f is not valid JSON"
     pdir=$FC_ROLES_DIR
     [ "$FC_RULES_SCOPE" != lanes ] || pdir=$FC_LANES_DIR  # issue #94: a rendered copy, role text + rules
@@ -706,6 +738,7 @@ fc_install_kiro_roles() {
     [ -f "$f" ] || continue
     found=1
     role=$(basename "$f" .kiro.json)
+    if fc_role_gone "$role"; then continue; fi  # issue #653: a retired 1.0 desk
     jq -e . "$f" >/dev/null 2>&1 || fc_die "$f is not valid JSON"
     [ -f "$FC_ROLES_DIR/$role.md" ] || fc_die "missing $FC_ROLES_DIR/$role.md (prompt text for kiro agent fleet-$role)"
     fc_lane_prompt "$FC_ROLES_DIR/$role.md"; p=$FC_TMP  # issue #94: + the rules in lanes scope
@@ -741,6 +774,7 @@ fc_install_agy_roles() {
     [ -f "$f" ] || continue
     found=1
     role=$(basename "$f" .agy.md)
+    if fc_role_gone "$role"; then continue; fi  # issue #653: a retired 1.0 desk
     [ -f "$FC_ROLES_DIR/$role.md" ] || fc_die "missing $FC_ROLES_DIR/$role.md (prompt text for agy agent fleet-$role)"
     head -1 "$f" | grep -qx -- '---' || fc_die "$f does not start with a --- frontmatter line"
     fc_lane_prompt "$FC_ROLES_DIR/$role.md"; p=$FC_TMP  # issue #94: + the rules in lanes scope

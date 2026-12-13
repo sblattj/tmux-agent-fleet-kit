@@ -327,8 +327,8 @@ check "opencode: agent fleet-probe denies bash and edit, all other tools off" jq
 check "opencode: control: agent fleet-worker does not deny bash" jq -e '.agent["fleet-worker"].tools.bash != false' "$cdir/opencode.json"
 # the global tools deny is overridden by permission "allow" (last match wins), so each agent but fleet-probe denies
 # fleet-probe_* in its own permission; a live opencode 1.19 run showed the worker offered all 8 verbs without it
-nroles=$(ls "$ROOT"/roles/*.opencode.json | grep -vc '/probe\.opencode\.json$')  # every role but probe (7 with BROWSE, #84)
-check "opencode: every fleet agent but fleet-probe denies fleet-probe_* itself" jq -e --argjson n "$nroles" '[.agent | to_entries[] | select(.key | startswith("fleet-")) | select(.key != "fleet-probe") | .value.permission["fleet-probe_*"]] | length == $n and $n >= 7 and all(. == "deny")' "$cdir/opencode.json"
+nroles=$(ls "$ROOT"/roles/*.opencode.json | grep -Evc '/(probe|watch|learn|listen|browse)\.opencode\.json$')  # every role but probe and the desks 1.0 retired (#653)
+check "opencode: every fleet agent but fleet-probe denies fleet-probe_* itself" jq -e --argjson n "$nroles" '[.agent | to_entries[] | select(.key | startswith("fleet-")) | select(.key != "fleet-probe") | .value.permission["fleet-probe_*"]] | length == $n and $n >= 6 and all(. == "deny")' "$cdir/opencode.json"
 check "opencode: built-in build, plan and general deny fleet-probe_*" jq -e '[.agent.build, .agent.plan, .agent.general | .permission["fleet-probe_*"]] == ["deny","deny","deny"]' "$cdir/opencode.json"
 check "opencode: control: agent fleet-probe does not deny its own verbs" jq -e '.agent["fleet-probe"].permission | has("fleet-probe_*") | not' "$cdir/opencode.json"
 check "opencode: the worker keeps its bash deny map next to the probe deny" jq -e '.agent["fleet-worker"].permission.bash["fleet park*"] == "deny"' "$cdir/opencode.json"
@@ -528,7 +528,8 @@ eq "opencode upgrade: real roles dir over a v0.1.x config exits 0" "$rc" 0
 check "opencode upgrade: retired agents fleet-desk/orchestrator/listener are gone" jq -e '.agent | has("fleet-desk") or has("fleet-orchestrator") or has("fleet-listener") | not' "$oj"
 check "opencode upgrade: no prompt still points at desk.md" bash -c "! grep -q 'desk.md' \"\$1\"" _ "$oj"
 check "opencode upgrade: the install says which agents it retired" bash -c "printf '%s' \"\$1\" | grep -q 'retired opencode agents fleet-desk, fleet-listener, fleet-orchestrator'" _ "$out"
-check "opencode upgrade: new role agents decide/route/watch point at existing files" jq -e --arg d "$ROOT/roles" '[.agent["fleet-decide","fleet-route","fleet-watch"].prompt] == ["{file:\($d)/decide.md}","{file:\($d)/route.md}","{file:\($d)/watch.md}"]' "$oj"
+check "opencode upgrade: new role agents decide/route/outbox point at existing files" jq -e --arg d "$ROOT/roles" '[.agent["fleet-decide","fleet-route","fleet-outbox"].prompt] == ["{file:\($d)/decide.md}","{file:\($d)/route.md}","{file:\($d)/outbox.md}"]' "$oj"
+check "opencode upgrade: no agent for a retired 1.0 desk (issue #653)" jq -e '.agent | has("fleet-watch") or has("fleet-learn") or has("fleet-listen") or has("fleet-browse") | not' "$oj"
 check "opencode upgrade: control: a non-fleet agent is left alone, even with a bad path" jq -e '.agent.mine.prompt == "{file:/nowhere/mine.md}"' "$oj"
 check "opencode upgrade: the pre-upgrade config was backed up" bash -c "grep -l 'fleet-desk' \"\$1\".fleet-bak.* >/dev/null" _ "$oj"
 before=$(cksum < "$oj")
@@ -581,7 +582,8 @@ done
 eq "upgrade: every retired file kept as a .fleet-bak copy" "$(find "$kd" "$ad" "$cd_" -name 'fleet-desk*.fleet-bak.*' -o -name 'fleet-orchestrator*.fleet-bak.*' -o -name 'fleet-listener*.fleet-bak.*' | wc -l | tr -d ' ')" 9
 check "kiro upgrade: control: fleet-decide.json installed" test -f "$kd/fleet-decide.json"
 check "agy upgrade: control: fleet-route.md installed" test -f "$ad/fleet-route.md"
-check "codex upgrade: control: fleet-watch.config.toml installed" test -f "$cd_/fleet-watch.config.toml"
+check "codex upgrade: control: fleet-outbox.config.toml installed" test -f "$cd_/fleet-outbox.config.toml"
+check "codex upgrade: no fleet-watch.config.toml for the retired 1.0 desk (issue #653)" test ! -e "$cd_/fleet-watch.config.toml"
 check "kiro upgrade: control: a non-fleet agent file is left alone" test -f "$kd/mine.json"
 
 h=$(newhome roles-claude)
@@ -606,7 +608,10 @@ check "kiro: steering AGENTS.fleet.md says it extends the home rules" grep -q 'e
 eq "kiro: steering has no unreplaced placeholders" "$(count '{{' "$kh/steering/AGENTS.fleet.md")" 0
 check "kiro: steering placeholder substituted" grep -q 'DESKY\|DESKX' "$kh/steering/AGENTS.fleet.md"
 check "kiro: no old fleet-rules.md steering file" test ! -e "$kh/steering/fleet-rules.md"
-for r in route decide watch auth worker; do
+for r in watch learn listen browse; do  # the desks 1.0 retired get no agent (#653)
+  check "kiro: no fleet-$r agent for a retired desk" test ! -e "$kh/agents/fleet-$r.json"
+done
+for r in route decide auth worker; do
   af=$kh/agents/fleet-$r.json
   check "kiro: agent fleet-$r valid JSON named fleet-$r" jq -e --arg n "fleet-$r" '.name == $n and .tools == ["*"] and .includeMcpJson == true' "$af"
   g=/dev/null; [ "$r" = worker ] && g=$ROOT/roles/kiro-goal-workflow.txt  # the goal-workflow text: workers only
@@ -618,12 +623,12 @@ check "kiro: the worker prompt says the goal workflow's step is the one actor (o
   '.prompt | contains("this main session does not act on the goal")' "$kh/agents/fleet-worker.json"
 check "kiro: control: fleet-decide has no goal-workflow text" jq -e \
   '.prompt | contains("this main session does not act on the goal") | not' "$kh/agents/fleet-decide.json"
-for r in worker decide watch auth; do
+for r in worker decide auth; do
   for v in launch park stop reopen; do
     check "kiro: fleet-$r denies shell 'fleet $v*'" jq -e --arg g "fleet $v*" '[.permissions.rules[] | select(.capability=="shell" and .effect=="deny" and (.match | index($g)))] | length == 1' "$kh/agents/fleet-$r.json"
   done
 done
-for r in route decide watch auth; do
+for r in route decide auth; do
   check "kiro: fleet-$r denies fs_write **" jq -e '[.permissions.rules[] | select(.capability=="fs_write" and .effect=="deny" and .match == ["**"])] | length == 1' "$kh/agents/fleet-$r.json"
   check "kiro: fleet-$r denies git commit and git push" jq -e '([.permissions.rules[] | select(.capability=="shell" and .effect=="deny") | .match[]] | index("git commit*") != null and index("git push*") != null)' "$kh/agents/fleet-$r.json"
 done
@@ -731,7 +736,10 @@ check "agy: mcp_config.json fleet server is python3 <repo>/lib/fleet_mesh.py ser
 check "agy: existing mcp server preserved" jq -e '.mcpServers.other.serverUrl == "http://127.0.0.1:1/mcp"' "$ah/config/mcp_config.json"
 eq "agy: rules file starts with always_on frontmatter" "$(head -3 "$ah/config/rules/fleet-rules.md" | tr '\n' '|')" "---|trigger: always_on|---|"
 eq "agy: rules have no unreplaced placeholders" "$(count '{{' "$ah/config/rules/fleet-rules.md")" 0
-for r in route decide watch learn auth worker; do
+for r in watch learn listen browse; do  # the desks 1.0 retired get no agent (#653)
+  check "agy: no fleet-$r agent for a retired desk" test ! -e "$ah/config/agents/fleet-$r.md"
+done
+for r in route decide auth worker; do
   af=$ah/config/agents/fleet-$r.md
   check "agy: agent fleet-$r frontmatter parses with name fleet-$r, mainAgent, inheritMcp" python3 -c '
 import json, sys  # stdlib only: the frontmatter is flat key: value lines (a quoted string, a bool or a [list])

@@ -914,7 +914,11 @@ def show(settings=None, mode=None, cli=None):
             v, src = resolve(k, r, cli=cli, settings=s, mode=mode)
             row[k] = {"value": v, "source": src}
         rows.append(row)
-    out = {"path": path(), "exists": os.path.exists(path()), "roles": rows}
+    gone = gone_roles()
+    for row in rows:
+        if row["role"] in gone:
+            row["retired"] = True  # issue #653: kept for readers of .roles[], left out of the table
+    out = {"path": path(), "exists": os.path.exists(path()), "roles": rows, "rolesRetired": gone}
     for k in ("cost_tag", "desks", "register_renew") + tuple(KIT_TOP):
         v, src = resolve(k, settings=s)
         out[k] = {"value": v, "source": src}
@@ -941,6 +945,17 @@ def show(settings=None, mode=None, cli=None):
 
 
 RETIRED_DESKS = ("WATCH", "LEARN", "BROWSE", "LISTEN")  # fleet_desks_retired.RETIRED, without its imports
+
+
+def gone_roles():
+    """Issue #653: the roles of the 1.0 desks that are gone (fleet_desks_retired.gone: retired by fleet update, or never
+    run by this fleet on a 1.x kit), lowercase. While desks-off.json can't be read nothing starts them, so all four.
+    Imported here only, so the launch paths that read this module never load the mesh."""
+    try:
+        import fleet_desks_retired
+        return [d.lower() for d in RETIRED_DESKS if fleet_desks_retired.gone(d)]
+    except (OSError, ValueError):  # fleet_desks_retired.Unreadable is both
+        return [d.lower() for d in RETIRED_DESKS]
 
 
 def retired_desks(desks):
@@ -1034,8 +1049,12 @@ def main(argv):
         fmt = "%-7s %-24s %-16s %-20s %-17s %s"
         print(fmt % (("ROLE",) + tuple(k.upper() for k in keys)))
         for r in out["roles"]:
+            if r.get("retired"):
+                continue
             cells = tuple("%s (%s)" % (_fmt(r[k]["value"]), r[k]["source"]) for k in keys)
             print(fmt % ((r["role"],) + cells))
+        if out["rolesRetired"]:
+            print("retired in 1.0, nothing starts them: %s" % ", ".join(out["rolesRetired"]))
         for k in CLI_ROLES:
             row = out["cli"][k]
             if k in CLI_DESK_ROLES and row["why"] != "[cli] %s" % k:
