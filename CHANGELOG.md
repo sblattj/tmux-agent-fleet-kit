@@ -5,6 +5,7 @@
 ### Changed
 
 - ROUTE's role text and the fleet rules now say what to do with follow-ups in a finished lane's report that need the human's yes: ROUTE opens one `decision_open` per follow-up, with a recommended option, before it parks the lane, and launches nothing for them until the human says yes (fixes #699). The worker close step is unchanged.
+- CI: a release commit's push to main (head commit subject starting "release v") runs Linux only; its `v*` tag still runs the whole suite on macOS and Linux, so the tag run no longer waits for macOS runners the main run holds. A manual run with `macos=none` gives the same shape (#702).
 
 ### Fixed
 
