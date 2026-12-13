@@ -712,6 +712,8 @@ def pane_check(a, verb, words=None):
     try:
         return ips.check(getattr(a, "turn", None), words, verb, DECIDE_TURNS)
     except ips.Refused as e:
+        if e.code:  # Q989: the info pane shows its red alert for this row, and DECIDE gets one line
+            ips.alert(ips.alerts_path(ODIR), e.code, getattr(a, "id", None), "command")
         raise Fail("%s: refused from the info pane: %s" % (verb, e))
     except (OSError, subprocess.SubprocessError):
         raise Fail("%s: could not resolve the info pane caller" % verb)

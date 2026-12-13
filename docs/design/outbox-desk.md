@@ -312,7 +312,22 @@ writes `approvals.jsonl` directly, or removes the hooks, injects keys and puts b
 between two checks, isn't caught. Nor is `set-window-option` (`setw`), which fires no hook on tmux 3.4 or 3.6: a
 process that sets a window hook or the prefix through it, injects keys and sets it back, all after the prompt opened,
 gets past check 2. That is a deliberate attack on the kit's own state, the same as editing the ledger; checks 1, 3 and
-4 still stand. The human's call on this floor is decision Q989.
+4 still stand. The human's call on this floor (decision Q989) was to keep it, close the probed one-liners, and
+show every catch loudly (below).
+
+**The red alert and the send animation (Q989).** Every refusal of keys a person didn't type (the mark moved, a
+foreign hook that can type, the kit's key options set, a client that is no person's terminal, a turn the pane never
+recorded) and of a `--from-info-pane` caller that is not the pane appends one row to `outbox/info-pane-alerts.jsonl`
+(`lib/fleet_info_pane_send.py` `alert()`). The pane also writes one when it sees the mark go bad, or its key count
+move, while nobody is typing a send. Each new row puts a red banner over the pane's top line, and paints its bottom
+line red, for 6 seconds, whatever view shows; it names one of six fixed reasons, never the refusal's own text (that
+can quote a foreign hook's command or the typed words). DECIDE gets one line from `INFO`, at most one per reason in
+60 seconds: the fixed reason and the draft id, nothing from the draft. A typed `send N` that records its approval
+fills the pane with a generic ASCII envelope for about a second (no text, recipient or id), then the view comes
+back. Both are drawn in the pane's own frame, with no tmux call. With `NO_COLOR` they are plain text (the banner is
+marked `!! ... !!`); the `motion` piece is the reduced-motion switch (`info_pieces_off = ["motion"]`): the envelope
+stands still and the banner doesn't blink. A lane can write a false alert row: that shows a banner and tells DECIDE,
+and approves nothing.
 A `mark-sent` turn isn't checked for reuse; check 1 still needs the info pane as its parent.
 
 ### Moving from 0.x

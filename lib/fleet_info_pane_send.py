@@ -58,7 +58,26 @@ FRONTEND = "info-pane"
 
 
 class Refused(Exception):
-    pass
+    """Why a command run --from-info-pane was refused. `code` (one of ALERT_REASONS) marks a refusal of keys or a
+    caller that is not the human typing in the pane (Q989: each one raises the info pane's red alert and a line to
+    DECIDE); None marks a plain one (a turn typed too long ago, a prefix key that types)."""
+    def __init__(self, why, code=None):
+        Exception.__init__(self, why)
+        self.code = code
+
+
+# Q989: the alert's fixed reasons. The pane and the DECIDE line show only these words and a draft id, never the
+# refusal's own text (it can quote a foreign hook's command or the typed words).
+ALERT_REASONS = {
+    "keys": "keys a tmux command put into the info pane, not typed by a person",
+    "hooks": "a tmux hook that can type, or the kit's key hooks missing",
+    "tamper": "a tmux command set the info pane's key counters",
+    "client": "keys from a terminal that is no person's",
+    "turn": "a send with no turn the info pane recorded",
+    "caller": "a send run --from-info-pane by something other than the info pane",
+}
+ALERT_QUIET = 60  # seconds: one DECIDE line per reason in this long; every alert still gets its row
+DRAFT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 
 
 TURN_TTL = 120  # seconds from the Enter to approve: the pane runs it at once
@@ -272,23 +291,23 @@ def caller():
         raise Refused("the caller can't be traced (%s)" % e)
     lane = next((p for p in chain if p in by_pid), None)
     if lane:
-        raise Refused("it runs under lane %s (pid %d), not the info pane" % (by_pid[lane][0], lane))
+        raise Refused("it runs under lane %s (pid %d), not the info pane" % (by_pid[lane][0], lane), "caller")
     pane_pid = ob._pane_proc(chain, table)
     server = ob._tmux_server(chain, table)
     if not pane_pid or not server:
-        raise Refused("it doesn't run in a tmux pane")
+        raise Refused("it doesn't run in a tmux pane", "caller")
     top = chain.index(pane_pid)
     hop = 1
     while hop <= top and _is_passthrough(_command(chain[hop])) and not _is_burn_pane(_command(chain[hop])):
         hop += 1
     if hop > top or not _is_burn_pane(_command(chain[hop])):
-        raise Refused("it wasn't started by the kit's own info pane")
+        raise Refused("it wasn't started by the kit's own info pane", "caller")
     burn = chain[hop]
     if any(not _is_passthrough(_command(p)) for p in chain[hop + 1:top + 1]):
-        raise Refused("something other than a shell sits between the info pane and its tmux pane")
+        raise Refused("something other than a shell sits between the info pane and its tmux pane", "caller")
     roles = [r for rs in ob._env_roles(chain[:top + 1]).values() for r in rs if r.strip("'\";")]
     if roles:
-        raise Refused("an ancestor was launched with FLEET_ROLE=%s" % roles[0].strip("'\";"))
+        raise Refused("an ancestor was launched with FLEET_ROLE=%s" % roles[0].strip("'\";"), "caller")
     tm_argv = server_tmux(pane_pid, server)
     if not tm_argv:
         raise Refused("the info pane's tmux server can't be found")
@@ -298,12 +317,12 @@ def caller():
     if not pane:
         raise Refused("the info pane's tmux pane can't be found")
     if _stdin_of(burn) != tty:
-        raise Refused("the info pane doesn't read its keys from its own tmux pane")
+        raise Refused("the info pane doesn't read its keys from its own tmux pane", "caller")
     if pane in by_pane:
-        raise Refused("pane %s is a lane's pane" % pane)
+        raise Refused("pane %s is a lane's pane" % pane, "caller")
     named = _run(tm_argv, "list-windows", "-a", "-F", "#{%s}" % BURN_PANE_OPTION) or ""
     if pane not in named.split():
-        raise Refused("pane %s is not the info pane a desk window names" % pane)
+        raise Refused("pane %s is not the info pane a desk window names" % pane, "caller")
 
     def tm(*args):
         return _run(tm_argv, *args)
@@ -333,18 +352,21 @@ def require_keys(tm, pane, mark, typed_at):
     ok, why = hooks_ok(tm, pane)
     if not ok:
         raise Refused(why + ("; remove that hook" if "runs a command" in why else "; reopen the info pane (it puts "
-                                                                                     "them back)"))
+                                                                                     "them back)"), "hooks")
     t = (tm("show-options", "-g", "-q", "-v", TAMPER) or "").strip()
     if "o" in t:
-        raise Refused("a tmux command set the info pane's key counters; reopen the info pane, then type it again")
+        raise Refused("a tmux command set the info pane's key counters; reopen the info pane, then type it again",
+                      "tamper")
+    # the mark first (Q989): a prefix changed since the prompt opened is a send-prefix attack and raises the alert;
+    # a prefix that types, set before it opened, is the human's own setting and a plain refusal
+    now = mark_now(tm, pane)
+    if now is None or not isinstance(mark, str) or now != mark:
+        raise Refused("keys were put into the info pane by a tmux command (send-keys, paste-buffer, pipe-pane, "
+                      "set-hook or a prefix change), not typed; type it again yourself", "keys")
     key = typeable_prefix(tm)
     if key:
         raise Refused("the tmux prefix key %s types text, so send-prefix could type into the prompt; set another "
                       "prefix" % key)
-    now = mark_now(tm, pane)
-    if now is None or not isinstance(mark, str) or now != mark:
-        raise Refused("keys were put into the info pane by a tmux command (send-keys, paste-buffer, pipe-pane, "
-                      "set-hook or a prefix change), not typed; type it again yourself")
     # "|", not a tab: tmux prints a tab as "_" under LC_ALL=C
     out = tm("list-clients", "-F", "#{pane_id}|#{client_activity}|#{client_control_mode}|#{client_pid}") or ""
     t = time.time()
@@ -367,7 +389,7 @@ def require_keys(tm, pane, mark, typed_at):
             return
         seen.append("its active client is no person's terminal: " + why)
     raise Refused((seen[0] if seen else "no attached terminal shows the info pane (%d client%s)" % (
-        len(out.splitlines()), "" if len(out.splitlines()) == 1 else "s")) + "; nothing was recorded")
+        len(out.splitlines()), "" if len(out.splitlines()) == 1 else "s")) + "; nothing was recorded", "client")
 
 
 # ---- the turn row the pane writes --------------------------------------------------------------------------------
@@ -411,11 +433,81 @@ def check(turn_id, words, verb, journal):
     if verb == "preview":
         return pane
     if not turn_id:
-        raise Refused("--turn is required from the info pane")
+        raise Refused("--turn is required from the info pane", "turn")
     row = read_turn(journal, turn_id)
     if not row or row.get("frontend") != FRONTEND or row.get("pane") != pane or row.get("human") is not True:
-        raise Refused("the turn %s is not one this info pane recorded" % turn_id)
+        raise Refused("the turn %s is not one this info pane recorded" % turn_id, "turn")
     if words is not None and row.get("text") != words:
-        raise Refused("the typed words were %r, not %r" % (row.get("text"), words))
+        raise Refused("the typed words were %r, not %r" % (row.get("text"), words), "turn")
     require_keys(tm, pane, row.get("keysMark"), row.get("typedAt"))
     return pane
+
+
+# ---- the red alert (decision Q989) ---------------------------------------------------------------------------------
+
+def alerts_path(outbox_dir):
+    return os.path.join(outbox_dir, "info-pane-alerts.jsonl")
+
+
+def alert_text(code, draft=None):
+    """The one line DECIDE gets: a fixed reason and the draft id, nothing from the draft or the refusal text."""
+    draft = draft if isinstance(draft, str) and DRAFT_ID.fullmatch(draft) else None
+    return "INFO ALERT: the info pane refused %s%s; nothing was approved. Check what drives tmux here." % (
+        ALERT_REASONS.get(code, ALERT_REASONS["keys"]), " (draft %s)" % draft if draft else "")
+
+
+def notify_decide(text, key):
+    """The line to DECIDE through the mesh, from INFO (a fixed sender: the pane runs with FLEET_NAME empty, and
+    `fleet send` would sign it ROUTE). Any failure is swallowed: an alert never blocks the pane or a refusal."""
+    try:
+        import fleet_mesh as mesh
+        mesh.deliver("INFO", "DECIDE", text)
+        return True
+    except Exception:
+        return False
+
+
+def alert(path, code, draft=None, source="pane", notify=None, now=None):
+    """Append one alert row (the pane shows its red banner for each new row) and send DECIDE one line, at most one
+    per reason in ALERT_QUIET seconds. Returns the row. Never raises."""
+    if code not in ALERT_REASONS:
+        code = "keys"
+    draft = draft if isinstance(draft, str) and DRAFT_ID.fullmatch(draft) else None
+    now = time.time() if now is None else now
+    rows = read_alerts(path)
+    quiet = any(r.get("code") == code and r.get("told") and
+                isinstance(r.get("t"), (int, float)) and 0 <= now - r["t"] < ALERT_QUIET for r in rows[-50:])
+    row = {"id": "ia-" + uuid.uuid4().hex[:16], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+           "t": now, "code": code, "draft": draft, "source": source, "told": False}
+    if not quiet:
+        try:
+            row["told"] = bool((notify or notify_decide)(alert_text(code, draft), row["id"]))
+        except Exception:
+            row["told"] = False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as f:
+            f.write((json.dumps(row) + "\n").encode("utf-8"))
+    except OSError:
+        pass
+    return row
+
+
+def read_alerts(path, start=0):
+    """Alert rows from byte offset `start` on (a partial last line is left for the next read)."""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return out
+    for line in data.split(b"\n")[:-1]:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            out.append(row)
+    return out

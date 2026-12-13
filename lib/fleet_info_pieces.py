@@ -78,6 +78,7 @@ FRAME = {
     "usagetop": ("usage", "top burners by 24h, the selected one's last 12 hours"),
     "status": ("bottom", "status line: what enter did or would do"),
     "keyhint": ("bottom", "key hint line"),
+    "motion": ("effects", "movement: the send animation flies and the red alert blinks (off: one still frame)"),
 }
 ALL = list(PIECES) + list(FRAME)
 TAIL_BYTES = 262144      # the end of a transcript the session pieces read

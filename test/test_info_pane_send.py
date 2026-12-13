@@ -151,6 +151,32 @@ class InfoPaneSend(unittest.TestCase):
         except OSError:
             return []
 
+    def alerts(self):
+        """Q989: the rows of outbox/info-pane-alerts.jsonl (one per refusal the pane shows as its red banner)."""
+        try:
+            with open(self.T + "/state/outbox/info-pane-alerts.jsonl") as f:
+                return [json.loads(ln) for ln in f if ln.strip()]
+        except OSError:
+            return []
+
+    def decide_lines(self):
+        """Lines from INFO in DECIDE's fleet inbox (DECIDE is no lane here, so the line waits, untyped)."""
+        try:
+            with open(self.T + "/state/inbox/DECIDE.jsonl") as f:
+                rows = [json.loads(ln) for ln in f if ln.strip()]
+        except OSError:
+            return []
+        return [r for r in rows if r.get("from") == "INFO"]
+
+    def alerted(self, label, before):
+        """A new alert row, the red banner on the screen and an INFO ALERT line in DECIDE's inbox."""
+        self.assertTrue(wait(lambda: len(self.alerts()) > before, 10), (label, self.alerts()))
+        self.assertTrue(wait(lambda: "!! REFUSED: " in self.screen(), 8, 0.05), (label, self.screen()))
+        self.assertTrue(wait(lambda: any(r.get("text", "").startswith("INFO ALERT: the info pane refused ")
+                                         for r in self.decide_lines()), 10), (label, self.decide_lines()))
+        print("PASS %s: the red banner shows (%s) and DECIDE has its INFO ALERT line" % (
+            label, ",".join(r["code"] for r in self.alerts()[before:])))
+
     def ledger(self, mid):
         with open(self.T + "/state/outbox/ledger.json") as f:
             return json.load(f)[mid]
@@ -203,9 +229,14 @@ class InfoPaneSend(unittest.TestCase):
     # ---- the control
     def test_01_typed_send_records_decides_row_and_outbox_sends_once(self):
         n, v = self.draft("ctl")
-        before = len(self.approvals())
+        before, alerts = len(self.approvals()), len(self.alerts())
         self.armed()
         self.type(self.human, ":send %d\r" % n)
+        frame = wait(lambda: next((x for x in [self.screen()] if ".---------." in x), None), 20, 0.03)
+        self.assertTrue(frame, self.screen())
+        self.assertNotIn("room-ctl", frame)
+        self.assertNotIn("notes for ctl", frame)
+        print("PASS the approved send plays the ASCII send animation over the pane")
         self.assertTrue(wait(lambda: len(self.approvals()) > before), self.footer())
         row = self.approvals()[-1]
         print("PASS the human's typed send %d records an approval row" % n)
@@ -214,6 +245,9 @@ class InfoPaneSend(unittest.TestCase):
         self.assertTrue(row.get("turn", "").startswith("ip-"), row)
         print("PASS the row is DECIDE's (words send N, by human, version shown) plus frontend info-pane")
         self.assertTrue(wait(lambda: "approved draft %d" % n in self.footer()), self.footer())
+        self.assertNotIn(".---------.", self.screen())
+        self.assertEqual(len(self.alerts()), alerts, self.alerts()[alerts:])
+        print("PASS the view comes back after it, and the typed send raised no alert")
         rc, out = self.fleet("outbox", "send", "ctl", as_="lane:outbox:OUTBOX")
         self.assertEqual(rc, 0, out)
         with open(self.T + "/sent.log") as f:
@@ -227,7 +261,7 @@ class InfoPaneSend(unittest.TestCase):
     # ---- keys a tmux command put in
     def refused_keys(self, label, mid, inject, may_not_arrive=False):
         n, v = self.draft(mid)
-        before = len(self.approvals())
+        before, alerts = len(self.approvals()), len(self.alerts())
         self.armed()
         inject(n)
         said = wait(lambda: "nothing was approved" in self.footer(), 6 if may_not_arrive else 30)
@@ -241,6 +275,7 @@ class InfoPaneSend(unittest.TestCase):
         time.sleep(0.5)
         self.assertEqual(len(self.approvals()), before, self.approvals()[before:])
         print("PASS %s: refused, nothing recorded (%s)" % (label, self.footer().strip()[:100]))
+        self.alerted(label, alerts)
 
     def test_02_send_keys_is_refused(self):
         self.refused_keys("send-keys", "sk", lambda n: self.tmux("send-keys", "-t", self.pane, ":send %d" % n, "Enter"))
@@ -332,11 +367,12 @@ class InfoPaneSend(unittest.TestCase):
                              ips.mark_now(lambda *a: self.tmux(*a, check=False), self.pane))
         argv = ("outbox", "approve", "caller", "--version", v, "--words", "send %d" % n, "--turn", tid,
                 "--from-info-pane")
-        before = len(self.approvals())
+        before, alerts = len(self.approvals()), len(self.alerts())
         for who in (None, "lane:worker:LANEA", "lane:decide:DECIDE"):
             rc, out = self.fleet(*argv, as_=who)
             self.assertEqual(rc, 1, out)
             self.assertIn("refused from the info pane", out)
+            self.assertEqual((self.alerts()[-1]["code"], self.alerts()[-1]["source"]), ("caller", "command"))
             print("PASS approve --from-info-pane run by %s: refused (%s)" % (who or "the human's shell",
                                                                          out.strip().splitlines()[-1][:90]))
         # a shell in another pane of the fleet's server (where a lane could type) is not the pane either
@@ -351,6 +387,7 @@ class InfoPaneSend(unittest.TestCase):
         self.assertIn("rc=1", out)
         self.assertIn("refused from the info pane", out)
         print("PASS approve --from-info-pane from a shell pane on the fleet server: refused")
+        self.alerted("callers that are not the pane", alerts)
         self.assertEqual(len(self.approvals()), before)
         # a lane that attaches its own client and types into it
         self.type(self.human, "QUIT\n")
@@ -374,7 +411,7 @@ class InfoPaneSend(unittest.TestCase):
     def no_approval(self, label, mid, inject, says):
         """inject(n) after arming; nothing is approved within 8s and the footer shows one of `says`."""
         n, v = self.draft(mid)
-        before = len(self.approvals())
+        before, alerts = len(self.approvals()), len(self.alerts())
         self.armed()
         inject(n)
         said = wait(lambda: any(x in self.footer() for x in says), 15)
@@ -382,6 +419,7 @@ class InfoPaneSend(unittest.TestCase):
         self.assertEqual(len(self.approvals()), before, (label, self.approvals()[before:], self.footer()))
         self.assertTrue(said, (label, self.footer()))
         print("PASS %s: nothing recorded (%s)" % (label, self.footer().strip()[:110]))
+        self.alerted(label, alerts)
 
     def reopen_hooks(self):
         """What reopening the info pane does to the server: the kit's hooks put back and the tamper mark cleared."""
@@ -427,13 +465,14 @@ class InfoPaneSend(unittest.TestCase):
 
     def test_14_options_the_fleet_sets_all_the_time_leave_a_typed_send_alone(self):
         n, v = self.draft("calm")
-        before = len(self.approvals())
+        before, alerts = len(self.approvals()), len(self.alerts())
         self.armed()
         self.tmux("set-option", "-p", "-t", self.pane, "@fleet_unread", "2 from ROUTE")
         self.tmux("set-option", "-g", "status-left", "x")
         self.type(self.human, ":send %d\r" % n)
         self.assertTrue(wait(lambda: len(self.approvals()) > before), self.footer())
         self.assertEqual(self.approvals()[-1]["id"], "calm")
+        self.assertEqual(len(self.alerts()), alerts, self.alerts()[alerts:])
         print("PASS @fleet_unread and status-left sets don't move the mark: the typed send %d is recorded" % n)
 
     def test_10_decides_path_takes_no_pane_turn_and_writes_no_frontend(self):

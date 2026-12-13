@@ -1128,7 +1128,10 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   options, refuses until the info pane is reopened) and the `prefix`/`prefix2` keys; no prefix key that types text; no
   other hook that runs `send-keys`, `send-prefix`, `paste-buffer`, `pipe-pane` or `source-file`; and an attached, non-control client on that pane, active
   within `FLEET_INFO_PANE_ACTIVE_SECS` (default 3) of the typing, with no lane, tmux pane or `FLEET_ROLE` above it. A refusal
-  is `FAIL VERB: refused from the info pane: REASON`, exit 1, nothing recorded. The approval row adds `frontend: "info-pane"`;
+  is `FAIL VERB: refused from the info pane: REASON`, exit 1, nothing recorded. A refusal of keys or of the caller (Q989)
+  also appends `{id, at, t, code, draft, source, told}` to `outbox/info-pane-alerts.jsonl` (code one of `keys`, `hooks`,
+  `tamper`, `client`, `turn`, `caller`) and sends DECIDE one line from `INFO` (a fixed reason and the draft id, at most one
+  per reason in 60 seconds); the info pane shows a red banner for each new row. The approval row adds `frontend: "info-pane"`;
   `mark-sent` records `sentBy: "info-pane"` and asks first, exactly as from DECIDE.
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.

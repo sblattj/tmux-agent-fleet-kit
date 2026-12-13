@@ -7,6 +7,9 @@
   detail     the bottom third: the selected row in full
   status     what enter (or a key) did, or a prompt
   keyhint    the keys
+  effects    (Q989) a red banner over the top line for each refused key or caller (lib/fleet_info_fx.py), and a
+             short ASCII send animation over the whole pane after a typed send N is approved; `motion` off holds
+             both still
 
 Keys 1-5 or tab switch views; each view keeps its own selection and scroll. j/k and the arrows move, PgUp/PgDn a
 page, g/G the ends, enter runs the row's action (lanes and desks: fleet attach), ? the legend, r swaps ROUTE in, q
@@ -452,14 +455,16 @@ class OutboxView(PlainView):
     own_keys = True
     keyhint = "1-5 views  j/k select  enter card  : send N  ? keys  q quit"
 
-    def __init__(self, runner=None, tmux=None):
+    def __init__(self, runner=None, tmux=None, notify=None):
         self.runner = runner  # (args) -> (rc, stdout, stderr); default fleet_lc_tui.run_fleet
         self.tmux = tmux or pane_tmux
+        self.notify = notify  # (text, key) -> told; default: lib/fleet_info_pane_send.py notify_decide in a thread
 
     # ---- state
     def sub(self, st):
         if st.get("ob") is None:
-            st["ob"] = {"prompt": None, "mark": None, "card": None, "msg": "", "keysIdle": None}
+            st["ob"] = {"prompt": None, "mark": None, "card": None, "msg": "", "keysIdle": None, "lastMark": "unset",
+                        "sampledAt": None}
         return st["ob"]
 
     def prompting(self, st):
@@ -558,11 +563,38 @@ class OutboxView(PlainView):
         sub = self.sub(st)
         if sub["prompt"] is not None:
             return
+        now = time.monotonic()
+        if sub["sampledAt"] is not None and 0 <= now - sub["sampledAt"] < 0.9:  # a 0.1s redraw tick: no tmux call
+            return
+        sub["sampledAt"] = now
         import fleet_info_pane_send as ips
         value = ips.mark_now(self.tmux, "{pane}")
         # None (a hook that can inject keys, the kit's own options set): no mark, so : can't open a prompt
         if value is None or not input_waiting():
             sub["keysIdle"] = value
+        # Q989: the red alert for what the pane itself sees while nobody types a send: the mark lost (a foreign hook
+        # that can type, the kit's hooks gone, its key options set) or the key counter moved (keys a tmux command
+        # put in). Once per change, never per tick.
+        last, sub["lastMark"] = sub["lastMark"], value
+        code = None
+        if value is None and last is not None:
+            t = self.tmux("show-options", "-g", "-q", "-v", ips.TAMPER) or ""
+            code = "tamper" if "o" in t else "hooks"
+        elif value is not None and last not in (None, "unset") and value.split("|")[0] != last.split("|")[0]:
+            code = "keys"
+        if code:
+            self.raise_alert(code, (sub.get("card") or {}).get("id"))
+
+    def raise_alert(self, code, draft=None):
+        """One alert row (the pane's banner) and its DECIDE line, sent off the key loop."""
+        import threading
+        import fleet_outbox as ob
+        import fleet_info_pane_send as ips
+
+        def notify(text, key):
+            threading.Thread(target=ips.notify_decide, args=(text, key), daemon=True).start()
+            return True
+        return ips.alert(ips.alerts_path(ob.ODIR), code, draft, "pane", notify=self.notify or notify)
 
     def key(self, token, st, m, run):
         sub = self.sub(st)
@@ -572,6 +604,8 @@ class OutboxView(PlainView):
             if token == "enter":
                 words, sub["prompt"] = sub["prompt"], None
                 sub["msg"] = self.submit(words.strip(), sub, m)
+                if sub.pop("sent", False):  # Q989: the approval is recorded, so the pane plays the send animation
+                    st["fx"] = {"kind": "send", "t0": time.monotonic()}
             elif token == "esc" or token == "ctrl-c":
                 sub["prompt"], sub["msg"] = None, "nothing typed, nothing recorded"
             elif token == "backspace":
@@ -642,7 +676,7 @@ class OutboxView(PlainView):
             rc, out, err = self.fleet(["outbox", "approve", card["id"], "--version", card["version"], "--words", words,
                                        "--turn", tid, "--from-info-pane"])
             if rc == 0:
-                sub["card"] = None
+                sub["card"], sub["sent"] = None, True
                 return "approved draft %d (%s): OUTBOX sends this version once" % (number, card["id"])
             if rc == 4:
                 again = self.open_card(card["id"], sub, {"top": {}})
@@ -1009,10 +1043,13 @@ class UI:
         self.roster, self.cache, self.now = {}, {}, None
         self.views = [LanesView(self.g, self.session_texts), CallsView(), OutboxView(), DesksView(self.g),
                       UsageView(self.g)]
+        self.alerts_at = None  # byte offset read so far in outbox/info-pane-alerts.jsonl (Q989)
+        self.on = None  # the switched-on pieces of the last build
 
     def build(self, now):
         m = self.bp.build(now)
         info(m, now)
+        self.on = m.get("on")
         try:
             import fleet_mesh as mesh
             self.roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
@@ -1044,16 +1081,58 @@ class UI:
     def start(self):
         """Issue #683: put the kit's key-injection hooks on this pane's tmux server (lib/fleet_info_pane_send.py)."""
         import fleet_info_pane_send as ips
+        self.poll_alerts(None)  # alerts from before this pane opened don't show
         return ips.install_hooks(pane_tmux)
 
+    def motion(self, st=None):
+        """The reduced-motion switch: the `motion` piece, as the last build read the switches."""
+        return "motion" in (self.on if self.on is not None else pieces.ALL)
+
     def idle_every(self, st):
-        """How often the pane wakes to read its key counter: each second while the outbox view shows."""
-        return 1.0 if st.get("view") == "outbox" else None
+        """How often the pane wakes: each TICK while an effect moves (Q989), else each second, to read the alert rows
+        and, in the outbox view, its key counter."""
+        import fleet_info_fx as fx
+        return fx.TICK if fx.moving(st.get("fx"), time.monotonic(), self.motion(st)) else 1.0
+
+    def poll_alerts(self, st):
+        """New rows of outbox/info-pane-alerts.jsonl since the last read: the newest one becomes the red banner."""
+        import fleet_outbox as ob
+        import fleet_info_pane_send as ips
+        path = ips.alerts_path(ob.ODIR)
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            size = 0
+        if self.alerts_at is None or st is None or size < self.alerts_at:
+            self.alerts_at = size
+            return False
+        if size == self.alerts_at:
+            return False
+        rows = ips.read_alerts(path, self.alerts_at)
+        self.alerts_at = size
+        if not rows:
+            return False
+        last = rows[-1]
+        st["fx"] = {"kind": "alert", "t0": time.monotonic(), "code": last.get("code"),
+                    "reason": ips.ALERT_REASONS.get(last.get("code"), ips.ALERT_REASONS["keys"]),
+                    "told": any(r.get("told") for r in rows) or bool(last.get("told"))}
+        return True
 
     def idle(self, st, input_waiting):
+        """Returns True when the frame must be drawn again (an effect started, moves or ended)."""
+        import fleet_info_fx as fx
         v = view_of(self.views, st["view"])
         if hasattr(v, "idle"):
             v.idle(st, input_waiting)
+        try:
+            new = self.poll_alerts(st)
+        except Exception:
+            new = False
+        now, effect = time.monotonic(), st.get("fx")
+        if effect and not fx.active(effect, now):
+            st.pop("fx", None)
+            return True
+        return new or fx.moving(effect, now, self.motion(st))
 
     def apply(self, token, st, m):
         out = apply(token, st, m, self.views, run=self.run)
@@ -1068,7 +1147,13 @@ class UI:
         return self.bp.run_fleet(args)
 
     def screen(self, m, width, rows, g, st, color=False):
-        return screen(m, width, rows, st, self.views, on=m.get("on"), g=g or self.g, color=color)
+        lines = screen(m, width, rows, st, self.views, on=m.get("on"), g=g or self.g, color=color)
+        effect = st.get("fx")
+        if not effect:
+            return lines
+        import fleet_info_fx as fx
+        return fx.overlay(lines, effect, width, rows, time.monotonic(), color,
+                          "motion" in (m.get("on") or pieces.enabled()))
 
 
 def info(m, now):

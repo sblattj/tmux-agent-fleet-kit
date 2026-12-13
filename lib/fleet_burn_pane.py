@@ -1403,8 +1403,8 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
             watched = [wake_r] + ([fd] if fd is not None else [])
             ready, _, _ = select.select(watched, [], [], max(0.0, wait))
             if not ready and every and fd is not None:  # issue #683: no key waits, so read the key counter now
-                try:
-                    ui.idle(st, lambda: bool(select.select([fd], [], [], 0)[0]))
+                try:  # a true return (Q989: an alert or the send animation started, moves or ended) draws again
+                    dirty = bool(ui.idle(st, lambda: bool(select.select([fd], [], [], 0)[0]))) or dirty
                 except Exception:
                     pass
             if wake_r in ready:  # a drag sends a burst: wait until it settles (bounded), then draw once
