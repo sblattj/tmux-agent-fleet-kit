@@ -366,8 +366,11 @@ class Living(LivingBase):
         # a new verb must be put in one of the lists. refresh (#557) stays out of the torn-ledger table: claims, override and
         # plan write only refresh.json, while check and event hand moved drafts to the dispatcher, which writes the ledger
         # under its own lock (test_outbox_dispatch covers that half). mark-staged (#711) is the stage verb: the same
-        # check(m, "stage") gate, so the stage row covers which states allow it
-        self.assertEqual(commands - set(table), reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged"})
+        # check(m, "stage") gate, so the stage row covers which states allow it. jira-body and jira-posted (#724) act
+        # only on an unclear draft whose Jira MCP post ticket matches the attempt, and check that themselves
+        # (test_jira_mcp_send covers them)
+        self.assertEqual(commands - set(table),
+                         reads | {"sync", "tick", "refresh", "refresh-dispatch", "mark-staged", "jira-body", "jira-posted"})
         self.assertEqual({n.rstrip("+").split("-")[0] for n in names}, set(states) | {"unclear"})
         self.assertEqual(len(names), len(set(names)))  # the generated method of each state is in the class
         self.assertEqual(sorted(x for x in dir(self) if x.startswith("test_each_verb_against_state_")),

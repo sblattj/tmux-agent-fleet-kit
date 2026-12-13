@@ -459,6 +459,17 @@ out as one comment on issue ABC-12, on the human's own `send N` for its card, li
 - **Format.** The Markdown of the draft becomes Jira wiki markup: links stay links, bold, italic, code, fences, lists,
   headings and quotes carry over, and every other markup character is escaped, so the comment can't mention or link
   anything the approved text didn't.
+- **Other senders (#724).** `jira.sender` is `"rest"` (above, the default), `"mcp"` or `{"command": [...], "readback":
+  [...]}`. The sender is part of the settings the card binds, so changing it voids every approval. A python process can't
+  call an MCP tool, so with `"mcp"` the post is split in three: `send` checks the snapshot and writes one post ticket
+  (the approved text and its hash), leaving the draft unclear; OUTBOX gets the text once from `jira-body`, posts it with the
+  Atlassian MCP add-comment tool with no comment id (so it can only add), reads the comment back and hands the read-back to
+  `jira-posted`, which records it sent, or sent and flagged `sent-unverified` when the words differ. A failed MCP call is
+  recorded with `--no-comment` and DECIDE asks whether it arrived; nothing is posted twice. The command form runs a command
+  of the box's own with only the snapshot path and issue key as arguments, then its read-back command, with the same
+  verdicts. The MCP path needs a Claude OUTBOX with the Atlassian MCP; a Codex OUTBOX loads no MCP but fleet, so use the
+  command form there. The live MCP round trip is not covered by the kit's tests, which stand in for the desk.
+  Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
 
 `stage ID` on a draft that is already staged runs nothing and exits 1 ("already staged"). `stage ID --replace` runs
 `adapter.replace` to put it back in its chat (whosaid format default: `adapter.stage` plus `--replace`; `replace` needs

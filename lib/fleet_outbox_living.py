@@ -30,7 +30,10 @@ import tempfile
 import time
 import unicodedata
 import uuid
+from pathlib import Path
 
+import fleet_jira_command as jira_command
+import fleet_jira_mcp as jira_mcp
 import fleet_jira_send as jira
 import fleet_messages_send as messages
 
@@ -46,6 +49,8 @@ TICK_LOCK_WAIT = (float(os.environ["FLEET_OUTBOX_TICK_LOCK_WAIT"])
 
 SWITCHED_APPS = ("teams", "messages", "jira")
 BUILTINS = {"messages": messages, "jira": jira}  # the kit's own senders, by app (send.builtin)
+JIRA_SENDERS = {"rest": jira, "mcp": jira_mcp, "command": jira_command}  # by jira.sender (issue #724)
+OWN = (messages, jira, jira_mcp, jira_command)  # every module a send.builtin command can stand for
 SENDER = "OUTBOX"
 NOT_SENT = "not-sent"
 EARLIER_TEXT = "earlier-text-sent"
@@ -652,6 +657,8 @@ def for_app(cfg, app):
     if app not in cfg["sendBuiltin"]:
         return cfg
     own = BUILTINS[app]
+    if app == "jira":  # issue #724: the sender is part of the settings a card binds, so another one needs a new card
+        own = JIRA_SENDERS.get(jira.sender_of(cfg["jira"]), jira)
     return {**cfg, "notDeliveredExit": [own.NOT_SENT], "send": {
         **cfg["send"], "snapshot": True, "command": [own.BUILTIN, "{approval_file}"],
         "unconfirmed_exit": [own.UNCLEAR]}}
@@ -676,13 +683,17 @@ def chat_kind(chat):
     return (where and {"person": "one person", "group": "a group"}[where[0]]) or jira.kind(chat)
 
 
+def own_sender(command):
+    return next((x for x in OWN if command and command[0] == x.BUILTIN), None)
+
+
 def sender_argv(command):
-    own = next((x for x in BUILTINS.values() if command[0] == x.BUILTIN), None)
+    own = own_sender(command)
     return [sys.executable, own.__file__] + command[1:] if own else command
 
 
 def why_not_sent(command, out):
-    own = next((x for x in BUILTINS.values() if command[0] == x.BUILTIN), None)
+    own = own_sender(command)
     return (own and own.reason_of(out)) or "the adapter proved that nothing went out"
 
 
@@ -821,8 +832,10 @@ def way(cfg, app, m=None):
         why = jira.refusal(cfg["jira"], m)
         if why:
             return "copy", "%s (jira in %s)" % (why, path) if m is None or why == jira.settings_error(cfg["jira"]) else why
-        return "send", "the switch is on and the kit posts it as one Jira comment%s" % (
-            " on issue " + m["threadId"] if m is not None else "")
+        by = {"rest": "the kit posts it", "mcp": "OUTBOX posts it through the Atlassian MCP, add only, and reads it back,",
+              "command": "the jira.sender command posts it, and the kit reads it back,"}[jira.sender_of(cfg["jira"])]
+        return "send", "the switch is on and %s as one Jira comment%s" % (
+            by, " on issue " + m["threadId"] if m is not None else "")
     if own:
         why = messages.refusal(m)
         if why:
@@ -1338,7 +1351,7 @@ def unclear_rows(d):
     rows, _ = ob.approval_history()
     out, unknown = {}, set()
     for m in d.values():
-        if m["state"] == ob.UNCLEAR:
+        if m["state"] == ob.UNCLEAR and not mcp_pending(m):
             try:
                 if not ob.snapshot_active(m):
                     out[attempt(m, rows)] = m
@@ -1911,5 +1924,170 @@ def add_parsers(sp):
     x.add_argument("--attempt", required=True)
     sp.add_parser("switches").add_argument("--json", action="store_true")
     sp.add_parser("tick")
+    x = sp.add_parser("jira-body")
+    x.add_argument("id")
+    x.add_argument("--attempt", required=True)
+    x = sp.add_parser("jira-posted")
+    x.add_argument("id")
+    x.add_argument("--attempt", required=True)
+    x.add_argument("--comment-id")
+    x.add_argument("--readback-file")
+    x.add_argument("--no-comment", action="store_true")
     return {"merge": cmd_merge, "recheck": cmd_recheck, "copy": cmd_copy, "answer": cmd_answer,
-            "switches": cmd_switches, "tick": cmd_tick}
+            "switches": cmd_switches, "tick": cmd_tick, "jira-body": cmd_jira_body, "jira-posted": cmd_jira_posted}
+
+
+# ---- Jira through the Atlassian MCP, and a Jira command of the box's own (issue #724) -------------------------------
+#
+# lib/fleet_jira_mcp.py has the three steps. The send verb calls handoff() after its sender ran; the desk then runs
+# jira-body and jira-posted. A command sender reads the comment back itself, and unverified() says what it found.
+
+def mcp_pending(m):
+    """True while an MCP post ticket waits for the desk, inside its grace: the tick asks nobody about it yet."""
+    post = m.get("mcpPost")
+    if not isinstance(post, dict) or post.get("failed") or m.get("approval") != post.get("attempt"):
+        return False
+    at = ob.parse_iso(post.get("at"))
+    return at is not None and ob.now() - at < jira_mcp.MCP_GRACE
+
+
+def handoff_exit(command):
+    """The exit code that means "handed to the desk": only the MCP sender has one."""
+    return (jira_mcp.HANDOFF,) if own_sender(command) is jira_mcp else ()
+
+
+def handoff(command, rc, out, mid, ap):
+    """True when the MCP sender handed this attempt to the desk: the draft stays unclear with an mcpPost mark, and the
+    desk is told the next step. False for every other sender and outcome."""
+    if own_sender(command) is not jira_mcp or rc != jira_mcp.HANDOFF:
+        return False
+    try:
+        issue = json.loads(out.splitlines()[-1])["issue"]
+    except (ValueError, IndexError, KeyError, TypeError, RecursionError):
+        issue = None
+    with ob.Locked():
+        d = ob.load_ledger()
+        m = ob.get(d, mid)
+        if m["state"] != ob.UNCLEAR or m.get("approval") != ap["approval"] or not issue:
+            return False  # settled meanwhile, or a ticket that names nothing: an ordinary unclear delivery
+        m["mcpPost"] = {"attempt": ap["approval"], "issue": issue, "at": ob.iso()}
+        ob.save_ledger(d)
+        ob.log("send-handed-off", m, approval=ap["approval"])
+    print("POST-MCP %s issue=%s attempt=%s" % (mid, issue, ap["approval"]))
+    print("Next, once: fleet outbox jira-body %s --attempt %s prints the approved text. Post exactly that text with the "
+          "Atlassian MCP add-comment tool on issue %s, with no comment id, read the comment back, then run fleet outbox "
+          "jira-posted %s --attempt %s --comment-id CID --readback-file - (the read-back on stdin), or --no-comment when "
+          "the MCP call failed. Never post it twice, never edit or delete a comment." % (mid, ap["approval"], issue, mid,
+                                                                                         ap["approval"]))
+    return True
+
+
+def unverified(command, receipt):
+    """Why a comment the command sender posted isn't proven to say the approved text, or None. Other senders: None."""
+    if own_sender(command) is not jira_command:
+        return None
+    return {"match": None, "differs": "the comment read back differs from the approved text"}.get(
+        jira_command.verdict_of(receipt), "the comment could not be read back")
+
+
+def ticket_of(m, attempt):
+    """(folder, ticket, approval row, approved body) for this attempt, after every hash agrees. Fail otherwise."""
+    post = m.get("mcpPost")
+    if m["state"] != ob.UNCLEAR or not isinstance(post, dict) or post.get("attempt") != attempt \
+            or m.get("approval") != attempt:
+        raise ob.Fail("%s has no Jira MCP post waiting for attempt %s" % (m["id"], attempt))
+    try:
+        folder = jira_mcp.ticket_dir(ob.ODIR, attempt)
+        with open(os.path.join(folder, "ticket.json"), encoding="utf-8") as f:
+            ticket = json.load(f)
+        with open(os.path.join(folder, "body"), "rb") as f:
+            body = f.read()
+    except (OSError, ValueError, RecursionError):
+        raise ob.Fail("%s: the Jira MCP post ticket for attempt %s can't be read" % (m["id"], attempt))
+    rows = [r for r in ob.read_send_approvals(m["id"]) if r.get("approval") == attempt and r.get("used")]
+    digest = hashlib.sha256(body).hexdigest()
+    if not (rows and isinstance(ticket, dict) and ticket.get("id") == m["id"] and ticket.get("approval") == attempt
+            and ticket.get("issue") == post.get("issue") and digest == ticket.get("bodyHash") == rows[-1].get("bodyHash")):
+        raise ob.Fail("%s: the Jira MCP post ticket doesn't match the approved text (hash mismatch); post nothing"
+                      % m["id"])
+    return folder, ticket, rows[-1], body
+
+
+def cmd_jira_body(a):
+    """Step 2 of an MCP post: the approved text, once, while the ticket is in its grace and every hash agrees."""
+    ob.require_sender(a.verb)
+    with ob.Locked():
+        m = ob.get(ob.load_ledger(), a.id)
+        folder, ticket, _, body = ticket_of(m, a.attempt)
+        if not mcp_pending(m):
+            raise ob.Fail("%s: the Jira MCP post for attempt %s waited too long and is an unclear delivery now; post "
+                          "nothing, DECIDE asks whether it arrived" % (a.id, a.attempt))
+        try:
+            jira_mcp.write_new(os.path.join(folder, "claimed"), ob.iso().encode())
+        except FileExistsError:
+            raise ob.Fail("%s: the approved text for attempt %s was handed out already; never post it again"
+                          % (a.id, a.attempt))
+        ob.log("jira-body", m, approval=a.attempt)
+    sys.stdout.write(body.decode("utf-8"))
+    sys.stdout.flush()
+    return 0
+
+
+def cmd_jira_posted(a):
+    """Step 3 of an MCP post: record what the desk saw. Once per attempt; a difference is flagged, never retried."""
+    ob.require_sender(a.verb)
+    if a.no_comment == bool(a.comment_id):
+        raise ob.Fail("jira-posted: give --comment-id CID with --readback-file, or --no-comment")
+    if a.comment_id and not jira.COMMENT_ID.fullmatch(a.comment_id):
+        raise ob.Fail("jira-posted: --comment-id is the comment's number")
+    said = ""
+    if a.comment_id:
+        if not a.readback_file:
+            raise ob.Fail("jira-posted: --readback-file is the comment's text as read back (- for stdin)")
+        try:
+            said = sys.stdin.read() if a.readback_file == "-" else Path(a.readback_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            said = ""
+    with ob.Locked():
+        d = ob.load_ledger()
+        m = ob.get(d, a.id)
+        folder, ticket, row, body = ticket_of(m, a.attempt)
+        if not os.path.exists(os.path.join(folder, "claimed")):
+            raise ob.Fail("%s: the approved text for attempt %s was never handed out (fleet outbox jira-body), so "
+                          "there is nothing to record" % (a.id, a.attempt))
+        try:
+            jira_mcp.write_new(os.path.join(folder, "recorded"), ob.iso().encode())
+        except FileExistsError:
+            raise ob.Fail("%s: attempt %s is recorded already" % (a.id, a.attempt))
+        if a.no_comment:
+            m["mcpPost"]["failed"] = ob.iso()
+            ob.save_ledger(d)
+            ob.log("send-unconfirmed", m, approval=a.attempt, reason="the Jira MCP call failed")
+            why = None
+        else:
+            why = None if jira.same_text(body.decode("utf-8"), said) else (
+                "the comment read back differs from the approved text" if said.strip()
+                else "the comment could not be read back")
+            ob.set_state(m, "sent")
+            m.update(messageId="jira-comment:%s" % a.comment_id, sentAt=ob.iso(), sentBy="outbox")
+            m.pop("mcpPost", None)
+            m.pop("flag", None)
+            m.pop("droppedReason", None)
+            if why:
+                m["flag"] = "sent-unverified: " + why
+            else:
+                m["sentProof"] = "readback"
+            ob.save_ledger(d)
+            ob.log("sent", m, approval=a.attempt, words=row.get("words"), messageId=m["messageId"],
+                   **({"reason": "sent-unverified"} if why else {}))
+    if a.no_comment:
+        ob.desk.tell_decide(row, "unclear", "The Jira MCP call failed; it is never tried again by itself")
+        print("WARN %s delivery unclear: the Jira MCP call failed. Nothing is posted again; DECIDE asks whether it "
+              "arrived" % a.id)
+        return 0
+    close_in_whosaid(a.id, "jira-comment:%s" % a.comment_id)  # as the send verb does after a sent record
+    ob.desk.tell_decide(row, "sent", ("Sent unverified: %s; check the comment on the issue, it is never posted again"
+                                      % why) if why else "")
+    print(("WARN sent %s (message jira-comment:%s), unverified: %s. It is never posted again" % (a.id, a.comment_id, why))
+          if why else "OK sent %s (message jira-comment:%s), read back and matched" % (a.id, a.comment_id))
+    return 0

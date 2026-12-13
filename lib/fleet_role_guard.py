@@ -22,6 +22,9 @@ A bare name denies that tool. Bash(<prefix>:*) denies a command whose any simple
 skipped; `git -C <dir>` and `git -c <k=v>` options are skipped before a git subcommand).
 
 This is an accident guard, like the launcher's FLEET_ROLE check: it trusts the role it is given.
+
+Built in for every role (#724): an Atlassian MCP addOrEditJiraIssueComment call (any server name) whose input names a
+comment id is an edit of an existing comment, so it is denied; the kit only ever adds a Jira comment.
 """
 import json
 import os
@@ -331,6 +334,19 @@ SIGN_IN_READS = ("codex login status", "gh auth login --with-token", "glab auth 
 BUILTIN_TMUX = "built-in: a bare tmux kill-server or kill-session (name your own server with -L or -S)"
 BUILTIN_RM = "built-in: rm -r on a bare $VAR path (write \"${VAR:?}\")"
 BUILTIN_SIGN_IN = "built-in: an interactive sign-in outside AUTH (fleet auth ask --what ...)"
+BUILTIN_JIRA_EDIT = "built-in: addOrEditJiraIssueComment with a comment id edits a comment (the kit only adds one)"
+JIRA_COMMENT_TOOL = re.compile(r"(?:^|__)addOrEditJiraIssueComment$")
+COMMENT_ID_KEY = re.compile(r"comment[^a-z0-9]*id", re.I)
+
+
+def names_a_comment_id(value):
+    """True when any key at any depth names a comment id and carries a value (None or "" means add)."""
+    if isinstance(value, dict):
+        return any((COMMENT_ID_KEY.search(str(k)) and v not in (None, "")) or names_a_comment_id(v)
+                   for k, v in value.items())
+    if isinstance(value, list):
+        return any(names_a_comment_id(v) for v in value)
+    return False
 
 
 def builtin_hit(role, raw, ws):
@@ -364,8 +380,10 @@ def builtin_hit(role, raw, ws):
     return None
 
 
-def decide(role, tool, command=None):
+def decide(role, tool, command=None, tool_input=None):
     """-> the matching deny rule (or built-in check), or None. Codex's apply_patch is checked as Edit and Write."""
+    if JIRA_COMMENT_TOOL.search(tool) and names_a_comment_id(tool_input):
+        return BUILTIN_JIRA_EDIT
     if tool == "apply_patch":
         return decide(role, "Edit") or decide(role, "Write")
     for rule in load_rules(role):
@@ -393,8 +411,9 @@ def hook(role):
     except ValueError:
         return 0
     tool = call.get("tool_name") or ""
-    command = (call.get("tool_input") or {}).get("command") if tool == "Bash" else None
-    rule = decide(role, tool, command)
+    tool_input = call.get("tool_input") if isinstance(call.get("tool_input"), dict) else {}
+    command = tool_input.get("command") if tool == "Bash" else None
+    rule = decide(role, tool, command, tool_input)
     if rule:
         where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
         print(json.dumps({"hookSpecificOutput": {

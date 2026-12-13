@@ -43,6 +43,12 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     tell each moved draft's owner lane to re-check it (OUTBOX when that lane is gone,
                                     never a new lane); an approved or staged draft turns stale. The refresh engine
                                     calls this in-process; the verb is for tests and a hand run (#557)
+  fleet outbox jira-body ID --attempt A
+                                    OUTBOX only, jira.sender mcp (#724): the approved text of a waiting Jira MCP post,
+                                    once, after its hashes agree
+  fleet outbox jira-posted ID --attempt A (--comment-id CID --readback-file F|- | --no-comment)
+                                    OUTBOX only: record that post from the comment read back (sent, or sent and flagged
+                                    sent-unverified), or that the MCP call failed (stays unclear for DECIDE)
   fleet outbox drop ID [--reason R] [--with-merged]
   fleet outbox mark-sent ID [--version V] [--message MID] [--confirmed]
                                     the human says it was sent (sync does this too when the adapter says so). Only for
@@ -174,7 +180,8 @@ VERBS = {
     "repair-approvals": (OPEN, OPEN),
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "answer": "decide"}
+SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "answer": "decide",
+              "jira-body": "outbox", "jira-posted": "outbox"}  # issue #724: the two steps of a Jira MCP post
 
 
 class Fail(Exception):
@@ -2555,17 +2562,19 @@ def cmd_send(a):
             try:
                 rc, out, err = run_adapter("send", living.sender_argv(command), mid=a.id,
                                            approval=ap["approval"], approval_file=str(receipt), with_rc=True,
-                                           ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"]), pass_fds=(lease_fd,),
+                                           ok=(0,) + unconfirmed + tuple(cfg["notDeliveredExit"])
+                                           + living.handoff_exit(settings["command"]), pass_fds=(lease_fd,),
                                            timeout=timeout)
             except AdapterFail as e:  # issue #630: no send.not_delivered_exit, but the receipt itself may prove it
                 if not living.confirmed_not_delivered(e.rc, getattr(e, "stdout", ""), cfg):
                     raise
                 rc, out, err = e.rc, e.stdout, e.stderr
-            mid = copies = None
+            mid = copies = unverified = None
             if rc == 0:
                 if err.strip():
                     raise Fail("send adapter did not confirm delivery")
                 mid = confirmed_message(out, cfg["adapter"]["format"], ap, receipt)
+                unverified = living.unverified(settings["command"], receipt)  # issue #724: the read-back said otherwise
             elif rc in unconfirmed:
                 copies = whosaid_copies(out, ap, receipt)
             undelivered = living.confirmed_not_delivered(rc, out, cfg)
@@ -2603,6 +2612,8 @@ def cmd_send(a):
             desk.tell_decide(ap, "not sent", "That is what the adapter says, but the draft was settled meanwhile")
             raise Fail("the adapter says %s wasn't sent, but it was settled meanwhile; see fleet outbox show %s"
                        % (a.id, a.id))
+        if living.handoff(settings["command"], rc, out, a.id, ap):  # issue #724: OUTBOX posts it through the Jira MCP
+            return 0
         try:
             with Locked():
                 d = load_ledger()
@@ -2619,6 +2630,8 @@ def cmd_send(a):
                     m.update(messageId=mid or m.get("messageId"), sentAt=iso(), sentBy="outbox")
                     m.pop("flag", None)
                     m.pop("droppedReason", None)
+                    if unverified:
+                        m["flag"] = "sent-unverified: " + unverified
                     if copies:
                         m.update(flag="posted %d copies" % copies, copiesPosted=copies)
                     if mid and (m.get("sentOutside") or {}).get(a.id) == mid:
@@ -2641,13 +2654,17 @@ def cmd_send(a):
               % (a.id, copies))
         desk.tell_decide(ap, "sent", "It went out %d times; delete the extra copies in the chat" % copies)
         return 0
-    if rc == 0:
+    if rc == 0 and unverified:
+        print("WARN sent %s (message %s), unverified: %s. It is never sent again" % (a.id, mid or "?", unverified))
+    elif rc == 0:
         print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
     elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
     double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
         "went out twice" if mid else "may have gone out twice", ", ".join(twice)) if twice else ""
-    desk.tell_decide(ap, "sent" if rc == 0 else "unclear", double and "It " + double)
+    notes = (["Sent unverified: %s; check it, it is never sent again" % unverified] if rc == 0 and unverified else []) \
+        + (["It " + double] if double else [])
+    desk.tell_decide(ap, "sent" if rc == 0 else "unclear", ". ".join(notes))
     if twice:
         print("WARN %s %s" % (a.id, double))
     return 0

@@ -1268,6 +1268,29 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   Exit 4, unclear: a timeout, reset, 3xx, 5xx or 2xx without a comment id after the request was written. On `no-token` and
   `http-401` OUTBOX runs `fleet auth ask --what "outbox jira send: ..."` once per attempt (the text names the setting, never
   the host). `FLEET_JIRA_SEND_TIMEOUT` shortens the 45 s answer wait (tests).
+- Jira senders (#724): `jira.sender` picks how a Jira draft goes out. `"rest"` (the default) is the sender above. `"mcp"` is
+  `lib/fleet_jira_mcp.py APPROVAL_FILE`: it makes the same checks (approved, spent, body hash, issue, host; `auth` not needed),
+  posts nothing, writes one post ticket `outbox/jira-mcp/<approval>/` (`body`, the exact approved Markdown, and `ticket.json`
+  with id, approval, issue, bodyHash; mkdir, so once per approval) and exits 5. `send` then leaves the draft
+  `delivery-unclear` with `mcpPost {attempt, issue, at}`, prints `POST-MCP ID issue=KEY attempt=A` and exits 0. The OUTBOX
+  desk runs `jira-body ID --attempt A` (OUTBOX only; prints the approved text once, after checking the ticket's body against
+  its own hash and the approval row's `bodyHash`; refused a second time, for another attempt, or after the grace), posts it with
+  the Atlassian MCP add-comment tool with no comment id, reads it back and runs
+  `jira-posted ID --attempt A --comment-id CID --readback-file F|-` (OUTBOX only, once per attempt, only after `jira-body`).
+  A read-back that says the approved text (`fleet_jira_send.same_text`: the same words and links once Markdown and wiki markup
+  are set aside) records `sent`, `messageId` `jira-comment:CID`, `sentProof` `readback`; a different or empty one records `sent`
+  with flag `sent-unverified: ...`. Either way DECIDE is told and nothing is posted again. `jira-posted ... --no-comment` (the MCP
+  call failed) keeps the draft unclear and DECIDE is asked by the tick. The tick leaves a waiting ticket alone for
+  `FLEET_OUTBOX_MCP_GRACE` seconds (default 1800). An object
+  `{"command": [argv], "readback": [argv]}` is `lib/fleet_jira_command.py APPROVAL_FILE`: after the same checks it runs
+  `command` once with `{approval_file}` and `{issue}` filled (no other placeholder; no token from the kit), which exits 0 with
+  `{"ok": true, "messageId": "jira-comment:ID"}` as its last line, or 3 with `{"ok": false, "sent": false}` when it posted
+  nothing (`command-refused`); anything else is unclear (exit 4). It then runs `readback` with `{issue}` and `{comment_id}`
+  and compares its stdout like `jira-posted`; a difference, or a read-back that fails, is recorded `sent` with the
+  `sent-unverified` flag and told to DECIDE. 60 s and 30 s at most (`FLEET_JIRA_COMMAND_TIMEOUT`,
+  `FLEET_JIRA_READBACK_TIMEOUT` shorten them). Each sender has its own builtin name in the card's settings, so a card shown
+  for one sender can't be sent by another. No sender edits or deletes a comment.
+  Add-only is enforced, not just asked: OUTBOX's role guard runs on the Atlassian comment tool and denies `addOrEditJiraIssueComment` whenever its input names a comment id, at any depth. The read-back goes to `jira-posted` through a file or stdin, never in the command text. Caveats: the live MCP round trip is unproven until the first real send (the tests stand in for the desk, and the comment id and read-back are what the desk reports); a Codex OUTBOX loads no Atlassian MCP and is not allowed the two new verbs, so it uses the command form; and only OUTBOX may run `jira-body` and `jira-posted` (the send-role check refuses every other desk; the other roles' guard files don't list them).
 - `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
   human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
   one post of the human's own in the chat (`sentProof: chat`) or with `--confirmed` after its question (#619); otherwise it

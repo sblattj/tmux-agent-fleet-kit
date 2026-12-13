@@ -63,6 +63,8 @@ REASONS = {
     "http-429": "Jira is rate limiting this account (429); nothing was posted",
     "http-4xx": "Jira refused the comment with a 4xx answer",
     "failed": "the Jira sender failed before it posted",
+    "sender-changed": "jira.sender in outbox.json changed since the card was shown",
+    "command-refused": "the jira.sender command says it posted nothing",
 }
 AUTH_ASK = {"no-token": "outbox jira send: the Jira token reference in outbox.json (jira.auth.token) did not resolve",
             "http-401": "outbox jira send: the Jira server refused the token from outbox.json (jira.auth.token)"}
@@ -113,15 +115,49 @@ def auth_ok(auth):
     return "user" not in auth
 
 
+SENDERS = ("rest", "mcp", "command")  # issue #724: how an approved draft goes out; rest is this file
+PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+COMMAND_FIELDS = {"command": ("{approval_file}", "{issue}"), "readback": ("{issue}", "{comment_id}")}
+
+
+def template_error(name, argv):
+    """Why jira.sender.command or .readback can't be run, or None. Only the named placeholders are filled, so nothing
+    else (a token above all) can reach its argv from here."""
+    allowed = COMMAND_FIELDS[name]
+    if not (isinstance(argv, list) and argv and all(isinstance(x, str) and x for x in argv)):
+        return "jira.sender.%s must be an argv list" % name
+    found = {m for x in argv for m in PLACEHOLDER.findall(x)}
+    if found - set(allowed):
+        return "jira.sender.%s takes only %s" % (name, " and ".join(allowed))
+    if name == "readback" and found != set(allowed):
+        return "jira.sender.readback must pass {issue} and {comment_id}"
+    if name == "command" and "{approval_file}" not in found:
+        return "jira.sender.command must pass {approval_file}"
+    return None
+
+
+def sender_of(block):
+    """rest, mcp or command for a usable jira block (issue #724); rest when the block says nothing."""
+    sender = block.get("sender", "rest") if isinstance(block, dict) else "rest"
+    return "command" if isinstance(sender, dict) else sender
+
+
 def settings_error(block):
     """Why outbox.json's jira block can't be used, or None. The text names keys only, never a value."""
     if not isinstance(block, dict):
         return "jira must be an object with api and auth"
-    if set(block) - {"api", "auth"}:
-        return "jira takes only api and auth"
+    if set(block) - {"api", "auth", "sender"}:
+        return "jira takes only api, auth and sender"
     if not api_of(block.get("api")):
         return REASONS["no-host"]
-    if not auth_ok(block.get("auth")):
+    sender = block.get("sender", "rest")
+    if isinstance(sender, dict):
+        if set(sender) != {"command", "readback"}:
+            return "jira.sender must be rest, mcp or {\"command\": [...], \"readback\": [...]}"
+        return template_error("command", sender["command"]) or template_error("readback", sender["readback"])
+    if sender not in ("rest", "mcp"):
+        return "jira.sender must be rest, mcp or {\"command\": [...], \"readback\": [...]}"
+    if sender == "rest" and not auth_ok(block.get("auth")):
         return REASONS["no-auth"]
     return None
 
@@ -270,6 +306,35 @@ def to_jira(text):
     return "\n".join(out).strip("\n")
 
 
+# ---- reading the comment back (issue #724) -------------------------------------------------------------------
+
+WIKI_MARKERS = re.compile(r"(?m)^[ \t]*(?:h[1-6]\.|bq\.)[ \t]+|\{(?:noformat|code)(?::[^}]*)?\}")
+URL = re.compile(r"(?:https?://|mailto:)[^\s|\]\[)(<>\"]+")
+WORD = re.compile(r"[^\W_]+")  # an underscore is markup in both, so it splits words
+
+
+def words(text):
+    """What a comment says, whatever markup it came back in: its links and its words, in order. Markdown, Jira wiki
+    markup and plain text of one message give the same list; a changed, dropped or added word or link does not."""
+    import html
+    text = unicodedata.normalize("NFKC", html.unescape(text or "")).replace("\u200b", "")
+    text = WIKI_MARKERS.sub(" ", text)
+    out, at = [], 0
+    for m in URL.finditer(text):
+        out += WORD.findall(text[at:m.start()])
+        out.append(m[0].rstrip(".,;:!?'"))
+        at = m.end()
+    return out + WORD.findall(text[at:])
+
+
+def same_text(approved, readback):
+    """True when the comment read back says what the approved Markdown says (see words)."""
+    return isinstance(readback, str) and bool(readback.strip()) and words(approved) == words(readback)
+
+
+COMMENT_ID = re.compile(r"[0-9]{1,20}")
+
+
 # ---- the approved snapshot ----------------------------------------------------------------------------------------
 
 def inherited(lease):
@@ -404,8 +469,8 @@ def main(argv):
         folder, text, key, chat = load(argv[0])
         block = read_block()
         why = settings_error(block)
-        if why:
-            raise NotSent("no-host" if why == REASONS["no-host"] else "no-auth")
+        if why or sender_of(block) != "rest":  # issue #724: another sender was set after the card; nothing goes out
+            raise NotSent("no-host" if why == REASONS["no-host"] else "no-auth" if why else "sender-changed")
         if target(block["api"], key) != chat:
             raise NotSent("host-changed")  # the card named another host; the outbox checks this too
         body = to_jira(text)
