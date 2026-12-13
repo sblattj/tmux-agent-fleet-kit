@@ -440,16 +440,27 @@ fleet decisions ll [--json] [--width N]   read-only, any role (#141): open calls
                                          refreshedAt, refreshedAgo, ttl, stale, dueAt, subject}], "closedOnDesk":[ids]}.
                                          A row open in the store but closed in the desk goal file (a doctor "ghost") is
                                          left out and named in the footer. No tty: width from the tmux pane, else 100.
-fleet decisions lc [--json] [--width N]   read-only, any role (#612): the ll calls (same set, same order, same footer
-                                         for calls closed on the desk), one line each:
-                                         "<id>  <age>[ STALE]  <question>  rec <letter>: <rec text>" or "... no rec".
-                                         Id and age columns are padded to line up. The question and the rec text are
-                                         clipped with …; the rec text goes first, so the question keeps at least 20
-                                         columns. The id, age, STALE and "rec <letter>"|"no rec" are never cut. Width as
-                                         ll. Footer: "N open calls, oldest first[; K STALE]. Type ll for the full text."
-                                         --json: {"calls":[{id, age, stale, question, rec, recText}], "closedOnDesk":[ids]},
-                                         full question and rec text (recText null with no rec). No pickVersion: answer
-                                         tokens come from ll --json.
+fleet decisions lc [--json] [--width N]   read-only, any role (#612, grouped by #655): the ll calls (same set, same
+                                         order, same footer for calls closed on the desk), one line each, grouped by subject. Group id per call:
+                                         "pr:<ref>" for a pinned subject with a head, "ticket:<ref>" for an issue subject (#313, no head), else
+                                         "lane:<first asker>", else "solo:<id>". Groups run in the order of their oldest call; a group of one call
+                                         folds into a last "other" group (the call keeps its own group key). Group header: "gN  <title>  K calls
+                                         [  S STALE]  by <askers>". Row: "  <id>  <age> STALE|due <Nm>  <question>  [N unchecked] [URGENT] [posts]
+                                         [<rec>]", the rec in brackets ([--] options but no rec, [??] no options), right-aligned. "due Nm": not stale
+                                         and dueAt within 30 minutes. The id, age, marker and rec are never cut; the question is clipped with … and
+                                         keeps at least 20 columns before a flag is dropped. Batch line after a group with two or more cheap calls:
+                                         "  batch K cheap: gNa|gNr = 1490a 1493b". A call is cheap when it has a rec, is not stale, does not post, has
+                                         no unchecked claims (#62) and is not urgent (#633). posts: any option is irreversible by the pick path's own
+                                         test (fleet_stale.option_irreversible: its flag, else wording, else a pinned subject), so no batch letter can
+                                         post; a call with no options posts when it is external (fleet_stale.call_kind).
+                                         gNa when every cheap call in the group has rec a, else gNr (each its own rec). Footer: "N open calls, G groups,
+                                         oldest first[; K STALE]. [a] = rec, posts = acts outside. Type ll for the full text." plus an answer hint when a
+                                         batch exists. A batch line is data only: the desk expands it to the listed picks, which go through the normal
+                                         pick path with its version, stale and moved-subject refusals. Width as ll.
+                                         --json: {"calls":[{id, age, stale, question, rec, recText, asker, askers, options[{letter,text,downside}],
+                                         pickVersion, group, groupTitle, dueAt, dueSoon, dueIn, posts, unchecked (count), urgent, cheap}],
+                                         "groups":[{id, title, askers, calls (the call objects), batch, batchExpands, staleCount, cheap (ids)}],
+                                         "closedOnDesk":[ids]}; calls stays flat in ll order, groups nests the same objects.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H

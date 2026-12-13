@@ -1190,7 +1190,7 @@ fleet decisions queue                 # DECIDE pane: up to two stable pending ca
 fleet decisions queue mode quiet      # switch to the quiet pane (classic | toggle; bare mode shows the view)
 fleet decisions queue release on      # release push: the release's calls go first in the pane (ends by itself after 6h); off | status
 fleet decisions ll                    # every open call, one block each: age (STALE, ttl, last refresh), rec, asker, full question, options with their downsides, and the call's version to answer against; --json
-fleet decisions lc                    # the same open calls, one line each: id, age, STALE, the question clipped to the width, the rec letter and its text; --json
+fleet decisions lc                    # the same open calls, one line each, grouped by PR, ticket or lane with a batch line for the cheap ones (STALE, due 30m, posts, [rec]); --json
 fleet decisions find "ship it"        # past answers; an exact repeat of an answered call is answered from the log with its quote
 fleet decisions report Q12 ok "merged"   # the asker says whether it acted on the answer
 ```

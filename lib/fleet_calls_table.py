@@ -15,11 +15,14 @@ than the width is the one exception for a name, which is never split; other long
 `--json` prints {"calls": [...], "closedOnDesk": [...]}; each option's `tradeoff` is its downside or null.
 A call whose store row is open but the desk goal file closed (a doctor "ghost") is left out and named in the footer.
 
-`fleet decisions lc` (issue #612) draws the same calls, same order, one line each:
-  Q901  5h STALE  <question, clipped to the width with …>  rec a: <rec option text, clipped>
-The id, age, STALE and the rec letter (or `no rec`) are never cut; the rec text is clipped before the question gets
-shorter than 20 columns. `--json` prints {"calls": [{id, age, stale, question, rec, recText}], "closedOnDesk": [...]}
-with the full question and rec text.
+`fleet decisions lc` (issue #612, grouped by #655) draws the same calls, one line each, under a header per subject:
+  g1  acme/widget#12  3 calls  1 STALE  by widget-pr12, widget-tests
+    Q901   5h STALE    <question, clipped to the width with …>              posts [a]
+    Q905   1h due 20m  <question>                                                 [b]
+    batch 2 cheap: g1r = 905b 907a
+Groups (pr:owner/repo#N, ticket:owner/repo#N, lane:NAME, solo:<id>; one-call groups fold into `other`) are ordered by
+their oldest call. A cheap call has a rec, is not stale, cannot post outside the fleet, has no unchecked claims and is
+not urgent; a batch line needs two of them. `--json` adds the grouping fields to each call and a `groups` list.
 """
 import copy
 import fcntl
@@ -381,55 +384,179 @@ def render(entries, width, hidden=()):
     return "\n".join(out)
 
 
-LC_QUESTION_MIN = 20  # issue #612: the rec text is clipped before the question drops below this many columns
+LC_DUE_SOON = 30 * 60  # issue #655: a call due to go stale within this many seconds shows "due Nm"
+LC_QUESTION_MIN = 20  # issue #612: the question keeps at least this many columns before the markers are dropped
 
 
-def lc_entry(e):
-    """One `lc` row (issue #612): the `ll` entry cut down to id, age, STALE, the question and the rec with its text."""
+def _lc_id(cid):
+    """How the desk takes an answer for a call: `Q1490` -> `1490` (the terse `1490a` form), any other id as is."""
+    m = re.match(r"^Q(\d+)$", str(cid or ""))
+    return m.group(1) if m else str(cid or "")
+
+
+def lc_group_key(row):
+    """Issue #655: the stable group id of a call. A pinned PR subject (it has a head) -> `pr:owner/repo#N`; an issue
+    subject (#313, no head) -> `ticket:owner/repo#N`; else the original asker -> `lane:NAME`; else `solo:<id>`."""
+    subject = row.get("subject") if isinstance(row.get("subject"), dict) else {}
+    ref = subject.get("ref")
+    if isinstance(ref, str) and ref.strip():
+        return ("pr:" if subject.get("headSha") else "ticket:") + ref.strip(), ref.strip()
+    askers = mesh.decision_askers(row)
+    if askers:
+        return "lane:" + askers[0], "lane " + askers[0]
+    return "solo:" + str(row.get("id")), "call " + str(row.get("id"))
+
+
+def lc_posts(row):
+    """Issue #655: can answering this call post or change something outside the fleet? The pick path's own test
+    (mesh.decision_irreversible -> fleet_stale.option_irreversible) on every option: an option's `irreversible` flag
+    wins, then safe wording, then post verbs, then any option of a call with a pinned subject. True when any option
+    would post, so no batch letter can post. A call with no options posts when its kind is external."""
+    options = mesh.option_list(row)
+    if not options:
+        return stale.call_kind(row) == "external"
+    return any(stale.option_irreversible(o, row) for o in options)
+
+
+def lc_entry(e, row=None, now=None):
+    """One `lc` call (issues #612, #655): id, age, STALE, the question, the rec with its text, plus what the grouped
+    view needs: options, pickVersion, asker(s), group, groupTitle, dueAt, dueSoon, posts, unchecked, urgent, cheap."""
     rec = next((o for o in e["options"] if o["letter"] == e["rec"]), None) if e["rec"] else None
     rec_text = re.sub(r"\s+", " ", _option_text(dict(rec, rec=False))).strip() if rec else None
+    row = row or {}
+    group, title = lc_group_key(row) if row else ("solo:" + str(e["id"]), "call " + str(e["id"]))
+    now = now or stale.utcnow()
+    due = stale.parse_iso(e.get("dueAt"))
+    left = (due - now).total_seconds() if due else None
+    posts = lc_posts(row)
+    unchecked = len(mesh.unchecked_claims(row)) if row else 0
+    urgent = row.get("urgent") is True
     return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"], "rec": e["rec"],
-            "recText": rec_text}
+            "recText": rec_text, "asker": e.get("asker"), "askers": mesh.decision_askers(row) if row else [],
+            "options": [{"letter": o["letter"], "text": o["text"], "downside": o.get("downside") or None}
+                        for o in e["options"]],
+            "pickVersion": e.get("pickVersion"), "group": group, "groupTitle": title, "dueAt": e.get("dueAt"),
+            "dueSoon": bool(not e["stale"] and left is not None and 0 < left <= LC_DUE_SOON),
+            "dueIn": stale.short_dur(left) if left is not None and left > 0 else None,
+            "posts": posts, "unchecked": unchecked, "urgent": urgent,
+            "cheap": bool(e["rec"] and not e["stale"] and not posts and not unchecked and not urgent)}
+
+
+def lc_groups(rows):
+    """Issue #655: the lc calls grouped by subject, groups ordered by their oldest call, calls in `ll` order inside.
+    A group of one call folds into a last `other` group (its calls keep their own `group` key). Each group:
+    {n, id, title, askers, calls, staleCount, cheap, batch, batchExpands}. `batch` answers every cheap call at once:
+    `gNa` when all of them share the rec letter a, else `gNr` (each its own rec); null with fewer than two cheap
+    calls. `batchExpands` is the same answer as ordinary picks (`1490a 1493b`), what the desk feeds the pick path."""
+    by, order = {}, []
+    for r in rows:
+        if r["group"] not in by:
+            by[r["group"]] = []
+            order.append(r["group"])
+        by[r["group"]].append(r)
+    groups = [(key, by[key][0]["groupTitle"], by[key]) for key in order if len(by[key]) > 1]
+    others = [r for key in order if len(by[key]) == 1 for r in by[key]]
+    if others:
+        groups.append(("other", "other", others))
+    out = []
+    for n, (key, title, calls) in enumerate(groups, 1):
+        askers = []
+        for c in calls:
+            for a in c["askers"] or ([c["asker"]] if c["asker"] else []):
+                if a not in askers:
+                    askers.append(a)
+        cheap = [c for c in calls if c["cheap"]]
+        letters = {c["rec"] for c in cheap}
+        batch = expands = None
+        if len(cheap) >= 2:
+            batch = "g%d%s" % (n, letters.pop() if len(letters) == 1 else "r")
+            expands = " ".join(_lc_id(c["id"]) + c["rec"] for c in cheap)
+        out.append({"n": n, "id": key, "title": title, "askers": askers, "calls": calls,
+                    "staleCount": sum(1 for c in calls if c["stale"]), "cheap": [c["id"] for c in cheap],
+                    "batch": batch, "batchExpands": expands})
+    return out
+
+
+def _lc_rec_mark(r):
+    if r["rec"]:
+        return "[%s]" % r["rec"]
+    return "[--]" if r["options"] else "[??]"
 
 
 def _lc_line(r, id_w, age_w, width):
-    """`Q901  5h STALE  <question…>  rec a: <text…>`; id, age, STALE and the rec letter always stay whole."""
+    """`  Q1490   1h due 30m  <question…>  1 unchecked URGENT posts [a]`; id, age, STALE/due and the rec stay whole."""
     from fleet_decide_queue import clip, columns, plain
-    age = (r["age"] or "?") + (" STALE" if r["stale"] else "")
-    head = plain(r["id"]).ljust(id_w) + "  " + age.ljust(age_w) + "  "
+    mark = "STALE" if r["stale"] else ("due " + r["dueIn"]) if r["dueSoon"] else ""
+    head = "  " + plain(r["id"]).ljust(id_w) + "  " + (r["age"] or "?").rjust(age_w) + " " + mark.ljust(7) + "  "
+    tail = [_lc_rec_mark(r)]
+    for flag, on in (("posts", r["posts"]), ("URGENT", r["urgent"]),
+                     ("%d unchecked" % r["unchecked"], r["unchecked"])):
+        if on and columns(head) + LC_QUESTION_MIN + 2 + columns(" ".join([flag] + tail)) <= width:
+            tail.insert(0, flag)
+    tail = " ".join(tail)
     question = plain(r["question"]) or "(no question)"
-    if not r["rec"]:
-        rec = "no rec"
-    else:
-        rec = "rec " + plain(r["rec"])
-        text = plain(r["recText"])
-        room = width - columns(head) - 2 - LC_QUESTION_MIN - columns(rec) - 2
-        rec += (": " + clip(text, room)) if text and room >= 4 else ""
-    room = width - columns(head) - 2 - columns(rec)
-    return head + (clip(question, room) + "  " if room >= 2 else "") + rec
+    room = width - columns(head) - 2 - columns(tail)
+    if room < 2:
+        return head + tail
+    question = clip(question, room)
+    return head + question + " " * (width - columns(head) - columns(question) - columns(tail)) + tail
+
+
+def _lc_header(g, width):
+    parts = ["g%d" % g["n"], g["title"], "%d call%s" % (len(g["calls"]), "" if len(g["calls"]) == 1 else "s")]
+    if g["staleCount"]:
+        parts.append("%d STALE" % g["staleCount"])
+    lines = _parts_wrap(parts, width, sub="    ")
+    by = "by " + (", ".join(g["askers"]) or "?")
+    if len(lines[-1]) + 2 + len(by) <= width:
+        lines[-1] += "  " + by
+        return lines
+    return lines + _wrap(by, width, indent="    ")
 
 
 def render_lc(entries, width, hidden=()):
-    """`fleet decisions lc` (issue #612): one line per open call, the same calls and order as `ll`."""
+    """`fleet decisions lc` (issues #612, #655): the `ll` calls one line each, grouped by subject, each group under a
+    header with its askers and followed by its batch line."""
     from fleet_decide_queue import columns, plain
-    rows = [lc_entry(e) for e in entries]
+    rows = entries if entries and "group" in entries[0] else [lc_entry(e) for e in entries]
     tail = ("%d more open in the store but already closed on the desk, left out (%s): fleet decisions doctor --apply"
             % (len(hidden), " ".join(hidden))) if hidden else ""
     if not rows:
         return "\n".join(_wrap("No open calls." + (" " + tail if tail else ""), width))
     id_w = max(columns(plain(r["id"])) for r in rows)
-    age_w = max(columns((r["age"] or "?") + (" STALE" if r["stale"] else "")) for r in rows)
-    out = [_lc_line(r, id_w, age_w, width) for r in rows]
+    age_w = max(columns(r["age"] or "?") for r in rows)
+    groups = lc_groups(rows)
+    out = []
+    for g in groups:
+        out += _lc_header(g, width)
+        out += [_lc_line(r, id_w, age_w, width) for r in g["calls"]]
+        if g["batch"]:
+            out += _wrap("batch %d cheap: %s = %s" % (len(g["cheap"]), g["batch"], g["batchExpands"]), width,
+                         indent="  ", sub="    ")
     stale_n = sum(1 for r in rows if r["stale"])
-    out += _wrap("%d open call%s, oldest first%s. Type ll for the full text." % (
-        len(rows), "" if len(rows) == 1 else "s", ("; %d STALE" % stale_n) if stale_n else ""), width)
+    out += _wrap("%d open call%s, %d group%s, oldest first%s. [a] = rec, posts = acts outside. Type ll for the full "
+                 "text." % (len(rows), "" if len(rows) == 1 else "s", len(groups), "" if len(groups) == 1 else "s",
+                            ("; %d STALE" % stale_n) if stale_n else ""), width)
+    batches = [g["batch"] for g in groups if g["batch"]]
+    if batches:
+        out += _wrap("answer: ids with a letter (%s), or a batch line (%s) for every cheap call in a group." % (
+            next(g["batchExpands"].split()[0] for g in groups if g["batch"]), " ".join(batches)), width)
     if tail:
         out += _wrap(tail, width)
     return "\n".join(out)
 
 
+def lc_calls(warnings=None):
+    """`calls()` for lc: the same entries and order, each with its store row's lc fields (issue #655)."""
+    warnings = warnings if warnings is not None else set()
+    rows = display_rows(warnings)
+    hide = set(closed_on_desk(rows, warnings))
+    now = stale.utcnow()
+    return [lc_entry(call_entry(r, now), r, now) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+
+
 def main_lc(args):
-    """lc [--json] [--width N] (issue #612)"""
+    """lc [--json] [--width N] (issues #612, #655)"""
     as_json, width, i = False, None, 0
     while i < len(args):
         if args[i] == "--json":
@@ -441,9 +568,12 @@ def main_lc(args):
         else:
             raise ValueError("usage: lc [--json] [--width N]")
     warnings = set()
-    entries, hidden = calls(warnings)
+    entries, hidden = lc_calls(warnings)
     if as_json:
-        result = {"calls": [lc_entry(e) for e in entries], "closedOnDesk": hidden}
+        groups = lc_groups(entries)
+        result = {"calls": entries, "groups": [{k: g[k] for k in ("id", "title", "askers", "calls", "batch",
+                                                                  "batchExpands", "staleCount", "cheap")}
+                                               for g in groups], "closedOnDesk": hidden}
         if warnings:
             result["warnings"] = sorted(warnings)
         print(json.dumps(result, indent=1))

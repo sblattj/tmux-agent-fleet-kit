@@ -320,12 +320,13 @@ class TestLc(TD.Base):
         return p.stdout
 
     def lines(self, out):
-        return {m.group(1): ln for ln in out.splitlines() for m in [re.match(r"^(Q\d+) ", ln)] if m}
+        return {m.group(1): ln for ln in out.splitlines() for m in [re.match(r"^\s*(Q\d+) ", ln)] if m}
 
     def test_lc_and_ll_list_the_same_ids_in_the_same_order(self):
         for width in ("60", "120"):
             ll_ids = re.findall(r"(?m)^(Q\d+) ", self.run_cmd("ll", "--width", width))
-            lc_ids = re.findall(r"(?m)^(Q\d+) ", self.run_cmd("lc", "--width", width))
+            # every fixture call is alone on its lane, so #655's grouping keeps them all in `other`, in ll order
+            lc_ids = re.findall(r"(?m)^\s+(Q\d+) ", self.run_cmd("lc", "--width", width))
             self.assertEqual(lc_ids, ll_ids)
             self.assertEqual(lc_ids, ["Q364", "Q365", "Q367", "Q901"])
         ll_json = [c["id"] for c in json.loads(self.run_cmd("ll", "--json"))["calls"]]
@@ -333,39 +334,40 @@ class TestLc(TD.Base):
 
     def test_one_line_per_call(self):
         out = self.run_cmd("lc", "--width", "100")
-        calls = [ln for ln in out.splitlines() if re.match(r"^Q\d+ ", ln)]
+        calls = [ln for ln in out.splitlines() if re.match(r"^\s+Q\d+ ", ln)]
         self.assertEqual(len(calls), 4, out)
-        self.assertEqual(len(out.splitlines()), 5, out)
-        self.assertIn("4 open calls, oldest first; 1 STALE. Type ll for the full text.", out)
+        self.assertEqual(len([ln for ln in out.splitlines() if re.match(r"^g\d+  ", ln)]), 1, out)
+        self.assertIn("4 open calls, 1 group, oldest first; 1 STALE.", " ".join(out.split()))
 
     def test_stale_call_shows_age_and_stale(self):
         got = self.lines(self.run_cmd("lc", "--width", "100"))
-        self.assertRegex(got["Q364"], r"^Q364  5h STALE  ")
+        self.assertRegex(got["Q364"], r"^\s+Q364\s+5h STALE ")
         self.assertNotIn("STALE", got["Q367"])
-        self.assertRegex(got["Q367"], r"^Q367  1h ")
+        self.assertRegex(got["Q367"], r"^\s+Q367\s+1h ")
 
     def test_rec_letter_and_text_or_no_rec(self):
         got = self.lines(self.run_cmd("lc", "--width", "120"))
-        self.assertTrue(got["Q364"].endswith("rec a: post needs work"), got["Q364"])
-        self.assertTrue(got["Q365"].endswith("rec b: mint, the calm one"), got["Q365"])
-        self.assertTrue(got["Q367"].endswith("  no rec"), got["Q367"])
+        # issue #655: the rec is a letter in brackets ([--] for options with no rec); its text is in --json
+        self.assertTrue(got["Q364"].endswith("posts [a]"), got["Q364"])
+        self.assertTrue(got["Q365"].endswith(" [b]"), got["Q365"])
+        self.assertTrue(got["Q367"].endswith(" [--]"), got["Q367"])
         self.assertIn("Retry the flaky migration test once, or quarantine it?", got["Q367"])
 
     def test_joined_call_is_one_line(self):
         out = self.run_cmd("lc", "--width", "100")
-        self.assertEqual(len(re.findall(r"(?m)^Q365 ", out)), 1, out)
+        self.assertEqual(len(re.findall(r"(?m)^\s+Q365 ", out)), 1, out)
 
     def test_width_is_honored_and_key_parts_survive(self):
         for width in (40, 60, 80, 160):
             out = self.run_cmd("lc", "--width", str(width))
             self.assertEqual([ln for ln in out.splitlines() if len(ln) > width], [], out)
             got = self.lines(out)
-            self.assertIn("rec a", got["Q901"])
-            self.assertIn("no rec", got["Q367"])
+            self.assertTrue(got["Q901"].endswith("[a]"), got["Q901"])
+            self.assertTrue(got["Q367"].endswith("[--]"), got["Q367"])
             self.assertIn("STALE", got["Q364"])
         narrow = self.lines(self.run_cmd("lc", "--width", "60"))["Q901"]
         self.assertIn("…", narrow)
-        self.assertTrue(narrow.startswith("Q901  30m       The widget package"), narrow)
+        self.assertRegex(narrow, r"^  Q901  30m +The widget package")
 
     def test_width_defaults_to_columns(self):
         out = self.run_cmd("lc", env={"COLUMNS": "72"})
@@ -374,13 +376,16 @@ class TestLc(TD.Base):
 
     def test_json_shape(self):
         d = json.loads(self.run_cmd("lc", "--json"))
-        self.assertEqual(sorted(d), ["calls", "closedOnDesk"])
+        self.assertEqual(sorted(d), ["calls", "closedOnDesk", "groups"])
         self.assertEqual(d["closedOnDesk"], [])
-        for c in d["calls"]:
-            self.assertEqual(sorted(c), ["age", "id", "question", "rec", "recText", "stale"])
+        for c in d["calls"]:  # issue #655 added the grouping fields
+            self.assertEqual(sorted(c), ["age", "asker", "askers", "cheap", "dueAt", "dueIn", "dueSoon", "group",
+                                         "groupTitle", "id", "options", "pickVersion", "posts", "question", "rec",
+                                         "recText", "stale", "unchecked", "urgent"])
         by = {c["id"]: c for c in d["calls"]}
-        self.assertEqual(by["Q364"], {"id": "Q364", "age": "5h", "stale": True, "rec": "a", "recText": "post needs work",
-                                      "question": "Post the needs-work review on acme/widget#12 (draft attached)?"})
+        self.assertEqual({k: by["Q364"][k] for k in ("id", "age", "stale", "rec", "recText", "question")},
+                         {"id": "Q364", "age": "5h", "stale": True, "rec": "a", "recText": "post needs work",
+                          "question": "Post the needs-work review on acme/widget#12 (draft attached)?"})
         self.assertIsNone(by["Q367"]["rec"])
         self.assertIsNone(by["Q367"]["recText"])
         self.assertEqual(by["Q901"]["question"], " ".join(LONG_Q.split()), "json keeps the full question")
@@ -393,7 +398,7 @@ class TestLc(TD.Base):
         with open(self.goal, "w") as f:
             json.dump(g, f)
         out = self.run_cmd("lc", "--width", "80")
-        self.assertNotRegex(out, r"(?m)^Q365 ")
+        self.assertNotRegex(out, r"(?m)^\s+Q365 ")
         self.assertIn("already closed on the desk", out)
         self.assertEqual(json.loads(self.run_cmd("lc", "--json"))["closedOnDesk"], ["Q365"])
 

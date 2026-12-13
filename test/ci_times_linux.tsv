@@ -79,6 +79,7 @@ test_call_source.py	2.6
 test_call_ttl.py	46.2
 test_call_upkeep.py	162.1
 test_caller_out_survives.sh	11.5
+test_calls_lc_grouped.py	10.0
 test_calls_ll.py	18.4
 test_cdp_pin.sh	1.4
 test_cdp_runtime.sh	3.3
