@@ -383,18 +383,39 @@ class BrowserJobTests(unittest.TestCase):
                 self.assertEqual(len(self.inbox("ROUTE")), n + 1)
         self.assertEqual(len(self.lines("starts")), 1)
 
-    def test_one_damaged_row_does_not_block_the_others(self):
-        self.hurt = True
+    # The damaged rows, each a list put in front of the good ones; the last is one id twice, one of them running.
+    @staticmethod
+    def damaged_rows():
         good = {"id": "bj-bad", "from": "asker", "text": "damaged", "state": "queued", "at": "2020-01-01T00:00:00Z", "t": 1.0}
         run = dict(good, state="running", runAt=1.0, run="x", session="y")
         bad = ["text", None, 7, [], {}] + [{k: v for k, v in good.items() if k != d} for d in good]
         bad += [dict(good, **{k: {"odd": 1}}) for k in good] + [dict(good, t=float("nan")), dict(good, text="\ud800")]
         bad += [dict(run, runAt="x"), dict(run, state="waiting"), dict(run, nudges="x"), dict(run, state="done", notice=5, sends=0),
                 dict(run, state="done", notice="n", sends="x")]
+        return [[b] for b in bad] + [[good, run]]
+
+    # Split in two so the shards balance; together the parts cover every row of damaged_rows().
+    PARTS = 2
+
+    def test_one_damaged_row_does_not_block_the_others(self):
+        self.damaged_rows_do_not_block(0)
+
+    def test_one_damaged_row_does_not_block_the_others_part2(self):
+        self.damaged_rows_do_not_block(1)
+
+    def test_the_parts_cover_every_damaged_row(self):
+        every = self.damaged_rows()
+        parts = [every[i::self.PARTS] for i in range(self.PARTS)]
+        self.assertEqual(sorted(json.dumps(r) for part in parts for r in part), sorted(json.dumps(r) for r in every))
+        self.assertTrue(all(parts))
+
+    def damaged_rows_do_not_block(self, part):
+        self.hurt = True
+        cases = self.damaged_rows()[part::self.PARTS]
         a = self.request("first")
         self.settled(1)
         p = self.state / "browser-jobs/jobs.json"
-        for n, rows in enumerate([[b] for b in bad] + [[good, run]]):  # last: one id twice, and one of them was running
+        for n, rows in enumerate(cases):
             with self.subTest(rows=rows):
                 self.end_supervisors()
                 self.put_doc(lambda doc: doc["jobs"].__setitem__(slice(0, 0), rows))
@@ -406,11 +427,14 @@ class BrowserJobTests(unittest.TestCase):
                 kept = json.loads(p.read_text())["damaged"]
                 self.assertEqual(json.dumps(kept[-len(rows):]), json.dumps(rows))
                 self.assertNotIn("bj-bad", [j["id"] for j in self.jobs()])
-        self.assertEqual(len(self.inbox("ROUTE")), len(bad) + 1)
+        self.assertEqual(len(self.inbox("ROUTE")), len(cases))
+        if part:  # the session's own fields are checked once, in the first part
+            self.assertEqual(self.kept(), [])
+            return
         self.end_supervisors()
         self.put_doc(lambda doc: doc["session"].update(starts="x", lastWake=[], state={}))  # the session's own fields
         self.assertIn("JOB " + a, self.ok(self.session("next")))
-        self.until("line to ROUTE", lambda: len(self.inbox("ROUTE")) == len(bad) + 2)
+        self.until("line to ROUTE", lambda: len(self.inbox("ROUTE")) == len(cases) + 1)
         self.assertEqual(self.kept(), [])
 
     def test_failed_start_reports_never_started(self):
@@ -643,7 +667,8 @@ class BrowserJobTests(unittest.TestCase):
     def test_the_line_about_damage_is_tried_until_it_arrives(self):
         self.hurt = True
         self.config(idle="1s")
-        self.env["FLEET_BROWSER_JOBS_POLL"] = "0.1"
+        # past MAX_SENDS the pause doubles from 2 x POLL; at 0.02 the five more tries below take 1.24 s, not 6.2 s
+        self.env["FLEET_BROWSER_JOBS_POLL"] = "0.02"
         box = self.state / "inbox/ROUTE.jsonl"
         box.mkdir(parents=True)
         a = self.request()

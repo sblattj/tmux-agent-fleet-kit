@@ -200,21 +200,38 @@ class ReservationTest(unittest.TestCase):
                         TAB_TEST_FIXTURE=str(self.root), FLEET_TICK_NO_MESH_SCAN="1",
                         FLEET_SIDE_WATCH_SPAWN="0", PATH=self.stub_tmux_path(tmux, self.env["PATH"]))
 
+    # One shadow per PATH directory for the whole class: it holds every tool of that directory but tmux, and its
+    # contents depend only on the directory, so the tests share it instead of each linking hundreds of tools. Made on
+    # first use, since test_replay_tabs calls setUp without setUpClass; a TemporaryDirectory left over at exit removes
+    # itself.
+    shadow_dir = None
+    shadows = {}
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.shadow_dir is not None:
+            cls.shadow_dir.cleanup()
+            cls.shadow_dir, cls.shadows = None, {}
+
     def stub_tmux_path(self, tmux, inherited_path):
         directories = [str(tmux.resolve().parent)]
-        for index, entry in enumerate(inherited_path.split(os.pathsep)):
+        cls = type(self)
+        if cls.shadow_dir is None:
+            cls.shadow_dir, cls.shadows = tempfile.TemporaryDirectory(prefix="tabtest-path"), {}
+        root, made = Path(cls.shadow_dir.name), cls.shadows
+        for entry in inherited_path.split(os.pathsep):
             source = Path(entry).resolve()
             if os.path.lexists(source / "tmux"):
                 # Keep the other tools available without retaining a host tmux
                 # fallback, even if a late child loses the fixture directory.
-                shadow = self.root / f"path-{index}"
-                shadow.mkdir(exist_ok=True)
-                for tool in source.iterdir():
-                    if tool.name != "tmux" and tool.is_file() and os.access(tool, os.X_OK):
-                        link = shadow / tool.name
-                        if not os.path.lexists(link):
-                            link.symlink_to(tool)
-                source = shadow
+                if source not in made:
+                    shadow = root / f"path-{len(made)}"
+                    shadow.mkdir()
+                    for tool in source.iterdir():
+                        if tool.name != "tmux" and tool.is_file() and os.access(tool, os.X_OK):
+                            (shadow / tool.name).symlink_to(tool)
+                    made[source] = shadow
+                source = made[source]
             directories.append(str(source))
         return os.pathsep.join(directories)
 
@@ -1953,41 +1970,34 @@ esac
         self.assertEqual(json.loads(manual)["added"], [])
         check([first, inserted, second])
 
-    # Rebuild sequences from fresh and old state, one method per starting revision so they can go to different shards.
-    # Every variant builds its own ReservationTest, so nothing carries between them.
-    REBUILD_VARIANTS = ((None, True, True, False), (None, True, True, True),
-                        ("8c88dba", False, True, False), ("8c88dba", True, False, True),
-                        ("10c3414", False, False, False), ("10c3414", True, True, True))
-
+    # Rebuild sequences from fresh and old state, one method per variant so they can go to different shards.
+    # Each method runs in its own ReservationTest, so nothing carries between them.
     def test_learn_rebuild_sequences_from_fresh_and_old_state(self):
-        self.rebuild_sequences(None)
+        self.rebuild_sequence(None, rewrite=True, with_teach=True, drop_after=False)
+
+    def test_learn_rebuild_sequences_from_fresh_state_drop_after(self):
+        self.rebuild_sequence(None, rewrite=True, with_teach=True, drop_after=True)
 
     def test_learn_rebuild_sequences_from_fresh_and_old_state_8c88dba(self):
-        self.rebuild_sequences("8c88dba")
+        self.rebuild_sequence("8c88dba", rewrite=False, with_teach=True, drop_after=False)
+
+    def test_learn_rebuild_sequences_from_8c88dba_rewritten_untaught_drop_after(self):
+        self.rebuild_sequence("8c88dba", rewrite=True, with_teach=False, drop_after=True)
 
     def test_learn_rebuild_sequences_from_fresh_and_old_state_10c3414(self):
-        self.rebuild_sequences("10c3414")
+        self.rebuild_sequence("10c3414", rewrite=False, with_teach=False, drop_after=False)
 
-    def rebuild_sequences(self, start):
-        trees = {}
-        for revision in ("8c88dba", "10c3414"):
-            if revision != start:
-                continue
+    def test_learn_rebuild_sequences_from_10c3414_rewritten_drop_after(self):
+        self.rebuild_sequence("10c3414", rewrite=True, with_teach=True, drop_after=True)
+
+    def rebuild_sequence(self, revision, **variant):
+        tree = None
+        if revision:
             tree = self.root / revision
             tree.mkdir()
             archive = subprocess.run(["git", "archive", revision], cwd=ROOT, check=True, capture_output=True)
             subprocess.run(["tar", "-xf", "-", "-C", str(tree)], input=archive.stdout, check=True)
-            trees[revision] = tree
-        variants = [v for v in self.REBUILD_VARIANTS if v[0] == start]
-        for revision, rewrite, with_teach, drop_after in variants:
-            with self.subTest(revision=revision, rewrite=rewrite, teach=with_teach, drop_after=drop_after):
-                case = ReservationTest()
-                try:
-                    case.setUp()
-                    case.check_rebuild_goal_sequence(trees.get(revision), rewrite=rewrite,
-                                                     with_teach=with_teach, drop_after=drop_after)
-                finally:
-                    case.doCleanups()
+        self.check_rebuild_goal_sequence(tree, **variant)
 
     def test_learn_repark_is_idempotent_and_rebuild_keeps_imported_items(self):
         goal, opts = self.learn_goal_fixture()
