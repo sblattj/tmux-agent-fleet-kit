@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- The burn pane takes keys (#652). Under `fleet burn-pane --watch` on a terminal, a cursor moves over the waiting, lane and desk rows (`j`/`k`, the arrows, PgUp/PgDn, `g`/`G`) and the lower half shows the selected row: what it does, its phase, its waits, the four token kinds for the last hour, 24 hours, so far and the rest (never summed), the basis, the p25 to p75 spread, and out-per-hour sparklines for the lane (12 hours) and the fleet (24 hours). Enter goes to that lane's window, `r` swaps ROUTE in, `?` opens a legend of the glyphs, colors, tags, columns, units and keys. `q` and Ctrl-C ask `quit? y/n`, and other keys do nothing, so a stray key no longer ends the pane. The key line reads `FOCUSED` while the pane has focus, and the pane titles itself `BURN` in tmux. `fleet_burn.report(now, hours=N)` adds the hourly series; `fleet burn` itself is unchanged.
+
+### Changed
+
+- The burn pane lists every waiting lane instead of folding past 6 into `+N more waiting`, and a frame taller than the pane scrolls as one list with a position marker instead of folding lanes into `+N more lanes` (#652). Output to a pipe is cut to the pane's height as before.
+
+### Fixed
+
+- The burn pane pins only live lanes (#652). A lane with no live process (stopped, or parked) whose old goal file still waits on someone no longer sits under WAITING ON SOMEONE: it is counted with the parked lanes, and its wait shows under that count. A stopped lane leaves the ranking, gets no rest projection and no longer adds to the rest of all goals; the count line says how many are stopped (`+4 parked lanes (1 stopped)`). A lane with a tabled item (`fleet table`) shows `tabl` and `tabled until HH:MM` (or the event it waits for), not WAIT.
+
 ## v1.0.8 (2026-12-12)
 
 ### Added

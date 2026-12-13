@@ -2113,12 +2113,19 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - Reads in process: `fleet_burn.report(now)`; per live lane `fleet_lane_view.goal_details(name, row, root)` (task,
   nextAction, the GOAL WAIT reason: file-only, no tmux); the goal file's phases and done (counted as
   `fleet_burn.estimate()` does) and open `openCalls`; DECIDE's open calls through `fleet_mesh.decisions(repair=False)`.
-- Pinned: every roster lane (not done or archived) with a `goal-wait/<name>.json` marker that `goal_details` finds
-  valid, parked lanes included; its calls are the open `openCalls` whose id leads a part of the reason. Order: calls on
-  DECIDE or AUTH, then ROUTE, then the rest (a PR wait); longest `wait_age_s` first, then name. 6 lines, then
-  `+N more waiting`. Names over the column are cut in the middle (head, `…`, tail).
-- Lane state: burn's state (`work`, `dlg` at a dialog, `idle`, `stop`, `?`), or `WAIT` when lane-view's wait reason is
-  set and burn's state is not parked or stopped. A call's holder is its `on`, else its id letter: Q DECIDE, A AUTH, R ROUTE.
+- Pinned: every LIVE roster lane (not done or archived, not a desk, in the ranking: burn's state is not parked or
+  stopped) with a `goal-wait/<name>.json` marker that `goal_details` finds valid and no tabled item; its calls are the open `openCalls` whose id leads a part of the reason. Order: calls on
+  DECIDE or AUTH, then ROUTE, then the rest (a PR wait); longest `wait_age_s` first, then name. Every one is listed
+  (#652), under `WAITING ON SOMEONE (N)`. Names over the column are cut in the middle (head, `…`, tail).
+- Dead and tabled (Q731): a lane with no live process (burn's state `parked` or `stopped`) is not ranked and has no
+  projection (`rest` null, `kinds.rest` null, `basisLabel` its state); it counts in `parked`. Its valid goal wait goes
+  to `parked.waits` (state `stop` or `park`), drawn as one row under the count. Tabled items: `table/T*.json` with
+  `state` `tabled` and the decisions with status `tabled` (read with `repair=False`), by `owner`; text
+  `tabled until HH:MM` (weekday too when not today) for a `time` trigger, else `tabled until KIND REF`. A tabled live
+  lane shows state `tabl` and `doing` `<text>: <nextAction>`, never `WAIT`; a tabled lane that is not live goes to
+  `parked.waits` with `tabled: true`. A tabled lane is never pinned.
+- Lane state: burn's state (`work`, `dlg` at a dialog, `idle`, `?`), `WAIT` when lane-view's wait reason is set, or
+  `tabl` when the lane has a tabled item. A call's holder is its `on`, else its id letter: Q DECIDE, A AUTH, R ROUTE.
 - Ranking: `h1.out` descending, unknown last, then name. Bar: 20 cells of 8k out (SCALE 160000); used = `total.out`,
   rest = `estimate.tokens.out`, band = `projected_high` past the rest. ASCII terminals get `# = - .`.
 - `fleet_burn_extra` (guarded import): `collect(now, state_dir[, report]) -> {lane: {projected_rest, projected_low,
@@ -2133,13 +2140,31 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `so_far_total` (lower bound when one is unknown), else null.
 - `--json`: `{at, scale, cells, extra: {available, why}, pinned: [{name, parked, reason, ageSecs, calls: [{id, question, on}]}],
   lanes: [{name, cli, state, burnState, h1Out, h24Out, h24CacheRead, soFarOut, rest: {out, low, high}, closing, basis,
-  basisLabel, phases: null|{done, total}, doing, wait (bool), readable}],
-  parked: {count, h24Out, h24CacheRead}, desks: [{name, state, h1Out, h24Out, doing}], fleet: {h1, h24, soFarOut, soFarLowerBound,
+  basisLabel, phases: null|{done, total}, doing, wait (bool), tabled: null|text, readable, task, kinds: {h1, h24, soFar, rest, low,
+  high}, basisSentence, band, calls: [{id, question, on}], outByHour}],
+  parked: {count, stopped, h24Out, h24CacheRead, lanes: [lane rows], waits: [{name, state, reason, tabled, parked, ageSecs,
+  calls, doing, phases}]}, desks: [{name, state, h1Out, h24Out, doing, kinds: {h1, h24},
+  outByHour}], fleet: {h1, h24, soFarOut, soFarLowerBound,
   restOut, restLowerBound, weekly: {claude|codex: {leftPercent, resetsAt, lasts, atReset, why, source}},
-  fitsBeforeReset}}`.
-- `--watch`: hides the cursor, then per frame writes `ESC[H`, each line followed by `ESC[K`, then `ESC[J` (no full
-  clear); the frame is cut to the terminal's rows minus one, folding the lowest lanes into `+N more lanes`. A failed
-  read draws one error line and retries. SIGTERM or Ctrl-C shows the cursor again and exits 0.
+  fitsBeforeReset, outByHour}}`. #652: each `kinds` entry is `{in, cacheWrite, cacheRead, out}` (a kind null when
+  unknown) or null; the kinds are never summed. `outByHour` is out tokens per clock hour, oldest first, the last the
+  hour now is in: 12 for a lane or desk (null without a transcript), 24 for the fleet; from
+  `fleet_burn.report(now, hours=24)`, whose rows and totals then carry `outByHour` (without `hours` the report is as
+  before).
+- `--watch` with no keys (stdin or stdout not a tty): hides the cursor, then per frame writes `ESC[H`, each line
+  followed by `ESC[K`, then `ESC[J` (no full clear); the frame is cut to the terminal's rows minus one, folding the
+  lowest lanes into `+N more lanes`. A failed read draws one error line and retries. SIGTERM or Ctrl-C shows the
+  cursor again and exits 0.
+- `--watch` on a terminal (#652): the tty goes to a mode with ICANON, ECHO, ISIG, IEXTEN, IXON and ICRNL off (OPOST
+  kept), restored on quit, SIGTERM and SIGHUP; SIGINT is ignored; `ESC[?1004h` asks for focus events (`ESC[?1004l` on
+  the way out). Frame: the title, the key line (`FOCUSED` first while focused), the rest of the frame as one list
+  windowed to keep the cursor row in sight, a rule `-- NAME ---- a-b/n`, the selected row's detail (at most half the
+  body), a footer (`? keys` hint, `quit? y/n`, or the last command's result). Keys: the `KEYS` table in the module;
+  Enter runs `$FLEET_BURN_PANE_FLEET` (default `bin/fleet`) `attach NAME`, `r` runs it with `desks layout swap-route`,
+  bounded at 20 s, output not shown but its last line on failure. Focus: CSI I / CSI O when they come, else
+  `tmux display-message -p -t $TMUX_PANE '#{pane_active} #{window_active} #{session_attached}'` each second; a frame
+  is drawn only on new data, a resize, a key or a focus change. Inside tmux (`$TMUX` and `$TMUX_PANE` set) it runs
+  `tmux -S <$TMUX socket> select-pane -t $TMUX_PANE -T BURN` once; FLEET_TMUX_SOCKET is not used for it.
 
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 

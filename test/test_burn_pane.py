@@ -85,10 +85,11 @@ class Base(unittest.TestCase):
         self.put(os.path.join(self.state, "goal-wait", name + ".json"),
                  json.dumps({"lane": name, "goal": path, "goalMtime": os.path.getmtime(path), "calls": ids}))
 
-    def lane(self, name, sid, role="worker", cli="claude", status="live", busy=False, **kw):
+    def lane(self, name, sid, role="worker", cli="claude", status="live", busy=False, alive=True, **kw):
+        """alive=False: on the roster as live, but no Claude session file (no process): fleet burn reads stopped."""
         self.roster[name] = dict({"name": name, "session_id": sid, "role": role, "cli": cli, "status": status,
                                   "at": iso(NOW - 7200)}, **kw)
-        if cli == "claude" and status == "live":
+        if cli == "claude" and status == "live" and alive:
             self.put(os.path.join(self.claude, "sessions", sid + ".json"),
                      json.dumps({"sessionId": sid, "pid": os.getpid(), "status": "busy" if busy else "idle",
                                  "statusUpdatedAt": NOW * 1000}))
@@ -130,7 +131,7 @@ class Base(unittest.TestCase):
         # a long name and a wide-character nextAction, 6k out in the last hour
         self.lane(LONG, "s6", goalFile=self.goal(LONG, ["P1", "P2"], ["P1"], action=WIDE))
         self.usage("s6", (1800, 6000, 0))
-        # a parked lane that ended on GOAL WAIT (the kit parks those): still pinned
+        # a parked lane that ended on GOAL WAIT: not pinned, it shows under the parked count with its wait (Q731)
         g = self.goal("parked-waiter", ["P1", "P2"], ["P1"], action="P2: ship it",
                       calls=[{"id": "Q20", "question": "ship it now?", "status": "open"},
                              {"id": "Q21", "question": "answered already", "status": "answered"}])
@@ -220,18 +221,20 @@ class Text(Base):
 
     def test_waiting_lanes_pinned_on_top(self):
         head = self.out[:self.out.index("sofar+rest")]
-        self.assertIn("WAITING ON SOMEONE (pinned)", head)
+        self.assertIn("WAITING ON SOMEONE (2)", head)
         self.assertRegex(head, r"(?m)pr-review-118\s+Q12 approve or needs work\?\s+DECIDE (\?|\d+[mh])$")
         self.assertRegex(head, r"(?m)release-prep\s+R1 PUBLISH GO\s+ROUTE (\?|\d+[mh])$")
-        self.assertRegex(head, r"(?m)parked-waiter\s+Q20 ship it now\?\s+DECIDE (\?|\d+[mh])$")
         # the human's calls (DECIDE) before ROUTE's
-        self.assertLess(head.index("parked-waiter"), head.index("release-prep"))
-        self.assertNotIn("parked-waiter", self.out[self.out.index("sofar+rest"):])  # parked: not in the ranking
+        self.assertLess(head.index("pr-review-118"), head.index("release-prep"))
+        # Q731: a parked lane's wait does not pin; it shows under the parked count, with its wait
+        self.assertNotIn("parked-waiter", head)
+        tail = self.out[self.out.index("+2 parked lanes"):]
+        self.assertRegex(tail, r"(?m)^parked-waiter\s+park Q20 ship it now\?\s+DECIDE$")
         self.assertIn(" WAIT ", self.line("pr-review-118 "))
         self.assertNotIn("WAIT", self.line("cache-bench "))
 
     def test_parked_desks_and_fleet(self):
-        self.assertIn("+1 parked lanes  24h 9k out  40k c.read", self.out)
+        self.assertIn("+2 parked lanes  24h 9k out  40k c.read", self.out)  # old-done, parked-waiter
         self.assertRegex(self.line("ROUTE "), r"ROUTE\s+idle\s+12k\s+12k Route work")
         self.assertIn("0 calls open", self.line("DECIDE "))
         # out 1h: 24k + 2k + 400 + 6k + 12k (ROUTE) + 10k (DECIDE) = 54.4k; 24h adds 37k+31k+87.6k+12k+9k
@@ -266,10 +269,13 @@ class Json(Base):
         self.assertEqual(r["api-retry-fix"]["phases"], {"done": 2, "total": 4})
         self.assertIsNone(r["ui-sketch"]["h1Out"])
         self.assertEqual(r["cache-bench"]["h1Out"], 0)
-        self.assertEqual([p["name"] for p in d["pinned"]], ["parked-waiter", "pr-review-118", "release-prep"])
-        self.assertEqual([p["parked"] for p in d["pinned"]], [True, False, False])
-        self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE"}])
-        self.assertEqual(d["pinned"][1]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE"}])
+        self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
+        self.assertEqual([p["parked"] for p in d["pinned"]], [False, False])
+        self.assertEqual(d["pinned"][0]["calls"], [{"id": "Q12", "question": "approve or needs work?", "on": "DECIDE"}])
+        w = d["parked"]["waits"]
+        self.assertEqual([(x["name"], x["state"], x["tabled"]) for x in w], [("parked-waiter", "park", False)])
+        self.assertEqual(w[0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE"}])
+        self.assertEqual((d["parked"]["count"], d["parked"]["stopped"]), (2, 0))
         self.assertEqual(d["scale"], 160000)
         self.assertNotIn(SECRET, json.dumps(d))
 
@@ -441,13 +447,16 @@ class Extra(Base):
         self.assertEqual(len(nxt), 1, text)
         self.assertLessEqual(cols(nxt[0]), 60)
 
-    def test_many_waits_fold(self):
+    def test_twelve_waits_all_show(self):
+        # #652: every waiting lane is listed, none folds into "+N more waiting"
         sys.modules["fleet_burn_extra"] = None
         m = self.pane.build(NOW)
-        m["pinned"] = [dict(m["pinned"][0], name="w%d" % i) for i in range(9)]
+        m["pinned"] = [dict(m["pinned"][0], name="waiter-%02d" % i) for i in range(12)]
         text = self.draw(m)
-        self.assertIn("+3 more waiting", text)
-        self.assertEqual(sum(1 for ln in text.splitlines() if ln.startswith("w")), 6)
+        self.assertNotIn("more waiting", text)
+        self.assertEqual([ln.split()[0] for ln in text.splitlines() if ln.startswith("waiter-")],
+                         ["waiter-%02d" % i for i in range(12)])
+        self.assertIn("WAITING ON SOMEONE (12)", text)
 
     def test_fleet_so_far_sums_when_every_lane_is_known(self):
         self.fake(lambda now, sd: {n: {"so_far_total": 1000} for n in
@@ -492,19 +501,33 @@ def winsize(fd, cols, rows=50):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
 
+def unpend(gfmt):
+    """stty -g without PENDIN: the kernel sets that flag itself when canonical mode comes back with input
+    pending (the y of qy), so it is no part of the mode the pane saved and restored."""
+    pendin = getattr(termios, "PENDIN", 0)
+    out = []
+    for part in gfmt.split(":"):
+        if part.startswith("lflag=") and pendin:
+            part = "lflag=%x" % (int(part[6:], 16) & ~pendin)
+        out.append(part)
+    return ":".join(out)
+
+
 class Pty:
     """`fleet burn-pane` on a pty that is its controlling tty, so a TIOCSWINSZ on the master makes the kernel send it
     SIGWINCH, as tmux does when it resizes a pane. Reads the master all the time (a full pty blocks the child)."""
 
-    def __init__(self, test, args, cols, **env):
+    def __init__(self, test, args, cols, rows=50, argv=None, **env):
         test.write_roster()
         self.master, slave = pty.openpty()
-        winsize(slave, cols)
+        self.tty = os.ttyname(slave)
+        winsize(slave, cols, rows)
 
         def ctty():
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        self.p = subprocess.Popen([FLEET, "burn-pane"] + list(args), env=test.env(TERM="xterm", **env), stdin=slave,
-                                  stdout=slave, stderr=slave, start_new_session=True, preexec_fn=ctty, close_fds=True)
+        self.p = subprocess.Popen(argv or [FLEET, "burn-pane"] + list(args), env=test.env(TERM="xterm", **env),
+                                  stdin=slave, stdout=slave, stderr=slave, start_new_session=True, preexec_fn=ctty,
+                                  close_fds=True)
         os.close(slave)
         self.buf = b""
         test.addCleanup(self.close)
@@ -716,6 +739,469 @@ class FitWatch(Base):
         w = Pty(self, ("--watch", "60"), 46, COLUMNS="200")
         self.assertTrue(w.until(lambda fs: len(fs) >= 1, 60), w.buf[-2000:])
         self.assertEqual(widest(w.frames()[0]), 46)
+
+
+# ---------------------------------------------------------------- #652: keys, cursor, detail, legend, focus, title
+
+class Keys(Extra):
+    """In process: the key parser, the cursor and its detail, the legend, the quit prompt, the hourly series."""
+
+    def setUp(self):
+        super().setUp()
+        sys.modules["fleet_burn_extra"] = None
+        self.m = self.pane.build(NOW)
+
+    def screen(self, st, width=60, rows=30, color=False):
+        return self.pane.screen(self.m, width, rows, self.pane.UNICODE, st, color=color)
+
+    def sep(self, lines):
+        hit = [ln for ln in lines if ln.startswith("-- ")]
+        self.assertEqual(len(hit), 1, lines)
+        return hit[0].split()[1]
+
+    def test_parse_keys(self):
+        p = self.pane.parse_keys
+        self.assertEqual(p(b"jkgG? q\r\x03\x7f"), (["j", "k", "g", "G", "?", " ", "q", "enter", "ctrl-c", "backspace"],
+                                                  b""))
+        self.assertEqual(p(b"\x1b[A\x1b[B\x1bOA\x1bOB\x1b[5~\x1b[6~\x1b[H\x1b[F\x1b[1~\x1b[4~\x1b[I\x1b[O"),
+                         (["up", "down", "up", "down", "pgup", "pgdn", "home", "end", "home", "end", "focus-in",
+                           "focus-out"], b""))
+        # an unknown sequence is swallowed whole: its 1;5 bytes are no keys; a letter ends it, as on a terminal
+        self.assertEqual(p(b"\x1b[1;5D"), (["unknown"], b""))
+        self.assertEqual(p(b"\x1b[1;5jG"), (["unknown", "G"], b""))
+        self.assertEqual(p(b"\x1b[200~"), (["unknown"], b""))
+        self.assertEqual(p(b"j\x1b[5"), (["j"], b"\x1b[5"))  # unfinished: waits for the rest
+        self.assertEqual(p(b"\x1b"), ([], b"\x1b"))
+        self.assertEqual(p(b"\x1bx"), (["esc", "x"], b""))
+        self.assertEqual(p("é".encode()), (["unknown", "unknown"], b""))
+
+    def test_cursor_moves_over_waits_lanes_and_desks(self):
+        st = self.pane.new_state()
+        rows = self.pane.items(self.m)
+        self.assertEqual(rows[0], "pin:" + self.m["pinned"][0]["name"])
+        self.assertEqual(rows[-1], "desk:" + self.m["desks"][-1]["name"])
+        self.assertEqual(len(rows), len(self.m["pinned"]) + len(self.m["lanes"]) + len(self.m["parked"]["waits"])
+                         + len(self.m["desks"]))
+        self.assertIn("lane:parked-waiter", rows)  # a parked lane's wait row takes the cursor too
+        self.screen(st)
+        self.assertEqual(st["sel"], rows[0])
+        self.pane.apply("j", st, self.m)
+        self.assertEqual(st["sel"], rows[1])
+        self.pane.apply("down", st, self.m)
+        self.pane.apply("k", st, self.m)
+        self.assertEqual(st["sel"], rows[1])
+        self.pane.apply("G", st, self.m)
+        self.assertEqual(st["sel"], rows[-1])
+        self.pane.apply("j", st, self.m)
+        self.assertEqual(st["sel"], rows[-1])  # stops at the end
+        self.pane.apply("g", st, self.m)
+        self.assertEqual(st["sel"], rows[0])
+        for t in ("x", "unknown", "esc", "Z", "1"):  # stray keys do nothing
+            self.assertIsNone(self.pane.apply(t, st, self.m))
+        self.assertEqual(st["sel"], rows[0])
+
+    def test_short_pane_scrolls_as_one_list_and_keeps_the_cursor_in_sight(self):
+        st = self.pane.new_state()
+        names = []
+        for _ in self.pane.items(self.m):
+            lines = self.screen(st, rows=20)
+            self.assertLessEqual(len(lines), 20)
+            self.assertTrue(lines[0].startswith("FLEET BURN"), lines[0])
+            self.assertIn("j/k move", lines[1])
+            self.assertNotIn("more lanes", "\n".join(lines))
+            self.assertNotIn("more waiting", "\n".join(lines))
+            name = st["sel"].split(":", 1)[1]
+            self.assertEqual(self.sep(lines), name)
+            # its row is in sight (the cursor row is in reverse video even with no color)
+            self.assertTrue(any(SGR_RE.sub("", ln).startswith(name[:6]) for ln in lines[2:]), (name, lines))
+            self.assertRegex([ln for ln in lines if ln.startswith("-- ")][0], r" \d+-\d+/\d+ $")  # where we are
+            names.append(name)
+            self.pane.apply("j", st, self.m)
+        self.assertIn("DECIDE", names)
+        self.assertIn("? keys", self.screen(st, rows=20)[-1])
+        self.pane.apply("G", st, self.m)
+        self.assertTrue(any(ln.startswith("FLEET ") for ln in self.screen(st, rows=20)))  # the total scrolls in
+
+    def test_detail_has_the_four_kinds_never_summed(self):
+        st = self.pane.new_state()
+        st["sel"] = "lane:api-retry-fix"
+        text = "\n".join(self.screen(st, rows=49))
+        self.assertIn("doing P3: add a retry test for 429 replies", re.sub(" +", " ", text))
+        self.assertIn("phase 2 of 4 done", text)
+        self.assertRegex(text, r"(?m)^ +in +c\.write +c\.read +out$")
+        # in 10+10, no cache write, 100k+50k cache reads, 37k+24k out; the last hour: the 600 s message only
+        self.assertRegex(text, r"(?m)^  so far +20 +0 +150k +61k$")
+        self.assertRegex(text, r"(?m)^  1h +10 +0 +50k +24k$")
+        self.assertRegex(text, r"(?m)^  rest +20 +0 +150k +61k$")  # 2 of 4 phases: the same again
+        self.assertIn("basis 2 of 4 phases done, the rest at the same cost each", re.sub(" +", " ", text))
+        self.assertNotIn("211k", text)  # 20 + 0 + 150k + 61k: the kinds are never summed
+        st["sel"] = "lane:ui-sketch"  # opencode: no reader, every kind unknown
+        text = "\n".join(self.screen(st, rows=49))
+        self.assertRegex(text, r"(?m)^  so far +\? +\? +\? +\?$")
+        self.assertIn("?  (no transcript to read)", text)
+        st["sel"] = "desk:ROUTE"
+        text = "\n".join(self.screen(st, rows=49))
+        self.assertRegex(text, r"(?m)^  24h +10 +0 +30k +12k$")
+        self.assertIn("a desk has no goal", text)
+        self.assertIn("out per hour, this desk", text)
+
+    def test_detail_of_a_parked_waiter_shows_its_call(self):
+        st = self.pane.new_state()
+        st["sel"] = "lane:parked-waiter"
+        text = "\n".join(self.screen(st, rows=49))
+        self.assertIn("Q20 ship it now? (DECIDE)", text)
+        self.assertIn("phase 1 of 2 done, parked", text)
+        self.assertIn("no live process: no rest projection", text)
+        self.assertNotRegex(text, r"(?m)^  rest ")
+        self.assertNotIn("Q21", text)  # answered
+        self.assertIn("enter: fleet attach parked-waiter", text)
+
+    def test_hourly_series_per_lane_and_fleet(self):
+        lane = {r["name"]: r for r in self.m["lanes"]}
+        # NOW is 12:00:00; out 37k at 10:36, 24k at 11:50; nothing yet in the 12:00 hour
+        self.assertEqual(lane["api-retry-fix"]["outByHour"], [0] * 9 + [37000, 24000, 0])
+        self.assertIsNone(lane["ui-sketch"]["outByHour"])  # no reader: unknown, not a row of zeros
+        f = self.m["fleet"]["outByHour"]
+        self.assertEqual(len(f), 24)
+        # every out in the fixture: 61k + 33k + 88k + 12k + 6k lanes, 9k parked, 12k + 10k desks
+        self.assertEqual(sum(f), 231000)
+        self.assertEqual(self.pane.spark([0] * 9 + [37000, 24000, 0], self.pane.UNICODE), "▁" * 9 + "█▆▁")
+        self.assertIsNone(self.pane.spark(None, self.pane.UNICODE))
+        st = self.pane.new_state()
+        st["sel"] = "lane:api-retry-fix"
+        text = "\n".join(self.screen(st, rows=49))
+        self.assertIn("▁" * 9 + "█▆▁  peak 37k at ", text)
+        self.assertIn("fleet out per hour, last 24h", text)
+
+    def test_fleet_burn_json_is_unchanged_without_hours(self):
+        import fleet_burn
+        d = fleet_burn.report(NOW)
+        self.assertNotIn("outByHour", d["totals"])
+        self.assertFalse(any("outByHour" in r for r in d["lanes"] + d["desks"]))
+
+    def test_legend_covers_glyphs_tags_columns_units_and_keys(self):
+        for g in (self.pane.UNICODE, self.pane.ASCII):
+            for w in (40, 60, 120):
+                lines = [str(ln) for ln in self.pane.legend_lines(w, g)]
+                self.assertEqual([ln for ln in lines if cols(ln) > w], [], w)
+                text = "\n".join(lines)
+                flat = " ".join(text.split())  # a phrase may wrap at 40 columns
+                for want in (g["used"], g["rest"], g["band"], g["empty"], g["clip"], "Q<n>", "A<n>", "R<n>",
+                             "DECIDE", "AUTH", "ROUTE", "WAIT", "dlg", "idle", "park", "1h", "so far+rest",
+                             "c.read", "k = 1,000", "never zero", "160k", "phases n/m", "median N", "FOCUSED",
+                             "tabl", "stopped", "no rest projection"):
+                    self.assertIn(want, flat, (w, want))
+                for _, keys, _ in self.pane.KEYS:
+                    self.assertIn(keys.split()[0], text)
+            if g is self.pane.ASCII:
+                "\n".join(str(ln) for ln in self.pane.legend_lines(60, g)).encode("ascii")
+
+    def test_question_mark_toggles_the_legend_and_it_scrolls(self):
+        st = self.pane.new_state()
+        self.screen(st, rows=20)
+        self.pane.apply("?", st, self.m)
+        lines = self.screen(st, rows=20)
+        self.assertTrue(lines[2].startswith("LEGEND"), lines[:3])
+        self.assertLessEqual(len(lines), 20)
+        self.pane.apply("j", st, self.m)
+        self.assertFalse(self.screen(st, rows=20)[2].startswith("LEGEND"))  # scrolled a line
+        self.pane.apply("G", st, self.m)
+        self.assertIn("other keys do nothing", "\n".join(self.screen(st, rows=20)))
+        self.pane.apply("esc", st, self.m)
+        self.assertFalse(st["legend"])
+        self.pane.apply("?", st, self.m)
+        self.pane.apply("?", st, self.m)
+        self.assertFalse(any(ln.startswith("LEGEND") for ln in self.screen(st, rows=20)))
+
+    def test_quit_asks_and_only_y_ends(self):
+        st = self.pane.new_state()
+        for first in ("q", "ctrl-c"):
+            self.assertIsNone(self.pane.apply(first, st, self.m))
+            self.assertEqual(self.screen(st)[-1], "quit? y/n")
+            self.assertIsNone(self.pane.apply("n", st, self.m))
+            self.assertNotEqual(self.screen(st)[-1], "quit? y/n")
+            self.pane.apply(first, st, self.m)
+            self.assertIsNone(self.pane.apply("ctrl-c", st, self.m))  # a second stray Ctrl-C cancels, never quits
+        self.pane.apply("q", st, self.m)
+        self.assertEqual(self.pane.apply("y", st, self.m), "exit")
+
+    def test_every_screen_fits_and_color_adds_escapes_only(self):
+        for legend in (False, True):
+            for w in (12, 30, 40, 60, 120):
+                for rows in (4, 8, 12, 20, 49):
+                    st = self.pane.new_state()
+                    st["legend"], st["focus"] = legend, True
+                    self.pane.apply("j", st, self.m)
+                    plain = self.screen(st, w, rows)
+                    st2 = dict(st)
+                    painted = self.screen(st2, w, rows, color=True)
+                    self.assertLessEqual(len(plain), rows, (w, rows))
+                    self.assertEqual([ln for ln in plain if cols(SGR_RE.sub("", ln)) > w], [], (w, rows, legend))
+                    self.assertEqual([SGR_RE.sub("", ln).rstrip() for ln in painted],
+                                     [SGR_RE.sub("", ln).rstrip() for ln in plain], (w, rows))
+
+    def test_cursor_row_and_focus_are_obvious(self):
+        p = self.pane
+        st = p.new_state()
+        st["focus"] = True
+        lines = self.screen(st, color=True)
+        bright, calm = "48;5;%dm" % p.SEL_BG[True], "48;5;%dm" % p.SEL_BG[False]
+        self.assertTrue(SGR_RE.sub("", lines[1]).startswith("FOCUSED"), lines[1])
+        self.assertIn("48;5;%dm" % p._xterm256("#1f6f3f"), lines[1])  # the key line lights up
+        self.assertTrue(any(bright in ln for ln in lines))
+        st["focus"] = False
+        lines = self.screen(st, color=True)
+        self.assertFalse(SGR_RE.sub("", lines[1]).startswith("FOCUSED"))
+        self.assertTrue(any(calm in ln for ln in lines))
+        self.assertFalse(any(bright in ln for ln in lines))
+        plain = self.screen(dict(st, focus=True))  # NO_COLOR: reverse video for the cursor, no color
+        self.assertTrue(any(ln.startswith("\x1b[7m") for ln in plain))
+        self.assertFalse(any(COLOR in ln for ln in plain))
+        self.assertTrue(plain[1].startswith("FOCUSED"))
+
+
+def stub(path, body):
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + body)
+    os.chmod(path, 0o755)
+    return path
+
+
+def sep_name(frame):
+    hit = [ln for ln in frame if ln.startswith("-- ")]
+    return hit[0].split()[1] if hit else None
+
+
+class PtyKeys(Base):
+    """On a real pty: keys move the cursor and open the legend, q and Ctrl-C only ask, the tty comes back."""
+
+    def wait_for(self, t, ok, bound=20):
+        self.assertTrue(t.until(lambda fs: bool(fs) and ok(fs[-1]), bound),
+                        t.frames()[-1] if t.frames() else t.buf[-2000:])
+        return t.frames()[-1]
+
+    def press(self, t, keys):
+        os.write(t.master, keys)
+
+    def test_keys_scroll_legend_and_stray_keys_do_not_exit(self):
+        t = Pty(self, ("--watch", "60"), 60, rows=20)
+        first = self.wait_for(t, lambda f: sep_name(f), 60)
+        self.assertIn("j/k move", first[1])
+        start = sep_name(first)
+        self.press(t, b"j")
+        second = sep_name(self.wait_for(t, lambda f: sep_name(f) != start))
+        self.press(t, b"G")
+        self.wait_for(t, lambda f: sep_name(f) == "DECIDE")
+        self.press(t, b"g")
+        self.wait_for(t, lambda f: sep_name(f) == start)
+        self.press(t, b"?")
+        self.wait_for(t, lambda f: f[2].startswith("LEGEND"))
+        self.press(t, b"?")
+        self.wait_for(t, lambda f: sep_name(f) == start)
+        for stray in (b"q", b"\x03"):  # each asks; anything but y keeps the pane
+            self.press(t, stray)
+            self.wait_for(t, lambda f: f[-1].startswith("quit? y/n"))
+            self.press(t, b"n")
+            self.wait_for(t, lambda f: not f[-1].startswith("quit?"))
+            self.assertIsNone(t.p.poll())
+        self.press(t, b"x\x1a\x1c\x13z")  # Ctrl-Z, Ctrl-\, Ctrl-S: bytes now, no suspend, quit or freeze
+        winsize(t.master, 60, 16)  # keys still work after a resize
+        self.wait_for(t, lambda f: len(f) <= 15)
+        self.press(t, b"j")
+        self.wait_for(t, lambda f: sep_name(f) == second)
+        self.assertIsNone(t.p.poll())
+        self.press(t, b"qy")
+        self.assertTrue(t.until(lambda fs: t.p.poll() is not None, 20))
+        self.assertEqual(t.p.wait(timeout=10), 0)
+
+    def tty_run(self, how):
+        """The pane under sh, which prints stty -g before and after on the same tty; how ends it."""
+        before, after, during = (os.path.join(self.dir, n) for n in ("before", "after", "during"))
+        argv = ["/bin/sh", "-c", 'trap "" TERM HUP; stty -g > "$1"; "$2" burn-pane --watch 60; rc=$?; '
+                'stty -g > "$3"; exit $rc', "sh", before, FLEET, after]
+        t = Pty(self, (), 60, rows=20, argv=argv)
+        self.wait_for(t, lambda f: sep_name(f), 60)
+        fd = os.open(t.tty, os.O_RDWR | os.O_NOCTTY)
+        try:
+            mode = termios.tcgetattr(fd)
+        finally:
+            os.close(fd)
+        with open(during, "w") as f:
+            f.write("icanon=%d echo=%d isig=%d" % (bool(mode[3] & termios.ICANON), bool(mode[3] & termios.ECHO),
+                                                    bool(mode[3] & termios.ISIG)))
+        how(t)
+        self.assertTrue(t.until(lambda fs: t.p.poll() is not None, 30), t.buf[-500:])
+        with open(before) as b, open(after) as a, open(during) as d:
+            return unpend(b.read().strip()), unpend(a.read().strip()), d.read(), t.p.wait(timeout=10)
+
+    def test_tty_mode_is_restored_on_quit_and_on_sigterm(self):
+        b, a, d, rc = self.tty_run(lambda t: self.press(t, b"qy"))
+        self.assertEqual(d, "icanon=0 echo=0 isig=0")  # the check can fail: the mode did change while it ran
+        self.assertEqual((a, rc), (b, 0))
+        b, a, d, rc = self.tty_run(lambda t: os.killpg(t.p.pid, signal.SIGTERM))
+        self.assertEqual(d, "icanon=0 echo=0 isig=0")
+        self.assertEqual((a, rc), (b, 0))
+
+    def test_enter_jumps_and_r_swaps_route(self):
+        log = os.path.join(self.dir, "fleet.log")
+        fake = stub(os.path.join(self.dir, "fake-fleet"), 'echo "$*" >> "%s"\n' % log)
+        t = Pty(self, ("--watch", "60"), 60, rows=30, FLEET_BURN_PANE_FLEET=fake)
+        first = sep_name(self.wait_for(t, lambda f: sep_name(f), 60))
+        self.press(t, b"\r")
+        self.wait_for(t, lambda f: "fleet attach %s: done" % first in f[-1])
+        self.press(t, b"G\r")
+        self.wait_for(t, lambda f: "fleet attach DECIDE: done" in f[-1])
+        self.press(t, b"r")
+        self.wait_for(t, lambda f: "fleet desks layout swap-route: done" in f[-1])
+        with open(log) as f:
+            self.assertEqual(f.read().splitlines(), ["attach " + first, "attach DECIDE", "desks layout swap-route"])
+
+    def test_title_and_focus_from_its_own_tmux_pane(self):
+        bin_dir = os.path.join(self.dir, "stub-bin")
+        os.makedirs(bin_dir)
+        log, focus = os.path.join(self.dir, "tmux.log"), os.path.join(self.dir, "focus")
+        with open(focus, "w") as f:
+            f.write("1 1 1\n")
+        stub(os.path.join(bin_dir, "tmux"), 'echo "$*" >> "%s"\ncase "$*" in *display-message*) cat "%s";; esac\n'
+             % (log, focus))
+        sock = os.path.join(self.dir, "own-sock")
+        t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"],
+                TMUX=sock + ",1,0", TMUX_PANE="%99", FLEET_TMUX_SOCKET="some-other-server")
+        self.wait_for(t, lambda f: f[1].startswith("FOCUSED"), 60)
+        with open(focus, "w") as f:
+            f.write("0 1 1\n")  # another pane is active now
+        self.wait_for(t, lambda f: not f[1].startswith("FOCUSED") and "j/k move" in f[1])
+        with open(log) as f:
+            calls = f.read().splitlines()
+        self.assertEqual([c for c in calls if "select-pane" in c], ["-u -S %s select-pane -t %%99 -T BURN" % sock])
+        self.assertTrue(all(c.startswith("-u -S %s " % sock) and "%99" in c for c in calls), calls)
+        # focus events (tmux focus-events on) win over the poll
+        self.press(t, b"\x1b[I")
+        self.wait_for(t, lambda f: f[1].startswith("FOCUSED"))
+        self.press(t, b"\x1b[O")
+        self.wait_for(t, lambda f: not f[1].startswith("FOCUSED"))
+
+    def test_no_tmux_calls_outside_tmux(self):
+        bin_dir = os.path.join(self.dir, "stub-bin")
+        os.makedirs(bin_dir)
+        log = os.path.join(self.dir, "tmux.log")
+        stub(os.path.join(bin_dir, "tmux"), 'echo "$*" >> "%s"\n' % log)
+        t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"])
+        first = self.wait_for(t, lambda f: sep_name(f), 60)
+        self.assertFalse(first[1].startswith("FOCUSED"))  # unknown focus: calm
+        self.press(t, b"\x1b[I")  # a terminal that reports focus
+        self.wait_for(t, lambda f: f[1].startswith("FOCUSED"))
+        self.assertFalse(os.path.exists(log))
+
+    def test_no_keys_on_a_pipe(self):
+        out, rc, err = frames(self, self.env(), 1)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("\x1b[?1004h", out)
+        self.assertNotIn("j/k move", out)
+
+
+class DeadAndTabled(Extra):
+    """Q731: a lane with no live process (stopped, or parked) never pins and never sits in the ranking with a rest
+    projection; it is counted with the parked lanes and its wait shows under that count. A tabled lane shows tabled
+    with its until time, not as waiting on ROUTE."""
+
+    def build(self):
+        super().build()
+        # dead-probe: on the roster as live, no process (stopped); its old goal still waits on ROUTE; 23k out today
+        g = self.goal("dead-probe", ["P1", "P2"], ["P1"], action="P2: probe the gate",
+                      calls=[{"id": "R5", "question": "PUBLISH GO", "status": "open"}])
+        self.lane("dead-probe", "s9", alive=False, goalFile=g)
+        self.wait_marker("dead-probe", g, ["R5"])
+        self.usage("s9", (5000, 20000, 0), (600, 3000, 0))
+        # tabled-live: live, a goal wait on ROUTE, and its work tabled until NOW + 3h
+        g = self.goal("tabled-live", ["P1", "P2"], ["P1"], action="P2: rerun at night",
+                      calls=[{"id": "R6", "question": "test slot", "status": "open"}])
+        self.lane("tabled-live", "s10", goalFile=g)
+        self.wait_marker("tabled-live", g, ["R6"])
+        self.table("tabled-live", {"kind": "time", "ref": iso(NOW + 3 * 3600)})
+        # tabled-parked: parked, its work tabled until a call is answered
+        self.lane("tabled-parked", "s11", status="parked",
+                  goalFile=self.goal("tabled-parked", ["P1"], [], action="P1: pick it up"))
+        self.table("tabled-parked", {"kind": "call-answered", "ref": "Q30"})
+
+    def table(self, owner, trigger):
+        tid = "T" + hashlib.md5(owner.encode()).hexdigest()
+        self.put(os.path.join(self.state, "table", tid + ".json"), json.dumps(
+            {"id": tid, "kind": "work", "owner": owner, "state": "tabled", "title": "later", "trigger": trigger,
+             "at": iso(NOW - 600), "reason": "r", "next": "n"}))
+
+    def test_fleet_so_far_sums_when_every_lane_is_known(self):  # Extra's, with this class's live lanes
+        self.fake(lambda now, sd: {n: {"so_far_total": 1000} for n in
+                                   ("api-retry-fix", "pr-review-118", "release-prep", "cache-bench", "ui-sketch",
+                                    LONG, "tabled-live")})
+        f = self.pane.build(NOW)["fleet"]
+        self.assertEqual((f["soFarOut"], f["soFarLowerBound"]), (7000, False))  # dead-probe is no live lane
+
+    def setUp(self):
+        super().setUp()
+        sys.modules["fleet_burn_extra"] = None
+        self.m = self.pane.build(NOW)
+        self.text = self.draw(self.m)
+
+    def test_a_dead_lane_is_not_pinned_and_shows_under_parked_with_its_wait(self):
+        self.assertNotIn("dead-probe", [p["name"] for p in self.m["pinned"]])
+        head = self.text[:self.text.index("sofar+rest")]
+        self.assertNotIn("dead-probe", head)
+        self.assertIn("WAITING ON SOMEONE (2)", head)  # pr-review-118 and release-prep, the live waiters
+        w = {x["name"]: x for x in self.m["parked"]["waits"]}
+        self.assertEqual((w["dead-probe"]["state"], w["dead-probe"]["reason"]), ("stop", "R5 PUBLISH GO"))
+        tail = self.text[self.text.index("+4 parked lanes (1 stopped)"):]
+        self.assertRegex(tail, r"(?m)^dead-probe\s+stop R5 PUBLISH GO\s+ROUTE$")
+
+    def test_a_dead_lane_leaves_the_ranking_and_has_no_projection(self):
+        self.assertNotIn("dead-probe", [r["name"] for r in self.m["lanes"]])
+        ranking = self.text[self.text.index("sofar+rest"):self.text.index("+4 parked lanes")]
+        self.assertNotIn("dead-probe", ranking)
+        row = {r["name"]: r for r in self.m["parked"]["lanes"]}["dead-probe"]
+        self.assertEqual((row["state"], row["burnState"], row["rest"], row["kinds"]["rest"]),
+                         ("stop", "stopped", None, None))
+        p = self.m["parked"]
+        # old-done, dead-probe, parked-waiter, tabled-parked; 24h out: old-done 9k + dead-probe 23k
+        self.assertEqual((p["count"], p["stopped"], p["h24Out"]), (4, 1, 32000))
+        self.assertIn("+4 parked lanes (1 stopped)  24h 32k out  40k c.read", self.text)
+        # the rest of all goals is the live lanes' only: 84k as without the dead lane
+        self.assertIn("rest of all goals ~84k out (lower bound)", self.text)
+        st = self.pane.new_state()
+        st["sel"] = "lane:dead-probe"
+        det = "\n".join(self.pane.screen(self.m, 60, 49, self.pane.UNICODE, st))
+        self.assertIn("phase 1 of 2 done, stopped (no live process)", det)
+        self.assertIn("no live process: no rest projection", det)
+        self.assertRegex(det, r"(?m)^  so far +20 +0 +0 +23k$")
+        self.assertNotRegex(det, r"(?m)^  (rest|basis|spread) ")
+
+    def test_a_tabled_lane_shows_tabled_with_its_until_time(self):
+        until = "tabled until " + time.strftime("%H:%M", time.localtime(NOW + 3 * 3600))
+        names = [p["name"] for p in self.m["pinned"]]
+        self.assertNotIn("tabled-live", names)
+        self.assertNotIn("tabled-parked", names)
+        row = {r["name"]: r for r in self.m["lanes"]}["tabled-live"]
+        self.assertEqual((row["state"], row["wait"], row["tabled"]), ("tabl", False, until))
+        self.assertEqual(row["doing"], until + ": P2: rerun at night")
+        lane = [ln for ln in self.text.splitlines() if ln.startswith("tabled-live ")]
+        self.assertEqual(len(lane), 1, self.text)
+        self.assertRegex(lane[0], r"^tabled-live\s+tabl ")
+        self.assertIn("  " + until + ": P2: rerun", self.text)
+        self.assertNotRegex(self.text, r"(?m)^tabled-live .*R6")
+        w = {x["name"]: x for x in self.m["parked"]["waits"]}["tabled-parked"]
+        self.assertEqual((w["state"], w["tabled"], w["reason"]), ("park", True, "tabled until call-answered Q30"))
+        self.assertRegex(self.text, r"(?m)^tabled-parked\s+park tabled until call-answered Q30$")
+        st = self.pane.new_state()
+        st["sel"] = "lane:tabled-parked"
+        det = "\n".join(self.pane.screen(self.m, 60, 49, self.pane.UNICODE, st))
+        self.assertIn("  waits tabled until call-answered Q30", det)
+        self.assertIn("  doing P1: pick it up", det)
+
+    def test_json_carries_the_same(self):
+        out = self.run_pane("--json")
+        d = json.loads(out)
+        self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
+        self.assertEqual([w["name"] for w in d["parked"]["waits"]], ["dead-probe", "parked-waiter", "tabled-parked"])
+        self.assertNotIn("dead-probe", [r["name"] for r in d["lanes"]])
 
 
 if __name__ == "__main__":

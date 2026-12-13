@@ -453,7 +453,20 @@ def usage_scope():
     return roster, sides, owner, side_sids, cx_sids
 
 
-def report(now):
+def out_by_hour(evs, now, hours):
+    """Out tokens per clock hour, oldest first, the last entry the hour now is in (#652: the burn pane's sparklines)."""
+    top = int(now // HOUR) * HOUR
+    out = [0] * hours
+    for e in evs:
+        i = hours - 1 - int((top - int(e.ts // HOUR) * HOUR) // HOUR)
+        if 0 <= i < hours and e.ts <= now:
+            out[i] += e.v[KINDS.index("out")]
+    return out
+
+
+def report(now, hours=0):
+    """fleet burn's report. hours > 0 (#652, the burn pane) adds outByHour: out tokens per clock hour for that many
+    hours, oldest first, to each lane and desk with usage (None without) and to totals."""
     roster, sides, owner, side_sids, cx_sids = usage_scope()
     cl = Claude(now)
     cl.scan(lambda p, sid, helper, mt: mt > now - DAY)
@@ -501,6 +514,8 @@ def report(now):
              "helpers24": add(evs, now - DAY, True) if evs else None,
              "activeHours24": len({int((now - x.ts) // HOUR) for x in evs if x.ts > now - DAY}) if evs else None,
              "sides24": side_figures([s for s in sides if s.get("parent") == n], now, DAY, readable), "why": None}
+        if hours:
+            r["outByHour"] = out_by_hour(evs, now, hours) if evs else None
         if not evs:
             r["why"] = ("no usage in its session yet, or no session file" if cli in ("claude", "codex")
                         else "fleet can't read %s usage" % cli)
@@ -521,9 +536,12 @@ def report(now):
         return (r["state"] == "parked", r["state"] != "working", -sum(h.get(k, 0) for k in KINDS if k != "cacheRead"),
                 -sum(d.get(k, 0) for k in KINDS if k != "cacheRead"), r["name"])
     recent = [e for e in other if e.ts > now - DAY]
+    totals = {"h1": add(every, now - HOUR), "h24": add(every, now - DAY)}
+    if hours:
+        totals["outByHour"] = out_by_hour(every, now, hours)
     return {"at": iso(now), "lanes": sorted(lanes, key=heat), "desks": sorted(desks, key=heat),
             "other": {"sessions": len({e.sid for e in recent}), "h1": add(recent, now - HOUR), "h24": add(recent)},
-            "totals": {"h1": add(every, now - HOUR), "h24": add(every, now - DAY)},
+            "totals": totals,
             "account": {"claude": claude_account(now), "codex": codex_account(cx_limits, now)}}
 
 

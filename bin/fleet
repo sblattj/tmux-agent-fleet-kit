@@ -41,7 +41,8 @@
 #                                                       what is left; read-only, no model call (lib/fleet_burn.py, #415)
 #   fleet burn hourly|top|weekly --help                local hourly use, biggest users, or weekly share history (#420)
 #   fleet burn-pane [--watch SECS] [--json] [--width N] the burn pane: lanes ranked by 1h out with runway bars, pinned
-#                                                       waits, desks, fleet total, weekly share; read-only (lib/fleet_burn_pane.py, #644)
+#                                                       waits, desks, fleet total, weekly share; read-only (lib/fleet_burn_pane.py, #644);
+#                                                       --watch on a terminal takes keys: cursor, detail, legend (#652)
 #   fleet calendar add (--calendar NAME | --provider graph|google --calendar-id ID --token REF) --start T --end T
 #                      [--tz ZONE] --title TEXT [--private] [--dry-run] [--json]   write one event (Graph or Google):
 #                                                       skip a duplicate, read it back; calendar list (lib/fleet_calendar_write.py, #650)

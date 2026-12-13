@@ -723,20 +723,34 @@ An always-on view of the same numbers, sized for a terminal pane (#644): who bur
 
 ```bash
 fleet burn-pane                 # one frame at the terminal's width
-fleet burn-pane --watch 30      # redraw in place every 30 seconds, cut to the pane's height
+fleet burn-pane --watch 30      # redraw in place every 30 seconds; on a terminal it takes keys (below)
 fleet burn-pane --width 60      # a fixed width (at least 40)
 fleet burn-pane --json          # the data the frame is drawn from; null is unknown
 ```
 
-- **Waiting lanes are pinned on top:** a lane whose goal waits on a call (`Q` on DECIDE, `A` on AUTH, `R` on ROUTE) is listed with the call and who holds it, parked or not (the kit parks a lane once it ends on GOAL WAIT), so a lane that waits on you never sinks out of sight. Your calls come first, then ROUTE's; past 6 the rest fold into `+N more waiting`.
+- **Waiting lanes are pinned on top:** a live lane whose goal waits on a call (`Q` on DECIDE, `A` on AUTH, `R` on ROUTE) is listed with the call and who holds it, so a lane that waits on you never sinks out of sight. Your calls come first, then ROUTE's. Every waiting lane is listed (#652); none folds away. A lane with no live process (stopped, or parked) is not pinned, even when its old goal file still says it waits: it shows under the parked count with that wait. A lane with a tabled item (`fleet table`) is not pinned either: it shows `tabl` and `tabled until HH:MM` (or the event it waits for).
 - **Lanes are ranked by out tokens in the last hour**, two lines each. The first has the state (`WAIT` when its goal waits on someone), the last hour, a bar and `so far+rest`. The bar is on a fixed scale, a full bar is 160k out: `█` is used so far, `▓` the projected rest, `░` its error band, `>` at the end means it is past the scale. The second line is what the lane does (its goal's `nextAction`, else the goal) and the projection basis: `phases n/m`, `median N` (finished lanes), `closing only` (label `done`), `no basis yet` (label `+?`) or `no reader` (opencode, kiro, agy: no bar).
-- **Parked lanes** fold into one line. **Desks** show the last hour and 24 hours and what they do (DECIDE: its open calls). A desk has no goal, so no bar.
+- **Parked lanes** fold into one count line, stopped lanes with them (`+4 parked lanes (1 stopped)`): a lane with no live process is not ranked and gets no rest projection. Under the count, one row for each of them whose goal still waits or that is tabled, with that wait; the cursor visits these rows too. **Desks** show the last hour and 24 hours and what they do (DECIDE: its open calls). A desk has no goal, so no bar.
 - **Long names** are cut in the middle (`kit-bu…ne-view`), so two lanes with one long prefix still read apart.
 - **The fleet total** has the last hour and 24 hours of out and cache reads, so far (a lower bound when some row can't be read), the rest of all goals (a lower bound when some lane has no estimate), the weekly share left per account and whether the rest fits before the reset.
 - **Unknown is `?`, never zero.** The error band, how long a lane has waited, the fleet's so far, Claude's weekly share without the status line file, and the fits line come from `lib/fleet_burn_extra.py` when it is installed; without it they are `?` and the last line says so.
 - **It fits its pane** (#649): it reads the pane's width from its tty each frame and redraws at once when the pane is resized or moved (SIGWINCH), so no row wraps. Below 60 columns lane names shorten, then the bar narrows, then the 1h column goes, so the `so far+rest` label stays. `--width` overrides.
 - **Color on a terminal:** the design's palette as 256-color SGR (state, bar, new data). `NO_COLOR` (any value), `TERM=dumb`, or output to a pipe or file gives plain text.
-- It reads in process and writes nothing: no model call, no state file, no lock.
+- It reads in process and writes nothing: no model call, no state file, no lock. Only two keys act, and only when you press them: Enter runs `fleet attach NAME`, `r` runs `fleet desks layout swap-route`.
+
+**Keys** (#652). Under `--watch` on a terminal the pane takes keys, so a key typed into it does nothing by accident. The second line lists them and reads `FOCUSED` (lit up) while the pane has keyboard focus: from focus events when tmux's `focus-events` is on, else from tmux's `#{pane_active}` once a second. The pane sets its own tmux title to `BURN`. A cursor moves over the waiting, lane and desk rows, and the lower half always shows the selected row: what it does, its phase, what it waits on, the four token kinds (`in`, `c.write`, `c.read`, `out`, side by side, never summed) for the last hour, 24 hours, so far and the rest, the projection basis in words, the p25 to p75 spread (or the phase band), and sparklines of its out tokens per hour over 12 hours and the fleet's over 24. When the frame is taller than the pane it scrolls as one list to keep the cursor in sight, and the rule over the detail shows where you are (`9-24/41`); nothing is cut.
+
+| Key | Does |
+|---|---|
+| `j` `k`, Down Up | move the cursor a row (in the legend: scroll a line) |
+| PgDn Space, PgUp `b` | a page |
+| `g` Home, `G` End | the first or last row |
+| Enter | go to the selected lane's window (`fleet attach NAME`) |
+| `r` | swap ROUTE into this spot; tmux prefix `R` swaps the burn pane back |
+| `?` | the legend: bar glyphs, colors, state and wait tags (`Q` DECIDE, `A` AUTH, `R` ROUTE), columns, units, keys; `?` or Esc closes it |
+| `q`, Ctrl-C | ask `quit? y/n`; only `y` ends the pane |
+
+Any other key does nothing; Ctrl-Z, Ctrl-\\ and Ctrl-S come in as plain bytes, so they can't suspend, kill or freeze the pane. The terminal mode is put back however the pane ends (quit, SIGTERM, SIGHUP). Output to a pipe takes no keys and is cut to the pane's height as before.
 
 ## Desks off and night mode (`fleet desks off`, `fleet night`)
 

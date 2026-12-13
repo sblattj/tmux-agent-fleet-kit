@@ -9,16 +9,24 @@ does not have yet (projection band, wait age, fleet so far, Claude weekly share,
 module, or for any value it can't give, the pane prints ? (null in --json). ? is never zero.
 
 Layout, top to bottom:
-  WAITING ON SOMEONE   lanes whose goal waits on a call (Q on DECIDE, A on AUTH, R on ROUTE), pinned
-  lanes                ranked by out tokens in the last hour; per lane two lines:
+  WAITING ON SOMEONE   live lanes whose goal waits on a call (Q on DECIDE, A on AUTH, R on ROUTE), pinned
+  lanes                live lanes ranked by out tokens in the last hour; per lane two lines:
                          name, state, 1h out, a bar (used so far, projected rest, error band) on a fixed scale
                          (full bar = 160k out), used+rest; then what it is doing and the projection basis
-  parked lanes         folded to one line
+  parked lanes         one count line (parked and stopped lanes: no live process, no projection), then one row per
+                         parked or stopped lane whose goal still waits or that has a tabled item (Q731)
   desks                1h and 24h out and what each does (no bar: a desk has no goal)
   FLEET                1h and 24h out and cache reads, so far, the rest of all goals, the weekly share per account
 
---watch SECS redraws in place every SECS seconds (cursor home, erase each line, no full clear) and cuts the frame to
-the pane's height. It reads the pane's size from its tty each frame and redraws at once on a resize (SIGWINCH), with
+--watch SECS redraws in place every SECS seconds (cursor home, erase each line, no full clear). On a terminal (stdin
+and stdout both ttys) it takes keys (#652), in a tty mode with no echo and no signal keys, put back on every way out:
+j/k and the arrows move a cursor over the waiting, lane and desk rows, PgUp/PgDn a page, g/G the ends; the frame
+scrolls as one list to keep the cursor in sight (nothing is cut, a rule shows the position) and the lower half shows
+the selected row: the four kinds for 1h, 24h, so far and rest, the basis, the spread, out per hour. Enter runs
+fleet attach NAME, r fleet desks layout swap-route, ? the legend; q and Ctrl-C ask quit? y/n. The key line reads
+FOCUSED while the pane has focus (focus events, else tmux's #{pane_active} each second), and the pane titles itself
+BURN (select-pane -T on its own pane, from $TMUX and $TMUX_PANE). Without keys (a pipe) it cuts the frame to the
+pane's height as before. It reads the pane's size from its tty each frame and redraws at once on a resize (SIGWINCH), with
 the data it last read, so a pane that is moved or shrunk never shows a frame wider than itself (#649). --json prints
 the same data the text is drawn from. --width N sets the width (at least 40; default: the pane's own width, whatever
 it is). Below 60 columns lane names shorten, then the bar narrows, then the 1h column goes, so the used+rest label
@@ -49,16 +57,19 @@ from fleet_probe import to_epoch  # noqa: E402
 
 SCALE = 160000          # out tokens for a full bar; fixed so a bar means the same from one refresh to the next
 BAR = 20                # cells
-PINNED = 6              # pinned wait lines before "+N more waiting"
 MIN_WIDTH = 40          # the least --width takes
 DESIGN = 60             # at and above this the layout is the full one
 TINY = 12               # below this the frame is one clipped line
 LABEL = 9               # least columns kept for a used+rest label such as 115k+~61k (more when a label is wider)
 HOT = SCALE // BAR      # 1h out at or past one bar cell (8k) is drawn hot, as design 5 marks 24k and 18k, not 2k
 CALL_DESK = {"Q": "DECIDE", "A": "AUTH", "R": "ROUTE"}
+DEAD = ("stopped", "parked")  # no live process: no projection, not pinned, counted with the parked lanes (Q731)
 STATE = {"working": "work", "waiting": "dlg", "idle": "idle", "stopped": "stop", "parked": "park", "unknown": "?"}
-UNICODE = {"used": "█", "rest": "▓", "band": "░", "empty": "·", "clip": ">", "rule": "-", "double": "=", "ell": "…"}
-ASCII = {"used": "#", "rest": "=", "band": "-", "empty": ".", "clip": ">", "rule": "-", "double": "=", "ell": "."}
+UNICODE = {"used": "█", "rest": "▓", "band": "░", "empty": "·", "clip": ">", "rule": "-", "double": "=", "ell": "…",
+           "spark": "▁▂▃▄▅▆▇█"}
+ASCII = {"used": "#", "rest": "=", "band": "-", "empty": ".", "clip": ">", "rule": "-", "double": "=", "ell": ".",
+         "spark": "_.:-=+*#"}
+LANE_HOURS, FLEET_HOURS = 12, 24  # the detail's sparklines: this lane's last 12 hours, the fleet's last 24 (#652)
 
 
 # ---------------------------------------------------------------- reading
@@ -76,6 +87,21 @@ def _out(v):
         v = v.get("out")
     n = _number(v)
     return None if n is None or n < 0 else int(round(n))
+
+
+def kinds(v):
+    """{in, cacheWrite, cacheRead, out} with each kind a whole number or None (unknown, never 0); None for no dict.
+    The four kinds are shown side by side and never summed (#652)."""
+    if not isinstance(v, dict):
+        return None
+    return {k: _out(v.get(k)) for k in burn.KINDS}
+
+
+def series(v, hours):
+    """The last `hours` entries of an out-per-hour list, oldest first; None when it is not a list of numbers."""
+    if not isinstance(v, list) or len(v) < hours or any(_out(x) is None for x in v):
+        return None
+    return [_out(x) for x in v[-hours:]]
 
 
 def load_extra(now, state_dir, report=None):
@@ -139,7 +165,9 @@ def call_on(call):
     return CALL_DESK.get(str(call.get("id") or "")[:1], "?")
 
 
-def lane_row(r, entry, root, extra):
+def lane_row(r, entry, root, extra, tabled=None):
+    """One lane's row. tabled: its tabled item's text, if any (a tabled lane shows tabl, never WAIT). A lane with no
+    live process (stopped or parked) has no projection: its rest is null (Q731)."""
     name, cli = r["name"], r.get("cli") or "claude"
     try:
         task, action, wait, _, _ = lane_view.goal_details(name, entry, root)
@@ -159,19 +187,43 @@ def lane_row(r, entry, root, extra):
             # the sibling writes burn's sentence, then "; band: ..." or "; no band ..."
             label = basis_label(lane_view.clean(x["projection_basis"]).split(";")[0].strip(), cli, phases)
     total = r.get("total")
+    rest_kinds = kinds(est.get("tokens"))
+    if kinds(x.get("projected_rest")):
+        rest_kinds = kinds(x["projected_rest"])
+    sentence = basis
+    band = None
+    if isinstance(x.get("projection_basis"), str) and x["projection_basis"].strip():
+        parts = lane_view.clean(x["projection_basis"]).split(";", 1)
+        sentence = parts[0].strip() or basis
+        band = parts[1].strip() if len(parts) > 1 and parts[1].strip().startswith("band:") else None
     state = STATE.get(r.get("state"), "?")
-    waiting = bool(wait) and r.get("state") not in ("parked", "stopped")
+    dead = r.get("state") in DEAD
+    waiting = bool(wait) and not dead and not tabled
     if waiting:
         state = "WAIT"
+    elif tabled and not dead:
+        state = "tabl"
+    if dead:
+        rest, rest_kinds, sentence, band, x = None, None, None, None, {}
+        label = r["state"]  # "stopped" or "parked"
     return {
         "name": name, "cli": cli, "state": state, "burnState": r.get("state"),
         "h1Out": _out(r.get("h1")), "h24Out": _out(r.get("h24")), "h24CacheRead": (r.get("h24") or {}).get("cacheRead"),
         "soFarOut": _out(total),
-        "rest": {"out": rest, "low": _out(x.get("projected_low")), "high": _out(x.get("projected_high"))},
+        "rest": None if dead else {"out": rest, "low": _out(x.get("projected_low")),
+                                    "high": _out(x.get("projected_high"))},
         "closing": label == "closing only", "basis": basis, "basisLabel": label, "phases": phases,
-        "doing": action or task,
-        "wait": waiting,
+        "doing": ("%s: %s" % (tabled, action or task)) if tabled else (action or task),
+        "wait": waiting, "tabled": tabled or None,
         "readable": not (r.get("why") or "").startswith("fleet can't read"),
+        # the detail of a selected row (#652): the four kinds, the basis in words, the band, the open calls
+        "task": task, "kinds": {"h1": kinds(r.get("h1")), "h24": kinds(r.get("h24")), "soFar": kinds(total),
+                                "rest": rest_kinds, "low": kinds(x.get("projected_low")),
+                                "high": kinds(x.get("projected_high"))},
+        "basisSentence": sentence, "band": band,
+        "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
+                   "on": call_on(c)} for c in calls],
+        "outByHour": series(r.get("outByHour"), LANE_HOURS),
     }
 
 
@@ -180,35 +232,93 @@ def wait_age(x):
     return age if age is None or age >= 0 else None
 
 
-def pinned_rows(root, roster, extra, live):
-    """Every lane whose goal waits on someone (a valid goal-wait marker, as lane-view reads it), parked ones too:
-    the kit parks a lane once it ends on GOAL WAIT, so a pin only on live lanes would almost never show."""
-    out = []
+def when_text(at):
+    """A table trigger's time as the pane prints it: HH:MM today, else the weekday too; ? unreadable."""
+    t = to_epoch(at) if isinstance(at, str) else None
+    if t is None:
+        return "?"
+    day = lambda e: time.strftime("%Y%m%d", time.localtime(e))  # noqa: E731
+    fmt = "%H:%M" if day(t) == day(now_epoch()) else "%a %H:%M"
+    return time.strftime(fmt, time.localtime(t))
+
+
+def tabled_items(root):
+    """owner -> what it waits for, for each tabled item (fleet table work, and calls tabled on DECIDE): "tabled until
+    18:00" for a time, "tabled until call-answered Q12" for an event. Read-only: the table files and the decisions as
+    they are (no repair), so a frame never writes state."""
+    found = []
+    try:
+        names = sorted(os.listdir(root / "table"))
+    except OSError:
+        names = []
+    for f in names:
+        if f.startswith("T") and f.endswith(".json"):
+            item = burn._json(str(root / "table" / f))
+            if isinstance(item, dict) and item.get("state") == "tabled":
+                found.append(item)
+    try:
+        rows = mesh.decisions(repair=False)
+    except Exception:
+        rows = []
+    for row in rows:
+        if isinstance(row, dict) and row.get("status") == "tabled" and isinstance(row.get("table"), dict):
+            found.append(row["table"])
+    out = {}
+    for item in found:
+        owner, trig = item.get("owner"), item.get("trigger")
+        if not isinstance(owner, str) or not owner or not isinstance(trig, dict):
+            continue
+        kind, ref = lane_view.clean(trig.get("kind")), lane_view.clean(trig.get("ref"))
+        text = "tabled until " + (when_text(trig.get("ref")) if kind == "time" else ("%s %s" % (kind, ref)).strip())
+        out.setdefault(owner, []).append(text)
+    return {n: ", ".join(sorted(set(v))) for n, v in out.items()}
+
+
+def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
+    """(pinned, waits). pinned: every LIVE lane whose goal waits on someone (a valid goal-wait marker, as lane-view
+    reads it). waits: a parked or stopped lane's wait, and every tabled lane that is not live (Q731): an old goal file
+    of a lane with no live process still says it waits on ROUTE, and it must not pin; it shows under the parked
+    count with its wait. A tabled lane never pins: it shows as tabled with its until time. dead: name -> burn state
+    of the lanes in fleet burn's report that are not live (a parked lane with no use in 24h is not in it: park)."""
+    out, waits, tabled, dead = [], [], tabled or {}, dead or {}
     try:
         names = sorted(f[:-5] for f in os.listdir(root / "goal-wait") if f.endswith(".json"))
     except OSError:
-        return out
-    for name in names:
+        names = []
+    for name in sorted(set(names) | set(tabled)):
         entry = roster.get(name)
-        if not isinstance(entry, dict) or entry.get("status") in ("done", "archived"):
+        if not isinstance(entry, dict) or entry.get("status") in ("done", "archived") or entry.get(
+                "role") in burn.DESK_ROLES:
             continue
+        state = "live" if name in live else STATE.get(dead.get(name), "park")
         try:
-            wait = lane_view.goal_details(name, entry, root)[2]
-            _, calls = goal_facts(entry.get("goalFile"))
+            task, action, wait, _, _ = lane_view.goal_details(name, entry, root)
+            phases, calls = goal_facts(entry.get("goalFile"))
         except lane_view.RECORD_ERRORS:
+            task, action, wait, phases, calls = "", "", "", None, []
+        # what the detail of a lane with no row in fleet burn's report (parked, no use in 24h) still knows
+        known = {"doing": action or task, "phases": phases}
+        if name in tabled:
+            if state != "live":  # a live tabled lane shows as tabl in the ranking (lane_row)
+                waits.append(dict(known, name=name, state=state, reason=tabled[name], tabled=True, parked=True,
+                                  ageSecs=None, calls=[]))
             continue
         if not wait:
             continue
         # lane-view writes the reason as "ID question, ID question" for the marker's calls
         calls = [c for c in calls if c.get("id") and re.search(r"(?:^|, )%s(?: |,|$)" % re.escape(str(c["id"])), wait)]
-        out.append({"name": name, "parked": name not in live, "reason": wait, "ageSecs": wait_age(extra.get(name)),
-                    "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
-                               "on": call_on(c)} for c in calls]})
+        row = {"name": name, "parked": state != "live", "reason": wait, "ageSecs": wait_age(extra.get(name)),
+               "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
+                          "on": call_on(c)} for c in calls]}
+        if state == "live":
+            out.append(row)
+        else:
+            waits.append(dict(row, state=state, tabled=False, **known))
     # the human's calls first (DECIDE, AUTH), then ROUTE's, then the rest; the longest wait first
     rank = {"DECIDE": 0, "AUTH": 0, "ROUTE": 1}
     out.sort(key=lambda p: (min([rank.get(c["on"], 2) for c in p["calls"]] or [3]),
                             -(p["ageSecs"] if p["ageSecs"] is not None else -1), p["name"]))
-    return out
+    return out, waits
 
 
 def decide_open():
@@ -227,7 +337,9 @@ def desk_row(r):
         if n is not None:
             doing = "%d call%s open" % (n, "" if n == 1 else "s")
     return {"name": name, "state": STATE.get(r.get("state"), "?"), "h1Out": _out(r.get("h1")),
-            "h24Out": _out(r.get("h24")), "doing": doing}
+            "h24Out": _out(r.get("h24")), "doing": doing,
+            "kinds": {"h1": kinds(r.get("h1")), "h24": kinds(r.get("h24"))},
+            "outByHour": series(r.get("outByHour"), LANE_HOURS)}
 
 
 def weekly(account, name, fleet_extra):
@@ -251,11 +363,15 @@ def weekly(account, name, fleet_extra):
 def build(now):
     """The pane's data: everything the text is drawn from, also what --json prints."""
     root = Path(mesh.state_dir())
-    d = burn.report(now)
+    d = burn.report(now, hours=FLEET_HOURS)
     extra, extra_why = load_extra(now, str(root), d)
     roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
-    rows = [lane_row(r, roster.get(r["name"], {}), root, extra) for r in d["lanes"] if r["state"] != "parked"]
-    parked = [r for r in d["lanes"] if r["state"] == "parked"]
+    tabled = tabled_items(root)
+    row = lambda r: lane_row(r, roster.get(r["name"], {}), root, extra, tabled.get(r["name"]))  # noqa: E731
+    rows = [row(r) for r in d["lanes"] if r["state"] not in DEAD]
+    parked = [r for r in d["lanes"] if r["state"] in DEAD]
+    pinned, waits = pinned_rows(root, roster, extra, {x["name"] for x in rows}, tabled,
+                                {r["name"]: r["state"] for r in parked})
     rows.sort(key=lambda x: (x["h1Out"] is None, -(x["h1Out"] or 0), x["name"]))
     fx = extra.get("_fleet") if isinstance(extra.get("_fleet"), dict) else {}
     so_far = [_out((extra.get(r["name"]) or {}).get("so_far_total")) if isinstance(extra.get(r["name"]), dict)
@@ -269,10 +385,14 @@ def build(now):
     return {
         "at": d["at"], "scale": SCALE, "cells": BAR,
         "extra": {"available": not extra_why, "why": extra_why},
-        "pinned": pinned_rows(root, roster, extra, {x["name"] for x in rows}),
+        "pinned": pinned,
         "lanes": rows,
-        "parked": {"count": len(parked), "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
-                   "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked)},
+        # every lane with no live process: parked, and stopped (a dead lane, Q731), with the waits of those
+        "parked": {"count": len({r["name"] for r in parked} | {w["name"] for w in waits}),
+                   "stopped": sum(1 for r in parked if r["state"] == "stopped"),
+                   "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
+                   "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked),
+                   "lanes": [row(r) for r in parked], "waits": waits},
         "desks": [desk_row(r) for r in d["desks"]],
         "fleet": {
             "h1": t["h1"], "h24": t["h24"],
@@ -281,6 +401,7 @@ def build(now):
             "restLowerBound": len(rests) < len([x for x in rows if not x["closing"]]),
             "weekly": {n: weekly(d["account"].get(n), n, fx) for n in ("claude", "codex")},
             "fitsBeforeReset": fits if isinstance(fits, bool) else None,
+            "outByHour": series(t.get("outByHour"), FLEET_HOURS),
         },
     }
 
@@ -397,8 +518,11 @@ PALETTE = {"dim": ("#6e7681", False, None), "work": ("#3fb950", False, None), "w
            "acc": ("#79c0ff", False, None), "b": ("#e6edf3", True, None), "new": ("#ff7b72", False, None),
            "inv": ("#0d1117", False, "#c9d1d9"), "used": ("#58a6ff", False, None), "rest": ("#d29922", False, None),
            "band": ("#6e5418", False, None)}
-SGR = {name: "\x1b[%s38;5;%d%sm" % ("1;" if bold else "", _xterm256(fg), ";48;5;%d" % _xterm256(bg) if bg else "")
-       for name, (fg, bold, bg) in PALETTE.items()}
+PALETTE.update({"keys": ("#e6edf3", True, "#1f6f3f"), "sel": ("#e6edf3", True, None)})  # #652: focus, cursor
+PARAMS = {name: "%s38;5;%d%s" % ("1;" if bold else "", _xterm256(fg), ";48;5;%d" % _xterm256(bg) if bg else "")
+          for name, (fg, bold, bg) in PALETTE.items()}
+SGR = {name: "\x1b[%sm" % p for name, p in PARAMS.items()}
+SEL_BG = {True: _xterm256("#264f78"), False: _xterm256("#1f2a37")}  # the cursor row: bright when focused, calm when not
 RESET = "\x1b[0m"
 STATE_STYLE = {"work": "work", "WAIT": "wait", "dlg": "wait", "idle": "idle", "stop": "idle", "park": "faint"}
 
@@ -415,19 +539,21 @@ def use_color(stream=None):
 
 
 class Line(str):
-    """A frame line that knows what it is, so paint() can color it after every width cut is made on plain text."""
-    kind, data = "plain", None
+    """A frame line that knows what it is, so paint() can color it after every width cut is made on plain text, and
+    which row it belongs to (item: "pin:NAME", "lane:NAME" or "desk:NAME"), so the cursor can find it (#652)."""
+    kind, data, item = "plain", None, None
 
 
-def tag(kind, text, data=None):
+def tag(kind, text, data=None, item=None):
     out = Line(text)
-    out.kind, out.data = kind, data
+    out.kind, out.data, out.item = kind, data, item
     return out
 
 
-def paint(line, g):
+def paint(line, g, bg=None):
     """line with SGR added: styles are set per character on the plain, already cut text, so the visible width is
-    the plain width whatever the escapes."""
+    the plain width whatever the escapes. bg (an xterm-256 index) lays a background under the whole line: the
+    cursor row (#652)."""
     text, kind, data = str(line), getattr(line, "kind", "plain"), getattr(line, "data", None) or {}
     st = [None] * len(text)
 
@@ -455,6 +581,9 @@ def paint(line, g):
         span(len(text) - tail, len(text), "new" if data.get("aged") else "dim")
     elif kind in ("head", "rule", "double", "detail", "park", "more", "dim"):
         span(0, len(text), "dim")
+    elif kind == "park-wait":
+        span(0, len(text), "dim")
+        span(data["name_w"] + 1, data["name_w"] + 5, "faint")
     elif kind == "lane":
         n, show_h1, bar_w = data["name_w"], data["show_h1"], data["bar_w"]
         span(0, n, "b")
@@ -484,13 +613,37 @@ def paint(line, g):
     elif kind == "fits":
         span(0, len(text), "dim")
         span(6, len(text), "work" if data.get("fits") else "hot" if data.get("fits") is False else "new")
-    out, cur = [], None
+    elif kind in ("help", "sep", "status", "dk"):
+        span(0, len(text), "dim")
+    elif kind == "help-head":
+        span(0, len(text), "b")
+    elif kind == "keys":
+        span(0, len(text), "keys" if data.get("focused") else "dim")
+    elif kind == "prompt":
+        span(0, len(text), "hot")
+    for a, b, style in data.get("spans") or ():  # the legend's samples, the detail's names (#652)
+        span(a, b, style)
+    if data.get("glyphs"):
+        glyph_runs(0, len(text))
+
+    def code(style):
+        if style is None:
+            return "\x1b[48;5;%dm" % bg if bg is not None else None
+        p = PARAMS[style]
+        if bg is not None and "48;5;" not in p:
+            p += ";48;5;%d" % bg
+        return "\x1b[%sm" % p
+    out, cur, prev = [], object(), None
     for ch, style in zip(text, st):
         if style != cur:
-            out.append(RESET if style is None else (RESET if cur else "") + SGR[style])
-            cur = style
+            new = code(style)
+            if prev:
+                out.append(RESET)
+            if new:
+                out.append(new)
+            cur, prev = style, new
         out.append(ch)
-    if cur:
+    if prev:
         out.append(RESET)
     return "".join(out)
 
@@ -521,17 +674,17 @@ def _render(m, width, g, rows=None):
         return " %5s" % text if show_h1 else ""
     pinned = []
     if m["pinned"]:
-        pinned.append(tag("wait-head", fit("WAITING ON SOMEONE (pinned) ", width, g).ljust(width, g["rule"])))
-        for p in m["pinned"][:PINNED]:
+        head_text = "WAITING ON SOMEONE (%d) " % len(m["pinned"])
+        pinned.append(tag("wait-head", fit(head_text, width, g).ljust(width, g["rule"])))
+        for p in m["pinned"]:  # every one (#652): a lane that waits on you never folds out of sight
             on = ",".join(sorted({c["on"] for c in p["calls"]})) or ""
             tail = " %s %s" % (on, age(p["ageSecs"])) if on else " " + age(p["ageSecs"])
             what = p["reason"] or ", ".join(c["id"] for c in p["calls"])
             row = pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail
             tail_n = len(" " + age(p["ageSecs"]))  # the age at the end of the row
             pinned.append(tag("wait-row", fit(row, width, g),
-                              {"name_w": name_w, "tail": tail_n, "aged": p["ageSecs"] is not None}))
-    if len(m["pinned"]) > PINNED:
-        pinned.append(tag("wait-more", fit("+%d more waiting" % (len(m["pinned"]) - PINNED), width, g)))
+                              {"name_w": name_w, "tail": tail_n, "aged": p["ageSecs"] is not None},
+                              item="pin:" + p["name"]))
     lanes = [tag("head", fit("%s %-4s%s %s %s" % (pad("lane", name_w, g), "st", h1("1h"), pad("used+rest", bar_w, g),
                                                   "sofar+rest"), width, g)),
              tag("rule", rule)]
@@ -546,13 +699,21 @@ def _render(m, width, g, rows=None):
                                                   mid, lab), width, g),
                   {"name_w": name_w, "bar_w": bar_w, "show_h1": show_h1, "state": r["state"],
                    "hot": (_number(r["h1Out"]) or 0) >= HOT,
-                   "projected": not r["closing"] and "?" not in lab})
+                   "projected": not r["closing"] and "?" not in lab}, item="lane:" + r["name"])
         basis = " [%s]" % fit(basis_text(r), max(8, width // 2 - 3), g)
         two = pad("  " + (r["doing"] or ""), width - width_of(basis), g) + basis
-        blocks.append([one, tag("detail", fit(two, width, g))])
+        blocks.append([one, tag("detail", fit(two, width, g), item="lane:" + r["name"])])
     p = m["parked"]
-    parked = "+%d parked lanes  24h %s out  %s c.read" % (p["count"], k(p["h24Out"]), k(p["h24CacheRead"]))
+    stopped = " (%d stopped)" % p["stopped"] if p.get("stopped") else ""
+    parked = "+%d parked lanes%s  24h %s out  %s c.read" % (p["count"], stopped, k(p["h24Out"]), k(p["h24CacheRead"]))
     park = [tag("park", fit(parked, width, g))] if p["count"] else []
+    for w in p.get("waits") or ():  # a dead lane's wait shows here, calm, never pinned (Q731)
+        on = ",".join(sorted({c["on"] for c in w["calls"]}))
+        what = w["reason"] or ", ".join(c["id"] for c in w["calls"])
+        tail = (" " + on) if on else ""
+        row = "%s %-4s %s" % (name_cell(w["name"], name_w, g), w["state"], what)
+        row = (pad(row, width - width_of(tail), g) + tail) if tail else row
+        park.append(tag("park-wait", fit(row, width, g), {"name_w": name_w}, item="lane:" + w["name"]))
     desks = []
     if m["desks"]:
         desks = [tag("head", fit("%s %-4s %5s %5s %s" % (pad("desk", name_w, g), "st", "1h", "24h", "doing / waits"),
@@ -561,7 +722,7 @@ def _render(m, width, g, rows=None):
             waits = bool(re.match(r"[1-9]\d* calls? open", d["doing"] or ""))
             desks.append(tag("desk", fit("%s %-4s %5s %5s %s" % (name_cell(d["name"], name_w, g), d["state"],
                                                                 k(d["h1Out"]), k(d["h24Out"]), d["doing"]), width, g),
-                             {"name_w": name_w, "state": d["state"], "waits": waits}))
+                             {"name_w": name_w, "state": d["state"], "waits": waits}, item="desk:" + d["name"]))
     f = m["fleet"]
     h1, h24 = f["h1"] or {}, f["h24"] or {}
     foot = [tag("double", dbl),
@@ -607,6 +768,384 @@ def _render(m, width, g, rows=None):
     return out[:rows] if rows else out
 
 
+# ---------------------------------------------------------------- keys, cursor, detail, legend (#652)
+
+# One table drives the key handler and the legend: (action, keys as typed, what it does).
+KEYS = [("down", "j  Down", "cursor down a row (in the legend: a line)"),
+        ("up", "k  Up", "cursor up a row"),
+        ("pgdn", "PgDn  Space", "down a page"),
+        ("pgup", "PgUp  b", "up a page"),
+        ("top", "g  Home", "the first row"),
+        ("bottom", "G  End", "the last row"),
+        ("jump", "Enter", "go to the selected lane's window (fleet attach NAME)"),
+        ("route", "r", "swap ROUTE in here; tmux prefix R swaps the burn pane back"),
+        ("legend", "?", "this legend; ? or Esc closes it"),
+        ("quit", "q  Ctrl-C", "asks quit? y/n; only y ends the pane")]
+TOKENS = {"j": "down", "down": "down", "k": "up", "up": "up", "pgdn": "pgdn", " ": "pgdn", "pgup": "pgup",
+          "b": "pgup", "g": "top", "home": "top", "G": "bottom", "end": "bottom", "enter": "jump", "r": "route",
+          "?": "legend", "q": "quit", "ctrl-c": "quit", "esc": "close", "backspace": "close",
+          "focus-in": "focus-in", "focus-out": "focus-out"}
+CSI = {"A": "up", "B": "down", "5~": "pgup", "6~": "pgdn", "H": "home", "1~": "home", "7~": "home", "F": "end",
+       "4~": "end", "8~": "end", "I": "focus-in", "O": "focus-out"}
+SS3 = {"A": "up", "B": "down", "H": "home", "F": "end"}
+
+
+def parse_keys(buf):
+    """(tokens, rest) from the bytes a cbreak tty gave. A CSI or SS3 sequence is one token, an unknown one is
+    swallowed whole (its bytes hold letters such as j or G); rest is an unfinished sequence to wait on."""
+    out, i = [], 0
+    while i < len(buf):
+        c = buf[i]
+        if c == 0x1b:
+            if i + 1 >= len(buf):
+                return out, buf[i:]
+            if buf[i + 1] == ord("["):
+                j = i + 2
+                while j < len(buf) and not 0x40 <= buf[j] <= 0x7e:
+                    j += 1
+                if j >= len(buf):
+                    return out, buf[i:]
+                out.append(CSI.get(buf[i + 2:j + 1].decode("latin-1"), "unknown"))
+                i = j + 1
+                continue
+            if buf[i + 1] == ord("O"):
+                if i + 2 >= len(buf):
+                    return out, buf[i:]
+                out.append(SS3.get(chr(buf[i + 2]), "unknown"))
+                i += 3
+                continue
+            out.append("esc")
+            i += 1
+            continue
+        if c in (0x0d, 0x0a):
+            out.append("enter")
+        elif c == 0x03:
+            out.append("ctrl-c")
+        elif c in (0x7f, 0x08):
+            out.append("backspace")
+        elif 0x20 <= c < 0x7f:
+            out.append(chr(c))
+        else:
+            out.append("unknown")  # other control bytes, and UTF-8 text: nothing
+        i += 1
+    return out, b""
+
+
+def items(m):
+    """The rows the cursor visits, top to bottom: waiting lanes, ranked lanes, desks."""
+    return (["pin:" + p["name"] for p in m["pinned"]] + ["lane:" + r["name"] for r in m["lanes"]]
+            + ["lane:" + w["name"] for w in m["parked"].get("waits") or ()] + ["desk:" + d["name"] for d in m["desks"]])
+
+
+def new_state():
+    return {"sel": None, "top": 0, "legend": False, "ltop": 0, "prompt": None, "msg": None, "focus": None,
+            "focusEvents": False, "page": 10}
+
+
+def fleet_bin():
+    return os.environ.get("FLEET_BURN_PANE_FLEET") or os.path.join(os.path.dirname(HERE), "bin", "fleet")
+
+
+def run_fleet(args):
+    """Run fleet (bounded, no tty: its output must not draw over the pane); a one-line result for the footer."""
+    import subprocess
+    try:
+        p = subprocess.run([fleet_bin()] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, universal_newlines=True, timeout=20)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "fleet %s: %s" % (args[0], type(e).__name__)
+    last = [ln for ln in (p.stdout or "").splitlines() if ln.strip()]
+    return "fleet %s: %s" % (" ".join(args), "done" if p.returncode == 0 else (last[-1] if last else "exit %d"
+                                                                                  % p.returncode))
+
+
+def apply(token, st, m):
+    """One key token on the pane's state; returns "exit" when the pane should end."""
+    act = TOKENS.get(token)
+    if st["prompt"] == "quit":
+        st["prompt"] = None
+        if token in ("y", "Y"):
+            return "exit"
+        st["msg"] = "kept running"
+        return None
+    if act in ("focus-in", "focus-out"):
+        st["focus"], st["focusEvents"] = act == "focus-in", True
+        return None
+    st["msg"] = None
+    rows = items(m) if m else []
+    if act == "quit":
+        st["prompt"] = "quit"
+    elif act == "legend":
+        st["legend"], st["ltop"] = not st["legend"], 0
+    elif act == "close":
+        st["legend"] = False
+    elif st["legend"]:
+        step = {"down": 1, "up": -1, "pgdn": st["page"], "pgup": -st["page"], "top": -10 ** 9,
+                "bottom": 10 ** 9}.get(act)
+        if step:
+            st["ltop"] = max(0, st["ltop"] + step)
+    elif act in ("down", "up", "pgdn", "pgup", "top", "bottom") and rows:
+        at = rows.index(st["sel"]) if st["sel"] in rows else 0
+        page = max(1, st["page"] // 2)
+        at = {"down": at + 1, "up": at - 1, "pgdn": at + page, "pgup": at - page, "top": 0,
+              "bottom": len(rows) - 1}[act]
+        st["sel"] = rows[max(0, min(len(rows) - 1, at))]
+    elif act == "jump" and st["sel"]:
+        st["msg"] = run_fleet(["attach", st["sel"].split(":", 1)[1]])
+    elif act == "route":
+        st["msg"] = run_fleet(["desks", "layout", "swap-route"])
+    return None
+
+
+def spark(values, g):
+    """A sparkline: the lowest glyph for an empty hour, the rest scaled to the peak; None when unknown."""
+    if values is None:
+        return None
+    ramp, peak = g["spark"], max(values) if values else 0
+    return "".join(ramp[0] if not v or not peak else ramp[max(1, int(math.ceil(v * (len(ramp) - 1) / peak)))]
+                   for v in values)
+
+
+def peak_text(values, at):
+    if not values or not max(values):
+        return "nothing out"
+    i = max(range(len(values)), key=lambda n: (values[n], n))
+    hour = (int(to_epoch(at) // 3600) - (len(values) - 1 - i)) * 3600
+    return "peak %s at %s" % (k(values[i]), time.strftime("%H:00", time.localtime(hour)))
+
+
+def wrap(head, text, width, g, indent=8):
+    """head then text, wrapped to width under an indent; long words are cut, not spilled."""
+    import textwrap
+    room = max(8, width - indent)
+    parts = textwrap.wrap(text or "", room) or [""]
+    out = [pad(head, indent, g) + parts[0]] + [" " * indent + p for p in parts[1:]]
+    return [fit(ln, width, g) for ln in out]
+
+
+def find_row(m, sel):
+    kind, name = sel.split(":", 1)
+    if kind == "desk":
+        return "desk", next((d for d in m["desks"] if d["name"] == name), None)
+    row = next((r for r in m["lanes"] + m["parked"].get("lanes", []) if r["name"] == name), None)
+    pin = next((p for p in m["pinned"] + (m["parked"].get("waits") or []) if p["name"] == name), None)
+    return "lane", (row, pin)
+
+
+def detail_lines(m, sel, width, g):
+    """The selected row in full: what it does, its phase, its waits, the four kinds for 1h, 24h, so far and rest
+    (side by side, never summed; ? unknown), the basis in words, the band, and the out-per-hour sparklines."""
+    if not sel:
+        return [tag("help", fit("  j/k picks a row; its detail shows here", width, g))]
+    kind, found = find_row(m, sel)
+    name = sel.split(":", 1)[1]
+    out = []
+
+    def line(text, k_="dk", **data):
+        out.append(tag(k_, fit(text, width, g), data))
+    if kind == "desk":
+        d = found or {}
+        for ln in wrap("  doing", d.get("doing") or "?", width, g):
+            line(ln)
+        table = [("1h", (d.get("kinds") or {}).get("h1")), ("24h", (d.get("kinds") or {}).get("h24"))]
+        foot = "a desk has no goal: no so far, no rest"
+    else:
+        row, pin = found
+        row = row or {}
+        doing = row.get("doing") or (pin or {}).get("doing") or (pin or {}).get("reason") or "?"
+        for ln in wrap("  doing", doing, width, g):
+            line(ln)
+        ph = row.get("phases") or (pin or {}).get("phases")
+        goal = ("phase %d of %d done" % (ph["done"], ph["total"]) if ph and ph["done"] else
+                "phase 1 of %d, nothing done yet" % ph["total"] if ph else "no phases in its goal file")
+        dead = row.get("burnState") if row.get("burnState") in DEAD else {"stop": "stopped", "park": "parked"}.get(
+            (pin or {}).get("state"))
+        if dead:
+            goal += ", stopped (no live process)" if dead == "stopped" else ", parked"
+        line(pad("  goal", 8, g) + goal)
+        calls = row.get("calls") or (pin or {}).get("calls") or []
+        if calls:
+            for i, c in enumerate(calls):
+                for ln in wrap("  waits" if i == 0 else "", "%s %s (%s)" % (c["id"], c["question"], c["on"]),
+                               width, g):
+                    line(ln, spans=[(8, 8 + len(c["id"]), "wait")] if ln.strip().startswith(c["id"]) else ())
+        else:
+            line(pad("  waits", 8, g) + ("nothing" if not pin else pin["reason"]))
+        kk = row.get("kinds") or {}
+        table = [("1h", kk.get("h1")), ("24h", kk.get("h24")), ("so far", kk.get("soFar"))]
+        if not dead:
+            table.append(("rest", kk.get("rest")))
+        foot = "no live process: no rest projection" if dead else None
+    line("%-8s%8s%9s%9s%8s" % ("", "in", "c.write", "c.read", "out"), "dk")
+    for label_, v in table:
+        cellv = lambda kind_: k((v or {}).get(kind_)) if v else "?"  # noqa: E731
+        line("  %-6s%8s%9s%9s%8s" % (label_, cellv("in"), cellv("cacheWrite"), cellv("cacheRead"), cellv("out")),
+             "dk", spans=[(34, 42, "b")])
+    if kind == "lane":
+        row = found[0] or {}
+        if row.get("rest"):
+            sentence = row.get("basisSentence") or row.get("basis") or "?"
+            for ln in wrap("  basis", sentence, width, g):
+                line(ln)
+            lo, hi = (row["kinds"].get("low") or {}).get("out"), (row["kinds"].get("high") or {}).get("out")
+            if lo is not None and hi is not None:
+                why = (row.get("band") or "band").replace("band:", "").strip()
+                for ln in wrap("  spread", "%s to %s out (%s)" % (k(lo), k(hi), why), width, g):
+                    line(ln)
+            else:
+                line(pad("  spread", 8, g) + "?")
+        elif foot:
+            line("  " + foot)
+    else:
+        line("  " + foot)
+    series_ = (found or {}).get("outByHour") if kind == "desk" else (found[0] or {}).get("outByHour")
+    s = spark(series_, g)
+    line("  out per hour, %s, last %dh" % ("this desk" if kind == "desk" else "this lane", LANE_HOURS))
+    line("  " + (s + "  " + peak_text(series_, m["at"]) if s else "?  (no transcript to read)"), "dk",
+         spans=[(2, 2 + len(s or ""), "used")])
+    fs = spark(m["fleet"].get("outByHour"), g)
+    line("  fleet out per hour, last %dh" % FLEET_HOURS)
+    line("  " + (fs + "  " + peak_text(m["fleet"]["outByHour"], m["at"]) if fs else "?"), "dk",
+         spans=[(2, 2 + len(fs or ""), "rest")])
+    if kind == "lane" and (found[0] or found[1]):
+        line("  enter: fleet attach %s" % name)
+    return out
+
+
+def legend_lines(width, g):
+    """The legend page: the bar glyphs, the colors, the state and wait tags, the columns, the units and the keys."""
+    out = []
+
+    def head(text):
+        out.append(tag("help-head", fit(text, width, g)))
+
+    def item(text, *styled, glyphs=False):
+        spans = []
+        for sub, style in styled:
+            at = text.find(sub)
+            if at >= 0:
+                spans.append((at, at + len(sub), style))
+        for i, ln in enumerate(wrap("", text, width, g, indent=2)):
+            out.append(tag("help", ln, {"spans": spans if i == 0 else (), "glyphs": glyphs and i == 0}))
+    head("LEGEND  (? or Esc closes it; j/k scroll)")
+    head("BAR  a full bar is %s out tokens, the same scale on every row" % k(SCALE))
+    item("%s  used so far (blue)" % (g["used"] * 2), glyphs=True)
+    item("%s  the projected rest (amber)" % (g["rest"] * 2), glyphs=True)
+    item("%s  the error band of the projection" % (g["band"] * 2), glyphs=True)
+    item("%s  not used   %s  past the scale (red)" % (g["empty"] * 2, g["clip"]), glyphs=True)
+    head("COLUMNS")
+    item("lane   the lane's name; a long one is cut in the middle")
+    item("st     its state, below")
+    item("1h     out tokens in the last hour; red from %s" % k(HOT), ("red", "hot"))
+    item("bar    used so far, then the rest, on the scale above")
+    item("label  so far+rest: ~ a projection, done nothing left, ? unknown")
+    item("line 2 what it does now [the projection basis]")
+    head("STATE")
+    item("work   working", ("work", "work"))
+    item("WAIT   its goal waits on a call", ("WAIT", "wait"))
+    item("dlg    a dialog waits in its pane", ("dlg", "wait"))
+    item("tabl   tabled (fleet table): back at its until time", ("tabl", "dim"))
+    item("idle   idle   stop  stopped   park  parked", ("idle", "idle"), ("park", "faint"))
+    item("?      unknown")
+    head("WAITING ON SOMEONE  every live lane whose goal waits")
+    item("Q<n>   a call on DECIDE: yours to answer", ("Q<n>", "wait"))
+    item("A<n>   an ask on AUTH: a sign-in", ("A<n>", "wait"))
+    item("R<n>   a hold on ROUTE", ("R<n>", "wait"))
+    item("then who holds it and how long it has waited (m minutes, h hours)")
+    head("PARKED")
+    item("+N parked lanes (n stopped)  every lane with no live process, no rest projection")
+    item("below it, each one whose goal still waits or that is tabled, with that wait")
+    head("BASIS")
+    item("phases n/m   n of m phases done, the rest at the same cost each")
+    item("median N     what N finished lanes used past this point")
+    item("closing only every phase done; the label says done")
+    item("no basis yet, no usage yet; no reader: opencode, kiro, agy")
+    head("UNITS")
+    item("out tokens: the model's output; in, c.write and c.read (cache) are the other kinds, never summed")
+    item("k = 1,000  M = 1,000,000  ? unknown, never zero")
+    head("FLEET")
+    item("1h and 24h out and cache reads, so far, the rest of all goals")
+    item("WEEK  share left per account; fits? the rest fits before the reset")
+    head("DETAIL  the lower half: the selected row")
+    item("the four kinds for 1h, 24h, so far and rest; the basis; the spread; out per hour")
+    head("KEYS")
+    for _, keys, what in KEYS:
+        item("%-12s %s" % (keys, what), (keys, "acc"))
+    item("other keys do nothing; FOCUSED in the key line means your keys come here", ("FOCUSED", "keys"))
+    return out
+
+
+def keys_line(width, g, st):
+    focused = st.get("focus") is True
+    text = ("FOCUSED  " if focused else "") + "j/k move  enter jump  r ROUTE  ? keys  q quit"
+    return tag("keys", pad(text, width, g) if focused else fit(text, width, g), {"focused": focused})
+
+
+def footer(width, g, st):
+    if st["prompt"] == "quit":
+        return tag("prompt", fit("quit? y/n", width, g))
+    if st["msg"]:
+        return tag("status", fit(st["msg"], width, g))
+    if st["legend"]:
+        return tag("status", fit("? or Esc: back to the pane", width, g))
+    return tag("status", fit("r: swap ROUTE in here  prefix R: swap back  ? keys", width, g))
+
+
+def screen(m, width, rows, g, st, color=False):
+    """The interactive frame, `rows` lines at most: the title and the key line stay on top, then the frame as one list
+    that scrolls to keep the cursor in sight, a rule with the selected row's name and the position, the selected
+    row's detail, and a footer (the ? keys hint, a prompt or a result). Nothing is cut: what does not fit scrolls."""
+    if width < TINY or rows < 4:
+        return render(m, width, g, rows=max(1, rows), color=color) if m else []
+    full = _render(m, width, g)
+    rows_ = items(m)
+    if st["sel"] not in rows_:
+        st["sel"] = rows_[0] if rows_ else None
+    body = rows - 3
+    top = [full[0], keys_line(width, g, st)]
+    if st["legend"]:
+        text = legend_lines(width, g)
+        st["page"] = max(1, body)
+        st["ltop"] = max(0, min(st["ltop"], len(text) - body))
+        view = text[st["ltop"]:st["ltop"] + body]
+        if len(text) > body:
+            view[-1] = tag("sep", fit("lines %d-%d of %d" % (st["ltop"] + 1, st["ltop"] + len(view), len(text)),
+                                      width, g))
+        lines = top + view + [footer(width, g, st)]
+    else:
+        lst = full[1:]
+        det = detail_lines(m, st["sel"], width, g) if body >= 8 else []
+        d = min(len(det), max(0, (body - 1) // 2)) if det else 0
+        n = body - d - (1 if d else 0)
+        st["page"] = max(1, n)
+        at = [i for i, ln in enumerate(lst) if getattr(ln, "item", None) == st["sel"]]
+        if at:
+            if at[0] < st["top"]:
+                st["top"] = at[0]
+            if at[-1] >= st["top"] + n:
+                st["top"] = at[-1] - n + 1
+        st["top"] = max(0, min(st["top"], len(lst) - n))
+        view = lst[st["top"]:st["top"] + n]
+        pos = " %d-%d/%d " % (st["top"] + 1, st["top"] + len(view), len(lst)) if len(lst) > n else " "
+        name = " %s " % st["sel"].split(":", 1)[1] if st["sel"] else " "
+        sep = fit(g["rule"] * 2 + name, width, g)
+        sep = tag("sep", fit(sep + g["rule"] * max(0, width - width_of(sep) - width_of(pos)) + pos, width, g))
+        lines = top + view + ([sep] + det[:d] if d else []) + [footer(width, g, st)]
+        if not d and len(lst) > n:  # no room for the detail: the position goes on the footer
+            lines[-1] = tag("status", fit(pos.strip() + "  " + str(lines[-1]), width, g))
+    out = []
+    for ln in lines[:rows]:
+        selected = st["sel"] and getattr(ln, "item", None) == st["sel"] and not st["legend"]
+        if not selected:
+            out.append(paint(ln, g) if color else str(ln))
+        elif color:
+            padded = tag(ln.kind, str(ln) + " " * max(0, width - width_of(ln)), ln.data, ln.item)
+            out.append(paint(padded, g, bg=SEL_BG[st.get("focus") is not False]))
+        else:
+            out.append("\x1b[7m" + str(ln) + " " * max(0, width - width_of(ln)) + RESET)  # reverse: not a color
+    return out
+
+
 def glyphs():
     enc = sys.stdout.encoding or "utf-8"
     try:
@@ -640,9 +1179,63 @@ def frame_width(width_arg, columns):
     return width_arg or max(1, columns)
 
 
+def own_tmux(*args):
+    """tmux on the server this pane runs in ($TMUX's socket, not FLEET_TMUX_SOCKET: another server can have a pane
+    with the same %N), aimed at this pane only; None outside tmux."""
+    sock, pane = (os.environ.get("TMUX") or "").split(",")[0], os.environ.get("TMUX_PANE") or ""
+    if not sock or not pane.startswith("%"):
+        return None
+    return ["tmux", "-u", "-S", sock] + [pane if a == "{pane}" else a for a in args]
+
+
+def tmux_run(argv):
+    import subprocess
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              universal_newlines=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def set_title():
+    """The pane's own tmux title, BURN, so its border and choose-tree read as the burn pane (#652)."""
+    argv = own_tmux("select-pane", "-t", "{pane}", "-T", "BURN")
+    if argv:
+        tmux_run(argv)
+
+
+def tmux_focus():
+    """True when this pane is the active pane of the active window of an attached session; None when unknown."""
+    argv = own_tmux("display-message", "-p", "-t", "{pane}", "#{pane_active} #{window_active} #{session_attached}")
+    p = tmux_run(argv) if argv else None
+    if p is None or p.returncode != 0:
+        return None
+    f = p.stdout.split()
+    return len(f) == 3 and f[0] == "1" and f[1] == "1" and f[2] not in ("", "0")
+
+
+def key_mode(fd):
+    """The tty mode the keys need: no line buffering, no echo, and no signal from Ctrl-C, Ctrl-backslash or Ctrl-Z (they come
+    in as bytes), no Ctrl-S freeze. Output processing stays on, so a frame's \n still returns the carriage."""
+    import termios
+    new = termios.tcgetattr(fd)
+    new[0] &= ~(termios.IXON | termios.ICRNL)
+    new[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+    new[6] = list(new[6])
+    new[6][termios.VMIN], new[6][termios.VTIME] = 1, 0
+    return new
+
+
 def watch(secs, width_arg):
     g = glyphs()
     out = sys.stdout
+    try:
+        fd = sys.stdin.fileno()
+        keys = os.isatty(fd) and out.isatty()
+    except (AttributeError, ValueError, OSError):
+        fd, keys = None, False
+    if keys:
+        return watch_keys(secs, width_arg, g, out, fd)
 
     def stop(*_):
         raise SystemExit(0)
@@ -702,6 +1295,116 @@ def watch(secs, width_arg):
         out.write("\x1b[?25h")
         out.flush()
     return 0
+
+
+def watch_keys(secs, width_arg, g, out, fd):
+    """--watch on a terminal with keys (#652): the same cadence and resize redraw, plus a cursor, the detail of the
+    selected row, a legend, and a quit that asks. The tty mode is put back on every way out."""
+    import termios
+    tty_fd, saved = fd, termios.tcgetattr(fd)
+    mode = key_mode(fd)
+
+    def stop(*_):
+        raise SystemExit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGHUP, stop)  # tmux kill-pane, a closed terminal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # a kill -INT too: Ctrl-C asks first
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+
+    def winch(*_):
+        try:
+            os.write(wake_w, b"w")
+        except OSError:
+            pass
+    if hasattr(signal, "SIGWINCH"):
+        signal.signal(signal.SIGWINCH, winch)
+    st, model, failed, due, poll_at, pending, dirty = new_state(), None, None, 0.0, 0.0, b"", True
+    color = use_color(out)
+    in_tmux = own_tmux() is not None
+    try:
+        termios.tcsetattr(fd, termios.TCSANOW, mode)
+        out.write("\x1b[?25l\x1b[?1004h\x1b[H\x1b[J")  # 1004: the terminal (tmux with focus-events on) reports focus
+        out.flush()
+        set_title()
+        while True:
+            now = time.monotonic()
+            if now >= due:
+                try:
+                    model, failed = build(now_epoch()), None
+                except Exception as e:  # one bad read must not end the pane
+                    model, failed = None, e
+                due, dirty = time.monotonic() + secs, True
+            if in_tmux and not st["focusEvents"] and now >= poll_at:  # no focus events seen: ask tmux each second
+                focus, poll_at = tmux_focus(), now + 1.0
+                dirty = dirty or focus != st["focus"]
+                st["focus"] = focus
+            if dirty:  # new data, a resize, a key or a focus change: a focus poll alone draws nothing
+                columns, rows = pane_size()
+                width = frame_width(width_arg, columns)
+                try:
+                    if model is None:
+                        raise failed or RuntimeError("no data")
+                    lines = screen(model, width, max(5, rows - 1), g, st, color=color)
+                except Exception as e:
+                    lines = [fit("fleet burn-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
+                                 width, g)]
+                out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
+                out.flush()
+                dirty = False
+            wait = due - time.monotonic()
+            if in_tmux and not st["focusEvents"]:
+                wait = min(wait, poll_at - time.monotonic())
+            watched = [wake_r] + ([fd] if fd is not None else [])
+            ready, _, _ = select.select(watched, [], [], max(0.0, wait))
+            if wake_r in ready:  # a drag sends a burst: wait until it settles (bounded), then draw once
+                drain_pipe(wake_r)
+                settle = time.monotonic() + 1.0
+                while time.monotonic() < settle and select.select([wake_r], [], [], 0.1)[0]:
+                    drain_pipe(wake_r)
+                if fd is not None:
+                    termios.tcsetattr(fd, termios.TCSANOW, mode)  # kept right across a resize
+                dirty = True
+            if fd is not None and fd in ready:
+                try:
+                    chunk = os.read(fd, 1024)
+                except OSError:
+                    chunk = b""
+                if not chunk:  # the tty is gone: no more keys, keep drawing
+                    fd = None
+                    continue
+                tokens, pending = parse_keys(pending + chunk)
+                if pending and select.select([fd], [], [], 0.05)[0]:  # the rest of a sequence on its way
+                    more, pending = parse_keys(pending + os.read(fd, 1024))
+                    tokens += more
+                elif pending == b"\x1b":
+                    tokens, pending = tokens + ["esc"], b""
+                elif pending:
+                    pending = b""  # a cut sequence: drop it
+                for t in tokens:
+                    if apply(t, st, model) == "exit":
+                        return 0
+                dirty = dirty or bool(tokens)
+    finally:
+        try:
+            termios.tcsetattr(tty_fd, termios.TCSANOW, saved)
+        except (termios.error, OSError, ValueError):
+            pass
+        try:
+            out.write("\x1b[?1004l\x1b[?25h")
+            out.flush()
+        except (OSError, ValueError):
+            pass
+    return 0
+
+
+def drain_pipe(r):
+    try:
+        while os.read(r, 4096):
+            pass
+    except OSError:
+        pass
 
 
 def main(argv):
