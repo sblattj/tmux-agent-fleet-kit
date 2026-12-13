@@ -947,7 +947,15 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   server (they all end), waits for Enter (`--yes` skips it), runs `tmux -L default kill-server`, waits up to 60s for that
   server and the roster's lane processes to go, checks the kit now picks `tmux -L fleet`, runs `fleet restore`, and
   prints one PASS/FAIL line each for socket, old-gone, restore, doctor and ls. It logs to
-  `$FLEET_STATE/log/tmux-socket-move-<UTC time>.log`. With `fleet remote` set up it ends with the new
+  `$FLEET_STATE/log/tmux-socket-move-<UTC time>.log`. On Linux it can also run as a transient systemd unit, with the
+  absolute path to `fleet` (a user unit's PATH has no `~/.local/bin`): `systemd-run --user --wait --collect env -u TMUX
+  /abs/path/to/fleet tmux-socket move --apply --yes`. Inside a `.service` unit (issue #721) it runs `fleet restore` in
+  its own scope (`systemd-run --user --scope`, `--system` for a system unit), so the new server lives outside the unit's
+  control group and does not die with the unit when it exits (`KillMode=control-group`, the default). It checks a scope
+  can be made before it stops the old server, and refuses while the old fleet is still up if not. A unit run with
+  `-p KillMode=process`, or a shell whose own unit outlives the move, can skip the scope with
+  `FLEET_TMUX_SOCKET_MOVE_SCOPE=off`. A user scope lives under the user manager, so without `loginctl enable-linger`
+  the server still ends at your last logout, as any user service does. With `fleet remote` set up it ends with the new
   `fleet remote attach-line`: the attach command saved in Blink or Termius names the old server, so replace it (the
   ssh key stays, no new key). `fleet update` prints a note naming the command while the fleet is still on the default
   socket. `fleet doctor install` has `tmux-socket` items: ok on its own socket,

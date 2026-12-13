@@ -383,6 +383,7 @@ test_tmux_literal.py	0.8
 test_tmux_prefix2.py	6.0
 test_tmux_locale.py	7.0
 test_tmux_socket_move_apply.sh	0.4
+test_tmux_socket_move_systemd.sh	2.0
 test_tmux_socket_own.sh	40.0
 test_trailer_hooks.sh	0.9
 test_ui.py	29.7

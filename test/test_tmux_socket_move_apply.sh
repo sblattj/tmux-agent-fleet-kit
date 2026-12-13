@@ -24,6 +24,7 @@ fi
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 . "$(dirname "$0")/no_host_roles.sh"  # #255: the FLEET_* drop above took run_all's roles.toml shield
+export FLEET_TMUX_SOCKET_MOVE_SCOPE=off  # #721: stub tmux, no real server to keep out of a unit (a CI runner may sit in one)
 unset TMUX TMUX_PANE ZDOTDIR BASH_ENV
 SRC=$(cd "$(dirname "$0")/.." && pwd -P)
 KIT=$(cd "${MOVE_TEST_KIT:-$SRC}" && pwd -P)

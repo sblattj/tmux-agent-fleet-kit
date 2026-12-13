@@ -11,7 +11,9 @@
 # halfway. It refuses inside tmux or a fleet lane. bin/fleet execs it with FLEET_STATE and FLEET_TMUX_SESSION set.
 #   --yes   no Enter prompt (a scripted run); the refusals still hold
 # env: FLEET_TMUX_SOCKET_MOVE_WAIT (seconds to wait for the old server and lane pids, default 60),
-#      FLEET_TMUX_SOCKET_MOVE_FLEET (the fleet command the steps run, default this kit's bin/fleet; tests)
+#      FLEET_TMUX_SOCKET_MOVE_FLEET (the fleet command the steps run, default this kit's bin/fleet; tests),
+#      FLEET_TMUX_SOCKET_MOVE_SCOPE (auto, the default: step 5 runs in its own systemd scope when this runs inside a
+#      systemd .service unit, #721; off: never, for a unit already run with -p KillMode=process, and the stub tests)
 set -uo pipefail
 
 YES=0
@@ -76,6 +78,31 @@ case $status in
   *) die "unexpected fleet tmux-socket output; nothing done" ;;
 esac
 
+# --- run from inside a systemd service unit? (issue #721) ----------------------------------------------------------
+# A transient unit (systemd-run --user ... fleet tmux-socket move --apply) is a natural "outside the fleet" place on
+# Linux, but the new tmux server that step 5 starts would stay in the unit's control group, and when the unit's main
+# process exits, systemd's default KillMode=control-group kills it and every desk with it. So when this shell's cgroup
+# is a .service, step 5 runs in its own transient scope (systemd-run --scope), which outlives the unit. A login
+# session (session-N.scope), an ssh shell, a terminal's own scope and macOS are unchanged: RESTORE_IN stays empty.
+RESTORE_IN=()
+unit_cg() { # the systemd cgroup path of this shell: cgroup v2 (0::) or the v1 name=systemd line; empty when none
+  [ -r /proc/self/cgroup ] || return 0
+  sed -n -e 's/^0:://p' -e 's/^[0-9]*:name=systemd://p' /proc/self/cgroup 2>/dev/null | head -1
+}
+cg=
+[ "${FLEET_TMUX_SOCKET_MOVE_SCOPE:-auto}" = off ] || cg=$(unit_cg)
+case ${cg##*/} in
+  *.service)
+    case $cg in */user@*.service/*) scope_mgr=--user ;; *) scope_mgr=--system ;; esac
+    say "This runs inside the systemd unit ${cg##*/} ($cg). A tmux server started here would die with the unit,"
+    say "so step 5 runs in its own scope: systemd-run $scope_mgr --scope (issue #721)."
+    command -v systemd-run >/dev/null || die "inside the unit ${cg##*/} but systemd-run is not on PATH, so the new server would die with the unit. Nothing done. Run the move from a login shell or ssh session. When this unit outlives the move (a shell's own long-lived unit, or one run with -p KillMode=process), FLEET_TMUX_SOCKET_MOVE_SCOPE=off is enough"
+    probe=$(systemd-run "$scope_mgr" --scope --quiet true 2>&1) \
+      || die "inside the unit ${cg##*/} and systemd-run $scope_mgr --scope fails ($probe), so the new server would die with the unit. Nothing done. Run the move from a login shell or ssh session. When this unit outlives the move (a shell's own long-lived unit, or one run with -p KillMode=process), FLEET_TMUX_SOCKET_MOVE_SCOPE=off is enough"
+    RESTORE_IN=(systemd-run "$scope_mgr" --scope --quiet --description "fleet tmux server (tmux -L $OWN), started by fleet tmux-socket move --apply")
+    ;;
+esac
+
 show_ls() { # fleet ls cut to the lanes with a live pane (the full roster is long); 1 when fleet ls fails
   local out rc=0 alive
   out=$(kit ls 2>&1) || rc=$?
@@ -138,7 +165,7 @@ case $pick in
 esac
 
 say "== step 5: fleet restore"
-rrc=0; kit restore || rrc=$?
+rrc=0; ${RESTORE_IN[@]+"${RESTORE_IN[@]}"} "$FLEET" restore || rrc=$?
 
 say ""
 say "== step 7: verify"
