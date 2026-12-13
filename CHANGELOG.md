@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.8 (2026-12-12)
+
 ### Added
 
 - `fleet calendar add` writes one event to a Microsoft Graph or Google calendar: it skips an event with the same title and times, reads the write back and fails on a miss, and `--dry-run` writes nothing. `--private` maps to each provider's private field. The token is a credential reference; a refused one exits 3 with the scope to hand to AUTH. `fleet calendar list` shows the named calendars. The read path stays read-only (#650).
@@ -13,6 +15,10 @@
 ### Changed
 
 - One `[calendar_forward]` table, checked as one (refs #651): the sender, ingest and the conflict check read it through the same validator, so an unknown key or a bad value of any part is a config error for all three, and `ingest_token` must be a credential reference (`env:`, `keychain:` or `cmd:`) everywhere. `docs/inbox.example.toml` shows the whole table.
+
+### Fixed
+
+- The notify deep-link test in `test_decisions.py` read the stub's argv file before the stub had written it, so a slow machine could fail it (fixes #665).
 
 ## v1.0.7 (2026-12-12)
 
