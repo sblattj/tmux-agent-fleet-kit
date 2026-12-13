@@ -1703,6 +1703,10 @@ fleet version                         git describe --tags, else v$(cat VERSION),
   `fleet_migration_settings:burn_units` (#644) and `fleet_migration_desks:late_units` (the queued ROUTE restart,
   `RestartLast`). An entry the backup lacks runs once and is appended; a lost queued restart is done again. A finished row
   of a unit this release no longer has loads as done. The backup needs free space of 3 times its size plus 64 MB.
+- Desk CLIs (`TESTED_DESK_CLIS`: `claude`, `agy`, `opencode`, `kiro`, `codex`): before a run with work, a running desk
+  (by name or role ROUTE, DECIDE, AUTH, INBOX, OUTBOX or a retired desk) on another CLI refuses the update with `desk NAME
+  runs on CLI, ...`; a parked or stopped one doesn't count. codex joined in #668: the later units write files and the tmux
+  server only, and `RestartLast` uses `fleet desks restart`, which resumes a codex desk on its roster session.
 - `--check` prints `migration pending: run fleet update` while there is work, and `fleet ls` prints it when stdout and
   stderr are terminals.
 - Going back: `--rollback` on a finished move refuses before any change (`this release can't undo this step; roll back

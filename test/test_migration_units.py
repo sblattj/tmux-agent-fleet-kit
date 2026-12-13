@@ -163,7 +163,8 @@ class Contract(unittest.TestCase):
         core.require_tested_cli("ROUTE", "agy")
         core.require_tested_cli("ROUTE", "opencode")
         core.require_tested_cli("ROUTE", "kiro")
-        for cli in ("codex", "cursor"):
+        core.require_tested_cli("ROUTE", "codex")  # #668
+        for cli in ("cursor", "aider"):
             with self.assertRaisesRegex(core.Refusal, f"desk ROUTE runs on {cli}"):
                 core.require_tested_cli("ROUTE", cli)
 

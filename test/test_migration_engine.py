@@ -35,6 +35,7 @@ sys.path.insert(0, str(ROOT / "test"))
 import migration_fixture_units as fixture_units  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 WAY_BACK = core.way_back  # Case replaces it
+VALIDATE = core.validate_environment  # Case replaces it
 
 
 class Killed(BaseException):
@@ -1122,19 +1123,19 @@ class LiveDesks(unittest.TestCase):
 
     def test_only_live_desks_count(self):
         self.check({"ROUTE": {"cli": "claude", "pane": "%1"}, "DECIDE": {"pane": "%9"},
-                    "WATCH": {"cli": "codex", "pane": "%8", "parked": True}, "LEARN": {"cli": "codex", "pane": "%9"},
+                    "WATCH": {"cli": "cursor", "pane": "%8", "parked": True}, "LEARN": {"cli": "cursor", "pane": "%9"},
                     "worker": {"cli": "kiro", "pane": "%1"}})
-        with self.assertRaisesRegex(core.Refusal, "WATCH runs on codex"):  # its row is wrong: the pane is there
-            self.check({"WATCH": {"cli": "codex", "pane": "%1", "parked": True}})
-        roster = {"ROUTE": {"cli": "codex", "pane": "%1"}, "AUTH": {"cli": "codex", "transport": "acp"}}
+        with self.assertRaisesRegex(core.Refusal, "WATCH runs on cursor"):  # its row is wrong: the pane is there
+            self.check({"WATCH": {"cli": "cursor", "pane": "%1", "parked": True}})
+        roster = {"ROUTE": {"cli": "cursor", "pane": "%1"}, "AUTH": {"cli": "cursor", "transport": "acp"}}
         with mock.patch.object(fleet_migration_panes, "acp_runs", lambda name: True), \
-                self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on codex.*AUTH runs on codex"):
+                self.assertRaisesRegex(core.Refusal, "(?s)ROUTE runs on cursor.*AUTH runs on cursor"):
             self.check(roster)
 
     def test_a_desk_that_the_answering_server_does_not_show(self):
         """Another lane of the fleet is on that server, and the desk runs on a second one."""
-        rows = [{"cli": "codex", "pane": "%9"}, {"cli": "codex", "pane": "%9", "parked": True},
-                {"cli": "codex", "pane": "%9", "status": "parked"}]
+        rows = [{"cli": "cursor", "pane": "%9"}, {"cli": "cursor", "pane": "%9", "parked": True},
+                {"cli": "cursor", "pane": "%9", "status": "parked"}]
         for row in rows:
             for server in (True, False):
                 self.check({"ROUTE": row}, server=server)  # the control: its launch script doesn't run
@@ -1145,8 +1146,8 @@ class LiveDesks(unittest.TestCase):
                 for row in rows:
                     for server in (True, False):
                         with self.subTest(row=row, server=server), self.assertRaisesRegex(
-                                core.Refusal, "(?s)^ROUTE may be running .*FLEET_TMUX_SOCKET.*\ndesk ROUTE runs on codex"):
-                            self.check({"ROUTE": row, "AUTH": {"cli": "codex", "pane": "%8"}}, server=server)
+                                core.Refusal, "(?s)^ROUTE may be running .*FLEET_TMUX_SOCKET.*\ndesk ROUTE runs on cursor"):
+                            self.check({"ROUTE": row, "AUTH": {"cli": "cursor", "pane": "%8"}}, server=server)
                 with mock.patch.object(fleet_migration_panes, "desk_states", side_effect=AssertionError("not needed")):
                     self.check({"ROUTE": {"cli": "claude", "pane": "%9"}})
             finally:
@@ -1170,9 +1171,66 @@ class LiveDesks(unittest.TestCase):
 
     def test_a_desk_with_another_name_counts(self):
         for name, role in (("HUB", "route"), ("CALLS", "decide"), ("ORCHESTRATOR", None), ("DECISIONS", None)):
-            with self.assertRaisesRegex(core.Refusal, f"{name} runs on codex"):
-                self.check({name: {"cli": "codex", "pane": "%1", "role": role}})
-        self.check({"HUB": {"cli": "codex", "pane": "%1", "role": "worker"}})
+            with self.assertRaisesRegex(core.Refusal, f"{name} runs on cursor"):
+                self.check({name: {"cli": "cursor", "pane": "%1", "role": role}})
+        self.check({"HUB": {"cli": "cursor", "pane": "%1", "role": "worker"}})
+
+class CodexDesks(Case):
+    """#668: an update after the 1.0 move, with a step a later release added or a step whose work was lost, finishes on
+    a fleet whose running desks are all on codex. A running desk on a CLI no rehearsal covers still refuses: the control
+    that this check runs here at all."""
+    DESKS = ("ROUTE", "DECIDE", "AUTH", "INBOX")  # OUTBOX runs on claude (README, Codex desks with OUTBOX)
+
+    def live_desks(self, cli):
+        """Every desk running in its own pane on CLI, and the real desk check of the update."""
+        self.put("state/roster.json", {desk: {"cli": cli, "pane": f"%{n}", "session_id": f"s-{desk}"}
+                                       for n, desk in enumerate(self.DESKS, 1)})
+        for patch in (mock.patch.object(core, "validate_environment", VALIDATE),
+                      mock.patch.object(fleet_migration_panes, "desk_states",
+                                        lambda ctx, names: {name: fleet_migration_panes.RUNNING for name in names})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def test_a_later_release_adds_a_unit(self):
+        self.run_it()  # the 1.0 move, with the fixture units
+        self.fixture_module("fleet_migration_later", second_units=lambda ctx: [
+            core.FileUnit.change(ctx, "second", "second", "state", "second.json", core.json_snapshot({}))])
+        patch = mock.patch.object(core, "UNIT_MODULES", (*self.modules, "fleet_migration_later:second_units"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.live_desks("cursor")
+        for mode in ({"dry_run": True}, {}):
+            with self.assertRaisesRegex(core.Refusal, "(?s)desk ROUTE runs on cursor.*desk INBOX runs on cursor"):
+                self.run_it("v1.0.6", **mode)
+        self.assertFalse(self.path("state/second.json").exists())
+        self.live_desks("codex")
+        self.assertEqual(self.run_it("v1.0.6", dry_run=True).splitlines()[1:], ["migration: second"])
+        self.assertIn("migration: finished, 1 step", self.run_it("v1.0.6"))
+        self.assertTrue(self.path("state/second.json").exists())
+        self.assertEqual((self.phase(), self.run_it("v1.0.6", check=True)), ("complete", ""))
+
+    def test_work_lost_after_the_end_is_done_again(self):
+        seen = Journal.lost_unit(self)
+        seen.lost = True
+        self.live_desks("cursor")
+        with self.assertRaisesRegex(core.Refusal, "desk ROUTE runs on cursor"):
+            self.run_it("v1.0.6")
+        self.assertEqual(seen.applied, 1)
+        self.live_desks("codex")
+        self.assertIn("finished", self.run_it("v1.0.6"))
+        self.assertEqual((seen.applied, self.phase()), (2, "complete"))
+
+    def test_a_restart_of_a_codex_desk_needs_only_its_session_id(self):
+        """RestartLast checks a Claude desk's transcript before it stops it; a codex desk, like agy, opencode and kiro, needs
+        the session id that fleet desks restart resumes."""
+        import fleet_migration_desks as desks
+        roster = {"ROUTE": {"cli": "codex", "pane": "%1", "session_id": "s-ROUTE"}}
+        ctx = SimpleNamespace(roster=lambda: roster, roots=SimpleNamespace(state=self.state), env={})
+        self.assertIsNone(desks.check_session(ctx, "ROUTE"))
+        del roster["ROUTE"]["session_id"]
+        with self.assertRaisesRegex(core.Refusal, "ROUTE has no session id"):
+            desks.check_session(ctx, "ROUTE")
+
 
 class RetiredDesksInRoles(Case):
     """Issue #620: the move takes the desks 1.0 retired out of roles.toml's desks line, and the same desks start."""
