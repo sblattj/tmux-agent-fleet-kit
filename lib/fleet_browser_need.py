@@ -174,15 +174,18 @@ def opencode(cwd, home, env, agent):
     return registration, allowed
 
 
-def agy(cwd, home, agent):
+def agy(cwd, home, agent, direct=""):
+    # issue #666: direct = fleet attaches cdp-toolkit itself, in the lane's launch agent (mcpServers list)
+    extra = {SERVER: {"command": "configured by fleet"}} if direct else {}
     path = home / "config/agents" / f"{agent}.md" if agent else None
     if path:
         header = path.read_text(encoding="utf-8").split("---", 2)
         if len(header) == 3 and re.search(r"^inheritMcp:\s*false\b", header[1], re.M):
-            return {}
+            return extra
     return {
         **servers(read_config(home / "config/mcp_config.json")),
         **servers(read_config(cwd / ".agents/mcp_config.json")),
+        **extra,
     }
 
 
@@ -250,7 +253,7 @@ def main():
             registration, allowed = opencode(cwd, home, env, profile)
             hint = "in the selected OpenCode configuration"
         else:
-            registration = agy(cwd, cwd / agy_home, profile)
+            registration = agy(cwd, cwd / agy_home, profile, direct)
             hint = "in the selected Antigravity home or workspace MCP configuration"
         if not has_browser(registration, cli, allowed):
             raise ConfigError(f"configure an enabled {SERVER} MCP server or a gateway exposing its browser tools {hint}")

@@ -225,7 +225,9 @@
 #   --no-mcp                      attach no direct servers (same as --mcp-only none)
 #                                 Direct MCP (issue #87): ${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json maps each role to
 #                                 stdio servers the lane gets with no gateway in between (claude: --mcp-config, codex:
-#                                 -c mcp_servers.*, opencode: OPENCODE_CONFIG_CONTENT; kiro/agy: a warning, not attached).
+#                                 -c mcp_servers.*, opencode: OPENCODE_CONFIG_CONTENT; agy: a per-lane agent with an
+#                                 mcpServers list, via --add-dir launch/<name>.agy-agent --agent fleet-<role>-direct, issue
+#                                 #666; kiro: a warning, not attached).
 #                                 The choice is stored in launch/<name>.launch.json; a resume reapplies it. See `fleet mcp`.
 #   --dry-run                     print the window script, prompt and tmux command; touch nothing
 #   --no-proof                    skip the pid / goal / session waits (tests with stub CLIs); roster is still written
@@ -575,8 +577,10 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
       kiro) argv=$(jq -c --arg b "$bin" '[$b] + .[1:]' <<< "$argv") ;;
       agy) # issue #320: no --dangerously-skip-permissions, so every tool call asks the host; the agy home it reads
            # settings from is named, so the settings acp_agy_config checks are the ones agy runs with
-           argv=$(jq -c --arg b "$bin" --arg g "$AGY_HOME" --arg r "${rflags# --agent }" \
-             '[$b] + .[1:] + ["--gemini-dir", $g] + (if $r == "" then [] else ["--agent", $r] end)' <<< "$argv") ;;
+           # issue #666: --add-dir names the per-lane agent's dir (agy acp takes it, like the TUI)
+           argv=$(jq -c --arg b "$bin" --arg g "$AGY_HOME" --arg r "${rflags# --agent }" --arg a "$agyadir" \
+             '[$b] + .[1:] + ["--gemini-dir", $g] + (if $r == "" then [] else ["--agent", $r] end)
+              + (if $a == "" then [] else ["--add-dir", $a] end)' <<< "$argv") ;;
       *) local a0; a0=$(jq -r '.[0]' <<< "$argv")
          command -v "$a0" >/dev/null 2>&1 || [ "$dry" = 1 ] || die "--transport acp --cli $cli: adapter $a0 not found (set FLEET_$(printf '%s' "$cli" | tr a-z A-Z)_ACP_BIN; issues #295/#296/#300 pin it)" ;;
     esac
@@ -586,7 +590,8 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   # issue #318: a claude probe also gets the fleet-probe verbs, as the tmux probe's --mcp-config does
   if [ "$cli" = claude ] && [ "$role" = probe ]; then pserv=(--probe "$ROOT/lib/fleet_probe.py"); fi
   # opencode takes its direct servers from OPENCODE_CONFIG_CONTENT (opencode_lane_config), never a second copy in mcpServers
-  if [ -n "$mcpnames" ] && [ "$cli" != opencode ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"} --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
+  # and agy from its per-lane agent (issue #666)
+  if [ -n "$mcpnames" ] && [ "$cli" != opencode ] && [ "$cli" != agy ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"} --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
   else mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"}); fi
   # the lane's config, re-sent by the host on every start and every reopen (an agent may not keep it across a load)
   [ -z "$model" ] || acfg=$(jq -c --arg m "$model" '. + {model: $m}' <<< "$acfg")
@@ -900,11 +905,16 @@ browser_preflight() { # cmd_launch locals: inspect the profile and overrides the
     browser_env+=("CODEX_CONFIG=$ccfg")
     selected_profile= config_home=
   fi
-  if [ "$cli" = codex ]; then
+  if [ "$cli" = codex ] || [ "$cli" = agy ]; then
     case ",$mcpnames," in *,cdp-toolkit,*) direct=1 ;; esac
   fi
+  local bprofile=$selected_profile
+  # issue #666: the agy lane agent lives in the lane's --add-dir, not the agy home; check the agent it was built from
+  if [ "$cli" = agy ] && [ -n "$agyagent" ] && [ "$bprofile" = "$agyagent" ]; then
+    bprofile=; [ ! -f "$AGY_HOME/config/agents/fleet-$role.md" ] || bprofile=fleet-$role
+  fi
   why=$(printf '%s\0' "${browser_env[@]}" | "$profile_python" "$ROOT/lib/fleet_browser_need.py" \
-    "$cli" "$dir" "$selected_profile" "$config_home" "$source" "$kit_agent" "$AGY_HOME" "$direct" 2>&1) \
+    "$cli" "$dir" "$bprofile" "$config_home" "$source" "$kit_agent" "$AGY_HOME" "$direct" 2>&1) \
     || die "--needs browser for $cli ($clisrc CLI, $transport): ${why:-cdp-toolkit configuration could not be verified}"
 }
 
@@ -1449,7 +1459,8 @@ cmd_launch() {
     if [ "$role" = probe ] && [ "$cli" != claude ]; then
       printf 'warn: direct MCP servers (%s) are not attached to a --cli %s probe: its agent allowlist holds only fleet and fleet-probe (claude probes only)\n' "$mcpnames" "$cli" >&2; mcpnames=
     fi
-    case $cli in kiro|agy) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
+    # agy attaches them through a per-lane agent (issue #666, the agy branch below); kiro has no per-launch way
+    case $cli in kiro) [ -z "$mcpnames" ] || printf 'warn: direct MCP servers (%s) are not attached on --cli %s: add them to its own MCP config\n' "$mcpnames" "$cli" >&2; mcpnames= ;; esac
   fi
   # Each lane gets its own goal file path, so strip an inherited value before applying the lane environment.
   local strip="$STRIP FLEET_GOAL_FILE FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME"
@@ -1490,7 +1501,7 @@ cmd_launch() {
 
   local rdir=$ROOT/roles
   [ -f "$rdir/$role.md" ] || die "role file missing: $rdir/$role.md"
-  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile=
+  local first= cmd= extra= exports= rflags= pre= cenv=() occ= selected_profile= agyadir= agyagent= agytext=
   case $cli in
     claude)
       [ -f "$rdir/$role.claude.json" ] || die "role file missing: $rdir/$role.claude.json"
@@ -1600,9 +1611,29 @@ cmd_launch() {
         local AGY_HOME="$(launch_config_env HOME)/.gemini"
         [[ "$AGY_HOME" = /* ]] || AGY_HOME=$dir/$AGY_HOME
       fi
+      # issue #666: agy has no per-launch MCP flag, but it loads agents from an --add-dir's .agents/agents/ and starts
+      # the servers an agent's frontmatter lists (agy 1.5.30, observed). So the role's mcp.json servers, and the mesh
+      # when this agy home has no fleet server, ride in a per-lane agent: the role agent plus mcpServers, under
+      # $STATE/launch, never in the user's agy config. A probe never gets one (its agent keeps inheritMcp false).
+      local agymesh=
+      if [ "$role" != probe ] && ! jq -e '(.mcpServers.fleet // null) | type == "object" and .disabled != true' "$AGY_HOME/config/mcp_config.json" >/dev/null 2>&1; then
+        agymesh=$ROOT/lib/fleet_mesh.py
+        printf 'warn: agy has no fleet server in %s/config/mcp_config.json; %s gets the mesh from its launch agent (fix for every agy session: fleet install agy)\n' "$AGY_HOME" "$name" >&2
+      fi
       if [ -f "$AGY_HOME/config/agents/fleet-$role.md" ]; then selected_profile=fleet-$role; rflags=" --agent $selected_profile"
       elif [ "$role" = probe ]; then die "agy agent fleet-probe not installed (run install/agy.sh); a probe lane never launches without its allowlist"
-      else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi ;;
+      elif [ -n "$mcpnames" ] || [ -n "$agymesh" ]; then printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); its launch agent carries roles/%s.md without the installed rules (run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2
+      else printf 'warn: agy agent fleet-%s not installed (%s/config/agents/fleet-%s.md); launching without role %s context (deny rules still apply; run install/agy.sh)\n' "$role" "$AGY_HOME" "$role" "$role" >&2; fi
+      if [ "$role" != probe ]; then
+        if [ -n "$mcpnames" ] || [ -n "$agymesh" ]; then
+          local asrc=(--src "$rdir/$role.agy.md" --src "$rdir/$role.md")
+          [ -z "$selected_profile" ] || asrc=(--src "$AGY_HOME/config/agents/fleet-$role.md")
+          agyadir=$ldir/$name.agy-agent agyagent=fleet-$role-direct
+          agytext=$(python3 "$ROOT/lib/fleet_mcp_direct.py" agy-agent --name "$agyagent" "${asrc[@]}" ${agymesh:+--mesh "$agymesh"} "${mcpargs[@]}" 2>&1) \
+            || die "direct MCP (agy lane agent): ${agytext#FAIL }"
+          selected_profile=$agyagent; rflags=" --agent $agyagent"
+        fi
+      fi ;;
   esac
   if [ "$resume" = 0 ]; then first=" \"\$(cat $q_txt)\""; fi
   local longfile= longtext= longshort=  # issue #498
@@ -1721,6 +1752,7 @@ cmd_launch() {
       # capped at 200000 (#700).
       exports="export AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_AUTO_COMPACT_OVERRIDE=$agycompact"
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
+      [ -z "$agyadir" ] || cmd="$cmd --add-dir $(printf '%q' "$agyadir")"  # issue #666: the lane agent's dir
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"
       cmd="$cmd$eflag"
       if [ "$resume" = 1 ]; then
@@ -1946,7 +1978,8 @@ EOF
     [ -z "$longfile" ] || printf '## long prompt %s (the lane gets a short prompt that names this file%s)\n' "$longfile" \
       "$([ "$cli" != opencode ] || echo ', unless the system takes the whole text as an argument')"
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$resume_text"
-    if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
+    if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir"; fi
+    [ -z "$agyadir" ] || printf '## agy agent %s\n%s\n' "$agyadir/.agents/agents/$agyagent.md" "$agytext"
     [ "$cli" != claude ] || printf '## settings %s\n%s\n' "$rset" "$rsetjson"
     printf '## tmux %s\n' "$tmcmd"
     return 0
@@ -1959,6 +1992,10 @@ EOF
   fi
   local goal_launch_at
   goal_launch_at=$(python3 -c 'import time; print(time.time())') || goal_launch_at=null
+  if [ -n "$agyadir" ]; then # issue #666: rebuilt on every launch and resume, so an mcp.json edit reaches the next start
+    mkdir -p "$agyadir/.agents/agents" && printf '%s\n' "$agytext" > "$agyadir/.agents/agents/$agyagent.md" \
+      || die "could not write $agyadir/.agents/agents/$agyagent.md"
+  fi
   if [ "$transport" = acp ]; then acp_start; return; fi
   need tmux
   mkdir -p "$ldir" "$STATE/log"
@@ -1968,7 +2005,7 @@ EOF
   fi
   if [ -n "$text" ]; then printf '%s\n' "$text" > "$txt"; fi
   [ -z "$rpin" ] || printf '%s\n' "$resume_text" > "$ldir/$name.resume.txt" || die "could not write $ldir/$name.resume.txt"
-  [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" > "$agyset" || die "could not write $agyset"
+  [ "$cli" != agy ] || agy_settings "$rdir/$role.agy.json" "$dir" "$agyadir" > "$agyset" || die "could not write $agyset"
   printf '%s\n' "$body" > "$sh"; chmod +x "$sh"
 
   if ! tm has-session -t "=$SESSION" 2>/dev/null; then
@@ -2711,9 +2748,11 @@ proof_kiro() { # name pane pane_pid mode resume-sid
   fi
 }
 
-agy_settings() { # role.agy.json dir -> per-lane agy --settings JSON on stdout (role keys win; never saved by agy)
-  jq --arg d "$2" '{toolPermission:"always-proceed", artifactReviewPolicy:"always-proceed",
-    allowNonWorkspaceAccess:true, showFeedbackSurvey:false, trustedWorkspaces:[$d]} + .' "$1"
+agy_settings() { # role.agy.json dir [agentdir] -> per-lane agy --settings JSON on stdout (role keys win; never saved by agy)
+  # issue #666: agentdir (the per-lane agent's --add-dir) is trusted too
+  jq --arg d "$2" --arg a "${3:-}" '{toolPermission:"always-proceed", artifactReviewPolicy:"always-proceed",
+    allowNonWorkspaceAccess:true, showFeedbackSurvey:false,
+    trustedWorkspaces:([$d] + (if $a == "" then [] else [$a] end))} + .' "$1"
 }
 
 agy_screen_text() { # captured pane text -> 2 trust, 3 onboarding, 4 sign-in/auth, 5 settings error, 6 ask_question; 1 none

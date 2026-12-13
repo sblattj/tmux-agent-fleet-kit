@@ -26,7 +26,9 @@ One line per kit file the installers place, with a verdict:
             the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
   hint      not a finding, a note: an agy or kiro DECIDE wakes only by a typed pointer (issue #663), the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95), or the call store is busy, so its open calls were
-            not checked (issue #472), or whosaid printed no version or outbox.json can't be read (issue #599)
+            not checked (issue #472), or whosaid printed no version or outbox.json can't be read (issue #599), or
+            agy's config/mcp_config.json has no enabled fleet server (agy-mesh, issue #666: kit lanes then get the
+            mesh from their per-lane launch agent; fix with fleet install agy)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories), CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
@@ -1377,6 +1379,27 @@ def check_codex_limit():
                  os.path.join(HERE, "fleet_codex_limit.py"), "ok" if ok else "hint", None, why)]
 
 
+def check_agy_mesh():
+    """Issue #666: the fleet mesh server in agy's config/mcp_config.json (install/agy.sh writes it). agy has no
+    per-launch MCP flag, so without it a kit lane gets the mesh only from its per-lane launch agent, and an agy
+    session the kit did not start gets none. A hint, not a finding: fleet launch covers its own lanes."""
+    p = os.path.join(agy_config(), "mcp_config.json")
+    name = "fleet mesh in agy mcp_config.json"
+    try:
+        with open(p) as f:
+            d = json.load(f)
+        s = (d.get("mcpServers") or {}).get("fleet") if isinstance(d, dict) else None
+    except FileNotFoundError:
+        s = None
+    except (OSError, ValueError) as e:
+        return [item("agy-mesh", name, p, "hint", "fleet install agy", "not readable JSON (%s); agy lanes get "
+                     "the mesh from their launch agent" % e)]
+    if isinstance(s, dict) and s.get("disabled") is not True:
+        return [item("agy-mesh", name, p, "ok")]
+    return [item("agy-mesh", name, p, "hint", "fleet install agy",
+                 "no enabled fleet server; kit lanes get the mesh from their launch agent, other agy sessions get none")]
+
+
 def check_whosaid():
     """Issue #599: the installed whosaid against the minimum the box's outbox.json needs. Only an older one is a finding."""
     import fleet_whosaid_version as wv
@@ -1403,7 +1426,7 @@ def doctor():
     if claude:
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
-        items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota()
+        items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
     return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_doorbell() + check_whosaid()

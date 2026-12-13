@@ -1801,6 +1801,7 @@ bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plug
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_probe_mcp_allowlist.sh  # probe read-only MCP: tools allowlist proxy (search allowed; draft_stage and call_tool->draft_stage refused, the server never sees them), fail-closed config, claude probe dry-run argv
 bash test/test_mcp_direct.sh  # direct MCP per role: mcp.json, claude --mcp-config / codex -c / opencode OPENCODE_CONFIG_CONTENT, --mcp/--mcp-only/--no-mcp, launch record, fleet mcp ls/check against a fake stdio server
+bash test/test_agy_direct_mcp.sh  # agy direct MCP (issue #666): the per-lane agent with an mcpServers list via --add-dir/--agent on tmux and ACP, the mesh when agy's mcp_config.json lacks it, doctor agy-mesh
 bash test/test_cdp_pin.sh     # the one cdp-toolkit pin (deps/cdp-toolkit.json) and bin/fleet-cdp-toolkit (FLEET_LIVE_CDP_PIN=1: checks the registry, installs it into a scratch dir and runs it)
 bash test/test_cdp_runtime.sh # fleet-cdp-toolkit picks bun >=1.1 or node >=22 (PATH, fnm, nvm, Homebrew), else one FAIL line
 bash test/test_backup_once.sh # one backup per file per install run, whatever the clock does (stub date)

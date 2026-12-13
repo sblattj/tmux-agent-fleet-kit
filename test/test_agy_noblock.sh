@@ -110,7 +110,7 @@ with os.fdopen(fd, "w") as fh:
         fh.write(f"{k}={v}\n")
 
 opts, i = {}, 0
-valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive", "--effort"}
+valued = {"--agent", "--model", "--conversation", "--log-file", "--settings", "-i", "--prompt-interactive", "--effort", "--add-dir"}
 while i < len(argv):
     a = argv[i]
     if a in valued:
@@ -251,7 +251,11 @@ out=$("$FLEET" launch --cli agy --dir "$T/work-link" nb-ok prompt "$T/prompt.txt
 eq "real launch without preinstalled agent exits 0" "$rc" 0
 t "real launch without install/agy.sh warns and writes no fleet-worker.md" \
   bash -c 'test ! -e "$2" && printf "%s" "$1" | grep -qF "run install/agy.sh"' _ "$out" "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
-t "real launch without install/agy.sh omits --agent" bash -c '! grep -qx -- "--agent" "$1"' _ "$FLEET_STATE/nb-ok.argv"
+t "real launch without install/agy.sh omits the installed --agent fleet-worker" bash -c '! grep -qx -- "fleet-worker" "$1"' _ "$FLEET_STATE/nb-ok.argv"
+# issue #666: no fleet server in the agy home, so the lane gets the mesh from its own launch agent (built from roles/)
+t "real launch without install/agy.sh: --agent fleet-worker-direct from the lane's --add-dir, mesh in it" bash -c '
+  grep -qx -- "fleet-worker-direct" "$1" && grep -qx -- "$2" "$1" && grep -q "\"name\": \"fleet\"" "$2/.agents/agents/fleet-worker-direct.md"' \
+  _ "$FLEET_STATE/nb-ok.argv" "$FLEET_STATE/launch/nb-ok.agy-agent"
 t "real launch exported AGY_CLI_DISABLE_AUTO_UPDATE=true into agy process" grep -qx "AGY_CLI_DISABLE_AUTO_UPDATE=true" "$FLEET_STATE/nb-ok.env"
 t "per-lane settings sets showFeedbackSurvey=false and resolves symlinked --dir" \
   jq -e --arg d "$T/work" '.showFeedbackSurvey == false and .toolPermission == "always-proceed" and .artifactReviewPolicy == "always-proceed" and .allowNonWorkspaceAccess == true and (.trustedWorkspaces | index($d) != null)' \

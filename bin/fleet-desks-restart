@@ -240,7 +240,13 @@ role_current() { # -> prints ROLE-CURRENT ok|FAIL|unverified ...; 1 on FAIL, 2 w
     hint="; run install/$cli.sh"
     # the relaunch must pass the role: fleet launch only warns, and goes on without it, when it is not installed
     case $cli in codex) flag="-p fleet-$role" ;; *) flag="--agent fleet-$role" ;; esac
-    grep -qE -- "(^| )$flag( |\$)" "$sh" || { echo "ROLE-CURRENT FAIL $sh launches $cli without its role ($flag)$hint"; return 1; }
+    # issue #666: an agy lane runs its launch agent fleet-<role>-direct (the installed role agent plus its MCP servers)
+    if [ "$cli" = agy ] && grep -qE -- "(^| )$flag-direct( |\$)" "$sh"; then
+      [ -f "${FLEET_AGY_HOME:-$HOME/.gemini}/config/agents/fleet-$role.md" ] \
+        || { echo "ROLE-CURRENT FAIL $sh launches $cli without its role install (its launch agent $flag-direct has roles/$role.md without the rules)$hint"; return 1; }
+    else
+      grep -qE -- "(^| )$flag( |\$)" "$sh" || { echo "ROLE-CURRENT FAIL $sh launches $cli without its role ($flag)$hint"; return 1; }
+    fi
     tf=$(mktemp "${TMPDIR:-/tmp}/role-current.XXXXXX")
     if ! python3 "$ROOT/lib/fleet_role_text.py" "$cli" "$role" > "$tf" 2> "$tf.err"; then
       echo "ROLE-CURRENT FAIL $(head -1 "$tf.err")$hint"; rm -f "$tf" "$tf.err"; return 1

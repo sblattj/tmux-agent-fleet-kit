@@ -118,6 +118,7 @@ t "the ACP check fails on it" bash -c '! env FLEET_STATE="$1" python3 "$2" check
 
 # ---- (3) the real argv (no stub override): no danger flag, the agy home, the role agent
 mkdir -p "$FLEET_AGY_HOME/config/agents" && printf 'role\n' > "$FLEET_AGY_HOME/config/agents/fleet-worker.md"
+printf '{"mcpServers":{"fleet":{"command":"python3","args":["x","serve"]}}}\n' > "$FLEET_AGY_HOME/config/mcp_config.json"  # issue #666: installed mesh, no lane agent
 out=$(env -u FLEET_ACP_AGENT_CMD "$FLEET" launch --dry-run --cli agy --role worker --dir "$T/work" --transport acp ag2 prompt "reply hi" 2>&1)
 argv=$(printf '%s\n' "$out" | sed -n '/^## acp config/{n;p;}' | jq -c .argv)
 t "argv is agy acp --gemini-dir <agy home> --agent fleet-worker" \

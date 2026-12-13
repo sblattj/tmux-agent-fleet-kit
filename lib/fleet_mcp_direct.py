@@ -24,7 +24,8 @@ Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" 
   - "~" at the start of command/args/env values and ${VAR} anywhere in them are expanded at launch.
   - A server keeps its name, so its tools keep their names (mcp__<name>__<tool> in Claude Code). A server
     attached here replaces a same-named one from the user's own CLI config for that lane (Claude Code: the
-    --mcp-config entry wins; codex: the -c override wins; opencode: OPENCODE_CONFIG_CONTENT is merged last).
+    --mcp-config entry wins; codex: the -c override wins; opencode: OPENCODE_CONFIG_CONTENT is merged last;
+    agy: the servers ride in a per-lane agent, see agy-agent below; kiro: not attached, a launch warning).
   - "tools" (optional) is the server's tool allowlist: the lane talks to lib/fleet_mcp_filter.py, which starts the
     real server, hides every other tool from tools/list and refuses a tools/call for it. That is the enforcement,
     since lanes run with permission prompts off and Claude Code's --tools only cuts built-ins.
@@ -36,10 +37,16 @@ Config: ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/mcp.json ("//" 
 Usage:
   fleet_mcp_direct.py path
   fleet_mcp_direct.py resolve --role R [--add a,b] [--only a,b|none]          JSON {name: spec} for the lane
-  fleet_mcp_direct.py render --cli claude|codex|opencode --role R [--add ..] [--only ..] [--base JSON]
+  fleet_mcp_direct.py render --cli claude|codex|opencode|agy --role R [--add ..] [--only ..] [--base JSON]
         claude:   the --mcp-config JSON ({"mcpServers": base + attached})
         codex:    NUL-separated argv items (-c, key=value, ...) for the codex command line
         opencode: the OPENCODE_CONFIG_CONTENT JSON ({"mcp": {...}}), empty when nothing is attached
+        agy:      the agent frontmatter `mcpServers:` list, empty when nothing is attached
+  fleet_mcp_direct.py agy-agent --name NAME --src FILE [--src FILE ..] [--mesh PATH] --role R [--add ..] [--only ..]
+        issue #666: the per-lane agy agent on stdout: the --src files joined (the role agent, frontmatter first),
+        renamed NAME, with the role's servers (and the fleet mesh first when --mesh is given) as `mcpServers:`.
+        The launcher writes it to $FLEET_STATE/launch/<lane>.agy-agent/.agents/agents/NAME.md and starts agy with
+        --add-dir <that dir> --agent NAME (agy loads agents from an added dir's .agents/agents/, tmux and ACP)
   fleet_mcp_direct.py names --role R [--add ..] [--only ..]                   comma list of attached names
   fleet_mcp_direct.py ls [--json]                                             every role's resolved list
   fleet_mcp_direct.py check [NAME ...] [--role R] [--call NAME:TOOL:JSON] [--timeout S] [--json]
@@ -54,6 +61,12 @@ import select
 import subprocess
 import sys
 import time
+
+# issue #666: agy lanes get their direct servers (and the mesh, when the agy home lacks it) through a per-lane agent
+# at $FLEET_STATE/launch/<lane>.agy-agent/.agents/agents/fleet-<role>-direct.md. Other modules read this flag (with
+# getattr(..., False)) to tell whether this kit attaches direct MCP on agy at all.
+AGY_DIRECT = True
+AGY_AGENT_DIR = ".agents/agents"
 
 ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox", "inbox", "worker", "probe")
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -221,7 +234,51 @@ def render(cli, servers, base=None):
                 e["environment"] = s["env"]
             mcp[n] = e
         return json.dumps({"mcp": mcp}, separators=(",", ":"))
-    raise ConfigError("render: no direct MCP form for --cli %s (claude|codex|opencode)" % cli)
+    if cli == "agy":
+        return agy_block(servers, None)
+    raise ConfigError("render: no direct MCP form for --cli %s (claude|codex|opencode|agy)" % cli)
+
+
+def agy_block(servers, mesh=None):
+    """issue #666: the agy agent frontmatter `mcpServers:` key. agy (1.5.30, observed) takes a LIST of
+    {name, command, args, env}; a map keyed by name makes it drop the whole agent as unknown. Each item is one JSON
+    flow mapping, which is valid YAML, so no value needs YAML quoting. mesh (lib/fleet_mesh.py) adds the fleet
+    server first, for a lane whose agy home has no fleet server in config/mcp_config.json."""
+    items = []
+    if mesh:
+        items.append({"name": "fleet", "command": "python3", "args": [mesh, "serve"]})
+    for n, s in servers.items():
+        d = {"name": n, "command": s["command"], "args": list(s.get("args") or [])}
+        if s.get("env"):
+            d["env"] = dict(s["env"])
+        items.append(d)
+    if not items:
+        return ""
+    return "mcpServers:\n" + "".join("  - %s\n" % json.dumps(d) for d in items)
+
+
+def agy_agent(text, name, block):
+    """An agy markdown agent (--- frontmatter --- body) renamed to name, with block as its mcpServers key. A
+    name or mcpServers key already in the frontmatter is replaced (mcpServers with its indented lines)."""
+    lines = text.splitlines(True)
+    if not lines or lines[0].strip() != "---":
+        raise ConfigError("agy agent source does not start with a --- frontmatter line")
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    except StopIteration:
+        raise ConfigError("agy agent source has no closing --- frontmatter line")
+    fm, skip = [], False
+    for l in lines[1:end]:
+        if skip and (l[:1] in (" ", "\t", "-") or not l.strip()):
+            continue
+        skip = False
+        if l.startswith("mcpServers:"):
+            skip = True
+            continue
+        if l.startswith("name:"):
+            continue
+        fm.append(l if l.endswith("\n") else l + "\n")
+    return "---\nname: %s\n%s%s---\n%s" % (name, "".join(fm), block, "".join(lines[end + 1:]))
 
 
 # ---------------------------------------------------------------- check: stdio initialize + tools/list
@@ -330,6 +387,23 @@ def main(argv):
             print(config_path())
             return 0
         cfg = load()
+        if verb == "agy-agent":  # issue #666: the per-lane agy agent (role agent + mcpServers) on stdout
+            role = _opt(argv, "--role", "worker")
+            add = _opt(argv, "--add", "")
+            only = _opt(argv, "--only", None)
+            name = _opt(argv, "--name", None)
+            mesh = _opt(argv, "--mesh", None)
+            srcs = []
+            while "--src" in argv:
+                srcs.append(_opt(argv, "--src"))
+            if not name or not NAME_RE.match(name) or not srcs:
+                raise ConfigError("agy-agent needs --name NAME and at least one --src FILE")
+            text = []
+            for p in srcs:
+                with open(p) as f:
+                    text.append(f.read())
+            sys.stdout.write(agy_agent("\n".join(text), name, agy_block(resolve(cfg, role, add, only), mesh)))
+            return 0
         if verb in ("resolve", "render", "names"):
             role = _opt(argv, "--role", "worker")
             add = _opt(argv, "--add", "")

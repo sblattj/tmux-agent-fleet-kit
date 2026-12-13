@@ -88,7 +88,7 @@ row = json.loads(record.read_text()) if record.is_file() else {}
 argv = iter(row.get('argv', []))
 valued = {'-n', '-p', '-m', '-C', '-c', '-s', '-i', '--model', '--settings', '--append-system-prompt-file', '--plugin-dir',
           '--effort', '--enable', '--mcp-config', '--session-id', '--resume', '--port', '--prompt', '--agent',
-          '--agent-engine', '--resume-id', '--conversation', '--log-file'}
+          '--agent-engine', '--resume-id', '--conversation', '--log-file', '--add-dir'}
 options, positional = {}, []
 for arg in argv:
     if arg == '--':

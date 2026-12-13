@@ -419,7 +419,9 @@ release_panes KTRUSTALL KCHILDONLY
 
 # ---- (9) agy: scratch FLEET_AGY_HOME, python stub that writes the log and brain transcript like agy 1.5.13 (test/stubs/agy)
 export FLEET_AGY_HOME=$T/ah FLEET_AGY_BIN=$HERE/stubs/agy
-mkdir -p "$FLEET_AGY_HOME"
+mkdir -p "$FLEET_AGY_HOME/config"
+# the mesh as install/agy.sh writes it, so these launches keep the role agent (issue #666: no fleet server = a lane agent)
+printf '{"mcpServers":{"fleet":{"command":"python3","args":["x","serve"]}}}\n' > "$FLEET_AGY_HOME/config/mcp_config.json"
 chmod +x "$HERE/stubs/agy"
 ASID=00000000-0000-4000-8000-0000000000a1
 out=$(dry agy --dir "$T" A0 prompt "$T/prompt.txt"); rc=$?
