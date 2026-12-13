@@ -1493,7 +1493,7 @@ def main(argv=None):
             operate(Roots(), args)
             return 0
         status = detached(argv)
-        if status == 0:
+        if status == 0 and not args.rollback:  # a rollback leaves this release; its command is not there to run
             socket_note(args.install_root)
         return status
     except Interrupted as exc:

@@ -5,7 +5,7 @@
 ### Added
 
 - `fleet tmux-socket move --apply [--yes]` moves an older fleet from tmux's default socket to its own (`tmux -L fleet`) in one command (#697). Run it from a plain terminal outside tmux: it refuses inside tmux or a lane (`TMUX`, `TMUX_PANE`, `FLEET_ROLE`, `FLEET_NAME`, a tmux process above it), says nothing to do when the fleet is already on its own socket, and stops when the fleet is down or on both servers. It shows the lanes with a live pane and every session on the default server, waits for Enter (`--yes` for a scripted run), stops the old server by `tmux -L default kill-server` only, waits up to 60s for it and the roster's lane processes to go, checks the new pick, runs `fleet restore`, and prints one PASS/FAIL line each for socket, old-gone, restore, doctor and ls, logged under `$FLEET_STATE/log/`. Every step runs with the socket pick unset, so the restore lands on `tmux -L fleet` and not back on the default socket. With `fleet remote` set up it ends with the new `fleet remote attach-line` and says to replace the saved phone attach command (the ssh key stays). `fleet tmux-socket`, `fleet desks up` and `fleet doctor install` now name the command.
-- `fleet update` prints a note naming `fleet tmux-socket move --apply` when the fleet it updated still runs on the default socket (#697).
+- `fleet update` prints a note naming `fleet tmux-socket move --apply` when the fleet it updated still runs on the default socket (#697) A `--rollback` run prints no note.
 
 ### Fixed
 

@@ -12,7 +12,7 @@ runs. So the update that ships the note prints it.
   The env an older updater exports (FLEET_TMUX_SOCKET empty, FLEET_TMUX_SOCKET_LEGACY=1) changes nothing.
 - unit: socket_note reads `fleet tmux-socket` of the install root it is given, drops an empty or legacy pick before
   it asks, stays quiet when that command fails or is missing, and never raises; main() prints it only after a
-  migration that exited 0.
+  migration that exited 0, and never after a --rollback run.
 
 NOTE_TEST_KIT=<tree> runs the cases against another tree (the red run against the release before the fix).
 Tmux socket tests skip on a developer Mac (#681): they run on Linux and in CI.
@@ -175,17 +175,19 @@ class Unit(unittest.TestCase):
     def test_main_notes_after_a_clean_migration_only(self):
         version = (KIT / "VERSION").read_text().strip()
         argv = ["--from", "1.0.13", "--to", version, "--install-root", str(KIT)]
-        for status, want in ((0, [str(KIT)]), (1, [])):
+        # A --rollback run puts the old release back: the note names a command of the release being left, so a clean
+        # rollback stays quiet too.
+        for extra, status, want in (([], 0, [str(KIT)]), ([], 1, []), (["--rollback"], 0, []), (["--rollback"], 1, [])):
             calls = []
             saved = (hook.detached, hook.socket_note, hook.guard_inherited)
             hook.detached = lambda _argv, s=status: s
             hook.socket_note = lambda root: calls.append(str(root))
             hook.guard_inherited = lambda _preview: None
             try:
-                self.assertEqual(hook.main(argv), status)
+                self.assertEqual(hook.main(argv + extra), status)
             finally:
                 hook.detached, hook.socket_note, hook.guard_inherited = saved
-            self.assertEqual(calls, want, f"migration exit {status}")
+            self.assertEqual(calls, want, f"migration {extra} exit {status}")
 
 
 if __name__ == "__main__":
