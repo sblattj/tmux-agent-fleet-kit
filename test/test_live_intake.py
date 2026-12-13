@@ -437,7 +437,8 @@ class TestLiveIntake(FileBase):
         wakes = calls(self.b.codex)
         self.assertEqual(len(wakes), 1)
         self.assertEqual(wakes[0][:4], ["queue", "--thread", "test-inbox", "--message"])
-        self.assertIn(cid, wakes[0][4])
+        self.assertIn("run peer_inbox to read it", wakes[0][4])  # #698: the pointer; the notice is in the inbox
+        self.assertIn(cid, self.starts(self.b)[0])
         start, = self.following(cid, fleet=self.b)
 
         # Accumulate changes while the relay is down. The next sealed snapshot

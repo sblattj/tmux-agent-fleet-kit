@@ -329,6 +329,40 @@ class SpeakerForTheLane(SelfWakeBase):
         finally:
             mesh.reopen_or_heal = real
 
+
+class ReopenFalse(SelfWakeBase):
+    """Issue #706: reopen=False (the live-call intake's notices) wakes a live lane but never reopens a parked one."""
+
+    def setUp(self):
+        super().setUp()
+        self.as_lane("SWROUTE")
+
+    def test_wakes_a_live_lane(self):
+        res = mesh.deliver("live-intake", "swcx", "LIVE-CALL start c1.", reopen=False)
+        self.assertEqual(len(self.codex_queues("thr-1")), 1, res)
+        self.assertNotIn("quiet", self.inbox("swcx")[-1])
+
+    def test_control_record_only_wakes_nothing(self):
+        mesh.deliver("live-intake", "swcx", "LIVE-CALL start c1.", record_only=True)
+        self.assertEqual(self.codex_queues("thr-1"), [])
+
+    def test_leaves_a_parked_lane_parked(self):
+        self.roster["swcx"]["status"] = "parked"
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        seen = []
+        real = mesh.reopen_or_heal
+        mesh.reopen_or_heal = lambda frm, to, entry: (seen.append(to), (None, entry, "stubbed"))[1]
+        try:
+            res = mesh.deliver("live-intake", "swcx", "LIVE-CALL start c1.", reopen=False)
+            self.assertEqual(seen, [], res)
+            self.assertIn("not reopened", res)
+            self.assertEqual(len(self.inbox("swcx")), 1)
+            mesh.deliver("live-intake", "swcx", "an ordinary message")  # control: the default still reopens
+            self.assertEqual(seen, ["swcx"])
+        finally:
+            mesh.reopen_or_heal = real
+
 class PointerPickup(SelfWakeBase):
     """Q994 (#698): a codex or kiro lane is woken by the inbox pointer only, and still reads the full message, exactly
     once, at its next peer_inbox. kiro is checked on both transports: a tmux pane (typed pointer) and ACP (host prompt)."""

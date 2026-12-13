@@ -707,7 +707,8 @@ class Intake:
                     return
                 break
         else:
-            result = mesh.deliver(SENDER, TARGET, notice, record_only=True)
+            # issue #706: wake a live INBOX, never reopen a parked one (record_only wakes nothing since #698)
+            result = mesh.deliver(SENDER, TARGET, notice, reopen=False)
             if result.startswith("queued") or "FAILED" in result or "not reopened" in result:
                 return
         meta.update(announced=now, announced_seq=resumed)
@@ -784,7 +785,7 @@ class Intake:
         if not rows or rows[-1]["event"] == "end":
             return
         mesh.deliver(SENDER, TARGET, "LIVE-CALL re-arm %s. Resume in Monitor (timeout_ms %d) with %s --after SEQ "
-                     "(the last sequence you applied)." % (call_id, MONITOR_TIMEOUT_MS, command), record_only=True)
+                     "(the last sequence you applied)." % (call_id, MONITOR_TIMEOUT_MS, command), reopen=False)  # #706
         meta["rearmed"] = now
         self._save(call_id, meta)
 

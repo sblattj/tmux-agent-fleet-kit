@@ -2612,7 +2612,7 @@ def _inbox_message_read(to, message_key):
     return cursor > 0 and any(row.get("id") == message_key for row in _decision_inbox_rows(to, cursor))
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None, wake_self=False):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None, wake_self=False, reopen=True):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     A stable message_id suppresses a duplicate inbox append. The default keeps relay replay's damage
@@ -2631,6 +2631,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     lane reads it at its next peer_inbox. So does a message a lane sends itself (quiet_reason), such as a call or an
     answer the desk records for itself, unless wake_self (issue #703: another process speaking for the lane, such as
     the browser-job supervisor). The row carries `quiet` so no waker, doorbell or unread watch acts on it.
+    reopen=False (issue #706: the live-call intake's notices to INBOX) wakes a live lane as usual but leaves a parked,
+    done or stopped one as it is, with the row (not quiet) in its inbox and "not reopened" in the result.
     A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets the inbox line only, the same
     way (hold_reason). A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name.
@@ -2747,6 +2749,10 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
                 steps["wake"] = True
             return "delivered %s -> %s (inbox written; %s is %s, not reopened for a %s)" % (
                 frm, to, to, why, "record-only note" if quiet == "record-only" else "message to itself")
+        if not reopen:
+            why = "stopped" if is_stopped else entry.get("status")
+            log("deliver %s -> %s %s: not reopened (reopen=False)" % (frm, to, why))
+            return "delivered %s -> %s (inbox written; %s is %s, not reopened: reopen=False)" % (frm, to, to, why)
         prefix, entry, r_detail = reopen_or_heal(frm, to, entry)
         if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, r_detail)
