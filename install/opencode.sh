@@ -2,7 +2,7 @@
 # install/opencode.sh: install the fleet kit for OpenCode v1.
 #   - clones the goal plugin (public project) at a pinned tag and lists it in opencode.json and tui.json "plugin"
 #   - clones the compact plugin (public project) at a pinned tag and lists it in opencode.json "plugin" (server
-#     plugin, not in tui.json); it compacts a session when its context reaches a token limit (default 200k)
+#     plugin, not in tui.json); it compacts a session when its context reaches a token limit (default 175k)
 #   - adds the fleet-mesh MCP server under "mcp" in opencode.json
 #   - lists the rendered ~/.config/fleet/AGENTS.fleet.md in opencode.json instructions (an old inline block in
 #     ~/.config/opencode/AGENTS.md is removed)
@@ -17,7 +17,7 @@
 #      FLEET_OC_COMPACT_PLUGIN_URL (default https://github.com/sblattj/opencode-compact-at-token-limit)
 #      FLEET_OC_COMPACT_PLUGIN_REF (default v0.1.2)
 #      FLEET_OC_COMPACT_LIMIT (150000, 150k, 1.5m; 0 = no forced compaction at all; unset keeps the limit already
-#        in opencode.json, else 200000). The only limit knob: it is written as the plugin option, which beats
+#        in opencode.json, else 175000). The only limit knob: it is written as the plugin option, which beats
 #        OPENCODE_COMPACT_AT_TOKENS. The goal plugin's own compactAtTokens is set to 0 (one compactor per lane).
 #      FLEET_OC_CONFIG_DIR (default ${XDG_CONFIG_HOME:-$HOME/.config}/opencode, the dir opencode and the launcher read)
 # Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
@@ -85,7 +85,7 @@ fc_jq_edit "$CONF/tui.json" "goal plugin in tui.json" --arg p "$plugin_ref" "$ad
 # One compactor per lane: the compact plugin owns forced compaction, so the goal plugin's entry in
 # opencode.json is [ref, {..., "compactAtTokens": 0}] (goal plugin v1.5.3: 0 turns its forcing off, and
 # plugin options seed every goal). The compact entry always carries its limit as a plugin option
-# ([ref, {"limit": N}], default 200000), and an option beats OPENCODE_COMPACT_AT_TOKENS, so
+# ([ref, {"limit": N}], default 175000), and an option beats OPENCODE_COMPACT_AT_TOKENS, so
 # FLEET_OC_COMPACT_LIMIT sets it here and the tmux server's env never decides it. Kit-launched lanes override
 # it per launch from roles.toml [compact] (lib/fleet_opencode_compact.py, #571); this limit is for plain runs.
 # Both entries may be a plain string or a [ref, options] tuple; other options are kept, the slot is kept.
@@ -97,7 +97,7 @@ oc_plugins='
   | .plugin |= upsert($p; [ref, (opts + {compactAtTokens: 0})])
   | .plugin |= upsert($c; [ref, (opts
       | if $l != "" then .limit = ($l | if test("^[0-9]+$") then tonumber else . end)
-        elif has("limit") then . else .limit = 200000 end)])'
+        elif has("limit") then . else .limit = 175000 end)])'
 
 mesh_path="$FC_REPO/lib/fleet_mesh.py"
 filter="$oc_plugins | .mcp.fleet = {type:\"local\",command:[\"python3\",\$m,\"serve\"],enabled:true}"

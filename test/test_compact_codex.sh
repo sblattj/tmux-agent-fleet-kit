@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Q844 (codex part): every Codex lane and desk the kit launches compacts at the box's token threshold, roles.toml
-# [compact] threshold (per CLI: [compact.codex] threshold), 200000 when unset. Codex gets it per launch as
+# [compact] threshold (per CLI: [compact.codex] threshold), 175000 when unset (#700; the user's own codex config ranks
+# between them, test/test_compact_codex_precedence.sh). Codex gets it per launch as
 # -c model_auto_compact_token_limit=N plus -c model_auto_compact_token_limit_scope="total" (tmux), or the same keys in
 # CODEX_CONFIG (ACP, which has no -c passthrough). Never in ~/.codex/config.toml. Exit 1 on any FAIL.
 set -u
@@ -15,6 +16,7 @@ export FLEET_TMUX_SESSION=cmpcxsess
 export FLEET_STATE=$T/state
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude FLEET_CODEX_BIN=$HERE/stubs/codex
 export CODEX_HOME=$T/codex
+export FLEET_CODEX_SYSTEM_CONFIG=$T/etc-codex-config.toml
 export FLEET_DIR=$T
 export FLEET_NO_DESKS=1
 export FLEET_CONFIG_DIR=$T/config XDG_CONFIG_HOME=$T/xdg
@@ -52,7 +54,7 @@ acp_cfg() { # the CODEX_CONFIG JSON of the dry run's "## acp config" block
 
 # ---- (1) the threshold reader
 t "helper exists" test -f "$HELPER"
-t "no roles.toml: threshold 200000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 200000
+t "no roles.toml: threshold 175000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 175000
 printf '[compact]\nthreshold = 150000\n' > "$FILE"; export FLEET_ROLES_FILE=$FILE
 t "[compact] threshold = 150000 is read" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 150000
 printf '[compact]\nthreshold = 150000\n\n[compact.claude]\nthreshold = 300000\n' > "$FILE"
@@ -60,17 +62,17 @@ t "[compact.claude] does not apply to codex" test "$(python3 "$HELPER" threshold
 printf '[compact]\nthreshold = 150000  # box-wide\n\n[compact.codex]\nthreshold = 180_000\n' > "$FILE"
 t "[compact.codex] wins over [compact]" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 180000
 printf '[model]\ndefault = "sonnet"\n' > "$FILE"
-t "a roles.toml without [compact]: 200000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 200000
+t "a roles.toml without [compact]: 175000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 175000
 printf '[compact]\nthreshold = "lots"\n' > "$FILE"
 bad_err=$(python3 "$HELPER" threshold 2>&1 >/dev/null)
-t "a bad threshold falls back to 200000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 200000
+t "a bad threshold falls back to 175000" test "$(python3 "$HELPER" threshold 2>/dev/null)" = 175000
 t "a bad threshold warns on stderr" has "$bad_err" "threshold"
 export FLEET_ROLES_FILE=$T/absent-roles.toml
 
 # ---- (2) tmux launch line
 dry CX1 --cli codex
 t "codex dry run ok" test "$RC" = 0
-t "codex lane gets -c model_auto_compact_token_limit=200000" has "$OUT" "-c model_auto_compact_token_limit=200000"
+t "codex lane gets -c model_auto_compact_token_limit=175000" has "$OUT" "-c model_auto_compact_token_limit=175000"
 t "codex lane pins the scope to total" has "$OUT" "model_auto_compact_token_limit_scope="
 dry CL1 --cli claude
 t "a claude lane gets no codex compaction key" hasnt "$OUT" "model_auto_compact_token_limit"
@@ -83,8 +85,8 @@ export FLEET_ROLES_FILE=$T/absent-roles.toml
 dry CX3 --cli codex --transport acp
 cfg=$(acp_cfg)
 t "acp dry run ok" test "$RC" = 0
-t "acp CODEX_CONFIG has model_auto_compact_token_limit 200000" \
-  bash -c 'printf "%s" "$1" | jq -e ".model_auto_compact_token_limit == 200000"' _ "$cfg"
+t "acp CODEX_CONFIG has model_auto_compact_token_limit 175000" \
+  bash -c 'printf "%s" "$1" | jq -e ".model_auto_compact_token_limit == 175000"' _ "$cfg"
 t "acp CODEX_CONFIG pins the scope to total" \
   bash -c 'printf "%s" "$1" | jq -e ".model_auto_compact_token_limit_scope == \"total\""' _ "$cfg"
 
@@ -98,10 +100,10 @@ arg_is() { # NAME FLAG VALUE: the stub saw FLAG then VALUE as adjacent argv entr
   awk -v f="$flag" -v v="$value" 'last == f && $0 == v { ok=1 } { last=$0 } END { exit !ok }' "$ARGV/$name"
 }
 t "launch a codex worker" "$FLEET" launch --no-proof --cli codex --dir "$T/work" CXW prompt "$T/prompt.txt"
-t "codex worker argv carries the threshold" arg_is CXW -c model_auto_compact_token_limit=200000
+t "codex worker argv carries the threshold" arg_is CXW -c model_auto_compact_token_limit=175000
 t "codex worker argv carries the scope" arg_is CXW -c model_auto_compact_token_limit_scope=\"total\"
 t "codex desk up" "$FLEET" desks up --no-proof --dir "$T/work" --only INBOX --cli codex
-t "codex desk argv carries the threshold" arg_is INBOX -c model_auto_compact_token_limit=200000
+t "codex desk argv carries the threshold" arg_is INBOX -c model_auto_compact_token_limit=175000
 sid=11111111-2222-4333-8444-555555555555
 tmux -L "$FLEET_TMUX_SOCKET" kill-pane -t "$(jq -r '.CXW.pane' "$FLEET_STATE/roster.json")"
 jq --arg sid "$sid" '.CXW.session_id = $sid | .CXW.status = "parked"' "$FLEET_STATE/roster.json" > "$T/roster.json"

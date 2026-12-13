@@ -9,7 +9,9 @@
                                         mode reads (issue #147)
   fleet roles get compact threshold [--cli C]
                                         the token count a kit-launched lane compacts at (Q844): [compact.C] threshold,
-                                        else [compact] threshold, else 200000
+                                        else [compact] threshold, capped at 200000 (#700), else 175000 (codex:
+                                        the user's own codex limit ranks above [compact]:
+                                        lib/fleet_compact_codex.py)
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
@@ -63,7 +65,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   every = "30m"
   run = "~/bin/acme-register --renew"
 
-  [compact]              # Q844: every lane and desk the kit launches compacts at this many tokens (kit default 200000)
+  [compact]              # Q844: every lane and desk the kit launches compacts at this many tokens (kit default 175000,
+                         # capped at 200000, #700)
   threshold = 200000     # whole tokens; Claude needs at least 67000 (the kit exports it plus Claude's 33000 buffer)
 
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
@@ -116,7 +119,14 @@ CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 # Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
 COMPACT_KEYS = ("threshold",)
-KIT_COMPACT_THRESHOLD = 200000
+KIT_COMPACT_THRESHOLD = 175000
+# issue #700, Q996: no kit-launched lane's context grows past COMPACT_CAP. Every CLI checks its limit between model
+# steps, so one large step (a big tool result) can carry a lane past it; the kit default for those CLIs leaves room
+# under the cap, Claude included (Q998). A [compact] or [compact.CLI] value above the cap is lowered to it (a warning on
+# stderr from `get`), and each CLI's own user setting may only go lower (lib/fleet_compact_codex.py,
+# lib/fleet_kiro_compact.py, lib/fleet_opencode_compact.py, lib/fleet_compact_cap.py for --env values).
+COMPACT_CAP = 200000
+KIT_CLI_COMPACT_THRESHOLD = {}  # per-CLI kit defaults; none differ from KIT_COMPACT_THRESHOLD now
 COMPACT_MIN = 10000              # below this a lane would spend its turns compacting
 # issue #603: Claude Code reads CLAUDE_CODE_AUTO_COMPACT_WINDOW as a context window and compacts at that window minus a
 # fixed autocompact buffer. Measured on Claude Code 2.1.345 with `claude -p /context`: "Autocompact buffer 33k" at
@@ -479,14 +489,32 @@ def _validate_compact(doc, s):
                 cli, floor, "raise it" if name != "compact" else "raise it or add [compact.%s] threshold" % cli))
 
 
-def compact_threshold(cli=None, settings=None):
-    """(tokens, source): [compact.CLI] threshold, else [compact] threshold (source file), else 200000 (kit)."""
+def compact_file_threshold(cli=None, settings=None):
+    """The raw roles.toml value for CLI ([compact.CLI], else [compact]), uncapped, or None."""
     s = load()[0] if settings is None else settings
     if cli and "threshold" in (s.get("compact.%s" % cli) or {}):
-        return s["compact.%s" % cli]["threshold"], "file"
+        return s["compact.%s" % cli]["threshold"]
     if "threshold" in (s.get("compact") or {}):
-        return s["compact"]["threshold"], "file"
-    return KIT_COMPACT_THRESHOLD, "kit"
+        return s["compact"]["threshold"]
+    return None
+
+
+def compact_threshold(cli=None, settings=None):
+    """(tokens, source): [compact.CLI] threshold, else [compact] threshold (source file), capped at COMPACT_CAP
+    (Q996), else the kit default 175000 on every CLI (issue #700, Q998)."""
+    v = compact_file_threshold(cli, settings)
+    if v is not None:
+        return min(v, COMPACT_CAP), "file"
+    return KIT_CLI_COMPACT_THRESHOLD.get(cli, KIT_COMPACT_THRESHOLD), "kit"
+
+
+def compact_cap_warning(cli=None, settings=None):
+    """The stderr line for a roles.toml threshold above COMPACT_CAP, or ""."""
+    v = compact_file_threshold(cli, settings)
+    if v is None or v <= COMPACT_CAP:
+        return ""
+    return ("fleet roles: compact threshold %d for %s is above the %d cap; %s lanes compact at %d (#700)\n"
+            % (v, cli or "every CLI", COMPACT_CAP, cli or "kit-launched", COMPACT_CAP))
 
 
 def claude_compact_window(settings=None):
@@ -801,6 +829,7 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
             raise ValueError("unknown compact key %s (%s)" % (role, ", ".join(COMPACT_KEYS)))
         if cli is not None and cli not in CLIS:
             raise ValueError("unknown cli %s (%s)" % (cli, ", ".join(CLIS)))
+        sys.stderr.write(compact_cap_warning(cli, settings=s))
         v, src = compact_threshold(cli, settings=s)
         return v, src, ("[compact.%s]" % cli if src == "file" and "threshold" in (s.get("compact.%s" % cli) or {})
                         else "[compact]" if src == "file" else "")
@@ -982,6 +1011,7 @@ def main(argv):
         print(path())
         return 0
     if verb == "claude-window":
+        sys.stderr.write(compact_cap_warning("claude"))
         print(claude_compact_window())
         return 0
     if verb == "check":

@@ -2,10 +2,16 @@
 
 Kiro compacts by a percent of the model's context window, not by tokens: `compaction.autoCompactionThreshold`
 in ${KIRO_HOME}/settings/cli.json, 0..80 (default 80; the v3 engine's ACP initialize advertises
-{"min":0,"max":80,"default":80}). The fleet's setting is tokens: roles.toml `[compact] threshold` (default 200000)
-with a per-CLI override `[compact.kiro] threshold`. So at launch this turns tokens into a percent of the lane
-model's window (`kiro-cli chat --list-models --format json`, field context_window_tokens) and writes it into the
-lane's own KIRO_HOME. It never writes the human's ~/.kiro.
+{"min":0,"max":80,"default":80}). The fleet's setting is tokens: roles.toml `[compact] threshold` (default 175000, capped at 200000
+whatever roles.toml says, lib/fleet_roles.py COMPACT_CAP) with a per-CLI override `[compact.kiro] threshold`.
+So at launch this turns tokens into a percent of the lane model's window (`kiro-cli chat --list-models --format
+json`, field context_window_tokens) and writes it into the lane's own KIRO_HOME. It never writes the human's ~/.kiro.
+  - Unknown window (the list fails or lacks the model): assume FALLBACK_WINDOW (1000000), write that percent and
+    warn. A smaller real window then compacts earlier than the threshold, never later; the lane never keeps kiro's 80%.
+  - The user's own percent: a numeric compaction.autoCompactionThreshold already in the lane's cli.json (a tmux
+    overlay copies the human's cli.json in on every launch; an ACP lane home is seeded from it once) is kept when it
+    is LOWER than the kit's percent, so a setting only ever lowers the threshold. A percent this module wrote itself
+    (recorded in .fleet-compact-percent beside settings/) is not the user's and is replaced.
 
   fleet_kiro_compact.py apply --home H --bin B [--model M]
       write the percent into H/settings/cli.json; prints `kiro compact: threshold=T window=W model=M percent=P file=F`
@@ -26,7 +32,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_THRESHOLD = 200000
+DEFAULT_THRESHOLD = 175000  # lib/fleet_roles.py KIT_COMPACT_THRESHOLD
+# the largest kiro model window the kit knows; used when the real one cannot be read
+FALLBACK_WINDOW = 1000000
+WROTE = ".fleet-compact-percent"  # beside settings/: the percent apply last wrote, so a later run can tell it from the user's
 KIRO_MAX_PERCENT = 80  # acp-server.js: z9e=80, the schema's max and the default
 KEY = "compaction.autoCompactionThreshold"
 # kiro's session state (sessions are home-scoped: `--resume-id` from another home says "Session not found")
@@ -39,7 +48,7 @@ def warn(msg):
 
 def threshold(cli="kiro"):
     """(tokens, source) from the one reader, `fleet roles get compact threshold --cli kiro` (lib/fleet_roles.py):
-    [compact.kiro] over [compact] over 200000. A roles.toml the roles check rejects is ignored kit-wide; the
+    [compact.kiro] over [compact] over 175000, capped at 200000. A roles.toml the roles check rejects is ignored kit-wide; the
     reader's warning goes through to the launch log and the default applies."""
     try:
         r = subprocess.run([os.path.join(ROOT, "bin", "fleet"), "roles", "get", "compact", "threshold", "--cli", cli],
@@ -105,22 +114,42 @@ def window(kbin, home, model):
 def apply(home, kbin, model=""):
     tokens, src = threshold()
     cfg = os.path.join(home, "settings", "cli.json")
+    wsrc = ""
     try:
         name, win = window(kbin, home, model)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as e:
-        warn(f"NOT APPLIED, the lane keeps kiro's default {KIRO_MAX_PERCENT}%: {e}")
-        return 1
+        name, win, wsrc = model or "unknown", FALLBACK_WINDOW, " (assumed)"
+        warn(f"window unknown ({e}); the percent assumes a {FALLBACK_WINDOW} window, so a smaller window compacts earlier")
     p, note = percent(tokens, win)
     if note:
         warn(note)
     obj = read_json(cfg)
+    kit, psrc = p, ""
+    cur = obj.get(KEY)
+    wrote = _read_text(os.path.join(home, WROTE))
+    if isinstance(cur, (int, float)) and not isinstance(cur, bool) and str(cur) != wrote and cur < p:
+        p, psrc = cur, f" (user percent kept, kit would be {kit})"
     obj[KEY] = p
     if obj.get("chat.disableAutoCompaction"):
         warn("chat.disableAutoCompaction was on in the lane settings; turned off for this lane")
     obj["chat.disableAutoCompaction"] = False
-    write_json(cfg, obj)
-    print(f"kiro compact: threshold={tokens} ({src}) window={win} model={name} percent={p} file={cfg}")
+    try:
+        write_json(cfg, obj)
+        with open(os.path.join(home, WROTE), "w") as f:
+            f.write(str(p) if not psrc else "")
+    except OSError as e:
+        warn(f"NOT APPLIED, the lane keeps kiro's default {KIRO_MAX_PERCENT}%: {e}")
+        return 1
+    print(f"kiro compact: threshold={tokens} ({src}) window={win}{wsrc} model={name} percent={p}{psrc} file={cfg}")
     return 0
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 
 
 MARKER = ".fleet-kiro-source"
@@ -158,6 +187,10 @@ def overlay(lh, source, role=""):
     if os.path.islink(lset):
         os.unlink(lset)
     os.makedirs(lset, exist_ok=True)
+    try:  # the copy below is the human's own cli.json again, so no percent in it is the kit's
+        os.unlink(os.path.join(lh, WROTE))
+    except OSError:
+        pass
     names = set(os.listdir(sset)) if os.path.isdir(sset) else set()
     for n in names:
         sp, lp = os.path.join(sset, n), os.path.join(lset, n)

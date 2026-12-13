@@ -649,9 +649,12 @@ kiro_tmux_home() { # issue #571, cmd_launch locals: a tmux kiro lane's overlay K
 }
 
 kiro_compact_apply() { # home: issue #571, the roles.toml [compact] threshold as kiro's percent of the model window
-  local out
-  out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" apply --home "$1" --bin "$bin" --model "$model" 2>&1) || true
+  # An unknown model window no longer fails (apply assumes 1000000 and warns); what still can is a write error, so say
+  # so loudly: the lane then runs at kiro's own 80%, which can be past the 200000 cap on a large window.
+  local out rc=0
+  out=$(python3 "$ROOT/lib/fleet_kiro_compact.py" apply --home "$1" --bin "$bin" --model "$model" 2>&1) || rc=$?
   printf '%s\n' "$out" >&2
+  [ "$rc" = 0 ] || printf 'warn: kiro compact: apply failed (exit %s) for %s; the lane is NOT held to the compaction threshold\n' "$rc" "$1" >&2
 }
 
 acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, roles, mesh, steering) and /goal as a workflow
@@ -692,7 +695,7 @@ acp_agy_config() { # issue #320: agy drops permissions.deny under ACP (#301), so
       || die "--transport acp --cli agy: $st has permissions.allow rules, which approve without asking the host, so the role's deny rules would not see those calls; remove them or use --transport tmux"
   fi
   # Q844: the host's env overlays the wrapper's, so an explicit --env AGY_CLI_AUTO_COMPACT_OVERRIDE is carried here to win
-  local ct=${agycompact:-200000} i
+  local ct=${agycompact:-175000} i
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != AGY_CLI_AUTO_COMPACT_OVERRIDE ] || ct=${ENVV[$i]}; done
   acpcfg=$(jq -c --argjson r "$rules" --arg ct "$ct" '. + {env: ({"AGY_CLI_DISABLE_AUTO_UPDATE": "true", "AGY_CLI_AUTO_COMPACT_OVERRIDE": $ct} + (.env // {})),
       perm: ((.perm // {}) + {agyDeny: $r, watchUnasked: true}), requireMode: "default",
@@ -712,8 +715,10 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
   if [ -n "$effort" ]; then
     ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
   fi
-  # Q844: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here)
-  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json <<< "$ccfg") || die "--transport acp --cli codex: compact threshold"
+  # Q844, #700: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here): always set, with scope
+  # "total"; the user's codex config (or the role profile already in CODEX_CONFIG) ranks as theirs, capped at 200000
+  ccfg=$(python3 "$ROOT/lib/fleet_compact_codex.py" merge-json --codex-home "$codex_home" --profile "fleet-$role" <<< "$ccfg") \
+    || die "--transport acp --cli codex: compact threshold"
   acpcfg=$(jq -c --arg cc "$ccfg" --arg cp "$bin" '. + {env: ((.env // {}) + {CODEX_CONFIG: $cc, CODEX_PATH: $cp,
       INITIAL_AGENT_MODE: "agent-full-access"}), requireMode: "agent-full-access",
       requireModeWhy: "codex keeps no mode with the session: INITIAL_AGENT_MODE must be set on every start and reopen"}' <<< "$acpcfg")
@@ -1333,6 +1338,15 @@ cmd_launch() {
     done <<< "$hout"
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
+  # issue #700, Q996: a compaction value from --env, the stored launch env or the prelaunch hook beats the kit's own
+  # export, so it is capped at 200000 here too (lib/fleet_compact_cap.py; a lowered value warns on stderr)
+  local cci
+  for cci in ${ENVK[@]+"${!ENVK[@]}"}; do
+    case ${ENVK[$cci]} in CLAUDE_CODE_AUTO_COMPACT_WINDOW|AGY_CLI_AUTO_COMPACT_OVERRIDE)
+      ENVV[$cci]=$(python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" "${ENVV[$cci]}") \
+        || die "${ENVK[$cci]}: could not check it against the 200000 compaction cap" ;;
+    esac
+  done
   # A decide lane speaks as its own desk, even with a stale tmux or saved environment.
   [ "$role" != decide ] || env_add "FLEET_DECIDE=$name" "DECIDE identity"
   local codex_home=${CODEX_HOME:-$HOME/.codex}
@@ -1565,8 +1579,9 @@ cmd_launch() {
   local agyset= agylog= agytype= agycompact=
   if [ "$cli" = agy ]; then
     agyset=$ldir/$name.agy-settings.json agylog=$STATE/log/$name.agy.log
-    # Q844: the roles.toml [compact] threshold (default 200000), exported as AGY_CLI_AUTO_COMPACT_OVERRIDE on tmux and ACP
-    agycompact=$(python3 "$ROOT/lib/fleet_agy_compact.py" threshold) || agycompact=200000
+    # Q844, #700: the roles.toml [compact] threshold (capped at 200000, default 175000), exported as
+    # AGY_CLI_AUTO_COMPACT_OVERRIDE on tmux and ACP; an --env value above the cap is lowered (lib/fleet_compact_cap.py)
+    agycompact=$(python3 "$ROOT/lib/fleet_agy_compact.py" threshold) || agycompact=175000
     # goal mode types /goal into the TUI: agy sends an -i first prompt as plain text, never as a slash command (PROVEN)
     [ "$mode" != goal ] || agytype=1
   fi
@@ -1582,12 +1597,13 @@ cmd_launch() {
       # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
       # the mode is off goes without it. Mode off: not exported.
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; cenv+=(CLAUDE_CODE_DISABLE_ARTIFACT=1); fi
-      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 200000 tokens). Claude Code reads
+      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 175000 tokens, capped at 200000, #700). Claude Code reads
       # CLAUDE_CODE_AUTO_COMPACT_WINDOW over any settings file as a window (at least 100000) and compacts 33000 tokens
       # under it, so the export is threshold + CLAUDE_AUTOCOMPACT_BUFFER (lib/fleet_roles.py, issue #603). Before the
-      # --env lines, so --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (a raw window) wins; a reopen reads roles.toml again.
+      # --env lines, so --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (a raw window, capped at 233000, #700) wins; a reopen
+      # reads roles.toml again.
       local ctok; ctok=$(python3 "$ROOT/lib/fleet_roles.py" claude-window 2>/dev/null) || ctok=
-      case $ctok in ''|*[!0-9]*) ctok=233000 ;; esac  # the kit default 200000 plus the 33000 buffer
+      case $ctok in ''|*[!0-9]*) ctok=208000 ;; esac  # the kit default 175000 plus the 33000 buffer
       exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
@@ -1620,8 +1636,9 @@ cmd_launch() {
       fi
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       [ -z "$effort" ] || cmd="$cmd -c $(printf '%q' "model_reasoning_effort=$effort")"
-      local cparg  # Q844: compact at roles.toml [compact] threshold (default 200000), per launch (lib/fleet_compact_codex.py)
-      while IFS= read -r -d '' cparg; do cmd="$cmd $(printf '%q' "$cparg")"; done < <(python3 "$ROOT/lib/fleet_compact_codex.py" args)
+      local cparg  # Q844, #700: [compact.codex] > the user's codex config > [compact] > 175000, capped at 200000 (lib/fleet_compact_codex.py)
+      while IFS= read -r -d '' cparg; do cmd="$cmd $(printf '%q' "$cparg")"; done < <(python3 "$ROOT/lib/fleet_compact_codex.py" args \
+        --codex-home "$codex_home" --profile "$selected_profile")
       cmd="$cmd -C $q_dir"
       # Keep the session writer in the pane process tree so its rollout can establish the session ID.
       if [ "$transport" = tmux ]; then
@@ -1658,7 +1675,8 @@ cmd_launch() {
     agy)
       # per-lane --settings (never saved): trust the dir, no prompts/surveys, role deny rules; --log-file names the conversation.
       # AGY_CLI_DISABLE_AUTO_UPDATE=true (agy checks exact lowercase "true") stops MaybeLaunchCLI from spawning --bg-update.
-      # AGY_CLI_AUTO_COMPACT_OVERRIDE (agy 1.5.15+): compact at the roles.toml [compact] token count (Q844); --env wins.
+      # AGY_CLI_AUTO_COMPACT_OVERRIDE (agy 1.5.15+): compact at the roles.toml [compact] token count (Q844); --env wins,
+      # capped at 200000 (#700).
       exports="export AGY_CLI_DISABLE_AUTO_UPDATE=true AGY_CLI_AUTO_COMPACT_OVERRIDE=$agycompact"
       cmd="$q_bin --dangerously-skip-permissions --settings $(printf '%q' "$agyset") --log-file $(printf '%q' "$agylog")$rflags"
       [ -z "$model" ] || cmd="$cmd --model $(printf '%q' "$model")"

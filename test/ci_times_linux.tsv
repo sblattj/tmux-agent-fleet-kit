@@ -452,3 +452,4 @@ test_pr_shim_zcompdump.sh	5.0
 test_wake_signin_guard.py	20.5
 test_decide_self_wake.py	3.0
 test_route_followup_calls.py	0.5
+test_compact_codex_precedence.sh	2.7

@@ -2,7 +2,7 @@
 # test_opencode_compact.sh (Q844): every OpenCode lane and desk the kit launches carries the compact plugin
 # (sblattj/opencode-compact-at-token-limit, cloned by install/opencode.sh) in its own OPENCODE_CONFIG_CONTENT with
 # the roles.toml [compact] threshold as the plugin's `limit`: [compact.opencode] threshold, else [compact] threshold,
-# else 200000. OpenCode merges that config last and dedupes plugins on the file URL, so the launch entry replaces the
+# else 175000, capped at 200000; the user's own limit in their global opencode.json may only lower it. OpenCode merges that config last and dedupes plugins on the file URL, so the launch entry replaces the
 # install's global one. A missing plugin warns and launches without it. Dry runs only: no opencode, no tokens.
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"
@@ -53,10 +53,10 @@ want() {
 roles() { printf '%s\n' "$@" > "$FLEET_CONFIG_DIR/roles.toml"; }
 launch() { "$FLEET" launch --dry-run --cli opencode --dir "$T/work" "$@" 2>&1; }
 
-# ---- default: no roles.toml -> 200000
+# ---- default: no roles.toml -> 175000
 rm -f "$FLEET_CONFIG_DIR/roles.toml"
 out=$(launch W1 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
-want "no roles.toml: a tmux worker compacts at the kit default 200000" "$occ" 200000
+want "no roles.toml: a tmux worker compacts at the kit default 175000" "$occ" 175000
 if jq -e '.permission.question=="deny" and .mcp.fleet.enabled and .autoupdate==false' <<< "$occ" >/dev/null 2>&1; then
   pass "the compact entry keeps the lane's permission, fleet MCP and autoupdate settings"
 else fail "the compact entry keeps the lane's permission, fleet MCP and autoupdate settings"; fi
@@ -87,22 +87,40 @@ else fail "a probe's config holds only the plugin list (got: ${occ:-none})"; fi
 roles '[compact]' 'threshold = 150000' '' '[compact.opencode]' 'threshold = 120_000  # opencode only'
 out=$(launch W4 prompt "$T/prompt.txt"); want "[compact.opencode] threshold = 120_000 wins over [compact]" "$(occ_of "$out")" 120000
 roles '[compact.claude]' 'threshold = 300000'
-out=$(launch W5 prompt "$T/prompt.txt"); want "[compact.claude] alone leaves opencode at 200000" "$(occ_of "$out")" 200000
+out=$(launch W5 prompt "$T/prompt.txt"); want "[compact.claude] alone leaves opencode at the kit default 175000" "$(occ_of "$out")" 175000
 roles '[compact]' 'threshold = 0'
-out=$(launch W6 prompt "$T/prompt.txt"); want "[compact] threshold = 0 is under the roles check's floor: the kit default applies" "$(occ_of "$out")" 200000
+out=$(launch W6 prompt "$T/prompt.txt"); want "[compact] threshold = 0 is under the roles check's floor: the kit default applies" "$(occ_of "$out")" 175000
+roles '[compact]' 'threshold = 300000'
+out=$(launch W6b prompt "$T/prompt.txt"); want "[compact] threshold = 300000 is capped at 200000" "$(occ_of "$out")" 200000
+
+# ---- the user's own limit in their global opencode.json (the install's plugin entry): only ever lower
+UCFG=$XDG_CONFIG_HOME/opencode/opencode.json
+cp "$UCFG" "$T/ucfg.orig"
+userlim() { jq --arg r "file://$PLUG" --argjson l "$1" '.plugin = [[$r, {limit: $l}]]' "$T/ucfg.orig" > "$UCFG"; }
+rm -f "$FLEET_CONFIG_DIR/roles.toml"
+userlim 120000; out=$(launch W8 prompt "$T/prompt.txt"); want "user global limit 120000 is lower than the kit 175000: the launch uses 120000" "$(occ_of "$out")" 120000
+userlim 300000; out=$(launch W9 prompt "$T/prompt.txt"); want "user global limit 300000 is above the kit 175000: the kit value applies" "$(occ_of "$out")" 175000
+userlim 0; out=$(launch W10 prompt "$T/prompt.txt"); want "user global limit 0 (no compaction) is ignored: the kit value applies" "$(occ_of "$out")" 175000
+cp "$T/ucfg.orig" "$UCFG"
 
 # ---- missing plugin: warn loudly, launch without it
 roles '[compact]' 'threshold = 150000'
 mv "$PLUG" "$PLUG.gone"
 out=$(launch W7 prompt "$T/prompt.txt"); rc=$?; occ=$(occ_of "$out")
-if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^warn: OpenCode compact plugin not installed at .*150000 tokens' \
+if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^warn: OpenCode compact plugin not installed at .*150000 tokens.*not capped at 200000' \
    && ! jq -e '.plugin' <<< "$occ" >/dev/null 2>&1; then pass "a missing compact plugin warns with the threshold and adds no entry"
 else fail "a missing compact plugin warns with the threshold and adds no entry (rc $rc)"; fi
 mv "$PLUG.gone" "$PLUG"
 
 # ---- the reader alone
 got=$(FLEET_ROLES_FILE=$T/none.toml python3 "$ROOT/lib/fleet_opencode_compact.py" threshold)
-[ "$got" = 200000 ] && pass "reader: no file -> 200000" || fail "reader: no file -> 200000 (got $got)"
+[ "$got" = 175000 ] && pass "reader: no file -> 175000" || fail "reader: no file -> 175000 (got $got)"
+got=$(FLEET_ROLES_FILE=$T/none.toml python3 "$ROOT/lib/fleet_opencode_compact.py" threshold 2>/dev/null)
+[ "$got" = 175000 ] && pass "reader: prints one integer" || fail "reader: prints one integer (got $got)"
+userlim 120000
+got=$(FLEET_ROLES_FILE=$T/none.toml python3 "$ROOT/lib/fleet_opencode_compact.py" threshold 2>/dev/null)
+[ "$got" = 120000 ] && pass "reader: the user's lower limit is the effective number" || fail "reader: the user's lower limit is the effective number (got $got)"
+cp "$T/ucfg.orig" "$UCFG"
 
 echo "occompact: $FAILS failure(s)"
 [ "$FAILS" = 0 ]

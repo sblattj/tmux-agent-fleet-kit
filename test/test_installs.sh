@@ -309,13 +309,13 @@ check "opencode: git clone pinned to v1.5.3 from the plugin repo" grep -qF "git 
 # goal-plugin.js v1.5.3 forcedCompactionAllowed needs compactAtTokens > 0; plugin options seed every goal.
 ONE_COMPACTOR='[.plugin[] | if type == "array" then . else [., {}] end
   | if (.[0] | test("opencode-goal-pro-max-complete-plugin")) then (.[1].compactAtTokens // 200000) != 0
-    elif (.[0] | test("opencode-compact-at-token-limit")) then ((.[1].limit // 200000) | tostring) != "0"
+    elif (.[0] | test("opencode-compact-at-token-limit")) then ((.[1].limit // 175000) | tostring) != "0"
     else false end | select(.)] | length == 1'
 check "opencode: opencode.json lists the plugin once" jq -e --arg p "file://$pdir" '[.plugin[] | select(. == $p or (type == "array" and .[0] == $p))] | length == 1' "$cdir/opencode.json"
 check "opencode: goal plugin entry turns its own forced compaction off" jq -e --arg p "file://$pdir" '.plugin[0] == [$p, {"compactAtTokens":0}]' "$cdir/opencode.json"
 check "opencode: exactly one compactor is active in opencode.json" jq -e "$ONE_COMPACTOR" "$cdir/opencode.json"
 check "opencode: compact plugin cloned at v0.1.2 from its repo" grep -qF "git clone --depth 1 --branch v0.1.2 https://github.com/sblattj/opencode-compact-at-token-limit $cpdir" "$STUB_LOG"
-check "opencode: opencode.json lists the compact plugin once, after the goal plugin, with the default limit as an option" jq -e --arg g "file://$pdir" --arg c "file://$cpdir" '.plugin == [[$g, {"compactAtTokens":0}], [$c, {"limit":200000}]]' "$cdir/opencode.json"
+check "opencode: opencode.json lists the compact plugin once, after the goal plugin, with the default limit as an option" jq -e --arg g "file://$pdir" --arg c "file://$cpdir" '.plugin == [[$g, {"compactAtTokens":0}], [$c, {"limit":175000}]]' "$cdir/opencode.json"
 check "opencode: tui.json does not list the compact plugin (server plugin only)" jq -e --arg c "file://$cpdir" '(.plugin | index($c)) == null' "$cdir/tui.json"
 check "opencode: tui.json lists the plugin once, as a plain entry" jq -e --arg p "file://$pdir" '.plugin == [$p]' "$cdir/tui.json"
 check "opencode: mcp.fleet entry is local, enabled, runs fleet_mesh.py serve" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcp.fleet == {"type":"local","command":["python3",$m,"serve"],"enabled":true}' "$cdir/opencode.json"
@@ -403,7 +403,7 @@ jq -n --arg g "$g" --arg c "$c" '{plugin: [[$g, {"maxTurns":5, "compactAtTokens"
 inst "$h" opencode.sh --prefix "$h/.local" >/dev/null 2>&1; rc=$?
 eq "opencode (upgrade) exits 0" "$rc" 0
 check "opencode (upgrade): goal tuple keeps its options and gets compactAtTokens 0" jq -e --arg g "$g" '.plugin[0] == [$g, {"maxTurns":5, "compactAtTokens":0}]' "$oj"
-check "opencode (upgrade): plain compact entry gets the default limit option" jq -e --arg c "$c" '.plugin[1] == [$c, {"limit":200000}] and (.plugin | length) == 2' "$oj"
+check "opencode (upgrade): plain compact entry gets the default limit option" jq -e --arg c "$c" '.plugin[1] == [$c, {"limit":175000}] and (.plugin | length) == 2' "$oj"
 check "opencode (upgrade): exactly one compactor is active" jq -e "$ONE_COMPACTOR" "$oj"
 jq -n --arg g "$g" --arg c "$c" '{plugin: [$g, $c]}' > "$oj"
 check "control: the old plain-entry config has two compactors (the check can fail)" bash -c '! jq -e "$1" "$2"' _ "$ONE_COMPACTOR" "$oj"

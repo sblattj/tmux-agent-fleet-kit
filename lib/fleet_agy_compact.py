@@ -9,14 +9,15 @@ tmux in the lane wrapper and on ACP in the host config's env, so no agy user con
 value at the model's window: a model whose window is under the threshold compacts at its window.
 
 The value comes from roles.toml (lib/fleet_roles.py path()): `[compact.agy] threshold`, else `[compact] threshold`,
-else 200000, read by `fleet roles get compact threshold --cli agy` (the shared Q844 reader). When it gives no
+else 175000, capped at 200000 (#700), read by `fleet roles get compact threshold --cli agy` (the shared Q844
+reader). An --env AGY_CLI_AUTO_COMPACT_OVERRIDE above the cap is lowered by lib/fleet_compact_cap.py. When it gives no
 positive count (a roles.toml the check rejects is ignored kit-wide) the default applies.
 """
 import os
 import subprocess
 import sys
 
-DEFAULT = 200000
+DEFAULT = 175000  # lib/fleet_roles.py KIT_COMPACT_THRESHOLD (#700)
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 

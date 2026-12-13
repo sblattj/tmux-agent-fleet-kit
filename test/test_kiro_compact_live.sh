@@ -6,7 +6,7 @@
 # (FLEET_TMUX_SOCKET), roles.toml and source KIRO_HOME, FLEET_NO_DESKS=1; the cleanup kills only its own tmux server.
 # The human's ~/.kiro is never used (test/live_home.sh fingerprints the real homes and fails on a change).
 # Evidence per lane, two design points that differ only in the threshold:
-#   qk1  no roles.toml            -> 200000 tokens
+#   qk1  no roles.toml            -> 175000 tokens (#700)
 #   qk2  [compact.kiro] 100000    -> 100000 tokens
 # The percent the kiro process itself ran with is read from its session.json
 # (_meta.kiro.settings.compaction.autoCompactionThreshold, written by kiro, not by fleet), next to
@@ -90,7 +90,7 @@ lane() { # name threshold
 }
 
 rm -f "$FLEET_ROLES_FILE"
-lane qk1 200000
+lane qk1 175000
 printf '[compact.kiro]\nthreshold = 100000\n' > "$FLEET_ROLES_FILE"
 lane qk2 100000
 

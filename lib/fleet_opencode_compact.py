@@ -15,9 +15,14 @@ to the user's OpenCode config.
                                                    entry on stdout; a missing plugin leaves it unchanged and prints
                                                    one `warn:` line on stderr (exit 0: the launch goes on, loudly)
 
-Threshold rule (the Q844 contract): roles.toml [compact.opencode] threshold, else [compact] threshold, else 200000.
-`fleet roles get compact threshold --cli opencode` (lib/fleet_roles.py) is the one reader;
-when it gives no answer the kit default applies.
+Threshold rule (Q844, Q996): the effective threshold is capped at CAP (200000 tokens) and a user's own setting may
+only go lower, never above. The kit value is roles.toml [compact.opencode] threshold, else [compact] threshold, else
+KIT_DEFAULT (175000); `fleet roles get compact threshold --cli opencode` (lib/fleet_roles.py) is the one reader and
+already caps it; when it gives no answer the kit default applies. The user's limit is the `limit` option of the
+plugin entry with the kit's file URL in the user's global opencode.json (the file install/opencode.sh writes:
+${FLEET_OC_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/opencode}/opencode.json). It counts only when it is a positive
+number (or 150k / 1.5m text) below the kit value; 0 (no forced compaction), a missing or unparsable file, or a
+higher value is ignored. The user's file is only read, never written. `threshold` prints the effective number.
 Env: FLEET_OC_COMPACT_PLUGIN_DIR overrides the plugin dir (tests, a non-default install).
 """
 import json
@@ -28,7 +33,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLI = "opencode"
-KIT_DEFAULT = 200000
+KIT_DEFAULT = 175000
+CAP = 200000
 PLUGIN = "opencode-compact-at-token-limit"
 
 
@@ -47,9 +53,57 @@ def _from_fleet_roles():
     return None
 
 
-def threshold():
+def _parse_limit(v):
+    """A positive token count from a JSON number or the plugin's own text grammar (150000, 150k, 1.5m), else None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        n = v
+    elif isinstance(v, str) and re.fullmatch(r"[0-9]+(\.[0-9]+)?[kKmM]?", v.strip()):
+        t = v.strip()
+        mult = {"k": 1000, "m": 1000000}.get(t[-1].lower(), 1)
+        n = float(t[:-1] if t[-1].isalpha() else t) * mult
+    else:
+        return None
+    return int(n) if n >= 1 else None
+
+
+def user_config_path():
+    d = os.environ.get("FLEET_OC_CONFIG_DIR")
+    if not d:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        d = os.path.join(base, "opencode")
+    return os.path.join(d, "opencode.json")
+
+
+def user_limit(ref):
+    """(limit, file) of the user's own plugin entry for ref in their global opencode.json, or (None, file)."""
+    path = user_config_path()
+    try:
+        with open(path) as f:
+            plugins = json.load(f).get("plugin")
+    except (OSError, ValueError, AttributeError):
+        return None, path
+    if not isinstance(plugins, list):
+        return None, path
+    for p in plugins:
+        if isinstance(p, list) and p and p[0] == ref and len(p) > 1 and isinstance(p[1], dict):
+            return _parse_limit(p[1].get("limit")), path
+    return None, path
+
+
+def threshold(ref=None):
     v = _from_fleet_roles()
-    return KIT_DEFAULT if v is None else v
+    v = KIT_DEFAULT if v is None else v
+    v = min(v, CAP)
+    if ref is None:
+        d, want = plugin_dir()
+        ref = "file://" + (d or want)
+    u, path = user_limit(ref)
+    if u is not None and u < v:
+        sys.stderr.write("note: using the opencode compact limit %d from %s (lower than the kit's %d)\n" % (u, path, v))
+        v = u
+    return min(v, CAP)
 
 
 def plugin_dir():
@@ -87,7 +141,8 @@ def main(argv):
         d, want = plugin_dir()
         if d is None:
             print("warn: OpenCode compact plugin not installed at %s; this lane launches without forced compaction "
-                  "at %d tokens (roles.toml [compact]); run install/opencode.sh" % (want, limit), file=sys.stderr)
+                  "at %d tokens (roles.toml [compact]), so it is not capped at %d tokens; run install/opencode.sh"
+                  % (want, limit, CAP), file=sys.stderr)
         else:
             occ = merge(occ, limit, d)
         print(json.dumps(occ, separators=(",", ":")))
