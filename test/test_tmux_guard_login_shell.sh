@@ -18,6 +18,11 @@
 # (5) the user's own BASH_ENV still runs in a lane's bash
 # (6) fleet doctor's lane login shell check: blocks on a shim without bash-env.sh, ok on this tree
 # LOGIN_TEST_KIT: run against another kit tree (an older checkout) for a red run. Exit 1 on any FAIL.
+# issue #681: tmux guard tests never run on a developer Mac (it may run a live fleet); Linux and CI VMs only
+if [ "$(uname)" = Darwin ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "SKIP test_tmux_guard_login_shell.sh: tmux guard tests run only on Linux (the release gate's Linux leg) and in CI, never on a developer Mac (#681)"
+  exit 0
+fi
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 unset TMUX TMUX_PANE ZDOTDIR BASH_ENV CODEX_HOME

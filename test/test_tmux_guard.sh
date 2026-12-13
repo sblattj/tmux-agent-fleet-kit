@@ -11,6 +11,11 @@
 # (4) allowed forms kill only their own server: -L own, -S own, env -u TMUX with an own TMUX_TMPDIR; FLEET_TMUX_GUARD=0
 # (5) everything else passes straight through (output, exit code)
 # (6) the launcher keeps the guard dir first on PATH and sets FLEET_TMUX_SOCKET_PATH
+# issue #681: tmux guard tests never run on a developer Mac (it may run a live fleet); Linux and CI VMs only
+if [ "$(uname)" = Darwin ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
+  echo "SKIP test_tmux_guard.sh: tmux guard tests run only on Linux (the release gate's Linux leg) and in CI, never on a developer Mac (#681)"
+  exit 0
+fi
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
