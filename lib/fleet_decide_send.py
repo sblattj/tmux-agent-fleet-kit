@@ -216,9 +216,28 @@ def unclear_card(a, cfg):
 
 # ---- who may record a send ----------------------------------------------------------------------------------
 
+def pane_words(a, verb):
+    """The words the human must have typed in the info pane for this mark: sent N, confirm sent N or not sent N, with
+    the card's own number."""
+    with ob.Locked():
+        m = ob.get(ob.load_ledger(), a.id)
+    number = (m.get("sendPreview") or {}).get("number")
+    if type(number) is not int:
+        raise ob.Fail("%s: %s has no card number, so nothing was recorded" % (verb, a.id))
+    if verb == "mark-unsent":
+        return "not sent %d" % number
+    return ("confirm sent %d" if a.confirmed else "sent %d") % number
+
+
 def recorder(a, verb="mark-sent"):
-    """Who records this mark-sent (or mark-unsent, #619): "decide" or "human". Everyone else is refused, OUTBOX
-    included: the desk that sends must not also declare an unclear send delivered, or undo one."""
+    """Who records this mark-sent (or mark-unsent, #619): "decide", "info-pane" (#683: the human typed it in the info
+    pane, checked like a send there) or "human". Everyone else is refused, OUTBOX included: the desk that sends must
+    not also declare an unclear send delivered, or undo one."""
+    if getattr(a, "from_info_pane", False):
+        if verb == "mark-sent" and not a.version:
+            raise ob.Fail("mark-sent: the info pane passes the --version of the card it showed")
+        ob.pane_check(a, verb, pane_words(a, verb))
+        return "info-pane"
     role = ob.caller_role()
     try:
         kind, why = ob.resolve_caller()
@@ -261,8 +280,9 @@ def clock(at):
 
 
 def tell_outbox(row):
-    told = tell(None, "OUTBOX", "[outbox approved %s] Draft %s was approved in DECIDE. Run fleet outbox status."
-                % (row["approval"], row["id"]), "outbox-approved-" + row["approval"])
+    told = tell(None, "OUTBOX", "[outbox approved %s] Draft %s was approved in %s. Run fleet outbox status."
+                % (row["approval"], row["id"], "the info pane" if row.get("frontend") else "DECIDE"),
+                "outbox-approved-" + row["approval"])
     print("OUTBOX: %s. The approval is good until %s; fleet outbox status shows it." % (told, clock(row["at"])))
 
 
@@ -481,7 +501,8 @@ def sent_on_a_word(state_dir, number):
             rows = json.load(f)
         hits = [{"id": mid, "version": (m.get("sendPreview") or {}).get("version"), "number": number, "state": "sent"}
                 for mid, m in rows.items() if isinstance(m, dict) and m.get("state") == "sent"
-                and m.get("sentBy") in ("decide", "human") and (m.get("sendPreview") or {}).get("number") == number]
+                and m.get("sentBy") in ("decide", "human", "info-pane")
+                and (m.get("sendPreview") or {}).get("number") == number]
     except (OSError, ValueError, AttributeError):
         return []
     return hits if len(hits) == 1 else []
@@ -513,7 +534,8 @@ def sent_route(words, state_dir, call_showing):
     if number is not None and not arrived:
         # Undo a send recorded on a person's word, or withdraw an open question about it.
         recorded = [d for d in found["drafts"] if d.get("number") == number
-                    and (d["state"] == "sent" and d.get("sentBy") in ("decide", "human") or d.get("sentAsk"))]
+                    and (d["state"] == "sent" and d.get("sentBy") in ("decide", "human", "info-pane")
+                         or d.get("sentAsk"))]
         if not recorded:
             recorded = sent_on_a_word(state_dir, number)
         if len(recorded) == 1:

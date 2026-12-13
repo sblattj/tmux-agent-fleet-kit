@@ -14,6 +14,7 @@ test_fleet_accounts.py
 test_http_origin.py
 test_inbox_poll.sh
 test_inbox_sources.py
+test_info_pane_send.py
 test_launch_long_text.sh
 test_launch_long_text_cli_goals.sh
 test_learn.sh

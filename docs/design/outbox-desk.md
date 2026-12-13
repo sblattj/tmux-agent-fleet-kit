@@ -235,6 +235,86 @@ To go from copy to send:
 `whosaid drafts send ... --dry-run` runs every check on a receipt without pressing. To go back to copy, set
 `switches.teams` to `false`; drafts already approved for a send then need a new card.
 
+### Approving in the info pane (issue #683)
+
+The human can approve a send from the info pane's view 3 (outbox) as well as from DECIDE. It is the same approval,
+the same record and the same one-time send, and nothing else can approve for them.
+
+- `enter` on a draft runs `fleet outbox preview ID --card --from-info-pane` and shows that card (number, version, the
+  whole text) over the list. An unchanged card keeps its number and version for two hours, so it is the card DECIDE
+  shows too. `esc` closes it.
+- On an open card, `:` opens a prompt. The human types `send N`, `sent N`, `confirm sent N` or `not sent N`, then
+  Enter. Nothing is prefilled. Words for another number, or with no card open, are refused in the pane and nothing
+  runs. There is no batch.
+- `send N` runs `fleet outbox approve ID --version V --words 'send N' --turn T --from-info-pane`: DECIDE's command,
+  so DECIDE's row (`words`, `by: "human"`, `version`, `fingerprint`, `number`, ...), plus `frontend: "info-pane"`
+  and the turn. OUTBOX gets the same inbox line and sends that version once. Exit 4 (the draft changed) opens the new
+  card with "the draft changed; nothing was approved". With `send.enabled` off the card is a copy card and `send N`
+  approves nothing.
+- `sent N` runs `mark-sent` the way DECIDE does: with no matching post it asks (exit 3, nothing recorded) and only
+  `confirm sent N` records it, with `sentBy: "info-pane"`.
+
+The proof that the human typed it is checked inside `preview`, `approve`, `mark-sent` and `mark-unsent` themselves
+when `--from-info-pane` is given (`lib/fleet_info_pane_send.py`), so a caller can't skip it by not using the pane:
+
+1. **The caller.** The nearest ancestor that isn't a shell, `env` or `fleet` itself is this kit's own
+   `lib/fleet_burn_pane.py`, and the only hops between it and the tmux pane process are of those kinds too. Its stdin is that
+   pane's tty. No ancestor is a live lane or was started with a non-empty `FLEET_ROLE`. The pane is the one a desk
+   window names in `@fleet-desk-burn-pane`. `fleet desks up` starts the pane with `FLEET_ROLE` empty, so a server
+   started by a lane passes no role down to it.
+2. **No keys from a tmux command.** The pane installs global hooks at the kit's array index 683 (the human's own
+   hooks keep theirs): `after-send-keys`, `after-paste-buffer` and `after-pipe-pane` each add 1 to the target pane's
+   `@fleet-keys-in`. The pane reads that count only while no key is waiting, and keeps the value from when `:` opened
+   the prompt. `approve` refuses when the count moved since then, when a hook is missing, or when a session, window or
+   pane hook of the same name hides the global one. Commands a hook runs fire no hooks, and one command line can put
+   keys in and then set the count back, so the pane's mark also holds a server-wide tamper mark (`@fleet-keys-tamper`)
+   and the `prefix` and `prefix2` keys. `after-set-hook[683]` adds `h` to the tamper mark on every `set-hook`;
+   `after-set-option[683]` adds `h` when the option set is `prefix`, `prefix2` or a hook name, and `o` when it is one
+   of the kit's own `@fleet-keys-*` options. Options the fleet sets all the time (`@fleet_unread`, the desk options)
+   leave it alone. `approve` refuses when the mark moved, when the tamper mark holds an `o` (reopening the info pane
+   clears it), when a prefix key is one that types text (a letter, a digit, `:`, Space or an Enter: `send-prefix` would
+   type it into the prompt), and when a hook on any scope that isn't the kit's runs a command that can put keys in
+   (`send-keys`, `send-prefix`, `paste-buffer`, `pipe-pane`, `source-file` or an alias) or names `@fleet-keys-`. With
+   such a hook on the server the pane holds no mark at all, so `:` opens no prompt.
+3. **A person's terminal.** At the Enter, an attached client that isn't in control mode has the pane as its current
+   pane and was active within `FLEET_INFO_PANE_ACTIVE_SECS` (default 3) of the typing. No lane, tmux pane or
+   `FLEET_ROLE` is in that client's own ancestry, so a lane's `tmux attach` doesn't count.
+4. **The turn.** The pane writes one row to `outbox/decide-turns.jsonl` per Enter (`id`, `at`, `text` exactly as
+   typed, `human: true`, `frontend: "info-pane"`, `pane`, `keysMark`, `typedAt`), and the verb needs that row: the same
+   pane, the same words, at most 120 seconds old.
+
+Proved with tmux 3.4 (the CI Linux version) and 3.6 (the macOS CI version), in throwaway VMs: `send-keys`,
+`send-keys -K -c CLIENT`, `paste-buffer` and `pipe-pane -I` all bump the count, and typing in an attached client's
+terminal doesn't. tmux 3.4 delivers no `send-keys -K` keys to the pane at all. The first build counted keys only, and
+three probes got past it: `send-keys` then a `set-option` of the count on one command line, `send-keys` run from a
+hook, and an Enter from `send-prefix` (tmux has no `after-send-prefix` hook). Each now has a test that recorded an
+approval before the tamper mark and records none after it (`test/test_info_pane_send.py`, tests 11 to 13).
+
+| Attack | Stopped by |
+|---|---|
+| `tmux send-keys -t INFO ':send 3' Enter` | 2: the count moved |
+| `send-keys -K -c CLIENT` (keys as if from the human's client) | 2: it is still `send-keys`, and the hook fires |
+| `load-buffer` + `paste-buffer`, `pipe-pane -I` | 2 |
+| The human types `send 3` and a command adds Enter, or a command types the words and the human presses Enter | 2: the count moved between `:` and Enter |
+| A hook of the same name set on the pane, window or session to hide the global one | 2: a hidden hook is refused |
+| `send-keys ... \; set-option -p @fleet-keys-in OLD` on one command line | 2: the tamper mark gets an `o` |
+| A `set-hook` whose command runs `send-keys` (commands in a hook fire no hooks), then a command that fires it | 2: the `set-hook` moves the tamper mark; a hook already there is refused by the scan, and the pane holds no mark |
+| `set -g prefix Enter` then `send-prefix` after the human typed the words | 2: the prefix is in the mark, and a prefix that types text is refused |
+| A lane runs `fleet info-pane` in its own shell, or runs `approve --from-info-pane` itself | 1: a lane in the ancestry, or the parent isn't the info pane |
+| A lane opens its own pane running the info pane | 1: it isn't the pane `@fleet-desk-burn-pane` names; if the lane re-points that too, 3 |
+| A wrapper above the pane feeds it keys through a pipe | 1: its stdin isn't the pane's tty, or a hop that isn't a shell |
+| A lane runs `tmux attach` on a pty it owns and types there | 3: the client's ancestry has a lane |
+| A lane reads the screen (`capture-pane`) and types what it saw | 2: there is no on-screen code to steal |
+| A replayed approval | one approval per version, spent before the adapter runs; a changed draft gets a new version and exit 4 |
+
+**Limit, the same as DECIDE's path today** ("an accident guard, not a sandbox"): a process of the same user that
+writes `approvals.jsonl` directly, or removes the hooks, injects keys and puts back both the hooks and the count
+between two checks, isn't caught. Nor is `set-window-option` (`setw`), which fires no hook on tmux 3.4 or 3.6: a
+process that sets a window hook or the prefix through it, injects keys and sets it back, all after the prompt opened,
+gets past check 2. That is a deliberate attack on the kit's own state, the same as editing the ledger; checks 1, 3 and
+4 still stand. The human's call on this floor is decision Q989.
+A `mark-sent` turn isn't checked for reuse; check 1 still needs the info pane as its parent.
+
 ### Moving from 0.x
 
 0.x had no `send.snapshot`, no `switches`, wrote the approval file at approve and left the draft `staged` while the

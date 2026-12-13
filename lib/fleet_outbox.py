@@ -56,7 +56,7 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     duplicates in one chat, compose-box text no draft owns, replies since staging
   fleet outbox preview ID [--card]    DECIDE prints the numbered, masked draft and opaque version (JSON); --card
                                     prints the whole card as plain text, also for a draft with unclear delivery
-  fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID]
+  fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID] [--from-info-pane]
                                     DECIDE relays the human's exact "send NUMBER" for the displayed version, and
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
@@ -122,6 +122,7 @@ import fleet_decide_send as desk  # noqa: E402  the card, status and who records
 import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear deliveries, switches (issue #492)
 import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
 import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft whose facts moved, the stale hold (#557)
+import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
 
 desk.bind(globals())
 
@@ -705,6 +706,17 @@ def resolve_caller():
     return "human", "no fleet lane, fleet launch env or fleet tmux pane above it"
 
 
+def pane_check(a, verb, words=None):
+    """Issue #683: a command run --from-info-pane passes only as the child of the kit's own info pane, for keys the
+    human's own terminal typed there (lib/fleet_info_pane_send.py). Returns the pane id."""
+    try:
+        return ips.check(getattr(a, "turn", None), words, verb, DECIDE_TURNS)
+    except ips.Refused as e:
+        raise Fail("%s: refused from the info pane: %s" % (verb, e))
+    except (OSError, subprocess.SubprocessError):
+        raise Fail("%s: could not resolve the info pane caller" % verb)
+
+
 def require_sender(verb):
     required = SEND_ROLES[verb]
     role = caller_role()
@@ -1078,7 +1090,7 @@ def cmd_drop(a):
 # `sent N`, which can be a slip for `send N`, so from DECIDE it records on one post of the human's own in the chat, or on
 # `confirm sent N` typed after the kit asked. Words that record a send stay undoable with mark-unsent.
 ASK_TTL = 30 * 60
-BY_WORD = ("decide", "human")  # sentBy values a person's word wrote; mark-unsent undoes only these
+BY_WORD = ("decide", "human", "info-pane")  # sentBy values a person's word wrote; mark-unsent undoes only these
 
 
 def sent_ask(m, version=None, ageless=False):
@@ -1097,13 +1109,13 @@ def sent_ask(m, version=None, ageless=False):
 def cmd_mark_sent(a):
     by = desk.recorder(a)
     proof = "human" if by == "human" else None
-    if by == "decide" and a.confirmed:
+    if by in ("decide", "info-pane") and a.confirmed:
         def confirmed(m):
             if not sent_ask(m, a.version):
                 raise Fail("mark-sent: no open sent N question for this card, so nothing was recorded; type sent N "
                            "again and answer its question")
         proof = "confirmed"
-    elif by == "decide":
+    elif by in ("decide", "info-pane"):
         matched = living.posted_once(load_config(), only=a.id, version=a.version)
         with Locked():
             m = get(load_ledger(), a.id)
@@ -1802,7 +1814,10 @@ def mask_notice(mid, version, masked):
 
 
 def cmd_preview(a):
-    require_sender("preview")
+    if getattr(a, "from_info_pane", False):
+        pane_check(a, "preview")
+    else:
+        require_sender("preview")
     cfg = load_config()
     if a.card:
         done = desk.unclear_card(a, cfg)
@@ -1970,7 +1985,7 @@ def cmd_repair_approvals(a):
     return 0
 
 
-def verify_typed_turn(turn_id, words, shown, approvals, required):
+def verify_typed_turn(turn_id, words, shown, approvals, required, frontend=None):
     if not turn_id and not required:
         return
     if not turn_id or any(r.get("turn") == turn_id for r in approvals):
@@ -1992,14 +2007,16 @@ def verify_typed_turn(turn_id, words, shown, approvals, required):
     if len(turns) == 1:
         turn = turns[0]
         seen_at, typed_at = parse_iso(shown["at"]), parse_iso(turn.get("at"))
-        if (turn.get("human") is True and turn.get("text") == words
+        if (turn.get("human") is True and turn.get("text") == words and turn.get("frontend") == frontend
                 and typed_at is not None and seen_at <= typed_at and fresh(turn.get("at"))):
             return
     raise Fail("approve: the recorded DECIDE turn does not match this displayed send")
 
 
 def cmd_approve(a):
-    require_sender("approve")
+    pane = pane_check(a, "approve", a.words) if getattr(a, "from_info_pane", False) else None
+    if not pane:
+        require_sender("approve")
     cfg = load_config()
     desk.require_shown(a.id, a.version)
     with checked_payload(a.id, cfg, "approve") as (_, m, (binding, _, _, fingerprint)):
@@ -2026,7 +2043,7 @@ def cmd_approve(a):
         if earlier:
             row = earlier[-1]
         else:
-            verify_typed_turn(a.turn, words, shown, approvals, needs_turn)
+            verify_typed_turn(a.turn, words, shown, approvals, needs_turn or bool(pane), ips.FRONTEND if pane else None)
             aid = "ap-" + uuid.uuid4().hex
             decision = (a.decision or "").strip() or aid
             row = {"approval": aid, **binding, "number": shown["number"], "version": a.version,
@@ -2034,6 +2051,8 @@ def cmd_approve(a):
                    "at": iso(), "used": False, "maskedCount": shown["maskedCount"]}
             if a.turn:
                 row["turn"] = a.turn
+            if pane:
+                row["frontend"] = ips.FRONTEND
             record_approval(row)
             log("approve", m, approval=aid, words=words, approvedBy=row["by"])
     withdraw_ask(a.id, "send %d" % shown["number"])
@@ -2537,9 +2556,13 @@ def main(argv=None):
     x.add_argument("--confirmed", action="store_true",
                    help="the human typed confirm sent N after the kit asked (DECIDE only)")
     x.add_argument("--by", help="ignored; the checked caller is recorded")
+    x.add_argument("--from-info-pane", action="store_true", help="run by the info pane for the human's words (#683)")
+    x.add_argument("--turn", help="the info pane's turn id for the typed words")
     x = sp.add_parser("mark-unsent")
     x.add_argument("id")
     x.add_argument("--reason", required=True)
+    x.add_argument("--from-info-pane", action="store_true", help="run by the info pane for the human's words (#683)")
+    x.add_argument("--turn", help="the info pane's turn id for the typed words")
     x = sp.add_parser("ll")
     x.add_argument("--all", action="store_true")
     x.add_argument("--json", action="store_true")
@@ -2554,12 +2577,15 @@ def main(argv=None):
     x = sp.add_parser("preview")
     x.add_argument("id")
     x.add_argument("--card", action="store_true", help="print the draft as plain text for the human")
+    x.add_argument("--from-info-pane", action="store_true", help="run by the info pane's view 3 (#683)")
     x = sp.add_parser("approve")
     x.add_argument("id")
     x.add_argument("--words", required=True)
     x.add_argument("--version")
     x.add_argument("--decision", help="optional local decision reference")
     x.add_argument("--turn", help="reference to a recorded human DECIDE turn")
+    x.add_argument("--from-info-pane", action="store_true",
+                   help="run by the info pane for send N the human typed there; needs its --turn (#683)")
     sp.add_parser("send").add_argument("id")
     sp.add_parser("repair-approvals")
     sp.add_parser("log").add_argument("--json", action="store_true")
@@ -2592,6 +2618,7 @@ def main(argv=None):
 
 
 living.bind(globals())
+ips.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
 

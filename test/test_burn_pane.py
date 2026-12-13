@@ -1091,7 +1091,15 @@ class PtyKeys(Base):
         with open(log) as f:
             calls = f.read().splitlines()
         self.assertEqual([c for c in calls if "select-pane" in c], ["-u -S %s select-pane -t %%99 -T INFO" % sock])  # #659
-        self.assertTrue(all(c.startswith("-u -S %s " % sock) and "%99" in c for c in calls), calls)
+        # issue #683: the info pane puts the kit's key-count hooks on its own server, globally, at their own index
+        hooks = [c for c in calls if " set-hook -g " in c]
+        self.assertEqual(sorted(c.split(" set-hook -g ")[1].split(" ")[0] for c in hooks),
+                         ["after-paste-buffer[683]", "after-pipe-pane[683]", "after-send-keys[683]",
+                          "after-set-hook[683]", "after-set-option[683]"], calls)
+        self.assertTrue(all(c.startswith("-u -S %s " % sock) for c in calls), calls)
+        # the rest aim at the pane, or read and reset the server-wide pieces of its key mark (hooks, tamper, prefix)
+        server = re.compile(r" (set-hook|show-hooks|show-options|set-option) -g")
+        self.assertTrue(all("%99" in c or server.search(c) for c in calls if c not in hooks), calls)
         # focus events (tmux focus-events on) win over the poll
         self.press(t, b"\x1b[I")
         self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"))

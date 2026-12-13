@@ -1104,19 +1104,32 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   as a WARN; the draft stays sent here and nothing sends or retries it. Log events `whosaid-closed`,
   `whosaid-close-failed`.
   Last line `OK outbox sync: N change(s), M adapter message(s)`.
-- `preview ID [--card]`: the live DECIDE desk only. JSON by default: `{id, number, version, app, destination, threadId, text,
+- `preview ID [--card] [--from-info-pane]`: the live DECIDE desk only, or the info pane with `--from-info-pane` (below). JSON by default: `{id, number, version, app, destination, threadId, text,
   maskedCount, attachments, mentions?, fullTextCommand?, maskNotice?, delivery: {way, reason}, copiedAt?, earlierTextSent?, sameChat?}`.
   `earlierTextSent` has the ids of drafts (this one or merged into it) whose earlier text already went out, `sameChat` the other open drafts for that chat. `--card` prints plain text: `Draft N: send|copy|delivery
   unclear`, the app, destination, thread, mentions, attachments and masked pieces, the text between `--- text, N lines ---` and
   `--- end of text ---`, what to type, and last `Send card: N ID VERSION`. Hidden characters, and look-alike letters in the names,
   are printed as `\` codes with a WARNING. An unchanged card keeps its number and version for two hours.
-- `approve ID --version V --words 'send N' [--decision DID] [--turn TURN_ID]`: the live DECIDE desk only. Records one approval for
+- `approve ID --version V --words 'send N' [--decision DID] [--turn TURN_ID] [--from-info-pane]`: the live DECIDE desk only,
+  or the info pane with `--from-info-pane` (#683). Records one approval for
   that version, valid for two hours, then writes OUTBOX the inbox line `[outbox approved APPROVAL] ...`, which only wakes it.
   The same version again before it is spent prints `OK already approved, ...` and records nothing. Exit 4: the draft, the way
   (send or copy) or the card changed or expired, and nothing was recorded. Exit 1: any other refusal, a copy card included.
   With `send.require_typed_turn: true`, `--turn` must name an unused row of `outbox/decide-turns.jsonl` (`{id, at, text, human:
-  true}`) with exactly these words. The kit doesn't write that file: without something that does, leave the key false, or every
-  approval is refused.
+  true}`) with exactly these words. The info pane writes those rows for its own approvals; DECIDE doesn't yet, so with only
+  DECIDE leave the key false, or every DECIDE approval is refused.
+- `--from-info-pane` (preview, approve, mark-sent, mark-unsent; #683, lib/fleet_info_pane_send.py): the caller must be the
+  kit's info pane (`fleet_burn_pane.py` in the pane a desk window names in `@fleet-desk-burn-pane`, its stdin that pane's tty,
+  no lane or `FLEET_ROLE` in its ancestry). Every verb but preview also needs `--turn` naming an `outbox/decide-turns.jsonl`
+  row with `frontend: "info-pane"`, that pane, `human: true`, these exact words and the pane's key count, at most 120 seconds
+  old; the pane's key mark unchanged since the prompt opened: its `@fleet-keys-in` count (bumped by the kit's global
+  `after-send-keys[683]`, `after-paste-buffer[683]` and `after-pipe-pane[683]` hooks), the server's `@fleet-keys-tamper`
+  mark (`after-set-hook[683]` and `after-set-option[683]`: an `o` there, from a set of the kit's own `@fleet-keys-*`
+  options, refuses until the info pane is reopened) and the `prefix`/`prefix2` keys; no prefix key that types text; no
+  other hook that runs `send-keys`, `send-prefix`, `paste-buffer`, `pipe-pane` or `source-file`; and an attached, non-control client on that pane, active
+  within `FLEET_INFO_PANE_ACTIVE_SECS` (default 3) of the typing, with no lane, tmux pane or `FLEET_ROLE` above it. A refusal
+  is `FAIL VERB: refused from the info pane: REASON`, exit 1, nothing recorded. The approval row adds `frontend: "info-pane"`;
+  `mark-sent` records `sentBy: "info-pane"` and asks first, exactly as from DECIDE.
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.
   With `{stage_file}` in `adapter.stage`, a draft added here must be staged with its current text first, else `FAIL send: stage the draft ...`, exit 1, nothing spent (#593).

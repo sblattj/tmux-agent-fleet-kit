@@ -25,6 +25,7 @@ The lanes and desks views draw the burn pane's own rows (lib/fleet_burn_pane.py)
 outbox and usage are drawn here. UI() is what fleet_burn_pane.watch_keys runs.
 """
 import os
+import re
 import sys
 import time
 
@@ -139,6 +140,13 @@ def apply(token, st, m, views, run=None):
         return None
     if own:
         return v.key(token, st, m, run)
+    return plain_key(token, st, m, v, run)
+
+
+def plain_key(token, st, m, v, run=None):
+    """The frame's own keys on view v: the selection, the legend, enter, r and quit. A view with own_keys hands the
+    keys it doesn't take back here."""
+    act = act_of(token)
     st["status"] = ""
     its = v.items(m)
     sel = st["sel"].get(v.name)
@@ -174,6 +182,7 @@ LEGEND = [("1-5, tab", "switch view: lanes, calls, outbox, desks, usage"), ("j k
           ("PgUp PgDn", "a page"), ("g G, home end", "first or last row"),
           ("enter", "lanes and desks: fleet attach; calls: what a letter would run"),
           ("a-z", "calls view: answer the selected call (y/n first for one that posts)"),
+          ("enter, :", "outbox view: show the draft's card; then :send N, :sent N, :confirm sent N, :not sent N"),
           ("r", "swap ROUTE in here; tmux prefix R swaps the info pane back"),
           ("?", "this legend (j/k scroll it, Esc closes it)"), ("q", "quit (asks y/n)")]
 
@@ -350,10 +359,17 @@ def outbox_rows(now=None):
                 trail.setdefault(row["id"], []).append("%s %s" % (str(row.get("at") or "?")[11:16], row.get("event")))
     except Exception:
         pass
-    rows = []
+    rows, found = [], statuses()
     for mid, msg in (d or {}).items():
-        if not isinstance(msg, dict) or msg.get("state") in ("sent", "dropped"):
+        if not isinstance(msg, dict) or msg.get("state") == "dropped":
             continue
+        if msg.get("state") == "sent":  # issue #683: a send of the last day stays, dimmed, so the human sees it went
+            try:
+                from fleet_probe import to_epoch
+                if not msg.get("sentAt") or not 0 <= now - to_epoch(msg["sentAt"]) < SENT_SHOWN:
+                    continue
+            except Exception:
+                continue
         text = []
         try:
             with open(ob.body_path(mid)) as f:
@@ -369,7 +385,8 @@ def outbox_rows(now=None):
         rows.append({"id": mid, "state": msg.get("state") or "?", "channel": msg.get("app") or "?",
                      "target": msg.get("chat") or "?", "topic": msg.get("topic") or "",
                      "from": msg.get("from") or msg.get("source") or "", "at": at, "age": age, "text": text,
-                     "trail": trail.get(mid, [])[-4:]})
+                     "trail": trail.get(mid, [])[-4:], "status": (found.get(mid) or {}).get("state"),
+                     "number": (found.get(mid) or {}).get("number")})
     rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
     return rows
 
@@ -380,15 +397,92 @@ def age_text(secs):
     return "%dm" % (secs // 60) if secs < 3600 else "%dh" % (secs // 3600) if secs < 86400 else "%dd" % (secs // 86400)
 
 
+#: issue #683: one marker per draft state, so the list reads the same with no color (NO_COLOR), and its palette class
+#: (lib/fleet_burn_pane.py PALETTE). Keys are the states `fleet outbox status --json` gives, plus staged.
+STATE_MARK = {"waiting": ("READY", "work"), "staged": ("STAGED", "acc"), "approved": ("APPROVED", "used"),
+              "sending": ("SENDING", "used"), "sent": ("SENT", "dim"), "copy": ("COPY", "wait"),
+              "unclear": ("UNCLEAR", "hot"), "unreadable": ("FAILED", "hot"), "expired": ("EXPIRED", "rest"),
+              "old approval, not used": ("EXPIRED", "rest"), "not verified": ("DRAFT", "idle"),
+              "texts waiting to be combined": ("MERGE", "idle")}
+CHANNEL_STYLE = {"teams": "used", "slack": "new", "outlook": "rest", "email": "rest", "mail": "rest",
+                 "imessage": "work", "sms": "work"}
+SENT_SHOWN = 24 * 3600  # sent drafts stay in the list this long, dimmed
+SEND_WORDS = re.compile(r"send\s+([1-9]\d*)", re.I)
+
+
+def mark_of(r):
+    """(marker, palette class) of one outbox row."""
+    state = r.get("status") or ""
+    if r.get("state") == "staged" and state in ("waiting", "expired", "old approval, not used"):
+        state = "staged"
+    return STATE_MARK.get(state, ((state or r.get("state") or "?").upper()[:8], "idle"))
+
+
+def statuses():
+    """{id: the draft's entry in `fleet outbox status --json`}, read in process (lib/fleet_decide_send.py status())."""
+    try:
+        import fleet_outbox as ob
+        entries, _ = ob.desk.status()
+    except Exception:
+        return {}
+    return {e["id"]: e for e in entries if isinstance(e, dict) and e.get("id")}
+
+
+def pane_tmux(*args):
+    """tmux on the info pane's own server, from its $TMUX; the output, or None."""
+    import subprocess
+    import fleet_burn_pane as bp
+    argv = bp.own_tmux(*args)
+    if not argv:
+        return None
+    try:
+        p = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
 class OutboxView(PlainView):
-    """Pieces outboxrows (id, channel, target, state, age) and outboxdetail (draft text, state trail, what send
-    does)."""
+    """Pieces outboxrows (id, channel, target, state with its marker, card number, age) and outboxdetail (draft text,
+    state trail, what send does). Issue #683: enter shows the draft's whole card (the one `fleet outbox preview ID
+    --card` prints, with its version); `:` opens a prompt for the human's own words for that one card: send N,
+    sent N, confirm sent N or not sent N. They run the same commands DECIDE runs, with --from-info-pane, and those
+    commands check themselves that the human typed them here (lib/fleet_info_pane_send.py)."""
     name = "outbox"
+    own_keys = True
+    keyhint = "1-5 views  j/k select  enter card  : send N  ? keys  q quit"
+
+    def __init__(self, runner=None, tmux=None):
+        self.runner = runner  # (args) -> (rc, stdout, stderr); default fleet_lc_tui.run_fleet
+        self.tmux = tmux or pane_tmux
+
+    # ---- state
+    def sub(self, st):
+        if st.get("ob") is None:
+            st["ob"] = {"prompt": None, "mark": None, "card": None, "msg": "", "keysIdle": None}
+        return st["ob"]
+
+    def prompting(self, st):
+        return self.sub(st)["prompt"] is not None
+
+    def legend_on(self, st):
+        return bool(st.get("legend"))
+
+    def legend(self, width):
+        return legend_lines(width)
+
+    def selected(self, st):
+        self._st = self.sub(st)  # what list_lines and detail_lines draw: the card, when one is open
+        return None if self._st["card"] else st["sel"].get(self.name)
 
     def items(self, m):
         return [r["id"] for r in m.get("outbox") or []]
 
+    # ---- what it draws
     def list_lines(self, m, width, sel):
+        card = getattr(self, "_st", {}).get("card")
+        if card:
+            return [Row("  " + ln) for ln in card["lines"]]
         if "outboxrows" not in m.get("on", pieces.ALL):
             return ["  (outbox rows switched off: info_pieces_off)"]
         rows = m.get("outbox")
@@ -396,25 +490,194 @@ class OutboxView(PlainView):
             return ["  outbox: ? (ledger not readable)"]
         if not rows:
             return ["  no open drafts"]
-        return [Row("%s %-20s %-8s %-18s %-9s %4s" % (">" if r["id"] == sel else " ", r["id"][:20], r["channel"][:8],
-                                                     r["target"][:18], r["state"], age_text(r["age"])), r["id"])
-                for r in rows]
+        out = []
+        for r in rows:
+            mark, style = mark_of(r)
+            number = "#%d" % r["number"] if type(r.get("number")) is int else ""
+            text = "%s %-20s %-8s %-18s %-9s %4s %-8s %s" % (">" if r["id"] == sel else " ", r["id"][:20],
+                                                            r["channel"][:8], r["target"][:18], r["state"][:9],
+                                                            age_text(r["age"]), mark, number)
+            row = Row(text, r["id"])
+            row.spans = [(23, 31, CHANNEL_STYLE.get(r["channel"].lower(), "acc")), (66, 66 + len(mark), style)]
+            row.dim = mark == "SENT"
+            out.append(row)
+        return out
 
     def detail_lines(self, m, sel, width):
+        sub = getattr(self, "_st", {})
+        if sub.get("card"):
+            c = sub["card"]
+            if c["way"] == "copy":
+                return ["  copy it by hand, then :sent %d here; esc closes the card" % c["number"]]
+            return ["  :send %d sends this exact version once (OUTBOX sends it); esc closes the card" % c["number"],
+                    "  j/k scroll the card"]
         if "outboxdetail" not in m.get("on", pieces.ALL):
             return []
         r = next((x for x in m.get("outbox") or [] if x["id"] == sel), None)
         if not r:
             return ["  j/k picks a draft; its detail shows here"]
-        out = ["  %s  %s to %s, %s" % (r["id"], r["channel"], r["target"], r["state"])]
+        mark, _ = mark_of(r)
+        out = ["  %s  %s to %s, %s (%s)" % (r["id"], r["channel"], r["target"], r["state"], mark)]
         out += ["  | " + ln for ln in r["text"]] or ["  | ? (no draft text kept)"]
         if r["trail"]:
             out.append("  trail  " + ", ".join(r["trail"]))
-        out.append("  send: only the human's send NUMBER in DECIDE sends this exact version, once")
+        out.append("  send: enter shows its card; the human's send N here or in DECIDE sends it, once")
         return out
 
-    def enter(self, m, sel):
-        return None
+    def paint(self, ln, text, width, g, color, selected, st):
+        if selected and not color:
+            return "> " + text[2:] if text.startswith("  ") else text
+        if not color:
+            return text
+        import fleet_burn_pane as bp
+        if selected:
+            return "\x1b[7m" + text + " " * max(0, width - _width(text)) + "\x1b[0m"
+        spans = [(a, min(b, len(text)), c) for a, b, c in getattr(ln, "spans", ()) if a < len(text)] \
+            if text == str(ln)[:len(text)] else []
+        if getattr(ln, "dim", False):
+            return bp.SGR["dim"] + text + bp.RESET
+        out, at = "", 0
+        for a, b, c in sorted(spans):
+            out += text[at:a] + bp.SGR[c] + text[a:b] + bp.RESET
+            at = b
+        return out + text[at:]
+
+    def footer(self, width, st):
+        sub = self.sub(st)
+        if st.get("prompt") == "quit":
+            return "quit? y/n"
+        if sub["prompt"] is not None:
+            return ":" + sub["prompt"] + "_"
+        return sub["msg"] or st.get("status") or ""
+
+    # ---- keys
+    def idle(self, st, input_waiting):
+        """Read the pane's key mark (ips.mark_now: the key counter, the tamper mark, the prefix keys) while no key
+        waits (issue #683): the mark a prompt opened later starts from. A tmux command that puts keys in moves the
+        counter before the keys can be read, so a read with keys waiting is dropped."""
+        sub = self.sub(st)
+        if sub["prompt"] is not None:
+            return
+        import fleet_info_pane_send as ips
+        value = ips.mark_now(self.tmux, "{pane}")
+        # None (a hook that can inject keys, the kit's own options set): no mark, so : can't open a prompt
+        if value is None or not input_waiting():
+            sub["keysIdle"] = value
+
+    def key(self, token, st, m, run):
+        sub = self.sub(st)
+        self._st = sub
+        act = act_of(token)
+        if sub["prompt"] is not None:
+            if token == "enter":
+                words, sub["prompt"] = sub["prompt"], None
+                sub["msg"] = self.submit(words.strip(), sub, m)
+            elif token == "esc" or token == "ctrl-c":
+                sub["prompt"], sub["msg"] = None, "nothing typed, nothing recorded"
+            elif token == "backspace":
+                sub["prompt"] = sub["prompt"][:-1]
+            elif len(token) == 1 and len(sub["prompt"]) < 40:
+                sub["prompt"] += token
+            return None
+        if token == ":":
+            if sub["keysIdle"] is None:
+                sub["msg"] = ("no clean key mark yet (a tmux hook that can type, or the kit's key options were set); "
+                              "type : again in a second, or reopen the info pane")
+            else:
+                sub["prompt"], sub["mark"], sub["msg"] = "", sub["keysIdle"], ""
+            return None
+        if sub["card"]:
+            if act == "close":
+                sub["card"], sub["msg"] = None, ""
+                return None
+            if act in ("down", "up", "pgdn", "pgup", "home", "end"):
+                step = {"down": 1, "up": -1, "pgdn": st["page"], "pgup": -st["page"], "home": -10 ** 9,
+                        "end": 10 ** 9}[act]
+                st["top"][self.name] = max(0, st["top"].get(self.name, 0) + step)
+                return None
+        if act == "enter" and not sub["card"] and not st.get("legend"):
+            sel = st["sel"].get(self.name)
+            if sel in self.items(m):
+                sub["msg"] = self.open_card(sel, sub, st)
+            return None
+        sub["msg"] = ""
+        return plain_key(token, st, m, self, run)
+
+    # ---- the commands
+    def fleet(self, args):
+        if self.runner:
+            return self.runner(args)
+        import fleet_lc_tui as lt
+        return lt.run_fleet(args, 30)
+
+    def open_card(self, mid, sub, st):
+        rc, out, err = self.fleet(["outbox", "preview", mid, "--card", "--from-info-pane"])
+        lines = out.rstrip("\n").splitlines()
+        last = re.fullmatch(r"Send card: (\d+) (\S+) ([0-9a-f]+)", lines[-1]) if lines else None
+        if rc != 0 or not last or last[2] != mid:
+            sub["card"] = None
+            return "card: " + (_last(err) or _last(out) or "exit %d" % rc)
+        first = lines[0] if lines else ""
+        sub["card"] = {"id": mid, "number": int(last[1]), "version": last[3], "lines": lines,
+                       "way": "copy" if "copy" in first.lower() or "unclear" in first.lower() else "send"}
+        st["top"][self.name] = 0
+        return "card %d: %s" % (int(last[1]), mid)
+
+    def turn(self, words, sub):
+        import fleet_outbox as ob
+        import fleet_info_pane_send as ips
+        return ips.write_turn(ob.DECIDE_TURNS, words, os.environ.get("TMUX_PANE") or "", sub["mark"])
+
+    def submit(self, words, sub, m):
+        """One Enter on the prompt: the words for one card, never a batch."""
+        send = SEND_WORDS.fullmatch(words)
+        card = sub["card"]
+        if send:
+            number = int(send[1])
+            if not card or card["number"] != number:
+                return "send %d: open that draft's card first (enter on its row), then type send with its number" \
+                    % number
+            words = "send %d" % number
+            tid = self.turn(words, sub)
+            rc, out, err = self.fleet(["outbox", "approve", card["id"], "--version", card["version"], "--words", words,
+                                       "--turn", tid, "--from-info-pane"])
+            if rc == 0:
+                sub["card"] = None
+                return "approved draft %d (%s): OUTBOX sends this version once" % (number, card["id"])
+            if rc == 4:
+                again = self.open_card(card["id"], sub, {"top": {}})
+                return "the draft changed; nothing was approved. Its new card is shown (%s)" % again
+            return "nothing was approved: " + (_last(err) or _last(out) or "exit %d" % rc)
+        import fleet_outbox as ob
+        try:
+            route = ob.desk.sent_route(words, ob.STATE, lambda: False)
+        except ValueError as e:
+            return str(e)
+        if route is None:
+            return "type send N, sent N, confirm sent N or not sent N for the card shown"
+        if card and route.get("id") != card["id"]:
+            return "%s is for %s, not the card shown; open its card first" % (route["words"], route["id"])
+        run = route.get("run") or []
+        if run[2:3] == ["mark-sent"]:
+            args = run[1:] + ["--from-info-pane"]
+        elif run[2:3] == ["mark-unsent"]:
+            args = ["outbox", "mark-unsent", route["id"], "--reason", "%s, the human said in the info pane"
+                    % route["words"], "--from-info-pane"]
+        elif run:
+            return "%s: answer this one in DECIDE (an unclear send)" % route["words"]
+        else:
+            return route.get("note") or "nothing to record"
+        tid = self.turn(route["words"], sub)
+        rc, out, err = self.fleet(args + ["--turn", tid])
+        text = _last(out) if rc in (0, 3) else _last(err) or _last(out) or "exit %d" % rc
+        return "%s: %s" % (route["words"], text)
+
+
+def _last(text):
+    """The last line of a command's output, without the prefixes the pane's own message already says."""
+    lines = [ln for ln in (text or "").splitlines() if ln.strip()]
+    last = lines[-1].strip() if lines else ""
+    return re.sub(r"^(FAIL |ERROR )?(\w[\w-]*: )?(refused from the info pane: )?", "", last)
 
 
 # ---------------------------------------------------------------- lanes and desks views (the burn pane's rows)
@@ -777,6 +1040,20 @@ class UI:
 
     def new_state(self):
         return new_state(self.views)
+
+    def start(self):
+        """Issue #683: put the kit's key-injection hooks on this pane's tmux server (lib/fleet_info_pane_send.py)."""
+        import fleet_info_pane_send as ips
+        return ips.install_hooks(pane_tmux)
+
+    def idle_every(self, st):
+        """How often the pane wakes to read its key counter: each second while the outbox view shows."""
+        return 1.0 if st.get("view") == "outbox" else None
+
+    def idle(self, st, input_waiting):
+        v = view_of(self.views, st["view"])
+        if hasattr(v, "idle"):
+            v.idle(st, input_waiting)
 
     def apply(self, token, st, m):
         out = apply(token, st, m, self.views, run=self.run)

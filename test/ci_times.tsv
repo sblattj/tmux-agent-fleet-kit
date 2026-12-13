@@ -439,4 +439,5 @@ test_migration_panes.py	9.0
 test_migration_after_0x.py	1.0
 test_isolation_guard.py	1.5
 test_codex_role_hooks.py	3.0
+test_info_pane_send.py	60.0
 test_info_pieces.py	5.0

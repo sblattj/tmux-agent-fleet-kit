@@ -8,6 +8,7 @@ Run: python3 -m unittest test/test_info_pieces.py
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -315,12 +316,60 @@ class Frame(Base):
         self.V.apply("3", st, self.m, self.views)
         self.V.apply("down", st, self.m, self.views)
         out = self.frame(st, width=90)
+        # sending is off in this test's outbox.json, so a verified draft is one to copy by hand
         self.assertTrue(any(x.startswith("> d1") and "teams" in x and "release-room" in x and "verified" in x
-                            and x.rstrip().endswith("2h") for x in out), out)
+                            and re.search(r" 2h COPY ", x) for x in out), out)
         self.assertIn("  | the notes are up", out)
         self.assertIn("  trail  10:00 add, 10:05 verify", out)
-        self.assertIn("  send: only the human's send NUMBER in DECIDE sends this exact version, once", out)
+        self.assertIn("  send: enter shows its card; the human's send N here or in DECIDE sends it, once", out)
+        self.assertTrue(all(len(x) <= 90 for x in out), [x for x in out if len(x) > 90])
         self.assertEqual(sorted((r, sorted(fs)) for r, _, fs in os.walk(odir)), before)
+
+    def outbox_model(self):
+        """One row per state marker (issue #683), each on its own channel."""
+        rows = []
+        for i, (status, state) in enumerate((("waiting", "verified"), ("waiting", "staged"), ("approved", "verified"),
+                                             ("sending", "verified"), ("sent", "sent"), ("copy", "verified"),
+                                             ("unclear", "verified"), ("unreadable", "verified"),
+                                             ("expired", "verified"), ("not verified", "draft"))):
+            rows.append({"id": "d%d" % i, "channel": ("teams", "slack", "outlook", "imessage")[i % 4],
+                         "target": "room", "state": state, "status": status, "number": i + 1, "age": 60,
+                         "text": ["hi"], "trail": []})
+        return rows
+
+    def test_outbox_markers_read_without_color(self):
+        """NO_COLOR: each state has its own text marker, and nothing on screen is an escape."""
+        self.m["outbox"] = self.outbox_model()
+        st = self.V.new_state(self.views)
+        self.V.apply("3", st, self.m, self.views)
+        out = self.frame(st, width=90)
+        want = {"d0": "READY", "d1": "STAGED", "d2": "APPROVED", "d3": "SENDING", "d4": "SENT", "d5": "COPY",
+                "d6": "UNCLEAR", "d7": "FAILED", "d8": "EXPIRED", "d9": "DRAFT"}
+        for mid, mark in want.items():
+            row = next((x for x in out if x[2:].startswith(mid + " ")), None)
+            self.assertIsNotNone(row, (mid, out))
+            self.assertEqual(row[66:66 + len(mark)], mark, (mid, row))
+            self.assertIn("#%d" % (int(mid[1:]) + 1), row)
+        self.assertFalse(any("\x1b" in x for x in out), out)
+        print("PASS NO_COLOR: one text marker per outbox state, no escapes")
+
+    def test_outbox_colors_by_state_and_channel(self):
+        import fleet_burn_pane as bp
+        self.m["outbox"] = self.outbox_model()
+        st = self.V.new_state(self.views)
+        self.V.apply("3", st, self.m, self.views)
+        out = self.V.screen(self.m, 90, 24, st, self.views, self.h, color=True)
+        style = {"READY": "work", "STAGED": "acc", "APPROVED": "used", "UNCLEAR": "hot", "FAILED": "hot",
+                 "COPY": "wait", "EXPIRED": "rest"}
+        for mark, cls in style.items():
+            self.assertTrue(any(bp.SGR[cls] + mark + bp.RESET in x for x in out), (mark, cls))
+        self.assertTrue(any(bp.SGR["used"] + "teams   " + bp.RESET in x for x in out), out)
+        self.assertTrue(any(bp.SGR["new"] + "slack   " + bp.RESET in x for x in out), out)
+        sent = next(x for x in out if "d4 " in x)
+        self.assertTrue(sent.startswith(bp.SGR["dim"]), sent)  # a sent draft is dimmed whole
+        plain = [re.sub(r"\x1b\[[0-9;]*m", "", x) for x in out]
+        self.assertEqual(plain, self.V.screen(self.m, 90, 24, st, self.views, self.h, color=False))
+        print("PASS color: outbox markers by state, channels by channel, sent dimmed; same text as NO_COLOR")
 
     def test_outbox_view_without_a_ledger_reads_nothing_and_writes_nothing(self):
         before = sorted(os.walk(os.environ["FLEET_STATE"]))

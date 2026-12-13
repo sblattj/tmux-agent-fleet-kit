@@ -1359,6 +1359,11 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
     st, model, failed, due, poll_at, pending, dirty = ui.new_state(), None, None, 0.0, 0.0, b"", True
     color = use_color(out)
     in_tmux = own_tmux() is not None
+    if in_tmux and hasattr(ui, "start"):
+        try:
+            ui.start()
+        except Exception:  # the hooks are checked again at each send; the pane keeps drawing
+            pass
     try:
         termios.tcsetattr(fd, termios.TCSANOW, mode)
         out.write("\x1b[?25l\x1b[?1004h\x1b[H\x1b[J")  # 1004: the terminal (tmux with focus-events on) reports focus
@@ -1392,8 +1397,16 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
             wait = due - time.monotonic()
             if in_tmux and not st["focusEvents"]:
                 wait = min(wait, poll_at - time.monotonic())
+            every = ui.idle_every(st) if in_tmux and hasattr(ui, "idle_every") else None
+            if every:
+                wait = min(wait, every)
             watched = [wake_r] + ([fd] if fd is not None else [])
             ready, _, _ = select.select(watched, [], [], max(0.0, wait))
+            if not ready and every and fd is not None:  # issue #683: no key waits, so read the key counter now
+                try:
+                    ui.idle(st, lambda: bool(select.select([fd], [], [], 0)[0]))
+                except Exception:
+                    pass
             if wake_r in ready:  # a drag sends a burst: wait until it settles (bounded), then draw once
                 drain_pipe(wake_r)
                 settle = time.monotonic() + 1.0

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- Send from the info pane (fixes #683). In view 3 (outbox), `enter` shows a draft's whole card (the one DECIDE shows, with its number and version), and `:` then `send N` approves that one version: the same `fleet outbox approve` row DECIDE writes, plus `frontend: "info-pane"`, and OUTBOX sends it once. A changed draft is refused (exit 4) and its new card shown; a copy draft takes `sent N`, then `confirm sent N`; there is no batch. The commands check for themselves that the human typed the words (`--from-info-pane`, `lib/fleet_info_pane_send.py`): the caller is the kit's own info pane in the pane a desk window names, reading its own tty, with no lane or `FLEET_ROLE` above it; the kit's tmux hooks count keys put in by `send-keys`, `paste-buffer` or `pipe-pane`, and a tamper mark catches a `set-hook`, a set of the count or of the prefix keys, so any since the prompt opened refuse it (as does a foreign hook that can type, or a prefix key that types text); and an attached person's terminal, not a lane's, typed in that pane. The design note (docs/design/outbox-desk.md) has each attack and its limit. `fleet desks up` now starts the info pane with `FLEET_ROLE` empty.
+- Outbox colors (#683): each row in view 3 has a state word (`READY`, `STAGED`, `APPROVED`, `SENDING`, `SENT`, `COPY`, `UNCLEAR`, `FAILED`, `EXPIRED`, `DRAFT`, `MERGE`) in the info pane's palette and its channel colored by app; with `NO_COLOR` the word alone carries the state. Sent drafts stay listed, dimmed, for 24 hours, and each row shows its card number.
+
 ## v1.0.11 (2026-12-12)
 
 ### Fixed
