@@ -23,6 +23,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from own_tmux import kill_own_tmux  # noqa: E402
+from loopback_httpd import Server  # noqa: E402  no reverse DNS lookup at bind (#367)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = os.path.join(ROOT, "lib")
@@ -152,7 +153,7 @@ class WakeSigninGuardTest(unittest.TestCase):
                         "-y", "30", "sleep 600"], check=True)
         self.pane = self.tm("display-message", "-p", "-t", "w", "#{pane_id}").strip()
         _Posts.seen = []
-        self.httpd = http.server.HTTPServer(("127.0.0.1", 0), _Posts)
+        self.httpd = Server(("127.0.0.1", 0), _Posts)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         self.addCleanup(self.httpd.shutdown)
 
