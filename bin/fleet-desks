@@ -56,7 +56,8 @@
 #           LEARN (LEARN 60% over INBOX 40% in the right column; WATCH and its status pane keep the left). With LEARN
 #           down it opens beside WATCH, and with both down it gets its own deskB window. Its kit wake is cron:15m.
 # Every desk pane is tagged @fleet-desk <role>. Idempotent: a desk whose roster pane is live is left alone, so a rerun
-# on a live fleet prints '<D> already live' for each desk and launches nothing; a fleet from before AUTH gets AUTH split
+# on a live fleet prints '<D> already live' for each desk and launches nothing (a server with no session has no live
+# desk; tmux that can't answer stops the run, #677); a fleet from before AUTH gets AUTH split
 # above its live ROUTE and deskA tidied (no pane id changes). Every run (live desks too) then puts
 # window deskA at tmux index 0, deskB at 1 and deskC at 2: a window already there swaps to the desk's old index, and
 # no pane or window id changes. Lanes open at index 3 and up (fleet launch). A dead desk is relaunched into its
@@ -333,6 +334,16 @@ left_down() { # desk -> the line for a desk this run may not launch
   echo "$1 not in $only_src: left down$how"
 }
 [ -d "$dir" ] || die "directory does not exist: $dir"
+# issue #677: live() counts a pane whose owner can't be told as live, so a desk on it would be reported 'already live'
+# and never started. A server with no session (or none at all) has no panes, so its desks are down; only when tmux
+# itself can't answer, or a desk's pane can't be read, does desks up say so and stop before it launches anything
+unk=$(pane_owner unknown --no-dead ROUTE DECIDE AUTH WATCH LEARN BROWSE LISTEN OUTBOX INBOX ORCHESTRATOR DECISIONS LISTENER 2>&1) ||
+  die "could not check the desks' panes: $unk"
+case $unk in
+  "") ;;
+  tmux) die "tmux${SOCKET:+ -L $SOCKET} did not answer list-panes, so whether the desks are live can't be told: desks up stops, nothing launched" ;;
+  *) die "can't tell whether $(printf '%s' "$unk" | tr '\n' ' ')is live (its pane's start command can't be read): desks up stops, nothing launched" ;;
+esac
 if [ -n "$hdir" ]; then
   [ -d "$hdir" ] || die "--handoff: not a directory: $hdir"
   hdir=$(cd "$hdir" && pwd -P)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """lib/fleet_pane_owner.py (issue #388): whose pane is it, from the pane's start command. No tmux server: a fake tmux
 answers list-panes. The fleet commands on a real private server are in test_pane_ownership.sh."""
+import io
 import os
 import shutil
 import sys
@@ -139,8 +140,43 @@ class TestSnapshot(Base):
     def test_no_answer_is_none(self):
         self.fake("echo 'error connecting to /tmp/x (Permission denied)' >&2; exit 1\n")
         self.assertIsNone(po.snapshot())
-        self.fake("exit 0\n")
+        # no pane read while list-sessions names a session: the output can't be read
+        self.fake("case \"$*\" in *list-sessions*) echo '$0' ;; esac; exit 0\n")
         self.assertIsNone(po.snapshot())
+        # list-panes fails for a reason not known, and list-sessions can't answer either
+        self.fake("echo 'no current target' >&2; exit 1\n")
+        self.assertIsNone(po.snapshot())
+
+    def test_a_server_with_no_session_is_empty(self):
+        # issue #677: tmux 3.6b answers list-panes -a on a server with no session `no current target`, rc 1;
+        # list-sessions answers rc 0 with nothing. Every recorded pane is gone there, never unknown
+        self.fake("case \"$*\" in *list-sessions*) exit 0 ;; esac; echo 'no current target' >&2; exit 1\n")
+        self.assertEqual(po.snapshot(), {})
+        self.fake("exit 0\n")  # rc 0 and no pane, and list-sessions agrees there is no session
+        self.assertEqual(po.snapshot(), {})
+        os.makedirs(os.path.join(self.state), exist_ok=True)
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            f.write('{"ROUTE": {"pane": "%1"}}')
+        self.assertEqual(po.entry_state("ROUTE", {"pane": "%1"}), po.GONE)
+
+    def test_unknown_cli(self):
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            f.write('{"ROUTE": {"pane": "%1"}, "DECIDE": {"pane": "%2"}, "AUTH": {}}')
+        self.fake("case \"$*\" in *list-sessions*) exit 0 ;; esac; echo 'no current target' >&2; exit 1\n")
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            self.assertEqual(po.main(["unknown", "--no-dead"]), 0)
+        self.assertEqual(out.getvalue(), "")  # no session: every pane gone, nothing unknown
+        self.fake("echo 'error connecting to /tmp/x (Permission denied)' >&2; exit 1\n")
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            po.main(["unknown", "ROUTE"])
+        self.assertEqual(out.getvalue(), "tmux\n")
+        self.fake("printf '%%1\\t0\\t7\\t0\\t\"bash " + self.state + "/launch/ROUTE.sh\"\\n%%2\\t0\\t7\\t0\\n'\n")  # %2: no start command
+        out = io.StringIO()
+        with mock.patch("sys.stdout", out):
+            po.main(["unknown", "ROUTE", "DECIDE", "AUTH", "NOROW"])
+        self.assertEqual(out.getvalue(), "DECIDE\n")
 
 
 if __name__ == "__main__":

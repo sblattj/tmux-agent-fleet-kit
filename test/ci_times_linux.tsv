@@ -148,6 +148,7 @@ test_desks_restart_stale_pane.sh	69.0
 test_desks_retired.py	7.3
 test_desks_retired_set.sh	72.1
 test_desks_retired_set_timer.sh	36.9
+test_desks_up_empty_server.sh	35.0
 test_doctor.sh	100.2
 test_eval_route_score.py	0.4
 test_explain.py	1.2
