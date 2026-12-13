@@ -1255,9 +1255,16 @@ cmd_launch() {
     effort=$(jq -r '.effort // empty' <<< "$previous")
     effortsrc=$saved_effort_source
   else
-    local eqerr=/dev/stderr
-    [ "$modelflag" = 1 ] || eqerr=/dev/null  # the model lookup will report an invalid file
-    if erow=$(python3 "$ROOT/lib/fleet_roles.py" get effort "$role" --cli "$cli" --source 2>"$eqerr") && [[ "$erow" == *$'\t'* ]]; then
+    # Without --model the model lookup will report an invalid file, so this one stays quiet. With --model it reports on
+    # the inherited stderr: never 2>/dev/stderr, which on Linux reopens a file target at offset 0, so the launcher's
+    # next stderr line overwrites the warning (issue #715).
+    local erc=0
+    if [ "$modelflag" = 1 ]; then
+      erow=$(python3 "$ROOT/lib/fleet_roles.py" get effort "$role" --cli "$cli" --source) || erc=$?
+    else
+      erow=$(python3 "$ROOT/lib/fleet_roles.py" get effort "$role" --cli "$cli" --source 2>/dev/null) || erc=$?
+    fi
+    if [ "$erc" = 0 ] && [[ "$erow" == *$'\t'* ]]; then
       effort=${erow%%$'\t'*}
       effortsrc=${erow#*$'\t'}
     else

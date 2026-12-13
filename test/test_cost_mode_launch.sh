@@ -165,6 +165,14 @@ printf '[model]\nworker = \n' > "$FILE"; export FLEET_ROLES_FILE=$FILE
 dry claude --model haiku W8 prompt "$T/prompt.txt"
 t "explicit --model with a broken roles.toml: effort lookup warns" has "$ERR" 'roles.toml'
 t "explicit --model wins even with a broken roles.toml" has "$OUT" '--model haiku'
+# issue #715: the lookup's warning survives a later launcher stderr line when stderr is a FILE (dry sends it to $T/err).
+# 2>/dev/stderr reopened that file at offset 0 on Linux, so the next line wrote over it. A stub node on PATH (no node
+# line) and rules scope lanes with no AGENTS.fleet.md (a warn line after the lookup) make this hold with or without node.
+mkdir -p "$T/nodebin"; printf '#!/bin/sh\nexit 0\n' > "$T/nodebin/node"; chmod +x "$T/nodebin/node"
+PATH="$T/nodebin:$PATH" FLEET_RULES_SCOPE=lanes dry claude --model haiku W9 prompt "$T/prompt.txt"
+t "#715 node on PATH: no node line (control)" hasnt "$ERR" 'node for W9'
+t "#715 a later launcher stderr line follows the lookup (control)" has "$ERR" 'warn: rules scope is lanes'
+t "#715 stderr to a file: the roles.toml WARN line is whole" bash -c 'printf "%s\n" "$1" | grep -q "^fleet: .*roles\.toml: WARN 1 bad key ignored, the rest of the file applies"' _ "$ERR"
 export FLEET_ROLES_FILE=$NOFILE
 export FLEET_COST_MODE=off
 dry claude G3 goal "$T/cond-g3.json.txt"
