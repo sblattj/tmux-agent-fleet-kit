@@ -30,7 +30,8 @@ CARD_EVERY = 5  # answered calls between two cards
 DEADLINE = datetime.timedelta(minutes=30)  # the queue's own limit for a call that is due soon
 LOCK_WAIT = float(os.environ["FLEET_DECIDE_LESSONS_LOCK_WAIT"]) \
     if os.environ.get("FLEET_DECIDE_LESSONS_LOCK_WAIT") else 2  # seconds; tests shorten it: FLEET_DECIDE_LESSONS_LOCK_WAIT (issue #611)
-READ_LIMIT = 5  # seconds for one read of the learning ledger
+READ_LIMIT = float(os.environ["FLEET_DECIDE_LESSONS_READ_LIMIT"]) \
+    if os.environ.get("FLEET_DECIDE_LESSONS_READ_LIMIT") else 5  # seconds for one read of the ledger; the env knob exists for tests
 LIST_MAX = 20
 STATE_FILE = "decisions-lessons.json"
 TWO_STEP = ("recall", "outcome", "explain", "apply")  # the human compares their answer with the expected one
@@ -210,7 +211,7 @@ def time_limit():
         return
 
     def stop(signum, frame):
-        raise Unreadable("the learning ledger didn't answer in %d seconds" % READ_LIMIT)
+        raise Unreadable("the learning ledger didn't answer in %g seconds" % READ_LIMIT)
 
     before = signal.signal(signal.SIGALRM, stop)
     signal.setitimer(signal.ITIMER_REAL, READ_LIMIT)

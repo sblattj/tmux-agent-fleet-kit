@@ -60,6 +60,51 @@ def scrubbed_env(extra):
     return env
 
 
+_FIXTURE_CACHE = {}  # Base.fixture's built state per roster and env, for this process (#678)
+_ISO = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ")
+_EPOCH = re.compile(rb"(?<![\d.])1[6-9]\d{8}(?:\.\d+)?(?!\d)")
+
+
+def _snapshot_fixture(state, tmp, t0):
+    """-> {relpath: bytes} of the state Base.fixture built and the second it ended, or None when the state holds
+    something a copy would get wrong (this test's own dir, or an epoch time that would not move forward)."""
+    files, dirs = {}, {}
+    for root, subdirs, names in os.walk(state):
+        for d in subdirs:
+            p = os.path.join(root, d)
+            dirs[os.path.relpath(p, state)] = os.stat(p).st_mode & 0o7777
+        for n in names:
+            p = os.path.join(root, n)
+            if os.path.islink(p):
+                return None
+            with open(p, "rb") as f:
+                data = f.read()
+            if tmp.encode() in data or _EPOCH.search(data):
+                return None
+            files[os.path.relpath(p, state)] = (data, os.stat(p).st_mode & 0o7777)
+    return {"files": files, "dirs": dirs, "end": int(time.time())}
+
+
+def _restore_fixture(snap, state):
+    """Write the snapshot into `state` with every ISO timestamp moved forward by the seconds since the snapshot."""
+    import datetime
+    delta = datetime.timedelta(seconds=int(time.time()) - snap["end"])
+
+    def shift(m):
+        t = datetime.datetime.strptime(m.group(0).decode(), "%Y-%m-%dT%H:%M:%SZ") + delta
+        return t.strftime("%Y-%m-%dT%H:%M:%SZ").encode()
+
+    for rel in sorted(snap["dirs"]):
+        os.makedirs(os.path.join(state, rel), exist_ok=True)
+    for rel, (data, mode) in snap["files"].items():
+        p = os.path.join(state, rel)
+        with open(p, "wb") as f:
+            f.write(_ISO.sub(shift, data))
+        os.chmod(p, mode)
+    for rel in sorted(snap["dirs"], reverse=True):
+        os.chmod(os.path.join(state, rel), snap["dirs"][rel])
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="dectest-")
@@ -107,7 +152,34 @@ class Base(unittest.TestCase):
             json.dump(self.roster, f)
 
     def fixture(self):
-        """Synthetic calls: Q1 lists its recommended option second; Q2 is asked by lane-a and (desk relayto) lane-c."""
+        """Synthetic calls: Q1 lists its recommended option second; Q2 is asked by lane-a and (desk relayto) lane-c.
+
+        The first test in a process builds it for real (fleet-goal new and two desk.sh runs, about 0.9 s), so a broken
+        desk.sh or fleet-goal still fails there. Later tests with the same roster and env get a copy of that state with
+        each timestamp moved forward by the time since, so every age reads as it would after a fresh build (#678)."""
+        key = self._fixture_key()
+        snap = _FIXTURE_CACHE.get(key) if key else None
+        if snap is not None:
+            _restore_fixture(snap, self.state)
+            self.reset_stub_calls()
+            return
+        t0 = time.time()
+        self._build_fixture()
+        if key:
+            snap = _snapshot_fixture(self.state, self.tmp, t0)
+            if snap is not None:
+                _FIXTURE_CACHE[key] = snap
+
+    def _fixture_key(self):
+        """-> what the built state depends on (the roster and the FLEET_ env, with this test's dir taken out), or None
+        when the copy is off (DECTEST_FIXTURE_CACHE=0)."""
+        if os.environ.get("DECTEST_FIXTURE_CACHE") == "0":
+            return None
+        env = sorted((k, v.replace(self.tmp, "<tmp>")) for k, v in os.environ.items()
+                     if k.startswith("FLEET_") or k in ("PATH", "TZ"))
+        return json.dumps([self.roster, env], sort_keys=True)
+
+    def _build_fixture(self):
         mesh.call_tool("decision_open", {"from": "lane-b", "question": Q1, "options": [
             "quarantine (downside: test stops guarding the migration)",
             "retry once (rec) (downside: hides a real race 1 time in 20)"]})
@@ -173,6 +245,70 @@ class Base(unittest.TestCase):
 
 
 # ------------------------------------------------------------------ cards
+
+class TestFixtureCopy(Base):
+    """#678: Base.fixture copies the state the first test built. The copy must match a fresh build."""
+
+    def tree(self, state):
+        out = {}
+        for root, dirs, names in os.walk(state):
+            for n in dirs + names:
+                p = os.path.join(root, n)
+                body = b"" if os.path.isdir(p) else open(p, "rb").read()
+                out[os.path.relpath(p, state)] = (os.stat(p).st_mode, _ISO.sub(b"<t>", body))
+        return out
+
+    def fresh(self, name):
+        state = os.path.join(self.tmp, name)
+        os.makedirs(state)
+        env = dict(FLEET_STATE=state, FLEET_DESK_GOAL=os.path.join(state, "desk.goal.json"))
+        os.environ.update(env)
+        self.env.update(env)
+        self.state, self.goal = state, env["FLEET_DESK_GOAL"]
+        self.write_roster()
+        return state
+
+    def test_a_copied_fixture_equals_a_fresh_build(self):
+        setup_state = self.state
+        built = self.fresh("fresh")
+        t0 = time.time()
+        self._build_fixture()
+        snap = _snapshot_fixture(built, self.tmp, t0)
+        self.assertIsNotNone(snap, "the fixture state can be copied")
+        copied = os.path.join(self.tmp, "copied")
+        _restore_fixture(snap, copied)
+        self.assertEqual(self.tree(copied), self.tree(built))
+        # setUp's state: a copy when another test ran first in this process, else a build. Either way the same.
+        self.assertEqual(self.tree(setup_state), self.tree(built))
+
+    def test_a_copy_moves_every_timestamp_by_the_time_since_the_build(self):
+        built = self.fresh("fresh")
+        t0 = time.time()
+        self._build_fixture()
+        snap = _snapshot_fixture(built, self.tmp, t0)
+        snap["end"] -= 7200  # as if built two hours ago
+        copied = os.path.join(self.tmp, "copied")
+        _restore_fixture(snap, copied)
+        with open(os.path.join(built, "decisions.jsonl")) as f:
+            was = [json.loads(x)["at"] for x in f if x.strip()]
+        with open(os.path.join(copied, "decisions.jsonl")) as f:
+            now = [json.loads(x)["at"] for x in f if x.strip()]
+        import datetime
+        parse = lambda s: datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
+        self.assertEqual([(parse(b) - parse(a)).total_seconds() for a, b in zip(was, now)], [7200.0] * len(was))
+
+    def test_state_with_this_tests_dir_or_an_epoch_time_is_not_copied(self):
+        built = self.fresh("fresh")
+        with open(os.path.join(built, "x.json"), "w") as f:
+            f.write(json.dumps({"path": self.tmp}))
+        self.assertIsNone(_snapshot_fixture(built, self.tmp, time.time()))
+        with open(os.path.join(built, "x.json"), "w") as f:
+            f.write(json.dumps({"relayAfter": time.time()}))
+        self.assertIsNone(_snapshot_fixture(built, self.tmp, time.time()))
+        with open(os.path.join(built, "x.json"), "w") as f:
+            f.write(json.dumps({"n": 3}))
+        self.assertIsNotNone(_snapshot_fixture(built, self.tmp, time.time()))
+
 
 class TestCards(Base):
     def test_open_calls_are_cards_letters_in_asker_order_rec_flagged_newest_on_top(self):  # issue #59

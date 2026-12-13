@@ -292,19 +292,23 @@ print(json.dumps([o.view for o in practice._offers(learn._now(), practice._event
         self.assertIsNone(self.next(day=2, seconds=MIDNIGHT - 1))
         self.assertEqual(self.next(day=2)["kind"], "quiz")
 
-    def test_join_preserves_retirement_repeat_and_unrelated_material(self):
-        for joined in (False, True):
-            for case in ("quiz bad", "quiz passed", "other lesson bad"):
-                with self.subTest(joined=joined, case=case):
-                    with tempfile.TemporaryDirectory() as root:
-                        old_env, old_state = self.env, self.state
-                        self.env = dict(self.env, FLEET_STATE=root)
-                        self.state = Path(root) / "learn"
-                        self.state.mkdir()
-                        try:
-                            self.check_join(joined, case)
-                        finally:
-                            self.env, self.state = old_env, old_state
+    def test_join_retirement_unjoined_quiz_bad(self):
+        self.check_join(False, "quiz bad")
+
+    def test_join_retirement_unjoined_quiz_passed(self):
+        self.check_join(False, "quiz passed")
+
+    def test_join_retirement_unjoined_other_lesson_bad(self):
+        self.check_join(False, "other lesson bad")
+
+    def test_join_retirement_joined_quiz_bad(self):
+        self.check_join(True, "quiz bad")
+
+    def test_join_retirement_joined_quiz_passed(self):
+        self.check_join(True, "quiz passed")
+
+    def test_join_retirement_joined_other_lesson_bad(self):
+        self.check_join(True, "other lesson bad")
 
     def check_join(self, joined, case):
         self.configure(level=None)
@@ -563,41 +567,49 @@ learn.make_cards()
         self.assertEqual(quiz["kind"], "quiz")
         self.assertIn(quote, self.act(quiz, "answer", "--answer", quote, "--rating", "good", day=1)["expected"])
 
-    def test_split_preserves_scoped_retirement_and_repeat_with_shared_card_keys(self):
-        for first in ("goal", "release"):
-            for action in ("bad", "answer"):
-                with self.subTest(first=first, action=action):
-                    self.setUp()
-                    self.configure(level=None)
-                    records = [
-                        ("goal:guard-work.goal.json:done[0]", "The guard shipped in v1.2.0 with the test build."),
-                        ("release:example/widget@v1.2.0", "The sample release added copper hinges."),
-                    ]
-                    if first == "release":
-                        records.reverse()
-                    for source, quote in records:
-                        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
-                                    "--source", source, "--quote", quote)
-                    while shown := self.next():
-                        self.act(shown, "seen")
-                    args = ("--answer", "guard and hinges", "--rating", "good") if action == "answer" else ()
-                    while quiz := self.next(day=1):
-                        prior = self.act(quiz, action, *args, day=1)
-                        self.assertEqual(len(prior["lessonKeys"]), 1)
-                    self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
-                                "--source", "goal:vent-work.goal.json:done[0]", "--quote",
-                                "The vent filter also shipped in v1.2.0 with the test build.", day=6)
-                    early = self.offers(day=6)
-                    self.assertEqual([o["lesson"]["lids"] for o in early if o["kind"] == "lesson"], [["L3"]])
-                    self.assertTrue(all(o["kind"] == "lesson" for o in early))
-                    self.act(early[0], "bad", day=6)
-                    late = self.offers(day=8)
-                    if action == "bad":
-                        self.assertEqual(late, [])
-                    else:
-                        self.assertEqual({tuple(o["lesson"]["lids"]) for o in late}, {("L1",), ("L2",)})
-                        self.assertTrue(all(o["reason"] == "repeat" for o in late))
-                        self.assertEqual(len({o["cid"] for o in late}), 2)
+    def test_split_goal_first_bad(self):
+        self.check_split("goal", "bad")
+
+    def test_split_goal_first_answer(self):
+        self.check_split("goal", "answer")
+
+    def test_split_release_first_bad(self):
+        self.check_split("release", "bad")
+
+    def test_split_release_first_answer(self):
+        self.check_split("release", "answer")
+
+    def check_split(self, first, action):
+        self.configure(level=None)
+        records = [
+            ("goal:guard-work.goal.json:done[0]", "The guard shipped in v1.2.0 with the test build."),
+            ("release:example/widget@v1.2.0", "The sample release added copper hinges."),
+        ]
+        if first == "release":
+            records.reverse()
+        for source, quote in records:
+            self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                        "--source", source, "--quote", quote)
+        while shown := self.next():
+            self.act(shown, "seen")
+        args = ("--answer", "guard and hinges", "--rating", "good") if action == "answer" else ()
+        while quiz := self.next(day=1):
+            prior = self.act(quiz, action, *args, day=1)
+            self.assertEqual(len(prior["lessonKeys"]), 1)
+        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach",
+                    "--source", "goal:vent-work.goal.json:done[0]", "--quote",
+                    "The vent filter also shipped in v1.2.0 with the test build.", day=6)
+        early = self.offers(day=6)
+        self.assertEqual([o["lesson"]["lids"] for o in early if o["kind"] == "lesson"], [["L3"]])
+        self.assertTrue(all(o["kind"] == "lesson" for o in early))
+        self.act(early[0], "bad", day=6)
+        late = self.offers(day=8)
+        if action == "bad":
+            self.assertEqual(late, [])
+        else:
+            self.assertEqual({tuple(o["lesson"]["lids"]) for o in late}, {("L1",), ("L2",)})
+            self.assertTrue(all(o["reason"] == "repeat" for o in late))
+            self.assertEqual(len({o["cid"] for o in late}), 2)
 
     def seed_issue_outcomes(self):
         self.configure(level=None)
@@ -615,27 +627,35 @@ learn.make_cards()
         self.run_ok("add", "--kind", "change", "--origin", "outside", "--teach",
                     "--source", "manual:scope-join", "--quote", quote, day=2)
 
-    def test_join_preserves_missed_fact_and_other_facts_keep_their_schedule(self):
-        for joined in (False, True):
-            for missed in ("L1", "L2"):
-                with self.subTest(joined=joined, missed=missed):
-                    self.setUp()
-                    self.seed_issue_outcomes()
-                    for lesson in self.offers():
-                        self.act(lesson, "seen")
-                    quizzes = {o["lid"]: o for o in self.offers(day=1)}
-                    passed = "L1" if missed == "L2" else "L2"
-                    self.act(quizzes[missed], "answer", "--answer", "wrong", "--rating", "again", day=1)
-                    self.act(quizzes[passed], "answer", "--answer", "right", "--rating", "good", day=1, seconds=60)
-                    self.join_issue_outcomes(joined)
-                    corrections = [o for o in self.offers(day=2) if o["reason"] == "miss"]
-                    self.assertEqual([o["lesson"]["lids"] for o in corrections], [[missed]])
-                    self.act(corrections[0], "seen", day=2)
-                    quiz = next(o for o in self.offers(day=3) if o["reason"] == "miss")
-                    answer = self.act(quiz, "answer", "--answer", "right", "--rating", "good", day=3)
-                    self.assertEqual(answer["passes"], 1)
-                    repeats = [o for o in self.offers(day=9) if o["reason"] == "repeat"]
-                    self.assertEqual([o["lesson"]["lids"] for o in repeats], [[passed]])
+    def test_join_missed_unjoined_l1(self):
+        self.check_join_missed(False, "L1")
+
+    def test_join_missed_unjoined_l2(self):
+        self.check_join_missed(False, "L2")
+
+    def test_join_missed_joined_l1(self):
+        self.check_join_missed(True, "L1")
+
+    def test_join_missed_joined_l2(self):
+        self.check_join_missed(True, "L2")
+
+    def check_join_missed(self, joined, missed):
+        self.seed_issue_outcomes()
+        for lesson in self.offers():
+            self.act(lesson, "seen")
+        quizzes = {o["lid"]: o for o in self.offers(day=1)}
+        passed = "L1" if missed == "L2" else "L2"
+        self.act(quizzes[missed], "answer", "--answer", "wrong", "--rating", "again", day=1)
+        self.act(quizzes[passed], "answer", "--answer", "right", "--rating", "good", day=1, seconds=60)
+        self.join_issue_outcomes(joined)
+        corrections = [o for o in self.offers(day=2) if o["reason"] == "miss"]
+        self.assertEqual([o["lesson"]["lids"] for o in corrections], [[missed]])
+        self.act(corrections[0], "seen", day=2)
+        quiz = next(o for o in self.offers(day=3) if o["reason"] == "miss")
+        answer = self.act(quiz, "answer", "--answer", "right", "--rating", "good", day=3)
+        self.assertEqual(answer["passes"], 1)
+        repeats = [o for o in self.offers(day=9) if o["reason"] == "repeat"]
+        self.assertEqual([o["lesson"]["lids"] for o in repeats], [[passed]])
 
     def test_joined_legacy_pass_via_absorbed_key_credits_only_old_fact(self):
         self.seed_issue_outcomes()
@@ -678,33 +698,52 @@ learn._append("reviews.jsonl", {"cid": c["cid"], "lid": c["lid"], "ckey": learn.
         path.write_text("".join(json.dumps(row) + "\n" for row in reviews))
         return path, path.read_bytes()
 
-    def test_legacy_history_survives_curate_and_drop_readd(self):
-        for level in (None, "detail"):
-            for change in ("curate", "drop"):
-                for grade in ("pass", "fail"):
-                    with self.subTest(level=level, change=change, grade=grade):
-                        self.setUp()
-                        self.configure(level=level)
-                        source = ("--source", "goal:dispatch.goal.json:done[0]", "--quote", "Shipped tin trays.")
-                        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach", *source)
-                        self.run_ok("seen", "--lid", "L1")
-                        card = self.next(day=1)["cid"]
-                        for day in (1, 10, 45):
-                            self.run_ok("review", card, "--grade", "pass", day=day)
-                        if grade == "fail":
-                            self.run_ok("review", card, "--grade", "fail", day=46)
-                        path, original = self.historical_reviews()
-                        if change == "curate":
-                            self.run_ok("curate", "L1", "--answer", "tin trays", day=50)
-                        else:
-                            self.run_ok("drop", "L1", "--reason", "redo sample ingest", day=50)
-                            self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach", *source, day=51)
-                        offer = self.next(day=52)
-                        if grade == "pass":
-                            self.assertIsNone(offer)
-                        else:
-                            self.assertEqual((offer["kind"], offer["reason"]), ("lesson", "miss"))
-                        self.assertEqual(path.read_bytes(), original)
+    def test_legacy_history_level_none_curate_pass(self):
+        self.check_legacy_history(None, "curate", "pass")
+
+    def test_legacy_history_level_none_curate_fail(self):
+        self.check_legacy_history(None, "curate", "fail")
+
+    def test_legacy_history_level_none_drop_pass(self):
+        self.check_legacy_history(None, "drop", "pass")
+
+    def test_legacy_history_level_none_drop_fail(self):
+        self.check_legacy_history(None, "drop", "fail")
+
+    def test_legacy_history_level_detail_curate_pass(self):
+        self.check_legacy_history("detail", "curate", "pass")
+
+    def test_legacy_history_level_detail_curate_fail(self):
+        self.check_legacy_history("detail", "curate", "fail")
+
+    def test_legacy_history_level_detail_drop_pass(self):
+        self.check_legacy_history("detail", "drop", "pass")
+
+    def test_legacy_history_level_detail_drop_fail(self):
+        self.check_legacy_history("detail", "drop", "fail")
+
+    def check_legacy_history(self, level, change, grade):
+        self.configure(level=level)
+        source = ("--source", "goal:dispatch.goal.json:done[0]", "--quote", "Shipped tin trays.")
+        self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach", *source)
+        self.run_ok("seen", "--lid", "L1")
+        card = self.next(day=1)["cid"]
+        for day in (1, 10, 45):
+            self.run_ok("review", card, "--grade", "pass", day=day)
+        if grade == "fail":
+            self.run_ok("review", card, "--grade", "fail", day=46)
+        path, original = self.historical_reviews()
+        if change == "curate":
+            self.run_ok("curate", "L1", "--answer", "tin trays", day=50)
+        else:
+            self.run_ok("drop", "L1", "--reason", "redo sample ingest", day=50)
+            self.run_ok("add", "--kind", "done", "--origin", "fleet", "--teach", *source, day=51)
+        offer = self.next(day=52)
+        if grade == "pass":
+            self.assertIsNone(offer)
+        else:
+            self.assertEqual((offer["kind"], offer["reason"]), ("lesson", "miss"))
+        self.assertEqual(path.read_bytes(), original)
 
     def test_old_miss_follows_groups_including_members_that_join_later(self):
         self.seed_issue_outcomes()

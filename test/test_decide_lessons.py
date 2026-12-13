@@ -2,22 +2,32 @@
 
 import datetime
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import unittest
+from unittest import mock
 
-from test.test_decisions import Base, FLEET, ROOT, scrubbed_env
+from test.test_decisions import Base, FLEET, ROOT, _ISO, scrubbed_env
 
 DESK = str(Path(ROOT, "skills", "running-the-decisions-desk", "desk.sh"))
 START = datetime.datetime(2026, 1, 1, 12, tzinfo=datetime.timezone.utc)
+_GOAL_CACHE = {}  # the text `fleet-goal new` wrote on this process's first desk_calls, and when (#678)
 COLORS = {"Alpha": "red", "Beta": "blue", "Gamma": "green", "Delta": "pink"}
 
 
 class TestDecideLessons(Base):
+    def fixture(self):
+        # setUp rewrites everything Base.fixture builds: desk_calls() unlinks the goal file and makes a new one, and
+        # calls() rewrites decisions.jsonl with its own calls. No test here reads the fixture's inbox, log or wake
+        # files (route() only looks for the lessons text, and the lock files are made by the tests that use them).
+        self.reset_stub_calls()
+
     def setUp(self):
         super().setUp()
         self.day = 0
@@ -46,12 +56,32 @@ class TestDecideLessons(Base):
         """Also list these calls in the desk's goal file, where desk.sh keeps its own copy."""
         if os.path.exists(self.goal):
             os.unlink(self.goal)
-        self.run_ok([self.env["FLEET_GOAL_BIN"], "new", self.goal, "--goal", "desk", "--report-to", "ORCHESTRATOR"])
+        self.new_goal_file()
         doc = json.loads(Path(self.goal).read_text())
         doc["openCalls"] = [{"id": "Q%d" % number, "from": "lane-a", "status": "open", "relayTo": ["lane-a"],
                              "at": "2026-01-01T00:00:00Z", "question": "Choose for Q%d (a) draft first (b) keep current"
                              % number} for number in numbers]
         Path(self.goal).write_text(json.dumps(doc))
+
+    def new_goal_file(self):
+        """Run `fleet-goal new` the first time in a process. Later calls write its text with each ISO timestamp moved
+        forward by the whole seconds since then, as Base.fixture's copy does (#678). A file that holds this test's
+        dir is never reused."""
+        cached = _GOAL_CACHE.get(self.env["FLEET_GOAL_BIN"])
+        if cached is not None:
+            text, built = cached
+            delta = datetime.timedelta(seconds=int(time.time()) - built)
+
+            def shift(match):
+                at = datetime.datetime.strptime(match.group(0).decode(), "%Y-%m-%dT%H:%M:%SZ") + delta
+                return at.strftime("%Y-%m-%dT%H:%M:%SZ").encode()
+
+            Path(self.goal).write_bytes(_ISO.sub(shift, text))
+            return
+        self.run_ok([self.env["FLEET_GOAL_BIN"], "new", self.goal, "--goal", "desk", "--report-to", "ORCHESTRATOR"])
+        text = Path(self.goal).read_bytes()
+        if self.tmp.encode() not in text:
+            _GOAL_CACHE[self.env["FLEET_GOAL_BIN"]] = (text, int(time.time()))
 
     def desk_status(self, number):
         return [item["status"] for item in json.loads(Path(self.goal).read_text())["openCalls"]
@@ -815,7 +845,17 @@ class TestDecideLessons(Base):
         self.fleet("decisions", "queue", "--receipt", code=None)  # no view receipt goes through a link
         self.answer_calls(10)
 
+    def test_the_ledger_read_limit_defaults_to_five_seconds(self):
+        env = {k: v for k, v in os.environ.items() if k != "FLEET_DECIDE_LESSONS_READ_LIMIT"}
+        path = Path(ROOT, "lib", "fleet_decide_lessons.py")
+        spec = importlib.util.spec_from_file_location("fleet_decide_lessons_default", path)
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "path", [str(path.parent)] + sys.path):
+            spec.loader.exec_module(module)
+        self.assertEqual(module.READ_LIMIT, 5)
+
     def test_stuck_ledger_reader_does_not_hold_up_the_calls(self):
+        self.env["FLEET_DECIDE_LESSONS_READ_LIMIT"] = "1"  # the reader waits the whole limit, so keep it short
         self.quiz()
         with (self.learn / "ledger.jsonl").open("a") as ledger:
             fcntl.flock(ledger, fcntl.LOCK_EX)

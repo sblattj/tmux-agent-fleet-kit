@@ -37,11 +37,25 @@ class CallUpkeep(TtlBase):
         return re.match(r"opened (Q\d+)", out.stdout).group(1)
 
     def read_upkeep(self, cid):
+        # In process: decision_upkeep reads FLEET_STATE etc. at call time (set in os.environ by Base.setUp) and keeps
+        # no cache. The JSON round trip gives the types the subprocess printed.
+        return json.loads(json.dumps(mesh.decision_upkeep(mesh.get_decision(cid))))
+
+    def read_upkeep_subprocess(self, cid):
         out = self.run_ok(["python3", "-c",
                            "import fleet_mesh as m; import json, sys; "
                            "print(json.dumps(m.decision_upkeep(m.get_decision(sys.argv[1]))))", cid],
                           env={"PYTHONPATH": os.path.join(TD.ROOT, "lib")})
         return json.loads(out.stdout)
+
+    def test_read_upkeep_in_process_matches_a_fresh_interpreter(self):
+        fresh = self.pin_ask("lane-a")
+        old = self.pin_ask("lane-a", "Which other icon fits the demo?")
+        self.set_row(old, at=iso_ago(30))
+        for cid in (fresh, old):
+            self.assertEqual(self.read_upkeep(cid), self.read_upkeep_subprocess(cid))
+        self.assertEqual(self.read_upkeep(fresh)["state"], "fresh")
+        self.assertEqual(self.read_upkeep(old)["state"], "stale")
 
     def pin_ask(self, lane, question="Which icon fits the demo?", options=None, **pin):
         result = self.rpc("decision_open", lane, question=question, options=options or ["round icon", "line icon"],
@@ -388,29 +402,36 @@ class CallUpkeep(TtlBase):
         mesh.retry_decision_delivery(cid, retry_wakes=True)
         self.assertEqual(len(self.answers_in("lane-b")), 1)
 
-    def test_moved_pin_requires_inbox_proof_for_every_joined_asker(self):
-        for case, names, already_sent in (("claimed", ["lane-a"], []),
-                                          ("non-asker", ["ORCHESTRATOR"], []),
-                                          ("partial", [], ["lane-a"]),
-                                          ("complete", [], ["lane-a", "lane-b"])):
-            with self.subTest(case=case):
-                self.pr(HEAD1)
-                q = f"Merge the {case} change?"
-                cid = self.pin_ask("lane-a", q, ["merge it", "hold"])
-                self.assertEqual(self.pin_ask("lane-b", q, ["merge it", "hold"]), cid)
-                self.run_ok([TD.DESK, "take", cid])
-                version = mesh.decision_version(mesh.get_decision(cid))
-                self.desk_answer("check", cid, "a", version=version)
-                text = f"[answer {cid}] a: merge it"
-                for lane in already_sent:
-                    self.rpc("peer_send", "DECISIONS", to=lane, text=text)
-                self.pr(HEAD2)
-                result = self.sh([TD.DESK, "answer", cid, "a", "--version", version, *names])
-                self.assertEqual(result.returncode, 0 if case == "complete" else 4, result.stderr)
-                self.assertEqual(self.rows()[cid]["status"], "answered" if case == "complete" else "open")
-                for lane in ("lane-a", "lane-b", "ORCHESTRATOR"):
-                    self.assertEqual([line for line in self.answers_in(lane) if line.startswith(f"[answer {cid}]")],
-                                     [text] if lane in already_sent else [])
+    def _moved_pin_case(self, case, names, already_sent):
+        self.pr(HEAD1)
+        q = f"Merge the {case} change?"
+        cid = self.pin_ask("lane-a", q, ["merge it", "hold"])
+        self.assertEqual(self.pin_ask("lane-b", q, ["merge it", "hold"]), cid)
+        self.run_ok([TD.DESK, "take", cid])
+        version = mesh.decision_version(mesh.get_decision(cid))
+        self.desk_answer("check", cid, "a", version=version)
+        text = f"[answer {cid}] a: merge it"
+        for lane in already_sent:
+            self.rpc("peer_send", "DECISIONS", to=lane, text=text)
+        self.pr(HEAD2)
+        result = self.sh([TD.DESK, "answer", cid, "a", "--version", version, *names])
+        self.assertEqual(result.returncode, 0 if case == "complete" else 4, result.stderr)
+        self.assertEqual(self.rows()[cid]["status"], "answered" if case == "complete" else "open")
+        for lane in ("lane-a", "lane-b", "ORCHESTRATOR"):
+            self.assertEqual([line for line in self.answers_in(lane) if line.startswith(f"[answer {cid}]")],
+                             [text] if lane in already_sent else [])
+
+    def test_moved_pin_claimed_by_one_asker_is_refused(self):
+        self._moved_pin_case("claimed", ["lane-a"], [])
+
+    def test_moved_pin_claimed_by_a_non_asker_is_refused(self):
+        self._moved_pin_case("non-asker", ["ORCHESTRATOR"], [])
+
+    def test_moved_pin_with_inbox_proof_for_one_of_two_askers_is_refused(self):
+        self._moved_pin_case("partial", [], ["lane-a"])
+
+    def test_moved_pin_with_inbox_proof_for_every_asker_is_answered(self):
+        self._moved_pin_case("complete", [], ["lane-a", "lane-b"])
 
     def test_store_obeys_legacy_inode_lock_and_stable_lock(self):
         path = os.path.join(self.state, "decisions.jsonl")
@@ -730,20 +751,29 @@ m.retry_decision_delivery({cid!r})
         question = "Should I push my fix to this branch?"
         self.assertNotEqual(self.pin_ask("lane-a", question), self.pin_ask("lane-b", question))
 
-    def test_join_keeps_lane_relative_questions_options_and_downsides_separate(self):
-        cases = [
-            ("Should we push the fix?", ["push", "hold"]),
-            ("Should the PR take our fix?", ["push", "hold"]),
-            ("Push the fix from the current branch?", ["push", "hold"]),
-            ("Push the fix from this checkout?", ["push", "hold"]),
-            ("Continue here?", ["push", "hold"]),
-            ("How should the fix be pushed?", ["push from the current branch", "hold"]),
-            ("Which icon fits?", [{"text": "round", "downside": "My checkout needs a rebuild"}, "line"]),
-        ]
-        for question, options in cases:
-            with self.subTest(question=question, options=options):
-                self.assertNotEqual(self.pin_ask("lane-a", question, options),
-                                    self.pin_ask("lane-b", question, options))
+    def _lane_relative_case(self, question, options):
+        self.assertNotEqual(self.pin_ask("lane-a", question, options), self.pin_ask("lane-b", question, options))
+
+    def test_join_keeps_lane_relative_we_separate(self):
+        self._lane_relative_case('Should we push the fix?', ['push', 'hold'])
+
+    def test_join_keeps_lane_relative_our_separate(self):
+        self._lane_relative_case('Should the PR take our fix?', ['push', 'hold'])
+
+    def test_join_keeps_lane_relative_current_branch_separate(self):
+        self._lane_relative_case('Push the fix from the current branch?', ['push', 'hold'])
+
+    def test_join_keeps_lane_relative_this_checkout_separate(self):
+        self._lane_relative_case('Push the fix from this checkout?', ['push', 'hold'])
+
+    def test_join_keeps_lane_relative_here_separate(self):
+        self._lane_relative_case('Continue here?', ['push', 'hold'])
+
+    def test_join_keeps_lane_relative_option_names_the_current_branch_separate(self):
+        self._lane_relative_case('How should the fix be pushed?', ['push from the current branch', 'hold'])
+
+    def test_join_keeps_lane_relative_downside_names_my_checkout_separate(self):
+        self._lane_relative_case('Which icon fits?', [{'text': 'round', 'downside': 'My checkout needs a rebuild'}, 'line'])
 
     def test_claude_answer_uses_the_managed_inbox_without_a_late_native_send(self):
         cid = self.ask("Which icon fits?", "lane-a", "round,line")

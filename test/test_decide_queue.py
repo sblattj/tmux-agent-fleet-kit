@@ -1327,76 +1327,97 @@ class TestDecideQueue(Base):
         self.assertEqual(picked.returncode, 0, picked.stderr)
         self.assertEqual(self.answers_in("lane-a"), ["[answer Q10] b: Second option"])
 
-    def test_review_ordinary_reply_api_and_email_calls_can_be_answered(self):
+    def _ordinary_question(self, question):
         row = self.opened("Q10", options=["Approve", "Decline"])
         mesh_script = str(Path(ROOT, "lib/fleet_mesh.py"))
         outbox = Path(self.state, "outbox")
         outbox.mkdir()
         approvals = outbox / "approvals.jsonl"
         approvals.write_text("")
-        for question in ("Post this reply on example/widget#12?",
-                         "Should the API respond with 404 or 410?",
-                         "Should the email validator accept plus signs?",
-                         "Retry sending webhooks?",
-                         "Reply to Acme/widget#12?", "Reply to #12?",
-                         "Reply to Dana on example/widget#12?", "OK to send the chat message?",
-                         "Which error message format do we use?"):
-            for route in ("queue", "letter", "text", "mark", "mcp"):
-                with self.subTest(question=question, route=route):
-                    row["question"] = question
-                    self.store_rows()
-                    version = decisions.mesh.decision_version(row)
-                    if route == "mcp":
-                        result = self.mcp("decision_answer", caller={}, id="Q10", answer="a", version=version)
-                        self.assertFalse(result.get("isError"), result)
+        for route in ("queue", "letter", "text", "mark", "mcp"):
+            with self.subTest(question=question, route=route):
+                row["question"] = question
+                self.store_rows()
+                version = decisions.mesh.decision_version(row)
+                if route == "mcp":
+                    result = self.mcp("decision_answer", caller={}, id="Q10", answer="a", version=version)
+                    self.assertFalse(result.get("isError"), result)
+                else:
+                    if route == "queue":
+                        result = self.operator_input("Q10a", self.receipt())
+                    elif route == "letter":
+                        result = self.fleet("pick", "Q10", "--version", version, "a")
+                    elif route == "text":
+                        result = self.fleet("pick", "Q10", "--version", version, "--text", "Approve")
                     else:
-                        if route == "queue":
-                            result = self.operator_input("Q10a", self.receipt())
-                        elif route == "letter":
-                            result = self.fleet("pick", "Q10", "--version", version, "a")
-                        elif route == "text":
-                            result = self.fleet("pick", "Q10", "--version", version, "--text", "Approve")
-                        else:
-                            result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10", "a",
-                                              "--version", version])
-                        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-                    self.assertEqual(self.rows()["Q10"]["status"], "answered")
+                        result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10", "a",
+                                          "--version", version])
+                    self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+                self.assertEqual(self.rows()["Q10"]["status"], "answered")
 
         self.assertEqual(list(outbox.iterdir()), [approvals])
         self.assertEqual(approvals.read_text(), "")
 
-    def test_review_structured_send_calls_are_guarded_at_every_answer_entry(self):
+    def test_review_ordinary_post_reply_on_a_repo_issue_can_be_answered(self):
+        self._ordinary_question('Post this reply on example/widget#12?')
+
+    def test_review_ordinary_api_status_code_can_be_answered(self):
+        self._ordinary_question('Should the API respond with 404 or 410?')
+
+    def test_review_ordinary_email_validator_can_be_answered(self):
+        self._ordinary_question('Should the email validator accept plus signs?')
+
+    def test_review_ordinary_retry_sending_webhooks_can_be_answered(self):
+        self._ordinary_question('Retry sending webhooks?')
+
+    def test_review_ordinary_reply_to_a_repo_issue_can_be_answered(self):
+        self._ordinary_question('Reply to Acme/widget#12?')
+
+    def test_review_ordinary_reply_to_a_bare_issue_number_can_be_answered(self):
+        self._ordinary_question('Reply to #12?')
+
+    def test_review_ordinary_reply_to_a_person_on_a_repo_issue_can_be_answered(self):
+        self._ordinary_question('Reply to Dana on example/widget#12?')
+
+    def test_review_ordinary_send_the_chat_message_can_be_answered(self):
+        self._ordinary_question('OK to send the chat message?')
+
+    def test_review_ordinary_error_message_format_can_be_answered(self):
+        self._ordinary_question('Which error message format do we use?')
+
+    def _send_marker_guarded(self, marker):
         row = self.opened("Q12", question="Proceed?", options=["Approve", "Decline"])
         mesh_script = str(Path(ROOT, "lib/fleet_mesh.py"))
         # Issue #597: only the send markers count; who opened the call does not (OUTBOX as sender is covered in
         # test_decide_send_calls).
-        for marker in ({"sendApproval": True}, {"sendApproval": "damaged"}, {"outboxDraftId": "draft-example"}):
-            with self.subTest(marker=marker):
-                row.update(marker)
-                self.store_rows()
-                version = decisions.mesh.decision_version(row)
-                Path(self.goal).write_text(json.dumps({"openCalls": [row]}))
-                for result in (
-                    self.operator_input("Q12a", self.receipt()),
-                    self.fleet("pick", "Q12", "--version", version, "a"),
-                    self.fleet("pick", "Q12", "--version", version, "--text", "Approve"),
-                    self.fleet("desk", "check", "Q12", "a", "--version", version),
-                    self.fleet("desk", "answer", "Q12", "a", "--version", version),
-                    self.sh([sys.executable, mesh_script, "decision", "mark", "Q12", "a", "--version", version]),
-                ):
-                    self.assertNotEqual(result.returncode, 0, result.stdout)
-                    self.assertIn("In DECIDE, type send NUMBER", result.stderr)
-                result = self.mcp("decision_answer", caller={}, id="Q12", answer="a", version=version)
-                self.assertTrue(result["isError"], result)
-                self.assertIn("In DECIDE, type send NUMBER", result["content"][0]["text"])
-                self.assertEqual(self.rows()["Q12"]["status"], "open")
-                self.assertEqual(self.log_lines(), [])
-                Path(self.goal).write_text("{}")
-                for key in marker:
-                    if key == "from":
-                        row[key] = "lane-a"
-                    else:
-                        row.pop(key)
+        row.update(marker)
+        self.store_rows()
+        version = decisions.mesh.decision_version(row)
+        Path(self.goal).write_text(json.dumps({"openCalls": [row]}))
+        for result in (
+            self.operator_input("Q12a", self.receipt()),
+            self.fleet("pick", "Q12", "--version", version, "a"),
+            self.fleet("pick", "Q12", "--version", version, "--text", "Approve"),
+            self.fleet("desk", "check", "Q12", "a", "--version", version),
+            self.fleet("desk", "answer", "Q12", "a", "--version", version),
+            self.sh([sys.executable, mesh_script, "decision", "mark", "Q12", "a", "--version", version]),
+        ):
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("In DECIDE, type send NUMBER", result.stderr)
+        result = self.mcp("decision_answer", caller={}, id="Q12", answer="a", version=version)
+        self.assertTrue(result["isError"], result)
+        self.assertIn("In DECIDE, type send NUMBER", result["content"][0]["text"])
+        self.assertEqual(self.rows()["Q12"]["status"], "open")
+        self.assertEqual(self.log_lines(), [])
+
+    def test_review_structured_send_calls_are_guarded_with_send_approval_true(self):
+        self._send_marker_guarded({"sendApproval": True})
+
+    def test_review_structured_send_calls_are_guarded_with_a_damaged_send_approval(self):
+        self._send_marker_guarded({"sendApproval": "damaged"})
+
+    def test_review_structured_send_calls_are_guarded_with_an_outbox_draft_id(self):
+        self._send_marker_guarded({"outboxDraftId": "draft-example"})
 
     def test_review_send_markers_are_written_when_opened(self):
         for fields in ({"sendApproval": True}, {"outboxDraftId": "draft-example"}):
@@ -1412,7 +1433,7 @@ class TestDecideQueue(Base):
                 self.assertIn("In DECIDE, type send NUMBER", denied.stderr)
                 self.assertEqual(self.log_lines(), [])
 
-    def test_changed_claim_refuses_every_answer_route(self):
+    def _changed_claim_setup(self):
         stale = decisions.stale
         ref = "example/widget#1"
         row = self.opened("Q10", claims=[{"id": "c1", "text": "Relevant change", "refs": [ref]}])
@@ -1420,38 +1441,64 @@ class TestDecideQueue(Base):
         self.run_ok([GOAL, "new", self.goal, "--goal", "Run the decisions desk"])
         goal = json.loads(Path(self.goal).read_text())
         mesh_script = str(Path(ROOT, "lib/fleet_mesh.py"))
-        for route in ("mcp", "mark", "desk", "pick", "text", "queue"):
-            with self.subTest(route=route):
-                ledger.unlink(missing_ok=True)
-                self.store_rows()
-                Path(self.goal).write_text(json.dumps(dict(goal, openCalls=[row])))
-                previous_answers = self.answers_in("lane-a")
-                previous_log = self.log_lines()
-                receipt = self.receipt()
-                version = decisions.mesh.decision_version(row)
-                now = stale.utcnow()
-                event = {"ref": ref, "eid": "changed", "type": "pr.review", "at": stale.iso(now)}
-                self.assertEqual(len(stale.new_stale(str(ledger), stale.match([row], [event], now), now)), 1)
-                if route == "mcp":
-                    result = self.mcp("decision_answer", caller={}, id="Q10", answer="a", version=version)
-                    self.assertTrue(result["isError"], result)
-                    self.assertIn("changed facts", result["content"][0]["text"])
-                else:
-                    if route == "mark":
-                        result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10",
-                                          "a", "--version", version])
-                    elif route == "desk":
-                        result = self.fleet("desk", "answer", "Q10", "a", "--version", version)
-                    elif route == "queue":
-                        result = self.operator_input("Q10a", receipt)
-                    else:
-                        option = ("a",) if route == "pick" else ("--text", "keep it")
-                        result = self.fleet("pick", "Q10", "--version", version, *option)
-                    self.assertNotEqual(result.returncode, 0, result.stdout)
-                    self.assertIn("changed", result.stdout + result.stderr)
-                self.assertEqual(self.rows()["Q10"]["status"], "open")
-                self.assertEqual(self.answers_in("lane-a"), previous_answers)
-                self.assertEqual(self.log_lines(), previous_log)
+        return stale, ref, row, ledger, goal, mesh_script
+
+    def _changed_claim_refuses(self, route):
+        stale, ref, row, ledger, goal, mesh_script = self._changed_claim_setup()
+        ledger.unlink(missing_ok=True)
+        self.store_rows()
+        Path(self.goal).write_text(json.dumps(dict(goal, openCalls=[row])))
+        previous_answers = self.answers_in("lane-a")
+        previous_log = self.log_lines()
+        receipt = self.receipt()
+        version = decisions.mesh.decision_version(row)
+        now = stale.utcnow()
+        event = {"ref": ref, "eid": "changed", "type": "pr.review", "at": stale.iso(now)}
+        self.assertEqual(len(stale.new_stale(str(ledger), stale.match([row], [event], now), now)), 1)
+        if route == "mcp":
+            result = self.mcp("decision_answer", caller={}, id="Q10", answer="a", version=version)
+            self.assertTrue(result["isError"], result)
+            self.assertIn("changed facts", result["content"][0]["text"])
+        else:
+            if route == "mark":
+                result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10",
+                                  "a", "--version", version])
+            elif route == "desk":
+                result = self.fleet("desk", "answer", "Q10", "a", "--version", version)
+            elif route == "queue":
+                result = self.operator_input("Q10a", receipt)
+            else:
+                option = ("a",) if route == "pick" else ("--text", "keep it")
+                result = self.fleet("pick", "Q10", "--version", version, *option)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertIn("changed", result.stdout + result.stderr)
+        self.assertEqual(self.rows()["Q10"]["status"], "open")
+        self.assertEqual(self.answers_in("lane-a"), previous_answers)
+        self.assertEqual(self.log_lines(), previous_log)
+        return stale, ref, row, ledger, goal, mesh_script
+
+    def test_changed_claim_refuses_the_mcp_answer_route(self):
+        self._changed_claim_refuses("mcp")
+
+    def test_changed_claim_refuses_the_decision_mark_route(self):
+        self._changed_claim_refuses("mark")
+
+    def test_changed_claim_refuses_the_desk_answer_route(self):
+        self._changed_claim_refuses("desk")
+
+    def test_changed_claim_refuses_the_letter_pick_route(self):
+        self._changed_claim_refuses("pick")
+
+    def test_changed_claim_refuses_the_text_pick_route(self):
+        self._changed_claim_refuses("text")
+
+    def test_changed_claim_refuses_the_queue_input_route(self):
+        self._changed_claim_refuses("queue")
+
+    def test_changed_claim_still_allows_closing_elsewhere_or_overtaken(self):
+        # The tail of the old all-routes test: it ran after a refused route, with the changed-claim ledger entry in place.
+        # Reproduce that state with the last route (queue), then close the call both ways.
+        _, _, _, _, _, mesh_script = self._changed_claim_refuses("queue")
         result = self.sh([sys.executable, mesh_script, "decision", "mark", "Q10", "already handled",
                           "answered-elsewhere"])
         self.assertEqual(result.returncode, 0, result.stderr)
