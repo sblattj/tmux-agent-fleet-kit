@@ -444,3 +444,6 @@ test_codex_role_hooks.py	3.0
 test_info_fx.py	3.0
 test_info_pane_send.py	60.0
 test_info_pieces.py	5.0
+test_desks_restart_codex_composer.sh	35.8
+test_info_usage_subs.py	1.0
+test_pr_shim_zcompdump.sh	2.8
