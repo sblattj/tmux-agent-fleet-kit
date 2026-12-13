@@ -103,6 +103,16 @@ printf '%s\n' "$*" >> "$FLEET_STATE/transport"
 '''
 
 
+_PARITY_CAPTURES = {}
+
+
+def parity_capture_for(label):
+    """The recorded legacy capture for LABEL. The fixture is parsed once per process; callers only compare it."""
+    if not _PARITY_CAPTURES:
+        _PARITY_CAPTURES.update(json.loads((ROOT / "test/fixtures/pr-loop/pre-poller-parity.json").read_text()))
+    return _PARITY_CAPTURES[label]
+
+
 def snapshot(key, **fields):
     return {"pr": dict({"key": key, "state": "open", "headSha": SHA, "author": "fixture-author",
                         "build": "passing", "reviewState": "pending"}, **fields),
@@ -459,13 +469,13 @@ class PollerCLI(unittest.TestCase):
 
     def assert_legacy_parity(self, label, run):
         # These captures come from 96d86ba (the PR base before the poller). Use a real copy to verify them locally.
-        expected = json.loads((ROOT / "test/fixtures/pr-loop/pre-poller-parity.json").read_text())[label]
+        expected = parity_capture_for(label)
         baseline = os.environ.get("TAFK_POLLER_PARITY_BASE")
         if baseline:
             self.assertEqual(run(Path(baseline)), expected)
         self.assertEqual(run(FLEET), expected)
 
-    def test_checkpoint_free_commands_match_legacy_on_all_hosts(self):
+    def check_commands_match_legacy(self, kind, role):
         lane = "test-poll-a"
         rows_path = self.state / "discovery.jsonl"
         goal = self.state / "fixture-goal.json"
@@ -520,12 +530,10 @@ class PollerCLI(unittest.TestCase):
             self.assertFalse((self.state / "pr-poller" / "checkpoints.json").exists())
             return self.normalize_parity({"trace": trace, "registry": registry, "sends": sends})
 
-        for kind in ("github", "gitlab", "bitbucket", "ado"):
-            for role in ("author", "reviewer"):
-                with self.subTest(kind=kind, role=role):
-                    key, publish = self.compatibility_host(kind, role)
-                    self.assert_legacy_parity(kind + "-" + role,
-                                              lambda fleet: run(fleet, key, kind, role, publish))
+        with self.subTest(kind=kind, role=role):
+            key, publish = self.compatibility_host(kind, role)
+            self.assert_legacy_parity(kind + "-" + role,
+                                      lambda fleet: run(fleet, key, kind, role, publish))
 
     def test_checkpoint_free_legacy_server_selection(self):
         first, second = self.http(), self.http()
@@ -573,7 +581,7 @@ class PollerCLI(unittest.TestCase):
             with self.subTest(case=case):
                 self.assert_legacy_parity(case, lambda fleet: run(fleet, case))
 
-    def test_checkpoint_free_watch_start_and_sweep_match_legacy_server_behavior(self):
+    def check_watch_start_and_sweep_match_legacy(self, *pairs):
         lane = "test-poll-a"
         repo = "example/gitlab"
         key = repo + "#1"
@@ -644,10 +652,7 @@ class PollerCLI(unittest.TestCase):
                                           "launches": launches, "goal": goal.get("prLoop"),
                                           "goalPhases": goal.get("phases")})
 
-        cases = [(name, "author") for name in ("renamed", "saved-url", "changed-url", "wrong-kind",
-                                              "plain", "two-hosts", "needs-work", "new-separate-web")]
-        cases.append(("new-separate-web", "reviewer"))
-        for case, role in cases:
+        for case, role in pairs:
             with self.subTest(case=case, role=role):
                 self.assert_legacy_parity("watch-" + case + "-" + role, lambda fleet: run(fleet, case, role))
 
@@ -732,36 +737,34 @@ class PollerCLI(unittest.TestCase):
         self.once(active)
         self.assertEqual(self.fleet("status", "--json")["status"], "ok")
 
-    def test_checkpointed_stopped_poller_sweeps_stay_quiet_with_bot_comments(self):
+    def check_stopped_poller_sweeps_stay_quiet(self, kind, role):
         lane = "test-poll-a"
         goal = self.state / "fixture-goal.json"
         goal.touch()
         (self.state / "goal-wait").mkdir()
-        for kind in ("github", "gitlab", "bitbucket", "ado"):
-            for role in ("author", "reviewer"):
-                with self.subTest(kind=kind, role=role):
-                    shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
-                    shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
-                    (self.state / "sweep-sends").unlink(missing_ok=True)
-                    key, publish = self.compatibility_host(kind, role, with_bot=True)
-                    self.tracks((key, {"host": kind, "as": role, "lane": lane}))
-                    self.put("roster.json", {lane: {"role": "worker", "status": "live", "cli": "codex"}})
-                    publish(1)
-                    self.assertEqual(self.fleet("once")["checked"], 1)
-                    tracked = json.loads(self.loop("snapshot", kind, key))
-                    self.assertIn("sweepFingerprint", tracked)
-                    self.assertTrue(any(c["body"] == "Build notice" for th in tracked["threads"] for c in th["comments"]))
-                    self.put("lane-pass", tracked)
-                    self.assertIn("state=waiting-on-us", self.loop("update", key, str(self.state / "lane-pass")))
-                    self.put("roster.json", {lane: {"role": "worker", "status": "parked", "cli": "codex"}})
-                    self.put("decisions.jsonl", {"id": "Q12", "status": "open"})
-                    self.put("goal-wait/" + lane + ".json", {"prLoop": key, "goal": str(goal),
-                                                             "goalMtime": goal.stat().st_mtime, "calls": ["Q12"]})
-                    out = str(self.state / "discovery.jsonl")
-                    for _ in range(2):
-                        self.loop("discover", "--config", str(self.state / "watch.json"), "--out", out)
-                        self.assertIn("idle lane=", self.loop("sweep", out, "--cli", "codex"))
-                    self.assertEqual(self.lines("sweep-sends"), [])
+        with self.subTest(kind=kind, role=role):
+            shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+            shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
+            (self.state / "sweep-sends").unlink(missing_ok=True)
+            key, publish = self.compatibility_host(kind, role, with_bot=True)
+            self.tracks((key, {"host": kind, "as": role, "lane": lane}))
+            self.put("roster.json", {lane: {"role": "worker", "status": "live", "cli": "codex"}})
+            publish(1)
+            self.assertEqual(self.fleet("once")["checked"], 1)
+            tracked = json.loads(self.loop("snapshot", kind, key))
+            self.assertIn("sweepFingerprint", tracked)
+            self.assertTrue(any(c["body"] == "Build notice" for th in tracked["threads"] for c in th["comments"]))
+            self.put("lane-pass", tracked)
+            self.assertIn("state=waiting-on-us", self.loop("update", key, str(self.state / "lane-pass")))
+            self.put("roster.json", {lane: {"role": "worker", "status": "parked", "cli": "codex"}})
+            self.put("decisions.jsonl", {"id": "Q12", "status": "open"})
+            self.put("goal-wait/" + lane + ".json", {"prLoop": key, "goal": str(goal),
+                                                     "goalMtime": goal.stat().st_mtime, "calls": ["Q12"]})
+            out = str(self.state / "discovery.jsonl")
+            for _ in range(2):
+                self.loop("discover", "--config", str(self.state / "watch.json"), "--out", out)
+                self.assertIn("idle lane=", self.loop("sweep", out, "--cli", "codex"))
+            self.assertEqual(self.lines("sweep-sends"), [])
 
     def test_bad_checkpoint_uses_legacy_snapshot_and_update_and_degrades_status(self):
         key, publish = self.compatibility_host("gitlab", "author")
@@ -785,43 +788,42 @@ class PollerCLI(unittest.TestCase):
                 self.assertEqual(self.loop("update", key, str(self.state / "lane-pass")), legacy_update)
                 self.assertEqual(path.read_text(), damaged)
 
-    def test_two_unnamed_hosts_keep_polling_after_watch_sweep(self):
-        for kind in ("github", "gitlab", "ado", "bitbucket"):
-            with self.subTest(kind=kind):
-                shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
-                shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
-                key, publish = self.compatibility_host(kind, "author")
-                if kind == "github":
-                    other = {"account": "other", "repos": ["example/other"]}
+    def check_two_unnamed_hosts_keep_polling(self, kind):
+        with self.subTest(kind=kind):
+            shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+            shutil.rmtree(self.state / "pr-sweep", ignore_errors=True)
+            key, publish = self.compatibility_host(kind, "author")
+            if kind == "github":
+                other = {"account": "other", "repos": ["example/other"]}
+            else:
+                api, routes, _ = self.http()
+                if kind == "ado":
+                    other = {"base": api, "org": "example", "project": "other", "repos": ["other"]}
+                    routes.update({"/_apis/connectionData": (200, {"authenticatedUser": {"id": "other"}}),
+                                   "/other/_apis/git/pullrequests": (200, {"value": []})})
                 else:
-                    api, routes, _ = self.http()
-                    if kind == "ado":
-                        other = {"base": api, "org": "example", "project": "other", "repos": ["other"]}
-                        routes.update({"/_apis/connectionData": (200, {"authenticatedUser": {"id": "other"}}),
-                                       "/other/_apis/git/pullrequests": (200, {"value": []})})
-                    else:
-                        other = {"api": api, "repos": ["example/other"]}
-                        routes.update({"/user": (200, {"id": 2, "username": "other", "uuid": "other"}),
-                                       "/merge_requests": (200, []),
-                                       "/repositories/example/other/pullrequests": (200, {"values": []})})
-                self.add_host(kind, **other)
-                self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
-                publish(0)
-                self.assertEqual(self.fleet("once")["checked"], 1)
-                snap = json.loads(self.loop("snapshot", kind, key))
-                self.put("lane-snap", snap)
-                self.loop("update", key, str(self.state / "lane-snap"))
-                out = str(self.state / "discovery.jsonl")
-                self.loop("discover", "--out", out)
-                self.assertIn("SKIP " + key, self.loop("sweep", out))
-                self.assertEqual(self.fleet("once")["sent"], 0)
-                for line in self.lines("discovery.jsonl"):
-                    self.assertNotIn("hostName", json.loads(line)["pr"])
-                self.assertNotIn("hostName", self.get("pr-loops.json")["loops"][key])
-                self.assertNotIn("hostName", json.loads(self.loop("snapshot", kind, key))["pr"])
-                publish(1)
-                self.assertEqual(self.fleet("once")["sent"], 1)
-                self.assertEqual(self.fleet("once")["sent"], 0)
+                    other = {"api": api, "repos": ["example/other"]}
+                    routes.update({"/user": (200, {"id": 2, "username": "other", "uuid": "other"}),
+                                   "/merge_requests": (200, []),
+                                   "/repositories/example/other/pullrequests": (200, {"values": []})})
+            self.add_host(kind, **other)
+            self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+            publish(0)
+            self.assertEqual(self.fleet("once")["checked"], 1)
+            snap = json.loads(self.loop("snapshot", kind, key))
+            self.put("lane-snap", snap)
+            self.loop("update", key, str(self.state / "lane-snap"))
+            out = str(self.state / "discovery.jsonl")
+            self.loop("discover", "--out", out)
+            self.assertIn("SKIP " + key, self.loop("sweep", out))
+            self.assertEqual(self.fleet("once")["sent"], 0)
+            for line in self.lines("discovery.jsonl"):
+                self.assertNotIn("hostName", json.loads(line)["pr"])
+            self.assertNotIn("hostName", self.get("pr-loops.json")["loops"][key])
+            self.assertNotIn("hostName", json.loads(self.loop("snapshot", kind, key))["pr"])
+            publish(1)
+            self.assertEqual(self.fleet("once")["sent"], 1)
+            self.assertEqual(self.fleet("once")["sent"], 0)
 
     def test_github_named_accounts_can_both_read_the_registered_server(self):
         key, publish = self.compatibility_host("github", "author")
@@ -942,38 +944,34 @@ class PollerCLI(unittest.TestCase):
                                           "hosts": [{"kind": "gitlab", "api": api}]}})
         return key, other, pr, other_pr, hits
 
-    def test_damaged_attempt_history_recovers_without_losing_wakes(self):
+    def check_damaged_attempt_history(self, field, value):
         key, other, pr, other_pr, _hits = self.gitlab_pair()
         self.assertEqual(self.fleet("once")["checked"], 2)
         self.assertEqual(self.fleet("status", "--json")["status"], "ok")
         checkpoint = "pr-poller/checkpoints.json"
         good = self.get(checkpoint)
-        cases = (("attemptOrder", None), ("attemptOrder", []), ("attemptOrder", {"a": 5}),
-                 ("attempted", None), ("attempted", 5), ("attempted", []),
-                 (key, 5), (key, None), (key, {"order": "x"}), (key, {"order": 1.0}),
-                 (key, {"at": 5}), ("gone/repo#1", 5))
-        for field, value in cases:
-            with self.subTest(field=field, value=value):
-                self.put(checkpoint, good)
-                damaged = self.get(checkpoint)
-                target = damaged["attempted"] if "#" in field else damaged
-                target[field] = value
-                self.put(checkpoint, damaged)
-                health = self.fleet("status", "--json", rc=1)
-                self.assertEqual(health["status"], "degraded")
-                self.assertEqual(self.get(checkpoint), damaged)
-                before = len(self.inbox("test-poll-a"))
-                for candidate in (pr, other_pr):
-                    candidate["head_pipeline"] = {"status": "failed"}
-                report = self.fleet("once")
-                self.assertEqual((report["checked"], report["errors"], report["sent"]), (2, 0, 2))
-                wakes = self.inbox("test-poll-a")[before:]
-                self.assertTrue(any(other in row["text"] for row in wakes))
-                self.assertTrue(health["checkpointRepairs"])
-                self.assertEqual(self.fleet("status", "--json", rc=1)["checkpointRepairs"],
-                                 report["checkpointRepairs"])
-                self.assertEqual(self.fleet("once")["sent"], 0)
-                self.assertEqual(self.fleet("status", "--json")["status"], "ok")
+        field = key if field == "<key>" else field
+        with self.subTest(field=field, value=value):
+            self.put(checkpoint, good)
+            damaged = self.get(checkpoint)
+            target = damaged["attempted"] if "#" in field else damaged
+            target[field] = value
+            self.put(checkpoint, damaged)
+            health = self.fleet("status", "--json", rc=1)
+            self.assertEqual(health["status"], "degraded")
+            self.assertEqual(self.get(checkpoint), damaged)
+            before = len(self.inbox("test-poll-a"))
+            for candidate in (pr, other_pr):
+                candidate["head_pipeline"] = {"status": "failed"}
+            report = self.fleet("once")
+            self.assertEqual((report["checked"], report["errors"], report["sent"]), (2, 0, 2))
+            wakes = self.inbox("test-poll-a")[before:]
+            self.assertTrue(any(other in row["text"] for row in wakes))
+            self.assertTrue(health["checkpointRepairs"])
+            self.assertEqual(self.fleet("status", "--json", rc=1)["checkpointRepairs"],
+                             report["checkpointRepairs"])
+            self.assertEqual(self.fleet("once")["sent"], 0)
+            self.assertEqual(self.fleet("status", "--json")["status"], "ok")
 
     def test_pending_events_and_valid_prs_survive_checkpoint_damage(self):
         key, other, pr, other_pr, _hits = self.gitlab_pair()
@@ -1044,62 +1042,58 @@ class PollerCLI(unittest.TestCase):
                     self.assertEqual(json.loads(self.loop("snapshot", "gitlab", other))["pr"]["url"],
                                      other_pr["web_url"])
 
-    def test_malformed_repo_hints_cannot_override_a_saved_server(self):
-        for kind in ("gitlab", "bitbucket", "ado"):
-            with self.subTest(kind=kind):
-                shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
-                key, publish = self.compatibility_host(kind, "author", with_url=True)
-                cfg = self.get("watch.json")
-                host = cfg["prSweep"]["hosts"][0]
-                host.pop("repos")
-                self.put("watch.json", cfg)
-                self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
-                publish(0)
-                self.assertEqual(self.fleet("once")["checked"], 1)
-                saved = self.get("pr-loops.json")
-                row = saved["loops"][key]
-                checkpoint = "pr-poller/checkpoints.json"
-                good = self.get(checkpoint)
-                field = "base" if kind == "ado" else "api"
-                bad = dict(host, **{field: "http://bad.invalid:bad"})
-                cfg["prSweep"]["hosts"] = [bad, host]
-                self.put("watch.json", cfg)
-                publish(1)
-                for binding in ("url", "serverKey and url", "third server"):
-                    with self.subTest(binding=binding):
-                        self.put(checkpoint, good)
-                        self.put("pr-loops.json", saved)
-                        current = self.get("pr-loops.json")
-                        entry = current["loops"][key]
-                        if binding == "url":
-                            entry.pop("serverKey")
-                        elif binding == "third server":
-                            entry["url"] = "http://third.example.invalid/pr/1"
-                        self.put("pr-loops.json", current)
-                        before = len(self.inbox("test-poll-a"))
-                        if binding == "third server":
-                            report = self.fleet("once", rc=1)
-                            self.assertEqual((report["checked"], report["sent"]), (0, 0))
-                            self.assertEqual(self.get("pr-loops.json")["loops"][key]["url"], entry["url"])
-                            self.loop("snapshot", kind, key, rc=1)
-                        else:
-                            report = self.fleet("once")
-                            self.assertEqual((report["checked"], report["sent"]), (1, 1))
-                            self.assertIn(key, self.inbox("test-poll-a")[before]["text"])
-                            self.assertEqual(json.loads(self.loop("snapshot", kind, key))["pr"]["url"], row["url"])
-                if kind == "ado":
+    def check_malformed_repo_hints(self, kind):
+        with self.subTest(kind=kind):
+            shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+            key, publish = self.compatibility_host(kind, "author", with_url=True)
+            cfg = self.get("watch.json")
+            host = cfg["prSweep"]["hosts"][0]
+            host.pop("repos")
+            self.put("watch.json", cfg)
+            self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+            publish(0)
+            self.assertEqual(self.fleet("once")["checked"], 1)
+            saved = self.get("pr-loops.json")
+            row = saved["loops"][key]
+            checkpoint = "pr-poller/checkpoints.json"
+            good = self.get(checkpoint)
+            field = "base" if kind == "ado" else "api"
+            bad = dict(host, **{field: "http://bad.invalid:bad"})
+            cfg["prSweep"]["hosts"] = [bad, host]
+            self.put("watch.json", cfg)
+            publish(1)
+            for binding in ("url", "serverKey and url", "third server"):
+                with self.subTest(binding=binding):
                     self.put(checkpoint, good)
-                    self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
-                    bad["project"] = "unrelated"
-                    self.put("watch.json", cfg)
-                    self.assertEqual(self.fleet("once")["checked"], 1)
+                    self.put("pr-loops.json", saved)
+                    current = self.get("pr-loops.json")
+                    entry = current["loops"][key]
+                    if binding == "url":
+                        entry.pop("serverKey")
+                    elif binding == "third server":
+                        entry["url"] = "http://third.example.invalid/pr/1"
+                    self.put("pr-loops.json", current)
+                    before = len(self.inbox("test-poll-a"))
+                    if binding == "third server":
+                        report = self.fleet("once", rc=1)
+                        self.assertEqual((report["checked"], report["sent"]), (0, 0))
+                        self.assertEqual(self.get("pr-loops.json")["loops"][key]["url"], entry["url"])
+                        self.loop("snapshot", kind, key, rc=1)
+                    else:
+                        report = self.fleet("once")
+                        self.assertEqual((report["checked"], report["sent"]), (1, 1))
+                        self.assertIn(key, self.inbox("test-poll-a")[before]["text"])
+                        self.assertEqual(json.loads(self.loop("snapshot", kind, key))["pr"]["url"], row["url"])
+            if kind == "ado":
+                self.put(checkpoint, good)
+                self.tracks((key, {"host": kind, "as": "author", "lane": "test-poll-a"}))
+                bad["project"] = "unrelated"
+                self.put("watch.json", cfg)
+                self.assertEqual(self.fleet("once")["checked"], 1)
 
-    def test_repo_hints_choose_between_entries_on_the_saved_server(self):
-        for kind in ("gitlab", "bitbucket", "ado"):
-            for named in (False, True):
-                for url_only in (False, True):
-                    with self.subTest(kind=kind, named=named, url_only=url_only):
-                        self.same_server_repo_hints(kind, named, url_only)
+    def check_repo_hints_choose_between_entries(self, kind, named, url_only):
+        with self.subTest(kind=kind, named=named, url_only=url_only):
+            self.same_server_repo_hints(kind, named, url_only)
 
     def same_server_repo_hints(self, kind, named, url_only):
         shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
@@ -1182,24 +1176,23 @@ class PollerCLI(unittest.TestCase):
                 self.assertEqual(self.fleet("status", "--json", rc=1)["hostConfigErrors"],
                                  ["gitlab (prSweep.hosts entry 1)"])
 
-    def test_status_reports_bad_heartbeat_diagnostic_types_without_traceback(self):
+    def check_bad_heartbeat_diagnostic(self, field):
         self.once(snapshot(FIRST), snapshot(SECOND), snapshot(THIRD))
         path = "pr-poller/heartbeat.json"
         good = self.get(path)
-        for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs", "waitingOwners"):
-            values = (None, 5, "unstructured", [{}])
-            if field == "waitingOwners":
-                values += ({FIRST: []},)
-            for value in values:
-                with self.subTest(field=field, value=value):
-                    self.put(path, dict(good, **{field: value}))
-                    status = self.fleet("status", "--json", rc=1)
-                    self.assertEqual(status["status"], "degraded")
-                    self.assertIn(field, status["heartbeatError"])
-                    proc = self.parity_capture(FLEET, [], "poll", "status")
-                    self.assertEqual(proc.returncode, 1)
-                    self.assertIn(field, proc.stdout)
-                    self.assertNotIn("Traceback", proc.stderr)
+        values = (None, 5, "unstructured", [{}])
+        if field == "waitingOwners":
+            values += ({FIRST: []},)
+        for value in values:
+            with self.subTest(field=field, value=value):
+                self.put(path, dict(good, **{field: value}))
+                status = self.fleet("status", "--json", rc=1)
+                self.assertEqual(status["status"], "degraded")
+                self.assertIn(field, status["heartbeatError"])
+                proc = self.parity_capture(FLEET, [], "poll", "status")
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(field, proc.stdout)
+                self.assertNotIn("Traceback", proc.stderr)
 
     def test_impossible_attempt_values_do_not_block_reopen_reads(self):
         key, path, _api, _routes, hits, pr = self.gitlab()
@@ -1223,7 +1216,7 @@ class PollerCLI(unittest.TestCase):
                 self.assertEqual(self.get(checkpoint)["attemptOrder"], 1)
                 self.assertEqual(self.fleet("once")["checked"], 0)
 
-    def test_damaged_backoff_waits_then_expires_without_blocking_other_hosts(self):
+    def check_damaged_backoff_waits_then_expires(self, index):
         key, path, _api, routes, hits, pr = self.gitlab()
         self.tracks((key, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}),
                     (FIRST, {"host": "github", "as": "author", "lane": "test-poll-b"}))
@@ -1237,34 +1230,35 @@ class PollerCLI(unittest.TestCase):
         account, = good["backoff"]
         routes[path] = original
         pr["head_pipeline"] = {"status": "failed"}
-        for bad in (5, {"until": 5}, {"until": "9999-12-31T23:59:59Z"},
-                    dict(good["backoff"][account], streak="x"),
-                    dict(good["backoff"][account], until="2000-01-01T00:00:00Z", streak=10**30),
-                    {"until": "2000-01-01T00:00:00Z", "streak": "x"}):
-            with self.subTest(bad=bad):
-                self.put(checkpoint, dict(good, backoff={account: bad}))
-                before = len(hits)
-                health = self.fleet("status", "--json", rc=1)
-                report = self.fleet("once")
-                self.assertIn("backoff", health["checkpointRepairs"][0])
-                self.assertEqual((report["limited"], report["checked"], report["errors"]), (1, 1, 0))
-                self.assertEqual(len(hits), before)
-                repaired = self.get(checkpoint)
-                deadline = datetime.fromisoformat(repaired["backoff"][account]["until"].replace("Z", "+00:00"))
-                remaining = deadline - datetime.now(timezone.utc)
-                self.assertGreater(remaining, timedelta(0))
-                self.assertLessEqual(remaining, timedelta(hours=6))
-                if isinstance(bad, dict) and bad.get("streak") == "x" and bad.get("at"):
-                    self.assertEqual(repaired["backoff"][account]["until"], bad["until"])
-                self.assertEqual(self.fleet("once")["limited"], 1)
-                self.assertEqual(len(hits), before)
-                repaired["backoff"][account]["until"] = "2000-01-01T00:00:00Z"
-                self.put(checkpoint, repaired)
-                self.assertEqual(self.fleet("once")["checked"], 2)
-                self.assertGreater(len(hits), before)
-                self.assertEqual(self.get(checkpoint)["backoff"], {})
+        bads = (5, {"until": 5}, {"until": "9999-12-31T23:59:59Z"},
+                dict(good["backoff"][account], streak="x"),
+                dict(good["backoff"][account], until="2000-01-01T00:00:00Z", streak=10**30),
+                {"until": "2000-01-01T00:00:00Z", "streak": "x"})
+        bad = bads[index]
+        with self.subTest(bad=bad):
+            self.put(checkpoint, dict(good, backoff={account: bad}))
+            before = len(hits)
+            health = self.fleet("status", "--json", rc=1)
+            report = self.fleet("once")
+            self.assertIn("backoff", health["checkpointRepairs"][0])
+            self.assertEqual((report["limited"], report["checked"], report["errors"]), (1, 1, 0))
+            self.assertEqual(len(hits), before)
+            repaired = self.get(checkpoint)
+            deadline = datetime.fromisoformat(repaired["backoff"][account]["until"].replace("Z", "+00:00"))
+            remaining = deadline - datetime.now(timezone.utc)
+            self.assertGreater(remaining, timedelta(0))
+            self.assertLessEqual(remaining, timedelta(hours=6))
+            if isinstance(bad, dict) and bad.get("streak") == "x" and bad.get("at"):
+                self.assertEqual(repaired["backoff"][account]["until"], bad["until"])
+            self.assertEqual(self.fleet("once")["limited"], 1)
+            self.assertEqual(len(hits), before)
+            repaired["backoff"][account]["until"] = "2000-01-01T00:00:00Z"
+            self.put(checkpoint, repaired)
+            self.assertEqual(self.fleet("once")["checked"], 2)
+            self.assertGreater(len(hits), before)
+            self.assertEqual(self.get(checkpoint)["backoff"], {})
 
-    def test_damaged_watch_backoff_shared_by_poll_and_discover(self):
+    def check_damaged_watch_backoff(self, first):
         key, pr_path, _api, routes, hits, _pr = self.gitlab()
         self.tracks((key, {"host": "gitlab", "as": "author", "lane": "test-poll-a"}),
                     (FIRST, {"host": "github", "as": "author", "lane": "test-poll-b"}))
@@ -1286,31 +1280,30 @@ class PollerCLI(unittest.TestCase):
         path = "pr-sweep/backoff.json"
         (self.state / "pr-sweep").mkdir(exist_ok=True)
         discover = ("discover", "--config", str(self.state / "watch.json"), "--json")
-        for first in ("poll", "discover"):
-            for bad in (5, {"until": 5}, {"until": "2000-01-01T00:00:00Z", "streak": "x"}):
-                with self.subTest(first=first, bad=bad):
-                    self.put(path, {account: bad})
-                    before = len(hits)
-                    if first == "discover":
-                        self.assertEqual(len(json.loads(self.loop(*discover))["backoff"]), 1)
-                    else:
-                        report = self.fleet("once")
-                        self.assertEqual((report["limited"], report["checked"], report["errors"]), (1, 1, 0))
-                    repaired = self.get(path)
-                    deadline = datetime.fromisoformat(repaired[account]["until"].replace("Z", "+00:00"))
-                    remaining = deadline - datetime.now(timezone.utc)
-                    self.assertGreater(remaining, timedelta(0))
-                    self.assertLessEqual(remaining, timedelta(hours=6))
-                    self.assertEqual(self.fleet("once")["limited"], 1)
+        for bad in (5, {"until": 5}, {"until": "2000-01-01T00:00:00Z", "streak": "x"}):
+            with self.subTest(first=first, bad=bad):
+                self.put(path, {account: bad})
+                before = len(hits)
+                if first == "discover":
                     self.assertEqual(len(json.loads(self.loop(*discover))["backoff"]), 1)
-                    self.assertEqual(len(hits), before)
-                    self.assertEqual(self.get(path), repaired)
-                    repaired[account]["until"] = "2000-01-01T00:00:00Z"
-                    self.put(path, repaired)
-                    self.assertEqual(self.fleet("once")["checked"], 2)
-                    self.assertEqual(json.loads(self.loop(*discover))["backoff"], [])
-                    self.assertGreater(len(hits), before)
-                    self.assertEqual(self.get(path), {})
+                else:
+                    report = self.fleet("once")
+                    self.assertEqual((report["limited"], report["checked"], report["errors"]), (1, 1, 0))
+                repaired = self.get(path)
+                deadline = datetime.fromisoformat(repaired[account]["until"].replace("Z", "+00:00"))
+                remaining = deadline - datetime.now(timezone.utc)
+                self.assertGreater(remaining, timedelta(0))
+                self.assertLessEqual(remaining, timedelta(hours=6))
+                self.assertEqual(self.fleet("once")["limited"], 1)
+                self.assertEqual(len(json.loads(self.loop(*discover))["backoff"]), 1)
+                self.assertEqual(len(hits), before)
+                self.assertEqual(self.get(path), repaired)
+                repaired[account]["until"] = "2000-01-01T00:00:00Z"
+                self.put(path, repaired)
+                self.assertEqual(self.fleet("once")["checked"], 2)
+                self.assertEqual(json.loads(self.loop(*discover))["backoff"], [])
+                self.assertGreater(len(hits), before)
+                self.assertEqual(self.get(path), {})
 
     def test_watch_save_keeps_backoff_repaired_during_the_sweep(self):
         _key, _pr_path, _api, routes, _hits, _pr = self.gitlab()
@@ -1407,49 +1400,47 @@ class PollerCLI(unittest.TestCase):
         self.assertIn("idle lane=", self.loop("sweep", out, "--cli", "codex"))
         self.assertEqual(self.lines("sweep-sends"), [])
 
-    def test_unknown_vote_recheck_is_settled_for_this_head(self):
-        for kind in ("gitlab", "bitbucket", "ado"):
-            with self.subTest(kind=kind):
-                shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
-                key, publish = self.compatibility_host(kind, "reviewer")
-                self.tracks((key, {"host": kind, "as": "reviewer", "lane": "test-poll-a"}))
-                publish(0)
-                self.assertEqual(self.fleet("once")["sent"], 1)
-                snap = json.loads(self.loop("snapshot", kind, key))
-                self.assertEqual(snap["wakeReasons"], ["new-commit-after-approval"])
-                self.put("lane-pass", snap)
-                self.assertIn("state=waiting-on-them", self.loop("update", key, str(self.state / "lane-pass")))
-                next_snap = json.loads(self.loop("snapshot", kind, key))
-                self.assertEqual(next_snap["myStamp"]["sha"], SHA)
-                self.assertEqual(next_snap["wakeReasons"], [])
-                self.assertEqual(self.fleet("once")["sent"], 0)
+    def check_unknown_vote_recheck(self, kind):
+        with self.subTest(kind=kind):
+            shutil.rmtree(self.state / "pr-poller", ignore_errors=True)
+            key, publish = self.compatibility_host(kind, "reviewer")
+            self.tracks((key, {"host": kind, "as": "reviewer", "lane": "test-poll-a"}))
+            publish(0)
+            self.assertEqual(self.fleet("once")["sent"], 1)
+            snap = json.loads(self.loop("snapshot", kind, key))
+            self.assertEqual(snap["wakeReasons"], ["new-commit-after-approval"])
+            self.put("lane-pass", snap)
+            self.assertIn("state=waiting-on-them", self.loop("update", key, str(self.state / "lane-pass")))
+            next_snap = json.loads(self.loop("snapshot", kind, key))
+            self.assertEqual(next_snap["myStamp"]["sha"], SHA)
+            self.assertEqual(next_snap["wakeReasons"], [])
+            self.assertEqual(self.fleet("once")["sent"], 0)
 
-    def test_same_head_facts_wake_again_only_after_a_confirmed_clear(self):
-        for case in ("red-pending-red", "thread-reopened", "review-force-push", "red-green-red"):
-            with self.subTest(case=case):
-                if (self.state / "pr-poller").exists():
-                    shutil.rmtree(self.state / "pr-poller")
-                role = "reviewer" if case == "review-force-push" else "author"
-                self.tracks((FIRST, {"host": "github", "as": role, "lane": "test-poll-a"}))
-                active, clear = snapshot(FIRST), snapshot(FIRST)
-                if case.startswith("red"):
-                    active["pr"]["build"] = "failing"
-                    clear["pr"]["build"] = "pending" if case == "red-pending-red" else "passing"
-                elif case == "thread-reopened":
-                    thread = {"id": "t", "comments": [{"id": "1", "author": "outside", "body": "Please clarify"}]}
-                    active["threads"], clear["threads"] = [thread], [dict(thread, resolved=True)]
-                else:
-                    active["pr"]["headSha"] = "b" * 40
-                    for snap in (active, clear):
-                        snap.update(lastReviewedSha=SHA, myStamp={"value": "approved", "sha": SHA})
-                self.assertEqual(self.once(active)["sent"], 1)
-                self.assertEqual(self.once(active)["sent"], 0)
-                # Only the poller sees the green/pending rerun. The registry still has the prior red fingerprint.
-                self.put("lane-pass", active if case == "red-green-red" else clear)
-                self.loop("update", FIRST, str(self.state / "lane-pass"))
-                self.assertEqual(self.once(clear)["sent"], 0)
-                self.assertEqual(self.once(active)["sent"], 1)
-                self.assertEqual(self.once(active)["sent"], 0)
+    def check_same_head_facts_wake_again(self, case):
+        with self.subTest(case=case):
+            if (self.state / "pr-poller").exists():
+                shutil.rmtree(self.state / "pr-poller")
+            role = "reviewer" if case == "review-force-push" else "author"
+            self.tracks((FIRST, {"host": "github", "as": role, "lane": "test-poll-a"}))
+            active, clear = snapshot(FIRST), snapshot(FIRST)
+            if case.startswith("red"):
+                active["pr"]["build"] = "failing"
+                clear["pr"]["build"] = "pending" if case == "red-pending-red" else "passing"
+            elif case == "thread-reopened":
+                thread = {"id": "t", "comments": [{"id": "1", "author": "outside", "body": "Please clarify"}]}
+                active["threads"], clear["threads"] = [thread], [dict(thread, resolved=True)]
+            else:
+                active["pr"]["headSha"] = "b" * 40
+                for snap in (active, clear):
+                    snap.update(lastReviewedSha=SHA, myStamp={"value": "approved", "sha": SHA})
+            self.assertEqual(self.once(active)["sent"], 1)
+            self.assertEqual(self.once(active)["sent"], 0)
+            # Only the poller sees the green/pending rerun. The registry still has the prior red fingerprint.
+            self.put("lane-pass", active if case == "red-green-red" else clear)
+            self.loop("update", FIRST, str(self.state / "lane-pass"))
+            self.assertEqual(self.once(clear)["sent"], 0)
+            self.assertEqual(self.once(active)["sent"], 1)
+            self.assertEqual(self.once(active)["sent"], 0)
 
     def test_bots_cannot_wake_through_comments_or_review_bodies_but_can_block(self):
         self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
@@ -1472,34 +1463,33 @@ class PollerCLI(unittest.TestCase):
         self.assertEqual(self.fleet("once")["sent"], 1)
         self.assertTrue(self.inbox("test-poll-a")[-1]["text"].endswith(": needs-work"))
 
-    def test_comment_edit_survives_push_with_or_without_delivery(self):
-        for reject in (True, False):
-            with self.subTest(reject=reject):
-                if (self.state / "pr-poller").exists():
-                    shutil.rmtree(self.state / "pr-poller")
-                self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
-                comment = {"databaseId": 1, "createdAt": "2026-01-01", "author": {"login": "human"},
-                           "body": "A question"}
-                pr = {"comments": {"nodes": [comment, {"databaseId": 2, "createdAt": "2026-01-02",
-                                                        "author": {"login": "first"}, "body": "Our response"}]}}
-                config = {"extra": {"1": pr}}
-                self.put("api-mode", config)
-                self.assertEqual(self.fleet("once")["sent"], 0)
-                comment["body"] = "New detail in the question"
-                self.put("api-mode", config)
-                if reject:
-                    (self.state / "reject-wakes").touch()
-                self.assertEqual(self.fleet("once")["sent"], int(not reject))
-                (self.state / "reject-wakes").unlink(missing_ok=True)
-                pr["headRefOid"] = "b" * 40
-                self.put("api-mode", config)
-                self.assertEqual(self.fleet("once")["sent"], int(reject))
-                seen = json.loads(self.loop("snapshot", "github", FIRST))
-                self.assertEqual(seen["wakeReasons"], ["first-comment"])
-                self.put("lane-pass", seen)
-                self.assertIn("read the comment and draft any reply",
-                              self.loop("update", FIRST, str(self.state / "lane-pass")))
-                self.assertEqual(self.fleet("once")["sent"], 0)
+    def check_comment_edit_survives_push(self, reject):
+        with self.subTest(reject=reject):
+            if (self.state / "pr-poller").exists():
+                shutil.rmtree(self.state / "pr-poller")
+            self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
+            comment = {"databaseId": 1, "createdAt": "2026-01-01", "author": {"login": "human"},
+                       "body": "A question"}
+            pr = {"comments": {"nodes": [comment, {"databaseId": 2, "createdAt": "2026-01-02",
+                                                    "author": {"login": "first"}, "body": "Our response"}]}}
+            config = {"extra": {"1": pr}}
+            self.put("api-mode", config)
+            self.assertEqual(self.fleet("once")["sent"], 0)
+            comment["body"] = "New detail in the question"
+            self.put("api-mode", config)
+            if reject:
+                (self.state / "reject-wakes").touch()
+            self.assertEqual(self.fleet("once")["sent"], int(not reject))
+            (self.state / "reject-wakes").unlink(missing_ok=True)
+            pr["headRefOid"] = "b" * 40
+            self.put("api-mode", config)
+            self.assertEqual(self.fleet("once")["sent"], int(reject))
+            seen = json.loads(self.loop("snapshot", "github", FIRST))
+            self.assertEqual(seen["wakeReasons"], ["first-comment"])
+            self.put("lane-pass", seen)
+            self.assertIn("read the comment and draft any reply",
+                          self.loop("update", FIRST, str(self.state / "lane-pass")))
+            self.assertEqual(self.fleet("once")["sent"], 0)
 
     def test_thread_resolved_before_delivery_is_cancelled(self):
         self.tracks((FIRST, {"host": "github", "as": "author", "lane": "test-poll-a"}))
@@ -2395,6 +2385,65 @@ os.replace = kill_before_checkpoint
         record["finishedAt"] = "2000-01-01T00:00:00Z"
         self.put("pr-poller/heartbeat.json", record)
         self.assertEqual(self.fleet("status", "--json", rc=1)["status"], "stale")
+
+
+def _spread(prefix, helper, cases):
+    """Add one test method per case. Each method binds its own args (a factory call, so no late-bound loop variable)."""
+    def make(args):
+        def test(self):
+            getattr(self, helper)(*args)
+        return test
+
+    for suffix, args in cases:
+        name = "test_%s__%s" % (prefix, suffix)
+        if hasattr(PollerCLI, name):
+            raise RuntimeError("duplicate generated test " + name)
+        method = make(args)
+        method.__name__ = method.__qualname__ = name
+        setattr(PollerCLI, name, method)
+
+
+_KINDS4 = ("github", "gitlab", "bitbucket", "ado")
+_spread("checkpoint_free_commands_match_legacy_on_all_hosts","check_commands_match_legacy",
+        [("%s_%s" % (kind, role), (kind, role)) for kind in _KINDS4 for role in ("author", "reviewer")])
+# new-separate-web runs author then reviewer on one state: the reviewer launch reuses the goal file the author launch
+# wrote (the recorded capture has the author goal for both), so that pair stays in one method.
+_spread("checkpoint_free_watch_start_and_sweep_match_legacy_server_behavior", "check_watch_start_and_sweep_match_legacy",
+        [(name.replace("-", "_"), ((name, "author"),)) for name in ("renamed", "saved-url", "changed-url", "wrong-kind",
+                                                                    "plain", "two-hosts", "needs-work")]
+        + [("new_separate_web", (("new-separate-web", "author"), ("new-separate-web", "reviewer")))])
+_spread("repo_hints_choose_between_entries_on_the_saved_server", "check_repo_hints_choose_between_entries",
+        [("%s_%s_%s" % (kind, "named" if named else "unnamed", "url_only" if url_only else "full"),
+          (kind, named, url_only))
+         for kind in ("gitlab", "bitbucket", "ado") for named in (False, True) for url_only in (False, True)])
+_spread("damaged_attempt_history_recovers_without_losing_wakes", "check_damaged_attempt_history",
+        [("attemptOrder_none", ("attemptOrder", None)), ("attemptOrder_empty_list", ("attemptOrder", [])),
+         ("attemptOrder_dict", ("attemptOrder", {"a": 5})), ("attempted_none", ("attempted", None)),
+         ("attempted_int", ("attempted", 5)), ("attempted_list", ("attempted", [])),
+         ("pr_int", ("<key>", 5)), ("pr_none", ("<key>", None)), ("pr_order_str", ("<key>", {"order": "x"})),
+         ("pr_order_float", ("<key>", {"order": 1.0})), ("pr_at_int", ("<key>", {"at": 5})),
+         ("gone_pr_int", ("gone/repo#1", 5))])
+_spread("checkpointed_stopped_poller_sweeps_stay_quiet_with_bot_comments", "check_stopped_poller_sweeps_stay_quiet",
+        [("%s_%s" % (kind, role), (kind, role)) for kind in _KINDS4 for role in ("author", "reviewer")])
+_spread("two_unnamed_hosts_keep_polling_after_watch_sweep", "check_two_unnamed_hosts_keep_polling",
+        [(kind, (kind,)) for kind in ("github", "gitlab", "ado", "bitbucket")])
+_spread("damaged_watch_backoff_shared_by_poll_and_discover", "check_damaged_watch_backoff",
+        [("first_" + first, (first,)) for first in ("poll", "discover")])
+_spread("status_reports_bad_heartbeat_diagnostic_types_without_traceback", "check_bad_heartbeat_diagnostic",
+        [(field, (field,)) for field in ("checkpointRepairs", "hostConfigErrors", "partialPRs", "waitingOwners")])
+_spread("damaged_backoff_waits_then_expires_without_blocking_other_hosts", "check_damaged_backoff_waits_then_expires",
+        [(label, (index,)) for index, label in enumerate((
+            "backoff_int", "until_int", "until_far_future", "streak_str", "expired_huge_streak",
+            "expired_streak_str"))])
+_spread("same_head_facts_wake_again_only_after_a_confirmed_clear", "check_same_head_facts_wake_again",
+        [(case.replace("-", "_"), (case,)) for case in ("red-pending-red", "thread-reopened", "review-force-push",
+                                                        "red-green-red")])
+_spread("unknown_vote_recheck_is_settled_for_this_head", "check_unknown_vote_recheck",
+        [(kind, (kind,)) for kind in ("gitlab", "bitbucket", "ado")])
+_spread("comment_edit_survives_push_with_or_without_delivery", "check_comment_edit_survives_push",
+        [("rejected", (True,)), ("delivered", (False,))])
+_spread("malformed_repo_hints_cannot_override_a_saved_server", "check_malformed_repo_hints",
+        [(kind, (kind,)) for kind in ("gitlab", "bitbucket", "ado")])
 
 
 if __name__ == "__main__":

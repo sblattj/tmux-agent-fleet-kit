@@ -1340,7 +1340,9 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
 
     def test_locked_receipts_can_be_retried(self):
         self.grant()
-        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "1"
+        # One child meets one lock that is held until it exits, so the whole
+        # timeout is waited out whatever its value; a short one cannot flake.
+        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "0.2"
         db = sqlite3.connect(self.state / "pr-grants.sqlite3")
         try:
             db.execute("BEGIN IMMEDIATE")
@@ -1350,7 +1352,7 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
             db.close()
         self.assertEqual(self.cli("status", PR)["state"], "active")
 
-    def test_locked_authority_reports_retry_for_every_command(self):
+    def locked_authority_reports_retry_for_every_command(self, mode):
         self.grant()
         self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "1"
         commands = (
@@ -1361,28 +1363,33 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
         )
         db = self.state / "pr-grant-authority.sqlite3"
         self.configure()
-        for mode in ("IMMEDIATE", "EXCLUSIVE"):
-            with sqlite3.connect(db) as locker:
-                locker.execute("BEGIN " + mode)
-                processes = [subprocess.Popen([str(FLEET), "pr-grant", *args], env=self.env,
-                                              text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                             for args in commands]
-                try:
-                    for args, process in zip(commands, processes):
-                        with self.subTest(mode=mode, args=args):
-                            out, err = process.communicate(timeout=LIMIT)
-                            self.assertNotEqual(process.returncode, 0, out)
-                            self.assertIn("PR grant authority is busy; try again", err)
-                            self.assertNotIn("damaged", err)
-                            self.assertNotIn("backup", err)
-                finally:
-                    for process in processes:
-                        if process.poll() is None:
-                            process.kill()
-                        process.communicate()
+        with sqlite3.connect(db) as locker:
+            locker.execute("BEGIN " + mode)
+            processes = [subprocess.Popen([str(FLEET), "pr-grant", *args], env=self.env,
+                                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                         for args in commands]
+            try:
+                for args, process in zip(commands, processes):
+                    with self.subTest(mode=mode, args=args):
+                        out, err = process.communicate(timeout=LIMIT)
+                        self.assertNotEqual(process.returncode, 0, out)
+                        self.assertIn("PR grant authority is busy; try again", err)
+                        self.assertNotIn("damaged", err)
+                        self.assertNotIn("backup", err)
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate()
         self.assertEqual(self.cli("status", PR)["state"], "active")
         self.assertEqual(self.cli("stop", PR)["state"], "stopped")
         self.assertEqual(self.mutations(), [])
+
+    def test_locked_authority_reports_retry_for_every_command_immediate(self):
+        self.locked_authority_reports_retry_for_every_command("IMMEDIATE")
+
+    def test_locked_authority_reports_retry_for_every_command_exclusive(self):
+        self.locked_authority_reports_retry_for_every_command("EXCLUSIVE")
 
     @contextmanager
     def held_cli(self, args, endpoint):
@@ -1402,7 +1409,9 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.release.touch()
 
     def cli_with_late_lock(self, args, endpoint, database, *, read_only=False):
-        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "1"
+        # One child meets one lock that is held until it exits, so the whole
+        # timeout is waited out whatever its value; a short one cannot flake.
+        self.env["FLEET_PR_GRANT_DB_TIMEOUT"] = "0.2"
         with self.held_cli(args, endpoint) as pending:
             with closing(sqlite3.connect(self.state / database)) as locker:
                 if read_only:
@@ -1536,12 +1545,14 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.assertEqual(self.cli(*args)["host_id"], "7")
                 self.assertEqual(len(self.mutations()), before)
 
-    def test_copied_marker_with_original_deleted_cannot_settle_receipt(self):
+    def copied_marker_with_original_deleted_cannot_settle_receipt(self, action):
         self.grant()
         comments = f"{REPO}/issues/12/comments"
         cases = (("comment", ("--body-file", str(self.body)), comments, comments, {}),
                  *self.review_post_cases())
-        for action, flags, endpoint, listing, fields in cases:
+        for case_action, flags, endpoint, listing, fields in cases:
+            if case_action != action:
+                continue
             with self.subTest(action=action):
                 args = ("run", PR, action, *flags, "--request-id", action)
                 submit = f"POST {endpoint}"
@@ -1561,6 +1572,20 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.responses[search] = [[original]]
                 self.assertEqual(self.cli(*args)["host_id"], "7")
                 self.assertEqual(len(self.mutations()), before)
+                return
+        self.fail(f"no case for {action}")
+
+    def test_copied_marker_with_original_deleted_cannot_settle_comment_receipt(self):
+        self.copied_marker_with_original_deleted_cannot_settle_receipt("comment")
+
+    def test_copied_marker_with_original_deleted_cannot_settle_reply_receipt(self):
+        self.copied_marker_with_original_deleted_cannot_settle_receipt("reply")
+
+    def test_copied_marker_with_original_deleted_cannot_settle_review_receipt(self):
+        self.copied_marker_with_original_deleted_cannot_settle_receipt("review")
+
+    def test_copied_marker_with_original_deleted_cannot_settle_approve_receipt(self):
+        self.copied_marker_with_original_deleted_cannot_settle_receipt("approve")
 
     def test_posting_account_ignores_git_hook_repository(self):
         self.grant()
@@ -1603,9 +1628,11 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
         self.assertIn("run again with the same request ID", reason)
         self.assertEqual(len(self.mutations()), 1)
 
-    def test_parallel_retry_after_4xx_resends_each_action_once(self):
+    def parallel_retry_after_4xx_resends_action_once(self, action):
         self.grant()
-        for action, flags, endpoint, listing, _ in self.review_post_cases():
+        for case_action, flags, endpoint, listing, _ in self.review_post_cases():
+            if case_action != action:
+                continue
             with self.subTest(action=action):
                 args = ("run", PR, action, *flags, "--request-id", action)
                 submit = f"POST {endpoint}"
@@ -1631,6 +1658,17 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                 self.assertEqual(self.cli(*args), result)
                 self.assertEqual(len(self.mutations()), before + 1)
                 self.assertEqual(self.mutations()[-1][2]["body"], body)
+            return
+        self.fail(f"no case for {action}")
+
+    def test_parallel_retry_after_4xx_resends_reply_once(self):
+        self.parallel_retry_after_4xx_resends_action_once("reply")
+
+    def test_parallel_retry_after_4xx_resends_review_once(self):
+        self.parallel_retry_after_4xx_resends_action_once("review")
+
+    def test_parallel_retry_after_4xx_resends_approve_once(self):
+        self.parallel_retry_after_4xx_resends_action_once("approve")
 
     def test_operator_resolves_ambiguous_refused_comment_without_sending(self):
         self.grant()

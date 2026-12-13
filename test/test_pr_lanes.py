@@ -111,6 +111,9 @@ class Setting(Box, unittest.TestCase):
 class Handoff(Box, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.templated(self.build_state)
+
+    def build_state(self):
         self.on()
         self.start(ONE)
         self.start(TWO)
@@ -699,6 +702,9 @@ DEEP = "[" * 5000 + "]" * 5000
 class Damage(Box, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.templated(self.build_state)
+
+    def build_state(self):
         self.on()
         self.start(ONE)
         self.start(TWO)
@@ -794,16 +800,60 @@ class Damage(Box, unittest.TestCase):
             self.assertIn("GOAL WAIT: pr-loop " + THREE, p.stdout)
 
 
+GH_ONE, GH_ME = "https://github.com/example/one.git", "https://github.com/me/one.git"
+_R = ("-R", "example/one")
+_MUTATION = "query=mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}"
+# (clone, args) for test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_*: the clone is the cwd of the
+# call ("https" c1, "ssh" c2, "fork" c3, "tracked" c4) or None for the work dir. The tests take it in slices by index.
+SPELLINGS = [
+    ("https", ("pr", "comment", "1", "-b", "x")), ("ssh", ("pr", "merge", "1", "--squash")),
+    ("https", ("pr", "merge", "--squash")), ("tracked", ("pr", "merge", "--squash")),
+    ("fork", ("pr", "comment", "1", "-b", "x")), ("fork", ("pr", "merge", "-s")),
+    ("https", ("api", "-X", "POST", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x")),
+    ("https", ("api", "repos/:owner/:repo/pulls/1/reviews", "-f", "event=APPROVE")),
+    ("fork", ("api", "repos/{owner}/{repo}/pulls/1/reviews", "-f", "event=APPROVE")),
+    (None, ("api", "-X", "PATCH", "repos/example/one/issues/comments/55", "-f", "body=x")),
+    (None, ("api", "repos/example/one/pulls/1/comments/5/replies", "-f", "body=x")),
+    (None, ("api", "-XDELETE", "repos/example/one/issues/1/labels/x")),
+    (None, ("api", "--method", "put", "repos/example/one/pulls/1/merge")),
+    (None, ("api", "repos/example/one/pulls/1/reviews", "--input", "-")),
+    (None, ("api", "-iXPOST", "repos/example/one/pulls/1/reviews")),
+    (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/fix/one", "-f", "sha=x")),
+    (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/main", "-f", "sha=x")),
+    (None, ("api", "-X", "PUT", "repos/example/one/pulls/%31/merge")),
+    (None, ("api", "-X", "PUT", "repos/example/one/pulls//1/merge")),
+    (None, ("api", "-X", "PUT", "repositories/5/pulls/1/merge")),
+    (None, ("api", "graphql", "-f", _MUTATION)), (None, ("api", "graphql", "-F", "query=@file")),
+    (None, ("api", "graphql", "--input", "file")),
+    (None, ("pr", "comment", "1", "--repo", "github.com/example/one", "-b", "x")),
+    (None, ("pr", "comment", "1", "--repo", GH_ONE, "-b", "x")),
+    (None, ("pr", "comment", "1", "-R", "EXAMPLE/One", "-b", "x")),
+    (None, ("pr", "review", "--approve", "https://github.com/example/one/pull/1/files")),
+    (None, ("pr", "review", "--approve", "http://github.com/example/one/pull/1")),
+    (None, ("pr", "comment", "#1", *_R, "-b", "x")), (None, ("pr", "comment", "01", *_R, "-b", "x")),
+    (None, ("pr", "comment", "+1", *_R, "-b", "x")),
+    (None, ("pr", "review", "-ab", "lgtm", "1", *_R)), (None, ("pr", "review", "1", "-ab", "lgtm", *_R)),
+    (None, ("pr", "merge", "-sd", "1", *_R)), (None, ("pr", "merge", "-t", "T", "1", *_R)),
+    (None, ("pr", "merge", "-F", "f", "1", *_R)), (None, ("pr", "comment", *_R, "-b", "x", "--", "1")),
+    (None, ("pr", "comment", "--edit-last", "-b", "x", "1", *_R)),
+    (None, ("pr", "revert", "1", *_R)), (None, ("issue", "comment", "1", *_R, "-b", "x")),
+    (None, ("issue", "close", "1", *_R)), (None, ("issue", "edit", "2", "1", *_R, "--add-label", "x"))]
+assert len(SPELLINGS) == 42
+
+
 class Owners(Box, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.templated(self.build_state)
+        self.own = self.owner()  # read from the state, so a templated copy gets the same lane
+        self.shim = dict(PATH="%s:%s" % (ROOT / "lib" / "pr-shim", self.env["PATH"]))  # this root's bin, never kept
+
+    def build_state(self):
         self.on()
         self.start(ONE)
         self.start(TWO)
         self.failing()
         self.dedicate()
-        self.own = self.owner()
-        self.shim = dict(PATH="%s:%s" % (ROOT / "lib" / "pr-shim", self.env["PATH"]))
 
     def gh(self, *args, lane=None, env=None, cwd=None):
         e = dict(env or self.as_lane(lane), **self.shim)
@@ -860,53 +910,44 @@ class Owners(Box, unittest.TestCase):
             subprocess.run(["git", "-C", str(d), "remote", "add", n, url], env=env, check=True)
         return d
 
-    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr(self):
+    def write_spellings(self, rows):
+        """Each (clone, args) row of SPELLINGS: the lane that lost the PR is refused, a person and the owner pass."""
         self.edit_row(branch="fix/one")
         self.edit_row(TWO, branch="fix/two")
-        one = "https://github.com/example/one.git"
-        https, ssh = self.clone("c1", "fix/one", origin=one), self.clone("c2", "fix/one", origin="git@github.com:example/one.git")
-        fork = self.clone("c3", "fix/one", origin="https://github.com/me/one.git", upstream=one)
-        tracked = self.clone("c4", "fix/two", origin=one)
-        subprocess.run(["git", "-C", str(tracked), "config", "branch.fix/two.merge", "refs/pull/1/head"], check=True)
-        R, mutation = ("-R", "example/one"), "query=mutation{mergePullRequest(input:{pullRequestId:\"x\"}){clientMutationId}}"
-        for cwd, args in [
-                (https, ("pr", "comment", "1", "-b", "x")), (ssh, ("pr", "merge", "1", "--squash")),
-                (https, ("pr", "merge", "--squash")), (tracked, ("pr", "merge", "--squash")),
-                (fork, ("pr", "comment", "1", "-b", "x")), (fork, ("pr", "merge", "-s")),
-                (https, ("api", "-X", "POST", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x")),
-                (https, ("api", "repos/:owner/:repo/pulls/1/reviews", "-f", "event=APPROVE")),
-                (fork, ("api", "repos/{owner}/{repo}/pulls/1/reviews", "-f", "event=APPROVE")),
-                (None, ("api", "-X", "PATCH", "repos/example/one/issues/comments/55", "-f", "body=x")),
-                (None, ("api", "repos/example/one/pulls/1/comments/5/replies", "-f", "body=x")),
-                (None, ("api", "-XDELETE", "repos/example/one/issues/1/labels/x")),
-                (None, ("api", "--method", "put", "repos/example/one/pulls/1/merge")),
-                (None, ("api", "repos/example/one/pulls/1/reviews", "--input", "-")),
-                (None, ("api", "-iXPOST", "repos/example/one/pulls/1/reviews")),
-                (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/fix/one", "-f", "sha=x")),
-                (None, ("api", "-X", "PATCH", "repos/example/one/git/refs/heads/main", "-f", "sha=x")),
-                (None, ("api", "-X", "PUT", "repos/example/one/pulls/%31/merge")),
-                (None, ("api", "-X", "PUT", "repos/example/one/pulls//1/merge")),
-                (None, ("api", "-X", "PUT", "repositories/5/pulls/1/merge")),
-                (None, ("api", "graphql", "-f", mutation)), (None, ("api", "graphql", "-F", "query=@file")),
-                (None, ("api", "graphql", "--input", "file")),
-                (None, ("pr", "comment", "1", "--repo", "github.com/example/one", "-b", "x")),
-                (None, ("pr", "comment", "1", "--repo", one, "-b", "x")),
-                (None, ("pr", "comment", "1", "-R", "EXAMPLE/One", "-b", "x")),
-                (None, ("pr", "review", "--approve", "https://github.com/example/one/pull/1/files")),
-                (None, ("pr", "review", "--approve", "http://github.com/example/one/pull/1")),
-                (None, ("pr", "comment", "#1", *R, "-b", "x")), (None, ("pr", "comment", "01", *R, "-b", "x")),
-                (None, ("pr", "comment", "+1", *R, "-b", "x")),
-                (None, ("pr", "review", "-ab", "lgtm", "1", *R)), (None, ("pr", "review", "1", "-ab", "lgtm", *R)),
-                (None, ("pr", "merge", "-sd", "1", *R)), (None, ("pr", "merge", "-t", "T", "1", *R)),
-                (None, ("pr", "merge", "-F", "f", "1", *R)), (None, ("pr", "comment", *R, "-b", "x", "--", "1")),
-                (None, ("pr", "comment", "--edit-last", "-b", "x", "1", *R)),
-                (None, ("pr", "revert", "1", *R)), (None, ("issue", "comment", "1", *R, "-b", "x")),
-                (None, ("issue", "close", "1", *R)), (None, ("issue", "edit", "2", "1", *R, "--add-label", "x"))]:
+        one, used, dirs = GH_ONE, {c for c, _args in rows}, {}
+        if "https" in used:
+            dirs["https"] = self.clone("c1", "fix/one", origin=one)
+        if "ssh" in used:
+            dirs["ssh"] = self.clone("c2", "fix/one", origin="git@github.com:example/one.git")
+        if "fork" in used:
+            dirs["fork"] = self.clone("c3", "fix/one", origin="https://github.com/me/one.git", upstream=one)
+        if "tracked" in used:
+            dirs["tracked"] = tracked = self.clone("c4", "fix/two", origin=one)
+            subprocess.run(["git", "-C", str(tracked), "config", "branch.fix/two.merge", "refs/pull/1/head"], check=True)
+        for where, args in rows:
+            cwd = dirs[where] if where else None
             with self.subTest(args=args, cwd=cwd):
                 self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=cwd), (3, 0))
                 self.assertEqual(self.gh(*args, env=self.env, cwd=cwd), (0, 1), "a person")
                 if "2" not in args:
                     self.assertEqual(self.gh(*args, lane=self.own, cwd=cwd), (0, 1), "the owner")
+
+    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_from_a_clone(self):
+        self.write_spellings(SPELLINGS[0:9])
+
+    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_by_rest_api_path(self):
+        self.write_spellings(SPELLINGS[9:20])
+
+    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_by_graphql_repo_or_pr_spelling(self):
+        self.write_spellings(SPELLINGS[20:31])
+
+    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_by_short_flags_and_issue_commands(self):
+        self.write_spellings(SPELLINGS[31:42])
+
+    def test_no_spelling_of_a_write_gets_past_the_lane_that_lost_the_pr_unknown_commands_and_gh_repo(self):
+        self.edit_row(branch="fix/one")
+        self.edit_row(TWO, branch="fix/two")
+        R = ("-R", "example/one")
         for args in (("pr", "comment", "1", "--new-flag", *R), ("my-alias", "1"), ("extension", "exec", "x"),
                      ("pr", "comment", "1", "--help=false", "-b", "x"), ("pr", "comment", "1", "-h=false", "-b", "x"),
                      ("api", "-X", "GET", "-H", "X-HTTP-Method-Override: PUT", "repos/example/one/pulls/1/merge")):
@@ -916,48 +957,87 @@ class Owners(Box, unittest.TestCase):
         env = self.as_lane(AUTHORED, GH_REPO="example/one")
         self.assertEqual(self.gh("pr", "comment", "1", "-b", "x", env=env), (3, 0))
 
-    def test_the_default_repo_that_gh_wrote_counts(self):
-        one, me = "https://github.com/example/one.git", "https://github.com/me/one.git"
+    def default_repo_case(self, n, remotes, values, refused):
+        """One row of the gh-resolved matrix: (remotes, [(remote, value)], the old owner is refused)."""
         writes = (("pr", "comment", "1", "-b", "x"), ("pr", "merge", "1", "--squash"),
                   ("api", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x"))
-        # (remotes, [(remote, value)], the old owner is refused); checked against gh 2.92.0
-        for n, (remotes, values, refused) in enumerate([
-                ({"origin": me}, [("origin", "example/one")], True),
-                ({"origin": me}, [("origin", "github.com/Example/One")], True),
-                ({"origin": me}, [("origin", "base"), ("origin", "example/one")], True),
-                ({"origin": me, "up": one}, [("up", "base")], True),
-                ({"a.b": one}, [("a.b", "me/one")], True),
-                ({"origin": one}, [("origin", "base")], True),
-                ({"origin": me}, [("origin", "base")], False),
-                ({"origin": me}, [("origin", "example/one"), ("origin", "base")], False),
-                ({"origin": one}, [("origin", "me/one")], False)]):
-            d = self.clone("d%d" % n, "x", **remotes)
-            for name, v in values:
-                subprocess.run(["git", "-C", str(d), "config", "--add", "remote.%s.gh-resolved" % name, v], check=True)
-            for args in writes:
-                with self.subTest(remotes=remotes, values=values, args=args):
+        d = self.clone("d%d" % n, "x", **remotes)
+        for name, v in values:
+            subprocess.run(["git", "-C", str(d), "config", "--add", "remote.%s.gh-resolved" % name, v], check=True)
+        for args in writes:
+            with self.subTest(remotes=remotes, values=values, args=args):
+                self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=d), (3, 0) if refused else (0, 1))
+                self.assertEqual(self.gh(*args, lane=self.own, cwd=d), (0, 1), "the owner")
+                self.assertEqual(self.gh(*args, env=self.env, cwd=d), (0, 1), "a person")
+
+    # The default repo that gh wrote counts; checked against gh 2.92.0. One method per row, numbered as the old loop was.
+    def test_the_default_repo_that_gh_wrote_counts_fork_origin_resolved_to_example_is_refused(self):
+        self.default_repo_case(0, {"origin": GH_ME}, [("origin", "example/one")], True)
+
+    def test_the_default_repo_that_gh_wrote_counts_fork_origin_resolved_to_host_and_mixed_case_is_refused(self):
+        self.default_repo_case(1, {"origin": GH_ME}, [("origin", "github.com/Example/One")], True)
+
+    def test_the_default_repo_that_gh_wrote_counts_fork_origin_base_then_example_is_refused(self):
+        self.default_repo_case(2, {"origin": GH_ME}, [("origin", "base"), ("origin", "example/one")], True)
+
+    def test_the_default_repo_that_gh_wrote_counts_example_upstream_marked_base_is_refused(self):
+        self.default_repo_case(3, {"origin": GH_ME, "up": GH_ONE}, [("up", "base")], True)
+
+    def test_the_default_repo_that_gh_wrote_counts_dotted_remote_of_example_resolved_to_fork_is_refused(self):
+        self.default_repo_case(4, {"a.b": GH_ONE}, [("a.b", "me/one")], True)
+
+    def test_the_default_repo_that_gh_wrote_counts_example_origin_marked_base_is_refused(self):
+        self.default_repo_case(5, {"origin": GH_ONE}, [("origin", "base")], True)
+
+    def test_the_default_repo_that_gh_wrote_counts_fork_origin_marked_base_passes(self):
+        self.default_repo_case(6, {"origin": GH_ME}, [("origin", "base")], False)
+
+    def test_the_default_repo_that_gh_wrote_counts_fork_origin_example_then_base_passes(self):
+        self.default_repo_case(7, {"origin": GH_ME}, [("origin", "example/one"), ("origin", "base")], False)
+
+    def test_the_default_repo_that_gh_wrote_counts_example_origin_resolved_to_fork_passes(self):
+        self.default_repo_case(8, {"origin": GH_ONE}, [("origin", "me/one")], False)
+
+    def fetch_case(self, n, fetch, push, refused):
+        """One row of the fetch-address matrix, plain and then as a partial clone (the config builds up)."""
+        d = self.clone("f%d" % n, "x", origin=fetch)
+        if push:
+            subprocess.run(["git", "-C", str(d), "remote", "set-url", "--push", "origin", push], check=True)
+        for partial in (False, True):  # git adds [blob:none] to the fetch line of a partial clone
+            if partial:
+                subprocess.run(["git", "-C", str(d), "config", "remote.origin.partialclonefilter", "blob:none"], check=True)
+            for args in (("pr", "comment", "1", "-b", "x"), ("pr", "merge", "1", "--squash"),
+                         ("api", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x")):
+                with self.subTest(fetch=fetch, push=push, partial=partial, args=args):
                     self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=d), (3, 0) if refused else (0, 1))
                     self.assertEqual(self.gh(*args, lane=self.own, cwd=d), (0, 1), "the owner")
-                    self.assertEqual(self.gh(*args, env=self.env, cwd=d), (0, 1), "a person")
+                    self.assertEqual(self.gh(*args, lane="never-had-one", cwd=d), (3, 0) if refused else (0, 1))
 
-    def test_the_repo_a_remote_fetches_from_counts(self):
-        one, me = "https://github.com/example/one.git", "https://github.com/me/one.git"
-        # checked against gh 2.92.0: with no host in the fetch address it goes to the push address
-        for n, (fetch, push, refused) in enumerate([
-                (one, me, True), (one, None, True), (me, one, False), (me, None, False),
-                ("me/one", one, True), ("github.com/me/one", one, True), ("../me/one", one, True), ("/srv/me/one", one, True)]):
-            d = self.clone("f%d" % n, "x", origin=fetch)
-            if push:
-                subprocess.run(["git", "-C", str(d), "remote", "set-url", "--push", "origin", push], check=True)
-            for partial in (False, True):  # git adds [blob:none] to the fetch line of a partial clone
-                if partial:
-                    subprocess.run(["git", "-C", str(d), "config", "remote.origin.partialclonefilter", "blob:none"], check=True)
-                for args in (("pr", "comment", "1", "-b", "x"), ("pr", "merge", "1", "--squash"),
-                             ("api", "repos/{owner}/{repo}/issues/1/comments", "-f", "body=x")):
-                    with self.subTest(fetch=fetch, push=push, partial=partial, args=args):
-                        self.assertEqual(self.gh(*args, lane=AUTHORED, cwd=d), (3, 0) if refused else (0, 1))
-                        self.assertEqual(self.gh(*args, lane=self.own, cwd=d), (0, 1), "the owner")
-                        self.assertEqual(self.gh(*args, lane="never-had-one", cwd=d), (3, 0) if refused else (0, 1))
+    # The repo a remote fetches from counts. Checked against gh 2.92.0: with no host in the fetch address it goes to the
+    # push address. One method per row, numbered as the old loop was.
+    def test_the_repo_a_remote_fetches_from_counts_example_fetch_fork_push_is_refused(self):
+        self.fetch_case(0, GH_ONE, GH_ME, True)
+
+    def test_the_repo_a_remote_fetches_from_counts_example_fetch_no_push_is_refused(self):
+        self.fetch_case(1, GH_ONE, None, True)
+
+    def test_the_repo_a_remote_fetches_from_counts_fork_fetch_example_push_passes(self):
+        self.fetch_case(2, GH_ME, GH_ONE, False)
+
+    def test_the_repo_a_remote_fetches_from_counts_fork_fetch_no_push_passes(self):
+        self.fetch_case(3, GH_ME, None, False)
+
+    def test_the_repo_a_remote_fetches_from_counts_hostless_fetch_example_push_is_refused(self):
+        self.fetch_case(4, "me/one", GH_ONE, True)
+
+    def test_the_repo_a_remote_fetches_from_counts_host_path_fetch_example_push_is_refused(self):
+        self.fetch_case(5, "github.com/me/one", GH_ONE, True)
+
+    def test_the_repo_a_remote_fetches_from_counts_relative_path_fetch_example_push_is_refused(self):
+        self.fetch_case(6, "../me/one", GH_ONE, True)
+
+    def test_the_repo_a_remote_fetches_from_counts_absolute_path_fetch_example_push_is_refused(self):
+        self.fetch_case(7, "/srv/me/one", GH_ONE, True)
 
     def test_the_last_help_flag_counts(self):
         C, A = ("1", "-R", "example/one", "-b", "x"), ("repos/example/one/issues/1/comments", "-f", "body=x")
@@ -1056,6 +1136,9 @@ class Owners(Box, unittest.TestCase):
 class Calls(Box, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.templated(self.build_state)
+
+    def build_state(self):
         self.on()
         self.start(ONE)
         self.start(TWO)
@@ -1146,6 +1229,9 @@ class Calls(Box, unittest.TestCase):
 class Sleep(Box, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.templated(self.build_state)
+
+    def build_state(self):
         self.on()
         self.start(ONE)
         self.start(TWO)

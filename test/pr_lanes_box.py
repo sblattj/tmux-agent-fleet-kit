@@ -2,7 +2,9 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -128,6 +130,71 @@ class Box:
         # WATCH still works here, on a 1.x kit too (a 1.x fleet without its row has retired it)
         self.put("roster.json", {"WATCH": {"cli": "codex", "role": "watch", "session_id": "w", "status": "parked"}})
         self.put("pr-loops.json", {"loops": {}})
+
+    # ---- one build per class
+    def templated(self, build):
+        """Run build() once per class and copy its tree into later tests' roots.
+
+        The first test of the class runs build() into its own root, as an untemplated setUp would, and the tree is then
+        kept in a class-level directory. Later tests get a copy (modes, mtimes and links kept) with the first root's
+        path rewritten to their own. A tree that cannot be copied that way (a file that is not UTF-8 text, a socket
+        or fifo, a root of another length) is not kept: every test of the class then runs build() itself.
+        """
+        cls = type(self)
+        tpl = cls.__dict__.get("_box_template")
+        if tpl is None or tpl is False or len(tpl["root"]) != len(str(self.root)):
+            build()
+            if tpl is None:
+                cls._box_template = self._box_capture()
+            return
+        self._box_restore(tpl)
+
+    def _box_capture(self):
+        cls = type(self)
+        why = _untemplatable(self.root)
+        if why:
+            cls._box_template_why = why
+            return False
+        cls._box_template_dir = tempfile.mkdtemp(prefix="pr-lanes-template-")
+        cls.addClassCleanup(_drop_template, cls)
+        tree = Path(cls._box_template_dir) / "tree"
+        shutil.copytree(self.root, tree, symlinks=True)
+        return {"tree": tree, "root": str(self.root)}
+
+    def _box_restore(self, tpl):
+        old, new = tpl["root"], str(self.root)
+        if len(old) != len(new):  # byte offsets and sizes kept in the state would move: build it for real
+            raise AssertionError("template root %r and this root %r differ in length" % (old, new))
+        pairs = [(old.encode(), new.encode())]
+        if old.startswith("/private/") and new.startswith("/private/"):  # macOS: /var is /private/var
+            pairs.append((old[len("/private"):].encode(), new[len("/private"):].encode()))
+        shutil.copytree(tpl["tree"], self.root, symlinks=True, dirs_exist_ok=True)
+        want = {p.relative_to(tpl["tree"]) for p in tpl["tree"].rglob("*")}
+        have = {p.relative_to(self.root) for p in self.root.rglob("*")}
+        if have != want:
+            raise AssertionError("the copied root differs from the template: %s" % sorted(map(str, have ^ want)))
+        for rel in sorted(want):
+            src, dst = tpl["tree"] / rel, self.root / rel
+            if dst.is_symlink():
+                target = os.readlink(dst)
+                if any(a.decode() in target for a, _b in pairs):
+                    raise AssertionError("template link %s points into the old root" % rel)
+                continue
+            if not dst.is_file():
+                continue
+            data = dst.read_bytes()
+            fixed = data
+            for a, b in pairs:
+                fixed = fixed.replace(a, b)
+            if fixed != data:
+                st = os.stat(src)
+                dst.write_bytes(fixed)
+                os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns))
+        tag = os.path.basename(old).encode()
+        for rel in sorted(want):
+            dst = self.root / rel
+            if tag in str(rel).encode() or (dst.is_file() and not dst.is_symlink() and tag in dst.read_bytes()):
+                raise AssertionError("the old root is still named in %s" % rel)
 
     # ---- state
     def put(self, name, value):
@@ -262,3 +329,32 @@ class Box:
         for lane in lanes:
             self.lanes("check", key, lane=lane, rc=0 if lane == owner else 3)
         return owner
+
+
+def _untemplatable(root):
+    """Why the tree under root can't be copied by path rewriting, or None."""
+    for path in sorted(Path(root).rglob("*")):
+        mode = os.lstat(path).st_mode
+        if stat.S_ISLNK(mode):
+            if str(root) in os.readlink(path):
+                return "link into the root: %s" % path.relative_to(root)
+        elif stat.S_ISREG(mode):
+            data = path.read_bytes()
+            try:
+                data.decode("utf-8")
+            except UnicodeDecodeError:
+                return "not UTF-8 text: %s" % path.relative_to(root)
+            if b"\0" in data:
+                return "a NUL byte: %s" % path.relative_to(root)
+        elif not stat.S_ISDIR(mode):
+            return "not a file, link or directory: %s" % path.relative_to(root)
+    return None
+
+
+def _drop_template(cls):
+    """Class cleanup: remove the template, and forget it so a later test of the class (a run that comes back to the
+    class after another one) builds and keeps a new one."""
+    cls._box_template = None
+    if "_box_template_dir" in cls.__dict__:
+        shutil.rmtree(cls._box_template_dir, ignore_errors=True)
+        del cls._box_template_dir
