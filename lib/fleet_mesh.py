@@ -643,6 +643,173 @@ def agy_blocking_screen(text):
     return None
 
 
+# ---------------------------------------------------------------- the sign-in guard (issue #691)
+#
+# A CLI's sign-in screen, account picker or login menu is never typed into: a wake's letters and digits pick its
+# options (#680's canary: keys opened codex's device-code sign-in and moved kiro's "Login now?" to No). Every kit
+# path that types into a lane pane (the mesh wake, the goal re-arm, Codex's own typing) or posts an OpenCode prompt
+# reads the pane first; on a sign-in screen it types nothing, logs it and hands the screen to AUTH with one
+# `fleet auth ask` per lane and screen. Rows come from each CLI's binary (claude 2.1.346, codex 0.174.0, opencode
+# 1.19.0, kiro-cli 3.10.2, agy 1.5.30) and #680's captures. A row matches whole (after a menu glyph, a number and
+# box borders), within SIGNIN_NEAR rows of the cursor, and never while the cursor sits in the CLI's ruled input box,
+# so a transcript that quotes a sign-in row above a normal prompt still gets its wake (issue #637's trap). Claude's
+# account dialog (#353, #374) is not a sign-in screen here: lib/fleet_account_dialog.py keeps answering it.
+SIGNIN_ROWS = {
+    "claude": ("Select login method:", "Claude account with subscription", "Anthropic Console account",
+               "Paste code here", "Browser didn't open? Use the URL below to sign in",
+               # first-run onboarding: Claude shows its theme picker only before the first sign-in
+               "Choose the text style that looks best with your terminal"),
+    "kiro": ("You are not logged in. Login now?", "Select login method", "Enter Start URL", "Enter Region",
+             "Remote environment detected - using device flow authentication"),
+    "opencode": ("Connect a provider", "Paste the authorization code here:"),
+}
+AGY_SIGNIN_SCREENS = ("Waiting for authentication", "Select login method:", "No authentication methods available.",
+                      "ADC authentication failed.", "Select Google Cloud sign-in method:",
+                      "Provide Google Cloud project:", "Select billing model:", "Select subscription:",
+                      "Select available subscription:", "SSO Endpoint:", "Authenticate MCP Server",
+                      "Paste the authorization code below:",
+                      "If you aren't automatically redirected, paste the authorization code below:",
+                      "You are currently not signed in.")
+SIGNIN_CLIS = ("claude", "codex", "opencode", "kiro", "agy")
+SIGNIN_NEAR = 15  # rows around the cursor a sign-in row must sit in
+SIGNIN_FIELD = 2  # on a bare prompt row (an input field) only a label this close above it counts
+_SIGNIN_ROW = re.compile("^[\\s│┃◆◇❯›>]*(?:\\d+[.)]\\s*)?(.*?)[\\s│┃]*$")
+
+
+def _in_ruled_box(rows, cy):
+    """The cursor row sits under the ruled top of an input box (Claude, agy and the kit's test prompts)."""
+    return 0 < cy < len(rows) and _is_rule(rows[cy - 1])
+
+
+def signin_screen(cli, screen, cx, cy):
+    """issue #691: what sign-in screen, account picker or login menu one captured frame (`capture-pane -p -e`,
+    cursor at cx, cy) shows for `cli`, or None. cli None tries every CLI. Pure: reads nothing, asks nobody."""
+    clis = (cli,) if cli in SIGNIN_CLIS else SIGNIN_CLIS
+    lines = (screen or "").split("\n")
+    rows = [_plain(screen_cells(ln)).strip() for ln in lines]
+    at = cy if 0 <= cy < len(rows) else len(rows) - 1
+    near = range(max(0, at - SIGNIN_NEAR), min(len(rows), at + SIGNIN_NEAR + 1))
+    if at >= 0 and not _SIGNIN_ROW.match(rows[at]).group(1):
+        # the cursor sits on a bare prompt or field: a sign-in input (paste a code, a start URL) has its label just
+        # above; a menu's rows further off are a transcript quoting one above an ordinary prompt, not a sign-in
+        near = range(max(0, at - SIGNIN_FIELD), at + 1)
+    boxed = _in_ruled_box(rows, cy)
+    for c in clis:
+        if c == "codex":
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import fleet_codex_goal  # lazy: it imports this module
+            state = fleet_codex_goal.classify(screen or "", cx, cy)[0]
+            if state.startswith("signin:"):
+                return "codex: " + state[len("signin:"):]
+            continue
+        if boxed:
+            continue
+        if c == "agy":
+            hit = agy_blocking_screen("\n".join(lines[i] for i in near))
+            if hit in AGY_SIGNIN_SCREENS:
+                return "agy: " + hit
+            continue
+        for i in near:
+            body = _SIGNIN_ROW.match(rows[i]).group(1)
+            for m in SIGNIN_ROWS[c]:
+                if body == m or body.startswith(m):
+                    return "%s: %s" % (c, m)
+    return None
+
+
+def _signin_path(lane):
+    return os.path.join(state_dir(), "signin-screens", "%s.json" % lane)
+
+
+def _lane_for_pane(pane):
+    """(lane, cli) of the roster row whose pane this is, live rows first; (None, None) when none is."""
+    rows = [(n, e) for n, e in load_roster().items() if isinstance(e, dict) and e.get("pane") == pane]
+    rows.sort(key=lambda r: r[1].get("status", "live") not in ("live", "running"))
+    return (rows[0][0], rows[0][1].get("cli")) if rows else (None, None)
+
+
+def signin_route(lane, cli, label, pane=None):
+    """issue #691: log a sign-in screen in a lane's pane and hand it to AUTH with `fleet auth ask`, once per lane
+    and screen (a retrying waker or re-arm finds the marker and asks nothing more). AUTH's own lane never asks
+    itself. Returns the ask id, or "" when nothing was asked (already asked, AUTH's own lane, or the ask failed)."""
+    if not lane:
+        log("signin-guard: pane %s shows %s and is no roster lane's; typed nothing, nobody asked" % (pane, label))
+        return ""
+    path = _signin_path(lane)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        try:
+            with open(path) as f:
+                cur = json.load(f)
+        except (OSError, ValueError):
+            cur = None
+        if isinstance(cur, dict) and cur.get("label") == label:
+            return ""
+        entry = load_roster().get(lane) or {}
+        role = str(entry.get("role") or "worker")
+        log("signin-guard %s: %s pane %s shows a sign-in screen (%s); typed nothing" % (lane, cli or "?", pane, label))
+        aid, how = "", ""
+        if role.lower() == "auth" or lane == auth_name():
+            how = "AUTH's own lane: AUTH does not ask itself"
+        else:
+            what = "%s: %s sign-in screen in its pane (%s); the kit typed nothing" % (lane, cli or "cli", label)
+            env = dict(os.environ, FLEET_NAME=lane, FLEET_ROLE=role)
+            try:
+                p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                 "fleet_auth.py"), "ask", "--what", what],
+                                   env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+                                   universal_newlines=True)
+                m = re.search(r"^OK (A\d+) asked AUTH:", p.stdout or "", re.M)
+                aid = m.group(1) if m else ""
+                how = ("asked AUTH as %s" % aid) if aid else ("fleet auth ask failed: %s" % (
+                    (p.stderr or p.stdout or "").strip()[:200]))
+            except (OSError, subprocess.SubprocessError) as e:
+                how = "fleet auth ask failed: %s" % e
+        log("signin-guard %s: %s" % (lane, how))
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"lane": lane, "cli": cli, "pane": pane, "label": label, "at": now(), "ask": aid,
+                       "how": how}, f)
+        os.replace(tmp, path)
+    return aid
+
+
+def signin_clear(lane):
+    """The lane's pane no longer shows a sign-in screen: a later one asks AUTH again."""
+    if lane:
+        try:
+            os.remove(_signin_path(lane))
+        except OSError:
+            pass
+
+
+def signin_guard(pane, cli=None, lane=None, got=None, route=True):
+    """issue #691: the shared look before any typed keys. Reads the pane in one frame (or uses `got`, a
+    _read_screen result); on a sign-in screen it routes it to AUTH (signin_route, unless route is False: a read-only
+    look) and returns the screen's label, so the caller types nothing. None when the pane shows no sign-in screen or
+    can't be read (callers keep their own fail-closed reads). Never raises: a guard error is logged and counts as
+    no sign-in screen, so the caller's own checks still decide."""
+    try:
+        got = _read_screen(pane) if got is None else got
+        if not got or got[0] is None or got[3]:
+            return None
+        if lane is None or cli is None:
+            found, fcli = _lane_for_pane(pane)
+            lane, cli = lane or found, cli or fcli
+        label = signin_screen(cli, got[0], got[1], got[2])
+        if not route:
+            return label
+        if label:
+            signin_route(lane, cli, label, pane)
+            return label
+        signin_clear(lane)
+        return None
+    except Exception as e:  # noqa: BLE001: the guard must never break a wake
+        log("signin-guard %s: look failed: %s" % (pane, e))
+        return None
+
+
 # agy's feedback survey. It takes the place of agy's input box until a key answers it, and 0 is its own Skip. A desk
 # launched without showFeedbackSurvey false can show it, so a restart or the move to 1.0 can find one on a desk.
 AGY_SURVEY = ("How's the CLI experience so far?", "[0] Skip")
@@ -734,6 +901,19 @@ def launch_agent(name):
     return None
 
 
+def auth_name():
+    """AUTH desk lane: $FLEET_AUTH, else AUTH (as fleet_auth.auth_name)."""
+    return os.environ.get("FLEET_AUTH") or "AUTH"
+
+
+def _wake_signin(to, entry, cli):
+    """issue #691: the sign-in guard for a wake: the label of a sign-in screen in the lane's own pane, else None."""
+    pane = entry.get("pane")
+    if not pane or not_own_pane(to, entry):
+        return None
+    return signin_guard(pane, cli, to)
+
+
 def wake(frm, to, text, entry):
     cli = entry.get("cli")
     if entry.get("transport") == "acp":
@@ -742,12 +922,18 @@ def wake(frm, to, text, entry):
         binary = os.environ.get("FLEET_CODEX_BIN") or "codex"
         thread = entry.get("session_id") or to  # thread uuid when known, else the /rename name (both PROVEN)
         argv = [binary, "queue", "--thread", thread, "--message", "[fleet message from %s] %s" % (frm, text)]
+        hit = _wake_signin(to, entry, cli)  # issue #691: `codex queue` types nothing; the sign-in still goes to AUTH
         ok, detail = _run(argv)
+        if hit:
+            detail = "%s; the pane shows a sign-in screen (%s), routed to AUTH" % (detail, hit)
         return "codex queue", ok, detail
     if cli == "opencode":
         port, sid = entry.get("port"), entry.get("session_id")
         if not port or not sid:
             return "opencode prompt_async", False, "roster entry lacks port or session_id"
+        hit = _wake_signin(to, entry, cli)
+        if hit:  # issue #691: a prompt posted under the provider-connect dialog would not reach a signed-in session
+            return "opencode prompt_async", True, "not posted (sign-in screen: %s; routed to AUTH); the message waits unread" % hit
         url = "http://127.0.0.1:%s/session/%s/prompt_async" % (port, sid)
         # issue #554: without `agent` the turn runs as OpenCode's default build agent, with neither the role's prompt
         # nor its deny rules, and nothing in it says to read the inbox. A second part asks for that; the first stays the
@@ -774,13 +960,26 @@ def wake(frm, to, text, entry):
         why = not_own_pane(to, entry)
         if why and not no_type(entry):  # issue #388: another lane may hold that id now (a no-type row: a notice, below)
             return "tmux send-keys", False, why
+        hit = None if cli == "agy" else _wake_signin(to, entry, cli)  # agy: its own look below reads the pane
+        if hit:  # issue #691: never type into a sign-in screen; a waker types the wake once the screen is gone
+            why = "sign-in screen: %s; routed to AUTH" % hit
+            if spawn_waker(to):
+                return "tmux send-keys", True, "deferred (%s); not typed, retrying for up to %ds, then a tmux notice" % (
+                    why, int(_env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX)))
+            return "tmux send-keys", True, "deferred (%s); not typed, the message waits unread" % why
         if cli == "agy":  # look before typing; fail closed when the pane can't be read
             screen = _pane_text(pane)
             if screen is None:
                 return "tmux send-keys", False, "could not read agy pane %s; not typing into it" % pane
             hit = agy_blocking_screen(screen)
             if hit:
-                return "tmux send-keys", False, "agy pane %s shows a %r screen; not typing into it" % (pane, hit)
+                routed = ""
+                if hit in AGY_SIGNIN_SCREENS:  # issue #691: a sign-in screen goes to AUTH, once per lane and screen
+                    signin_route(to, "agy", "agy: " + hit, pane)
+                    routed = "; routed to AUTH"
+                return "tmux send-keys", False, "agy pane %s shows a %r screen; not typing into it%s" % (
+                    pane, hit, routed)
+            signin_clear(to)
         if no_type(entry):  # issue #34: the human types in this pane; never keys, a notice instead
             why = "role %s never gets typed keys (FLEET_NO_TYPE_ROLES)" % entry.get("role")
             notice(to, entry, frm, unread_count(to), why)
@@ -1225,8 +1424,10 @@ def human_active(pane, quiet=None):
     return False
 
 
-def pane_busy(pane):
-    """(busy, why). Fails closed: a pane tmux can't read counts as busy."""
+def pane_busy(pane, guard=True, route=True):
+    """(busy, why). Fails closed: a pane tmux can't read counts as busy. A sign-in screen is busy and goes to AUTH
+    (issue #691, signin_guard); guard=False skips that look (the UI's /input, which types the human's own keys),
+    route=False looks without asking AUTH (`pane-state`, a read-only report)."""
     if human_active(pane):
         return True, "keys from an attached client in the last %ss" % os.environ.get("FLEET_WAKE_QUIET", "3")
     got = _read_screen(pane)
@@ -1235,6 +1436,9 @@ def pane_busy(pane):
     screen, cx, cy, in_mode = got
     if in_mode:
         return True, "pane is in copy mode"
+    hit = signin_guard(pane, got=got, route=route) if guard else None
+    if hit:
+        return True, "sign-in screen (%s); typed nothing%s" % (hit, ", routed to AUTH" if route else "")
     state, why = input_state(screen, cx, cy)
     # Claude Code's vim NORMAL mode (no `-- INSERT --` in the footer) is not busy: typed keys would run as vim
     # commands (`[fleet] mes` eaten up to the `s`, issue #38), but a Claude pane gets its wake as one bracketed paste,
@@ -1315,6 +1519,9 @@ def restart_idle(pane, name=None):
     screen, cx, cy, in_mode = got
     if in_mode:
         return False, "pane is in copy mode"
+    hit = signin_guard(pane, entry.get("cli") if isinstance(entry, dict) else None, name, got=got)
+    if hit:  # issue #691: a restart's keys must not land in a sign-in screen; AUTH gets it
+        return False, "sign-in screen (%s); routed to AUTH" % hit
     lines = screen.split("\n")
     if isinstance(entry, dict) and entry.get("cli") == "agy" and agy_survey(lines):
         # the survey asks nothing of the desk's work: Skip it once, then read the screen again
@@ -3137,6 +3344,9 @@ def _goal_rearm_codex(to, marker, wait, alert):
     except (OSError, RuntimeError, subprocess.SubprocessError) as e:
         if lane_parking(to) or _parked_since(load_roster().get(to), start):
             return "skipped: %s is parking or parked; marker kept" % to
+        if str(e).startswith("Codex requires sign-in: "):  # issue #691: set_goal typed nothing; AUTH gets the screen
+            aid = signin_route(to, "codex", "codex: " + str(e)[len("Codex requires sign-in: "):], pane)
+            e = "%s; routed to AUTH%s" % (e, " (%s)" % aid if aid else "")
         _rearm_alert(to, str(e), alert)
         return "failed: %s" % e
     try:
@@ -3161,6 +3371,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
     deadline = start + wait
     idle_since = None  # issue #550: when the lane went idle with its GOAL WAIT turn still unjudged
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
+    why = None
     while True:
         roster = load_roster()
         entry = roster.get(to) or {}
@@ -3226,8 +3437,9 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
             if parking:  # the park still runs: it stops the lane, the next message reopens and re-arms it
                 log("goal-rearm %s: the lane is being parked; marker kept for the next message" % to)
                 return "skipped: %s is being parked; marker kept" % to
-            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds%s"
-                         % (int(wait), " (%s)" % busy_c if busy_c else ""), alert)
+            _rearm_alert(to, "the lane was not idle with an empty prompt within %ds%s%s"
+                         % (int(wait), " (%s)" % busy_c if busy_c else "",
+                            "; %s" % why if why and why.startswith("sign-in screen") else ""), alert)
             return "failed: not idle before the deadline"
         time.sleep(poll)
     try:
@@ -7026,7 +7238,7 @@ def main(argv):
             _WAKE_EXISTING_DIRS_ONLY = False
         return 0
     if cmd == "pane-state" and len(argv) == 3:  # "empty <why>" (exit 0) or "busy <why>" (exit 1) for a pane
-        busy, why = pane_busy(argv[2])
+        busy, why = pane_busy(argv[2], route=False)
         print("%s %s" % ("busy" if busy else "empty", why))
         return 1 if busy else 0
     if cmd == "agy-ready" and len(argv) == 3:  # "ready <why>" (exit 0) or "wait <why>" (exit 1): agy's prompt takes input

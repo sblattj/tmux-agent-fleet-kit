@@ -300,6 +300,12 @@ def _screen(pane):
     if not got or not got[0] or got[3]:
         return "unknown", [], 0, 0
     screen, x, y, _ = got
+    return classify(screen, x, y)
+
+
+def classify(screen, x, y):
+    """_screen's verdict for one captured frame (`capture-pane -p -e`, cursor at x, y). Issue #691: the shared
+    sign-in guard in fleet_mesh reads the same `signin:` states from here."""
     cells = [mesh.screen_cells(line) for line in screen.split("\n")]
     lines = [mesh._plain(row).rstrip() for row in cells]
     if not _in_input_box(cells, lines, x, y):

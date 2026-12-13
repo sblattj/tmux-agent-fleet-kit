@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A fleet wake no longer types into a CLI's sign-in screen, account picker or login menu (#691). Before it, a menu with every option row in colour and the cursor parked after its glyph read as an empty prompt, so the wake's text and Enter could pick a sign-in option. One shared guard (`signin_guard` in the mesh) now reads the pane before any typed wake, and before each retry of one: on a sign-in screen of Claude Code, Codex, OpenCode, Kiro or Antigravity it types nothing (OpenCode gets no posted prompt), logs it, and runs `fleet auth ask` once per lane and screen with the lane and the CLI. A second wake to the same screen asks nobody again; once the screen is gone the wake is typed as usual. The Codex goal re-arm, which stops at a Codex sign-in screen, now asks AUTH too. AUTH never asks itself. The UI's own input path and the account dialog handling (#353, #374) are unchanged.
+
 ## v1.0.12 (2026-12-12)
 
 ### Added

@@ -177,7 +177,7 @@ def type_input(ctx, name, text, submit):
         if not got_lock:
             raise ApiError(409, "busy", "another write is typing into %s's pane; try again" % name)
         for attempt in range(1, TRIES + 1):
-            busy, why = m.pane_busy(pane)
+            busy, why = m.pane_busy(pane, guard=False)  # the human's own keys: no sign-in guard (#691)
             if busy:
                 raise ApiError(409, "busy", "%s's input is not empty (%s); nothing typed" % (name, why))
             ok, detail = _send_text(ctx, pane, text, paste)
