@@ -34,7 +34,9 @@ FLEET_* and TMUX* variables removed, so a run inside a fleet lane never touches 
 (a TOKEN, SECRET, KEY, PASSWORD, PAT, AUTH or CREDENTIAL part, see secret_env_name) are removed too, unless named in
 TAFK_TEST_KEEP_ENV, and the runner and every file run under umask 077 (issue #321). So are the per-user config
 overrides in USER_CONFIG_VARS (CODEX_HOME, XDG_*_HOME, CLAUDE_CONFIG_DIR, KIRO_HOME, OPENCODE_CONFIG*): each beats HOME
-in the kit's installers, so a test's own scratch HOME decides every config path (issue #613). The slowest files
+in the kit's installers, so a test's own scratch HOME decides every config path (issue #613). Children never write
+bytecode (PYTHONDONTWRITEBYTECODE); before the first file starts, the runner compiles lib/ and test/ into checked-hash
+pycs in their __pycache__, so no child recompiles the kit and an edited source is never hidden (issue #678). The slowest files
 from the last run start first (timings cached in ~/.cache/tafk-tests/timings.tsv), which keeps the tail short.
 Ends with one line per failed or timed-out file and a PASS/FAIL summary; exits 1 if any file failed or timed out.
 
@@ -225,6 +227,36 @@ LIVE_LOCK = threading.Lock()  # held by workers only around Popen + LIVE.add and
 STOPPING = False  # set by the first stop signal: no file starts after it, and later signals are no-ops (#251)
 STOP_SECS = 20  # hard bound on the stop path: a watchdog thread os._exit()s the runner after this many seconds
 STOP_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
+# issue #678: every child runs with PYTHONDONTWRITEBYTECODE, and a fresh checkout has no __pycache__, so each python
+# start compiled every lib module it imported (about 100 ms per `fleet` call). The runner writes the bytecode once,
+# before any file starts; the children only read it. Checked-hash pycs are checked against the source's hash on every
+# import, so a test that rewrites a source file (same size, same second) still runs the new source.
+BYTECODE_DIRS = ("lib", "test")
+
+
+def precompile(env, root=ROOT, dirs=BYTECODE_DIRS):
+    """Compile root's python into checked-hash pycs with every interpreter a child may start; -> the ones it ran.
+    Best effort: a read-only tree or a missing interpreter only costs the speed."""
+    code = ("import compileall, py_compile, sys\n"
+            "ok = all([compileall.compile_dir(d, quiet=2, workers=0,\n"
+            "          invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH) for d in sys.argv[1:]])\n"
+            "sys.exit(0 if ok else 1)\n")
+    ran, seen = [], set()
+    for exe in (sys.executable, shutil.which("python3", path=env.get("PATH"))):
+        real = exe and os.path.realpath(exe)
+        if not real or real in seen:
+            continue
+        seen.add(real)
+        paths = [os.path.join(root, d) for d in dirs if os.path.isdir(os.path.join(root, d))]
+        try:
+            subprocess.run([exe, "-c", code] + paths, env=dict(env, PYTHONDONTWRITEBYTECODE=""), cwd=root,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+            ran.append(exe)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return ran
 
 
 def group_alive(p):
@@ -474,6 +506,7 @@ def main():
     test_times = load_times(ci_test_times_path())
     times = dict(committed, **load_times())  # this machine's own last run wins; a fresh one still starts slowest first
     env = clean_env()
+    precompile(env)
     units = plan(names, times, jobs, not a.no_shard, env, test_times)
     phases = [[u for u in units if u[0] in quiet], [u for u in units if u[0] not in quiet]]
     queue = []  # the phase running now; the workers pop from it
