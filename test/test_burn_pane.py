@@ -1304,7 +1304,9 @@ class Proxied(Base):
         self.assertIn("WEEK claude proxied: no plan limit", out)
         self.assertIn("fits? no plan limit to fit (proxied)", out)
         self.assertIn("rest of all goals ~0 out (lower bound)", out)  # two met goals need 0; kiro and agy unknown
-        self.assertRegex(out, r"WEEK codex\s+\S+ 60% left \(stale: read 50h ago, before the reset\)")
+        # issue #686: a reading from before the reset is no share left; stale comes first, so a clip keeps it
+        self.assertIn("WEEK codex  stale: 40% used, read 50h ago, before the reset", out)
+        self.assertNotRegex(out, r"WEEK codex.*left")
         self.assertRegex(out, r"(?m)^kiro-658 .*kiro 1\.5 credits\s+\?$")
         self.assertRegex(out, r"\[kiro: credits only\]")
         self.assertRegex(out, r"(?m)^agy-658 .*no agy data\s+\?$")

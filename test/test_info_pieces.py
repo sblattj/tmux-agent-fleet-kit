@@ -120,9 +120,12 @@ class Readers(Base):
 
 class Switches(Base):
     def test_every_piece_on_by_default(self):
-        # Q974: the human kept every piece, the 23 structure A pieces and the status line ones, plus the motion switch (Q989)
+        # Q974: the human kept every piece, the 23 structure A pieces and the status line ones, plus the motion switch
+        # (Q989); issue #686 adds usagesubs (view 5's subscription rows), its own switch like the rest
         self.assertEqual(self.p.enabled(), self.p.ALL)
-        self.assertEqual(len(self.p.FRAME) + 2, 24)  # the mock's pieces 1 and 2 are workspace and model
+        self.assertEqual(len(self.p.FRAME) + 2, 25)  # the mock's pieces 1 and 2 are workspace and model
+        self.assertIn("motion", self.p.FRAME)
+        self.assertIn("usagesubs", self.p.FRAME)
 
     def test_one_setting_drops_a_piece(self):
         for piece in self.p.PIECES:

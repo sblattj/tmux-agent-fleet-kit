@@ -11,6 +11,9 @@
 ### Fixed
 
 - `fleet burn` and the burn pane, phases basis: the rest of a goal no longer bills the open phase's spend as if the done phases had cost it. The cost per done phase comes from the done[] times only; the rest is that times the phases not started, plus what the open phase still has to go to reach it (never below 0). The label adds `open>avg` when the open phase's out tokens already pass the average. A goal file with a done phase that has no time, or no use before the last done time, keeps the old basis (#685).
+- The info pane's view 5 lists every subscription the box depends on (fixes #686). It reads roles.toml `[cli]` and every roster lane, live or parked, and draws one row per subscription or account: Claude per vaulted account, a proxied Claude backend, Codex, Kiro, and opencode and agy by provider. Each row shows limit, used, left, the reset and the reading's age, or `no reader` where the kit has none. Kiro credits come from view 1's reader and include parked Kiro lanes. New piece `usagesubs`, on by default.
+- One Claude weekly reading (fixes #686). The quota line used `ach`'s snapshot while the WEEK row used `claude-limits.json` and `burn-weekly.jsonl`, so the pane could show `7d 70%` beside `WEEK claude ?`. Both, header line 1, the new rows and `fleet info-pane --json` (`fleet.weekly` and `pieces.fleet.quota`) now read the later of the two, built once per pane build. A fresh reading shows its age.
+- A weekly reading from before the reset no longer shows as share left (fixes #686). Header line 1, the WEEK row and the quota line say `stale` with the share used and the reading's age. Before, they could show `100% left`, or put the stale note last where a narrow pane cut it off. The `account` and `accounts` lines no longer print a vaulted account named by an address.
 
 ## v1.0.11 (2026-12-12)
 

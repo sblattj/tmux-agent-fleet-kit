@@ -12,8 +12,9 @@ reads a source the kit can see for every lane. Read-only, no model call, tokens 
   context    session    context used, as tokens and % of the window      last assistant usage (in + cache read + write)
   tokens     session    in and out so far and the cache hit share         the burn report's so-far kinds
   sandbox    session    sandboxed or not                                  transcript `sandboxed`, when the CLI writes it
-  quota      fleet      5h and 7d used per account                        `ach quota --json` when on PATH, else the
-                                                                          kit's weekly record (7d only)
+  quota      fleet      5h and 7d used per account                        5h: `ach quota --json` when on PATH; 7d:
+                                                                          fleet_usage_subs.weekly(), the one weekly
+                                                                          reader (the later of ach's and the kit's)
   account    fleet      the active account                                the account vault's config.json, when present
   accounts   fleet      7d used on the other vaulted accounts             the account vault's usage.json, when present
 
@@ -76,6 +77,7 @@ FRAME = {
     "usagefleet": ("usage", "FLEET totals, cache reads, rest of goals, fits"),
     "usageweek": ("usage", "WEEK bars with reset times"),
     "usagetop": ("usage", "top burners by 24h, the selected one's last 12 hours"),
+    "usagesubs": ("usage", "one row per subscription or account the box depends on: limit, used, left, reset, age"),
     "status": ("bottom", "status line: what enter did or would do"),
     "keyhint": ("bottom", "key hint line"),
     "motion": ("effects", "movement: the send animation flies and the red alert blinks (off: one still frame)"),
@@ -280,20 +282,30 @@ def ach_quota():
     return rows if isinstance(rows, list) else None
 
 
-def quota(now, weekly=None):
-    """{agent: {"5h": {...}|None, "7d": {...}|None}} for claude and codex. weekly: the pane's own weekly readings
-    ({agent: {"leftPercent", "resetsAt"}}), used for 7d when ach gives none."""
+def quota(now, weekly=None, ach_rows=None):
+    """{agent: {"5h": {...}|None, "7d": {...}|None}} for claude and codex. 5h comes from `ach quota --json`; 7d from
+    fleet_usage_subs.weekly(), the one weekly reader the WEEK row and header read too (issue #686): the later of the
+    pane's own reading (weekly: {agent: burn pane weekly()}) and ach's 7d row. A 7d reading from before the reset is
+    stale: no used share for the window now. ach_rows: rows already read (None reads them)."""
+    import fleet_usage_subs as subs
+    rows = ach_quota() if ach_rows is None else ach_rows
     out = {a: {"5h": None, "7d": None} for a in ("claude", "codex")}
-    for r in ach_quota() or []:
+    for r in rows or []:
         if not isinstance(r, dict) or r.get("agent") not in out or not r.get("available"):
             continue
-        w = r.get("window")
-        if w in ("5h", "7d") and isinstance(r.get("usedPercent"), (int, float)):
-            out[r["agent"]][w] = {"used": r["usedPercent"], "resetsIn": _secs(r.get("resetsAt"), now),
-                                  "source": "ach"}
-    for a, w in (weekly or {}).items():
-        if a in out and out[a]["7d"] is None and isinstance(w, dict) and isinstance(w.get("leftPercent"), (int, float)):
-            out[a]["7d"] = {"used": round(100 - w["leftPercent"]), "resetsIn": None, "source": "fleet burn"}
+        if r.get("window") == "5h" and isinstance(r.get("usedPercent"), (int, float)):
+            out[r["agent"]]["5h"] = {"used": r["usedPercent"], "resetsIn": _secs(r.get("resetsAt"), now),
+                                     "source": "ach"}
+    for a in out:
+        w = subs.weekly(now, (weekly or {}).get(a), rows, a)
+        left = w.get("leftPercent")
+        if w.get("kind") == "proxied" or not isinstance(left, (int, float)):
+            continue
+        used = w.get("usedPercent") if isinstance(w.get("usedPercent"), (int, float)) else round(100 - left)
+        reset = subs._secs(w.get("resetsAt"))
+        out[a]["7d"] = {"used": used, "resetsIn": None if w.get("stale") or reset is None else max(0, int(reset - now)),
+                        "source": w.get("source") or "fleet burn", "stale": bool(w.get("stale")),
+                        "ageSecs": w.get("ageSecs")}
     return out
 
 
@@ -334,21 +346,26 @@ def accounts(now):
         wk = (s or {}).get("weekly") if isinstance(s, dict) else None
         pct = (wk or {}).get("pct") if isinstance(wk, dict) else None
         fetched = (s or {}).get("fetchedAt") if isinstance(s, dict) else None
+        reset = (wk or {}).get("resetsAt") if isinstance(wk, dict) else None
+        reset = reset / 1000 if isinstance(reset, (int, float)) and reset > 1e11 else reset
         out.append({"name": n, "used": pct if isinstance(pct, (int, float)) else None,
-                    "resetsIn": _secs((wk or {}).get("resetsAt"), now) if isinstance(wk, dict) else None,
+                    "resetsIn": _secs(reset, now), "resetsAt": reset if isinstance(reset, (int, float)) else None,
+                    # issue #686: the age of the reading, and whether the window it was read in has reset since
+                    "ageSecs": max(0, int(now - fetched / 1000)) if isinstance(fetched, (int, float)) else None,
+                    "resetPassed": isinstance(reset, (int, float)) and reset <= now,
                     "stale": not isinstance(fetched, (int, float)) or now - fetched / 1000 > 600})
     return {"active": active, "others": out}
 
 
-def fleet_pieces(now, weekly=None, on=None):
+def fleet_pieces(now, weekly=None, on=None, ach_rows=None):
     on = enabled() if on is None else on
     acc = accounts(now) if "account" in on or "accounts" in on else None
-    return {"quota": quota(now, weekly) if "quota" in on else None,
+    return {"quota": quota(now, weekly, ach_rows) if "quota" in on else None,
             "account": {"active": (acc or {}).get("active")} if "account" in on else None,
             "accounts": acc if "accounts" in on else None}
 
 
-def collect(now, roster, lanes_kinds=None, weekly=None, on=None):
+def collect(now, roster, lanes_kinds=None, weekly=None, on=None, ach_rows=None):
     """Everything the pane draws from: {"on": [...], "off": [...], "fleet": {...}, "lanes": {name: {...}}}."""
     on = enabled() if on is None else on
     try:
@@ -361,7 +378,7 @@ def collect(now, roster, lanes_kinds=None, weekly=None, on=None):
         for n, e in (roster or {}).items():
             lp = lane_pieces(n, e, now, (lanes_kinds or {}).get(n), states)
             lanes[n] = {k: v for k, v in lp.items() if k in on}
-    return {"on": on, "off": [p for p in ALL if p not in on], "fleet": fleet_pieces(now, weekly, on),
+    return {"on": on, "off": [p for p in ALL if p not in on], "fleet": fleet_pieces(now, weekly, on, ach_rows),
             "lanes": lanes}
 
 
@@ -401,19 +418,24 @@ def fleet_texts(fp, on):
             cells = []
             for w in ("5h", "7d"):
                 q = ws.get(w)
-                if q:
+                if q and q.get("stale"):  # issue #686: read before the reset, so no share for the window now
+                    cells.append("%s stale (read %s ago, before the reset)" % (w, dur(q.get("ageSecs")) or "?"))
+                elif q:
                     left = dur(q.get("resetsIn"))
                     cells.append("%s %s%s" % (w, pct(q["used"]), " (%s)" % left if left else ""))
             if cells:
                 parts.append("%s %s" % (a, " ".join(cells)))
         out.append(("quota", "  ".join(parts) if parts else "? (no ach quota and no weekly record)"))
     if "account" in on:
-        out.append(("account", ((fp or {}).get("account") or {}).get("active") or "? (no account vault)"))
+        import fleet_usage_subs as subs  # issue #686: an account named by its address is never printed
+        active = ((fp or {}).get("account") or {}).get("active")
+        out.append(("account", subs.label(active, 1) if active else "? (no account vault)"))
     if "accounts" in on:
         acc = (fp or {}).get("accounts")
         if acc and acc["others"]:
-            txt = "  ".join("%s 7d %s%s" % (o["name"], pct(o["used"]), " stale" if o["stale"] else "")
-                            for o in acc["others"])
+            import fleet_usage_subs as subs  # issue #686: an account named by its address is never printed
+            txt = "  ".join("%s 7d %s%s" % (subs.label(o["name"], i), pct(o["used"]), " stale" if o["stale"] else "")
+                            for i, o in enumerate(acc["others"], 2))
             out.append(("accounts", txt))
         else:
             out.append(("accounts", "? (no account vault with two or more accounts)"))

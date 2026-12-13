@@ -358,7 +358,8 @@ def weekly(account, name, fleet_extra):
     if a and _number(a.get("usedPercent")) is not None:
         return {"leftPercent": round(max(0.0, 100 - a["usedPercent"]), 1), "resetsAt": a.get("resetsAt"),
                 "lasts": a.get("lasts"), "atReset": a.get("atReset"), "why": None, "source": "fleet burn",
-                "stale": bool(a.get("stale")), "ageSecs": _number(a.get("ageSecs"))}
+                "stale": bool(a.get("stale")), "ageSecs": _number(a.get("ageSecs")),
+                "usedPercent": a["usedPercent"], "readAt": a.get("readAt")}  # issue #686: one reader merges by readAt
     if name == "claude":
         left = _number(fleet_extra.get("claude_weekly_share_left"))
         if left is not None and 0 <= left <= 100:
@@ -373,8 +374,18 @@ def weekly(account, name, fleet_extra):
             "looked": (a or {}).get("looked")}
 
 
+def ach_rows():
+    """`ach quota --json` rows read once per build (issue #686), [] when ach is missing or every piece that shows a
+    weekly reading is switched off."""
+    import fleet_info_pieces as pieces
+    if not {"quota", "usageweek", "header1", "usagesubs"} & set(pieces.enabled()):
+        return []
+    return pieces.ach_quota() or []
+
+
 def build(now):
     """The pane's data: everything the text is drawn from, also what --json prints."""
+    import fleet_usage_subs as subs
     root = Path(mesh.state_dir())
     d = burn.report(now, hours=FLEET_HOURS)
     extra, extra_why = load_extra(now, str(root), d)
@@ -399,6 +410,7 @@ def build(now):
     if ((d.get("account") or {}).get("claude") or {}).get("kind") == "proxied":
         fits = None  # issue #658: a leftover plan reading says nothing about a proxied backend
     t = d["totals"]
+    ach = ach_rows()
     return {
         "at": d["at"], "scale": SCALE, "cells": BAR,
         "extra": {"available": not extra_why, "why": extra_why},
@@ -416,10 +428,12 @@ def build(now):
             "soFarOut": fleet_so_far, "soFarLowerBound": so_far_low if fleet_so_far is not None else False,
             "restOut": sum(rests) if rests else None,
             "restLowerBound": len(rests) < len(rows),
-            "weekly": {n: weekly(d["account"].get(n), n, fx) for n in ("claude", "codex")},
+            # issue #686: the one weekly reading: the later of the kit's own and ach's 7d row, for every consumer
+            "weekly": subs.merge_weekly(now, {n: weekly(d["account"].get(n), n, fx) for n in ("claude", "codex")}, ach),
             "fitsBeforeReset": fits if isinstance(fits, bool) else None,
             "outByHour": series(t.get("outByHour"), FLEET_HOURS),
         },
+        "achQuota": ach,
     }
 
 
@@ -761,12 +775,15 @@ def _render(m, width, g, rows=None):
         if w["leftPercent"] is None:
             foot.append(tag("week", fit("WEEK %-6s ? %s" % (n, w["why"]), width, g), {"unknown": True}))
             continue
+        if w.get("stale"):  # issue #686: a reading from before the reset is no share left; say stale first
+            used = w.get("usedPercent") if _number(w.get("usedPercent")) is not None else 100 - w["leftPercent"]
+            foot.append(tag("week", fit("WEEK %-6s stale: %g%% used, read %s ago, before the reset" % (
+                n, used, age(w.get("ageSecs"))), width, g), {"unknown": True}))
+            continue
         full = int(round(w["leftPercent"] * 25 / 100))
-        stale = " (stale: read %s ago, before the reset)" % age(w.get("ageSecs")) if w.get("stale") else ""
-        foot.append(tag("week", fit("WEEK %-6s %s%s %g%% left%s" % (n, g["used"] * full, g["empty"] * (25 - full),
-                                                                w["leftPercent"], stale), width, g),
-                        {"unknown": bool(stale)}))
-        if w["resetsAt"] and not stale:
+        foot.append(tag("week", fit("WEEK %-6s %s%s %g%% left" % (n, g["used"] * full, g["empty"] * (25 - full),
+                                                              w["leftPercent"]), width, g)))
+        if w["resetsAt"]:
             reset = time.strftime("%a %H:%M", time.localtime(to_epoch(w["resetsAt"])))
             when = ("lasts to the %s reset" if w["lasts"] else "runs out before the %s reset" if w["lasts"] is False
                     else "resets %s") % reset
@@ -1465,7 +1482,7 @@ def info_pieces(m, now):
     roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict) and e.get("status") not in (
         "done", "archived") and e.get("role") not in burn.DESK_ROLES}
     kinds = {r["name"]: r.get("kinds") for r in m["lanes"] + m["parked"].get("lanes", [])}
-    return pieces.collect(now, roster, kinds, m["fleet"].get("weekly"))
+    return pieces.collect(now, roster, kinds, m["fleet"].get("weekly"), ach_rows=m.get("achQuota"))
 
 
 def main(argv):

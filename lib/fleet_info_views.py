@@ -60,8 +60,8 @@ def header_lines(h, width, on=None):
     on = pieces.enabled() if on is None else on
     out = []
     if "header1" in on:
-        week = "  ".join("%s %s left" % (a, "?" if v is None else "%d%%" % round(v))
-                         for a, v in (h.get("week") or {}).items())
+        week = "  ".join("%s stale" % a if v == "stale" else "%s %s left" % (a, "?" if v is None else "%d%%" % round(v))
+                         for a, v in (h.get("week") or {}).items())  # issue #686: a pre-reset reading is no share left
         one = "INFO  fleet 1h %s out  24h %s out" % (k(h.get("h1Out")), k(h.get("h24Out")))
         if week:
             one += "  WEEK " + week
@@ -211,7 +211,8 @@ def split(rows, top=HEADER + 1, bottom=FOOTER + 1):
 def header_of(m):
     """The header's numbers from the pane's data; ? (None) for any it lacks."""
     f = m.get("fleet") or {}
-    week = {n: (w or {}).get("leftPercent") for n, w in (f.get("weekly") or {}).items()}
+    week = {n: "stale" if (w or {}).get("stale") else (w or {}).get("leftPercent")
+            for n, w in (f.get("weekly") or {}).items()}
     pinned, waits = m.get("pinned"), (m.get("parked") or {}).get("waits")
     desks = m.get("desks")
     calls, stale = (None, None)
@@ -986,6 +987,10 @@ class UsageView(PlainView):
                             "top:" + r["name"]) for r in top]
         for label, text in m.get("usage") or []:
             out.append(Row("%s %-9s %s" % (" ", label, text), label))
+        if "usagesubs" in on and m.get("subs") is not None:  # issue #686: every subscription the box depends on
+            import fleet_usage_subs as subs
+            out.append(Row("SUBSCRIPTIONS  limit, used, left, reset, reading age"))
+            out += [Row(subs.line(r), r["id"]) for r in m["subs"]] or [Row("  ? (no roster and no roles.toml [cli])")]
         return out
 
     def items(self, m):
@@ -1021,13 +1026,17 @@ class UsageView(PlainView):
             s = bp.spark(last, g)
             return ["  %s, out per hour, last 12h" % name,
                     "  " + (s + "  " + bp.peak_text(last, m["at"]) if s else "?  (no transcript to read)")]
+        if sel.startswith("sub:"):
+            import fleet_usage_subs as subs
+            r = next((x for x in m.get("subs") or [] if x["id"] == sel), None)
+            return subs.detail(r, width) if r else ["  %s: gone since the last read" % sel]
         what = {v[1]: v[2] for v in pieces.PIECES.values()}
         return ["  %s: %s" % (sel, what.get(sel, "?"))]
 
 
-def usage_model(now, weekly=None, on=None):
+def usage_model(now, weekly=None, on=None, ach_rows=None):
     on = pieces.enabled() if on is None else on
-    fp = pieces.fleet_pieces(now, weekly, on)
+    fp = pieces.fleet_pieces(now, weekly, on, ach_rows)
     return pieces.fleet_texts(fp, on)
 
 
@@ -1156,6 +1165,22 @@ class UI:
                           "motion" in (m.get("on") or pieces.enabled()))
 
 
+def usage_subs(now, m, roster=None):
+    """View 5's subscription rows (lib/fleet_usage_subs.py); None when the roster can't be read."""
+    import fleet_usage_subs as subs
+    if roster is None:
+        try:
+            import fleet_mesh as mesh
+            roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
+        except Exception:
+            return None
+    try:
+        return subs.rows(now, m, roster)
+    except Exception as e:
+        return [{"id": "sub:error", "name": "?", "limit": "?", "used": None, "left": "?", "reset": "?", "age": None,
+                 "users": [], "source": None, "stale": False, "reader": False, "why": "? (%s)" % type(e).__name__}]
+
+
 def info(m, now):
     """Add the info pane's own data to the burn pane's model, in place: the switches, open outbox drafts, the open
     calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read."""
@@ -1164,7 +1189,15 @@ def info(m, now):
     m["outbox"] = outbox_rows(now) if {"outboxrows", "outboxdetail"} & set(on) else []
     m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
         None, "switched off")
+    # issue #686: one weekly reader. ach is read once; its 7d row and the kit's own reading merge here, so the WEEK
+    # row, header line 1, the quota line and the subscription rows all draw the same reading.
+    ach_rows = m["achQuota"] if isinstance(m.get("achQuota"), list) else (
+        (pieces.ach_quota() or []) if {"quota", "usageweek", "header1", "usagesubs"} & set(on) else [])
+    if isinstance((m.get("fleet") or {}).get("weekly"), dict):
+        import fleet_usage_subs as subs
+        m["fleet"]["weekly"] = subs.merge_weekly(now, m["fleet"]["weekly"], ach_rows)
     weekly = (m.get("fleet") or {}).get("weekly")
-    m["usage"] = usage_model(now, weekly, on)
+    m["usage"] = usage_model(now, weekly, on, ach_rows)
+    m["subs"] = usage_subs(now, m) if "usagesubs" in on else None
     m["deskFacts"] = desk_facts(m.get("desks")) if "deskdetail" in on else {}
     return m
