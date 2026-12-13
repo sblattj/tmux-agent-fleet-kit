@@ -13,8 +13,10 @@ Layout, top to bottom:
   lanes                live lanes ranked by out tokens in the last hour; per lane two lines:
                          name, state, 1h out, a bar (used so far, projected rest, error band) on a fixed scale
                          (full bar = 160k out), used+rest; then what it is doing and the projection basis
-  parked lanes         one count line (parked and stopped lanes: no live process, no projection), then one row per
-                         parked or stopped lane whose goal still waits or that has a tabled item (Q731)
+  parked lanes         one count line (parked and stopped lanes: no live process, no projection): all of them, how
+                         many still wait (shown) and the rest (hidden, issue #710), then one row per parked or stopped
+                         lane whose goal still waits or that has a tabled item (Q731); a retired lane (fleet retire,
+                         roster status done) never has a row
   desks                1h and 24h out and what each does (no bar: a desk has no goal)
   FLEET                1h and 24h out and cache reads, so far, the rest of all goals, the weekly share per account
 
@@ -281,6 +283,22 @@ def tabled_items(root):
     return {n: ", ".join(sorted(set(v))) for n, v in out.items()}
 
 
+def parked_count_lines(p, width, g):
+    """Issue #710: the parked count line names all parked lanes, how many still wait (the rows shown below it) and the
+    rest as hidden: '93 parked lanes, 25 still waiting (shown), 68 hidden  24h 1.2M out  9M c.read'. When that is wider
+    than the pane, the counts keep their own line (the short '93 parked, 25 shown, 68 hidden' below the long form's
+    width) and the 24h figures go on a second line."""
+    stopped = " (%d stopped)" % p["stopped"] if p.get("stopped") else ""
+    shown = p.get("shown", 0)
+    hidden = p.get("hidden", max(0, p["count"] - shown))
+    long_ = "%d parked lanes%s, %d still waiting (shown), %d hidden" % (p["count"], stopped, shown, hidden)
+    short = "%d parked%s, %d shown, %d hidden" % (p["count"], stopped, shown, hidden)
+    tail = "24h %s out  %s c.read" % (k(p["h24Out"]), k(p["h24CacheRead"]))
+    if width_of(long_ + "  " + tail) <= width:
+        return [long_ + "  " + tail]
+    return [long_ if width_of(long_) <= width else short, "  " + tail]
+
+
 def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
     """(pinned, waits). pinned: every LIVE lane whose goal waits on someone (a valid goal-wait marker, as lane-view
     reads it). waits: a parked or stopped lane's wait, and every tabled lane that is not live (Q731): an old goal file
@@ -419,6 +437,9 @@ def build(now):
         "lanes": rows,
         # every lane with no live process: parked, and stopped (a dead lane, Q731), with the waits of those
         "parked": {"count": len({r["name"] for r in parked} | {w["name"] for w in waits}),
+                   # issue #710: of that count, the lanes that still wait (rows below the count line), and the rest
+                   "shown": len({w["name"] for w in waits}),
+                   "hidden": len({r["name"] for r in parked} - {w["name"] for w in waits}),
                    "stopped": sum(1 for r in parked if r["state"] == "stopped"),
                    "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
                    "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked),
@@ -738,9 +759,7 @@ def _render(m, width, g, rows=None):
         two = pad("  " + (r["doing"] or ""), width - width_of(basis), g) + basis
         blocks.append([one, tag("detail", fit(two, width, g), item="lane:" + r["name"])])
     p = m["parked"]
-    stopped = " (%d stopped)" % p["stopped"] if p.get("stopped") else ""
-    parked = "+%d parked lanes%s  24h %s out  %s c.read" % (p["count"], stopped, k(p["h24Out"]), k(p["h24CacheRead"]))
-    park = [tag("park", fit(parked, width, g))] if p["count"] else []
+    park = [tag("park", fit(ln, width, g)) for ln in parked_count_lines(p, width, g)] if p["count"] else []
     for w in p.get("waits") or ():  # a dead lane's wait shows here, calm, never pinned (Q731)
         on = ",".join(sorted({c["on"] for c in w["calls"]}))
         what = w["reason"] or ", ".join(c["id"] for c in w["calls"])
@@ -1102,8 +1121,9 @@ def legend_lines(width, g):
     item("R<n>   a hold on ROUTE", ("R<n>", "wait"))
     item("then who holds it and how long it has waited (m minutes, h hours)")
     head("PARKED")
-    item("+N parked lanes (n stopped)  every lane with no live process, no rest projection")
-    item("below it, each one whose goal still waits or that is tabled, with that wait")
+    item("N parked lanes (n stopped)  lanes with no live process, no rest projection")
+    item("W still waiting (shown)  below it, each one whose goal still waits or is tabled")
+    item("H hidden  the rest: no wait left, or retired (fleet retire)")
     head("BASIS")
     item("phases n/m   n of m phases done, the rest at the same cost each")
     item("  open>avg   the open phase already used more than a done phase did on average")

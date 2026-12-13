@@ -49,6 +49,15 @@
 #                                     --no-proof goes to desks up and each reopen (tests with stub CLIs)
 #   fleet forget NAME [--force]       archive the roster row, inbox, cursor and long prompts under archive/forgotten/NAME-<ts>/
 #                                     and drop the row; refuses a lane whose pane is alive unless --force
+#   fleet retire NAME --why TEXT [--dry-run] [--force]   issue #710, ROUTE only: close a parked or stopped worker whose
+#                                     wait is dead. Sets roster status done (retiredAt, retiredWhy, retiredFrom), moves its
+#                                     goal-wait marker and landing screen to archive/retired/NAME-<ts>/ (with the row as it
+#                                     was), keeps the goal file, inbox, cursor and session: fleet reopen NAME resumes it, and
+#                                     a message to it reopens it as for a parked lane. It no longer shows under the burn
+#                                     pane's parked count or in fleet tick's text table (--json keeps the row). Refuses a
+#                                     live lane, a desk or other non-worker, and, unless --force, an unread inbox line under
+#                                     1h old or a worktree (roster dir) with uncommitted changes, untracked files included.
+#                                     Idempotent; --dry-run prints the plan and changes nothing
 #
 # Columns: TIER = the lane's roster model (or -); LAST-ACTIVE = the lane's own last activity (issue #401): now while a
 # turn runs, else the newest of its CLI's session record, its launch and the roster lastActive. tmux window_activity is
@@ -1316,7 +1325,9 @@ def overtaken_lines():
         sys.path.insert(0, lib)
     try:
         import fleet_mesh
-        got = [fleet_mesh.overtaken_wait_line(n, goal_wait(n)) for n in sorted(load_roster())]
+        r = load_roster()  # issue #710: a retired lane's wait is closed, so it has no overtaken line
+        got = [fleet_mesh.overtaken_wait_line(n, goal_wait(n)) for n in sorted(r)
+               if not (isinstance(r[n], dict) and r[n].get("status") == "done" and r[n].get("retiredAt"))]
         return [ln for ln in got if ln]
     except Exception as e:  # bookkeeping: never breaks the tick
         return ["WARN overtaken check: %s" % e]
@@ -1466,6 +1477,10 @@ def cmd_tick_table(args):
         browse_sweep()
         print_chrome_tabs()
         return
+    # issue #710: a lane fleet retire closed (status done, retiredAt) leaves the text table; --json keeps every row
+    ros = load_roster()
+    retired = [f["name"] for f in fs if f["status"] == "done" and (ros.get(f["name"]) or {}).get("retiredAt")]
+    fs = [f for f in fs if f["name"] not in retired]
     rows = [("NAME", "CLI", "ROLE", "TIER", "LAST-ACTIVE", "GOAL", "UNREAD", "ACTION")]
     for f in fs:
         rows.append((f["name"], f["cli"] or "-", f["role"], f["tier"], age(f["lastActive"]), f["goalState"],
@@ -1475,6 +1490,8 @@ def cmd_tick_table(args):
         print("  ".join(r[i].ljust(w[i]) for i in range(8)).rstrip())
         for s in (f or {}).get("sides", []):
             print(s["line"])
+    if retired:
+        print("%d retired lane(s) hidden (fleet retire; fleet tick --json lists them)" % len(retired))
     for ln in gone:
         print(ln)
     dl = desks_line(load_roster())
@@ -2891,6 +2908,80 @@ cmd_forget() {
   echo "OK forgot $name (archived to $d)"
 }
 
+cmd_retire() { # issue #710: close a parked or stopped worker's dead wait; it stops showing, its history stays
+  local original_argv=("$@")
+  local name= why= dry=0 force=0 role status pane dir young dirty marker landing ts d at before
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --why) [ $# -ge 2 ] || die "--why needs TEXT"; why=$2; shift 2 ;;
+      --why=*) why=${1#--why=}; shift ;;
+      --dry-run) dry=1; shift ;;
+      --force) force=1; shift ;;
+      -*) die "unknown flag $1" ;;
+      *) [ -z "$name" ] || usage; name=$1; shift ;;
+    esac
+  done
+  [ -n "$name" ] || usage
+  role_guard retire
+  [ -n "$why" ] || die "fleet retire $name needs --why TEXT (what made its wait dead)"
+  need jq; need python3
+  has_lane "$name" || die "no lane named $name in the roster"
+  # a dry run writes nothing, not even the lane's lock file
+  [ "$dry" = 1 ] || lock_lane_command "$name" "$HERE/fleet-lifecycle" retire "${original_argv[@]}"
+  role=$(roster_get "$name" role); role=${role:-worker}
+  [ "$role" = worker ] || die "$name is a $role, not a worker; fleet retire is for parked or stopped workers"
+  status=$(roster_get "$name" status); status=${status:-live}
+  marker=$STATE/goal-wait/$name.json; landing=$STATE/goal-wait/$name.landing-screen.txt
+  if [ "$status" = done ] && [ ! -e "$marker" ] && [ ! -e "$landing" ]; then
+    echo "OK $name already retired"; return 0
+  fi
+  case $status in
+    parked|done|live) ;;
+    *) die "lane $name is $status; fleet retire takes a parked or stopped worker" ;;
+  esac
+  pane=$(roster_get "$name" pane)
+  if [ "$(roster_get "$name" transport)" = acp ]; then
+    if [ "$status" = live ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_acp_host.py" alive "$name"; then
+      die "lane $name is live (its ACP host answers); park it first"
+    fi
+  else
+    [ "$(lane_pane_state "$name" "$pane")" != unknown ] \
+      || die "can't tell whether pane $pane is still $name's; not retired, look at it with tmux, then retry"
+    ! lane_alive "$name" "$pane" || die "lane $name is live (pane $pane); park it first, then retire it"
+  fi
+  young=$(pyh facts "$name" | jq -r '.unreadYoung // 0') || die "could not read $name's inbox"
+  if [ "${young:-0}" != 0 ]; then
+    [ "$force" = 1 ] || die "$name has $young unread inbox line(s) under 1h old, which may be the answer it waits for; reopen it, or pass --force"
+    echo "WARN $name has $young unread inbox line(s) under 1h old; retired anyway (--force)" >&2
+  fi
+  dir=$(roster_get "$name" dir)
+  if [ -n "$dir" ] && [ -d "$dir" ] && git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    dirty=$(git -C "$dir" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+    if [ "${dirty:-0}" != 0 ]; then
+      [ "$force" = 1 ] || die "$name's worktree $dir has $dirty uncommitted change(s) (untracked files count); commit or drop them, or pass --force"
+      echo "WARN $name's worktree $dir has $dirty uncommitted change(s); retired anyway (--force)" >&2
+    fi
+  fi
+  ts=$(date -u +%Y%m%dT%H%M%SZ); d=$STATE/archive/retired/$name-$ts; at=$(now)
+  if [ "$dry" = 1 ]; then
+    echo "would set $name's roster status done (was $status), retiredAt $at, retiredWhy: $why"
+    [ ! -e "$marker" ] || echo "would move goal-wait/$name.json to $d/"
+    [ ! -e "$landing" ] || echo "would move goal-wait/$name.landing-screen.txt to $d/"
+    echo "would keep its goal file, inbox and session (reopen it to resume)"
+    echo "dry run: nothing changed"
+    return 0
+  fi
+  mkdir -p "$d" || die "could not make $d"
+  jq --arg n "$name" '.[$n]' "$ROSTER" > "$d/roster-entry-before.json" || die "could not archive $name's roster row"
+  [ ! -e "$marker" ] || mv "$marker" "$d/goal-wait.json" || die "could not archive $marker"
+  [ ! -e "$landing" ] || mv "$landing" "$d/landing-screen.txt" || die "could not archive $landing"
+  before=$status
+  roster_merge "$name" "$(jq -n --arg at "$at" --arg why "$why" --arg was "$before" --arg d "$d" \
+    '{status:"done", launchPending:false, retiredAt:$at, retiredWhy:$why, retiredFrom:$was, retiredArchive:$d}')"
+  flog "$name retired (was $before): $why (archived to $d)"
+  echo "OK retired $name (was $before; marker archived to $d); reopen it to resume"
+}
+
 cmd_cleanup() {
   local apply=0 kill=0 scan n i ts dead
   while [ $# -gt 0 ]; do
@@ -2984,6 +3075,7 @@ case $sub in
       || die "move-goal-state is internal to CLI moves"
     pyh move-goal-state "$@" ;;
   forget) cmd_forget "$@" ;;
+  retire) cmd_retire "$@" ;;
   restore) cmd_restore "$@" ;;
   -h|--help|help) usage ;;
   *) usage ;;

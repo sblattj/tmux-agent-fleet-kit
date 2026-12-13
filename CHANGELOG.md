@@ -17,9 +17,13 @@
 - The info pane makes its focus obvious (fixes #717). While it has focus, its top row is a full-width black on yellow `FOCUSED` bar, drawn at once on tmux's focus event and gone on focus out; the row is kept blank otherwise, so no line moves, and the key line no longer carries the `FOCUSED` prefix (no other line's text changes with focus). The whole pane also takes a dark navy background while it is the active pane of its window: pane options `window-style default` and `window-active-style bg=colour17` on the info pane only, set by `fleet desks up`, `fleet desks layout enable` and `refresh`, so a pane started before the update gets them too. Both come from tmux itself, so they hold over ssh and mosh. On the fleet's own tmux socket the kit turns `focus-events` on; on the default socket that server-wide option is left alone and the bar follows the once-a-second `#{pane_active}` check, which also keeps running with events on to clear a missed focus-out. New piece `focusbar` (`info_pieces_off` drops the row).
 
 ## v1.0.15 (2026-12-13)
+### Added
+
+- `fleet retire NAME --why TEXT [--dry-run] [--force]` (ROUTE only) closes a parked or stopped worker whose wait is dead, so it stops showing under the burn pane's parked count and in `fleet tick`'s text table. It sets the roster status `done` with the reason and time, moves the goal-wait marker to `archive/retired/`, and keeps the goal file, inbox and session, so a reopen still resumes the lane. It refuses a live lane and a desk, and, unless `--force`, a fresh unread inbox line or a worktree with uncommitted changes (fixes #710).
 
 ### Changed
 
+- The burn pane's parked count line (info pane view 1) names all three numbers: `93 parked lanes, 25 still waiting (shown), 68 hidden`, so it no longer reads as if every parked lane is listed below it. When the pane is narrow the counts keep their own line and the 24h figures move to the next; `--json` adds `parked.shown` and `parked.hidden` (fixes #710).
 - ROUTE's role text and the fleet rules now say what to do with follow-ups in a finished lane's report that need the human's yes: ROUTE opens one `decision_open` per follow-up, with a recommended option, before it parks the lane, and launches nothing for them until the human says yes (fixes #699). The worker close step is unchanged.
 - CI: a release commit's push to main (head commit subject starting "release v") runs Linux only; its `v*` tag still runs the whole suite on macOS and Linux, so the tag run no longer waits for macOS runners the main run holds. A manual run with `macos=none` gives the same shape (#702).
 

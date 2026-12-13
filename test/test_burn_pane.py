@@ -232,13 +232,13 @@ class Text(Base):
         self.assertLess(head.index("pr-review-118"), head.index("release-prep"))
         # Q731: a parked lane's wait does not pin; it shows under the parked count, with its wait
         self.assertNotIn("parked-waiter", head)
-        tail = self.out[self.out.index("+2 parked lanes"):]
+        tail = self.out[self.out.index("2 parked lanes, 1 still waiting (shown), 1 hidden"):]
         self.assertRegex(tail, r"(?m)^parked-waiter\s+park Q20 ship it now\?\s+DECIDE$")
         self.assertIn(" WAIT ", self.line("pr-review-118 "))
         self.assertNotIn("WAIT", self.line("cache-bench "))
 
     def test_parked_desks_and_fleet(self):
-        self.assertIn("+2 parked lanes  24h 9k out  40k c.read", self.out)  # old-done, parked-waiter
+        self.assertIn("2 parked lanes, 1 still waiting (shown), 1 hidden\n  24h 9k out  40k c.read\n", self.out)  # #710
         self.assertRegex(self.line("ROUTE "), r"ROUTE\s+idle\s+12k\s+12k Route work")
         self.assertIn("0 calls open", self.line("DECIDE "))
         # out 1h: 24k + 2k + 400 + 6k + 12k (ROUTE) + 10k (DECIDE) = 54.4k; 24h adds 37k+31k+87.6k+12k+9k
@@ -281,6 +281,7 @@ class Json(Base):
         self.assertEqual([(x["name"], x["state"], x["tabled"]) for x in w], [("parked-waiter", "park", False)])
         self.assertEqual(w[0]["calls"], [{"id": "Q20", "question": "ship it now?", "on": "DECIDE"}])
         self.assertEqual((d["parked"]["count"], d["parked"]["stopped"]), (2, 0))
+        self.assertEqual((d["parked"].get("shown"), d["parked"].get("hidden")), (1, 1))  # #710
         self.assertEqual(d["scale"], 160000)
         self.assertNotIn(SECRET, json.dumps(d))
 
@@ -1217,12 +1218,12 @@ class DeadAndTabled(Extra):
         self.assertIn("WAITING ON SOMEONE (2)", head)  # pr-review-118 and release-prep, the live waiters
         w = {x["name"]: x for x in self.m["parked"]["waits"]}
         self.assertEqual((w["dead-probe"]["state"], w["dead-probe"]["reason"]), ("stop", "R5 PUBLISH GO"))
-        tail = self.text[self.text.index("+4 parked lanes (1 stopped)"):]
+        tail = self.text[self.text.index("4 parked (1 stopped), 3 shown, 1 hidden"):]
         self.assertRegex(tail, r"(?m)^dead-probe\s+stop R5 PUBLISH GO\s+ROUTE$")
 
     def test_a_dead_lane_leaves_the_ranking_and_has_no_projection(self):
         self.assertNotIn("dead-probe", [r["name"] for r in self.m["lanes"]])
-        ranking = self.text[self.text.index("sofar+rest"):self.text.index("+4 parked lanes")]
+        ranking = self.text[self.text.index("sofar+rest"):self.text.index("4 parked (1 stopped)")]
         self.assertNotIn("dead-probe", ranking)
         row = {r["name"]: r for r in self.m["parked"]["lanes"]}["dead-probe"]
         self.assertEqual((row["state"], row["burnState"], row["rest"], row["kinds"]["rest"]),
@@ -1230,7 +1231,9 @@ class DeadAndTabled(Extra):
         p = self.m["parked"]
         # old-done, dead-probe, parked-waiter, tabled-parked; 24h out: old-done 9k + dead-probe 23k
         self.assertEqual((p["count"], p["stopped"], p["h24Out"]), (4, 1, 32000))
-        self.assertIn("+4 parked lanes (1 stopped)  24h 32k out  40k c.read", self.text)
+        self.assertIn("4 parked (1 stopped), 3 shown, 1 hidden\n  24h 32k out  40k c.read\n", self.text)  # #710: 60 cols
+        wide = "\n".join(self.pane.render(self.m, 100, self.pane.UNICODE))
+        self.assertIn("\n4 parked lanes (1 stopped), 3 still waiting (shown), 1 hidden  24h 32k out  40k c.read\n", wide)
         # the rest of all goals is the live lanes' only: 84k as without the dead lane
         self.assertIn("rest of all goals ~84k out (lower bound)", self.text)
         st = self.pane.new_state()
@@ -1269,6 +1272,51 @@ class DeadAndTabled(Extra):
         self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
         self.assertEqual([w["name"] for w in d["parked"]["waits"]], ["dead-probe", "parked-waiter", "tabled-parked"])
         self.assertNotIn("dead-probe", [r["name"] for r in d["lanes"]])
+
+
+class ParkedCount(Extra):
+    """Issue #710: the parked count line names all parked lanes, how many still wait and are shown below it, and the
+    rest as hidden; a retired lane (roster status done, fleet retire) never shows a wait row, even with a marker left."""
+
+    def build(self):
+        super().build()
+        g = self.goal("retired-waiter", ["P1", "P2"], ["P1"], action="P2: dead wait",
+                      calls=[{"id": "Q40", "question": "stale ask", "status": "open"}])
+        self.lane("retired-waiter", "s12", status="done", retiredAt=iso(NOW - 60), retiredWhy="work landed",
+                  goalFile=g)
+        self.wait_marker("retired-waiter", g, ["Q40"])
+        self.usage("s12", (3000, 1000, 0))
+
+    def setUp(self):
+        super().setUp()
+        sys.modules["fleet_burn_extra"] = None
+        self.m = self.pane.build(NOW)
+
+    def test_count_line_names_shown_and_hidden(self):
+        p = self.m["parked"]
+        # old-done, parked-waiter, retired-waiter; only parked-waiter still waits
+        self.assertEqual((p["count"], p.get("shown"), p.get("hidden")), (3, 1, 2))
+        text = self.draw(self.m)
+        # 60 columns: the counts first, the 24h figures on their own line
+        self.assertRegex(text, r"(?m)^3 parked lanes, 1 still waiting \(shown\), 2 hidden\n  24h 10k out  40k c\.read$")
+        self.assertNotIn("+3 parked lanes", text)
+        wide = "\n".join(self.pane.render(self.m, 100, self.pane.UNICODE))
+        self.assertRegex(wide, r"(?m)^3 parked lanes, 1 still waiting \(shown\), 2 hidden  24h 10k out  40k c\.read$")
+
+    def test_a_retired_lane_shows_no_wait_row(self):
+        self.assertNotIn("retired-waiter", [w["name"] for w in self.m["parked"]["waits"]])
+        self.assertNotIn("retired-waiter", [p["name"] for p in self.m["pinned"]])
+        self.assertNotRegex(self.draw(self.m), r"(?m)^retired-")
+        # control: the parked lane whose wait still holds shows
+        self.assertRegex(self.draw(self.m), r"(?m)^parked-waiter\s+park Q20")
+
+    def test_narrow_widths_keep_the_hidden_count(self):
+        for width in (60, 40):
+            line = next(ln for ln in self.pane.render(self.m, width, self.pane.UNICODE) if " hidden" in ln)
+            self.assertIn("2 hidden", line, (width, line))
+            self.assertLessEqual(len(line), width)
+        narrow = self.pane.render(self.m, 40, self.pane.UNICODE)
+        self.assertIn("3 parked, 1 shown, 2 hidden", narrow)
 
 
 class Proxied(Base):

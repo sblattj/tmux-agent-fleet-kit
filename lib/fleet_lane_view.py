@@ -401,7 +401,7 @@ def pane_activity(pane, cli):
 
 def liveness(name, row, snapshot, root):
     if row.get("transport") == "acp":
-        if row.get("status") == "parked":
+        if row.get("status") in ("parked", "done"):
             return False, "unknown", None
         return probe_acp(name, root)
     pane = row.get("pane")
@@ -423,7 +423,7 @@ def lane_record(name, row, snapshot, root):
     task, action, wait, done, calls = DESK_TASKS.get(name, "Task unavailable"), "", "", None, None
     try:
         if valid_row(row, ("pane", "status", "transport")):
-            if row.get("status") == "parked" and (
+            if row.get("status") in ("parked", "done") and (
                 row.get("transport") == "acp"
                 or panes.state(name, row.get("pane"), snapshot, no_dead=True) != panes.OWN
             ):

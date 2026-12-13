@@ -1719,6 +1719,19 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `inbox/NAME.cursor` and the long prompts in `prompts/NAME` (#498) there too, deletes the row and logs `NAME forgotten` to `log/fleet.log`. A lane whose pane is
   alive is refused (`FAIL lane NAME is live (pane %N)`) unless `--force`, which drops the row, prints a WARN and
   leaves the pane running. Unlike `cleanup --apply` it touches one row only.
+- `fleet retire NAME --why TEXT [--dry-run] [--force]` (#710; ROUTE or the human; other roles get `FAIL role <r> can't
+  retire`): for a worker that is parked, or stopped (status live, pane gone). Sets the row's `status` to `done` plus
+  `retiredAt`, `retiredWhy`, `retiredFrom` (the status it had) and `retiredArchive`; moves `goal-wait/NAME.json` and
+  `goal-wait/NAME.landing-screen.txt` to `$FLEET_STATE/archive/retired/NAME-<utc ts>/` (`goal-wait.json`,
+  `landing-screen.txt`, and `roster-entry-before.json`, the row as it was) and logs `NAME retired (was S): TEXT`. The goal
+  file, inbox, cursor, prompts and session stay, so `fleet reopen NAME` resumes it and a message reopens it as for a
+  parked lane. Refused: no `--why`, a non-worker role, a live pane or ACP host, a pane it can't tell is its own, and,
+  unless `--force` (then a WARN), an unread inbox line under 1h old or uncommitted changes in the row's `dir` (git
+  status --porcelain, untracked files included; no dir or not a git tree counts as clean). A `done` row with no marker
+  left prints `OK NAME already retired` and changes nothing. `--dry-run` prints the plan and writes nothing (not even
+  the lane lock). A retired row has no wait row in the burn pane (pinned_rows skips status done), no OVERTAKEN line,
+  and leaves `fleet tick`'s text table, which prints `N retired lane(s) hidden (...)` instead; `tick --json` keeps it.
+  `fleet cleanup --apply` (7) may later forget a stale done row, as for a parked one.
 - Mesh: `fleet ls` prints `mesh=yes|no` per lane (`lib/fleet_mesh.py mesh`, `has_mesh`). Evidence, first match wins:
   the roster row's `mesh` bool; claude: `$FLEET_STATE/launch/<name>.sh` passes `fleet_mesh.py`, or a `fleet` server
   in `~/.claude.json` (`$FLEET_CLAUDE_JSON`; user or the lane dir's project) or `<dir>/.mcp.json`; codex, opencode,
@@ -2221,7 +2234,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   (#652), under `WAITING ON SOMEONE (N)`. Names over the column are cut in the middle (head, `…`, tail).
 - Dead and tabled (Q731): a lane with no live process (burn's state `parked` or `stopped`) is not ranked and has no
   projection (`rest` null, `kinds.rest` null, `basisLabel` its state); it counts in `parked`. Its valid goal wait goes
-  to `parked.waits` (state `stop` or `park`), drawn as one row under the count. Tabled items: `table/T*.json` with
+  to `parked.waits` (state `stop` or `park`), drawn as one row under the count. The count line: `N parked lanes (n stopped), W still waiting (shown), H hidden`
+  (#710), on two lines (`N parked (n stopped), W shown, H hidden` when narrow) when it does not fit. Tabled items: `table/T*.json` with
   `state` `tabled` and the decisions with status `tabled` (read with `repair=False`), by `owner`; text
   `tabled until HH:MM` (weekday too when not today) for a `time` trigger, else `tabled until KIND REF`. A tabled live
   lane shows state `tabl` and `doing` `<text>: <nextAction>`, never `WAIT`; a tabled lane that is not live goes to
