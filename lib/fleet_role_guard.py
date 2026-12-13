@@ -59,6 +59,12 @@ def words(segment):
         return segment.split()
 
 
+RUNNERS = {"timeout": ("-s", "--signal", "-k", "--kill-after"), "gtimeout": ("-s", "--signal", "-k", "--kill-after"),
+           "nice": ("-n", "--adjustment"), "sudo": ("-u", "-g", "-h", "-p", "-C", "-U", "-D", "-r", "-t"),
+           "xargs": ("-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"), "stdbuf": ("-i", "-o", "-e"),
+           "caffeinate": ("-t", "-w")}
+
+
 def program_words(ws):
     """Strip assignments and wrappers, return the words from the program name on."""
     i = 0
@@ -75,6 +81,20 @@ def program_words(ws):
             while i < len(ws) and (ws[i].startswith("-") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", ws[i])):
                 if ws[i] in ("-u", "--unset") and i + 1 < len(ws):
                     i += 1
+                i += 1
+            continue
+        base = os.path.basename(w)
+        if base in RUNNERS:
+            # a runner that execs the rest (issue #672): skip its options, the ones that take a value, and a
+            # timeout's duration, so `timeout 5 fleet park x` reads as `fleet park x`
+            valued = RUNNERS[base]
+            i += 1
+            while i < len(ws) and ws[i].startswith("-") and ws[i] != "-":
+                if ws[i] == "--":
+                    i += 1
+                    break
+                i += 2 if ws[i] in valued else 1
+            if base == "timeout" and i < len(ws):
                 i += 1
             continue
         break
@@ -173,6 +193,17 @@ def _scan(s):
             buf.append(s[i:k])
             i = k
             continue
+        if s.startswith("${", i):
+            # a parameter expansion, not a brace group (issue #672): `rm -rf ${D}` is one word, not `rm -rf $` + `D`
+            k, depth = i + 2, 1
+            while k < len(s) and depth:
+                depth += {"{": 1, "}": -1}.get(s[k], 0)
+                k += 1
+            if depth:
+                return None
+            buf.append(s[i:k])
+            i = k
+            continue
         if c == "`" or s.startswith("$(", i):
             body, end = _sub_end(s, i + (1 if c == "`" else 2), "`" if c == "`" else ")")
             if body is None:
@@ -243,11 +274,45 @@ def segments(command):
     return _naive(s) if out is None else out
 
 
-def simple_commands(command):
+SHELLS = ("bash", "sh", "zsh", "dash", "ksh")
+NESTED_DEPTH = 3
+
+
+def nested_script(ws):
+    """The script a `bash|sh|zsh [-l] -c '<script>'` or `eval <words>` runs, or None (issue #672). A quoted script
+    is one word here, so without this the guard never looked inside it."""
+    if ws[0] == "eval":
+        return " ".join(ws[1:]) or None
+    if ws[0] not in SHELLS:
+        return None
+    i = 1
+    while i < len(ws) and ws[i][:1] in ("-", "+") and ws[i] != "--":
+        if ws[i] in ("-o", "+o", "-O", "+O"):
+            i += 2
+            continue
+        if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", ws[i]):
+            return ws[i + 1] if i + 1 < len(ws) else None
+        i += 1
+    return None
+
+
+def word_lists(command, depth=0):
+    """(raw words, program words) for each simple command, a nested shell's script included."""
     for seg in segments(command):
-        ws = program_words(words(seg.strip()))
-        if ws:
-            yield " ".join(ws)
+        raw = words(seg.strip())
+        ws = program_words(raw)
+        if not ws:
+            continue
+        yield raw, ws
+        inner = nested_script(ws) if depth < NESTED_DEPTH else None
+        if inner:
+            for pair in word_lists(inner, depth + 1):
+                yield pair
+
+
+def simple_commands(command):
+    for _raw, ws in word_lists(command):
+        yield " ".join(ws)
 
 
 def prefix_hit(cmd, prefix):
@@ -255,8 +320,54 @@ def prefix_hit(cmd, prefix):
     return cmd == prefix or cmd.startswith(prefix + " ")
 
 
+# Every-lane guards (issue #672), for every role and both CLIs, on top of roles/<role>.guard.json. They are checks,
+# not guard.json prefixes, because a prefix can't say "without -L/-S" or "a bare $VAR operand".
+TMUX_KILL = re.compile(r"^kill-se[rs]")
+TMUX_SOCKET_OPT = re.compile(r"^-[A-Za-z0-9]*[LS]")
+BARE_VAR = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9]|\{[A-Za-z_][A-Za-z0-9_]*\})")
+SIGN_INS = ("gh auth login", "gh auth refresh", "glab auth login", "az login", "aws sso login", "aws configure sso",
+            "gcloud auth login", "gcloud auth application-default login", "codex login")
+SIGN_IN_READS = ("codex login status", "gh auth login --with-token", "glab auth login --stdin")  # reads, or piped tokens
+BUILTIN_TMUX = "built-in: a bare tmux kill-server or kill-session (name your own server with -L or -S)"
+BUILTIN_RM = "built-in: rm -r on a bare $VAR path (write \"${VAR:?}\")"
+BUILTIN_SIGN_IN = "built-in: an interactive sign-in outside AUTH (fleet auth ask --what ...)"
+
+
+def builtin_hit(role, raw, ws):
+    if ws[0] == "tmux":
+        pre = raw[:len(raw) - len(ws)]
+        unset = any(w in ("-uTMUX", "--unset=TMUX", "TMUX=") or (w in ("-u", "--unset") and pre[i + 1:i + 2] == ["TMUX"])
+                    for i, w in enumerate(pre))
+        if unset and any(w.startswith("TMUX_TMPDIR=") and w != "TMUX_TMPDIR=" for w in pre):
+            return None  # `env -u TMUX TMUX_TMPDIR=<own dir>`: the documented safe form (TMUX alone wins over TMUX_TMPDIR)
+        opts = []
+        for a in ws[1:]:
+            if TMUX_KILL.match(a):
+                return None if any(TMUX_SOCKET_OPT.match(o) for o in opts) else BUILTIN_TMUX
+            opts.append(a)
+        return None
+    if ws[0] == "rm":
+        opts, ops, end = [], [], False
+        for a in ws[1:]:
+            if not end and a == "--":
+                end = True
+            elif not end and a.startswith("-") and a != "-":
+                opts.append(a)
+            else:
+                ops.append(a)
+        recursive = any(o == "--recursive" or (not o.startswith("--") and re.search(r"[rR]", o[1:])) for o in opts)
+        return BUILTIN_RM if recursive and any(BARE_VAR.search(o) for o in ops) else None
+    if role != "auth":
+        cmd = " ".join(ws)
+        if any(prefix_hit(cmd, p) for p in SIGN_INS) and not any(prefix_hit(cmd, p) for p in SIGN_IN_READS):
+            return BUILTIN_SIGN_IN
+    return None
+
+
 def decide(role, tool, command=None):
-    """-> the matching deny rule, or None."""
+    """-> the matching deny rule (or built-in check), or None. Codex's apply_patch is checked as Edit and Write."""
+    if tool == "apply_patch":
+        return decide(role, "Edit") or decide(role, "Write")
     for rule in load_rules(role):
         m = RULE.match(rule.strip())
         if not m or m.group(1) != tool:
@@ -268,6 +379,11 @@ def decide(role, tool, command=None):
             prefix = content[:-2] if content.endswith(":*") else content
             if any(prefix_hit(c, prefix) for c in simple_commands(command)):
                 return rule
+    if tool == "Bash" and role != "probe":
+        for raw, ws in word_lists(command):
+            hit = builtin_hit(role, raw, ws)
+            if hit:
+                return hit
     return None
 
 
@@ -280,9 +396,10 @@ def hook(role):
     command = (call.get("tool_input") or {}).get("command") if tool == "Bash" else None
     rule = decide(role, tool, command)
     if rule:
+        where = "lib/fleet_role_guard.py" if rule.startswith("built-in:") else "roles/%s.guard.json" % role
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse", "permissionDecision": "deny",
-            "permissionDecisionReason": "fleet role %s denies this (%s in roles/%s.guard.json)" % (role, rule, role)}}))
+            "permissionDecisionReason": "fleet role %s denies this (%s in %s)" % (role, rule, where)}}))
     return 0
 
 

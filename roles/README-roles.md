@@ -12,7 +12,8 @@ have the desk's (`listen` is like `watch`: no write or edit tools). The old name
   `developer_instructions`.
 - `<role>.guard.json`: the Claude role fences (`{"deny": [...]}`, Claude rule syntax), enforced by the deny-only PreToolUse hook `lib/fleet_role_guard.py`. They are not permission rules because any deny/ask rule on Bash, Edit or Read turns off Claude's dangerous-rm waiver, and a bypass lane then stops on the rm safety prompt (issue #88). A standalone, quoted heredoc to `cat`, `tee` or `fleet send NAME -` counts as literal text, as does `fleet send NAME "$(cat <<'EOF' ...)"` with the body and terminator on their own lines. The hook still checks other heredoc bodies as shell commands against the role’s deny rules, including when a pipeline or later command could execute the body (#432).
 - `<role>.claude.json`: Claude `--settings` file, `permissions.deny` only `AskUserQuestion` plus the guard hook (allow rules do nothing in bypass mode).
-- `<role>.codex.toml`: Codex profile body (`developer_instructions` plus `[mcp_servers.fleet] enabled_tools`).
+- `<role>.codex.toml`: Codex profile body (`developer_instructions` plus `[mcp_servers.fleet] enabled_tools`), and
+  for every role but probe the role guard as a codex PreToolUse hook (issue #672, table below).
   Generated from the `.md`; `test/test_roles.sh` checks they match.
 - `<role>.opencode.json`: OpenCode agent object, merged by `install/opencode.sh` into `agent.fleet-<role>`.
 - `<role>.kiro.json`: Kiro V3 agent (`permissions.rules` deny sets), written by `install/kiro.sh` to `$KIRO_HOME/agents/fleet-<role>.json` with `name` set and `prompt` replaced by the inline text of `<role>.md` (Kiro rejects absolute `file://` prompts and silently falls back to the default agent, dropping the deny rules). Known hole: a deny on `fleet park*` splits `&&` chains but does not look inside `sh -c "..."`, so a Kiro role is guidance plus a guardrail, not a hard fence.
@@ -32,15 +33,18 @@ The guard, kiro, opencode and agy files also fence the `fleet outbox` verbs that
 a person, and their `tafk` twins (issues #163 and #503). DECIDE may `preview`, `approve` and `mark-sent` but not `send`.
 OUTBOX may only `send`. Every other role is denied all four. This is the second layer: `lib/fleet_outbox.py` checks the
 live calling desk for each of them. Other `fleet outbox` verbs (`add`, `ll`, `show`, `status`) stay open, since lanes
-hand drafts over with `fleet outbox add` (issue #163). Codex profiles carry no deny lists, so codex gets
-`codex-outbox-deny.rules` instead (issue #175): `install/codex.sh` writes it to `$CODEX_HOME/rules/fleet-outbox.rules`
+hand drafts over with `fleet outbox add` (issue #163). Codex profiles run the same guard as a hook (issue #672, below);
+codex also gets `codex-outbox-deny.rules` (issue #175): `install/codex.sh` writes it to `$CODEX_HOME/rules/fleet-outbox.rules`
 with `host_executable()` lines for the kit's `bin/fleet` and `bin/tafk`, and codex execpolicy forbids `send`.
 Codex loads rules per `CODEX_HOME`, not per profile, and a forbidden match beats any allow, so the rule fences every codex
 session, OUTBOX included. It leaves `preview`, `approve` and `mark-sent` alone, since a Codex DECIDE needs them: there the
-live desk check is the only layer. PROVEN on codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain
-command, `cd x && ...` and an absolute path are refused. Not caught: a nested `bash -lc '...'` and an `env ...` prefix,
-so the rule is a guardrail; the CLI check covers those by failing closed (an empty `FLEET_ROLE` with codex's
-`CODEX_THREAD_ID` or `CODEX_SESSION_ID` set is refused, not read as the human's shell).
+live desk check is the only layer. PROVEN on codex-cli 0.174.0 under `--dangerously-bypass-approvals-and-sandbox` with a stub model (issue #672): codex
+runs each command as `zsh -lc '<script>'` and matches execpolicy only when the script parses into plain words, so a
+lone command, `x; y`, `x && y` and a quoted literal are refused, but one `$` expansion anywhere in the script (`x && echo
+$HOME`) turns matching off and the whole script runs. A nested `bash -lc '...'` and an `env ...` prefix are not caught
+either. So the rule is a guardrail; the role guard hook and the CLI check cover those, the CLI check by failing closed
+(an empty `FLEET_ROLE` with codex's `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set is refused, not read as the human's
+shell).
 
 OUTBOX on Codex (issue #671). Codex rules can't fence a nested shell, so a Codex OUTBOX doesn't get the bypass flag:
 the launcher starts it in codex's own sandbox (`lib/fleet_outbox_sandbox.py`): workspace-write with
@@ -69,6 +73,42 @@ refused, and each one went through with the bypass flag. Linux codex (landlock) 
 
 - `codex-outbox-deny.rules`: the codex execpolicy rules above (Starlark `prefix_rule`, with `match`/`not_match` examples
   codex checks at load).
+
+## What each CLI enforces: Claude and Codex (issue #672)
+
+Codex 0.174 runs Claude-shaped PreToolUse hooks from the profile layer, so each `roles/<role>.codex.toml` but probe's
+ends with one hook (matcher `Bash|apply_patch`, `onFailure = "block"`) that runs the same `lib/fleet_role_guard.py hook
+<role>` the Claude lane runs. `install/codex.sh` fills `@FLEET_ROOT@` with the kit path (a path with a quote, backslash
+or newline is refused); the ACP fallback fills it from the kit it runs from. An unfilled or broken hook fails closed. The
+tmux launch passes `--dangerously-bypass-hook-trust`, since codex skips an untrusted hook (fails open). The guard reads
+codex's `apply_patch` as Edit and Write, looks inside `bash|sh|zsh [-l] -c '...'` and `eval` (3 levels), and skips
+`timeout`, `nice`, `xargs`, `sudo`, `stdbuf` and `caffeinate` to the program they run. Three every-lane guards are
+built into the guard, for every role on both CLIs: a bare `tmux kill-server` or `kill-session` (no `-L`/`-S`, and not
+`env -u TMUX TMUX_TMPDIR=<own dir>`), `rm -r` with a bare `$VAR` operand (write `"${VAR:?}"`), and an interactive
+sign-in outside AUTH (`gh auth login|refresh`, `glab auth login`, `az login`, `aws sso login`, `aws configure sso`,
+`gcloud auth login`, `codex login`; `gh auth login --with-token`, `glab auth login --stdin` and `codex login status`
+stay open). `test/test_codex_role_hooks.py` checks the profiles, the guard and a live codex run against a stub server.
+
+| Rule | Roles | Claude | Codex | Gap, and why |
+|---|---|---|---|---|
+| ask-the-user tools | all | `--disallowed-tools` | `request_user_input` off in the launch args | none |
+| Edit, Write, NotebookEdit | all but worker | guard hook | guard hook; `apply_patch` checked as Edit and Write | a shell write (`cat > f`, `sed -i`): the shell is open on both |
+| `fleet\|tafk launch/park/stop/reopen/restore` | all but route | guard hook | guard hook | below |
+| `git commit`, `git push` | desks, route | guard hook | guard hook | below |
+| `fleet\|tafk outbox preview/approve/mark-sent/send` | per the list above | guard hook, CLI desk check | guard hook, CLI desk check; `send` also execpolicy | execpolicy alone: off after one `$` |
+| INBOX `outbox stage`, `whosaid drafts send/stage` | inbox | guard hook | guard hook | below |
+| bare tmux kill | all | PATH tmux guard, guard hook | guard hook only: `zsh -lc` rebuilds PATH, so the PATH guard is not first | `-L`/`-S` naming the fleet's own socket (the PATH guard checks that, the hook can't know the socket) |
+| `rm -r` on a bare `$VAR` path | all | Claude's own rm prompt, guard hook | guard hook | below |
+| sign-ins outside AUTH | all but auth | BROWSER guard, guard hook | BROWSER guard, guard hook | a CLI not on the list |
+| probe: no shell, no edits | probe | `permissions.deny` | `[features] shell_tool = false`; no hook | none |
+| bypass flag | all | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox`, kept: the sandbox blocks the fleet state dir and 127.0.0.1, which every lane needs | none |
+| hook trust and failure | all | n/a | `--dangerously-bypass-hook-trust` (tmux), `onFailure = "block"` | ACP: not proven that codex-acp trusts hooks from its session config |
+
+Gaps on both CLIs, since each is a check on the text of a call: a script built at run time (`eval "$x"`, `bash -c
+"$x"`, `python3 -c 'os.system(...)'`), a command run by `find -exec`, `trap` or a file the lane wrote and then runs,
+a program called through a variable or a built path, nesting deeper than 3 shells, and codex `write_stdin` into an
+exec session already open (it sends no PreToolUse). The CLI desk checks in `lib/fleet_outbox.py` and the lifecycle
+role check in `bin/fleet` still refuse those for the outbox and lifecycle verbs.
 
 ## Note for the `watch` role (WATCH desk; replaces `listener`)
 

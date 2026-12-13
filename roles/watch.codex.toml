@@ -68,3 +68,15 @@ home = true
 
 [mcp_servers.fleet]
 enabled_tools = ["peer_list", "peer_send", "decision_open"]
+
+# The role guard as a codex PreToolUse hook (issue #672): the same deny list the Claude hook reads from
+# roles/watch.guard.json, for shell calls and apply_patch edits. install/codex.sh puts the kit path in for
+# @FLEET_ROOT@; left as is, the hook fails and onFailure = "block" refuses the call (fail closed).
+[[hooks.PreToolUse]]
+matcher = "Bash|apply_patch"
+
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "python3 '@FLEET_ROOT@/lib/fleet_role_guard.py' hook watch"
+timeout = 30
+onFailure = "block"

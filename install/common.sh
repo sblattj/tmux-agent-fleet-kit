@@ -569,10 +569,21 @@ fc_install_codex_roles() {
     found=1
     role=$(basename "$f" .codex.toml)
     fc_mktemp; t=$FC_TMP; cp "$f" "$t"
+    fc_codex_fill_root "$t" || fc_die "$f: the kit path $FC_REPO can't go in the role guard hook (a quote, backslash or newline in it)"
     if [ "$FC_RULES_SCOPE" = lanes ]; then fc_codex_add_rules "$t" || fc_die "$f: no developer_instructions = \"\"\"...\"\"\" to add the fleet rules to"; fi
     fc_commit "$t" "$home/fleet-$role.config.toml" "codex role profile fleet-$role"
   done
   if [ "$found" = 0 ]; then fc_say "no role profiles found in $FC_ROLES_DIR (roles/*.codex.toml); skipping"; fi
+}
+
+# fc_codex_fill_root <profile.toml>: issue #672. The role profiles run the role guard as a PreToolUse hook at
+# '@FLEET_ROOT@/lib/fleet_role_guard.py'; put this kit's path in, in place. A path with a quote, backslash or newline
+# would break the TOML string or the shell word, so it is refused (exit 1) rather than written half-quoted.
+fc_codex_fill_root() {
+  grep -q '@FLEET_ROOT@' "$1" || return 0
+  case $FC_REPO in *"'"*|*'"'*|*\\*|*"
+"*) return 1 ;; esac
+  python3 -B -c 'import sys; p, root = sys.argv[1], sys.argv[2]; s = open(p).read(); open(p, "w").write(s.replace("@FLEET_ROOT@", root))' "$1" "$FC_REPO"
 }
 
 # Write $CODEX_HOME/rules/fleet-outbox.rules from roles/codex-outbox-deny.rules (issue #175): codex profiles carry no

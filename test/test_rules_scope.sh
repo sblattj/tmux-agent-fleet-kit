@@ -102,8 +102,9 @@ def read_profile(path):
 installed, installed_other = read_profile(sys.argv[2])
 original, original_other = read_profile(sys.argv[3])
 assert installed.startswith(original.rstrip("\n")) and sys.argv[4] in installed
-assert installed_other == original_other
-' "$ROOT/lib" "$h/.codex/fleet-$r.config.toml" "$ROOT/roles/$r.codex.toml" "$CANARY"
+# install/codex.sh fills the role guard hook path (issue #672)
+assert installed_other == tuple(x.replace("@FLEET_ROOT@", sys.argv[5]) for x in original_other)
+' "$ROOT/lib" "$h/.codex/fleet-$r.config.toml" "$ROOT/roles/$r.codex.toml" "$CANARY" "$ROOT"
 done
 cks=$(cat "$h"/.codex/fleet-*.config.toml | cksum)
 inst "$h" codex.sh >/dev/null 2>&1
@@ -149,7 +150,7 @@ mv "$tmp/legacy-kiro.json" "$kagent"
 rules "$h" refresh --rules-scope global >/dev/null 2>&1; eq "to global: refresh --rules-scope global exits 0" "$?" 0
 eq "to global: CLAUDE.md imports the rules once" "$(count '@~/.config/fleet/AGENTS.fleet.md' "$md")" 1
 check "to global: codex home block is back" grep -qF "$CANARY" "$h/.codex/AGENTS.md"
-check "to global: codex fleet-worker profile is the plain role file again" cmp -s "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
+check "to global: codex fleet-worker profile is the plain role file again" bash -c 'cmp -s <(sed "s|@FLEET_ROOT@|$1|g" "$2") "$3"' _ "$ROOT" "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
 check "to global: opencode instructions list the rules again" jq -e --arg f "$fmd" '.instructions == ["/elsewhere/mine.md", $f]' "$oj"
 check "to global: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"
 check "to global: the lanes dir is gone" test ! -e "$lanes"
@@ -187,7 +188,7 @@ cp "$tmp/md.keep" "$md"
 
 # ======================================================= uninstall takes the rules out of the role prompts too
 rules "$h" uninstall >/dev/null 2>&1; eq "uninstall exits 0" "$?" 0
-check "uninstall: codex fleet-worker profile is the plain role file" cmp -s "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
+check "uninstall: codex fleet-worker profile is the plain role file" bash -c 'cmp -s <(sed "s|@FLEET_ROOT@|$1|g" "$2") "$3"' _ "$ROOT" "$ROOT/roles/worker.codex.toml" "$h/.codex/fleet-worker.config.toml"
 check "uninstall: Kiro prompt equals the role and fleet_call text" jq -e \
   --rawfile p "$ROOT/roles/worker.md" --rawfile s "$ROOT/roles/kiro-fleet-call.txt" --rawfile g "$ROOT/roles/kiro-goal-workflow.txt" '.prompt == ($p + $s + $g)' "$kagent"
 check "uninstall: opencode fleet-worker prompt is roles/worker.md" jq -e --arg p "{file:$ROOT/roles/worker.md}" '.agent["fleet-worker"].prompt == $p' "$oj"

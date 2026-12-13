@@ -48,6 +48,17 @@ def load_toml(path):
         fail("codex role profile %s: %s" % (path, e))
 
 
+def fill_root(d, root):
+    """The kit's own profile names the role guard hook at @FLEET_ROOT@ (issue #672): put the kit path in, as
+    install/codex.sh does for the installed copy. A command left with the marker fails, and the hook blocks."""
+    for groups in ((d.get("hooks") or {}).values()):
+        for group in groups if isinstance(groups, list) else []:
+            for h in (group.get("hooks") or []) if isinstance(group, dict) else []:
+                if isinstance(h, dict) and isinstance(h.get("command"), str):
+                    h["command"] = h["command"].replace("@FLEET_ROOT@", root)
+    return d
+
+
 def profile(role, codex_home, roles_dir, rules):
     """(dict, source path or None, note) for the role."""
     inst = os.path.join(codex_home, "fleet-%s.config.toml" % role)
@@ -55,7 +66,7 @@ def profile(role, codex_home, roles_dir, rules):
         return load_toml(inst), inst, None
     kit = os.path.join(roles_dir, "%s.codex.toml" % role)
     if os.path.isfile(kit):
-        d = load_toml(kit)
+        d = fill_root(load_toml(kit), os.path.dirname(os.path.abspath(roles_dir)))
         if rules and os.path.isfile(rules) and isinstance(d.get("developer_instructions"), str):
             with open(rules) as f:
                 d["developer_instructions"] = d["developer_instructions"].rstrip("\n") + "\n\n" + f.read().rstrip("\n") + "\n"
