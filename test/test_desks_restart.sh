@@ -550,6 +550,13 @@ export FLEET_NO_TYPE_ROLES="decide route"
 # to let go of ROUTE's wake lock.
 MESH=$(dirname "$FLEET")/../lib/fleet_mesh.py
 python3 "$MESH" inbox ROUTE >/dev/null 2>&1
+# #678: such a waker sees that only when its backoff (up to 30 s) runs out; end the wakers that hold this test's own
+# lock now. Without lsof (some Linux images) the wait below still lets them go on their own.
+if command -v lsof >/dev/null 2>&1; then
+  for w in $(lsof -t "$FLEET_STATE/wake/ROUTE.lock" 2>/dev/null); do
+    case "$(ps -o command= -p "$w" 2>/dev/null)" in *fleet_mesh.py*wake-later*ROUTE*) kill "$w" 2>/dev/null ;; esac
+  done
+fi
 t "setup (7): no waker for ROUTE is still running" until_ok 240 python3 -c '
 import fcntl, os, sys
 os.makedirs(os.path.dirname(sys.argv[1]), exist_ok=True)

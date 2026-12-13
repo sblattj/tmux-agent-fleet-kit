@@ -772,12 +772,7 @@ test.test_call_probes_repos.Repos.test_problem_without_any_repo_is_not_guessed	0
 test.test_call_probes_repos.Repos.test_rate_limits_hold_and_an_unclear_403_is_a_no_only_after_ten	7.12
 test.test_call_probes_repos.Repos.test_token_command_that_hangs_costs_one_wait_for_its_owner	11.39
 test.test_call_probes_repos.Repos.test_unreadable_private_marks_stop_only_new_starts	2.70
-test.test_call_probes_restart.Restart.test_giving_up	99.44
 test.test_call_probes_restart.Restart.test_list_after_the_call	16.01
-test.test_call_probes_restart.Restart.test_opening_and_starting_by_hand	48.22
-test.test_call_probes_restart.Restart.test_reporting	31.58
-test.test_call_probes_restart.Restart.test_starting	49.53
-test.test_call_probes_restart.Restart.test_stopping	25.58
 test.test_call_source.TestCallSource.test_api_v1_card	0.56
 test.test_call_source.TestCallSource.test_desk_delivery_names_the_source	0.27
 test.test_call_source.TestCallSource.test_ll	0.26
