@@ -130,6 +130,11 @@ class TestStatus(StaleBase):
         out = self.rstatus(self.b)
         self.assertRegex(out, r"(?m)^relay agent: alive, status ok, OLD CODE$")
         self.assertRegex(out, r"(?m)^WARN .*old code.*fleet tick.*fleet relay stop, then fleet relay start")
+        # issue #654: the WARN names who runs the tick and the cases where the next one does not restart it
+        warn = next(ln for ln in out.splitlines() if ln.startswith("WARN "))
+        for part in ("ROUTE's next fleet tick restarts it", "or a later one inside the restart back-off",
+                     "while the agent finishes a round", "can't load the new code or confirm the pid", "--no-hooks skips it"):
+            self.assertIn(part, warn)
 
     def test_an_agent_that_recorded_nothing_is_old(self):
         self.started(self.b)

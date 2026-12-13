@@ -3441,8 +3441,9 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   (`code`: `fleet_kit_code.kit_fingerprint()`, `v<VERSION> <hash>` over VERSION and every lib .py, taken before the launch).
   Prints `OK relay agent <fleet> <S#> pid=<pid> via <scheme://host[:port]/path>` and `log=<path>`. Refuses `--wait`
   outside 0..25 and a running agent. `ls` prints `<S#> alive|dead <status>` (or `no relay agent`); `status` prints the
-  status, plus `, OLD CODE` and a WARN line naming both codes and the commands when a live agent's `code` is missing or
-  not the installed kit's (#381); `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,
+  status, plus `, OLD CODE` and a WARN line naming both codes, that ROUTE's next `fleet tick` restarts it or a later one (back-off,
+  a round still running; a tick that can't load the new code or confirm the pid says so; `--no-hooks` skips it) and the
+  stop-then-start commands, when a live agent's `code` is missing or not the installed kit's (#381, #654); `stop` sends SIGTERM to the agent's process group and waits up to 10 s. `--bound` is the side-run bound (at most 12h,
   the side supervisor's cap); held messages wait at the relay until the next start. `stop` also writes `relay/agent/hold`;
   `start` removes it and `relay/agent/restarts.json`.
 - `tick` (#339; `fleet tick` runs it after the PR ledger tick, outside the roles.toml gate, skipped by `--no-hooks`,
