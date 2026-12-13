@@ -411,8 +411,9 @@ else
   export XDG_STATE_HOME=$L/xdg-state
   export XDG_CACHE_HOME=$L/xdg-cache
   # Q844: this part is not about compaction and its cache is cold, where a first plugin load takes ~40 s and would
-  # outlast the launch proof; the compact plugin entry is covered by test_opencode_compact.sh, so launch without it
-  export FLEET_OC_COMPACT_PLUGIN_DIR=$L/no-compact-plugin
+  # outlast the launch proof; the compact plugin entry is covered by test_opencode_compact.sh, so launch with the
+  # do-nothing stub (a lane with no compact plugin at all is refused, #704)
+  export FLEET_OC_COMPACT_PLUGIN_DIR=$HERE/stubs/opencode-compact-plugin
   unset FLEET_OC_CONFIG_DIR
   export OPENCODE_DISABLE_EXTERNAL_SKILLS=1
   export OPENCODE_DISABLE_CLAUDE_CODE=1

@@ -6,6 +6,7 @@
 # Shared setup of every part: env, stubs, helpers, cleanup trap.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 . "$(dirname "$0")/no_host_roles.sh"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet

@@ -12,6 +12,7 @@ KIT=${PANE_OWNER_TEST_KIT:-$HERE/..}
 FLEET=$KIT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/pown.XXXXXX"); T=$(cd "$T" && pwd -P)
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 unset TMUX TMUX_PANE CLAUDECODE
 . "$HERE/no_host_tick.sh"
 no_host_tick "$T"  # issue #383: fleet tick never reads the host's browser or home

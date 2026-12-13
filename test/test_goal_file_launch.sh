@@ -4,6 +4,7 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 . "$HERE/scrub_secret_env.sh"
 for key in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$key"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 unset TMUX TMUX_PANE
 FLEET=$HERE/../bin/fleet
 GOAL=$HERE/../bin/fleet-goal

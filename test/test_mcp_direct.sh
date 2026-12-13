@@ -4,6 +4,7 @@
 # claude launch for the launch record, and `fleet mcp ls|check`. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 SRC=$(cd "$HERE/.." && pwd -P)

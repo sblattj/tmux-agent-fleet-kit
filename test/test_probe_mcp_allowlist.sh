@@ -6,6 +6,7 @@
 # argv. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 . "$(dirname "$0")/no_host_roles.sh"  # issue #255: the drop above also drops run_all.py's host roles.toml shield
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 SRC=$(cd "$HERE/.." && pwd -P)
@@ -185,7 +186,8 @@ for c in opencode kiro; do
   out=$(dry --cli $c --role probe "$PROBE_ID" prompt "$T/prompt.txt"); r=$?
   eq "$c probe dry run exits 0" "$r" 0
   has "$c probe: warns that ws is not attached" "$out" "warn: direct MCP servers (ws) are not attached to a --cli $c probe"
-  hasnt "$c probe: no OPENCODE_CONFIG_CONTENT" "$out" "OPENCODE_CONFIG_CONTENT"
+  # #704: opencode carries the compact plugin in OPENCODE_CONFIG_CONTENT; no MCP server rides in it
+  hasnt "$c probe: no MCP server in OPENCODE_CONFIG_CONTENT" "$(printf '%s\n' "$out" | grep OPENCODE_CONFIG_CONTENT)" '"mcp"'
   hasnt "$c probe: the filter proxy is nowhere in the launch" "$out" "fleet_mcp_filter.py"
 done
 

@@ -8,6 +8,7 @@ KIT=${DESKS_OFF_TEST_KIT:-$HERE/..}
 FLEET=$KIT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/dogap$GAP.XXXXXX")
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 unset TMUX
 export FLEET_TMUX_SOCKET=dogap$GAP-$$
 export FLEET_TMUX_SESSION=dg$GAP

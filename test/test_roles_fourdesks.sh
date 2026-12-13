@@ -45,7 +45,7 @@ done
 out=$(dry --cli claude --role route --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555); rc=$?
 t "control: resume mode takes --role route" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -q "FLEET_ROLE=route "' _ "$rc" "$out"
 out=$(dry --cli claude --role probe --dir "$T" "$PROBE_ID" prompt hi); rc=$?
-t "--role probe on claude: read tools only, strict MCP with fleet-probe, probe settings" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -qF -- "--tools Read,Grep,Glob,WebFetch --strict-mcp-config" && printf "%s" "$2" | grep -qF fleet_probe.py && printf "%s" "$2" | grep -qF roles/probe.claude.json && printf "%s" "$2" | grep -q "FLEET_ROLE=probe "' _ "$rc" "$out"
+t "--role probe on claude: read tools only, strict MCP with fleet-probe, its own lane settings (#704)" bash -c 'test "$1" = 0 && printf "%s" "$2" | grep -qF -- "--tools Read,Grep,Glob,WebFetch --strict-mcp-config" && printf "%s" "$2" | grep -qF fleet_probe.py && printf "%s" "$2" | grep -q "^## settings .*/launch/.*\.settings\.json" && printf "%s" "$2" | grep -q "FLEET_ROLE=probe "' _ "$rc" "$out"
 DONE_ID=$(FLEET_ROLE=decide "$ROOT/bin/fleet-probe" start acme/gadget --what "roles test" 2>/dev/null | awk '/^PROBE-REQUEST/{print $2}')
 FLEET_ROLE=decide "$ROOT/bin/fleet-probe" report --id "$DONE_ID" --nothing >/dev/null 2>&1
 out=$(dry --cli claude --role probe --dir "$T" "$DONE_ID" prompt hi); rc=$?

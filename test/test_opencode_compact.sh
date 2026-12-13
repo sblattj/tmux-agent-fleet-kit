@@ -3,7 +3,7 @@
 # (sblattj/opencode-compact-at-token-limit, cloned by install/opencode.sh) in its own OPENCODE_CONFIG_CONTENT with
 # the roles.toml [compact] threshold as the plugin's `limit`: [compact.opencode] threshold, else [compact] threshold,
 # else 175000, capped at 200000; the user's own limit in their global opencode.json may only lower it. OpenCode merges that config last and dedupes plugins on the file URL, so the launch entry replaces the
-# install's global one. A missing plugin warns and launches without it. Dry runs only: no opencode, no tokens.
+# install's global one. A missing plugin refuses the launch (#704). Dry runs only: no opencode, no tokens.
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"
 HERE=$(cd "$(dirname "$0")" && pwd -P)
@@ -103,14 +103,18 @@ userlim 300000; out=$(launch W9 prompt "$T/prompt.txt"); want "user global limit
 userlim 0; out=$(launch W10 prompt "$T/prompt.txt"); want "user global limit 0 (no compaction) is ignored: the kit value applies" "$(occ_of "$out")" 175000
 cp "$T/ucfg.orig" "$UCFG"
 
-# ---- missing plugin: warn loudly, launch without it
+# ---- missing plugin: the launch is refused with a line naming the fix (#704; it used to warn and run uncapped)
 roles '[compact]' 'threshold = 150000'
 mv "$PLUG" "$PLUG.gone"
-out=$(launch W7 prompt "$T/prompt.txt"); rc=$?; occ=$(occ_of "$out")
-if [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^warn: OpenCode compact plugin not installed at .*150000 tokens.*not capped at 200000' \
-   && ! jq -e '.plugin' <<< "$occ" >/dev/null 2>&1; then pass "a missing compact plugin warns with the threshold and adds no entry"
-else fail "a missing compact plugin warns with the threshold and adds no entry (rc $rc)"; fi
+out=$(launch W7 prompt "$T/prompt.txt"); rc=$?
+if [ "$rc" != 0 ] && printf '%s\n' "$out" | grep -q '^refused: the OpenCode compact plugin is not installed at .*200000 tokens.*install/opencode.sh' \
+   && printf '%s\n' "$out" | grep -q 'launch refused, no 200000-token compaction cap' \
+   && ! printf '%s\n' "$out" | grep -q '^## script'; then pass "a missing compact plugin refuses the launch, naming install/opencode.sh"
+else fail "a missing compact plugin refuses the launch, naming install/opencode.sh (rc $rc): $out"; fi
 mv "$PLUG.gone" "$PLUG"
+out=$(launch W7b prompt "$T/prompt.txt"); rc=$?
+t_ok=0; [ "$rc" = 0 ] && printf '%s\n' "$out" | grep -q '^## script' && t_ok=1
+if [ "$t_ok" = 1 ]; then pass "  (control: the same launch with the plugin back goes ahead)"; else fail "  (control: the same launch with the plugin back goes ahead) rc $rc"; fi
 
 # ---- the reader alone
 got=$(FLEET_ROLES_FILE=$T/none.toml python3 "$ROOT/lib/fleet_opencode_compact.py" threshold)

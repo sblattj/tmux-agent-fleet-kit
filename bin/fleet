@@ -256,7 +256,7 @@ set -euo pipefail
 SKIPVAR=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
 KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: start every iteration with peer_inbox and act on what it holds."
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
-STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH"
+STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH DISABLE_AUTO_COMPACT DISABLE_COMPACT"
 
 SESSION=${FLEET_TMUX_SESSION:-fleet}
 SOCKET=${FLEET_TMUX_SOCKET:-}  # issue #680: the resolver below (lib/fleet_tmux_socket.sh) settles it before any command
@@ -540,11 +540,12 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   # Role agent rules (roles/*.opencode.json) merge after top-level permission and keep their bash/edit denies.
   # Probe lanes get only the compact plugin entry (their installed fleet-probe agent owns the strict read-only allowlist).
   # Q844: every lane's config carries the compact plugin at the roles.toml [compact] threshold (lib/fleet_opencode_compact.py).
+  # #704: no plugin installed refuses the launch; OPENCODE_PURE (skips every plugin) is stripped, and refused from --env.
   # Shell env overrides that could re-introduce interactive prompts or dialogs are stripped; --env after unset still wins.
   local direct perm mcp
-  strip="$strip OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
+  strip="$strip OPENCODE_PURE OPENCODE_CONFIG OPENCODE_PERMISSION OPENCODE_ALWAYS_NOTIFY_UPDATE OPENCODE_ENABLE_QUESTION_TOOL OPENCODE_EXPERIMENTAL OPENCODE_EXPERIMENTAL_PLAN_MODE OPENCODE_EXPERIMENTAL_WORKSPACES"
   if [ "$role" = probe ]; then
-    occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< '{}') || die "--cli opencode: could not add the compact plugin"
+    occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< '{}') || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
     exports="export OPENCODE_DISABLE_AUTOUPDATE=1"
     [ "$occ" = '{}' ] || exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
     return 0
@@ -559,7 +560,7 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   occ=$(jq -c --argjson perm "$perm" --argjson mcp "$mcp" \
     '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
     || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
-  occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: could not add the compact plugin"
+  occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
 }
 
@@ -629,7 +630,7 @@ acp_claude_meta() { # issue #296: the kit's claude flags as _meta.claudeCode.opt
   local envj='{}' kv
   for kv in ${cenv[@]+"${cenv[@]}"}; do envj=$(jq -c --arg k "${kv%%=*}" --arg v "${kv#*=}" '. + {($k): $v}' <<< "$envj"); done
   for kv in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$kv]}" --arg v "${ENVV[$kv]}" '. + {($k): $v}' <<< "$envj"); done  # --env wins
-  jq -cn --arg s "$rdir/$role.claude.json" --arg p "$rprompt" --arg d "$ROOT" --arg n "$name" --arg deny "$deny" \
+  jq -cn --arg s "${rset:-$rdir/$role.claude.json}" --arg p "$rprompt" --arg d "$ROOT" --arg n "$name" --arg deny "$deny" \
     --argjson env "$envj" --arg role "$role" --arg effort "$effort" '{claudeCode:{options:({
       extraArgs:({settings:$s, "append-system-prompt-file":$p, name:$n} + (if $effort == "" then {} else {effort:$effort} end) + (if $role == "probe" then {} else {"plugin-dir":$d} end)),
       disallowedTools:($deny|split(",")|map(select(.!=""))), env:$env}
@@ -722,6 +723,16 @@ acp_codex_config() { # issue #295: codex-acp has no -p or -c passthrough. The ro
     || die "--transport acp --cli codex: no CODEX_CONFIG for role $role"
   if [ -n "$effort" ]; then
     ccfg=$(jq -c --arg effort "$effort" '.model_reasoning_effort = $effort' <<< "$ccfg")
+  fi
+  # #704: the host's env beats the wrapper's, so a --env CODEX_CONFIG (or one from a reopen or the prelaunch hook) used
+  # to be dropped without a word. Its keys now merge over the kit's, and the threshold below caps whatever it says.
+  local ucc= i
+  for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CODEX_CONFIG ] || ucc=${ENVV[$i]}; done
+  if [ -n "$ucc" ]; then
+    jq -e 'type == "object"' <<< "$ucc" >/dev/null 2>&1 \
+      || die "CODEX_CONFIG: launch refused, --env CODEX_CONFIG is not a JSON object, so its compaction limit can't be checked against the 200000 cap (#704)"
+    ccfg=$(jq -c --argjson u "$ucc" '. * $u' <<< "$ccfg") || die "CODEX_CONFIG: could not merge --env CODEX_CONFIG"
+    printf 'fleet compact: --env CODEX_CONFIG merged over the kit'"'"'s CODEX_CONFIG; its model_auto_compact_token_limit is capped at 200000 (#704)\n' >&2
   fi
   # Q844, #700: the compaction threshold rides in CODEX_CONFIG too (no -c passthrough here): always set, with scope
   # "total"; the user's codex config (or the role profile already in CODEX_CONFIG) ranks as theirs, capped at 200000
@@ -1347,12 +1358,16 @@ cmd_launch() {
   fi
   for e in ${envs[@]+"${envs[@]}"}; do env_add "$e" "--env"; done
   # issue #700, Q996: a compaction value from --env, the stored launch env or the prelaunch hook beats the kit's own
-  # export, so it is capped at 200000 here too (lib/fleet_compact_cap.py; a lowered value warns on stderr)
-  local cci
+  # export, so it is capped at 200000 here too (lib/fleet_compact_cap.py; a lowered value warns on stderr). #704: the
+  # same sources could switch compaction off (DISABLE_AUTO_COMPACT, DISABLE_COMPACT, OPENCODE_PURE: refused) or replace
+  # the OpenCode lane config that carries the compact plugin (OPENCODE_CONFIG_CONTENT: the plugin is merged back in)
+  local cci ccrc
   for cci in ${ENVK[@]+"${!ENVK[@]}"}; do
-    case ${ENVK[$cci]} in CLAUDE_CODE_AUTO_COMPACT_WINDOW|AGY_CLI_AUTO_COMPACT_OVERRIDE)
-      ENVV[$cci]=$(python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" "${ENVV[$cci]}") \
-        || die "${ENVK[$cci]}: could not check it against the 200000 compaction cap" ;;
+    case ${ENVK[$cci]} in CLAUDE_CODE_AUTO_COMPACT_WINDOW|AGY_CLI_AUTO_COMPACT_OVERRIDE|DISABLE_AUTO_COMPACT|DISABLE_COMPACT|OPENCODE_PURE|OPENCODE_CONFIG_CONTENT)
+      ccrc=0
+      ENVV[$cci]=$(python3 "$ROOT/lib/fleet_compact_cap.py" env "${ENVK[$cci]}" "${ENVV[$cci]}" --cli "$cli") || ccrc=$?
+      [ "$ccrc" != 3 ] || die "${ENVK[$cci]}: launch refused, it would lift this lane's 200000-token compaction cap (the line above says why, #704)"
+      [ "$ccrc" = 0 ] || die "${ENVK[$cci]}: could not check it against the 200000 compaction cap" ;;
     esac
   done
   # A decide lane speaks as its own desk, even with a stale tmux or saved environment.
@@ -1492,14 +1507,31 @@ cmd_launch() {
           printf 'warn: rules scope is lanes but %s is missing; %s starts without the fleet rules (run: fleet rules refresh --rules-scope lanes)\n' "$fmd" "$name" >&2
         fi
       fi
-      local rset=$rdir/$role.claude.json
-      if [ "$transport" != acp ] && [ "$(python3 "$ROOT/lib/fleet_roles.py" get limit_resume 2>/dev/null)" = on ]; then
-        # issue #378: the watcher wakes this lane after a usage limit, one lane at a time and told to check the real state
-        # first. Claude Code's own continue (on when unset) does neither and would be a second wake, so it is off here.
-        rset=$ldir/$name.settings.json
-        if [ "$dry" = 0 ]; then
-          mkdir -p "$ldir"; jq '. + {autoContinueAtUsageLimit: false}' "$rdir/$role.claude.json" > "$rset" || die "could not write $rset"
-        fi
+      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 175000 tokens, capped at 200000,
+      # #700) plus CLAUDE_AUTOCOMPACT_BUFFER, as CLAUDE_CODE_AUTO_COMPACT_WINDOW (lib/fleet_roles.py, issue #603); a
+      # --env value (already capped at 233000 above) wins. A reopen reads roles.toml again.
+      local ctok i; ctok=$(python3 "$ROOT/lib/fleet_roles.py" claude-window 2>/dev/null) || ctok=
+      case $ctok in ''|*[!0-9]*) ctok=208000 ;; esac  # the kit default 175000 plus the 33000 buffer
+      local lanewin=$ctok
+      for i in ${ENVK[@]+"${!ENVK[@]}"}; do [ "${ENVK[$i]}" != CLAUDE_CODE_AUTO_COMPACT_WINDOW ] || lanewin=${ENVV[$i]}; done
+      # issue #704: every Claude lane runs with its own --settings file, the role file plus the compaction keys. A
+      # settings file's env block beats the process env, and --settings ranks above the user, project and local
+      # settings files (only managed settings rank higher), so a ~/.claude/settings.json or .claude/settings*.json
+      # that sets CLAUDE_CODE_AUTO_COMPACT_WINDOW, DISABLE_AUTO_COMPACT, DISABLE_COMPACT or autoCompactEnabled false can
+      # no longer lift this lane's cap. Rewritten on every launch and reopen; a dry run prints it instead.
+      local rset=$ldir/$name.settings.json rsetjson lrs=0
+      if [ "$transport" != acp ] && [ "$(python3 "$ROOT/lib/fleet_roles.py" get limit_resume 2>/dev/null)" = on ]; then lrs=1; fi
+      # issue #378 (lrs=1): the watcher wakes this lane after a usage limit, one lane at a time and told to check the real
+      # state first. Claude Code's own continue (on when unset) does neither and would be a second wake, so it is off.
+      rsetjson=$(jq --arg w "$lanewin" --argjson lrs "$lrs" '. + {autoCompactEnabled: true,
+          env: ((.env // {}) + {CLAUDE_CODE_AUTO_COMPACT_WINDOW: $w, DISABLE_AUTO_COMPACT: "0", DISABLE_COMPACT: "0"})}
+        + (if $lrs == 1 then {autoContinueAtUsageLimit: false} else {} end)' "$rdir/$role.claude.json") \
+        || die "could not build the lane settings from $rdir/$role.claude.json"
+      # Only Claude Code's managed settings rank above --settings; one that lifts the cap refuses the launch (#704).
+      python3 "$ROOT/lib/fleet_compact_cap.py" claude-managed \
+        || die "--cli claude: launch refused, managed settings would lift this lane's 200000-token compaction cap (the line above names the file, #704)"
+      if [ "$dry" = 0 ]; then
+        mkdir -p "$ldir"; printf '%s\n' "$rsetjson" > "$rset" || die "could not write $rset"
       fi
       rflags=" --settings $(printf '%q' "$rset") --append-system-prompt-file $(printf '%q' "$rprompt")"
       # fleet-mesh per launch: peer_inbox is every lane's mailbox; nothing is written to the user's Claude config
@@ -1612,13 +1644,8 @@ cmd_launch() {
       # lines, so --env CLAUDE_CODE_DISABLE_ARTIFACT=0 opts a lane back in; never in launch.json, so a reopen after
       # the mode is off goes without it. Mode off: not exported.
       if python3 "$ROOT/lib/fleet_cost_mode.py" is-on 2>/dev/null; then exports="$exports CLAUDE_CODE_DISABLE_ARTIFACT=1"; cenv+=(CLAUDE_CODE_DISABLE_ARTIFACT=1); fi
-      # Q844: compact at roles.toml [compact.claude] / [compact] threshold (kit default 175000 tokens, capped at 200000, #700). Claude Code reads
-      # CLAUDE_CODE_AUTO_COMPACT_WINDOW over any settings file as a window (at least 100000) and compacts 33000 tokens
-      # under it, so the export is threshold + CLAUDE_AUTOCOMPACT_BUFFER (lib/fleet_roles.py, issue #603). Before the
-      # --env lines, so --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (a raw window, capped at 233000, #700) wins; a reopen
-      # reads roles.toml again.
-      local ctok; ctok=$(python3 "$ROOT/lib/fleet_roles.py" claude-window 2>/dev/null) || ctok=
-      case $ctok in ''|*[!0-9]*) ctok=208000 ;; esac  # the kit default 175000 plus the 33000 buffer
+      # Q844: the window ctok (computed with the lane settings above) is exported too, before the --env lines, so
+      # --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=... (capped at 233000, #700) wins here as it does in the settings file.
       exports="$exports CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok"; cenv+=("CLAUDE_CODE_AUTO_COMPACT_WINDOW=$ctok")
       if [ "$resume" = 1 ]; then
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --resume $sid"
@@ -1920,6 +1947,7 @@ EOF
       "$([ "$cli" != opencode ] || echo ', unless the system takes the whole text as an argument')"
     [ -z "$rpin" ] || printf '## resume prompt %s (from %s)\n%s\n' "$ldir/$name.resume.txt" "$rpin" "$resume_text"
     if [ "$cli" = agy ] && [ "$transport" != acp ]; then printf '## settings %s\n' "$agyset"; agy_settings "$rdir/$role.agy.json" "$dir"; fi
+    [ "$cli" != claude ] || printf '## settings %s\n%s\n' "$rset" "$rsetjson"
     printf '## tmux %s\n' "$tmcmd"
     return 0
   fi

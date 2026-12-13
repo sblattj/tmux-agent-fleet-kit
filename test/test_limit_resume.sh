@@ -32,7 +32,7 @@ for n in lim-goal lim-plain AUTH; do t "B: $n stops at the dialog" until_ok 40 a
 t "B: fleet launch started the watcher" until_ok 20 running
 # Claude Code goes on by itself about a minute after a reset, every lane at once and without the check-first text
 own_off() { local f=$FLEET_STATE/launch/$1.settings.json
-  jq -e --slurpfile role "$HERE/../roles/$2.claude.json" '.autoContinueAtUsageLimit == false and del(.autoContinueAtUsageLimit) == $role[0]' "$f" >/dev/null \
+  jq -e --slurpfile role "$HERE/../roles/$2.claude.json" '.autoContinueAtUsageLimit == false and del(.autoContinueAtUsageLimit, .autoCompactEnabled, .env) == $role[0]' "$f" >/dev/null \
     && grep -qF -- "--settings $f " "$FLEET_STATE/launch/$1.sh"; }
 t "B: Claude's own continue is off in a lane, its role settings stay" own_off lim-plain worker
 t "B: and in a desk" own_off AUTH auth

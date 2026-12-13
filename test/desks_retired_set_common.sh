@@ -6,6 +6,7 @@
 # DESKS_SET_TEST_ROOT: run against an older tree for a red run. Exit 1 on any FAIL.
 set -u
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=${DESKS_SET_TEST_ROOT:-$(cd "$HERE/.." && pwd -P)}
 T=$(mktemp -d "${TMPDIR:-/tmp}/dskset.XXXXXX")

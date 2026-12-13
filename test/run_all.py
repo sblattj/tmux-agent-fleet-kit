@@ -212,6 +212,11 @@ def clean_env():
     # issue #147: FLEET_COST_MODE (on|off) beats $FLEET_STATE/cost-mode.json; the FLEET_ filter above drops it, and
     # this pop keeps it dropped if that filter ever narrows. A test that wants the mode sets it or runs `cost-mode on`.
     env.pop("FLEET_COST_MODE", None)
+    # issue #704: an opencode lane launch is refused when the compact plugin is missing, and no runner installs it, so
+    # every test file gets the do-nothing stub. test_opencode_compact.sh, which is about the plugin, unsets it.
+    env["FLEET_OC_COMPACT_PLUGIN_DIR"] = os.path.join(HERE, "stubs", "opencode-compact-plugin")
+    # issue #704: a Claude launch reads the box's managed settings; a test that wants one sets these dirs itself
+    env["FLEET_CLAUDE_MANAGED_DIRS"] = ""
     return env
 
 

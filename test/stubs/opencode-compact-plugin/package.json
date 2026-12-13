@@ -1,0 +1,8 @@
+{
+  "name": "opencode-compact-at-token-limit",
+  "version": "0.0.0-test-stub",
+  "description": "Test stub of the OpenCode compact plugin (#704): the launch only checks that package.json is there; the plugin itself does nothing.",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": { ".": "./src/index.js", "./server": "./src/index.js" }
+}

@@ -93,6 +93,7 @@ test_codex_model_preflight.sh	11.3
 test_codex_noblock.sh	18.1
 test_codex_resume_no_rename.sh	10.7
 test_codex_update_menu.sh	24.4
+test_compact_cap_bypasses.sh	8.0
 test_compact_codex.sh	6.0
 test_contracts.py	1.1
 test_cost_mode.py	46.0

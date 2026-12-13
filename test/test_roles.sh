@@ -367,7 +367,9 @@ for r in $OLD_ROLES; do t "agy: no retired $r.agy.* role files" bash -c '! ls "$
 # ---- claude dry-run wiring
 for r in $ROLES; do
   out=$(dry --cli claude --role $r --dir "$T" N1 prompt "$T/prompt.txt")
-  t "dry-run claude --role $r has --settings <abs>/roles/$r.claude.json" has "$out" "--settings $ROOT/roles/$r.claude.json"
+  # issue #704: the lane's own settings file, the role file plus the compaction keys (printed by the dry run)
+  t "dry-run claude --role $r has --settings <state>/launch/N1.settings.json" has "$out" "--settings $FLEET_STATE/launch/N1.settings.json"
+  t "dry-run claude --role $r lane settings are roles/$r.claude.json plus the compaction keys" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e --slurpfile r "$2" "(.env.DISABLE_COMPACT == \"0\") and (.autoCompactEnabled == true) and (del(.env, .autoCompactEnabled) == \$r[0])"' _ "$out" "$ROOT/roles/$r.claude.json"
   t "dry-run claude --role $r has --append-system-prompt-file <abs>/roles/$r.md" has "$out" "--append-system-prompt-file $ROOT/roles/$r.md"
   t "dry-run claude --role $r exports FLEET_ROLE=$r" has "$out" "FLEET_ROLE=$r"
   t "dry-run claude --role $r exports FLEET_MESH=<abs>/lib/fleet_mesh.py" has "$out" "FLEET_MESH=$ROOT/lib/fleet_mesh.py"
@@ -390,10 +392,10 @@ t "dry-run claude --role probe loads no plugin (no --plugin-dir; its allowlist s
 out=$(dry --cli claude --dir "$T" N1 resume 11111111-2222-3333-4444-555555555555)
 t "dry-run claude resume also passes the fleet MCP" bash -c 'printf "%s" "$1" | grep -- "--resume" | grep -- "--mcp-config" | grep -qF "$2"' _ "$out" "$ROOT/lib/fleet_mesh.py"
 out=$(dry --cli claude --dir "$T" N1 prompt "$T/prompt.txt")
-t "default role is worker (settings)" has "$out" "--settings $ROOT/roles/worker.claude.json"
+t "default role is worker (settings)" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e --slurpfile r "$2" "del(.env, .autoCompactEnabled) == \$r[0]"' _ "$out" "$ROOT/roles/worker.claude.json"
 t "default role is worker (FLEET_ROLE)" has "$out" "FLEET_ROLE=worker"
 out=$(dry --cli claude --dir "$T" N1 desk)
-t "desk mode defaults to role decide (settings)" has "$out" "--settings $ROOT/roles/decide.claude.json"
+t "desk mode defaults to role decide (settings)" bash -c 'printf "%s\n" "$1" | awk "/^## settings /{f=1; next} f && /^\\{/{p=1} p{print} p && /^\\}/{exit}" | jq -e --slurpfile r "$2" "del(.env, .autoCompactEnabled) == \$r[0]"' _ "$out" "$ROOT/roles/decide.claude.json"
 t "desk mode defaults to role decide (FLEET_ROLE)" has "$out" "FLEET_ROLE=decide"
 out=$(dry --cli claude --role route --dir "$T" N1 desk)
 t "explicit --role overrides desk-mode default" has "$out" "FLEET_ROLE=route"
@@ -462,7 +464,7 @@ t "control: route launch prints OK line" bash -c 'printf "%s" "$1" | grep -q "^O
 for i in $(seq 1 20); do [ -s "$FLEET_STATE/stub-claude.env" ] && break; sleep 0.5; done
 t "window env has FLEET_ROLE=route" grep -q '^FLEET_ROLE=route$' "$FLEET_STATE/stub-claude.env"
 argv=$(cat "$FLEET_STATE/stub-claude.argv" 2>/dev/null)
-t "stub argv has --settings <abs>/roles/route.claude.json" has "$argv" "$ROOT/roles/route.claude.json"
+t "stub argv has --settings <state>/launch/ORCH.settings.json, the route role file plus the compaction keys (#704)" bash -c 'printf "%s\n" "$1" | grep -qx -- "$2" && jq -e --slurpfile r "$3" "del(.env, .autoCompactEnabled) == \$r[0]" "$2"' _ "$argv" "$FLEET_STATE/launch/ORCH.settings.json" "$ROOT/roles/route.claude.json"
 t "stub argv has --append-system-prompt-file" has "$argv" "--append-system-prompt-file"
 t "stub argv: the arg after --mcp-config is JSON running <abs>/lib/fleet_mesh.py serve" bash -c 'printf "%s\n" "$1" | grep -A1 -x -- "--mcp-config" | tail -1 | jq -e --arg m "$2" ".mcpServers.fleet.command == \"python3\" and .mcpServers.fleet.args == [\$m, \"serve\"]"' _ "$argv" "$ROOT/lib/fleet_mesh.py"
 t "control: the --mcp-config check rejects another path" bash -c '! printf "%s\n" "$1" | grep -A1 -x -- "--mcp-config" | tail -1 | jq -e --arg m "/nope/fleet_mesh.py" ".mcpServers.fleet.args == [\$m, \"serve\"]" >/dev/null' _ "$argv"

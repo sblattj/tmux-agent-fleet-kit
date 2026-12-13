@@ -5,6 +5,7 @@ set -u
 # Run inside a fleet lane too: drop the lane's own FLEET_* env (FLEET_ROLE=worker trips the role guard,
 # FLEET_STATE/FLEET_NAME point at the live fleet) before setting the test's own.
 for v in $(env | sed -n 's/^\(FLEET_[A-Za-z0-9_]*\)=.*/\1/p'); do unset "$v"; done
+export FLEET_OC_COMPACT_PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/stubs/opencode-compact-plugin"  # #704: no compact plugin refuses an opencode launch
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 FLEET=$HERE/../bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/fleettest.XXXXXX")

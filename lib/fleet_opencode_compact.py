@@ -12,8 +12,12 @@ to the user's OpenCode config.
   python3 fleet_opencode_compact.py threshold      the threshold for --cli opencode (one integer)
   python3 fleet_opencode_compact.py plugin-dir     the compact plugin dir (exit 1 and a reason when it is missing)
   python3 fleet_opencode_compact.py merge          OPENCODE_CONFIG_CONTENT JSON on stdin -> the same with the plugin
-                                                   entry on stdout; a missing plugin leaves it unchanged and prints
-                                                   one `warn:` line on stderr (exit 0: the launch goes on, loudly)
+                                                   entry on stdout. A missing plugin prints one `refused:` line on
+                                                   stderr naming the fix and exits 3: without it nothing caps the
+                                                   lane at 200000 tokens, so fleet launch refuses it (#704). Input
+                                                   that is not a JSON object exits 2. A `limit` the input already
+                                                   gives the kit's plugin entry is kept when it is lower (a user's
+                                                   --env OPENCODE_CONFIG_CONTENT may only lower it).
 
 Threshold rule (Q844, Q996): the effective threshold is capped at CAP (200000 tokens) and a user's own setting may
 only go lower, never above. The kit value is roles.toml [compact.opencode] threshold, else [compact] threshold, else
@@ -118,8 +122,16 @@ def plugin_dir():
 
 def merge(occ, limit, d):
     ref = "file://" + d
-    plugins = [p for p in (occ.get("plugin") or []) if (p[0] if isinstance(p, list) else p) != ref]
-    occ["plugin"] = plugins + [[ref, {"limit": limit}]]
+    plugins = occ.get("plugin") or []
+    if not isinstance(plugins, list):
+        plugins = []
+    for p in plugins:  # an entry already in the input (a user's --env OPENCODE_CONFIG_CONTENT) may only go lower
+        if isinstance(p, list) and len(p) > 1 and p[0] == ref and isinstance(p[1], dict):
+            u = _parse_limit(p[1].get("limit"))
+            if u is not None and u < limit:
+                limit = u
+    plugins = [p for p in plugins if (p[0] if isinstance(p, list) and p else p) != ref]
+    occ["plugin"] = plugins + [[ref, {"limit": min(limit, CAP)}]]
     return occ
 
 
@@ -136,15 +148,21 @@ def main(argv):
         print(d)
         return 0
     if cmd == "merge":
-        occ = json.loads(sys.stdin.read() or "{}")
-        limit = threshold()
+        try:
+            occ = json.loads(sys.stdin.read() or "{}")
+        except ValueError:
+            occ = None
+        if not isinstance(occ, dict):
+            print("refused: OPENCODE_CONFIG_CONTENT is not a JSON object, so the compact plugin can't be added to it "
+                  "(#704)", file=sys.stderr)
+            return 2
         d, want = plugin_dir()
         if d is None:
-            print("warn: OpenCode compact plugin not installed at %s; this lane launches without forced compaction "
-                  "at %d tokens (roles.toml [compact]), so it is not capped at %d tokens; run install/opencode.sh"
-                  % (want, limit, CAP), file=sys.stderr)
-        else:
-            occ = merge(occ, limit, d)
+            print("refused: the OpenCode compact plugin is not installed at %s, and without it nothing caps this "
+                  "lane's context at %d tokens (#704); run install/opencode.sh (or point FLEET_OC_COMPACT_PLUGIN_DIR "
+                  "at the plugin)" % (want, CAP), file=sys.stderr)
+            return 3
+        occ = merge(occ, threshold(), d)
         print(json.dumps(occ, separators=(",", ":")))
         return 0
     print(__doc__, file=sys.stderr)

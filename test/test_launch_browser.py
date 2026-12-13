@@ -118,6 +118,8 @@ class LaunchBrowserTests(unittest.TestCase):
             "XDG_CONFIG_HOME": str(self.root / "xdg"),
             "FLEET_AGY_HOME": str(self.root / "agy"),
             "PYTHONDONTWRITEBYTECODE": "1",
+            # issue #704: an opencode launch with no compact plugin is refused; the do-nothing stub stands in
+            "FLEET_OC_COMPACT_PLUGIN_DIR": str(HERE / "stubs" / "opencode-compact-plugin"),
         }
         self.tmux = ["tmux", "-L", self.env["FLEET_TMUX_SOCKET"]]
         for cli in CLIS:

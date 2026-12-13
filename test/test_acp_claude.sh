@@ -49,7 +49,7 @@ out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp m1 promp
 cfg=$(printf '%s\n' "$out" | sed -n '/^## acp config/,/^## /p' | sed '1d;$d')
 [ -n "$cfg" ] || cfg=$(printf '%s\n' "$out" | sed -n '/^## acp config/,$p' | sed '1d' | python3 -c 'import json,sys; d=json.JSONDecoder(); s=sys.stdin.read(); print(json.dumps(d.raw_decode(s.lstrip())[0]))')
 O='.meta.claudeCode.options'
-t "meta: extraArgs.settings is the role's claude settings" bash -c 'jq -e --arg s "$2/roles/worker.claude.json" "$3.extraArgs.settings == \$s" <<< "$1"' _ "$cfg" "$ROOT" "$O"
+t "meta: extraArgs.settings is the lane's own settings file (the role file plus the compaction keys, #704)" bash -c 'jq -e --arg s "$2/launch/m1.settings.json" "$3.extraArgs.settings == \$s" <<< "$1"' _ "$cfg" "$FLEET_STATE" "$O"
 t "meta: extraArgs append-system-prompt-file is the role prompt" bash -c 'jq -e "$2.extraArgs[\"append-system-prompt-file\"] | test(\"worker.md$|m1.role.md$\")" <<< "$1"' _ "$cfg" "$O"
 t "meta: extraArgs plugin-dir is the kit" bash -c 'jq -e --arg d "$2" "$3.extraArgs[\"plugin-dir\"] == \$d" <<< "$1"' _ "$cfg" "$ROOT" "$O"
 t "meta: extraArgs.name names the session (claude -n, as --name)" bash -c 'jq -e "$2.extraArgs.name == \"m1\"" <<< "$1"' _ "$cfg" "$O"
@@ -70,7 +70,7 @@ pcfg=$(printf '%s\n' "$out" | sed -n '/^## acp config/,$p' | sed '1d' | python3 
 t "probe meta: tools is the read-only allowlist" bash -c 'jq -e "$2.tools == [\"Read\",\"Grep\",\"Glob\",\"WebFetch\"]" <<< "$1"' _ "$pcfg" "$O"
 t "probe meta: strictMcpConfig true" bash -c 'jq -e "$2.strictMcpConfig == true" <<< "$1"' _ "$pcfg" "$O"
 t "probe meta: no plugin-dir (the tmux probe gets no plugin)" bash -c 'jq -e "$2.extraArgs | has(\"plugin-dir\") | not" <<< "$1"' _ "$pcfg" "$O"
-t "probe meta: settings is roles/probe.claude.json" bash -c 'jq -e --arg s "$2/roles/probe.claude.json" "$3.extraArgs.settings == \$s" <<< "$1"' _ "$pcfg" "$ROOT" "$O"
+t "probe meta: settings is the probe lane's own settings file (#704)" bash -c 'jq -e --arg s "$2/launch/p318d.settings.json" "$3.extraArgs.settings == \$s" <<< "$1"' _ "$pcfg" "$FLEET_STATE" "$O"
 t "probe mcpServers: fleet and fleet-probe" bash -c 'jq -e "[.mcpServers[].name] | (index(\"fleet\") != null) and (index(\"fleet-probe\") != null)" <<< "$1"' _ "$pcfg"
 t "  (control: a worker gets no fleet-probe server)" bash -c 'jq -e "[.mcpServers[].name] | index(\"fleet-probe\") == null" <<< "$1"' _ "$cfg"
 t "  (control: a worker gets no tools allowlist)" bash -c 'jq -e "$2 | has(\"tools\") | not" <<< "$1"' _ "$cfg" "$O"
