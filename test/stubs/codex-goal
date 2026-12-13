@@ -68,6 +68,23 @@ if name.endswith("READER"):
 
 tty.setraw(sys.stdin.fileno())
 draft = ""
+# Issue #567: Codex 0.174's startup composer (codex-rs/tui/src/startup_draft.rs, tag rust-v0.174.0) is drawn before
+# the session is ready. An Enter right after a burst of typed keys is held as a pasted newline and dropped when
+# nothing follows within 120 ms (startup_draft_input.rs, startup_draft.rs flush_pending_paste_newline), and the text
+# is handed to the live composer unsent ("Keep cancelled resume/fork text editable", app/startup.rs). With
+# $FLEET_STATE/stub-codex.startup-draft holding N, the first N Enters of each process are dropped the same way: the
+# text stays in the box (a count, not a time, so a slow machine sees the same thing). Codex keeps no draft from one
+# process to the next (startup_recovery.rs), and nor does this. $FLEET_STATE/stub-codex.startup-draft-extra holds
+# text added to the box with a dropped Enter, so the box holds more than what was typed (a key that landed there).
+try:
+    startup_drop = int((state / "stub-codex.startup-draft").read_text().strip() or 0)
+except (OSError, ValueError):
+    startup_drop = 0
+try:
+    startup_extra = (state / "stub-codex.startup-draft-extra").read_text().strip("\n")
+except OSError:
+    startup_extra = ""
+startup_mode = startup_drop > 0
 switched = False
 
 
@@ -95,7 +112,10 @@ def draw():
             first = lines[0] if draft else "\x1b[2m" + lines[0] + "\x1b[0m"
             visible = ["  >_ OpenAI Codex", "› " + first, *["  " + line for line in lines[1:]]]
         cursor = f"\x1b[{len(visible)};{last + 3 if draft else 3}H"
-        print("\x1b[2J\x1b[H" + "\r\n".join(visible) + "\r\n  ? for shortcuts" + cursor,
+        # the startup-draft mode (a restart test) draws Codex's blank row above the footer, so the restart's own
+        # box check (lib/fleet_mesh.py restart_reason) reads the footer as a footer, not a second input line
+        gap = "\r\n" if startup_mode else ""
+        print("\x1b[2J\x1b[H" + "\r\n".join(visible) + "\r\n" + gap + "  ? for shortcuts" + cursor,
               end="", flush=True)
 
 
@@ -140,6 +160,15 @@ while True:
                 (state / f"{name}.switched").write_text(sid)
                 switched = True
             continue
+        if startup_drop > 0:
+            startup_drop -= 1
+            with (state / f"{name}.dropped-enter").open("a") as dropped:
+                dropped.write(draft + "\n")
+            draft += startup_extra
+            continue  # the Enter is dropped, the text stays (see startup_drop above)
+        if draft.startswith("/rename "):
+            with (state / f"{name}.renamed").open("a") as renamed:
+                renamed.write(draft[8:] + "\n")
         if draft.startswith("/goal ") and not missing:
             with sqlite3.connect(home / "goals_1.sqlite") as db:
                 if draft == "/goal clear":

@@ -401,6 +401,60 @@ def _poll(check, seconds):
         time.sleep(0.15)
 
 
+CLEARED_OWN = "cleared the kit's own unsent command"
+
+
+def _note(msg):
+    """A line in $FLEET_STATE/log/fleet.log only (stdout and stderr of this process are the launcher's answer)."""
+    try:
+        mesh._append_line(os.path.join(mesh.state_dir(), "log", "fleet.log"), "%s codex-goal: %s" % (mesh.now(), msg))
+    except Exception:
+        pass
+
+
+def _wait_taken(pane, command, permitted, wait):
+    """Issue #567: after Enter, wait until the box no longer holds exactly `command`. Codex 0.174 draws a working
+    composer before a new or resumed session is ready (codex-rs/tui/src/startup_draft.rs) and can drop an Enter there:
+    one that comes right after a burst of keys is held as a pasted newline and dropped when nothing follows
+    (startup_draft_input.rs, startup_draft.rs flush_pending_paste_newline), and a dropped startup submit keeps its
+    text in the box on purpose (app/startup.rs: "Keep cancelled resume/fork text editable"). The text then sat in
+    the box and the next fleet desks restart waited on it as typed text. While Codex shows "Waiting for startup" it
+    holds a confirmed submit (an edit would cancel it), so that wait runs to ui_max(). Raises when our text stays;
+    the caller's cleanup clears it, and only when it is still exactly ours."""
+    want = mesh._squash(command)
+    holding = [False]
+
+    def taken():
+        if not permitted():
+            raise RuntimeError("the pane no longer belongs to this lane or the lane is parking")
+        if mesh.human_active(pane):
+            return "human"  # their keys now: the box is theirs, never cleared here
+        state, lines, _, _ = _screen(pane)
+        holding[0] = any("Waiting for startup" in line for line in lines)
+        if state == "empty":
+            return "empty"
+        visible, clipped = _draft(pane)
+        if not visible:
+            return "taken"  # Codex took it: the box is empty or a turn is running
+        if want.endswith(visible) and len(visible) >= 32 if clipped else visible == want:
+            return None
+        # Codex took ours and the box now holds other text: never ours to clear. Leave it and say so in the log
+        # (not stderr: bin/fleet reads this process's output as the session id).
+        _note("%s: the input box holds other text after our %s; left as it is" % (pane, command.split(" ", 1)[0]))
+        return "other"
+
+    end = time.monotonic() + wait
+    hard = time.monotonic() + max(wait, ui_max())
+    while True:
+        got = taken()
+        if got:
+            return got
+        now = time.monotonic()
+        if now >= hard or (now >= end and not holding[0]):
+            raise RuntimeError("Codex left the typed slash command unsent in its input box")
+        time.sleep(0.15)
+
+
 def _submit(pane, command, wait, permitted):
     if any(ord(c) < 32 or ord(c) == 127 for c in command):
         raise RuntimeError("Codex slash commands require a single line without control characters")
@@ -425,6 +479,7 @@ def _submit(pane, command, wait, permitted):
             raise RuntimeError("the input box became busy before typing")
         prefix, rest = command.split(" ", 1)
         attempted = prefix
+        entered = False
         draw_wait = mesh._env_float("FLEET_GOAL_REARM_LAND", 5)
         try:
             ok, _ = mesh._deliver_text(pane, prefix + " ", paste=False)
@@ -437,14 +492,24 @@ def _submit(pane, command, wait, permitted):
             ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "Enter"))
             if not ok:
                 raise RuntimeError("could not submit the Codex slash command")
+            entered = True
+            _wait_taken(pane, command, permitted, draw_wait)
         except RuntimeError as error:
             # The composer was empty under our lock. Clear only a visible, unclipped prefix of our typing.
             if permitted() and not mesh.human_active(pane):
                 visible, clipped = _draft(pane)
-                if not clipped and visible.startswith(prefix) and mesh._squash(attempted).startswith(visible):
+                # Before Enter a visible prefix of our typing is ours; once Enter went (issue #567) only the exact command is.
+                mine = (visible == mesh._squash(command)) if entered else (
+                    visible.startswith(prefix) and mesh._squash(attempted).startswith(visible))
+                if not clipped and mine:
                     ok, _ = mesh._run(mesh._tmux_argv("send-keys", "-t", pane, "C-u"))
                     if ok and _poll(lambda: _screen(pane)[0] == "empty", 1):
+                        if entered:
+                            _note("%s: Codex left our %s unsent; cleared it" % (pane, prefix))
+                            raise RuntimeError(f"{error}; {CLEARED_OWN}") from error
                         raise RuntimeError(f"{error}; cleared its partial Codex draft") from error
+                elif entered and visible:
+                    _note("%s: the input box holds other text after our %s; left as it is" % (pane, prefix))
             raise
 
 
@@ -678,6 +743,18 @@ def _reported_ui(pane, owned, wait, hard=None, name=None):
     raise RuntimeError(why + ("; last screen in %s" % saved if saved else ""))
 
 
+def _rename(pane, name, wait, retry_wait, owned):
+    """Type /rename NAME. Issue #567: when Codex leaves it unsent, _submit clears it (it is exactly ours) and it is typed
+    once more, waiting up to retry_wait for the box (by then Codex's startup composer has handed over). A second miss
+    is cleared the same way and raises."""
+    try:
+        _submit(pane, "/rename " + name, wait, owned)
+    except RuntimeError as err:
+        if CLEARED_OWN not in str(err):
+            raise
+        _submit(pane, "/rename " + name, retry_wait, owned)
+
+
 def main(argv):
     if argv[0] == "check-db":
         row = read_goal_row(Path(argv[1]), argv[2])
@@ -708,7 +785,7 @@ def main(argv):
         if action == "session":
             if _reported_ui(pane, owned, float(wait), name=name) == "empty":
                 try:
-                    _submit(pane, "/rename " + name, 0, owned)
+                    _rename(pane, name, 0, float(wait), owned)
                 except RuntimeError as err:
                     if str(err).startswith(("Codex requires sign-in:", "Codex shows its ")):
                         raise
@@ -728,7 +805,7 @@ def main(argv):
                 print(sid)
         else:
             condition_file, confirm, *saved = extra
-            _submit(pane, "/rename " + name, float(wait), owned)
+            _rename(pane, name, float(wait), float(wait), owned)
             expected = saved[0] if saved and saved[0] else None
             print(set_goal(name, pane, Path(condition_file).read_text(), float(wait), float(confirm), owned,
                            expected_sid=expected, moving=bool(stage)))
