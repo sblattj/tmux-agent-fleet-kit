@@ -26,7 +26,9 @@ export CODEX_HOME=$T/codex-home
 unset FLEET_ROLE FLEET_NAME TMUX TMUX_PANE FLEET_BIN FLEET_OUTBOX_CONFIG FLEET_ROLES_FILE FLEET_COST_MODE
 mkdir -p "$FLEET_STATE/launch" "$FLEET_CONFIG_DIR" "$T/bin" "$CODEX_HOME"
 # a login shell (bash -lc, codex's own zsh -lc) rebuilds PATH from the profile: give it an empty home and tmux dir
-export HOME=$T/home ZDOTDIR=$T/home TMUX_TMPDIR=$T/tmux
+# the tmux dir is short and under /tmp: a socket path over 104 bytes fails on macOS, and under run_all $T is long
+TM=$(mktemp -d /tmp/obcx-tm.XXXXXX)
+export HOME=$T/home ZDOTDIR=$T/home TMUX_TMPDIR=$TM
 mkdir -p "$HOME" "$TMUX_TMPDIR"
 . "$HERE/reap_run_procs.sh"  # issue #110: reap processes that outlive the tmux server
 LPID=
@@ -34,7 +36,7 @@ cleanup() {
   local rc=$?
   [ -z "$LPID" ] || kill "$LPID" 2>/dev/null
   kill_own_tmux "$SOCK" || rc=1  # #305: a refused kill fails the test, never leaks silently
-  reap_run_procs "$T"; rm -rf "${T:?}"
+  reap_run_procs "$T"; rm -rf "${T:?}" "${TM:?}"
   exit "$rc"
 }
 trap cleanup EXIT
