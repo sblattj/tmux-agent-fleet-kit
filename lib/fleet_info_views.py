@@ -474,11 +474,13 @@ class OutboxView(PlainView):
     def sub(self, st):
         if st.get("ob") is None:
             st["ob"] = {"prompt": None, "mark": None, "card": None, "msg": "", "keysIdle": None, "lastMark": "unset",
-                        "sampledAt": None}
+                        "sampledAt": None, "refused": None}
         return st["ob"]
 
     def prompting(self, st):
-        return self.sub(st)["prompt"] is not None
+        """A prompt is open, or a refused one still takes the rest of its line (issue #696)."""
+        sub = self.sub(st)
+        return sub["prompt"] is not None or sub.get("refused") is not None
 
     def legend_on(self, st):
         return bool(st.get("legend"))
@@ -623,12 +625,26 @@ class OutboxView(PlainView):
             elif len(token) == 1 and len(sub["prompt"]) < 40:
                 sub["prompt"] += token
             return None
+        if sub.get("refused") is not None and token != ":":
+            # issue #696: the line a refused : started is the refusal's too, up to its Enter or Esc. None of its keys
+            # is a frame key: a digit in ":send 4" would switch views and its Enter would act on the row.
+            if token == "enter":
+                # the reason first: the footer is cut to the pane's width
+                sub["msg"] = ("nothing was approved: %s (no clean key mark when : was typed); type : again in a "
+                              "second, or reopen the info pane" % sub["refused"])
+                sub["refused"] = None
+            elif token in ("esc", "ctrl-c"):
+                sub["refused"], sub["msg"] = None, "nothing typed, nothing recorded"
+            return None
         if token == ":":
             if sub["keysIdle"] is None:
-                sub["msg"] = ("no clean key mark yet (a tmux hook that can type, or the kit's key options were set); "
-                              "type : again in a second, or reopen the info pane")
+                import fleet_info_pane_send as ips
+                why = ips.no_mark_why(self.tmux, "{pane}") or "a tmux hook that can type, or the kit's key options " \
+                                                                 "were set"
+                sub["refused"] = why
+                sub["msg"] = "no clean key mark yet (%s); type : again in a second, or reopen the info pane" % why
             else:
-                sub["prompt"], sub["mark"], sub["msg"] = "", sub["keysIdle"], ""
+                sub["prompt"], sub["mark"], sub["msg"], sub["refused"] = "", sub["keysIdle"], "", None
             return None
         if sub["card"]:
             if act == "close":

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `test_info_pane_send.py` no longer fails about 1 run in 8 (fixes #696), and the info pane no longer treats part of a refused `:send N` as navigation. Three causes, each proven in an isolated VM by changing one factor. (1) A `:` typed while the pane has no clean key mark (a foreign key-injecting hook, the kit's hooks missing, its key options set) was refused, but the keys after it went through as navigation, so a digit switched views and Enter ran the list row. A refused `:` now takes its whole line up to Enter or Esc, and Enter names the reason (base failed 10/10 with the hook held until the pane saw it; the fix passed 10/10). (2) The test's cursor walk pressed `g` then only `j`, so when a draft's `verify` landed a second after its `add` it moved above the cursor's row and `j` never reached it (base 5/10 with verify forced to the next second, fix 10/10). The test now moves one `j` or `k` at a time toward the row, each waited for on the screen. (3) The pane's own alert row for a moved key counter can come after the next test took its count; the refusal tests now wait for it (old test 9/10 red with the row 3 to 4s late; new test 20/20 green with it 2, 4 or 5s late). The fixed waits in `esc` and `armed` are now polls.
+
 ## v1.0.13 (2026-12-13)
 
 ### Fixed

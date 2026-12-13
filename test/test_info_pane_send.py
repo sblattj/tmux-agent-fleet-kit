@@ -30,6 +30,7 @@ from own_tmux import kill_own_tmux  # noqa: E402
 FLEET = os.environ.get("INFO_PANE_SEND_TEST_FLEET") or os.path.join(ROOT, "bin", "fleet")
 SESSION = "ipsend"
 CARD = re.compile(r"Send card: (\d+) (\S+) ([0-9a-f]+)")
+ROW = re.compile(r"^([> ]) (\S+) +teams +room-", re.M)
 
 
 def wait(fn, secs=20.0, step=0.1):
@@ -195,23 +196,40 @@ class InfoPaneSend(unittest.TestCase):
         self.esc()
         self.type(self.human, "3")
         self.assertTrue(wait(lambda: mid in self.screen() and "room-" + mid in self.screen()), self.screen())
-        self.type(self.human, "g")
-        at = re.compile(r"^> %s\b" % re.escape(mid), re.M)
-        for _ in range(8):
-            if wait(lambda: at.search(self.screen()), 1.5):
-                break
-            self.type(self.human, "j")
-        self.assertTrue(at.search(self.screen()), self.screen())
+        self.cursor_to(mid)
         self.type(self.human, "\r")
         got = wait(lambda: CARD.search(self.screen()))
         self.assertTrue(got and got[2] == mid, self.screen())
         return int(got[1]), got[3]
 
+    def rows(self):
+        """(ids top to bottom, the id the cursor is on or None) of the outbox list on the screen. The detail line
+        reads "teams to room-", so only list rows match."""
+        got = ROW.findall(self.screen())
+        return [i for _, i in got], next((i for c, i in got if c == ">"), None)
+
+    def cursor_to(self, mid):
+        """Issue #696: move the cursor onto mid's row one j or k at a time, each waited for on the screen (a key the
+        pane reads late is never followed by another, so the cursor can't overshoot the row)."""
+        for _ in range(20):
+            ids, at = self.rows()
+            if at == mid:
+                return
+            self.assertIn(mid, ids, self.screen())
+            self.type(self.human, "j" if at not in ids or ids.index(at) < ids.index(mid) else "k")
+            self.assertTrue(wait(lambda: self.rows()[1] != at, 20), self.screen())
+        self.fail("the cursor never reached %s: %s" % (mid, self.screen()))
+
     def esc(self):
-        self.type(self.human, "\x1b")
-        time.sleep(0.15)  # a lone ESC waits for the rest of a sequence: let it stand alone
-        self.type(self.human, "\x1b")
-        time.sleep(0.15)
+        """Esc until no card, prompt or legend is open, each one waited for on the screen."""
+        def closed():
+            return not CARD.search(self.screen()) and not self.footer().startswith(":") and "this legend" not in \
+                self.screen()
+        for _ in range(3):
+            self.type(self.human, "\x1b")
+            if wait(closed, 5):
+                return
+        self.assertTrue(closed(), self.screen())
 
     def armed(self):
         """Type : and Esc as the human until the prompt opens, so the pane has read its key counter."""
@@ -220,10 +238,9 @@ class InfoPaneSend(unittest.TestCase):
             if wait(lambda: self.footer().startswith(":"), 2):
                 self.type(self.human, "\x7f")  # nothing typed yet: backspace keeps the prompt empty
                 self.type(self.human, "\x1b")
-                time.sleep(0.15)
                 return wait(lambda: not self.footer().startswith(":"), 2)
-            time.sleep(1)
-        self.assertTrue(wait(once, 15, 0), self.footer())
+            self.type(self.human, "\x1b")  # issue #696: a refused : takes its line; Esc ends it before the next :
+        self.assertTrue(wait(once, 15, 1), self.footer())
         time.sleep(1.3)  # one idle tick after the Esc: the mark the next prompt takes
 
     # ---- the control
@@ -276,6 +293,10 @@ class InfoPaneSend(unittest.TestCase):
         self.assertEqual(len(self.approvals()), before, self.approvals()[before:])
         print("PASS %s: refused, nothing recorded (%s)" % (label, self.footer().strip()[:100]))
         self.alerted(label, alerts)
+        # issue #696: the pane's own row for the moved counter comes at its next idle sample, after the prompt closed;
+        # wait for it here, or it lands in the next test's alert count
+        pane = lambda: [r for r in self.alerts()[alerts:] if (r.get("source"), r.get("code")) == ("pane", "keys")]  # noqa: E731
+        self.assertTrue(wait(pane, 10), (label, self.alerts()[alerts:]))
 
     def test_02_send_keys_is_refused(self):
         self.refused_keys("send-keys", "sk", lambda n: self.tmux("send-keys", "-t", self.pane, ":send %d" % n, "Enter"))
@@ -462,6 +483,27 @@ class InfoPaneSend(unittest.TestCase):
             self.no_approval("typed words, Enter from send-prefix", "prefix", inject, ("nothing was approved",))
         finally:
             self.tmux("set-option", "-g", "prefix", "C-b")
+
+    def test_15_a_send_typed_while_the_mark_is_off_is_refused_whole(self):
+        """Issue #696: a foreign hook that can type is on the server, and the pane has seen it (its alert row), when
+        the human types ':send N' and Enter in one go. The : is refused and the rest of that line goes with it: the
+        digit switches no view, the Enter opens nothing, the footer says why and nothing is approved."""
+        n, v = self.draft("during")
+        before, alerts = len(self.approvals()), len(self.alerts())
+        self.armed()
+        self.tmux("set-hook", "-g", "after-list-panes[9]", "send-keys -t %s x" % self.pane)
+        try:
+            self.assertTrue(wait(lambda: any(r["code"] == "hooks" for r in self.alerts()[alerts:]), 20), self.alerts())
+            self.type(self.human, ":send %d\r" % n)
+            self.assertTrue(wait(lambda: "nothing was approved" in self.footer(), 15), self.footer())
+            self.assertIn("after-list-panes[9]", self.footer())  # the reason the pane had no mark
+            self.assertIn("[3 outbox]", self.screen())
+            self.assertTrue(CARD.search(self.screen()), self.screen())
+            time.sleep(1.5)  # an absence window: no approval row may follow
+            self.assertEqual(len(self.approvals()), before, self.approvals()[before:])
+            print("PASS a send typed while the mark is off: refused whole (%s)" % self.footer().strip()[:110])
+        finally:
+            self.tmux("set-hook", "-gu", "after-list-panes[9]", check=False)
 
     def test_14_options_the_fleet_sets_all_the_time_leave_a_typed_send_alone(self):
         n, v = self.draft("calm")

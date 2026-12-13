@@ -180,6 +180,19 @@ def mark_now(tm, pane):
     return "|".join([c, t.strip()] + prefixes)
 
 
+def no_mark_why(tm, pane):
+    """Why mark_now has no mark right now, in require_keys' words (issue #696: the pane names it when it refuses a
+    prompt), or "" when it can't tell (the state that took the mark is gone already)."""
+    ok, why = hooks_ok(tm, pane)
+    if not ok:
+        return why
+    if "o" in (tm("show-options", "-g", "-q", "-v", TAMPER) or ""):
+        return "a tmux command set the info pane's key counters"
+    if counter(tm, pane) is None:
+        return "the info pane's key counter can't be read"
+    return ""
+
+
 # ---- process facts (fleet_outbox's own helpers, bound by bind()) ---------------------------------------------------
 
 class Core:

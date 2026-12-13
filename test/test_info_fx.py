@@ -300,6 +300,38 @@ class ViewTriggers(unittest.TestCase):
         self.assertEqual([r["source"] for r in rows], ["pane", "pane"])
         print("PASS the pane's own check: one alert when its count moved, one when its mark went bad, none per tick")
 
+    def test_a_refused_colon_takes_its_whole_line(self):
+        """Issue #696: ':send 4' and its Enter typed while the pane has no clean key mark. The : is refused, and the
+        rest of that line is the refusal's too: the 4 switches no view, the Enter runs nothing, and the footer ends
+        on the refusal. A : typed once the mark is back opens the prompt."""
+        others = [types.SimpleNamespace(name=n) for n in ("lanes", "calls")]
+        vs = others + [self.view] + [types.SimpleNamespace(name=n) for n in ("desks", "usage")]
+        self.st.update(legend=False, prompt=None)
+        sub = self.view.sub(self.st)
+        sub["card"] = {"id": "d-4", "number": 4, "version": "abc123", "lines": ["card"], "way": "send"}
+        sub["keysIdle"] = None
+        for t in list(":send 4") + ["tab", "s", "q", "enter"]:
+            views.apply(t, self.st, {"outbox": [{"id": "d-4"}]}, vs)
+        self.assertEqual(self.st["view"], "outbox")
+        self.assertIsNone(self.st.get("prompt"))
+        self.assertEqual(self.calls, [])
+        foot = self.view.footer(130, self.st)
+        self.assertIn("nothing was approved", foot)
+        self.assertIn("no clean key mark", foot)
+        self.assertIn("the kit's", foot)  # FakeTm shows no hooks: the reason is named, not guessed
+        self.assertIsNotNone(sub["card"])
+        print("PASS a refused : takes ':send 4', Tab, s, q and Enter: no view switch, nothing run, the refusal stays")
+        sub["keysIdle"] = "1|t|C-b|None"
+        views.apply(":", self.st, {"outbox": []}, vs)
+        self.assertEqual(self.view.footer(130, self.st), ":_")
+        print("PASS a : typed once the mark is back opens the prompt")
+        views.apply("esc", self.st, {"outbox": []}, vs)
+        sub["keysIdle"] = None
+        for t in (":", "4", "esc", "4"):
+            views.apply(t, self.st, {"outbox": []}, vs)
+        self.assertEqual(self.st["view"], "desks")
+        print("PASS Esc ends a refused line: the next 4 is a frame key again")
+
     def test_a_tick_inside_a_second_calls_no_tmux(self):
         n = []
         ips.mark_now = lambda tm, pane: n.append(1) or "1|t|C-b|None"
