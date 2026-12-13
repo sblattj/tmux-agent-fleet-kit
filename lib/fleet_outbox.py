@@ -2590,6 +2590,7 @@ def cmd_send(a):
         if undelivered:
             kept = living.record_not_delivered(a.id, ap["approval"], noted)
             why = living.why_not_sent(settings["command"], out)
+            living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
             if kept:
                 desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. The approval still counts for one retry, "
                                  "so OUTBOX can send it again with no new card" % why)

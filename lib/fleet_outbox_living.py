@@ -6,7 +6,8 @@ approvals and the send; it calls in here for five things:
               somebody wrote the combined text (fleet outbox merge).
   reminders   one line to DECIDE when a draft has waited FIRST_REMINDER, then every REPEAT_REMINDER.
   unclear     a delivery nobody could confirm is checked once, read-only, then asked about once. It is never retried.
-  switches    Teams and Messages each have a switch in outbox.json, off by default. Without one the way out is a copy.
+  switches    Teams, Messages and Jira each have a switch in outbox.json, off by default. Without one the way out is a
+              copy.
   damage      a ledger row that can't be read is set aside, ROUTE hears it once, and the other drafts go on.
 
 `fleet tick` triggers the checks (fleet outbox tick). With no tick nothing is reminded or asked; after a day without one
@@ -30,6 +31,7 @@ import time
 import unicodedata
 import uuid
 
+import fleet_jira_send as jira
 import fleet_messages_send as messages
 
 # The waiting times, all in seconds. Change them here only.
@@ -42,7 +44,8 @@ TICK_ADAPTER_TIMEOUT = (float(os.environ["FLEET_OUTBOX_TICK_ADAPTER_TIMEOUT"])
 TICK_LOCK_WAIT = (float(os.environ["FLEET_OUTBOX_TICK_LOCK_WAIT"])
                   if os.environ.get("FLEET_OUTBOX_TICK_LOCK_WAIT") else 5)  # a tick waits this long for the ledger, then leaves it to the next one; tests shorten it: FLEET_OUTBOX_TICK_LOCK_WAIT (issue #611)
 
-SWITCHED_APPS = ("teams", "messages")
+SWITCHED_APPS = ("teams", "messages", "jira")
+BUILTINS = {"messages": messages, "jira": jira}  # the kit's own senders, by app (send.builtin)
 SENDER = "OUTBOX"
 NOT_SENT = "not-sent"
 EARLIER_TEXT = "earlier-text-sent"
@@ -628,10 +631,11 @@ def read_config(cfg, path):
     if not (isinstance(apps, list) and all(isinstance(x, str) for x in apps)):
         raise ob.Fail("outbox config %s: send.apps must be a list of app names" % path)
     builtin = send.get("builtin") or []
-    if not (isinstance(builtin, list) and all(x == "messages" for x in builtin)):
-        raise ob.Fail("outbox config %s: send.builtin can only list messages" % path)
+    if not (isinstance(builtin, list) and all(x in BUILTINS for x in builtin)):
+        raise ob.Fail("outbox config %s: send.builtin can only list %s" % (path, " and ".join(BUILTINS)))
     if set(builtin) & set(apps):
-        raise ob.Fail("outbox config %s: messages can't be in both send.apps and send.builtin" % path)
+        raise ob.Fail("outbox config %s: %s can't be in both send.apps and send.builtin"
+                      % (path, " and ".join(sorted(set(builtin) & set(apps)))))
     codes = send.get("not_delivered_exit") or []
     if not (isinstance(codes, list) and all(type(x) is int and x > 0 for x in codes)):
         raise ob.Fail("outbox config %s: send.not_delivered_exit must be a list of exit codes > 0" % path)
@@ -639,7 +643,7 @@ def read_config(cfg, path):
         raise ob.Fail("outbox config %s: an exit code can't be both unconfirmed and not delivered" % path)
     # on only for a literal true, like send.enabled
     return {"switches": {app: switches.get(app) is True for app in SWITCHED_APPS}, "sendApps": apps,
-            "sendBuiltin": builtin,
+            "sendBuiltin": builtin, "jira": cfg.get("jira"),
             "notDeliveredExit": codes, "copy": {"command": copy.get("command")}}
 
 
@@ -647,15 +651,21 @@ def for_app(cfg, app):
     """The config a draft for this app is approved and sent with. Only an app in send.builtin has other settings."""
     if app not in cfg["sendBuiltin"]:
         return cfg
-    return {**cfg, "notDeliveredExit": [messages.NOT_SENT], "send": {
-        **cfg["send"], "snapshot": True, "command": [messages.BUILTIN, "{approval_file}"],
-        "unconfirmed_exit": [messages.UNCLEAR]}}
+    own = BUILTINS[app]
+    return {**cfg, "notDeliveredExit": [own.NOT_SENT], "send": {
+        **cfg["send"], "snapshot": True, "command": [own.BUILTIN, "{approval_file}"],
+        "unconfirmed_exit": [own.UNCLEAR]}}
 
 
 def bound_chat(cfg, app, m):
     """The exact chat the kit's own sender would use now. It is part of the approval, so another chat needs a new card.
     Empty for every other sender and while the app is off."""
-    if app not in cfg["sendBuiltin"] or not cfg["switches"][app] or not cfg["send"]["enabled"] or sys.platform != "darwin":
+    if app not in cfg["sendBuiltin"] or not cfg["switches"][app] or not cfg["send"]["enabled"]:
+        return {}
+    if app == "jira":  # the issue on the configured host: another host needs a new card (issue #709)
+        return {"chatId": jira.target((cfg["jira"] or {}).get("api") if isinstance(cfg["jira"], dict) else None,
+                                      m.get("threadId"))}
+    if sys.platform != "darwin":
         return {}
     return {"chatId": messages.chat_of(m.get("threadId"))}
 
@@ -663,15 +673,35 @@ def bound_chat(cfg, app, m):
 def chat_kind(chat):
     """"one person" or "a group" for a chat id of the kit's own sender. Another sender's ids say nothing about that."""
     where = messages.target(chat)
-    return where and {"person": "one person", "group": "a group"}[where[0]]
+    return (where and {"person": "one person", "group": "a group"}[where[0]]) or jira.kind(chat)
 
 
 def sender_argv(command):
-    return [sys.executable, messages.__file__] + command[1:] if command[0] == messages.BUILTIN else command
+    own = next((x for x in BUILTINS.values() if command[0] == x.BUILTIN), None)
+    return [sys.executable, own.__file__] + command[1:] if own else command
 
 
 def why_not_sent(command, out):
-    return (command[0] == messages.BUILTIN and messages.reason_of(out)) or "the adapter proved that nothing went out"
+    own = next((x for x in BUILTINS.values() if command[0] == x.BUILTIN), None)
+    return (own and own.reason_of(out)) or "the adapter proved that nothing went out"
+
+
+def ask_auth(command, out):
+    """Issue #709: the Jira sender proved nothing went out because its token didn't resolve or was refused. AUTH owns
+    tokens, so it gets one ask per such attempt (an attempt is the human's own send N, at most two per approval). The ask
+    names the setting, never the host or a value. A failure to ask is printed and changes nothing else."""
+    what = command[0] == jira.BUILTIN and jira.AUTH_ASK.get(jira.code_of(out))
+    if not what:
+        return
+    fleet = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
+    try:
+        p = subprocess.run([fleet, "auth", "ask", "--what", what], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=60)
+        if p.returncode:
+            raise OSError("exit %d" % p.returncode)
+    except (OSError, subprocess.SubprocessError) as e:
+        print("WARN AUTH could not be asked for the Jira token (%s): hand it over with fleet auth ask --what \"%s\""
+              % (e, what))
 
 
 def takes_snapshot(send):
@@ -787,6 +817,12 @@ def way(cfg, app, m=None):
         return "copy", "the %s switch is off: set switches.%s to true in %s" % (app, app, path)
     if not cfg["send"]["enabled"]:
         return "copy", "sending is off: set send.enabled to true in %s" % path
+    if own and app == "jira":
+        why = jira.refusal(cfg["jira"], m)
+        if why:
+            return "copy", "%s (jira in %s)" % (why, path) if m is None or why == jira.settings_error(cfg["jira"]) else why
+        return "send", "the switch is on and the kit posts it as one Jira comment%s" % (
+            " on issue " + m["threadId"] if m is not None else "")
     if own:
         why = messages.refusal(m)
         if why:

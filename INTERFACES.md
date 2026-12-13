@@ -1217,12 +1217,28 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   pressing Send (a press that may have happened exits 3), so `"not_delivered_exit": [1, 2]` (the shipped examples) is safe with them; older whosaid
   also exits 1 after a press, so leave the list empty there. Exit 4: the way in `outbox.json` is no longer the one the card showed (a switch was
   turned off, for example), and nothing was sent. Writes DECIDE `[outbox result APPROVAL] Draft N (ID): sent|unclear|not sent`.
-- `send.builtin` (default `[]`, only `messages`, #512): apps the kit sends itself, with `lib/fleet_messages_send.py APPROVAL_FILE`
+- `send.builtin` (default `[]`, `messages` and `jira`, #512, #709): apps the kit sends itself, with `lib/fleet_messages_send.py APPROVAL_FILE`
   (macOS). It ignores `send.command`, `send.snapshot` and both exit-code lists. An app can't be in both `send.apps` and
   `send.builtin`. With `send.apps: []` no `send.command` is needed. Exit 0: sent, `{"ok": true, "messageId": GUID}`, proven by the
   new row in the Messages database. Exit 3: nothing was sent, `{"ok": false, "sent": false, "reason": CODE}`. Exit 4: unclear.
   `FLEET_MESSAGES_PROOF_WAIT` shortens the 20 s wait for proof (tests). The card of a Messages draft also has
   `Goes to: one person` or `Goes to: a group`, when the chat's id says which.
+- Jira (`send.builtin` lists `jira`, #709): `lib/fleet_jira_send.py APPROVAL_FILE`, any system. Needs `switches.jira` and an
+  outbox.json block `"jira": {"api": "https://HOST", "auth": {"type": "basic"|"bearer", "user": "...", "token": REF}}`: `api`
+  is an origin only (https, or plain http to a loopback host), `user` only with `basic`, and `token` a `keychain:` or `cmd:`
+  reference (an `env:` reference or a value makes the draft go by copy). The draft's `--thread` is the issue key
+  (`[A-Z][A-Z0-9_]*-N`); attachments go by copy. The card binds `chatId` `<api>/browse/<KEY>` and shows
+  `Goes to: Jira issue KEY on HOST`, so another host needs a new card. The sender resolves the token in its own process from the
+  reference's stdout and puts it only in the Authorization header. It converts the Markdown to Jira wiki markup (links
+  `[label|url]`, `*bold*`, `_italic_`, `{{code}}`, fences as `{noformat}`, `*`/`#` lists, `hN.` headings, `bq.` quotes; every
+  other markup character escaped) and makes one `POST /rest/api/2/issue/KEY/comment` with no redirect, no proxy and no other
+  origin. Exit 0: `{"ok": true, "messageId": "jira-comment:ID"}` from a 2xx whose JSON names the comment id. Exit 3, nothing sent:
+  stopped before a byte was written (`not-approved`, `text`, `too-long` above 32000 characters, `target`, `attachments`,
+  `no-host`, `host-changed`, `no-auth`, `no-token`, `no-answer` when the connect fails) or a complete 4xx answer
+  (`http-400`, `http-401`, `http-403`, `http-404`, `http-413`, `http-429`, `http-4xx`); the server's text is never passed on.
+  Exit 4, unclear: a timeout, reset, 3xx, 5xx or 2xx without a comment id after the request was written. On `no-token` and
+  `http-401` OUTBOX runs `fleet auth ask --what "outbox jira send: ..."` once per attempt (the text names the setting, never
+  the host). `FLEET_JIRA_SEND_TIMEOUT` shortens the 45 s answer wait (tests).
 - `mark-sent ID [--version V] [--message MID] [--confirmed]`: the live DECIDE desk, which must pass the shown version, or the
   human's own shell. `--by` is accepted and ignored. Exit 4: the draft changed since the card. From DECIDE it records only on
   one post of the human's own in the chat (`sentProof: chat`) or with `--confirmed` after its question (#619); otherwise it
@@ -1289,8 +1305,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   copy). Voids an unused approval first and names attachments to add by hand. The human sends it and types `sent NUMBER` in DECIDE.
 - `answer ID sent|not-sent --attempt A`: the live DECIDE desk only, the human's answer about an unclear delivery. `not-sent` sends
   nothing. An answer about an older attempt is refused.
-- `switches [--json]`: for teams, messages, email and slack the switch, the way (`send` or `copy`) and the reason. `send` needs
-  `switches.<app>` JSON `true` (only `teams` and `messages` have one), the app in `send.apps` (default `["teams"]`) or
+- `switches [--json]`: for teams, messages, jira, email and slack the switch, the way (`send` or `copy`) and the reason. `send` needs
+  `switches.<app>` JSON `true` (only `teams`, `messages` and `jira` have one), the app in `send.apps` (default `["teams"]`) or
   `send.builtin`, and `send.enabled`. An app in `send.apps` also needs `send.snapshot: true` and `{approval_file}` in `send.command`
   (the `whosaid` format reads drafts with `adapter.show`, default `whosaid drafts show ID --json`, #593); the reason names those that
   are missing. With the `whosaid` format only a draft that is

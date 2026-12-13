@@ -435,10 +435,30 @@ never message text; the adapter's error output is not logged either, because it 
              "posted": [argv, "{thread}", "{since}", "{body_file}"], "arrived": [argv, "{thread}", "{since}", "{body_file}"]},
  "send": {"enabled": false, "snapshot": true, "command": [argv, "{id}", "{approval}", "{approval_file}"],
           "apps": ["teams"], "not_delivered_exit": []},
- "switches": {"teams": false, "messages": false}, "copy": {"command": [argv, "{body_file}"]}}
+ "switches": {"teams": false, "messages": false, "jira": false}, "copy": {"command": [argv, "{body_file}"]},
+ "jira": {"api": "https://jira.example.com", "auth": {"type": "basic", "user": "me@example.com", "token": "keychain:NAME"}}}
 ```
 
 A send needs the app's switch, `send.enabled` and the app in `send.apps` or `send.builtin`. Without all three the draft is copied by hand.
+
+### Jira comments (#709)
+
+With `"jira"` in `send.builtin`, `switches.jira` and `send.enabled` on, a draft added with `--app jira --thread ABC-12` goes
+out as one comment on issue ABC-12, on the human's own `send N` for its card, like a Teams or Messages draft. Off by default.
+
+- **Host per fleet.** `jira.api` is the origin (no path): https, or plain http to this machine only. The card binds
+  `<api>/browse/<KEY>` and says `Goes to: Jira issue KEY on HOST`; another host needs a new card.
+- **Token from AUTH.** `jira.auth.token` is a `keychain:` or `cmd:` reference, which AUTH fills; `env:` is refused, so the
+  token is never in an environment. `lib/fleet_jira_send.py` resolves it in its own process from the reference's stdout and
+  puts it only in the Authorization header (`basic` with `user`, for Jira Cloud's API tokens; `bearer` for a personal access
+  token). When it doesn't resolve, or Jira answers 401, nothing was sent and OUTBOX files one `fleet auth ask`.
+- **Once.** One `POST /rest/api/2/issue/KEY/comment`, no redirect, no proxy, no retry, guarded per snapshot like the
+  Messages sender. Nothing written yet, or a complete 4xx: not sent, with a fixed reason, and the approval keeps its one
+  retry as for Teams. Written and no comment id back (timeout, reset, 3xx, 5xx): delivery unclear, never retried, and
+  DECIDE asks whether it arrived.
+- **Format.** The Markdown of the draft becomes Jira wiki markup: links stay links, bold, italic, code, fences, lists,
+  headings and quotes carry over, and every other markup character is escaped, so the comment can't mention or link
+  anything the approved text didn't.
 
 `stage ID` on a draft that is already staged runs nothing and exits 1 ("already staged"). `stage ID --replace` runs
 `adapter.replace` to put it back in its chat (whosaid format default: `adapter.stage` plus `--replace`; `replace` needs
