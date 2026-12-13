@@ -284,9 +284,11 @@ assert m, "no developer_instructions"
 text = m.group(1)
 # issue #671: a Codex OUTBOX runs sandboxed, and its toml alone carries the one line that sends it through the outbox tool
 if sys.argv[1].endswith("/outbox.codex.toml"):
-    extra = [l for l in text.split("\n") if l.startswith("- On codex your shell runs in a sandbox (issue #671)")]
-    assert len(extra) == 1, "no #671 sandbox line"
-    text = text.replace(extra[0] + "\n", "", 1)
+    # last, after the role text: fleet doctor's desk-role check wants the install to start with outbox.md
+    body, _, last = text.rstrip("\n").rpartition("\n")
+    assert last.startswith("- On codex your shell runs in a sandbox (issue #671)"), "no #671 sandbox line at the end"
+    assert "issue #671): it can't write" not in body, "a second #671 sandbox line"
+    text = body
 assert text.rstrip("\n") == md.rstrip("\n"), "text differs from md"
 m2 = re.search(r'\[mcp_servers\.fleet\]\nenabled_tools = \[(.*?)\]', toml)
 assert m2, "no enabled_tools"
