@@ -26,6 +26,10 @@
 ### Added
 
 - `fleet tmux-socket restart --dry-run | --apply` restarts the fleet's tmux server on its own socket (fixes #712), for a server that went bad (on macOS a server can lose local-network access, and one started from inside it keeps the fault). It is the move's flow on the same socket: the dry run shows the plan and changes nothing; `--apply` runs only from a plain terminal outside tmux and only after you type `restart` (no `--yes`, piped input refused), backs up the roster, writes a rollback note, stops the server with `tmux -L <socket> kill-server`, waits until the old server process is gone (a FAIL stops before the restore), runs `fleet restore` and prints PASS/FAIL lines. ROUTE or the human only.
+### Added
+
+- `fleet desks move DESK --cli C|--back|--recover` (fixes #660): continue a standing desk on another CLI (to and from codex and agy as well as claude), from a fresh handoff, in its own place, the way `fleet move` does for a parked worker. The desk's lane lock is held through the stop and the launch, a move record is written first, a launch that fails is rolled back to the old session by the runner, `--back` resumes the session the desk left (kept on the roster row as `deskMoves`), and `--recover` finishes or undoes a move that was cut off. Refused before anything stops: the same CLI, no session id or handoff, a binary that does not resolve, a role install that is not current, OUTBOX on codex.
+- ROUTE can move itself (fixes #661): `fleet desks move ROUTE --cli C` runs detached in the fleet-bg session like `fleet desks restart`, so it outlives ROUTE's old pane, and a relay agent that ran as a side run of the desk is started again once the desk is on its final session (or after a rollback). The outcome line always says what became of the relay agent.
 
 ### Changed
 

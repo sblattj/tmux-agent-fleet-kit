@@ -131,6 +131,7 @@ test_desks_layout_zoom.sh	22.0
 test_desks_layout_recovery.sh	4.4
 test_desks_layout_rollback.sh	51.2
 test_desks_listen.sh	58.6
+test_desks_move.sh	120.0
 test_desks_off.sh	29.1
 test_desks_off_cron_wake.py	0.2
 test_desks_off_damaged.py	3.9

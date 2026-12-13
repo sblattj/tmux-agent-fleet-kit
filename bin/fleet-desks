@@ -3,6 +3,8 @@
 # docs/design/auth-desk.md). Dispatched as `fleet desks`.
 #
 #   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D...]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
+#                  (--moving D is internal to fleet desks move: D starts fresh on --cli even when parked, its saved CLI,
+#                  model and effort left behind, issue #660)
 #   fleet desks layout show|hide AUTH|INBOX|OUTBOX   request or hide an optional desk pane
 #   fleet desks layout show|hide BROWSER-JOBS   request or hide the on-demand browser pane from an unscoped shell
 #   fleet desks layout enable    turn the adaptive layout on for this tmux session, inside tmux too; moves live desks only
@@ -22,6 +24,10 @@
 #   fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #                        restart one desk on its own session once it is idle, from a detached fleet-bg window; a desk
 #                        may run it on itself, ROUTE on any desk (issue #161, bin/fleet-desks-restart)
+#   fleet desks move DESK --cli C|--back|--recover [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
+#                        continue one desk on another CLI from a fresh handoff (--cli), return to the session it had
+#                        before (--back), or finish or undo a move that stopped half way (--recover); the same detached
+#                        runner as restart, so ROUTE can move itself, and the relay agent starts again (issues #660, #661)
 #
 # Builds three split windows in the fleet session, each desk an LLM lane (mode desk, never parked):
 #   deskA   AUTH (left top, role auth, 40%) over ROUTE (left bottom, role route) | DECIDE (whole right, role decide)
@@ -239,7 +245,7 @@ if [ "${1:-}" = layout ]; then
   esac
 fi
 case ${1:-} in off|on|off-list) exec env FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" "$@" ;; esac  # issue #268
-if [ "${1:-}" = restart ]; then  # issue #161; an off desk (#268) comes back only with fleet desks on
+if [ "${1:-}" = restart ] || [ "${1:-}" = move ]; then  # issue #161 (#660: move); an off desk (#268) comes back only with fleet desks on
   for a in "${@:2}"; do
     ad=$(printf '%s' "$a" | tr a-z A-Z); ! gone "$ad" || die "$(gone_msg "$ad")"
     case $ad in AUTH|WATCH|LEARN|BROWSE|LISTEN|OUTBOX|INBOX) ! unsure "$ad" || unsure_die "$ad" ;; esac
@@ -247,6 +253,7 @@ if [ "${1:-}" = restart ]; then  # issue #161; an off desk (#268) comes back onl
   for a in "${@:2}"; do
     case $a in -*) ;; *) ad=$(printf '%s' "$a" | tr a-z A-Z); ! desk_off "$ad" || die "$ad is off (fleet desks off): fleet desks on $ad brings it back"; break ;; esac
   done
+  if [ "$1" = move ]; then shift; exec bash "$BINDIR/fleet-desks-restart" --move "$@"; fi
   shift; exec bash "$BINDIR/fleet-desks-restart" "$@"
 fi
 if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/LISTEN automation state
@@ -278,7 +285,7 @@ if [ "${1:-}" = status ]; then # issue #142: each desk's pane, plus WATCH/LEARN/
 fi
 [ "${1:-}" = up ] || usage
 shift
-cli= model= effort= dir= noproof=0 dry=0 hdir= resume=0 only= reopen= rprompt=
+cli= model= effort= dir= noproof=0 dry=0 hdir= resume=0 only= reopen= rprompt= moving=
 while [ $# -gt 0 ]; do
   case $1 in
     --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
@@ -291,6 +298,7 @@ while [ $# -gt 0 ]; do
     --only) [ $# -ge 2 ] || usage; only=$2; shift 2 ;;
     --reopen) [ $# -ge 2 ] || usage; reopen=$(printf '%s' "$2" | tr a-z A-Z); shift 2 ;;  # fleet reopen of desk D
     --resume-prompt) [ $# -ge 2 ] || usage; rprompt=$2; shift 2 ;;  # issue #246: fleet desks restart's re-arm prompt
+    --moving) [ $# -ge 2 ] || usage; moving=$(printf '%s' "$2" | tr a-z A-Z); shift 2 ;;  # issue #660: fleet desks move
     --dry-run) dry=1; shift ;;
     -h|--help) usage ;;
     *) die "unknown argument $1" ;;
@@ -306,6 +314,10 @@ command -v jq >/dev/null 2>&1 || die "missing dependency: jq"
 [ -z "$reopen" ] || ! desk_off "$reopen" || die "$reopen is off (fleet desks off): fleet desks on $reopen brings it back"
 [ -z "$rprompt" ] || { [ "$resume" = 1 ] && [ -n "$reopen" ]; } || die "--resume-prompt needs --resume and --reopen D (it goes to D's resume only)"
 [ -z "$rprompt" ] || [ -s "$rprompt" ] || die "--resume-prompt $rprompt: no such file, or empty"
+# issue #660: a move starts D fresh on the new CLI; resuming or reopening D would pin its saved CLI again
+[ -z "$moving" ] || { [ -n "$cli" ] && [ "$resume" = 0 ] && [ -z "$reopen" ] && [ "$(printf '%s' "$only" | tr a-z A-Z)" = "$moving" ]; } ||
+  die "--moving D is internal to fleet desks move: it needs --cli C and --only D, without --resume or --reopen"
+[ -z "$moving" ] || ! desk_off "$moving" || die "$moving is off (fleet desks off): fleet desks on $moving brings it back"
 command -v tmux >/dev/null 2>&1 || die "missing dependency: tmux"
 [ -n "$dir" ] || dir=${FLEET_DIR:-$PWD}
 only_set=
@@ -415,6 +427,7 @@ src_word() { case $1 in cost-mode) printf 'cost mode' ;; kit) printf 'kit defaul
 idle_parked() { # desk -> 0 when it was idle-parked on purpose (issue #143/#147, parked_by_design: the roster idleParked
   # stamp, or for a row without one, idle_park set now); never the desk --reopen names (fleet reopen is bringing it back)
   [ "$1" != "$reopen" ] || return 1
+  [ "$1" != "${moving:-}" ] || return 1  # issue #660: fleet desks move is bringing it back on another CLI
   [ -z "$DAMAGED" ] || return 1  # no message reopens a parked desk now, so wanted() decides
   ! desk_off "$1" || return 0  # issue #268: off until fleet desks on
   parked_by_design "$1" "$(role_val "$(printf '%s' "$1" | tr A-Z a-z)" idle_park)"
@@ -502,7 +515,7 @@ launch_desk() { # desk [extra fleet launch args...]
     fi
     echo "$d has no session to resume; it starts a new one"
   fi
-  if { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; then
+  if { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ "$d" != "$moving" ] && [ -n "$(roster_get "$d" effortSource)" ]; then
     # The replacement still belongs to the existing desk when its transcript is gone.
     reuse=--reuse-settings
   fi

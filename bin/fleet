@@ -57,6 +57,10 @@
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
 #                                                       restart one desk on its own session, detached, once it is idle;
 #                                                       a desk on itself, or ROUTE on any desk (bin/fleet-desks-restart)
+#   fleet desks move DESK (--cli C | --back | --recover) [--timeout S] [--no-proof] [--wait] [--dry-run]
+#                                                       continue one desk on another CLI (fresh session on its handoff),
+#                                                       --back to the session it left, rolled back on a failed launch;
+#                                                       ROUTE or the human, ROUTE on itself too (bin/fleet-desks-restart, #660)
 #   fleet desks up [--cli C] [--model M] [--effort E] [--dir D] [--handoff DIR] [--resume] [--only D[,D]] [--reopen D] [--resume-prompt F] [--no-proof] [--dry-run]
 #                                                       the standing desks: windows deskA (AUTH/ROUTE|DECIDE), deskB (WATCH|LEARN/BROWSE) (bin/fleet-desks)
 #   fleet move NAME (--cli CLI | --back | --recover) [--dry-run]  continue a parked worker on another CLI
@@ -3175,7 +3179,7 @@ case $sub in
   release-gate) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-release-gate" "$@" ;;  # issue #646: run|status, records $FLEET_STATE/release-gate/<sha>.json
   test-slot) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-test-slot" "$@" ;;  # issue #675: take|done|lock|unlock|status|run, $FLEET_STATE/test-slots/
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
-  desks) case ${1:-} in status|restart|off-list|layout) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
+  desks) case ${1:-} in status|restart|move|off-list|layout) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart and move guard themselves (issues #161, #660)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
   roles) exec python3 "$ROOT/lib/fleet_roles.py" "$@" ;;  # issue #143: the box's per-role settings file (roles.toml): path|show|get|check|claude-window
   night) case ${1:-} in status|ls-line|''|-h|--help|help) ;; *) role_guard "night ${1:-}" ;; esac  # issue #269

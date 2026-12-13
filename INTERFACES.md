@@ -2140,6 +2140,44 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   self-restart's "returns at once" check waits up to 30 s for the command's exit file, under the `--timeout 60` it
   passes, so a restart that held the caller's pane until the turn ended stays red.
 
+### fleet desks move (bin/fleet-desks-restart --move, lib/fleet_desk_move.py, issues #660 and #661)
+- `fleet desks move DESK (--cli C | --back | --recover) [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]`.
+  ROUTE or the human only (any other role: `only ROUTE or the human move a desk`), ROUTE on itself too. It runs the
+  `fleet desks restart` runner in move mode, detached in a fleet-bg window (`desk-move-DESK`), and shares its lock, so a
+  restart and a move of one desk never run at once.
+- `--cli C`: refused before anything is queued when DESK is already on C, has no session id, `fleet handoff DESK --check`
+  fails, the C binary does not resolve (lib/fleet_cli_bin.sh), C's role install for DESK's role does not start with
+  `roles/<role>.md` (lib/fleet_role_text.py), or OUTBOX on codex. The runner waits for idle, takes DESK's lane lock
+  (`move-locks/DESK.lock`, held through the stop and the launch, so no auto-reopen can race it), writes
+  `$FLEET_STATE/handoff/DESK.md`, writes the record `$FLEET_STATE/desks/DESK.move.json`
+  (`{id, desk, mode, at, from, to, relay, runner}`; `from` holds the row's cli, session_id, model, modelSource, effort,
+  effortSource), stops DESK and runs `fleet desks up --only DESK --cli C --moving DESK --handoff $FLEET_STATE/handoff`:
+  a fresh C session starting on the handoff, in DESK's own place, never `--reuse-settings` or the saved-CLI pin.
+- `--back`: the previous entry of the roster row's `deskMoves` list (refused when there is none, or its claude transcript
+  is gone). The runner writes a fresh handoff of the session it leaves (a WARN if that fails), puts the saved cli and
+  session on the row and resumes it with `desks up --only DESK --resume --reopen DESK` and a return note that points at
+  that handoff: on claude it is the resume's first prompt (`--resume-prompt`); `fleet launch` takes that for claude only,
+  so a desk going back to codex or agy gets the same note in its inbox once it is up. The session it leaves is appended
+  to `deskMoves`, so a second `--back` returns to it.
+- Done: the new pane is live, the row's cli is the target and the session is new (`--cli`) or the saved one (`--back`),
+  and ROLE-CURRENT is ok. Then `from` is appended to `deskMoves`, `lastDeskMove` is set to the record id and the record
+  is removed. Outcome: `desk move of DESK done: A -> B, pane %P -> %Q, session S -> T` plus the relay part and
+  `Back: fleet desks move DESK --back`.
+- Failed launch: the runner stops the new pane, puts `from` back on the row and resumes the old session
+  (`desks up --only DESK --resume --reopen DESK`). `desk move of DESK FAILED: <why>; rolled back: DESK is on its old
+  session S (A) again, pane %R`, or, when that also fails, the record is kept and the line names `--recover`.
+- `--recover` (synchronous, refused while the recorded runner still runs): no record prints `OK DESK: no interrupted
+  desk move`. A live pane on the old session drops the record; a live pane on the target finishes the move; a down desk
+  gets `from` back and its old session resumed. A relay agent that was a side run and is not running is started again.
+- Relay (#661): a relay agent that is a side run of DESK stops with the old pane. A move starts it again under DESK once
+  DESK is on its final session (or after a rollback) and the outcome line says so: `the relay agent stopped with the old
+  pane and was started again (side X -> Y)`, or `the relay agent was not a running side run of DESK`.
+- `fleet desks up --moving DESK` is internal: it needs `--cli` and `--only DESK`, refuses `--resume`/`--reopen`, and makes
+  DESK skip the idle-park check and `--reuse-settings`.
+- Any CLI to any other: the handoff reads the session the desk ran on (claude transcript, codex rollout, agy
+  transcript, kiro, opencode), and `--back` resumes a codex or agy session as `desks up --resume` does.
+- Log: `$FLEET_STATE/log/desk-move-DESK.log`. Test: `test/test_desks_move.sh` (claude, codex and agy, every ordered pair).
+
 ### fleet auto (lib/fleet_auto.py, issue #142)
 - `fleet auto status [watch|learn|listen|all] [--json]`, `fleet auto off [watch|learn|listen|all] [--for D] [--why TEXT]`,
   `fleet auto on [watch|learn|listen|all]`. The desk defaults to `all`. Text: `WATCH auto: on`, `LEARN auto: off (since 14:02,
