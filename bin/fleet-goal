@@ -9,10 +9,12 @@
 #                                       Only the lane that owns the goal: a desk or another lane gets NOT WAITING (#386)
 #   fleet-goal would-wait <goal.json>   read-only, from any session: "WOULD WAIT: <call ids>" (exit 0) or
 #                                       "WOULD NOT WAIT: <why>" (exit 1); no marker, no edit, never ends a goal (#386)
-#   fleet-goal wait <goal.json> --on ROUTE --reason "<what>" [--blocks ID,ID]
+#   fleet-goal wait <goal.json> --on ROUTE --reason "<what>" [--blocks ID,ID] [--resource KEY]
 #                                       a hold from ROUTE (PUBLISH GO, TEST SLOT GO): records open item R<n> (on ROUTE)
 #                                       blocking every phase and gate not in done[] (or --blocks), then waits; only
-#                                       a message from ROUTE re-arms a wait on holds alone (#368)
+#                                       a message from ROUTE re-arms a wait on holds alone (#368). --resource tags the
+#                                       hold with what it waits for (test-slot): fleet tick lists each resource's
+#                                       waiters oldest first, and rechecks any hold 2h old with ROUTE and DECIDE (#713)
 # goal: a string, or an object with title/objective. phases[]: each needs an id. openCalls[]: calls waiting on the
 # decisions desk (legacy name openForHuman is still read).
 # Optional keepTools: ["Workflow"|"ScheduleWakeup"|"ReportFindings"|"all"] keeps those tools in a claude
@@ -376,7 +378,7 @@ def is_hold(q):
     return isinstance(q, dict) and str(q.get('on', '')) in HOLD_ON
 
 
-def add_hold(path, d, on, reason, blocks):
+def add_hold(path, d, on, reason, blocks, resource=None):
     """Issue #368: record (once) an open hold item R<n> on `on` in the goal file; returns the possibly edited d.
     Without --blocks it blocks every phase and gate not yet in done[]. An open hold with the same on and reason is
     reused, so a repeated wait never adds a second one."""
@@ -394,7 +396,10 @@ def add_hold(path, d, on, reason, blocks):
     while 'R%d' % n in used:
         n += 1
     t = now()
-    items.append({'id': 'R%d' % n, 'question': reason, 'status': 'open', 'on': on, 'blocks': blocks, 'at': t})
+    q = {'id': 'R%d' % n, 'question': reason, 'status': 'open', 'on': on, 'blocks': blocks, 'at': t}
+    if resource:  # issue #713: what the hold waits for, so tick can list a resource's waiters in order
+        q['resource'] = resource
+    items.append(q)
     d.setdefault('changelog', []).append({'at': t, 'change': 'hold R%d on %s: %s' % (n, on, reason),
                                          'why': 'fleet-goal wait --on %s' % on})
     tmp = '%s.%d.tmp' % (path, os.getpid())
@@ -455,11 +460,13 @@ def cmd_would_wait(args):
 
 def cmd_wait(args):
     if not args or args[0].startswith('--'):
-        die('usage: fleet-goal wait <goal.json> [--on ROUTE --reason "<what>" [--blocks ID,ID]]')
+        die('usage: fleet-goal wait <goal.json> [--on ROUTE --reason "<what>" [--blocks ID,ID] [--resource KEY]]')
     path = args[0]
-    fl = parse_flags(args[1:], ('--on', '--reason', '--blocks'))
-    if ('--reason' in fl or '--blocks' in fl) and '--on' not in fl:
-        die('--reason and --blocks go with --on ROUTE')
+    fl = parse_flags(args[1:], ('--on', '--reason', '--blocks', '--resource'))
+    if ('--reason' in fl or '--blocks' in fl or '--resource' in fl) and '--on' not in fl:
+        die('--reason, --blocks and --resource go with --on ROUTE')
+    if '--resource' in fl and not re.match(r'^[A-Za-z0-9_.:-]+$', fl['--resource']):
+        die('--resource takes a key like test-slot (letters, digits, _ . : -), not %s' % fl['--resource'])
     if '--on' in fl:
         if fl['--on'] not in HOLD_ON:
             die('--on takes ROUTE (a DECIDE call or an AUTH ask goes in openCalls as Q<n> or A<n>), not %s' % fl['--on'])
@@ -479,7 +486,7 @@ def cmd_wait(args):
         blocks = None
         if '--blocks' in fl:
             blocks = [x.strip() for x in fl['--blocks'].split(',') if x.strip()]
-        d = add_hold(path, d, fl['--on'], fl['--reason'].strip(), blocks)
+        d = add_hold(path, d, fl['--on'], fl['--reason'].strip(), blocks, fl.get('--resource'))
     holds = dict((str(q['id']), str(q['on'])) for q in d.get(open_key(d), [])
                  if is_hold(q) and str(q.get('status', '')).lower() in WAIT_OPEN)
     moved = pr_lanes_wait(d)

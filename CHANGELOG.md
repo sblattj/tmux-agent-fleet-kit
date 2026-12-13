@@ -20,6 +20,7 @@
 ### Added
 
 - `fleet retire NAME --why TEXT [--dry-run] [--force]` (ROUTE only) closes a parked or stopped worker whose wait is dead, so it stops showing under the burn pane's parked count and in `fleet tick`'s text table. It sets the roster status `done` with the reason and time, moves the goal-wait marker to `archive/retired/`, and keeps the goal file, inbox and session, so a reopen still resumes the lane. It refuses a live lane and a desk, and, unless `--force`, a fresh unread inbox line or a worktree with uncommitted changes (fixes #710).
+- A hold on ROUTE (`fleet-goal wait --on ROUTE`) nobody answered no longer sits unseen: `fleet tick` sends `RECHECK R<n> <lane>: <reason> (<age>)` to ROUTE and DECIDE for every open hold 2h old, parked lanes included and retired ones not, at most once per hold per 2h, and view 1 pins a parked lane's wait again once it is 2h old, marked `park`, with its age. `fleet-goal wait --resource KEY` tags a hold with what it waits for, and tick lists each resource's waiters oldest first (`QUEUE test-slot: ...`) (fixes #713).
 
 ### Changed
 

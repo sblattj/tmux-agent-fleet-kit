@@ -15,8 +15,9 @@ Layout, top to bottom:
                          (full bar = 160k out), used+rest; then what it is doing and the projection basis
   parked lanes         one count line (parked and stopped lanes: no live process, no projection): all of them, how
                          many still wait (shown) and the rest (hidden, issue #710), then one row per parked or stopped
-                         lane whose goal still waits or that has a tabled item (Q731); a retired lane (fleet retire,
-                         roster status done) never has a row
+                         lane whose goal still waits or that has a tabled item (Q731); a parked wait 2h old pins
+                         above instead, marked park (issue #713); a retired lane (fleet retire, roster status done)
+                         never has a row
   desks                1h and 24h out and what each does (no bar: a desk has no goal)
   FLEET                1h and 24h out and cache reads, so far, the rest of all goals, the weekly share per account
 
@@ -299,12 +300,31 @@ def parked_count_lines(p, width, g):
     return [long_ if width_of(long_) <= width else short, "  " + tail]
 
 
+PIN_PARKED_AFTER = 2 * 3600  # issue #713: a parked lane's wait this old pins again, so a dropped hold is seen
+
+
+def parked_wait_age(root, name, extra, calls, now=None):
+    """Seconds a lane with no live process has waited: fleet burn's extra, else its goal-wait marker's time, else
+    its oldest open call's time (a parked lane with no use in 24h has no extra row, #713); None when nothing says."""
+    a = wait_age(extra.get(name))
+    if a is not None:
+        return a
+    now = time.time() if now is None else now
+    m = burn._json(str(root / "goal-wait" / (name + ".json")))
+    ats = [to_epoch(m.get("at"))] if isinstance(m, dict) and isinstance(m.get("at"), str) else []
+    ats = [t for t in ats if t is not None] or [t for t in (to_epoch(c.get("at")) for c in calls
+                                                            if isinstance(c.get("at"), str)) if t is not None]
+    return max(0, round(now - min(ats))) if ats else None
+
+
 def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
     """(pinned, waits). pinned: every LIVE lane whose goal waits on someone (a valid goal-wait marker, as lane-view
     reads it). waits: a parked or stopped lane's wait, and every tabled lane that is not live (Q731): an old goal file
     of a lane with no live process still says it waits on ROUTE, and it must not pin; it shows under the parked
-    count with its wait. A tabled lane never pins: it shows as tabled with its until time. dead: name -> burn state
-    of the lanes in fleet burn's report that are not live (a parked lane with no use in 24h is not in it: park)."""
+    count with its wait, until that wait is PIN_PARKED_AFTER old: then it pins again, marked parked, so a hold
+    nobody answered (#713) is not left calm under the count. A tabled lane never pins: it shows as tabled with its
+    until time. dead: name -> burn state of the lanes in fleet burn's report that are not live (a parked lane with
+    no use in 24h is not in it: park)."""
     out, waits, tabled, dead = [], [], tabled or {}, dead or {}
     try:
         names = sorted(f[:-5] for f in os.listdir(root / "goal-wait") if f.endswith(".json"))
@@ -332,11 +352,14 @@ def pinned_rows(root, roster, extra, live, tabled=None, dead=None):
             continue
         # lane-view writes the reason as "ID question, ID question" for the marker's calls
         calls = [c for c in calls if c.get("id") and re.search(r"(?:^|, )%s(?: |,|$)" % re.escape(str(c["id"])), wait)]
-        row = {"name": name, "parked": state != "live", "reason": wait, "ageSecs": wait_age(extra.get(name)),
+        aged = wait_age(extra.get(name)) if state == "live" else parked_wait_age(root, name, extra, calls)
+        row = {"name": name, "parked": state != "live", "reason": wait, "ageSecs": aged,
                "calls": [{"id": lane_view.clean(c.get("id")), "question": lane_view.clean(c.get("question")),
                           "on": call_on(c)} for c in calls]}
         if state == "live":
             out.append(row)
+        elif aged is not None and aged >= PIN_PARKED_AFTER:
+            out.append(dict(row, state=state, **known))
         else:
             waits.append(dict(row, state=state, tabled=False, **known))
     # the human's calls first (DECIDE, AUTH), then ROUTE's, then the rest; the longest wait first
@@ -415,6 +438,7 @@ def build(now):
     parked = [r for r in d["lanes"] if r["state"] in DEAD]
     pinned, waits = pinned_rows(root, roster, extra, {x["name"] for x in rows}, tabled,
                                 {r["name"]: r["state"] for r in parked})
+    waiting = {w["name"] for w in waits} | {x["name"] for x in pinned if x["parked"]}  # #713: pinned ones too
     rows.sort(key=lambda x: (x["h1Out"] is None, -(x["h1Out"] or 0), x["name"]))
     fx = extra.get("_fleet") if isinstance(extra.get("_fleet"), dict) else {}
     so_far = [_out((extra.get(r["name"]) or {}).get("so_far_total")) if isinstance(extra.get(r["name"]), dict)
@@ -436,10 +460,11 @@ def build(now):
         "pinned": pinned,
         "lanes": rows,
         # every lane with no live process: parked, and stopped (a dead lane, Q731), with the waits of those
-        "parked": {"count": len({r["name"] for r in parked} | {w["name"] for w in waits}),
-                   # issue #710: of that count, the lanes that still wait (rows below the count line), and the rest
-                   "shown": len({w["name"] for w in waits}),
-                   "hidden": len({r["name"] for r in parked} - {w["name"] for w in waits}),
+        "parked": {"count": len({r["name"] for r in parked} | waiting),
+                   # issue #710: of that count, the lanes that still wait (rows below the count line, or pinned
+                   # above once their wait is 2h old, #713), and the rest
+                   "shown": len(waiting),
+                   "hidden": len({r["name"] for r in parked} - waiting),
                    "stopped": sum(1 for r in parked if r["state"] == "stopped"),
                    "h24Out": sum(_out(r["h24"]) or 0 for r in parked),
                    "h24CacheRead": sum((r["h24"] or {}).get("cacheRead", 0) for r in parked),
@@ -733,6 +758,8 @@ def _render(m, width, g, rows=None):
             on = ",".join(sorted({c["on"] for c in p["calls"]})) or ""
             tail = " %s %s" % (on, age(p["ageSecs"])) if on else " " + age(p["ageSecs"])
             what = p["reason"] or ", ".join(c["id"] for c in p["calls"])
+            if p.get("parked"):  # issue #713: a parked lane's old wait pins, marked with its state
+                what = "%s %s" % (p.get("state") or "park", what)
             row = pad("%s %s" % (name_cell(p["name"], name_w, g), what), width - width_of(tail), g) + tail
             tail_n = len(" " + age(p["ageSecs"]))  # the age at the end of the row
             pinned.append(tag("wait-row", fit(row, width, g),
@@ -1115,14 +1142,14 @@ def legend_lines(width, g):
     item("tabl   tabled (fleet table): back at its until time", ("tabl", "dim"))
     item("idle   idle   stop  stopped   park  parked", ("idle", "idle"), ("park", "faint"))
     item("?      unknown")
-    head("WAITING ON SOMEONE  every live lane whose goal waits")
+    head("WAITING ON SOMEONE  every live lane whose goal waits, and a parked one 2h on")
     item("Q<n>   a call on DECIDE: yours to answer", ("Q<n>", "wait"))
     item("A<n>   an ask on AUTH: a sign-in", ("A<n>", "wait"))
     item("R<n>   a hold on ROUTE", ("R<n>", "wait"))
     item("then who holds it and how long it has waited (m minutes, h hours)")
     head("PARKED")
     item("N parked lanes (n stopped)  lanes with no live process, no rest projection")
-    item("W still waiting (shown)  below it, each one whose goal still waits or is tabled")
+    item("W still waiting (shown)  below it, each one whose goal still waits or is tabled; pinned above once 2h old")
     item("H hidden  the rest: no wait left, or retired (fleet retire)")
     head("BASIS")
     item("phases n/m   n of m phases done, the rest at the same cost each")
