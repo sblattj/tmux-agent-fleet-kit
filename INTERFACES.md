@@ -3521,7 +3521,31 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   any other error stops the round with the offset kept; on recv, an HTTP error ends the round with
   `stats["recv_error"]`. Returns `{"pushed","refused","received"}`.
 - **Test fixture**: `test/relay_fake.py` (`FakeRelay`, `FakeClient`): the relay protocol in process, no socket, with
-  duplicate / reorder / tamper hooks.
+  duplicate / reorder / tamper hooks, and `rename()` (#722: aliases, `from_now`, `clock`, `no_rename`).
+- **Fleet rename, client side** (#722; `fleet relay rename OLD NEW [--apply] [--grace S]`, `fleet_relay_agent.cmd_rename`):
+  dry run by default (reads only; prints the plan). `--apply` keeps a journal `relay/rename.json` `{old,new,
+  grace_until,steps:{stopped,server,config,notices,done},notices:{PEER:id},acked:{PEER:{status,at,as,detail}},
+  agent_was_running}` and goes: stop the agent and wait for it to end its round; `POST /v1/rename` (its 400/401/403/404/
+  409 are named, and such a refusal deletes the journal and restarts an agent this run stopped; an unreachable relay, a
+  5xx, or a 400 with an unreadable roster keeps the journal for a rerun; a 400 counts as done when `/v1/roster` lists NEW with this fleet's own pub, a
+  rerun after the relay's alias ended); relay.json `self.name = NEW`, `self.previous_names += {"name":OLD,"until":
+  grace_until}`; one outbox item per peer `{"kind":"fleet-rename","id","from":NEW,"to":PEER,"old","new","pub",
+  "grace_until","ts"}` (sealed like a message, with this fleet's same static key); restart the agent if it ran. A rerun
+  skips done steps; after `done` it re-queues notices only to peers with no `delivered` receipt. `fleet relay start`
+  and the tick restart refuse while the journal is not done. Receipts are acks `{"kind":"ack","of":<notice id>,
+  "status":"delivered"|"refused"}` recorded in the journal. Receiver (`fleet_relay.receive`): `to` may be any of
+  `my_names(cfg)` (self plus a live previous name); an unknown sender is tried against each peer's pub
+  (`_from_renamed`): a notice opened with peer P's key is taken only when `old == P` and the header `from` is OLD or NEW
+  (and `pub`, if present, is P's), else acked `refused`; other mail it opens is held under `relay/held-rename/<from>/`
+  (at most 256) until the notice comes, then replayed in `ts` order; a wire no peer key opens is dropped.
+  `rename_peer(OLD, NEW)` edits relay.json under the config lock: `peers[NEW] = peers.pop(OLD)` verbatim (so `allow`,
+  `files`, `account_claims` and an absent `allow` are kept), `renamed_peers[OLD] = {"new","at","until"}` (chains
+  follow, a rename back drops the entry), and moves per-peer state (`seq`, `next`, `seen`, `seen-control`, `held`,
+  `retry`, `incoming`, `live-capabilities`, `live-advertised`, `account-claims`, and the drop dir's `.staging` and
+  `.live-intake`; an existing seq/next keeps the larger value, jsonl files are appended). It logs and writes a
+  non-waking `RELAY-RENAME` line to ROUTE. `resolve_peer(cfg, name)` maps a renamed peer to its current name for
+  `send`, `seal`, acks and file transfers. Manual fallback: `fleet relay peer OLD --renamed-to NEW`. `fleet relay
+  status` adds `rename OLD -> NEW: PENDING|done ...`, `previous name OLD ... until T` and `peer NEW renamed itself`.
 - **File transfers** (`lib/fleet_relay_file.py`, issue #335): `send_file(from_lane, "LANE@FLEET", paths)` joins the
   files (a directory keeps its own name as the prefix; symlinks refused) into one payload and spools it under
   `relay/sending/<xfer>` (built under a temp name, then renamed in). Manifest: `{"files":[{"name","size","sha256"}],

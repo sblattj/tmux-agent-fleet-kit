@@ -322,6 +322,13 @@ class HttpRelayClient:
     def admin_revoke(self, admin_token, name):
         return self._call("DELETE", "/v1/admin/fleets/" + urllib.parse.quote(name, safe=""), token=admin_token)
 
+    def rename(self, new, grace_s=None):
+        """POST /v1/rename (#722): rename the fleet this token belongs to; {ok, old, new, grace_until}."""
+        body = {"new": new}
+        if grace_s is not None:
+            body["grace_s"] = int(grace_s)
+        return self._call("POST", "/v1/rename", body)
+
 
 # ---------------------------------------------------------------- the loop
 
@@ -612,6 +619,7 @@ def cmd_start(argv):
     if not 0 <= a.wait <= 25:
         raise AgentError("--wait must be 0..25")
     _load()  # refuse a bad config before anything is written
+    _rename_guard()
     d = agent_dir()
     os.makedirs(d, mode=0o700, exist_ok=True)
     with _change(d):
@@ -686,6 +694,8 @@ def cmd_status(argv):
               "new code or confirm the pid says so; --no-hooks skips it), or run fleet relay stop, then fleet relay start" % old)
     print("side run %s pid=%s" % ((r or {}).get("id") or "-", (r or {}).get("pid") or "-"))
     print(where)
+    for ln in rename_status_lines():  # a pending or finished rename of this fleet, and peers that renamed (#722)
+        print(ln)
     print("log %s" % os.path.join(d, "log"))
 
 
@@ -1148,10 +1158,18 @@ def cmd_peer(argv):
     ap = argparse.ArgumentParser(prog="fleet relay peer")
     ap.add_argument("fleet", help="a peer fleet already in relay.json")
     ap.add_argument("--files", choices=("on", "off"), help="accept (on, the default) or refuse (off) its file transfers")
+    ap.add_argument("--renamed-to", metavar="NEW", help="re-key this peer as NEW by hand, when its rename notice can't "
+                    "reach this fleet (#722); keeps allow, files and account_claims")
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.fleet):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.fleet)
     cfg = core.load_config()  # refuses a broken relay.json before anything is written
+    if a.renamed_to is not None:
+        if not core.FLEET_NAME.match(a.renamed_to):
+            raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.renamed_to)
+        print("OK %s" % core.rename_peer(a.fleet, a.renamed_to, via="fleet relay peer --renamed-to"))
+        a.fleet = a.renamed_to
+        cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589)
     if a.fleet not in cfg["peers"]:
         raise AgentError("no peer %s in relay.json (peers: %s); add it with fleet relay join --peer %s=PUB"
                          % (a.fleet, ", ".join(cfg["peers"]) or "none", a.fleet))
@@ -1166,6 +1184,261 @@ def cmd_peer(argv):
     p = cfg["peers"][a.fleet]
     print("peer %s: files=%s allow=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none"))
     return 0
+
+
+# ---------------------------------------------------------------- rename this fleet (#722)
+
+def _rename_pending(j):
+    return bool(j) and not (j.get("steps") or {}).get("done")
+
+
+def _rename_guard():
+    """Refuse a plain start while a rename is half done: the agent would run with a name the relay no longer has."""
+    j = _core().read_rename_journal()
+    if _rename_pending(j):
+        raise AgentError("a relay rename %s -> %s is half done; finish it with fleet relay rename %s %s --apply"
+                         % (j["old"], j["new"], j["old"], j["new"]))
+
+
+def _rename_client(cfg):
+    """The client that calls /v1/rename: this fleet's own token, read from its file and kept in the object only."""
+    return HttpRelayClient(cfg["relay"]["endpoint"], _core().relay_token(cfg),
+                           trust_ca_file=cfg["relay"].get("trust_ca_file"))
+
+
+class RenameRefused(AgentError):
+    """The relay refused the rename for sure: nothing was renamed there, so the run can be undone locally."""
+
+
+def _renamed_already(client, new, pub):
+    """True when the relay roster lists NEW with this fleet's own public key (an earlier run's rename went through),
+    False when it does not, None when the roster can't be read."""
+    try:
+        fleets = (client.roster() or {}).get("fleets") or []
+    except Exception:  # noqa: BLE001  unreadable: the caller can't tell either way
+        return None
+    return any(isinstance(f, dict) and f.get("name") == new and f.get("pub") == pub for f in fleets)
+
+
+def _rename_server(cfg, old, new, grace):
+    """POST /v1/rename; a refusal names the reason and leaves everything local as it was. A repeat after the relay's
+    alias ended answers 400 (same name): then NEW listed in /v1/roster with this fleet's own pub means it is done."""
+    core = _core()
+    client = _rename_client(cfg)
+    try:
+        return client.rename(new, grace)
+    except Unreachable as e:
+        raise AgentError("the relay did not answer (%s); run this again to finish the rename" % e)
+    except core.RelayHTTPError as e:
+        if e.status == 400:
+            done = _renamed_already(client, new, core.public_key(core.relay_key(cfg)))
+            if done:
+                return {"ok": True, "old": old, "new": new, "grace_until": None}
+            if done is None:
+                raise AgentError("the relay answered 400 and its roster could not be read, so it is unclear whether "
+                                 "an earlier run renamed this fleet; run this again")
+        if e.status not in (400, 401, 403, 404, 409):
+            raise AgentError("relay rename failed: the relay answered HTTP %s; run this again" % e.status)
+        why = {404: "the relay is too old to rename a fleet; update the relay first",
+               409: "the name %s is taken at the relay (a fleet or another fleet's alias)" % new,
+               400: "the relay refused the request (bad name or grace)", 401: "the relay refused this fleet's token",
+               403: "the relay refused this fleet's token"}.get(e.status, "the relay answered HTTP %s" % e.status)
+        raise RenameRefused("relay rename refused: %s (HTTP %s)" % (why, e.status))
+
+
+def _rename_plan(cfg, j, old, new, grace, running, sid):
+    """The lines a dry run prints and --apply follows, each marked done or to do."""
+    steps = (j or {}).get("steps") or {}
+    mark = lambda k: "done" if steps.get(k) else "todo"  # noqa: E731
+    if steps.get("stopped") or running:
+        out = ["1 %s stop the relay agent (side %s) while the name changes" % (mark("stopped"), sid or "-")]
+    else:
+        out = ["1 skip the relay agent is not running"]
+    out.append("2 %s relay %s: POST /v1/rename {\"new\": \"%s\"%s} with this fleet's own token" % (
+        mark("server"), safe_url(cfg["relay"]["endpoint"]), new, ", \"grace_s\": %d" % grace if grace is not None else ""))
+    out.append("3 %s relay.json: self.name %s -> %s; self.previous_names += %s until the relay drops the alias" % (
+        mark("config"), old, new, old))
+    peers = sorted(cfg["peers"])
+    if not peers:
+        out.append("4 skip no peers to notify")
+    for p in peers:
+        nid = ((j or {}).get("notices") or {}).get(p)
+        ack = ((j or {}).get("acked") or {}).get(p) or {}
+        state = ("acked %s" % ack["status"]) if ack.get("status") else ("queued %s" % nid if nid else "todo")
+        out.append("4 %s notice to peer %s: sealed rename %s -> %s; its agent re-keys peers.%s as %s keeping allow, "
+                   "files and account_claims" % (state, p, old, new, old, new))
+    if (j or {}).get("agent_was_running") or running:
+        out.append("5 %s start the relay agent as %s" % (mark("done"), new))
+    else:
+        out.append("5 skip the relay agent is not running; the notices go out when it starts (fleet relay start)")
+    return out
+
+
+def cmd_rename(argv):
+    """fleet relay rename OLD NEW [--apply] [--grace SECONDS]: rename this fleet at the relay, in relay.json and at
+    every peer. Dry run by default (reads only); --apply is safe to run again after a failure or crash."""
+    core = _core()
+    ap = argparse.ArgumentParser(prog="fleet relay rename")
+    ap.add_argument("old", help="this fleet's current name")
+    ap.add_argument("new", help="the new name")
+    ap.add_argument("--apply", action="store_true", help="do it (default: print the plan and change nothing)")
+    ap.add_argument("--grace", type=int, help="seconds the relay keeps OLD as an alias (default: the relay's maximum)")
+    a = ap.parse_args(argv)
+    old, new = a.old, a.new
+    for n in (old, new):
+        if not core.FLEET_NAME.match(n):
+            raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % n)
+    if old == new:
+        raise AgentError("OLD and NEW are the same name")
+    if a.grace is not None and a.grace < 0:
+        raise AgentError("--grace must be 0 or more seconds")
+    cfg = core.load_config()
+    j = core.read_rename_journal()
+    resuming = bool(j) and (j["old"], j["new"]) == (old, new)
+    if j and not resuming and _rename_pending(j):
+        raise AgentError("another rename %s -> %s is half done; finish it first: fleet relay rename %s %s --apply"
+                         % (j["old"], j["new"], j["old"], j["new"]))
+    me = cfg["self"]["name"]
+    if me == new and not resuming:
+        raise AgentError("this fleet is already %s (no rename journal for %s -> %s)" % (new, old, new))
+    if me not in (old, new):
+        raise AgentError("this fleet is %s, not %s" % (me, old))
+    if new in cfg["peers"]:
+        raise AgentError("%s is a peer fleet's name in relay.json" % new)
+    d = agent_dir()
+    r = _row(d)
+    running = _alive(r)
+    plan = _rename_plan(cfg, j if resuming else None, old, new, a.grace, running, (r or {}).get("id"))
+    if not a.apply:
+        print("DRY RUN fleet relay rename %s %s: nothing is changed; run again with --apply" % (old, new))
+        for ln in plan:
+            print("  " + ln)
+        return 0
+    if not resuming:
+        j = {"old": old, "new": new, "started": _now_iso(), "steps": {}, "notices": {}, "acked": {},
+             "agent_was_running": running, "parent": (r or {}).get("parent"), "bound": (r or {}).get("boundSec")}
+        core.write_rename_journal(j)
+    steps = j["steps"]
+    if running and not j.get("agent_was_running"):
+        j["agent_was_running"] = True
+        core.write_rename_journal(j)
+    if running:  # stop first: an agent sealing as OLD after the relay renamed would get every send refused (403)
+        cmd_stop([])
+        steps["stopped"] = _now_iso()
+        core.write_rename_journal(j)
+    end = time.monotonic() + _stop_wait()
+    while _lock_busy(d) or _alive(_row(d)):  # the old agent ends its round first; nothing is renamed while it runs
+        if time.monotonic() >= end:
+            raise AgentError("the relay agent is still finishing a round; run this again in a minute")
+        time.sleep(0.1)
+    if not steps.get("server"):
+        try:
+            out = _rename_server(cfg, old, new, a.grace)
+        except RenameRefused as e:  # nothing renamed at the relay: undo this run (journal, stopped agent) and say why
+            os.unlink(core.rename_journal_path())
+            if j.get("agent_was_running"):
+                _rename_restart(d, j, r)
+            raise AgentError("%s; nothing changed, the fleet is still %s" % (e, old))
+        if out.get("old") != old or out.get("new") != new:
+            raise AgentError("the relay renamed %s -> %s, not %s -> %s; nothing local changed" % (
+                out.get("old"), out.get("new"), old, new))
+        until = out.get("grace_until")
+        j["grace_until"] = until if type(until) is int and until >= 0 else None
+        steps["server"] = _now_iso()
+        core.write_rename_journal(j)
+        print("OK relay renamed %s -> %s (alias %s kept until %s)" % (old, new, old, _iso(j["grace_until"])))
+    if not steps.get("config"):
+        with core._Lock("config"):
+            path = core.config_path()
+            with open(path) as f:
+                doc = json.load(f)
+            me_doc = doc["self"]
+            prev = [p for p in me_doc.get("previous_names") or [] if isinstance(p, dict) and p.get("name") not in (old, new)]
+            prev.append({"name": old, "until": j.get("grace_until")})
+            me_doc["name"], me_doc["previous_names"] = new, prev
+            core._write_private(path, json.dumps(doc, indent=2) + "\n")
+            cfg = core.load_config()
+        steps["config"] = _now_iso()
+        core.write_rename_journal(j)
+        print("OK relay.json self.name %s -> %s" % (old, new))
+    cfg = core.load_config()
+    pub = core.public_key(core.relay_key(cfg))
+    for p in sorted(cfg["peers"]):
+        ack = (j["acked"].get(p) or {}).get("status")
+        if j["notices"].get(p) and (not steps.get("done") or ack == "delivered"):
+            continue  # queued on this run's first pass; a run after the rename is done resends to the unacked ones
+        j["notices"][p] = core.queue_rename_notice(cfg, p, old, new, j.get("grace_until"), pub)
+        j["acked"].pop(p, None)
+        core.write_rename_journal(j)
+        print("OK queued the rename notice for peer %s (id %s)" % (p, j["notices"][p]))
+    if not steps.get("done"):
+        steps["notices"] = _now_iso()
+        steps["done"] = _now_iso()
+        core.write_rename_journal(j)
+    if j.get("agent_was_running"):
+        _rename_restart(d, j, r)
+    elif not j.get("agent_was_running"):
+        print("NOTE the relay agent was not running: the notices go out when it starts (fleet relay start)")
+    print("OK fleet is now %s; peers re-key when their agents take the notice (fleet relay status shows the receipts)"
+          % new)
+    return 0
+
+
+def _rename_restart(d, j, r):
+    """Start the agent this rename stopped, under the name relay.json has now, and lift the stop hold."""
+    if _alive(_row(d)):
+        return
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    with _change(d):
+        _start(DEFAULT_WAIT, j.get("bound") or "12h", j.get("parent") or _restart_parent(r))
+        for n in (HOLD, RESTARTS):
+            try:
+                os.unlink(os.path.join(d, n))
+            except OSError:
+                pass
+
+
+def _iso(epoch):
+    if type(epoch) is not int:
+        return "-"
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def rename_status_lines():
+    """fleet relay status lines for a rename: this fleet's own (journal, previous names) and its renamed peers."""
+    core = _core()
+    out = []
+    try:
+        j = core.read_rename_journal()
+    except core.RelayError as e:
+        return ["WARN %s" % e]
+    if j:
+        peers = sorted(j["notices"])
+        acked = [p for p in peers if (j["acked"].get(p) or {}).get("status") == "delivered"]
+        refused = ["%s (%s)" % (p, j["acked"][p].get("detail") or "refused") for p in peers
+                   if (j["acked"].get(p) or {}).get("status") == "refused"]
+        if _rename_pending(j):
+            left = [k for k in ("server", "config", "notices") if not j["steps"].get(k)]
+            out.append("rename %s -> %s: PENDING (left: %s); finish with fleet relay rename %s %s --apply" % (
+                j["old"], j["new"], ", ".join(left), j["old"], j["new"]))
+        elif len(acked) < len(peers):
+            out.append("rename %s -> %s: done here; peers re-keyed %d/%d (waiting: %s)%s" % (
+                j["old"], j["new"], len(acked), len(peers),
+                ", ".join(p for p in peers if p not in acked) or "none",
+                "; refused: %s" % "; ".join(refused) if refused else ""))
+        else:
+            out.append("rename %s -> %s: done; every peer re-keyed (%d)" % (j["old"], j["new"], len(peers)))
+    try:
+        cfg = core.load_config()
+    except core.RelayError:
+        return out
+    for p in cfg["self"].get("previous_names") or []:
+        out.append("previous name %s: the relay keeps it as an alias until %s%s" % (
+            p["name"], _iso(p.get("until")), "" if core._live(p) else " (ended)"))
+    for o, rec in sorted((cfg.get("renamed_peers") or {}).items()):
+        out.append("peer %s renamed itself %s (%s -> %s)" % (core.resolve_peer(cfg, o), _iso(rec.get("at")), o,
+                                                              rec["new"]))
+    return out
 
 
 # ---------------------------------------------------------------- tick restart (#339)
@@ -1276,6 +1549,10 @@ def _tick_locked(d, now):
     if _status_of(d) == "auth refused":
         return ["WARN relay agent stopped: the relay refused its token (auth refused); fix the token, then "
                 "run fleet relay start"]
+    try:
+        _rename_guard()
+    except (AgentError, _core().RelayError) as e:
+        return ["WARN relay agent not restarted: %s" % e]
     doc = _read_json(rpath, {}) or {}
     n, at = int(doc.get("n") or 0), float(doc.get("at") or 0)
     if n >= RESTART_GIVE_UP:
@@ -1304,11 +1581,12 @@ def cmd_tick(argv):
 
 
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
-            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "tick": cmd_tick}
+            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "tick": cmd_tick, "rename": cmd_rename}
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
          "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | tick | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
-         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] | "
+         "rename OLD NEW [--apply] [--grace S] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 
 

@@ -303,6 +303,7 @@ def send_file(frm, to, paths, *, xfer=None):
     lane, fleet = core.split_address(to)
     mesh._check_name(frm)
     cfg = core.load_config()
+    fleet = core.resolve_peer(cfg, fleet)  # a peer's old name reaches it after its rename (#722)
     if fleet not in cfg["peers"]:
         raise ValueError("refused: unknown fleet %r (relay.json peers: %s)" % (fleet, ", ".join(cfg["peers"]) or "none"))
     files = collect(paths)
@@ -478,7 +479,7 @@ def push(cfg, client, key, retries):
                 meta = _meta(x)
                 if not meta or meta.get("state") != "sending":
                     continue
-                if meta["to"] not in cfg["peers"]:
+                if core.resolve_peer(cfg, meta["to"]) not in cfg["peers"]:
                     _finish_sender(meta, "failed", "fleet %s is no longer a peer in relay.json" % meta["to"])
                     continue
                 if meta["to_lane"] == LIVE_INTAKE:
@@ -604,7 +605,7 @@ def on_nack(cfg, fleet, inner):
         return "dropped", "malformed nack"
     with core._Lock("files-out"):
         meta = _meta(x)
-        if not meta or meta.get("to") != fleet:
+        if not meta or core.resolve_peer(cfg, meta.get("to")) != fleet:
             return "dropped", "nack for a transfer this fleet did not send there"
         if meta.get("state") in ("delivered", "failed"):
             return "dup", "transfer already %s" % meta["state"]
@@ -643,7 +644,7 @@ def on_progress(cfg, fleet, inner):
         return "dropped", "malformed progress"
     with core._Lock("files-out"):
         meta = _meta(x)
-        if not meta or meta.get("to") != fleet:
+        if not meta or core.resolve_peer(cfg, meta.get("to")) != fleet:
             return "dropped", "progress for a transfer this fleet did not send there"
         if meta.get("state") in ("delivered", "failed"):
             return "dup", "transfer already %s" % meta["state"]
@@ -662,7 +663,7 @@ def on_file_ack(cfg, fleet, inner):
         return "dropped", "malformed file ack"
     with core._Lock("files-out"):
         meta = _meta(x)
-        if not meta or meta.get("to") != fleet:
+        if not meta or core.resolve_peer(cfg, meta.get("to")) != fleet:
             return "dropped", "file ack for a transfer this fleet did not send there"
         detail = inner.get("detail") if isinstance(inner.get("detail"), str) else ""
         if meta.get("to_lane") == INBOX_WIRE:
@@ -693,7 +694,7 @@ def stop_transfer(xfer, detail):
             _finish_sender(meta, "failed", detail)
 
 
-def on_refused_wire(fleet, of, detail):
+def on_refused_wire(fleet, of, detail, cfg=None):
     """A plain RELAY ack refusing one of our manifest envelopes (an older kit, or a stale envelope): fail it."""
     core = _core()
     read_error = None
@@ -703,7 +704,7 @@ def on_refused_wire(fleet, of, detail):
         except core.LocalStateError as exc:
             read_error = exc
             continue
-        if meta and meta.get("to") == fleet and of in (meta.get("wires") or []):
+        if meta and (core.resolve_peer(cfg, meta.get("to")) if cfg else meta.get("to")) == fleet and of in (meta.get("wires") or []):
             with core._Lock("files-out"):
                 meta = _meta(x)
                 _finish_sender(meta, "failed", detail or "refused by fleet %s" % fleet)

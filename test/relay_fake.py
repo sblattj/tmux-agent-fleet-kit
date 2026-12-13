@@ -9,6 +9,11 @@ Hooks make the failure cases possible: duplicate() redelivers a queued message, 
 flips a ciphertext byte, `down` refuses every call (a relay nobody reaches), and `drop` (a set of 1-based send
 numbers) answers ok to those sends but never queues them, a body lost on the wire. Like both real relays, a body
 over BODY_LIMIT (64 KiB, as JSON) is refused with 413, and `largest` keeps the biggest body size taken.
+
+rename() is POST /v1/rename (#722): the token's fleet takes NEW, its queue moves with it, and OLD stays an alias of
+NEW until grace_until (to=OLD is stored for NEW unchanged, recv adds an unsealed "from_now" for a sender's live alias,
+from=OLD gets 403, to=OLD after grace gets 404). `clock` is the fake's time, so a test steps past the grace.
+`no_rename` makes it answer 404 like a relay that predates #722.
 """
 import base64
 import hashlib
@@ -16,6 +21,7 @@ import json
 import os
 import re
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "lib"))
@@ -42,9 +48,26 @@ class FakeRelay(object):
         self.sends = 0         # sends that passed the checks, counting dropped ones
         self.dropped = []      # ids lost on the wire
         self.largest = 0
+        self.aliases = {}      # OLD -> [NEW, grace_until]
+        self.pubs = {}         # fleet -> pub (b64), for roster()
+        self.grace_max = 604800
+        self.clock = None      # None: real time
+        self.no_rename = False
+        self.renames = []      # (old, new) taken
 
-    def admit(self, fleet, token):
+    def now(self):
+        return int(self.clock if self.clock is not None else time.time())
+
+    def _alias(self, name):
+        a = self.aliases.get(name)
+        return a[0] if a and a[1] > self.now() else None
+
+    def admit(self, fleet, token, pub=None):
+        if self._alias(fleet):
+            raise RelayHTTPError(409, "name is a live alias")
         self.tokens[digest(token)] = fleet
+        if pub is not None:
+            self.pubs[fleet] = pub
         self.queues.setdefault(fleet, [])
 
     def _who(self, token):
@@ -69,8 +92,11 @@ class FakeRelay(object):
             raise RelayHTTPError(400, "malformed")
         if body.get("from") != fleet:
             raise RelayHTTPError(403, "from does not match the token")
-        if body.get("to") not in self.queues:
-            raise RelayHTTPError(404, "unknown fleet")
+        to = body.get("to")
+        if to not in self.queues:
+            to = self._alias(to)
+            if not to:
+                raise RelayHTTPError(404, "unknown fleet")
         if body["id"] in self.accepted:
             return {"ok": True, "id": body["id"], "dup": True}
         self.sends += 1
@@ -80,12 +106,51 @@ class FakeRelay(object):
             self.dropped.append(body["id"])
             return {"ok": True, "id": body["id"]}
         self.sent.append(dict(body))
-        self.queues[body["to"]].append([self._cursor(), dict(body)])
+        self.queues[to].append([self._cursor(), dict(body)])
         return {"ok": True, "id": body["id"]}
+
+    def rename(self, token, body):
+        """POST /v1/rename {"new", "grace_s"?} -> {ok, old, new, grace_until}; re-runnable once the token is NEW."""
+        fleet = self._who(token)
+        if self.no_rename:
+            raise RelayHTTPError(404, "not found")
+        new, grace = body.get("new"), body.get("grace_s", self.grace_max)
+        if not isinstance(new, str) or not re.match(r"^[a-z0-9][a-z0-9-]{0,31}$", new) \
+                or type(grace) is not int or not 0 <= grace <= self.grace_max:
+            raise RelayHTTPError(400, "bad request")
+        for old, (to, until) in self.aliases.items():  # a repeat answers ok only while the alias lives
+            if to == fleet == new and (old, new) in self.renames and until > self.now():
+                return {"ok": True, "old": old, "new": new, "grace_until": until}
+        if new == fleet:
+            raise RelayHTTPError(400, "same name")
+        if new in self.queues or (self._alias(new) and self._alias(new) != fleet):
+            raise RelayHTTPError(409, "taken")
+        until = self.now() + grace
+        self.aliases.pop(new, None)  # renaming back to your own live alias drops it
+        for old, a in self.aliases.items():
+            if a[0] == fleet:
+                a[0] = new  # a chain: an older name follows to the newest
+        if grace:
+            self.aliases[fleet] = [new, until]
+        self.queues[new] = self.queues.pop(fleet)
+        if fleet in self.pubs:
+            self.pubs[new] = self.pubs.pop(fleet)
+        self.tokens[digest(token)] = new
+        self.renames.append((fleet, new))
+        return {"ok": True, "old": fleet, "new": new, "grace_until": until}
+
+    def roster(self, token):
+        self._who(token)
+        return {"fleets": [{"name": n, "pub": self.pubs.get(n)} for n in sorted(self.queues)],
+                "aliases": [{"name": o, "alias_of": a[0], "until": a[1]} for o, a in sorted(self.aliases.items())
+                            if a[1] > self.now()]}
 
     def recv(self, token, after="", wait=0):
         fleet = self._who(token)
         msgs = [dict(b, cursor=c) for c, b in self.queues[fleet] if c > (after or "")][:100]
+        for m in msgs:
+            if self._alias(m.get("from")):
+                m["from_now"] = self._alias(m["from"])
         return {"messages": msgs, "cursor": msgs[-1]["cursor"] if msgs else (after or "")}
 
     def ack(self, token, cursor):
@@ -128,3 +193,9 @@ class FakeClient(object):
 
     def ack(self, cursor):
         return self.relay.ack(self._token, cursor)
+
+    def roster(self):
+        return self.relay.roster(self._token)
+
+    def rename(self, new, grace_s=None):
+        return self.relay.rename(self._token, {"new": new} if grace_s is None else {"new": new, "grace_s": grace_s})

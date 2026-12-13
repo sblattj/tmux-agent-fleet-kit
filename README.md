@@ -1473,6 +1473,25 @@ fleet relay send-file worker-1@bravo ./call-0001 ./notes.md --wait 120
 - **Big transfers:** memory stays flat at any size: the sender copies the files into its spool and reads each chunk back from disk, and the receiver streams the chunks into the staged files, removing each as it goes, so a transfer needs its size on disk about twice on each side, never in memory. The receiver reports its count (`file-progress`) every 256 chunks, and the sender keeps at most `FLEET_RELAY_FILE_WINDOW` (1024 chunks, 32 MiB) past the last report, so the relay never holds much of one transfer. At 64 chunks per pump round a 4 GiB transfer is about 2,000 rounds, so plan on minutes to hours, not seconds.
 - **Who may drop files on you:** any peer in relay.json, only to the lanes in its `allow` list, up to `FLEET_RELAY_FILE_MAX` (4 GiB) per transfer and 8 transfers in flight per peer. To refuse one peer's transfers, run `fleet relay peer bravo --files off` (`--files on` undoes it; `fleet relay peer bravo` shows the setting and its allowed lanes). It sets `"files": false` on that peer in relay.json and changes nothing else, calls no relay, and a later `join --peer` rerun keeps it (#362). A running agent picks the change up on its next round, with no restart; so does a hand edit of relay.json (#589). A file from a peer whose files are off is refused with `turn it on there with: fleet relay peer FLEET --files on`. A peer on an older kit refuses the transfer, and the sender reports `FAILED`.
 
+### Renaming your fleet (`fleet relay rename`)
+
+`fleet relay rename alpha delta` renames fleet `alpha` to `delta` everywhere it is known (#722). With no `--apply` it is a dry run: it prints each step and changes nothing. A sample, with `alpha`, `bravo`, `charlie` and `delta` as placeholders:
+
+```text
+DRY RUN fleet relay rename alpha delta: nothing is changed; run again with --apply
+  1 todo stop the relay agent (side S7) while the name changes
+  2 todo relay https://relay.example.net: POST /v1/rename {"new": "delta"} with this fleet's own token
+  3 todo relay.json: self.name alpha -> delta; self.previous_names += alpha until the relay drops the alias
+  4 todo notice to peer bravo: sealed rename alpha -> delta; its agent re-keys peers.alpha as delta keeping allow, files and account_claims
+  4 todo notice to peer charlie: sealed rename alpha -> delta; its agent re-keys peers.alpha as delta keeping allow, files and account_claims
+  5 todo start the relay agent as delta
+```
+
+- **`--apply`** goes in that order and writes a journal (`$FLEET_STATE/relay/rename.json`) after each step, so a run that stops part way (relay unreachable, a crash) can simply be run again; relay.json changes only after the relay has renamed the fleet. With `--grace 0` the old name is gone at once: a peer that sends to it before the notice re-keys it gets a refusal, and its next message waits out the usual sequence gap (`FLEET_RELAY_GAP_S`, 600 s) at the renamed fleet. A rename the relay refuses (name taken, bad name, relay too old) undoes itself: no journal is left, and an agent it stopped is started again under the old name. While a rename is half done, `fleet relay start` and `fleet tick` refuse to start the agent under a name the relay no longer has. `--grace S` asks the relay to keep the old name as an alias for S seconds (default: the relay's maximum, 7 days). A relay too old to rename answers 404, and the command says so.
+- **During the grace** mail a peer sends to `alpha` still arrives, and the renamed fleet accepts it. Each peer's agent takes the rename notice, checks it was sealed with `alpha`'s own key, re-keys `peers.alpha` as `peers.delta` with every setting kept (`allow`, `files`, `account_claims`, so account-claim exclusions carry over), moves its per-peer state, records `renamed_peers.alpha` so `cx@alpha` still resolves to `cx@delta`, and leaves a `RELAY-RENAME` line in its ROUTE inbox. A notice that names any fleet but its sender is refused. Mail sealed as `delta` that reaches a peer before the notice waits (`relay/held-rename/`) and is delivered once the notice comes.
+- **An offline peer** gets the notice from the relay on its next connect. A peer on an older kit drops the notice; its operator re-keys by hand with `fleet relay peer alpha --renamed-to delta`, which keeps every setting the same way.
+- **`fleet relay status`** shows a pending rename and what is left, the peers that have re-keyed (`peers re-keyed 1/2 (waiting: charlie)`), the old name while its alias lasts, and peers that renamed themselves.
+
 ## Fleet to fleet: who owns an account (`fleet relay account-owner`)
 
 Fleets on one relay can tell each other which accounts (email, phone, Teams) each of them looks after (#448). List this fleet's accounts in `$FLEET_STATE/accounts.json`, a regular file you own with mode 0600. Keep it out of source control.

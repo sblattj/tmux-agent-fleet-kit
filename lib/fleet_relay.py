@@ -266,11 +266,32 @@ def load_config(path=None):
     account_claims = me.get("account_claims", False)
     if not isinstance(account_claims, bool):
         raise RelayError("relay.json self.account_claims must be true or false")
+    previous = []
+    for rec in me.get("previous_names") or []:  # names this fleet had before a rename (#722)
+        if (not isinstance(rec, dict) or not isinstance(rec.get("name"), str) or not FLEET_NAME.match(rec["name"])
+                or rec["name"] == name or not _opt_int(rec.get("until"))):
+            raise RelayError("relay.json self.previous_names must be a list of {name, until}")
+        previous.append({"name": rec["name"], "until": rec.get("until")})
+    renamed = {}
+    raw_renamed = doc.get("renamed_peers") if doc.get("renamed_peers") is not None else {}
+    if not isinstance(raw_renamed, dict):
+        raise RelayError("relay.json renamed_peers must be an object")
+    for old, rec in sorted(raw_renamed.items()):  # peers that renamed themselves: OLD -> NEW (#722)
+        if (not FLEET_NAME.match(old) or old in peers or old == name or not isinstance(rec, dict)
+                or not isinstance(rec.get("new"), str) or not FLEET_NAME.match(rec["new"]) or rec["new"] == old
+                or not _opt_int(rec.get("until")) or not _opt_int(rec.get("at"))):
+            raise RelayError("relay.json renamed_peers.%s must be {new, at, until} for a name no peer has" % old)
+        renamed[old] = {"new": rec["new"], "at": rec.get("at"), "until": rec.get("until")}
     return {"self": {"name": name, "key_file": me["key_file"], "files_dir": files_dir,
-                     "account_claims": account_claims},
+                     "account_claims": account_claims, "previous_names": previous},
             "relay": {"kind": relay["kind"], "endpoint": relay.get("endpoint"), "token_file": relay.get("token_file"),
                       "trust_ca_file": trust},
-            "peers": peers}
+            "peers": peers, "renamed_peers": renamed}
+
+
+def _opt_int(v):
+    """True for None or a non-negative int (an epoch second)."""
+    return v is None or (type(v) is int and v >= 0)
 
 
 def relay_key(cfg):
@@ -287,8 +308,35 @@ def public_key(private):
     return fleet_seal.b64_encode(fleet_seal.x25519(private, fleet_seal.BASE_POINT))
 
 
+def _live(rec, now=None):
+    until = rec.get("until")
+    return until is None or (time.time() if now is None else now) < until
+
+
 def _roster(cfg):
-    return {f: p["pub"] for f, p in cfg["peers"].items()}
+    """Peer fleet -> public key. A peer's old name stays in it while its relay alias lives (#722), so mail it sealed
+    before its rename still opens; receive() files that mail under the peer's current name."""
+    out = {f: p["pub"] for f, p in cfg["peers"].items()}
+    for old, rec in (cfg.get("renamed_peers") or {}).items():
+        cur = resolve_peer(cfg, old)
+        if old not in out and cur in cfg["peers"] and _live(rec):
+            out[old] = cfg["peers"][cur]["pub"]
+    return out
+
+
+def resolve_peer(cfg, fleet):
+    """The current name of peer `fleet`: itself, or the NEW name its rename notice gave (#722), following a chain."""
+    seen = set()
+    renamed = cfg.get("renamed_peers") or {}
+    while fleet not in cfg["peers"] and fleet in renamed and fleet not in seen:
+        seen.add(fleet)
+        fleet = renamed[fleet]["new"]
+    return fleet
+
+
+def my_names(cfg, now=None):
+    """This fleet's name, plus the names it had before a rename while the relay still keeps them as aliases (#722)."""
+    return [cfg["self"]["name"]] + [r["name"] for r in cfg["self"].get("previous_names") or [] if _live(r, now)]
 
 
 # ---------------------------------------------------------------- addressing and the outbox
@@ -375,6 +423,10 @@ def send(frm, to, text, *, stable_id=None):
         cfg = load_config()
     except RelayError as e:
         raise ValueError("refused: %s@%s can't be reached: %s; nothing was written" % (lane, fleet, e))
+    if resolve_peer(cfg, fleet) != fleet:  # the peer renamed itself (#722): its old name still reaches it
+        mesh.log("relay: %s@%s goes to %s@%s (fleet %s renamed itself)" % (lane, fleet, lane, resolve_peer(cfg, fleet),
+                                                                           fleet))
+        fleet = resolve_peer(cfg, fleet)
     if fleet not in cfg["peers"]:
         raise ValueError("refused: unknown fleet %r (relay.json peers: %s); nothing was written, and a NAME@FLEET "
                          "address never falls back to a local lane" % (fleet, ", ".join(cfg["peers"]) or "none"))
@@ -416,10 +468,11 @@ def send_to_peer(frm, target, text):
 
 def seal(cfg, item, key=None):
     """The wire body for one outbox item: header {v,id,from,to,ts} in the clear, everything else sealed."""
-    peer = cfg["peers"].get(item.get("to"))
+    to = resolve_peer(cfg, item.get("to"))  # queued before the peer renamed itself (#722): it goes to the new name
+    peer = cfg["peers"].get(to)
     if not peer:
         raise RelayError("outbox item %s is for unknown fleet %r" % (item.get("id"), item.get("to")))
-    header = {"v": 1, "id": item["id"], "from": cfg["self"]["name"], "to": item["to"], "ts": int(time.time())}
+    header = {"v": 1, "id": item["id"], "from": cfg["self"]["name"], "to": to, "ts": int(time.time())}
     inner = {k: v for k, v in item.items() if k not in HEADER}
     return fleet_seal.seal_item(key or relay_key(cfg), peer["pub"], header, inner)
 
@@ -812,11 +865,14 @@ def _on_ack(cfg, fleet, inner):
         return "dropped", "malformed ack"
     sent = None
     for _, it in read_items():
-        if it.get("kind") == "msg" and it.get("id") == of and it.get("to") == fleet:
-            sent = it
-            break
+        if it.get("id") == of and resolve_peer(cfg, it.get("to")) == fleet:
+            if it.get("kind") == RENAME_KIND:  # a peer's receipt for this fleet's rename notice (#722)
+                return rename_receipt(it, fleet, status, inner.get("detail"))
+            if it.get("kind") == "msg":
+                sent = it
+                break
     if not sent:
-        if status == "refused" and _files().on_refused_wire(fleet, of, inner.get("detail")):
+        if status == "refused" and _files().on_refused_wire(fleet, of, inner.get("detail"), cfg):
             return "acked", "refused file transfer"
         mesh.log("relay: dropped an ack from %s for %s: not a message this fleet sent there" % (fleet, of))
         return "dropped", "ack for an unknown message"
@@ -954,12 +1010,21 @@ def receive(cfg, wire, key=None):
     status: delivered | queued | refused (acked back), held (waits for an earlier seq), dup (seen: acked again,
     nothing written), dropped (unknown sender or bad header: no key to ack with), acked / dup for an ack."""
     wid = wire.get("id") if isinstance(wire, dict) else None
+    if isinstance(wire, dict) and "from_now" in wire:  # the relay's unsealed rename hint (#722): never trusted
+        wire = {k: v for k, v in wire.items() if k != "from_now"}
     me, roster = cfg["self"]["name"], _roster(cfg)
+    if isinstance(wire, dict) and wire.get("to") in my_names(cfg):
+        me = wire["to"]  # mail sealed for this fleet's old name, delivered through the relay alias (#722)
     try:
         fleet = fleet_seal.check_header(me, roster, wire)
     except ValueError as e:
+        if str(e) == "Unknown sender":
+            got = _from_renamed(cfg, wire, key, me)
+            if got is not None:
+                return got
         mesh.log("relay: dropped envelope %s: %s" % (wid, e))
         return {"id": wid, "status": "dropped", "detail": str(e)}
+    sealed_as, fleet = fleet, resolve_peer(cfg, fleet)
     try:
         key = key or relay_key(cfg)
         inner = fleet_seal.open_item(key, me, roster, wire)
@@ -975,6 +1040,8 @@ def receive(cfg, wire, key=None):
             _ack(cfg, fleet, wid, "refused", detail)
         return {"id": wid, "status": "refused", "detail": detail}
     kind = inner.get("kind")
+    if kind == RENAME_KIND:
+        return _on_rename_notice(cfg, fleet, sealed_as, wid, inner, key)
     import fleet_accounts
     if kind in _files().KINDS or kind in ("ack", fleet_accounts.KIND):
         try:
@@ -1028,6 +1095,269 @@ def flush_gaps(cfg):
         if _held(fleet):
             with _Lock("peer-%s" % fleet):
                 _drain(cfg, fleet)
+
+
+# ---------------------------------------------------------------- fleet rename (#722)
+#
+# The renaming side (fleet relay rename OLD NEW --apply, in fleet_relay_agent) renames itself at the relay, switches
+# self.name to NEW (OLD goes to self.previous_names while the relay alias lives), then queues one RENAME_KIND notice per
+# peer. The notice is sealed as NEW with this fleet's same static key, so a peer that only knows OLD finds it by trying
+# its peers' keys (_from_renamed): only the holder of OLD's private key can seal it. The peer then re-keys its entry
+# (rename_peer) and its per-peer state, keeping allow, files and account_claims as they were.
+
+RENAME_KIND = "fleet-rename"
+HELD_RENAME_MAX = 256  # per unknown sender: mail sealed as NEW that came before NEW's rename notice
+
+
+def rename_journal_path():
+    return relay_dir("rename.json")
+
+
+def read_rename_journal():
+    """The renaming side's journal ({old, new, grace_until, steps, notices, acked}), or None."""
+    try:
+        with open(rename_journal_path()) as f:
+            doc = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise RelayError("relay/rename.json is unreadable: %s" % e)
+    if not isinstance(doc, dict) or not FLEET_NAME.match(str(doc.get("old"))) or not FLEET_NAME.match(
+            str(doc.get("new"))):
+        raise RelayError("relay/rename.json is damaged: want {old, new, ...}")
+    for k in ("steps", "notices", "acked"):
+        if not isinstance(doc.get(k), dict):
+            doc[k] = {}
+    return doc
+
+
+def write_rename_journal(doc):
+    _write_private(rename_journal_path(), json.dumps(doc, indent=2, sort_keys=True) + "\n")
+
+
+def _write_private(path, text):
+    """Atomic write, mode 0600 (relay.json and the rename journal)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = os.path.join(os.path.dirname(path), ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def rename_receipt(item, fleet, status, detail):
+    """A peer's ack for this fleet's rename notice: record it in the journal, once per peer and status."""
+    with _Lock("rename"):
+        doc = read_rename_journal()
+        if doc is None or doc["notices"].get(item.get("to")) != item.get("id"):
+            mesh.log("relay: ack %s from %s for an old rename notice" % (status, fleet))
+            return "dup", "old rename notice"
+        prev = doc["acked"].get(item["to"]) or {}
+        if prev.get("status") == status:
+            return "dup", "rename receipt already recorded"
+        doc["acked"][item["to"]] = {"status": status, "at": mesh.now(), "as": fleet,
+                                    "detail": (detail if isinstance(detail, str) else "")[:DETAIL_CAP]}
+        write_rename_journal(doc)
+    mesh.log("relay: peer %s %s the rename %s -> %s" % (fleet, status, doc["old"], doc["new"]))
+    return "acked", "rename notice %s" % status
+
+
+def queue_rename_notice(cfg, peer, old, new, grace_until, pub):
+    """Append one rename notice for `peer` to the outbox; returns its id. Caller records it in the journal."""
+    item = {"kind": RENAME_KIND, "id": secrets.token_hex(16), "from": new, "to": peer, "old": old, "new": new,
+            "pub": pub, "grace_until": grace_until, "ts": int(time.time())}
+    with _Lock("outbox"):
+        _append_item(item)
+    mesh.log("relay: queued rename notice %s -> %s for %s id %s" % (old, new, peer, item["id"]))
+    return item["id"]
+
+
+def _held_rename_dir(sender, *parts):
+    return relay_dir("held-rename", sender, *parts)
+
+
+def _from_renamed(cfg, wire, key, me):
+    """An envelope from a name this fleet doesn't know. If one peer's key opens it, that peer renamed itself: a rename
+    notice re-keys the peer; anything else it sent as its new name waits in relay/held-rename until the notice comes.
+    None when no peer key opens it (the caller drops it, as before)."""
+    sender, wid, ts = wire.get("from"), wire.get("id"), wire.get("ts")
+    if not isinstance(sender, str) or not FLEET_NAME.match(sender) or not isinstance(wid, str) or not \
+            fleet_seal.MESSAGE_ID.fullmatch(wid):
+        return None
+    key = key or relay_key(cfg)
+    for name, peer in sorted(cfg["peers"].items()):
+        try:
+            # a notice may sit at the relay past the 24 h window while the peer is offline: its age doesn't matter,
+            # it re-keys the same way whenever it comes; anything else is checked again, window included, on replay
+            inner = fleet_seal.open_item(key, me, {sender: peer["pub"]}, wire, now=ts if type(ts) is int else None)
+        except ValueError:
+            continue
+        if inner.get("kind") == RENAME_KIND:
+            return _on_rename_notice(cfg, name, sender, wid, inner, key)
+        held = _held_rename_dir(sender)
+        try:
+            n = len(os.listdir(held))
+        except FileNotFoundError:
+            n = 0
+        if n >= HELD_RENAME_MAX:
+            mesh.log("relay: dropped %s from %s (signed by peer %s): too many waiting for its rename notice" % (
+                wid, sender, name))
+            return {"id": wid, "status": "dropped", "detail": "too many held for a rename notice"}
+        mesh._atomic_write(_held_rename_dir(sender, wid + ".json"), json.dumps({"wire": wire, "peer": name,
+                                                                                 "at": mesh.now()}))
+        mesh.log("relay: held %s from %s, signed by peer %s: waiting for its rename notice" % (wid, sender, name))
+        return {"id": wid, "status": "held", "detail": "signed by peer %s under the unknown name %s; waiting for "
+                "its rename notice" % (name, sender)}
+    return None
+
+
+def _on_rename_notice(cfg, owner, sealed_as, wid, inner, key):
+    """A rename notice authenticated with peer `owner`'s key and sealed as `sealed_as`. Accepted only when it renames
+    `owner` itself; re-keys the peer, acks to the new name and replays what waited for it."""
+    old, new, until = inner.get("old"), inner.get("new"), inner.get("grace_until")
+    if not (isinstance(old, str) and isinstance(new, str) and FLEET_NAME.match(old) and FLEET_NAME.match(new)
+            and old != new and _opt_int(until)):
+        return _refuse_rename(cfg, owner, wid, "malformed rename notice")
+    if new == owner and resolve_peer(cfg, old) == owner:
+        with _Lock("peer-%s" % owner):
+            _ack(cfg, owner, wid, "delivered", "peer %s is already %s" % (old, new))
+        return {"id": wid, "status": "dup", "detail": "already renamed %s -> %s" % (old, new)}
+    if old != owner or sealed_as not in (old, new):
+        return _refuse_rename(cfg, owner, wid, "a rename notice from %s may only rename %s (it named %s -> %s)"
+                              % (owner, owner, old, new))
+    if isinstance(inner.get("pub"), str) and inner["pub"] != fleet_seal.b64_encode(cfg["peers"][owner]["pub"]):
+        return _refuse_rename(cfg, owner, wid, "the rename notice names another public key")
+    try:
+        detail = rename_peer(old, new, until=until, via="rename notice %s" % wid)
+    except RelayError as e:
+        return _refuse_rename(cfg, owner, wid, str(e))
+    cfg2 = dict(load_config(), **{k: v for k, v in cfg.items() if k.startswith("_")})
+    with _Lock("peer-%s" % new):
+        _ack(cfg2, new, wid, "delivered", detail)
+    replayed = _replay_held_rename(cfg2, new, key)
+    return {"id": wid, "status": "renamed", "detail": detail, "cfg": cfg2, "replayed": replayed}
+
+
+def _refuse_rename(cfg, owner, wid, detail):
+    detail = "refused by fleet %s: %s" % (cfg["self"]["name"], detail)
+    mesh.log("relay: %s (notice %s from peer %s)" % (detail, wid, owner))
+    with _Lock("peer-%s" % owner):
+        _ack(cfg, owner, wid, "refused", detail)
+    return {"id": wid, "status": "refused", "detail": detail}
+
+
+def _replay_held_rename(cfg, new, key):
+    out = []
+    try:
+        names = sorted(os.listdir(_held_rename_dir(new)))
+    except FileNotFoundError:
+        return out
+    recs = []
+    for n in names:
+        path = _held_rename_dir(new, n)
+        try:
+            with open(path) as f:
+                recs.append((path, json.load(f)["wire"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            mesh.log("relay: dropped unreadable held-rename %s" % n)
+            os.unlink(path)
+    for path, wire in sorted(recs, key=lambda pw: (pw[1].get("ts") or 0) if isinstance(pw[1], dict) else 0):
+        got = receive(cfg, wire, key)
+        out.append(got)
+        os.unlink(path)
+    return out
+
+
+PEER_STATE_FILES = ("seq/{}", "next/{}", "seen/{}.jsonl", "seen-control/{}.jsonl", "live-capabilities/{}",
+                    "live-advertised/{}")
+PEER_STATE_DIRS = ("held/{}", "retry/{}", "incoming/{}")
+
+
+def _move_peer_state(cfg, old, new):
+    """Move per-peer state OLD -> NEW so sequences, seen ids, held and retried mail, and file transfers carry on.
+    A NEW file that already exists is merged (counters keep the larger value, ledgers are appended)."""
+    moved = []
+    for tpl in PEER_STATE_FILES + PEER_STATE_DIRS:
+        src, dst = relay_dir(tpl.format(old)), relay_dir(tpl.format(new))
+        if not os.path.lexists(src):
+            continue
+        if not os.path.lexists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            os.rename(src, dst)
+        elif tpl in ("seq/{}", "next/{}"):
+            mesh._atomic_write(dst, "%d\n" % max(_read_int(src, 0), _read_int(dst, 0)))
+            os.unlink(src)
+        elif tpl.endswith(".jsonl"):
+            with open(src, "rb") as f:
+                data = f.read()
+            with open(dst, "ab") as f:
+                f.write(data if data.endswith(b"\n") or not data else data + b"\n")
+            os.unlink(src)
+        else:
+            mesh.log("relay: rename %s -> %s left %s in place: %s already exists" % (old, new, src, dst))
+            continue
+        moved.append(tpl.format(new))
+    drop = _files().drop_dir(cfg)
+    for sub_ in (".staging", ".live-intake"):
+        src, dst = os.path.join(drop, sub_, old), os.path.join(drop, sub_, new)
+        if os.path.isdir(src) and not os.path.lexists(dst):
+            os.rename(src, dst)
+            moved.append("%s/%s" % (sub_, new))
+    return moved
+
+
+def rename_peer(old, new, *, until=None, via="hand"):
+    """Re-key peer OLD as NEW in relay.json: the entry keeps every field it had (allow, files, account_claims, pub),
+    OLD goes to renamed_peers (so OLD@... addresses and mail sealed as OLD still reach it), and the per-peer state
+    moves. Returns a one-line detail; raises RelayError. Re-runnable: a done rename returns "already"."""
+    with _Lock("config"):
+        cfg = load_config()
+        path = config_path()
+        with open(path) as f:
+            doc = json.load(f)
+        peers = doc.setdefault("peers", {})
+        renamed = doc.get("renamed_peers") if isinstance(doc.get("renamed_peers"), dict) else {}
+        if new == cfg["self"]["name"]:
+            raise RelayError("peer %s can't be renamed to this fleet's own name %s" % (old, new))
+        if old not in peers:
+            if new in peers and resolve_peer(cfg, old) == new:
+                return "peer %s is already %s" % (old, new)
+            raise RelayError("no peer %s in relay.json (peers: %s)" % (old, ", ".join(sorted(peers)) or "none"))
+        if new in peers:
+            raise RelayError("peer %s already exists in relay.json; a rename never merges two peers" % new)
+        with _Lock("peer-%s" % old), _Lock("peer-%s" % new):
+            moved = _move_peer_state(cfg, old, new)
+        peers[new] = peers.pop(old)
+        for rec in renamed.values():  # a chain A -> OLD -> NEW: A follows to NEW
+            if isinstance(rec, dict) and rec.get("new") == old:
+                rec["new"] = new
+        renamed.pop(new, None)  # a peer renaming back to a name it had
+        renamed[old] = {"new": new, "at": int(time.time()), "until": until}
+        doc["renamed_peers"] = renamed
+        _write_private(path, json.dumps(doc, indent=2) + "\n")
+        load_config()  # what was written still loads
+    detail = "peer fleet %s is now %s (%s); allow, files and account_claims kept%s" % (
+        old, new, via, "; moved %s" % ", ".join(moved) if moved else "")
+    mesh.log("relay: %s" % detail)
+    try:  # one line for this fleet's door; an inbox line never wakes or reopens
+        to = mesh.orch_name()
+        rec = {"id": "relay-rename-%s-%s" % (old, new), "at": mesh.now(), "from": "RELAY", "to": to,
+               "text": "RELAY-RENAME %s" % detail}
+        path = mesh._inbox_path(to)
+        if not any(row.get("id") == rec["id"] for row in state_rows(path)):
+            mesh._append_line(path, json.dumps(rec))
+    except Exception as e:  # noqa: BLE001 - the rename is done; the note is a courtesy
+        mesh.log("relay: rename note for the door not written (%s)" % type(e).__name__)
+    return detail
 
 
 # ---------------------------------------------------------------- one push + pull round
@@ -1119,7 +1449,10 @@ def pump_once(cfg, client, wait=0, *, sender_retries=None, reload=None):
     try:
         for w in got.get("messages") or []:
             body = {k: v for k, v in w.items() if k != "cursor"}
-            stats["received"].append(receive(cfg, body, key))
+            res = receive(cfg, body, key)
+            if res.get("cfg") is not None:  # a peer renamed itself (#722): the rest of the batch knows its new name
+                cfg = dict(res.pop("cfg"), _live_enabled=None)
+            stats["received"].append(res)
             cursor = w.get("cursor")
             mesh._atomic_write(cur_path, "%s\n" % cursor)
             last = cursor
