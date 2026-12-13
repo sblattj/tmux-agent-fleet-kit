@@ -8,3 +8,8 @@ ui/node_modules/
 ui/dist/
 ui/src-tauri/gen/
 ui/src-tauri/target/
+# zsh caches a shell started with the PR shim's ZDOTDIR may write there (issue #690); the wrappers in it stay tracked
+/lib/pr-shim/zdotdir/.zcompdump*
+/lib/pr-shim/zdotdir/.zcompcache/
+/lib/pr-shim/zdotdir/.zsh_history*
+/lib/pr-shim/zdotdir/.zsh_sessions/

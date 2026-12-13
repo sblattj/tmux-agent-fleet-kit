@@ -23,3 +23,21 @@ if [[ ${FLEET_PR_SHIM:-1} != 0 || ${FLEET_TMUX_GUARD:-1} != 0 ]]; then  # string
   PATH=${_fleet_a:+$_fleet_a:}${_fleet_zd:h}${_fleet_p:+:$_fleet_p}
   unset _fleet_p _fleet_a _fleet_d
 fi
+# Issue #690: stock compinit dumps to ${ZDOTDIR:-$HOME}/.zcompdump, and ZDOTDIR is this dir outside the user's own
+# startup files: a compinit after startup, or a harness that sources $HOME/.zshrc by path (likely Claude Code's
+# shell snapshot), would write the dump into the kit checkout, and `fleet update` then refuses the untracked file. So
+# compinit runs with the user's ZDOTDIR, as it would with no shim; an explicit -d still wins. Stock compinit unloads
+# itself at the end, so the wrapper puts itself back. A compinit of the user's own (defined before this) is left alone.
+if (( ! ${+functions[_fleet_compinit]} )); then
+  _fleet_compinit() {
+    builtin unfunction compinit 2>/dev/null
+    builtin autoload -Uz compinit
+    {
+      local ZDOTDIR=${_fleet_user_zd:-${FLEET_USER_ZDOTDIR:-$HOME}}
+      compinit "$@"
+    } always {
+      compinit() { _fleet_compinit "$@"; }
+    }
+  }
+  (( ${+functions[compinit]} )) || compinit() { _fleet_compinit "$@"; }
+fi
