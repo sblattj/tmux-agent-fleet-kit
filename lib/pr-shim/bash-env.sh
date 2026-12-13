@@ -9,7 +9,10 @@
 # profile's dirs, since bash has no hook before the profile (zsh has one: zdotdir/.zshenv). /bin/sh -l (bash in POSIX
 # mode) never reads BASH_ENV; the lane's private TMUX_TMPDIR covers a tmux it finds with TMUX unset.
 # FLEET_PR_SHIM=0 and FLEET_TMUX_GUARD=0 together leave PATH alone. This file prints nothing and sets no options.
-if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:-}" ] && [ -r "$FLEET_USER_BASH_ENV" ]; then
+# Never a fleet shim (issue #687): another kit's copy (a lane started by an older launcher from that kit's lane) would
+# source itself forever and crash every bash.
+if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:-}" ] && [ -r "$FLEET_USER_BASH_ENV" ] &&
+   case $FLEET_USER_BASH_ENV in */lib/pr-shim/bash-env.sh) false ;; *) true ;; esac; then
   . "$FLEET_USER_BASH_ENV"
 fi
 if shopt -q login_shell 2>/dev/null && { [ "${FLEET_PR_SHIM:-1}" != 0 ] || [ "${FLEET_TMUX_GUARD:-1}" != 0 ]; }; then

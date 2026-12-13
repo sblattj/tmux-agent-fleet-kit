@@ -133,6 +133,8 @@ dgeom() { # socket route-pane decide-pane auth-pane
   R=$(tmux -L "$s" display -p -t "$2" '#{pane_left} #{pane_top} #{pane_height}'); D=$(tmux -L "$s" display -p -t "$3" '#{pane_left} #{pane_top} #{pane_height}')
   A=$(tmux -L "$s" display -p -t "$4" '#{pane_left} #{pane_top} #{pane_height}'); H=$(tmux -L "$s" display -p -t "$2" '#{window_height}')
   set -- $R $D $A
+  # issue #687: a missing pane leaves fewer than 9 words; under set -u reading $9 aborted the whole file with no FAIL
+  [ "$#" = 9 ] && [ -n "$H" ] || return 1
   [ "$1" = 0 ] && [ "$7" = 0 ] && [ "$8" = 0 ] && [ "$2" -gt 0 ] && [ "$4" -gt 0 ] && [ "$5" = 0 ] && [ "$6" = "$H" ] &&
     [ $(( $9 - (H - 1) * 40 / 100 )) -le 1 ] && [ $(( (H - 1) * 40 / 100 - $9 )) -le 1 ]
 }

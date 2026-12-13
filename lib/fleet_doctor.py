@@ -679,9 +679,10 @@ def lane_shell_env(base=None):
             if d and os.path.realpath(d) != os.path.realpath(shim)]
     env["PATH"] = os.pathsep.join([shim] + rest)
     zd, be = os.path.join(shim, "zdotdir"), os.path.join(shim, "bash-env.sh")
-    if env.get("ZDOTDIR") and env["ZDOTDIR"] != zd:
+    # issue #687: another kit's shims (a doctor run from that kit's lane) are never the user's own, as in bin/fleet
+    if env.get("ZDOTDIR") and env["ZDOTDIR"] != zd and not env["ZDOTDIR"].endswith("/lib/pr-shim/zdotdir"):
         env["FLEET_USER_ZDOTDIR"] = env["ZDOTDIR"]
-    if env.get("BASH_ENV") and env["BASH_ENV"] != be:
+    if env.get("BASH_ENV") and env["BASH_ENV"] != be and not env["BASH_ENV"].endswith("/lib/pr-shim/bash-env.sh"):
         env["FLEET_USER_BASH_ENV"] = env["BASH_ENV"]
     env.update(ZDOTDIR=zd, BASH_ENV=be)
     for k in ("TMUX", "TMUX_PANE", "FLEET_PR_SHIM", "FLEET_TMUX_GUARD"):

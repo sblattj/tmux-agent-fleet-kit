@@ -17,6 +17,8 @@
 #     caller set itself is kept
 # (5) the user's own BASH_ENV still runs in a lane's bash
 # (6) fleet doctor's lane login shell check: blocks on a shim without bash-env.sh, ok on this tree
+# (7) issue #687: a lane launched from another kit's lane: bash and zsh -l run (no shim chains into the other kit's,
+#     which looped), and the user's own BASH_ENV still runs once
 # LOGIN_TEST_KIT: run against another kit tree (an older checkout) for a red run. Exit 1 on any FAIL.
 # issue #681: tmux guard tests never run on a developer Mac (it may run a live fleet); Linux and CI VMs only
 if [ "$(uname)" = Darwin ] && [ "${GITHUB_ACTIONS:-}" != true ]; then
@@ -158,6 +160,56 @@ if [ -s "$T/$n.env" ]; then
   printf 'export BASH_ENV=%q\n' "$T/user.bashenv" > "$T/pre.env"; cat "$T/$n.env" >> "$T/pre.env"
   eq "(5) the user's own BASH_ENV still runs first in a lane's bash" \
     "$(in_lane "$T/pre.env" 1 "$BASH_BIN" -c 'echo ok' 2>/dev/null | tr '\n' ' ')" "user-bash-env-ran ok "
+fi
+
+# (7) issue #687: a lane launched from another kit's lane (a test tree, a worktree kit). Inside a lane BASH_ENV and
+# ZDOTDIR are that kit's shims; an older launcher took them for the user's own, and the other kit's shim then sourced
+# itself forever (every bash segfaulted, zsh -l hit its recursion limit). FOREIGN is that other kit as it was: its
+# bash-env.sh chains to FLEET_USER_BASH_ENV whenever it differs from BASH_ENV (the pre-#687 lines), and its zdotdir is
+# this one without the #687 line.
+FOREIGN=$T/foreign/lib/pr-shim
+mkdir -p "$FOREIGN"
+cp -R "$KIT/lib/pr-shim/zdotdir" "$FOREIGN/"
+grep -v '^\[\[ \$_fleet_user_zd == \*/lib/pr-shim/zdotdir \]\]' "$KIT/lib/pr-shim/zdotdir/before.zsh" > "$FOREIGN/zdotdir/before.zsh"
+cat > "$FOREIGN/bash-env.sh" <<'EOF'
+if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:-}" ] && [ -r "$FLEET_USER_BASH_ENV" ]; then
+  . "$FLEET_USER_BASH_ENV"
+fi
+EOF
+printf 'echo user-bash-env-ran\n' > "$T/user7.bashenv"
+# control: the older shim really loops once another copy of it is the user's own (so the cases below can fail)
+cp "$FOREIGN/bash-env.sh" "$T/foreign2.sh"
+loop_rc=$(cd "$T" && { env -i PATH="$BASE" HOME="$H" BASH_ENV="$T/foreign2.sh" FLEET_USER_BASH_ENV="$FOREIGN/bash-env.sh" \
+  "$BASH_BIN" -c 'echo ok' >/dev/null 2>&1; echo $?; })
+if [ "$loop_rc" != 0 ]; then pass "(7) control: an older kit's bash-env.sh chained from another copy loops (rc $loop_rc)"
+else fail "(7) control: the older bash-env.sh stand-in did not loop (rc 0), so (7) proves nothing"; fi
+n=tglogin-claude-$$
+if [ -s "$T/$n.env" ]; then
+  printf 'export BASH_ENV=%q ZDOTDIR=%q\n' "$FOREIGN/bash-env.sh" "$FOREIGN/zdotdir" > "$T/hop.env"; cat "$T/$n.env" >> "$T/hop.env"
+  out=$(in_lane "$T/hop.env" 1 "$BASH_BIN" -c 'echo ok' 2>&1); rc=$?
+  eq "(7) launched from another kit's lane: bash runs (rc $rc)" "$out" "ok"
+  eq "(7) launched from another kit's lane: the other kit's shim is not kept as the user's BASH_ENV" \
+    "$(in_lane "$T/hop.env" 1 "$BASH_BIN" -c 'printf %s "${FLEET_USER_BASH_ENV-unset}"' 2>&1)" "unset"
+  if [ -n "$ZSH" ]; then
+    eq "(7) launched from another kit's lane: zsh -lc runs with no recursion errors" \
+      "$(in_lane "$T/hop.env" 1 "$ZSH" -lc 'echo ok' 2>&1)" "ok"
+    eq "(7) launched from another kit's lane: the other kit's zdotdir is not kept as the user's ZDOTDIR" \
+      "$(in_lane "$T/hop.env" 1 "$ZSH" -c 'printf %s "${FLEET_USER_ZDOTDIR-unset}"' 2>&1)" "unset"
+  fi
+  printf 'export FLEET_USER_BASH_ENV=%q BASH_ENV=%q ZDOTDIR=%q\n' "$T/user7.bashenv" "$FOREIGN/bash-env.sh" "$FOREIGN/zdotdir" > "$T/hopuser.env"
+  cat "$T/$n.env" >> "$T/hopuser.env"
+  eq "(7) launched from another kit's lane: the user's own BASH_ENV still runs, once" \
+    "$(in_lane "$T/hopuser.env" 1 "$BASH_BIN" -c 'echo ok' 2>&1 | tr '\n' ' ')" "user-bash-env-ran ok "
+else
+  fail "(7) dry-run launch gave a lane script"
+fi
+# a lane an older launcher already started that way: its FLEET_USER_* name the other kit's shims; this kit's shims
+# never chain into them
+eq "(7) this bash-env.sh never chains into another kit's" \
+  "$(cd "$T" && env -i PATH="$BASE" HOME="$H" BASH_ENV="$SHIM/bash-env.sh" FLEET_USER_BASH_ENV="$FOREIGN/bash-env.sh" "$BASH_BIN" -c 'echo ok' 2>&1)" "ok"
+if [ -n "$ZSH" ]; then
+  eq "(7) this zdotdir never chains into another kit's" \
+    "$(cd "$T" && env -i PATH="$BASE" HOME="$H" ZDOTDIR="$SHIM/zdotdir" FLEET_USER_ZDOTDIR="$FOREIGN/zdotdir" "$ZSH" -lc 'echo ok' 2>&1)" "ok"
 fi
 
 # (6) doctor: its lane login shell check, on this tree and on a copy of its shim without bash-env.sh (the pre-#673

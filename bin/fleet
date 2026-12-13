@@ -1774,11 +1774,14 @@ export FLEET_TMUX_GUARD=0"
   # guard the same way, and a bare kill-server from one reached the fleet server. BASH_ENV is the bash twin: bash reads
   # it after the login profile, and lib/pr-shim/bash-env.sh moves the shim back to the front (the user's own BASH_ENV,
   # kept in FLEET_USER_BASH_ENV, runs first).
+  # issue #687: inside a lane ZDOTDIR and BASH_ENV are the launching kit's shims. A lane launched from there by another
+  # checkout (a test tree, a worktree kit) must not take them for the user's own: that other shim then sources itself
+  # forever (every bash segfaults, zsh -l hits its recursion limit). The user's own, if any, is already in FLEET_USER_*.
   if [ "$shimdir" != 0 ]; then
     local q_zd q_be; q_zd=$(printf '%q' "$ROOT/lib/pr-shim/zdotdir"); q_be=$(printf '%q' "$ROOT/lib/pr-shim/bash-env.sh")
     prpath="$prpath
-[ \"\${ZDOTDIR:-}\" = $q_zd ] || { [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd; }
-[ \"\${BASH_ENV:-}\" = $q_be ] || { [ -z \"\${BASH_ENV:-}\" ] || export FLEET_USER_BASH_ENV=\"\$BASH_ENV\"; export BASH_ENV=$q_be; }"
+case \${ZDOTDIR:-} in $q_zd) ;; */lib/pr-shim/zdotdir) export ZDOTDIR=$q_zd ;; *) [ -z \"\${ZDOTDIR+x}\" ] || export FLEET_USER_ZDOTDIR=\"\$ZDOTDIR\"; export ZDOTDIR=$q_zd ;; esac
+case \${BASH_ENV:-} in $q_be) ;; */lib/pr-shim/bash-env.sh) export BASH_ENV=$q_be ;; *) [ -z \"\${BASH_ENV:-}\" ] || export FLEET_USER_BASH_ENV=\"\$BASH_ENV\"; export BASH_ENV=$q_be ;; esac"
   fi
   # issue #673: on a fleet that runs on the default socket, a private TMUX_TMPDIR for the lane, so a tmux that gets past
   # the guard (one called by its full path, a /bin/sh -l, a profile the hooks above miss) with TMUX unset finds an
