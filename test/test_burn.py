@@ -291,6 +291,82 @@ class Estimate(Base):
         self.assertIn("1 of 4 phases", e["basis"])
         self.assertIn("estimate", self.run_burn().lower())
 
+    def timed_goal(self, created, done_agos, phases=4):
+        """done_agos: seconds ago each of P1, P2, ... was closed in done[] (#685)."""
+        p = os.path.join(self.dir, "g.json")
+        with open(p, "w") as f:
+            json.dump({"createdAt": iso(NOW - created), "phases": [{"id": "P%d" % i} for i in range(1, phases + 1)],
+                       "done": [{"phase": "P%d" % (i + 1), "at": iso(NOW - a)} for i, a in enumerate(done_agos)]}, f)
+        return p
+
+    def test_open_phase_past_the_average_is_not_billed_as_done_cost(self):
+        # the DECIDE example (#685): P1 28.8k, P2 8.8k out, the open P3 186.8k so far, 4 phases
+        self.lane("widget", "s1", goalFile=self.timed_goal(9000, [7000, 5000]))
+        self.claude_file("s1", [self.msg("p1", 8000, 10, 0, 0, 28800), self.msg("p2", 6000, 10, 0, 0, 8800),
+                                self.msg("p3", 3000, 10, 0, 0, 186800)])
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        # 18.8k per done phase, times the one phase not started; the open one is already past it: nothing more
+        self.assertEqual(e["tokens"], k(10, 0, 0, 18800))
+        self.assertIn("2 of 4 phases done", e["basis"])
+        self.assertIn("past the average", e["basis"])
+
+    def test_open_phase_under_the_average_adds_what_it_still_has_to_go(self):
+        self.lane("widget", "s1", goalFile=self.timed_goal(9000, [7000, 5000]))
+        self.claude_file("s1", [self.msg("p1", 8000, 10, 0, 0, 28800), self.msg("p2", 6000, 10, 0, 0, 8800),
+                                self.msg("p3", 3000, 4, 0, 0, 2800)])
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        # 18.8k for P4, plus 18.8k - 2.8k for the open P3
+        self.assertEqual(e["tokens"], k(16, 0, 0, 34800))
+        self.assertNotIn("past the average", e["basis"])
+
+    def test_three_of_four_with_a_fresh_open_phase_keeps_its_figure(self):
+        self.lane("widget", "s1", goalFile=self.timed_goal(9000, [7000, 5000, 3000]))
+        self.claude_file("s1", [self.msg("p1", 8000, 0, 0, 0, 10000), self.msg("p2", 6000, 0, 0, 0, 10400),
+                                self.msg("p3", 4000, 0, 0, 0, 10000)])
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        self.assertEqual(e["tokens"], k(0, 0, 0, 10133))  # 30.4k / 3, as before
+        self.assertIn("3 of 4 phases done", e["basis"])
+        self.assertNotIn("past the average", e["basis"])
+
+    def test_a_done_phase_with_no_time_keeps_the_old_basis(self):
+        p = self.timed_goal(9000, [7000, 5000])
+        with open(p) as f:
+            d = json.load(f)
+        d["done"].append({"phase": "P3"})
+        with open(p, "w") as f:
+            json.dump(d, f)
+        self.lane("widget", "s1", goalFile=p)
+        self.claude_file("s1", [self.msg("p1", 8000, 0, 0, 0, 100), self.msg("p2", 6000, 0, 0, 0, 200),
+                                self.msg("p3", 3000, 0, 0, 0, 300)])
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        self.assertEqual(e["tokens"], k(0, 0, 0, 200))  # 600 since createdAt * 1 / 3: P3's time is unknown
+        self.assertNotIn("past the average", e["basis"])
+
+    def test_no_use_before_the_last_done_time_keeps_the_old_basis(self):
+        self.lane("widget", "s1", goalFile=self.timed_goal(9000, [7000, 5000]))
+        self.claude_file("s1", [self.msg("p3", 3000, 0, 0, 0, 300)])
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        self.assertEqual(e["tokens"], k(0, 0, 0, 300))  # a 0 average would project nothing: 300 * 2 / 2
+        self.assertNotIn("past the average", e["basis"])
+
+    def test_timed_goal_with_no_phase_done_or_every_phase_done(self):
+        self.lane("widget", "s1", goalFile=self.timed_goal(9000, []))
+        self.claude_file("s1", [self.msg("p1", 8000, 0, 0, 0, 10000)])
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        self.assertIsNone(e["tokens"])
+        self.assertTrue(e["basis"].startswith("no phase done yet"), e["basis"])
+        self.lane("widget", "s1", goalFile=self.timed_goal(9000, [7000, 6000, 5000, 4000]))
+        self.burn()
+        e = self.rows["widget"]["estimate"]
+        self.assertIsNone(e["tokens"])
+        self.assertIn("all 4 phases are done", e["basis"])
+
     def test_from_finished_lanes_then_unknown(self):
         self.lane("widget", "s0", goalFile=self.goal(0))
         self.claude_file("s0", [self.msg("m0", 60, 10, 10, 10, 10)])

@@ -146,7 +146,8 @@ def basis_label(basis, cli, phases, reader=None):
     if b.startswith("median of what "):
         return "median " + b.split()[3]
     if "phases done, the rest at" in b:
-        return "phases %s/%s" % (b.split()[0], b.split()[2])
+        over = " open>avg" if "open phase is past the average" in b else ""
+        return "phases %s/%s%s" % (b.split()[0], b.split()[2], over)
     if b.startswith("all ") and "only closing" in b:
         return "closing only"
     if b == "its goal is already met":
@@ -1087,6 +1088,7 @@ def legend_lines(width, g):
     item("below it, each one whose goal still waits or that is tabled, with that wait")
     head("BASIS")
     item("phases n/m   n of m phases done, the rest at the same cost each")
+    item("  open>avg   the open phase already used more than a done phase did on average")
     item("median N     what N finished lanes used past this point")
     item("closing only every phase done; the label says done")
     item("goal met     the goal is done: no rest")

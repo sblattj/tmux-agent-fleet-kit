@@ -518,6 +518,47 @@ def unpend(gfmt):
     return ":".join(out)
 
 
+class BasisMark(unittest.TestCase):
+    """#685: the phases label marks an open phase that already used more than a done phase did on average."""
+
+    def setUp(self):
+        sys.path.insert(0, LIB)
+        self.addCleanup(sys.path.remove, LIB)
+        import fleet_burn_pane
+        self.label = fleet_burn_pane.basis_label
+
+    def test_mark_only_when_the_open_phase_is_past_the_average(self):
+        plain = "2 of 4 phases done, the rest at the same cost each"
+        self.assertEqual(self.label(plain, "claude", None), "phases 2/4")
+        self.assertEqual(self.label(plain + " (the open phase is past the average)", "claude", None),
+                         "phases 2/4 open>avg")
+
+
+class OpenPhasePastAverage(Base):
+    """#685 end to end: the DECIDE example through fleet burn, the extra band and the rendered row."""
+
+    def build(self):
+        g = {"goal": "work on long-phase", "createdAt": iso(NOW - 9000), "nextAction": "P3: the long one",
+             "phases": [{"id": p, "title": p} for p in ("P1", "P2", "P3", "P4")],
+             "done": [{"phase": "P1", "at": iso(NOW - 7000)}, {"phase": "P2", "at": iso(NOW - 5000)}],
+             "openCalls": []}
+        self.lane("long-phase", "s1", busy=True,
+                  goalFile=self.put(os.path.join(self.goals, "long-phase.json"), json.dumps(g)))
+        self.usage("s1", (8000, 28800, 0), (6000, 8800, 0), (3000, 186800, 0))
+
+    def test_row_shows_the_mark_and_the_per_phase_rest(self):
+        out = self.run_pane("--width", "60")
+        lines = out.splitlines()
+        row = [ln for ln in lines if ln.startswith("long-phase ")]
+        self.assertTrue(row, out)
+        self.assertIn("224k+~19k", row[-1])  # was 224k+~224k
+        nxt = lines[lines.index(row[-1]) + 1]
+        self.assertIn("[phases 2/4 open>avg", nxt)
+        self.assertEqual([ln for ln in lines if cols(ln) > 60], [])
+        narrow = self.run_pane("--width", "40").splitlines()
+        self.assertEqual([ln for ln in narrow if cols(ln) > 40], [])
+
+
 class Pty:
     """`fleet burn-pane` on a pty that is its controlling tty, so a TIOCSWINSZ on the master makes the kernel send it
     SIGWINCH, as tmux does when it resizes a pane. Reads the master all the time (a full pty blocks the child)."""

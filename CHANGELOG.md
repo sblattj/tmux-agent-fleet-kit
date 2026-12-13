@@ -8,6 +8,10 @@
 - The info pane's red alert and send animation (#683, Q989). Every refused key a person didn't type, and every `--from-info-pane` caller that isn't the pane, puts a red banner over the info pane for 6 seconds and sends DECIDE one line (a fixed reason and the draft id, at most one per reason a minute; rows in `outbox/info-pane-alerts.jsonl`). A typed `send N` that is approved plays a short generic ASCII envelope over the whole pane. `NO_COLOR` makes both plain text; the new `motion` piece (`info_pieces_off = ["motion"]`) is the reduced-motion switch.
 - Outbox colors (#683): each row in view 3 has a state word (`READY`, `STAGED`, `APPROVED`, `SENDING`, `SENT`, `COPY`, `UNCLEAR`, `FAILED`, `EXPIRED`, `DRAFT`, `MERGE`) in the info pane's palette and its channel colored by app; with `NO_COLOR` the word alone carries the state. Sent drafts stay listed, dimmed, for 24 hours, and each row shows its card number.
 
+### Fixed
+
+- `fleet burn` and the burn pane, phases basis: the rest of a goal no longer bills the open phase's spend as if the done phases had cost it. The cost per done phase comes from the done[] times only; the rest is that times the phases not started, plus what the open phase still has to go to reach it (never below 0). The label adds `open>avg` when the open phase's out tokens already pass the average. A goal file with a done phase that has no time, or no use before the last done time, keeps the old basis (#685).
+
 ## v1.0.11 (2026-12-12)
 
 ### Fixed

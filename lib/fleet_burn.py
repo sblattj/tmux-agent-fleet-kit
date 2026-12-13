@@ -27,8 +27,12 @@ Side runs (sides.jsonl) without a readable session add their own in/out figure, 
 
 State: working (a turn runs, or a helper used tokens in the last 2 minutes), waiting (a dialog), idle, parked,
   stopped (no live process), unknown.
-Estimate of what a live lane still uses, first basis that fits: (1) its goal file: tokens since createdAt * phases left /
-  phases done; (2) the median of what finished lanes (goal achieved, parked, used in the last 24 hours) used beyond this
+Estimate of what a live lane still uses, first basis that fits: (1) its goal file (#685): the cost per done phase is
+  the tokens from createdAt to the last phase's done[] time over the phases done; the rest is that times the phases not
+  started, plus what the open phase still has to go to reach it (never below 0). When the open phase's out tokens so
+  far pass the average, the basis says so. A goal file with a done phase that has no time in done[], or with no use
+  before the last done time, keeps tokens since createdAt * phases
+  left / phases done; (2) the median of what finished lanes (goal achieved, parked, used in the last 24 hours) used beyond this
   lane's output so far, from at least 5 of them; (3) unknown.
 Wakes of a desk in the last 24 hours: timer (a cron wake, or Claude's own schedule), message (a peer), feed (a background
   task or monitor), human (typed).
@@ -621,6 +625,20 @@ def side_figures(rows, now, span, readable):
     return out if out["runs"] else None
 
 
+def phase_done_times(g, ids):
+    """phase id -> the first done[] time that closed it (#685; the same keys estimate() matches)."""
+    out = {}
+    for x in g.get("done") or []:
+        if not isinstance(x, dict):
+            continue
+        at = to_epoch(x.get("at"))
+        for key in ("phase", "step", "id"):
+            v = x.get(key)
+            if at and isinstance(v, str) and v in ids:
+                out[v] = min(out.get(v, at), at)
+    return out
+
+
 def estimate(row, evs, entry, finished):
     if row["total"] is None:
         return {"tokens": None, "basis": "no usage to go on"}
@@ -633,10 +651,23 @@ def estimate(row, evs, entry, finished):
     n = sum(1 for i in ids if i in done)
     if ids and n == len(ids):
         return {"tokens": None, "basis": "all %d phases are done, only closing is left" % n}
-    used = add(evs, to_epoch(g.get("createdAt")) or None)
+    start = to_epoch(g.get("createdAt")) or None
+    used = add(evs, start)
     if n and any(used.values()):
-        return {"tokens": {k: round(v * (len(ids) - n) / n) for k, v in used.items()},
-                "basis": "%d of %d phases done, the rest at the same cost each" % (n, len(ids))}
+        basis = "%d of %d phases done, the rest at the same cost each" % (n, len(ids))
+        times = phase_done_times(g, ids)
+        mark = max(times.values()) if len(times) == n else None
+        done_cost = add([e for e in evs if e.ts <= mark], start) if mark and (not start or mark > start) else None
+        if not done_cost or not any(done_cost.values()):
+            # a done phase with no time, or nothing used before the last one: no way to split off the open phase
+            return {"tokens": {k: round(v * (len(ids) - n) / n) for k, v in used.items()}, "basis": basis}
+        open_so_far = add(evs, mark)
+        avg = {k: done_cost[k] / n for k in KINDS}
+        fresh = len(ids) - n - 1  # the phases not started; one is open
+        rest = {k: round(avg[k] * fresh + max(0, avg[k] - open_so_far[k])) for k in KINDS}
+        if open_so_far["out"] > avg["out"]:
+            basis += " (the open phase is past the average)"
+        return {"tokens": rest, "basis": basis}
     more = [f for f in finished if f["out"] > row["total"]["out"]]
     if len(more) >= MIN_FINISHED:
         return {"tokens": {k: round(statistics.median(max(0, f[k] - row["total"][k]) for f in more)) for k in KINDS},

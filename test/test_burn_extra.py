@@ -93,7 +93,8 @@ class Projection(Extra):
         self.lane("widget", "s1", goalFile=g)
         self.claude_file("s1", [self.msg("m1", 6000, o=100), self.msg("m2", 1000, o=50)])
         x = self.collect()["widget"]
-        self.assertEqual(x["projected_rest"], k(o=300))
+        # P1 cost 100; the open P2 used 50 of that so far: 100 for P3 plus 50 to go (#685; was 150 * 2 / 1)
+        self.assertEqual(x["projected_rest"], k(o=150))
         self.assertIsNone(x["projected_low"])
         self.assertIsNone(x["projected_high"])
         self.assertIn("no band", x["projection_basis"])
