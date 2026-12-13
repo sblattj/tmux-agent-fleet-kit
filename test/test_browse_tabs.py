@@ -962,7 +962,7 @@ esac
         key = self.command("reserve", "A")
         self.fleet("reopen", OWNER, "--fresh", ok=False, TAB_TEST_LAUNCH_NAME=OWNER, **opts)
         entry = json.loads(self.roster.read_text())[OWNER]
-        self.assertNotEqual(entry["session_id"], "old-session")
+        self.assertEqual(entry["session_id"], "old-session")  # #679: a failed launch puts the row's session back
         self.assertTrue(entry["launchPending"])
         self.assertEqual(entry["laneId"], f"fixture-{OWNER}")
         self.fleet("tick")
@@ -991,7 +991,7 @@ os.kill(os.getpid(), signal.SIGKILL)
                    TAB_TEST_MV=shutil.which("mv"), TAB_TEST_INTERRUPT=point, **opts)
         move.unlink()
         entry = json.loads(self.roster.read_text())[OWNER]
-        self.assertEqual(entry["session_id"] == "old-session", point == "before")
+        self.assertEqual(entry["session_id"], "old-session")  # #679: killed before or after the publish, the row keeps its session
         self.fleet("tick")
         self.assertIn(key, self.list_tabs())
         self.assertIn("reserved by another lane", self.fleet("browse", "claim", "A", lane=OTHER, ok=False))
@@ -1151,7 +1151,7 @@ esac
         self.fleet("reopen", lane, "--fresh", *launch_flags, ok=False,
                    TAB_TEST_LAUNCH_REFUSE="0" if fail_after_publish else "1", **opts)
         entry = json.loads(self.roster.read_text())[lane]
-        self.assertEqual(entry["session_id"] != "old-session", fail_after_publish)
+        self.assertEqual(entry["session_id"], "old-session")  # #679: a failed launch puts the row's session back
         self.edit_roster_lane(lane, pane=None)
         self.fleet("forget", lane)
         (self.root / "panes").write_text("")
