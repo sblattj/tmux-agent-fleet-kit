@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.15 (2026-12-13)
+
 ### Changed
 
 - ROUTE's role text and the fleet rules now say what to do with follow-ups in a finished lane's report that need the human's yes: ROUTE opens one `decision_open` per follow-up, with a recommended option, before it parks the lane, and launches nothing for them until the human says yes (fixes #699). The worker close step is unchanged.
