@@ -121,7 +121,11 @@ def mesh_wake(name, resuming):
     if entry.get("status") == "live" and (need or returning_codex):
         note = "Read your lane inbox with peer_inbox."
         if returning_codex:
-            note += f" Read the updated CLI handoff at {state() / 'handoff' / (name + '.md')}."
+            handoff = f"Read the updated CLI handoff at {state() / 'handoff' / (name + '.md')}."
+            note += " " + handoff
+            # issue #705: a Codex wake carries only the inbox pointer (#698), so the handoff line goes in the inbox,
+            # with no wake of its own; the pointer wake below leads the lane to it
+            mesh.deliver(sender or "ROUTE", name, handoff, record_only=True)
         how, ok, detail = mesh.wake(sender or "ROUTE", name, note, entry)
         mesh.log(f"CLI move {name} wake={how} ok={ok} {detail}")
         if not ok:

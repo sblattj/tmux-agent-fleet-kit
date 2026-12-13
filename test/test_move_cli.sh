@@ -180,9 +180,11 @@ verdict 'return also reuses the archived Codex session' grep -q "^OK moved .*to=
 verdict 'control: the return dropped the first Enter of the start' grep -q "^/goal " "$FLEET_STATE/MV419.dropped-enter"
 verdict 'return to a named Codex session types no /rename' bash -c '! tail -c +"$(( $1 + 1 ))" "$2" | grep -q /rename' _ "$k0" "$FLEET_STATE/MV419.keys"
 verdict 'control: the first move to Codex named the session' grep -qx MV419 "$FLEET_STATE/MV419.renamed"
-verdict 'return explicitly wakes Codex to read its updated handoff' \
+verdict 'return explicitly wakes Codex to read its inbox' \
   jq -e --arg sid "$codex_sid" \
-  'select(.[0:3] == ["queue","--thread",$sid] and (.[4] | contains("updated CLI handoff")))' "$FLEET_STATE/stub-codex.queue.jsonl"
+  'select(.[0:3] == ["queue","--thread",$sid] and (.[4] | contains("peer_inbox")))' "$FLEET_STATE/stub-codex.queue.jsonl"
+verdict 'the updated handoff line waits in the inbox the wake points to (#705)' \
+  jq -e 'select(.text | contains("updated CLI handoff"))' "$FLEET_STATE/inbox/MV419.jsonl"
 verdict 'park Codex before the failure cases' "$FLEET" park MV419 --force --no-compact
 # The failure controls below need a parked source on the other CLI.
 verdict 'restore Claude as the source of the failure controls' "$FLEET" move MV419 --back
