@@ -114,43 +114,63 @@ else no "lint: these start or kill a tmux server without kill_own_tmux:$bad"; fi
 # makes the race certain: right after each kill-server it starts a new server on that socket itself, once (the
 # replacement case) or after every kill (the control: one that keeps coming back is still a LEAK, inside the bound).
 # The real tmux is resolved before PATH changes, and the stub refuses to exec itself.
+# #694: kill-server returns while the old server is still exiting (tmux 3.6a: cmd-kill-server.c SIGTERMs the server,
+# server_signal sets server_exit, and server_accept then closes every new connection), so a new-session sent right
+# away can land on the dying server and fail with "server exited unexpectedly", leaving no server at all. On a busy
+# runner that broke the chain and both twins rightly said clean (rc=0). So the stub retries its respawn, within a
+# bound, until its own server answers, and logs each respawn to respawn.log (ok, or FAIL when the bound ran out); the
+# checks below read that log, so a stub that could not respawn fails as itself, never as a twin's result.
 REAL_TMUX=$(command -v tmux)
 mkdir -p "$T/respawn"
 {
   echo '#!/usr/bin/env bash'
-  printf 'real=%q; mode=%q\n' "$REAL_TMUX" "$T/respawn.mode"
+  printf 'real=%q; mode=%q; log=%q\n' "$REAL_TMUX" "$T/respawn.mode" "$T/respawn.log"
   echo '[ "$real" -ef "$0" ] && { echo "respawn stub: refusing to exec itself" >&2; exit 97; }'
   echo 'kill=; for a in "$@"; do [ "$a" = kill-server ] && kill=1; done'
   echo '[ -n "$kill" ] || exec "$real" "$@"'
   echo '"$real" "$@"; rc=$?'
   echo 'm=$(cat "$mode" 2>/dev/null)'
   echo 'if [ "$m" = once ] || [ "$m" = forever ]; then [ "$m" = once ] && : > "$mode"'
-  echo '  "$real" -L "$2" -f /dev/null new-session -d -s again "sleep 300"; fi'
+  echo '  e=; for t in $(seq 50); do'
+  echo '    e=$("$real" -L "$2" -f /dev/null new-session -d -s again "sleep 300" 2>&1) && "$real" -L "$2" has-session -t again 2>/dev/null && break'
+  echo '    e=${e:-no server answers after new-session}; sleep 0.1; done'
+  echo '  if [ "$t" = 50 ] && ! "$real" -L "$2" has-session -t again 2>/dev/null; then echo "FAIL $e" >> "$log"'
+  echo '  else echo "ok $("$real" -L "$2" list-sessions -F "#{pid}" 2>/dev/null | head -n 1) after $t try(s)" >> "$log"; fi; fi'
   echo 'exit "$rc"'
 } > "$T/respawn/tmux"
 chmod +x "$T/respawn/tmux"
 py_kill() { (cd "$ROOT" && python3 -c 'import sys; sys.path.insert(0, "test"); from own_tmux import kill_own_tmux
 kill_own_tmux(sys.argv[1], tmux=sys.argv[2])' "$1" "$T/respawn/tmux" 2>&1); }
 sh_kill() { (PATH="$T/respawn:$PATH"; kill_own_tmux "$1" 2>&1); }
+# start5: a fresh server on SOCK5, after the last one is gone (kill_own_tmux, on the real tmux, waits for its pid),
+# so the start cannot land on a dying server either.
+start5() {
+  kill_own_tmux "$SOCK5" || return 1
+  tmux -L "$SOCK5" -f /dev/null new-session -d -s own640 "sleep 300" && tmux -L "$SOCK5" has-session -t own640
+}
 for twin in sh py; do
-  tmux -L "$SOCK5" -f /dev/null new-session -d -s own640 "sleep 300"
-  echo once > "$T/respawn.mode"
+  start5 || no "$twin: could not start the server on $SOCK5"
+  echo once > "$T/respawn.mode"; : > "$T/respawn.log"
   out=$("${twin}_kill" "$SOCK5"); rc=$?
   left=no; tmux -L "$SOCK5" list-sessions >/dev/null 2>&1 && left=yes
-  if [ "$rc" = 0 ] && [ "$left" = no ] && [ ! -s "$T/respawn.mode" ]; then ok "$twin kill_own_tmux kills a new server started on its socket after the kill"
-  else no "$twin kill_own_tmux kills a new server started on its socket after the kill (rc=$rc, left=$left): $out"; fi
-  : > "$T/respawn.mode"; tmux -L "$SOCK5" kill-server 2>/dev/null
-  tmux -L "$SOCK5" -f /dev/null new-session -d -s own640 "sleep 300"
-  echo forever > "$T/respawn.mode"
+  resp=$(grep -c '^ok ' "$T/respawn.log"); bad=$(grep '^FAIL' "$T/respawn.log")
+  if [ -n "$bad" ]; then no "$twin replacement case: the stub could not start a new server on its socket: $bad"
+  elif [ "$rc" = 0 ] && [ "$left" = no ] && [ ! -s "$T/respawn.mode" ] && [ "$resp" = 1 ]; then ok "$twin kill_own_tmux kills a new server started on its socket after the kill"
+  else no "$twin kill_own_tmux kills a new server started on its socket after the kill (rc=$rc, left=$left, respawns=$resp): $out"; fi
+  : > "$T/respawn.mode"
+  start5 || no "$twin: could not start the server on $SOCK5"
+  echo forever > "$T/respawn.mode"; : > "$T/respawn.log"
   t0=$SECONDS
   out=$(OWN_TMUX_WAIT=1 "${twin}_kill" "$SOCK5"); rc=$?
   took=$((SECONDS - t0))
   : > "$T/respawn.mode"
-  case $rc:$out in [1-9]*"LEAK tmux -L $SOCK5: a new server (pid "*)
-      if [ "$took" -le 10 ]; then ok "control: $twin says LEAK, a new server, when one keeps coming back (${took}s)"
+  resp=$(grep -c '^ok ' "$T/respawn.log"); bad=$(grep '^FAIL' "$T/respawn.log")
+  if [ -n "$bad" ]; then no "control: $twin: the stub could not start a new server on its socket, so the control proves nothing: $bad"
+  else case $rc:$out in [1-9]*"LEAK tmux -L $SOCK5: a new server (pid "*)
+      if [ "$took" -le 10 ]; then ok "control: $twin says LEAK, a new server, when one keeps coming back (${took}s, $resp respawns)"
       else no "control: $twin says LEAK, but only after ${took}s"; fi;;
-    *) no "control: $twin says LEAK, a new server, when one keeps coming back (rc=$rc): $out";; esac
-  tmux -L "$SOCK5" kill-server 2>/dev/null
+    *) no "control: $twin says LEAK, a new server, when one keeps coming back (rc=$rc, $resp respawns): $out";; esac; fi
+  kill_own_tmux "$SOCK5" || no "$twin: the server the control left on $SOCK5 did not go away"
 done
 
 echo "---"
