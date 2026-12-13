@@ -7,7 +7,8 @@
 # non-desk Codex sessions. The fleet CLI verifies the live calling desk for every authority verb.
 # Codex loads rules per config folder ($CODEX_HOME), not per profile, and a forbidden match beats any allow. So only
 # send is forbidden here: a forbid on preview, approve or mark-sent would also stop a codex DECIDE, and for those the
-# CLI's live desk check is the one layer (issue #503). The launcher refuses a codex OUTBOX lane.
+# CLI's live desk check is the one layer (issue #503). A codex OUTBOX runs in codex's sandbox and sends through the
+# fleet MCP server's outbox tool, which this rule doesn't see (issue #671).
 # PROVEN on codex-cli 0.166.0 under --dangerously-bypass-approvals-and-sandbox: the plain command, `cd x && ...` and an
 # absolute path are refused. Not caught: a nested `bash -lc '...'` and an `env ...` prefix; the CLI's own check in
 # lib/fleet_outbox.py covers those (it refuses an empty FLEET_ROLE inside a codex session).

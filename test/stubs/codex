@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # stub CLI: record argv and env for the fleet tests, then stay alive
+# issue #671: no sandbox here, so `codex sandbox|features|mcp` fails at once (the OUTBOX self-test must then refuse)
+case ${1:-} in sandbox|features|mcp) echo "stub codex: no $1" >&2; exit 64 ;; esac
 printf '%s\n' "$@" > "${FLEET_STATE:?}/stub-codex.argv"
 # issue #321: the dump is mode 600 before it holds anything, even when an older dump left a 644 file
 ( umask 077; f=$FLEET_STATE/stub-codex.env; : > "$f"; chmod 600 "$f"; env | sort > "$f" )

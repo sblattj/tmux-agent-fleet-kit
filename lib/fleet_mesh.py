@@ -6198,6 +6198,30 @@ def t_side_list(args):
     return _side_mcp().side_list(args)
 
 
+def t_outbox(args):
+    """Issue #671: OUTBOX's `fleet outbox VERB ...`, run by this server (kit code outside a sandboxed codex OUTBOX's
+    shell), so the send and the state writes never run in the model's own sandbox. Only OUTBOX's verbs; fleet_outbox.py
+    still checks the live calling desk and the approval for each one, as it does from a shell."""
+    import fleet_outbox_sandbox as box
+    if os.environ.get("FLEET_ROLE", "") != "outbox":
+        raise ValueError("the outbox tool is OUTBOX's only; other lanes run fleet outbox add in their shell")
+    argv = args.get("args") or []
+    if not argv or not all(isinstance(x, str) for x in argv) or argv[0] not in box.OUTBOX_VERBS:
+        raise ValueError("args must start with one of: %s" % ", ".join(box.OUTBOX_VERBS))
+    stdin = args.get("stdin")
+    try:
+        bound = float(os.environ.get("FLEET_OUTBOX_TIMEOUT") or 120) + 120
+    except ValueError:
+        bound = 240
+    try:
+        p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_outbox.py")]
+                           + argv, input=stdin if isinstance(stdin, str) else None, capture_output=True, text=True,
+                           timeout=bound, stdin=None if isinstance(stdin, str) else subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return "exit timeout after %ds: fleet outbox %s; check fleet outbox status before trying again" % (bound, argv[0])
+    return "exit %d\n%s%s" % (p.returncode, p.stdout, p.stderr)
+
+
 def _schema(props, required=()):
     return {"type": "object", "properties": props, "required": list(required)}
 
@@ -6309,6 +6333,9 @@ TOOLS = [
     ("side_list", "List side runs, one line each: id, status, host, model, elapsed/bound, tokens. all=true adds "
      "ended runs.", _schema({"parent": {"type": "string", "description": "default $FLEET_NAME; * for every lane"},
                              "all": {"type": "boolean"}}), t_side_list),
+    ("outbox", "OUTBOX only: run fleet outbox VERB ARGS... (add, verify, stage, drop, drop-ask, merge, recheck, ll, "
+     "show, sync, status, switches, log, send, repair-approvals, config) outside your sandbox; stdin feeds --text-file -.",
+     _schema({"args": {"type": "array", "items": _S}, "stdin": _S}, ["args"]), t_outbox),
 ]
 TOOL_MAP = {t[0]: t for t in TOOLS}
 # The decision cleaners validate these fields and accept legacy input such as a claim without a source.
@@ -6418,7 +6445,9 @@ def handle(msg, kiro=False):
     elif method == "ping":
         result = {}
     elif method == "tools/list":
-        result = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS]}
+        # issue #671: only OUTBOX sees its outbox tool; for any other lane it would only refuse
+        result = {"tools": [{"name": n, "description": d, "inputSchema": s} for n, d, s, _ in TOOLS
+                            if n != "outbox" or os.environ.get("FLEET_ROLE", "") == "outbox"]}
         if kiro:
             result["tools"].append(KIRO_TOOL)
     elif method == "tools/call":

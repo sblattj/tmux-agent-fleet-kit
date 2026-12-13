@@ -893,9 +893,7 @@ for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
       die "$d keeps its saved CLI $saved_cli; omit --cli $requested_cli to resume it"
     dcli=$saved_cli
   fi
-  if [ "$d:$dcli" = OUTBOX:codex ]; then
-    die "role outbox can't run on codex: Codex cannot grant OUTBOX separate approval and send permissions; use --only to start other desks, then fleet desks up --only OUTBOX --cli claude"
-  fi
+  # issue #671: a codex OUTBOX is started sandboxed, and fleet launch refuses it unless the sandbox self-test passes
   printf -v "planned_cli_$d" '%s' "$dcli"
 done
 

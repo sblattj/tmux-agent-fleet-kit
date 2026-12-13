@@ -192,21 +192,37 @@ t "untagged lane from a tagged env: the parent's fleet.cost_tag is stripped, the
 dry claude --role route R2 resume "$UUID"
 t "a resume with no other source keeps the stored costTag" bash -c 'printf "%s\n" "$1" | grep -qx "export FLEET_COST_TAG=acme-ops"' _ "$OUT"
 
-# ---- issue #175: the codex outbox rule is global to CODEX_HOME, so a codex OUTBOX lane is refused with or without it
+# ---- issue #175 / #671: a codex OUTBOX launches sandboxed (no bypass flag), and only over tmux
 CXH=$T/codex-home; mkdir -p "$CXH/rules"
 CX_LINK=$T/codex-link; ln -s "$CXH" "$CX_LINK"
-CODEX_HOME=$CX_LINK dry codex --role outbox OB1 prompt "$T/prompt.txt"; rc=$?
-t "#175: no rules file, a codex OUTBOX dry run is refused" has "$ERR" "can't run on codex"
-printf '%s\n' 'prefix_rule(pattern = ["fleet", "outbox", "send"], decision = "forbidden")' > "$CXH/rules/fleet-outbox.rules"
+printf '[mcp_servers.fleet]\ncommand = "python3"\n[mcp_servers.mailer]\ncommand = "true"\n' > "$CXH/config.toml"
+cp "$HERE/../roles/codex-outbox-deny.rules" "$CXH/rules/fleet-outbox.rules"
 CODEX_HOME=$CX_LINK dry codex --role outbox OB1 prompt "$T/prompt.txt"
-t "#175: with the rules file a codex OUTBOX launch is refused" has "$ERR" "role outbox can't run on codex"
-t "#175: the refusal tells the operator how to start OUTBOX" has "$ERR" "fleet desks up --only OUTBOX --cli claude"
-t "#175: the refused launch prints no lane script" hasnt "$OUT" "dangerously-bypass"
+t "#671: a codex OUTBOX dry run is not refused" hasnt "$ERR" "can't run on codex"
+t "#671: its lane script has no bypass flag" hasnt "$OUT" "dangerously-bypass-approvals-and-sandbox"
+t "#671: it runs codex in the workspace-write sandbox" has "$OUT" "sandbox_mode=\\\"workspace-write\\\""
+t "#671: with no network" has "$OUT" "sandbox_workspace_write.network_access=false"
+t "#671: and /tmp is not writable" has "$OUT" "sandbox_workspace_write.exclude_slash_tmp=true"
+t "#671: with approvals never asked" has "$OUT" "approval_policy=\\\"never\\\""
+t "#671: every MCP server but fleet is off" has "$OUT" "mcp_servers.mailer.enabled=false"
+t "#671: fleet's MCP server stays on" hasnt "$OUT" "mcp_servers.fleet.enabled=false"
+t "#671: the browser feature is off" has "$OUT" "features.browser_use=false"
+t "#671: its cwd is its own workspace" has "$OUT" "/outbox-desk/OB1"
+t "#671: a dry run makes no workspace" test ! -e "$FLEET_STATE/outbox-desk/OB1"
+CODEX_HOME=$CX_LINK dry codex --role outbox --transport acp OB3 prompt "$T/prompt.txt"
+t "#671: a codex OUTBOX over ACP is refused (the host runs codex unsandboxed)" has "$ERR" "can't run on codex over ACP"
+t "#671: the ACP refusal names tmux" has "$ERR" "--transport tmux"
+# a real launch runs the self-test first; the stub codex has no sandbox, so the launch must stop
+out=$(CODEX_HOME=$CX_LINK "$FLEET" launch --cli codex --dir "$T" --role outbox OB4 prompt "$T/prompt.txt" 2>&1); rc=$?
+t "#671: a codex with no working sandbox: the launch fails" test "$rc" != 0
+t "#671: it says the sandbox self-test failed" has "$out" "sandbox self-test failed"
+t "#671: and no OUTBOX lane was started" bash -c '! jq -e ".OB4" "$1" >/dev/null 2>&1' _ "$FLEET_STATE/roster.json"
 CODEX_HOME=$CX_LINK dry codex --role worker CW1 prompt "$T/prompt.txt"
-t "#175 control: a codex worker launches with the rules file in place" has "$OUT" "dangerously-bypass"
-t "#175 control: the worker is not refused" hasnt "$ERR" "can't run on codex"
+t "#175 control: a codex worker still launches with the bypass flag" has "$OUT" "dangerously-bypass-approvals-and-sandbox"
+t "#671 control: a codex worker gets no OUTBOX sandbox" hasnt "$OUT" "sandbox_workspace_write"
 CODEX_HOME=$CXH dry claude --role outbox OB2 prompt "$T/prompt.txt"
 t "#175 control: OUTBOX on claude is not refused" hasnt "$ERR" "can't run on codex"
+t "#671 control: OUTBOX on claude keeps its deny settings" has "$OUT" "--disallowed-tools"
 
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]

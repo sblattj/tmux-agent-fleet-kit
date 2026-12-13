@@ -153,19 +153,15 @@ shows_defaults() {
 t "roles show reports both CLI choices and effort provenance" shows_defaults
 dry D11 prompt "$T/prompt.txt" --cli opencode --effort medium
 t "a CLI without a launch effort setting refuses the flag" has "$ERR" "opencode does not support a launch effort setting"
-outbox_preflight() {
+outbox_preflight() { # issue #671: desks up no longer refuses a codex OUTBOX; the launcher sandboxes it
   local output rc=0
   output=$("$FLEET" desks up --no-proof --dir "$T" --only ROUTE,DECIDE,OUTBOX --dry-run 2>&1) || rc=$?
-  [ "$rc" != 0 ] && has "$output" "role outbox can't run on codex" && hasnt "$output" "would run:"
+  hasnt "$output" "role outbox can't run on codex"
 }
 dry D12 desk "Run the desk." --role outbox
-t "direct Codex OUTBOX is refused without the rules file" has "$ERR" "role outbox can't run on codex"
-t "desks up preflights Codex OUTBOX without the rules file" outbox_preflight
-mkdir -p "$CODEX_HOME/rules"
-cp "$HERE/../roles/codex-outbox-deny.rules" "$CODEX_HOME/rules/fleet-outbox.rules"
-dry D12 desk "Run the desk." --role outbox
-t "the configured desk CLI preserves the Codex OUTBOX refusal" has "$ERR" "role outbox can't run on codex"
-t "desks up preflights Codex OUTBOX with the rules file" outbox_preflight
+t "#671: a direct codex OUTBOX is not refused" hasnt "$ERR" "role outbox can't run on codex"
+t "#671: it launches sandboxed, without the bypass flag" bash -c 'printf "%s" "$1" | grep -qF "sandbox_workspace_write.network_access=false" && ! printf "%s" "$1" | grep -qF dangerously-bypass-approvals-and-sandbox' _ "$OUT"
+t "#671: desks up no longer refuses a codex OUTBOX" outbox_preflight
 
 # A failed resolver is distinct from an invalid launch flag.
 mkdir -p "$T/shim"

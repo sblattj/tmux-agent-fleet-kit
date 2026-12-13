@@ -1015,8 +1015,10 @@ cmd_launch() {
     listener) die "role listener is renamed watch (--role watch)" ;;
   esac
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe) ;; *) die "unknown --role $role (route|decide|watch|learn|auth|browse|listen|outbox|inbox|worker|probe)" ;; esac
-  if [ "$role:$cli" = outbox:codex ]; then
-    die "role outbox can't run on codex: Codex cannot grant OUTBOX separate approval and send permissions; use fleet desks up --only OUTBOX --cli claude"
+  # issue #671: a codex OUTBOX runs its shell in codex's sandbox (lib/fleet_outbox_sandbox.py) and does its outbox work
+  # through the fleet MCP server's outbox tool. Over ACP the host needs agent-full-access, so there is no sandbox: refused.
+  if [ "$role:$cli" = outbox:codex ] && [ "$transport" = acp ]; then
+    die "role outbox can't run on codex over ACP: the ACP host runs codex unsandboxed; use --transport tmux"
   fi
   # issue #318: #301 Q2 proved the probe's tools allowlist over ACP for claude (claude-agent-acp, the pinned version) only
   [ "$role" != probe ] || [ "$transport" != acp ] || [ "$cli" = claude ] \
@@ -1552,7 +1554,22 @@ cmd_launch() {
         cmd="$q_bin --dangerously-skip-permissions -n $name --model $(printf '%q' "$model")$eflag --disallowed-tools=$deny$rflags --session-id $sid --$first"
       fi ;;
     codex)
-      cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
+      if [ "$role" = outbox ]; then
+        # issue #671: OUTBOX's shell runs sandboxed (no network, writes only in its own empty workspace, no other MCP
+        # server, a core env), and the launch stops unless the sandbox refuses every bypass probe first.
+        local obws obarg
+        obws=$(python3 "$ROOT/lib/fleet_outbox_sandbox.py" workspace --state "$STATE" --name "$name" $([ "$dry" = 0 ] || echo --dry)) || die "OUTBOX: can't make its sandbox workspace"
+        if [ "$dry" = 0 ]; then
+          CODEX_HOME=$codex_home python3 "$ROOT/lib/fleet_outbox_sandbox.py" selftest --codex "$bin" --codex-home "$codex_home" \
+            --workspace "$obws" --state "$STATE" >"$ldir/$name.sandbox-selftest.txt" 2>&1 \
+            || die "OUTBOX on codex: the sandbox self-test failed, so OUTBOX was not started ($(grep -m1 '^FAIL' "$ldir/$name.sandbox-selftest.txt" || tail -n1 "$ldir/$name.sandbox-selftest.txt"))"
+        fi
+        cmd="$q_bin$rflags"
+        while IFS= read -r -d '' obarg; do cmd="$cmd $(printf '%q' "$obarg")"; done < <(python3 "$ROOT/lib/fleet_outbox_sandbox.py" args --codex-home "$codex_home" --workspace "$obws")
+        q_dir=$(printf '%q' "$obws")
+      else
+        cmd="$q_bin --dangerously-bypass-approvals-and-sandbox$rflags"
+      fi
       [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
       [ -z "$effort" ] || cmd="$cmd -c $(printf '%q' "model_reasoning_effort=$effort")"
       local cparg  # Q844: compact at roles.toml [compact] threshold (default 200000), per launch (lib/fleet_compact_codex.py)

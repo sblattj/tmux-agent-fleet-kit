@@ -37,11 +37,35 @@ hand drafts over with `fleet outbox add` (issue #163). Codex profiles carry no d
 with `host_executable()` lines for the kit's `bin/fleet` and `bin/tafk`, and codex execpolicy forbids `send`.
 Codex loads rules per `CODEX_HOME`, not per profile, and a forbidden match beats any allow, so the rule fences every codex
 session, OUTBOX included. It leaves `preview`, `approve` and `mark-sent` alone, since a Codex DECIDE needs them: there the
-live desk check is the only layer. The kit refuses OUTBOX on Codex and checks the pairing before starting selected desks. Run
-`fleet desks up --only OUTBOX --cli claude` to start OUTBOX with a compatible CLI. PROVEN on codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain
+live desk check is the only layer. PROVEN on codex-cli 0.166.0 under `--dangerously-bypass-approvals-and-sandbox`: the plain
 command, `cd x && ...` and an absolute path are refused. Not caught: a nested `bash -lc '...'` and an `env ...` prefix,
 so the rule is a guardrail; the CLI check covers those by failing closed (an empty `FLEET_ROLE` with codex's
 `CODEX_THREAD_ID` or `CODEX_SESSION_ID` set is refused, not read as the human's shell).
+
+OUTBOX on Codex (issue #671). Codex rules can't fence a nested shell, so a Codex OUTBOX doesn't get the bypass flag:
+the launcher starts it in codex's own sandbox (`lib/fleet_outbox_sandbox.py`): workspace-write with
+`$FLEET_STATE/outbox-desk/<name>` as the only writable dir (`/tmp` and `$TMPDIR` excluded), no network, approvals never
+asked, every MCP server but fleet turned off, and every codex feature that acts outside the shell (apps, browser use,
+computer use, plugins, in-app automation, multi-agent and the like) turned off. The send and every state write move
+out of the model: OUTBOX runs `fleet outbox VERB` through the fleet MCP server's `outbox` tool, kit code outside the
+sandbox that runs only OUTBOX's verbs, for `FLEET_ROLE=outbox` only (no other lane's server lists it), with the same
+live desk and approval checks as a shell. Codex hands the fleet server only `FLEET_NAME`, `FLEET_ROLE`, `FLEET_DECIDE`
+and its configured `FLEET_STATE`, so the tool reads `outbox.json` from the default config dir; a box that keeps it under
+another `FLEET_CONFIG_DIR` gets a refused send, not a wrong one. Before the lane starts, `fleet_outbox_sandbox.py selftest` must see a write to the outbox state and to the codex
+config refused (plain and through a nested shell), a local connect refused, no risky feature or other MCP server on, and
+both controls work; a failure stops the launch (`<name>.sandbox-selftest.txt` in the lane's log dir). Over ACP the host
+runs codex unsandboxed, so a Codex OUTBOX there is still refused (`--transport tmux`).
+`test/test_outbox_codex_sandbox.sh` is the bypass test: from a pane the roster gives to OUTBOX, under codex's sandbox
+with the launcher's args, the sender CLI, curl, a nested `bash -lc`, the shell's own send verb, an orphaned child, a
+forged approval row and an edit to `outbox.json` all fail and nothing reaches the stub chat; then the `outbox` tool
+sends the approved draft once and refuses a second send. Codex is the only CLI that runs this test. Claude OUTBOX keeps
+its own layers (deny lists, the guard hook, the live desk check). OpenCode, Kiro and Antigravity start with no OS
+sandbox around their shell, so they wouldn't pass it. Known gaps: reads stay open (the sandbox fences writes and the
+network, not what OUTBOX can see), and seatbelt doesn't fence Apple Events, so `osascript` can still drive a Mac app
+that sends (Messages, for one). Claude OUTBOX has the same gap: neither its deny lists nor its guard name `osascript`. A real `codex exec` session started with the same args (a stub model provider, no tokens) showed the same fence: a
+write outside the workspace, through a nested shell, from an orphaned child or to `/tmp` and a local connect were all
+refused, and each one went through with the bypass flag. Linux codex (landlock) is not proven yet; there the test prints SKIP where
+`codex sandbox` is missing.
 
 - `codex-outbox-deny.rules`: the codex execpolicy rules above (Starlark `prefix_rule`, with `match`/`not_match` examples
   codex checks at load).
