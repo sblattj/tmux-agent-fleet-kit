@@ -754,12 +754,14 @@ class TestServer(Base):
         c.close()
         self.assertIn('"Q3"', seen)
         argv_file = os.path.join(self.bin, "notify.argv")
-        for _ in range(50):
+        args = ""
+        deadline = time.time() + 5  # the stub opens notify.argv before it writes; --END-- is its last line (#665)
+        while time.time() < deadline and "--END--" not in args:
             if os.path.exists(argv_file):
-                break
-            time.sleep(0.1)
-        with open(argv_file) as f:
-            args = f.read()
+                with open(argv_file) as f:
+                    args = f.read()
+            if "--END--" not in args:
+                time.sleep(0.05)
         self.assertIn("lane-c", args)
         self.assertIn("Cut the release tonight?", args)
         self.assertIn("http://127.0.0.1:%d/?t=%s#Q3" % (self.s.port, self.s.token), args)
