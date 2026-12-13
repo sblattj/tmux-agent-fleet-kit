@@ -2562,12 +2562,14 @@ def _deliver_or_owe(frm, to, text, **how):
     return fleet_owed.send(deliver, frm, to, text, **how)
 
 
-def quiet_reason(frm, to, record_only=False):
+def quiet_reason(frm, to, record_only=False, wake_self=False):
     """Issue #698: why a message to `to` gets its inbox row and no wake at all, or None. A lane never wakes itself: a
     call or answer the desk records for itself comes back as its own row (a retired desk name counts as its
     successor). A record-only note (issue #244: a refresh, revise or lifecycle notice) asks nothing of the lane. Both
-    stay unread and are read once, at the lane's next peer_inbox, with whatever wakes it next."""
-    if isinstance(frm, str) and frm and (frm == to or live_name(frm) == to):
+    stay unread and are read once, at the lane's next peer_inbox, with whatever wakes it next. wake_self (issue #703):
+    a sender in another process that writes under the lane's own name to wake it (the browser-job supervisor) is not
+    the lane talking to itself, so it wakes and reopens as usual."""
+    if not wake_self and isinstance(frm, str) and frm and (frm == to or live_name(frm) == to):
         return "self"
     return "record-only" if record_only else None
 
@@ -2610,7 +2612,7 @@ def _inbox_message_read(to, message_key):
     return cursor > 0 and any(row.get("id") == message_key for row in _decision_inbox_rows(to, cursor))
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None):
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None, wake_self=False):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     A stable message_id suppresses a duplicate inbox append. The default keeps relay replay's damage
@@ -2627,7 +2629,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     (`fleet reopen <to>`), then woken as usual. record_only (issue #244: a refresh or revise note the lane need not
     act on) writes the inbox line and stops, with no reopen and no wake of any kind, live lane or not (issue #698); the
     lane reads it at its next peer_inbox. So does a message a lane sends itself (quiet_reason), such as a call or an
-    answer the desk records for itself. The row carries `quiet` so no waker, doorbell or unread watch acts on it.
+    answer the desk records for itself, unless wake_self (issue #703: another process speaking for the lane, such as
+    the browser-job supervisor). The row carries `quiet` so no waker, doorbell or unread watch acts on it.
     A desk turned off (fleet desks off, #268) or a lane night mode parked (#269) gets the inbox line only, the same
     way (hold_reason). A retired desk name
     (RETIRED_DESKS) is delivered to its successor unless a roster lane still has that name.
@@ -2671,7 +2674,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     entry = roster.get(to)
     is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
-    quiet = quiet_reason(frm, to, record_only)
+    quiet = quiet_reason(frm, to, record_only, wake_self)
     if quiet:
         rec["quiet"] = quiet  # issue #698: no wake now, and none later from a waker, the doorbell or the unread watch
     native_requested = ((native_ok or (steps is None and _MCP_CALL[0])) and not is_stopped and not held

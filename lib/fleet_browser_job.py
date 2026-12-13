@@ -446,7 +446,9 @@ def pane(verb):
 
 def send(to, text):
     try:
-        say("send %s: %s" % (to, fleet_mesh.deliver(SESSION, to, text)))
+        # issue #703: the supervisor writes as SESSION from its own process, so a wake to SESSION is not the session
+        # talking to itself (#698) and must reopen a parked session
+        say("send %s: %s" % (to, fleet_mesh.deliver(SESSION, to, text, wake_self=True)))
         return True
     except Exception as e:  # noqa: BLE001  a full disk or a bad name: retried, the job record stays
         say("WARN send to %s failed: %s" % (to, e))

@@ -289,6 +289,46 @@ class PassiveToLiveLanes(SelfWakeBase):
         self.assertEqual(len(mesh.unread_asks(DESK)), 1, "control: an ask still counts")
 
 
+
+class SpeakerForTheLane(SelfWakeBase):
+    """Issue #703: the browser-job supervisor writes under its session's own name from another process to wake it.
+    With wake_self that send wakes a live lane and reopens a parked one; without it, it stays the #698 quiet row."""
+
+    def setUp(self):
+        super().setUp()
+        self.as_lane("SWROUTE")  # the caller's own FLEET_NAME is not what makes it self: frm == to is
+
+    def test_wake_self_wakes_a_live_lane(self):
+        res = mesh.deliver("swcx", "swcx", "BROWSER-JOB-CHECK: j1 is still running", wake_self=True)
+        self.assertEqual(len(self.codex_queues("thr-1")), 1, res)
+        self.assertNotIn("quiet", self.inbox("swcx")[-1])
+
+    def test_control_without_wake_self_it_stays_quiet(self):
+        res = mesh.deliver("swcx", "swcx", "BROWSER-JOB-CHECK: j1 is still running")
+        self.assertIn("sent to itself", res)
+        self.assertEqual(self.codex_queues("thr-1"), [])
+        self.assertEqual(self.inbox("swcx")[-1]["quiet"], "self")
+
+    def _park(self, name):
+        self.roster[name]["status"] = "parked"
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+
+    def test_wake_self_reopens_a_parked_lane(self):
+        self._park("swcx")
+        seen = []
+        real = mesh.reopen_or_heal
+        mesh.reopen_or_heal = lambda frm, to, entry: (seen.append((frm, to)), (None, entry, "stubbed"))[1]
+        try:
+            res = mesh.deliver("swcx", "swcx", "BROWSER-JOB-WAKE", wake_self=True)
+            self.assertEqual(seen, [("swcx", "swcx")], res)
+            seen.clear()
+            res = mesh.deliver("swcx", "swcx", "BROWSER-JOB-WAKE")  # control: the #698 rule still holds
+            self.assertEqual(seen, [], res)
+            self.assertIn("not reopened for a message to itself", res)
+        finally:
+            mesh.reopen_or_heal = real
+
 class PointerPickup(SelfWakeBase):
     """Q994 (#698): a codex or kiro lane is woken by the inbox pointer only, and still reads the full message, exactly
     once, at its next peer_inbox. kiro is checked on both transports: a tmux pane (typed pointer) and ACP (host prompt)."""
