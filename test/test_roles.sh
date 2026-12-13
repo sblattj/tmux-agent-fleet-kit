@@ -271,7 +271,7 @@ for r in $ROLES; do
     learn) tl='peer_list peer_send peer_inbox' ;;
     auth) tl='peer_list peer_send peer_inbox decision_open' ;;
     browse) tl='peer_list peer_send peer_inbox' ;;
-    outbox) tl='peer_list peer_send peer_inbox decision_open' ;;
+    outbox) tl='peer_list peer_send peer_inbox decision_open outbox' ;;
     worker) tl='peer_list peer_send peer_inbox decision_open' ;;
   esac
   cat > "$T/chk_toml.py" <<'PY'
@@ -281,7 +281,13 @@ md = open(sys.argv[2]).read()
 tools = sys.argv[3].split()
 m = re.match(r'developer_instructions = """\n(.*?)\n"""\n', toml, re.S)
 assert m, "no developer_instructions"
-assert m.group(1).rstrip("\n") == md.rstrip("\n"), "text differs from md"
+text = m.group(1)
+# issue #671: a Codex OUTBOX runs sandboxed, and its toml alone carries the one line that sends it through the outbox tool
+if sys.argv[1].endswith("/outbox.codex.toml"):
+    extra = [l for l in text.split("\n") if l.startswith("- On codex your shell runs in a sandbox (issue #671)")]
+    assert len(extra) == 1, "no #671 sandbox line"
+    text = text.replace(extra[0] + "\n", "", 1)
+assert text.rstrip("\n") == md.rstrip("\n"), "text differs from md"
 m2 = re.search(r'\[mcp_servers\.fleet\]\nenabled_tools = \[(.*?)\]', toml)
 assert m2, "no enabled_tools"
 got = re.findall(r'"([^"]+)"', m2.group(1))
