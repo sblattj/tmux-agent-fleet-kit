@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import shutil
+import zlib
 import subprocess
 import sys
 import tempfile
@@ -698,7 +699,9 @@ class TestHumanStarted(AuthCase):
 
     def setUp(self):
         super().setUp()
-        self.sock = "bg287-%d-%s" % (os.getpid(), self.id().rsplit(".", 1)[-1])
+        # a short name: under run_all TMUX_TMPDIR is a private /tmp dir (#673), and a socket path past 103 bytes
+        # fails on macOS, as the full test id did
+        self.sock = "bg287-%d-%08x" % (os.getpid(), zlib.crc32(self.id().encode()))
         self.done = os.path.join(self.st, "done")
         self.client = None
         self.addCleanup(self.shutdown)
