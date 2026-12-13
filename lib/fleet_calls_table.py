@@ -555,8 +555,26 @@ def lc_calls(warnings=None):
     return [lc_entry(call_entry(r, now), r, now) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
 
 
+def lc_json(entries=None, hidden=None, warnings=None):
+    """The `lc --json` object (issue #655): {calls, groups, closedOnDesk[, warnings]}, from lc_calls() and
+    lc_groups(). `lc --tui` reads it in process each refresh, so the pane and the JSON never drift."""
+    warnings = warnings if warnings is not None else set()
+    if entries is None:
+        entries, hidden = lc_calls(warnings)
+    groups = lc_groups(entries)
+    result = {"calls": entries, "groups": [{k: g[k] for k in ("id", "title", "askers", "calls", "batch",
+                                                              "batchExpands", "staleCount", "cheap")}
+                                           for g in groups], "closedOnDesk": hidden or []}
+    if warnings:
+        result["warnings"] = sorted(warnings)
+    return result
+
+
 def main_lc(args):
-    """lc [--json] [--width N] (issues #612, #655)"""
+    """lc [--json] [--width N] (issues #612, #655); lc --tui [--width N] [--interval SECS] (issue #655)"""
+    if "--tui" in args:  # issue #655: the interactive grouped pane (lib/fleet_lc_tui.py)
+        import fleet_lc_tui
+        return fleet_lc_tui.main([a for a in args if a != "--tui"])
     as_json, width, i = False, None, 0
     while i < len(args):
         if args[i] == "--json":
@@ -566,17 +584,11 @@ def main_lc(args):
             width = int(args[i + 1])
             i += 2
         else:
-            raise ValueError("usage: lc [--json] [--width N]")
+            raise ValueError("usage: lc [--json] [--width N] | lc --tui [--width N] [--interval SECS]")
     warnings = set()
     entries, hidden = lc_calls(warnings)
     if as_json:
-        groups = lc_groups(entries)
-        result = {"calls": entries, "groups": [{k: g[k] for k in ("id", "title", "askers", "calls", "batch",
-                                                                  "batchExpands", "staleCount", "cheap")}
-                                               for g in groups], "closedOnDesk": hidden}
-        if warnings:
-            result["warnings"] = sorted(warnings)
-        print(json.dumps(result, indent=1))
+        print(json.dumps(lc_json(entries, hidden, warnings), indent=1))
     else:
         width = width or term_width()
         print(render_lc(entries, width, hidden))

@@ -28,6 +28,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   full question, options with their downsides (#141)
   fleet decisions lc [--json] [--width N]                         the same open calls, one line each: id, age, STALE,
                                                                   the question clipped to the width, the rec (#612)
+  fleet decisions lc --tui [--width N] [--interval SECS]          the calls grouped by subject in a standing pane: a
+                                                                  cursor, the selected call or group in full, a letter
+                                                                  answers through pick with its version (#655)
   fleet decisions refresh-call <id> [--note N] [--ttl D]          the asker: the call still holds (decision_refresh,
       [--host H]                                                  #140); restarts its TTL, re-pins its subject (read
                                                                   on host H: bitbucket, gitlab, ado, github, #471)
