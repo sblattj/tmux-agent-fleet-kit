@@ -1,3 +1,4 @@
+# own-tmux: no tmux server; kill-server only appears as text handed to the guard's decide()
 """Codex role profiles run the role guard as a PreToolUse hook, and the guard covers what a codex lane sends it
 (issue #672).
 
