@@ -224,6 +224,9 @@ done
 for f in roles/auth.md roles/auth.codex.toml; do
   t "$f: a blank sign-in page in a background tab is visibility-gated (#576)" has "$(cat "$ROOT/$f")" "in a background tab is visibility-gated"
   t "$f: bring it to the front before waiting for the form (#576)" has "$(cat "$ROOT/$f")" "bring it to the front briefly"
+  t "$f: end checks whose account got signed in before ok (#714)" has "$(cat "$ROOT/$f")" "checks whose account got signed in against the expected one for the site"
+  t "$f: a mismatch session is never used (#714)" has "$(cat "$ROOT/$f")" "\`signed in as the wrong account\` means it logged wrong-account and told the lane; never use that session"
+  t "$f: ok-unverified is said plainly (#714)" has "$(cat "$ROOT/$f")" "\`ok-unverified\` means no expected account is configured: say so plainly"
 done
 # a task call's middle option is shown by what it does: hold keeps one note and runs nothing
 for f in roles/decide.md roles/decide.codex.toml skills/running-the-decisions-desk/SKILL.md; do

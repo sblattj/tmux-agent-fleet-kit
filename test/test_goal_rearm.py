@@ -317,7 +317,9 @@ class DeliverTrigger(RearmBase):
                 self.assertIn("goal-rearm lane: would start (names A1)", self.mesh_log())
                 with open(os.path.join(self.state, "inbox", "lane.jsonl")) as f:
                     told = [json.loads(ln).get("text") or "" for ln in f if ln.strip()]
-                self.assertIn("AUTH A2 %s (ask A1): bank portal" % result, told)
+                # no identities.json here: an ok end says ok-unverified with the reason after it (#714)
+                want = "AUTH A2 %s (ask A1): bank portal" % ("ok-unverified" if result == "ok" else result)
+                self.assertTrue(any(t.startswith(want) for t in told), told)
 
     def test_resolve_of_the_ask_rearms(self):  # control: an ask fixed with no sign-in already names its own id
         self.wait_on_auth_ask()

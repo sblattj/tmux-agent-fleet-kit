@@ -397,4 +397,5 @@ def login(ask_id="", expect_account="", expect_org=""):
         shutil.rmtree(sdir, ignore_errors=True)
         if rc not in (0, 3, 4):
             _log("claude-login", step="login", result="failed", note=note, sign_in=row["id"])
-        A.end(row["id"], "ok" if rc == 0 else "failed", note=note)
+        A.end(row["id"], "ok" if rc == 0 else "failed", note=note,  # verify above already checked the account (#714)
+              verified={"identity": email, "identityMatch": "match", "site": "claude"} if rc == 0 else None)

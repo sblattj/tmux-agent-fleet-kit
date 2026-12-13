@@ -53,6 +53,12 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
    rewritten. A sign-in later found to have landed on the wrong account is `fleet auth wrong-account A<n> --note N`:
    its verdict becomes `wrong-account` and the lane it served is told. It is its own verb, not a kind of
    `unexpected-push`, because no phone prompt, time window or DECIDE ANOMALY line is involved.
+5c. **Whose account, checked before ok (#714).** A sign-in with a saved login that belonged to another person was once
+   reported ok. Now `fleet auth end --result ok` reads who is signed in on the sign-in's site (`begin --site S`) and
+   compares it with the expected account in the human's `$FLEET_STATE/auth/identities.json`: a match logs ok with
+   `identity` and `identityMatch: match`; another account ends the sign-in as `wrong-account` (handle only, exit 4,
+   the lane told not to use the session); no expected account logs ok with `identityMatch: unverified`, said plainly;
+   a configured site whose whoami gives no answer is refused and keeps the slot. `lib/fleet_auth_identity.py`.
 6. **Numbers, big and logged.** The moment a sign-in page shows a number to match, AUTH runs `fleet auth number NN`:
    the number prints as a block banner in AUTH's pane, which sits right beside DECIDE so the human reads it while
    their phone asks for it, and a `number-shown` row (time, sign-in, who asked) goes in the log. Every number shown

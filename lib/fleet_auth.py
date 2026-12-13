@@ -6,7 +6,7 @@ the fleet and is the only session that runs interactive sign-ins as the human. T
 the same snapshot()/verbs split as the other desks, so a page can sit on top later.
 
   fleet auth ask --what W [--why Y]                     any lane: hand an auth failure to AUTH, keep working
-  fleet auth begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>]
+  fleet auth begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>] [--site S]
                                                         AUTH only: take the one sign-in slot, post a one-line heads-up
                                                         to DECIDE, log `started`. --flow session (reuse an already
                                                         signed-in browser session, e.g. confirm a device code there)
@@ -14,8 +14,11 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
   fleet auth number NN [A<n>]                           AUTH only: the sign-in page shows a number to match. Prints it
                                                         big in AUTH's pane, logs `number-shown` (time, who asked),
                                                         tells DECIDE
-  fleet auth end A<n> --result ok|failed|cancelled [--note N]
-                                                        AUTH only: log the result, free the slot, tell the asking lane
+  fleet auth end A<n> --result ok|failed|cancelled [--note N] [--site S]
+                                                        AUTH only: log the result, free the slot, tell the asking lane.
+                                                        An ok first checks whose account got signed in on the site
+                                                        (lib/fleet_auth_identity.py, #714): match ok, mismatch
+                                                        wrong-account (exit 4), no expected account ok-unverified
   fleet auth resolve A<n> --note N                      AUTH only: close an open ask that was fixed with no sign-in
                                                         (a cached token came back, a helper was repaired). Logs
                                                         `resolved`, tells the asking lane; DECIDE gets nothing. On an
@@ -90,7 +93,7 @@ the same snapshot()/verbs split as the other desks, so a page can sit on top lat
 
 Files, all under $FLEET_STATE/auth/:
   auth-log.jsonl   append-only, one row per event: {id, at, event, by, for, what, flow?, why?, match?, result?, note?,
-                   ask?, quote?, near?, signins?, when?, lane?, url?}. event is requested | resolved | started | number-shown | ended |
+                   ask?, quote?, near?, signins?, when?, lane?, url?, site?, identity?, identityMatch?, expected?}. event is requested | resolved | started | number-shown | ended |
                    confirmed | push-unexpected | wrong-account | note | breach | human-started | blocked-open | expected | slot-broken | freeze | thaw | token-check | token-renew | token-keys |
                    token-restore | token-rotate | claude-login | mcp-login | idp-front (those carry host, owner, step, result, expires; token-keys carries key ids and titles; idp-front carries
                    idp (origin only), result, secs, restored, step and sign_in (claude-login); never a token or key). `when` is the
@@ -100,6 +103,8 @@ Files, all under $FLEET_STATE/auth/:
   helpers.json     optional, written by the human, never by the kit: [{name, ref, use}] pointing at their own local
                    scripts and skills ($FLEET_AUTH_HELPERS overrides the path). The kit ships no helper content.
                    An entry with "mcp": SERVER and a "hook" argv is the browser half of `fleet auth mcp-login SERVER`.
+  identities.json  optional, the human's: the expected account per site that end checks (#714;
+                   $FLEET_AUTH_IDENTITIES overrides; lib/fleet_auth_identity.py has a generic example).
   keys.json        `fleet auth key set|rm` keeps it ($FLEET_AUTH_KEYS overrides the path): [{name, expiresAt, leadDays?,
                    renew?, store?, owner?, note?, updatedAt?, by?}]. Never a key's value; an unknown field is refused.
 
@@ -154,6 +159,8 @@ keys = _load("fleet_auth_keys")
 keys.bind(sys.modules[__name__])
 mcp = _load("fleet_auth_mcp")
 mcp.bind(sys.modules[__name__], claude)
+identity = _load("fleet_auth_identity")
+identity.bind(sys.modules[__name__])  # whose account a sign-in landed on, checked before end reports ok (#714)
 SLOT_SECS_DEFAULT = 900
 RESULTS = ("ok", "failed", "cancelled")
 FLOWS = ("password", "session")
@@ -438,9 +445,10 @@ def kit_wake_line(cli, decide, res):
             % (cli, d, how))
 
 
-def begin(what, for_lane="", match="", ask_id="", flow="password"):
+def begin(what, for_lane="", match="", ask_id="", flow="password", site=""):
     _guard_signin("begin a sign-in")
     what = _clean("what", what)
+    site = _clean("site", site, 120)
     if not what:
         raise Refused("--what is empty")
     if flow not in FLOWS:
@@ -482,6 +490,8 @@ def begin(what, for_lane="", match="", ask_id="", flow="password"):
             row["match"] = match
         if ask_id:
             row["ask"] = ask_id
+        if site:
+            row["site"] = site  # the site end checks whose account landed on (#714)
         _append(row)
         _write_json(slot_path(), {"id": rid, "at": at, "by": me(), "for": for_lane, "what": what, "flow": flow})
     return row, res, notes
@@ -516,11 +526,18 @@ def number(match, rid=""):
     return row, res
 
 
-def end(rid, result, note=""):
+def end(rid, result, note="", site="", verified=None, cdp_base=""):
+    """AUTH: log the result, free the slot, tell the asking lane. Before an ok is logged, whose account the sign-in
+    landed on is checked (#714, lib/fleet_auth_identity.py): a match logs ok with the identity, a mismatch logs
+    result wrong-account ("signed in as the wrong account") and tells the lane not to use the session, no expected
+    account logs ok with identityMatch unverified, and a configured site whose whoami gives no answer is refused
+    (nothing logged, the slot kept). verified: a caller that already checked the account itself (restore git-host,
+    claude-login) passes {"identity", "identityMatch", "site"?} instead of a second read."""
     _guard_signin("end a sign-in")
     if result not in RESULTS:
         raise Refused("--result must be one of %s" % ", ".join(RESULTS))
     note = _clean("note", note)
+    site = _clean("site", site, 120)
     with _Locked():
         rows = read_log()
         started = [r for r in rows if r.get("id") == rid and r.get("event") == "started"]
@@ -532,8 +549,30 @@ def end(rid, result, note=""):
         if any(r.get("id") == rid and r.get("event") == "ended" for r in rows):
             raise Refused("sign-in %s already ended" % rid)
         st = started[-1]
+        idc = None
+        if result == "ok":
+            if verified:
+                idc = {"site": site or st.get("site") or verified.get("site") or "",
+                       "identityMatch": verified.get("identityMatch") or "match",
+                       "identity": identity.handle(verified.get("identity")), "reason": verified.get("reason") or ""}
+            else:
+                try:
+                    idc = identity.check(site or st.get("site") or "", st.get("what") or "", st.get("flow") or "",
+                                         cdp_base)
+                except identity.Unknown as ex:
+                    raise Refused("sign-in %s not ended: could not read whose account it landed on (%s). Nothing is "
+                                  "logged and the slot is still yours: fix the read and run end again, or end it "
+                                  "--result failed" % (rid, ex))
+            if idc["identityMatch"] == "mismatch":
+                result = "wrong-account"
         row = {"id": rid, "at": now_iso(), "event": "ended", "by": me(), "for": st.get("for"), "what": st.get("what"),
                "result": result}
+        if idc:
+            for k in ("site", "identity", "identityMatch", "expected"):
+                if idc.get(k):
+                    row[k] = _clean(k, idc[k], 200)
+            if idc.get("reason"):
+                note = ("%s; %s" % (note, idc["reason"])) if note else idc["reason"]
         if st.get("ask"):
             row["ask"] = st["ask"]  # the ask this sign-in served, so the ended row alone closes it
         if note:
@@ -549,9 +588,16 @@ def end(rid, result, note=""):
             mesh._check_name(lane)
             # name the ask this sign-in served: a lane waiting on it (fleet-goal wait on A<n>) re-arms only on a
             # message naming its call id, and the sign-in's own id is a different one
-            res = fleet_owed.send(mesh.deliver, me(), lane, "AUTH %s %s%s: %s%s" % (
-                rid, result, (" (ask %s)" % st["ask"]) if st.get("ask") else "", st.get("what"),
-                (" (%s)" % note) if note else ""))
+            if result == "wrong-account":
+                text = ("AUTH %s wrong-account%s: %s signed in as the wrong account (%s, expected %s); do not use this "
+                        "session, AUTH signs in again" % (rid, (" (ask %s)" % st["ask"]) if st.get("ask") else "",
+                                                          st.get("what"), row.get("identity"), row.get("expected")))
+            else:
+                text = "AUTH %s %s%s: %s%s" % (
+                    rid, "ok-unverified" if row.get("identityMatch") == "unverified" else result,
+                    (" (ask %s)" % st["ask"]) if st.get("ask") else "", st.get("what"),
+                    (" (%s)" % note) if note else "")
+            res = fleet_owed.send(mesh.deliver, me(), lane, text)
         except (OSError, ValueError):
             res = None
     return row, res
@@ -965,6 +1011,8 @@ def verdicts(rows=None):
             out[rid] = "broken"
         elif ev == "ended" and rid in out:
             out[rid] = "assumed-expected" if r.get("result") == "ok" else "fail"
+            if r.get("result") == "wrong-account":  # end's own identity check found another account (#714)
+                wrong.add(rid)
         elif ev == "push-unexpected":
             if rid in out:  # confirm --unexpected on that sign-in
                 out[rid] = "fail"
@@ -1071,7 +1119,8 @@ def helpers():
 def fmt(r):
     bits = ["%s %s %-19s by=%s for=%s" % (r.get("at"), r.get("id"), r.get("event"), r.get("by"), r.get("for")),
             "what=%s" % json.dumps(r.get("what"))]
-    for k in ("on", "closedBy", "when", "server", "host", "owner", "step", "result", "login", "expires", "sign_in", "flow", "match", "ask", "url",
+    for k in ("on", "closedBy", "when", "server", "host", "owner", "step", "result", "site", "identity", "identityMatch",
+              "expected", "login", "expires", "sign_in", "flow", "match", "ask", "url",
               "why", "note", "quote"):
         if r.get(k):
             bits.append("%s=%s" % (k, json.dumps(r[k]) if k in ("why", "note", "quote") else r[k]))
@@ -1091,6 +1140,7 @@ def main(argv=None):
     b.add_argument("--ask", dest="ask_id", default="")
     b.add_argument("--flow", choices=FLOWS, default="password",
                    help="session: reuse an already signed-in browser session (preferred); password: a fresh sign-in")
+    b.add_argument("--site", default="", help="the site whose account end checks (a site in identities.json, #714)")
     n = sp.add_parser("number", help="AUTH only: show the number to match big, log it, tell DECIDE")
     n.add_argument("match")
     n.add_argument("id", nargs="?", default="")
@@ -1098,6 +1148,10 @@ def main(argv=None):
     e.add_argument("id")
     e.add_argument("--result", required=True, choices=RESULTS)
     e.add_argument("--note", default="")
+    e.add_argument("--site", default="", help="the site whose account to check (default: begin's --site, else the "
+                                              "identities.json site named in --what)")
+    e.add_argument("--cdp-base", default="", help="the browser a web sign-in ran in, for its whoami (a --flow "
+                                                  "password sign-in's own profile, #714)")
     rs = sp.add_parser("resolve", help="AUTH only: close an open ask fixed with no sign-in, tell the asking lane")
     rs.add_argument("id")
     rs.add_argument("--note", required=True, help="how it was fixed")
@@ -1204,7 +1258,7 @@ def main(argv=None):
             print("OK %s asked AUTH: %s" % (row["id"], row["what"]))
             print(res)
         elif args.cmd == "begin":
-            row, res, notes = begin(args.what, args.for_lane, args.match, args.ask_id, args.flow)
+            row, res, notes = begin(args.what, args.for_lane, args.match, args.ask_id, args.flow, args.site)
             for x in notes:
                 print(x)
             print("OK %s started: %s for %s (%s)%s" % (row["id"], row["what"], row["for"], row["flow"],
@@ -1222,8 +1276,22 @@ def main(argv=None):
                 print(hint)
             print("OK %s number-shown %s; -> %s: %s" % (row["id"], row["match"], mesh.desk_name(), res))
         elif args.cmd == "end":
-            row, res = end(args.id, args.result, args.note)
-            print("OK %s %s: %s" % (row["id"], row["result"], row["what"]))
+            row, res = end(args.id, args.result, args.note, args.site, cdp_base=args.cdp_base)
+            if row["result"] == "wrong-account":
+                print("FAIL %s signed in as the wrong account: %s is %s on %s, expected %s; logged wrong-account, "
+                      "the slot is free, do not use this session (tell DECIDE)" % (
+                          row["id"], row["what"], row.get("identity"), row.get("site"), row.get("expected")))
+                if res:
+                    print("told %s: %s" % (row["for"], res))
+                return 4
+            if row.get("identityMatch") == "match":
+                print("OK %s ok: %s, signed in as %s on %s (the expected account)" % (
+                    row["id"], row["what"], row.get("identity"), row.get("site")))
+            elif row.get("identityMatch") == "unverified":
+                print("OK %s ok-unverified: %s; whose account it landed on was NOT checked: %s" % (
+                    row["id"], row["what"], row.get("note")))
+            else:
+                print("OK %s %s: %s" % (row["id"], row["result"], row["what"]))
             if res:
                 print("told %s: %s" % (row["for"], res))
         elif args.cmd == "resolve":

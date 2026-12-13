@@ -335,4 +335,9 @@ def login(server, ask_id="", cli_name=""):
         shutil.rmtree(sdir, ignore_errors=True)
         _log(server, step=step, result={0: "ok", 3: "mismatch", 4: "verify-failed"}.get(rc, "failed"),
              note=_scrub(note, url), sign_in=row["id"])
-        A.end(row["id"], "ok" if rc == 0 else "failed", note=_scrub(note, url))
+        # the account is checked in the browser before consent (exit 3), not the grant after it: logged unverified,
+        # never a second read through identities.json that could strand the slot from this finally (#714)
+        A.end(row["id"], "ok" if rc == 0 else "failed", note=_scrub(note, url),
+              verified={"identityMatch": "unverified", "site": server,
+                        "reason": "mcp-login checks the browser account before consent, not the grant after it"}
+              if rc == 0 else None)

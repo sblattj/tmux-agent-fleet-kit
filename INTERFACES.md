@@ -4167,16 +4167,41 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - `ask --what W [--why Y]` (anyone): logs `requested` and tells AUTH (`fleet_mesh.deliver`). Prints the id. It is the
   only way a login step leaves a lane or desk: DECIDE's role text and desk skill forbid running a login command or
   handing the human a `!` command for a fleet pane.
-- `begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>]` (role auth or unset): refused
+- `begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>] [--site S]` (role auth or unset; `--site`, #714, goes on the `started` row as `site`): refused
   (exit 1) when frozen or while another slot is held. A slot older than `FLEET_AUTH_SLOT_SECS` (900) is broken first
   (`slot-broken` row, `WARN`). Sends DECIDE `AUTH heads-up: sign-in A<n>, <what> for <lane>, starting now (<flow>);
   ...` before it logs `started` (with `flow`). `--flow session` reuses an already signed-in browser session and is
   preferred; `password` (default) is a fresh sign-in. With `--match`, prints the big-digit banner too.
 - `number NN [A<n>]` (auth or unset): prints `MATCH THIS NUMBER (...)` and a 5-row block banner of the digits, logs
   `number-shown` (id, at, for, match), sends DECIDE `AUTH A<n>: match NN now (...)`. Refused with no open sign-in.
-- `end A<n> --result ok|failed|cancelled [--note N]` (auth or unset): logs `ended`, frees the slot, tells the lane.
+- `end A<n> --result ok|failed|cancelled [--note N] [--site S] [--cdp-base URL]` (auth or unset): logs `ended`, frees the slot, tells the lane.
   `ok` is `assumed-expected` (v0.15.0, #74): the lane is told `AUTH A<n> ok (ask A<k>): <what>` when the sign-in served ask A<k>, else `AUTH A<n> ok: <what>`, and nothing goes to DECIDE.
   On an ask id it is refused with a pointer to `resolve`.
+  Identity check (#714, `lib/fleet_auth_identity.py`): before `--result ok` is logged, `end [--site S]` reads whose
+  account the sign-in landed on for the site (`--site`, else the `started` row's `site`, else the longest
+  `identities.json` site named in `what`) and compares it, case-insensitive, with that site's `expect` (a string or a
+  list) in `$FLEET_STATE/auth/identities.json` (`FLEET_AUTH_IDENTITIES` overrides; the human's file, never in the repo;
+  generic example in the module docstring). Whoami per `kind`: `git-host` `gh api user --hostname S --jq .login`
+  (`FLEET_AUTH_GH`); `web` a tab of the CDP browser (`FLEET_AUTH_CDP_BASE`, else `CDP_BASE`, else
+  `http://127.0.0.1:9222`) already on the site, `{url, field}` a same-origin profile read or `{selector}` the account
+  menu's text (nothing opened or clicked); `cli` `{cmd: argv, field?}`; any kind takes `{cmd, field?}`, run with no
+  shell for at most `FLEET_AUTH_WHOAMI_SECS` (20). The `ended` row gets `site`, `identity` (the handle only, an email
+  as `abc***@domain`, one line, at most 100 characters) and `identityMatch`:
+  `match` (prints `OK A<n> ok: <what>, signed in as <handle> on <site> (the expected account)`);
+  `mismatch` (row `result` `wrong-account` plus `expected`, verdict `wrong-account`, slot freed, the lane told
+  `AUTH A<n> wrong-account (ask A<k>): <what> signed in as the wrong account (<handle>, expected <x>); do not use this
+  session, AUTH signs in again`, prints `FAIL A<n> signed in as the wrong account: ...`, exit 4);
+  `unverified` (no site, no map entry, or no `expect`: row `result` `ok` with the reason in `note`, prints
+  `OK A<n> ok-unverified: <what>; whose account it landed on was NOT checked: <reason>`, the lane told `AUTH A<n>
+  ok-unverified ...`). A configured site whose whoami gives no answer (not found, timeout, non-zero exit, empty, an
+  answer shaped like a secret, no CDP tab on the site) is refused (exit 1): nothing logged, the slot kept. A malformed
+  map is refused too. `restore git-host` and `claude-login` pass the account they verified themselves (`match`);
+  `mcp-login` logs `unverified` (it checks the browser account before consent, not the grant after it). The site
+  from `what` is a whole-name match (`git` never matches `github.com`). Limits: a git-host read is gh's active
+  account, which a fresh gh sign-in switches to the account it signed in, so with several owners on one host the
+  map's `expect` names the owner this sign-in is for. A web `{url}`/`{selector}` read after a `--flow password`
+  sign-in (its own throwaway profile) is `unverified` unless `end --cdp-base URL` names the browser it ran in; a
+  `{cmd}` whoami is not affected.
 - `resolve A<n> --note N` (auth or unset; v0.16.0): closes an open ask fixed with no sign-in. Logs `resolved` (the
   ask's id, `for` = the asking lane, `note` required), drops it from `openAsks`, tells the lane `AUTH A<n> resolved:
   <what> (<note>)`. Nothing goes to DECIDE and no verdict is added. Refused for an unknown ask, one already resolved,
@@ -4317,7 +4342,8 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - `freeze --reason R` / `thaw` (route, decide or unset). `log [--json]`, `trace TIME [--window MIN] [--json]`,
   `status [--json]` (slot, freeze, openAsks, verdicts, numbers, anomalies, breaches), `helpers` (anyone).
 - Verdict per sign-in: `open` (started), `broken` (slot broken), `assumed-expected` / `fail` (ended ok / not ok),
-  `pass` (confirmed as expected), `fail` (`confirm --unexpected`), `wrong-account` (a later `wrong-account` row;
+  `pass` (confirmed as expected), `fail` (`confirm --unexpected`), `wrong-account` (a later `wrong-account` row, or an
+  `ended` row whose result is `wrong-account` from end's identity check, #714;
   sticks through a later end or confirm), `anomaly` (named by a later `unexpected-push`; overrides every other
   verdict). `status --json` adds `wrongAccount` and `notes` (last 10 each); `status` text adds a `wrong account:`
   line when any sign-in has that verdict. `status` text lists only `open` ones as pending and adds `sign-ins marked: ...` to

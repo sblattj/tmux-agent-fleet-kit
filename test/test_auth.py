@@ -295,7 +295,7 @@ class TestVerdicts(AuthCase):
         self.assertEqual(len(self.inbox("DECIDE")), decide_before, "end sends DECIDE nothing")
         self.assertFalse(os.path.exists(os.path.join(self.st, "decisions.jsonl")), "no decision is opened")
         lane = json.dumps(self.inbox("W1"))
-        self.assertIn("AUTH %s ok: sso" % rid, lane)
+        self.assertIn("AUTH %s ok-unverified: sso" % rid, lane)  # no identities.json here (#714)
         self.assertNotIn("unconfirmed", lane + out)
         self.assertNotIn("confirm", lane + out)
         st = self.ok("status")
@@ -876,7 +876,9 @@ class TestResolveAsk(AuthCase):
         self.assertIn("AUTH A2 cancelled (ask %s): token (user stopped)" % rid, [r.get("text") for r in self.inbox("W1")])
         self.ok("begin", "--what", "chat app", "--for", "W1", role="auth", name="AUTH")
         self.ok("end", "A3", "--result", "ok", role="auth", name="AUTH")
-        self.assertEqual(self.inbox("W1")[-1].get("text"), "AUTH A3 ok: chat app", "no ask, no ask id")
+        # no identities.json: the identity check could not run, so the lane hears ok-unverified (#714)
+        self.assertTrue(self.inbox("W1")[-1].get("text").startswith("AUTH A3 ok-unverified: chat app (no site named"),
+                        "no ask, no ask id")
 
     def test_only_auth_or_human_resolves_and_secrets_refused(self):
         rid = self.ask_w1()

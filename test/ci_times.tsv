@@ -50,6 +50,7 @@ test_auth.py	56.9
 test_auth_claude.py	19.7
 test_auth_githost.py	58.6
 test_auth_githost_step.py	37.0
+test_auth_identity.py	13.0
 test_auth_keys.py	10.0
 test_auth_mcp.py	20.5
 test_auto.py	5.8

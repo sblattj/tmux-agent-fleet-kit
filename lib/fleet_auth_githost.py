@@ -668,7 +668,8 @@ def restore(e, mode="restore", ask_id="", baseline=None):
                                                          else "")
         elif mode == "renew" and old_exp and not (exp and exp > old_exp):
             why = "%s said ok but the expiry did not move past %s" % (step, old_exp)
-        A.end(row["id"], "failed" if why else "ok", note=why or ("%s, expires %s" % (step, exp or "never")))
+        A.end(row["id"], "failed" if why else "ok", note=why or ("%s, expires %s" % (step, exp or "never")),
+              verified=None if why else {"identity": v.get("login"), "identityMatch": "match", "site": e["host"]})
         if why:
             _log(event, e, step=step, result="failed", sign_in=row["id"], note=why)
             tried.append(why)
