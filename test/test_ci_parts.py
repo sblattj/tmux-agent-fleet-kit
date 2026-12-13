@@ -8,9 +8,12 @@
   and checks a subset (SYSTEM=N:FILE); a missing name and a file run outside the set are red; part.json holds one unit per process. One part dropped, one file run twice, one file missing from a record, one
   failed part, a cancelled or skipped job result, a stale commit, and a missing system each turn it red.
 - workflow: tests.yml has its triggers (push, pull request, nightly schedule, dispatch input), the matrix has exactly the
-  parts the last job expects for each macOS shape (full 5, set 5 of test/macos_set.txt, pr 1 of test/macos_pr_set.txt, a subset of the set) and for Linux, and that job always runs,
+  parts the last job expects for each macOS shape (none 0 for a release commit's push to main, full 5, set 5 of
+  test/macos_set.txt, pr 1 of test/macos_pr_set.txt, a subset of the set) and for Linux, and that job always runs,
   needs the parts, passes their result on and keeps the check's exit code. A copy with any of these broken is red.
   The README lists exactly the files of the set a pull request no longer runs on macOS.
+- shapes: the matrix and the expectation evaluated per event: a push to main of a release commit runs Linux only, its
+  v* tag and every other push to main the full suite, manual macos=none the release shape, pull requests their own.
 Run: python3 -m unittest test/test_ci_parts.py
 """
 import collections
@@ -431,29 +434,44 @@ def block(text, head):
     return out
 
 
+# a push to main of a release commit ("release vX.Y.Z", the subject cut-release writes): its v* tag runs the full
+# suite at the same commit seconds later, so the main run skips macOS (#702)
+RELEASE_PUSH = ("github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+                "startsWith(github.event.head_commit.message, 'release v')")
+
+
 def workflow_problems(text):
     """Every way tests.yml lost a trigger, a part or what makes its last job a check that can't be skipped or fooled."""
     out = []
     on = [x for x in block(text, "on:") if not x.startswith("        description:")]
     if on != ["  pull_request:", "  push:", "    branches: [main]", "    tags: ['v*']", "  schedule:",
               "    - cron: '17 6 * * *'", "  workflow_dispatch:", "    inputs:", "      macos:", "        type: choice",
-              "        options: [set, full, pr]", "        default: set", "      jobs:", "        type: string",
+              "        options: [set, full, pr, none]", "        default: set", "      jobs:", "        type: string",
               "        default: ''", "      macos_runner:", "        type: string", "        default: ''"]:
         out.append(f"triggers: {on}")
     last = block(text, "  complete:")
-    # the matrix is one expression holding three macOS shapes (each with the same Linux rows): full, then pr, else
-    # set. The last job's expectation for macOS uses the same two conditions. Whole-expression regexes, so a changed
-    # condition or row is red.
+    # the matrix is one expression holding four macOS shapes (each with the same Linux rows): none (Linux only), then
+    # full, then pr, else set. The last job's expectation for macOS uses the same three conditions. Whole-expression
+    # regexes, so a changed condition or row is red.
     m = re.search(r"include: >-\n(.*?)\n    defaults:", text, re.S)
-    inc = re.fullmatch(r"\$\{\{ fromJSON\((\(.*\)) && '(\[.*\])' \|\| \((\(.*\)) && '(\[.*\])' \|\| '(\[.*\])'\)\) \}\}",
+    inc = re.fullmatch(r"\$\{\{ fromJSON\((\(.*\)) && '(\[.*\])' \|\| \((\(.*\)) && '(\[.*\])' \|\| "
+                       r"\((\(.*\)) && '(\[.*\])' \|\| '(\[.*\])'\)\)\) \}\}",
                        " ".join(m[1].split()) if m else "")
-    d = re.search(r"DARWIN: \$\{\{ (\(.*\)) && '([^']*)' \|\| \((\(.*\)) && '([^']*)' \|\| '([^']*)'\) \}\}",
-                  "\n".join(last))
+    d = re.search(r"DARWIN: \$\{\{ (\(.*\)) && '([^']*)' \|\| \((\(.*\)) && '([^']*)' \|\| "
+                  r"\((\(.*\)) && '([^']*)' \|\| '([^']*)'\)\) \}\}", "\n".join(last))
     if not inc or not d:
         out.append("parts: the matrix include expression or the DARWIN expectation is not in the expected form")
     else:
-        if (inc[1], inc[3]) != (d[1], d[3]):
+        if (inc[1], inc[3], inc[5]) != (d[1], d[3], d[5]):
             out.append("parts: the matrix and the last job pick the macOS shape by different conditions")
+        for c in (RELEASE_PUSH, "github.event_name == 'workflow_dispatch' && inputs.macos == 'none'"):
+            if c not in inc[1]:
+                out.append(f"parts: the none shape condition does not mention {c}")
+        if d[2] != "none":
+            out.append(f"parts (none): the last job expects {d[2]!r} for macOS, not 'none'")
+        # renumber so the rest reads the full, pr and set groups at their old places
+        inc = (None, inc[3], inc[4], inc[5], inc[6], inc[7], inc[2])
+        d = (None, d[3], d[4], d[5], d[6], d[7])
         for c in ("push", "schedule", "workflow_dispatch", "inputs.macos == 'full'"):
             if c not in inc[1]:
                 out.append(f"parts: the full shape condition does not mention {c}")
@@ -462,8 +480,17 @@ def workflow_problems(text):
             if c not in inc[3]:
                 out.append(f"parts: the pr shape condition does not mention {c}")
         linux = re.search(r"--expect Linux=(\d+)", "\n".join(last))
-        if '--expect "$DARWIN"' not in "\n".join(last) or not linux:
-            out.append("parts: the last job does not pass --expect \"$DARWIN\" and --expect Linux=N")
+        run = "\n".join(last)
+        if ('mac=(--expect "$DARWIN")' not in run or 'if [ "$DARWIN" = none ]; then mac=(); fi' not in run
+                or '"${mac[@]}" --expect Linux=' not in run or not linux):
+            out.append("parts: the last job does not pass --expect \"$DARWIN\" (none: no macOS) and --expect Linux=N")
+        try:
+            none_rows = json.loads(inc[6])
+        except ValueError:
+            none_rows = None
+        if linux and none_rows != [{"os": "ubuntu-latest", "part": f"{i}/{linux[1]}", "id": i}
+                                   for i in range(1, int(linux[1]) + 1)]:
+            out.append(f"parts (none): the matrix has {none_rows}, the last job expects only the Linux parts")
         shapes = {}
         for shape, rows, expect in (("full", inc[2], d[2]), ("pr", inc[4], d[4]), ("set", inc[5], d[5])):
             em = re.fullmatch(r"Darwin=(\d+)(?::(\S+))?", expect)
@@ -563,8 +590,18 @@ class Workflow(unittest.TestCase):
                 ("condition differs in the last job", "inputs.macos == 'full')) && 'Darwin=5'",
                  "inputs.macos == 'set')) && 'Darwin=5'", "different conditions"),
                 ("schedule removed", "  schedule:\n    - cron: '17 6 * * *'\n", "", "triggers"),
-                ("dispatch input removed", "        options: [set, full, pr]\n", "", "triggers"),
-                ("pr input dropped", "options: [set, full, pr]", "options: [set, full]", "triggers"),
+                ("dispatch input removed", "        options: [set, full, pr, none]\n", "", "triggers"),
+                ("pr input dropped", "options: [set, full, pr, none]", "options: [set, full, none]", "triggers"),
+                ("none input dropped", "options: [set, full, pr, none]", "options: [set, full, pr]", "triggers"),
+                ("none runs a macOS job", "'[{\"os\":\"ubuntu-latest\"",
+                 "'[{\"os\":\"macos-latest\",\"part\":\"1/1\",\"id\":1},{\"os\":\"ubuntu-latest\"", "parts (none)"),
+                ("none expects macOS", "&& 'none' ||", "&& 'Darwin=5' ||", "parts (none)"),
+                ("none condition differs in the last job", "inputs.macos == 'none')) && 'none'",
+                 "inputs.macos == 'full')) && 'none'", "different conditions"),
+                ("tag pushes lose macOS", "fromJSON(((github.event_name == 'push' && github.ref == 'refs/heads/main' && ",
+                 "fromJSON(((github.event_name == 'push' && ", "none shape condition"),
+                ("none still expects macOS records", '          if [ "$DARWIN" = none ]; then mac=(); fi', "",
+                 "(none: no macOS)"),
                 ("pr runs two macOS jobs", '{"os":"macos-latest","part":"1/1","id":1,"set":"test/macos_pr_set.txt"}',
                  '{"os":"macos-latest","part":"1/2","id":1,"set":"test/macos_pr_set.txt"},'
                  '{"os":"macos-latest","part":"2/2","id":2,"set":"test/macos_pr_set.txt"}', "parts (pr)"),
@@ -580,6 +617,56 @@ class Workflow(unittest.TestCase):
                 self.assertEqual(self.text.count(old), 1, "the text to break is not there exactly once")
                 found = workflow_problems(self.text.replace(old, new))
                 self.assertTrue(any(want in p for p in found), found)
+
+
+class Shapes(unittest.TestCase):
+    """The matrix and the last job's expectation, evaluated for each event the way GitHub would (#702)."""
+
+    def setUp(self):
+        from test_ci_concurrency import eval_expr
+        with open(os.path.join(ROOT, ".github", "workflows", "tests.yml")) as f:
+            text = f.read()
+        m = re.search(r"include: >-\n\s*\$\{\{ fromJSON\((.*)\) \}\}\n    defaults:", text, re.S)
+        d = re.search(r"DARWIN: \$\{\{ (.*) \}\}", text)
+        self.assertTrue(m and d, "matrix or DARWIN not found")
+        self.shape = lambda ctx: (json.loads(eval_expr(" ".join(m[1].split()), ctx)), eval_expr(d[1], ctx))
+
+    def ctx(self, event, ref="refs/heads/main", message="", macos="", head_ref=""):
+        return {"github.event_name": event, "github.ref": ref, "github.event.head_commit.message": message,
+                "inputs.macos": macos, "github.head_ref": head_ref}
+
+    def macos(self, ctx):
+        rows, darwin = self.shape(ctx)
+        self.assertEqual(len([r for r in rows if r["os"] == "ubuntu-latest"]), 26)
+        return [r["part"] + (":" + r["set"] if "set" in r else "") for r in rows if r["os"] == "macos-latest"], darwin
+
+    def test_release_commit_on_main_runs_linux_only(self):
+        for msg in ("release v1.0.15", "release v1.0.15 (fixes #702)\n\nbody"):
+            with self.subTest(msg):
+                self.assertEqual(self.macos(self.ctx("push", message=msg)), ([], "none"))
+
+    def test_its_tag_runs_the_full_suite_on_macos(self):
+        full = (["1/5", "2/5", "3/5", "4/5", "5/5"], "Darwin=5")
+        self.assertEqual(self.macos(self.ctx("push", "refs/tags/v1.0.15", "release v1.0.15")), full)
+
+    def test_other_pushes_to_main_and_the_nightly_run_stay_full(self):
+        full = (["1/5", "2/5", "3/5", "4/5", "5/5"], "Darwin=5")
+        for ctx in (self.ctx("push", message="ci: split the parts (refs #702)"),
+                    self.ctx("push", message="tests: release vs nightly shapes"),
+                    self.ctx("schedule", message=""), self.ctx("workflow_dispatch", "refs/heads/x", macos="full")):
+            with self.subTest(ctx):
+                self.assertEqual(self.macos(ctx), full)
+
+    def test_manual_none_reproduces_the_release_shape(self):
+        self.assertEqual(self.macos(self.ctx("workflow_dispatch", "refs/heads/x", macos="none")), ([], "none"))
+
+    def test_pull_requests_keep_their_shapes(self):
+        pr = (["1/1:test/macos_pr_set.txt"], "Darwin=1:test/macos_pr_set.txt")
+        self.assertEqual(self.macos(self.ctx("pull_request", "refs/pull/1/merge", "release v9.9.9",
+                                             head_ref="fix/x")), pr)
+        setshape = self.macos(self.ctx("pull_request", "refs/pull/1/merge", head_ref="integ/x"))
+        self.assertEqual(setshape[1], "Darwin=5:test/macos_set.txt")
+        self.assertEqual(len(setshape[0]), 5)
 
 
 if __name__ == "__main__":
