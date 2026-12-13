@@ -38,7 +38,12 @@ BURN_PANE = "@fleet-desk-burn-pane"
 ROUTE_SHOWN = "@fleet-desk-route-shown"
 BURN_KEY = "@fleet-desk-burn-key"
 SWAP_KEY = "R"  # prefix R: unbound in a stock tmux
-BURN_OPTIONS = (BURN, BURN_PANE, ROUTE_SHOWN, BURN_KEY)
+# Issue #657: a swap asked for while deskA is zoomed waits here and applies once it is unzoomed; the note option keeps
+# the zoomed deferral to one desk-layout.log line per zoom.
+SWAP_PENDING = "@fleet-desk-route-swap-pending"
+ZOOMED = "@fleet-desk-layout-zoomed"
+ZOOM_DEFERRED = "deferred: deskA is zoomed; unzoom to apply"
+BURN_OPTIONS = (BURN, BURN_PANE, ROUTE_SHOWN, BURN_KEY, SWAP_PENDING)
 HIDDEN_ROUTE = "hidden-route"
 HIDDEN_BURN = "hidden-burn"
 # Issue #674: the session options above die with the tmux server. This file, in the fleet state dir, keeps the human's
@@ -543,13 +548,31 @@ def drop_burn(target):
         tm("kill-pane", "-t", known)
     if option(target, BURN_PANE):
         tm("set-option", "-u", "-t", target, BURN_PANE)
-    if option(target, ROUTE_SHOWN):
-        tm("set-option", "-u", "-t", target, ROUTE_SHOWN)
+    for name in (ROUTE_SHOWN, SWAP_PENDING):
+        if option(target, name):
+            tm("set-option", "-u", "-t", target, name)
+
+
+def deska_zoomed():
+    decide = live_desks().get("DECIDE")
+    return bool(decide) and fmt(decide, "#{window_zoomed_flag}") == "1"
 
 
 def swap_route(target):
+    """Swap ROUTE and the burn pane: True when ROUTE is in deskA now, False when the burn pane is. While deskA is zoomed
+    nothing can move (#657): the swap is kept pending (a second one cancels it) and None is returned."""
     if not burn_panes(target)[1]:
         raise ValueError("no burn pane runs (roles.toml deska_burn_pane = \"on\" and fleet desks layout refresh start it)")
+    if deska_zoomed():
+        if option(target, SWAP_PENDING) == "1":
+            tm("set-option", "-u", "-t", target, SWAP_PENDING)
+        else:
+            tm("set-option", "-t", target, SWAP_PENDING, "1")
+        return None
+    if option(target, SWAP_PENDING):
+        # Unzoomed before the watcher's pass applied the pending swap: this swap undoes it, so the two cancel.
+        tm("set-option", "-u", "-t", target, SWAP_PENDING)
+        return option(target, ROUTE_SHOWN) == "1"
     shown = option(target, ROUTE_SHOWN) == "1"
     tm("set-option", "-t", target, ROUTE_SHOWN, "0" if shown else "1")
     return not shown
@@ -579,6 +602,8 @@ def shown_desks(window, desks, zoom):
 
 
 def reconcile(target, action, desk):
+    """True once the layout holds, "zoomed" when deskA is zoomed and nothing could move (#657), False when deferred."""
+    zoomed = False
     for attempt in range(4):
         desks = live_desks()
         browser = desks.get(BROWSER_JOBS)
@@ -609,6 +634,13 @@ def reconcile(target, action, desk):
         window, width, height, zoom, base, previous = fmt(
             decide, "#{window_id} #{window_width} #{window_height} #{window_zoomed_flag} "
             "#{pane-base-index} #{window_layout}").split()
+        zoomed = zoom == "1"
+        if not zoomed and option(target, SWAP_PENDING) == "1":  # #657: the swap asked for while zoomed
+            tm("set-option", "-u", "-t", target, SWAP_PENDING)
+            if burn:
+                shown = option(target, ROUTE_SHOWN) == "1"
+                tm("set-option", "-t", target, ROUTE_SHOWN, "0" if shown else "1")
+                anchor = route if not shown else burn
         current = panes_in(window)
         wanted, body = plan(int(width), int(height), desks, set(requested) & desks.keys(), anchor)
         unrelated = set(current) - {desks[n] for n in ("ROUTE", "DECIDE", *OPTIONAL) if n in desks} - {burn_known}
@@ -618,7 +650,13 @@ def reconcile(target, action, desk):
                 tm("set-option", "-t", target, "@fleet-desk-layout-extra-pane", "1")
         elif option(target, "@fleet-desk-layout-extra-pane") == "1":
             tm("set-option", "-u", "-t", target, "@fleet-desk-layout-extra-pane")
-        if unrelated or zoom == "1":
+        if zoomed:  # #657: one log line per zoom, and the callers say it was deferred
+            if option(target, ZOOMED) != "1":
+                note("deskA is zoomed; desk layout deferred until it is unzoomed")
+                tm("set-option", "-t", target, ZOOMED, "1")
+        elif option(target, ZOOMED) == "1":
+            tm("set-option", "-u", "-t", target, ZOOMED)
+        if unrelated or zoomed:
             break
         layout = checksum(body)
         commands, joins = [], []
@@ -706,7 +744,7 @@ def reconcile(target, action, desk):
         print(f"{desk}: {'visible' if desk in shown else 'deferred'}")
     if action == "hide":
         print(f"{desk}: {'deferred' if desk in shown else 'hidden'}")
-    return True
+    return "zoomed" if zoomed else True
 
 
 def place(target, window, index):
@@ -905,7 +943,7 @@ def finish_disable(target, desks, prior):
             commands.append(["set-option", "-t", target, name, prior[name]])
         else:
             commands.append(["set-option", "-u", "-t", target, name])
-    for name in (SAVED, SUMMARY, "@fleet-desk-layout-extra-pane", *BURN_OPTIONS,
+    for name in (SAVED, SUMMARY, "@fleet-desk-layout-extra-pane", ZOOMED, *BURN_OPTIONS,
                  *(REQUEST + d.lower() for d in OPTIONAL)):
         commands.append(["set-option", "-u", "-t", target, name])
     commands.append(["set-option", "-t", target, ENABLED, "0"])
@@ -924,7 +962,7 @@ def watch(target, state, server_pid):
     # A request can arrive and unzoom before the watcher samples either
     # zoom transition. Include request options so that pass still runs.
     requests = "/".join("#{" + REQUEST + name.lower() + "}" for name in OPTIONAL if name != BROWSER_JOBS)
-    burn = "/".join("#{" + name + "}" for name in (BURN, BURN_PANE, ROUTE_SHOWN))
+    burn = "/".join("#{" + name + "}" for name in (BURN, BURN_PANE, ROUTE_SHOWN, SWAP_PENDING))
     template = ("#{pid}/#{" + ENABLED + "}\t#{" + BROWSER_REQUEST + "}\t" + requests + "/" + burn + "/" + focus +
                 windows)
     with open(os.path.join(state, "desk-layout.watch.lock"), "a") as watcher:
@@ -1038,13 +1076,19 @@ def main():
             if args.action == "swap-route":
                 write_state("on")
                 route_in = swap_route(target)
+                if route_in is None:  # #657: deskA is zoomed; the swap waits for the unzoom (or was cancelled)
+                    pending = option(target, SWAP_PENDING) == "1"
+                    print(ZOOM_DEFERRED if pending else "deferred: deskA is zoomed; the pending swap is cancelled")
+                    return 0
                 reconcile(target, "refresh", None)
                 print("deskA: " + ("ROUTE" if route_in else "burn pane") +
                       f" ({'burn pane' if route_in else 'ROUTE'} in its own window; prefix {SWAP_KEY} swaps back)")
                 return 0
             write_state("on")  # also backfills a fleet whose layout was on before the file existed
             resolve_burn(target)
-            reconcile(target, args.action, desk)
+            result = reconcile(target, args.action, desk)
+            if result == "zoomed" and args.action == "refresh":
+                print(ZOOM_DEFERRED)
             drop_burn(target)
             if before is not None:
                 note(reapply_line(before, reapply_snapshot(target)))

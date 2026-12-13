@@ -1990,7 +1990,11 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   ROUTE stays reachable: messages, `fleet attach ROUTE` (selects its window and pane, then attaches; inside tmux it
   switches the client), and `fleet desks layout swap-route` (roles `route`, `decide` and a shell with no role), which
   puts ROUTE back in deskA and the burn pane in `hidden-burn`, or the other way round, and prints
-  `deskA: ROUTE|burn pane (...)`. tmux prefix `R` runs the same swap in the fleet session; it is bound only while the
+  `deskA: ROUTE|burn pane (...)`. While deskA is zoomed nothing moves (#657): the layout writes one
+  `deskA is zoomed` line to `desk-layout.log` per zoom (`@fleet-desk-layout-zoomed`), `refresh` prints
+  `deferred: deskA is zoomed; unzoom to apply`, and `swap-route` prints the same and flips no flag: it sets
+  `@fleet-desk-route-swap-pending` (a second swap while zoomed cancels it, printing `the pending swap is cancelled`), and
+  the first reconcile after the unzoom applies it. tmux prefix `R` runs the same swap in the fleet session; it is bound only while the
   switch is on and the key is free (a key bound to anything else stays, noted as `@fleet-desk-burn-key` `taken`), and
   unbound when the switch goes off or on `disable`. A burn pane that ends gives ROUTE its cell back and is not started again by
   the watcher; the next CLI entry starts a new one. Off, the next CLI entry moves ROUTE back and ends the burn pane.
