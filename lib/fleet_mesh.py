@@ -2435,6 +2435,17 @@ def reopen_follow(to, pid, poll=1.0, bound=3600):
 ALREADY_LIVE = "already live"
 
 
+def repick_socket():
+    """Issue #723: a long-lived sender (the relay agent) started before the fleet moved to its own -L socket still holds
+    the old default-socket pick, so every pane would read as gone and a live lane would be reopened. Re-check that pick
+    (lib/fleet_tmux_socket.py repick) before any liveness check; a no-op for a fleet on its own socket."""
+    import fleet_tmux_socket  # this directory is on sys.path (_tmux_argv imports it the same way)
+    new = fleet_tmux_socket.repick()
+    if new:
+        log("tmux socket: the fleet moved to tmux -L %s; this process now uses it (was the default socket)" % new)
+    return new
+
+
 def live_despite_status(to, entry):
     """Issue #337: True when a row that says parked or done is in fact a live lane, so a message wakes it instead of
     running a reopen the launcher refuses ("a lane named X is already live"). An ACP row: its host answers. A pane
@@ -2496,6 +2507,7 @@ def reopen_or_heal(frm, to, entry):
     detail) when it could not be brought back. Issue #337: a row that only says parked over a live lane is healed and
     woken with no reopen; a reopen the launcher refuses as already live is checked the same way (a launch can land
     between the read and the reopen). Shared by deliver() and fleet_decisions.rewake()."""
+    repick_socket()
     if move_pending(to):
         return None, entry, "CLI move in progress; queued in the lane inbox"
     if live_despite_status(to, entry):
@@ -2674,6 +2686,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     msg_id = message_key or message_id or "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
     rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
     entry = roster.get(to)
+    repick_socket()  # issue #723: a sender older than the move to the fleet's own socket asks the right server
     is_stopped = stopped(entry, to)
     held = hold_reason(to, entry)
     quiet = quiet_reason(frm, to, record_only, wake_self)

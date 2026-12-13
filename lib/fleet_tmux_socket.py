@@ -45,6 +45,24 @@ def pick():
     return own, None
 
 
+def repick():
+    """Issue #723: re-check an old default-socket pick in a process that can outlive a move (the relay agent, a detached
+    side run, survives `tmux -L default kill-server`). A pick of the default socket by the legacy mark alone
+    (FLEET_TMUX_SOCKET empty, FLEET_TMUX_SOCKET_LEGACY=1, what ensure() and the shell resolver export) moves to the
+    fleet's own socket when the default server no longer holds the fleet session and `-L <own>` does; ensure() and every
+    child process then use it. An explicit FLEET_TMUX_SOCKET (`default` included) is never changed, and neither is a
+    pick with the session still on the default socket or on neither (no guess). Returns the new socket name, or None."""
+    if os.environ.get("FLEET_TMUX_SOCKET") or os.environ.get("FLEET_TMUX_SOCKET_LEGACY") != "1":
+        return None
+    sess = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
+    own = os.environ.get("FLEET_TMUX_SOCKET_NAME") or "fleet"
+    if _has("default", sess) or not _has(own, sess):
+        return None
+    os.environ.pop("FLEET_TMUX_SOCKET_LEGACY", None)
+    os.environ["FLEET_TMUX_SOCKET"] = own
+    return own
+
+
 def ensure():
     sock, err = pick()
     if err:
