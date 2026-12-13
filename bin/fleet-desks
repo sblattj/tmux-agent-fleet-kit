@@ -106,7 +106,8 @@
 #   wake    [wake] role = event|cron:<d>|expiry appends one sentence to that desk's launch brief (nothing when unset;
 #           `Wake (roles.toml): ...`, or `Wake (cost mode): ...` when the cost-mode preset set it, issue #147). It
 #           reaches a FRESH desk only: a resumed desk keeps its session's brief. LISTEN with wake=event also gets no
-#           live-nudge watcher (it is a timer nudge). A file that fails `fleet roles check` is ignored with one warning.
+#           live-nudge watcher (it is a timer nudge). A bad key in the file is ignored on its own, with one warning naming
+#           it; the rest of the file applies (issue #676).
 # FLEET_DESK_PASSTHROUGH (default 1, v0.8.1; issue #41): unset or 1, every run (live desks too) runs
 # `tmux set-option -g allow-passthrough on` on the fleet server, so every pane it holds (desks, the WATCH status
 # pane, lanes) can draw real images with `fleet show`. Never off, never -u, never `all`. Any other value (0 to opt
@@ -379,6 +380,12 @@ if [ -z "$only_set" ] && [ -n "$rolesjson" ]; then
   fi
 fi
 cli=${requested_cli:-$configured_cli}
+desk_cli() { # desk: --cli, else its own roles.toml [cli] key (auth, route, decide, outbox, inbox), else [cli] desks (#676)
+  local v=
+  [ -n "$requested_cli" ] || [ -z "$rolesjson" ] ||
+    v=$(jq -r --arg r "$(printf '%s' "$1" | tr A-Z a-z)" '.cli[$r].value // empty' <<< "$rolesjson" 2>/dev/null) || v=
+  case $v in claude|codex|opencode|kiro|agy) printf '%s' "$v" ;; *) printf '%s' "$cli" ;; esac
+}
 lopts=(--dir "$dir")
 [ -z "$model" ] || lopts+=(--model "$model")
 [ -z "$effort" ] || lopts+=(--effort "$effort")
@@ -456,7 +463,7 @@ find_node_once() { # issue #473: one look for every desk of this run; a login sh
 launch_desk() { # desk [extra fleet launch args...]
   local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
   local cli_key=planned_cli_$d
-  dcli=${!cli_key:-$cli}
+  dcli=${!cli_key:-$(desk_cli "$d")}
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
   if [ "$d:${adaptive:-0}" = INBOX:1 ]; then
     text="You are INBOX, the standing mail, chat and live-call desk for $HUMAN. Follow your role file. On each wake run fleet inbox poll and proactively surface questions, tasks and deadlines to DECIDE only. Leave routine updates for an explicit fleet inbox what-changed request once that command is available."
@@ -893,7 +900,7 @@ prefix2_desks() { # issue #647: roles.toml tmux_prefix2 (default `): backtick as
 # do not get this invocation's flags.
 for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
   up_ok "$d" && ! live "$d" || continue
-  dcli=$cli
+  dcli=$(desk_cli "$d")
   saved_cli=
   if { [ "$resume" = 1 ] && [ -n "$(resumable "$d")" ]; } ||
      { { [ "$resume" = 1 ] || [ "$reopen" = "$d" ]; } && [ -n "$(roster_get "$d" effortSource)" ]; }; then

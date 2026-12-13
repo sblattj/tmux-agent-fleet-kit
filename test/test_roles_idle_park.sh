@@ -92,13 +92,13 @@ t "park INBOX (no idle_park) refused with the roles.toml hint (#345)" bash -c '[
 rm -f "$FLEET_STATE/inbox/INBOX.jsonl"  # the earlier no-file ticks woke INBOX on the kit's cron:15m; that unread line blocks a park
 eq "INBOX idle_park 15m, idle 16 min: park (#345)" park "$(FLEET_ROLES_FILE=$T/inbox.toml action INBOX $IDLE16)"
 eq "INBOX idle_park 15m, idle 14 min: - (#345)" "-" "$(FLEET_ROLES_FILE=$T/inbox.toml action INBOX $IDLE14)"
-# ROUTE is never parked even if the file asks: the file check refuses the key, so the whole file is ignored (AUTH -)
+# ROUTE is never parked even if the file asks: the check refuses that key alone (#676), so AUTH's line still applies
 cat > "$T/bad.toml" <<'TOML'
 [idle_park]
 auth = "15m"
 route = "15m"
 TOML
-eq "an invalid file (idle_park for route) is ignored whole: AUTH -" "-" "$(FLEET_ROLES_FILE=$T/bad.toml action AUTH $IDLE16)"
+eq "#676 a bad key (idle_park for route) drops only itself: AUTH still parks" "park" "$(FLEET_ROLES_FILE=$T/bad.toml action AUTH $IDLE16)"
 eq "an invalid file never parks ROUTE" "-" "$(FLEET_ROLES_FILE=$T/bad.toml action ROUTE $IDLE16)"
 # a young unread inbox line blocks the park
 mkdir -p "$FLEET_STATE/inbox"

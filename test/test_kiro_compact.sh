@@ -73,7 +73,7 @@ printf '[compact]\nthreshold = 150000\n\n[compact.kiro]\nthreshold = 100000  # k
 eq "[compact.kiro] wins over [compact]" 100000 "$(python3 "$KC" threshold 2>/dev/null | cut -f1)"
 eq "control: [compact.codex] is codex's" 120000 "$(python3 "$KC" threshold --cli codex 2>/dev/null | cut -f1)"
 printf '[compact]\nthreshold = 150000\n\n[compact.kiro]\nthreshold = 9\n' > "$FLEET_ROLES_FILE"
-eq "an invalid value (under 10000) means the kit default, like the core reader" 200000 "$(python3 "$KC" threshold 2>/dev/null | cut -f1)"
+eq "an invalid [compact.kiro] value (under 10000) is dropped alone, so [compact] applies, like the core reader (#676)" 150000 "$(python3 "$KC" threshold 2>/dev/null | cut -f1)"
 t "the core reader's warning about the rejected file reaches the launch log" bash -c 'python3 "$1" threshold 2>&1 >/dev/null | grep -q "whole number of tokens"' _ "$KC"
 printf '[compact.kiro]\nthreshold = 150_000\n' > "$FLEET_ROLES_FILE"
 eq "a TOML digit separator is read, as the core reader reads it" 150000 "$(python3 "$KC" threshold 2>/dev/null | cut -f1)"

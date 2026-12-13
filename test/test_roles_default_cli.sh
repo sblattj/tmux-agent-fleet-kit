@@ -163,6 +163,30 @@ t "#671: a direct codex OUTBOX is not refused" hasnt "$ERR" "role outbox can't r
 t "#671: it launches sandboxed, without the bypass flag" bash -c 'printf "%s" "$1" | grep -qF "sandbox_workspace_write.network_access=false" && ! printf "%s" "$1" | grep -qF dangerously-bypass-approvals-and-sandbox' _ "$OUT"
 t "#671: desks up no longer refuses a codex OUTBOX" outbox_preflight
 
+# ---- issue #676: a desk's own [cli] key beats desks, and one bad key costs only itself
+cp "$FILE" "$T/roles-before-676.toml"  # the sections below read the file as it was
+cat > "$FILE" <<'TOML'
+[cli]
+desks = "codex"
+outbox = "claude"
+bogus = "kiro"
+TOML
+desk_line() { printf '%s\n' "$DOUT" | grep -F -- "--role $1 " | grep -F -- " desk "; }
+RC=0; DOUT=$("$FLEET" desks up --no-proof --dir "$T" --only ROUTE,DECIDE,OUTBOX --dry-run 2>&1) || RC=$?
+echo "desks up #676: rc=$RC outbox=[$(desk_line outbox | grep -o -- '--cli [a-z]*')] decide=[$(desk_line decide | grep -o -- '--cli [a-z]*')]"
+t "#676 desks up with [cli] outbox = claude and one bad key exits 0" test "$RC" = 0
+t "#676 OUTBOX is planned on its own [cli] outbox CLI (claude)" has "$(desk_line outbox)" "launch --cli claude "
+t "#676 DECIDE keeps [cli] desks (codex) next to a bad key" has "$(desk_line decide)" "launch --cli codex "
+t "#676 no OUTBOX-on-codex refusal" hasnt "$DOUT" "role outbox can't run on codex"
+t "#676 the bad key is named once" test "$(printf '%s' "$DOUT" | grep -c 'key cli.bogus')" -ge 1
+t "#676 roles get cli outbox says [cli] outbox" test "$("$FLEET" roles get cli outbox --source --why 2>/dev/null)" = "$(printf 'claude\tfile\t[cli] outbox')"
+t "#676 roles get cli auth falls back to [cli] desks" test "$("$FLEET" roles get cli auth --source --why 2>/dev/null)" = "$(printf 'codex\tfile\t[cli] desks')"
+RC=0; "$FLEET" roles check >/dev/null 2>&1 || RC=$?
+t "#676 roles check still fails on the bad key" test "$RC" = 1
+RC=0; DOUT=$("$FLEET" desks up --no-proof --dir "$T" --only DECIDE,OUTBOX --cli kiro --dry-run 2>&1) || RC=$?
+t "#676 --cli beats a desk's own key" has "$(desk_line outbox)" "launch --cli kiro "
+cp "$T/roles-before-676.toml" "$FILE"
+
 # A failed resolver is distinct from an invalid launch flag.
 mkdir -p "$T/shim"
 REALPY=$(command -v python3)

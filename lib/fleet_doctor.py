@@ -20,7 +20,8 @@ One line per kit file the installers place, with a verdict:
             role text)
   optional  not installed and not required (the fleet MCP entry: install --mesh; a desk goal file nothing needs yet,
             issue #472), or a CLI the kit is not in use for
-  invalid   a roles.toml that fails `fleet roles check` (issue #143; it is ignored until fixed), or a desk goal file
+  invalid   a roles.toml that fails `fleet roles check` (issue #143; each bad key is ignored until fixed, the rest of
+            the file applies, issue #676), or a desk goal file
             the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
   hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95), or the call store is busy, so its open calls were
@@ -969,7 +970,13 @@ def check_roles():
         return [item("roles", "roles.toml", p, "ok", detail="absent: the kit defaults apply")]
     if ok:
         return [item("roles", "roles.toml", p, "ok")]
-    return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix that line in the file" % lines[0])]
+    bad = [ln for ln in lines if ": WARN " not in ln] or lines[:1]
+    if any(": can't read: " in ln for ln in bad):
+        return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix the file; until then the kit "
+                     "defaults apply" % bad[0])]
+    return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix %s in the file; until then %s "
+                 "ignored and the rest of the file applies" % ("; ".join(bad), "that line" if len(bad) == 1 else
+                                                               "those lines", "it is" if len(bad) == 1 else "they are"))]
 
 
 def check_desk_layout():
@@ -1153,16 +1160,22 @@ def roles_main(rest):
     fleet_roles._WARNED.append(1)  # the check line below says it once
     ok, lines = fleet_roles.check()
     if "--json" in rest:
-        out = fleet_roles.show(settings={} if not ok else None)
+        out = fleet_roles.show()  # issue #676: a bad key drops only itself, so show what applies
         out.update({"ok": ok, "check": lines})
         print(json.dumps(out, indent=2))
         return 0 if ok else 1
+    bad_lines = [ln for ln in lines if not ok and ": WARN " not in ln]
+    unreadable = any(": can't read: " in ln for ln in bad_lines)
     for ln in lines:
-        print(("invalid  " if not ok else "") + ln)
-    if not ok:
-        print("doctor roles: the file above is ignored (kit defaults) until it passes; resolved now:")
+        print(("invalid  " if ln in bad_lines else "") + ln)
+    if unreadable:
+        print("doctor roles: the file above can't be read, so the kit defaults apply until it is fixed; resolved now:")
+    elif not ok:  # issue #676: only the keys above are ignored; every other setting in the file applies
+        print("doctor roles: the %s above %s ignored until fixed, the rest of the file applies; resolved now:"
+              % ("key" if len(bad_lines) == 1 else "keys", "is" if len(bad_lines) == 1 else "are"))
     fleet_roles.main(["show"])
-    print("doctor roles: %s" % ("clean" if ok else "1 finding"))
+    n = len(bad_lines) or (0 if ok else 1)
+    print("doctor roles: %s" % ("clean" if ok else "%d finding%s" % (n, "" if n == 1 else "s")))
     return 0 if ok else 1
 
 

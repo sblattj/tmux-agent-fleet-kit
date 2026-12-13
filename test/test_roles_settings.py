@@ -1,7 +1,7 @@
 """Issue #143: the box's per-role settings file, roles.toml (lib/fleet_roles.py), and `fleet doctor roles`.
 
 No file means the kit defaults (today's behavior); a file beats the kit; a bad file fails `fleet roles check` and
-`fleet doctor roles` with the line and key, and is ignored whole (kit defaults) everywhere else. The parser runs on
+`fleet doctor roles` with the line and key, and everywhere else only its bad keys are ignored (issue #676). The parser runs on
 python 3.9+ without tomllib, so this file also runs the core under /usr/bin/python3 when it is there.
 The launch, desks, idle_park and tick wiring are in test_roles_launch.sh, test_roles_desks.sh,
 test_roles_idle_park.sh and test_roles_tick_hooks.py.
@@ -175,13 +175,50 @@ class TestRolesSettings(unittest.TestCase):
             self.assertEqual(p.returncode, 1, text)
             self.assertIn("%s:%d: key %s:" % (self.file, line, key), p.stdout, text)
 
-    def test_a_bad_file_is_ignored_whole_with_one_warning(self):
-        self.write('[model]\nworker = "sonnet"\n[idle_park]\nroute = "15m"\n')
+    def test_one_bad_key_is_ignored_alone_with_one_warning(self):
+        # issue #676: the good lines still apply; only the bad key goes, named in one warning line
+        self.write('[model]\nworker = "sonnet"\n[idle_park]\nroute = "15m"\nauth = "15m"\n')
         p = self.run_("roles", "get", "model", "worker", "--source")
-        self.assertEqual(p.stdout, "opus\tkit\n")  # the good worker line is not half-applied
+        self.assertEqual(p.stdout, "sonnet\tfile\n", p.stderr)
         self.assertEqual(p.stderr.count("\n"), 1)
         self.assertIn("line 4: key idle_park.route", p.stderr)
-        self.assertIn("using the kit defaults", p.stderr)
+        self.assertIn("the rest of the file applies", p.stderr)
+        self.assertEqual(self.get("idle_park", "auth"), ("15m", "file"))  # its sibling in the same table stays
+
+    def test_every_bad_key_is_named_and_the_rest_applies(self):
+        self.write('cost_tag = "acme-ops"\n[cli]\ndesks = "codex"\nbogus = "kiro"\n[model]\nauth = sonnet\n'
+                   'route = "haiku"\nroute = "x"\n[colors]\nhue = "red"\n[wake]\nlearn = "cron:30m"\n'
+                   '[register_renew]\nevery = "30m"\n')
+        p = self.run_("roles", "check")
+        self.assertEqual(p.returncode, 1, p.stdout)
+        for line, key in ((4, "cli.bogus"), (6, "model.auth"), (8, "model.route"), (9, "[colors]"),
+                          (14, "register_renew")):
+            self.assertIn("%s:%d: key %s:" % (self.file, line, key), p.stdout)
+        self.assertEqual(len(p.stdout.strip().splitlines()), 5, p.stdout)  # one line each, [colors]'s key not again
+        self.assertEqual(self.get("cost_tag"), ("acme-ops", "file"))
+        self.assertEqual(self.get("cli", "decide"), ("codex", "file"))
+        self.assertEqual(self.get("model", "route", "--cli", "claude"), ("haiku", "file"))  # the first route line
+        self.assertEqual(self.get("wake", "learn"), ("cron:30m", "file"))  # after the bad table, keys apply again
+        self.assertEqual(self.get("register_renew"), ("", "kit"))  # half a table is dropped whole
+        j = json.loads(self.run_("roles", "check", "--json").stdout)
+        self.assertFalse(j["ok"])
+
+    def test_a_desk_can_pin_its_own_cli(self):
+        self.write('[cli]\ndesks = "codex"\nworker = "kiro"\noutbox = "claude"\n')
+        p = self.run_("roles", "check")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(self.get("cli", "outbox"), ("claude", "file"))
+        self.assertEqual(self.get("cli", "decide"), ("codex", "file"))
+        self.assertEqual(self.get("cli", "worker"), ("kiro", "file"))
+        self.assertEqual(self.get("cli", "outbox", "--cli", "agy"), ("agy", "flag"))
+        p = self.run_("roles", "get", "cli", "outbox", "--why")
+        self.assertEqual(p.stdout, "claude\t[cli] outbox\n")
+        self.assertEqual(self.get("model", "outbox"), ("opus", "kit"))  # a Claude desk gets Claude's model
+        j = json.loads(self.run_("roles", "show", "--json").stdout)
+        outbox = [r for r in j["roles"] if r["role"] == "outbox"][0]
+        self.assertEqual(outbox["cli"], {"value": "claude", "source": "file"})
+        self.assertEqual(j["cli"]["outbox"]["why"], "[cli] outbox")
+        self.assertIn("cli outbox: claude (file) [cli] outbox", self.run_("roles", "show").stdout)
 
     def test_a_file_that_is_not_utf8_is_a_bad_file_not_a_crash(self):
         with open(self.file, "wb") as f:
@@ -211,7 +248,12 @@ class TestRolesSettings(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("invalid  %s:3: key idle_park.decide:" % self.file, p.stdout)
         self.assertNotIn("fleet: %s" % self.file, p.stderr)  # said once, on stdout
-        self.assertIn("auth    opus (kit)", p.stdout)  # what applies while it is bad
+        self.assertIn("the rest of the file applies", p.stdout)  # issue #676: only the bad key is ignored
+        self.assertIn("15m (file)", p.stdout)  # idle_park auth still applies
+        self.assertIn("doctor roles: 1 finding", p.stdout)
+        j = json.loads(self.run_("doctor", "roles", "--json").stdout)
+        auth = [r for r in j["roles"] if r["role"] == "auth"][0]
+        self.assertEqual((j["ok"], auth["idle_park"]), (False, {"value": "15m", "source": "file"}))
         p = self.run_("doctor", "install", "--json")
         roles = [i for i in json.loads(p.stdout)["items"] if i["kind"] == "roles"][0]
         self.assertEqual((roles["verdict"], roles["finding"]), ("invalid", True))

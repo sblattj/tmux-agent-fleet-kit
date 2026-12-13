@@ -13,7 +13,8 @@
   fleet roles claude-window             the CLAUDE_CODE_AUTO_COMPACT_WINDOW a Claude launch exports (issue #603): the
                                         Claude threshold plus Claude's 33000 autocompact buffer, so the lane compacts
                                         at the threshold (on a model whose window is smaller, at its window minus 33000)
-  fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with `roles.toml:LINE: key K: why`
+  fleet roles check [--json]            validate the file: exit 0 valid or no file, 1 with one
+                                        `roles.toml:LINE: key K: why` line per bad key (issue #676)
   (`fleet doctor roles` runs the same check next to the install findings.)
 
 File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/roles.toml. Example:
@@ -69,10 +70,12 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
   worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
                          # --needs browser checks cdp-toolkit on the selected CLI
+  outbox = "claude"      # one desk's own CLI (auth, route, decide, outbox, inbox); beats desks (issue #676)
 
 Precedence: a CLI flag beats the file, the file beats the cost-mode preset (only while `fleet cost-mode` is on), the
-preset beats the kit default. No file and the mode off means today's behavior. A file that fails `check` is ignored
-as a whole (kit defaults, one warning on stderr), so a typo never stops a launch.
+preset beats the kit default. No file and the mode off means today's behavior. A bad key or line in the file is
+ignored on its own, with one warning on stderr naming each (issue #676): every other setting still applies, so a typo
+never stops a launch and never throws the rest of the file away. `check` lists every one and exits 1.
 Cost-mode preset (COST_PRESET), in parts (issue #267): model (sonnet for every Claude role; a worker whose goal
 complexity is at least cost_worker_top_model_min_complexity gets opus), wake (event for the desks but auth, expiry),
 idle_park (15m for auth, watch, learn, browse and inbox; never listen: LISTEN is never parked, issue #230) and auto (WATCH,
@@ -121,7 +124,9 @@ CLAUDE_AUTOCOMPACT_BUFFER = 33000
 CLAUDE_WINDOW_MIN = 100000
 # the floor is on the window Claude reads, so the lowest threshold whose window clears it is 100000 - 33000
 CLI_COMPACT_MIN = {"claude": CLAUDE_WINDOW_MIN - CLAUDE_AUTOCOMPACT_BUFFER}
-CLI_ROLES = ("desks", "worker")
+# issue #676: desks and worker are the defaults; a desk's own key beats desks for that desk
+CLI_DESK_ROLES = ("auth", "route", "decide", "outbox", "inbox")
+CLI_ROLES = ("desks", "worker") + CLI_DESK_ROLES
 EFFORT_CLIS = ("claude", "codex", "kiro", "agy")
 _KIRO_AGY_EFFORT = ("low", "medium", "high", "xhigh", "max")
 # [model.CLI] and [effort.CLI]: role or default keys for one CLI. Claude's per-role models are [model]'s own role keys.
@@ -253,42 +258,53 @@ def _split_list(body, line, key):
     return [_scalar(x, line, key) for x in items]
 
 
-def parse(text):
-    """{"top": {key: (value, line)}, "<table>": {key: (value, line)}}; raises RolesError with the line and key."""
+def parse(text, findings=None):
+    """{"top": {key: (value, line)}, "<table>": {key: (value, line)}}; raises RolesError with the line and key.
+    With a findings list (issue #676) it raises nothing: each bad line is appended there and skipped, and a bad or
+    unknown table header skips every key up to the next header."""
     out = {"top": {}}
     table = "top"
     for n, raw in enumerate(text.splitlines(), 1):
-        s = _strip_comment(raw)
-        if not s:
-            continue
-        if s.startswith("["):
-            m = re.match(r"^\[\s*([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)\s*\]$", s)
-            if not m:
-                raise RolesError(n, s, "a table header is [name]")
-            table = m.group(1)
-            if table not in TABLES + CLI_TABLES + COMPACT_TABLES:
-                raise RolesError(n, "[%s]" % table, "unknown table (known: %s)" % ", ".join(
-                    TABLES + CLI_TABLES + COMPACT_TABLES))
-            if table in out:
-                raise RolesError(n, "[%s]" % table, "table defined twice")
-            out[table] = {}
-            continue
-        if "=" not in s:
-            raise RolesError(n, s, "expected key = value")
-        k, v = s.split("=", 1)
-        k, v = k.strip().strip('"'), v.strip()
-        full = k if table == "top" else "%s.%s" % (table, k)
-        if not _KEY.match(k):
-            raise RolesError(n, full, "bad key name")
-        if k in out[table]:
-            raise RolesError(n, full, "key set twice")
-        if v.startswith("["):
-            if not v.endswith("]"):
-                raise RolesError(n, full, "a list must open and close on one line")
-            val = _split_list(v[1:-1], n, full)
-        else:
-            val = _scalar(v, n, full)
-        out[table][k] = (val, n)
+        try:
+            s = _strip_comment(raw)
+            if not s:
+                continue
+            if s.startswith("["):
+                table = None  # until the header checks out, its keys go nowhere
+                m = re.match(r"^\[\s*([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?)\s*\]$", s)
+                if not m:
+                    raise RolesError(n, s, "a table header is [name]")
+                name = m.group(1)
+                if name not in TABLES + CLI_TABLES + COMPACT_TABLES:
+                    raise RolesError(n, "[%s]" % name, "unknown table (known: %s)" % ", ".join(
+                        TABLES + CLI_TABLES + COMPACT_TABLES))
+                if name in out:
+                    raise RolesError(n, "[%s]" % name, "table defined twice")
+                table = name
+                out[table] = {}
+                continue
+            if table is None:
+                continue  # a key under a header that was already reported
+            if "=" not in s:
+                raise RolesError(n, s, "expected key = value")
+            k, v = s.split("=", 1)
+            k, v = k.strip().strip('"'), v.strip()
+            full = k if table == "top" else "%s.%s" % (table, k)
+            if not _KEY.match(k):
+                raise RolesError(n, full, "bad key name")
+            if k in out[table]:
+                raise RolesError(n, full, "key set twice")
+            if v.startswith("["):
+                if not v.endswith("]"):
+                    raise RolesError(n, full, "a list must open and close on one line")
+                val = _split_list(v[1:-1], n, full)
+            else:
+                val = _scalar(v, n, full)
+            out[table][k] = (val, n)
+        except RolesError:
+            if findings is None:
+                raise
+            findings.append(sys.exc_info()[1])
     return out
 
 
@@ -550,18 +566,64 @@ def validate(doc):
         t = doc["cli"]
         for k, (v, n) in t.items():
             if k not in CLI_ROLES:
-                raise RolesError(n, "cli.%s" % k, "one of %s" % ", ".join(CLI_ROLES))
+                raise RolesError(n, "cli.%s" % k, "unknown key (keys: %s)" % ", ".join(CLI_ROLES))
             if v not in CLIS:
                 raise RolesError(n, "cli.%s" % k, "one of %s" % ", ".join(CLIS))
         s["cli"] = {k: v for k, (v, _) in t.items()}
     return s
 
 
+def _drop(doc, e):
+    """Issue #676: take the entry (or table) a RolesError names out of a parsed doc. True when something went."""
+    entries = [(t, k, n, k if t == "top" else "%s.%s" % (t, k)) for t, kv in doc.items() for k, (_, n) in kv.items()]
+    tname = e.key[1:-1] if e.key.startswith("[") and e.key.endswith("]") else e.key
+    def entry(match):
+        for t, k, n, full in entries:
+            if match(n, full):
+                del doc[t][k]
+                return True
+        return False
+    if entry(lambda n, full: n == e.line and full == e.key):
+        return True
+    in_line = lambda n, full: n == e.line and full.startswith(tname + ".")
+    # a bare table ([register_renew] needs both every and run) goes whole; a dotted one ([effort.agy]) only the line
+    if "." in tname and entry(in_line):
+        return True
+    if tname != "top" and tname in doc:
+        del doc[tname]
+        return True
+    return entry(in_line) or entry(lambda n, full: full == e.key) or entry(lambda n, full: n == e.line)
+
+
+def validate_lenient(doc):
+    """(settings, findings): validate() over DOC with each bad key dropped in turn (issue #676), so one bad key costs
+    only itself. findings is every RolesError, in the order found."""
+    findings = []
+    for _ in range(sum(len(t) for t in doc.values()) + len(doc) + 1):
+        try:
+            return validate(doc), findings
+        except RolesError as e:
+            findings.append(e)
+            if not _drop(doc, e):
+                break
+    return {}, findings  # nothing left to drop and still bad: the kit defaults, as before
+
+
+def read(text):
+    """(settings, findings, doc): the lenient parse then the lenient check of one file's text."""
+    findings = []
+    doc = parse(text, findings)
+    s, more = validate_lenient(doc)
+    findings = sorted(findings + more, key=lambda e: e.line)
+    return s, findings, doc
+
+
 _WARNED = []
 
 
 def load(warn=True):
-    """(settings, path, error): settings {} when there is no file or it fails the check (error says why)."""
+    """(settings, path, error): settings {} when there is no file or it can't be read. A bad key or line drops only
+    itself (issue #676): settings keeps every valid one, and error names each bad one ("; " between them)."""
     p = path()
     try:
         with open(p) as f:
@@ -570,15 +632,19 @@ def load(warn=True):
         return {}, p, None
     except (OSError, UnicodeDecodeError) as e:  # not UTF-8 is a bad file too: warn, kit defaults
         err = "can't read: %s" % e
-    else:
-        try:
-            return validate(parse(text)), p, None
-        except RolesError as e:
-            err = str(e)
+        if warn and not _WARNED:
+            _WARNED.append(1)
+            sys.stderr.write("fleet: %s: %s; using the kit defaults (fleet roles check)\n" % (p, err))
+        return {}, p, err
+    s, findings, _ = read(text)
+    if not findings:
+        return s, p, None
+    err = "; ".join(str(e) for e in findings)
     if warn and not _WARNED:
         _WARNED.append(1)
-        sys.stderr.write("fleet: %s: %s; using the kit defaults (fleet roles check)\n" % (p, err))
-    return {}, p, err
+        sys.stderr.write("fleet: %s: WARN %d bad %s ignored, the rest of the file applies (fleet roles check): %s\n"
+                         % (p, len(findings), "key" if len(findings) == 1 else "keys", err))
+    return s, p, err
 
 
 # ---- resolution ----------------------------------------------------------------------------------------------------
@@ -756,7 +822,7 @@ def explain(setting, role=None, cli=None, settings=None, goal=None, mode=None, f
     if setting == "cli" and src != "flag" and role not in ("desks", "probe") and role.upper() not in DESKS:
         why = "[cli] worker" if "worker" in s.get("cli", {}) else "inherits desks CLI"
     elif setting == "cli" and src == "file":
-        why = "[cli] desks"
+        why = "[cli] %s" % (role if role in s.get("cli", {}) else "desks")
     return v, src, why
 
 
@@ -780,6 +846,8 @@ def resolve(setting, role=None, cli=None, settings=None, goal=None, mode=None):
         if role == "probe":
             return KIT_CLI, "kit"  # probes keep the separate, verified tooling defaults
         t = s.get("cli", {})
+        if role in t:  # issue #676: a desk's own key (or desks, worker themselves)
+            return t[role], "file"
         if role != "desks" and role.upper() not in DESKS and "worker" in t:
             return t["worker"], "file"
         return (t["desks"], "file") if "desks" in t else (KIT_CLI, "kit")
@@ -869,12 +937,11 @@ def check():
         return True, ["no %s: the kit defaults apply" % p]
     try:
         with open(p) as f:
-            doc = parse(f.read())
-        validate(doc)
-    except RolesError as e:
-        return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why)]
+            _, findings, doc = read(f.read())
     except (OSError, UnicodeDecodeError) as e:
         return False, ["%s: can't read: %s" % (p, e)]
+    if findings:  # issue #676: every bad key, each ignored on its own while the rest of the file applies
+        return False, ["%s:%s: key %s: %s" % (p, e.line, e.key, e.why) for e in findings] + retired_warnings(p, doc)
     return True, ["%s: valid" % p] + retired_warnings(p, doc)
 
 
@@ -924,8 +991,10 @@ def main(argv):
         for r in out["roles"]:
             cells = tuple("%s (%s)" % (_fmt(r[k]["value"]), r[k]["source"]) for k in keys)
             print(fmt % ((r["role"],) + cells))
-        for k in ("desks", "worker"):
+        for k in CLI_ROLES:
             row = out["cli"][k]
+            if k in CLI_DESK_ROLES and row["why"] != "[cli] %s" % k:
+                continue  # a desk's own row only when the file sets it
             print("cli %s: %s (%s)%s" % (k, row["value"], row["source"], " " + row["why"] if row["why"] else ""))
         for name, defaults in out["cliDefaults"].items():
             for target, values in defaults.items():
