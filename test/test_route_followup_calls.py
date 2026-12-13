@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Issue #699: follow-ups in a finished lane's report that need the human's yes become one DECIDE call each,
+opened by ROUTE before it parks the lane. ROUTE's role text (both copies) and the fleet rules carry the rule; the
+worker close step does not change and never asks a lane to open them."""
+import os
+import tomllib
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel)) as f:
+        return f.read()
+
+
+def followup_lines(text):
+    return [ln for ln in text.splitlines() if "follow-up" in ln.lower() and "decision_open" in ln]
+
+
+class TestRouteFollowupCalls(unittest.TestCase):
+    def assert_rule(self, line, rel):
+        low = line.lower()
+        self.assertIn("finish", low, rel)
+        self.assertIn("one call on", low, rel)
+        self.assertIn("per follow-up", low, rel)
+        self.assertIn("before", low, rel)
+        self.assertIn("park", low, rel)
+        self.assertIn("recommended option", low, rel)
+        self.assertRegex(low, r"launch(es)? nothing", rel)
+
+    def test_route_md_carries_the_rule_in_the_lane_finishes_bullet(self):
+        hits = followup_lines(read("roles/route.md"))
+        self.assertEqual(len(hits), 1, "one follow-up rule line in roles/route.md")
+        self.assert_rule(hits[0], "roles/route.md")
+        self.assertIn("send LEARN one line", hits[0], "rule rides in the 'When a lane finishes' bullet")
+        self.assertIn("(rec)", hits[0])
+
+    def test_route_codex_toml_mirrors_route_md(self):
+        instr = tomllib.loads(read("roles/route.codex.toml"))["developer_instructions"]
+        md = followup_lines(read("roles/route.md"))
+        toml = followup_lines(instr)
+        self.assertEqual(toml, md, "route.codex.toml carries the same rule line as route.md")
+
+    def test_fleet_rules_carry_the_rule(self):
+        hits = followup_lines(read("rules/AGENTS.fleet.md"))
+        self.assertEqual(len(hits), 1, "one follow-up rule line in rules/AGENTS.fleet.md")
+        self.assert_rule(hits[0], "rules/AGENTS.fleet.md")
+        self.assertIn("{{ROUTE}} opens", hits[0])
+
+    def test_worker_close_step_unchanged(self):
+        for rel in ("roles/worker.md",):
+            text = read(rel)
+            close = [ln for ln in text.splitlines() if ln.startswith("- When the goal is met, close in this order")]
+            self.assertEqual(len(close), 1, rel)
+            self.assertNotIn("follow-up", close[0].lower(), rel)
+            self.assertEqual(followup_lines(text), [], "%s asks a worker to open follow-up calls" % rel)
+        instr = tomllib.loads(read("roles/worker.codex.toml"))["developer_instructions"]
+        self.assertEqual(followup_lines(instr), [], "worker.codex.toml asks a worker to open follow-up calls")
+        rules = read("rules/AGENTS.fleet.md")
+        close = [ln for ln in rules.splitlines() if ln.startswith("- A lane whose goal is met closes in this order")]
+        self.assertEqual(len(close), 1)
+        self.assertNotIn("follow-up", close[0].lower())
+        self.assertNotIn("decision_open", close[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

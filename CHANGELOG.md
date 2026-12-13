@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- ROUTE's role text and the fleet rules now say what to do with follow-ups in a finished lane's report that need the human's yes: ROUTE opens one `decision_open` per follow-up, with a recommended option, before it parks the lane, and launches nothing for them until the human says yes (fixes #699). The worker close step is unchanged.
+
 ### Fixed
 
 - The decisions desk no longer wakes itself, and a record-only note no longer wakes a live lane (fixes #698). A call the desk opened, or an answer it recorded for a call it asked, came back into its own inbox with a wake (a `codex queue` of the full text on a Codex desk, a tmux notice on a Claude desk). Now a message whose sender is its recipient, and any record-only note (a refresh or revise note, a lifecycle or store notice, or a `peer_send` with the new `passive: true`), writes one inbox row marked `quiet` and stops, on every CLI: nothing is typed, queued, posted or prompted, no SendMessage is asked for, and no waker, doorbell or unread watch acts on it later. The row stays unread and is read once at the lane's next `peer_inbox`. Calls and answers between two lanes, urgent ones included, wake at once as before. Those wakes to a Codex lane (`codex queue`) or an ACP lane (host prompt) now carry the inbox pointer `[fleet] message from <frm>: run peer_inbox to read it` instead of the message text; an OpenCode wake keeps the full text, which #476 matches in the session log to mark the row read.

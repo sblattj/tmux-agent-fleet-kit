@@ -451,3 +451,4 @@ test_info_usage_subs.py	1.0
 test_pr_shim_zcompdump.sh	2.8
 test_wake_signin_guard.py	18.5
 test_decide_self_wake.py	6.0
+test_route_followup_calls.py	0.5
