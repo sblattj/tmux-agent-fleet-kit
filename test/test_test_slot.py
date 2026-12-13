@@ -1,0 +1,182 @@
+"""fleet test-slot (bin/fleet-test-slot, issue #675): N test slots with a -j share each, exclusive locks for shared
+test resources, who holds what, stale holders taken over, and `run` freeing everything when its command ends.
+
+Every case uses its own mktemp FLEET_STATE and drops the calling fleet's FLEET_* vars; nothing here starts tmux.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+SLOT = os.path.join(ROOT, "bin", "fleet-test-slot")
+FLEET = os.path.join(ROOT, "bin", "fleet")
+
+
+def wait_for(pred, secs=20):
+    end = time.monotonic() + secs
+    while time.monotonic() < end:
+        if pred():
+            return True
+        time.sleep(0.05)
+    return pred()
+
+
+class TestSlot(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="test_test_slot.")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.state = os.path.join(self.tmp, "state")
+        self.dir = os.path.join(self.state, "test-slots")
+
+    def env(self, **extra):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_")}
+        env.update(FLEET_STATE=self.state)
+        env.update(extra)
+        return env
+
+    def slot(self, *args, timeout=60, **extra):
+        return subprocess.run([sys.executable, SLOT, *args], env=self.env(**extra), capture_output=True, text=True,
+                              timeout=timeout)
+
+    def status(self):
+        p = self.slot("status", "--json")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_take_hands_out_n_slots_then_busy_lists_holders(self):
+        a = self.slot("take", "--slots", "2", "--holder", "lane-a")
+        self.assertEqual(a.returncode, 0, a.stderr)
+        self.assertRegex(a.stdout, r"^SLOT 1/2 holder=lane-a jobs=\d+$")
+        again = self.slot("take", "--slots", "2", "--holder", "lane-a")
+        self.assertEqual(again.stdout, a.stdout, "a holder that already holds a slot gets the same one")
+        self.assertRegex(self.slot("take", "--slots", "2", "--holder", "lane-b").stdout, r"^SLOT 2/2 holder=lane-b")
+        c = self.slot("take", "--slots", "2", "--holder", "lane-c")
+        self.assertEqual(c.returncode, 3, c.stdout)
+        self.assertIn("BUSY: all 2 slots held", c.stdout)
+        self.assertIn("slot 1: holder=lane-a", c.stdout)
+        self.assertIn("slot 2: holder=lane-b", c.stdout)
+        st = self.status()
+        self.assertEqual({k: v["holder"] for k, v in st["held"].items()}, {"1": "lane-a", "2": "lane-b"})
+        text = self.slot("status", "--slots", "2").stdout
+        self.assertIn("test slots: 2/2 held", text)
+        self.assertIn("slot 2: holder=lane-b", text)
+
+    def test_done_frees_and_a_waiting_take_gets_the_slot(self):
+        self.slot("take", "--slots", "1", "--holder", "first")
+        w = subprocess.Popen([sys.executable, SLOT, "take", "--slots", "1", "--holder", "second", "--wait", "30"],
+                             env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: w.poll() is None and w.kill())
+        self.assertTrue(wait_for(lambda: w.poll() is None and os.path.exists(os.path.join(self.dir, "slot-1.json"))))
+        d = self.slot("done", "--holder", "first")
+        self.assertEqual(d.returncode, 0, d.stdout)
+        self.assertIn("FREED slot 1 holder=first", d.stdout)
+        out, err = w.communicate(timeout=30)
+        self.assertEqual(w.returncode, 0, out + err)
+        self.assertIn("SLOT 1/1 holder=second", out)
+        self.assertIn("waiting for one of 1 test slots", err)
+        self.assertEqual(self.slot("done", "--holder", "nobody").returncode, 1)
+
+    def test_a_slot_whose_pid_is_gone_is_taken_over(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.assertEqual(self.slot("take", "--slots", "1", "--holder", "gone", "--pid", str(dead.pid)).returncode, 0)
+        self.assertIn("STALE (pid", self.slot("status", "--slots", "1").stdout)
+        p = self.slot("take", "--slots", "1", "--holder", "next")
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("SLOT 1/1 holder=next", p.stdout)
+
+    def test_a_slot_past_its_ttl_is_taken_over(self):
+        self.slot("take", "--slots", "1", "--holder", "old", "--ttl", "60")
+        path = os.path.join(self.dir, "slot-1.json")
+        with open(path) as f:
+            rec = json.load(f)
+        rec["started"] -= 120
+        with open(path, "w") as f:
+            json.dump(rec, f)
+        self.assertEqual(self.slot("take", "--slots", "1", "--holder", "new").returncode, 0)
+        with open(path) as f:
+            self.assertEqual(json.load(f)["holder"], "new")
+
+    def test_racing_takers_never_share_a_slot(self):
+        procs = [subprocess.Popen([sys.executable, SLOT, "take", "--slots", "3", "--holder", f"h{i}"],
+                                  env=self.env(), stdout=subprocess.PIPE, text=True) for i in range(12)]
+        outs = [(p.communicate(timeout=60)[0], p.returncode) for p in procs]
+        got = [o.split()[1] for o, rc in outs if rc == 0]
+        self.assertEqual(sorted(got), ["1/3", "2/3", "3/3"], outs)
+        self.assertEqual(sum(1 for _, rc in outs if rc == 3), 9)
+
+    def test_slot_count_and_jobs_share(self):
+        cores = os.cpu_count() or 1
+        p = self.slot("take", "--holder", "x", FLEET_TEST_SLOTS="2")
+        self.assertRegex(p.stdout, rf"^SLOT 1/2 holder=x jobs={max(1, min(cores // 2, 16))}$")
+        st = self.status()
+        self.assertGreaterEqual(st["slots"], 1, "auto-sized N is at least 1")
+        self.assertEqual(st["cores"], cores)
+
+    def test_lock_is_exclusive_and_only_its_holder_unlocks(self):
+        self.assertEqual(self.slot("lock", "orbstack", "--holder", "gate-1").stdout.strip(), "LOCK orbstack holder=gate-1")
+        b = self.slot("lock", "orbstack", "--holder", "gate-2")
+        self.assertEqual(b.returncode, 3)
+        self.assertIn("BUSY: lock orbstack held by holder=gate-1", b.stdout)
+        self.assertEqual(self.slot("unlock", "orbstack", "--holder", "gate-2").returncode, 1)
+        self.assertEqual(self.slot("lock", "port:8080", "--holder", "gate-2").returncode, 0)
+        self.assertIn("port:8080: holder=gate-2", self.slot("status").stdout)
+        self.assertEqual(self.slot("unlock", "orbstack", "--holder", "gate-1").returncode, 0)
+        self.assertEqual(self.slot("lock", "orbstack", "--holder", "gate-2").returncode, 0)
+        self.assertNotEqual(self.slot("lock", "../x", "--holder", "h").returncode, 0)
+
+    def test_run_exports_the_slot_and_frees_it_with_the_commands_code(self):
+        p = self.slot("run", "--slots", "2", "--holder", "r", "--lock", "browser", "--",
+                      "sh", "-c", 'echo "slot=$FLEET_TEST_SLOT jobs=$FLEET_TEST_SLOT_JOBS"; exit 7')
+        self.assertEqual(p.returncode, 7, p.stdout + p.stderr)
+        self.assertRegex(p.stdout, r"(?m)^slot=1 jobs=\d+$")
+        st = self.status()
+        self.assertEqual((st["held"], st["locks"]), ({}, {}), "run frees its slot and lock")
+        k = self.slot("run", "--holder", "r", "--", "sh", "-c", "kill -9 $$")
+        self.assertEqual(k.returncode, -9, "run dies by the signal its command died by")
+        self.assertEqual(self.status()["held"], {})
+
+    def test_run_queues_on_a_held_lock_then_runs(self):
+        go = os.path.join(self.tmp, "go")
+        first = subprocess.Popen([sys.executable, SLOT, "run", "--no-slot", "--lock", "orbstack", "--holder", "one",
+                                  "--", sys.executable, "-c",
+                                  "import os,sys,time\nend=time.time()+30\n"
+                                  "while not os.path.exists(sys.argv[1]) and time.time()<end: time.sleep(0.05)", go],
+                                 env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: first.poll() is None and first.kill())
+        self.assertTrue(wait_for(lambda: os.path.exists(os.path.join(self.dir, "lock-orbstack.json"))))
+        second = subprocess.Popen([sys.executable, SLOT, "run", "--no-slot", "--lock", "orbstack", "--holder", "two",
+                                   "--wait", "30", "--", "echo", "ran-second"],
+                                  env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: second.poll() is None and second.kill())
+        self.assertTrue(wait_for(lambda: second.poll() is None and "holder=one" in self.slot("status").stdout))
+        self.assertIsNone(second.poll(), "the second run waits while the lock is held")
+        open(go, "w").close()
+        out, _ = second.communicate(timeout=30)
+        self.assertEqual(second.returncode, 0, out)
+        self.assertIn("waiting for lock orbstack", out)
+        self.assertIn("ran-second", out)
+        self.assertEqual(first.wait(30), 0)
+
+    def test_run_gives_up_after_wait(self):
+        self.slot("lock", "browser", "--holder", "other")
+        p = self.slot("run", "--no-slot", "--lock", "browser", "--wait", "1", "--holder", "me", "--", "true")
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("BUSY: lock browser held by holder=other", p.stdout)
+
+    def test_fleet_dispatch(self):
+        p = subprocess.run(["bash", FLEET, "test-slot", "status", "--slots", "3"], env=self.env(),
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("test slots: 0/3 held", p.stdout)
+        self.assertTrue(os.path.isdir(self.dir), "state lives under $FLEET_STATE/test-slots")
+
+
+if __name__ == "__main__":
+    unittest.main()

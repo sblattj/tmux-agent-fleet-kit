@@ -52,7 +52,7 @@ run_leg() {
   while [ "$#" -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   shift
   OUT=$(env -u TAFK_GATE_TESTS -u TAFK_GATE_MACHINE -u TAFK_GATE_ARCH -u TAFK_GATE_PARTS -u TAFK_GATE_JOBS \
-    -u TAFK_GATE_CONCURRENCY -u TAFK_GATE_TIMEOUT -u TAFK_GATE_KEEP_RUN -u TAFK_GATE_REAP \
+    -u TAFK_GATE_CONCURRENCY -u TAFK_GATE_TIMEOUT -u TAFK_GATE_KEEP_RUN -u TAFK_GATE_REAP -u FLEET_TEST_LOCK_ANY \
     PATH="$T/fakebin:$CLEAN" TAFK_GATE_REPO="$REPO" ${envs[@]+"${envs[@]}"} bash "$LEG" "$@" 2>&1)
   RC=$?
   LAST=$(printf '%s\n' "$OUT" | grep -v '^$' | tail -n 1)
@@ -70,12 +70,20 @@ check "pass: last line PASS with the full sha" pass_line
 check "pass: machine created isolated, network too, as ubuntu 26.04, user tafk" 'has "orb create --isolated --isolate-network -u tafk ubuntu:26.04 tafk-gate-ubuntu2604"'
 check "pass: provisioned as root with the CI node and bun, and Playwright's chromium" 'has "provision m=tafk-gate-ubuntu2604 bash -s -- 24.22.3 1.4.5 1.65.2"'
 check "pass: the bundle holds the commit and the tag" 'has "refs/heads/gate,refs/tags/v0.0.1"'
-check "pass: inner run under env -i in its own session, with 26 parts at -j 4, one at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True setsid=True args=$SHA 26 4 1 6600"'
+check "pass: inner run under env -i in its own session, with 26 parts at -j 4, four at a time" 'has "inner m=tafk-gate-ubuntu2604 envi=True setsid=True args=$SHA 26 4 4 6600"'
 check "pass: logs fetched into LOGDIR/out" '[ "$(cat "$LOGDIR/out/rc")" = 0 ] && [ -s "$LOGDIR/leg.log" ]'
 check "pass: leg.log ends with the same GATE-LEG line" '[ -n "$LAST" ] && [ "$(tail -n 1 "$LOGDIR/leg.log")" = "$LAST" ]'
 check "pass: the log says the leg is not the amd64 confirmation" 'grep -q "GitHub Actions on the tag stays the amd64 confirmation" "$LOGDIR/leg.log"'
 check "pass: run dir removed inside the machine" 'has "stop m=tafk-gate-ubuntu2604" && [ -z "$(ls "$FAKE_ORB_DIR/home/tafk-gate" 2>/dev/null)" ]'
 check "pass: the source repo got no new ref" '[ "$(git -C "$REPO" for-each-ref | wc -l | tr -d " ")" = 2 ]'
+
+# 1b. issue #675: fleet release-gate's machine pool lock (FLEET_TEST_LOCK_ANY) names the machine; TAFK_GATE_MACHINE wins
+run_leg FLEET_TEST_LOCK_ANY=orbstack:tafk-gate-ubuntu2604-2 -- "$SHA" "$T/logs-pool"
+check "pool: the machine the gate's lock names is created and used" 'pass_line && has "orb create --isolated --isolate-network -u tafk ubuntu:26.04 tafk-gate-ubuntu2604-2" && has "inner m=tafk-gate-ubuntu2604-2 "'
+run_leg FLEET_TEST_LOCK_ANY=orbstack:tafk-gate-ubuntu2604-2 TAFK_GATE_MACHINE=tafk-gate-pinned -- "$SHA" "$T/logs-pinned"
+check "pool: TAFK_GATE_MACHINE still wins over the pool lock" 'pass_line && has "inner m=tafk-gate-pinned " && ! has "tafk-gate-ubuntu2604-2"'
+run_leg FLEET_TEST_LOCK_ANY=browser -- "$SHA" "$T/logs-otherlock"
+check "pool: a lock that is not orbstack:<machine> leaves the default machine" 'pass_line && has "inner m=tafk-gate-ubuntu2604 "'
 
 # 2. an existing running machine is reused; a stopped one is started
 run_leg -- "$SHA" "$T/logs-reuse-pre"
@@ -134,7 +142,7 @@ check "no OUT_SHA: exit 1 and FAIL" '[ "$RC" -eq 1 ] && fail_line "$SHA"'
 
 # 10. knobs reach the inner run: a subset, parts, jobs, concurrency, machine name, arch
 run_leg TAFK_GATE_TESTS="test_a.py test_b.sh" TAFK_GATE_JOBS=2 -- "$SHA" "$T/logs-subset"
-check "subset: names passed to the inner run" '[ "$RC" -eq 0 ] && has "args=$SHA 26 2 1 6600 test_a.py test_b.sh"'
+check "subset: names passed to the inner run" '[ "$RC" -eq 0 ] && has "args=$SHA 26 2 4 6600 test_a.py test_b.sh"'
 run_leg TAFK_GATE_PARTS=8 TAFK_GATE_CONCURRENCY=2 TAFK_GATE_ARCH=amd64 -- "$SHA" "$T/logs-knobs"
 check "knobs: amd64 machine under its own name, 8 parts, 2 at a time" \
   'has "orb create --isolated --isolate-network -u tafk -a amd64 ubuntu:26.04 tafk-gate-ubuntu2604-amd64" && has "args=$SHA 8 4 2 6600"'

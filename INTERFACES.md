@@ -71,6 +71,10 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_SHOW_COLORS | `full` | chafa color mode for `fleet show` block art |
 | FLEET_RELEASE_GATE_MAC_LEG | unset | path that replaces the mac leg of `fleet release-gate` (tests); called with `<sha> <logdir>` |
 | FLEET_RELEASE_GATE_LINUX_LEG | unset | the same for the linux leg (default `test/release_gate_linux_leg.sh` of the kit) |
+| FLEET_TEST_SLOTS | what the box fits | number of test slots `fleet test-slot` hands out: min(cores / 4, free GB / 4), at least 1 (issue #675) |
+| FLEET_TEST_SLOT, FLEET_TEST_SLOT_JOBS | set by `fleet test-slot run` | the slot number and its `-j` share (cores / N, at most 16) for the command it runs; the release gate's mac leg uses `FLEET_TEST_SLOT_JOBS` as its `-j` |
+| FLEET_TEST_LOCK_ANY | set by `fleet test-slot run --lock-any` | the one lock it took from the list; the Linux gate leg reads `orbstack:<machine>` from it as its machine |
+| TAFK_GATE_MACHINES | `2` | number of OrbStack gate machines `fleet release-gate` picks from: `tafk-gate-ubuntu2604[-ARCH]`, then `-2`, `-3`; `TAFK_GATE_MACHINE` pins one and turns the pool off |
 | FLEET_DESK_PASSTHROUGH | `1` | unset or `1`: `fleet launch` and `fleet desks up` run `set-option -g allow-passthrough on` on the fleet server (every pane, live desks too); never `off`, never `-u`, never `all`. Anything else (`0` to opt out): no passthrough call, the v0.8.0 behavior |
 | FLEET_LINK_DESK_SESSIONS | `1` | `fleet launch` links each new lane window (`link-window -d`) into every other tmux session that links the fleet session's `deskA` window, so a mirror session sees new lanes (issue #96); a failed link is a WARN, never a failed launch. `0` turns it off |
 
@@ -111,6 +115,9 @@ wake/<name>.lock       flock held by the one deferred waker of a lane (`fleet_me
 wake/pane-<id>.lock    flock held while one wake (or park's /compact) checks, types, verifies and sends Enter
 release-gate/<sha>.json  the local release gate record for one commit (`fleet release-gate`, issue #646; see `## bin/fleet-release-gate`)
 release-gate/logs/     per-run leg logs, `<sha>-<stamp>/<leg>.log`
+test-slots/slot-<K>.json  one held test slot (`fleet test-slot`, issue #675; see the bin/fleet-test-slot section)
+test-slots/lock-<name>.json  one held lock, `:` in the name written as `_`
+test-slots/.mutex      flock held while a slot or lock file is read, taken or freed
 status-label           the saved `status-left` format of the fleet session, verbatim, no added newline (`fleet status-label FORMAT`; `--reset` deletes it)
 inbox/<name>.cursor    integer: number of lines already returned by peer_inbox
 inbox-poll/seen-<source>.jsonl  ids `fleet inbox poll` printed, per source (issue #346; see `## fleet inbox`)
@@ -1630,13 +1637,32 @@ fleet release-gate status SHA [--repo DIR] [--json]
 ```
 - Repo: `--repo DIR`, else the git checkout of the current directory. `run` refuses (exit 2, nothing written) uncommitted changes to tracked files (`git status --porcelain --untracked-files=no`), a SHA that is not a commit, a gate worktree whose HEAD is not the SHA, a bad `--legs`, and a second run for the same SHA while one runs (`<sha>.lock`, a stale lock whose pid is gone is taken over).
 - Worktree: `git worktree add --detach <tmp>/wt <sha>`, removed (`git worktree remove --force`, `prune`) when the run ends, on a refusal or a signal too.
-- Legs run in parallel, each `<command> <sha> <logdir>` with the worktree as cwd and `TAFK_GATE_REPO` set to the release checkout (the linux leg reads the commit's objects there, not from the kit that runs the gate), in its own process group, output to `<logdir>/<leg>.log`. mac: `fleet-release-gate mac-leg` (checks HEAD is the SHA, runs `python3 test/run_all.py -j min(cpu,16) -o <logdir>/mac-run_all`, prints `GATE-LEG mac PASS|FAIL <sha> <secs>s`). linux: `bash ROOT/test/release_gate_linux_leg.sh` of the kit that runs the gate. `FLEET_RELEASE_GATE_MAC_LEG` / `FLEET_RELEASE_GATE_LINUX_LEG` replace a command (tests).
+- Legs run in parallel, each `<command> <sha> <logdir>` with the worktree as cwd and `TAFK_GATE_REPO` set to the release checkout (the linux leg reads the commit's objects there, not from the kit that runs the gate), in its own process group, output to `<logdir>/<leg>.log`. mac: `fleet-release-gate mac-leg` (checks HEAD is the SHA, runs `python3 test/run_all.py -j J -o <logdir>/mac-run_all`, J = `FLEET_TEST_SLOT_JOBS` from its test slot, else min(cpu,16), prints `GATE-LEG mac PASS|FAIL <sha> <secs>s`). linux: `bash ROOT/test/release_gate_linux_leg.sh` of the kit that runs the gate. Each leg runs under `fleet-test-slot run` (see the bin/fleet-test-slot section): mac in a test slot, linux on a free gate machine, waiting up to `--timeout` for one (issue #675). `FLEET_RELEASE_GATE_MAC_LEG` / `FLEET_RELEASE_GATE_LINUX_LEG` replace a command (tests).
 - Verdict: PASS only on exit 0 and a last non-empty line `GATE-LEG <leg> PASS <sha>` with the leg's own name and the same full SHA; otherwise FAIL with a `reason`: `stopped by a signal`, `timed out` (`--timeout`, default 7200 s), `did not start`, `killed by signal N`, `exit N, no GATE-LEG last line`, `last line names leg X`, `sha mismatch: leg tested X`, `exit N`, `leg reported FAIL`, `could not start ...`.
 - Stop: a leg over `--timeout`, and every leg when the gate gets TERM, INT or HUP, gets TERM to its process group. The gate waits for the group to drain (not only the leader: run_all stops its test files on TERM, within its 20 s watchdog), and KILLs a group still alive 30 s later. The same drain runs after a normal exit.
 - stdout: `GATE-LEG <leg> PASS|FAIL <sha> <secs>s <log>` per leg as it ends, then `GATE PASS|FAIL <sha> <record>` (`(no result for <leg>)` when a leg has never run for that SHA). Exit 0 when every leg run passed, 1 otherwise.
 - Record `$FLEET_STATE/release-gate/<sha>.json`, written atomically: `{"sha","legs":{"mac"|"linux":{"verdict","secs","log","started","ended","rc","reason"}},"overall","updated"}`. Legs not run keep their earlier entry for the SHA. `overall` = PASS iff both legs are PASS.
 - `status`: SHA is a full id, else resolved in the repo. Prints one `GATE-LEG` line per leg (`MISSING` when absent, the reason in parentheses) and the `GATE` line, or the record with `--json`; `overall` is recomputed from the legs. Exit 0 overall PASS, 1 FAIL or incomplete, 3 no record (`GATE NONE <sha> ...`).
 - Logs default to `$FLEET_STATE/release-gate/logs/<sha>-<YYYYmmddTHHMMSS>/`.
+
+## bin/fleet-test-slot (`fleet test-slot`, issue #675)
+
+```
+fleet test-slot take [--slots N] [--holder H] [--wait SECS] [--ttl SECS] [--note TEXT] [--pid PID]
+fleet test-slot done [--holder H] [--slot K]
+fleet test-slot lock NAME [--holder H] [--wait SECS] [--ttl SECS] [--note TEXT]
+fleet test-slot unlock NAME [--holder H]
+fleet test-slot status [--slots N] [--json]
+fleet test-slot run [--slots N] [--holder H] [--wait SECS] [--lock NAME]... [--lock-any A,B,...] [--no-slot] [--note TEXT] -- CMD...
+```
+- N: `--slots`, else `FLEET_TEST_SLOTS`, else max(1, min(cores // 4, available GB // 4)) (Linux `/proc/meminfo` MemAvailable, macOS `vm_stat`). Jobs per slot: max(1, min(cores // N, 16)).
+- Holder: `--holder`, else `FLEET_NAME`, else `pid<parent pid>`. A record is stale when its pid is gone or `started + ttl` (default 7200 s) has passed; the next taker reclaims a stale record. Every read and write runs under `flock` on `test-slots/.mutex`. Records: `{holder, pid, started, ttl, note}`, plus `jobs` for a slot and `name` for a lock.
+- `take`: the holder's own live slot again if it has one, else the lowest free (or stale) slot of 1..N. stdout `SLOT K/N holder=H jobs=J`, exit 0. All held (after `--wait`, default 0): `BUSY: all N slots held`, then `  slot K: holder=H age=Ss pid=P [note=...] [STALE (why)]` per slot, exit 3.
+- `done`: frees the holder's slot, or slot `--slot K` whoever holds it: `FREED slot K holder=H`, exit 0; nothing to free: exit 1. `unlock`: `UNLOCKED name holder=H`, exit 0; not held by that holder: exit 1.
+- `lock`: names match `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$`, else exit 1 with the reason. `LOCK name holder=H`, exit 0; held by another live holder: `BUSY: lock name held by holder=...`, exit 3.
+- `status`: `test slots: B/N held, J jobs each (C cores)`, one `  slot K: free|holder=...` line per slot (`(over N)` for a held slot above N), `locks: L|none` and one `  name: holder=...` line per lock. `--json`: `{slots, cores, jobs, held: {K: rec}, locks: {name: rec}}`, each rec with `stale` (null or the reason). Exit 0.
+- `run`: waits (polls every 0.5 s, one `test-slot: waiting for ...` line on stderr) up to `--wait` (default 7200 s; then a `BUSY` line and exit 3) for, in order, a slot (unless `--no-slot`), one free lock of `--lock-any` (the first free in list order), then each `--lock`. Its records carry its own pid, so a second `run` by the same holder queues instead of sharing. It prints `test-slot: SLOT ...` and `test-slot: LOCK ...` lines, exports `FLEET_TEST_SLOT`, `FLEET_TEST_SLOT_JOBS` and `FLEET_TEST_LOCK_ANY`, runs CMD, passes TERM, INT and HUP on to it, frees what it took in a `finally`, and exits with CMD's code. A CMD killed by a signal is re-raised on `run` itself, so the caller sees the same signal; a signal before CMD starts exits 128+N.
+- `fleet release-gate` wraps each leg: holder `release-gate:<sha12>:<leg>`, `--wait` = the gate's `--timeout`; mac takes a slot; linux takes `--no-slot --lock-any orbstack:<machine>,...` over the `TAFK_GATE_MACHINES` pool (`TAFK_GATE_MACHINE` alone when set).
 
 ## bin/fleet-update (`fleet update`, `tafk update`, v0.9.0)
 

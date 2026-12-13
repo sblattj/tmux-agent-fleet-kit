@@ -49,7 +49,44 @@ case $mode in
   othersha) echo "GATE-LEG $leg PASS 0000000000000000000000000000000000000000 1s" ;;
   passrc) echo "GATE-LEG $leg PASS $sha 1s"; exit 3 ;;
   hang) sleep 300 & echo $! > "$STUB_OUT/$leg.child"; wait ;;
+  machine) exec python3 "$STUB_MACHINE" "$sha" ;;
 esac
+"""
+
+# issue #675: a linux leg that holds its OrbStack machine's run lock the way release_gate_linux_leg.sh does (a
+# non-blocking flock; held: "another run is live", FAIL), on a lock file per machine name shared by every gate on the
+# box. The holder keeps it until the other gate's leg has tried its own lock or is queued for a machine (bounded), so
+# two gates always overlap: on one machine the second FAILs, unless the gate queued it first.
+MACHINE_LEG = r"""import fcntl, os, sys, time
+sha = sys.argv[1]
+pooled = os.environ.get("FLEET_TEST_LOCK_ANY", "")
+m = os.environ.get("TAFK_GATE_MACHINE") or (pooled[len("orbstack:"):] if pooled.startswith("orbstack:") else "")
+m = m or "tafk-gate-ubuntu2604"
+out = os.environ["STUB_OUT"]
+open(os.path.join(out, "machine"), "w").write(m)
+fd = os.open(os.path.join(os.environ["STUB_SHARED"], m + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    got = True
+except OSError:
+    got = False
+open(os.path.join(out, "linux.tried"), "w").close()
+if not got:
+    print(f"leg: FAIL: another run is live in {m}")
+    print(f"GATE-LEG linux FAIL {sha} 1s")
+    sys.exit(1)
+def peer():
+    if os.path.exists(os.path.join(os.environ["STUB_PEER_OUT"], "linux.tried")):
+        return True
+    try:
+        with open(os.environ["STUB_PEER_LOG"]) as f:
+            return "waiting for one of" in f.read()
+    except OSError:
+        return False
+end = time.time() + 60
+while not peer() and time.time() < end:
+    time.sleep(0.05)
+print(f"GATE-LEG linux PASS {sha} 1s")
 """
 
 SLOW_STOP_RUN_ALL = """import os, signal, subprocess, sys, time
@@ -294,18 +331,94 @@ class ReleaseGate(unittest.TestCase):
 
     def test_real_mac_leg_runs_run_all_for_that_commit(self):
         fake = os.path.join(self.tmp, "run_all.json")
-        env = dict(FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="")
+        env = dict(FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="", FLEET_TEST_SLOTS="1")
         p = self.gate("run", "--legs", "mac", **env)
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "PASS")
         with open(fake) as f:
             got = json.load(f)
         jobs = str(min(os.cpu_count() or 1, 16))
-        self.assertEqual(got["argv"][:2], ["-j", jobs])
+        self.assertEqual(got["argv"][:2], ["-j", jobs])  # FLEET_TEST_SLOTS=1: one slot holds every core (at most 16)
         self.assertNotEqual(os.path.realpath(got["cwd"]), os.path.realpath(self.repo))
         p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_RC="1", **env)
         self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
         self.assertEqual(self.leg_line(p.stdout, "mac").group(1), "FAIL")
+
+    def test_mac_leg_runs_in_a_test_slot_with_its_jobs_share(self):
+        """issue #675: the real mac leg runs under fleet test-slot run, so its run_all gets the slot's -j share
+        (cores / N, at most 16) and the slot is free again when the leg ends."""
+        fake = os.path.join(self.tmp, "run_all.json")
+        p = self.gate("run", "--legs", "mac", FAKE_RUN_ALL_OUT=fake, FLEET_RELEASE_GATE_MAC_LEG="", FLEET_TEST_SLOTS="2")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        with open(fake) as f:
+            got = json.load(f)
+        self.assertEqual(got["argv"][:2], ["-j", str(max(1, min((os.cpu_count() or 1) // 2, 16)))])
+        log = slurp(os.path.join(self.state, "release-gate", "logs", os.listdir(os.path.join(self.state, "release-gate",
+                                                                                              "logs"))[0], "mac.log"))
+        self.assertRegex(log, rf"test-slot: SLOT 1/2 holder=release-gate:{self.sha[:12]}:mac jobs=\d+")
+        self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "slot freed after the leg")
+
+    def two_gates(self, **extra):
+        """Two gate runs at once, of two commits, on one FLEET_STATE (one box), each with its own leg logs; their
+        linux legs are MACHINE_LEG. -> (proc, out dir, logdir) per gate."""
+        machine = os.path.join(self.tmp, "machine_leg.py")
+        with open(machine, "w") as f:
+            f.write(MACHINE_LEG)
+        shared = os.path.join(self.tmp, "machines")
+        os.makedirs(shared)
+        with open(os.path.join(self.repo, "README"), "a") as f:
+            f.write("two\n")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qam", "two")
+        shas = [self.sha, self.git("rev-parse", "HEAD")]
+        gates = []
+        for i, sha in enumerate(shas):
+            out, logdir = os.path.join(self.tmp, f"out{i}"), os.path.join(self.tmp, f"logs{i}")
+            os.makedirs(out)
+            gates.append((sha, out, logdir))
+        procs = []
+        for i, (sha, out, logdir) in enumerate(gates):
+            _, peer_out, peer_logdir = gates[1 - i]
+            env = self.env(STUB_OUT=out, STUB_MODE_linux="machine", STUB_MACHINE=machine, STUB_SHARED=shared,
+                           STUB_PEER_OUT=peer_out, STUB_PEER_LOG=os.path.join(peer_logdir, "linux.log"), **extra)
+            procs.append(subprocess.Popen([sys.executable, GATE, "run", "--legs", "linux", "--commit", sha,
+                                           "--logdir", logdir], cwd=self.repo, env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.STDOUT, text=True))
+        res = []
+        for p, (sha, out, logdir) in zip(procs, gates):
+            res.append((p.communicate(timeout=120)[0], p.returncode, out, logdir, sha))
+        return res
+
+    def test_two_gates_at_once_run_their_linux_legs_on_two_machines(self):
+        """issue #675, the two-at-once check: two gates on one box with one machine each would collide on its run
+        lock (the second leg FAILs); the gate's machine pool gives each its own."""
+        res = self.two_gates()
+        for text, rc, out, logdir, sha in res:
+            self.assertEqual(rc, 0, text + slurp(os.path.join(logdir, "linux.log")))
+            self.assertRegex(text, rf"(?m)^GATE-LEG linux PASS {sha} ")
+        machines = sorted(slurp(os.path.join(out, "machine")) for _, _, out, _, _ in res)
+        self.assertEqual(machines, ["tafk-gate-ubuntu2604", "tafk-gate-ubuntu2604-2"])
+        self.assertEqual(os.listdir(os.path.join(self.state, "test-slots")), [".mutex"], "machine locks freed")
+
+    def test_two_gates_on_a_one_machine_pool_queue_instead_of_failing(self):
+        res = self.two_gates(TAFK_GATE_MACHINES="1")
+        for text, rc, out, logdir, sha in res:
+            self.assertEqual(rc, 0, text + slurp(os.path.join(logdir, "linux.log")))
+            self.assertEqual(slurp(os.path.join(out, "machine")), "tafk-gate-ubuntu2604")
+        waited = [l for _, _, _, l, _ in res if "waiting for one of orbstack:tafk-gate-ubuntu2604" in
+                  slurp(os.path.join(l, "linux.log"))]
+        self.assertEqual(len(waited), 1, "exactly one gate queued for the machine")
+
+    def test_machine_pool_names(self):
+        sys.path.insert(0, os.path.join(ROOT, "bin"))
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("fleet_release_gate", GATE)
+        spec = importlib.util.spec_from_loader("fleet_release_gate", loader)
+        g = importlib.util.module_from_spec(spec)
+        loader.exec_module(g)
+        self.assertEqual(g.gate_machines({}), ["tafk-gate-ubuntu2604", "tafk-gate-ubuntu2604-2"])
+        self.assertEqual(g.gate_machines({"TAFK_GATE_MACHINES": "3", "TAFK_GATE_ARCH": "amd64"}),
+                         ["tafk-gate-ubuntu2604-amd64", "tafk-gate-ubuntu2604-amd64-2", "tafk-gate-ubuntu2604-amd64-3"])
+        self.assertEqual(g.gate_machines({"TAFK_GATE_MACHINE": "mine", "TAFK_GATE_MACHINES": "3"}), ["mine"])
 
     def test_fleet_dispatch(self):
         p = subprocess.run(["bash", FLEET, "release-gate", "status", self.sha], cwd=self.repo, env=self.env(),

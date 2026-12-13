@@ -461,3 +461,5 @@ test_compact_codex_precedence.sh	4.1
 test_hold_recheck.sh	27.0
 test_retire.sh	49.0
 test_auth_agy_wake_totp.py	10.3
+test_parallel_runs.py	6.0
+test_test_slot.py	12.0

@@ -8,7 +8,8 @@
 # when the suite passed; anything else exits 1 with "GATE-LEG linux FAIL SHA <secs>s" last, on every failure path.
 #
 # What it does:
-# 1. Creates (or reuses) the machine $TAFK_GATE_MACHINE (default tafk-gate-ubuntu2604) as
+# 1. Creates (or reuses) the machine $TAFK_GATE_MACHINE (default: the one fleet release-gate's machine pool lock
+#    names in FLEET_TEST_LOCK_ANY, else tafk-gate-ubuntu2604) as
 #    `orb create --isolated --isolate-network`: no file sharing with the Mac and no route to the Mac's or other
 #    machines' addresses, so nothing in the suite can reach the Mac's tmux servers, browser or fleet state. The
 #    internet stays open for provisioning. A machine made without both flags is refused (--isolated alone still
@@ -33,7 +34,7 @@
 # slower) under another name.
 #
 # Knobs: TAFK_GATE_MACHINE, TAFK_GATE_DISTRO (ubuntu:26.04), TAFK_GATE_ARCH, TAFK_GATE_PARTS (26), TAFK_GATE_JOBS (4),
-# TAFK_GATE_CONCURRENCY (1), TAFK_GATE_TIMEOUT (seconds for the suite, 6600), TAFK_GATE_TESTS, TAFK_GATE_REPO (the
+# TAFK_GATE_CONCURRENCY (4: 4 x -j 4 fits the machine's 17 CPUs; 5 overloads it, #675), TAFK_GATE_TIMEOUT (seconds for the suite, 6600), TAFK_GATE_TESTS, TAFK_GATE_REPO (the
 # repo holding SHA, default this checkout), TAFK_GATE_KEEP_RUN=1 keeps the run dir inside the machine,
 # TAFK_GATE_REAP=1 stops a live run in the machine instead of failing.
 set -uo pipefail
@@ -43,11 +44,15 @@ NODE_VERSION=24.22.3   # CI "Check tools": node v24.22.3 (runner image ubuntu-26
 BUN_VERSION=1.4.5      # CI "Check tools": bun 1.4.5 (oven-sh/setup-bun@v2)
 PLAYWRIGHT_VERSION=1.65.2  # its Chromium stands in for the runner image's Google Chrome (none for linux-arm64)
 ARCH=${TAFK_GATE_ARCH:-}
-MACHINE=${TAFK_GATE_MACHINE:-tafk-gate-ubuntu2604${ARCH:+-$ARCH}}
+# issue #675: fleet release-gate runs this leg under `fleet test-slot run --lock-any orbstack:<m1>,orbstack:<m2>,...`,
+# which names the machine whose lock it got in FLEET_TEST_LOCK_ANY; TAFK_GATE_MACHINE still wins.
+POOLED=${FLEET_TEST_LOCK_ANY:-}
+case $POOLED in orbstack:?*) POOLED=${POOLED#orbstack:} ;; *) POOLED= ;; esac
+MACHINE=${TAFK_GATE_MACHINE:-${POOLED:-tafk-gate-ubuntu2604${ARCH:+-$ARCH}}}
 DISTRO=${TAFK_GATE_DISTRO:-ubuntu:26.04}
 PARTS=${TAFK_GATE_PARTS:-26}
 JOBS=${TAFK_GATE_JOBS:-4}
-CONC=${TAFK_GATE_CONCURRENCY:-1}
+CONC=${TAFK_GATE_CONCURRENCY:-4}
 TIMEOUT=${TAFK_GATE_TIMEOUT:-6600}  # under the gate runner's 7200 s for the whole leg, leaving time to provision and fetch
 TESTS=${TAFK_GATE_TESTS:-}
 REPO=${TAFK_GATE_REPO:-$(cd "$HERE/.." && pwd)}

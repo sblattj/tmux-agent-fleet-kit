@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""fleet-test-slot: hand out N test slots and exclusive locks for shared test resources (issue #675).
+Dispatched as `fleet test-slot`.
+
+    fleet test-slot take   [--slots N] [--holder H] [--wait SECS] [--ttl SECS] [--pid PID] [--note TEXT]
+    fleet test-slot done   [--holder H] [--slot K]
+    fleet test-slot lock   NAME [--holder H] [--wait SECS] [--ttl SECS] [--pid PID] [--note TEXT]
+    fleet test-slot unlock NAME [--holder H]
+    fleet test-slot status [--slots N] [--json]
+    fleet test-slot run    [--slots N] [--holder H] [--wait SECS] [--lock NAME]... [--lock-any A,B,...] [--no-slot]
+                           -- CMD [ARG...]
+
+Suite runs are isolated (run_all gives every test file its own TMPDIR and TMUX_TMPDIR and drops the calling fleet's
+FLEET_*, TMUX* and per-user config vars), so several can run at once; what they share is the box's cores and memory,
+and a few things that exist once per box. Slots meter the first, locks the second.
+
+take    claims a free slot 1..N and prints `SLOT K/N holder=H jobs=J`. J is this slot's share of the cores
+        (cores / N, at most 16): pass it to run_all as -j, so N runs at once do not oversubscribe the box. A holder
+        that already holds a slot gets that slot back (take is idempotent per holder; run, per holder and pid). With every slot held it waits
+        up to --wait seconds (default 0), then prints `BUSY: all N slots held` and the holders, exit 3.
+done    frees the holder's slot (or slot K). Exit 1 when it held none.
+lock    takes the exclusive lock NAME (one holder at a time): `orbstack:MACHINE` for one OrbStack machine,
+        `browser` for a test that drives a real browser, `port:NNNN` for a fixed port. Prints `LOCK NAME holder=H`,
+        or waits like take and ends with `BUSY: lock NAME held by ...`, exit 3.
+unlock  frees the lock. Exit 1 when the holder did not hold it.
+status  prints every slot and lock with its holder, pid, age and whether it is stale; exit 0.
+run     takes a slot (unless --no-slot) and every --lock for this process, runs CMD with FLEET_TEST_SLOT=K and
+        FLEET_TEST_SLOT_JOBS=J in its environment, frees them all when CMD ends (also on TERM, INT or HUP, which it
+        passes on to CMD), and exits with CMD's code; when CMD died by a signal it dies by the same signal. Default --wait 7200: a
+        run queues for its turn. Waiting prints one `test-slot: waiting for ...` line. --lock-any A,B,... takes the
+        first free lock of a pool (the release gate's Linux machines: orbstack:tafk-gate-ubuntu2604,
+        orbstack:tafk-gate-ubuntu2604-2) and names the one it got in FLEET_TEST_LOCK_ANY.
+
+N is --slots, else FLEET_TEST_SLOTS, else sized to the box: min(cores / 4, available memory GB / 4), at least 1,
+computed when a slot is taken (held slots stay held when it shrinks). The holder defaults to FLEET_NAME, else
+`pid<parent pid>`. A slot or lock is stale, and taken over, when its pid is gone (take and lock record --pid, default
+none: a lane that takes a slot in one command and runs tests in later ones has no pid to watch) or when it is older
+than its --ttl (default 7200 s). Every claim happens under one flock on $FLEET_STATE/test-slots/.mutex, so two takers
+never get the same slot.
+
+State: $FLEET_STATE/test-slots/slot-K.json and lock-NAME.json, each {holder, pid, started, ttl, jobs, note}.
+"""
+import argparse
+import contextlib
+import datetime
+import fcntl
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+DEFAULT_TTL = 7200
+MAX_JOBS = 16
+LOCK_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
+
+
+def state_dir():
+    base = os.environ.get("FLEET_STATE") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "fleet")
+    d = os.path.join(base, "test-slots")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def cores():
+    return os.cpu_count() or 1
+
+
+def avail_mem_gb():
+    """Available memory in GB (Linux MemAvailable; macOS free + inactive + speculative pages), or None."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"page size of (\d+) bytes", out)
+    page = int(m.group(1)) if m else 4096
+    pages = 0
+    for key in ("Pages free", "Pages inactive", "Pages speculative"):
+        m = re.search(re.escape(key) + r":\s+(\d+)", out)
+        pages += int(m.group(1)) if m else 0
+    return pages * page / (1024 ** 3) if pages else None
+
+
+def slot_count(arg=None):
+    if arg:
+        return max(1, int(arg))
+    env = os.environ.get("FLEET_TEST_SLOTS", "").strip()
+    if env.isdigit() and int(env) > 0:
+        return int(env)
+    n = cores() // 4
+    mem = avail_mem_gb()
+    if mem is not None:
+        n = min(n, int(mem // 4))
+    return max(1, n)
+
+
+def jobs_for(n):
+    return max(1, min(cores() // n, MAX_JOBS))
+
+
+def default_holder():
+    return os.environ.get("FLEET_NAME") or f"pid{os.getppid()}"
+
+
+def now():
+    return time.time()
+
+
+def iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextlib.contextmanager
+def mutex(d):
+    fd = os.open(os.path.join(d, ".mutex"), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) else {}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}  # damaged: treated as stale, so it never blocks a slot forever
+
+
+def pid_alive(pid):
+    if not pid:
+        return None
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (PermissionError, ValueError, OverflowError):
+        return True
+
+
+def stale_reason(rec):
+    if not rec or "holder" not in rec:
+        return "unreadable"
+    if pid_alive(rec.get("pid")) is False:
+        return f"pid {rec.get('pid')} gone"
+    if now() - float(rec.get("started") or 0) > float(rec.get("ttl") or DEFAULT_TTL):
+        return "past its ttl"
+    return ""
+
+
+def write(path, rec):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(rec, f, sort_keys=True)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def slot_path(d, k):
+    return os.path.join(d, f"slot-{k}.json")
+
+
+def lock_path(d, name):
+    return os.path.join(d, "lock-" + name.replace(":", "_") + ".json")
+
+
+def held_slots(d):
+    """-> {k: rec} of every slot file on disk (stale ones included)."""
+    out = {}
+    for n in os.listdir(d):
+        m = re.fullmatch(r"slot-(\d+)\.json", n)
+        if m:
+            rec = read(os.path.join(d, n))
+            if rec is not None:
+                out[int(m.group(1))] = rec
+    return out
+
+
+def record(holder, pid, ttl, note, jobs=None):
+    rec = {"holder": holder, "pid": pid or None, "started": now(), "ttl": ttl, "note": note or ""}
+    if jobs is not None:
+        rec["jobs"] = jobs
+    return rec
+
+
+def try_take(d, n, holder, pid, ttl, note):
+    """-> (k, rec) for the slot taken (or already held by holder), or (None, holders) when all n are held."""
+    with mutex(d):
+        held = held_slots(d)
+        for k, rec in sorted(held.items()):
+            if rec.get("holder") == holder and (pid is None or rec.get("pid") == pid) and not stale_reason(rec):
+                return k, rec
+        for k in range(1, n + 1):
+            rec = held.get(k)
+            if rec is None or stale_reason(rec):
+                new = record(holder, pid, ttl, note, jobs_for(n))
+                write(slot_path(d, k), new)
+                return k, new
+        return None, {k: r for k, r in held.items() if k <= n}
+
+
+def try_lock(d, name, holder, pid, ttl, note):
+    """-> (True, rec) when taken (or already held by holder), else (False, the holder's rec)."""
+    with mutex(d):
+        p = lock_path(d, name)
+        rec = read(p)
+        if rec and rec.get("holder") == holder and (pid is None or rec.get("pid") == pid) and not stale_reason(rec):
+            return True, rec
+        if rec is None or stale_reason(rec):
+            new = dict(record(holder, pid, ttl, note), name=name)
+            write(p, new)
+            return True, new
+        return False, rec
+
+
+def free_slot(d, holder=None, k=None, pid=None):
+    with mutex(d):
+        freed = []
+        for kk, rec in held_slots(d).items():
+            if (k is not None and kk == k) or (k is None and rec.get("holder") == holder
+                                               and (pid is None or rec.get("pid") == pid)):
+                os.unlink(slot_path(d, kk))
+                freed.append((kk, rec.get("holder")))
+        return freed
+
+
+def free_lock(d, name, holder, pid=None):
+    with mutex(d):
+        p = lock_path(d, name)
+        rec = read(p)
+        if rec and rec.get("holder") == holder and (pid is None or rec.get("pid") == pid):
+            os.unlink(p)
+            return True
+        return False
+
+
+def describe(rec):
+    age = int(now() - float(rec.get("started") or now()))
+    pid = rec.get("pid")
+    s = f"holder={rec.get('holder', '?')} age={age}s"
+    if pid:
+        s += f" pid={pid}"
+    if rec.get("note"):
+        s += f" note={rec['note']!r}"
+    why = stale_reason(rec)
+    return s + (f" STALE ({why})" if why else "")
+
+
+def wait_loop(attempt, wait, what):
+    """Call attempt() until it returns (True, x) or wait seconds pass. Prints one waiting line. -> (ok, x)."""
+    end = time.monotonic() + wait
+    said = False
+    while True:
+        ok, x = attempt()
+        if ok or time.monotonic() >= end:
+            return ok, x
+        if not said:
+            print(f"test-slot: waiting for {what} (up to {int(wait)}s)", file=sys.stderr, flush=True)
+            said = True
+        time.sleep(0.5)
+
+
+def check_lock_name(name):
+    if not LOCK_NAME_RE.match(name):
+        sys.exit(f"test-slot: bad lock name {name!r} (letters, digits, _ . : -; e.g. orbstack, browser, port:8080)")
+
+
+def take_slot(a, pid):
+    d = state_dir()
+    n = slot_count(a.slots)
+
+    def attempt():
+        k, x = try_take(d, n, a.holder, pid, a.ttl, a.note)
+        return k is not None, (k, x)
+
+    ok, (k, x) = wait_loop(attempt, a.wait, f"one of {n} test slots")
+    return ok, n, k, x
+
+
+def cmd_take(a):
+    ok, n, k, x = take_slot(a, a.pid)
+    if not ok:
+        print(f"BUSY: all {n} slots held")
+        for kk, rec in sorted(x.items()):
+            print(f"  slot {kk}: {describe(rec)}")
+        return 3
+    print(f"SLOT {k}/{n} holder={x['holder']} jobs={x.get('jobs', jobs_for(n))}")
+    return 0
+
+
+def cmd_done(a):
+    freed = free_slot(state_dir(), holder=a.holder, k=a.slot)
+    if not freed:
+        print(f"test-slot: {a.holder if a.slot is None else 'slot %d' % a.slot} held no slot")
+        return 1
+    for k, h in freed:
+        print(f"FREED slot {k} holder={h}")
+    return 0
+
+
+def lock_one(d, name, a, pid):
+    return wait_loop(lambda: try_lock(d, name, a.holder, pid, a.ttl, a.note), a.wait, f"lock {name}")
+
+
+def cmd_lock(a):
+    check_lock_name(a.name)
+    ok, rec = lock_one(state_dir(), a.name, a, a.pid)
+    if not ok:
+        print(f"BUSY: lock {a.name} held by {describe(rec)}")
+        return 3
+    print(f"LOCK {a.name} holder={rec['holder']}")
+    return 0
+
+
+def cmd_unlock(a):
+    check_lock_name(a.name)
+    if free_lock(state_dir(), a.name, a.holder):
+        print(f"UNLOCKED {a.name} holder={a.holder}")
+        return 0
+    print(f"test-slot: {a.holder} did not hold lock {a.name}")
+    return 1
+
+
+def cmd_status(a):
+    d = state_dir()
+    n = slot_count(a.slots)
+    with mutex(d):
+        held = held_slots(d)
+        locks = {}
+        for f in sorted(os.listdir(d)):
+            if f.startswith("lock-") and f.endswith(".json"):
+                rec = read(os.path.join(d, f)) or {}
+                locks[rec.get("name") or f[5:-5]] = rec
+    if a.json:
+        out = {"slots": n, "cores": cores(), "jobs": jobs_for(n),
+               "held": {str(k): dict(r, stale=stale_reason(r) or None) for k, r in sorted(held.items())},
+               "locks": {k: dict(r, stale=stale_reason(r) or None) for k, r in locks.items()}}
+        print(json.dumps(out, indent=2, sort_keys=True))
+        return 0
+    busy = sum(1 for k, r in held.items() if k <= n and not stale_reason(r))
+    print(f"test slots: {busy}/{n} held, {jobs_for(n)} jobs each ({cores()} cores)")
+    for k in range(1, max([n] + list(held)) + 1):
+        rec = held.get(k)
+        print(f"  slot {k}: {describe(rec) if rec is not None else 'free'}" + ("" if k <= n else " (over N)"))
+    print(f"locks: {len(locks) or 'none'}")
+    for name, rec in locks.items():
+        print(f"  {name}: {describe(rec)}")
+    return 0
+
+
+def cmd_run(a):
+    if not a.cmd:
+        sys.exit("test-slot run: no command (put it after --)")
+    for name in a.lock:
+        check_lock_name(name)
+    d, me = state_dir(), os.getpid()
+    got_slot, got_locks = None, []
+    seen = []
+
+    def on_signal(signum, _frame):
+        seen.append(signum)
+
+    old = {s: signal.signal(s, on_signal) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    env = dict(os.environ)
+    try:
+        if not a.no_slot:
+            ok, n, k, x = take_slot(a, me)
+            if not ok:
+                print(f"test-slot run: BUSY: all {n} slots held after {int(a.wait)}s", flush=True)
+                return 3
+            got_slot = k
+            env.update(FLEET_TEST_SLOT=str(k), FLEET_TEST_SLOT_JOBS=str(x.get("jobs", jobs_for(n))))
+            print(f"test-slot: SLOT {k}/{n} holder={a.holder} jobs={env['FLEET_TEST_SLOT_JOBS']}", flush=True)
+        if a.lock_any:
+            pool = [x.strip() for x in a.lock_any.split(",") if x.strip()]
+            for name in pool:
+                check_lock_name(name)
+
+            def any_free():
+                for name in pool:
+                    ok, rec = try_lock(d, name, a.holder, me, a.ttl, a.note)
+                    if ok:
+                        return True, name
+                return False, None
+
+            ok, name = wait_loop(any_free, a.wait, "one of " + ", ".join(pool))
+            if not ok:
+                print(f"test-slot run: BUSY: every lock of {', '.join(pool)} held after {int(a.wait)}s", flush=True)
+                return 3
+            got_locks.append(name)
+            env["FLEET_TEST_LOCK_ANY"] = name
+            print(f"test-slot: LOCK {name} holder={a.holder}", flush=True)
+        for name in a.lock:
+            if seen:
+                return 128 + seen[0]
+            ok, rec = lock_one(d, name, a, me)
+            if not ok:
+                print(f"test-slot run: BUSY: lock {name} held by {describe(rec)} after {int(a.wait)}s", flush=True)
+                return 3
+            got_locks.append(name)
+            print(f"test-slot: LOCK {name} holder={a.holder}", flush=True)
+        if seen:
+            return 128 + seen[0]
+        try:
+            p = subprocess.Popen(a.cmd, env=env)
+        except OSError as e:
+            print(f"test-slot run: cannot start {a.cmd[0]}: {e}", flush=True)
+            return 127
+        forwarded = 0
+        while True:
+            try:
+                rc = p.wait(0.5)
+                break
+            except subprocess.TimeoutExpired:
+                pass
+            while forwarded < len(seen):  # pass each signal on once (a group signal reaches CMD already, harmlessly)
+                try:
+                    p.send_signal(seen[forwarded])
+                except ProcessLookupError:
+                    pass
+                forwarded += 1
+        return ("signal", -rc) if rc < 0 else rc
+    finally:
+        for name in got_locks:
+            free_lock(d, name, a.holder, pid=me)
+        if got_slot is not None:
+            free_slot(d, holder=a.holder, pid=me)
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+def main(argv):
+    cmd_args = []
+    if "--" in argv:
+        i = argv.index("--")
+        argv, cmd_args = argv[:i], argv[i + 1:]
+    p = argparse.ArgumentParser(prog="fleet test-slot", description=__doc__.split("\n\n")[0])
+    sp = p.add_subparsers(dest="cmd")
+
+    def common(q, wait=0.0, slots=True):
+        q.add_argument("--holder", default=default_holder())
+        q.add_argument("--wait", type=float, default=wait)
+        q.add_argument("--ttl", type=float, default=DEFAULT_TTL)
+        q.add_argument("--note", default="")
+        if slots:
+            q.add_argument("--slots", type=int)
+
+    t = sp.add_parser("take")
+    common(t)
+    t.add_argument("--pid", type=int)
+    dn = sp.add_parser("done")
+    dn.add_argument("--holder", default=default_holder())
+    dn.add_argument("--slot", type=int)
+    lk = sp.add_parser("lock")
+    lk.add_argument("name")
+    common(lk, slots=False)
+    lk.add_argument("--pid", type=int)
+    ul = sp.add_parser("unlock")
+    ul.add_argument("name")
+    ul.add_argument("--holder", default=default_holder())
+    st = sp.add_parser("status")
+    st.add_argument("--slots", type=int)
+    st.add_argument("--json", action="store_true")
+    r = sp.add_parser("run")
+    common(r, wait=7200.0)
+    r.add_argument("--lock", action="append", default=[])
+    r.add_argument("--lock-any", default="")
+    r.add_argument("--no-slot", action="store_true")
+    a = p.parse_args(argv)
+    if a.cmd == "run":
+        a.cmd = cmd_args
+        rc = cmd_run(a)
+        if isinstance(rc, tuple):  # CMD died by a signal: die by the same one, after the slot and locks are free
+            if rc[1] not in (signal.SIGKILL, signal.SIGSTOP):
+                signal.signal(rc[1], signal.SIG_DFL)
+            os.kill(os.getpid(), rc[1])
+            return 128 + rc[1]
+        return rc
+    if cmd_args:
+        p.error("only `run` takes a command after --")
+    fn = {"take": cmd_take, "done": cmd_done, "lock": cmd_lock, "unlock": cmd_unlock, "status": cmd_status}.get(a.cmd)
+    if not fn:
+        print(__doc__.strip())
+        return 2
+    return fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

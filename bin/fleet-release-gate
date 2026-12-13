@@ -8,8 +8,13 @@ run   gates one exact commit (default HEAD) of the kit checkout DIR (default: th
       directory). It refuses (exit 2) a tree with uncommitted changes to tracked files, a SHA that does not resolve
       to a commit, and a gate worktree whose HEAD is not that commit. It checks the commit out in a clean detached
       worktree under a new temp dir and runs the legs there in parallel, each in its own process group:
-        mac    python3 test/run_all.py -j min(cpu,16) on this Mac
-        linux  test/release_gate_linux_leg.sh <sha> <logdir> from this kit (the Linux suite in an OrbStack machine)
+        mac    python3 test/run_all.py on this Mac, in a test slot (`fleet test-slot run`, issue #675) with the
+               slot's -j share (FLEET_TEST_SLOT_JOBS; min(cpu,16) without one)
+        linux  test/release_gate_linux_leg.sh <sha> <logdir> from this kit (the Linux suite in an OrbStack machine),
+               in the first free machine of a pool (TAFK_GATE_MACHINES, default 2: tafk-gate-ubuntu2604, then -2, ...;
+               TAFK_GATE_MACHINE pins one), holding its `orbstack:<machine>` test-slot lock: two gates run side by
+               side, and one with every machine busy queues instead of FAILing on the machine's run lock
+      A leg waits for its slot or lock within its --timeout; `fleet test-slot status` shows who holds them.
       Each leg is called as `<leg command> <sha> <logdir>` with that worktree as its directory and TAFK_GATE_REPO set
       to the release checkout (where the linux leg reads the commit's objects), and writes
       <logdir>/<leg>.log. A leg is PASS only when it exits 0 and its last line is `GATE-LEG <leg> PASS <sha> ...`
@@ -45,6 +50,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SELF = os.path.realpath(__file__)
+SLOT = os.path.join(os.path.dirname(SELF), "fleet-test-slot")
 LEGS = ("mac", "linux")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 GRACE = 30  # seconds a leg's group gets after TERM before KILL (more than run_all's 20 s stop watchdog)
@@ -125,6 +131,33 @@ def leg_command(leg):
     return ["bash", os.path.join(ROOT, "test", "release_gate_linux_leg.sh")]
 
 
+def gate_machines(env=None):
+    """issue #675: the OrbStack machines the linux leg may use. TAFK_GATE_MACHINE names one (only that one is used);
+    else TAFK_GATE_MACHINES (default 2) machines: tafk-gate-ubuntu2604[-ARCH], then the same name with -2, -3, ..."""
+    env = os.environ if env is None else env
+    one = env.get("TAFK_GATE_MACHINE", "").strip()
+    if one:
+        return [one]
+    arch = env.get("TAFK_GATE_ARCH", "").strip()
+    base = "tafk-gate-ubuntu2604" + (f"-{arch}" if arch else "")
+    n = env.get("TAFK_GATE_MACHINES", "").strip()
+    n = int(n) if n.isdigit() and int(n) > 0 else 2
+    return [base] + [f"{base}-{i}" for i in range(2, n + 1)]
+
+
+def slot_wrap(leg, sha, timeout):
+    """issue #675: the fleet test-slot run prefix a leg runs under. The mac leg takes a test slot (its run_all gets
+    the slot's -j share). The linux leg takes no slot (its suite runs in a machine, not on this Mac's cores) but the
+    lock of the first free machine in the pool (orbstack:<machine>, named to the leg in FLEET_TEST_LOCK_ANY), so two
+    gates use two machines, and a gate with every machine busy waits its turn rather than FAILing on a machine's run
+    lock. Both wait up to the leg's own --timeout, which the wait counts against."""
+    pre = [sys.executable, SLOT, "run", "--holder", f"release-gate:{sha[:12]}:{leg}", "--wait", str(int(timeout)),
+           "--note", f"fleet release-gate {leg} leg"]
+    if leg == "linux":
+        pre += ["--no-slot", "--lock-any", ",".join("orbstack:" + m for m in gate_machines())]
+    return pre + ["--"]
+
+
 def last_line(path):
     try:
         with open(path, "rb") as f:
@@ -176,7 +209,7 @@ class Leg:
         cmd = leg_command(self.leg)
         self.logf = open(self.log, "wb")
         try:
-            self.proc = subprocess.Popen(cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
+            self.proc = subprocess.Popen(slot_wrap(self.leg, self.sha, self.timeout) + cmd + [self.sha, self.logdir], cwd=self.cwd, stdout=self.logf,
                                          stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True,
                                          env=dict(os.environ, TAFK_GATE_REPO=self.repo))
         except OSError as e:
@@ -359,7 +392,9 @@ def cmd_mac_leg(a):
         print(f"mac leg: the checkout is at {head}, not {sha}")
         rc = 1
     else:
-        jobs = min(os.cpu_count() or 1, 16)
+        # issue #675: the share of cores the leg's test slot carries, so runs in other slots keep theirs
+        share = os.environ.get("FLEET_TEST_SLOT_JOBS", "")
+        jobs = int(share) if share.isdigit() and int(share) > 0 else min(os.cpu_count() or 1, 16)
         out = os.path.join(a.logdir, "mac-run_all")
         rc = subprocess.call([sys.executable, os.path.join("test", "run_all.py"), "-j", str(jobs), "-o", out])
     verdict = "PASS" if rc == 0 else "FAIL"

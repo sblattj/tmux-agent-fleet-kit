@@ -75,6 +75,9 @@
 #   fleet probe <verb>|stats|nuked|resume ...           DECIDE read-only probes (bin/fleet-probe)
 #   fleet release-gate run [--commit SHA] [--legs mac,linux] | status SHA
 #                                                       local release gate: full suite on this Mac and in OrbStack Linux (bin/fleet-release-gate)
+#   fleet test-slot take|done|lock|unlock|status|run ...
+#                                                       N test slots with a -j share each, plus exclusive locks for shared
+#                                                       test resources (orbstack, browser, port:N), with who holds each (bin/fleet-test-slot)
 #   fleet browse claim|release|leases|sweep|reap|relaunch|fg|port ...
 #                                                       BROWSE desk tools: advisory tab-lease records on top of cdp-toolkit
 #                                                       claim_page/release_page (never a gate), lease loss on park/stop,
@@ -3153,6 +3156,7 @@ case $sub in
     acctdlg "$@" ;;
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   release-gate) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-release-gate" "$@" ;;  # issue #646: run|status, records $FLEET_STATE/release-gate/<sha>.json
+  test-slot) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-test-slot" "$@" ;;  # issue #675: take|done|lock|unlock|status|run, $FLEET_STATE/test-slots/
   show) exec bash "$BINDIR/fleet-show" "$@" ;;  # draw an image in this pane: kitty, block art or text (issue #41)
   desks) case ${1:-} in status|restart|off-list|layout) ;; *) role_guard "desks ${1:-}" ;; esac; exec bash "$BINDIR/fleet-desks" "$@" ;;  # restart guards itself (issue #161)
   auto) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_auto.py" "$@" ;;  # issue #142: WATCH/LEARN automation on|off|status [--for D]
