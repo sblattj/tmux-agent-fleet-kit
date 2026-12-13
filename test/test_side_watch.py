@@ -103,11 +103,15 @@ class SideWatchTest(unittest.TestCase):
     # ------------------------------------------------------------ acceptance
 
     def test_1_completion_one_message(self):
-        c = self.child("sleep", "1")
+        # Issue #716: the child lives until the watcher has logged its start for S1, then a few polls longer, so the
+        # watcher's first sample sees it however slowly the watcher starts on a loaded box (a fixed 1s child raced it).
+        log = os.path.join(self.state, "log", "fleet.log")
+        c = self.child("sh", "-c", 'n=0; until grep -q "side watch S1: pid" "$1" 2>/dev/null || [ $n -ge 600 ]; '
+                       'do sleep 0.05; n=$((n+1)); done; sleep 0.6', "sh", log)
         sid = self.start(c.pid, "--bound", "30s")
         self.assertEqual(sid, "S1")
-        row = self.wait_for(lambda: self.finished("S1"), 5)
-        self.assertIsNotNone(row, "S1 not finished and notified within 5s: %s" % self.row("S1"))
+        row = self.wait_for(lambda: self.finished("S1"), 20)
+        self.assertIsNotNone(row, "S1 not finished and notified within 20s: %s" % self.row("S1"))
         self.assertEqual(row["status"], "done")
         self.assertTrue(row["endedAt"])
         self.assertGreaterEqual(row["children"], 1, row)
