@@ -8,6 +8,7 @@ message app is touched, and no call reaches a live desk.
   HumanTest    an agent role can't accept or drop; the human's shell can; who decided is logged
   AskTest      one call, the human's answer applies, the same difference is not asked twice
   SendersTest  the new-senders row, its downside in the call, and what it may never let in
+  WatchAllTest watch = "all" (#670): every conversation read with no accept, the mute list still drops, no call
   UpgradeTest  mail and chat with no list_cmd keep running; a source added later waits for the human
   PrivacyTest  list files are 0600 and hold no message text
 Run: python3 -m unittest test/test_inbox_sources.py
@@ -96,10 +97,11 @@ class Base(unittest.TestCase):
     def msgs(self, rows):
         self.jsonl("msgs.jsonl", rows)
 
-    def config(self, texts=True, plain=()):
+    def config(self, texts=True, plain=(), watch=None):
         out = []
         if texts:
-            out.append('[sources.texts]\ncmd = ["%s"]\nlist_cmd = ["%s"]\n' % (self.src("reader"), self.src("lister")))
+            out.append('[sources.texts]\ncmd = ["%s"]\nlist_cmd = ["%s"]\n%s' % (
+                self.src("reader"), self.src("lister"), 'watch = "%s"\n' % watch if watch else ""))
         for n in plain:
             self.jsonl(n + ".jsonl", [{"id": n + "1", "from": "x", "body": "hello from " + n, "category": "task"}])
             out.append('[sources.%s]\ncmd = ["%s", "%s"]\n' % (n, self.src("plain"), self.src(n + ".jsonl")))
@@ -1328,6 +1330,87 @@ class SendersTest(Base):
         self.ok("drop", "texts", "t-new")
         self.msgs([msg("m6", "t-new", via="new-senders")])
         self.assertEqual(self.ids(self.poll()), [])
+
+
+class WatchAllTest(Base):
+    """Issue #670: an old friend texts in a thread nobody accepted, and INBOX sees it."""
+
+    def setUp(self):
+        super().setUp()
+        self.rows(THREE + [SENDERS])
+        self.config(watch="all")
+
+    def test_every_conversation_with_nothing_accepted(self):
+        r = self.poll(FLEET_ROLE="inbox", FLEET_NAME="INBOX")
+        self.assertTrue(self.ran(), "cmd runs with nothing accepted")
+        self.assertEqual(sorted(self.ids(r)), ["texts m1", "texts m2", "texts m3"])
+        self.assertNotIn("INBOX-SKIP texts", r.stderr)
+        self.assertEqual(self.calls(), [], "no call: nothing to accept")
+        self.msgs([msg("m4", "t-old-friend"), msg("m5", "new-senders"), {"id": "m6", "body": "no thread"}])
+        self.assertEqual(self.ids(self.poll()), ["texts m4"], "a thread the list never showed is read too")
+
+    def test_what_cmd_is_handed(self):
+        self.poll()
+        h = self.handed()
+        self.assertEqual((h["watch"], h["accepted"], h["declined"]), ("all", [], []))
+        self.assertRegex(h["allSince"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        first = h["allSince"]
+        self.poll()
+        self.assertEqual(self.handed()["allSince"], first, "the turn-on time stays put")
+        self.config()  # back to accepted: no flag, and the stamp is forgotten
+        self.refresh()
+        self.ok("accept", "texts", "t-a")
+        self.poll()
+        self.assertNotIn("watch", self.handed())
+        self.assertNotIn("allSince", self.handed())
+        with open(os.path.join(self.lists, "watch-all.json")) as f:
+            self.assertEqual(json.load(f), {})
+
+    def test_a_muted_thread_stays_out_even_when_cmd_prints_it(self):
+        self.refresh()
+        self.ok("drop", "texts", "t-b")
+        self.ok("drop", "texts", "t-unlisted")  # a thread id the list does not show can be muted too
+        self.msgs([msg("m1", "t-a"), msg("m2", "t-b"), msg("m7", "t-unlisted")])
+        r = self.poll()
+        self.assertEqual(self.ids(r), ["texts m1"])
+        self.assertIn("left out 2 item(s) of conversations muted", r.stderr)
+        self.assertEqual(sorted(self.handed()["declined"]), ["t-b", "t-unlisted"])
+        self.assertIn("2 muted", self.ok("accepted"))
+        self.ok("accept", "texts", "t-b")  # accepting unmutes
+        self.msgs([msg("m8", "t-b")])
+        self.assertEqual(self.ids(self.poll()), ["texts m8"])
+        r = self.fleet("sources", "drop", "texts")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('watch = "accepted"', r.stderr)
+
+    def test_no_drop_proposed_for_a_gone_thread(self):
+        self.refresh()
+        self.ok("accept", "texts", "t-a")
+        self.rows([conv("t-b", "Bob Example")])
+        self.refresh()
+        self.poll(FLEET_ROLE="inbox", FLEET_NAME="INBOX")
+        self.assertEqual(self.calls(), [])
+
+    def test_accepted_mode_is_unchanged(self):
+        self.config(watch="accepted")
+        r = self.poll()
+        self.assertFalse(self.ran())
+        self.assertIn("INBOX-SKIP texts nothing accepted", r.stderr)
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_bad_values_in_both_parsers(self):
+        cfg = os.path.join(self.env["FLEET_CONFIG_DIR"], "inbox.toml")
+        for text, want in (('[sources.texts]\ncmd = ["x"]\nlist_cmd = ["y"]\nwatch = "some"\n', "watch must be"),
+                           ('[sources.texts]\ncmd = ["x"]\nwatch = "all"\n', "needs a list_cmd")):
+            with open(cfg, "w") as f:
+                f.write(text)
+            for parser_env in ({}, {"FLEET_INBOX_TOML_SUBSET": "1"}):
+                r = self.fleet("sources", "accepted", **parser_env)
+                self.assertEqual(r.returncode, 1, r.stderr)
+                self.assertIn(want, r.stderr)
+        self.config(watch="all")
+        for parser_env in ({}, {"FLEET_INBOX_TOML_SUBSET": "1"}):
+            self.assertIn('every conversation (watch = "all")', self.ok("accepted", **parser_env))
 
 
 class UpgradeTest(Base):

@@ -59,6 +59,12 @@ cmd = ["my-chat-cache-export"]   # read a local cache sync; never drive the chat
 # [sources.texts]
 # cmd = ["my-texts-export"]
 # list_cmd = ["my-texts-export", "--list"]
+# watch = "all"   # issue #670: read every conversation, 1:1 and group, of any age, with no accept step
+#
+# watch = "accepted" is the default above. With "all", `fleet inbox sources drop texts ID` mutes one conversation and
+# accept unmutes it; no call is opened for the source. The $FLEET_INBOX_ACCEPTED file then also has "watch": "all"
+# and "allSince" (ISO, when this fleet first saw the mode on): cmd prints new messages of every conversation not in
+# "declined", later than since[id] or else allSince. An exporter that ignores the two keys reads only the accepted ids.
 
 # Names such as work-mail and family-chat use their matching switch. Set kind explicitly for other names
 # to let INBOX apply the right switch. A legacy name without a kind still works with the relevant switches on.

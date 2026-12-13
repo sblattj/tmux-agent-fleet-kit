@@ -1219,7 +1219,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
 ## fleet inbox (lib/fleet_inbox.py, issue #346; the INBOX desk's sources, umbrella #345)
 Config: `$FLEET_INBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml`
 (`docs/inbox.example.toml`): `[sources.NAME]` with `cmd` (non-empty list of strings, argv, no shell), optional
-`list_cmd` (the same shape, below) and `timeout` (seconds, default 60, for each of the two); optional `kind`
+`list_cmd` (the same shape, below), `watch` (`"accepted"` or `"all"`, below) and `timeout` (seconds, default 60, for
+each of the two); optional `kind`
 (`live|mail|chat|calendar`, else from one word of the name, split at `-`/`_`, see below);
 `[switches]` booleans `live` (default false), `mail`, `chat`, `calendar` (default true); `[calendar_forward]` (issue
 #651, see "CAL-EVENT"). Other keys, a bad value or an unknown
@@ -1419,6 +1420,13 @@ is accepted per conversation, and its `cmd` is not run while none is. The two ar
   when it says `"via": "new-senders"`, that row is accepted, and its `thread` is set and not declined. What is left out
   is not marked seen. Declined = dropped by the human, or listed but not accepted when `new-senders` was accepted;
   accepting an id takes it off.
+- `watch = "all"` (#670; default `"accepted"`, only with `list_cmd`, any other value or no `list_cmd` is a config error):
+  the source is read with nothing accepted, an item passes when its `thread` is set, is not `new-senders` and is not
+  declined (declined = muted: `drop SOURCE ID` takes any id, listed or not; `accept` unmutes; `drop SOURCE` with no id
+  exits 1). The handed file adds `"watch": "all", "allSince": ISO`, the time a marking poll first saw the mode on
+  (`watch-all.json`, forgotten once the mode is off; a `--no-mark` poll before that hands the current time). The
+  exporter reads every conversation not declined, messages after `since[ID]` or else `allSince`. No call rows are
+  made for the source, not even a gone conversation.
 - `suggested [--refresh] [--json]`, `accepted [--json]`: read. `--refresh` runs every `list_cmd` now (exit 1 when one
   fails; the last good list stays).
 - `accept SOURCE [ID...|--all]`, `drop SOURCE [ID...]`: the human's own shell. Exit 3 for any `FLEET_ROLE`, DECIDE
@@ -1437,7 +1445,8 @@ is accepted per conversation, and its `cmd` is not run while none is. The two ar
   sender's answer writes nothing and settles nothing.
 - Upgrade: with neither `accepted.json` nor `sources-log.jsonl` there, configured sources without `list_cmd` start out
   accepted (logged `how: upgrade`). A later one is a suggestion.
-- State in `$FLEET_STATE/inbox-poll/` (600): `suggested.json`, `accepted.json`, `sources-ask.json`, `sources-log.jsonl`
+- State in `$FLEET_STATE/inbox-poll/` (600): `suggested.json`, `accepted.json`, `sources-ask.json`, `watch-all.json`
+  (`{SOURCE: ISO}`), `sources-log.jsonl`
   (`{"at", "by", "how": "upgrade|cli|call", "source", "added", "dropped", "callId"?, "answer"?}`). Never message text.
 
 ## fleet browse (lib/fleet_browse.py, issue #84; docs/design/browse-desk.md)

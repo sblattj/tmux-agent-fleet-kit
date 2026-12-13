@@ -68,6 +68,7 @@ KIND_NAMES = {
 _TEXTS = re.compile(r"(my)?(texts?|sms|imessages?|rcs)[0-9]*")
 _MESSAGES = re.compile(r"(my)?messages?[0-9]*")
 LABEL = {"mail": "subject", "chat": "chat"}
+WATCH_MODES = ("accepted", "all")  # issue #670: "all" reads every conversation of a list_cmd source
 CALENDAR_KEYS = ("kind", "start", "end", "allDay", "status", "showAs")
 DEFAULT_TIMEOUT = 60
 BODY_CUT = 200
@@ -204,12 +205,19 @@ def load_config(path):
                 kind = matches[0]
             elif "live" in matches:
                 possible = ("live", "mail", "chat")  # a calendar is never unclear: its name always says so
-        extra = sorted(set(t) - {"cmd", "list_cmd", "timeout", "kind"})
+        extra = sorted(set(t) - {"cmd", "list_cmd", "timeout", "kind", "watch"})
         if extra:
-            raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout, kind)"
+            raise ConfigError("%s: [sources.%s]: unknown key(s) %s (known: cmd, list_cmd, timeout, kind, watch)"
                               % (path, name, ", ".join(extra)))
+        watch = t.get("watch", "accepted")
+        if watch not in WATCH_MODES:
+            raise ConfigError('%s: [sources.%s] watch must be "accepted" or "all"' % (path, name))
+        if watch == "all" and not lc:
+            raise ConfigError('%s: [sources.%s] watch = "all" needs a list_cmd (a source without one is read whole)'
+                              % (path, name))
         out[name] = {"cmd": [os.path.expanduser(cmd[0])] + list(cmd[1:]), "timeout": float(to), "kind": kind,
-                     "possible_kinds": possible, "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None}
+                     "possible_kinds": possible, "list_cmd": [os.path.expanduser(lc[0])] + list(lc[1:]) if lc else None,
+                     "watch": watch}
     return out, switches
 
 
@@ -937,8 +945,8 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             if calendar:  # the kit's own cut: no title, attendee, body or link gets past this line
                 kept = [_calendar().clean(o) for o in kept]
             if len(kept) < len(items):
-                print("INBOX-WARN %s left out %d item(s) of conversations not accepted" % (n, len(items) - len(kept)),
-                      file=err)
+                print("INBOX-WARN %s left out %d item(s) of conversations %s" % (
+                    n, len(items) - len(kept), "muted" if cfg[n].get("watch") == "all" else "not accepted"), file=err)
             try:
                 seen = load_seen(n, err)
             except ValueError as e:

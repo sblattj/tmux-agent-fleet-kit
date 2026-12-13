@@ -16,6 +16,12 @@ The row with id "new-senders" stands for conversations that start later. Once ac
 item marked "via": "new-senders", unless its thread is declined. Declined: what the human dropped, and what was listed
 but not accepted when new-senders was accepted.
 
+watch = "all" on a source with a list_cmd (issue #670) reads every conversation, one-to-one or group, of any age, with
+no accept step: a dropped conversation is muted (declined) and stays out, nothing is offered in a call for that source,
+and a conversation gone from the list is not proposed for removal. Its cmd gets "watch": "all" and "allSince" (when
+this fleet first saw the mode on, kept in watch-all.json) in the handed file, so the first poll does not replay old
+messages. The default, "accepted", is the per-conversation accept above.
+
 Upgrade: with no accepted.json and no sources-log.jsonl yet, the sources in inbox.toml that have no list_cmd start out
 accepted. A source added later is a suggestion until the human accepts it.
 
@@ -27,6 +33,7 @@ State, all 0600 in $FLEET_STATE/inbox-poll/:
   sources-ask.json   {"pending": {"callId", "at", "rows", "unseen"}, "settled": [key], "unseen": {key: last},
                      "lastCallId", "lastOutcome"}. settled: the human saw the row or named it, never asked again.
                      unseen: no call showed it, so it is asked once its "last" moves.
+  watch-all.json     {NAME: at}: when each watch = "all" source was first seen in that mode; gone once it is off.
   sources-log.jsonl  one row per change: {"at", "by", "how": "upgrade"|"cli"|"call", "source", "added", "dropped",
                      "callId"?, "answer"?}
 """
@@ -64,7 +71,34 @@ class ListError(Exception):
 def paths():
     d = I.state_dir()
     return {"dir": d, "suggested": os.path.join(d, "suggested.json"), "accepted": os.path.join(d, "accepted.json"),
-            "ask": os.path.join(d, "sources-ask.json"), "log": os.path.join(d, "sources-log.jsonl")}
+            "ask": os.path.join(d, "sources-ask.json"), "log": os.path.join(d, "sources-log.jsonl"),
+            "all": os.path.join(d, "watch-all.json")}
+
+
+def watches_all(src):
+    """watch = "all" (issue #670): every conversation of this list_cmd source is read, except the muted ones."""
+    return bool(src.get("list_cmd")) and src.get("watch") == "all"
+
+
+def _load_all():
+    d = A._read_json(paths()["all"])
+    return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, str)} if isinstance(d, dict) else {}
+
+
+def stamp_all(cfg):
+    """Record when each watch = "all" source was first seen in that mode, and forget the ones that left it. Call it
+    under locked(). Returns {NAME: at}."""
+    have = _load_all()
+    want = {n: have.get(n) or _now() for n, src in cfg.items() if watches_all(src)}
+    if want != have:
+        A._write_private(paths()["all"], want)
+    return want
+
+
+def all_since(name):
+    """The turn-on time of a watch = "all" source; now when none was recorded yet (a --no-mark poll before the first
+    marking one), so nothing older is asked for."""
+    return _load_all().get(name) or _now()
 
 
 @contextlib.contextmanager
@@ -114,6 +148,7 @@ def load(cfg):
 
 def _ensure(cfg):
     """load(), with the upgrade list written and logged. Call it under locked()."""
+    stamp_all(cfg)
     doc, seeded = load(cfg)
     if seeded:
         doc.update(at=_now(), by="upgrade")
@@ -127,6 +162,8 @@ def is_read(doc, name, src):
     """The poll may run this source's cmd."""
     if src.get("relay"):  # a peer's items: claiming the account and allowing the lane is the acceptance
         return True
+    if watches_all(src):
+        return True
     return bool(doc["conversations"].get(name)) if src.get("list_cmd") else name in doc["sources"]
 
 
@@ -136,13 +173,15 @@ def lets_through(doc, name, src, item):
         return False
     if not src.get("list_cmd"):
         return True
-    acc = doc["conversations"][name]
+    acc = doc["conversations"].get(name, {})
     th = item.get("thread")
     if th in (None, "") or isinstance(th, (dict, list, bool)):
         return False
     th = str(th)
     if th == NEW:  # the special row is not a conversation
         return False
+    if watches_all(src):  # every conversation but the muted ones
+        return th not in doc["declined"].get(name, [])
     return th in acc or (item.get("via") == NEW and NEW in acc and th not in doc["declined"].get(name, []))
 
 
@@ -157,8 +196,11 @@ def handed(doc, name, src):
     fd, p = tempfile.mkstemp(prefix="handed-", suffix=".json", dir=paths()["dir"])  # mkstemp: 0600
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"source": name, "accepted": sorted(acc), "since": {i: c.get("at") for i, c in acc.items()},
-                       "declined": sorted(doc["declined"].get(name, []))}, f)
+            handed_doc = {"source": name, "accepted": sorted(acc), "since": {i: c.get("at") for i, c in acc.items()},
+                          "declined": sorted(doc["declined"].get(name, []))}
+            if watches_all(src):
+                handed_doc.update(watch="all", allSince=all_since(name))
+            json.dump(handed_doc, f)
         yield dict(env, FLEET_INBOX_ACCEPTED=p)
     finally:
         os.unlink(p)
@@ -315,6 +357,8 @@ def differences(cfg, doc):
         if not src.get("list_cmd"):
             if name not in doc["sources"]:
                 whole.append({"op": "+", "source": name, "id": None, "label": name})
+            continue
+        if watches_all(src):  # everything is read already, and a thread gone from the list is no reason to ask
             continue
         rows = suggested(name)
         acc, no = doc["conversations"].get(name, {}), doc["declined"].get(name, [])
@@ -530,11 +574,16 @@ def curate(cfg, op, name, ids=(), every=False):
             if not by_conv and not (op == "-" and acc):
                 raise ValueError("%s has no list_cmd, so it is accepted or dropped whole: leave out the ids" % name)
             ids = list(dict.fromkeys(labels if every else ids))
-            bad = [i for i in ids if i not in labels and not (op == "-" and i in acc)]
+            mute = op == "-" and src is not None and watches_all(src)  # any thread id it reads can be muted
+            bad = [i for i in ids if i not in labels and not (op == "-" and i in acc)
+                   and not (mute and i != NEW and len(i) <= 200 and i == _clean(i, None))]
             if bad or not ids:
                 raise ValueError("not in the suggested list of %s: %s (`fleet inbox sources suggested --refresh`)"
                                  % (name, ", ".join(bad) or "it is empty"))
             rows = [{"op": op, "source": name, "id": i, "label": labels.get(i)} for i in ids]
+        elif op == "-" and src is not None and watches_all(src):
+            raise ValueError('%s has watch = "all" in %s, so dropping it whole would change nothing: set watch = '
+                             '"accepted" there to stop, or name the conversations to mute' % (name, I.config_path()))
         elif op == "+" and by_conv:
             raise ValueError("%s is accepted per conversation: name the ids (`fleet inbox sources suggested`), or --all"
                              % name)
@@ -560,11 +609,17 @@ def render_suggested(cfg, doc):
             out.append("%s %s (the whole source)" % ("*" if name in doc["sources"] else " ", name))
             continue
         rows, acc = suggested(name), doc["conversations"].get(name, {})
-        out.append("  %s: %s" % (name, "%d conversation(s)" % sum(c["id"] != NEW for c in rows) if rows
-                                 else "no list yet (--refresh runs its list_cmd)"))
+        every, muted = watches_all(src), doc["declined"].get(name, [])
+        out.append("  %s: %s%s" % (name, "%d conversation(s)" % sum(c["id"] != NEW for c in rows) if rows
+                                   else "no list yet (--refresh runs its list_cmd)",
+                                   '; watch = "all": every one is read but the muted (drop one to mute it)'
+                                   if every else ""))
         for c in rows:
+            if every and c["id"] == NEW:
+                continue
             note = ("conversations that start later; " + DOWNSIDE) if c["id"] == NEW else _facts(c)
-            out.append("%s   %s  %s%s" % ("*" if c["id"] in acc else " ", c["id"], c["label"] or "(no name)",
+            on = c["id"] not in muted if every else c["id"] in acc
+            out.append("%s   %s  %s%s" % ("*" if on else " ", c["id"], c["label"] or "(no name)",
                                           "  (%s)" % note if note else ""))
     return out
 
@@ -576,6 +631,10 @@ def render_accepted(cfg, doc):
             out.append("  %s: nothing accepted, so it is not read" % name)
         elif not src.get("list_cmd"):
             out.append("  %s: the whole source" % name)
+        elif watches_all(src):
+            muted = doc["declined"].get(name, [])
+            out.append('  %s: every conversation (watch = "all"), %d muted' % (name, sum(i != NEW for i in muted)))
+            out += ["    muted  %s" % i for i in sorted(muted) if i != NEW]
         else:
             out.append("  %s:" % name)
             out += ["    %s  %s  (since %s)" % (i, c.get("label") or "(no name)", c.get("at"))
