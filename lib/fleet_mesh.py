@@ -2150,14 +2150,45 @@ def fleet_bin():
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
 
 
+def reopen_wait():
+    """Issue #679: seconds a sender waits on a message's reopen (FLEET_REOPEN_WAIT, default 180, the old bound). A
+    reopen that takes longer (a desk's start, its one retry and its fallback) is not killed: it goes on in its own
+    session and a follower wakes the lane once it is back."""
+    return max(1.0, _env_float("FLEET_REOPEN_WAIT", 180))
+
+
 def reopen(to):
-    """Run `fleet reopen <to> --for-message` (timeout 180 s): allowed for any sender while the message just written
-    waits unread in <to>'s inbox (issue #64). Returns (ok, detail)."""
+    """Run `fleet reopen <to> --for-message` for a message: allowed for any sender while the message just written
+    waits unread in <to>'s inbox (issue #64). The sender waits up to reopen_wait(); past that the reopen keeps running
+    in its own session (issue #679: killing it mid-start left a desk with nothing) and reopen_follow wakes the lane
+    when it ends. Returns (ok, detail)."""
+    bound = reopen_wait()
+    logdir = os.path.join(state_dir(), "log", "reopen")
     try:
-        p = subprocess.run([fleet_bin(), "reopen", to, "--for-message"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=180, universal_newlines=True)
-    except subprocess.TimeoutExpired:
-        return False, "timeout after 180s"
+        os.makedirs(logdir, exist_ok=True)
+        logpath = os.path.join(logdir, "%s.%d.log" % (_check_name(to), os.getpid()))
+        out = open(logpath, "w")
+        p = subprocess.Popen([fleet_bin(), "reopen", to, "--for-message"], stdin=subprocess.DEVNULL, stdout=out,
+                             stderr=subprocess.STDOUT, start_new_session=True)
+        out.close()
+        try:
+            p.wait(timeout=bound)
+        except subprocess.TimeoutExpired:
+            threading.Thread(target=p.wait, daemon=True).start()  # a long-lived sender (the MCP server) reaps it
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "reopen-follow", to, str(p.pid)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            log("reopen %s still running after %ds (pid %d, log %s): follower wakes it when it ends"
+                % (to, bound, p.pid, logpath))
+            return False, ("still running after %ds in the background (pid %d, log %s); the message waits in the "
+                           "inbox and the lane is woken when it is back" % (bound, p.pid, logpath))
+        with open(logpath) as f:
+            text = f.read()
+        try:
+            os.unlink(logpath)
+        except OSError:
+            pass
+        p.stdout, p.stderr = None, text
     except OSError as e:
         return False, str(e)
     if p.returncode != 0:
@@ -2171,6 +2202,23 @@ def reopen(to):
         return False, "%sexit %d: %s" % (tag, p.returncode, out[:200])
     return True, "ok"
 
+
+def reopen_follow(to, pid, poll=1.0, bound=3600):
+    """Issue #679: after a message's reopen outlived the sender's wait, wait (up to an hour) for that reopen (pid) to
+    end; then, when <to> is live with unread lines, send it one line pointing at its inbox, which wakes it."""
+    end = time.monotonic() + bound
+    while time.monotonic() < end:
+        st = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                            universal_newlines=True, check=False).stdout.strip()
+        if not st or st.startswith("Z"):  # gone, or ended and not yet reaped by its sender
+            break
+        time.sleep(poll)
+    entry = load_roster().get(to) or {}
+    n = unread_count(to)
+    log("reopen-follow %s: reopen pid %d ended, status %s, %d unread" % (to, pid, entry.get("status"), n))
+    if n and entry.get("status") == "live" and not stopped(entry, to):
+        deliver("fleet", to, "%d message(s) waited in your inbox while you were reopened: run peer_inbox" % n)
+    return 0
 
 # issue #337: the tag reopen() puts in front of a launcher refusal that says the lane is already live
 ALREADY_LIVE = "already live"
@@ -6918,6 +6966,8 @@ def main(argv):
             sys.stderr.write("FAIL not sent: %s\n" % e)
             return 1
         return 0
+    if cmd == "reopen-follow" and len(argv) == 4:  # issue #679: spawned by reopen(), never by hand
+        return reopen_follow(argv[2], int(argv[3]))
     if cmd == "inbox" and len(argv) == 3:
         for m in read_inbox(argv[2]):
             print("[%s] from %s: %s" % (m.get("at", ""), m.get("from", "?"), m.get("text", "")))

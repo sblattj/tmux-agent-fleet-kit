@@ -584,11 +584,67 @@ def set_goal(name, pane, condition, wait, confirm, permitted, expected_sid=None,
     return sid
 
 
-def _reported_ui(pane, owned, wait):
+# Issue #679: lines that show Codex is still starting (MCP servers, a resumed thread loading), not stuck.
+_STARTING_RE = re.compile(r"Waiting for startup|Booting MCP|Starting MCP|MCP servers? (?:are )?starting|Loading", re.I)
+UI_MAX_DEFAULT = 120
+
+
+def ui_max():
+    """Issue #679: the hard bound in seconds on a Codex start that keeps showing startup progress
+    (FLEET_CODEX_UI_MAX, default 120)."""
+    return max(0.0, mesh._env_float("FLEET_CODEX_UI_MAX", UI_MAX_DEFAULT))
+
+
+SCREEN_KEEP = 5
+_EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+
+
+def save_stuck_screen(name, lines, why):
+    """Issue #679: a Codex start that never drew leaves its last screen for diagnosis, scrubbed (the home dir as ~,
+    emails and secret-looking lines replaced), in $FLEET_STATE/log/codex-start/<name>.<UTC>.screen.txt; the newest
+    SCREEN_KEEP per lane are kept. Returns the path, or None when it could not be written."""
+    if not name or not re.fullmatch(r"[A-Za-z0-9._-]+", name):
+        return None
+    try:
+        import fleet_listen
+        secret = fleet_listen.is_secret
+    except Exception:  # the screen is still worth having; a line that looks like a key is then dropped by length
+        secret = lambda text: bool(re.search(r"[A-Za-z0-9_\-]{32,}", text))  # noqa: E731
+    home = os.path.expanduser("~")
+    out = []
+    for line in lines or []:
+        if home and home != "/":
+            line = line.replace(home, "~")
+        line = _EMAIL_RE.sub("<email>", line)
+        out.append("(redacted: looked like a secret)" if secret(line) else line)
+    while out and not out[-1].strip():
+        out.pop()
+    folder = Path(mesh.state_dir()) / "log" / "codex-start"
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    path = folder / ("%s.%s.screen.txt" % (name, stamp))
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        path.write_text("# %s\n# %s\n%s\n" % (stamp, why, "\n".join(out)))
+        for old in sorted(folder.glob(name + ".*.screen.txt"))[:-SCREEN_KEEP]:
+            old.unlink()
+    except OSError:
+        return None
+    return path
+
+
+def _reported_ui(pane, owned, wait, hard=None, name=None):
+    """Wait up to `wait` seconds for the Codex UI to draw. Issue #679: while the screen still shows startup progress
+    ("Waiting for startup", MCP servers booting, loading), keep waiting past `wait` up to `hard` seconds
+    (default ui_max()); a screen with no progress fails at `wait` as before. wait 0 is a single look."""
+    progress = [False]
+    last = [[]]
+
     def drawn():
         if not owned():
             raise RuntimeError("Codex UI did not start in a live pane")
         state, lines, _, y = _screen(pane)
+        last[0] = lines
+        progress[0] = any(_STARTING_RE.search(line) for line in lines)
         if state == "update menu":
             _check_blocked(pane, state, owned)
             return None
@@ -603,10 +659,23 @@ def _reported_ui(pane, owned, wait):
             return "busy"
         return None
 
-    state = _poll(drawn, wait)
-    if not state:
-        raise RuntimeError("Codex UI did not draw before the startup deadline")
-    return state
+    hard = max(wait, ui_max() if hard is None else hard) if wait > 0 else 0
+    start = time.monotonic()
+    while True:
+        state = drawn()
+        if state:
+            return state
+        spent = time.monotonic() - start
+        if spent >= hard or (spent >= wait and not progress[0]):
+            break
+        time.sleep(0.15)
+    if progress[0] and hard > wait:
+        why = ("Codex UI did not draw before the startup deadline: still starting after the %ds hard bound "
+               "(FLEET_CODEX_UI_MAX)" % hard)
+    else:
+        why = "Codex UI did not draw before the startup deadline"
+    saved = save_stuck_screen(name, last[0], why) if wait > 0 else None
+    raise RuntimeError(why + ("; last screen in %s" % saved if saved else ""))
 
 
 def main(argv):
@@ -637,7 +706,7 @@ def main(argv):
 
     try:
         if action == "session":
-            if _reported_ui(pane, owned, float(wait)) == "empty":
+            if _reported_ui(pane, owned, float(wait), name=name) == "empty":
                 try:
                     _submit(pane, "/rename " + name, 0, owned)
                 except RuntimeError as err:

@@ -271,7 +271,27 @@ ROOT=$(cd "$BINDIR/.." && pwd -P)
 . "$ROOT/lib/fleet_tmux_pane.sh"  # tm_new_pane: a pane tmux fails to fork is retried for FLEET_PANE_RETRY s (#190)
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
-die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
+# issue #679: a launch that fails after it wrote the roster row puts back the cli, session and settings the row had
+# before (launch_rollback_arm in cmd_launch), so a failed start never leaves a lane with an empty session id. Only in the
+# launcher's own shell: a die inside $(...) is a check the caller handles.
+LAUNCH_ROLLBACK= LAUNCH_ROLLBACK_NAME= LAUNCH_ROLLBACK_PID=
+launch_rollback() {
+  [ -n "$LAUNCH_ROLLBACK" ] && [ "${BASHPID:-$$}" = "$LAUNCH_ROLLBACK_PID" ] || return 0
+  local patch=$LAUNCH_ROLLBACK pane; LAUNCH_ROLLBACK=
+  # a start that failed with its pane still up (a proof that timed out on a live CLI) keeps the new row: that pane
+  # runs the new session, and fleet stop or a relaunch handles it. Only a start whose pane is gone goes back.
+  pane=$(roster_get "$LAUNCH_ROLLBACK_NAME" pane 2>/dev/null || true)
+  if [ -n "$pane" ] && [ "$(tm display-message -p -t "$pane" '#{pane_id}:#{pane_dead}' 2>/dev/null)" = "$pane:0" ]; then
+    flog "$LAUNCH_ROLLBACK_NAME launch failed with pane $pane still up: roster row kept"
+    return 0
+  fi
+  if roster_merge "$LAUNCH_ROLLBACK_NAME" "$patch" 2>/dev/null; then
+    flog "$LAUNCH_ROLLBACK_NAME launch failed: roster row back to cli=$(jq -r '.cli // "?"' <<< "$patch") session=$(jq -r '.session_id // "none"' <<< "$patch")"
+    printf 'NOTE %s keeps cli=%s session=%s from before this launch (fleet reopen %s resumes it)\n' "$LAUNCH_ROLLBACK_NAME" \
+      "$(jq -r '.cli // "?"' <<< "$patch")" "$(jq -r '.session_id // "none"' <<< "$patch")" "$LAUNCH_ROLLBACK_NAME" >&2
+  fi
+}
+die() { printf 'FAIL %s\n' "$*" >&2; launch_rollback; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 now_ms() { # ms epoch, floored (never rounded up, so "created at or after it" holds for anything made later)
   if [ -n "${EPOCHREALTIME:-}" ]; then local e=${EPOCHREALTIME/[.,]/}; printf '%s\n' "${e:0:13}"
@@ -897,6 +917,34 @@ publish_lane_launch() {
          goalSnapshotRetry:null, goalLaunchAt:$goalLaunchAt}
   ' <<< "$payload")
   roster_merge "$lane" "$payload"
+}
+
+SETTINGS_KEYS='["cli","session_id","model","modelSource","effort","effortSource"]'
+launch_rollback_arm() { # name move-stage -> before the launch's row write: remember the row's settings when it has a
+  # session id (issue #679), and seed lastWorking with them when the row predates lastWorking. A CLI move has its own
+  # staged roster and recovery (lib/fleet_move.py), so it arms nothing.
+  local name=$1 row
+  LAUNCH_ROLLBACK=
+  [ -z "$2" ] && [ -s "$ROSTER" ] || return 0
+  row=$(jq -c --arg n "$name" '.[$n] // {} | if type=="object" then . else {} end' "$ROSTER" 2>/dev/null) || return 0
+  [ -n "$(jq -r '.session_id // empty' <<< "$row")" ] || return 0
+  LAUNCH_ROLLBACK=$(jq -c --argjson k "$SETTINGS_KEYS" '. as $r | reduce $k[] as $f ({}; . + {($f): ($r[$f] // null)})' <<< "$row")
+  LAUNCH_ROLLBACK_NAME=$name LAUNCH_ROLLBACK_PID=${BASHPID:-$$}
+  if [ "$(jq -r '(.lastWorking // {}) | has(.cli // "claude") | not' <<< "$row" 2>/dev/null)" = true ]; then
+    roster_merge "$name" "$(jq -c --argjson s "$LAUNCH_ROLLBACK" \
+      '{lastWorking: ((.lastWorking // {}) + {($s.cli // "claude"): ($s + {at: (.resumedAt // .at)})})}' <<< "$row")" || true
+  fi
+}
+
+record_last_working() { # name -> after a proved launch: the row's cli, session and settings become lastWorking[cli]
+  # (issue #679), what a failed message reopen falls back to when a later start on another CLI fails
+  local name=$1 row
+  LAUNCH_ROLLBACK=  # proved: nothing to roll back any more
+  row=$(jq -c --arg n "$name" '.[$n] // {}' "$ROSTER" 2>/dev/null) || return 0
+  [ -n "$(jq -r '.session_id // empty' <<< "$row")" ] || return 0
+  roster_merge "$name" "$(jq -c --argjson k "$SETTINGS_KEYS" --arg at "$(now)" \
+    '. as $r | (reduce $k[] as $f ({}; . + {($f): ($r[$f] // null)})) as $s
+     | {lastWorking: (($r.lastWorking // {}) + {($s.cli // "claude"): ($s + {at: $at})})}' <<< "$row")" || true
 }
 
 cmd_launch() {
@@ -1892,6 +1940,7 @@ EOF
   # so a merge without a status left it parked over a live pane and every message then failed a reopen.
   # sidSince (issue #479): when this launch started, for a session that appears after the proof gave up. In the same
   # write as the rest, so opencode_late_sid can tell this launch from the one before
+  launch_rollback_arm "$name" "$move_stage"
   local rmode=${resumed_mode:-$mode}
   publish_lane_launch "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
     --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
@@ -1927,6 +1976,7 @@ EOF
     esac
     [ "$mode" != goal ] || goal=active
     sid=$(roster_get "$name" session_id)
+    [ -n "$move_stage" ] || record_last_working "$name"
   elif tail -c "+$((logat + 1))" "$STATE/log/fleet.log" 2>/dev/null | grep -F -e " $name exited rc=126" -e " $name exited rc=127" >/dev/null; then
     # issue #498: no proof, no wait, but never OK when the lane's own script already logged that the CLI could not start
     die "the $cli CLI of $name could not be started (rc 126 or 127 in $STATE/log/fleet.log); run bash $sh to see why"
@@ -2124,7 +2174,11 @@ codex_fail_die() { # name pane mode role why -> close stalled pane, route sign-i
 
 proof_codex() { # name pane dir mode requested-session condition-file [move-stage] [role]
   local name=$1 pane=$2 dir=$3 mode=$4 expected=$5 condition=$6 stage=${7:-} crole=${8:-worker} sid= why= ui
-  ui=$(min 30 "$PROOF_T")
+  # issue #679: the soft UI wait (FLEET_CODEX_UI_WAIT, default 30 s, never past the proof timeout); a start that still
+  # shows startup progress keeps waiting up to FLEET_CODEX_UI_MAX (lib/fleet_codex_goal.py _reported_ui)
+  ui=${FLEET_CODEX_UI_WAIT:-30}
+  case $ui in ''|*[!0-9]*) die "FLEET_CODEX_UI_WAIT takes whole seconds: $ui" ;; esac
+  ui=$(min "$ui" "$PROOF_T")
   if [ "$mode" = goal ]; then
     if ! sid=$(FLEET_MOVE_STAGE="$stage" python3 "$ROOT/lib/fleet_codex_goal.py" goal "$name" "$pane" "$ui" "$condition" "$PROOF_T" "${expected}" 2>&1); then
       codex_fail_die "$name" "$pane" goal "$crole" "$sid"
@@ -2142,7 +2196,8 @@ proof_codex() { # name pane dir mode requested-session condition-file [move-stag
       codex_fail_die "$name" "$pane" resume "$crole" "drew a different session than requested"
     fi
     if [ -z "$sid" ]; then
-      roster_merge "$name" '{"session_id":null}'
+      # issue #679: a resume keeps the id it asked codex for; only a new session is unknown
+      [ "$mode" = resume ] || roster_merge "$name" '{"session_id":null}'
       printf 'WARN codex session for %s could not be proved from pane %s (session pending)\n' "$name" "$pane" >&2
     fi
   fi

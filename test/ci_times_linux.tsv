@@ -86,6 +86,7 @@ test_cdp_runtime.sh	3.3
 test_ci_concurrency.py	0.1
 test_ci_parts.py	3.4
 test_claude_md.sh	4.4
+test_codex_desk_start.sh	90.0
 test_codex_goal.sh	35.8
 test_codex_noblock.sh	18.1
 test_codex_update_menu.sh	24.4

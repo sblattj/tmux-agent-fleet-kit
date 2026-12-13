@@ -2492,7 +2492,7 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   # fails, or exits 0 without a new live pane for NAME (its window partner is down: `no live ROUTE: AUTH not
   # launched`), falls back with a WARN.
   local name=$1 role=$2 fresh=$3 cli=$4 dir=$5 model=$6 np=$7 fb=$8 old new file rc=0 was=0
-  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox) ;; *) return 1 ;; esac
+  case $name:$role in ROUTE:route|DECIDE:decide|AUTH:auth|WATCH:watch|LEARN:learn|BROWSE:browse|LISTEN:listen|OUTBOX:outbox|INBOX:inbox) ;; *) return 3 ;; esac
   old=$(roster_get "$name" pane)
   ! lane_alive "$name" "$old" || was=1  # issue #388: a gone pane's id can come back as the new pane's
   set -- desks up --only "$name" --reopen "$name" --cli "${cli:-claude}" --dir "$dir"
@@ -2509,9 +2509,16 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   FLEET_ROLE= "$fb" "$@" || rc=$?  # the reopen guard in cmd_reopen already passed; fleet desks has a role guard
   new=$(roster_get "$name" pane)
   if [ -n "$new" ] && { [ "$new" != "$old" ] || [ "$was" = 0 ]; } && lane_alive "$name" "$new"; then
-    # it launched: a failure after that (the launch proof) fails the reopen as a failed plain launch would
+    # it launched: a failure after that (the launch proof) with its pane still up fails the reopen as a failed plain
+    # launch would; a retry would find it already live (issue #679 retries only a start whose pane is gone)
     [ "$rc" = 0 ] || die "fleet desks up reopened $name in pane $new but exited rc=$rc"
     return 0
+  fi
+  # issue #679: a desks up that failed (a start that never drew) is retried by cmd_reopen, then falls back
+  if [ "$rc" != 0 ]; then
+    echo "WARN fleet desks up did not bring $name back into its desk window (rc=$rc)" >&2
+    flog "$name reopen: desks up rc=$rc gave no new pane"
+    return 2
   fi
   echo "WARN fleet desks up did not bring $name back into its desk window (rc=$rc); launching it on its own" >&2
   flog "$name reopen: desks up rc=$rc gave no new pane; plain launch"
@@ -2558,6 +2565,41 @@ goal_active() { # name -> 0 when the lane's goal is active now: the state park a
   # roster goalState left from an earlier park can be stale, so the transcript decides when there is one
   local name=$1
   [ "$(pyh facts "$name" 2>/dev/null | jq -r '.goalState // ""' 2>/dev/null)" = active ]
+}
+
+desk_notice() { # desk text -> one record-only line to ROUTE and DECIDE (issue #679). Record-only: a parked or dead
+  # desk gets the inbox line with no reopen, so a notice about ROUTE never reopens ROUTE again
+  local to
+  for to in ROUTE DECIDE; do
+    FLEET_STATE=$STATE python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_mesh as m; m.deliver("fleet", sys.argv[2], sys.argv[3], record_only=True)' \
+      "$HERE/../lib" "$to" "fleet: $2" >/dev/null 2>&1 || flog "desk notice to $to not written: $2"
+  done
+}
+
+desk_fallback() { # desk role dir noproof fleet-bin -> 0 when the desk came back on its last working session on another
+  # CLI (issue #679): the newest lastWorking entry whose CLI is not the one that failed, else the newest deskMoves or
+  # cliMoves entry. Its settings go on the row first (desks up resumes a desk on its saved CLI). 2 when there is none
+  # or that start failed too, with the row put back as it was.
+  local name=$1 role=$2 dir=$3 np=$4 fb=$5 row pick was rd=0 fcli fsid
+  row=$(jq -c --arg n "$name" '.[$n] // {}' "$ROSTER" 2>/dev/null) || return 2
+  pick=$(jq -c '. as $r | ($r.cli // "claude") as $c
+    | ([($r.lastWorking // {}) | to_entries[] | .value] | sort_by(.at // "") | reverse)
+      + ([($r.deskMoves // [])[], ($r.cliMoves // [])[]] | reverse)
+    | map(select(type == "object" and (.cli // "") != "" and .cli != $c and (.session_id // "") != "")) | first // empty
+    | {cli, session_id, model, modelSource, effort, effortSource}' <<< "$row" 2>/dev/null) || pick=
+  [ -n "$pick" ] || return 2
+  was=$(jq -c '{cli, session_id, model, modelSource, effort, effortSource}' <<< "$row")
+  fcli=$(jq -r .cli <<< "$pick"); fsid=$(jq -r .session_id <<< "$pick")
+  echo "WARN reopen $name: falling back to its last working CLI $fcli, session $fsid" >&2
+  flog "$name reopen: fallback to cli=$fcli session=$fsid"
+  roster_merge "$name" "$pick"
+  reopen_desk "$name" "$role" 0 "$fcli" "$dir" "" "$np" "$fb" || rd=$?
+  if [ "$rd" != 0 ]; then
+    roster_merge "$name" "$was"
+    return 2
+  fi
+  desk_notice "$name" "$name could not start on $(jq -r .cli <<< "$was") (failed twice), so it is back on its last working CLI $fcli, session $fsid. Look at $STATE/log/codex-start/ before moving it again."
+  return 0
 }
 
 cmd_reopen() {
@@ -2681,7 +2723,22 @@ cmd_reopen() {
   fi
   local live='{"status":"live","parkedAt":null,"nightParked":false}'  # issue #269: a reopen ends a night park
   case $role in route|decide|watch|learn|auth|browse|listen|outbox|inbox) live='{"status":"live","parkedAt":null,"idleParked":false,"nightParked":false}' ;; esac
-  if reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb"; then
+  local rd=0 dfresh
+  reopen_desk "$name" "$role" "$fresh" "$cli" "$dir" "$model" "$noproof" "$fb" || rd=$?
+  if [ "$rd" = 2 ]; then
+    # issue #679: retry once. A failed start keeps the row's session (bin/fleet launch_rollback); with none, the
+    # retry starts on the handoff
+    dfresh=$fresh; [ -n "$(roster_get "$name" session_id)" ] || dfresh=1
+    echo "WARN reopen $name: the start failed; retrying once" >&2
+    flog "$name reopen: start failed, retry fresh=$dfresh"
+    rd=0; reopen_desk "$name" "$role" "$dfresh" "$(roster_get "$name" cli)" "$dir" "$model" "$noproof" "$fb" || rd=$?
+    [ "$rd" != 2 ] || { rd=0; desk_fallback "$name" "$role" "$dir" "$noproof" "$fb" || rd=$?; }
+    if [ "$rd" = 2 ]; then
+      desk_notice "$name" "reopen of $name failed twice on $(roster_get "$name" cli) and no other CLI session is on record; its row keeps session $(roster_get "$name" session_id | sed 's/^$/none/'). Look at $STATE/log/codex-start/ and $STATE/log/fleet.log, then: fleet reopen $name"
+      die "reopen of $name failed twice and there is no other CLI session to fall back to; its roster row is unchanged"
+    fi
+  fi
+  if [ "$rd" = 0 ]; then
     roster_merge "$name" "$live"
     flog "$name reopened fresh=$fresh (fleet desks up, its desk window)"
     return 0

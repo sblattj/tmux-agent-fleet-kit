@@ -461,6 +461,7 @@ for a in "$@"; do printf '%s\\n' "$a"; done >> "$0.argv"
 printf -- '--END--\\n' >> "$0.argv"
 [ -n "$FAKE_FLEET_ADD_PANE" ] && printf '%s\\n' "$FAKE_FLEET_ADD_PANE" >> "$FAKE_FLEET_PANES"  # a launch raced it
 [ -n "$FAKE_FLEET_FAIL" ] && { printf '%s\\n' "${FAKE_FLEET_ERR:-boom}" >&2; exit 3; }
+[ -n "$FAKE_FLEET_SLEEP" ] && sleep "$FAKE_FLEET_SLEEP"  # issue #679: a reopen that outlives the sender's wait
 python3 - "$2" <<'PY'
 import json, os, sys
 p = os.path.join(os.environ["FLEET_STATE"], "roster.json")
@@ -701,6 +702,27 @@ class TestReopen(MeshBase):
         ok, detail = mesh.reopen("cx")
         self.assertFalse(ok)
         self.assertIn("exit 3: FAIL tmux new-window failed: no space", detail)
+
+    def test_slow_reopen_does_not_block_the_sender_and_wakes_after(self):
+        """Issue #679: a reopen past FLEET_REOPEN_WAIT goes on in the background; the sender returns at the wait, the
+        reopen is not killed (the row goes live), and the follower leaves one inbox pointer once the lane is back."""
+        for k in ("FLEET_REOPEN_WAIT", "FAKE_FLEET_SLEEP"):
+            self._saved.setdefault(k, os.environ.get(k))
+        os.environ["FLEET_REOPEN_WAIT"] = "1"
+        os.environ["FAKE_FLEET_SLEEP"] = "3"
+        t0 = time.monotonic()
+        res = mesh.deliver("alpha", "cx", "slow one")
+        spent = time.monotonic() - t0
+        self.assertLess(spent, 2.5, "the sender waited past FLEET_REOPEN_WAIT")
+        self.assertIn("still running after 1s in the background", res)
+        self.assertEqual(self.inbox_lines("cx")[0]["text"], "slow one")
+        end = time.monotonic() + 20
+        while time.monotonic() < end and len(self.inbox_lines("cx")) < 2:
+            time.sleep(0.1)
+        self.assertEqual(mesh.load_roster()["cx"]["status"], "live", "the slow reopen was killed")
+        lines = self.inbox_lines("cx")
+        self.assertEqual(len(lines), 2, lines)
+        self.assertIn("message(s) waited in your inbox while you were reopened", lines[1]["text"])
 
     def test_missing_fleet_bin_is_a_failed_reopen(self):
         os.environ["FLEET_BIN"] = os.path.join(self.bin, "nonexistent")
