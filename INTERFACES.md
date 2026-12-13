@@ -26,6 +26,7 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_CLIS | empty | the CLIs the kit is in use for on this box, spaces or commas (`claude codex`); env, else `rules.env`. When set, `fleet doctor install` checks only these (issue #284); empty: install markers, roster lanes and kit files decide |
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per Git network call, Git archive extraction, API request or read-only `fleet update` migration hook (the tarball download gets six times this; applying a migration has no limit) |
 | FLEET_NODE_PROBE_TIMEOUT | `5` | seconds the node lookup may take in total, for `$SHELL` and the account's own shell together. Anything but a number above 0 means the default (#473) |
+| FLEET_OPENCODE_DATA | `${XDG_DATA_HOME:-~/.local/share}/opencode` | the OpenCode data dir `fleet burn` reads usage from (`opencode.db`, or `storage/message/`), read-only (issue #658) |
 | FLEET_BURN_PANE_COMMAND | empty | the command the adaptive layout runs in the deskA burn pane instead of `fleet burn-pane --watch 30` (roles.toml `deska_burn_pane`, #644); for tests |
 | FLEET_DESK_LAYOUT | empty | `1` on `fleet desks up` turns the adaptive desk layout on for that tmux session, `0` turns it off again (#446); empty keeps what the session has. An applied `fleet update` and `fleet desks layout enable` turn it on without this variable |
 | FLEET_BROWSE_IDLE_SECS | `1800` | seconds after which `fleet browse tabs sweep` tries to park an idle reserved tab: it closes it only when cdp-toolkit 3.15.0 or later shows nothing in it can be lost, else records why it stays open (#451) |
@@ -2140,17 +2141,25 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   `so_far_total` (lower bound when one is unknown), else null.
 - `--json`: `{at, scale, cells, extra: {available, why}, pinned: [{name, parked, reason, ageSecs, calls: [{id, question, on}]}],
   lanes: [{name, cli, state, burnState, h1Out, h24Out, h24CacheRead, soFarOut, rest: {out, low, high}, closing, basis,
-  basisLabel, phases: null|{done, total}, doing, wait (bool), tabled: null|text, readable, task, kinds: {h1, h24, soFar, rest, low,
+  basisLabel, phases: null|{done, total}, doing, wait (bool), tabled: null|text, readable, credits: null|{h1, h24, total}, backend, task, kinds: {h1, h24, soFar, rest, low,
   high}, basisSentence, band, calls: [{id, question, on}], outByHour}],
   parked: {count, stopped, h24Out, h24CacheRead, lanes: [lane rows], waits: [{name, state, reason, tabled, parked, ageSecs,
-  calls, doing, phases}]}, desks: [{name, state, h1Out, h24Out, doing, kinds: {h1, h24},
+  calls, doing, phases}]}, desks: [{name, state, h1Out, h24Out, doing, retired, kinds: {h1, h24},
   outByHour}], fleet: {h1, h24, soFarOut, soFarLowerBound,
-  restOut, restLowerBound, weekly: {claude|codex: {leftPercent, resetsAt, lasts, atReset, why, source}},
+  restOut, restLowerBound, weekly: {claude|codex: {leftPercent, resetsAt, lasts, atReset, why, source,
+  stale?, ageSecs?, kind?, looked?}},
   fitsBeforeReset, outByHour}}`. #652: each `kinds` entry is `{in, cacheWrite, cacheRead, out}` (a kind null when
   unknown) or null; the kinds are never summed. `outByHour` is out tokens per clock hour, oldest first, the last the
   hour now is in: 12 for a lane or desk (null without a transcript), 24 for the fleet; from
   `fleet_burn.report(now, hours=24)`, whose rows and totals then carry `outByHour` (without `hours` the report is as
   before).
+- Issue #658: `readable` is burn's `reader` (claude, codex, opencode). A row with no reader draws `no <cli> data` (or
+  `kiro N credits`) in the bar and `?` as the label; basis `<cli>: no usage data` or `kiro: credits only`. `closing` is
+  also true for `goal met`, and a closing row adds 0 to `restOut`; `restLowerBound` is true when any row has no rest.
+  `weekly.claude.kind: proxied` draws `WEEK claude proxied: no plan limit` and, with no fits answer, `fits? no plan
+  limit to fit (proxied)`. `stale` draws the share with `(stale: read AGE ago, before the reset)` and no reset line.
+  With no Claude reading `why` is `no reading in claude-limits.json or burn-weekly.jsonl`. A desk with `retired` reads
+  `retired desk`.
 - `--watch` with no keys (stdin or stdout not a tty): hides the cursor, then per frame writes `ESC[H`, each line
   followed by `ESC[K`, then `ESC[J` (no full clear); the frame is cut to the terminal's rows minus one, folding the
   lowest lanes into `+N more lanes`. A failed read draws one error line and retries. SIGTERM or Ctrl-C shows the

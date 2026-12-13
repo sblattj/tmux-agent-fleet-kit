@@ -147,10 +147,12 @@ class Base(unittest.TestCase):
         self.usage("d2", (2000, 10000, 20000))
 
     def env(self, **kw):
-        e = {a: b for a, b in os.environ.items() if not a.startswith(("FLEET_", "CODEX_", "TMUX", "CLAUDE_"))
-             and a not in ("COLUMNS", "LINES", "NO_COLOR")}  # #649: the tty sets width and color, not the caller
+        e = {a: b for a, b in os.environ.items() if not a.startswith(("FLEET_", "CODEX_", "TMUX", "CLAUDE_", "ANTHROPIC_",
+                                                                       "XDG_"))
+             and a not in ("COLUMNS", "LINES", "NO_COLOR", "KIRO_HOME")}  # #649: the tty sets width and color; #658: homes
         e.update({"HOME": self.dir, "FLEET_STATE": self.state, "FLEET_CLAUDE_HOME": self.claude,
                   "CODEX_HOME": self.codex, "FLEET_CONFIG_DIR": os.path.join(self.dir, "cfg"),
+                  "FLEET_OPENCODE_DATA": os.path.join(self.dir, "opencode"), "KIRO_HOME": os.path.join(self.dir, "kiro"),
                   "FLEET_ROLES_FILE": os.path.join(self.dir, "roles.toml"),
                   "FLEET_TMUX_SOCKET": "burn-pane-test-%d" % os.getpid(), "FLEET_BURN_NOW": iso(NOW), "TZ": "UTC",
                   "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"})
@@ -215,9 +217,10 @@ class Text(Base):
         self.assertIn("    0 ", cb)  # a real zero in the last hour, not unknown
         self.assertTrue(self.lines[self.lines.index(cb) + 1].endswith("[no basis yet]"))
         ui = self.line("ui-sketch ")
-        self.assertIn("no usage reader", ui)
+        self.assertIn("no opencode data", ui)  # issue #658: no store in this home, so no data, said plainly
         self.assertIn("    ? ", ui)  # unknown, never 0
-        self.assertTrue(self.lines[self.lines.index(ui) + 1].endswith("[no reader]"))
+        self.assertTrue(self.lines[self.lines.index(ui) + 1].endswith("[opencode: no usage data]"))
+        self.assertNotIn("no usage reader", self.out)
 
     def test_waiting_lanes_pinned_on_top(self):
         head = self.out[:self.out.index("sofar+rest")]
@@ -242,7 +245,8 @@ class Text(Base):
         self.assertRegex(self.out, r"FLEET  1h 54k out  24h 231k out  so far (\?|\S+ \(lower bound\))\n")
         # rest: api 61k, pr-review 1/2 of its 33k since createdAt = 16.5k, the long lane 6k; cache-bench has none
         self.assertIn("rest of all goals ~84k out (lower bound)", self.out)
-        self.assertIn("WEEK claude ? needs status line file", self.out)
+        self.assertIn("WEEK claude ? no reading in claude-limits.json", self.out)  # issue #658: names the file
+        self.assertNotIn("needs status line file", self.out)
         self.assertIn("fits? ?", self.out)
 
 
@@ -1202,6 +1206,56 @@ class DeadAndTabled(Extra):
         self.assertEqual([p["name"] for p in d["pinned"]], ["pr-review-118", "release-prep"])
         self.assertEqual([w["name"] for w in d["parked"]["waits"]], ["dead-probe", "parked-waiter", "tabled-parked"])
         self.assertNotIn("dead-probe", [r["name"] for r in d["lanes"]])
+
+
+class Proxied(Base):
+    """Issue #658: a fleet whose Claude sessions run through a local Anthropic-compatible proxy, whose older lanes ran
+    on OpenCode and Kiro, with a retired desk and only finished lanes."""
+
+    def build(self):
+        for n, sid in (("done-one-658", "f1"), ("done-two-658", "f2")):
+            self.lane(n, sid, goalState="achieved",
+                      goalFile=self.goal(n, ["P1"], ["P1"], action="closed"))
+            self.usage(sid, (1800, 4000, 1000))
+        self.lane("kiro-658", "k1", cli="kiro")
+        self.put(os.path.join(self.dir, "kiro", "sessions", "ws", "k1", "messages.jsonl"), json.dumps(
+            {"id": "e", "timestamp": iso(NOW - 600), "payload": {"type": "usage_summary", "promptTurnSummaries": [
+                {"unit": "credit", "unitPlural": "credits", "usage": 1.5}]}}) + "\n")
+        self.lane("agy-658", "g1", cli="agy")
+        self.lane("ROUTE", "d1", role="route")
+        self.usage("d1", (1000, 12000, 30000))
+        self.lane("WATCH", "dw", role="watch")  # retired, a stale idle session file, no use
+        self.put(os.path.join(self.claude, "settings.json"),
+                 json.dumps({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:4141"}}))
+        p = {"type": "token_count", "rate_limits": {"secondary": {"used_percent": 40.0, "window_minutes": 10080,
+                                                                  "resets_at": NOW - 3600}}}
+        self.lane("cx-658", "c1", cli="codex", status="parked")
+        self.put(os.path.join(self.codex, "sessions", "2026", "12", "01", "rollout-c1.jsonl"),
+                 json.dumps({"type": "session_meta", "timestamp": iso(NOW - 200000), "payload": {"id": "c1"}}) + "\n" +
+                 json.dumps({"timestamp": iso(NOW - 180000), "type": "event_msg", "payload": p}) + "\n")
+
+    def test_no_question_marks_where_a_number_or_label_exists(self):
+        out = self.run_pane("--width", "100")
+        self.assertNotIn("no usage reader", out)
+        self.assertNotIn("[no reader]", out)
+        self.assertNotIn("needs status line file", out)
+        self.assertIn("WEEK claude proxied: no plan limit", out)
+        self.assertIn("fits? no plan limit to fit (proxied)", out)
+        self.assertIn("rest of all goals ~0 out (lower bound)", out)  # two met goals need 0; kiro and agy unknown
+        self.assertRegex(out, r"WEEK codex\s+\S+ 60% left \(stale: read 50h ago, before the reset\)")
+        self.assertRegex(out, r"(?m)^kiro-658 .*kiro 1\.5 credits\s+\?$")
+        self.assertRegex(out, r"\[kiro: credits only\]")
+        self.assertRegex(out, r"(?m)^agy-658 .*no agy data\s+\?$")
+        self.assertNotRegex(out, r"(?m)^WATCH ")
+        self.assertNotIn("127.0.0.1", out)
+        d = json.loads(self.run_pane("--json"))
+        self.assertEqual(d["fleet"]["weekly"]["claude"]["kind"], "proxied")
+        self.assertEqual(sorted(r["name"] for r in d["desks"]), ["ROUTE"])
+
+    def test_retired_desk_with_use_is_labelled(self):
+        self.usage("dw", (900, 3000, 0))
+        out = self.run_pane("--width", "100")
+        self.assertRegex(out, r"(?m)^WATCH\s.*retired desk$")
 
 
 if __name__ == "__main__":

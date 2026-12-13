@@ -83,8 +83,10 @@ class Base(unittest.TestCase):
     # ---- run
 
     def env(self):
-        e = {a: b for a, b in os.environ.items() if not a.startswith("FLEET_")}
+        e = {a: b for a, b in os.environ.items() if not a.startswith(("FLEET_", "CLAUDE_", "ANTHROPIC_", "XDG_"))
+             and a not in ("KIRO_HOME", "CODEX_HOME")}  # issue #658: the caller's proxy or homes never leak in
         e.update({"HOME": self.dir, "FLEET_STATE": self.state, "FLEET_CLAUDE_HOME": self.claude, "CODEX_HOME": self.codex,
+                  "FLEET_OPENCODE_DATA": os.path.join(self.dir, "opencode"), "KIRO_HOME": os.path.join(self.dir, "kiro"),
                   "FLEET_ROLES_FILE": os.path.join(self.dir, "roles.toml"), "FLEET_TMUX_SOCKET": "burn-test-none",
                   "FLEET_BURN_NOW": iso(NOW), "TZ": "UTC", "PYTHONDONTWRITEBYTECODE": "1"})
         return e
@@ -590,6 +592,246 @@ class TokenReports(Base):
         self.assertIsNone(d["codex"]["estimate"]["runOutAt"])
         self.assertEqual(d["claude"]["estimate"]["status"], "unknown")
         self.assertIn("run-out estimate: lasts until the reset", self.cli("weekly"))
+
+
+class OpenCodeAndKiro(Base):
+    """Issue #658: OpenCode and Kiro lanes read their own stores; unknown stays unknown, never 0."""
+
+    def oc_db(self, sessions, messages):
+        import sqlite3
+        d = os.path.join(self.dir, "opencode")
+        os.makedirs(d, exist_ok=True)
+        con = sqlite3.connect(os.path.join(d, "opencode.db"))
+        con.execute("create table session (id text primary key, parent_id text)")
+        con.execute("create table message (id text primary key, session_id text, time_created integer, data text)")
+        con.executemany("insert into session values (?, ?)", sessions)
+        for i, (sid, ago, tin, out, reason, cr, cw, role) in enumerate(messages):
+            data = {"role": role, "time": {"created": (NOW - ago) * 1000}, "parts": SECRET,
+                    "tokens": {"input": tin, "output": out, "reasoning": reason, "cache": {"read": cr, "write": cw}}}
+            con.execute("insert into message values (?, ?, ?, ?)", ("m%d" % i, sid, (NOW - ago) * 1000, json.dumps(data)))
+        con.commit()
+        con.close()
+
+    def kiro_session(self, sid, turns):
+        recs = [{"id": "e%d" % i, "timestamp": iso(NOW - ago), "payload": {
+            "type": "usage_summary", "status": "success",
+            "promptTurnSummaries": [{"unit": "credit", "unitPlural": "credits", "usage": c}]}}
+            for i, (ago, c) in enumerate(turns)]
+        recs.append({"id": "x", "timestamp": iso(NOW - 10), "payload": {"type": "text", "content": SECRET}})
+        self.write(os.path.join(self.dir, "kiro", "sessions", "wshash", sid, "messages.jsonl"), recs)
+
+    def test_opencode_db_with_a_child_session(self):
+        self.lane("oc-658", "ses_a", cli="opencode", status="live", goalState="achieved")
+        self.oc_db([("ses_a", None), ("ses_kid", "ses_a"), ("ses_other", None)], [
+            ("ses_a", 7200, 100, 20, 5, 1000, 50, "assistant"),
+            ("ses_a", 600, 10, 3, 0, 500, 0, "assistant"),
+            ("ses_a", 500, 999, 999, 0, 0, 0, "user"),          # a user message has no usage of its own
+            ("ses_kid", 300, 7, 2, 0, 0, 0, "assistant"),       # a child session is a helper of the lane
+            ("ses_other", 300, 5000, 5000, 0, 0, 0, "assistant")])
+        self.burn()
+        r = self.rows["oc-658"]
+        self.assertEqual(r["total"], k(117, 50, 1500, 30))
+        self.assertEqual(r["h1"], k(17, 0, 500, 5))
+        self.assertEqual(r["helpers24"], k(7, 0, 0, 2))
+        self.assertTrue(r["reader"])
+        self.assertIsNone(r["why"])
+        self.assertNotIn(SECRET, self.run_burn("--json"))
+
+    def test_opencode_older_file_store(self):
+        self.lane("oc-old-658", "ses_b", cli="opencode")
+        self.write(os.path.join(self.dir, "opencode", "storage", "message", "ses_b", "msg_1.json"), [
+            {"role": "assistant", "time": {"created": (NOW - 900) * 1000},
+             "tokens": {"input": 40, "output": 9, "reasoning": 1, "cache": {"read": 300, "write": 0}}}])
+        self.burn()
+        self.assertEqual(self.rows["oc-old-658"]["h1"], k(40, 0, 300, 10))
+
+    def test_opencode_with_no_store_is_unknown_and_says_so(self):
+        self.lane("oc-none-658", "ses_c", cli="opencode")
+        self.burn()
+        r = self.rows["oc-none-658"]
+        self.assertEqual((r["h1"], r["total"]), (None, None))
+        self.assertFalse(r["reader"])  # not in this box's store: unknown, and it says why
+        self.assertIn("opencode: no usage data", r["why"])
+
+    def test_opencode_session_in_store_with_no_usage_yet(self):
+        self.lane("oc-new-658", "ses_d", cli="opencode")
+        self.oc_db([("ses_d", None)], [])
+        self.burn()
+        r = self.rows["oc-new-658"]
+        self.assertTrue(r["reader"])
+        self.assertIn("no usage in its session yet", r["why"])
+
+    def test_opencode_wal_db_is_read_without_writing_beside_it(self):
+        import sqlite3
+        self.lane("oc-wal-658", "ses_w", cli="opencode")
+        self.oc_db([("ses_w", None)], [("ses_w", 600, 4, 1, 0, 0, 0, "assistant")])
+        d = os.path.join(self.dir, "opencode")
+        con = sqlite3.connect(os.path.join(d, "opencode.db"))
+        con.execute("pragma journal_mode=wal")
+        con.close()  # a clean close checkpoints and drops -wal and -shm, as a stopped OpenCode leaves it
+        before = sorted(os.listdir(d))
+        self.burn()
+        self.assertEqual(self.rows["oc-wal-658"]["h1"], k(4, 0, 0, 1))
+        self.assertEqual(sorted(os.listdir(d)), before)
+
+    def test_opencode_live_wal_rows_are_read(self):
+        import sqlite3
+        self.lane("oc-live-658", "ses_l", cli="opencode")
+        self.oc_db([("ses_l", None)], [("ses_l", 600, 4, 1, 0, 0, 0, "assistant")])
+        d = os.path.join(self.dir, "opencode")
+        con = sqlite3.connect(os.path.join(d, "opencode.db"))  # held open, as a running OpenCode holds it
+        try:
+            con.execute("pragma journal_mode=wal")
+            con.execute("pragma wal_autocheckpoint=0")
+            data = {"role": "assistant", "time": {"created": (NOW - 300) * 1000},
+                    "tokens": {"input": 20, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}}
+            con.execute("insert into message values (?, ?, ?, ?)", ("m-live", "ses_l", (NOW - 300) * 1000, json.dumps(data)))
+            con.commit()  # this row lives only in the -wal file
+            self.assertTrue(os.path.getsize(os.path.join(d, "opencode.db-wal")) > 0)
+            before = sorted(os.listdir(d))
+            self.burn()
+            self.assertEqual(self.rows["oc-live-658"]["h1"], k(24, 0, 0, 3))
+            self.assertEqual(sorted(os.listdir(d)), before)
+        finally:
+            con.close()
+
+    def test_kiro_credits_apart_from_tokens(self):
+        self.lane("kiro-658", "kses1", cli="kiro")
+        self.kiro_session("kses1", [(90000, 2.0), (7200, 0.5), (600, 0.25), (60, 0.125)])
+        self.lane("kiro-none-658", "kses2", cli="kiro")
+        self.burn()
+        r = self.rows["kiro-658"]
+        self.assertEqual((r["h1"], r["h24"], r["total"]), (None, None, None))  # never 0
+        self.assertEqual(r["credits"], {"h1": 0.38, "h24": 0.88, "total": 2.88})
+        self.assertIn("credits only", r["why"])
+        self.assertFalse(r["reader"])
+        n = self.rows["kiro-none-658"]
+        self.assertNotIn("credits", n)
+        self.assertIn("kiro: no usage data", n["why"])
+        text = self.run_burn()
+        self.assertIn("kiro credits: 0.88 in 24h, 2.88 so far", text)
+        self.assertNotIn(SECRET, text)
+
+
+class Backend(Base):
+    """Issue #658: a proxied Claude backend is its own account kind with no plan limit."""
+
+    def limits(self, pct=30):
+        with open(os.path.join(self.state, "claude-limits.json"), "w") as f:
+            json.dump({"rate_limits": {"seven_day": {"used_percentage": pct, "resets_at": NOW + 302400}}}, f)
+        os.utime(f.name, (NOW, NOW))
+
+    def settings(self, url, name="settings.json"):
+        with open(os.path.join(self.claude, name), "w") as f:
+            json.dump({"env": {"ANTHROPIC_BASE_URL": url}}, f)
+
+    def launch_env(self, name, url):
+        d = os.path.join(self.state, "launch")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, name + ".launch.json"), "w") as f:
+            json.dump({"name": name, "env": {"ANTHROPIC_BASE_URL": url}}, f)
+
+    def test_proxy_in_the_user_settings_env(self):
+        self.lane("px-658", "p1")
+        self.claude_file("p1", [self.msg("pm1", 600, 1, o=5)])
+        self.settings("http://127.0.0.1:4141/v1")
+        self.limits()  # a leftover reading must not bring the plan row back
+        d = self.burn()
+        a = d["account"]["claude"]
+        self.assertEqual((a["kind"], a["why"], a["usedPercent"]), ("proxied", "proxied: no plan limit", None))
+        self.assertEqual(self.rows["px-658"]["backend"], "proxied")
+        out = self.run_burn() + self.run_burn("--json")
+        self.assertIn("claude weekly limit: none (proxied: no plan limit)", out)
+        self.assertNotIn("127.0.0.1", out)  # the URL is never printed
+
+    def test_proxy_in_the_process_env_and_in_a_lane_launch_env(self):
+        self.lane("px-env-658", "p2")
+        self.claude_file("p2", [self.msg("pm2", 600, 1, o=5)])
+        e = self.env()
+        e["ANTHROPIC_BASE_URL"] = "http://localhost:9000"
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        p = subprocess.run([FLEET, "burn", "--json"], env=e, stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(json.loads(p.stdout)["account"]["claude"].get("kind"), "proxied")
+        # a mixed fleet: one lane proxied by its launch env, one direct; the plan reading stays
+        self.lane("direct-658", "p3")
+        self.claude_file("p3", [self.msg("pm3", 600, 1, o=5)])
+        self.launch_env("px-env-658", "https://llm-gw.example.test")
+        self.limits()
+        d = self.burn()
+        a = d["account"]["claude"]
+        self.assertEqual((a.get("kind"), a["usedPercent"], a["proxiedRows"]), (None, 30.0, 1))
+        self.assertEqual((self.rows["px-env-658"]["backend"], self.rows["direct-658"]["backend"]), ("proxied", "direct"))
+
+    def test_anthropic_url_is_direct(self):
+        self.lane("api-658", "p4")
+        self.claude_file("p4", [self.msg("pm4", 600, 1, o=5)])
+        self.settings("https://api.anthropic.com")
+        self.limits()
+        a = self.burn()["account"]["claude"]
+        self.assertEqual((a.get("kind"), a["usedPercent"]), (None, 30.0))
+
+    def test_claude_config_dir_is_the_claude_home(self):
+        cfg = os.path.join(self.dir, "cfgdir")
+        os.makedirs(os.path.join(cfg, "projects", "-w"))
+        self.write(os.path.join(cfg, "projects", "-w", "p5.jsonl"), [self.msg("pm5", 600, 1, o=7)])
+        self.lane("cfg-658", "p5")
+        e = self.env()
+        del e["FLEET_CLAUDE_HOME"]
+        e["CLAUDE_CONFIG_DIR"] = cfg
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(self.roster, f)
+        p = subprocess.run([FLEET, "burn", "--json"], env=e, stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+        row = next(r for r in json.loads(p.stdout)["lanes"] if r["name"] == "cfg-658")
+        self.assertEqual(row["h1"], k(1, 0, 0, 7))
+
+
+class Weekly(Base):
+    """Issue #658: the status line feed counts on any box, the file names show, and a stale reading is kept."""
+
+    def test_status_line_feed_from_burn_weekly(self):
+        self.write(os.path.join(self.state, "burn-weekly.jsonl"), [
+            {"account": "claude", "at": iso(NOW - 7200), "usedPercent": 20, "resetsAt": iso(NOW + 86400)},
+            {"account": "claude", "at": iso(NOW - 3600), "usedPercent": 22, "resetsAt": iso(NOW + 86400)}])
+        a = self.burn()["account"]["claude"]
+        self.assertEqual(a["usedPercent"], 22.0)
+        self.assertEqual(a["atReset"], 72.0)  # 2 points an hour (the reading an hour before), 25 hours to the reset
+
+    def test_no_reading_names_the_files(self):
+        a = self.burn()["account"]["claude"]
+        self.assertIsNone(a["usedPercent"])
+        self.assertIn("claude-limits.json", a["why"])
+        self.assertIn("burn-weekly.jsonl", a["why"])
+        self.assertEqual(a["looked"], [os.path.join(self.state, "claude-limits.json"),
+                                       os.path.join(self.state, "burn-weekly.jsonl")])
+
+    def test_stale_codex_reading_is_kept_with_its_age(self):
+        self.lane("cx-658", "c9", cli="codex")
+        p = {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 5, "output_tokens": 1}},
+             "rate_limits": {"secondary": {"used_percent": 77.0, "window_minutes": 10080, "resets_at": NOW - 3600}}}
+        self.write(os.path.join(self.codex, "sessions", "2026", "12", "01", "rollout-x-c9.jsonl"), [
+            {"type": "session_meta", "timestamp": iso(NOW - 200000), "payload": {"id": "c9"}},
+            {"timestamp": iso(NOW - 180000), "type": "event_msg", "payload": p}])
+        a = self.burn()["account"]["codex"]
+        self.assertEqual((a["usedPercent"], a["stale"], a["ageSecs"]), (77.0, True, 180000))
+        self.assertIn("77% used at the last reading", self.run_burn())
+
+
+class RetiredDesks(Base):
+    """Issue #658: a retired desk with no use in 24 hours is left out; one with use says it is retired."""
+
+    def test_retired_desks(self):
+        self.lane("WATCH", "w1", role="watch")
+        self.session("w1", "idle")  # a stale session file says idle: once a row of ? marks
+        self.lane("LEARN", "w2", role="learn")
+        self.claude_file("w2", [self.msg("lm1", 600, 1, o=3)])
+        self.lane("ROUTE", "w3", role="route")
+        self.claude_file("w3", [self.msg("rm1", 600, 1, o=4)])
+        self.burn()
+        self.assertNotIn("WATCH", self.rows)
+        self.assertTrue(self.rows["LEARN"]["retired"])
+        self.assertNotIn("retired", self.rows["ROUTE"])
+        self.assertIn("retired desk", self.run_burn())
 
 
 if __name__ == "__main__":

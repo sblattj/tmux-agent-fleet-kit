@@ -13,7 +13,7 @@ from fleet_relay import FLEET_NAME, config_path
 from fleet_side_usage import result_tokens
 
 ACCOUNT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
-READABLE = ("claude", "codex")
+READABLE = burn.TOKEN_READERS  # issue #658: opencode too
 TOP_LIMIT = 20
 HISTORY_LIMIT = 30
 RESET_JITTER_SECONDS = 60
@@ -73,7 +73,9 @@ def usage_report(mode, since, until, now):
     cl = burn.Claude(now)
     cl.scan(lambda path, sid, helper, mt: mt >= since)
     cx, _, _ = burn.codex_read(cx_sids, now, since=since, include_archive=True)
-    events = list(cl.msgs.values()) + cx
+    oc, _ = burn.opencode_read({e["session_id"] for e in roster.values()
+                                if e.get("cli") == "opencode" and e.get("session_id")})
+    events = list(cl.msgs.values()) + cx + oc
     per_side = side_totals(sides, {e.sid for e in events} & side_sids, since, until)
     selected = [e for e in events if since <= e.ts < until]
 
@@ -82,7 +84,7 @@ def usage_report(mode, since, until, now):
     d["coverage"] = {
         "complete": None,
         "readableClis": list(READABLE),
-        "unreadableClis": sorted({"kiro", "opencode", "agy"} | {
+        "unreadableClis": sorted({"kiro", "agy"} | {
             e["cli"] for e in roster.values() if e.get("cli") and e["cli"] not in READABLE}),
         "claudeUsageIsFloor": True,
         "unbucketedSideRuns": sum(x["runs"] for x in per_side.values()),
@@ -116,7 +118,7 @@ def usage_report(mode, since, until, now):
         item = {"kind": kind, "name": name, "tokens": burn.add(rows) if rows else None}
         if not rows:
             cli = roster[name].get("cli") or "claude"
-            item["why"] = "no timed usage in range" if cli in READABLE else "no usage reader for " + cli
+            item["why"] = "no timed usage in range" if cli in READABLE else cli + ": no usage data"
         users.append(item)
     for name, counts in per_side.items():
         users.append({"kind": "sides", "name": name if name in roster else None, "tokens": None, "sideUsage": counts})

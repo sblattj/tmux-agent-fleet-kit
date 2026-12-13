@@ -9,6 +9,7 @@
 ### Changed
 
 - The burn pane lists every waiting lane instead of folding past 6 into `+N more waiting`, and a frame taller than the pane scrolls as one list with a position marker instead of folding lanes into `+N more lanes` (#652). Output to a pipe is cut to the pane's height as before.
+- `fleet burn` and the burn pane on a fleet whose Claude sessions run through a local Anthropic-compatible proxy, or whose lanes run on OpenCode or Kiro, show numbers or a plain label where they showed `?` (fixes #658). OpenCode lanes read their tokens from OpenCode's own store; Kiro lanes show their credits (Kiro writes no token counts) and keep tokens unknown; a CLI with nothing to read says `<cli>: no usage data`, not `no usage reader`. A proxied backend (`ANTHROPIC_BASE_URL` to a host other than Anthropic's, from a lane's launch env, the shell env or the Claude settings env) is its own account kind: `WEEK claude proxied: no plan limit`, no plan row. The Claude weekly share also reads the status line feed's `burn-weekly.jsonl` rows and names the files it looked in. A weekly reading from before the reset is kept, marked stale with its age. Retired desks with no use in 24 hours are left out, and one with use is marked retired. A lane whose goal is met adds 0 to the rest of all goals, so a fleet of finished lanes no longer shows `?`. `CLAUDE_CONFIG_DIR` is honored as the Claude home.
 
 ### Fixed
 

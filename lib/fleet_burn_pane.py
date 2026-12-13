@@ -140,8 +140,8 @@ def goal_facts(path):
     return phases, calls
 
 
-def basis_label(basis, cli, phases):
-    """A short label for fleet_burn.estimate()'s basis sentence."""
+def basis_label(basis, cli, phases, reader=None):
+    """A short label for fleet_burn.estimate()'s basis sentence. reader: burn's row has a store to read (#658)."""
     b = basis or ""
     if b.startswith("median of what "):
         return "median " + b.split()[3]
@@ -152,7 +152,8 @@ def basis_label(basis, cli, phases):
     if b == "its goal is already met":
         return "goal met"
     if b == "no usage to go on":
-        return "no usage yet" if cli in ("claude", "codex") else "no reader"
+        known = cli in burn.TOKEN_READERS if reader is None else reader
+        return "no usage yet" if known else "%s: no usage data" % cli
     if b.startswith("no phase done yet"):
         return "no basis yet"
     return b or "?"
@@ -180,12 +181,15 @@ def lane_row(r, entry, root, extra, tabled=None):
     x = extra.get(name) if isinstance(extra.get(name), dict) else {}
     est = r.get("estimate") or {}
     rest, basis = _out(est.get("tokens")), est.get("basis")
-    label = basis_label(basis, cli, phases)
+    label = basis_label(basis, cli, phases, r.get("reader"))
     if _out(x.get("projected_rest")) is not None:
         rest = _out(x["projected_rest"])
         if isinstance(x.get("projection_basis"), str) and x["projection_basis"].strip():
             # the sibling writes burn's sentence, then "; band: ..." or "; no band ..."
-            label = basis_label(lane_view.clean(x["projection_basis"]).split(";")[0].strip(), cli, phases)
+            label = basis_label(lane_view.clean(x["projection_basis"]).split(";")[0].strip(), cli, phases, r.get("reader"))
+    credits = r.get("credits") if isinstance(r.get("credits"), dict) else None
+    if credits and _out(r.get("total")) is None:
+        label = "%s: credits only" % cli  # issue #658: Kiro counts credits, not tokens
     total = r.get("total")
     rest_kinds = kinds(est.get("tokens"))
     if kinds(x.get("projected_rest")):
@@ -212,10 +216,11 @@ def lane_row(r, entry, root, extra, tabled=None):
         "soFarOut": _out(total),
         "rest": None if dead else {"out": rest, "low": _out(x.get("projected_low")),
                                     "high": _out(x.get("projected_high"))},
-        "closing": label == "closing only", "basis": basis, "basisLabel": label, "phases": phases,
+        "closing": label in ("closing only", "goal met"), "basis": basis, "basisLabel": label, "phases": phases,
         "doing": ("%s: %s" % (tabled, action or task)) if tabled else (action or task),
         "wait": waiting, "tabled": tabled or None,
-        "readable": not (r.get("why") or "").startswith("fleet can't read"),
+        "readable": r.get("reader", not (r.get("why") or "").startswith("fleet can't read")),
+        "credits": credits, "backend": r.get("backend"),
         # the detail of a selected row (#652): the four kinds, the basis in words, the band, the open calls
         "task": task, "kinds": {"h1": kinds(r.get("h1")), "h24": kinds(r.get("h24")), "soFar": kinds(total),
                                 "rest": rest_kinds, "low": kinds(x.get("projected_low")),
@@ -336,17 +341,23 @@ def desk_row(r):
         n = decide_open()
         if n is not None:
             doing = "%d call%s open" % (n, "" if n == 1 else "s")
+    if r.get("retired"):
+        doing = "retired desk"  # issue #658: its work moved in 1.0; shown only while it still used tokens
     return {"name": name, "state": STATE.get(r.get("state"), "?"), "h1Out": _out(r.get("h1")),
-            "h24Out": _out(r.get("h24")), "doing": doing,
+            "h24Out": _out(r.get("h24")), "doing": doing, "retired": bool(r.get("retired")),
             "kinds": {"h1": kinds(r.get("h1")), "h24": kinds(r.get("h24"))},
             "outByHour": series(r.get("outByHour"), LANE_HOURS)}
 
 
 def weekly(account, name, fleet_extra):
     a = account if isinstance(account, dict) else None
+    if a and a.get("kind") == "proxied":  # issue #658: a proxied backend has no Claude plan limit
+        return {"leftPercent": None, "resetsAt": None, "lasts": None, "atReset": None, "why": "proxied: no plan limit",
+                "source": None, "kind": "proxied"}
     if a and _number(a.get("usedPercent")) is not None:
-        return {"leftPercent": round(100 - a["usedPercent"], 1), "resetsAt": a.get("resetsAt"),
-                "lasts": a.get("lasts"), "atReset": a.get("atReset"), "why": None, "source": "fleet burn"}
+        return {"leftPercent": round(max(0.0, 100 - a["usedPercent"]), 1), "resetsAt": a.get("resetsAt"),
+                "lasts": a.get("lasts"), "atReset": a.get("atReset"), "why": None, "source": "fleet burn",
+                "stale": bool(a.get("stale")), "ageSecs": _number(a.get("ageSecs"))}
     if name == "claude":
         left = _number(fleet_extra.get("claude_weekly_share_left"))
         if left is not None and 0 <= left <= 100:
@@ -355,9 +366,10 @@ def weekly(account, name, fleet_extra):
             return {"leftPercent": left, "resetsAt": reset, "lasts": None, "atReset": None, "why": None,
                     "source": "fleet_burn_extra"}
     why = (a or {}).get("why") or "no reading"
-    if name == "claude" and "status line" in why:
-        why = "needs status line file"
-    return {"leftPercent": None, "resetsAt": None, "lasts": None, "atReset": None, "why": why, "source": None}
+    if name == "claude" and "status line" in why:  # name the files it looked in (issue #658)
+        why = "no reading in claude-limits.json or burn-weekly.jsonl"
+    return {"leftPercent": None, "resetsAt": None, "lasts": None, "atReset": None, "why": why, "source": None,
+            "looked": (a or {}).get("looked")}
 
 
 def build(now):
@@ -379,8 +391,12 @@ def build(now):
     fleet_so_far, so_far_low = _out(fx.get("so_far_total")), bool(_number(fx.get("so_far_lanes_unknown")))
     if fleet_so_far is None and any(v is not None for v in so_far):
         fleet_so_far, so_far_low = sum(v for v in so_far if v is not None), None in so_far
-    rests = [x["rest"]["out"] for x in rows if x["rest"]["out"] is not None]
+    # a lane whose goal is met or only closing needs no more (issue #658: a fleet of finished lanes sums to ~0, not ?)
+    rests = [x["rest"]["out"] if x["rest"]["out"] is not None else 0 for x in rows
+             if x["rest"]["out"] is not None or x["closing"]]
     fits = fx.get("fits_before_reset")
+    if ((d.get("account") or {}).get("claude") or {}).get("kind") == "proxied":
+        fits = None  # issue #658: a leftover plan reading says nothing about a proxied backend
     t = d["totals"]
     return {
         "at": d["at"], "scale": SCALE, "cells": BAR,
@@ -398,7 +414,7 @@ def build(now):
             "h1": t["h1"], "h24": t["h24"],
             "soFarOut": fleet_so_far, "soFarLowerBound": so_far_low if fleet_so_far is not None else False,
             "restOut": sum(rests) if rests else None,
-            "restLowerBound": len(rests) < len([x for x in rows if not x["closing"]]),
+            "restLowerBound": len(rests) < len(rows),
             "weekly": {n: weekly(d["account"].get(n), n, fx) for n in ("claude", "codex")},
             "fitsBeforeReset": fits if isinstance(fits, bool) else None,
             "outByHour": series(t.get("outByHour"), FLEET_HOURS),
@@ -692,7 +708,9 @@ def _render(m, width, g, rows=None):
     for r in m["lanes"]:
         b = bar(r, g, bar_w)
         if not r["readable"]:
-            mid, lab = pad("no usage reader", bar_w, g), "?"
+            c = r.get("credits")
+            what = "%s %g credits" % (r["cli"], c["total"]) if c else "no %s data" % r["cli"]  # fits a 20-cell bar
+            mid, lab = pad(what, bar_w, g), "?"
         else:
             mid, lab = (b if b is not None else pad("?", bar_w, g)), label(r)
         one = tag("lane", fit("%s %-4s%s %s %s" % (name_cell(r["name"], name_w, g), r["state"], h1(k(r["h1Out"])),
@@ -736,13 +754,18 @@ def _render(m, width, g, rows=None):
                                                 " (lower bound)" if f["restLowerBound"] else ""), width, g))]
     for n in ("claude", "codex"):
         w = f["weekly"][n]
+        if w.get("kind") == "proxied":
+            foot.append(tag("week", fit("WEEK %-6s %s" % (n, w["why"]), width, g)))
+            continue
         if w["leftPercent"] is None:
             foot.append(tag("week", fit("WEEK %-6s ? %s" % (n, w["why"]), width, g), {"unknown": True}))
             continue
         full = int(round(w["leftPercent"] * 25 / 100))
-        foot.append(tag("week", fit("WEEK %-6s %s%s %g%% left" % (n, g["used"] * full, g["empty"] * (25 - full),
-                                                              w["leftPercent"]), width, g)))
-        if w["resetsAt"]:
+        stale = " (stale: read %s ago, before the reset)" % age(w.get("ageSecs")) if w.get("stale") else ""
+        foot.append(tag("week", fit("WEEK %-6s %s%s %g%% left%s" % (n, g["used"] * full, g["empty"] * (25 - full),
+                                                                w["leftPercent"], stale), width, g),
+                        {"unknown": bool(stale)}))
+        if w["resetsAt"] and not stale:
             reset = time.strftime("%a %H:%M", time.localtime(to_epoch(w["resetsAt"])))
             when = ("lasts to the %s reset" if w["lasts"] else "runs out before the %s reset" if w["lasts"] is False
                     else "resets %s") % reset
@@ -750,8 +773,10 @@ def _render(m, width, g, rows=None):
                                                                   if _number(w["atReset"]) is not None else ""),
                                          width, g), {"short": w["lasts"] is False}))
     fits = f["fitsBeforeReset"]
-    foot.append(tag("fits", fit("fits? %s" % ("yes" if fits else "no" if fits is False else "?"), width, g),
-                    {"fits": fits}))
+    answer = "yes" if fits else "no" if fits is False else "?"
+    if fits is None and f["weekly"]["claude"].get("kind") == "proxied":
+        answer = "no plan limit to fit (proxied)"
+    foot.append(tag("fits", fit("fits? %s" % answer, width, g), {"fits": fits}))
     if not m["extra"]["available"]:
         foot.append(tag("dim", fit("? = unknown; new data: %s" % m["extra"]["why"], width, g)))
 
@@ -1059,7 +1084,8 @@ def legend_lines(width, g):
     item("phases n/m   n of m phases done, the rest at the same cost each")
     item("median N     what N finished lanes used past this point")
     item("closing only every phase done; the label says done")
-    item("no basis yet, no usage yet; no reader: opencode, kiro, agy")
+    item("goal met     the goal is done: no rest")
+    item("no basis yet, no usage yet; <cli>: no usage data (no store to read); kiro: credits only")
     head("UNITS")
     item("out tokens: the model's output; in, c.write and c.read (cache) are the other kinds, never summed")
     item("k = 1,000  M = 1,000,000  ? unknown, never zero")

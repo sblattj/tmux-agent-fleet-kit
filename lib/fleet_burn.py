@@ -15,7 +15,13 @@ Claude: every transcript under $FLEET_CLAUDE_HOME/projects written in the last 2
   <session>/ is a helper of that session. Sessions of no lane are one `other` row, so the totals stay whole.
 Codex: rollout token_count events hold running totals, so each event counts its increase. input_tokens includes the
   cached part. Helper rollouts (session_meta parent) count toward the lane.
-opencode, kiro, agy: no usage reader, so the row says unknown. null in --json is unknown; 0 is a real zero.
+OpenCode (issue #658): the assistant messages of the lane's session and its child sessions, in opencode.db (message.data
+  tokens.input/output/reasoning/cache.read/cache.write at time.created) or, on older builds, storage/message/<session>/
+  *.json, under $FLEET_OPENCODE_DATA, else $XDG_DATA_HOME/opencode, else ~/.local/share/opencode. reasoning counts as out.
+Kiro (issue #658): Kiro writes credits per turn (usage_summary rows in $KIRO_HOME/sessions/*/<session>/messages.jsonl),
+  no token counts. Its rows keep tokens unknown and show the credits apart (credits: h1, h24, total), never summed in.
+agy, and opencode or kiro with no store: nothing to read, so the row says unknown ("<cli>: no usage data"). null in
+  --json is unknown; 0 is a real zero.
 Side runs (sides.jsonl) without a readable session add their own in/out figure, which has no cache split; one that
   started before the window can't be split by time and counts as unknown.
 
@@ -26,8 +32,16 @@ Estimate of what a live lane still uses, first basis that fits: (1) its goal fil
   lane's output so far, from at least 5 of them; (3) unknown.
 Wakes of a desk in the last 24 hours: timer (a cron wake, or Claude's own schedule), message (a peer), feed (a background
   task or monitor), human (typed).
-Account: Codex writes its weekly share into the rollouts. Claude Code gives it only to the status line command: save
-  that JSON (or its rate_limits) as $FLEET_STATE/claude-limits.json, or name a file in $FLEET_BURN_LIMITS. Else unknown.
+Account: Codex writes its weekly share into the rollouts. Claude Code gives it only to the status line command: pipe
+  that JSON into `fleet burn weekly record --account claude` (it saves $FLEET_STATE/claude-limits.json and a row in
+  burn-weekly.jsonl), or name a file in $FLEET_BURN_LIMITS. The latest reading of the two files wins; with none, `why`
+  names both files and `looked` lists their paths. A reading from before the weekly reset is kept, with stale: true and
+  its age (ageSecs), not dropped. A proxied Claude backend (issue #658: ANTHROPIC_BASE_URL set to a host other than
+  api.anthropic.com in a lane's launch env, this process's env, or the env block of the Claude settings.json or
+  settings.local.json) has no Claude plan limit: when every Claude row is proxied the claude account is
+  {kind: proxied, why: "proxied: no plan limit"}; with some direct rows the plan reading stays and proxiedRows counts the
+  rest. The URL itself is never printed. Desks of the retired roles (watch, learn, listen, browse) are left out with no
+  use in the last 24 hours; one with use is shown with retired: true.
 
 Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
 """
@@ -35,9 +49,11 @@ import glob
 import json
 import math
 import os
+import sqlite3
 import statistics
 import sys
 import time
+from urllib.parse import urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -50,6 +66,9 @@ from fleet_probe import to_epoch  # noqa: E402
 KINDS = ("in", "cacheWrite", "cacheRead", "out")
 CLAUDE_KEYS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens")
 DESK_ROLES = ("route", "decide", "auth", "watch", "learn", "browse", "listen", "outbox", "inbox")
+RETIRED_ROLES = ("watch", "learn", "browse", "listen")  # the 1.0 desks that took over their work: lib/fleet_desks_retired.py
+TOKEN_READERS = ("claude", "codex", "opencode")  # a cli whose session store gives token counts
+ANTHROPIC_HOST = "api.anthropic.com"
 HOUR, DAY, WEEK = 3600, 86400, 604800
 HELPER_NOW = 120      # a helper that used tokens this recently is still running
 HEAD_BYTES = 65536    # an older transcript names its lane in here
@@ -63,7 +82,8 @@ def _num(v):
 
 
 def _claude_home():
-    return os.environ.get("FLEET_CLAUDE_HOME") or os.path.join(os.path.expanduser("~"), ".claude")
+    return (os.environ.get("FLEET_CLAUDE_HOME") or os.environ.get("CLAUDE_CONFIG_DIR")
+            or os.path.join(os.path.expanduser("~"), ".claude"))
 
 
 def _codex_home():
@@ -306,6 +326,173 @@ def _rollout(path, me, top, events, states, limits, usage):
                 events.append(Event(ts, d, top or "codex:" + me, top is not None and me != top))
 
 
+# ---------------------------------------------------------------- OpenCode and Kiro stores (issue #658)
+
+def _opencode_data():
+    d = os.environ.get("FLEET_OPENCODE_DATA")
+    if d:
+        return d
+    xdg = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(xdg, "opencode")
+
+
+def _opencode_event(data, sid, helper):
+    """One assistant message of an OpenCode session as an Event, else None."""
+    try:
+        m = json.loads(data) if isinstance(data, (str, bytes)) else data
+    except ValueError:
+        return None
+    if not isinstance(m, dict) or m.get("role") != "assistant":
+        return None
+    t, tm = m.get("tokens"), m.get("time")
+    if not isinstance(t, dict) or not isinstance(tm, dict):
+        return None
+    c = t.get("cache") if isinstance(t.get("cache"), dict) else {}
+    v = [_num(t.get("input")), _num(c.get("write")), _num(c.get("read")), _num(t.get("output")) + _num(t.get("reasoning"))]
+    ts = tm.get("created")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)) or ts <= 0 or not any(v):
+        return None
+    return Event(ts / 1000.0 if ts > 1e11 else float(ts), v, sid, helper)
+
+
+def opencode_read(sids):
+    """(events, known): the events of the OpenCode sessions SIDS and their child sessions (helpers), from the db, else the
+    older file store, and which of SIDS the store has at all (a session it lacks is unknown, not zero). Read-only and
+    leaves no file beside the db: with no -wal file every row is in the db, so it opens immutable; while OpenCode runs the
+    -wal and -shm files exist already, so it opens mode=ro to read rows not yet checkpointed (immutable when that fails)."""
+    want = {s for s in sids if isinstance(s, str) and s}
+    if not want:
+        return [], set()
+    root, events, found = _opencode_data(), [], set()
+    db = os.path.join(root, "opencode.db")
+    if os.path.isfile(db):
+        uris = ("file:%s?mode=ro", "file:%s?immutable=1") if os.path.exists(db + "-wal") else ("file:%s?immutable=1",)
+        for uri in uris:
+            try:
+                con = sqlite3.connect(uri % db, uri=True, timeout=2)
+                try:
+                    kids = {}
+                    for sid, parent in con.execute("select id, parent_id from session"):
+                        kids.setdefault(parent, []).append(sid)
+                        if sid in want:
+                            found.add(sid)
+                    top, todo = {}, [(s, s) for s in want]
+                    while todo:  # a child of a child still belongs to the lane
+                        s, t = todo.pop()
+                        if s in top:
+                            continue
+                        top[s] = t
+                        todo.extend((c, t) for c in kids.get(s, ()))
+                    marks = ",".join("?" * len(top))
+                    for sid, data in con.execute("select session_id, data from message where session_id in (%s)" % marks,
+                                                 list(top)):
+                        e = _opencode_event(data, top[sid], sid != top[sid])
+                        if e:
+                            events.append(e)
+                finally:
+                    con.close()
+                break
+            except sqlite3.Error:
+                events, found = [], set()
+                continue
+    for sid in want - found:  # an older OpenCode keeps one JSON file per message
+        if os.path.isdir(os.path.join(root, "storage", "message", sid)) or os.path.isfile(
+                os.path.join(root, "storage", "session", "info", sid + ".json")):
+            found.add(sid)
+        for f in glob.glob(os.path.join(glob.escape(root), "storage", "message", glob.escape(sid), "*.json")):
+            try:
+                with open(f, errors="replace") as fh:
+                    e = _opencode_event(fh.read(), sid, False)
+            except OSError:
+                continue
+            if e:
+                events.append(e)
+                found.add(sid)
+    return events, found
+
+
+def _kiro_home(entry):
+    return entry.get("kiroHome") or os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+
+
+def kiro_credits(entry):
+    """[(ts, credits)] of a Kiro lane's session: the usage_summary rows Kiro writes per turn. None with no session file."""
+    sid = entry.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    files = glob.glob(os.path.join(glob.escape(_kiro_home(entry)), "sessions", "*", glob.escape(sid), "messages.jsonl"))
+    if not files:
+        return None
+    out = []
+    for f in files:
+        try:
+            with open(f, "rb") as fh:
+                for ln in fh:
+                    if b'"usage_summary"' not in ln:
+                        continue
+                    r = Claude._rec(ln)
+                    p = r.get("payload")
+                    ts = to_epoch(r.get("timestamp"))
+                    if not isinstance(p, dict) or p.get("type") != "usage_summary" or not ts:
+                        continue
+                    for s in p.get("promptTurnSummaries") or ():
+                        u = s.get("usage") if isinstance(s, dict) else None
+                        if (isinstance(s, dict) and s.get("unit") == "credit" and not isinstance(u, bool)
+                                and isinstance(u, (int, float)) and math.isfinite(u) and u >= 0):
+                            out.append((ts, float(u)))
+        except OSError:
+            continue
+    return out
+
+
+def credit_sums(rows, now):
+    """{h1, h24, total} credits, rounded to 0.01."""
+    def s(since):
+        return round(sum(c for t, c in rows if since is None or t > since), 2)
+    return {"h1": s(now - HOUR), "h24": s(now - DAY), "total": s(None)}
+
+
+# ---------------------------------------------------------------- Claude backend: direct or proxied (issue #658)
+
+def proxied_url(url):
+    """True for an ANTHROPIC_BASE_URL that points somewhere other than Anthropic's API, False for Anthropic's, None
+    when unset or unreadable. Only the host is looked at; nothing is fetched."""
+    if not isinstance(url, str) or not url.strip():
+        return None
+    try:
+        host = (urlparse(url.strip()).hostname or "").lower()
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return host != ANTHROPIC_HOST
+
+
+def _settings_url():
+    """ANTHROPIC_BASE_URL from the env block of the Claude settings (settings.local.json wins over settings.json)."""
+    home = _claude_home()
+    url = None
+    for f in ("settings.json", "settings.local.json"):
+        env = _json(os.path.join(home, f)).get("env")
+        if isinstance(env, dict) and isinstance(env.get("ANTHROPIC_BASE_URL"), str):
+            url = env["ANTHROPIC_BASE_URL"]
+    return url
+
+
+def claude_backend(names):
+    """name -> "proxied" | "direct" for the Claude rows NAMES. A lane's launch env wins, then the Claude settings env
+    (Claude Code applies it over the shell's), then this process's env (a fleet that sets it in the shell only)."""
+    default = proxied_url(_settings_url())
+    if default is None:
+        default = proxied_url(os.environ.get("ANTHROPIC_BASE_URL"))
+    out = {}
+    for n in names:
+        env = _json(os.path.join(mesh.state_dir(), "launch", n + ".launch.json")).get("env")
+        lane = proxied_url(env.get("ANTHROPIC_BASE_URL")) if isinstance(env, dict) else None
+        out[n] = "proxied" if (lane if lane is not None else default) else "direct"
+    return out
+
+
 # ---------------------------------------------------------------- account share
 
 def limit_sample(at, used, resets):
@@ -325,8 +512,12 @@ def limit_sample(at, used, resets):
 
 def pace(used, at, resets, now, older=None):
     """The share now, and at the reset if the rate holds: the rate since `older` (ts, used), else the window's average."""
-    if used is None or not resets or resets <= now:
-        return {"usedPercent": None, "why": "the last reading is from before the weekly reset" if resets else "no reading"}
+    if used is None or not resets:
+        return {"usedPercent": None, "why": "no reading"}
+    if resets <= now:  # issue #658: keep it, labelled, rather than ?
+        return {"usedPercent": used, "readAt": iso(at), "resetsAt": iso(resets), "atReset": None, "lasts": None,
+                "stale": True, "ageSecs": max(0, int(now - at)), "basis": "the last reading is from before the weekly reset",
+                "why": "the last reading is from before the weekly reset"}
     if older:
         rate, basis = max(0.0, used - older[1]) / (at - older[0]), "rate of the last %dh" % round((at - older[0]) / HOUR)
     else:
@@ -347,20 +538,48 @@ def statusline_sample(d, at):
     return None
 
 
+def claude_limits_path():
+    return os.environ.get("FLEET_BURN_LIMITS") or os.path.join(mesh.state_dir(), "claude-limits.json")
+
+
+def weekly_store_path():
+    return os.path.join(mesh.state_dir(), "burn-weekly.jsonl")
+
+
 def claude_limit_sample():
-    p = os.environ.get("FLEET_BURN_LIMITS") or os.path.join(mesh.state_dir(), "claude-limits.json")
+    p = claude_limits_path()
     try:
         return statusline_sample(_json(p), os.path.getmtime(p))
     except OSError:
         return None
 
 
-def claude_account(now):
-    sample = claude_limit_sample()
-    if sample is None:
-        return {"usedPercent": None, "why": "Claude Code gives it only to the status line; see README, Token burn"}
-    at, used, resets = sample
-    return pace(used, at, resets, now)
+def claude_weekly_samples():
+    """Every Claude reading: the saved status line file and the claude rows of burn-weekly.jsonl (issue #658)."""
+    out = [s for s in [claude_limit_sample()] if s]
+    for r in mesh._parse_lines(weekly_store_path()):
+        if isinstance(r, dict) and r.get("account") == "claude":
+            s = limit_sample(r.get("at"), r.get("usedPercent"), r.get("resetsAt"))
+            if s:
+                out.append(s)
+    return out
+
+
+def claude_account(now, backends=None):
+    b = list((backends or {}).values())
+    proxied = sum(1 for x in b if x == "proxied")
+    if b and proxied == len(b):
+        return {"usedPercent": None, "kind": "proxied", "proxiedRows": proxied, "why": "proxied: no plan limit"}
+    samples = [s for s in claude_weekly_samples() if s[0] <= now]
+    if not samples:
+        return {"usedPercent": None, "why": "no status line reading in claude-limits.json or burn-weekly.jsonl; pipe the "
+                "status line JSON into `fleet burn weekly record --account claude`",
+                "looked": [claude_limits_path(), weekly_store_path()], "proxiedRows": proxied}
+    at, used, resets = max(samples)
+    older = [s for s in samples if abs(s[2] - resets) < HOUR and at - DAY <= s[0] <= at - HOUR]
+    a = pace(used, at, resets, now, min(older) if older else None)
+    a["proxiedRows"] = proxied
+    return a
 
 
 def codex_account(samples, now):
@@ -486,8 +705,10 @@ def report(now, hours=0):
     cl.scan(lambda p, sid, helper, mt: lane_of(sid) in shown)
 
     cx_events, cx_states, cx_limits = codex_read(cx_sids, now)
+    oc_sids = {e["session_id"] for e in roster.values() if e.get("cli") == "opencode" and e.get("session_id")}
+    oc_events, oc_known = opencode_read(oc_sids)
 
-    by, other, every = {}, [], list(cl.msgs.values()) + cx_events
+    by, other, every = {}, [], list(cl.msgs.values()) + cx_events + oc_events
     for e in every:
         n = lane_of(e.sid)
         (by.setdefault(n, []) if n else other).append(e)
@@ -495,8 +716,12 @@ def report(now, hours=0):
     states, lanes, desks = claude_states(), [], []
     for n, e in roster.items():
         evs, desk = by.get(n, []), e.get("role") in DESK_ROLES
-        if n not in live and not any(x.ts > now - DAY for x in evs):
+        credits = kiro_credits(e) if e.get("cli") == "kiro" else None
+        recent = any(x.ts > now - DAY for x in evs) or any(t > now - DAY for t, _ in credits or ())
+        if n not in live and not recent:
             continue
+        if desk and e.get("role") in RETIRED_ROLES and not recent:
+            continue  # a retired desk's stale row is only a ?
         sid, cli = e.get("session_id"), e.get("cli") or "claude"
         st = ("parked" if n not in live else states.get(sid, "stopped") if cli == "claude"
               else cx_states.get(sid, "unknown") if cli == "codex" else "unknown")
@@ -514,11 +739,17 @@ def report(now, hours=0):
              "helpers24": add(evs, now - DAY, True) if evs else None,
              "activeHours24": len({int((now - x.ts) // HOUR) for x in evs if x.ts > now - DAY}) if evs else None,
              "sides24": side_figures([s for s in sides if s.get("parent") == n], now, DAY, readable), "why": None}
+        r["reader"] = cli in ("claude", "codex") or (cli == "opencode" and sid in oc_known)
+        if credits is not None:
+            r["credits"] = credit_sums(credits, now)
+        if desk and e.get("role") in RETIRED_ROLES:
+            r["retired"] = True
         if hours:
             r["outByHour"] = out_by_hour(evs, now, hours) if evs else None
         if not evs:
-            r["why"] = ("no usage in its session yet, or no session file" if cli in ("claude", "codex")
-                        else "fleet can't read %s usage" % cli)
+            r["why"] = ("no usage in its session yet, or no session file" if r["reader"]
+                        else "fleet can't read %s usage: kiro writes credits only, no token counts" % cli
+                        if credits else "fleet can't read %s usage: %s: no usage data" % (cli, cli))
         if desk:
             r["wakes24"] = desk_wakes(n, {s for s in cl.wakes if lane_of(s) == n}, cl.wakes) if cli == "claude" else None
             desks.append(r)
@@ -539,10 +770,18 @@ def report(now, hours=0):
     totals = {"h1": add(every, now - HOUR), "h24": add(every, now - DAY)}
     if hours:
         totals["outByHour"] = out_by_hour(every, now, hours)
+    shown_claude = [r["name"] for r in lanes + desks if r["cli"] == "claude"]
+    backends = claude_backend(shown_claude)
+    for r in lanes + desks:
+        if r["name"] in backends:
+            r["backend"] = backends[r["name"]]
+    if not shown_claude:  # no Claude row: the fleet-wide setting alone says which kind the account is
+        backends = {None: "proxied"} if (proxied_url(_settings_url()) or proxied_url(os.environ.get(
+            "ANTHROPIC_BASE_URL"))) else {}
     return {"at": iso(now), "lanes": sorted(lanes, key=heat), "desks": sorted(desks, key=heat),
             "other": {"sessions": len({e.sid for e in recent}), "h1": add(recent, now - HOUR), "h24": add(recent)},
             "totals": totals,
-            "account": {"claude": claude_account(now), "codex": codex_account(cx_limits, now)}}
+            "account": {"claude": claude_account(now, backends), "codex": codex_account(cx_limits, now)}}
 
 
 # ---------------------------------------------------------------- text
@@ -566,6 +805,12 @@ def table(rows, second, title, last):
 
 def notes(r):
     out = [r["why"]] if r["why"] else []
+    if r.get("credits"):
+        out.append("kiro credits: %g in 24h, %g so far" % (r["credits"]["h24"], r["credits"]["total"]))
+    if r.get("retired"):
+        out.append("retired desk")
+    if r.get("backend") == "proxied":
+        out.append("proxied backend")
     s, h = r["sides24"], r["helpers24"]
     if h and any(h.values()):
         out.append("helpers 24h: %s out" % human(h["out"]))
@@ -622,8 +867,15 @@ def show(d, every):
     for n, a in sorted(d["account"].items()):
         if a is None:
             continue
+        if a.get("kind") == "proxied":
+            print("%s weekly limit: none (proxied: no plan limit)" % n)
+            continue
         if a["usedPercent"] is None:
             print("%s weekly limit: unknown (%s)" % (n, a["why"]))
+            continue
+        if a.get("stale"):
+            print("%s weekly limit: %g%% used at the last reading (read %s, %dh ago, before the %s reset): stale" % (
+                n, a["usedPercent"], a["readAt"], a["ageSecs"] // HOUR, a["resetsAt"]))
             continue
         print("%s weekly limit: %g%% used (read %s), resets %s; %s (estimate: %g%% at the reset, %s)" % (
             n, a["usedPercent"], a["readAt"], a["resetsAt"], "lasts until then" if a["lasts"] else "runs out before then",
