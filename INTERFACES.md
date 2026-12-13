@@ -14,7 +14,10 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | Var | Default | Meaning |
 |---|---|---|
 | FLEET_TMUX_SESSION | `fleet` | tmux session every window is created in (created detached if missing) |
-| FLEET_TMUX_SOCKET | empty | if set, every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server) |
+| FLEET_TMUX_SOCKET | resolved | every tmux call gets `-L $FLEET_TMUX_SOCKET` (tests use a private server). Unset: `lib/fleet_tmux_socket.sh` (and `.py`) picks a live `-L fleet` server holding the session, else a live default-socket one (empty: an older fleet), else `fleet`; both live: refused (#680). `default` names the default socket |
+| FLEET_TMUX_SOCKET_NAME | fleet | the socket name the resolver tries and a new fleet starts on (#680) |
+| FLEET_TMUX_SOCKET_LEGACY | empty | `1`: the fleet is on the default socket, skip the lookup. Set by the resolver and in each lane of such a fleet (#680) |
+| FLEET_LANE_TMUX_DIR | set per lane | a lane of a fleet with its own socket: `/tmp/fleet-lt-<uid>/<lane>`, the dir its decoy `TMUX` (`<dir>/no-fleet-server,<pid>,<idx>`) names; nothing listens there (#680) |
 | FLEET_STATE | `${XDG_STATE_HOME:-$HOME/.local/state}/fleet` | roster, inboxes, launch scripts |
 | FLEET_ROSTER_LOCK | `flock` when `flock` is on PATH, else `mkdir` | the roster write lock's mechanism (issue #224); every writer of one fleet must use the same one |
 | FLEET_ROSTER_LOCK_TIMEOUT | `30` | seconds a roster writer waits for the lock, then FAILs `could not lock ...` and writes nothing |
@@ -954,6 +957,8 @@ Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions
 
 ```
 fleet doctor install [--json]   read-only; exit 0 clean, 1 findings, 2 bad usage
+fleet tmux-socket               read-only (issue #680): which tmux server is the fleet's: its own `-L` socket, the default socket (an older fleet; it moves on its next server restart) or, exit 1, both
+fleet tmux-socket move --dry-run   prints the steps that move an older fleet to `tmux -L fleet` (lanes now, stop the old server from outside the fleet, fleet restore, attach, verify); without --dry-run refused, exit 1
 fleet doctor roles [--json]     roles.toml (issue #143): the check, then the resolved table; exit 0 valid or absent, 1 invalid
 fleet doctor adapters [--json]  the pinned ACP adapters (issue #300, lib/fleet_acp_adapters.py); asks the npm registry; exit 0 clean, 1 findings, 2 bad usage
 ```
@@ -2251,7 +2256,8 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   bounded at 20 s, output not shown but its last line on failure. Focus: CSI I / CSI O when they come, else
   `tmux display-message -p -t $TMUX_PANE '#{pane_active} #{window_active} #{session_attached}'` each second; a frame
   is drawn only on new data, a resize, a key or a focus change. Inside tmux (`$TMUX` and `$TMUX_PANE` set) it runs
-  `tmux -S <$TMUX socket> select-pane -t $TMUX_PANE -T BURN` once; FLEET_TMUX_SOCKET is not used for it.
+  `tmux -S <$TMUX socket> select-pane -t $TMUX_PANE -T BURN` once; the socket is `$FLEET_TMUX_SOCKET_PATH` when set, else the `$TMUX`
+  socket (#680: lanes of a fleet with its own socket carry a decoy `$TMUX`); FLEET_TMUX_SOCKET is not used for it.
 
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 
@@ -2344,6 +2350,12 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
     on stderr, exit 1, and with `$FLEET_STATE` a directory one JSON row appended to `$FLEET_STATE/tmux-guard.jsonl`
     (`at`, `lane`, `cmd`, `argv`, `target`, `reason`, `tmux_tmpdir`, `cwd`, `parent`); a write failure is ignored.
     `lib/pr-shim/zdotdir/after.zsh` keeps the dir first unless both switches are 0.
+  - The decoy `TMUX` (issue #680): on a fleet with its own socket (`FLEET_TMUX_SOCKET` resolved non-empty) and
+    `FLEET_TMUX_GUARD` not 0, the lane script, after the `FLEET_TMUX_SOCKET_PATH` line, sets
+    `FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-<uid>/<lane>` (mode 700) and `TMUX=$FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>`
+    (the pid and index kept from the real value). Nothing listens there, so a tmux that skips the guard reaches no
+    server. The lane script also carries `FLEET_TMUX_SOCKET=<name>`, or `FLEET_TMUX_SOCKET_LEGACY=1` on an older
+    default-socket fleet (no decoy; the private `TMUX_TMPDIR` above instead).
   - Codex login shells (issue #238): a codex lane's script also has
     `[ "${ZDOTDIR:-}" = <zd> ] || { [ -z "${ZDOTDIR+x}" ] || export FLEET_USER_ZDOTDIR="$ZDOTDIR"; export ZDOTDIR=<zd>; }`
     with `<zd>` = `<kit>/lib/pr-shim/zdotdir` (left out only when both `FLEET_PR_SHIM=0` and `FLEET_TMUX_GUARD=0` at launch). Each of its `.zshenv`,

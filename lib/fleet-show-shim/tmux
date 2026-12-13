@@ -33,4 +33,21 @@ if [ -z "$real" ]; then
   unset IFS
 fi
 [ -n "$real" ] || { echo "fleet-show-shim: no real tmux" >&2; exit 127; }
+# issue #680: lanes carry a decoy $TMUX on a fleet with its own socket, so name the server with -L unless the caller
+# already did (-L or -S among the leading options, before the command); a $TMUX naming a live socket is the pane's
+# own server and stays as it is
+if [ -n "${FLEET_TMUX_SOCKET:-}" ] && ! [ -S "${TMUX%%,*}" ]; then
+  named=0
+  skip=0
+  for a in "$@"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case $a in
+      -L|-S) named=1; break ;;
+      -f|-c|-T) skip=1 ;;
+      -*) ;;
+      *) break ;;
+    esac
+  done
+  if [ "$named" = 0 ]; then exec "$real" -L "$FLEET_TMUX_SOCKET" "$@"; fi
+fi
 exec "$real" "$@"

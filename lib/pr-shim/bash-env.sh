@@ -15,6 +15,10 @@ if [ -n "${FLEET_USER_BASH_ENV:-}" ] && [ "$FLEET_USER_BASH_ENV" != "${BASH_ENV:
    case $FLEET_USER_BASH_ENV in */lib/pr-shim/bash-env.sh) false ;; *) true ;; esac; then
   . "$FLEET_USER_BASH_ENV"
 fi
+# issue #680: tmux uses /tmp when TMUX_TMPDIR is not a directory; a lane's private one may be gone since lane start
+if [ -n "${FLEET_LANE_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$FLEET_LANE_TMUX_TMPDIR" ] && [ ! -d "$TMUX_TMPDIR" ]; then
+  (umask 077; mkdir -p "$TMUX_TMPDIR") 2>/dev/null
+fi
 if shopt -q login_shell 2>/dev/null && { [ "${FLEET_PR_SHIM:-1}" != 0 ] || [ "${FLEET_TMUX_GUARD:-1}" != 0 ]; }; then
   _fleet_s=${BASH_SOURCE[0]:-${BASH_ENV:-}}
   _fleet_s=${_fleet_s%/*}

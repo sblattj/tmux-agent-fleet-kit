@@ -101,7 +101,7 @@
 set -euo pipefail
 
 SESSION=${FLEET_TMUX_SESSION:-fleet}
-SOCKET=${FLEET_TMUX_SOCKET:-}
+SOCKET=${FLEET_TMUX_SOCKET:-}  # issue #680: settled by fleet_tmux_socket_resolve below
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 ROSTER=$STATE/roster.json
 PARK_WAIT=${FLEET_PARK_WAIT:-20}
@@ -112,6 +112,7 @@ PARK_CC_GAP=${FLEET_PARK_CC_GAP:-1}    # issue #290: seconds between park's two 
 export FLEET_STATE=$STATE FLEET_TMUX_SESSION=$SESSION FLEET_TMUX_SOCKET=$SOCKET
 export FLEET_CLAUDE_HOME=${FLEET_CLAUDE_HOME:-$HOME/.claude} CODEX_HOME=${CODEX_HOME:-$HOME/.codex}
 HERE=$(cd "$(dirname "$0")" && pwd -P)
+. "$HERE/../lib/fleet_tmux_socket.sh"; fleet_tmux_socket_resolve || exit 1  # issue #680: the fleet's own -L socket, or an old default one
 . "$HERE/../lib/fleet_procs.sh"  # issue #479: stop_procs / reap_procs, the lane's own process tree
 . "$HERE/../lib/fleet_cli_bin.sh"  # issue #125: FLEET_<CLI>_BIN, PATH, then the standard install dirs
 # the python helpers run `opencode export`: hand them the resolved binary, so a shell without it on PATH still works

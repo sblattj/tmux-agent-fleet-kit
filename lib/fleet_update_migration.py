@@ -339,7 +339,8 @@ class Ctx:
         self.install_root = Path(install_root).resolve()
         self.socket = env.get("FLEET_TMUX_SOCKET") or None
         self.session = env.get("FLEET_TMUX_SESSION") or "fleet"
-        server = os.path.basename((env.get("TMUX") or "").split(",")[0])
+        # issue #680: lanes carry a decoy $TMUX on a fleet with its own socket; the real path is FLEET_TMUX_SOCKET_PATH
+        server = os.path.basename(env.get("FLEET_TMUX_SOCKET_PATH") or (env.get("TMUX") or "").split(",")[0])
         same_server = server and (self.socket is None or self.socket == server)
         self.pane = env.get("TMUX_PANE") if same_server else None  # where the update was typed, if in this fleet
         self.env = {key: value for key, value in env.items() if key not in LANE_IDENTITY}

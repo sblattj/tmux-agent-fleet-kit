@@ -36,6 +36,7 @@ OS=${FLEET_REMOTE_OS:-$(uname -s)}
 STATE=${FLEET_STATE:-$HOME/.local/state/fleet}
 SESSION=${FLEET_TMUX_SESSION:-fleet}
 SOCKET=${FLEET_TMUX_SOCKET:-}
+. "$(cd "$(dirname "$0")" && pwd -P)/../lib/fleet_tmux_socket.sh"  # issue #680
 
 if [ -n "$SB" ]; then
   [ -d "$SB/bin" ] || die "FLEET_REMOTE_SANDBOX=$SB has no bin/"
@@ -624,6 +625,9 @@ cmd_verify() {
 
 [ $# -ge 1 ] || usage 1
 sub=$1; shift
+# the fleet's socket, looked up only for the steps that talk to or name the fleet's tmux; ssh-path, add-key and
+# root-script never probe tmux (issue #680)
+case $sub in setup|status|qr|off|attach-line|verify) fleet_tmux_socket_resolve || exit 1 ;; esac
 case $sub in
   setup) cmd_setup "$@" ;;
   status) cmd_status "$@" ;;

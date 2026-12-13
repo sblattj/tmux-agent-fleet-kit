@@ -11,7 +11,8 @@
 # (0) control: the same login shells without the lane's ZDOTDIR and BASH_ENV reach the fake tmux directly (bypass)
 # (1) zsh -lc and bash -lc in every CLI's lane env resolve tmux to the guard and reach the fake tmux through it
 # (2) on a default-socket fleet the same with TMUX unset, or with tmux by its full path, get the lane's private
-#     TMUX_TMPDIR (/tmp/fleet-lt-UID/<lane>); a fleet on its own FLEET_TMUX_SOCKET gets none
+#     TMUX_TMPDIR (/tmp/fleet-lt-UID/<lane>); a fleet on its own FLEET_TMUX_SOCKET gets none (its lanes get a decoy
+#     TMUX instead, #680: test_tmux_socket_own.sh)
 # (3) a dir ahead of the shim when the shell starts (PATH="$stub:$PATH" zsh -lc) still wins under zsh: tmux and fleet
 # (4) the kit's own tmux calls in a lane (bin/fleet, lib/fleet_mesh.py) get the fleet's TMUX_TMPDIR back; one the
 #     caller set itself is kept
@@ -79,12 +80,14 @@ ZSH=; for z in /bin/zsh /usr/bin/zsh; do [ -x "$z" ] && { ZSH=$z; break; }; done
 BASH_BIN=/bin/bash
 
 # the env lines of a lane script, from a dry-run launch in a decoy fleet: no tmux server, no host state, no real tmux
-lane_env() {  # lane_env <cli> <name> [socket] -> $T/<name>.env
-  local sock=(); [ -n "${3:-}" ] && sock=(FLEET_TMUX_SOCKET="$3")
+lane_env() {  # lane_env <cli> <name> [socket, default: default] -> $T/<name>.env
+  # #680: a fleet with no socket named runs on tmux -L fleet now; FLEET_TMUX_SOCKET=default is the older
+  # default-socket fleet these cases are about (#673's private TMUX_TMPDIR), and it skips the launcher's socket probe
+  local sock=(FLEET_TMUX_SOCKET="${3:-default}")
   env -i HOME="$H" PATH="$T/bins:$BASE" FLEET_STATE="$T/state" FLEET_CONFIG_DIR="$H/.config/fleet" \
     FLEET_ROLES_FILE="$T/no-roles.toml" TMUX=/fake/fleet.sock,1,0 ${sock[@]+"${sock[@]}"} \
     "$KIT/bin/fleet" launch --dry-run --cli "$1" --dir "$T/work" "$2" prompt "hello" 2>/dev/null \
-    | sed -n '/^export PATH=/,/^mkdir -p/p' | sed '$d' > "$T/$2.env"
+    | sed -n '/^export FLEET_NAME=/,/^mkdir -p/p' | sed '$d' > "$T/$2.env"
   [ -s "$T/$2.env" ]
 }
 # run one command in a lane-like env: the lane script's env lines, then the command, under the decoy HOME. The tmux

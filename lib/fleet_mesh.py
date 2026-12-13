@@ -683,7 +683,8 @@ def tmux_literal(text):
 def _tmux_argv(*args):
     """-u: without a UTF-8 locale (LC_ALL=C, or none set) tmux prints _ for each tab and non-ASCII character of a format
     or an option. Don't use it to attach a client: there -u changes what the human's terminal gets."""
-    sock = os.environ.get("FLEET_TMUX_SOCKET")
+    import fleet_tmux_socket  # issue #680: the fleet's own -L socket, or an old fleet's default one
+    sock = fleet_tmux_socket.ensure()
     return ["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args)
 
 

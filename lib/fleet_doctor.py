@@ -43,7 +43,9 @@ roles/<role>.md (desk-role, issue #590: the guard is read live on every call, th
 the installed whosaid against the minimum the box's outbox.json needs (whosaid, issue #599: `whosaid --version` runs
 once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on PATH is optional), and the lane
 login shells (tmux-guard, issue #673: a `zsh -lc` and a `bash -lc` with the lane's PATH, ZDOTDIR and BASH_ENV and
-your own profile must find lib/pr-shim/tmux; a profile that puts another tmux first blocks). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
+your own profile must find lib/pr-shim/tmux; a profile that puts another tmux first blocks), and the tmux socket (tmux-socket, issue
+#680: ok on the fleet's own tmux -L socket, where a full-path, env -i and /bin/sh -l tmux with a lane's env each
+miss the fleet session; hint on an old default-socket fleet; blocks when both servers hold the session). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
 Issue #284: the Claude and agy items appear only for a CLI the kit is in use for: listed in FLEET_CLIS (env or
 rules.env; when set it is the whole answer), else an install marker ($FLEET_CONFIG_DIR/installed/<cli>), a roster lane
 with that cli, or the kit's own files in its config. Any other CLI with a config dir here is one `optional` cli item.
@@ -56,9 +58,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -726,6 +730,73 @@ def check_tmux_guard_login():
     return out
 
 
+def check_tmux_socket():
+    """issue #680: the fleet's tmux server is on its own socket (tmux -L fleet), so a lane's decoy TMUX leaves a
+    full-path tmux, an env -i or env -u TMUX_TMPDIR tmux and a /bin/sh -l tmux nothing to reach. ok on its own socket
+    (and each of the three, run with a lane's env, misses the fleet session); hint on an old default-socket fleet (it
+    moves the next time its server starts); blocks when both servers hold the session (bin/fleet refuses then)."""
+    sys.path.insert(0, HERE)
+    import fleet_tmux_socket
+    sess = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
+    name = "the fleet tmux server is on its own socket"
+    # before any tmux call: tmux silently uses /tmp when TMUX_TMPDIR is not a directory, and cannot use a socket path
+    # past sun_path (104 bytes on macOS, 108 on Linux, the NUL included)
+    base = os.environ.get("FLEET_SERVER_TMUX_TMPDIR") or os.environ.get("TMUX_TMPDIR") or "/tmp"
+    if not os.path.isdir(base):
+        return [item("tmux-socket", name, base, "blocks", "mkdir -p it, or unset TMUX_TMPDIR",
+                     "TMUX_TMPDIR is not a directory, so tmux falls back to /tmp without a word")]
+    want = os.environ.get("FLEET_TMUX_SOCKET") or ""
+    want = os.environ.get("FLEET_TMUX_SOCKET_NAME") or "fleet" if want in ("", "default") else want
+    for cand in sorted({want, "default"}):
+        spath = os.path.join(base, "tmux-%d" % os.getuid(), cand)
+        if len(spath.encode()) > 103:
+            return [item("tmux-socket", name, spath, "blocks", "set a shorter TMUX_TMPDIR (or FLEET_TMUX_SOCKET_NAME)",
+                         "the socket path is %d bytes; macOS allows 103, so tmux cannot start or reach the server there"
+                         % len(spath.encode()))]
+    sock, err = fleet_tmux_socket.pick()
+    if err:
+        return [item("tmux-socket", name, "tmux", "blocks", "fleet tmux-socket (then stop the server you do not want)",
+                     err.replace("FAIL tmux socket: ", ""))]
+    if not sock or sock == "default":
+        return [item("tmux-socket", name, "tmux -L default", "hint", "fleet tmux-socket move --dry-run",
+                     "an old fleet on the default socket: it moves to tmux -L %s the next time its server starts; "
+                     "until then a full-path, env -i or /bin/sh -l tmux in a lane can still reach it"
+                     % (os.environ.get("FLEET_TMUX_SOCKET_NAME") or "fleet"))]
+    if not fleet_tmux_socket._has(sock, sess):
+        return [item("tmux-socket", name, "tmux -L " + sock, "optional",
+                     detail="no server yet; the next fleet desks up starts it there")]
+    out = [item("tmux-socket", name, "tmux -L " + sock, "ok")]
+    real = shutil.which("tmux", path=os.pathsep.join(d for d in os.environ.get("PATH", "").split(os.pathsep)
+                                                     if "pr-shim" not in d)) or "tmux"
+    tmp = tempfile.mkdtemp(prefix="fleet-doctor-tmux-")
+    try:
+        env = lane_shell_env()
+        env["TMUX"] = os.path.join(tmp, "no-fleet-server") + ",1,0"
+        # env -i: a stripped env lands on the default socket; the one in the fleet's own TMUX_TMPDIR is the strict
+        # case (it is /tmp's unless the server runs with another), and a test's private dir keeps the probe there
+        probes = (("a full-path tmux", [real, "has-session", "-t", "=" + sess], env),
+                  ("env -i tmux", ["env", "-i", "PATH=" + env["PATH"], "TMUX_TMPDIR=" + base, real, "has-session",
+                                   "-t", "=" + sess], env),
+                  ("/bin/sh -l tmux", ["/bin/sh", "-lc", 'tmux has-session -t "=$1"', "sh", sess], env))
+        for label, argv, e in probes:
+            pname = "%s in a lane misses the fleet server" % label
+            try:
+                rc = subprocess.run(argv, env=e, stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=20).returncode
+            except (OSError, subprocess.TimeoutExpired) as ex:
+                out.append(item("tmux-socket", pname, argv[0], "hint", detail="could not run it: %s" % ex))
+                continue
+            if rc == 0:
+                out.append(item("tmux-socket", pname, argv[0], "blocks",
+                                "file an issue on the kit with this line: %s with a lane's env reached the fleet "
+                                "session %s" % (label, sess), "reached the fleet session %s" % sess))
+            else:
+                out.append(item("tmux-socket", pname, argv[0], "ok"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
 def claude_settings_paths():
     """The user and managed Claude settings files every lane inherits."""
     cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
@@ -1204,7 +1275,7 @@ def doctor():
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
         items += check_agy_settings()
-    return items + check_tmux_guard_login() + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
 
 
 def roles_main(rest):

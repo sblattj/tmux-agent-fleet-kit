@@ -380,6 +380,7 @@ test_tmux_guard_private_socket.sh	1.2
 test_tmux_literal.py	0.8
 test_tmux_prefix2.py	6.0
 test_tmux_locale.py	7.0
+test_tmux_socket_own.sh	40.0
 test_trailer_hooks.sh	0.9
 test_ui.py	29.7
 test_ui_app.py	4.0

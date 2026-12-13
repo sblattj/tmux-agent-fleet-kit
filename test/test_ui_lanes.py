@@ -108,7 +108,8 @@ class LanesCtx(UiCase):
         self.call()
         self.assertEqual(snap(), before)
         for argv in self.tmux_calls():
-            self.assertIn(argv[0], ("list-panes", "capture-pane"), argv)
+            # has-session: the read-only probe that finds the fleet's socket (#680)
+            self.assertIn(argv[0], ("list-panes", "capture-pane", "has-session"), argv)
 
     def test_last_at_from_transcript(self):
         lanes = by_name(self.call())

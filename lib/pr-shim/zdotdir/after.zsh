@@ -9,6 +9,10 @@
 # - ZDOTDIR stays on this dir after startup: codex's shell snapshot sources "${ZDOTDIR:-$HOME}/.zshrc" itself once
 #   the login startup is done, so that source has to come through this dir's .zshrc too. Every file here hands on to
 #   the user's own, so a shell started later from a lane command gets the same setup plus the shim.
+# issue #680: tmux uses /tmp when TMUX_TMPDIR is not a directory; a lane's private one may be gone since lane start
+if [[ -n ${FLEET_LANE_TMUX_TMPDIR-} && ${TMUX_TMPDIR-} == $FLEET_LANE_TMUX_TMPDIR && ! -d $TMUX_TMPDIR ]]; then
+  (umask 077; mkdir -p -- "$TMUX_TMPDIR") 2>/dev/null
+fi
 [[ $ZDOTDIR == $_fleet_zd ]] || _fleet_user_zd=$ZDOTDIR
 ZDOTDIR=$_fleet_zd
 if [[ ${FLEET_PR_SHIM:-1} != 0 || ${FLEET_TMUX_GUARD:-1} != 0 ]]; then  # string edit, not path=(...): under a user's `typeset -U path` an array

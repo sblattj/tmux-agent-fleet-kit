@@ -23,8 +23,13 @@
 #   in front after the profile runs. On a default-socket fleet every lane also gets a private TMUX_TMPDIR, so a tmux
 #   that skips the guard with TMUX unset (`env -u TMUX /path/to/tmux ...`, /bin/sh -l) finds an empty dir, not the
 #   fleet's server.
+# - Own socket (issue #680): a fleet started by this kit runs on its own socket (tmux -L fleet), and each of its lanes
+#   gets a decoy TMUX (FLEET_LANE_TMUX_DIR/no-fleet-server,<pid>,<idx>) after FLEET_TMUX_SOCKET_PATH is captured. So a
+#   tmux that skips this guard (a full path, env -i or env -u TMUX_TMPDIR, /bin/sh -l) reaches the decoy or the
+#   default socket, never the fleet. Kit calls name the server with -L "$FLEET_TMUX_SOCKET". An old fleet on the
+#   default socket keeps the private TMUX_TMPDIR above until it moves (fleet tmux-socket move --dry-run).
 # - Not covered: tmux commands run from a config file, a control-mode client or run-shell inside the server, and a
-#   tmux binary called by its full path while $TMUX is set (a codex lane's PreToolUse hook covers that one, #672).
+#   lane that names the fleet's socket itself (tmux -L fleet, or -S with its path).
 me=${BASH_SOURCE[0]}
 
 # the real tmux comes from the PATH entries after the first one whose tmux is this guard (issue #286). A PATH entry is
@@ -77,6 +82,20 @@ while [ "$i" -lt "$n" ]; do
   done
   i=$((i + 1))
 done
+
+# issue #680: tmux silently uses /tmp when TMUX_TMPDIR is not a directory, which on an older default-socket fleet is
+# the fleet's own socket dir. The lane's private dir (FLEET_LANE_TMUX_TMPDIR, made at lane start) may be gone since (a
+# /tmp cleaner, a test's rm): make it again. Any other missing TMUX_TMPDIR is refused, unless -S names the socket or
+# $TMUX does (tmux reads neither TMUX_TMPDIR nor /tmp then).
+if [ -n "${TMUX_TMPDIR:-}" ] && [ ! -d "$TMUX_TMPDIR" ] && [ "$hasS" = 0 ] && { [ "$hasL" = 1 ] || [ -z "${TMUX:-}" ]; }; then
+  if [ "$TMUX_TMPDIR" = "${FLEET_LANE_TMUX_TMPDIR:-}" ]; then
+    (umask 077; mkdir -p "$TMUX_TMPDIR") 2>/dev/null
+  fi
+  if [ ! -d "$TMUX_TMPDIR" ]; then
+    printf 'tmux guard: refused: TMUX_TMPDIR %s is not a directory, so tmux would use /tmp instead (issue #680). Make it first, or name the socket with -S\n' "$TMUX_TMPDIR" >&2
+    exit 1
+  fi
+fi
 
 kill= cmd=1
 while [ "$i" -lt "$n" ]; do

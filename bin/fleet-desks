@@ -121,11 +121,12 @@
 set -euo pipefail
 
 SESSION=${FLEET_TMUX_SESSION:-fleet}
-SOCKET=${FLEET_TMUX_SOCKET:-}
+SOCKET=${FLEET_TMUX_SOCKET:-}  # issue #680: settled by fleet_tmux_socket_resolve below
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 HUMAN=${FLEET_HUMAN:-the human}
 ROSTER=$STATE/roster.json
 BINDIR=$(cd "$(dirname "$0")" && pwd -P)
+. "$BINDIR/../lib/fleet_tmux_socket.sh"; fleet_tmux_socket_resolve || exit 1  # issue #680: the fleet's own -L socket, or an old default one
 FLEET=$BINDIR/fleet
 
 desk_layout() {
@@ -336,6 +337,10 @@ left_down() { # desk -> the line for a desk this run may not launch
   echo "$1 not in $only_src: left down$how"
 }
 [ -d "$dir" ] || die "directory does not exist: $dir"
+# issue #680: an old fleet on the default socket keeps it until its server restarts; say so once per desks up
+if [ -z "$SOCKET" ] || [ "$SOCKET" = default ]; then
+  echo "NOTE tmux socket: this fleet runs on the default tmux socket; it moves to its own socket (tmux -L ${FLEET_TMUX_SOCKET_NAME:-fleet}) on its next server restart. Steps: fleet tmux-socket move --dry-run"
+fi
 # issue #677: live() counts a pane whose owner can't be told as live, so a desk on it would be reported 'already live'
 # and never started. A server with no session (or none at all) has no panes, so its desks are down; only when tmux
 # itself can't answer, or a desk's pane can't be read, does desks up say so and stop before it launches anything

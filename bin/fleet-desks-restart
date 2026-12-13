@@ -55,12 +55,13 @@
 set -euo pipefail
 
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
-SOCKET=${FLEET_TMUX_SOCKET:-}
+SOCKET=${FLEET_TMUX_SOCKET:-}  # issue #680: settled by fleet_tmux_socket_resolve below
 SESSION=${FLEET_TMUX_SESSION:-fleet}
 BG=${FLEET_BG_SESSION:-fleet-bg}
 ROSTER=$STATE/roster.json
 BINDIR=$(cd "$(dirname "$0")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
+. "$ROOT/lib/fleet_tmux_socket.sh"; fleet_tmux_socket_resolve || exit 1  # issue #680: the fleet's own -L socket, or an old default one
 FLEET=$BINDIR/fleet
 CHOME=${FLEET_CLAUDE_HOME:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}}
 poll_default=${FLEET_DESKS_RESTART_POLL:-3}  # --poll's default; tests shorten it: FLEET_DESKS_RESTART_POLL (issue #611)

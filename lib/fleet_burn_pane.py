@@ -1230,9 +1230,12 @@ def frame_width(width_arg, columns):
 
 
 def own_tmux(*args):
-    """tmux on the server this pane runs in ($TMUX's socket, not FLEET_TMUX_SOCKET: another server can have a pane
-    with the same %N), aimed at this pane only; None outside tmux."""
-    sock, pane = (os.environ.get("TMUX") or "").split(",")[0], os.environ.get("TMUX_PANE") or ""
+    """tmux on the server this pane runs in ($FLEET_TMUX_SOCKET_PATH, else $TMUX's socket; not FLEET_TMUX_SOCKET:
+    another server can have a pane with the same %N), aimed at this pane only; None outside tmux."""
+    # issue #680: lanes carry a decoy $TMUX on a fleet with its own socket; the real socket path is in
+    # FLEET_TMUX_SOCKET_PATH (an old fleet has none, and its $TMUX is real)
+    sock = os.environ.get("FLEET_TMUX_SOCKET_PATH") or (os.environ.get("TMUX") or "").split(",")[0]
+    pane = os.environ.get("TMUX_PANE") or ""
     if not sock or not pane.startswith("%"):
         return None
     return ["tmux", "-u", "-S", sock] + [pane if a == "{pane}" else a for a in args]

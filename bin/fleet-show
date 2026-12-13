@@ -55,7 +55,12 @@ fi
 # the real tmux, resolved before the shim fronts PATH; our own reads use it directly
 REAL_TMUX=$(command -v tmux 2>/dev/null || true)
 CHAFA=${FLEET_CHAFA_BIN:-chafa}
-tq() { [ -n "$REAL_TMUX" ] || return 1; "$REAL_TMUX" "$@"; }
+# issue #680: a fleet with its own socket gives lanes a decoy $TMUX, so name the server with -L; a $TMUX that names a
+# live socket is the pane's own server (fleet show in any tmux pane), and that one wins
+tq() {
+  [ -n "$REAL_TMUX" ] || return 1
+  if [ -n "${FLEET_TMUX_SOCKET:-}" ] && ! [ -S "${TMUX%%,*}" ]; then "$REAL_TMUX" -L "$FLEET_TMUX_SOCKET" "$@"; else "$REAL_TMUX" "$@"; fi
+}
 
 kitty_term() { case ${1:-} in xterm-ghostty|xterm-kitty|ghostty|kitty|kitty-*) return 0 ;; esac; return 1; }
 

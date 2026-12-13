@@ -15,6 +15,8 @@
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
 #   fleet layout                                        print the tmux window/pane map
+#   fleet tmux-socket [move --dry-run]                  which tmux server is the fleet's (issue #680); move --dry-run prints the steps
+#                                                       that move an older default-socket fleet to tmux -L fleet (never runs them)
 #   fleet status-label [FORMAT|--reset]                 the fleet session's status-left: save FORMAT to $FLEET_STATE/status-label and apply it
 #                                                       (session scope, length auto-sized); --reset unsets it; no argument shows saved and live;
 #                                                       FLEET_STATUS_LABEL overrides the file
@@ -247,13 +249,8 @@ KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: s
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
 STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH"
 
-# issue #673: inside a lane TMUX_TMPDIR is the lane's private dir (see the lane script); the kit's own tmux calls use
-# the fleet's again. A TMUX_TMPDIR the caller set itself (a test's sandbox) is kept.
-if [ -n "${FLEET_LANE_TMUX_TMPDIR:-}" ] && [ "${TMUX_TMPDIR:-}" = "$FLEET_LANE_TMUX_TMPDIR" ]; then
-  if [ -n "${FLEET_SERVER_TMUX_TMPDIR:-}" ]; then export TMUX_TMPDIR=$FLEET_SERVER_TMUX_TMPDIR; else unset TMUX_TMPDIR; fi
-fi
 SESSION=${FLEET_TMUX_SESSION:-fleet}
-SOCKET=${FLEET_TMUX_SOCKET:-}
+SOCKET=${FLEET_TMUX_SOCKET:-}  # issue #680: the resolver below (lib/fleet_tmux_socket.sh) settles it before any command
 STATE=${FLEET_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet}
 AGY_HOME=${FLEET_AGY_HOME:-$HOME/.gemini}
 HUMAN=${FLEET_HUMAN:-the human}
@@ -265,6 +262,7 @@ while [ -L "$SELF" ]; do
 done
 BINDIR=$(cd "$(dirname "$SELF")" && pwd -P)
 ROOT=$(cd "$BINDIR/.." && pwd -P)
+. "$ROOT/lib/fleet_tmux_socket.sh"  # issue #680: fleet_tmux_socket_resolve; #673: the lane TMUX_TMPDIR put back
 . "$ROOT/lib/fleet_cli_bin.sh"  # fleet_cli_bin: FLEET_<CLI>_BIN, PATH, then the standard install dirs (issue #125)
 . "$ROOT/lib/fleet_node_candidates.sh"  # fleet_node_find: the login shell's node, else fnm, nvm, Homebrew (#473)
 . "$ROOT/lib/fleet_procs.sh"  # stop_procs / reap_procs: a lane's own process tree, shared with fleet park (#479)
@@ -1671,7 +1669,8 @@ cmd_launch() {
   esac
   if [ "$cli" = opencode ] && [ -n "$longfile" ]; then pre=$(long_text_try "$longfile" "$longshort" "$cmd"); fi
   if [ "$cli" = opencode ]; then opencode_lane_config; fi
-  [ -z "$SOCKET" ] || extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"
+  # issue #680: a lane never looks the socket up again; FLEET_TMUX_SOCKET_LEGACY=1 marks an old default-socket fleet
+  if [ -n "$SOCKET" ]; then extra="$extra FLEET_TMUX_SOCKET=$(printf '%q' "$SOCKET")"; else extra="$extra FLEET_TMUX_SOCKET_LEGACY=1"; fi
   # issue #591: the launcher's config dir, never the tmux server's (its env is whatever the first launch had)
   extra="$extra FLEET_CONFIG_DIR=$(printf '%q' "$FLEET_CONFIG_DIR")"
   [ -z "${FLEET_CODEX_BIN:-}" ] || extra="$extra FLEET_CODEX_BIN=$(printf '%q' "$FLEET_CODEX_BIN")"
@@ -1691,9 +1690,9 @@ agy_type() {
     sleep 1
     if python3 $(printf '%q' "$ROOT/lib/fleet_mesh.py") agy-ready \"\$TMUX_PANE\" >/dev/null 2>&1 && sleep 3 &&
       python3 $(printf '%q' "$ROOT/lib/fleet_mesh.py") agy-ready \"\$TMUX_PANE\" >/dev/null 2>&1; then
-      tmux send-keys -t \"\$TMUX_PANE\" -l -- \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//; s/;\$/\\\\;/')\"
+      tmux \${FLEET_TMUX_SOCKET:+-L \"\$FLEET_TMUX_SOCKET\"} send-keys -t \"\$TMUX_PANE\" -l -- \"\$(tr '\\n' ' ' < $q_txt | sed 's/ *\$//; s/;\$/\\\\;/')\"
       sleep 1
-      tmux send-keys -t \"\$TMUX_PANE\" Enter
+      tmux \${FLEET_TMUX_SOCKET:+-L \"\$FLEET_TMUX_SOCKET\"} send-keys -t \"\$TMUX_PANE\" Enter
       fl \"$name typed its /goal\"
       return 0
     fi
@@ -1796,6 +1795,19 @@ case \${BASH_ENV:-} in $q_be) ;; */lib/pr-shim/bash-env.sh) export BASH_ENV=$q_b
 export FLEET_LANE_TMUX_TMPDIR=/tmp/fleet-lt-\$(id -u)/$(printf '%q' "$name")
 (umask 077; mkdir -p \"\$FLEET_LANE_TMUX_TMPDIR\") && export TMUX_TMPDIR=\"\$FLEET_LANE_TMUX_TMPDIR\""
   fi
+  # issue #680: on a fleet with its own socket (-L), the lane's TMUX names a decoy socket in a private dir under /tmp, not
+  # the fleet server. A tmux that skips the guard and names no server (a full path, /bin/sh -l, a script file, sh -c)
+  # reads TMUX and finds nothing; one with TMUX stripped (env -i) goes to the default socket, which is not the fleet's.
+  # The CLIs still see TMUX set (terminal detection, OSC passthrough), TMUX_PANE stays, and the real socket stays in
+  # FLEET_TMUX_SOCKET_PATH (set above, for the guard and the kit). The kit's own calls name the server with
+  # -L $FLEET_TMUX_SOCKET. FLEET_TMUX_GUARD=0 leaves TMUX alone; a --env TMUX=... is exported after this, so it wins.
+  if [ "${FLEET_TMUX_GUARD:-1}" != 0 ] && [ -n "$SOCKET" ]; then
+    prpath="$prpath
+if [ -n \"\${TMUX:-}\" ]; then
+  export FLEET_LANE_TMUX_DIR=/tmp/fleet-lt-\$(id -u)/$(printf '%q' "$name")
+  (umask 077; mkdir -p \"\$FLEET_LANE_TMUX_DIR\") && export TMUX=\"\$FLEET_LANE_TMUX_DIR/no-fleet-server,\${TMUX#*,}\"
+fi"
+  fi
   # issue #473: a pane gets the PATH of the process that ran fleet. When that has no node (ssh -T, a scheduled job), add
   # the dir of the node the login shell finds, else the first of node_candidates (an fnm or nvm set up only in .zshrc).
   # It goes last, so the shim dir stays first and nothing is shadowed. Looked up again at every launch, never stored.
@@ -1821,7 +1833,7 @@ command -v node >/dev/null 2>&1 || export PATH=\"\$PATH\":$(printf '%q' "$nodedi
     # Sample the terminal before the wrapper exits and tmux removes its pane. Persist only the verdict.
     oc_exit=$(cat <<EOF
 $(declare -f opencode_remote_auth)
-if [ "\$rc" != 0 ] && tmux capture-pane -p -J -t "\$TMUX_PANE" 2>/dev/null | opencode_remote_auth; then
+if [ "\$rc" != 0 ] && tmux \${FLEET_TMUX_SOCKET:+-L "\$FLEET_TMUX_SOCKET"} capture-pane -p -J -t "\$TMUX_PANE" 2>/dev/null | opencode_remote_auth; then
   fl "\$FLEET_NAME remote config sign-in pane=\$TMUX_PANE"
 fi
 EOF
@@ -3013,11 +3025,62 @@ cmd_status_label() {
   esac
 }
 
+# issue #680: fleet tmux-socket [status] | move --dry-run. Read-only: which tmux server is the fleet's, and the steps
+# that move an old default-socket fleet to its own -L socket. The move is never run for the human: stopping the old
+# server ends every pane, the shell that runs it included.
+cmd_tmux_socket() {
+  local own=${FLEET_TMUX_SOCKET_NAME:-fleet} verb=${1:-status}
+  case $verb in
+    status)
+      if [ "${FLEET_TMUX_SOCKET_SPLIT:-}" = 1 ]; then fleet_tmux_socket_pick >/dev/null; return 1; fi
+      if [ -z "$SOCKET" ] || [ "$SOCKET" = default ]; then
+        echo "tmux socket: the default socket (session $SESSION). An old fleet: it moves to its own socket (tmux -L $own) the next time its server starts. Until then a full-path, env -i or /bin/sh -l tmux in a lane can reach it. Steps: fleet tmux-socket move --dry-run"
+      elif env -u TMUX tmux -L "$SOCKET" has-session -t "=$SESSION" 2>/dev/null; then
+        echo "tmux socket: tmux -L $SOCKET (session $SESSION, its own socket). Attach: fleet attach, or tmux -L $SOCKET attach"
+      else
+        echo "tmux socket: tmux -L $SOCKET (no server yet; the next fleet desks up or fleet restore starts it there)"
+      fi ;;
+    move)
+      [ "${2:-}" = --dry-run ] || die "fleet tmux-socket move only prints the steps (--dry-run): stopping the old server ends every pane, so a human or ROUTE runs them from a terminal outside the fleet"
+      if [ -n "$SOCKET" ] && [ "$SOCKET" != default ]; then
+        echo "nothing to move: the fleet is on tmux -L $SOCKET"; return 0
+      fi
+      local lanes='(roster empty)'
+      [ -s "$ROSTER" ] && lanes=$(jq -r 'to_entries[] | "    \(.key): role \(.value.role // "?"), cli \(.value.cli // "?"), status \(.value.status // "?")"' "$ROSTER" 2>/dev/null)
+      cat <<EOF
+Move the fleet (session $SESSION) from the default tmux socket to tmux -L $own (issue #680). Dry run: nothing is done.
+Run steps 3 to 7 from a terminal OUTSIDE the fleet (not a fleet pane: it dies with the old server).
+  1. Install the release with #680 everywhere this fleet runs (fleet doctor install shows the tmux-socket item).
+  2. Let in-flight work settle: no lane mid-push or mid-send. Lanes keep their roster rows, goal files and inboxes;
+     an active-goal worker is reopened on its own session id, and a parked one stays parked. Lanes now:
+$lanes
+  3. Stop the old server, from outside the fleet:  tmux -L default kill-server
+     (every lane and desk exits; their wrappers log the signal, which fleet restore reads)
+  4. Check the new pick:  env -u FLEET_TMUX_SOCKET fleet tmux-socket
+     (want: tmux -L $own, no server yet)
+  5. Bring it back:  fleet restore
+     (desks up --resume on tmux -L $own, each desk on its own session id, then every active-goal worker reopened)
+  6. Attach:  fleet attach   (or tmux -L $own attach; a bare tmux attach no longer finds the fleet)
+  7. Verify:  fleet tmux-socket; fleet doctor install (tmux-socket items ok); fleet ls
+Timers: a scheduled job with no FLEET_TMUX_SOCKET picks the new server by itself; one installed with FLEET_TMUX_SOCKET
+set keeps that value. Until step 3 nothing changes: the old fleet keeps working on the default socket.
+EOF
+      ;;
+    *) die "usage: fleet tmux-socket [status] | fleet tmux-socket move --dry-run" ;;
+  esac
+}
+
 [ $# -ge 1 ] || usage
 sub=$1; shift
 # `fleet decisions|learn|watch serve` are aliases of the hub (Q700): the hub URL for that tab, or start the hub.
 case $sub:${1:-} in
   decisions:serve|learn:serve|watch:serve) shift; exec python3 "$ROOT/lib/fleet_ui.py" alias "$sub" "$@" ;;
+esac
+# issue #680: which tmux server is the fleet's (its own -L socket, or an old fleet's default one). Refused when both hold
+# the fleet session, except for the commands that diagnose it.
+case $sub in
+  doctor|tmux-socket|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
+  *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
 case $sub in
   launch) cmd_launch "$@" ;;
@@ -3036,6 +3099,7 @@ case $sub in
   attach) cmd_attach "$@" ;;
   layout) cmd_layout ;;
   status-label) cmd_status_label "$@" ;;
+  tmux-socket) cmd_tmux_socket "$@" ;;  # issue #680
   stop) cmd_stop "$@" ;;
   acp) case ${1:-} in attach|handoff) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_acp_cli.py" "$@" ;; esac  # #297 mirror, #298 TUI
     [ $# -ge 2 ] || die "usage: fleet acp NAME prompt [--now] TEXT|cancel|stop|status|subscribe|check [--json] | fleet acp attach NAME [--here] [--focus] [--from LABEL] | fleet acp handoff NAME [--stop] [--here] [--no-reopen]"  # issue #291

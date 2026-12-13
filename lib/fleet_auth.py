@@ -127,6 +127,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import stat
 import sys
 import time
 import subprocess
@@ -785,7 +786,16 @@ def _ps(pid):
 
 
 def _tmux(*args):
-    return subprocess.run(["tmux"] + list(args), capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+    # issue #680: a fleet with its own socket gives lanes a decoy $TMUX, so name the server with -L; a $TMUX that names
+    # a live socket is the caller's own server (the pane it runs in), and that one wins
+    sock = os.environ.get("FLEET_TMUX_SOCKET", "")
+    own = os.environ.get("TMUX", "").split(",")[0]
+    try:
+        live = bool(own) and stat.S_ISSOCK(os.stat(own).st_mode)
+    except OSError:
+        live = False
+    pre = ["-L", sock] if sock and not live else []
+    return subprocess.run(["tmux"] + pre + list(args), capture_output=True, text=True, timeout=10, check=True).stdout.strip()
 
 
 def human_started(caller):

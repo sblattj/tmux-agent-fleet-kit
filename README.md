@@ -928,8 +928,23 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   socket the fleet may run on. The fleet's own value is kept in `FLEET_SERVER_TMUX_TMPDIR`; `fleet` and the mesh
   server put it back for the kit's own tmux calls, and a `TMUX_TMPDIR` you set yourself is kept. `test/run_all.py`
   gives each test file a private `TMUX_TMPDIR` the same way. `fleet doctor install` checks that a lane's `zsh -lc`
-  and `bash -lc` find the guard with your own profile (`tmux-guard` items). Still not covered: a tmux by its full
-  path while `$TMUX` is set; on codex lanes a PreToolUse hook covers that (#672).
+  and `bash -lc` find the guard with your own profile (`tmux-guard` items).
+- Its own socket (issue #680). A fleet the kit starts runs on its own tmux socket, `tmux -L fleet`, not your default
+  one, and each of its lanes gets a decoy `$TMUX` (`/tmp/fleet-lt-<uid>/<lane>/no-fleet-server,<pid>,<idx>`). So a
+  tmux that gets past the guard reaches nothing: one called by its full path talks to the decoy, and an `env -i`,
+  `env -u TMUX_TMPDIR` or `/bin/sh -l` tmux reaches the default socket, where the fleet is not. The kit's own calls
+  name the server (`-L $FLEET_TMUX_SOCKET`), and the real socket path stays in `$FLEET_TMUX_SOCKET_PATH`. Attach with
+  `fleet attach` or `tmux -L fleet attach -t fleet`; a bare `tmux attach` no longer finds it. Which server is the
+  fleet's: `FLEET_TMUX_SOCKET` when set (`default` names the default socket); else a live `tmux -L fleet` server with
+  the fleet session; else a live default-socket server with it (an older fleet, which keeps working as it is); else
+  `fleet`. When both hold the session (a move half done) every `fleet` command but `doctor` and `tmux-socket` refuses
+  with a line naming the two, rather than guess. An older fleet moves on its next server restart: `fleet
+  tmux-socket` says where the fleet is, and `fleet tmux-socket move --dry-run` prints the steps (it never runs them:
+  stopping the old server ends every pane). `fleet doctor install` has `tmux-socket` items: ok on its own socket,
+  where a full-path, `env -i` and `/bin/sh -l` tmux with a lane's env each miss the session; a hint on the default
+  socket. Claude, codex and agy read `$TMUX` to probe tmux features; with the decoy, Claude turns inline images off,
+  codex copies through OSC 52 instead of the tmux buffer, agy turns OSC 8 links off. `FLEET_TMUX_GUARD=0` at launch
+  skips the decoy.
 - The backfill covers every Claude Code session on the box, lane or not, from its `pr-link` transcript records. Claude
   Code writes one whenever a session links a PR, so a backfill row reads "linked by"; a hook row ranks above it.
 
@@ -1494,10 +1509,12 @@ The script does what `fleet remote setup` does as root, in the same safe order: 
 Then `mosh fleet` from Blink, and attach with the line bootstrap prints last (`fleet remote attach-line`):
 
 ```bash
-tmux attach -t fleet
+tmux -L fleet attach -t fleet
 ```
 
-With `window-size latest` (setup sets it), the window follows whichever device typed last, so the laptop can stay attached while you type on the phone. Tip: to keep a phone from resizing the window for everyone else, attach it with `tmux attach -f ignore-size -t fleet` instead.
+(An older fleet still on the default socket: `tmux attach -t fleet`. `fleet remote attach-line` prints the right one.)
+
+With `window-size latest` (setup sets it), the window follows whichever device typed last, so the laptop can stay attached while you type on the phone. Tip: to keep a phone from resizing the window for everyone else, attach it with `tmux -L fleet attach -f ignore-size -t fleet` instead.
 
 ## Remote attach (phone or tablet)
 

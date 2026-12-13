@@ -605,8 +605,11 @@ def term_width():
     if not size and os.environ.get("TMUX_PANE"):
         import subprocess
         try:
-            p = subprocess.run(["tmux", "display", "-p", "-t", os.environ["TMUX_PANE"], "#{pane_width}"],
-                               capture_output=True, text=True, timeout=3)
+            # issue #680: a fleet with its own socket gives lanes a decoy $TMUX, so name the server with -L
+            sock = os.environ.get("FLEET_TMUX_SOCKET", "")
+            argv = ["tmux"] + (["-L", sock] if sock else [])
+            argv += ["display", "-p", "-t", os.environ["TMUX_PANE"], "#{pane_width}"]
+            p = subprocess.run(argv, capture_output=True, text=True, timeout=3)
             size = int(p.stdout.strip() or 0)
         except (OSError, ValueError, subprocess.SubprocessError):
             size = 0
