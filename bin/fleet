@@ -15,8 +15,9 @@
 #   fleet decisions serve|tui|pick|ask|find|report|refresh|desk   DECISIONS UI (lib/fleet_decisions.py; `fleet decisions -h`)
 #   fleet table call|work|ls|resume|drop|reset          save and return calls or work (fleet table --help)
 #   fleet layout                                        print the tmux window/pane map
-#   fleet tmux-socket [move --dry-run]                  which tmux server is the fleet's (issue #680); move --dry-run prints the steps
-#                                                       that move an older default-socket fleet to tmux -L fleet (never runs them)
+#   fleet tmux-socket [move --dry-run|--apply [--yes]]  which tmux server is the fleet's (issue #680); move --dry-run prints the steps
+#                                                       that move an older default-socket fleet to tmux -L fleet; move --apply runs
+#                                                       them from a terminal outside tmux (issue #697, lib/fleet_tmux_socket_move.sh)
 #   fleet status-label [FORMAT|--reset]                 the fleet session's status-left: save FORMAT to $FLEET_STATE/status-label and apply it
 #                                                       (session scope, length auto-sized); --reset unsets it; no argument shows saved and live;
 #                                                       FLEET_STATUS_LABEL overrides the file
@@ -3026,22 +3027,26 @@ cmd_status_label() {
 }
 
 # issue #680: fleet tmux-socket [status] | move --dry-run. Read-only: which tmux server is the fleet's, and the steps
-# that move an old default-socket fleet to its own -L socket. The move is never run for the human: stopping the old
-# server ends every pane, the shell that runs it included.
+# that move an old default-socket fleet to its own -L socket. issue #697: move --apply [--yes] runs those steps
+# (lib/fleet_tmux_socket_move.sh); it refuses inside tmux or a lane, since stopping the old server ends every pane.
 cmd_tmux_socket() {
   local own=${FLEET_TMUX_SOCKET_NAME:-fleet} verb=${1:-status}
   case $verb in
     status)
       if [ "${FLEET_TMUX_SOCKET_SPLIT:-}" = 1 ]; then fleet_tmux_socket_pick >/dev/null; return 1; fi
       if [ -z "$SOCKET" ] || [ "$SOCKET" = default ]; then
-        echo "tmux socket: the default socket (session $SESSION). An old fleet: it moves to its own socket (tmux -L $own) the next time its server starts. Until then a full-path, env -i or /bin/sh -l tmux in a lane can reach it. Steps: fleet tmux-socket move --dry-run"
+        echo "tmux socket: the default socket (session $SESSION). An old fleet: it moves to its own socket (tmux -L $own) the next time its server starts. Until then a full-path, env -i or /bin/sh -l tmux in a lane can reach it. Move it now, from a terminal outside tmux: fleet tmux-socket move --apply (steps: fleet tmux-socket move --dry-run)"
       elif env -u TMUX tmux -L "$SOCKET" has-session -t "=$SESSION" 2>/dev/null; then
         echo "tmux socket: tmux -L $SOCKET (session $SESSION, its own socket). Attach: fleet attach, or tmux -L $SOCKET attach"
       else
         echo "tmux socket: tmux -L $SOCKET (no server yet; the next fleet desks up or fleet restore starts it there)"
       fi ;;
     move)
-      [ "${2:-}" = --dry-run ] || die "fleet tmux-socket move only prints the steps (--dry-run): stopping the old server ends every pane, so a human or ROUTE runs them from a terminal outside the fleet"
+      case ${2:-} in
+        --dry-run) ;;
+        --apply) shift 2; exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" bash "$ROOT/lib/fleet_tmux_socket_move.sh" "$@" ;;
+        *) die "usage: fleet tmux-socket move --dry-run | --apply [--yes] (--apply stops the old server, which ends every pane, so it runs from a terminal outside the fleet)" ;;
+      esac
       if [ -n "$SOCKET" ] && [ "$SOCKET" != default ]; then
         echo "nothing to move: the fleet is on tmux -L $SOCKET"; return 0
       fi
@@ -3064,9 +3069,12 @@ $lanes
   7. Verify:  fleet tmux-socket; fleet doctor install (tmux-socket items ok); fleet ls
 Timers: a scheduled job with no FLEET_TMUX_SOCKET picks the new server by itself; one installed with FLEET_TMUX_SOCKET
 set keeps that value. Until step 3 nothing changes: the old fleet keeps working on the default socket.
+Or run steps 3 to 7 in one command, from a terminal outside tmux:  fleet tmux-socket move --apply
+  (it shows what goes down, waits for Enter, logs to $STATE/log/, and when fleet remote is set up prints the new
+  phone attach line: a saved one must be replaced, the key stays)
 EOF
       ;;
-    *) die "usage: fleet tmux-socket [status] | fleet tmux-socket move --dry-run" ;;
+    *) die "usage: fleet tmux-socket [status] | fleet tmux-socket move --dry-run | --apply [--yes]" ;;
   esac
 }
 

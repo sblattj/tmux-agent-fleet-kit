@@ -958,7 +958,8 @@ Desk helper `skills/running-the-decisions-desk/desk.sh`, run as `fleet decisions
 ```
 fleet doctor install [--json]   read-only; exit 0 clean, 1 findings, 2 bad usage
 fleet tmux-socket               read-only (issue #680): which tmux server is the fleet's: its own `-L` socket, the default socket (an older fleet; it moves on its next server restart) or, exit 1, both
-fleet tmux-socket move --dry-run   prints the steps that move an older fleet to `tmux -L fleet` (lanes now, stop the old server from outside the fleet, fleet restore, attach, verify); without --dry-run refused, exit 1
+fleet tmux-socket move --dry-run   prints the steps that move an older fleet to `tmux -L fleet` (lanes now, stop the old server from outside the fleet, fleet restore, attach, verify); with neither --dry-run nor --apply refused, exit 1
+fleet tmux-socket move --apply [--yes]   issue #697 (lib/fleet_tmux_socket_move.sh): runs those steps from a terminal outside tmux. Exit 1 refused inside tmux or a lane (TMUX, TMUX_PANE, FLEET_ROLE, FLEET_NAME, a tmux ancestor), the fleet down, split, or no Enter; exit 0 nothing to do (already on its own socket); else Enter (--yes skips), tmux -L default kill-server, a bounded wait (FLEET_TMUX_SOCKET_MOVE_WAIT, default 60s) for that server and the roster's live pids, the pick check, fleet restore, then PASS/FAIL socket, old-gone, restore, doctor, ls (exit 1 on any FAIL); log $FLEET_STATE/log/tmux-socket-move-<UTC>.log; with $FLEET_STATE/remote.json the new fleet remote attach-line and a replace-the-saved-command line. Every step runs with FLEET_TMUX_SOCKET, _LEGACY and _SPLIT unset. FLEET_TMUX_SOCKET_MOVE_FLEET (tests) names the fleet the steps run
 fleet doctor roles [--json]     roles.toml (issue #143): the check, then the resolved table; exit 0 valid or absent, 1 invalid
 fleet doctor adapters [--json]  the pinned ACP adapters (issue #300, lib/fleet_acp_adapters.py); asks the npm registry; exit 0 clean, 1 findings, 2 bad usage
 ```

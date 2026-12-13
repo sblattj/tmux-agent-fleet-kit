@@ -1383,6 +1383,33 @@ def way_back(roots, root, rolled_back=False, desks={}):
             *([] if rolled_back else ["Run the update again only after solving the reason above."])]
 
 
+SOCKET_NOTE = ("note: this fleet still runs on tmux's default socket. Move it to its own (tmux -L {own}) with one "
+               "command, from a terminal outside tmux: fleet tmux-socket move --apply   (the steps first: fleet "
+               "tmux-socket move --dry-run)")
+
+
+def socket_note(install_root):
+    """Issue #697: after an update, a fleet still on tmux's default socket hears the one command that moves it.
+
+    Printed here, not by bin/fleet-update: the updater that runs is the old tree's, and this hook is the only code of
+    the new tree it runs. Read-only (the new tree's `fleet tmux-socket`, a fresh pick: an inherited empty or legacy
+    pick from an older updater does not decide it), bounded, and quiet when it can't tell; it never fails the update.
+    """
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("FLEET_TMUX_SOCKET_LEGACY", "FLEET_TMUX_SOCKET_SPLIT")
+           and not (k == "FLEET_TMUX_SOCKET" and not v)}
+    try:
+        out = subprocess.run([str(Path(install_root) / "bin" / "fleet"), "tmux-socket"], env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             text=True, timeout=15).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    if not out.startswith("tmux socket: the default socket"):
+        return False
+    say(SOCKET_NOTE.format(own=os.environ.get("FLEET_TMUX_SOCKET_NAME") or "fleet"))
+    return True
+
+
 def detached(argv):
     # The waiting front end relays TERM/INT, even though the writer has its own
     # session. A pane hangup, or a killed updater, leaves the writer and its
@@ -1465,7 +1492,10 @@ def main(argv=None):
                 signal.signal(sig, terminate)
             operate(Roots(), args)
             return 0
-        return detached(argv)
+        status = detached(argv)
+        if status == 0:
+            socket_note(args.install_root)
+        return status
     except Interrupted as exc:
         return 128 + exc.args[0]
     except (Refusal, OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError, subprocess.SubprocessError) as exc:

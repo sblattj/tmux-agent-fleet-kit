@@ -129,8 +129,8 @@ if [ "$NEW" = 1 ]; then
   out=$(F tmux-socket 2>&1); has "(A) only a default-socket fleet: an older fleet, kept as is" "$out" "tmux socket: the default socket"
   eq "(A) python resolver agrees: the default socket" "$(pyres 'print(repr(m.pick()))')" "('', None)"
   out=$(F tmux-socket move 2>&1); rc=$?
-  eq "(A) tmux-socket move without --dry-run exits 1" "$rc" 1
-  has "(A) tmux-socket move without --dry-run says why" "$out" "only prints the steps (--dry-run)"
+  eq "(A) tmux-socket move without --dry-run or --apply exits 1" "$rc" 1
+  has "(A) tmux-socket move without --dry-run or --apply says why" "$out" "--apply stops the old server, which ends every pane"
   out=$(F tmux-socket move --dry-run 2>&1)
   has "(A) the dry run prints the stop step" "$out" "tmux -L default kill-server"
   has "(A) the dry run prints the restore step" "$out" "fleet restore"

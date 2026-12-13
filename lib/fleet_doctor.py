@@ -758,7 +758,8 @@ def check_tmux_socket():
         return [item("tmux-socket", name, "tmux", "blocks", "fleet tmux-socket (then stop the server you do not want)",
                      err.replace("FAIL tmux socket: ", ""))]
     if not sock or sock == "default":
-        return [item("tmux-socket", name, "tmux -L default", "hint", "fleet tmux-socket move --dry-run",
+        return [item("tmux-socket", name, "tmux -L default", "hint",
+                     "fleet tmux-socket move --apply, from a terminal outside tmux (steps: move --dry-run)",
                      "an old fleet on the default socket: it moves to tmux -L %s the next time its server starts; "
                      "until then a full-path, env -i or /bin/sh -l tmux in a lane can still reach it"
                      % (os.environ.get("FLEET_TMUX_SOCKET_NAME") or "fleet"))]

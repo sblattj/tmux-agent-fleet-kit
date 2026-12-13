@@ -939,8 +939,18 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   the fleet session; else a live default-socket server with it (an older fleet, which keeps working as it is); else
   `fleet`. When both hold the session (a move half done) every `fleet` command but `doctor` and `tmux-socket` refuses
   with a line naming the two, rather than guess. An older fleet moves on its next server restart: `fleet
-  tmux-socket` says where the fleet is, and `fleet tmux-socket move --dry-run` prints the steps (it never runs them:
-  stopping the old server ends every pane). `fleet doctor install` has `tmux-socket` items: ok on its own socket,
+  tmux-socket` says where the fleet is, and `fleet tmux-socket move --dry-run` prints the steps. `fleet tmux-socket
+  move --apply` runs them in one command (issue #697), from a plain terminal outside tmux: stopping the old server ends
+  every pane, so it refuses inside tmux or a lane (`TMUX`, `TMUX_PANE`, `FLEET_ROLE`, `FLEET_NAME`, or a tmux process
+  above it). It says nothing to do when the fleet is already on its own socket, and stops when the fleet is down (run
+  `fleet restore`) or on both servers. Otherwise it shows the lanes with a live pane and every session on the default
+  server (they all end), waits for Enter (`--yes` skips it), runs `tmux -L default kill-server`, waits up to 60s for that
+  server and the roster's lane processes to go, checks the kit now picks `tmux -L fleet`, runs `fleet restore`, and
+  prints one PASS/FAIL line each for socket, old-gone, restore, doctor and ls. It logs to
+  `$FLEET_STATE/log/tmux-socket-move-<UTC time>.log`. With `fleet remote` set up it ends with the new
+  `fleet remote attach-line`: the attach command saved in Blink or Termius names the old server, so replace it (the
+  ssh key stays, no new key). `fleet update` prints a note naming the command while the fleet is still on the default
+  socket. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
   where a full-path, `env -i` and `/bin/sh -l` tmux with a lane's env each miss the session; a hint on the default
   socket. Claude, codex and agy read `$TMUX` to probe tmux features; with the decoy, Claude turns inline images off,
   codex copies through OSC 52 instead of the tmux buffer, agy turns OSC 8 links off. `FLEET_TMUX_GUARD=0` at launch

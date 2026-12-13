@@ -380,6 +380,7 @@ test_tmux_guard_private_socket.sh	1.7
 test_tmux_literal.py	1.2
 test_tmux_prefix2.py	6.0
 test_tmux_locale.py	14.4
+test_tmux_socket_move_apply.sh	0.3
 test_tmux_socket_own.sh	0.3
 test_trailer_hooks.sh	3.1
 test_ui.py	29.6
@@ -400,6 +401,7 @@ test_update_migration_preview.sh	104.9
 test_update_migration_real.sh	110.4
 test_update_plugin_doctor.sh	12.9
 test_update_refreshes_copies.sh	38.1
+test_update_socket_note.py	0.3
 test_update_to.sh	39.4
 test_wake_pointer_pileup.py	16.0
 test_wake_splice.py	40.0
