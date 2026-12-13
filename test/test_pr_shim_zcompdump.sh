@@ -6,6 +6,8 @@
 #     Claude Code's shell snapshot does; a compinit after startup; a second compinit) writes no .zcompdump into the
 #     shim dir, and the dump lands in HOME as it would with no shim; a normal interactive start still does too
 # (2) compinit still works (completions loaded), an explicit -d still wins, a user's own compinit is left alone
+# Issue #693: plain compinit with no tty aborts when compaudit flags an fpath dir (the GitHub ubuntu runner has one), so
+# only then do the scratch compinit calls get -u; on a failure the test prints compaudit and zsh's stderr.
 # (3) the .gitignore backstop: zsh cache files in the shim dir stay out of porcelain, a real new file there does not
 set -u
 . "$(dirname "$0")/scrub_secret_env.sh"  # issue #321: no secret-shaped caller vars, umask 077
@@ -24,11 +26,19 @@ mkdir -p "$KIT/lib/pr-shim"
 cp -R "$SRC/lib/pr-shim/zdotdir" "$KIT/lib/pr-shim/"
 export HOME=$T/home
 mkdir -p "$HOME"
-printf 'autoload -Uz compinit\ncompinit\n' > "$HOME/.zshrc"
+AUDIT=$(zsh -fc 'autoload -Uz compaudit; compaudit' </dev/null 2>&1)
+CU=
+if [ -n "$AUDIT" ]; then
+  CU=" -u"
+  printf 'NOTE compaudit flags insecure dirs on this host, so the scratch compinit runs with -u (#693): %s\n' \
+    "$(printf '%s' "$AUDIT" | tr '\n' ' ')"
+fi
+printf 'autoload -Uz compinit\ncompinit%s\n' "$CU" > "$HOME/.zshrc"
 
 dumps() { (cd "$1" && ls -A) | grep -c '^\.zcompdump' ; }
 clean() { rm -f "${ZD:?}"/.zcompdump* "${HOME:?}"/.zcompdump* "${HOME:?}"/custom-dump*; }
-run() { ZDOTDIR=$ZD zsh "$@" </dev/null 2>/dev/null; }
+ERR=$T/zsh-stderr
+run() { ZDOTDIR=$ZD zsh "$@" </dev/null 2>>"$ERR"; }
 
 # (1) every compinit path; the shim dir must end with no dump and HOME with one
 check() {  # name, zsh args...
@@ -40,8 +50,8 @@ check() {  # name, zsh args...
 }
 check "harness sources \$HOME/.zshrc by path (zsh -c)" -c 'source $HOME/.zshrc'
 check "harness sources \$HOME/.zshrc by path (zsh -lc)" -lc 'source $HOME/.zshrc'
-check "compinit after an interactive start" -ic 'autoload -Uz compinit; compinit'
-check "a second compinit in the same shell" -ic 'compinit; compinit'
+check "compinit after an interactive start" -ic "autoload -Uz compinit; compinit$CU"
+check "a second compinit in the same shell" -ic "compinit$CU; compinit$CU"
 check "a normal interactive login start" -lic exit
 
 # (2) compinit still loads completions, the wrapper is back after the call, ZDOTDIR is the shim dir again
@@ -58,7 +68,7 @@ eq "a user whose .zshenv sets ZDOTDIR: the dump is in their dir" "$(dumps "$HOME
 eq "a user whose .zshenv sets ZDOTDIR: no dump in the shim dir" "$(dumps "$ZD")" 0
 rm -rf "${HOME:?}/zd" "${HOME:?}/.zshenv"
 clean
-run -ic 'compinit -d $HOME/custom-dump' >/dev/null
+run -ic 'compinit -d $HOME/custom-dump'"$CU" >/dev/null
 eq "an explicit -d still wins" "$( [ -f "$HOME/custom-dump" ] && echo yes)" yes
 eq "an explicit -d leaves no dump in the shim dir" "$(dumps "$ZD")" 0
 clean
@@ -78,4 +88,6 @@ eq "zsh caches in the shim dir stay out of git status --porcelain" "$(git -C "$K
 eq "a real new file in the shim dir still shows" "$(git -C "$KIT" status --porcelain)" "?? lib/pr-shim/zdotdir/stray.zsh"
 
 [ "$fails" = 0 ] && { echo "ALL PASS"; exit 0; }
+echo "compaudit: ${AUDIT:-(nothing flagged)}"
+echo "zsh stderr:"; cat "$ERR" 2>/dev/null
 echo "$fails FAILED"; exit 1
