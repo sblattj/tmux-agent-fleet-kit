@@ -447,3 +447,4 @@ test_info_pieces.py	5.0
 test_desks_restart_codex_composer.sh	43.6
 test_info_usage_subs.py	0.4
 test_pr_shim_zcompdump.sh	5.0
+test_wake_signin_guard.py	10.0
