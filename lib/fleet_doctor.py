@@ -1273,6 +1273,26 @@ def check_agy_auth_totp():
     return out
 
 
+def check_agy_quota():
+    """Issue #662: whether agy shows its account quota (agy usage), which fleet burn and limit_resume read."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_agy_quota as q
+    ok, why = q.doctor_line()
+    return [item("agy-quota", "agy quota for fleet burn and limit_resume", q._path(), "ok" if ok else "hint", None,
+                 why)]
+
+
+def check_codex_limit():
+    """Issue #662: what limit_resume does for codex lanes, and that the account dialog watcher stays Claude-only."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_codex_limit as c
+    ok, why = c.doctor_line()
+    return [item("codex-limit", "codex usage-limit resume; account dialog Claude-only",
+                 os.path.join(HERE, "fleet_codex_limit.py"), "ok" if ok else "hint", None, why)]
+
+
 def check_whosaid():
     """Issue #599: the installed whosaid against the minimum the box's outbox.json needs. Only an older one is a finding."""
     import fleet_whosaid_version as wv
@@ -1299,7 +1319,9 @@ def doctor():
     if claude:
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
-        items += check_agy_settings() + check_agy_auth_totp()
+        items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota()
+    if cli_in_use("codex")[0]:
+        items += check_codex_limit()
     return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
 
 

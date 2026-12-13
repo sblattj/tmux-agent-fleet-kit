@@ -46,6 +46,9 @@ Account: Codex writes its weekly share into the rollouts. Claude Code gives it o
   {kind: proxied, why: "proxied: no plan limit"}; with some direct rows the plan reading stays and proxiedRows counts the
   rest. The URL itself is never printed. Desks of the retired roles (watch, learn, listen, browse) are left out with no
   use in the last 24 hours; one with use is shown with retired: true.
+Account: agy gives its quota to `agy usage --json` (issue #662): one weekly row per agy model group (agy-gemini, ...),
+  with its 5-hour share, read at most every 5 minutes and only with an agy lane or desk in the roster; a share or reset
+  agy leaves out stays unknown.
 
 Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
 """
@@ -63,6 +66,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import fleet_agy_quota as agy_quota  # noqa: E402
 import fleet_mesh as mesh  # noqa: E402
 import fleet_side_usage as side_usage  # noqa: E402
 from fleet_probe import to_epoch  # noqa: E402
@@ -813,7 +817,8 @@ def report(now, hours=0):
     return {"at": iso(now), "lanes": sorted(lanes, key=heat), "desks": sorted(desks, key=heat),
             "other": {"sessions": len({e.sid for e in recent}), "h1": add(recent, now - HOUR), "h24": add(recent)},
             "totals": totals,
-            "account": {"claude": claude_account(now, backends), "codex": codex_account(cx_limits, now)}}
+            "account": dict({"claude": claude_account(now, backends), "codex": codex_account(cx_limits, now)},
+                            **agy_quota.accounts(now, pace))}
 
 
 # ---------------------------------------------------------------- text
@@ -905,13 +910,19 @@ def show(d, every):
         if a["usedPercent"] is None:
             print("%s weekly limit: unknown (%s)" % (n, a["why"]))
             continue
+        five = "" if a.get("fiveHourLeftPercent", False) is False else "; 5-hour limit: %s left" % (
+            "?" if a["fiveHourLeftPercent"] is None else "%g%%" % a["fiveHourLeftPercent"])
         if a.get("stale"):
             print("%s weekly limit: %g%% used at the last reading (read %s, %dh ago, before the %s reset): stale" % (
                 n, a["usedPercent"], a["readAt"], a["ageSecs"] // HOUR, a["resetsAt"]))
             continue
+        if a.get("atReset") is None:  # agy: a share with no reset time yet
+            print("%s weekly limit: %g%% used (read %s), resets ? (%s)%s" % (n, a["usedPercent"], a["readAt"],
+                                                                           a["basis"], five))
+            continue
         print("%s weekly limit: %g%% used (read %s), resets %s; %s (estimate: %g%% at the reset, %s)" % (
             n, a["usedPercent"], a["readAt"], a["resetsAt"], "lasts until then" if a["lasts"] else "runs out before then",
-            a["atReset"], a["basis"]))
+            a["atReset"], a["basis"]) + five)
 
 
 def main(argv):

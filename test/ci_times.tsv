@@ -464,3 +464,5 @@ test_retire.sh	49.0
 test_auth_agy_wake_totp.py	10.3
 test_parallel_runs.py	6.0
 test_test_slot.py	12.0
+test_agy_quota.py	1.7
+test_codex_limit.py	0.2

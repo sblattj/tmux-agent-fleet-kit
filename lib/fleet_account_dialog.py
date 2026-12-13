@@ -69,6 +69,8 @@ import fleet_roles  # noqa: E402
 import fleet_roster  # noqa: E402
 import fleet_session_owner as owner  # noqa: E402
 import fleet_stopped as stopped  # noqa: E402
+import fleet_agy_quota as agy_quota  # noqa: E402
+import fleet_codex_limit as codex_limit  # noqa: E402
 import fleet_limit_resume as limit  # noqa: E402
 import fleet_table  # noqa: E402
 
@@ -804,7 +806,9 @@ def _watch_lane(name):
 # What the watcher looks for: (label, on() -> bool, lane(name) -> "none" or what it did). Another kind of stopped lane is
 # one more row: the watcher runs while any row is on, and per lane the first row that does something ends the round.
 WATCHES = [(FROM, lambda: mode() in MODES, _watch_lane),
-           (limit.FROM, limit.on, limit.step)]  # issue #378
+           (limit.FROM, limit.on, limit.step),  # issue #378
+           (agy_quota.FROM, limit.on, agy_quota.step),  # issue #662: an agy lane stopped on its quota
+           (codex_limit.FROM, limit.on, codex_limit.step)]  # issue #662: a codex lane stopped on its usage limit
 
 
 def watches_on():

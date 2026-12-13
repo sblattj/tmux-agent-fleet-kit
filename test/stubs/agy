@@ -20,6 +20,15 @@ if not home:
     time.sleep(300)
     sys.exit(1)
 
+if argv[:1] == ["usage"]:  # issue #662: `agy usage --json` prints $FLEET_AGY_USAGE_JSON; none: an API-key login (exit 2)
+    src = os.environ.get("FLEET_AGY_USAGE_JSON")
+    if not src or not os.path.isfile(src):
+        print("Quota is not available when you connect with a GEMINI_API_KEY", file=sys.stderr)
+        sys.exit(2)
+    with open(src) as fh:
+        sys.stdout.write(fh.read())
+    sys.exit(int(os.environ.get("FLEET_AGY_USAGE_RC", "0")))
+
 if argv[:2] == ["mcp", "add"]:
     rest = argv[2:]
     name, cmd, args = rest[0], rest[1], rest[2:]

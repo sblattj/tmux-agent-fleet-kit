@@ -6,6 +6,7 @@ import os
 import re
 import sys
 
+import fleet_agy_quota as agy_quota
 import fleet_burn as burn
 import fleet_mesh as mesh
 from fleet_probe import to_epoch
@@ -260,6 +261,8 @@ def weekly_report(since, until, now, source, all_history):
     _, _, codex = burn.codex_read(set(), now, since=since, include_archive=True, usage=False)
     claude = burn.claude_limit_sample()
     accounts = {"codex": codex, "claude": [claude] if claude else []}
+    for name, samples in agy_quota.weekly_samples().items():  # issue #662
+        accounts.setdefault(name, []).extend(samples)
     unavailable = []
     for path, label in ((store_path(), "local history"), (source, "external source")):
         if not path:

@@ -4040,6 +4040,22 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
 - State: `$FLEET_STATE/limit-resume/state.json`; accounts are kept as short hashes.
 - Env, in seconds: `FLEET_LIMIT_GRACE` (after the reset, 90), `FLEET_LIMIT_GAP` (between wakes, 15), `FLEET_LIMIT_REPLY` (for an answer, 120), `FLEET_LIMIT_STUCK` (a pane that can't take a line, 120), `FLEET_LIMIT_RETRY` (1800).
 
+## agy quota (lib/fleet_agy_quota.py, issue #662)
+
+- Reader: `agy usage --json` (agy 1.5.x): `command.data.groups[].buckets[]` with `window` (`weekly`, `5h`), `remaining_fraction` (0 to 1) and `reset_time` (ISO); either may be absent and stays None. Exit 2 is an API-key login with no account quota. Run with a `FLEET_AGY_USAGE_TIMEOUT` bound (10 s), only when the roster has an agy entry (burn, burn weekly) or agy is in use (doctor). `FLEET_AGY_BIN` names the agy; a `FLEET_AGY_HOME` away from `~/.gemini` without it runs none.
+- Cache: `$FLEET_STATE/agy-usage/latest.json` `{at, reading: {at, groups: [{name, account, buckets: [{id, window, leftPercent, resetsAt}]}]} | null, why}`; `FLEET_AGY_USAGE_MAX_AGE` (300 s). A changed weekly reading appends `{at, usedPercent, remainingPercent, resetsAt, account: "agy-<group>"}` to `burn-weekly.jsonl`.
+- `fleet burn --json` `account["agy-<group>"]`: the Codex/Claude row shape plus `fiveHourLeftPercent`; a week with no reset has `resetsAt`, `atReset` and `lasts` null. No reading: one `account.agy` row with `usedPercent: null` and `why`.
+- Watcher row `limit-resume-agy` in `fleet_account_dialog.WATCHES`, on with `limit_resume`. Stopped: the last row of `brain/<sid>/.system_generated/logs/transcript_full.jsonl` (else `transcript.jsonl`) is an `ERROR_MESSAGE` or `status: ERROR` step matching `QUOTA`. Row id `step_index@created_at`. Group: the last `PLANNER_RESPONSE` model (`gemini-*`, `claude-*`/`gpt-*`). Answered: a later `PLANNER_RESPONSE` with status DONE. State: `agyLanes` and `agyLast` in `$FLEET_STATE/limit-resume/state.json`; the `FLEET_LIMIT_*` timings and `LIMIT-RESUME` lines are the Claude row's.
+- `python3 lib/fleet_agy_quota.py read [--json] [--fresh]`; `desks-warn CLI` (the `WARN` lines `fleet desks up` prints).
+
+## codex limit resume (lib/fleet_codex_limit.py, issue #662)
+
+- Watcher row `limit-resume-codex` in `fleet_account_dialog.WATCHES`, on with `limit_resume`; the state machine is `lib/fleet_cli_limit.py`, shared with agy (state keys `codexLanes`, `codexLast` in `$FLEET_STATE/limit-resume/state.json`).
+- Stopped: in `$CODEX_HOME/sessions/**/rollout-*-<thread>.jsonl` the last turn row (`task_started`, `task_complete`, `turn_aborted`) is a `task_complete` with an empty `last_agent_message`, and one of the pane's last 12 lines matches `^\s*■\s*You.ve hit your usage limit`. Row id `<turn_id>@<timestamp>`.
+- Reset: the last `token_count` `rate_limits` of that turn, a `primary` or `secondary` window with `used_percent >= 100` and its `resets_at`; else the error line's `try again at <time>` (local time, `Dec 3rd, 2026 4:05 PM` or `4:05 PM`); else `FLEET_LIMIT_RETRY` after the stop. `rate_limit_reached_type` `*_credits_depleted` or `spend_control_reached: true` never wakes.
+- Wake: `mesh.deliver("limit-resume-codex", <lane>, <limit_resume line>)` (inbox plus `codex queue --thread`); a result with `FAILED` or `queued` counts as a failed try.
+- `fleet doctor` item `codex-limit` (when codex is in use): what limit_resume does for codex, and that the account dialog watcher stays Claude-only.
+
 ## AUTH desk (docs/design/auth-desk.md, v0.10.0)
 - `fleet auth <verb>` (`bin/fleet-auth` -> `lib/fleet_auth.py`). State under `$FLEET_STATE/auth/`: `auth-log.jsonl`
   (append-only, one JSON row per event, ids `A<n>`), `slot.json` (the one sign-in in progress), `freeze.json`,
