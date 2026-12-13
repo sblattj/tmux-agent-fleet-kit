@@ -14,15 +14,34 @@
 #      FLEET_TMUX_SOCKET_MOVE_FLEET (the fleet command the steps run, default this kit's bin/fleet; tests),
 #      FLEET_TMUX_SOCKET_MOVE_SCOPE (auto, the default: step 5 runs in its own systemd scope when this runs inside a
 #      systemd .service unit, #721; off: never, for a unit already run with -p KillMode=process, and the stub tests)
+#
+# fleet tmux-socket restart --dry-run | --apply (issue #712), bin/fleet passes --restart: the same flow on the fleet's
+# own socket, for a server that went bad (on macOS a server can lose local-network access, and a server started from
+# inside it keeps that, so the new one must start from a plain terminal). --dry-run (also run by ROUTE inside the fleet)
+# prints the plan and changes nothing. --apply refuses inside tmux or a lane, refuses a default-socket fleet (that is a
+# move) and goes on only when the word restart is typed on a terminal: no --yes, piped input refused. Then: a roster
+# backup and a rollback note next to the log, tmux -L <socket> kill-server, a wait until the old server pid has exited
+# and the socket answers no more (kill-server can return first; a server still up is a FAIL and nothing else runs),
+# fleet restore on the same socket, and one PASS/FAIL line each: socket, new-server, restore, doctor, ls.
 set -uo pipefail
 
-YES=0
+YES=0 MODE=move DRY=0 APPLY=0 BAD=0
 while [ $# -gt 0 ]; do
   case $1 in
     --yes|-y) YES=1; shift ;;
-    *) printf 'usage: fleet tmux-socket move --apply [--yes]\n' >&2; exit 2 ;;
+    --restart) MODE=restart; shift ;;
+    --dry-run) DRY=1; shift ;;
+    --apply) APPLY=1; shift ;;
+    *) BAD=1; shift ;;
   esac
 done
+if [ "$MODE" = restart ]; then
+  if [ "$BAD" = 1 ] || [ "$YES" = 1 ] || [ "$((DRY + APPLY))" != 1 ]; then
+    printf 'usage: fleet tmux-socket restart --dry-run | --apply   (no --yes: --apply goes on only when restart is typed)\n' >&2; exit 2
+  fi
+elif [ "$BAD" = 1 ] || [ "$DRY" = 1 ] || [ "$APPLY" = 1 ]; then
+  printf 'usage: fleet tmux-socket move --apply [--yes]\n' >&2; exit 2
+fi
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 FLEET=${FLEET_TMUX_SOCKET_MOVE_FLEET:-$ROOT/bin/fleet}
@@ -49,20 +68,184 @@ for _ in $(seq 1 40); do
   case ${comm##*/} in tmux|tmux:*) inside+=("an ancestor process ($pid) is tmux"); break ;; esac
   pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ') || break
 done
-if [ "${#inside[@]}" -gt 0 ]; then
+if [ "${#inside[@]}" -gt 0 ] && [ "$DRY" = 0 ]; then  # a restart dry run only reads, so ROUTE may run it in its pane
   say "REFUSED: this shell runs inside tmux or a fleet lane:" >&2
   for r in "${inside[@]}"; do say "  - $r" >&2; done
-  say "Stopping the old tmux server would kill this shell halfway through the move. Nothing done." >&2
-  say "Open a plain terminal tab (no tmux) and run it there: fleet tmux-socket move --apply" >&2
+  if [ "$MODE" = restart ]; then
+    say "Stopping the fleet's tmux server would kill this shell halfway through the restart, and a server started from" >&2
+    say "inside the old one keeps its faults. Nothing done." >&2
+    say "Open a plain terminal tab (no tmux) and run it there: fleet tmux-socket restart --apply" >&2
+  else
+    say "Stopping the old tmux server would kill this shell halfway through the move. Nothing done." >&2
+    say "Open a plain terminal tab (no tmux) and run it there: fleet tmux-socket move --apply" >&2
+  fi
   exit 1
+fi
+
+kit() { "$FLEET" "$@"; }
+command -v jq >/dev/null || die "jq is not on PATH"
+
+show_ls() { # fleet ls cut to the lanes with a live pane (the full roster is long); 1 when fleet ls fails
+  local out rc=0 alive
+  out=$(kit ls 2>&1) || rc=$?
+  alive=$(printf '%s\n' "$out" | grep -E ' alive( |$)' || true)
+  printf '%s\n' "${alive:-(no lane has a live pane)}"
+  say "($(printf '%s\n' "$out" | grep -c .) lines from fleet ls, $(printf '%s' "$alive" | grep -c .) with a live pane; exit $rc)"
+  return "$rc"
+}
+fails=0
+check() { # label verdict detail
+  if [ "$2" = 1 ]; then say "PASS $1: $3"; else say "FAIL $1: $3"; fails=$((fails + 1)); fi
+}
+check_doctor() { # one PASS/FAIL line: every tmux-socket item of fleet doctor install is ok
+  local dj bad n
+  dj=$(kit doctor install --json 2>/dev/null) || true
+  bad=$(printf '%s' "$dj" | jq -r '[.items[]? | select(.kind == "tmux-socket" and .verdict != "ok") | "\(.name): \(.verdict)"] | join("; ")' 2>/dev/null) || bad="could not parse doctor output"
+  n=$(printf '%s' "$dj" | jq -r '[.items[]? | select(.kind == "tmux-socket")] | length' 2>/dev/null) || n=0
+  if [ -z "$bad" ] && [ "${n:-0}" -gt 0 ]; then check doctor 1 "$n tmux-socket items ok"
+  else check doctor 0 "${bad:-no tmux-socket items}"
+  fi
+}
+
+# --- restart (issue #712): the same flow on the fleet's own socket, never a move -------------------------------------
+if [ "$MODE" = restart ]; then
+  # bin/fleet's resolver exported the fleet's pick: keep it, so every step (restore included) stays on this socket
+  SOCK=${FLEET_TMUX_SOCKET:-}
+  [ "${FLEET_TMUX_SOCKET_SPLIT:-}" != 1 ] || die "the fleet session is on two servers (a move half done); fleet tmux-socket says which. Nothing done."
+  if [ -z "$SOCK" ] || [ "$SOCK" = default ]; then
+    say "The fleet runs on tmux's default socket. A restart there brings it back on tmux -L $OWN, which is a move:"
+    say "  fleet tmux-socket move --apply   (from a plain terminal outside tmux; steps: fleet tmux-socket move --dry-run)"
+    say "Nothing done."
+    exit 1
+  fi
+  unset FLEET_TMUX_SOCKET_LEGACY FLEET_TMUX_SOCKET_SPLIT
+  export FLEET_TMUX_SOCKET=$SOCK
+  T() { env -u TMUX tmux -L "$SOCK" "$@"; }  # the fleet's own server, always named by -L
+  spid() { T display-message -p -t "=$SESS" '#{pid}' 2>/dev/null; }
+  if ! T has-session -t "=$SESS" 2>/dev/null; then
+    say "The fleet is down: no tmux -L $SOCK server holds session $SESS, so there is nothing to restart."
+    say "Bring it back with: fleet restore   (safe to rerun)"
+    exit 1
+  fi
+  OLDPID=$(spid)
+  case $OLDPID in ''|*[!0-9]*) die "could not read the tmux -L $SOCK server pid; nothing done" ;; esac
+  say "Restart the fleet's tmux server: tmux -L $SOCK (session $SESS, server pid $OLDPID), same socket (issue #712)."
+  say ""
+  say "== lanes with a live pane now (fleet ls)"
+  show_ls || true
+  say ""
+  say "== every session on the tmux -L $SOCK server (all of them end at kill-server, not only $SESS)"
+  T list-sessions 2>&1 || true
+  say ""
+  say "== steps"
+  say "  1. back up $ROSTER and write a rollback note under $STATE/log/"
+  say "  2. tmux -L $SOCK kill-server   (every lane and desk exits; their wrappers log the signal, which fleet restore reads)"
+  say "  3. wait up to ${WAIT}s until server pid $OLDPID has exited and tmux -L $SOCK answers no more (a FAIL stops here)"
+  say "  4. fleet restore on tmux -L $SOCK   (desks up --resume, then every active-goal worker reopened on its session id)"
+  say "  5. verify: socket, new-server, restore, doctor, ls"
+  if [ "$DRY" = 1 ]; then
+    say ""
+    say "Dry run: nothing done. Run it from a plain terminal outside tmux (not a fleet pane, it dies with the server):"
+    say "  fleet tmux-socket restart --apply   (it asks you to type restart)"
+    exit 0
+  fi
+
+  if [ ! -t 0 ]; then
+    say "REFUSED: the confirm must be typed on a terminal; input from a pipe or a file is not a confirm. Nothing done." >&2
+    exit 1
+  fi
+  say ""
+  say "Let in-flight work settle first (no lane mid-push or mid-send)."
+  printf 'Type restart to go, anything else stops: '
+  IFS= read -r word || { say ""; die "no input; nothing done"; }
+  if [ "$word" != restart ]; then
+    say "Not confirmed (typed '$word', want restart). Nothing done."
+    exit 1
+  fi
+
+  mkdir -p "$STATE/log" || die "can't make $STATE/log"
+  TS=$(date -u +%Y%m%dT%H%M%SZ)
+  LOG=$STATE/log/tmux-socket-restart-$TS.log
+  BAK=$STATE/log/tmux-socket-restart-$TS.roster.json
+  NOTE=$STATE/log/tmux-socket-restart-$TS.rollback.txt
+  exec 3>&1 4>&2 > >(tee -a "$LOG") 2>&1
+  TEEPID=$!
+  trap 'exec 1>&3 2>&4; wait "$TEEPID" 2>/dev/null' EXIT  # every line reaches the log and the terminal before exit
+  say "Log: $LOG"
+  say "== step 1: backup and rollback note"
+  if [ -f "$ROSTER" ]; then cp -p "$ROSTER" "$BAK" || die "can't back up $ROSTER; nothing stopped"
+  else BAK="(no roster file)"
+  fi
+  cat > "$NOTE" <<EOF || die "can't write $NOTE; nothing stopped"
+fleet tmux-socket restart, $TS: tmux -L $SOCK (session $SESS), old server pid $OLDPID.
+A stopped tmux server can't be brought back as it was; the way back is the kit's restore, which is safe to rerun.
+  Roster before the restart: $BAK
+  Log: $LOG
+If the restore did not finish:
+  1. From a plain terminal outside tmux:  fleet tmux-socket   (want: tmux -L $SOCK)
+  2. If roster.json was damaged, put the backup back first:  cp "$BAK" "$ROSTER"
+  3. fleet restore   (safe to rerun), then fleet doctor install and fleet ls
+If the old server never stopped (a FAIL at step 3), nothing was restored: find it with  tmux -L $SOCK display -p '#{pid}'
+and stop it with  tmux -L $SOCK kill-server  (always with -L $SOCK), then run fleet restore.
+EOF
+  say "OK roster backup: $BAK"
+  say "OK rollback note: $NOTE"
+  pids=$(jq -r 'to_entries[] | select((.value.status // "live") == "live") | .value.pid // empty' "$ROSTER" 2>/dev/null || true)
+
+  say "== step 2: tmux -L $SOCK kill-server"
+  T kill-server || say "WARN kill-server returned non-zero; checking the server below"
+  say "== step 3: wait for the old server to go"
+  gone=0
+  for _ in $(seq 0 $((WAIT * 4))); do
+    if ! kill -0 "$OLDPID" 2>/dev/null && ! T list-sessions >/dev/null 2>&1; then gone=1; break; fi
+    sleep 0.25
+  done
+  if [ "$gone" != 1 ]; then
+    say "FAIL step 3: after ${WAIT}s the old server (pid $OLDPID) is still up or tmux -L $SOCK still answers."
+    say "Stopped before fleet restore, so nothing lands on the old server. Rollback note: $NOTE"
+    exit 1
+  fi
+  say "OK old server pid $OLDPID exited and tmux -L $SOCK answers no more"
+  left=
+  for _ in $(seq 0 $((WAIT * 4))); do
+    left=; for p in $pids; do kill -0 "$p" 2>/dev/null && left="$left $p"; done
+    [ -n "$left" ] || break
+    sleep 0.25
+  done
+  if [ -z "$left" ]; then say "OK lane processes exited"
+  else say "WARN after ${WAIT}s lane processes still alive:$left; going on (fleet restore skips what it can't place)"
+  fi
+
+  say "== step 4: fleet restore on tmux -L $SOCK"
+  rrc=0; kit restore || rrc=$?
+
+  say ""
+  say "== step 5: verify"
+  s=$(kit tmux-socket 2>&1) || true
+  case $s in "tmux socket: tmux -L $SOCK (session $SESS, its own socket)"*) v=1 ;; *) v=0 ;; esac
+  check socket "$v" "$s"
+  np=$(spid)
+  if [ -n "$np" ] && [ "$np" != "$OLDPID" ]; then check new-server 1 "tmux -L $SOCK server pid $np (was $OLDPID)"
+  else check new-server 0 "tmux -L $SOCK server pid '${np:-none}' (was $OLDPID)"
+  fi
+  check restore "$([ "$rrc" = 0 ] && echo 1 || echo 0)" "fleet restore exit $rrc"
+  check_doctor
+  say ""
+  lrc=0; show_ls || lrc=$?
+  check ls "$([ "$lrc" = 0 ] && echo 1 || echo 0)" "fleet ls exit $lrc"
+  say ""
+  if [ "$fails" = 0 ]; then say "DONE the fleet's tmux server is new: tmux -L $SOCK, pid $np. Attach: fleet attach"
+  else say "DONE WITH $fails FAIL line(s). fleet restore is safe to rerun. Rollback note: $NOTE"
+  fi
+  say "Log: $LOG"
+  [ "$fails" = 0 ]
+  exit
 fi
 
 # bin/fleet's resolver already ran and exported the old fleet's pick (FLEET_TMUX_SOCKET empty plus
 # FLEET_TMUX_SOCKET_LEGACY=1, lib/fleet_tmux_socket.sh). A step run with those would bring the fleet back on the
 # default socket, so every step runs with the pick unset and the kit decides it afresh.
 unset FLEET_TMUX_SOCKET FLEET_TMUX_SOCKET_LEGACY FLEET_TMUX_SOCKET_SPLIT
-kit() { "$FLEET" "$@"; }
-command -v jq >/dev/null || die "jq is not on PATH"
 has_old() { env -u TMUX tmux -L default has-session -t "=$SESS" 2>/dev/null; }
 
 # --- is there anything to move? -------------------------------------------------------------------------------------
@@ -102,15 +285,6 @@ case ${cg##*/} in
     RESTORE_IN=(systemd-run "$scope_mgr" --scope --quiet --description "fleet tmux server (tmux -L $OWN), started by fleet tmux-socket move --apply")
     ;;
 esac
-
-show_ls() { # fleet ls cut to the lanes with a live pane (the full roster is long); 1 when fleet ls fails
-  local out rc=0 alive
-  out=$(kit ls 2>&1) || rc=$?
-  alive=$(printf '%s\n' "$out" | grep -E ' alive( |$)' || true)
-  printf '%s\n' "${alive:-(no lane has a live pane)}"
-  say "($(printf '%s\n' "$out" | grep -c .) lines from fleet ls, $(printf '%s' "$alive" | grep -c .) with a live pane; exit $rc)"
-  return "$rc"
-}
 
 say ""
 say "== lanes with a live pane now (fleet ls)"
@@ -169,22 +343,13 @@ rrc=0; ${RESTORE_IN[@]+"${RESTORE_IN[@]}"} "$FLEET" restore || rrc=$?
 
 say ""
 say "== step 7: verify"
-fails=0
-check() { # label verdict detail
-  if [ "$2" = 1 ]; then say "PASS $1: $3"; else say "FAIL $1: $3"; fails=$((fails + 1)); fi
-}
 s=$(kit tmux-socket 2>&1) || true
 case $s in "tmux socket: tmux -L $OWN (session $SESS, its own socket)"*) v=1 ;; *) v=0 ;; esac
 check socket "$v" "$s"
 if has_old; then v=0; else v=1; fi
 check old-gone "$v" "tmux -L default holds session $SESS: $([ "$v" = 1 ] && echo no || echo yes)"
 check restore "$([ "$rrc" = 0 ] && echo 1 || echo 0)" "fleet restore exit $rrc"
-dj=$(kit doctor install --json 2>/dev/null) || true
-bad=$(printf '%s' "$dj" | jq -r '[.items[]? | select(.kind == "tmux-socket" and .verdict != "ok") | "\(.name): \(.verdict)"] | join("; ")' 2>/dev/null) || bad="could not parse doctor output"
-n=$(printf '%s' "$dj" | jq -r '[.items[]? | select(.kind == "tmux-socket")] | length' 2>/dev/null) || n=0
-if [ -z "$bad" ] && [ "${n:-0}" -gt 0 ]; then check doctor 1 "$n tmux-socket items ok"
-else check doctor 0 "${bad:-no tmux-socket items}"
-fi
+check_doctor
 say ""
 lrc=0; show_ls || lrc=$?
 check ls "$([ "$lrc" = 0 ] && echo 1 || echo 0)" "fleet ls exit $lrc"

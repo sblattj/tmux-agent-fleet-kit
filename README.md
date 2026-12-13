@@ -982,7 +982,15 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   the server still ends at your last logout, as any user service does. With `fleet remote` set up it ends with the new
   `fleet remote attach-line`: the attach command saved in Blink or Termius names the old server, so replace it (the
   ssh key stays, no new key). `fleet update` prints a note naming the command while the fleet is still on the default
-  socket. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
+  socket. `fleet tmux-socket restart` (issue #712) runs the same flow on the fleet's own socket, for a server that went
+  bad: on macOS a tmux server can lose local-network access, and a server started from inside it keeps the fault, so
+  the new one starts from a plain terminal. `--dry-run` (ROUTE may run it in its pane) shows the socket, the server
+  pid, the lanes and every session that ends, and changes nothing. `--apply` refuses inside tmux or a lane and on a
+  default-socket fleet (that is a move), and goes on only when you type `restart` on a terminal (no `--yes`, piped
+  input refused). It backs up the roster and writes a rollback note next to its log under `$FLEET_STATE/log/`, runs
+  `tmux -L <socket> kill-server`, waits until the old server process is gone and the socket answers no more (a
+  server still up is a FAIL and nothing is restored), runs `fleet restore` on the same socket, and prints PASS/FAIL
+  lines for socket, new-server, restore, doctor and ls. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
   where a full-path, `env -i` and `/bin/sh -l` tmux with a lane's env each miss the session; a hint on the default
   socket. Claude, codex and agy read `$TMUX` to probe tmux features; with the decoy, Claude turns inline images off,
   codex copies through OSC 52 instead of the tmux buffer, agy turns OSC 8 links off. `FLEET_TMUX_GUARD=0` at launch

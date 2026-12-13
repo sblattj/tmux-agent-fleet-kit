@@ -23,6 +23,9 @@
 ### Added
 
 - OUTBOX can post an approved draft as one comment on a Jira issue (fixes #709). Off by default: it needs `send.enabled`, `switches.jira` and `"jira"` in `send.builtin`, plus a per-fleet `jira` block in outbox.json with the API origin and an `auth` whose token is a `keychain:` or `cmd:` reference that AUTH fills. A draft added with `--app jira --thread ABC-12` gets the usual card (`Goes to: Jira issue ABC-12 on HOST`) and goes out on the human's own `send NUMBER`, through the kit's own sender `lib/fleet_jira_send.py`: one `POST /rest/api/2/issue/KEY/comment`, no redirect, no proxy, with the Markdown turned into Jira wiki markup (links kept, other markup characters escaped). The token is read in the sender's process only and goes only in the Authorization header, never argv, the environment, logs or outbox files. A connect failure or a complete 4xx answer is not sent with a fixed reason and keeps the approval's one retry, as for Teams; a timeout, reset, 3xx or 5xx is delivery unclear and never retried. A token that doesn't resolve, or a 401, files one `fleet auth ask`.
+### Added
+
+- `fleet tmux-socket restart --dry-run | --apply` restarts the fleet's tmux server on its own socket (fixes #712), for a server that went bad (on macOS a server can lose local-network access, and one started from inside it keeps the fault). It is the move's flow on the same socket: the dry run shows the plan and changes nothing; `--apply` runs only from a plain terminal outside tmux and only after you type `restart` (no `--yes`, piped input refused), backs up the roster, writes a rollback note, stops the server with `tmux -L <socket> kill-server`, waits until the old server process is gone (a FAIL stops before the restore), runs `fleet restore` and prints PASS/FAIL lines. ROUTE or the human only.
 
 ### Changed
 

@@ -18,6 +18,7 @@
 #   fleet tmux-socket [move --dry-run|--apply [--yes]]  which tmux server is the fleet's (issue #680); move --dry-run prints the steps
 #                                                       that move an older default-socket fleet to tmux -L fleet; move --apply runs
 #                                                       them from a terminal outside tmux (issue #697, lib/fleet_tmux_socket_move.sh)
+#   fleet tmux-socket restart --dry-run|--apply         restart the fleet's tmux server on its own socket (issue #712)
 #   fleet status-label [FORMAT|--reset]                 the fleet session's status-left: save FORMAT to $FLEET_STATE/status-label and apply it
 #                                                       (session scope, length auto-sized); --reset unsets it; no argument shows saved and live;
 #                                                       FLEET_STATUS_LABEL overrides the file
@@ -3103,7 +3104,16 @@ Or run steps 3 to 7 in one command, from a terminal outside tmux:  fleet tmux-so
   phone attach line: a saved one must be replaced, the key stays)
 EOF
       ;;
-    *) die "usage: fleet tmux-socket [status] | fleet tmux-socket move --dry-run | --apply [--yes]" ;;
+    restart) # issue #712: the same flow on the fleet's own socket. ROUTE or the human; --apply only from a plain terminal
+      role_guard "tmux-socket restart"
+      case ${2:-} in
+        --dry-run|--apply) ;;
+        *) die "usage: fleet tmux-socket restart --dry-run | --apply (--apply stops the fleet's tmux server and asks you to type restart, so it runs from a plain terminal outside the fleet)" ;;
+      esac
+      shift
+      exec env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" FLEET_TMUX_SOCKET="$SOCKET" \
+        bash "$ROOT/lib/fleet_tmux_socket_move.sh" --restart "$@" ;;
+    *) die "usage: fleet tmux-socket [status] | fleet tmux-socket move --dry-run | --apply [--yes] | fleet tmux-socket restart --dry-run | --apply" ;;
   esac
 }
 
