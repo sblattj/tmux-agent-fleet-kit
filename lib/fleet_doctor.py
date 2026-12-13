@@ -1249,6 +1249,30 @@ def check_agy_settings():
     return [item("agy-settings", "agy settings.json parses cleanly", st, "ok")]
 
 
+def check_agy_auth_totp():
+    """Issue #664: an AUTH desk on agy gets only agy's own MCP config, and mcp.json's roles.auth servers are not
+    attached on agy, so its stored-TOTP sign-in has no fill_totp unless that config lists the injector. Said plainly
+    here instead of AUTH finding out mid sign-in. Only for an AUTH row in the roster that runs on agy."""
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return []
+    rows = list(r.values()) if isinstance(r, dict) else (r if isinstance(r, list) else [])
+    out = []
+    for e in rows:
+        if not isinstance(e, dict) or e.get("role") != "auth" or e.get("cli") != "agy":
+            continue
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import fleet_auth_totp
+        ok, detail = fleet_auth_totp.check(workdir=e.get("dir") or None, lane=e.get("name") or "AUTH")
+        label = "%s on agy can reach fill_totp" % (e.get("name") or "AUTH")
+        out.append(item("auth-totp", label, agy_config(), "ok" if ok else "missing",
+                        None if ok else fleet_auth_totp.FIX, ("via %s" % detail) if ok else detail))
+    return out
+
+
 def check_whosaid():
     """Issue #599: the installed whosaid against the minimum the box's outbox.json needs. Only an older one is a finding."""
     import fleet_whosaid_version as wv
@@ -1275,7 +1299,7 @@ def doctor():
     if claude:
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
-        items += check_agy_settings()
+        items += check_agy_settings() + check_agy_auth_totp()
     return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
 
 

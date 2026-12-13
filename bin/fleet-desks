@@ -919,6 +919,10 @@ for d in ROUTE DECIDE AUTH WATCH LEARN INBOX LISTEN BROWSE OUTBOX; do
   fi
   # issue #671: a codex OUTBOX is started sandboxed, and fleet launch refuses it unless the sandbox self-test passes
   printf -v "planned_cli_$d" '%s' "$dcli"
+  if [ "$d:$dcli" = AUTH:agy ]; then  # issue #664: agy gets no mcp.json servers, so say when fill_totp is out of reach
+    totp=$(python3 "$BINDIR/../lib/fleet_auth_totp.py" check --dir "$dir" --lane AUTH 2>/dev/null) ||
+      echo "WARN AUTH on agy can't reach fill_totp (${totp#missing }): its stored-TOTP sign-ins will fail; list the password injector in agy's MCP config, or start AUTH on another CLI (fleet doctor shows it too)"
+  fi
 done
 
 adaptive=0

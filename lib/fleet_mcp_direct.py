@@ -280,6 +280,7 @@ def probe(name, spec, call=None, timeout=60.0):
             return res
         names = [t.get("name") for t in r["result"].get("tools", [])]
         res["tools"] = len(names)
+        res["names"] = names
         res["ok"] = True
         if call:
             tool, args = call

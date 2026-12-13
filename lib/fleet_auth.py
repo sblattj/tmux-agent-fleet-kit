@@ -411,7 +411,31 @@ def _wake_decide(text):
     if "Now call SendMessage" in res:
         return res, ("WAKE-DECIDE before you start: SendMessage to=\"%s\" with exactly this text, now: %s"
                      % (mesh.desk_name(), text))
+    roster = mesh.load_roster()
+    mine = roster.get(me()) or {}
+    if me() == auth_name() and mine.get("cli") not in (None, "", "claude"):
+        return res, kit_wake_line(mine.get("cli"), roster.get(mesh.desk_name()) or {}, res)
     return res, ""
+
+
+def kit_wake_line(cli, decide, res):
+    """#664: the WAKE-DECIDE line for an AUTH desk on a CLI with no SendMessage (agy, codex, ...). The kit has already
+    delivered the heads-up, so the line says how DECIDE hears it and that AUTH has nothing to send. A Claude DECIDE's
+    inbox doorbell (its Stop hook runs `fleet_mesh.py rewake`) sees the unread line within seconds; a wake the delivery
+    reports as ok reached it; anything else left only the inbox line and a tmux notice, and the line says so plainly."""
+    d = mesh.desk_name()
+    if "wake via" in res and " ok)" in res:
+        how = "woken now (%s)" % res[res.find("wake via") + 9:res.rfind(" ok)")]
+    elif (decide.get("cli") or "claude") == "claude" and decide.get("status") not in ("parked", "done") \
+            and decide.get("pane"):
+        how = "its inbox doorbell wakes it within seconds"
+    elif not decide:
+        how = "NOT woken: %s has no live lane, only its inbox line is written" % d
+    else:
+        how = ("NOT woken: %s runs on %s with no inbox doorbell, so only its inbox line and a tmux notice were left; "
+               "the human sees the heads-up only on %s's screen" % (d, decide.get("cli"), d))
+    return ("WAKE-DECIDE sent by the kit (AUTH on %s has no SendMessage, nothing to send yourself): %s %s"
+            % (cli, d, how))
 
 
 def begin(what, for_lane="", match="", ask_id="", flow="password"):
