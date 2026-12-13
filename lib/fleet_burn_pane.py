@@ -214,7 +214,7 @@ def lane_row(r, entry, root, extra, tabled=None):
     return {
         "name": name, "cli": cli, "state": state, "burnState": r.get("state"),
         "h1Out": _out(r.get("h1")), "h24Out": _out(r.get("h24")), "h24CacheRead": (r.get("h24") or {}).get("cacheRead"),
-        "soFarOut": _out(total),
+        "soFarOut": _out(total), "lastAt": r.get("lastAt"),
         "rest": None if dead else {"out": rest, "low": _out(x.get("projected_low")),
                                     "high": _out(x.get("projected_high"))},
         "closing": label in ("closing only", "goal met"), "basis": basis, "basisLabel": label, "phases": phases,

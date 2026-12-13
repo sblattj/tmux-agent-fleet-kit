@@ -173,6 +173,7 @@ test_inbox_calendar.py	6.0
 test_inbox_desk.py	0.4
 test_inbox_poll.sh	11.5
 test_inbox_sources.py	114.5
+test_info_lanes_view.py	0.2
 test_inbox_tickets.py	3.4
 test_installs.sh	54.1
 test_items.py	0.5

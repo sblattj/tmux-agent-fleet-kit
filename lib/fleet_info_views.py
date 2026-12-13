@@ -12,7 +12,7 @@
              both still
 
 Keys 1-5 or tab switch views; each view keeps its own selection and scroll. j/k and the arrows move, PgUp/PgDn a
-page, g/G the ends, enter runs the row's action (lanes and desks: fleet attach), ? the legend, r swaps ROUTE in, q
+page, g/G the ends, enter runs the row's action (lanes and desks: fleet attach), s the lanes' sort, ? the legend, r swaps ROUTE in, q
 asks quit? y/n. The calls view takes its own keys: a letter answers the selected call through the pick flow of
 `fleet decisions lc --tui` (lib/fleet_lc_tui.py, y/n first for a call that posts). Read-only apart from what a key
 runs. Tokens only, never money. Every piece above, and each view's rows and detail, has its own switch
@@ -81,9 +81,14 @@ def header_lines(h, width, on=None):
 def view_bar(width, view, views):
     """Piece viewbar: the views by number, the current one in brackets; narrow panes keep only its name."""
     tabs = " ".join(("[%s %s]" if v.name == view else "%s %s") % (key, v.name) for key, v in zip(VIEW_KEYS, views))
-    tabs += "  ? keys"
+    # issue #689: the current view's sort (view 1), on this fixed line so it never scrolls away
+    cur = next((v for v in views if v.name == view), None)
+    sort = getattr(cur, "sort_label", None)
+    sort = ("  sort: " + sort()) if sort else ""
+    tabs += sort + "  ? keys"
     if len(tabs) > width:
         tabs = " ".join("[%s %s]" % (key, v.name) if v.name == view else key for key, v in zip(VIEW_KEYS, views))
+        tabs += sort if len(tabs + sort) <= width else ""
     return fit(tabs, width)
 
 
@@ -141,6 +146,9 @@ def apply(token, st, m, views, run=None):
         st["view"] = names[(names.index(st["view"]) + 1) % len(names)] if st["view"] in names else names[0]
         st["legend"] = False
         return None
+    if not busy and token == "s" and hasattr(v, "toggle_sort"):  # issue #689: view 1's sort key
+        st["status"] = v.toggle_sort()
+        return None
     if own:
         return v.key(token, st, m, run)
     return plain_key(token, st, m, v, run)
@@ -183,6 +191,7 @@ def plain_key(token, st, m, v, run=None):
 
 LEGEND = [("1-5, tab", "switch view: lanes, calls, outbox, desks, usage"), ("j k, arrows", "move the selection"),
           ("PgUp PgDn", "a page"), ("g G, home end", "first or last row"),
+          ("s", "lanes view: sort by last activity (newest first) or by most out tokens so far"),
           ("enter", "lanes and desks: fleet attach; calls: what a letter would run"),
           ("a-z", "calls view: answer the selected call (y/n first for one that posts)"),
           ("enter, :", "outbox view: show the draft's card; then :send N, :sent N, :confirm sent N, :not sent N"),
@@ -764,20 +773,53 @@ class BurnView(PlainView):
         return ["fleet", "attach", sel.split(":", 1)[1]] if sel else None
 
 
+#: issue #689: view 1's two orders for the ranked lane rows: (key, the sort line's words)
+SORTS = (("activity", "last activity, newest first"), ("tokens", "most out tokens so far"))
+
+
+def sorted_lanes(rows, sort):
+    """The ranked rows in view 1's order. activity: lastAt newest first; tokens: out tokens so far, most first (then
+    24h out). An unknown value (None) sorts last, never as 0; the name breaks ties."""
+    if sort == "tokens":
+        return sorted(rows, key=lambda r: (r.get("soFarOut") is None, -(r.get("soFarOut") or 0),
+                                           -(r.get("h24Out") or 0), r["name"]))
+    newest = sorted(rows, key=lambda r: r["name"])
+    newest.sort(key=lambda r: str(r.get("lastAt") or ""), reverse=True)  # ISO times sort as text
+    return [r for r in newest if r.get("lastAt")] + [r for r in newest if not r.get("lastAt")]
+
+
 class LanesView(BurnView):
     """Pieces pinned, lanerow, doing, parked (the list) and goal, waits, burn plus the session pieces (the selected
-    lane's detail)."""
+    lane's detail). Issue #689: a lane that waits on someone shows once, under WAITING ON SOMEONE (its burn figures
+    are in its detail), not again in the ranked rows; s switches the ranked rows' order (SORTS), and the view bar
+    names it. The sort lives on the view, so a rebuilt model keeps it."""
     name = "lanes"
+    keyhint = "1-5 views  j/k select  enter attach  s sort  ? keys  q quit"
 
     def __init__(self, g, session=None):
         super().__init__(g)
         self.session = session  # name -> [(label, text)] for the selected lane, read on demand (UI.session_texts)
+        self.sort = SORTS[0][0]
+
+    def toggle_sort(self):
+        keys = [key for key, _ in SORTS]
+        self.sort = keys[(keys.index(self.sort) + 1) % len(keys)]
+        return "sort: " + dict(SORTS)[self.sort]
+
+    def sort_label(self):
+        return dict(SORTS)[self.sort]
+
+    def shown(self, m):
+        """m with view 1's ranked rows: no lane that is pinned, in the current sort. The model itself is untouched
+        (the fleet sums, --json and the selected row's detail still read every lane)."""
+        pinned = {p["name"] for p in m.get("pinned") or ()}
+        return dict(m, lanes=sorted_lanes([r for r in m["lanes"] if r["name"] not in pinned], self.sort))
 
     def list_lines(self, m, width, sel):
         if "lanes" not in m:
             return [Row("  lanes: ? (not read yet)")]
         on = m.get("on", pieces.ALL)
-        lanes, _, _ = sections(m, width, self.g)
+        lanes, _, _ = sections(self.shown(m), width, self.g)
         out = [ln for ln in lanes if LANE_KIND.get(getattr(ln, "kind", ""), "lanerow") in on]
         return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
 

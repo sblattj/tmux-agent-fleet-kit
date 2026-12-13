@@ -769,7 +769,8 @@ def report(now, hours=0):
              "h1": add(evs, now - HOUR) if evs else None, "h24": add(evs, now - DAY) if evs else None,
              "helpers24": add(evs, now - DAY, True) if evs else None,
              "activeHours24": len({int((now - x.ts) // HOUR) for x in evs if x.ts > now - DAY}) if evs else None,
-             "sides24": side_figures([s for s in sides if s.get("parent") == n], now, DAY, readable), "why": None}
+             "sides24": side_figures([s for s in sides if s.get("parent") == n], now, DAY, readable), "why": None,
+             "lastAt": iso(max(x.ts for x in evs)) if evs else None}  # issue #689: view 1 sorts on it
         r["reader"] = cli in ("claude", "codex") or (cli == "opencode" and sid in oc_known)
         if credits is not None:
             r["credits"] = credit_sums(credits, now)

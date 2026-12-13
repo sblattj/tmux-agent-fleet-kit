@@ -258,6 +258,8 @@ class Desks(Base):
         r = self.rows["INBOX"]
         self.assertEqual(r["wakes24"], {"timer": 2, "message": 2, "feed": 1, "human": 1})
         self.assertEqual((r["state"], r["activeHours24"]), ("idle", 2))  # 7190 and 4990 s ago are the same hour
+        # issue #689: the last usage event's time, for view 1's sort (m3, 600 s ago)
+        self.assertEqual(r["lastAt"], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 600)))
 
 
 class State(Base):
