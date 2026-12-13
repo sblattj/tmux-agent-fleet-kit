@@ -31,6 +31,9 @@ from own_tmux import kill_own_tmux  # noqa: E402
 FLEET = os.environ.get("INFO_PANE_SEND_TEST_FLEET") or os.path.join(ROOT, "bin", "fleet")
 SESSION = "ipsend"
 CARD = re.compile(r"Send card: (\d+) (\S+) ([0-9a-f]+)")
+# an open card's detail line: on screen however far the card is scrolled (#708: a wrapped card can be taller than the
+# pane, so its last line, Send card, can be below the fold)
+CARD_OPEN = "esc closes the card"
 ROW = re.compile(r"^([> ]) (\S+) +teams +room-", re.M)
 
 
@@ -184,13 +187,13 @@ class InfoPaneSend(unittest.TestCase):
         with open(self.T + "/state/outbox/ledger.json") as f:
             return json.load(f)[mid]
 
-    def draft(self, mid):
+    def draft(self, mid, text=None):
         """A verified draft that is the only open one, with the pane's cursor on it and its card shown: (N, V)."""
         for other in getattr(self, "_drafts", []):
             self.fleet("outbox", "drop", other, "--reason", "next test")
         type(self)._drafts = getattr(self, "_drafts", []) + [mid]
         with open(os.path.join(self.T, mid + ".txt"), "w") as f:
-            f.write("the notes for %s are up\n" % mid)
+            f.write(text or "the notes for %s are up\n" % mid)
         for args in (("add", mid, "--app", "teams", "--chat", "room-" + mid, "--text-file",
                       os.path.join(self.T, mid + ".txt")), ("verify", mid)):
             rc, out = self.fleet("outbox", *args)
@@ -200,6 +203,12 @@ class InfoPaneSend(unittest.TestCase):
         self.assertTrue(wait(lambda: mid in self.screen() and "room-" + mid in self.screen()), self.screen())
         self.cursor_to(mid)
         self.type(self.human, "\r")
+        return self.card_end(mid)
+
+    def card_end(self, mid):
+        """Scroll the open card to its end (G) and read its Send card line: (N, V)."""
+        self.assertTrue(wait(lambda: CARD_OPEN in self.screen()), self.screen())
+        self.type(self.human, "G")
         got = wait(lambda: CARD.search(self.screen()))
         self.assertTrue(got and got[2] == mid, self.screen())
         return int(got[1]), got[3]
@@ -225,7 +234,8 @@ class InfoPaneSend(unittest.TestCase):
     def esc(self):
         """Esc until no card, prompt or legend is open, each one waited for on the screen."""
         def closed():
-            return not CARD.search(self.screen()) and not self.footer().startswith(":") and "this legend" not in \
+            return not CARD.search(self.screen()) and CARD_OPEN not in self.screen() and \
+                not self.footer().startswith(":") and "this legend" not in \
                 self.screen()
         for _ in range(3):
             self.type(self.human, "\x1b")
@@ -348,8 +358,7 @@ class InfoPaneSend(unittest.TestCase):
         self.type(self.human, ":send %d\r" % n)
         self.assertTrue(wait(lambda: "the draft changed; nothing was approved" in self.footer(), 30), self.footer())
         self.assertEqual(len(self.approvals()), before)
-        got = CARD.search(self.screen())
-        self.assertTrue(got and got[3] != v, self.screen())
+        self.assertNotEqual(self.card_end("stale")[1], v, self.screen())
         print("PASS a changed draft: exit 4, nothing approved, the new card is shown")
 
     def test_08_sending_off_approves_nothing_and_sends_nothing(self):
@@ -500,7 +509,7 @@ class InfoPaneSend(unittest.TestCase):
             self.assertTrue(wait(lambda: "nothing was approved" in self.footer(), 15), self.footer())
             self.assertIn("after-list-panes[9]", self.footer())  # the reason the pane had no mark
             self.assertIn("[3 outbox]", self.screen())
-            self.assertTrue(CARD.search(self.screen()), self.screen())
+            self.assertIn(CARD_OPEN, self.screen())
             time.sleep(1.5)  # an absence window: no approval row may follow
             self.assertEqual(len(self.approvals()), before, self.approvals()[before:])
             print("PASS a send typed while the mark is off: refused whole (%s)" % self.footer().strip()[:110])
@@ -518,6 +527,27 @@ class InfoPaneSend(unittest.TestCase):
         self.assertEqual(self.approvals()[-1]["id"], "calm")
         self.assertEqual(len(self.alerts()), alerts, self.alerts()[alerts:])
         print("PASS @fleet_unread and status-left sets don't move the mark: the typed send %d is recorded" % n)
+
+    def test_16_a_long_line_wraps_and_w_cuts_it_in_the_real_pane(self):
+        """Issue #708: typed into the pane through its real key loop, the card wraps a long line by default (no row
+        cut), w cuts it at the edge (one row ends in the cut mark, the key line says w wrap lines), w wraps it again."""
+        self.draft("long", " ".join("word%d" % i for i in range(60)) + "\n")
+
+        def text_rows():
+            return [ln.rstrip() for ln in self.screen().splitlines() if ln.startswith("  word")]
+
+        def cut(rows):
+            return [r for r in rows if r.endswith("\u2026") or r.endswith(">")]
+        self.type(self.human, "g")
+        self.assertTrue(wait(lambda: len(text_rows()) > 1 and "w cut lines" in self.screen()), self.screen())
+        self.assertEqual(cut(text_rows()), [], self.screen())
+        self.type(self.human, "w")
+        self.assertTrue(wait(lambda: "w wrap lines" in self.screen() and len(text_rows()) == 1), self.screen())
+        self.assertEqual(len(cut(text_rows())), 1, self.screen())
+        self.type(self.human, "w")
+        self.assertTrue(wait(lambda: "w cut lines" in self.screen() and len(text_rows()) > 1), self.screen())
+        self.assertEqual(cut(text_rows()), [], self.screen())
+        print("PASS the real pane: a long line wraps, w cuts it, w wraps it again")
 
     def test_10_decides_path_takes_no_pane_turn_and_writes_no_frontend(self):
         n, v = self.draft("decide")

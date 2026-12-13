@@ -279,6 +279,72 @@ def _fit(text, width, g=None):
     return fit(text, width)
 
 
+#: a markdown link or an <url>: one word for wrap(), kept whole where it fits (issue #708)
+LINK = re.compile(r"\[[^\]\n]*\]\([^)\s]*\)|<[a-z][a-z0-9+.-]*:[^>\s]*>")
+#: a line's lead, repeated as the indent of its wrapped rows: its spaces, then a list mark if it has one
+LEAD = re.compile(r"\s*(?:(?:[-*+>]|\d+[.)])\s+)?")
+
+
+def wrap(text, width):
+    """One line as rows of at most width display columns (wide characters count two): broken at spaces, a link
+    kept whole where it fits, a word wider than a row broken by columns. Wrapped rows take the line's indent (and
+    its list mark's width), up to half the row. Tabs become spaces first, so the count is the screen's (#708)."""
+    text = text.expandtabs(8).rstrip()
+    if width < 1 or _width(text) <= width:
+        return [text]
+    lead = LEAD.match(text).group(0)
+    if _width(lead) > width // 2:  # a lead wider than half a row is dropped, not repeated
+        text, lead = text.lstrip(), ""
+    indent = " " * _width(lead)
+    words, rest, at = [], text[len(lead):], 0
+    for mt in list(LINK.finditer(rest)) + [None]:
+        words += [w for w in re.split(r"( +)", rest[at:mt.start() if mt else len(rest)]) if w]
+        if mt:
+            words.append(mt.group(0))
+            at = mt.end()
+    glued = []  # a link and the text touching it ("(see [x](u))." ) are one word: a row breaks only at a space
+    for w in words:
+        if glued and not w.isspace() and not glued[-1].isspace():
+            glued[-1] += w
+        else:
+            glued.append(w)
+    words = glued
+    rows, cur = [], lead
+    room = lambda: width - _width(cur)  # noqa: E731
+    for word in words:
+        if word.isspace():
+            if cur.strip():
+                cur += word
+            continue
+        if _width(word) <= room():
+            cur += word
+            continue
+        if cur.strip() and _width(word) <= width - _width(indent):
+            rows.append(cur.rstrip())
+            cur = indent + word
+            continue
+        if " " in word and LINK.search(word):  # a link wider than a row: break it at its own spaces
+            parts = re.split(r"( +)", word)
+        else:
+            parts = [word]
+        for part in parts:
+            if part.isspace():
+                if cur.strip():
+                    cur += part
+                continue
+            if _width(part) > room() and cur.strip() and _width(part) <= width - _width(indent):
+                rows.append(cur.rstrip())
+                cur = indent + part
+                continue
+            for ch in part:  # wider than a row: by columns
+                if _width(ch) > room() and cur.strip():
+                    rows.append(cur.rstrip())
+                    cur = indent
+                cur += ch
+    rows.append(cur.rstrip())
+    return rows
+
+
 def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False):
     """The frame, `rows` lines: header lines, the view bar, the current view's list (scrolled to keep its selection
     in sight), a rule, the selected row's detail (the bottom third), the status line and the key line. Every line is
@@ -293,7 +359,8 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
         foot.append(v.footer(width, st) if getattr(v, "own_keys", False) else
                     ("quit? y/n" if st.get("prompt") == "quit" else st.get("status") or ""))
     if "keyhint" in on:
-        hint = getattr(v, "keyhint", None) or "1-5 views  j/k select  enter %s  ? keys  q quit" % (
+        hint = v.keyhint_of(st) if hasattr(v, "keyhint_of") else getattr(v, "keyhint", None)
+        hint = hint or "1-5 views  j/k select  enter %s  ? keys  q quit" % (
             "attach" if v.name in ("lanes", "desks") else "answer" if v.name == "calls" else "-")
         foot.append(hint)  # issue #717: focus shows in the focusbar row, so only that row differs
     bar = [focus_bar(width, st, color)] if "focusbar" in on else []  # issue #717: the reserved top row
@@ -495,7 +562,7 @@ class OutboxView(PlainView):
     def sub(self, st):
         if st.get("ob") is None:
             st["ob"] = {"prompt": None, "mark": None, "card": None, "msg": "", "keysIdle": None, "lastMark": "unset",
-                        "sampledAt": None, "refused": None}
+                        "sampledAt": None, "refused": None, "wrap": True, "rows": [], "width": None}
         return st["ob"]
 
     def prompting(self, st):
@@ -507,7 +574,26 @@ class OutboxView(PlainView):
         return bool(st.get("legend"))
 
     def legend(self, width):
-        return legend_lines(width)
+        return legend_lines(width) + ["  %-14s %s" % ("w", "outbox card: wrap long lines to the pane (the default) or "
+                                                            "cut them at its edge")]
+
+    def keyhint_of(self, st):
+        sub = self.sub(st)
+        if sub["card"]:  # under 80 columns with FOCUSED in front; the detail line says esc closes the card
+            return "1-5 views  j/k scroll  w %s  : send N  ? keys  q quit" % (
+                "cut lines" if sub.get("wrap", True) else "wrap lines")
+        return self.keyhint
+
+    def card_rows(self, sub, width):
+        """[(source line index, text)] the card shows at this pane width: wrapped (the default) or one row per line,
+        the frame then cutting it (#708). The frame's scroll and its a-b/n counter count these rows."""
+        out = []
+        for i, ln in enumerate(sub["card"]["lines"]):
+            if sub.get("wrap", True):
+                out += [(i, "  " + r) for r in wrap(ln, max(1, width - 2))]
+            else:
+                out.append((i, "  " + ln))
+        return out
 
     def selected(self, st):
         self._st = self.sub(st)  # what list_lines and detail_lines draw: the card, when one is open
@@ -518,9 +604,11 @@ class OutboxView(PlainView):
 
     # ---- what it draws
     def list_lines(self, m, width, sel):
-        card = getattr(self, "_st", {}).get("card")
-        if card:
-            return [Row("  " + ln) for ln in card["lines"]]
+        sub = getattr(self, "_st", {})
+        if sub.get("card"):
+            rows = self.card_rows(sub, width)
+            sub["rows"], sub["width"] = [i for i, _ in rows], width
+            return [Row(text) for _, text in rows]
         if "outboxrows" not in m.get("on", pieces.ALL):
             return ["  (outbox rows switched off: info_pieces_off)"]
         rows = m.get("outbox")
@@ -548,7 +636,8 @@ class OutboxView(PlainView):
             if c["way"] == "copy":
                 return ["  copy it by hand, then :sent %d here; esc closes the card" % c["number"]]
             return ["  :send %d sends this exact version once (OUTBOX sends it); esc closes the card" % c["number"],
-                    "  j/k scroll the card"]
+                    "  j/k scroll the card, w %s" % ("cuts long lines at the edge" if sub.get("wrap", True) else
+                                                     "wraps long lines")]
         if "outboxdetail" not in m.get("on", pieces.ALL):
             return []
         r = next((x for x in m.get("outbox") or [] if x["id"] == sel), None)
@@ -668,6 +757,15 @@ class OutboxView(PlainView):
                 sub["prompt"], sub["mark"], sub["msg"], sub["refused"] = "", sub["keysIdle"], "", None
             return None
         if sub["card"]:
+            if token == "w":  # wrap or cut, keeping the top row's source line at the top (#708)
+                top = st["top"].get(self.name, 0)
+                rows = sub.get("rows") or []
+                src = rows[min(top, len(rows) - 1)] if rows else 0
+                sub["wrap"] = not sub.get("wrap", True)
+                now = [i for i, _ in self.card_rows(sub, sub.get("width") or 80)]
+                st["top"][self.name] = now.index(src) if src in now else 0
+                sub["msg"] = "card: long lines %s" % ("wrapped" if sub["wrap"] else "cut at the edge")
+                return None
             if act == "close":
                 sub["card"], sub["msg"] = None, ""
                 return None

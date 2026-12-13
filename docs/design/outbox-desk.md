@@ -242,7 +242,8 @@ the same record and the same one-time send, and nothing else can approve for the
 
 - `enter` on a draft runs `fleet outbox preview ID --card --from-info-pane` and shows that card (number, version, the
   whole text) over the list. An unchanged card keeps its number and version for two hours, so it is the card DECIDE
-  shows too. `esc` closes it.
+  shows too. `esc` closes it. Long lines wrap to the pane's width at spaces, links kept whole where they fit; `w`
+  switches to lines cut at the pane's edge and back, and j/k and the `a-b/n` counter count wrapped rows (#708).
 - On an open card, `:` opens a prompt. The human types `send N`, `sent N`, `confirm sent N` or `not sent N`, then
   Enter. Nothing is prefilled. Words for another number, or with no card open, are refused in the pane and nothing
   runs. There is no batch.
