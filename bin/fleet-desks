@@ -470,6 +470,8 @@ launch_desk() { # desk [extra fleet launch args...]
   local d=$1 r b text hf sid dcli dmodel wk ws dm reuse= deff=; shift
   local cli_key=planned_cli_$d
   dcli=${!cli_key:-$(desk_cli "$d")}
+  # issue #663: say how a DECIDE on this CLI wakes when it has no background hook (agy, kiro), never leave it silent
+  [ "$d" != DECIDE ] || python3 "$BINDIR/../lib/fleet_mesh.py" doorbell-note "${dcli:-claude}" 2>/dev/null || true
   r=$(printf '%s' "$d" | tr A-Z a-z); b=brief_$d; text=${!b}
   if [ "$d:${adaptive:-0}" = INBOX:1 ]; then
     text="You are INBOX, the standing mail, chat and live-call desk for $HUMAN. Follow your role file. On each wake run fleet inbox poll and proactively surface questions, tasks and deadlines to DECIDE only. Leave routine updates for an explicit fleet inbox what-changed request once that command is available."

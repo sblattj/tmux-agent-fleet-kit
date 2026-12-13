@@ -929,6 +929,8 @@ def wake(frm, to, text, entry):
         ok, detail = _run(argv)
         if hit:
             detail = "%s; the pane shows a sign-in screen (%s), routed to AUTH" % (detail, hit)
+        if no_type(entry) and spawn_codex_desk_retry(to):  # issue #663: nothing else retries a lost wake
+            detail += "; a retry follows while the line stays unread"
         return "codex queue", ok, detail
     if cli == "opencode":
         port, sid = entry.get("port"), entry.get("session_id")
@@ -960,9 +962,10 @@ def wake(frm, to, text, entry):
         pane = entry.get("pane")
         if not pane:
             return "tmux send-keys", False, "roster entry lacks pane"
+        doorbell = typed_doorbell(entry)  # issue #663: a no-type agy or kiro desk gets the guarded typed pointer
         why = not_own_pane(to, entry)
-        if why and not no_type(entry):  # issue #388: another lane may hold that id now (a no-type row: a notice, below)
-            return "tmux send-keys", False, why
+        if why and (doorbell or not no_type(entry)):  # issue #388: another lane may hold that id now (a no-type row:
+            return "tmux send-keys", False, why  # a notice, below)
         hit = None if cli == "agy" else _wake_signin(to, entry, cli)  # agy: its own look below reads the pane
         if hit:  # issue #691: never type into a sign-in screen; a waker types the wake once the screen is gone
             why = "sign-in screen: %s; routed to AUTH" % hit
@@ -983,7 +986,7 @@ def wake(frm, to, text, entry):
                 return "tmux send-keys", False, "agy pane %s shows a %r screen; not typing into it%s" % (
                     pane, hit, routed)
             signin_clear(to)
-        if no_type(entry):  # issue #34: the human types in this pane; never keys, a notice instead
+        if no_type(entry) and not doorbell:  # issue #34: the human types in this pane; never keys, a notice instead
             why = "role %s never gets typed keys (FLEET_NO_TYPE_ROLES)" % entry.get("role")
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (%s); not typed, tmux notice left" % why
@@ -997,7 +1000,8 @@ def wake(frm, to, text, entry):
             why = "the Kiro goal workflow %s works this lane's goal; its next step reads the inbox" % wf
             notice(to, entry, frm, unread_count(to), why)
             return "tmux send-keys", True, "deferred (%s); not typed, tmux notice left" % why
-        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: _wake_needed(to)[0] > 0, lane=to)
+        needed = _rewake_lines if doorbell else _wake_needed
+        ok, detail = type_wake(pane, wake_note(frm, to, entry), cli, still=lambda: needed(to)[0] > 0, lane=to)
         if ok:
             mark_woken(to)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
@@ -1037,6 +1041,7 @@ PROMPT_GLYPHS = ("❯", "›", ">")  # Claude Code, kiro-cli, agy (captured from
 DEFER_MAX = 900  # seconds a deferred wake keeps retrying
 NATIVE_GRACE = 120  # seconds a Claude -> Claude message waits for its native SendMessage before a typed wake
 NO_TYPE_ROLES = "decide"  # issue #34: roles whose pane never gets typed keys (the human types in the decision desk)
+TYPED_DOORBELL_CLIS = "agy,kiro"  # issue #663: no-type desks on these CLIs get the guarded typed pointer as doorbell
 
 
 def no_type(entry):
@@ -1045,6 +1050,52 @@ def no_type(entry):
     roles = os.environ.get("FLEET_NO_TYPE_ROLES", NO_TYPE_ROLES)
     want = set(r.strip().lower() for r in re.split(r"[,\s]+", roles) if r.strip())
     return bool(entry) and str(entry.get("role") or "").lower() in want
+
+
+def typed_doorbell(entry):
+    """Issue #663: True when a no-type desk (FLEET_NO_TYPE_ROLES) is woken by the guarded typed pointer instead of a
+    tmux notice only. A Claude desk has the asyncRewake hook (`rewake`, issue #119) and is never typed into; codex,
+    opencode and ACP desks are woken through their own channel (codex queue, prompt_async, the ACP host) before any
+    typing. agy and kiro have neither: no hook can wait in the background while the session is idle (agy's Stop hooks
+    hold the turn open), so without this an ask sat unread until someone looked at tmux. The pointer goes through
+    type_wake like any lane's: only into an empty prompt with no client keys in FLEET_WAKE_QUIET seconds, never over
+    agy's blocking screens, never for a line the desk sent itself; a busy box defers to wake-later, then a notice.
+    FLEET_DESK_TYPED_DOORBELL (comma or space separated, default "agy,kiro") narrows it; empty keeps every no-type
+    desk notice-only, as before."""
+    if not no_type(entry) or entry.get("transport") == "acp":
+        return False
+    return _typed_doorbell_cli(entry.get("cli"))
+
+
+def _typed_doorbell_cli(cli):
+    cli = str(cli or "").lower()
+    clis = os.environ.get("FLEET_DESK_TYPED_DOORBELL", TYPED_DOORBELL_CLIS)
+    want = set(c.strip().lower() for c in re.split(r"[,\s]+", clis) if c.strip())
+    return cli in ("agy", "kiro") and cli in want
+
+
+def desk_doorbell(cli, transport=None):
+    """Issue #663: (kind, line) for how a no-type desk on `cli` wakes when an ask lands. kind is hook (Claude),
+    channel (codex, opencode, ACP), typed (agy, kiro with the typed pointer on) or none (typed pointer turned off).
+    `fleet doctor install` and `fleet desks up` print the line for typed and none, so the gap is said, not silent."""
+    cli = str(cli or "claude").lower()
+    if transport == "acp":
+        return "channel", "an ACP desk is woken through its host's prompt queue (no keys typed)"
+    if cli == "claude":
+        return "hook", "a Claude desk wakes itself through its asyncRewake hook (no keys typed)"
+    if cli == "codex":
+        return "channel", ("a codex desk is woken through codex queue (no keys typed), retried while the ask stays"
+                           " unread (issue #663)")
+    if cli == "opencode":
+        return "channel", "an opencode desk is woken through prompt_async (no keys typed)"
+    if _typed_doorbell_cli(cli):
+        return "typed", ("%s has no background hook to wake an idle desk, so DECIDE on %s is woken by a typed pointer"
+                         " only while its input box is empty and quiet; an ask that lands while you type waits for"
+                         " the box to clear (wake-later), then a tmux notice, then DECIDE-UNREAD to ROUTE"
+                         " (issue #663)" % (cli, cli))
+    return "none", ("%s has no background hook and FLEET_DESK_TYPED_DOORBELL leaves %s out, so DECIDE on %s has no"
+                    " doorbell: asks wait for someone to look at tmux, then DECIDE-UNREAD to ROUTE (issue #663)"
+                    % (cli, cli, cli))
 _SGR = re.compile(r"\x1b\[([0-9;:]*)m")
 _ESC = re.compile(r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][0-9A-Za-z]|.)")
 
@@ -1941,7 +1992,8 @@ def settle_box(to, entry=None):
     still in flight and the box is still empty (the caller keeps watching). Never touches a no-type pane."""
     entry = entry if entry is not None else (load_roster().get(to) or {})
     pane = entry.get("pane")
-    if not pane or entry.get("cli") not in ("claude", "kiro", "agy") or no_type(entry) or mesh_stale():
+    if (not pane or entry.get("cli") not in ("claude", "kiro", "agy") or (no_type(entry) and not typed_doorbell(entry))
+            or mesh_stale()):
         return True
     if not_own_pane(to, entry):  # issue #388: the box there is not this lane's
         return True
@@ -2121,8 +2173,10 @@ def wake_later(to):
         start, step = None, _env_float("FLEET_WAKE_BACKOFF", 2)
         why, frm, need = "input busy", None, 0
         while True:
-            need, wait, frm = _wake_needed(to)
             entry = load_roster().get(to) or {}
+            doorbell = typed_doorbell(entry)  # issue #663: never count a line the desk sent itself
+            needed = _rewake_lines if doorbell else _wake_needed
+            need, wait, frm = needed(to)
             if not need and not wait:
                 # issue #150: a paste drawn late must not sit unsent once the lane has read its inbox
                 if settle_box(to, entry):
@@ -2135,7 +2189,7 @@ def wake_later(to):
                     continue
             if need and start is None:
                 start = time.time()
-            if need and no_type(entry):  # issue #34: the grace ran out without a SendMessage; notice, never type
+            if need and no_type(entry) and not doorbell:  # issue #34: no SendMessage within the grace; notice, never type
                 notice(to, entry, frm, need, "role %s never gets typed keys; no SendMessage came within the grace"
                        % entry.get("role"))
                 return "notice"
@@ -2148,7 +2202,7 @@ def wake_later(to):
                 ok, why = False, not_own_pane(to, entry)  # issue #388
                 if not why:
                     ok, why = type_wake(entry["pane"], wake_note(frm or "?", to, entry), entry.get("cli"),
-                                        still=lambda: _wake_needed(to)[0] > 0, lane=to)
+                                        still=lambda: needed(to)[0] > 0, lane=to)
                 if ok:
                     mark_woken(to)
                     if why.startswith("skipped"):
@@ -2251,6 +2305,77 @@ def rewake(to):
         time.sleep(poll)
 
 
+# ---------------------------------------------------------------- a codex desk's lost wake (issue #663)
+# A codex DECIDE has no hook of its own: each sender's `codex queue` is its only wake, and a queue that failed, or a
+# queued turn the desk never acted on, left the ask unread until the DECIDE-UNREAD alarm. A delivery to a no-type codex
+# desk starts one detached `codex-desk-retry <to>` (flock per desk). It sleeps FLEET_CODEX_DESK_RETRY_SECS (default
+# 120), doubling, and while an ask is still unread (rewake's count: past the read cursor, not self-sent, not native)
+# it queues one pointer line; after FLEET_CODEX_DESK_RETRY_MAX tries (default 3) it stops and the alarm takes over.
+# Once the desk reads its inbox it exits without queueing anything.
+
+CODEX_DESK_RETRY_SECS = 120
+CODEX_DESK_RETRY_MAX = 3
+
+
+def _codex_retry_lock_path(to):
+    return os.path.join(state_dir(), "wake", "%s.codex-retry.lock" % to)
+
+
+def spawn_codex_desk_retry(to):
+    if os.environ.get("FLEET_WAKE_SPAWN", "1") == "0":
+        return False
+    try:
+        d = os.path.join(state_dir(), "log")
+        os.makedirs(d, exist_ok=True)
+        _ensure_write_dir(_codex_retry_lock_path(to))
+        with open(os.path.join(d, "codex-desk-retry.log"), "a") as errf:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "codex-desk-retry", to],
+                             stdin=subprocess.DEVNULL, stdout=errf, stderr=errf, start_new_session=True,
+                             close_fds=True)
+        return True
+    except OSError as e:
+        log("spawn_codex_desk_retry %s failed: %s" % (to, e))
+        return False
+
+
+def codex_desk_retry(to, sleep=time.sleep):
+    """The detached retrier: returns "read", "gave up after N", "not a codex desk" or "another retry holds TO"."""
+    _check_name(to)
+    path = _codex_retry_lock_path(to)
+    _ensure_write_dir(path)
+    lk = open(path, "a")
+    try:
+        fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return "another retry holds %s" % to
+    try:
+        wait = _env_float("FLEET_CODEX_DESK_RETRY_SECS", CODEX_DESK_RETRY_SECS)
+        tries = int(_env_float("FLEET_CODEX_DESK_RETRY_MAX", CODEX_DESK_RETRY_MAX))
+        for n in range(tries + 1):
+            sleep(wait)
+            entry = load_roster().get(to) or {}
+            if entry.get("cli") != "codex" or entry.get("transport") == "acp" or not no_type(entry):
+                return "not a codex desk"
+            need, _wait, frm = _rewake_lines(to)
+            if not need:
+                log("codex-desk-retry %s: read after %d retries" % (to, n))
+                return "read"
+            if n == tries:
+                break
+            if entry.get("status") in ("parked", "done"):
+                return "not live"
+            binary = os.environ.get("FLEET_CODEX_BIN") or "codex"
+            note = ("[fleet message from fleet] %s has %d unread inbox message(s), latest from %s: run peer_inbox to"
+                    " read them (retry %d of %d, issue #663)" % (to, need, frm or "?", n + 1, tries))
+            ok, detail = _run([binary, "queue", "--thread", entry.get("session_id") or to, "--message", note])
+            log("codex-desk-retry %s: try %d ok=%s %s" % (to, n + 1, ok, detail))
+            wait *= 2
+        log("codex-desk-retry %s: still unread after %d retries; the DECIDE-UNREAD alarm takes over" % (to, tries))
+        return "gave up after %d" % tries
+    finally:
+        lk.close()
+
+
 def unread_asks(to):
     """Unread inbox records of `to` that are asks: not read (cursor), not delivered natively, not self-sent."""
     opencode_confirm(to)
@@ -2307,8 +2432,13 @@ def alert_unread(to, st=None):
         return None
     os.makedirs(os.path.dirname(_alerted_path(to)), exist_ok=True)
     _atomic_write(_alerted_path(to), oid + "\n")
-    if (load_roster().get(to) or {}).get("cli") == "opencode":  # issue #476: the doorbell hook is Claude's
+    entry = load_roster().get(to) or {}
+    if entry.get("cli") == "opencode":  # issue #476: the doorbell hook is Claude's
         todo = "its session has not answered the message and it has not run peer_inbox. Tell the human to look at %s." % to
+    elif entry.get("cli") in ("agy", "kiro"):  # issue #663: no hook to load; the typed pointer waits on an empty box
+        todo = ("it has not run peer_inbox. %s has no doorbell hook: %s Tell the human to look at %s."
+                % (entry.get("cli"), "its typed pointer waits for an empty, quiet input box or a screen it may type"
+                   " over." if typed_doorbell(entry) else "its typed pointer is off (FLEET_DESK_TYPED_DOORBELL).", to))
     else:
         todo = ("it has not run peer_inbox. Tell the human to look at %s, or resume %s so it loads the"
                 " inbox doorbell hook (issue #119)." % (to, to))
@@ -7269,6 +7399,14 @@ def main(argv):
     if cmd == "unread-watch" and len(argv) == 3:  # issue #119: detached alarm (spawn_unread_watch)
         print(unread_watch(argv[2]))
         return 0
+    if cmd == "codex-desk-retry" and len(argv) == 3:  # issue #663: detached retry of a codex desk's lost wake
+        print(codex_desk_retry(argv[2]))
+        return 0
+    if cmd == "doorbell-note" and len(argv) in (3, 4):  # issue #663: how a DECIDE on this CLI wakes; fleet desks up
+        kind, line = desk_doorbell(argv[2], argv[3] if len(argv) == 4 else None)
+        if kind in ("typed", "none"):
+            print("%s DECIDE on %s: %s" % ("WARN" if kind == "none" else "NOTE", argv[2], line))
+        return 0
     if cmd == "unread-tick":  # issue #119 (fleet tick): a WARN unread line per no-type lane over the limit, ROUTE told once
         for name, e in sorted(load_roster().items()):
             if isinstance(e, dict) and no_type(e) and e.get("status") not in ("parked", "done"):
@@ -7338,7 +7476,7 @@ def main(argv):
         print(json.dumps(load_roster(), indent=2, sort_keys=True))
         return 0
     sys.stderr.write("usage: fleet_mesh.py serve | send <from> <to> <text> | inbox <name> | roster | mesh | mirror"
-                     " | wake-later <to> | rewake [<name>] | unread-watch <to> | unread-tick | pane-state <pane> | agy-ready <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
+                     " | wake-later <to> | rewake [<name>] | doorbell-note <cli> [transport] | codex-desk-retry <to> | unread-watch <to> | unread-tick | pane-state <pane> | agy-ready <pane> | restart-idle <pane> | type <pane> <text> [cli] | stale | version"
                      " | decision get|mark|append\n")
     return 2
 

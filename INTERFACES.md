@@ -57,6 +57,9 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_WAKE_INFLIGHT_MAX | `30` | seconds an unseen paste blocks another paste into that pane when its lane is unknown; a lane's pointer is held until the lane reads its inbox, the pane runs another process or the lane gets another session, and is dropped after this long only when nothing is unread (issues #150, #618) |
 | FLEET_WAKE_SUBMIT_WAIT | `3` | seconds after Enter for the box to stop holding the pointer; after that the kit clears it, so no unsent text stays behind (issue #150) |
 | FLEET_WAKE_QUIET | `3` | a pane that got keys from an attached client this many seconds ago counts as busy; `0` turns the check off |
+| FLEET_DESK_TYPED_DOORBELL | `agy,kiro` | CLIs whose no-type desk (DECIDE) gets the guarded typed pointer as its doorbell, since they have no background hook like Claude's `asyncRewake`; empty keeps every no-type desk notice-only (issue #663) |
+| FLEET_CODEX_DESK_RETRY_SECS | `120` | seconds a codex DECIDE's wake retry (`fleet_mesh.py codex-desk-retry`) waits before its first check, doubling after each retry (issue #663) |
+| FLEET_CODEX_DESK_RETRY_MAX | `3` | pointer lines that retry queues at most while an ask stays unread; then the `DECIDE-UNREAD` alarm takes over (issue #663) |
 | FLEET_NO_TYPE_ROLES | `decide` | roles (comma or space separated, roster `role`) whose pane never gets typed keys: native `SendMessage` or a tmux notice only (issue #34); empty allows typing everywhere |
 | FLEET_DECIDE_UNREAD_MIN | `10` | minutes an ask may sit unread in a no-type lane's inbox before `fleet tick` prints `WARN unread: ...` and ROUTE gets one `DECIDE-UNREAD` line (issue #119); fractions allowed |
 | FLEET_REWAKE_MAX | `82800` | seconds DECIDE's inbox doorbell (`fleet_mesh.py rewake`) waits before one quiet re-arm wake; under its hook `timeout` (86400), since a timed-out hook dies silently (issue #119) |
@@ -853,7 +856,8 @@ Result text names the wake used and whether it succeeded; a failed wake still le
 A deferred wake reads `delivered X -> Y (inbox written; typed wake deferred (<why>); retrying for up to Ns, then a tmux notice)`.
 
 **No-type panes (issue #34).** A lane whose roster `role` is in `FLEET_NO_TYPE_ROLES` (default `decide`, the desk the
-human answers in) never gets typed keys, empty input or not. A Claude lane's `peer_send` or decision tool call to it
+human answers in) never gets typed keys, empty input or not (an agy or kiro DECIDE is the one exception, issue #663
+below). A Claude lane's `peer_send` or decision tool call to it
 still goes native: the result tells the sender that its `SendMessage` is the only wake. When the grace runs out with no
 SendMessage linked, the waker leaves the notice below instead of the typed fallback. Every other path (CLI `fleet
 send`, Codex or OpenCode senders, engine rewakes) leaves that notice at once and returns `typed wake deferred (role
@@ -869,6 +873,28 @@ at its timeout with no wake, so before `FLEET_REWAKE_MAX` it exits 2 once with a
 `wake/<name>.rewake.pid` names the live waiter; a newer one (the next Stop) takes over and the old one exits 0. A headless run (`CLAUDE_CODE_ENTRYPOINT` starting `sdk`,
 as under `claude -p`) exits 0 at once: a waiter would hold the run open. Any
 error exits 0 (fail open: a broken doorbell must not burn turns). The Codex DECIDE role file has no such hook.
+**A DECIDE on agy or kiro (issue #663).** Neither CLI can run a hook that waits in the background while the session is
+idle (agy's `hooks.json` Stop hooks hold the turn open, with a continuation cap), so `typed_doorbell(entry)` gives a
+no-type desk on agy or kiro the guarded typed pointer every other agy and kiro lane gets: `wake()` and `wake-later` go
+through `type_wake()` (empty prompt row, no client keys in `FLEET_WAKE_QUIET` seconds, never over agy's blocking
+screens), a busy box defers to `wake-later` and then the notice, and the pane must still be the desk's own (#388). A
+line the desk sent itself (its own answer relay) wakes nothing: `deliver` writes it quiet with no wake (#698), and the
+pointer's `still` check counts lines as `rewake` does, minus self-sent ones.
+`FLEET_DESK_TYPED_DOORBELL` (default `agy,kiro`; empty turns it off) narrows it. A Claude desk is never typed into, and
+codex, opencode and ACP desks are woken through their own channel before any of this. `desk_doorbell(cli)` names how a
+DECIDE on each CLI wakes: `fleet desks up` prints `NOTE DECIDE on agy: ...` (or `WARN ...` when the typed doorbell is
+off) through `fleet_mesh.py doorbell-note CLI`, `fleet doctor install` lists a `doorbell` item per live no-type desk
+(`ok` for a hook or channel, `hint` for agy and kiro), and the `DECIDE-UNREAD` text says the desk has no hook instead of
+asking ROUTE to resume it to load one. The typed wake into an idle agy lane is PROVEN (Per-CLI matrix); into an agy
+DECIDE it is stub-tested only (UNVERIFIED live).
+**A codex DECIDE's lost wake (issue #663).** Its only wake is each sender's `codex queue`, and nothing retried one that
+failed or that the desk never acted on. A `codex queue` wake to a no-type codex desk from another lane now starts one
+detached `fleet_mesh.py codex-desk-retry <name>` (flock `wake/<name>.codex-retry.lock`; the wake result adds `a retry
+follows while the line stays unread`). It sleeps `FLEET_CODEX_DESK_RETRY_SECS` (default 120, doubling) and, while an ask
+is still unread by `rewake`'s count (past the read cursor, not self-sent, not native), queues one pointer `[fleet
+message from fleet] DECIDE has N unread inbox message(s), latest from X: run peer_inbox ...`, at most
+`FLEET_CODEX_DESK_RETRY_MAX` (default 3) times. Once the desk reads its inbox it exits without queueing; after the last
+try the `DECIDE-UNREAD` alarm takes over. Stub-tested; the retry into a live codex desk is UNVERIFIED.
 The alarm does not depend on the desk's session (a desk started before v0.19.1 lacks the hook until resumed): every
 delivery to a no-type lane starts a detached `fleet_mesh.py unread-watch <name>` (one per lane, flock), which sleeps
 until the oldest unread ask (same filter, against the read cursor) passes `FLEET_DECIDE_UNREAD_MIN` minutes and then

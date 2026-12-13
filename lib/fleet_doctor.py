@@ -23,7 +23,7 @@ One line per kit file the installers place, with a verdict:
   invalid   a roles.toml that fails `fleet roles check` (issue #143; each bad key is ignored until fixed, the rest of
             the file applies, issue #676), or a desk goal file
             the desk can't use, one that lacks an open desk call, or a call store that can't be read (issue #472)
-  hint      not a finding, a note: the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
+  hint      not a finding, a note: an agy or kiro DECIDE wakes only by a typed pointer (issue #663), the plugin is on and the user scope has its own cdp-toolkit, so restart sessions
             that were open when the plugin was turned on (issue #95), or the call store is busy, so its open calls were
             not checked (issue #472), or whosaid printed no version or outbox.json can't be read (issue #599)
   blocks    a Claude settings file with a rule that turns off the dangerous-rm waiver, so bypass lanes stop on
@@ -40,6 +40,8 @@ links, the fleet MCP entry in ~/.claude.json, the Claude user and managed settin
 issue #88), the desk goal file the DECISIONS page and `fleet decisions desk`
 use, roles.toml (invalid: it fails `fleet roles check`), and each live desk's role text against the kit's
 roles/<role>.md (desk-role, issue #590: the guard is read live on every call, the role prompt only at launch), and
+how each live DECIDE wakes when an ask lands (doorbell, issue #663: ok for a Claude hook or a codex/opencode channel,
+a hint for agy and kiro, which only have the guarded typed pointer), and
 the installed whosaid against the minimum the box's outbox.json needs (whosaid, issue #599: `whosaid --version` runs
 once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on PATH is optional), and the lane
 login shells (tmux-guard, issue #673: a `zsh -lc` and a `bash -lc` with the lane's PATH, ZDOTDIR and BASH_ENV and
@@ -1231,6 +1233,34 @@ def check_desk_roles():
     return out
 
 
+def check_desk_doorbell():
+    """Issue #663: how each live no-type desk (DECIDE) wakes when an ask lands. Claude has its asyncRewake hook,
+    codex and opencode a channel that types nothing; agy and kiro have no background hook, so they get the guarded
+    typed pointer (a hint saying so), or nothing at all when FLEET_DESK_TYPED_DOORBELL leaves the CLI out (a hint with
+    the fix). Never a finding: it is how the CLI works, said plainly instead of failing silently."""
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            r = json.load(f)
+    except (OSError, ValueError):
+        return []
+    rows = list(r.values()) if isinstance(r, dict) else (r if isinstance(r, list) else [])
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_mesh
+    out = []
+    for e in rows:
+        if not isinstance(e, dict) or e.get("status") != "live" or not fleet_mesh.no_type(e) or not e.get("name"):
+            continue
+        kind, line = fleet_mesh.desk_doorbell(e.get("cli") or "claude", e.get("transport"))
+        sh = os.path.join(state_dir(), "launch", "%s.sh" % e["name"])
+        if kind in ("hook", "channel"):
+            out.append(item("doorbell", e["name"], sh, "ok", None, line))
+        else:
+            out.append(item("doorbell", e["name"], sh, "hint", None, line + (
+                "; fix: unset FLEET_DESK_TYPED_DOORBELL, or run the desk on claude" if kind == "none" else "")))
+    return out
+
+
 def check_agy_settings():
     """A malformed antigravity-cli/settings.json freezes every agy lane at 'Settings Error' on startup, even when
     fleet launch passes --settings <lane>.agy-settings.json."""
@@ -1322,7 +1352,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_desk_roles() + check_whosaid()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_desk_roles() + check_desk_doorbell() + check_whosaid()
 
 
 def roles_main(rest):

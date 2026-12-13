@@ -42,6 +42,7 @@ test_acp_stop_stuck.sh	62.6
 test_acp_stop_stuck_frozen.sh	86.2
 test_acp_stop_stuck_unconfirmed.sh	86.2
 test_acp_stop_stuck_waits.sh	73.5
+test_agy_desk_doorbell.py	2.0
 test_agy_noblock.sh	19.8
 test_app.py	9.8
 test_auth.py	56.9
