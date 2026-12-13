@@ -1931,13 +1931,22 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 - tmux prefix2 (#647, lib/fleet_tmux_prefix2.py ``apply [--dry-run] [--want '`'|off]``, `status`): roles.toml top level
   `tmux_prefix2` = `` ` `` (kit default) | `off`. `fleet desks up` runs `apply` after the passthrough step on every run. On:
   ``set-option <scope> prefix2 ` ``, ``set-option <scope> @fleet-prefix2 ` ``, and ``bind-key -N <note> -T prefix ` send-prefix -2``
-  when backtick is unbound there. Scope: `-g` with `FLEET_TMUX_SOCKET`, `-t =$FLEET_TMUX_SESSION:` without it (the shared
-  default server). It sets prefix2 only when unset (`None`) at that scope, and on a shared server only when the global
+  when backtick is unbound there. Scope: `-g` with `FLEET_TMUX_SOCKET`; without it (the shared default server, #684) each
+  session by id: `=$FLEET_TMUX_SESSION:` and every session whose `session_group` is its group (an ungrouped fleet
+  session's group-to-be is its own name), plus one appended `set-hook -ag session-created` entry,
+  ``if-shell -F '#{&&:#{==:#{session_group},GROUP},#{==:#{prefix2},None}}' { set-option prefix2 ` ; set-option @fleet-prefix2 ` }``,
+  and the server option `@fleet-prefix2-hook` = GROUP (a GROUP outside `[A-Za-z0-9_-]` gets no hook; a kit entry for
+  another GROUP is replaced). A hook entry without `@fleet-prefix2` in it is the human's and stays. Off on a shared server:
+  every session with the marker, every kit hook entry and `@fleet-prefix2-hook`. `status` adds the grouped sessions and
+  the hook. It sets prefix2 only when unset (`None`) at that scope, and on a shared server only when the global
   prefix2 is unset too; a prefix2 without the marker is the human's and stays (printed `kept`). The binding goes in first; a backtick
   bound to anything but `send-prefix -2` stays, and then no prefix2 is set (printed `not set`). `off`: only with the marker, unsets prefix2 if it is still backtick, unbinds a `send-prefix -2`
   binding, drops the marker. No fleet server or session: nothing. An applied `fleet update` runs the unit
   `fleet_migration_settings:prefix2_units` (key `tmux-prefix2`, after `burn_units`, before `late_units`): no file changes,
-  done with no server, its undo takes out only what it set.
+  done with no server, its undo takes out only what it set. That unit runs once per fleet, so since #684 the end of every
+  applied update (with nothing pending too) runs `fleet_update_migration.prefix2_on` before the layout step: `apply` with
+  roles.toml `tmux_prefix2`, one `migration:` line, none without a live server, a WARN line and never a failure on an
+  error. The dry run prints `migration: at the end: ` and the `apply --dry-run` line.
 - Geometry: from 101 columns ROUTE is left of DECIDE, and DECIDE keeps 80 columns by 18 rows. Below that ROUTE is one row above a
   full-width DECIDE, except at 18 or 19 rows with 82 columns or more, where they stay side by side.
 

@@ -217,6 +217,132 @@ class Shared(Base):
         self.assertEqual(self.keys(sock=None), "")
 
 
+class Grouped(Base):
+    """#684: on a shared server, sessions grouped with the fleet session (a second client's `new-session -t fleet`)
+    get the backtick too, made before or after the apply; ungrouped sessions never do; off takes out only the kit's."""
+
+    OFF = 'tmux_prefix2 = "off"\n'
+
+    def group(self, name, fleet="p2fleet"):
+        self.tm("new-session", "-d", "-s", name, "-t", fleet, sock=None)
+
+    def hooks(self):
+        return self.tm("show-hooks", "-g", "session-created", sock=None, check=False)
+
+    def test_grouped_before_apply(self):
+        self.start(sock=None)
+        self.group("phone")
+        self.start(sock=None, session="mine")  # ungrouped control
+        out = self.helper("apply", shared=True)
+        self.assertEqual(self.opt("-t", "=p2fleet:", sock=None), "`")
+        self.assertEqual(self.opt("-t", "=phone:", sock=None), "`", "a session grouped before the apply has no prefix2")
+        self.assertEqual(self.opt("-t", "=phone:", name="@fleet-prefix2", sock=None), "`")
+        self.assertEqual(self.opt("-t", "=mine:", sock=None), "")
+        self.assertEqual(self.opt("-g", sock=None), "None")
+        self.assertIn("1 grouped session (phone)", out)
+
+    def test_grouped_after_apply_gets_it_from_the_hook(self):
+        self.start(sock=None)
+        self.helper("apply", shared=True)
+        self.group("tablet")  # a later attach: the hook, not a second apply
+        self.start(sock=None, session="later")  # ungrouped, also after: the hook leaves it alone
+        self.assertEqual(wait_for(lambda: self.opt("-t", "=tablet:", sock=None) == "`"), True,
+                         "a session grouped after the apply never got the backtick prefix2")
+        self.assertEqual(self.opt("-t", "=tablet:", name="@fleet-prefix2", sock=None), "`")
+        self.assertEqual(self.opt("-t", "=later:", sock=None), "")
+        self.assertEqual(self.opt("-t", "=later:", name="@fleet-prefix2", sock=None), "")
+        self.assertIn("@fleet-prefix2", self.hooks())
+        self.assertIn("tablet ` (the kit's)", self.helper("status", shared=True))
+        self.helper("apply", shared=True)  # idempotent: still one kit hook entry
+        self.assertEqual(self.hooks().count("@fleet-prefix2"), 1)
+
+    def test_an_attached_grouped_client_types_with_the_backtick_prefix(self):
+        """The reported path: after the apply, a second client attaches with `new-session -t fleet` (the outer pane is
+        that client), and backtick twice then x types exactly one backtick before the x in the shared window."""
+        self.start(sock=None)
+        self.helper("apply", shared=True)
+        outer = self.sock + "-outer"
+        attach = "sh -c 'env -u TMUX tmux -f /dev/null new-session -s tablet -t p2fleet'"
+        self.start(sock=outer, session="outer", cmd=attach)
+        self.assertTrue(wait_for(lambda: "tablet" in self.tm("list-clients", "-F", "#{client_session}", sock=None)),
+                        "the outer pane never attached a grouped session")
+        self.assertEqual(wait_for(lambda: self.opt("-t", "=tablet:", sock=None) == "`"), True)
+        self.tm("send-keys", "-t", "outer", "`", "`", "x", "Enter", sock=outer)
+        line = wait_for(lambda: next((ln for ln in self.tm("capture-pane", "-p", "-t", "=p2fleet:", sock=None)
+                                      .splitlines() if "x" in ln), ""))
+        self.assertEqual(line.strip(), "`x", "two backticks in a grouped session must type exactly one")
+
+    def test_a_kit_hook_for_another_group_is_replaced(self):
+        self.start(sock=None, session="oldname")
+        self.env["FLEET_TMUX_SESSION"] = "oldname"
+        self.helper("apply", shared=True)
+        self.assertIn("==:#{session_group},oldname}", self.hooks())
+        self.env["FLEET_TMUX_SESSION"] = "p2fleet"
+        self.start(sock=None)
+        self.helper("apply", shared=True)
+        hooks = self.hooks()
+        self.assertEqual(hooks.count("@fleet-prefix2"), 1, hooks)
+        self.assertIn("==:#{session_group},p2fleet}", hooks)
+        self.assertEqual(self.opt("-g", name="@fleet-prefix2-hook", sock=None), "p2fleet")
+
+    def test_human_prefix2_in_a_grouped_session_is_kept(self):
+        self.start(sock=None)
+        self.group("phone")
+        self.tm("set-option", "-t", "=phone:", "prefix2", "C-a", sock=None)
+        out = self.helper("apply", shared=True)
+        self.assertEqual(self.opt("-t", "=phone:", sock=None), "C-a")
+        self.assertEqual(self.opt("-t", "=phone:", name="@fleet-prefix2", sock=None), "")
+        self.assertEqual(self.opt("-t", "=p2fleet:", sock=None), "`")
+        self.helper("apply", shared=True, roles=self.OFF)
+        self.assertEqual(self.opt("-t", "=phone:", sock=None), "C-a")
+        self.assertEqual(self.opt("-t", "=p2fleet:", sock=None), "")
+        self.assertIn("kept yours: phone has C-a", out)
+
+    def test_human_hook_kept_and_off_cleans_up(self):
+        self.start(sock=None)
+        self.tm("set-hook", "-g", "session-created", "set-option @mine yes", sock=None)
+        self.group("phone")
+        self.helper("apply", shared=True)
+        self.group("tablet")
+        wait_for(lambda: self.opt("-t", "=tablet:", sock=None) == "`")
+        hooks = self.hooks()
+        self.assertIn("set-option @mine yes", hooks)
+        self.assertIn("@fleet-prefix2", hooks)
+        out = self.helper("apply", shared=True, roles=self.OFF)
+        self.assertIn("OK tmux prefix2 off", out)
+        for name in ("p2fleet", "phone", "tablet"):
+            self.assertEqual(self.opt("-t", "=%s:" % name, sock=None), "", name)
+            self.assertEqual(self.opt("-t", "=%s:" % name, name="@fleet-prefix2", sock=None), "", name)
+        hooks = self.hooks()
+        self.assertIn("set-option @mine yes", hooks)  # the human's hook entry stays
+        self.assertNotIn("@fleet-prefix2", hooks)
+        self.assertEqual(self.opt("-g", name="@fleet-prefix2-hook", sock=None), "")
+        self.assertEqual(self.keys(sock=None), "")
+        self.group("watch")  # after off: no backtick for a new grouped session
+        self.assertEqual(wait_for(lambda: self.opt("-t", "=watch:", name="@mine", sock=None) == "yes"), True)
+        self.assertEqual(self.opt("-t", "=watch:", sock=None), "")
+        self.assertIn("the kit set none", self.helper("apply", shared=True, roles=self.OFF))
+
+    def test_a_group_name_a_format_cannot_take_gets_no_hook(self):
+        self.env["FLEET_TMUX_SESSION"] = "p2,f}"
+        self.start(sock=None, session="p2,f}")
+        out = self.helper("apply", shared=True)
+        self.assertEqual(self.opt("-t", "=p2,f}:", sock=None), "`")
+        self.assertNotIn("@fleet-prefix2", self.hooks())
+        self.assertIn("no hook for sessions grouped later", out)
+        self.helper("apply", shared=True, roles=self.OFF)
+        self.assertEqual(self.opt("-t", "=p2,f}:", sock=None), "")
+
+    def test_human_global_prefix2_after_apply_wins_for_later_sessions(self):
+        self.start(sock=None)
+        self.helper("apply", shared=True)
+        self.tm("set-option", "-g", "prefix2", "C-a", sock=None)
+        self.group("phone")
+        self.tm("set-option", "-t", "=phone:", "@probe", "1", sock=None)  # a command after the hook ran
+        self.assertEqual(self.opt("-t", "=phone:", sock=None), "")
+        self.assertEqual(self.opt("-t", "=phone:", name="@fleet-prefix2", sock=None), "")
+
+
 class Roles(Base):
     def roles(self, *args, text=None):
         env = dict(self.env)

@@ -394,7 +394,8 @@ def burn_units(ctx):
 
 
 # Issue #647: backtick as the fleet tmux server's second prefix (lib/fleet_tmux_prefix2.py). fleet desks up applies it on
-# every run; this unit applies it once to a fleet whose server is live when it updates, so nobody has to rerun desks up.
+# every run; this unit applied it once, on the first update after 1.0.6. Since #684 the end of every applied update
+# applies it as well (fleet_update_migration.prefix2_on), so a later prefix2 fix reaches a live server too.
 class TmuxPrefix2(core.Unit):
     """Applies roles.toml tmux_prefix2 (default `) to the live fleet tmux server: prefix2 ` and ` bound to send-prefix
     -2, unless the human set a prefix2 there (theirs stays). No file changes. No server running: nothing to do, done.

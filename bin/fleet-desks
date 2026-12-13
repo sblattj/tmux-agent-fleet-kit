@@ -113,8 +113,9 @@
 # pane, lanes) can draw real images with `fleet show`. Never off, never -u, never `all`. Any other value (0 to opt
 # out): no passthrough call, the v0.8.0 default.
 # roles.toml tmux_prefix2 (default "`", issue #647): every run (live desks too) sets tmux prefix2 to a backtick on the
-# fleet server (-g on its own socket, the fleet session only on a shared server) and binds ` to send-prefix -2, so `
-# twice types a backtick; C-b stays the prefix. A prefix2 or ` binding the human set stays. "off" takes out only what
+# fleet server (-g on its own socket, per session on a shared server) and binds ` to send-prefix -2, so `
+# twice types a backtick; C-b stays the prefix. On a shared server: the fleet session, its group and later grouped
+# sessions (a session-created hook, #684). A prefix2 or ` binding the human set stays. "off" takes out only what
 # the kit set (lib/fleet_tmux_prefix2.py).
 # ---
 set -euo pipefail

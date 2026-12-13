@@ -505,6 +505,24 @@ def wait_at(path):
         self.assertIn("migration: adaptive desk layout on", result.stdout)
         self.assertEqual((self.option(), self.desk_windows()), ("1", windows))
 
+    def test_every_update_applies_prefix2_again(self):
+        """#684: a finished migration's prefix2 unit never runs again, so the end of every applied update applies
+        roles.toml tmux_prefix2 itself: a server that lost it (restarted, or a release with a prefix2 fix) gets it."""
+        tree = self.hook_tree()
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
+        self.run_hook(tree)
+        self.assertEqual(self.command(*self.tmux, "show-options", "-gv", "prefix2").stdout.strip(), "`")
+        for args in (("set-option", "-gu", "prefix2"), ("set-option", "-gu", "@fleet-prefix2"),
+                     ("unbind-key", "-T", "prefix", "`")):
+            self.command(*self.tmux, *args)
+        self.assertEqual(self.command(*self.tmux, "show-options", "-gv", "prefix2").stdout.strip(), "None")
+        again = self.run_hook(tree)  # nothing pending: only the steps at the end
+        self.assertIn("migration: OK tmux prefix2 backtick on the fleet server", again.stdout, again.stderr)
+        self.assertEqual(self.command(*self.tmux, "show-options", "-gv", "prefix2").stdout.strip(), "`")
+        self.assertEqual(" ".join(self.command(*self.tmux, "list-keys", "-T", "prefix", "`").stdout.split()),
+                         "bind-key -T prefix ` send-prefix -2")
+
     def test_a_later_update_keeps_a_disable(self):
         tree = self.hook_tree()
         self.state_fixture()

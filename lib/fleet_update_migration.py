@@ -863,6 +863,52 @@ def preview_layout(ctx, first):
     return line and "migration: at the end: " + line.removeprefix("migration: ")
 
 
+# Issue #684: roles.toml tmux_prefix2 (lib/fleet_tmux_prefix2.py) on the live fleet tmux server again at the end of
+# every applied update, from the installed tree, as fleet desks up does on every run. The once-per-fleet unit
+# (fleet_migration_settings:prefix2_units) never runs again after its first update, so a fleet whose server was down
+# then, or a prefix2 fix in a later release (grouped sessions, #684), would need a separate desks up. Never raises,
+# never fails the update; no live server: no line.
+def prefix2_server(ctx):
+    p2 = importlib.import_module("fleet_tmux_prefix2")
+
+    def run(argv):
+        try:
+            return ctx.run(argv, 10)
+        except FileNotFoundError as exc:
+            return 127, "", str(exc)
+    return p2, p2.Server(ctx.socket, ctx.session, run=run)
+
+
+def preview_prefix2(ctx):
+    """The dry run's line for the prefix2 step at the end, when a fleet tmux server is live. Reads only."""
+    try:
+        p2, server = prefix2_server(ctx)
+        if not server.live():
+            return None
+        want = importlib.import_module("fleet_roles").resolve("tmux_prefix2", settings=ctx.roles())[0] or p2.KEY
+        return "migration: at the end: " + p2.apply(server, want, dry=True)[1]
+    except Interrupted:
+        raise
+    except Exception as exc:
+        return f"migration: at the end: the tmux prefix2 step, which can't tell now what it will do " \
+               f"({str(exc) or type(exc).__name__})"
+
+
+def prefix2_on(ctx):
+    """Apply roles.toml tmux_prefix2 to the live fleet tmux server. Says one line, or nothing without a server."""
+    try:
+        p2, server = prefix2_server(ctx)
+        want = importlib.import_module("fleet_roles").resolve("tmux_prefix2", settings=ctx.roles())[0] or p2.KEY
+        status, line = p2.apply(server, want)
+        if status != "nolive":
+            say("migration: " + line)
+    except Interrupted as exc:
+        say(f"migration: WARN tmux prefix2 not applied (stopped by signal {exc}); fleet desks up sets it again")
+    except Exception as exc:  # a convenience key never stops an update
+        say(f"migration: WARN tmux prefix2 not applied ({str(exc) or type(exc).__name__}); fleet desks up sets it "
+            "again")
+
+
 def layout_on(ctx, first):
     """Turn the adaptive desk layout on at the end of an applied update; FIRST says this run was the 1.0 move.
     Never raises, never fails the update."""
@@ -1144,6 +1190,7 @@ def operate(roots, args):
         return
     if not pending:
         if version(args.install_root)[0] >= 1:
+            prefix2_on(Ctx(roots, args.install_root, "apply", old))
             layout_on(Ctx(roots, args.install_root, "apply", old), False)
         return
     with migration_lock(roots):
@@ -1176,6 +1223,7 @@ def operate(roots, args):
     for unit in journal.applied:
         if callable(getattr(unit, "note", None)):
             say(f"migration: {unit.note()}")
+    prefix2_on(ctx)
     layout_on(ctx, first)
 
 
@@ -1204,9 +1252,9 @@ def preview(journal, ctx, pending):
         for unit in [*units, *fresh]:
             say(f"migration: {unit.label}")
         first = is_first_move(journal)
-    line = preview_layout(ctx, first)
-    if line:
-        say(line)
+    for line in (preview_prefix2(ctx), preview_layout(ctx, first)):
+        if line:
+            say(line)
 
 
 class Expired(BaseException):
