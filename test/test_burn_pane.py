@@ -155,7 +155,8 @@ class Base(unittest.TestCase):
                   "FLEET_OPENCODE_DATA": os.path.join(self.dir, "opencode"), "KIRO_HOME": os.path.join(self.dir, "kiro"),
                   "FLEET_ROLES_FILE": os.path.join(self.dir, "roles.toml"),
                   "FLEET_TMUX_SOCKET": "burn-pane-test-%d" % os.getpid(), "FLEET_BURN_NOW": iso(NOW), "TZ": "UTC",
-                  "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8"})
+                  "PYTHONDONTWRITEBYTECODE": "1", "PYTHONIOENCODING": "utf-8",
+                  "FLEET_INFO_ACH": ""})  # issue #659: the pieces never run a host ach
         e.update(kw)
         return e
 
@@ -308,7 +309,7 @@ class ReadOnly(Base):
     def test_bad_args(self):
         for args in (("--width", "30"), ("--watch", "0"), ("--watch", "5", "--json"), ("--bogus",)):
             self.run_pane(*args, rc=2)
-        self.assertIn("usage: fleet burn-pane", self.run_pane("--help"))
+        self.assertIn("usage: fleet info-pane", self.run_pane("--help"))  # issue #659: the new name
 
     def test_ascii_terminal(self):
         out = self.run_pane("--width", "60", env={"PYTHONIOENCODING": "ascii"})
@@ -706,7 +707,7 @@ class FitWatch(Base):
         ok = t.until(lambda fs: len(fs) >= 2 and widest(fs[-1]) == 46, 15)
         self.assertTrue(ok, [widest(f) for f in t.frames()])
         self.assertEqual([ln for ln in t.frames()[-1] if cols(ln) > 46], [])
-        self.assertTrue(t.frames()[-1][0].startswith("FLEET BURN"), t.frames()[-1][:2])
+        self.assertTrue(t.frames()[-1][0].startswith("INFO"), t.frames()[-1][:2])  # #659: the info pane
 
     def test_pane_under_40_columns_gets_its_own_width(self):
         t = Pty(self, ("--watch", "60"), 32)
@@ -990,25 +991,27 @@ class PtyKeys(Base):
     def test_keys_scroll_legend_and_stray_keys_do_not_exit(self):
         t = Pty(self, ("--watch", "60"), 60, rows=20)
         first = self.wait_for(t, lambda f: sep_name(f), 60)
-        self.assertIn("j/k move", first[1])
+        self.assertIn("j/k select", first[-1])  # #659: the info pane's key line is its last line
         start = sep_name(first)
         self.press(t, b"j")
         second = sep_name(self.wait_for(t, lambda f: sep_name(f) != start))
-        self.press(t, b"G")
+        self.press(t, b"4G")  # the desks are view 4 now
         self.wait_for(t, lambda f: sep_name(f) == "DECIDE")
+        self.press(t, b"1")  # back to lanes: its own selection kept
+        self.wait_for(t, lambda f: sep_name(f) == second)
         self.press(t, b"g")
         self.wait_for(t, lambda f: sep_name(f) == start)
         self.press(t, b"?")
-        self.wait_for(t, lambda f: f[2].startswith("LEGEND"))
+        self.wait_for(t, lambda f: f[3].startswith("  1-5, tab"))
         self.press(t, b"?")
         self.wait_for(t, lambda f: sep_name(f) == start)
         for stray in (b"q", b"\x03"):  # each asks; anything but y keeps the pane
             self.press(t, stray)
-            self.wait_for(t, lambda f: f[-1].startswith("quit? y/n"))
+            self.wait_for(t, lambda f: any(ln.startswith("quit? y/n") for ln in f))
             self.press(t, b"n")
-            self.wait_for(t, lambda f: not f[-1].startswith("quit?"))
+            self.wait_for(t, lambda f: not any(ln.startswith("quit?") for ln in f))
             self.assertIsNone(t.p.poll())
-        self.press(t, b"x\x1a\x1c\x13z")  # Ctrl-Z, Ctrl-\, Ctrl-S: bytes now, no suspend, quit or freeze
+        self.press(t, b"gx\x1a\x1c\x13z")  # Ctrl-Z, Ctrl-\, Ctrl-S: bytes now, no suspend, quit or freeze
         winsize(t.master, 60, 16)  # keys still work after a resize
         self.wait_for(t, lambda f: len(f) <= 15)
         self.press(t, b"j")
@@ -1052,11 +1055,11 @@ class PtyKeys(Base):
         t = Pty(self, ("--watch", "60"), 60, rows=30, FLEET_BURN_PANE_FLEET=fake)
         first = sep_name(self.wait_for(t, lambda f: sep_name(f), 60))
         self.press(t, b"\r")
-        self.wait_for(t, lambda f: "fleet attach %s: done" % first in f[-1])
-        self.press(t, b"G\r")
-        self.wait_for(t, lambda f: "fleet attach DECIDE: done" in f[-1])
+        self.wait_for(t, lambda f: "fleet attach %s: done" % first in f[-2])  # #659: the status line
+        self.press(t, b"4G\r")
+        self.wait_for(t, lambda f: "fleet attach DECIDE: done" in f[-2])
         self.press(t, b"r")
-        self.wait_for(t, lambda f: "fleet desks layout swap-route: done" in f[-1])
+        self.wait_for(t, lambda f: "fleet desks layout swap-route: done" in f[-2])
         with open(log) as f:
             self.assertEqual(f.read().splitlines(), ["attach " + first, "attach DECIDE", "desks layout swap-route"])
 
@@ -1071,19 +1074,19 @@ class PtyKeys(Base):
         sock = os.path.join(self.dir, "own-sock")
         t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"],
                 TMUX=sock + ",1,0", TMUX_PANE="%99", FLEET_TMUX_SOCKET="some-other-server")
-        self.wait_for(t, lambda f: f[1].startswith("FOCUSED"), 60)
+        self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"), 60)
         with open(focus, "w") as f:
             f.write("0 1 1\n")  # another pane is active now
-        self.wait_for(t, lambda f: not f[1].startswith("FOCUSED") and "j/k move" in f[1])
+        self.wait_for(t, lambda f: not f[-1].startswith("FOCUSED") and "j/k select" in f[-1])
         with open(log) as f:
             calls = f.read().splitlines()
-        self.assertEqual([c for c in calls if "select-pane" in c], ["-u -S %s select-pane -t %%99 -T BURN" % sock])
+        self.assertEqual([c for c in calls if "select-pane" in c], ["-u -S %s select-pane -t %%99 -T INFO" % sock])  # #659
         self.assertTrue(all(c.startswith("-u -S %s " % sock) and "%99" in c for c in calls), calls)
         # focus events (tmux focus-events on) win over the poll
         self.press(t, b"\x1b[I")
-        self.wait_for(t, lambda f: f[1].startswith("FOCUSED"))
+        self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"))
         self.press(t, b"\x1b[O")
-        self.wait_for(t, lambda f: not f[1].startswith("FOCUSED"))
+        self.wait_for(t, lambda f: not f[-1].startswith("FOCUSED"))
 
     def test_no_tmux_calls_outside_tmux(self):
         bin_dir = os.path.join(self.dir, "stub-bin")
@@ -1092,9 +1095,9 @@ class PtyKeys(Base):
         stub(os.path.join(bin_dir, "tmux"), 'echo "$*" >> "%s"\n' % log)
         t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"])
         first = self.wait_for(t, lambda f: sep_name(f), 60)
-        self.assertFalse(first[1].startswith("FOCUSED"))  # unknown focus: calm
+        self.assertFalse(first[-1].startswith("FOCUSED"))  # unknown focus: calm
         self.press(t, b"\x1b[I")  # a terminal that reports focus
-        self.wait_for(t, lambda f: f[1].startswith("FOCUSED"))
+        self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"))
         self.assertFalse(os.path.exists(log))
 
     def test_no_keys_on_a_pipe(self):

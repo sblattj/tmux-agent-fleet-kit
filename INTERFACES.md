@@ -27,6 +27,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_UPDATE_TIMEOUT | `20` | seconds per Git network call, Git archive extraction, API request or read-only `fleet update` migration hook (the tarball download gets six times this; applying a migration has no limit) |
 | FLEET_NODE_PROBE_TIMEOUT | `5` | seconds the node lookup may take in total, for `$SHELL` and the account's own shell together. Anything but a number above 0 means the default (#473) |
 | FLEET_OPENCODE_DATA | `${XDG_DATA_HOME:-~/.local/share}/opencode` | the OpenCode data dir `fleet burn` reads usage from (`opencode.db`, or `storage/message/`), read-only (issue #658) |
+| FLEET_INFO_PIECES_OFF | empty | comma list of info pane pieces to leave out; beats roles.toml `info_pieces_off` (#659); for tests |
+| FLEET_INFO_ACH | `ach` | the binary the info pane's `quota` piece runs; empty turns it off (#659) |
 | FLEET_BURN_PANE_COMMAND | empty | the command the adaptive layout runs in the deskA burn pane instead of `fleet burn-pane --watch 30` (roles.toml `deska_burn_pane`, #644); for tests |
 | FLEET_DESK_LAYOUT | empty | `1` on `fleet desks up` turns the adaptive desk layout on for that tmux session, `0` turns it off again (#446); empty keeps what the session has. An applied `fleet update` and `fleet desks layout enable` turn it on without this variable |
 | FLEET_BROWSE_IDLE_SECS | `1800` | seconds after which `fleet browse tabs sweep` tries to park an idle reserved tab: it closes it only when cdp-toolkit 3.15.0 or later shows nothing in it can be lost, else records why it stays open (#451) |
@@ -2125,6 +2127,25 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   last_exit (int|null), state}`. Missing module:
   `{available: false, why: "not available"}` and the text line `box agents: not available`; a raising call:
   `why: "list_agents failed: ..."`.
+
+### fleet info-pane (lib/fleet_burn_pane.py, lib/fleet_info_views.py, lib/fleet_info_pieces.py, issue #659)
+
+- `fleet info-pane` takes the same arguments as `fleet burn-pane`, which is now its alias (the same dispatch). The tmux
+  title it sets is `INFO`. Plain output and `--watch` on a pipe draw the burn frame as before; `--watch` on a terminal
+  draws structure A through `fleet_info_views.UI`: header1, header2, viewbar, list, a rule (`-- NAME ---` with
+  ` A-B/N ` when the list scrolls), the detail (the bottom third of the rows left, `split(rows)`), status, keyhint.
+- Views, in order: lanes (`LanesView`: burn's lanes section, the detail adds the selected lane's session pieces, read
+  for that lane only, once per build), calls (`CallsView`: `fleet_lc_tui` model, rows, detail, paint and keys; picks run
+  through `fleet_lc_tui.run_fleet`), outbox (`OutboxView`: `fleet outbox` drafts, read-only), desks (`DesksView`: burn's
+  desks section, the detail adds `inbox N unread   park X`), usage (`UsageView`: burn's foot, `TOP 24h`, the fleet
+  pieces).
+- `--json` adds `pieces` (`fleet_info_pieces.collect`): `{on: [ids], off: [ids], fleet: {quota, account, accounts},
+  lanes: {NAME: {workspace, model, subagents, queue, confirm, context, tokens, sandbox, tasks, artifacts, vim}}}` over
+  the roster without done, archived and desk rows; a lane piece switched off is left out. Tokens only.
+- Switches: `info_pieces_off` (roles.toml top level, a list of ids from `fleet_info_pieces.ALL`), overridden by
+  `$FLEET_INFO_PIECES_OFF` (comma list). `$FLEET_INFO_ACH` names the `ach` binary for `quota` (empty: off).
+- `deska_info_pane` and `deska_burn_pane` are one setting: either key sets both, `deska_info_pane` wins. deskA's default
+  command is `fleet info-pane --watch 30` (`FLEET_BURN_PANE_COMMAND` still replaces it).
 
 ### fleet burn-pane (lib/fleet_burn_pane.py, issue #644)
 

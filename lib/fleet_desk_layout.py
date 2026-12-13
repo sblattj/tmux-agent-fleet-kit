@@ -416,7 +416,7 @@ def burn_command():
     if command:
         return command
     fleet = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin", "fleet")
-    return shlex.join([fleet, "burn-pane", "--watch", "30"])
+    return shlex.join([fleet, "info-pane", "--watch", "30"])  # issue #659: the info pane (burn-pane: its old name)
 
 
 def burn_env():

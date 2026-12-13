@@ -844,6 +844,8 @@ def parse_keys(buf):
             continue
         if c in (0x0d, 0x0a):
             out.append("enter")
+        elif c == 0x09:
+            out.append("tab")  # issue #659: the info pane's next view
         elif c == 0x03:
             out.append("ctrl-c")
         elif c in (0x7f, 0x08):
@@ -964,10 +966,10 @@ def detail_lines(m, sel, width, g):
         return [tag("help", fit("  j/k picks a row; its detail shows here", width, g))]
     kind, found = find_row(m, sel)
     name = sel.split(":", 1)[1]
-    out = []
+    out, part = [], ["goal"]  # issue #659: each line names its info pane piece (goal, waits, burn)
 
     def line(text, k_="dk", **data):
-        out.append(tag(k_, fit(text, width, g), data))
+        out.append(tag(k_, fit(text, width, g), dict(data, piece=part[0])))
     if kind == "desk":
         d = found or {}
         for ln in wrap("  doing", d.get("doing") or "?", width, g):
@@ -989,6 +991,7 @@ def detail_lines(m, sel, width, g):
             goal += ", stopped (no live process)" if dead == "stopped" else ", parked"
         line(pad("  goal", 8, g) + goal)
         calls = row.get("calls") or (pin or {}).get("calls") or []
+        part[0] = "waits"
         if calls:
             for i, c in enumerate(calls):
                 for ln in wrap("  waits" if i == 0 else "", "%s %s (%s)" % (c["id"], c["question"], c["on"]),
@@ -1001,6 +1004,7 @@ def detail_lines(m, sel, width, g):
         if not dead:
             table.append(("rest", kk.get("rest")))
         foot = "no live process: no rest projection" if dead else None
+    part[0] = "burn"
     line("%-8s%8s%9s%9s%8s" % ("", "in", "c.write", "c.read", "out"), "dk")
     for label_, v in table:
         cellv = lambda kind_: k((v or {}).get(kind_)) if v else "?"  # noqa: E731
@@ -1033,6 +1037,7 @@ def detail_lines(m, sel, width, g):
     line("  " + (fs + "  " + peak_text(m["fleet"]["outByHour"], m["at"]) if fs else "?"), "dk",
          spans=[(2, 2 + len(fs or ""), "rest")])
     if kind == "lane" and (found[0] or found[1]):
+        part[0] = "goal"
         line("  enter: fleet attach %s" % name)
     return out
 
@@ -1223,9 +1228,9 @@ def tmux_run(argv):
         return None
 
 
-def set_title():
-    """The pane's own tmux title, BURN, so its border and choose-tree read as the burn pane (#652)."""
-    argv = own_tmux("select-pane", "-t", "{pane}", "-T", "BURN")
+def set_title(title="INFO"):
+    """The pane's own tmux title, INFO (#659; BURN before), so its border and choose-tree read as the info pane."""
+    argv = own_tmux("select-pane", "-t", "{pane}", "-T", title)
     if argv:
         tmux_run(argv)
 
@@ -1323,10 +1328,15 @@ def watch(secs, width_arg):
     return 0
 
 
-def watch_keys(secs, width_arg, g, out, fd):
+def watch_keys(secs, width_arg, g, out, fd, ui=None):
     """--watch on a terminal with keys (#652): the same cadence and resize redraw, plus a cursor, the detail of the
-    selected row, a legend, and a quit that asks. The tty mode is put back on every way out."""
+    selected row, a legend, and a quit that asks. The tty mode is put back on every way out. ui (issue #659) draws
+    the frame: build(now), new_state(), apply(token, st, m), screen(m, width, rows, g, st, color); default the info
+    pane's structure A (lib/fleet_info_views.py)."""
     import termios
+    if ui is None:
+        import fleet_info_views
+        ui = fleet_info_views.UI()
     tty_fd, saved = fd, termios.tcgetattr(fd)
     mode = key_mode(fd)
 
@@ -1346,7 +1356,7 @@ def watch_keys(secs, width_arg, g, out, fd):
             pass
     if hasattr(signal, "SIGWINCH"):
         signal.signal(signal.SIGWINCH, winch)
-    st, model, failed, due, poll_at, pending, dirty = new_state(), None, None, 0.0, 0.0, b"", True
+    st, model, failed, due, poll_at, pending, dirty = ui.new_state(), None, None, 0.0, 0.0, b"", True
     color = use_color(out)
     in_tmux = own_tmux() is not None
     try:
@@ -1358,7 +1368,7 @@ def watch_keys(secs, width_arg, g, out, fd):
             now = time.monotonic()
             if now >= due:
                 try:
-                    model, failed = build(now_epoch()), None
+                    model, failed = ui.build(now_epoch()), None
                 except Exception as e:  # one bad read must not end the pane
                     model, failed = None, e
                 due, dirty = time.monotonic() + secs, True
@@ -1372,9 +1382,9 @@ def watch_keys(secs, width_arg, g, out, fd):
                 try:
                     if model is None:
                         raise failed or RuntimeError("no data")
-                    lines = screen(model, width, max(5, rows - 1), g, st, color=color)
+                    lines = ui.screen(model, width, max(5, rows - 1), g, st, color=color)
                 except Exception as e:
-                    lines = [fit("fleet burn-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
+                    lines = [fit("fleet info-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
                                  width, g)]
                 out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
                 out.flush()
@@ -1409,7 +1419,7 @@ def watch_keys(secs, width_arg, g, out, fd):
                 elif pending:
                     pending = b""  # a cut sequence: drop it
                 for t in tokens:
-                    if apply(t, st, model) == "exit":
+                    if ui.apply(t, st, model) == "exit":
                         return 0
                 dirty = dirty or bool(tokens)
     finally:
@@ -1433,9 +1443,19 @@ def drain_pipe(r):
         pass
 
 
+def info_pieces(m, now):
+    """issue #659: the info pane's status line pieces for --json: every switched-on piece, per lane and fleet-wide
+    (lib/fleet_info_pieces.py collect), with the switches; ? (null) for any it can't read."""
+    import fleet_info_pieces as pieces
+    roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict) and e.get("status") not in (
+        "done", "archived") and e.get("role") not in burn.DESK_ROLES}
+    kinds = {r["name"]: r.get("kinds") for r in m["lanes"] + m["parked"].get("lanes", [])}
+    return pieces.collect(now, roster, kinds, m["fleet"].get("weekly"))
+
+
 def main(argv):
     sys.stdout.reconfigure(errors="replace")  # a wide character in a goal must not kill an ASCII pane
-    ap = argparse.ArgumentParser(prog="fleet burn-pane", description=__doc__.split("\n\n")[0])
+    ap = argparse.ArgumentParser(prog="fleet info-pane", description=__doc__.split("\n\n")[0])
     ap.add_argument("--watch", type=float, metavar="SECS", help="redraw in place every SECS seconds (at least 1)")
     ap.add_argument("--json", action="store_true", help="print the pane's data as JSON")
     ap.add_argument("--width", type=int, metavar="N", help="width in columns (at least %d)" % MIN_WIDTH)
@@ -1450,6 +1470,7 @@ def main(argv):
         return watch(a.watch, a.width)
     m = build(now_epoch())
     if a.json:
+        m["pieces"] = info_pieces(m, now_epoch())
         print(json.dumps(m, indent=1))
         return 0
     print("\n".join(render(m, frame_width(a.width, pane_size()[0]), glyphs(), color=use_color())))

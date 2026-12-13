@@ -1,0 +1,808 @@
+"""The info pane's frame, structure A (issue #659, the human's pick in Q975): one full-height pane.
+
+  header1    INFO, fleet out for 1h and 24h, WEEK left per account, the clock
+  header2    badges: open calls (and how many STALE), open outbox drafts, waits, desks busy
+  viewbar    1 lanes  2 calls  3 outbox  4 desks  5 usage, the current one in brackets
+  list       the current view's rows, scrolled to keep the selection in sight
+  detail     the bottom third: the selected row in full
+  status     what enter (or a key) did, or a prompt
+  keyhint    the keys
+
+Keys 1-5 or tab switch views; each view keeps its own selection and scroll. j/k and the arrows move, PgUp/PgDn a
+page, g/G the ends, enter runs the row's action (lanes and desks: fleet attach), ? the legend, r swaps ROUTE in, q
+asks quit? y/n. The calls view takes its own keys: a letter answers the selected call through the pick flow of
+`fleet decisions lc --tui` (lib/fleet_lc_tui.py, y/n first for a call that posts). Read-only apart from what a key
+runs. Tokens only, never money. Every piece above, and each view's rows and detail, has its own switch
+(lib/fleet_info_pieces.py FRAME; roles.toml info_pieces_off).
+
+A view is a provider object with:
+  name                        the tab label
+  items(m)                    the selectable row keys, top to bottom
+  list_lines(m, width, sel)   the list part, one str per line (line.item names its row)
+  detail_lines(m, sel, width) the detail part
+  enter(m, sel)               an argv to run, or None
+The lanes and desks views draw the burn pane's own rows (lib/fleet_burn_pane.py), the calls view the lc TUI's,
+outbox and usage are drawn here. UI() is what fleet_burn_pane.watch_keys runs.
+"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import fleet_info_pieces as pieces  # noqa: E402
+
+VIEW_KEYS = ("1", "2", "3", "4", "5")
+VIEW_NAMES = ("lanes", "calls", "outbox", "desks", "usage")
+HEADER = 2
+FOOTER = 1
+
+
+def fit(text, width):
+    return text if len(text) <= width else text[:max(0, width - 1)] + ">"
+
+
+def k(n):
+    return pieces.k(n)
+
+
+# ---------------------------------------------------------------- header
+
+def header_lines(h, width, on=None):
+    """h: {"h1Out", "h24Out", "week": {acct: leftPercent|None}, "clock", "calls", "stale", "outbox", "waits",
+    "desksBusy", "desks"}. Line 1 is piece header1, line 2 header2; a piece switched off draws no line."""
+    on = pieces.enabled() if on is None else on
+    out = []
+    if "header1" in on:
+        week = "  ".join("%s %s left" % (a, "?" if v is None else "%d%%" % round(v))
+                         for a, v in (h.get("week") or {}).items())
+        one = "INFO  fleet 1h %s out  24h %s out" % (k(h.get("h1Out")), k(h.get("h24Out")))
+        if week:
+            one += "  WEEK " + week
+        if h.get("clock"):
+            one = fit(one, max(0, width - len(h["clock"]) - 1))
+            one += " " * max(1, width - len(one) - len(h["clock"])) + h["clock"]
+        out.append(fit(one, width))
+    if "header2" in on:
+        badge = lambda n: "?" if n is None else str(n)  # noqa: E731
+        calls = badge(h.get("calls")) + (" (%s STALE)" % h["stale"] if h.get("stale") else "")
+        out.append(fit("calls %s  outbox %s  waits %s  desks %s/%s busy" % (
+            calls, badge(h.get("outbox")), badge(h.get("waits")), badge(h.get("desksBusy")), badge(h.get("desks"))),
+            width))
+    return out
+
+
+def view_bar(width, view, views):
+    """Piece viewbar: the views by number, the current one in brackets; narrow panes keep only its name."""
+    tabs = " ".join(("[%s %s]" if v.name == view else "%s %s") % (key, v.name) for key, v in zip(VIEW_KEYS, views))
+    tabs += "  ? keys"
+    if len(tabs) > width:
+        tabs = " ".join("[%s %s]" % (key, v.name) if v.name == view else key for key, v in zip(VIEW_KEYS, views))
+    return fit(tabs, width)
+
+
+# ---------------------------------------------------------------- state and keys
+
+def new_state(views):
+    return {"view": views[0].name, "sel": {v.name: None for v in views}, "top": {v.name: 0 for v in views},
+            "quit": False, "run": None, "status": "", "legend": False, "ltop": 0, "prompt": None, "focus": None,
+            "focusEvents": False, "page": 10, "calls": None}
+
+
+def view_of(views, name):
+    for v in views:
+        if v.name == name:
+            return v
+    return views[0]
+
+
+# the burn pane's key names (lib/fleet_burn_pane.py TOKENS) to the frame's
+SYNONYM = {"top": "home", "bottom": "end", "jump": "enter", "j": "down", "k": "up", "g": "home", "G": "end",
+           "?": "legend", "q": "quit", "ctrl-c": "quit", " ": "pgdn", "b": "pgup", "esc": "close",
+           "backspace": "close", "r": "route"}
+
+
+def act_of(token):
+    return SYNONYM.get(token, token)
+
+
+def apply(token, st, m, views, run=None):
+    """One key on the frame's state; returns "exit" when the pane should end. 1-5 or tab switch view, j/k and the
+    arrows move the selection in the current view (each view keeps its own), PgUp/PgDn a page, g/G the ends, enter
+    asks for the row's action (st["run"]; with run, it runs and the status line says how it went), ? the legend, r
+    swaps ROUTE in (the burn pane's key), q and Ctrl-C ask quit? y/n. A view with own_keys (calls) takes every other
+    key itself: its letters answer through the calls renderer's pick flow."""
+    act = act_of(token)
+    if act in ("focus-in", "focus-out"):
+        st["focus"], st["focusEvents"] = act == "focus-in", True
+        return None
+    if st.get("prompt") == "quit":
+        st["prompt"] = None
+        if token in ("y", "Y"):
+            st["quit"] = True
+            return "exit"
+        st["status"] = "kept running"
+        return None
+    v = view_of(views, st["view"])
+    own = getattr(v, "own_keys", False)
+    busy = own and v.prompting(st)  # the calls view waits on y/n or a letter: every key is its
+    if not busy and token in VIEW_KEYS:
+        if int(token) <= len(views):
+            st["view"], st["legend"] = views[int(token) - 1].name, False
+        return None
+    if not busy and act == "tab":
+        names = [x.name for x in views]
+        st["view"] = names[(names.index(st["view"]) + 1) % len(names)] if st["view"] in names else names[0]
+        st["legend"] = False
+        return None
+    if own:
+        return v.key(token, st, m, run)
+    st["status"] = ""
+    its = v.items(m)
+    sel = st["sel"].get(v.name)
+    i = its.index(sel) if sel in its else -1
+    if act == "quit":
+        st["prompt"] = "quit"
+    elif act == "legend":
+        st["legend"], st["ltop"] = not st["legend"], 0
+    elif act == "close":
+        st["legend"] = False
+    elif st["legend"]:
+        step = {"down": 1, "up": -1, "pgdn": st["page"], "pgup": -st["page"], "home": -10 ** 9,
+                "end": 10 ** 9}.get(act)
+        if step:
+            st["ltop"] = max(0, st["ltop"] + step)
+    elif act in ("down", "up", "pgdn", "pgup", "home", "end") and its:
+        page = max(1, st["page"] // 2)
+        at = {"down": i + 1, "up": max(0, i - 1) if i >= 0 else 0, "pgdn": i + page, "pgup": i - page, "home": 0,
+              "end": len(its) - 1}[act]
+        st["sel"][v.name] = its[max(0, min(len(its) - 1, at))]
+    elif act == "enter" and sel in its:
+        st["run"] = v.enter(m, sel)
+        if st["run"] and run:
+            st["status"] = run(st["run"][1:] if st["run"][0] == "fleet" else st["run"])
+        else:
+            st["status"] = ("enter: " + " ".join(st["run"])) if st["run"] else "enter: nothing to run for %s" % sel
+    elif act == "route" and run:
+        st["status"] = run(["desks", "layout", "swap-route"])
+    return None
+
+
+LEGEND = [("1-5, tab", "switch view: lanes, calls, outbox, desks, usage"), ("j k, arrows", "move the selection"),
+          ("PgUp PgDn", "a page"), ("g G, home end", "first or last row"),
+          ("enter", "lanes and desks: fleet attach; calls: what a letter would run"),
+          ("a-z", "calls view: answer the selected call (y/n first for one that posts)"),
+          ("r", "swap ROUTE in here; tmux prefix R swaps the info pane back"),
+          ("?", "this legend (j/k scroll it, Esc closes it)"), ("q", "quit (asks y/n)")]
+
+
+def legend_lines(width, g=None):
+    out = ["  %-14s %s" % kv for kv in LEGEND]
+    if g is not None:  # the lanes view's own legend: bars, states, waits, basis, units
+        import fleet_burn_pane as bp
+        out += [""] + [ln for ln in bp.legend_lines(width, g)[1:] if not str(ln).startswith("KEYS")]
+    return out
+
+
+# ---------------------------------------------------------------- frame
+
+def split(rows, top=HEADER + 1, bottom=FOOTER + 1):
+    """(list rows, detail rows) for a pane this tall: the detail is the bottom third of what the header lines, view
+    bar, status and key lines leave, after one rule line between list and detail."""
+    body = max(2, rows - top - bottom - 1)
+    detail = max(1, body // 3)
+    return body - detail, detail
+
+
+def header_of(m):
+    """The header's numbers from the pane's data; ? (None) for any it lacks."""
+    f = m.get("fleet") or {}
+    week = {n: (w or {}).get("leftPercent") for n, w in (f.get("weekly") or {}).items()}
+    pinned, waits = m.get("pinned"), (m.get("parked") or {}).get("waits")
+    desks = m.get("desks")
+    calls, stale = (None, None)
+    if m.get("callsView") is not None:
+        cs = [c for gr in m["callsView"]["groups"] for c in gr["calls"]]
+        calls, stale = len(cs), sum(1 for c in cs if c.get("stale"))
+    clock = None
+    if m.get("at"):
+        try:
+            from fleet_probe import to_epoch
+            clock = time.strftime("%H:%M", time.localtime(to_epoch(m["at"])))
+        except Exception:
+            clock = None
+    return {"h1Out": (f.get("h1") or {}).get("out"), "h24Out": (f.get("h24") or {}).get("out"), "week": week,
+            "clock": clock, "calls": calls, "stale": stale,
+            "outbox": len(m["outbox"]) if isinstance(m.get("outbox"), list) else None,
+            "waits": len(pinned or []) + len(waits or []) if pinned is not None else None,
+            "desksBusy": sum(1 for d in desks if d.get("state") == "work") if desks is not None else None,
+            "desks": len(desks) if desks is not None else None}
+
+
+def _width(text):
+    try:
+        import fleet_lane_view as lv
+        return sum(map(lv.columns, text))
+    except Exception:
+        return len(text)
+
+
+def _fit(text, width, g=None):
+    """Cut to width visible columns: the burn pane's fit (wide characters count two) when glyphs are known."""
+    if g is not None:
+        import fleet_burn_pane as bp
+        return bp.fit(text, width, g)
+    return fit(text, width)
+
+
+def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False):
+    """The frame, `rows` lines: header lines, the view bar, the current view's list (scrolled to keep its selection
+    in sight), a rule, the selected row's detail (the bottom third), the status line and the key line. Every line is
+    cut to width on plain text first, then painted, so color never widens a line."""
+    on = pieces.enabled() if on is None else on
+    v = view_of(views, st["view"])
+    head = header_lines(header if header is not None else header_of(m), width, on)
+    if "viewbar" in on:
+        head.append(view_bar(width, v.name, views))
+    foot = []
+    if "status" in on:
+        foot.append(v.footer(width, st) if getattr(v, "own_keys", False) else
+                    ("quit? y/n" if st.get("prompt") == "quit" else st.get("status") or ""))
+    if "keyhint" in on:
+        hint = getattr(v, "keyhint", None) or "1-5 views  j/k select  enter %s  ? keys  q quit" % (
+            "attach" if v.name in ("lanes", "desks") else "answer" if v.name == "calls" else "-")
+        foot.append(("FOCUSED  " if st.get("focus") is True else "") + hint)
+    list_rows, detail_rows = split(rows, len(head), len(foot))
+    sel = v.selected(st) if hasattr(v, "selected") else st["sel"].get(v.name)
+    if not getattr(v, "own_keys", False) and sel is None:
+        its = v.items(m)
+        if its and hasattr(v, "auto_select"):
+            sel = st["sel"][v.name] = its[0]
+    legend = st.get("legend") or (getattr(v, "own_keys", False) and v.legend_on(st))
+    if legend:
+        body = v.legend(width) if hasattr(v, "legend") else legend_lines(width, g)
+        st["page"] = max(1, list_rows + detail_rows)
+        ltop = max(0, min(st.get("ltop", 0), len(body) - list_rows - detail_rows - 1))
+        shown = body[ltop:ltop + list_rows + detail_rows + 1]
+        shown += [""] * (list_rows + detail_rows + 1 - len(shown))
+        out = [_fit(x, width, g) for x in head] + [_fit(str(x), width, g) for x in shown] + [
+            _fit(x, width, g) for x in foot]
+        return out[:rows]
+    st["page"] = max(1, list_rows)
+    body = v.list_lines(m, width, sel)
+    # keep the selected line in sight: scroll so the line naming sel stays inside the list part
+    top = st["top"].get(v.name, 0)
+    at = [i for i, ln in enumerate(body) if sel and getattr(ln, "item", None) == sel]
+    if at:
+        if at[0] < top:
+            top = at[0]
+        if at[-1] >= top + list_rows:
+            top = at[-1] - list_rows + 1
+    top = max(0, min(top, max(0, len(body) - list_rows)))
+    st["top"][v.name] = top
+    shown = body[top:top + list_rows]
+    shown += [""] * (list_rows - len(shown))
+    detail = list(v.detail_lines(m, sel, width))[:detail_rows]
+    detail += [""] * (detail_rows - len(detail))
+    pos = " %d-%d/%d " % (top + 1, top + min(list_rows, len(body)), len(body)) if len(body) > list_rows else ""
+    name = ("-- %s " % str(sel).split(":", 1)[-1]) if sel else ""  # the burn pane's rule: the selected row's name
+    rule = _fit(name, width, g)
+    rule = rule + "-" * max(0, width - _width(rule) - len(pos)) + pos
+    painted = [_fit(x, width, g) for x in head]
+    for ln in shown:
+        painted.append(paint_line(v, ln, width, g, color, sel and getattr(ln, "item", None) == sel, st))
+    painted.append(rule[:width])
+    painted += [paint_line(v, ln, width, g, color, False, st) for ln in detail]
+    painted += [_fit(x, width, g) for x in foot]
+    return painted[:rows]
+
+
+def paint_line(v, ln, width, g, color, selected, st):
+    """One list or detail line, cut then painted: burn pane lines with its painter, calls lines with the calls
+    renderer's, others plain; the selected row reversed (the burn pane's cursor colors when in color)."""
+    text = _fit(str(ln), width, g)
+    if hasattr(v, "paint"):
+        return v.paint(ln, text, width, g, color, selected, st)
+    if selected and not color:  # plain text: the cursor is the "> " mark, never an escape
+        return "> " + text[2:] if text.startswith("  ") else text
+    if selected:
+        return "\x1b[7m" + text + " " * max(0, width - _width(text)) + "\x1b[0m"
+    return text
+
+
+class Row(str):
+    """A list line that names the item it shows, so the frame can keep it in sight."""
+    def __new__(cls, text, item=None):
+        s = str.__new__(cls, text)
+        s.item = item
+        return s
+
+
+class PlainView:
+    """What every provider has unless it says otherwise."""
+    keyhint = None
+
+    def footer(self, width, st):
+        return st.get("status") or ""
+
+    def enter(self, m, sel):
+        return None
+
+
+# ---------------------------------------------------------------- outbox view
+
+def outbox_rows(now=None):
+    """Open outbox drafts (every state but sent and dropped), newest first, or None when the ledger can't be read.
+    Each: id, state, channel (the app), target (the chat), topic, from, age, the draft's first lines and its state
+    trail from the outbox log. Read-only."""
+    now = time.time() if now is None else now
+    try:
+        import fleet_outbox as ob
+        d = ob.load_ledger()
+    except Exception:
+        return None
+    trail = {}
+    try:
+        for row in ob.read_jsonl(ob.LOG):
+            if isinstance(row, dict) and row.get("id"):
+                trail.setdefault(row["id"], []).append("%s %s" % (str(row.get("at") or "?")[11:16], row.get("event")))
+    except Exception:
+        pass
+    rows = []
+    for mid, msg in (d or {}).items():
+        if not isinstance(msg, dict) or msg.get("state") in ("sent", "dropped"):
+            continue
+        text = []
+        try:
+            with open(ob.body_path(mid)) as f:
+                text = [ln.rstrip("\n") for ln in f][:6]
+        except (OSError, ValueError):
+            pass
+        at = msg.get("updatedAt") or msg.get("at")
+        try:
+            from fleet_probe import to_epoch
+            age = int(now - to_epoch(at)) if at and to_epoch(at) else None
+        except Exception:
+            age = None
+        rows.append({"id": mid, "state": msg.get("state") or "?", "channel": msg.get("app") or "?",
+                     "target": msg.get("chat") or "?", "topic": msg.get("topic") or "",
+                     "from": msg.get("from") or msg.get("source") or "", "at": at, "age": age, "text": text,
+                     "trail": trail.get(mid, [])[-4:]})
+    rows.sort(key=lambda r: str(r.get("at") or ""), reverse=True)
+    return rows
+
+
+def age_text(secs):
+    if not isinstance(secs, (int, float)):
+        return "?"
+    return "%dm" % (secs // 60) if secs < 3600 else "%dh" % (secs // 3600) if secs < 86400 else "%dd" % (secs // 86400)
+
+
+class OutboxView(PlainView):
+    """Pieces outboxrows (id, channel, target, state, age) and outboxdetail (draft text, state trail, what send
+    does)."""
+    name = "outbox"
+
+    def items(self, m):
+        return [r["id"] for r in m.get("outbox") or []]
+
+    def list_lines(self, m, width, sel):
+        if "outboxrows" not in m.get("on", pieces.ALL):
+            return ["  (outbox rows switched off: info_pieces_off)"]
+        rows = m.get("outbox")
+        if rows is None:
+            return ["  outbox: ? (ledger not readable)"]
+        if not rows:
+            return ["  no open drafts"]
+        return [Row("%s %-20s %-8s %-18s %-9s %4s" % (">" if r["id"] == sel else " ", r["id"][:20], r["channel"][:8],
+                                                     r["target"][:18], r["state"], age_text(r["age"])), r["id"])
+                for r in rows]
+
+    def detail_lines(self, m, sel, width):
+        if "outboxdetail" not in m.get("on", pieces.ALL):
+            return []
+        r = next((x for x in m.get("outbox") or [] if x["id"] == sel), None)
+        if not r:
+            return ["  j/k picks a draft; its detail shows here"]
+        out = ["  %s  %s to %s, %s" % (r["id"], r["channel"], r["target"], r["state"])]
+        out += ["  | " + ln for ln in r["text"]] or ["  | ? (no draft text kept)"]
+        if r["trail"]:
+            out.append("  trail  " + ", ".join(r["trail"]))
+        out.append("  send: only the human's send NUMBER in DECIDE sends this exact version, once")
+        return out
+
+    def enter(self, m, sel):
+        return None
+
+
+# ---------------------------------------------------------------- lanes and desks views (the burn pane's rows)
+
+# burn pane line kind -> the info pane piece it draws (lib/fleet_burn_pane.py _render)
+LANE_KIND = {"wait-head": "pinned", "wait-row": "pinned", "wait-more": "pinned", "head": "lanerow",
+             "rule": "lanerow", "lane": "lanerow", "more": "lanerow", "detail": "doing", "park": "parked",
+             "park-wait": "parked"}
+USAGE_KIND = {"double": "usagefleet", "fleet": "usagefleet", "dim": "usagefleet", "rest": "usagefleet",
+              "fits": "usagefleet", "week": "usageweek", "reset": "usageweek"}
+
+
+def sections(m, width, g):
+    """The burn pane's frame cut into (lanes, desks, foot): the title and bar legend go (the header replaces them)."""
+    import fleet_burn_pane as bp
+    full = bp._render(m, width, g)
+    foot_at = next((i for i, ln in enumerate(full) if getattr(ln, "kind", "") == "double"), len(full))
+    desk_at = next((i for i, ln in enumerate(full) if getattr(ln, "kind", "") == "desk"), None)
+    desk_at = foot_at if desk_at is None else desk_at - 2  # the desks' head and rule
+    return full[2:desk_at], full[desk_at:foot_at], full[foot_at:]
+
+
+class BurnView(PlainView):
+    """A view over the burn pane's lines; they keep the burn pane's colors and cursor."""
+    auto_select = True
+
+    def __init__(self, g):
+        self.g = g
+
+    def paint(self, ln, text, width, g, color, selected, st):
+        import fleet_burn_pane as bp
+        line = bp.tag(getattr(ln, "kind", "plain"), text, getattr(ln, "data", None), getattr(ln, "item", None))
+        if selected:
+            if color:
+                padded = bp.tag(line.kind, text + " " * max(0, width - bp.width_of(text)), line.data, line.item)
+                return bp.paint(padded, g, bg=bp.SEL_BG[st.get("focus") is not False])
+            return "\x1b[7m" + text + " " * max(0, width - bp.width_of(text)) + bp.RESET
+        return bp.paint(line, g) if color else text
+
+    def items(self, m):
+        seen = []
+        for ln in self.list_lines(m, 200, None):
+            it = getattr(ln, "item", None)
+            if it and it not in seen:
+                seen.append(it)
+        return seen
+
+    def enter(self, m, sel):
+        return ["fleet", "attach", sel.split(":", 1)[1]] if sel else None
+
+
+class LanesView(BurnView):
+    """Pieces pinned, lanerow, doing, parked (the list) and goal, waits, burn plus the session pieces (the selected
+    lane's detail)."""
+    name = "lanes"
+
+    def __init__(self, g, session=None):
+        super().__init__(g)
+        self.session = session  # name -> [(label, text)] for the selected lane, read on demand (UI.session_texts)
+
+    def list_lines(self, m, width, sel):
+        if "lanes" not in m:
+            return [Row("  lanes: ? (not read yet)")]
+        on = m.get("on", pieces.ALL)
+        lanes, _, _ = sections(m, width, self.g)
+        out = [ln for ln in lanes if LANE_KIND.get(getattr(ln, "kind", ""), "lanerow") in on]
+        return out or [Row("  no lanes (or lane rows switched off: info_pieces_off)")]
+
+    def detail_lines(self, m, sel, width):
+        import fleet_burn_pane as bp
+        on = m.get("on", pieces.ALL)
+        if not sel or "lanes" not in m:
+            return ["  j/k picks a lane; its detail shows here"]
+        out = [ln for ln in bp.detail_lines(m, sel, width, self.g)
+               if ((getattr(ln, "data", None) or {}).get("piece") or "goal") in on]
+        if self.session and sel.split(":", 1)[0] in ("lane", "pin"):
+            texts = self.session(m, sel.split(":", 1)[1])
+            if texts:
+                out.append(bp.tag("dk", fit("  status line pieces", width), {"piece": "goal"}))
+                out += [bp.tag("dk", fit("  %-9s %s" % (label, text), width)) for label, text in texts]
+        return out
+
+
+class DesksView(BurnView):
+    """Pieces deskrows (the list) and deskdetail (the selected desk: the burn pane's detail, its unread inbox and its
+    park policy)."""
+    name = "desks"
+
+    def list_lines(self, m, width, sel):
+        if "desks" not in m:
+            return [Row("  desks: ? (not read yet)")]
+        if "deskrows" not in m.get("on", pieces.ALL):
+            return [Row("  (desk rows switched off: info_pieces_off)")]
+        _, desks, _ = sections(m, width, self.g)
+        return desks or [Row("  no desk used tokens in 24h")]
+
+    def detail_lines(self, m, sel, width):
+        import fleet_burn_pane as bp
+        if "deskdetail" not in m.get("on", pieces.ALL):
+            return []
+        if not sel:
+            return ["  j/k picks a desk; its detail shows here"]
+        name = sel.split(":", 1)[1]
+        out = list(bp.detail_lines(m, sel, width, self.g))
+        extra = (m.get("deskFacts") or {}).get(name) or {}
+        out.insert(1, bp.tag("dk", fit("  inbox   %s unread   park %s" % (
+            "?" if extra.get("unread") is None else extra["unread"], extra.get("park") or "?"), width)))
+        out.append(bp.tag("dk", fit("  enter: fleet attach %s" % name, width)))
+        return out
+
+
+def desk_facts(desks):
+    """name -> {"unread", "park"} for each desk row: its unread fleet inbox and when it is parked when idle (ROUTE and
+    DECIDE never; the rest roles.toml idle_park). Read-only."""
+    out = {}
+    try:
+        import fleet_mesh as mesh
+    except Exception:
+        mesh = None
+    try:
+        import fleet_roles
+    except Exception:
+        fleet_roles = None
+    for d in desks or []:
+        name = d.get("name")
+        unread = park = None
+        try:
+            unread = mesh.unread_count(name) if mesh else None
+        except Exception:
+            unread = None
+        if name in ("ROUTE", "DECIDE"):
+            park = "never"
+        elif fleet_roles:
+            try:
+                v = fleet_roles.resolve("idle_park", role=str(name).lower())[0]
+                park = "never" if v in (None, "off") else "after %s idle" % v
+            except Exception:
+                park = None
+        out[name] = {"unread": unread, "park": park}
+    return out
+
+
+# ---------------------------------------------------------------- calls view (lib/fleet_lc_tui.py's renderer)
+
+class CallsView(PlainView):
+    """Pieces callrows and calldetail, drawn by the calls renderer of `fleet decisions lc --tui` (lib/fleet_lc_tui.py:
+    one renderer for both). Its keys are its own: j/k, a letter answers the selected call through the same pick flow
+    (y/n first for a call that posts outside the fleet), : any letter, space takes the rec."""
+    name = "calls"
+    own_keys = True
+    keyhint = "1-5 views  j/k select  a-z answer  ? keys  q quit"
+
+    def sub(self, st):
+        import fleet_lc_tui as lt
+        if st.get("calls") is None:
+            st["calls"] = lt.new_state()
+        return st["calls"]
+
+    def prompting(self, st):
+        return bool(self.sub(st).get("prompt"))
+
+    def legend_on(self, st):
+        return bool(self.sub(st).get("legend"))
+
+    def legend(self, width):
+        import fleet_lc_tui as lt
+        return [str(x) for x in lt.legend_lines(width)]
+
+    def selected(self, st):
+        return self.sub(st).get("sel")
+
+    def model(self, m):
+        return m.get("callsView")
+
+    def items(self, m):
+        import fleet_lc_tui as lt
+        cm = self.model(m)
+        return lt.items(cm) if cm else []
+
+    def list_lines(self, m, width, sel):
+        import fleet_lc_tui as lt
+        if "callrows" not in m.get("on", pieces.ALL):
+            return [Row("  (call rows switched off: info_pieces_off)")]
+        cm = self.model(m)
+        if cm is None:
+            return [Row("  calls: ? (fleet decisions lc: %s)" % (m.get("callsError") or "not read yet"))]
+        if not cm["groups"]:
+            return [Row("  no open calls")]
+        return lt.list_lines(cm, width)
+
+    def detail_lines(self, m, sel, width):
+        import fleet_lc_tui as lt
+        cm = self.model(m)
+        if "calldetail" not in m.get("on", pieces.ALL) or cm is None:
+            return []
+        return lt.detail_lines(cm, sel, width)
+
+    def paint(self, ln, text, width, g, color, selected, st):
+        import fleet_lc_tui as lt
+        line = lt.Line(text, getattr(ln, "style", None), getattr(ln, "item", None),
+                       getattr(ln, "spans", ()) if text == str(ln) else ())
+        return lt.paint(line, width, selected, st.get("focus"), color)
+
+    def footer(self, width, st):
+        import fleet_lc_tui as lt
+        sub = self.sub(st)
+        sub["focus"] = st.get("focus")
+        if st.get("prompt") == "quit":
+            return "quit? y/n"
+        if sub.get("prompt") or sub.get("msg") or sub.get("legend"):
+            return str(lt.footer(width, sub))
+        return st.get("status") or ""
+
+    def key(self, token, st, m, run):
+        """The calls renderer's own key handler on its state; the cursor is mirrored for the frame."""
+        import fleet_lc_tui as lt
+        sub = self.sub(st)
+        cm = self.model(m)
+        if cm is not None and sub.get("sel") not in lt.items(cm):
+            its = lt.items(cm)
+            sub["sel"] = its[0] if its else None
+        if cm is not None and sub.get("sel"):
+            kind, c, _ = lt.find(cm, sub["sel"])
+            if kind == "c":
+                sub.setdefault("shown", {})[str(c["id"])] = c  # the version on screen is the one a pick answers
+        sub["page"] = st.get("page", 10)
+        if act_of(token) == "quit" and not sub.get("prompt"):
+            st["prompt"] = "quit"
+            return None
+        out = lt.apply(token, sub, cm, run=run or (lambda args: (1, "", "answers need the pane's tty loop")))
+        st["sel"]["calls"] = sub.get("sel")
+        if sub.pop("reload", False):
+            st["reload"] = True  # a pick changed the store: read the calls again now
+        return out
+
+
+def calls_model():
+    """(the calls renderer's model, None) or (None, why): `fleet decisions lc --json` read through lib/fleet_lc_tui.py."""
+    try:
+        import fleet_lc_tui as lt
+        return lt.model_of(lt.read_calls()), None
+    except Exception as e:
+        return None, str(e) or type(e).__name__
+
+
+# ---------------------------------------------------------------- usage view
+
+class UsageView(PlainView):
+    """Pieces usagefleet (FLEET totals, cache reads, rest of goals, fits), usageweek (WEEK bars and resets),
+    usagetop (the top burners by 24h; the selected one's last 12 hours below) and the fleet-wide status line pieces
+    (quota, account, accounts)."""
+    name = "usage"
+    auto_select = True
+
+    def __init__(self, g=None):
+        self.g = g
+
+    def rows(self, m, width):
+        on = m.get("on", pieces.ALL)
+        out = []
+        if "fleet" in m and self.g is not None:
+            _, _, foot = sections(m, width, self.g)
+            out += [ln for ln in foot if USAGE_KIND.get(getattr(ln, "kind", ""), "usagefleet") in on
+                    and getattr(ln, "kind", "") != "double"]
+        if "usagetop" in on and "lanes" in m:
+            top = sorted([r for r in m["lanes"] + (m.get("parked") or {}).get("lanes", [])
+                          if isinstance(r.get("h24Out"), (int, float)) and r["h24Out"] > 0],
+                         key=lambda r: (-r["h24Out"], r["name"]))[:5]
+            if top:
+                out.append(Row("TOP 24h"))
+                out += [Row("  %-24s %6s out  1h %s" % (r["name"][:24], k(r["h24Out"]), k(r.get("h1Out"))),
+                            "top:" + r["name"]) for r in top]
+        for label, text in m.get("usage") or []:
+            out.append(Row("%s %-9s %s" % (" ", label, text), label))
+        return out
+
+    def items(self, m):
+        return [ln.item for ln in self.rows(m, 200) if getattr(ln, "item", None)]
+
+    def list_lines(self, m, width, sel):
+        out = self.rows(m, width)
+        if not out:
+            return ["  no usage pieces on (roles.toml info_pieces_off)"]
+        if self.g is None:  # no painter: mark the selection in the text
+            out = [Row((">" + ln[1:]) if getattr(ln, "item", None) == sel and ln.startswith(" ") else ln,
+                       getattr(ln, "item", None)) for ln in out]
+        return out
+
+    def paint(self, ln, text, width, g, color, selected, st):
+        if g is not None and getattr(ln, "kind", None):
+            return BurnView.paint(self, ln, text, width, g, color, selected, st)
+        if selected and g is not None:
+            return "\x1b[7m" + text + " " * max(0, width - _width(text)) + "\x1b[0m"
+        return text
+
+    def detail_lines(self, m, sel, width):
+        if not sel:
+            return ["  j/k picks a row; what it shows and where it is read from shows here"]
+        if sel.startswith("top:"):
+            import fleet_burn_pane as bp
+            name = sel[4:]
+            r = next((x for x in m.get("lanes", []) + (m.get("parked") or {}).get("lanes", [])
+                      if x["name"] == name), None)
+            hours = (r or {}).get("outByHour")
+            last = hours[-12:] if hours else None
+            g = self.g or bp.ASCII
+            s = bp.spark(last, g)
+            return ["  %s, out per hour, last 12h" % name,
+                    "  " + (s + "  " + bp.peak_text(last, m["at"]) if s else "?  (no transcript to read)")]
+        what = {v[1]: v[2] for v in pieces.PIECES.values()}
+        return ["  %s: %s" % (sel, what.get(sel, "?"))]
+
+
+def usage_model(now, weekly=None, on=None):
+    on = pieces.enabled() if on is None else on
+    fp = pieces.fleet_pieces(now, weekly, on)
+    return pieces.fleet_texts(fp, on)
+
+
+# ---------------------------------------------------------------- the pane
+
+class UI:
+    """What lib/fleet_burn_pane.py watch_keys draws with (issue #659): build, new_state, apply, screen."""
+
+    def __init__(self, g=None):
+        import fleet_burn_pane as bp
+        self.bp = bp
+        self.g = g or bp.glyphs()
+        self.roster, self.cache, self.now = {}, {}, None
+        self.views = [LanesView(self.g, self.session_texts), CallsView(), OutboxView(), DesksView(self.g),
+                      UsageView(self.g)]
+
+    def build(self, now):
+        m = self.bp.build(now)
+        info(m, now)
+        try:
+            import fleet_mesh as mesh
+            self.roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
+        except Exception:
+            self.roster = {}
+        self.cache, self.now = {}, now
+        return m
+
+    def session_texts(self, m, name):
+        """The status line pieces for one lane, read when it is selected and kept until the next build (git and a
+        transcript tail: not every frame)."""
+        on = m.get("on", pieces.ALL)
+        if not any(pieces.PIECES.get(p, ("",))[0] == "session" for p in on):
+            return []
+        if name not in self.cache:
+            row = next((r for r in m.get("lanes", []) + (m.get("parked") or {}).get("lanes", [])
+                        if r["name"] == name), {})
+            try:
+                lp = pieces.lane_pieces(name, self.roster.get(name, {}), self.now or time.time(),
+                                        row.get("kinds"), None)
+                self.cache[name] = pieces.lane_texts(lp, on)
+            except Exception as e:
+                self.cache[name] = [("pieces", "? (%s)" % type(e).__name__)]
+        return self.cache[name]
+
+    def new_state(self):
+        return new_state(self.views)
+
+    def apply(self, token, st, m):
+        out = apply(token, st, m, self.views, run=self.run)
+        if st.pop("reload", False) and m is not None:
+            m["callsView"], m["callsError"] = calls_model()
+        return out
+
+    def run(self, args):
+        if args[:2] == ["decisions", "pick"]:
+            import fleet_lc_tui as lt
+            return lt.run_fleet(args)
+        return self.bp.run_fleet(args)
+
+    def screen(self, m, width, rows, g, st, color=False):
+        return screen(m, width, rows, st, self.views, on=m.get("on"), g=g or self.g, color=color)
+
+
+def info(m, now):
+    """Add the info pane's own data to the burn pane's model, in place: the switches, open outbox drafts, the open
+    calls, the fleet-wide status line pieces, the desks' inbox and park facts. A piece switched off is not read."""
+    on = pieces.enabled()
+    m["on"] = on
+    m["outbox"] = outbox_rows(now) if {"outboxrows", "outboxdetail"} & set(on) else []
+    m["callsView"], m["callsError"] = calls_model() if {"callrows", "calldetail", "header2"} & set(on) else (
+        None, "switched off")
+    weekly = (m.get("fleet") or {}).get("weekly")
+    m["usage"] = usage_model(now, weekly, on)
+    m["deskFacts"] = desk_facts(m.get("desks")) if "deskdetail" in on else {}
+    return m

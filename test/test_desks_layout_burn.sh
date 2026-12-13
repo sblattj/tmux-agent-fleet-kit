@@ -23,7 +23,7 @@ burn_in_deska() { [ -n "$(burn)" ] && [ "$(bgeo window_id)" = "$(geo DECIDE wind
 route_hidden() { hidden ROUTE && [ "$(geo ROUTE window_name)" = hidden-route ]; }
 key() { tm list-keys -T prefix R 2>/dev/null; }
 
-eq "default command: the burn-pane verb every 30s" "burn-pane --watch 30" \
+eq "default command: the info-pane verb every 30s (#659)" "info-pane --watch 30" \
   "$(cd "$ROOT/lib" && env -u FLEET_BURN_PANE_COMMAND python3 -c 'import fleet_desk_layout as l; print(l.burn_command().split("/bin/fleet ")[1])')"
 
 up || exit 1

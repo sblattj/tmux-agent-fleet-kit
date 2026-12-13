@@ -29,8 +29,11 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
 
   account_dialog = "continue"                    # issue #374: off (kit default) | fresh | copy | continue: fleet account-dialog
   limit_resume = "on"                            # issue #378: off (kit default) | on: lanes stopped on the usage limit go on
-  deska_burn_pane = "on"                         # issue #644: off (kit default) | on: the burn pane sits in ROUTE's deskA
-                                                 # spot, ROUTE in window hidden-route (fleet desks layout swap-route)
+  deska_info_pane = "on"                         # issue #644, #659: off (kit default) | on: the info pane sits in ROUTE's
+                                                 # deskA spot, ROUTE in window hidden-route (fleet desks layout swap-route);
+                                                 # deska_burn_pane is its old name and still works (this one wins)
+  info_pieces_off = ["sandbox"]                  # issue #659: info pane pieces to leave out (fleet roles check
+                                                 # lists them); default: none, every piece shows
   tmux_prefix2 = "off"                           # issue #647: ` (kit default) | off: the fleet server's second tmux
                                                  # prefix, backtick (twice types a literal backtick); C-b stays the prefix
 
@@ -135,7 +138,7 @@ _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
        "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume",
-       "deska_burn_pane", "tmux_prefix2")
+       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -157,7 +160,7 @@ COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
            "cost_source": None, "night_desks": KIT_NIGHT_DESKS, "night_lane_idle": "15m",
            "account_dialog": "off", "limit_resume": "off", "deska_burn_pane": "off",
-           "tmux_prefix2": "`"}
+           "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`"}
 _DUR = re.compile(r"^([1-9][0-9]*)([mhd])$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9._:/\[\]@-]+$")
@@ -350,19 +353,31 @@ def _validate_cost_keys(top, s):
 
 def _validate_night_keys(top, s):
     """issue #269: fleet night's top-level keys; issue #374: account_dialog; issue #378: limit_resume; issue #644:
-    deska_burn_pane; issue #647: tmux_prefix2."""
+    deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
         if v not in ("`", "off"):
             raise RolesError(n, k, "` or off (the fleet tmux server's second prefix: backtick, or none from the kit)")
         s[k] = v
-    k = "deska_burn_pane"
+    for k in ("deska_burn_pane", "deska_info_pane"):  # issue #659: the info pane's key; the burn pane's is its alias
+        if k in top:
+            v, n = top[k]
+            if v not in ("off", "on"):
+                raise RolesError(n, k, "off or on (the info pane takes ROUTE's place in deskA, ROUTE its own window)")
+            s[k] = v
+    if "deska_info_pane" in s or "deska_burn_pane" in s:
+        s["deska_info_pane"] = s["deska_burn_pane"] = s.get("deska_info_pane", s.get("deska_burn_pane"))
+    k = "info_pieces_off"
     if k in top:
         v, n = top[k]
-        if v not in ("off", "on"):
-            raise RolesError(n, k, "off or on (the burn pane takes ROUTE's place in deskA, ROUTE its own window)")
-        s[k] = v
+        import fleet_info_pieces
+        if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+            raise RolesError(n, k, "a list of info pane pieces, e.g. [\"sandbox\", \"accounts\"]")
+        bad = [x for x in v if x not in fleet_info_pieces.ALL]
+        if bad:
+            raise RolesError(n, k, "unknown piece %s (pieces: %s)" % (bad[0], " ".join(fleet_info_pieces.ALL)))
+        s[k] = list(v)
     k = "limit_resume"
     if k in top:
         v, n = top[k]
