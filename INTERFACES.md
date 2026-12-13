@@ -2178,8 +2178,19 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
 
 - `fleet info-pane` takes the same arguments as `fleet burn-pane`, which is now its alias (the same dispatch). The tmux
   title it sets is `INFO`. Plain output and `--watch` on a pipe draw the burn frame as before; `--watch` on a terminal
-  draws structure A through `fleet_info_views.UI`: header1, header2, viewbar, list, a rule (`-- NAME ---` with
-  ` A-B/N ` when the list scrolls), the detail (the bottom third of the rows left, `split(rows)`), status, keyhint.
+  draws structure A through `fleet_info_views.UI`: focusbar, header1, header2, viewbar, list, a rule (`-- NAME ---`
+  with ` A-B/N ` when the list scrolls), the detail (the bottom third of the rows left, `split(rows)`), status, keyhint.
+- Focus (#717): `focusbar` is the top row, always reserved: `focus_bar(width, st, color)` draws a full-width
+  ` FOCUSED ` bar (SGR `1;30;43`, bold black on yellow; plain text: `=` around the word) while `st["focus"] is True`
+  and an empty line otherwise; the legend and a failed read (`UI.bar`) keep it. The keyhint line no longer
+  carries a `FOCUSED` prefix, so focus changes no other row's text (the cursor row's color still follows focus).
+  With focus events on, the once-a-second `#{pane_active}` poll keeps running and only clears focus, so a missed
+  focus-out cannot leave the bar up. A red alert banner (Q989) paints over
+  it while it shows. `fleet_desk_layout.style_burn_pane(pane)` (from `resolve_burn`: desks up, layout enable and
+  refresh) sets pane options on the info pane only, when they differ: `window-style default` and
+  `window-active-style bg=colour17`; on the fleet's own socket (`FLEET_TMUX_SOCKET` set and not `default`) it also
+  sets the server option `focus-events on`, and leaves it alone on the default socket. A tmux that refuses them
+  logs a note in `desk-layout.log`; the layout goes on.
 - Views, in order: lanes (`LanesView`: burn's lanes section, the detail adds the selected lane's session pieces, read
   for that lane only, once per build), calls (`CallsView`: `fleet_lc_tui` model, rows, detail, paint and keys; picks run
   through `fleet_lc_tui.run_fleet`), outbox (`OutboxView`: `fleet outbox` drafts, read-only), desks (`DesksView`: burn's

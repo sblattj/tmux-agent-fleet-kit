@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- The info pane makes its focus obvious (fixes #717). While it has focus, its top row is a full-width black on yellow `FOCUSED` bar, drawn at once on tmux's focus event and gone on focus out; the row is kept blank otherwise, so no line moves, and the key line no longer carries the `FOCUSED` prefix (no other line's text changes with focus). The whole pane also takes a dark navy background while it is the active pane of its window: pane options `window-style default` and `window-active-style bg=colour17` on the info pane only, set by `fleet desks up`, `fleet desks layout enable` and `refresh`, so a pane started before the update gets them too. Both come from tmux itself, so they hold over ssh and mosh. On the fleet's own tmux socket the kit turns `focus-events` on; on the default socket that server-wide option is left alone and the bar follows the once-a-second `#{pane_active}` check, which also keeps running with events on to clear a missed focus-out. New piece `focusbar` (`info_pieces_off` drops the row).
+
 ## v1.0.15 (2026-12-13)
 
 ### Changed

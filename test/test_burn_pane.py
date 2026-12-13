@@ -758,7 +758,8 @@ class FitWatch(Base):
         ok = t.until(lambda fs: len(fs) >= 2 and widest(fs[-1]) == 46, 15)
         self.assertTrue(ok, [widest(f) for f in t.frames()])
         self.assertEqual([ln for ln in t.frames()[-1] if cols(ln) > 46], [])
-        self.assertTrue(t.frames()[-1][0].startswith("INFO"), t.frames()[-1][:2])  # #659: the info pane
+        self.assertTrue(t.frames()[-1][1].startswith("INFO"), t.frames()[-1][:2])  # #659: the info pane (#717: row 0
+        # is the focusbar)
 
     def test_pane_under_40_columns_gets_its_own_width(self):
         t = Pty(self, ("--watch", "60"), 32)
@@ -1053,7 +1054,7 @@ class PtyKeys(Base):
         self.press(t, b"g")
         self.wait_for(t, lambda f: sep_name(f) == start)
         self.press(t, b"?")
-        self.wait_for(t, lambda f: f[3].startswith("  1-5, tab"))
+        self.wait_for(t, lambda f: f[4].startswith("  1-5, tab"))  # #717: below the focusbar row
         self.press(t, b"?")
         self.wait_for(t, lambda f: sep_name(f) == start)
         for stray in (b"q", b"\x03"):  # each asks; anything but y keeps the pane
@@ -1125,10 +1126,10 @@ class PtyKeys(Base):
         sock = os.path.join(self.dir, "own-sock")
         t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"],
                 TMUX=sock + ",1,0", TMUX_PANE="%99", FLEET_TMUX_SOCKET="some-other-server")
-        self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"), 60)
+        self.wait_for(t, lambda f: "FOCUSED" in f[0], 60)  # #717: the top row
         with open(focus, "w") as f:
             f.write("0 1 1\n")  # another pane is active now
-        self.wait_for(t, lambda f: not f[-1].startswith("FOCUSED") and "j/k select" in f[-1])
+        self.wait_for(t, lambda f: not f[0].strip() and "j/k select" in f[-1])
         with open(log) as f:
             calls = f.read().splitlines()
         self.assertEqual([c for c in calls if "select-pane" in c], ["-u -S %s select-pane -t %%99 -T INFO" % sock])  # #659
@@ -1143,9 +1144,9 @@ class PtyKeys(Base):
         self.assertTrue(all("%99" in c or server.search(c) for c in calls if c not in hooks), calls)
         # focus events (tmux focus-events on) win over the poll
         self.press(t, b"\x1b[I")
-        self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"))
+        self.wait_for(t, lambda f: "FOCUSED" in f[0])
         self.press(t, b"\x1b[O")
-        self.wait_for(t, lambda f: not f[-1].startswith("FOCUSED"))
+        self.wait_for(t, lambda f: not f[0].strip())
 
     def test_no_tmux_calls_outside_tmux(self):
         bin_dir = os.path.join(self.dir, "stub-bin")
@@ -1154,9 +1155,9 @@ class PtyKeys(Base):
         stub(os.path.join(bin_dir, "tmux"), 'echo "$*" >> "%s"\n' % log)
         t = Pty(self, ("--watch", "60"), 60, rows=30, PATH=bin_dir + os.pathsep + os.environ["PATH"])
         first = self.wait_for(t, lambda f: sep_name(f), 60)
-        self.assertFalse(first[-1].startswith("FOCUSED"))  # unknown focus: calm
+        self.assertFalse(first[0].strip())  # unknown focus: calm, the bar row blank (#717)
         self.press(t, b"\x1b[I")  # a terminal that reports focus
-        self.wait_for(t, lambda f: f[-1].startswith("FOCUSED"))
+        self.wait_for(t, lambda f: "FOCUSED" in f[0])
         self.assertFalse(os.path.exists(log))
 
     def test_no_keys_on_a_pipe(self):

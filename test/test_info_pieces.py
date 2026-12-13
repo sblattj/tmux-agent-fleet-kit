@@ -121,9 +121,10 @@ class Readers(Base):
 class Switches(Base):
     def test_every_piece_on_by_default(self):
         # Q974: the human kept every piece, the 23 structure A pieces and the status line ones, plus the motion switch
-        # (Q989); issue #686 adds usagesubs (view 5's subscription rows), its own switch like the rest
+        # (Q989); issue #686 adds usagesubs (view 5's subscription rows), #717 focusbar, each its own switch
         self.assertEqual(self.p.enabled(), self.p.ALL)
-        self.assertEqual(len(self.p.FRAME) + 2, 25)  # the mock's pieces 1 and 2 are workspace and model
+        self.assertEqual(len(self.p.FRAME) + 2, 26)  # the mock's pieces 1 and 2 are workspace and model
+        self.assertIn("focusbar", self.p.FRAME)
         self.assertIn("motion", self.p.FRAME)
         self.assertIn("usagesubs", self.p.FRAME)
 
@@ -223,15 +224,16 @@ class Frame(Base):
         st = self.V.new_state(self.views)
         out = self.frame(st)
         self.assertEqual(len(out), 24)
-        self.assertEqual(out[0], "INFO  fleet 1h 42k out  24h 1.3M out  WEEK claude 44% left  codex ? left")
-        self.assertEqual(out[1], "calls 2  outbox 0  waits 1  desks 1/5 busy")
-        self.assertTrue(out[2].startswith("[1 lanes] 2 calls 3 outbox 4 desks 5 usage"), out[2])
-        list_rows, detail_rows = self.V.split(24)
+        self.assertEqual(out[0], "")  # #717: the focusbar row, kept blank while the pane has no focus
+        self.assertEqual(out[1], "INFO  fleet 1h 42k out  24h 1.3M out  WEEK claude 44% left  codex ? left")
+        self.assertEqual(out[2], "calls 2  outbox 0  waits 1  desks 1/5 busy")
+        self.assertTrue(out[3].startswith("[1 lanes] 2 calls 3 outbox 4 desks 5 usage"), out[3])
+        list_rows, detail_rows = self.V.split(24, 4)
         pos = " 1-%d/30 " % list_rows  # nothing selected yet: a plain rule, with where the 30-row list is
-        self.assertEqual(out[3 + list_rows], "-" * (80 - len(pos)) + pos)
+        self.assertEqual(out[4 + list_rows], "-" * (80 - len(pos)) + pos)
         self.V.apply("down", st, self.m, self.views)
-        self.assertTrue(self.frame(st)[3 + list_rows].startswith("-- l0 ---"))  # a selection names its row
-        self.assertEqual(detail_rows, (24 - 3 - 2 - 1) // 3)  # the bottom third of what is left
+        self.assertTrue(self.frame(st)[4 + list_rows].startswith("-- l0 ---"))  # a selection names its row
+        self.assertEqual(detail_rows, (24 - 4 - 2 - 1) // 3)  # the bottom third of what is left
         self.assertEqual(out[-1], "1-5 views  j/k select  enter attach  ? keys  q quit")
         self.assertEqual(max(len(x) for x in out), 80)
         self.assertNotIn("$", "".join(out))
@@ -239,12 +241,12 @@ class Frame(Base):
     def test_frame_pieces_switch_off_one_line_each(self):
         st = self.V.new_state(self.views)
         full = self.frame(st)
-        for piece, line in (("header1", full[0]), ("header2", full[1]), ("viewbar", full[2]), ("keyhint", full[-1])):
+        for piece, line in (("header1", full[1]), ("header2", full[2]), ("viewbar", full[3]), ("keyhint", full[-1])):
             os.environ["FLEET_INFO_PIECES_OFF"] = piece
             out = self.frame(st)
             self.assertEqual(len(out), 24, piece)
             self.assertNotIn(line, out, piece)
-        os.environ["FLEET_INFO_PIECES_OFF"] = "header1,header2,viewbar,status,keyhint"
+        os.environ["FLEET_INFO_PIECES_OFF"] = "focusbar,header1,header2,viewbar,status,keyhint"
         out = self.frame(st)
         self.assertTrue(out[0].startswith("  l0") or out[0].startswith("> l0") or out[0] == "  l0", out[0])
 
@@ -288,7 +290,7 @@ class Frame(Base):
         st = self.V.new_state(self.views)
         self.V.apply("5", st, self.m, self.views)
         out = self.frame(st, width=100)
-        self.assertIn("[5 usage]", out[2])
+        self.assertIn("[5 usage]", out[3])
         self.assertTrue(any(x[2:].startswith("quota     claude 5h 42%") for x in out), out)  # first row: selected
         os.environ["FLEET_INFO_PIECES_OFF"] = "quota,account,accounts"
         self.assertEqual(self.V.usage_model(NOW), [])

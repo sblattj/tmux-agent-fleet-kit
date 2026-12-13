@@ -7,6 +7,7 @@
   detail     the bottom third: the selected row in full
   status     what enter (or a key) did, or a prompt
   keyhint    the keys
+  focusbar   the top row, above header1: a FOCUSED bar while the pane has focus, blank otherwise (#717)
   effects    (Q989) a red banner over the top line for each refused key or caller (lib/fleet_info_fx.py), and a
              short ASCII send animation over the whole pane after a typed send N is approved; `motion` off holds
              both still
@@ -76,6 +77,25 @@ def header_lines(h, width, on=None):
             calls, badge(h.get("outbox")), badge(h.get("waits")), badge(h.get("desksBusy")), badge(h.get("desks"))),
             width))
     return out
+
+
+FOCUS_BAR = "\x1b[1;38;5;16;48;5;226m"  # 256-color black on yellow: bold never greys it  # issue #717: bold black on yellow, the 16-color SGR every terminal and mosh draw
+RESET = "\x1b[0m"
+
+
+def focus_bar(width, st, color=False):
+    """Piece focusbar (issue #717): the pane's top row. While the pane has focus (st["focus"] is True: a focus event,
+    else tmux's #{pane_active} poll) a full-width FOCUSED bar, black on yellow in color, a row of = around the word in
+    plain text; otherwise blank. The row is always there, so gaining or losing focus moves no other line."""
+    if st.get("focus") is not True:
+        return ""
+    word = " FOCUSED "
+    if width <= len(word):
+        return FOCUS_BAR + word[:width] + RESET if color else word[:width]
+    left = (width - len(word)) // 2
+    if color:
+        return FOCUS_BAR + " " * left + word + " " * (width - left - len(word)) + RESET
+    return "=" * left + word + "=" * (width - left - len(word))
 
 
 def view_bar(width, view, views):
@@ -275,8 +295,9 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
     if "keyhint" in on:
         hint = getattr(v, "keyhint", None) or "1-5 views  j/k select  enter %s  ? keys  q quit" % (
             "attach" if v.name in ("lanes", "desks") else "answer" if v.name == "calls" else "-")
-        foot.append(("FOCUSED  " if st.get("focus") is True else "") + hint)
-    list_rows, detail_rows = split(rows, len(head), len(foot))
+        foot.append(hint)  # issue #717: focus shows in the focusbar row, so only that row differs
+    bar = [focus_bar(width, st, color)] if "focusbar" in on else []  # issue #717: the reserved top row
+    list_rows, detail_rows = split(rows, len(bar) + len(head), len(foot))
     sel = v.selected(st) if hasattr(v, "selected") else st["sel"].get(v.name)
     if not getattr(v, "own_keys", False) and sel is None:
         its = v.items(m)
@@ -289,7 +310,7 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
         ltop = max(0, min(st.get("ltop", 0), len(body) - list_rows - detail_rows - 1))
         shown = body[ltop:ltop + list_rows + detail_rows + 1]
         shown += [""] * (list_rows + detail_rows + 1 - len(shown))
-        out = [_fit(x, width, g) for x in head] + [_fit(str(x), width, g) for x in shown] + [
+        out = bar + [_fit(x, width, g) for x in head] + [_fit(str(x), width, g) for x in shown] + [
             _fit(x, width, g) for x in foot]
         return out[:rows]
     st["page"] = max(1, list_rows)
@@ -312,7 +333,7 @@ def screen(m, width, rows, st, views, header=None, on=None, g=None, color=False)
     name = ("-- %s " % str(sel).split(":", 1)[-1]) if sel else ""  # the burn pane's rule: the selected row's name
     rule = _fit(name, width, g)
     rule = rule + "-" * max(0, width - _width(rule) - len(pos)) + pos
-    painted = [_fit(x, width, g) for x in head]
+    painted = bar + [_fit(x, width, g) for x in head]
     for ln in shown:
         painted.append(paint_line(v, ln, width, g, color, sel and getattr(ln, "item", None) == sel, st))
     painted.append(rule[:width])
@@ -1212,6 +1233,11 @@ class UI:
             import fleet_lc_tui as lt
             return lt.run_fleet(args)
         return self.bp.run_fleet(args)
+
+    def bar(self, width, st, color=False):
+        """The focusbar row alone (issue #717), as a list: what watch_keys draws above a failed read."""
+        on = self.on if self.on is not None else pieces.enabled()
+        return [focus_bar(width, st, color)] if "focusbar" in on else []
 
     def screen(self, m, width, rows, g, st, color=False):
         lines = screen(m, width, rows, st, self.views, on=m.get("on"), g=g or self.g, color=color)

@@ -120,8 +120,8 @@ class LanesView(unittest.TestCase):
         self.assertIn(" s sort ", out[-1])
         self.assertTrue(any(ln.startswith("  s ") and "sort" in ln for ln in self.V.legend_lines(100)))
         self.assertNotIn("$", "\n".join(out))
-        self.assertIn("sort: last activity, newest first", out[2])  # the view bar, a fixed header line
-        self.assertNotIn("\x1b", out[2])  # plain text with no color (NO_COLOR readable)
+        self.assertIn("sort: last activity, newest first", out[3])  # the view bar, a fixed header line (#717: row 0 is
+        self.assertNotIn("\x1b", out[3])  # the focusbar)  # plain text with no color (NO_COLOR readable)
 
     def test_the_sort_stays_in_sight_when_the_list_scrolls(self):
         self.m["lanes"] += [lane("extra-%02d" % i, "2026-12-12T09:%02d:00Z" % i, 1000 + i) for i in range(30)]
@@ -129,7 +129,7 @@ class LanesView(unittest.TestCase):
         self.V.apply("end", st, self.m, [self.view])
         out = self.V.screen(self.m, 100, 24, st, [self.view], header={}, on=self.m["on"], g=self.g)
         self.assertGreater(st["top"]["lanes"], 0)  # the list scrolled
-        self.assertIn("sort: last activity, newest first", "\n".join(out[:3]))
+        self.assertIn("sort: last activity, newest first", "\n".join(out[:4]))  # #717: below the focusbar row
 
     def test_lane_row_carries_last_at(self):
         from pathlib import Path

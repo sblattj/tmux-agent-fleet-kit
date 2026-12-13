@@ -445,6 +445,36 @@ def ensure_burn_pane(target):
     return pane
 
 
+# issue #717: the info pane's own background while it is the active pane of its window (a dark navy, xterm-256 index
+# 17, so it survives mosh and any 256-color terminal), and its plain style otherwise. Pane options (set -p): no other
+# pane's style changes, and they travel with the pane through join, break and swap.
+FOCUS_STYLES = (("window-style", "default"), ("window-active-style", "bg=colour17"))
+
+
+def own_socket():
+    """True when the fleet runs on its own tmux server (-L NAME, issue #680), not the human's default socket."""
+    sock = os.environ.get("FLEET_TMUX_SOCKET") or ""
+    return sock not in ("", "default")
+
+
+def style_burn_pane(pane):
+    """Issue #717: tint the info pane while it has focus. Its pane styles are set when they differ (desks up, layout
+    enable and refresh come through here, so a pane made before the upgrade gets them too). On the
+    fleet's own tmux server focus-events goes on, so tmux tells the pane at once when it gains or loses focus (the
+    FOCUSED bar, lib/fleet_info_views.py); on the human's default server that server-wide option is left alone and the
+    pane's once-a-second #{pane_active} poll draws the bar instead. A tmux without pane options only logs a note."""
+    if not pane:
+        return
+    try:
+        for name, value in FOCUS_STYLES:
+            if tm("show-options", "-pqv", "-t", pane, name) != value:
+                tm("set-option", "-p", "-t", pane, name, value)
+        if own_socket() and tm("show-options", "-sqv", "focus-events") != "on":
+            tm("set-option", "-s", "focus-events", "on")
+    except subprocess.CalledProcessError as err:
+        note(f"info pane focus tint not set: {(err.stderr or '').strip() or err}")
+
+
 def swap_binding(target):
     command = shlex.join(["env", *(f"{k}={v}" for k, v in burn_env().items()),
                           sys.executable, os.path.abspath(__file__), "swap-route"]) + " >/dev/null 2>&1 || :"
@@ -494,7 +524,7 @@ def resolve_burn(target):
     if option(target, BURN) != want:
         tm("set-option", "-t", target, BURN, want)
     if on:
-        ensure_burn_pane(target)
+        style_burn_pane(ensure_burn_pane(target))
         bind_swap(target)
     else:
         unbind_swap(target)

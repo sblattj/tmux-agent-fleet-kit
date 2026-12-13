@@ -72,6 +72,8 @@ class InfoPaneSend(unittest.TestCase):
         cls.tmux("-f", "/dev/null", "new-session", "-d", "-s", SESSION, "-x", "130", "-y", "45",
                  "-e", "FLEET_ROLE=", pane_cmd)
         cls.addClassCleanup(kill_own_tmux, cls.sock)
+        # #717: the attached terminal is 24 rows; keep the 130x45 window, so a whole card fits under the focusbar row
+        cls.tmux("set-option", "-w", "-t", SESSION, "window-size", "manual")
         cls.pane = cls.tmux("display", "-p", "-t", SESSION, "#{pane_id}").strip()
         cls.tmux("set-option", "-w", "-t", SESSION, "@fleet-desk-burn-pane", cls.pane)
         cls.human = cls.terminal("human")

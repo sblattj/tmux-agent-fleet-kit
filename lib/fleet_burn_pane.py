@@ -24,7 +24,8 @@ j/k and the arrows move a cursor over the waiting, lane and desk rows, PgUp/PgDn
 scrolls as one list to keep the cursor in sight (nothing is cut, a rule shows the position) and the lower half shows
 the selected row: the four kinds for 1h, 24h, so far and rest, the basis, the spread, out per hour. Enter runs
 fleet attach NAME, r fleet desks layout swap-route, ? the legend; q and Ctrl-C ask quit? y/n. The key line reads
-FOCUSED while the pane has focus (focus events, else tmux's #{pane_active} each second), and the pane titles itself
+FOCUSED while the pane has focus (focus events, else tmux's #{pane_active} each second; with events on, the poll still
+clears a missed focus-out, #717), and the pane titles itself
 BURN (select-pane -T on its own pane, from $TMUX and $TMUX_PANE). Without keys (a pipe) it cuts the frame to the
 pane's height as before. It reads the pane's size from its tty each frame and redraws at once on a resize (SIGWINCH), with
 the data it last read, so a pane that is moved or shrunk never shows a frame wider than itself (#649). --json prints
@@ -1399,8 +1400,10 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
                 except Exception as e:  # one bad read must not end the pane
                     model, failed = None, e
                 due, dirty = time.monotonic() + secs, True
-            if in_tmux and not st["focusEvents"] and now >= poll_at:  # no focus events seen: ask tmux each second
+            if in_tmux and now >= poll_at:  # ask tmux each second
                 focus, poll_at = tmux_focus(), now + 1.0
+                if st["focusEvents"]:  # issue #717: events drive focus, the poll only clears a missed focus-out
+                    focus = False if focus is False else st["focus"]
                 dirty = dirty or focus != st["focus"]
                 st["focus"] = focus
             if dirty:  # new data, a resize, a key or a focus change: a focus poll alone draws nothing
@@ -1413,11 +1416,13 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
                 except Exception as e:
                     lines = [fit("fleet info-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
                                  width, g)]
+                    if hasattr(ui, "bar"):  # issue #717: the FOCUSED row stays even while a read fails
+                        lines = ui.bar(width, st, color) + lines
                 out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
                 out.flush()
                 dirty = False
             wait = due - time.monotonic()
-            if in_tmux and not st["focusEvents"]:
+            if in_tmux:
                 wait = min(wait, poll_at - time.monotonic())
             every = ui.idle_every(st) if in_tmux and hasattr(ui, "idle_every") else None
             if every:
