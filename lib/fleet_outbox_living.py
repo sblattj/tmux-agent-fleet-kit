@@ -127,7 +127,7 @@ def row_ok(mid, m):
     if not isinstance(m, dict) or m.get("id") != mid or m.get("state") not in ob.STATES + (ob.UNCLEAR,):
         return False
     if not all(optional(m.get(k), str) for k in ("chat", "app", "threadId", "sha", "from", "createdAt", "updatedAt",
-                                                 "waitingSince", "mergedInto", "approval", "sendSnapshot")):
+                                                 "waitingSince", "mergedInto", "approval", "sendSnapshot", "stagedTab", "stagedBy")):
         return False
     shown, merge = m.get("sendPreview"), m.get("merge")
     if not optional(m.get("sendNumber"), int) or not optional(shown, dict) or not strings(m.get("attachments")):

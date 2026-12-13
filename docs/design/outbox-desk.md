@@ -196,6 +196,19 @@ and any run of 8 or more characters, or an @mention, that also occurs in the mes
   the receipt alone. If a retry after a not-delivered send (`send.not_delivered_exit`) is refused with
   that stage message, stage the draft again: the refusal spends nothing, and the kept approval still counts for its one retry. This path needs whosaid v1.65.0 or later (`drafts stage-file` and `send --snapshot` first shipped there).
 
+Which tab (#711). A Teams chat can be open in several browser tabs at once, and one of them may be the human's, with
+their own text in the compose box. OUTBOX stages and sends only in a tab an agent opened: one with a cdp-toolkit origin
+record (`$CDP_ARTIFACT_DIR/origin-chrome-<targetId>.json`). `fleet outbox stage ID --tab TARGET` names it; without
+`--tab` the kit lists the Teams pages at `FLEET_CDP_URL` and uses the one agent tab, refusing (naming the ids) when
+there are none of those but a human's, or several. The ledger row keeps the tab as `stagedTab`. `--replace` aims at
+that tab and, for a draft added here, works from any state, so an edited draft clears its older text out of the box.
+`send NUMBER` adds `--tab` for that tab, and first runs the same `drafts send` with `--dry-run`: a read-back of the
+compose box against the approved hash and the tab, before the approval is spent. A wrong tab or a box that changed is
+refused with the approval unspent; stage it again there and the same `send NUMBER` still counts. A stage done by hand
+(`whosaid drafts stage-file FILE --tab TARGET`) reaches staged with `fleet outbox mark-staged ID --tab TARGET --sha
+SHA`, which runs the same read-back first. With no Teams page in the browser (the Teams desktop app) none of this runs
+and the stager picks its window as before.
+
 ### Turning Teams sending on
 
 Every Teams draft goes out one of two ways, and `fleet outbox switches` says which and why:

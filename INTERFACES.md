@@ -1110,7 +1110,18 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   unless `--replace`, which runs `adapter.replace` (whosaid format default: `adapter.stage` plus `--replace`; a fleet adapter
   without one refuses `--replace`; `replace` without `stage` is a config error; on a draft that isn't staged `--replace` runs
   the plain stage command); with the whosaid format only an `ID: staged in ...` line on stdout is a stage, a `ID: skip, why`
-  line or none is exit 1, state left alone), `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
+  line or none is exit 1, state left alone; a `drafts stage-file` stager must print JSON `staged: true` with `bodyHash` equal
+  to the ledger sha. `--tab TARGET` (#711): a browser target id (`[A-Za-z0-9._-]{1,128}`) that has a cdp-toolkit origin record
+  (`$CDP_ARTIFACT_DIR/origin-chrome-<id>.json`), else exit 1 and nothing run; passed as `{tab}` in the argv or, for whosaid's
+  `drafts stage|stage-file`, appended as `--tab TARGET`. No `--tab`: `--replace` reuses the row's `stagedTab`, else the Teams
+  pages `FLEET_CDP_URL` lists decide (exactly one with an origin record is used; any other mix is exit 1 naming the ids; none,
+  or no answer, runs the stager as before). The row and the `staged` log event get `stagedTab`, removed when no tab was used. A
+  draft added here under the whosaid format is staged with `drafts stage-file {stage_file}` when `adapter.stage` is whosaid's
+  store stage. For a draft added here staged into an agent tab, `--replace` passes the stager's replace in every state
+  (verified or stale included), since an earlier text may still sit in that tab's compose box; other drafts keep the rule
+  above), `mark-staged ID --tab TARGET --sha SHA` (#711, for a stage done by hand into an agent tab: SHA must be the row's sha,
+  the tab an agent's, and the send read-back below must pass; then state staged, `stagedTab`, `stagedBy: hand`, else exit 1
+  and nothing recorded), `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
   preview version).
 - `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line
@@ -1175,7 +1186,15 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   checks, `whosaid drafts stage-file` (the program `adapter.show` runs) puts that exact text in the compose box, then
   `send.command` runs with `--snapshot`. A failed or unproven stage (its last line must be JSON with `staged` true and the
   draft's `bodyHash`) is `FAIL send: ... was not staged in whosaid`, exit 1, nothing spent; whosaid refuses a compose box
-  that already holds text, so clear it in Teams before sending again. Log event `whosaid-staged`.
+  that already holds text, so clear it in Teams before sending again. Log event `whosaid-staged`. With an agent tab (#711:
+  the row's `stagedTab`, else the one Teams tab with an origin record) that stage runs with `--replace --tab TARGET`, and is
+  skipped when the draft is already staged with this sha in that tab.
+  Tab and read-back (#711): a whosaid `drafts send` presses Send only in the draft's tab (the row's `stagedTab`, else the
+  pick `stage` makes), with `--tab TARGET` added; a `stagedTab` with no origin record, or several candidate tabs, is
+  `FAIL send: ...; the approval still counts`, exit 1, nothing run. Before the approval is spent the same command runs with
+  `--dry-run` against a receipt bound to the approval; its last line must be JSON `ok: true`, `result: "dry-run"`, `hash`
+  equal to the approved text's hash and `target` equal to the tab, else `FAIL ... read-back ...; nothing was sent and the
+  approval still counts`, exit 1 (log event `readback`). With no Teams tab in the browser (the Teams app) neither runs.
   Spends the approval and sets `delivery-unclear` first, then runs the command. `{approval_file}` is the receipt,
   written now (not at approve) and deleted when the command returns; keys and the refusal list for a custom command:
   docs/design/outbox-desk.md, "The send receipt". The native whosaid receipt (`mid: null`, or a string message id from 1.66.0) counts under either format. Exit 0 with a valid receipt makes it `sent`.

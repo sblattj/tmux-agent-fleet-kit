@@ -14,10 +14,18 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
         with OLD only and keeps both texts (MERGE line), for fleet outbox merge to combine (#628).
         Re-adding an open ID with new text records the new hash (staged -> stale)
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
-  fleet outbox stage ID [--replace] runs the adapter's stage command when one is set (it fills a compose box; it never
+  fleet outbox stage ID [--replace] [--tab TARGET]
+                                    runs the adapter's stage command when one is set (it fills a compose box; it never
                                     sends), then state staged with the staged hash. An already-staged draft is refused
                                     (exit 1, "already staged") unless --replace, which runs adapter.replace (whosaid:
-                                    its stage command plus --replace) to put it back in its chat
+                                    its stage command plus --replace) to put it back in its chat. Issue #711: it stages
+                                    into one tab an agent opened (a cdp-toolkit origin record): --tab, else for
+                                    --replace the recorded one, else the only agent Teams tab in the browser; any other
+                                    mix of Teams tabs is refused with their ids. The tab is recorded as stagedTab. A
+                                    draft kept here takes --replace in every state once its tab is an agent's
+  fleet outbox mark-staged ID --tab TARGET --sha SHA
+                                    record a stage done by hand in an agent's tab: SHA must be the ledger's and whosaid
+                                    must read that tab's compose box back as exactly that text (#711)
   fleet outbox merge ID [--json]    every text that waits to be combined, in full, and the token for the next command
   fleet outbox merge ID --token T --text-file F|-
                                     the combined text as a new version (drafted). Until then nothing can be sent
@@ -59,7 +67,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID] [--from-info-pane]
                                     DECIDE relays the human's exact "send NUMBER" for the displayed version, and
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
-  fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter
+  fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter. A draft
+                                    staged in a tab (#711) is sent only there, after whosaid read that compose box back
+                                    (drafts send --dry-run --tab) as the approved text; else nothing is spent
   fleet outbox copy ID              put a verified draft on the clipboard as rich text: the human pastes and sends it, then
                                     types sent NUMBER in DECIDE. An approval that wasn't used is void
   fleet outbox answer ID sent|not-sent --attempt A
@@ -123,6 +133,7 @@ import fleet_outbox_living as living  # noqa: E402  merging, reminders, unclear 
 import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap ref check, events (issue #557)
 import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft whose facts moved, the stale hold (#557)
 import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
+import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there, read back, send there (issue #711)
 
 desk.bind(globals())
 
@@ -976,7 +987,7 @@ def cmd_add(a):
     return 0
 
 
-def _transition(a, verb, to, seen=None, **extra):
+def _transition(a, verb, to, seen=None, unset=(), **extra):
     with Locked():
         d = load_ledger()
         m = get(d, a.id)
@@ -992,8 +1003,10 @@ def _transition(a, verb, to, seen=None, **extra):
         if to == "dropped":
             m.pop("composeCleared", None)
         m.update({k: v for k, v in extra.items() if v is not None})
+        for k in unset:
+            m.pop(k, None)
         save_ledger(d)
-        log(to, m, **{k: v for k, v in extra.items() if k in ("reason", "messageId")})
+        log(to, m, **{k: v for k, v in extra.items() if k in ("reason", "messageId", "stagedTab") and v is not None})
     print("OK %s %s" % (a.id, to))
     return 0
 
@@ -1056,32 +1069,82 @@ def stage_file(m):
         shutil.rmtree(folder, ignore_errors=True)
 
 
+def _stage_argv(cfg, m):
+    """adapter.stage; for a draft send N would stage itself (living.stages_on_send: a Teams draft with a thread kept
+    only in this ledger under the whosaid format, which whosaid's store doesn't hold), whosaid's `drafts stage-file
+    {stage_file}` instead of a store stage (issue #711). Every other draft keeps adapter.stage."""
+    ad = cfg["adapter"]
+    argv = ad["stage"]
+    if (argv and not any("{stage_file}" in w for w in argv) and living.stages_on_send(cfg, m)):
+        return living.stage_file_argv(ad), True
+    return argv, False
+
+
+def _stage_file_staged(mid, out, sha):
+    """`whosaid drafts stage-file` prints one JSON line; only staged true for this exact body is a stage."""
+    try:
+        r = json.loads((out.strip().splitlines() or [""])[-1])
+    except ValueError:
+        r = None
+    if not (isinstance(r, dict) and r.get("staged") is True and r.get("bodyHash") == sha):
+        raise Fail("%s was not staged: whosaid did not confirm it staged this exact text" % mid)
+
+
 def cmd_stage(a):
     """Q793: a draft that is already staged is refused unless --replace, which runs the adapter's replace command; on a
     draft that isn't staged --replace runs the plain stage command, so whosaid keeps its double-send guards. A whosaid
-    stage that doesn't print "ID: staged in ..." (a skip prints "ID: skip, why" and exits 0) is not a stage either."""
+    stage that doesn't print "ID: staged in ..." (a skip prints "ID: skip, why" and exits 0) is not a stage either.
+    Issue #711: the stage goes to one tab, an agent's (--tab, else for a replace the recorded one, else the only agent
+    Teams tab; fleet_outbox_tab), recorded as stagedTab. A draft kept in this ledger is staged from a stage file, where
+    no double-send guard is lost, so there --replace reaches the stager in every state once the tab is an agent's: it
+    clears only that agent's own box, never one the human may be typing in."""
     cfg = load_config()
     ad = cfg["adapter"]
     with Locked():
         m = get(load_ledger(), a.id)
     check(m, "stage")  # before the adapter runs, not only before the write
     _already_staged(a)(m)
-    argv, name = ad["stage"], "stage"
-    if a.replace and ad["stage"] and m["state"] == "staged":
-        argv, name = ad["replace"], "replace"
+    argv, derived = _stage_argv(cfg, m)
+    name = "stage"
+    from_file = bool(argv) and any("{stage_file}" in word for word in argv)
+    whosaid = ad["format"] == "whosaid" or tabs.whosaid_drafts(argv)
+    tab = (tabs.choose(a.id, a.tab, m.get("stagedTab") if a.replace else None, auto=bool(argv) and whosaid)
+           if argv or a.tab else None)
+    if a.replace and argv and (m["state"] == "staged" or (from_file and tab)):
+        argv, name = (ad["replace"] if not derived and ad["replace"] else tabs.with_replace(argv) if whosaid
+                      else None), "replace"
         if not argv:
             raise Fail("%s: --replace needs the adapter's replace command (adapter.replace in %s); nothing was run"
                        % (a.id, cfg["path"]))
     if argv:
-        if any("{stage_file}" in word for word in argv):
+        argv = tabs.with_tab(argv, tab, ad["format"], "adapter." + name)
+        if from_file:
             with stage_file(m) as path:
                 out = run_adapter(name, argv, mid=a.id, stage_file=path)
         else:
             out = run_adapter(name, argv, mid=a.id)
-        if ad["format"] == "whosaid":
+        if from_file and tabs.whosaid_drafts(argv, ("stage-file",)):
+            _stage_file_staged(a.id, out, m.get("sha"))
+        elif ad["format"] == "whosaid":
             _whosaid_staged(a.id, out)
     return _transition(a, "stage", "staged", seen=_already_staged(a, ran=bool(argv)), stagedSha=m.get("sha"),
-                       stagedAt=iso())
+                       stagedAt=iso(), stagedTab=tab, unset=("stagedBy",) if tab else ("stagedTab", "stagedBy"))
+
+
+def cmd_mark_staged(a):
+    """Issue #711: record a stage done by hand (`whosaid drafts stage-file FILE --tab TARGET`) so send N can send it.
+    Only for an agent's tab, only for the ledger's own text (--sha), and only after whosaid read that tab's compose box
+    back and found exactly that text. Nothing is typed or pressed."""
+    cfg = load_config()
+    with Locked():
+        m = get(load_ledger(), a.id)
+    check(m, "stage")
+    if a.sha != m.get("sha"):
+        raise Fail("%s: --sha %s is not its text (sha %s); nothing was recorded" % (a.id, (a.sha or "-")[:12],
+                                                                                    (m.get("sha") or "-")[:12]))
+    tab = tabs.need_agent(a.id, a.tab, "record a stage in")
+    readback(a.id, cfg, tab)
+    return _transition(a, "stage", "staged", stagedSha=m.get("sha"), stagedAt=iso(), stagedTab=tab, stagedBy="hand")
 
 
 def cmd_drop(a):
@@ -2331,10 +2394,15 @@ def stage_for_send(a, cfg):
     """Issue #629: put a ledger-only Teams draft in whosaid's compose box before its send, with `drafts stage-file`.
     It runs only for a live approval of the card shown (the same checks cmd_send makes again under the lock before it
     spends anything), outside the lock, and never sends. A failed stage raises before the approval is spent, so the
-    same send N still counts. True: staged, so the send must take --snapshot."""
+    same send N still counts. Returns (staged, tab): staged true means the send must take --snapshot.
+    Issue #711: it stages into an agent's tab only (the recorded stagedTab, else the only agent Teams tab), with
+    --replace there, so an earlier try's text in that agent's box is replaced, never doubled; a box in a tab no agent
+    opened is never cleared. A draft already staged with this text in that tab is not staged again: the read-back
+    before the send checks the box."""
     with Locked():
-        if not living.stages_on_send(cfg, get(load_ledger(), a.id)):
-            return False
+        m = get(load_ledger(), a.id)
+        if not living.stages_on_send(cfg, m):
+            return False, None
     with checked_payload(a.id, cfg, "send") as (_, m, (binding, _text, _files, fingerprint)):
         shown = m.get("sendPreview")
         if not shown:
@@ -2347,20 +2415,83 @@ def stage_for_send(a, cfg):
             raise Fail("send: draft changed; show a fresh preview in DECIDE")
         live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
     try:
+        tab = tabs.choose(a.id, None, m.get("stagedTab"), "stage into")
+    except Fail as e:
+        raise Fail("send: %s; nothing was staged or sent and the approval still counts" % e)
+    if tab and m["state"] == "staged" and m.get("stagedSha") == m.get("sha") and m.get("stagedTab") == tab:
+        return True, tab
+    argv = living.stage_file_argv(cfg["adapter"])
+    if tab:
+        argv = tabs.with_tab(tabs.with_replace(argv), tab, "whosaid", "the stage-file command")
+    try:
         with stage_file(m) as path:
-            out = run_adapter("stage", living.stage_file_argv(cfg["adapter"]), mid=a.id, stage_file=path)
+            out = run_adapter("stage", argv, mid=a.id, stage_file=path)
         result = json.loads((out.strip().splitlines() or [""])[-1])
     except (Fail, ValueError) as e:
         # whosaid's stager refuses a compose box that holds any text, the text of an earlier try included: clearing a
-        # box the human may have typed in is theirs to do, never this send's.
+        # box the human may have typed in is theirs to do, never this send's. An agent's own tab is replaced (#711).
         raise Fail("send: %s was not staged in whosaid, so nothing was sent and the approval still counts (%s). If "
                    "the chat's compose box still holds text, from an earlier try too, clear it in Teams, then send "
                    "again" % (a.id, e))
     if not (isinstance(result, dict) and result.get("staged") is True and result.get("bodyHash") == m.get("sha")):
         raise Fail("send: whosaid did not confirm it staged this exact text of %s; nothing was sent and the approval "
                    "still counts" % a.id)
-    log("whosaid-staged", m)
-    return True
+    with Locked():
+        d = load_ledger()
+        cur = get(d, a.id)
+        if tab:
+            cur.update(stagedTab=tab)
+        else:
+            cur.pop("stagedTab", None)
+        save_ledger(d)
+    log("whosaid-staged", m, **({"stagedTab": tab} if tab else {}))
+    return True, tab
+
+
+def send_readback_approval(a, cfg):
+    """The live approval send N will spend, read under the lock with the checks cmd_send makes again before spending."""
+    with checked_payload(a.id, cfg, "send") as (_, m, (_binding, _text, _files, fingerprint)):
+        shown = m.get("sendPreview")
+        if not shown:
+            raise Fail("send: show the current preview in DECIDE first")
+        if shown["fingerprint"] != fingerprint:
+            raise Fail("send: draft changed; show a fresh preview in DECIDE")
+        return live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+
+
+def readback(mid, cfg, tab, ap=None, sent=False, command=None):
+    """Issue #711: whosaid reads the compose box in tab back (`drafts send ... --dry-run --tab TAB`: every check the real
+    send makes, no input, nothing written, the decision id stays unused) and must find exactly the text of the
+    ledger's sha. With no approval yet (mark-staged) the receipt it reads is one that approves nothing: words "send",
+    by "readback", a fresh decision id, and a dry run never presses. A failure raises before anything is spent."""
+    after = "nothing was sent and the approval still counts" if sent else "nothing was recorded"
+    with checked_payload(mid, cfg, "copy") as (_, m, (binding, text, files, _fingerprint)):
+        sha = m.get("sha")
+    if command is None:  # the command send N would run: a draft staged from a stage file is sent with --snapshot
+        command = cfg["send"]["command"] or []
+        if command and living.stages_on_send(cfg, m):
+            command = living.snapshot_command(command)
+    argv = tabs.readback_argv(command, tab)
+    if not argv:
+        raise Fail("%s: send.command can't read tab %s back (only whosaid's drafts send can, with send.enabled); %s"
+                   % (mid, tab, after))
+    if ap is None:
+        token = uuid.uuid4().hex[:16]
+        ap = {"approval": "readback-" + token, **binding, "number": 0, "version": "readback", "words": "send",
+              "by": "readback", "decision_id": "readback-" + token}
+    with ExitStack() as stack:
+        with Locked():  # clean_snapshots runs under the lock and removes a snapshot dir that has no lease yet
+            receipt, lease_fd = prepare_snapshot(stack, ap, text, files)
+        try:
+            rc, out, _err = run_adapter("readback", argv, mid=mid, approval=ap["approval"], approval_file=str(receipt),
+                                        with_rc=True, ok=tuple(range(256)), pass_fds=(lease_fd,))
+        except Fail as e:
+            raise Fail("%s: could not read tab %s back (%s); %s" % (mid, tab, e, after))
+    why = tabs.check_readback(mid, out, sha, tab)
+    if why:
+        raise Fail("%s: the compose box in tab %s is not its staged text (%s); %s. Stage it again there "
+                   "(fleet outbox stage %s --replace --tab %s)" % (mid, tab, why, after, mid, tab))
+    log("readback", m, stagedTab=tab)
 
 
 def cmd_send(a):
@@ -2378,7 +2509,22 @@ def cmd_send(a):
         raise Fail("send adapter must accept the approved snapshot via {approval_file}")
     unconfirmed = tuple(settings["unconfirmed_exit"])
     timeout = adapter_timeout()
-    command = living.snapshot_command(settings["command"]) if stage_for_send(a, cfg) else settings["command"]
+    staged_now, tab = stage_for_send(a, cfg)
+    command = living.snapshot_command(settings["command"]) if staged_now else settings["command"]
+    if not staged_now:  # issue #711: a draft staged earlier is sent from the tab it was staged in, an agent's
+        with Locked():
+            recorded = get(load_ledger(), a.id).get("stagedTab")
+        try:
+            tab = tabs.choose(a.id, None, recorded, "press Send in", auto=tabs.is_whosaid_send(command))
+        except Fail as e:
+            raise Fail("send: %s; nothing was sent and the approval still counts" % e)
+    if tab:
+        try:
+            pressing = tabs.with_tab(command, tab, cfg["adapter"]["format"], "send.command")
+        except Fail as e:
+            raise Fail("send: %s; the approval still counts" % e)
+        readback(a.id, cfg, tab, send_readback_approval(a, cfg), sent=True, command=command)
+        command = pressing
     with ExitStack() as snapshot:
         with checked_payload(a.id, cfg, "send") as (d, m, (binding, text, files, fingerprint)):
             # Read again under the lock: a switch turned off since the approval stops a send that hasn't started.
@@ -2546,7 +2692,13 @@ def main(argv=None):
     x = sp.add_parser("stage")
     x.add_argument("id")
     x.add_argument("--replace", action="store_true",
-                   help="the draft is already staged: run the adapter's replace command to put it back in its chat")
+                   help="the draft is already staged: run the adapter's replace command to put it back in its chat; "
+                        "a draft kept here is replaced in an agent's tab whatever its state (#711)")
+    x.add_argument("--tab", help="the browser tab (target id) to stage into; it must be one an agent opened (#711)")
+    x = sp.add_parser("mark-staged", help="record a stage done by hand in an agent's tab, after a read-back (#711)")
+    x.add_argument("id")
+    x.add_argument("--tab", required=True)
+    x.add_argument("--sha", required=True)
     x = sp.add_parser("drop")
     x.add_argument("id")
     x.add_argument("--reason")
@@ -2602,7 +2754,7 @@ def main(argv=None):
     if not a.verb:
         print(__doc__)
         return 2
-    fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
+    fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "mark-staged": cmd_mark_staged, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "mark-unsent": cmd_mark_unsent,
           "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
           "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
