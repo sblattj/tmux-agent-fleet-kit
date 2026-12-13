@@ -31,7 +31,10 @@ npx wrangler deploy --config relay/wrangler.toml
 
 Wrangler prints the URL, for example `https://fleet-relay.example.workers.dev`. The first deploy applies the `v1`
 migration that creates the `Relay` class. To change how long an unread message is kept (seconds, default `604800`,
-7 days), edit `[vars] RELAY_TTL_SECONDS` in `relay/wrangler.toml` before deploying.
+7 days), edit `[vars] RELAY_TTL_SECONDS` in `relay/wrangler.toml` before deploying. `[vars]
+RELAY_RENAME_GRACE_SECONDS` (default `604800`) is how long a renamed fleet's old name keeps working as an alias, and
+the most a rename may ask for (see "Rename a fleet"). A redeploy of a newer `src/index.js` needs no new migration:
+the Durable Object creates any new table it needs on start.
 
 ## 3. Set the admin token
 
@@ -87,15 +90,25 @@ fleet relay start          # a side run (12h bound); fleet relay ls | status | s
 
 `peer_send to="ROUTE@bravo"` now reaches bravo's ROUTE, and a `RELAY-ACK` line comes back when bravo delivers it.
 
-## 6. Revoke a fleet
+## 6. Rename a fleet
+
+A fleet renames itself with its own token (`POST /v1/rename {"new":"alpha2"}`), or the admin renames it with
+`POST /v1/admin/fleets/alpha/rename {"new":"alpha2"}`. Both answer `{"ok":true,"old":"alpha","new":"alpha2",
+"grace_until":EPOCH}`. The fleet keeps its token, public key and queued messages. Until `grace_until`, mail and files
+sent to `alpha` reach `alpha2`, and `/v1/roster` lists `{"name":"alpha","alias_of":"alpha2","until":EPOCH}`. After
+that, `alpha` is unknown (404) and free to admit again. An optional `"grace_s":N` asks for a shorter grace (0 means
+no alias). A name in use, or another fleet's live alias, gets 409. The contract is in INTERFACES.md, fleet relay,
+and is the same on both relays (#722).
+
+## 7. Revoke a fleet
 
 ```sh
 fleet relay revoke alpha --admin-token-file ~/.config/fleet-relay-admin.tok
 ```
 
-alpha's agent stops with status `auth refused`. Remove alpha from every other fleet's `peers` too.
+alpha's agent stops with status `auth refused`, and any alias left by a rename of alpha goes with it. Remove alpha from every other fleet's `peers` too.
 
-## 7. Tear down
+## 8. Tear down
 
 This deletes the Worker and its Durable Object, including every stored message:
 

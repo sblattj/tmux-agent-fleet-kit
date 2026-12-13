@@ -9,6 +9,8 @@ compatibility_date = "2025-09-01"
 # through a 0600 --env-file, never argv.
 [vars]
 RELAY_TTL_SECONDS = "604800"
+# How long a renamed fleet's old name stays an alias (issue #722); also the max a rename may ask for.
+RELAY_RENAME_GRACE_SECONDS = "604800"
 
 [[durable_objects.bindings]]
 name = "RELAY"

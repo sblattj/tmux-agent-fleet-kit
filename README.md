@@ -1432,7 +1432,7 @@ ssh -N -L 127.0.0.1:7343:127.0.0.1:7343 <user>@<overlay-ip>
 
 ## Fleet to fleet: joining a relay (`fleet relay join`)
 
-Two fleets on different hosts talk through a relay both reach outbound: `peer_send to="ROUTE@bravo"` from fleet `alpha` lands in bravo's ROUTE inbox, and alpha gets a `RELAY-ACK` back. `fleet relay send bravo "text"` does the same from a shell: with no lane named, ROUTE is the door; `fleet relay send builder@bravo "text"` reaches lane `builder`. Messages are sealed per fleet pair, so the relay only stores ciphertext. Someone on the team runs the relay once (`deploy/relay/cloudflare/DEPLOY.md`, or `lib/fleet_relay_server.py` behind TLS) and keeps its admin token file. Everyone else needs two things from that person: the relay URL, and the public key of each fleet they will talk to.
+Two fleets on different hosts talk through a relay both reach outbound: `peer_send to="ROUTE@bravo"` from fleet `alpha` lands in bravo's ROUTE inbox, and alpha gets a `RELAY-ACK` back. `fleet relay send bravo "text"` does the same from a shell: with no lane named, ROUTE is the door; `fleet relay send builder@bravo "text"` reaches lane `builder`. Messages are sealed per fleet pair, so the relay only stores ciphertext. Someone on the team runs the relay once (`deploy/relay/cloudflare/DEPLOY.md`, or `lib/fleet_relay_server.py` behind TLS) and keeps its admin token file. A fleet can change its name on the relay without a new token: for a grace period (7 days by default) mail sent to the old name still reaches it (DEPLOY.md, "Rename a fleet"; #722). Everyone else needs two things from that person: the relay URL, and the public key of each fleet they will talk to.
 
 To join, run this on your fleet's host (`alpha`, `bravo` and the URL are placeholders):
 

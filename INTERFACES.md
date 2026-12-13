@@ -3631,10 +3631,25 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   over 64 KiB; `GET /v1/recv?after=C&wait=S` -> `{"messages":[body + "cursor"],"cursor"}`, the token's fleet's
   unacked messages past C, oldest first, at most 100, held open up to S (capped at 25) seconds when none;
   `POST /v1/ack {"cursor":C}` drops this fleet's messages up to C; `GET /v1/roster` (fleet token) ->
-  `{"fleets":[{"name","pub","admitted_at"}]}`; admin: `POST /v1/admin/fleets`, `DELETE /v1/admin/fleets/<name>`.
+  `{"fleets":[{"name","pub","admitted_at"}],"aliases":[{"name","alias_of","until"}]}`; admin: `POST /v1/admin/fleets`
+  (409 for a name that is another fleet's live alias), `DELETE /v1/admin/fleets/<name>` (also drops its aliases).
   A relay stores only token SHA-256s, never logs a body, and drops unacked messages after the TTL (default 7 days).
+- **Rename** (#722, both relays): `POST /v1/rename {"new":NEW[,"grace_s":N]}` with the fleet's token, or
+  `POST /v1/admin/fleets/<OLD>/rename` with the same body and the admin token, -> `{"ok":true,"old","new",
+  "grace_until":EPOCH}`. The fleet keeps its token, pub and queued messages (their cursors unchanged) under NEW, and
+  must send with `from: NEW` (403 for OLD). For `grace_s` seconds (default and max: the relay's rename grace, 7 days;
+  0 = no alias) OLD is an alias: `/v1/send` with `to: OLD` is stored for NEW with the envelope unchanged (the header
+  is sealed, so `to` stays OLD and the receiver must accept its former name), `/v1/recv` adds the unsealed field
+  `"from_now":NEW` to a message whose `from` is a live alias, and a recv held open across the rename follows the
+  token (no 401). After the grace the alias is dropped lazily: `to: OLD` is 404 and the name is free. A repeat of a
+  finished rename answers ok with the same `old`, `new` and `grace_until` while the alias lives (with `grace_s` 0
+  or after the grace it is 400 same name: a client that finds NEW with its own pub in `/v1/roster` is done); A->B->C leaves A and B aliases of C;
+  renaming back into your own live alias drops it. Refusals: 409 NEW is a fleet or another fleet's live alias; 400
+  bad name, same name or bad `grace_s`; 401 bad token; 404 admin rename of an unknown OLD. A relay older than this
+  answers 404 on `/v1/rename`; a current one never does for a fleet token.
 - **Python relay** (`lib/fleet_relay_server.py --data DIR [--port 8080] [--bind 127.0.0.1] [--admin-token-file F]
-  [--ttl 604800]`; env twins `RELAY_DATA_DIR`, `PORT`, `RELAY_BIND`, `RELAY_ADMIN_TOKEN_FILE`, `RELAY_TTL_SECONDS`;
+  [--ttl 604800] [--rename-grace 604800]`; env twins `RELAY_DATA_DIR`, `PORT`, `RELAY_BIND`, `RELAY_ADMIN_TOKEN_FILE`,
+  `RELAY_TTL_SECONDS`, `RELAY_RENAME_GRACE_SECONDS` (the Worker's `[vars]` and `run_local.sh` take the same name);
   `RELAY_ADMIN_TOKEN` is read and removed from the environment when no file is given). SQLite at `DIR/relay.sqlite3`.
   Prints `PORT <n>` then `READY`. Put TLS in front of it on any non-loopback host.
 - **Cloudflare relay** (`deploy/relay/cloudflare`): one Worker and one SQLite-backed Durable Object with the same

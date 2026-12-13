@@ -3,7 +3,8 @@
 # foreground. Prints READY on stdout once /v1/health answers.
 #
 # Env: PORT (required), RELAY_ADMIN_TOKEN, RELAY_DATA_DIR (required; all state
-# lives here), RELAY_TTL_SECONDS (default 604800).
+# lives here), RELAY_TTL_SECONDS (default 604800), RELAY_RENAME_GRACE_SECONDS
+# (default 604800: how long a renamed fleet's old name stays an alias).
 # Stop it by killing the whole process group.
 set -euo pipefail
 
@@ -13,6 +14,7 @@ cd "$ROOT"
 : "${PORT:?PORT is required}"
 : "${RELAY_DATA_DIR:?RELAY_DATA_DIR is required}"
 RELAY_TTL_SECONDS="${RELAY_TTL_SECONDS:-604800}"
+RELAY_RENAME_GRACE_SECONDS="${RELAY_RENAME_GRACE_SECONDS:-604800}"
 RELAY_ADMIN_TOKEN="${RELAY_ADMIN_TOKEN:-}"
 
 mkdir -p "$RELAY_DATA_DIR"
@@ -24,6 +26,9 @@ fi
 
 case "$RELAY_TTL_SECONDS" in
   ''|*[!0-9]*) echo "RELAY_TTL_SECONDS must be a positive integer" >&2; exit 2;;
+esac
+case "$RELAY_RENAME_GRACE_SECONDS" in
+  ''|*[!0-9]*) echo "RELAY_RENAME_GRACE_SECONDS must be a non-negative integer" >&2; exit 2;;
 esac
 
 # The Worker only needs the admin token's SHA-256. Hash it from stdin (never
@@ -39,7 +44,8 @@ ENV_FILE="$DATA_DIR/relay-dev.env"
 umask 077
 : > "$ENV_FILE"
 chmod 600 "$ENV_FILE"
-printf 'RELAY_ADMIN_TOKEN_SHA256=%s\nRELAY_TTL_SECONDS=%s\n' "$ADMIN_SHA" "$RELAY_TTL_SECONDS" > "$ENV_FILE"
+printf 'RELAY_ADMIN_TOKEN_SHA256=%s\nRELAY_TTL_SECONDS=%s\nRELAY_RENAME_GRACE_SECONDS=%s\n' \
+  "$ADMIN_SHA" "$RELAY_TTL_SECONDS" "$RELAY_RENAME_GRACE_SECONDS" > "$ENV_FILE"
 
 # Local dev never touches a Cloudflare account: drop any account credentials the caller exported.
 unset CLOUDFLARE_API_TOKEN CLOUDFLARE_API_KEY CLOUDFLARE_EMAIL CLOUDFLARE_ACCOUNT_ID

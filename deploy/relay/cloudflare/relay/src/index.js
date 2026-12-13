@@ -6,11 +6,20 @@
 //
 // The relay only ever sees sealed envelopes. It never logs `ct` or tokens and
 // stores only the SHA-256 of each fleet token.
+//
+// Rename (issue #722, same contract as lib/fleet_relay_server.py): POST
+// /v1/rename {new[,grace_s]} (fleet token) or POST /v1/admin/fleets/<OLD>/rename
+// (admin token) moves OLD to NEW with the same token, pub and queued mail. For
+// grace_s seconds OLD is an alias: sends to OLD are stored for NEW unchanged,
+// recv adds from_now: NEW to a message whose `from` is a live alias, and the
+// roster lists {name, alias_of, until}. Expired aliases are dropped lazily. A
+// repeat of a finished rename answers the same while the alias lives.
 
 const MAX_BODY = 65536;
 const MAX_WAIT = 25;
 const MAX_BATCH = 100;
 const DEFAULT_TTL = 604800;
+const DEFAULT_RENAME_GRACE = 604800;
 const CURSOR_WIDTH = 20;
 
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -126,6 +135,8 @@ export class Relay {
     this.waiters = new Map(); // fleet name -> Set<() => void>
     const ttl = parseInt(env.RELAY_TTL_SECONDS || "", 10);
     this.ttlMs = (Number.isFinite(ttl) && ttl > 0 ? ttl : DEFAULT_TTL) * 1000;
+    const grace = parseInt(env.RELAY_RENAME_GRACE_SECONDS || "", 10);
+    this.renameGrace = Number.isFinite(grace) && grace >= 0 ? grace : DEFAULT_RENAME_GRACE;
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS fleets (
         name TEXT PRIMARY KEY,
@@ -150,6 +161,13 @@ export class Relay {
         k TEXT PRIMARY KEY,
         v INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS aliases (
+        name TEXT PRIMARY KEY,
+        target TEXT NOT NULL,
+        expires INTEGER NOT NULL,
+        created INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS aliases_by_target ON aliases (target);
     `);
   }
 
@@ -177,9 +195,12 @@ export class Relay {
     if (path === "/v1/recv" && method === "GET") return this.recv(request, url);
     if (path === "/v1/ack" && method === "POST") return this.ack(request);
     if (path === "/v1/roster" && method === "GET") return this.roster(request);
+    if (path === "/v1/rename" && method === "POST") return this.renameSelf(request);
     if (path === "/v1/admin/fleets" && method === "POST") return this.admit(request);
     const m = /^\/v1\/admin\/fleets\/([^/]+)$/.exec(path);
     if (m && method === "DELETE") return this.revoke(request, m[1]);
+    const r = /^\/v1\/admin\/fleets\/([^/]+)\/rename$/.exec(path);
+    if (r && method === "POST") return this.renameByAdmin(request, r[1]);
     return fail(404, "not found");
   }
 
@@ -255,7 +276,25 @@ export class Relay {
         MAX_BATCH,
       )
       .toArray();
-    return rows.map((r) => Object.assign(JSON.parse(r.body), { cursor: r.cursor }));
+    return rows.map((r) => {
+      const msg = Object.assign(JSON.parse(r.body), { cursor: r.cursor });
+      const renamed = this.sql
+        .exec("SELECT target FROM aliases WHERE name = ? AND expires > ?", msg.from, Date.now())
+        .toArray();
+      if (renamed.length) msg.from_now = renamed[0].target;
+      return msg;
+    });
+  }
+
+  isFleet(name) {
+    return this.sql.exec("SELECT 1 FROM fleets WHERE name = ?", name).toArray().length > 0;
+  }
+
+  // The live alias {target, expires} (expires in ms) for a former name, or null.
+  alias(name, now = Date.now()) {
+    this.sql.exec("DELETE FROM aliases WHERE expires <= ?", now);
+    const rows = this.sql.exec("SELECT target, expires FROM aliases WHERE name = ?", name).toArray();
+    return rows.length ? rows[0] : null;
   }
 
   wake(name) {
@@ -284,8 +323,13 @@ export class Relay {
       throw new HttpError(400, "malformed message");
     }
     if (b.from !== name) throw new HttpError(403, "from does not match token");
-    const to = this.sql.exec("SELECT name FROM fleets WHERE name = ?", b.to).toArray();
-    if (!to.length) throw new HttpError(404, "unknown recipient");
+    let recipient = b.to;
+    if (!this.isFleet(recipient)) {
+      // A former name in its grace period: store for the fleet it became, envelope unchanged.
+      const a = NAME_RE.test(recipient) ? this.alias(recipient) : null;
+      if (!a) throw new HttpError(404, "unknown recipient");
+      recipient = a.target;
+    }
 
     const now = Date.now();
     this.prune(now);
@@ -307,18 +351,18 @@ export class Relay {
     this.sql.exec(
       "INSERT INTO messages (cursor, recipient, sender, id, body, accepted_at) VALUES (?, ?, ?, ?, ?, ?)",
       cursor,
-      b.to,
+      recipient,
       b.from,
       b.id,
       JSON.stringify(stored),
       now,
     );
-    this.wake(b.to);
+    this.wake(recipient);
     return json(200, { ok: true, id: b.id });
   }
 
   async recv(request, url) {
-    const { name, digest } = await this.fleetAuth(request);
+    let { name, digest } = await this.fleetAuth(request);
     const afterRaw = url.searchParams.get("after");
     const after = afterRaw === null ? "" : afterRaw;
     const waitRaw = url.searchParams.get("wait");
@@ -351,8 +395,11 @@ export class Relay {
         const timer = setTimeout(done, left);
         set.add(done);
       });
-      // A revoke or token change while we were held ends the request with 401.
-      if (this.fleetByDigest(digest) !== name) throw new HttpError(401, "unauthorized");
+      // A revoke or token change while we were held ends the request with 401;
+      // a rename keeps the token, so the request follows it to the new name.
+      const now = this.fleetByDigest(digest);
+      if (!now) throw new HttpError(401, "unauthorized");
+      name = now;
       messages = this.fetchMessages(name, after);
     }
     const cursor = messages.length ? messages[messages.length - 1].cursor : after;
@@ -373,7 +420,11 @@ export class Relay {
       .exec("SELECT name, pub, admitted_at FROM fleets ORDER BY name")
       .toArray()
       .map((r) => ({ name: r.name, pub: r.pub, admitted_at: r.admitted_at }));
-    return json(200, { fleets });
+    const aliases = this.sql
+      .exec("SELECT name, target, expires FROM aliases WHERE expires > ? ORDER BY name", Date.now())
+      .toArray()
+      .map((r) => ({ name: r.name, alias_of: r.target, until: Math.floor(r.expires / 1000) }));
+    return json(200, { fleets, aliases });
   }
 
   async admit(request) {
@@ -388,6 +439,7 @@ export class Relay {
     if (admin && constantTimeEqual(admin, b.token_sha256)) {
       throw new HttpError(400, "token_sha256 must not be the admin token");
     }
+    if (this.alias(b.name)) throw new HttpError(409, "name reserved by a renamed fleet");
     const owner = this.fleetByDigest(b.token_sha256);
     if (owner && owner !== b.name) throw new HttpError(400, "token_sha256 already in use");
 
@@ -424,7 +476,80 @@ export class Relay {
     if (!rows.length) throw new HttpError(404, "unknown fleet");
     this.sql.exec("DELETE FROM fleets WHERE name = ?", name);
     this.sql.exec("DELETE FROM messages WHERE recipient = ?", name);
+    this.sql.exec("DELETE FROM aliases WHERE target = ?", name);
     this.wake(name);
     return json(200, { ok: true, name });
+  }
+
+  async renameSelf(request) {
+    const { name } = await this.fleetAuth(request);
+    const b = await this.jsonBody(request);
+    // Recheck once the body has arrived, like the stdlib server.
+    const { name: again } = await this.fleetAuth(request);
+    if (again !== name) throw new HttpError(401, "unauthorized");
+    return json(200, this.rename(name, b));
+  }
+
+  async renameByAdmin(request, rawOld) {
+    await this.adminAuth(request);
+    let old;
+    try {
+      old = decodeURIComponent(rawOld);
+    } catch {
+      throw new HttpError(404, "unknown fleet");
+    }
+    const b = await this.jsonBody(request);
+    return json(200, this.rename(old, b));
+  }
+
+  rename(old, b) {
+    const neu = b.new;
+    const grace = b.grace_s === undefined ? this.renameGrace : b.grace_s;
+    if (typeof neu !== "string" || !NAME_RE.test(neu)) throw new HttpError(400, "bad name");
+    if (!Number.isInteger(grace) || grace < 0 || grace > this.renameGrace) {
+      throw new HttpError(400, "bad grace_s");
+    }
+    const now = Date.now();
+    if (!this.isFleet(old)) {
+      // A repeat of an admin rename that already moved OLD answers like the first one did.
+      const a = NAME_RE.test(old) ? this.alias(old, now) : null;
+      if (a && a.target === neu) {
+        return { ok: true, old, new: neu, grace_until: Math.floor(a.expires / 1000) };
+      }
+      throw new HttpError(404, "unknown fleet");
+    }
+    if (neu === old) {
+      // A repeat after success: the token is already NEW; answer with the rename that got it there.
+      const rows = this.sql
+        .exec(
+          "SELECT name, expires FROM aliases WHERE target = ? AND expires > ? ORDER BY created DESC LIMIT 1",
+          neu,
+          now,
+        )
+        .toArray();
+      if (!rows.length) throw new HttpError(400, "same name");
+      return { ok: true, old: rows[0].name, new: neu, grace_until: Math.floor(rows[0].expires / 1000) };
+    }
+    if (this.isFleet(neu)) throw new HttpError(409, "name taken");
+    const a = this.alias(neu, now);
+    if (a && a.target !== old) throw new HttpError(409, "name taken");
+    const until = now + grace * 1000;
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("DELETE FROM aliases WHERE name = ?", neu);
+      this.sql.exec("UPDATE fleets SET name = ? WHERE name = ?", neu, old);
+      this.sql.exec("UPDATE messages SET recipient = ? WHERE recipient = ?", neu, old);
+      this.sql.exec("UPDATE aliases SET target = ? WHERE target = ?", neu, old);
+      if (grace > 0) {
+        this.sql.exec(
+          "INSERT INTO aliases (name, target, expires, created) VALUES (?, ?, ?, ?)",
+          old,
+          neu,
+          until,
+          now,
+        );
+      }
+    });
+    this.wake(old); // held recvs re-resolve the token and wait on NEW
+    return { ok: true, old, new: neu, grace_until: Math.floor(until / 1000) };
   }
 }
