@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The info pane's red alert banner (#683) now takes the row under the `FOCUSED` bar (refs #717), so the bar is never painted over while an alert shows; with the `focusbar` piece off it stays on the top row.
+- The info pane's `FOCUSED` bar comes back after the pane is moved out of its window and back (`break-pane -d`, then `join-pane`, as `fleet desks layout swap-route` does) (fixes #719). tmux can send no focus-in event when the pane is selected again, and the once-a-second `#{pane_active}` check only cleared focus; it now also sets it when tmux's own view goes from not focused to focused. Seen on Linux CI under load and on macOS.
+- An info pane never aims its tmux calls at a server named only in `FLEET_TMUX_SOCKET_PATH` (fixes #720). That variable is the live fleet's socket path, carried by every lane (#680); a test run from a lane handed it to the info pane it started on a private server, and the pane retitled the live fleet's pane with the same `%N` and set the kit's global hooks there. The pane now uses the `$TMUX` socket, and `FLEET_TMUX_SOCKET_PATH` only when `$TMUX` is a lane's decoy. Tests that copy their own environment drop the lane variables through one list, `test/lane_env.py`, and `test/test_info_pane_socket_guard.py` proves a decoy server stays untouched.
+
 ## v1.0.16 (2026-12-13)
 
 ### Changed

@@ -1231,11 +1231,14 @@ def frame_width(width_arg, columns):
 
 
 def own_tmux(*args):
-    """tmux on the server this pane runs in ($FLEET_TMUX_SOCKET_PATH, else $TMUX's socket; not FLEET_TMUX_SOCKET:
-    another server can have a pane with the same %N), aimed at this pane only; None outside tmux."""
-    # issue #680: lanes carry a decoy $TMUX on a fleet with its own socket; the real socket path is in
-    # FLEET_TMUX_SOCKET_PATH (an old fleet has none, and its $TMUX is real)
-    sock = os.environ.get("FLEET_TMUX_SOCKET_PATH") or (os.environ.get("TMUX") or "").split(",")[0]
+    """tmux on the server this pane runs in ($TMUX's socket; not FLEET_TMUX_SOCKET: another server can have a pane
+    with the same %N), aimed at this pane only; None outside tmux."""
+    sock = (os.environ.get("TMUX") or "").split(",")[0]
+    # issue #680: a lane on a fleet with its own socket carries a decoy $TMUX (FLEET_LANE_TMUX_DIR/no-fleet-server);
+    # only then is the real socket FLEET_TMUX_SOCKET_PATH. Issue #720: any other $TMUX names the server this pane runs
+    # in, so FLEET_TMUX_SOCKET_PATH (inherited from a lane, say a test run from one) never wins over it.
+    if os.path.basename(sock) == "no-fleet-server":
+        sock = os.environ.get("FLEET_TMUX_SOCKET_PATH") or ""
     pane = os.environ.get("TMUX_PANE") or ""
     if not sock or not pane.startswith("%"):
         return None
@@ -1401,9 +1404,16 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
                     model, failed = None, e
                 due, dirty = time.monotonic() + secs, True
             if in_tmux and now >= poll_at:  # ask tmux each second
-                focus, poll_at = tmux_focus(), now + 1.0
-                if st["focusEvents"]:  # issue #717: events drive focus, the poll only clears a missed focus-out
-                    focus = False if focus is False else st["focus"]
+                polled, poll_at = tmux_focus(), now + 1.0
+                focus = polled
+                if st["focusEvents"]:  # issue #717: events drive focus, the poll clears a missed focus-out
+                    # issue #719: and sets a missed focus-in, but only on tmux's own edge (not focused, now focused).
+                    # After break-pane -d and join-pane, tmux can keep its focus flag on the pane and send no focus-in
+                    # when it is selected again; the edge still shows. A terminal's own focus-out leaves pane_active
+                    # alone, so the poll never undoes that event.
+                    rose = polled is True and st.get("polled") is not True
+                    focus = False if polled is False else (True if rose else st["focus"])
+                st["polled"] = polled
                 dirty = dirty or focus != st["focus"]
                 st["focus"] = focus
             if dirty:  # new data, a resize, a key or a focus change: a focus poll alone draws nothing

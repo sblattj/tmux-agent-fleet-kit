@@ -15,7 +15,8 @@ import pty
 import select
 import sys
 
-IDENT = ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lane_env import LANE_ENV as IDENT  # noqa: E402  issue #720: the one list
 
 
 def run(sock, session, fifo, ready):

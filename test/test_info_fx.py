@@ -25,7 +25,9 @@ if LIB not in sys.path:
     sys.path.insert(0, LIB)
 
 T = os.path.realpath(tempfile.mkdtemp(prefix="fleet-info-fx-"))
-for k in ("TMUX", "TMUX_PANE", "FLEET_ROLE", "FLEET_NAME", "FLEET_INFO_PIECES_OFF", "FLEET_ROLES_FILE"):
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lane_env import LANE_ENV  # noqa: E402  issue #720
+for k in LANE_ENV + ("FLEET_INFO_PIECES_OFF", "FLEET_ROLES_FILE"):
     os.environ.pop(k, None)
 os.environ.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",
                   FLEET_CLAUDE_HOME=T + "/claude")
@@ -100,6 +102,12 @@ class Frames(unittest.TestCase):
         self.assertEqual(fx.overlay(under, effect, 120, 5, fx.ALERT_SECS + 0.01, True, True), under)
         told = fx.overlay(under, dict(effect, told=False), 120, 5, 0.1, False, True)[0]
         self.assertIn("DECIDE not reached", told)
+        below = fx.overlay(under, effect, 120, 5, 0.1, False, True, top=1)  # issue #717 Q1012: under the focusbar row
+        self.assertEqual(below[0], under[0])
+        self.assertTrue(below[1].startswith("!! REFUSED: "), below[1])
+        self.assertEqual(below[2:], under[2:])
+        self.assertTrue(fx.overlay(under, effect, 120, 5, 0.1, True, True, top=1)[1].startswith(fx.RED))
+        self.assertTrue(fx.overlay(["only"], effect, 120, 1, 0.1, False, True, top=1)[0].startswith("!! "))
         narrow = fx.overlay(under, effect, 20, 5, 0.1, True, True)
         self.assertTrue(all(len(plain(x)) <= 20 for x in narrow), narrow)
         print("PASS the alert: a !! banner with no color, red with color, blinks only with motion, ends after %gs"

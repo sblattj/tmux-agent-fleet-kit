@@ -446,6 +446,7 @@ test_isolation_guard.py	1.5
 test_codex_role_hooks.py	3.0
 test_info_fx.py	3.0
 test_info_pane_focus.py	5.0
+test_info_pane_socket_guard.py	4.0
 test_info_pane_send.py	60.0
 test_info_pieces.py	5.0
 test_desks_restart_codex_composer.sh	35.8

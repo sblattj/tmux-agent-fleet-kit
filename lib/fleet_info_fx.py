@@ -2,7 +2,8 @@
 
 alert   every refusal of keys a person didn't type, or of a caller that is not the info pane (a row in
         outbox/info-pane-alerts.jsonl, lib/fleet_info_pane_send.py alert()), puts a red banner over the pane's top
-        line and paints its bottom line red for ALERT_SECS. It names a fixed reason, never the draft's text. With the
+        line (the row under the `focusbar` row when that piece is on, issue #717) and paints its bottom line red for
+        ALERT_SECS. It names a fixed reason, never the draft's text. With the
         `motion` piece on, the banner blinks for its first ALERT_BLINK seconds; with it off it holds still.
 send    a send N the human typed in view 3 that recorded its approval fills the whole pane with a short generic
         ASCII envelope for SEND_SECS: it flies left to right with the `motion` piece on, and stands still in the
@@ -98,9 +99,10 @@ def banner_text(fx):
     return "!! REFUSED: %s; nothing was approved, %s !!" % (fx.get("reason") or "keys no person typed", told)
 
 
-def overlay(lines, fx, width, rows, now, color=False, motion=True):
-    """The frame with the effect on it: the send animation replaces it; the alert recolors its top and bottom
-    lines. Always `rows` lines (the frame's own count when shorter is padded)."""
+def overlay(lines, fx, width, rows, now, color=False, motion=True, top=0):
+    """The frame with the effect on it: the send animation replaces it; the alert recolors line `top` (1 under the
+    focusbar row, issue #717 Q1012, so the bar is never painted over) and the bottom line. Always `rows` lines (the
+    frame's own count when shorter is padded)."""
     lines = list(lines)[:rows] + [""] * max(0, rows - len(lines))
     if not active(fx, now):
         return lines
@@ -108,14 +110,15 @@ def overlay(lines, fx, width, rows, now, color=False, motion=True):
     if fx.get("kind") == "send":
         return send_frame(width, rows, t, color, motion)
     text = _fit(banner_text(fx), width)
+    top = top if top < rows else 0
     if color:
         blink_off = motion and t < ALERT_BLINK and int(t / 0.3) % 2 == 1
         pad = text + " " * max(0, width - _w(text))
-        lines[0] = (HOT if blink_off else RED) + pad + RESET
-        if rows > 1:
+        lines[top] = (HOT if blink_off else RED) + pad + RESET
+        if rows > 1 + top:
             import re
             bottom = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", lines[-1])
             lines[-1] = RED + _fit(bottom, width) + " " * max(0, width - _w(_fit(bottom, width))) + RESET
     else:
-        lines[0] = text
+        lines[top] = text
     return lines

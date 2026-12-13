@@ -12,7 +12,8 @@ tmux has a focused client. Checks: the info pane, and only it, has the pane styl
 window-active-style bg=colour17) and the server has focus-events on; select-pane delivers focus events; selecting the
 info pane draws the FOCUSED row, selecting the probe clears it and leaves the probe's style untouched; in views 1-5
 the screens focused and not are the same text except row 0; a style taken off by hand comes back on the next
-resolve_burn (desks up, layout enable, refresh).
+resolve_burn (desks up, layout enable, refresh). The red alert (Q989) takes the row under the bar (Q1012), so both
+show at once.
 
 Run: python3 -m unittest test/test_info_pane_focus.py
 """
@@ -30,6 +31,7 @@ ROOT = os.path.dirname(HERE)
 LIB = os.path.join(ROOT, "lib")
 sys.path.insert(0, HERE)
 sys.path.insert(0, LIB)
+from lane_env import without_lane  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 
 FLEET = os.path.join(ROOT, "bin", "fleet")
@@ -115,6 +117,45 @@ class Frame(unittest.TestCase):
             self.assertNotIn("FOCUSED", "\n".join(yes), name)
 
 
+    def test_bar_and_alert_show_at_once(self):
+        """Q1012: the red alert (Q989) takes the row under the bar, so both show; with focusbar off it keeps row 0."""
+        import types
+        import fleet_info_pieces as pieces
+        iv = self.iv
+
+        class V(iv.PlainView):
+            def __init__(self, name):
+                self.name = name
+
+            def items(self, m):
+                return ["a"]
+
+            def list_lines(self, m, width, sel):
+                return [iv.Row("  row a", "a")]
+
+            def detail_lines(self, m, sel, width):
+                return ["  detail"]
+
+        views = [V(n) for n in iv.VIEW_NAMES]
+        ui = types.SimpleNamespace(views=views, g=None)
+        alert = {"kind": "alert", "t0": time.monotonic(), "reason": "keys no person typed", "told": True}
+        for color in (False, True):
+            st = iv.new_state(views)
+            st["focus"], st["fx"] = True, alert
+            out = iv.UI.screen(ui, {"at": 0, "on": list(pieces.ALL)}, 60, 20, None, st, color)
+            self.assertEqual(len(out), 20)
+            self.assertEqual(SGR.sub("", out[0]).strip(" ="), "FOCUSED", out[0])  # the bar, not painted over
+            self.assertTrue(SGR.sub("", out[1]).startswith("!! REFUSED: "), out[1])  # the alert, one row down
+            if color:
+                self.assertTrue(out[0].startswith("\x1b[1;38;5;16;48;5;226m"), repr(out[0]))
+                self.assertTrue(out[1].startswith("\x1b[1;97;41m") or out[1].startswith("\x1b[1;91m"), repr(out[1]))
+            off = iv.UI.screen(ui, {"at": 0, "on": [p for p in pieces.ALL if p != "focusbar"]}, 60, 20, None, st,
+                               color)
+            self.assertTrue(SGR.sub("", off[0]).startswith("!! REFUSED: "), off[0])
+            self.assertNotIn("FOCUSED", "\n".join(off))
+        print("PASS the FOCUSED bar and the red alert show at once: bar row 0, alert row 1 (row 0 with focusbar off)")
+
+
 class Live(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -123,10 +164,8 @@ class Live(unittest.TestCase):
         cls.T = T = os.path.realpath(tempfile.mkdtemp(prefix="ipf.", dir="/tmp"))
         cls.addClassCleanup(shutil.rmtree, T, True)
         cls.sock = "ipfocus-%d" % os.getpid()
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE", "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE",
-                            "CODEX_THREAD_ID", "CODEX_SESSION_ID", "FLEET_BIN", "NO_COLOR",
-                            "FLEET_TMUX_SOCKET_LEGACY", "FLEET_INFO_PIECES_OFF")}
+        env = without_lane(os.environ, "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE", "CODEX_THREAD_ID",  # #720: one list
+                           "CODEX_SESSION_ID", "FLEET_BIN", "NO_COLOR", "FLEET_INFO_PIECES_OFF")
         env.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",
                    FLEET_CLAUDE_HOME=T + "/claude", CODEX_HOME=T + "/codex", FLEET_TMUX_SOCKET=cls.sock,
                    FLEET_TMUX_SESSION=SESSION, FLEET_CDP_URL="http://127.0.0.1:1", FLEET_SIDE_WATCH_SPAWN="0",
@@ -150,6 +189,9 @@ class Live(unittest.TestCase):
         cls.tmux("join-pane", "-d", "-h", "-s", cls.info, "-t", cls.probe)
         cls.human = cls.terminal("human")
         assert wait(lambda: "INFO" in cls.screen(cls.info)), cls.screen(cls.info)
+        # the pane titles itself on its own server: proof its tmux calls reach this one, not a server named in the env
+        assert wait(lambda: cls.tmux("display", "-p", "-t", cls.info, "#{pane_title}").strip() == "INFO"), \
+            cls.tmux("display", "-p", "-t", cls.info, "#{pane_title}")
 
     # ---- helpers
     @classmethod

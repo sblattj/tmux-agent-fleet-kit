@@ -2181,16 +2181,19 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   draws structure A through `fleet_info_views.UI`: focusbar, header1, header2, viewbar, list, a rule (`-- NAME ---`
   with ` A-B/N ` when the list scrolls), the detail (the bottom third of the rows left, `split(rows)`), status, keyhint.
 - Focus (#717): `focusbar` is the top row, always reserved: `focus_bar(width, st, color)` draws a full-width
-  ` FOCUSED ` bar (SGR `1;30;43`, bold black on yellow; plain text: `=` around the word) while `st["focus"] is True`
-  and an empty line otherwise; the legend and a failed read (`UI.bar`) keep it. The keyhint line no longer
-  carries a `FOCUSED` prefix, so focus changes no other row's text (the cursor row's color still follows focus).
-  With focus events on, the once-a-second `#{pane_active}` poll keeps running and only clears focus, so a missed
-  focus-out cannot leave the bar up. A red alert banner (Q989) paints over
-  it while it shows. `fleet_desk_layout.style_burn_pane(pane)` (from `resolve_burn`: desks up, layout enable and
-  refresh) sets pane options on the info pane only, when they differ: `window-style default` and
-  `window-active-style bg=colour17`; on the fleet's own socket (`FLEET_TMUX_SOCKET` set and not `default`) it also
-  sets the server option `focus-events on`, and leaves it alone on the default socket. A tmux that refuses them
-  logs a note in `desk-layout.log`; the layout goes on.
+  ` FOCUSED ` bar (SGR `1;38;5;16;48;5;226`, bold black on yellow in 256 colors; plain text: `=` around the word)
+  while `st["focus"] is True` and an empty line otherwise; the legend and a failed read (`UI.bar`) keep it. The
+  keyhint line no longer carries a `FOCUSED` prefix, so focus changes no other row's text (the cursor row's color
+  still follows focus). With focus events on, the once-a-second `#{pane_active}` poll keeps running: it clears focus,
+  so a missed focus-out cannot leave the bar up, and sets it only when tmux's own view rises from not focused to
+  focused, so a missed focus-in (after `break-pane -d` and `join-pane`, #719) cannot keep the bar away; a terminal's
+  own focus-out leaves `pane_active` alone, so the poll never undoes it. A red alert banner (Q989) takes the row under the bar while
+  it shows (Q1012), so the bar is never painted over (`fleet_info_fx.overlay(..., top=1)`).
+  `fleet_desk_layout.style_burn_pane(pane)` (from `resolve_burn`: desks up, layout enable and refresh) sets pane
+  options on the info pane only, when they differ: `window-style default` and `window-active-style bg=colour17`; on
+  the fleet's own socket (`FLEET_TMUX_SOCKET` set and not `default`) it also sets the server option
+  `focus-events on`, and leaves it alone on the default socket. A tmux that refuses them logs a note
+  in `desk-layout.log`; the layout goes on.
 - Views, in order: lanes (`LanesView`: burn's lanes section, the detail adds the selected lane's session pieces, read
   for that lane only, once per build), calls (`CallsView`: `fleet_lc_tui` model, rows, detail, paint and keys; picks run
   through `fleet_lc_tui.run_fleet`), outbox (`OutboxView`: `fleet outbox` drafts, read-only), desks (`DesksView`: burn's
@@ -2271,8 +2274,9 @@ fleet remote attach-line [--read-only] [--ip ADDR]               exactly one lin
   bounded at 20 s, output not shown but its last line on failure. Focus: CSI I / CSI O when they come, else
   `tmux display-message -p -t $TMUX_PANE '#{pane_active} #{window_active} #{session_attached}'` each second; a frame
   is drawn only on new data, a resize, a key or a focus change. Inside tmux (`$TMUX` and `$TMUX_PANE` set) it runs
-  `tmux -S <$TMUX socket> select-pane -t $TMUX_PANE -T BURN` once; the socket is `$FLEET_TMUX_SOCKET_PATH` when set, else the `$TMUX`
-  socket (#680: lanes of a fleet with its own socket carry a decoy `$TMUX`); FLEET_TMUX_SOCKET is not used for it.
+  `tmux -S <$TMUX socket> select-pane -t $TMUX_PANE -T BURN` once; the socket is the `$TMUX` socket, or
+  `$FLEET_TMUX_SOCKET_PATH` only when `$TMUX` is a lane's decoy (`.../no-fleet-server`, #680), so a variable inherited
+  from a lane never aims the pane at another server (#720); FLEET_TMUX_SOCKET is not used for it.
 
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 

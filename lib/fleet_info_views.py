@@ -8,7 +8,7 @@
   status     what enter (or a key) did, or a prompt
   keyhint    the keys
   focusbar   the top row, above header1: a FOCUSED bar while the pane has focus, blank otherwise (#717)
-  effects    (Q989) a red banner over the top line for each refused key or caller (lib/fleet_info_fx.py), and a
+  effects    (Q989) a red banner over the top line (under the focusbar row, #717) for each refused key or caller (lib/fleet_info_fx.py), and a
              short ASCII send animation over the whole pane after a typed send N is approved; `motion` off holds
              both still
 
@@ -79,7 +79,7 @@ def header_lines(h, width, on=None):
     return out
 
 
-FOCUS_BAR = "\x1b[1;38;5;16;48;5;226m"  # 256-color black on yellow: bold never greys it  # issue #717: bold black on yellow, the 16-color SGR every terminal and mosh draw
+FOCUS_BAR = "\x1b[1;38;5;16;48;5;226m"  # issue #717: 256-color black on yellow, so a bold black is never drawn grey
 RESET = "\x1b[0m"
 
 
@@ -1245,8 +1245,9 @@ class UI:
         if not effect:
             return lines
         import fleet_info_fx as fx
-        return fx.overlay(lines, effect, width, rows, time.monotonic(), color,
-                          "motion" in (m.get("on") or pieces.enabled()))
+        on = m.get("on") or pieces.enabled()
+        return fx.overlay(lines, effect, width, rows, time.monotonic(), color, "motion" in on,
+                          top=1 if "focusbar" in on else 0)  # issue #717 Q1012: the alert sits under the bar
 
 
 def usage_subs(now, m, roster=None):

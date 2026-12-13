@@ -22,7 +22,8 @@ import subprocess
 import sys
 import time
 
-IDENT = ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE")
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from lane_env import LANE_ENV as IDENT  # noqa: E402  issue #720: the one list
 MARK = "\n__FLEET_AS_RC__="
 
 

@@ -25,6 +25,7 @@ import unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+from lane_env import without_lane  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 
 FLEET = os.environ.get("INFO_PANE_SEND_TEST_FLEET") or os.path.join(ROOT, "bin", "fleet")
@@ -51,9 +52,8 @@ class InfoPaneSend(unittest.TestCase):
         # under /tmp: a socket path over 104 bytes fails on macOS, and run_all's TMPDIR there is long
         cls.T = T = os.path.realpath(tempfile.mkdtemp(prefix="ips.", dir="/tmp"))
         cls.sock = "ipsend-%d" % os.getpid()
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("FLEET_ROLE", "FLEET_NAME", "TMUX", "TMUX_PANE", "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE",
-                            "CODEX_THREAD_ID", "CODEX_SESSION_ID", "FLEET_BIN", "NO_COLOR")}
+        env = without_lane(os.environ, "FLEET_OUTBOX_CONFIG", "FLEET_ROLES_FILE", "CODEX_THREAD_ID",  # #720: one list
+                           "CODEX_SESSION_ID", "FLEET_BIN", "NO_COLOR")
         env.update(FLEET_STATE=T + "/state", FLEET_CONFIG_DIR=T + "/config", HOME=T + "/home",
                    FLEET_CLAUDE_HOME=T + "/claude", CODEX_HOME=T + "/codex", TMUX_TMPDIR=T + "/tmx",
                    FLEET_TMUX_SOCKET=cls.sock, FLEET_TMUX_SESSION=SESSION, FLEET_CDP_URL="http://127.0.0.1:1",
