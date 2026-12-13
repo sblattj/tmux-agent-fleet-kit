@@ -764,6 +764,8 @@ class _GH(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         self._rec()
+        # hardening, no test POSTs here today: a reply closed over an unread body resets the connection on macOS (#707)
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
         self.send_response(201)
         self.end_headers()
 

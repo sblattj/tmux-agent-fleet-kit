@@ -58,9 +58,13 @@ from loopback_httpd import Server  # copied next to this file: no reverse DNS lo
 log, portfile = sys.argv[1], sys.argv[2]
 class H(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        # Read the whole body before replying. urllib sends the headers and the body in two writes; a reply sent and
+        # closed before the body is read makes macOS reset the connection, and the sender dies after the 200 with the
+        # message logged: a real send the kit rightly calls delivery-unclear. Content-Length ends the read at "ok" (#707).
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
         with open(log, "a") as f:
             f.write(self.path + "\n")
-        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        self.send_response(200); self.send_header("Content-Length", "2"); self.end_headers(); self.wfile.write(b"ok")
     def log_message(self, *a):
         pass
 s = Server(("127.0.0.1", 0), H)
@@ -185,7 +189,7 @@ out=$(in_pane OUTBOX outbox "$(mcp '{"args":["send","m2"]}')")
 t "the kit step refuses a draft with no approval" has "$out" "exit 1"
 eq "nothing reached the stub chat yet" 0 "$(chat send)"
 out=$(in_pane OUTBOX outbox "$(mcp '{"args":["send","m1"]}')")
-t "the kit step sends the approved draft" has "$out" "exit 0"
+t "the kit step sends the approved draft" has "$out" "exit 0" || printf '  kit step said: %s\n' "$out"
 t "it prints the OK sent line" has "$out" "OK sent m1"
 eq "the stub chat got it once" 1 "$(chat send)"
 eq "m1 is sent" sent "$(jq -r .m1.state "$FLEET_STATE/outbox/ledger.json")"
