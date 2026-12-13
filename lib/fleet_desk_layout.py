@@ -41,6 +41,59 @@ SWAP_KEY = "R"  # prefix R: unbound in a stock tmux
 BURN_OPTIONS = (BURN, BURN_PANE, ROUTE_SHOWN, BURN_KEY)
 HIDDEN_ROUTE = "hidden-route"
 HIDDEN_BURN = "hidden-burn"
+# Issue #674: the session options above die with the tmux server. This file, in the fleet state dir, keeps the human's
+# choice (on or off) so fleet desks up and the restore path on a new server put the layout back by themselves.
+STATE_FILE = "desk-layout.json"
+
+
+def state_path():
+    return os.path.join(owner.state_dir(), STATE_FILE)
+
+
+def read_state():
+    """'on', 'off', or None when the file is missing or can't be read."""
+    try:
+        with open(state_path()) as f:
+            value = json.load(f).get("layout")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if value in ("on", "off") else None
+
+
+def write_state(value):
+    """Best effort: a state dir that can't be written never stops the layout."""
+    if read_state() == value:
+        return
+    path = state_path()
+    try:
+        with open(path + ".tmp", "w") as f:
+            json.dump({"layout": value, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+            f.write("\n")
+        os.replace(path + ".tmp", path)
+    except OSError as err:
+        note(f"{STATE_FILE} not written ({err})")
+
+
+def burn_wanted():
+    try:
+        import fleet_roles
+        return fleet_roles.resolve("deska_burn_pane")[0] == "on"
+    except Exception:  # fleet_roles.RolesError and friends: an unreadable roles.toml asks for nothing
+        return False
+
+
+def saved():
+    """What a session with no layout options should get (#674): (value, why). '1' when the state file says on, or when
+    there is no file and roles.toml deska_burn_pane = "on" (the burn pane needs the layout); '0' when the file says off
+    (the human's disable); '' with neither."""
+    value = read_state()
+    if value == "on":
+        return "1", STATE_FILE + " says on"
+    if value == "off":
+        return "0", STATE_FILE + " says off"
+    if burn_wanted():
+        return "1", 'roles.toml deska_burn_pane = "on"'
+    return "", "no saved layout"
 
 
 def tm(*args, stdin=None):
@@ -826,6 +879,7 @@ def finish_disable(target, desks, prior):
     commands.append(["set-option", "-t", target, ENABLED, "0"])
     tm("set-environment", "-gu", "FLEET_DESK_LAYOUT")
     tm("source-file", "-", stdin=batch_script(commands))
+    write_state("off")
 
 
 def watch(target, state, server_pid):
@@ -879,20 +933,48 @@ def watch(target, state, server_pid):
                     outage = False
 
 
+def reapply_snapshot(target):
+    """What `enable` can put back on a new server (#674), for its desk-layout.log line."""
+    try:
+        windows = tm("list-windows", "-t", target, "-F", "#{window_name}").splitlines()
+    except subprocess.CalledProcessError:
+        windows = []
+    try:
+        key = "swap-route" in tm("list-keys", "-T", "prefix", SWAP_KEY)
+    except subprocess.CalledProcessError:
+        key = False
+    return {"layout options": option(target, ENABLED) == "1",
+            "status line": option(target, "status-right") == STATUS_OPTIONS["status-right"],
+            "burn pane": bool(burn_panes(target)[1]),
+            HIDDEN_ROUTE: HIDDEN_ROUTE in windows,
+            "prefix " + SWAP_KEY: key}
+
+
+def reapply_line(before, after):
+    why = os.environ.get("FLEET_DESK_LAYOUT_WHY") or "fleet desks layout enable"
+    back = [name for name, on in after.items() if on and not before[name]]
+    if not back:
+        return f"enable ({why}): already on, nothing reapplied"
+    return f"enable ({why}): reapplied " + ", ".join(back)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("enable", "disable", "show", "hide", "refresh", "watch", "place",
-                                           "swap-route"))
+                                           "swap-route", "saved"))
     parser.add_argument("value", nargs="?")
     parser.add_argument("index", nargs="?", type=int)
     args = parser.parse_args()
     desk = args.value if args.action in ("show", "hide") else None
     if (args.action in ("show", "hide") and (desk not in OPTIONAL or args.index is not None)
             or args.action in ("place", "watch") and (not args.value or args.index is None)
-            or args.action in ("disable", "enable", "refresh", "swap-route") and args.value):
+            or args.action in ("disable", "enable", "refresh", "swap-route", "saved") and args.value):
         parser.error("unexpected arguments for " + args.action)
     session = os.environ.get("FLEET_TMUX_SESSION", "fleet")
     state = owner.state_dir()
+    if args.action == "saved":  # reads files only, never tmux (#674)
+        print("%s\t%s" % saved())
+        return 0
     try:
         try:
             logging.basicConfig(filename=os.path.join(state, "desk-layout.log"),
@@ -904,9 +986,12 @@ def main():
             watch(args.value, state, args.index)
             return 0
         target = fmt("=" + session + ":", "#{session_id}")
+        if not target.startswith("$"):
+            raise ValueError(f"no tmux session {session}")
         with open(os.path.join(state, "desk-layout.lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             enabled = option(target, ENABLED) == "1"
+            before = reapply_snapshot(target) if args.action == "enable" else None
             if args.action == "enable":
                 install(target)
             elif args.action == "disable":
@@ -919,14 +1004,18 @@ def main():
                 raise ValueError("adaptive desk layout is off; fleet desks layout enable turns it on")
             ensure_watcher(target)
             if args.action == "swap-route":
+                write_state("on")
                 route_in = swap_route(target)
                 reconcile(target, "refresh", None)
                 print("deskA: " + ("ROUTE" if route_in else "burn pane") +
                       f" ({'burn pane' if route_in else 'ROUTE'} in its own window; prefix {SWAP_KEY} swaps back)")
                 return 0
+            write_state("on")  # also backfills a fleet whose layout was on before the file existed
             resolve_burn(target)
             reconcile(target, args.action, desk)
             drop_burn(target)
+            if before is not None:
+                note(reapply_line(before, reapply_snapshot(target)))
     except (OSError, ValueError, subprocess.SubprocessError) as err:
         message = (getattr(err, "stderr", None) or str(err)).strip()
         if args.action == "watch":

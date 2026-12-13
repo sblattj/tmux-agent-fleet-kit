@@ -905,6 +905,17 @@ if [ "$dry" = 0 ]; then
   layout_active=$(tm show-options -qv -t "=$SESSION:" @fleet-desk-layout 2>/dev/null || true)
   layout_saved=$(tm show-options -qv -t "=$SESSION:" @fleet-desk-layout-saved-status 2>/dev/null || true)
 fi
+# issue #674: the options above die with the tmux server. A session with none of them (a new server: fleet restore,
+# desks up, desks restart) takes the human's saved choice from $FLEET_STATE/desk-layout.json, or roles.toml
+# deska_burn_pane = "on" when there is no file, so the layout, burn pane, hidden windows, prefix R and status line come back
+layout_why=  # only on the enable call: an export would reach a server this run starts, and every pane after it
+if [ -z "$layout_active" ] && [ -z "$layout_saved" ]; then
+  layout_file=$(desk_layout saved 2>/dev/null || true)
+  if [ -n "${layout_file%%$'\t'*}" ]; then
+    layout_active=${layout_file%%$'\t'*}
+    [ "$layout_active" != 1 ] || layout_why="desks up on a session without layout options: ${layout_file#*$'\t'}"
+  fi
+fi
 if [ "$layout_active" = disabling ] || { [ -n "$layout_saved" ] && [ "${FLEET_DESK_LAYOUT:-}" = 0 ]; }; then
   if ! desk_layout disable; then
     echo "WARN desk layout rollback pending; desks will still start"
@@ -978,6 +989,10 @@ elif [ "$created" = 1 ] && [ "$dry" = 0 ]; then
 fi
 if [ "$adaptive" = 1 ] && [ "$layout_rollback_pending" = 0 ]; then
   if [ "$dry" = 1 ]; then echo "would enable the adaptive desk layout: ROUTE | DECIDE in deskA, AUTH, INBOX and OUTBOX shown on request"
+  elif [ -n "$layout_why" ]; then
+    # a reapply from the saved state (#674) only warns: a failed desks up stops fleet restore before any lane reopens
+    FLEET_DESK_LAYOUT_WHY=$layout_why desk_layout enable ||
+      echo "WARN desk layout not reapplied ($layout_why); fleet desks layout enable tries again"
   else desk_layout enable
   fi
 fi

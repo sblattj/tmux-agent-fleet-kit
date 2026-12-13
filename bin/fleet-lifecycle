@@ -2732,6 +2732,18 @@ cmd_restore() {
   desks=$(printf '%s\n' "$plan" | jq -r 'select(.action == "desk") | .name' | tr '\n' ' ')
   if [ -z "${desks// /}" ]; then
     echo "every desk is live"
+    # issue #674: desks up is skipped, so a session rebuilt without its layout options (a new server whose desks
+    # came back another way) gets the saved adaptive layout here; a session that has them is left to desks up
+    local lopt lsav
+    lopt=$(tm show-options -qv -t "=$SESSION:" @fleet-desk-layout 2>/dev/null || true)
+    lsav=$(python3 "$HERE/../lib/fleet_desk_layout.py" saved 2>/dev/null || true)
+    if [ -z "$lopt" ] && [ "${lsav%%$'\t'*}" = 1 ]; then
+      if [ "$dry" = 1 ]; then echo "would run: fleet desks layout enable (${lsav#*$'\t'})"
+      elif FLEET_ROLE= FLEET_DESK_LAYOUT_WHY="restore, every desk live: ${lsav#*$'\t'}" "$fb" desks layout enable; then
+        echo "OK desk layout reapplied (${lsav#*$'\t'})"
+      else echo "WARN desk layout not reapplied; fleet desks layout enable tries again"
+      fi
+    fi
   else
     # Desks up resumes each desk with its own CLI, model and session id. Use ROUTE's directory first
     # and let desks up pick the configured defaults for any fresh desk.

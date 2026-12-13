@@ -972,6 +972,38 @@ def check_roles():
     return [item("roles", "roles.toml", p, "invalid", "fleet roles check", "%s. Fix that line in the file" % lines[0])]
 
 
+def check_desk_layout():
+    """Issue #674: roles.toml deska_burn_pane = "on" needs the adaptive desk layout, which lives in tmux session options
+    that die with the server. A fleet session without @fleet-desk-layout is a finding; no tmux server, no fleet session
+    or a switch that is off is fine."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_roles
+    try:
+        if fleet_roles.resolve("deska_burn_pane")[0] != "on":
+            return []
+    except Exception:  # an unreadable roles.toml is check_roles' finding
+        return []
+    socket = os.environ.get("FLEET_TMUX_SOCKET")
+    session = os.environ.get("FLEET_TMUX_SESSION") or "fleet"
+    tmux = ["tmux", *(["-L", socket] if socket else [])]
+    try:  # show-options -q hides a missing session, so ask has-session first
+        has = subprocess.run(tmux + ["has-session", "-t", "=" + session], capture_output=True, timeout=5)
+        r = subprocess.run(tmux + ["show-options", "-qv", "-t", "=" + session + ":", "@fleet-desk-layout"],
+                           capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return [item("desk-layout", "deska_burn_pane", session, "ok", detail="tmux not reachable: nothing to check")]
+    if has.returncode != 0 or r.returncode != 0:
+        return [item("desk-layout", "deska_burn_pane", session, "ok", detail="no fleet tmux session: nothing to check")]
+    if r.stdout.strip() == "1":
+        return [item("desk-layout", "deska_burn_pane", session, "ok")]
+    if r.stdout.strip() in ("0", "disabling"):  # the human's fleet desks layout disable
+        return [item("desk-layout", "deska_burn_pane", session, "ok", detail="layout turned off with fleet desks layout disable")]
+    return [item("desk-layout", "deska_burn_pane", session, "stale", "fleet desks layout enable",
+                 'roles.toml deska_burn_pane = "on" but tmux session %s has no @fleet-desk-layout (a new tmux '
+                 "server?): no burn pane, hidden-route or prefix R until it is on" % session)]
+
+
 def launch_prompt_file(sh):
     """The --append-system-prompt-file a Claude launch script passes (it holds the path %q-quoted), else None."""
     try:
@@ -1101,6 +1133,7 @@ def doctor():
     if not agy and os.path.isdir(agy_config()):
         items.append(unused_item("agy", agy_config(), why))
     items += check_skills() + check_rules(claude) + check_bins()
+    items += check_desk_layout()  # issue #674
     if claude:
         items += check_mcp() + check_rm_waiver() + check_rm_timeout()
     if agy:
