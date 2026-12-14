@@ -60,7 +60,8 @@ while :; do
   f="$T/cmd/\$n"
   if [ -f "\$f" ]; then mv "\$f" "\$f.run"; bash "\$f.run"; fi
   # a typed wake ("[fleet] message from ...") is taken like a real CLI takes a prompt: the screen is an empty prompt again
-  if IFS= read -r -t 0.2 _; then clear; printf '> '; fi
+  # whole seconds: macOS bash 3.2 rejects a fractional read -t, and its error lines hide the prompt (#732)
+  if IFS= read -r -t 1 _; then clear; printf '> '; fi
 done
 EOS
 # stub agy: an idle REPL (like desks_restart_clis_common.sh); its argv goes to $T/argv/agy.<n>
