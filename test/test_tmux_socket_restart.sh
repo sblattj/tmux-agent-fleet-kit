@@ -118,7 +118,8 @@ R() { # the restart from a plain terminal: decoy state, the throwaway socket, st
   env FLEET_STATE="$T/state" FLEET_CONFIG_DIR="$T/h/.config/fleet" FLEET_TMUX_SESSION=fleet FLEET_TMUX_SOCKET="$S" \
     FLEET_TMUX_SOCKET_MOVE_FLEET="$T/bin/fleetstub" FLEET_TMUX_SOCKET_MOVE_WAIT=10 "$KIT/bin/fleet" tmux-socket restart "$@"
 }
-RPTY() { python3 -I "$T/type_word.py" "$1" env FLEET_STATE="$T/state" FLEET_CONFIG_DIR="$T/h/.config/fleet" FLEET_TMUX_SESSION=fleet \
+# TERM: CI sets none, and on a tty tmux then refuses even has-session ("missing or unsuitable terminal") (#745)
+RPTY() { python3 -I "$T/type_word.py" "$1" env TERM=xterm-256color FLEET_STATE="$T/state" FLEET_CONFIG_DIR="$T/h/.config/fleet" FLEET_TMUX_SESSION=fleet \
   FLEET_TMUX_SOCKET="$S" FLEET_TMUX_SOCKET_MOVE_FLEET="$T/bin/fleetstub" FLEET_TMUX_SOCKET_MOVE_WAIT="${2:-10}" "$KIT/bin/fleet" tmux-socket restart --apply; }
 untouched() { # label: no kill-server ran, the fleet server pid is still $P0, no restart log
   if grep -q 'kill-server' "$EV" 2>/dev/null; then fail "$1: no kill-server"; else pass "$1: no kill-server"; fi
