@@ -23,6 +23,10 @@ fake home and sees it fail. What counts as a change:
   - a key added to ~/.claude.json's projects under MARK (the file itself is state live sessions rewrite all the time,
     so its mtime and other sessions' new keys are not compared; those are listed as notes)
   - any config or credentials file below (mtime or sha256 changed, added or removed; links are followed)
+  - an OpenCode runtime file (RUNTIME: its SQLite db and journals, logs, snapshots, session storage, the TUI's
+    ~/.local/state/opencode) that changed and holds MARK. Every running OpenCode session on the box writes these all
+    the time, so a change alone is a note, not a FAIL (#779); a leaked session from the test would name its scratch dir.
+    They are fingerprinted by mtime and size only (the db can be gigabytes) and searched for MARK only when changed.
   - anything naming MARK under ~/.claude/projects (the slug) or ~/.claude/sessions (a session file holding MARK)
   - a scratch credentials copy claude-home/codex-home/record made whose bytes changed (a refresh happened in scratch)
 check then deletes every recorded copy, so no login copy outlives the test (a kept scratch dir included).
@@ -40,6 +44,10 @@ WATCH = (".claude/settings.json", ".claude/settings.local.json", ".claude/CLAUDE
          ".claude/agents", ".claude/commands", ".codex/config.toml", ".codex/auth.json", ".codex/rules",
          ".codex/AGENTS.md", ".kiro/settings", ".kiro/agents", ".kiro/steering", ".config/opencode",
          ".local/share/opencode", ".local/state/opencode")
+# OpenCode runtime state below the watched dirs: compared by mtime and size, a FAIL only when a changed one names MARK
+RUNTIME = (".local/state/opencode/", ".local/share/opencode/opencode.db", ".local/share/opencode/log/",
+           ".local/share/opencode/snapshot/", ".local/share/opencode/storage/", ".local/share/opencode/tool-output/",
+           ".local/share/opencode/shell/", ".local/share/opencode/repos/", ".local/share/opencode/bin/")
 COPIES = "live-home-copies.json"  # in the snapshot's dir: scratch credential copies to re-hash at check
 
 
@@ -49,6 +57,28 @@ def real_root():
 
 def slug(p):
     return re.sub(r"[^A-Za-z0-9]", "-", p)
+
+
+def runtime(rel):
+    return rel.startswith(RUNTIME)
+
+
+def fingerprint(q, rel):
+    st = os.stat(q)
+    return [st.st_mtime_ns, st.st_size] if runtime(rel) else [st.st_mtime_ns, sha(q)]
+
+
+def names(p, mark):
+    """True when file p holds the bytes of MARK (mmap, so a multi-gigabyte db is not read into memory)."""
+    import mmap
+    try:
+        with open(p, "rb") as f:
+            if os.fstat(f.fileno()).st_size == 0:
+                return False
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+                return m.find(mark.encode()) != -1
+    except (OSError, ValueError):
+        return False
 
 
 def sha(p):
@@ -70,11 +100,12 @@ def files(root):
                     try:
                         if not os.path.isfile(q):
                             continue
-                        out[os.path.relpath(q, root)] = [os.stat(q).st_mtime_ns, sha(q)]
+                        rel = os.path.relpath(q, root)
+                        out[rel] = fingerprint(q, rel)
                     except OSError:
                         pass
         elif os.path.isfile(p):
-            out[rel] = [os.stat(p).st_mtime_ns, sha(p)]
+            out[rel] = fingerprint(p, rel)
     return out
 
 
@@ -137,9 +168,17 @@ def check(snap):
     if added and not ours:
         print("  note: %d projects key(s) added by other sessions during the run, not this test" % len(added))
     now = files(root)
-    changed = sorted(k for k in set(now) | set(s["files"]) if now.get(k) != s["files"].get(k))
+    moved = sorted(k for k in set(now) | set(s["files"]) if now.get(k) != s["files"].get(k))
+    changed = [k for k in moved if not runtime(k)]
     line(not changed, "real home: config and credentials files unchanged (%d watched)" % len(s["files"])
          + (" (changed: %s)" % ", ".join(changed) if changed else ""))
+    rt = [k for k in moved if runtime(k)]
+    ours = [k for k in rt if k in now and names(os.path.join(root, k), mark)]
+    line(not ours, "real home: no OpenCode runtime file names the scratch dir"
+         + (" (found in: %s)" % ", ".join(ours) if ours else ""))
+    if rt and not ours:
+        print("  note: %d OpenCode runtime file(s) changed by other sessions during the run, none naming the scratch "
+              "dir: %s" % (len(rt), ", ".join(rt[:5]) + (", ..." if len(rt) > 5 else "")))
     left = sorted(set(marked(root, mark)) - set(s["marked"]))
     line(not left, "real home: nothing names the scratch dir under ~/.claude/projects or ~/.claude/sessions"
          + (" (found: %s)" % ", ".join(left) if left else ""))

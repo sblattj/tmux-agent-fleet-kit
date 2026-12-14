@@ -28,6 +28,7 @@ export FLEET_CONFIG_DIR=$T/fleet-cfg
 export FLEET_NO_DESKS=1
 export FLEET_PROOF_TIMEOUT=15
 export FLEET_STOP_WAIT=1
+export FLEET_OC_COMPACT_PLUGIN_DIR=${FLEET_OC_COMPACT_PLUGIN_DIR:-$HERE/stubs/opencode-compact-plugin}  # #779: alone (not via run_all.py), no compact plugin refuses every opencode launch (#704)
 unset FLEET_ROLE
 
 MOCK_PID=""
@@ -737,11 +738,14 @@ PY
 
   jq '.plugin = [] | .enabled_providers = ["unconfigured_provider"] | del(.provider, .model, .small_model)' \
     "$XDG_CONFIG_HOME/opencode/opencode.json" > "$L/oc.tmp" && mv "$L/oc.tmp" "$XDG_CONFIG_HOME/opencode/opencode.json"
+  # #779: "fast" means the dialog is seen before the session wait gives up (min(60, FLEET_PROOF_TIMEOUT)), not a
+  # wall-clock race with the box's load: this launch waits up to 60s, so a missed dialog takes 60s or more, while
+  # the real detection took 10s on an idle box and up to 19s on a loaded one
   t0=$(date +%s)
-  out_z=$("$FLEET" launch --cli opencode --dir "$L/work" lv-zero prompt "hi" 2>&1); rcz=$?
+  out_z=$(FLEET_PROOF_TIMEOUT=60 "$FLEET" launch --cli opencode --dir "$L/work" lv-zero prompt "hi" 2>&1); rcz=$?
   dtz=$(( $(date +%s) - t0 ))
   eq "live: zero-provider launch exits 1" "$rcz" "1"
-  t "live: zero-provider launch fails fast (<12s, took ${dtz}s)" test "$dtz" -lt 12
+  t "live: zero-provider launch fails fast, before the 60s session wait (<45s, took ${dtz}s)" test "$dtz" -lt 45
   t "live: zero-provider launch routes Connect a provider to AUTH" \
     bash -c 'printf "%s" "$1" | grep -F "Connect a provider" | grep -qF "routed to AUTH"' _ "$out_z"
   "$FLEET" stop lv-zero >/dev/null 2>&1 || true

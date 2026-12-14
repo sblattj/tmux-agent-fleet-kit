@@ -31,7 +31,7 @@ bump() { sleep 0.01; touch "$1"; }
 
 fresh
 t "no change: the check passes" live_home_end
-out=$(live_home_end); t "  one PASS line per check, no FAIL" bash -c '! printf "%s" "$1" | grep -q FAIL && [ "$(printf "%s\n" "$1" | grep -c "^PASS")" = 3 ]' _ "$out"
+out=$(live_home_end); t "  one PASS line per check, no FAIL" bash -c '! printf "%s" "$1" | grep -q FAIL && [ "$(printf "%s\n" "$1" | grep -c "^PASS")" = 4 ]' _ "$out"
 
 fresh; addkey "$S/work"
 t "a projects key under the scratch dir (a trust prompt answered in the real home): FAIL" not live_home_end
@@ -48,11 +48,31 @@ for f in .claude/settings.json .claude/.credentials.json .codex/config.toml .cod
   fresh; bump "$T/home/$f"
   t "mtime of $f changed: FAIL" not live_home_end
 done
-for dir in .local/share/opencode .local/state/opencode; do
-  fresh
-  mkdir -p "$T/home/$dir"; echo '{}' > "$T/home/$dir/state.json"
-  t "file added under $dir: FAIL" not live_home_end
+fresh; mkdir -p "$T/home/.local/share/opencode"; echo '{}' > "$T/home/.local/share/opencode/state.json"
+t "file added under .local/share/opencode: FAIL" not live_home_end
+# #779: OpenCode runtime state (the SQLite db and journals, logs, the TUI state dir) is written by every OpenCode
+# session on the box, so a change alone is not this test's; one that names the scratch dir is a leak and FAILs
+oc_runtime() {  # oc_runtime: a fake home with an auth file, a db and its journals, a log, and the TUI state dir
+  rm -rf "${T:?}/home" "${T:?}/s"; mkdir -p "$T/home/.local/share/opencode/log" "$T/home/.local/state/opencode" "$T/s"
+  echo '{"p":{"type":"api","key":"fake"}}' > "$T/home/.local/share/opencode/auth.json"
+  printf 'SQLite format 3\0/other/lane/work' > "$T/home/.local/share/opencode/opencode.db"
+  : > "$T/home/.local/share/opencode/opencode.db-wal"; printf 'shm' > "$T/home/.local/share/opencode/opencode.db-shm"
+  echo 'old' > "$T/home/.local/share/opencode/log/a.log"; echo '{}' > "$T/home/.local/state/opencode/kv.json"
+  S=$T/s; live_home_begin "$S"
+}
+oc_runtime; printf 'shm2' > "$T/home/.local/share/opencode/opencode.db-shm"
+printf '/other/lane/work' >> "$T/home/.local/share/opencode/opencode.db-wal"
+echo '{"x":1}' > "$T/home/.local/state/opencode/kv.json"; echo 'new' > "$T/home/.local/share/opencode/log/b.log"
+t "another OpenCode session writes the db-shm, db-wal, a log and the TUI state: PASS" live_home_end
+out=$(live_home_end); t "  listed as a note naming the db-shm" bash -c 'printf "%s" "$1" | grep -q "note: 4 OpenCode runtime file.*opencode.db-shm"' _ "$out"
+for f in .local/share/opencode/opencode.db-wal .local/share/opencode/opencode.db .local/share/opencode/log/a.log \
+         .local/state/opencode/kv.json .local/state/opencode/new.json; do
+  oc_runtime; printf '{"directory":"%s/live/work"}' "$S" >> "$T/home/$f"
+  t "the test's own session leaks into $f (it names the scratch dir): FAIL" not live_home_end
+  out=$(live_home_end); t "  it names $f" bash -c 'printf "%s" "$1" | grep -q "FAIL.*runtime file.*found in: $2"' _ "$out" "$f"
 done
+oc_runtime; bump "$T/home/.local/share/opencode/auth.json"
+t "OpenCode auth.json changed (credentials stay compared by hash and mtime): FAIL" not live_home_end
 fresh; echo '{"x":1}' > "$T/home/.kiro/agents/new.json"
 t "a file added under a watched dir (.kiro/agents): FAIL" not live_home_end
 fresh; ln -s "$T/target.json" "$T/home/.claude/settings.local.json"; echo '{}' > "$T/target.json"

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `test_opencode_noblock.sh` passes on a box with OpenCode sessions running and when run alone (fixes #779). The live-home guard (`test/live_home.py`) hashed everything under `~/.local/share/opencode` and `~/.local/state/opencode`, so another session writing OpenCode's SQLite db (`opencode.db-shm`) failed the test. That runtime state (the db and its journals, logs, snapshots, session storage, the TUI state dir) is now compared by mtime and size only, and a changed file fails only when it names the test's scratch dir, which is what a session leaking out of the test would write. Config and credentials files are still compared by hash. Run alone, part 1 failed 38 dry-run assertions because only part 2 set the compact plugin stub dir (the #704 refusal); the file now sets it at the top. Its live zero-provider check raced the box's load (under 12 seconds with a 15-second proof timeout; a loaded box took 12 to 19); that launch now waits up to 60 seconds and must fail in under 45, so a missed dialog still fails it.
+
 ## v1.0.19 (2026-12-14)
 
 ### Added
