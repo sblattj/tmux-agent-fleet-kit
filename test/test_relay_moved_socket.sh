@@ -17,8 +17,10 @@ KIT=${RELAY_MOVED_SOCKET_TEST_KIT:-$HERE/..}
 FLEET=$KIT/bin/fleet
 T=$(mktemp -d "${TMPDIR:-/tmp}/rlmv.XXXXXX")
 OWN=rlmv-$$
-export TMUX_TMPDIR=$T/tmuxdir  # the default socket this test can see is its own: never a real one
-mkdir -p "$TMUX_TMPDIR"
+# the default socket this test can see is its own: never a real one. Short and under /tmp: a socket path over 104
+# bytes fails on macOS ("File name too long"), and under run_all TMPDIR (so $T) is long (#746)
+TT=$(mktemp -d /tmp/rlmvtm.XXXXXX)
+export TMUX_TMPDIR=$TT
 export FLEET_TMUX_SOCKET=$OWN
 export FLEET_TMUX_SOCKET_NAME=$OWN
 export FLEET_TMUX_SESSION=rlmv
@@ -46,7 +48,7 @@ cleanup() {
   kill_own_tmux "$OWN" || rc=1  # #305: a refused kill fails the test, never leaks silently
   # this test's own "default" server, by its full path under the private TMUX_TMPDIR (never a real one)
   [ -S "$TMUX_TMPDIR/tmux-$(id -u)/default" ] && tmux -S "$TMUX_TMPDIR/tmux-$(id -u)/default" kill-server 2>/dev/null
-  reap_run_procs "$T"; rm -rf "${T:?}"
+  reap_run_procs "$T"; rm -rf "${T:?}" "${TT:?}"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -61,7 +63,7 @@ hasnot() { ! printf '%s' "$1" | grep -qF -- "$2"; }
 
 ctl=$(FAILS=0; eq "inner" a b; echo "inner_fails=$FAILS")
 t "control: a failing check prints FAIL and counts it" bash -c 'printf "%s" "$1" | grep -q "^FAIL inner" && printf "%s" "$1" | grep -q "inner_fails=1"' _ "$ctl"
-t "control: TMUX_TMPDIR is this test's own" test "$TMUX_TMPDIR" = "$T/tmuxdir"
+t "control: TMUX_TMPDIR is this test's own" test "$TMUX_TMPDIR" = "$TT"
 
 cat > "$T/bin/claude" <<EOF
 #!/usr/bin/env bash
