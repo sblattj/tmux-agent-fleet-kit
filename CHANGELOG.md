@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- The send card reads the draft's cites again first (fixes #739). `fleet outbox refresh` read them on a timer, so a draft could reach the human's card between two passes, or before a reply or comment it cites had been posted. Now `fleet outbox preview ID --card` runs one forced refresh pass for that draft, with every one of its refs read, and holds the card (`HOLD ID: <why>` lines, the summary last, exit 3, no number given out) while a cite moved, can't be read (its checker fails, or no checker reads its kind), the pass could not run or check the draft, or a move is still queued for its owner. A move goes to the dispatcher as on any pass, so the owner is asked to look again and a ready draft turns stale. An unsourced claim's expiry, a draft with no claims and an unclear delivery are never held. New `outbox.json` key `send.recheck_before_card`: `block` (default), `warn` (card shown, `WARN` lines on stderr), `off`; any other value is refused at load. DECIDE's role text says what a HOLD means. The card can now take up to the pass's time (docs/outbox-refresh.md, "Before the send card"). `run_check` gains `whole`, and its result `failed` and `queued`. From a reviewed proposal by a peer fleet; its suggested diff showed the card when the draft's check failed or its dispatch was down, and held a draft citing more refs than one tick reads on every try. New test `test_outbox_recheck_before_card.py`.
+
 ### Fixed
 
 - A Teams draft that @mentions someone, sent by hand, settles as sent from whosaid's Teams cache at once (fixes #736). After #731 the chat look passed the mentions to `whosaid drafts arrived` but not to `drafts posted`, so posted never matched the typed form of a mention post and the look needed the chat open in a Teams tab. Now `--mention NAME` (per mention, in order) goes to `drafts posted` too when `whosaid --version` says 1.70.0 or later, read once per process with the doctor's timeout; an older whosaid, or a version that can't be read, keeps posted's argv as it was and `arrived` settles it as before. `test_outbox_mention_stage.sh` covers both.

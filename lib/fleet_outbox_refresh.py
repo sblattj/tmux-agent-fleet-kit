@@ -585,12 +585,14 @@ def dispatch(rows):
     return fleet_outbox_dispatch.dispatch(rows)
 
 
-def run_check(ids=None, force=False, wait=None, quiet=False):
-    """One pass. Returns {"checked": [...], "recheck": [...], "dispatched": [...], "unknown": {...}, "notes": [...]}."""
+def run_check(ids=None, force=False, wait=None, quiet=False, whole=False):
+    """One pass. Returns {"checked": [...], "recheck": [...], "dispatched": [...], "unknown": {...}, "notes": [...],
+    "failed": {id: why}, "queued": [ids whose re-check row is still undelivered]}. whole: the drafts in ids get every one
+    of their refs read in this pass (the send card's re-read, #739), not the tick's per-pass ref count."""
     t = now()
     base = load_defaults_safe()
     d = read_ledger()  # ledger lock taken and released before the refresh lock
-    out = {"checked": [], "recheck": [], "dispatched": [], "unknown": {}, "notes": []}
+    out = {"checked": [], "recheck": [], "dispatched": [], "unknown": {}, "notes": [], "failed": {}, "queued": []}
     if "error" in _defaults_cache:
         out["notes"].append("defaults ignored: %s" % _defaults_cache["error"])
     with Lock(wait=wait):
@@ -605,6 +607,9 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
             except OSError:
                 pass
         budget = new_budget(base)
+        if whole and ids:
+            budget[0] = max(budget[0], sum(len(c["cites"]) for mid in ids if mid in st["drafts"]
+                                           for c in st["drafts"][mid]["claims"]))
         # most overdue first (never checked, then the oldest due time), so the per-pass budget can't starve a draft
         for mid in sorted(st["drafts"], key=lambda k: (st["drafts"][k]["lastCheck"] is not None,
                                                        st["drafts"][k]["next"] if st["drafts"][k]["next"] is not None
@@ -619,6 +624,7 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
                 row, _ = check_one(mid, rec, resolve(d, mid), d, base, t, budget, force=force)
             except ob.Fail as e:
                 out["notes"].append("%s: %s" % (mid, e))
+                out["failed"][mid] = str(e)
                 continue
             out["checked"].append(mid)
             if rec["unknown"]:
@@ -635,10 +641,12 @@ def run_check(ids=None, force=False, wait=None, quiet=False):
         out["dispatched"] = dispatch(queue) or []
     except Exception as e:
         out["notes"].append("dispatch failed, tried again next pass: %s" % living.reason(e))
+        out["queued"] = sorted({q["id"] for q in queue})
         return out
     taken = {r.get("id") for r in out["dispatched"] if isinstance(r, dict)
              and not str(r.get("skipped") or "").startswith(KEEP_QUEUED)}
     done = [q for q in queue if q["id"] in taken]
+    out["queued"] = sorted({q["id"] for q in queue if q not in done})
     if done:
         with Lock(wait=30):
             st = load_state()

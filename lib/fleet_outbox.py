@@ -72,7 +72,9 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
                                     duplicates in one chat, compose-box text no draft owns, replies since staging
   fleet outbox preview ID [--card]    DECIDE prints the numbered, masked draft and opaque version (JSON); --card
-                                    prints the whole card as plain text, also for a draft with unclear delivery
+                                    prints the whole card as plain text, also for a draft with unclear delivery.
+                                    --card first reads the draft's cites again; with send.recheck_before_card block
+                                    (default) a cite that moved or can't be read prints HOLD lines, exit 3, no card
   fleet outbox approve ID --version V --words "<the human's words>" [--decision DID] [--turn TURN_ID] [--from-info-pane]
                                     DECIDE relays the human's exact "send NUMBER" for the displayed version, and
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
@@ -303,8 +305,48 @@ def load_config():
             "posted": ad.get("posted"), "arrived": ad.get("arrived"), "close": close},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
-                     "require_typed_turn": sd.get("require_typed_turn") is True},
+                     "require_typed_turn": sd.get("require_typed_turn") is True,
+                     "recheck_before_card": recheck_mode(sd, p)},
             **living.read_config(cfg, p)}
+
+
+RECHECK_MODES = ("block", "warn", "off")
+
+
+def recheck_mode(sd, p):
+    """send.recheck_before_card (#739): block (the default) holds the send card while a cite moved or can't be read,
+    warn shows it with a WARN line per reason, off reads nothing. Anything else is refused, never read as off."""
+    mode = sd.get("recheck_before_card", "block")
+    if mode not in RECHECK_MODES:
+        raise Fail("outbox config %s: send.recheck_before_card must be one of %s" % (p, ", ".join(RECHECK_MODES)))
+    return mode
+
+
+def recheck_before_card(mid):
+    """Read every cite of mid again now, with no timer, no backoff and no per-pass ref count (#739). Returns why its
+    send card must wait: a cite that moved since the draft was written, one that can't be read (not landed yet, or no
+    checker for its kind), a pass that could not run or check it, or a move its owner was not told about yet. A move
+    also goes to the dispatcher, as on any pass: the owner is asked to look again and a ready draft turns stale. A draft
+    with no claims has nothing to read. An unsourced claim's expiry never holds it (a forced pass never raises one)."""
+    try:
+        out = refresh.run_check(ids=[mid], force=True, wait=5, whole=True)
+    except Fail as e:
+        return ["its cites were not read again (%s)" % e]
+    held = []
+    if mid in out.get("failed", {}):
+        held.append("its cites could not be checked (%s)" % out["failed"][mid])
+    for row in out.get("recheck", []):
+        for mv in row.get("moved", []) if row.get("id") == mid else []:
+            if mv.get("reason") != "expired-no-source":
+                held.append("claim %s cites %s %s, which %s since the draft was written"
+                            % (mv.get("claim"), mv.get("kind"), mv.get("ref"),
+                               "had an event" if mv.get("reason") == "event" else "moved"))
+    for key, why in sorted(out.get("unknown", {}).get(mid, {}).items()):
+        held.append("%s was not read in time (%s)" % (key, why) if str(why).startswith("deferred")
+                    else "%s can't be read: it has not landed yet, or no checker reads its kind" % key)
+    if mid in out.get("queued", []):
+        held.append("its owner has not been asked to look again yet (the re-check is queued; the next pass retries it)")
+    return held
 
 
 # ---- storage ------------------------------------------------------------------------------------------------
@@ -1964,6 +2006,17 @@ def cmd_preview(a):
         done = desk.unclear_card(a, cfg)
         if done is not None:
             return done
+        mode = cfg["send"]["recheck_before_card"]
+        held = recheck_before_card(a.id) if mode != "off" else []
+        if held and mode == "warn":
+            for why in held:
+                print("WARN %s: %s" % (a.id, why), file=sys.stderr)
+        elif held:
+            # on stdout, the summary last: DECIDE shows the whole output and the info pane its last line
+            for why in held:
+                print("HOLD %s: %s" % (a.id, why))
+            print("HOLD %s: no send card until its owner has looked again at what it cites" % a.id)
+            return 3
     with checked_payload(a.id, cfg, "preview") as (ledger, m, (binding, (text, masked), _, fingerprint)):
         approvals = read_send_approvals(a.id)
         shown = m.get("sendPreview") or {}

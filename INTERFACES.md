@@ -1205,6 +1205,11 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   unclear`, the app, destination, thread, mentions, attachments and masked pieces, the text between `--- text, N lines ---` and
   `--- end of text ---`, what to type, and last `Send card: N ID VERSION`. Hidden characters, and look-alike letters in the names,
   are printed as `\` codes with a WARNING. An unchanged card keeps its number and version for two hours.
+  `--card` first reads the draft's cites again (#739, docs/outbox-refresh.md, "Before the send card"): with
+  `send.recheck_before_card` `block` (default) a cite that moved or can't be read, a pass that could not run or a
+  queued re-check prints `HOLD ID: <why>` lines and a `HOLD ID: no send card ...` summary last on stdout, gives out no
+  number and exits 3. `warn` prints `WARN ID: <why>` on stderr and shows the card; `off` reads nothing. Any other
+  value is refused when the config loads.
 - `approve ID --version V --words 'send N' [--decision DID] [--turn TURN_ID] [--from-info-pane]`: the live DECIDE desk only,
   or the info pane with `--from-info-pane` (#683). Records one approval for
   that version, valid for two hours, then writes OUTBOX the inbox line `[outbox approved APPROVAL] ...`, which only wakes it.

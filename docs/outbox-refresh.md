@@ -133,6 +133,37 @@ own (CI, a webhook relay) that calls `fleet outbox refresh event`; the gh timer 
 - Drafts that are sent, dropped or gone leave the refresh state. A draft merged into another moves its claims to that
   draft.
 
+## Before the send card (#739)
+
+A draft to a person is written after the steps it cites have landed, and read again against them before the human sees
+its send card. The timer alone leaves a gap: a draft can reach the card between two passes, or before a cite it rests
+on exists at all. So `fleet outbox preview ID --card` first runs one forced pass for that draft (`refresh check ID
+--force`, with every one of its refs read in the pass, not the tick's `maxRefs`), and with `send.recheck_before_card`
+at `block` (the default) it prints `HOLD ID: <why>` lines, then a `HOLD ID: no send card ...` summary last, gives out
+no number and exits 3 when:
+
+- a cite moved since the draft was written (the move goes to the dispatcher as on any pass: the owner is asked to look
+  again and a verified or staged draft turns stale, so its next card is refused until the owner answered and it was
+  verified again);
+- a cite can't be read: its checker exits nonzero, as it should when the cited comment, status or reply doesn't exist
+  yet, or no checker reads its kind;
+- the pass could not run (another refresh held the lock for 5 s), could not check the draft (a bad override), or ran out
+  of `passSeconds` before its last ref (`not read in time`);
+- a move from an earlier pass was not handed to the owner yet (the dispatcher failed and the row is still queued).
+
+An unsourced claim's expiry never holds the card. A draft with no claims has nothing to read and is never held, so the
+lane that adds a draft sets its claims (`fleet outbox refresh claims ID --file claims.json`) with a cite for every PR
+head, review thread and ticket status the text rests on. A draft whose delivery is unclear still gets its card.
+
+`send.recheck_before_card` in `outbox.json`: `block` (default), `warn` (the card is shown and each reason goes to stderr
+as `WARN ID: <why>`; a real move still makes a ready draft stale through the dispatcher, so its card is refused like
+any stale draft's), or `off` (no pass, the card as before). Any other value is refused when the config loads.
+
+Cost: the card now waits for the pass, up to 5 s for the lock plus `passSeconds` of checker time plus the dispatch of
+the whole queue (which can message and reopen other drafts' owners, as a tick does). The info pane gives the card 30 s;
+a card stopped part way keeps what the pass saved. A desk whose shell can't reach the git host (a sandbox with no
+network) reads every external cite as unreadable and holds every cited draft: set `warn` or `off` there.
+
 ## Dry run: `fleet outbox refresh plan`
 
 ```
