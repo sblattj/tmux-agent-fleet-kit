@@ -10,7 +10,7 @@ set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
 KIT=$(cd "$HERE/.." && pwd -P)
 FLEET=${DESKS_MOVE_TEST_FLEET:-$KIT/bin/fleet}
-T=$(mktemp -d "${TMPDIR:-/tmp}/dmvtest.XXXXXX")
+T=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/dmvtest.XXXXXX")" && pwd -P)  # physical: the kit writes resolved paths (macOS /private/tmp, no //) (#732)
 export FLEET_TMUX_SOCKET=dmvtest-$$
 export FLEET_TMUX_SESSION=dmvs
 export FLEET_STATE=$T/state
