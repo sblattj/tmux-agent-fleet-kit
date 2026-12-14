@@ -248,10 +248,12 @@ class WakeSpliceTest(unittest.TestCase):
         self.assertFalse(mesh.deliver("alpha", "cl", "cli body").count("SendMessage"))
         _wait(lambda: self.submitted(), timeout=3)
         self.assertEqual(self.submitted(), [self.note()], "control: the CLI send got the plain guarded wake")
+        first = self.submitted()  # issue #776: it names the send time of the line it woke for
         res = mesh.call_tool("peer_send", {"to": "cl", "text": "the body"})["content"][0]["text"]
         self.assertIn("SendMessage", res)
         rec = json.loads(open(os.path.join(self.state, "inbox", "cl.jsonl")).readlines()[-1])
         self.assertEqual((rec["text"], rec.get("native")), ("the body", "pending"))
+        self.assertIn("starting with `[sent %s] `" % rec["at"], res)  # issue #776: the row's own time, for SendMessage
         # the sender's SendMessage fires the PostToolUse mirror hook, which links instead of duplicating
         out = mesh.mirror({"tool_name": "SendMessage", "tool_input": {"to": "cl", "message": "the body"}})
         self.assertTrue(out.startswith("linked"), out)
@@ -260,7 +262,7 @@ class WakeSpliceTest(unittest.TestCase):
         # 6s defer bound) until it has exited, i.e. printed its result line ("nothing to wake" when it saw the link)
         _wait(self.waker_done, timeout=15)
         print("RESULT native: deliver=%r mirror=%r submitted=%r" % (res, out, self.submitted()))
-        self.assertEqual(self.submitted(), [self.note()], "no second pointer: the CLI line was already woken")
+        self.assertEqual(self.submitted(), first, "no second pointer: the CLI line was already woken")
 
     def test_decision_tools_go_native_only_over_mcp(self):
         self.claude_sender()
