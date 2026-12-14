@@ -738,6 +738,8 @@ def rewake(frm, to, text):
     prefix = ""
     if entry.get("status") in ("parked", "done"):
         prefix, entry, detail = mesh.reopen_or_heal(frm, to, entry)  # issue #337: a live lane's stale row is healed
+        if prefix is None and mesh.RESTART_HELD in detail:  # issue #764
+            return "delivered %s -> %s (inbox written; %s)" % (frm, to, detail)
         if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, detail)
     how, ok, detail = mesh.wake(frm, to, text, entry)

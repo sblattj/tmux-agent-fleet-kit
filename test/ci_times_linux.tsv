@@ -120,6 +120,7 @@ test_decisions.py	106.4
 test_decisions_claims.py	0.3
 test_decisions_letters.py	3.3
 test_decisions_store.py	27.9
+test_desk_restart_message_hold.sh	28.0
 test_desk_session_names.sh	15.8
 test_desk_tabs.py	5.8
 test_desk_wake_idle.sh	44.1

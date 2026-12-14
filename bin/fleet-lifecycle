@@ -2628,7 +2628,7 @@ desk_fallback() { # desk role dir noproof fleet-bin -> 0 when the desk came back
 
 cmd_reopen() {
   local original_argv=("$@")
-  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout why natv=0 v
+  local name= fresh=0 withgoal=0 cli role dir sid status fb file model msrc keep formsg=0 noproof= yes= grc gout why natv=0 v rp
   while [ $# -gt 0 ]; do
     case $1 in
       --fresh) fresh=1; shift ;;
@@ -2656,6 +2656,13 @@ cmd_reopen() {
   fi
   need jq
   has_lane "$name" || die "no lane named $name in the roster"
+  # issue #764: a message never reopens a desk that fleet desks restart has stopped, not even through this command
+  # (fleet_mesh.py checks first); refused before the lane lock, which the restart's own desks up needs
+  if [ "$formsg" = 1 ] && [ "$natv" = 0 ] && rp=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_mesh.py" restart-pending "$name" 2>/dev/null) \
+      && [ "${FLEET_RESTART_RUNNER:-}" != "$rp" ]; then
+    flog "$name reopen for a message refused: fleet desks restart in progress (runner pid $rp)"
+    die "$name has a fleet desks restart in progress (runner pid $rp): not reopened for a message; the message waits in its inbox and the restart brings $name back"
+  fi
   [ "$natv" = 1 ] || lock_lane_command "$name" "$HERE/fleet-lifecycle" reopen "${original_argv[@]}"
   if desk_is_off "$name"; then
     jq -e --arg d "$name" '.[$d].retired == true' "$STATE/desks-off.json" >/dev/null 2>&1 \

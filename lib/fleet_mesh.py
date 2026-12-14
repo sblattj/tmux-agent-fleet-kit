@@ -2656,6 +2656,11 @@ def reopen_or_heal(frm, to, entry):
         heal_live(to)
         log("deliver %s -> %s row said %s, lane is live: healed, no reopen" % (frm, to, entry.get("status") or "live"))
         return "", load_roster().get(to) or entry, None
+    held = restart_hold(to)  # issue #764: never under a restart's feet; checked before reopen() takes the lane lock
+    if held:
+        spawn_restart_follow(to)
+        log("deliver %s -> %s held: %s" % (frm, to, held))
+        return None, entry, held
     ok, detail = reopen(to)
     log("deliver %s -> %s reopen ok=%s %s" % (frm, to, ok, detail))
     if ok:
@@ -2680,6 +2685,98 @@ def _read_state_json(fname):
 
 def move_pending(to):
     return os.path.isfile(os.path.join(state_dir(), "moves", _check_name(to), "transaction.json"))
+
+
+# issue #764: a message to a desk that `fleet desks restart` (or `fleet desks move`) has stopped must not reopen it.
+# The message's reopen relaunched the desk under the restart's feet (#569 only taught the restart to put up with it),
+# so the restart's re-arm prompt never reached the desk. The restart holds $FLEET_STATE/locks/desk-restart-<DESK>,
+# with its runner's pid in pid, from the moment it is queued until it ends (bin/fleet-desks-restart). While that runner
+# lives the message stays in the inbox; the restart's own done line wakes the desk, and restart_follow reopens a desk
+# the restart left down.
+RESTART_HELD = "fleet desks restart in progress"  # in reopen_or_heal's detail
+RESTART_PID_GRACE = 30  # seconds a lock dir with no pid file yet counts as a restart being queued
+
+
+def restart_pending(to):
+    """The pid of the `fleet desks restart` runner that holds <to>'s restart lock, -1 for a lock taken under
+    RESTART_PID_GRACE s ago whose pid is not written yet, or 0. A lock whose pid is dead, or is no longer a
+    fleet-desks-restart process (a reused pid), is stale and never holds a reopen back."""
+    d = os.path.join(state_dir(), "locks", "desk-restart-%s" % _check_name(to))
+    try:
+        with open(os.path.join(d, "pid")) as f:
+            raw = f.read().strip()
+    except FileNotFoundError:
+        try:
+            age = time.time() - os.stat(d).st_mtime
+        except OSError:
+            return 0
+        return -1 if age < _env_float("FLEET_RESTART_PID_GRACE", RESTART_PID_GRACE) else 0
+    except OSError:
+        return 0
+    if not raw.isdigit() or int(raw) <= 1:
+        return 0
+    pid = int(raw)
+    cmd = subprocess.run(["ps", "-ww", "-o", "stat=,command=", "-p", str(pid)], stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, universal_newlines=True, check=False).stdout.strip()
+    if not cmd or cmd.startswith("Z") or "fleet-desks-restart" not in cmd:
+        return 0
+    return pid
+
+
+def restart_hold(to):
+    """reopen_or_heal's detail when a message must not reopen <to> (issue #764), else None. The runner's own messages
+    (FLEET_RESTART_RUNNER set to its pid, by tell() in bin/fleet-desks-restart) are not held: its FAILED line still
+    brings a desk it stopped back."""
+    pid = restart_pending(to)
+    if not pid or (pid > 0 and os.environ.get("FLEET_RESTART_RUNNER") == str(pid)):
+        return None
+    return "%s has a %s (runner pid %s): not reopened, the message waits in its inbox and the restart's done line " \
+           "wakes it" % (to, RESTART_HELD, pid if pid > 0 else "not written yet")
+
+
+def spawn_restart_follow(to):
+    if os.environ.get("FLEET_WAKE_SPAWN", "1") == "0":
+        return False
+    try:
+        d = os.path.join(state_dir(), "log")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "restart-follow.log"), "a") as errf:
+            subprocess.Popen([sys.executable, os.path.abspath(__file__), "restart-follow", to], stdin=subprocess.DEVNULL,
+                             stdout=errf, stderr=errf, start_new_session=True, close_fds=True)
+        return True
+    except OSError as e:
+        log("spawn_restart_follow %s failed: %s" % (to, e))
+        return False
+
+
+def restart_follow(to, poll=1.0, bound=None):
+    """Issue #764: detached, one per desk. Wait (FLEET_RESTART_FOLLOW_MAX s, default 3600) for the restart that held a
+    message back to end. A desk it left down (a runner killed after the stop, a failed relaunch) with unread lines is
+    then brought back by one pointer line, which reopens it as any message does; a live desk was woken by the
+    restart's own done line and is left alone."""
+    _check_name(to)
+    d = os.path.join(state_dir(), "wake")
+    os.makedirs(d, exist_ok=True)
+    lk = open(os.path.join(d, "%s.restart-follow.lock" % to), "a")
+    try:
+        fcntl.flock(lk.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0  # another follower waits on this restart already
+    if bound is None:
+        bound = _env_float("FLEET_RESTART_FOLLOW_MAX", 3600)
+    end = time.monotonic() + bound
+    while restart_pending(to):
+        if time.monotonic() >= end:
+            log("restart-follow %s: the restart still runs after %ds; left as it is" % (to, int(bound)))
+            return 1
+        time.sleep(poll)
+    entry = load_roster().get(to) or {}
+    n = unread_count(to)
+    down = entry.get("status") in ("parked", "done") or stopped(entry, to)
+    log("restart-follow %s: restart ended, status %s%s, %d unread" % (to, entry.get("status"), " (stopped)" if down else "", n))
+    if n and entry and down:
+        print(deliver("fleet", to, "%d message(s) waited in your inbox while fleet desks restart ran: run peer_inbox" % n))
+    return 0
 
 
 MAYBE_OFF = "may be off (desks-off.json can't be read)"  # in hold_reason's text
@@ -2909,6 +3006,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             log("deliver %s -> %s %s: not reopened (reopen=False)" % (frm, to, why))
             return "delivered %s -> %s (inbox written; %s is %s, not reopened: reopen=False)" % (frm, to, to, why)
         prefix, entry, r_detail = reopen_or_heal(frm, to, entry)
+        if prefix is None and RESTART_HELD in r_detail:
+            return "delivered %s -> %s (inbox written; %s)" % (frm, to, r_detail)
         if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, r_detail)
     elif quiet:  # issue #698: the row is written; no typed keys, queue, post, prompt, native request or waker
@@ -7380,6 +7479,13 @@ def main(argv):
             sys.stderr.write("FAIL not sent: %s\n" % e)
             return 1
         return 0
+    if cmd == "restart-follow" and len(argv) == 3:  # issue #764: spawned by reopen_or_heal(), never by hand
+        return restart_follow(argv[2])
+    if cmd == "restart-pending" and len(argv) == 3:  # issue #764: bin/fleet-lifecycle's reopen --for-message
+        pid = restart_pending(argv[2])
+        if pid:
+            print(pid)
+        return 0 if pid else 1
     if cmd == "reopen-follow" and len(argv) == 4:  # issue #679: spawned by reopen(), never by hand
         return reopen_follow(argv[2], int(argv[3]))
     if cmd == "inbox" and len(argv) == 3:

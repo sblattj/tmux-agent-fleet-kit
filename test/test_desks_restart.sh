@@ -55,8 +55,8 @@ cat > "$T/bin/claude" <<EOS
 n=; prev=
 for a in "\$@"; do [ "\$prev" = -n ] && n=\$a; prev=\$a; done
 mkdir -p "$T/argv"; printf '%s\n' "\$@" > "$T/argv/\$n"
-# (6) only: register this pid the way Claude does once a resume is up, so a launch WITH its proof (a message's
-# auto-reopen runs without --no-proof) passes it at once instead of timing out
+# (6) only: register this pid the way Claude does once a resume is up, so a launch WITH its proof (the manual
+# reopen runs without --no-proof) passes it at once instead of timing out
 if [ -e "$T/register" ]; then
   rs=; prev=; for a in "\$@"; do [ "\$prev" = --resume ] && rs=\$a; prev=\$a; done
   printf '{"pid":%s,"sessionId":"%s","status":"idle"}\n' \$\$ "\$rs" > "$FLEET_CLAUDE_HOME/sessions/\$\$.json"
@@ -464,11 +464,12 @@ t "#180: the FAIL names the holder's argv" bash -c 'grep "desk restart of DECIDE
 t "#180: the FAIL says how to bring DECIDE back" bash -c 'grep "desk restart of DECIDE FAILED" "$1" | tail -1 | grep -q "fleet desks up --only DECIDE --resume"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
 [ -z "$H2" ] || kill "$H2" 2>/dev/null
 
-# ---- (6) issue #569: a message reaches the desk between the restart's stop and its relaunch. The message's
-# auto-reopen (fleet reopen --for-message) takes the desk's lane lock, then waits for the desks layout lock the restart
-# holds; the restart's own desks up is refused "lifecycle command in progress". The restart must let go of the layout
+# ---- (6) issue #569: another lifecycle command reopens the desk between the restart's stop and its relaunch. Since
+# issue #764 a message's auto-reopen (fleet reopen --for-message) never does (test_desk_restart_message_hold.sh), so a
+# manual `fleet reopen DECIDE` as ROUTE plays it here: it takes the desk's lane lock, then waits for the desks layout
+# lock the restart holds; the restart's own desks up is refused "lifecycle command in progress". The restart must let go of the layout
 # lock, wait for the lane lock, and count the desk live on its own session as done. A kit whose fleet shim sends the
-# real message on the first desks up and waits until the reopen holds the lane lock (its "reopen of a stopped lane"
+# manual reopen on the first desks up and waits until the reopen holds the lane lock (its "reopen of a stopped lane"
 # log line is written under that lock, and the lock stays held while the reopen waits for the layout lock).
 status DECIDE idle
 # (5c) leaves DECIDE down: bring it back on its own session first, so the restart below goes through its stop
@@ -486,7 +487,7 @@ if [ "\$1 \$2" = "desks up" ] && [ ! -e "$T/kit3.sent" ]; then
   : > "$T/kit3.sent"
   n0=\$(grep -c "DECIDE reopen of a stopped lane" "$FL" 2>/dev/null)
   # the sender is ROUTE, not the restart runner: never pass on the runner's layout lock holder
-  ( env -u FLEET_DESKS_LOCK_HOLDER FLEET_PROOF_TIMEOUT=\${KIT3_PROOF_T:-90} FLEET_ROLE=route FLEET_NAME=ROUTE $(printf %q "$HERE/../bin/fleet") send DECIDE "mid-restart message 569" > "$T/kit3.send.out" 2>&1; echo \$? > "$T/kit3.send.rc" ) </dev/null >/dev/null 2>&1 &  # never hold the runner's tee pipe open
+  ( env -u FLEET_DESKS_LOCK_HOLDER FLEET_PROOF_TIMEOUT=\${KIT3_PROOF_T:-90} FLEET_ROLE=route FLEET_NAME=ROUTE $(printf %q "$HERE/../bin/fleet") reopen DECIDE > "$T/kit3.send.out" 2>&1; echo \$? > "$T/kit3.send.rc" ) </dev/null >/dev/null 2>&1 &  # never hold the runner's tee pipe open
   for (( i = 0; i < 300; i++ )); do
     [ "\$(grep -c "DECIDE reopen of a stopped lane" "$FL" 2>/dev/null)" -gt "\${n0:-0}" ] && { : > "$T/kit3.locked"; break; }
     sleep 0.1
@@ -508,12 +509,11 @@ t "#569: DECIDE's new pane is live" live DECIDE
 eq "#569: DECIDE is on its own session" "$dsid" "$(sid DECIDE)"
 t "#569: ROLE-CURRENT is still checked" grep -q "ROLE-CURRENT ok DECIDE role decide" "$LOG"
 t "#569: ROUTE's inbox has the done line" bash -c 'grep "desk restart of DECIDE" "$1" | tail -1 | grep -q "desk restart of DECIDE done"' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
-t "#569: the message's send finished" until_ok 120 test -s "$T/kit3.send.rc"
-t "#569: the message is in DECIDE's inbox" grep -q "mid-restart message 569" "$FLEET_STATE/inbox/DECIDE.jsonl"
+t "#569: the manual reopen finished" until_ok 120 test -s "$T/kit3.send.rc"
 eq "#569: one DECIDE desk pane, no second copy" 1 "$(tm list-panes -a -F '#{pane_dead} #{@fleet-desk}' | grep -cx '0 decide')"
 rm -f "$T/register"
 
-# ---- (6b) the same race, but the message's reopen fails its launch proof (the stub never registers a session) and
+# ---- (6b) the same race, but the manual reopen fails its launch proof (the stub never registers a session) and
 # leaves its pane up: the restart's rerun of desks up finds DECIDE "already live", yet DECIDE is not back (#361)
 t "setup (6b): DECIDE's pane shows its prompt" until_ok 20 bash -c 'tmux -L "$1" capture-pane -p -t "$2" | grep -q "^>"' _ "$FLEET_TMUX_SOCKET" "$(pane DECIDE)"
 status DECIDE idle
@@ -521,7 +521,7 @@ p11=$(pane DECIDE)
 rm -f "$T/kit3.sent" "$T/kit3.locked" "$T/kit3.send.rc"
 out=$(KIT3_PROOF_T=3 FLEET_ROLE=route FLEET_NAME=ROUTE bash "$FK3/bin/fleet-desks-restart" DECIDE --no-proof --poll 0.2 --timeout 60 --wait 2>&1); rc=$?
 t "#569 proof: setup: the restart's desks up met the reopen's lane lock" grep -q "lifecycle command in progress" "$LOG" || printf '    %s\n' "$out"
-t "#569 proof: the message's send finished" until_ok 120 test -s "$T/kit3.send.rc"
+t "#569 proof: the manual reopen finished" until_ok 120 test -s "$T/kit3.send.rc"
 t "#569 proof: the restart fails (exit 1)" test $rc -eq 1 || printf '    %s\n' "$out"
 t "#569 proof: the log says the launch proof never passed" grep -q "launch proof never passed (roster launchPending)" "$LOG"
 t "#569 proof: no OK restarted" bash -c '! grep -q "OK restarted DECIDE" "$1"' _ "$LOG"

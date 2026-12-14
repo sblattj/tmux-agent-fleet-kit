@@ -32,8 +32,9 @@
 #      and place (an idle-parked desk is brought back too), then drops the lock. Restarts of several desks queued at
 #      once so take turns at this step and never stop a pane another desk's layout step is using. Waiting for the
 #      lock counts against --timeout; past it, nothing is stopped and the outcome is FAIL naming the holder pid.
-#   2b. (issue #569) a message that reaches DESK after the stop reopens it, holding DESK's lane lock while it waits for
-#      the layout lock, so desks up is refused "lifecycle command in progress". The runner then drops the layout lock,
+#   2b. (issue #569) another lifecycle command (a manual fleet reopen; since issue #764 never a message, which waits in
+#      DESK's inbox while this runner holds its lock) that brings DESK back after the stop holds DESK's lane lock while
+#      it waits for the layout lock, so desks up is refused "lifecycle command in progress". The runner then drops the layout lock,
 #      waits for the lane lock (FLEET_RESTART_LANE_LOCK_WAIT, 240 s, outside --timeout: DESK is already stopped), takes
 #      the layout lock again and reruns desks up, which finds DESK already live; a relaunch whose launch proof never
 #      passed (roster launchPending) is a FAIL, and step 3 still wants a new pane, the same session id and ROLE-CURRENT.
@@ -156,7 +157,9 @@ tell() { # one outcome line to DESK's inbox and ROUTE's (never fails the runner)
   case $desk:$1 in ROUTE:*" FAILED: "*|ROUTE:*" NOT DONE: "*) also=DECIDE ;; esac
   for to in "$desk" ROUTE $also; do
     case " $sent " in *" $to "*) continue ;; esac; sent="$sent $to"
-    python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
+    # issue #764: a message never reopens a desk this runner holds, but the runner's own lines may (a FAILED one brings
+    # a desk it stopped back)
+    FLEET_RESTART_RUNNER=$$ python3 "$ROOT/lib/fleet_mesh.py" send desk-restart "$to" "$1" >/dev/null 2>&1 || log "WARN could not message $to"
   done
 }
 claude_status() { # session id -> busy|idle|... from Claude's sessions/*.json, or nothing when no file names it
@@ -566,8 +569,8 @@ runner() {
   log "running fleet ${up[*]}"
   local upout=$STATE/log/desk-restart-$desk.up.out why_up
   set +e; env -u FLEET_ROLE -u FLEET_NAME FLEET_DESKS_LOCK_HOLDER=$$ "$FLEET" "${up[@]}" 2>&1 | tee "$upout" | tee -a "$LOG"; rc=${PIPESTATUS[0]}; set -e
-  # issue #569: a message that reached DESK after the stop reopens it (fleet reopen --for-message), holding DESK's lane
-  # lock while it waits for the layout lock this runner holds, so this desks up is refused. Let go of the layout lock,
+  # issue #569: another lifecycle command that brought DESK back after the stop (a manual fleet reopen; a message no
+  # longer does, issue #764) holds DESK's lane lock while it waits for the layout lock this runner holds, so this desks up is refused. Let go of the layout lock,
   # wait (bounded) for the lane lock, take the layout lock again and run desks up once more: it finds DESK already live
   # (the verdict below still wants a new pane on DESK's own session, and ROLE-CURRENT), or brings it back itself.
   local lend=$(( $(date +%s) + ${FLEET_RESTART_LANE_LOCK_WAIT:-240} )) lh2
