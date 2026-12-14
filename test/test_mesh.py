@@ -142,9 +142,18 @@ class MeshBase(unittest.TestCase):
         with open(os.path.join(self.state, "decisions.jsonl")) as f:
             return [json.loads(x) for x in f if x.strip()]
 
+    def sent(self, frm, to):  # issue #776: ` (sent <at>)` of the newest inbox row from frm, read from the file itself
+        try:
+            with open(os.path.join(self.state, "inbox", to + ".jsonl")) as f:
+                rows = [json.loads(x) for x in f if x.strip()]
+        except FileNotFoundError:
+            rows = []
+        at = next((r.get("at") for r in reversed(rows) if r.get("from") == frm), None)
+        return " (sent %s)" % at if at else ""
+
     def note(self, frm, to):  # the wake line, built from the test's own state dir, not from fleet_mesh
-        return "[fleet] message from %s: run peer_inbox to read it (no peer_inbox tool? read %s)" % (
-            frm, os.path.join(self.state, "inbox", to + ".jsonl"))
+        return "[fleet] message from %s: run peer_inbox to read it%s (no peer_inbox tool? read %s)" % (
+            frm, self.sent(frm, to), os.path.join(self.state, "inbox", to + ".jsonl"))
 
     def test_mesh_lane_gets_the_short_wake_line(self):
         """mesh=yes (launch record passes fleet_mesh.py) types no fallback; a mesh=no lane gets it."""
@@ -153,7 +162,9 @@ class MeshBase(unittest.TestCase):
             fh.write("exec claude --mcp-config /tmp/m.json  # fleet_mesh.py serve\n")
         self.assertTrue(mesh.has_mesh("cl", self.roster["cl"]))
         mesh.deliver("alpha", "cl", "hi")
-        self.assertEqual(keys(self.tmux)[0][-1], "[fleet] message from alpha: run peer_inbox to read it")
+        self.assertEqual(keys(self.tmux)[0][-1], "[fleet] message from alpha: run peer_inbox to read it"
+                         + self.sent("alpha", "cl"))
+        self.assertRegex(self.sent("alpha", "cl"), r"^ \(sent \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)$")
         # control: kiro lane with no fleet server in its config and no roster flag
         self.assertFalse(mesh.has_mesh("ki", self.roster["ki"]))
         self.assertEqual(mesh.wake_note("alpha", "ki", self.roster["ki"]), self.note("alpha", "ki"))

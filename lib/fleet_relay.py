@@ -439,7 +439,8 @@ def send(frm, to, text, *, stable_id=None):
         if existing is None:
             seq = _next_seq(fleet)
             item = {"kind": "msg", "id": stable_id or secrets.token_hex(16), "from": cfg["self"]["name"], "to": fleet,
-                    "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "text": text}
+                    "from_lane": frm, "to_lane": lane, "seq": seq, "ts": int(time.time()), "sentAt": mesh.now(),
+                    "text": text}  # sentAt (#776): `ts` is a header field, so seal() drops it from the body
             _append_item(item)
         else:
             fields = ("kind", "from", "to", "from_lane", "to_lane", "text")
@@ -588,6 +589,21 @@ def _gap_bound():
         return float(DEFAULT_GAP_S)
 
 
+def peer_sent_at(inner):
+    """The sender fleet's send time of a relayed message (#776), or None. It is peer data: only a strict UTC ISO string
+    is kept, and a time ahead of this clock is clamped to now, so an age never reads negative."""
+    ts = inner.get("sentAt")
+    if not isinstance(ts, str) or not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", ts):
+        return None
+    try:
+        when = mesh._parse_ts(ts)
+    except Exception:  # noqa: BLE001 - peer data
+        return None
+    if not when:
+        return None
+    return mesh.now() if when > time.time() else ts
+
+
 def _process(cfg, fleet, msg_id, inner, refusal=None):
     """Deliver one in-order message (or refuse it), record it as seen, then ack it. Caller holds the peer lock."""
     lane, from_lane, text = inner["to_lane"], inner["from_lane"], inner["text"]
@@ -608,7 +624,8 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
             status, detail = "refused", "INBOX-INTAKE takes mail and chat from account routing only"
         else:
             to = mesh.orch_name() if lane == DOOR else lane
-            detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, text, message_id="relay-%s-%s" % (fleet, msg_id))
+            detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, text, message_id="relay-%s-%s" % (fleet, msg_id),
+                                  sent_at=peer_sent_at(inner))
             status = "queued" if detail.startswith("queued") else "delivered"
     except OSError as exc:
         raise DeliveryStorageError() from exc

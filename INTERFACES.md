@@ -114,7 +114,10 @@ roster.json            {"<name>": {"name","cli","mode","pane","session_id","port
                        session_id: claude uuid | codex thread uuid | opencode "ses_..." | kiro "sess_<uuid>" | agy conversation uuid | null until known
 inbox/<name>.jsonl     one JSON per line: {"id","at","from","to","text"} (+ "via":"native" for a mirror copy,
                        + "native":"pending" for a Claude to Claude peer_send waiting for its SendMessage,
-                       + "quiet":"self"|"record-only" for a row written with no wake, issue #698)
+                       + "quiet":"self"|"record-only" for a row written with no wake, issue #698,
+                       + "sentAt" (UTC ISO) on a relayed row: the sender fleet's send time, while "at" is when this
+                       fleet wrote the row, issue #776). peer_inbox and `fleet inbox` print a row as
+                       `[sent <sentAt or at>, <age> ago] from X: text` (`[sent ?]` when the row has no time)
 inbox/<name>.native    ids of "native":"pending" lines whose SendMessage the mirror hook saw (no typed wake for them)
 wake/<name>.woken      inbox line count covered by the last typed pointer (the deferred waker never types twice for them)
 wake/<name>.lock       flock held by the one deferred waker of a lane (`fleet_mesh.py wake-later <name>`)
