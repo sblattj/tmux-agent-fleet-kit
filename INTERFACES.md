@@ -1622,8 +1622,12 @@ back but the relay's own acks. Ingest (primary INBOX) and the conflict check bui
   start (up to `to` + 1 day). A failed source or one with no covered window cancels nothing; an event that is over is
   forgotten, not cancelled; one past the window is kept as unknown. Every `full_every_hours` all live upserts go again. Records are deltas: the receiver
   never infers a cancel from absence. A transfer that failed, or whose spool is gone before its delivered ack, is sent
-  again on the next run. State: `$FLEET_STATE/calendar/forward-state.json` (0600; per uid a content hash, source and
-  start and end; transfers in flight; the last run's counts), inside `calendar/`, which the relay never sends.
+  again on the next run. One the primary refused as automatic forwarding it has not turned on (a personal primary,
+  #577; the detail holds `takes no automatic forwarding`) holds the forward: `held: {until, tries, reason}` in the
+  state, runs before `until` send nothing and print `calendar forward: held until <until>: <reason>` (exit 0), the wait
+  is 600 s doubling per refusal up to 3600 s, and a delivered transfer drops `held`. `status` prints the same line.
+  State: `$FLEET_STATE/calendar/forward-state.json` (0600; per uid a content hash, source and start and end;
+  transfers in flight; the last run's counts; `held`), inside `calendar/`, which the relay never sends.
 - **Wire.** `send_file("INBOX", "INBOX@<primary>", [cal-events.jsonl])` from a 0600 spool in
   `$FLEET_STATE/cal-forward-out/` (removed once the relay has its copy), then one relay message from INBOX to
   `INBOX@<primary>`: `CAL-EVENT <xfer> cal-events.jsonl from <fleet>: N records (U upsert, C cancel)`. The notice and
@@ -3838,8 +3842,10 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
 - Mail and chat: the item is saved in `out/`, sent as a one-file transfer (`inbox-item.json`, at most 4 MiB) to lane
   `INBOX-INTAKE` (named `INBOX-INTAKE:1` in the manifest, so a kit without this path refuses it as an invalid lane), stored by
   the owner, acked, then deleted by the sender. The receiver needs `INBOX-INTAKE` in `peers.<sender>.allow`, `files` on, routing
-  on, and the account in its own list. It refuses otherwise (`account routing is off there`, `it does not list the account (any
-  more)`, and so on), and the sender keeps the item and tries again. An older receiver refuses with `its version does not take
+  on, and the account in its own list, and a personal receiver needs `auto_forward` on for a company or unset sender
+  (#577). It refuses otherwise (`account routing is off there`, `it does not list the account (any more)`, `it is a
+  personal fleet that takes no automatic forwarding from this one`, and so on), and the sender keeps the item and tries
+  again. An older receiver refuses with `its version does not take
   mail and chat yet`. A plain message or file to `INBOX-INTAKE` is refused.
 - Limits: 1000 received items and 256 MiB per peer in `in/`, 256 MiB in `out/`, 3 transfers in flight per owner; at a limit new
   items wait at their source.

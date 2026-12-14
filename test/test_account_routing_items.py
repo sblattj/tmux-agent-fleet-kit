@@ -285,6 +285,27 @@ class TestItems(RoutingBase):
         self.assertEqual((len(self.waiting_lines()), len(self.waiting_lines("arrived"))), (1, 1))
         self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
 
+    def test_a_personal_owner_without_auto_forward_keeps_the_item_and_names_why(self):
+        """#577, Q1101 a: the owner is a personal fleet that has not turned on this company fleet's forwarding."""
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS, "Can you keep secret-widget?"))
+        self.poll(self.a)
+        path = Path(self.b.state, "relay.json")
+        cfg = json.loads(path.read_text())
+        cfg["self"]["type"] = "personal"
+        path.write_text(json.dumps(cfg))
+        self.relay_rounds()
+        self.relay_rounds()
+        row = json.loads(self.inbox(self.a, "routing", "status", "--json").stdout)["waiting"]["bravo"]
+        self.assertEqual((row["items"], row["reason"]),
+                         (1, "it is a personal fleet that takes no automatic forwarding from this one"))
+        self.assertEqual(self.files_with("secret-widget", self.b), [])
+        cfg["peers"]["alpha"]["auto_forward"] = True
+        path.write_text(json.dumps(cfg))
+        self.edit_owner(next=0)
+        self.relay_rounds()
+        self.assertEqual((self.outgoing(), len(self.poll(self.b)), self.poll(self.b)), ([], 1, []))
+
     def test_refusals_are_kept_retried_and_named(self):
         self.claim()
         self.export(self.a, "mail", self.mail(1, THEIRS, "Can you keep secret-widget?"))
