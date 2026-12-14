@@ -18,7 +18,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/fleet-test-octools.XXXXXX")
 trap 'rm -rf "$T"' EXIT   # the live config may hold a copied provider key: never keep it
 fails=0
 t() { local l=$1; shift; if "$@" >/dev/null 2>&1; then echo "PASS $l"; else echo "FAIL $l"; fails=$((fails + 1)); fi; }
-OCENV=(env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state")
+OCENV=(env -u OPENCODE_CONFIG -u OPENCODE_CONFIG_DIR -u OPENCODE_CONFIG_CONTENT -u CODEX_HOME -u FLEET_STATE XDG_DATA_HOME="$T/data" XDG_STATE_HOME="$T/state")
 
 mkdir -p "$T/xdg/opencode" "$T/data"; echo '{}' > "$T/xdg/opencode/opencode.json"
 t "isolated install --bypass exits 0" "${OCENV[@]}" HOME="$T/install-home" FLEET_CONFIG_DIR="$T/xdg/fleet" XDG_CONFIG_HOME="$T/xdg" FLEET_OC_CONFIG_DIR="$T/xdg/opencode" \
@@ -55,7 +55,7 @@ verdict_retry() {  # an opencode run that dies under load prints nothing; retry 
   for n in 1 2 3; do v=$(verdict "$@" 2>/dev/null); [ -n "$v" ] && break; done
   printf '%s' "$v"
 }
-for a in fleet-worker fleet-route fleet-decide fleet-watch fleet-learn build plan general; do
+for a in fleet-worker fleet-route fleet-decide fleet-auth fleet-inbox fleet-outbox build plan general; do  # #749: WATCH and LEARN are retired (1.0), their agents are no longer installed
   v=$(verdict_retry "$T/xdg" "$a"); t "resolver: $a denies fleet-probe_* (got $v)" test "$v" = deny
 done
 v=$(verdict_retry "$T/xdg" fleet-probe); t "resolver: control: fleet-probe allows its verbs (got $v)" test "$v" = allow
