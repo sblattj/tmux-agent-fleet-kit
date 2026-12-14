@@ -24,7 +24,8 @@
 #   - turns off Claude's two install-a-plugin dialogs in ~/.claude.json (lspRecommendationDisabled,
 #     claudeCodeHints.disabled): they take over a lane's prompt, so wakes defer until someone answers (#69)
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli claude`)  --prefix DIR (default $HOME/.local)  --mesh  --trust DIR  --trust-only
-#   --mesh   also register the fleet-mesh MCP server user-wide (the plugin already serves it as plugin:fleet:fleet)
+#   --mesh   also register the fleet-mesh MCP server user-wide (the plugin already serves it as plugin:fleet:fleet,
+#            so with the plugin on every session loads the mesh twice; fleet doctor install flags that, #756)
 #   --trust  mark DIR as trusted in ~/.claude.json (/goal needs a trusted workspace)
 #   --trust-only  with --trust: only mark the dir trusted, install nothing else
 #   --no-cdp-toolkit  skip installing the pinned cdp-toolkit

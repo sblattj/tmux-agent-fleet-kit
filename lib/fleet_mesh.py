@@ -270,7 +270,8 @@ def _has_fleet(doc, key="mcpServers"):
 
 def has_mesh(name, entry):
     """True when the lane's CLI was given the fleet MCP (so it has peer_inbox). Evidence, in order: the roster's
-    `mesh` bool; claude: the launch record ($FLEET_STATE/launch/<name>.sh passes --mcp-config with fleet_mesh.py),
+    `mesh` bool; claude: the launch record ($FLEET_STATE/launch/<name>.sh passes --mcp-config with fleet_mesh.py, or
+    --plugin-dir, whose plugin serves the mesh as plugin:fleet:fleet, issue #756),
     a user or per-project mcpServers.fleet in ~/.claude.json ($FLEET_CLAUDE_JSON), or <dir>/.mcp.json; codex,
     opencode, kiro, agy: a fleet server in the CLI's global MCP config."""
     m = entry.get("mesh")
@@ -280,8 +281,9 @@ def has_mesh(name, entry):
     if cli == "claude":
         try:
             with open(os.path.join(state_dir(), "launch", "%s.sh" % name)) as f:
-                if "fleet_mesh.py" in f.read():
-                    return True
+                rec = f.read()
+            if "fleet_mesh.py" in rec or "--plugin-dir" in rec:
+                return True
         except OSError:
             pass
         doc = _read_json(os.environ.get("FLEET_CLAUDE_JSON") or os.path.join(home, ".claude.json"))

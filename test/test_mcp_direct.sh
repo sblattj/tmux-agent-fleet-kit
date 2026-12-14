@@ -71,7 +71,7 @@ dry() { "$F" launch --dry-run --dir "$T" "$@" 2>&1; }
 out=$("$F" mcp ls)
 has "no config: ls says missing" "$out" "missing: no direct MCP servers"
 out=$(dry --cli claude W1 prompt "$T/prompt.txt")
-eq "no config: claude --mcp-config has only fleet" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys')" '["fleet"]'
+eq "no config: claude gets no --mcp-config (the --plugin-dir plugin serves the mesh, #756)" "$(argafter --mcp-config "$out")" ""
 
 # ---- (2) a config: role lists, ${HOME} and ~ expanded, env passed
 cat > "$CFG" <<'EOF'
@@ -92,24 +92,24 @@ has "ls: worker row" "$out" "worker  inj, gws"
 has "ls: route falls back to * (none)" "$out" "route   -"
 out=$(dry --cli claude W1 prompt "$T/prompt.txt")
 mc=$(argafter --mcp-config "$out")
-eq "claude worker: fleet + inj + gws, in order" "$(printf '%s' "$mc" | jq -c '.mcpServers|keys_unsorted')" '["fleet","inj","gws"]'
+eq "claude worker: inj + gws, in order, no launcher fleet entry (#756)" "$(printf '%s' "$mc" | jq -c '.mcpServers|keys_unsorted')" '["inj","gws"]'
 eq "claude worker: \${HOME} expanded in command" "$(printf '%s' "$mc" | jq -r .mcpServers.inj.command)" "$HOME/bin/fake-mcp"
 eq "claude worker: ~ expanded in args" "$(printf '%s' "$mc" | jq -r '.mcpServers.inj.args[0]')" "$HOME/x"
 eq "claude worker: env expanded" "$(printf '%s' "$mc" | jq -r .mcpServers.inj.env.BASE)" "$HOME/b"
-eq "claude worker: fleet mesh kept as is" "$(printf '%s' "$mc" | jq -r '.mcpServers.fleet.args[0]')" "$SRC/lib/fleet_mesh.py"
+eq "claude worker: no fleet mesh in --mcp-config (#756)" "$(printf '%s' "$mc" | jq -r '.mcpServers.fleet // "none"')" "none"
 has "claude worker: plugin dir still passed" "$out" "--plugin-dir"
 out=$(dry --cli claude --role auth A1 prompt "$T/prompt.txt")
-eq "claude auth: fleet + inj" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys_unsorted')" '["fleet","inj"]'
+eq "claude auth: inj" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys_unsorted')" '["inj"]'
 out=$(dry --cli claude --role route R1 prompt "$T/prompt.txt")
-eq "claude route (*): only fleet" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys')" '["fleet"]'
+eq "claude route (*): no --mcp-config" "$(argafter --mcp-config "$out")" ""
 
 # ---- (3) --mcp, --mcp-only, --no-mcp
 out=$(PATH=$HOME/bin:$PATH; ln -sf "$HOME/bin/fake-mcp" "$HOME/bin/fake-mcp-on-path"; dry --cli claude --mcp extra W1 prompt "$T/prompt.txt")
-eq "--mcp adds to the role list" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys_unsorted')" '["fleet","inj","gws","extra"]'
+eq "--mcp adds to the role list" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys_unsorted')" '["inj","gws","extra"]'
 out=$(dry --cli claude --mcp-only gws W1 prompt "$T/prompt.txt")
-eq "--mcp-only replaces the role list" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys_unsorted')" '["fleet","gws"]'
+eq "--mcp-only replaces the role list" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys_unsorted')" '["gws"]'
 out=$(dry --cli claude --no-mcp W1 prompt "$T/prompt.txt")
-eq "--no-mcp: only fleet" "$(argafter --mcp-config "$out" | jq -c '.mcpServers|keys')" '["fleet"]'
+eq "--no-mcp: no --mcp-config" "$(argafter --mcp-config "$out")" ""
 out=$(dry --cli claude --mcp nosuch W1 prompt "$T/prompt.txt"); r=$?
 has "--mcp unknown server: FAIL names it" "$out" "server nosuch is not defined"
 out=$(dry --cli claude --mcp extra W1 prompt "$T/prompt.txt")

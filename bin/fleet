@@ -597,6 +597,15 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   fi
   local pserv=()
   [ "$cli" != claude ] || mesh=$ROOT/lib/fleet_mesh.py
+  # issue #756: a non-probe claude lane gets plugin-dir (acp_claude_meta), whose plugin serves the mesh, so the host's
+  # own fleet server goes in only when a settings scope blocks the plugin's (lib/fleet_claude_mesh.py)
+  if [ "$cli" = claude ] && [ "$role" != probe ]; then
+    local meshsrc
+    meshsrc=$(python3 "$ROOT/lib/fleet_claude_mesh.py" launcher-entry --dir "$dir" --settings "$rdir/$role.claude.json" 2>&1) \
+      || meshsrc="keep: lib/fleet_claude_mesh.py failed (${meshsrc##*$'\n'})"
+    if [ "$meshsrc" = plugin ]; then mesh=
+    else printf 'note: %s keeps the host fleet MCP server, the plugin mesh is blocked (%s)\n' "$name" "${meshsrc#keep: }" >&2; fi
+  fi
   # issue #318: a claude probe also gets the fleet-probe verbs, as the tmux probe's --mcp-config does
   if [ "$cli" = claude ] && [ "$role" = probe ]; then pserv=(--probe "$ROOT/lib/fleet_probe.py"); fi
   # opencode takes its direct servers from OPENCODE_CONFIG_CONTENT (opencode_lane_config), never a second copy in mcpServers
@@ -1644,15 +1653,22 @@ cmd_launch() {
         fi
         rflags="$rflags --tools Read,Grep,Glob,WebFetch --strict-mcp-config --mcp-config $(printf '%q' "$pmcp")"
       else
-        local mcpj
-        mcpj=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')
-        if [ -n "$mcpnames" ]; then # issue #87: the role's direct servers join the mesh in the one --mcp-config
+        # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
+        # install; it replaces an installed copy of the plugin for this session. Probe gets no plugin (above).
+        # issue #756: --plugin-dir alone starts the plugin's mesh (plugin:fleet:fleet), installed or not, so the
+        # launcher's own fleet entry would be a second server and every tool listed twice. It goes in only when a
+        # settings scope blocks the plugin's server (lib/fleet_claude_mesh.py); lane tools are mcp__plugin_fleet_fleet__*.
+        local mcpj='{"mcpServers":{}}' meshsrc
+        meshsrc=$(python3 "$ROOT/lib/fleet_claude_mesh.py" launcher-entry --dir "$dir" --settings "$rdir/$role.claude.json" 2>&1) \
+          || meshsrc="keep: lib/fleet_claude_mesh.py failed (${meshsrc##*$'\n'})"
+        if [ "$meshsrc" != plugin ]; then
+          printf 'note: %s keeps the launcher fleet MCP entry, the plugin mesh is blocked (%s)\n' "$name" "${meshsrc#keep: }" >&2
+          mcpj=$(jq -cn --arg m "$ROOT/lib/fleet_mesh.py" '{mcpServers:{fleet:{command:"python3",args:[$m,"serve"]}}}')
+        fi
+        if [ -n "$mcpnames" ]; then # issue #87: the role's direct servers go in the one --mcp-config
           mcpj=$(python3 "$ROOT/lib/fleet_mcp_direct.py" render --cli claude "${mcpargs[@]}" --base "$mcpj" 2>&1) || die "direct MCP: ${mcpj#FAIL }"
         fi
-        rflags="$rflags --mcp-config $(printf '%q' "$mcpj")"
-        # issue #79: the kit as a plugin, in place from this checkout, so the lane has the fleet:<name> skills with no
-        # install. It replaces an installed copy of the plugin for this session, and claude keeps ONE mesh server
-        # (the --mcp-config one, same command line), so the tools stay mcp__fleet__*. Probe gets no plugin (above).
+        if [ "$(jq '.mcpServers | length' <<< "$mcpj")" != 0 ]; then rflags="$rflags --mcp-config $(printf '%q' "$mcpj")"; fi
         rflags="$rflags --plugin-dir $(printf '%q' "$ROOT")"
       fi ;;
     codex)

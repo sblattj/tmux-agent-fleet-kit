@@ -56,7 +56,7 @@ t "meta: extraArgs.name names the session (claude -n, as --name)" bash -c 'jq -e
 t "meta: no extraArgs.n (the adapter dies: unknown option --n)" bash -c 'jq -e "$2.extraArgs | has(\"n\") | not" <<< "$1"' _ "$cfg" "$O"
 t "meta: disallowedTools has AskUserQuestion" bash -c 'jq -e "$2.disallowedTools | index(\"AskUserQuestion\")" <<< "$1"' _ "$cfg" "$O"
 t "meta: env carries the lane env (SKIPVAR kept, FLEET_MESH)" bash -c 'jq -e --arg k "$3" "$2.env[\$k] == \"1\" and ($2.env.FLEET_MESH | test(\"fleet_mesh.py$\"))" <<< "$1"' _ "$cfg" "$O" "$SKIPVAR"
-t "meta: mesh rides as mcpServers, not --mcp-config" bash -c 'jq -e "(.mcpServers | length) >= 1 and ($2.extraArgs | has(\"mcp-config\") | not)" <<< "$1"' _ "$cfg" "$O"
+t "meta: no mesh in mcpServers next to plugin-dir, and no --mcp-config (the plugin serves it, #756)" bash -c 'jq -e "([.mcpServers[] | tostring | select(test(\"fleet_mesh.py\"))] | length) == 0 and ($2.extraArgs | has(\"mcp-config\") | not)" <<< "$1"' _ "$cfg" "$O"
 t "config: mode bypassPermissions" bash -c 'jq -e ".mode == \"bypassPermissions\"" <<< "$1"' _ "$cfg"
 out=$("$FLEET" launch --dry-run --cli claude --dir "$T" --transport acp --env FOO296=bar m2 prompt "$T/first.txt" 2>&1)
 t "meta: --env pairs join the meta env" bash -c 'printf "%s" "$1" | grep -q "\"FOO296\": \"bar\""' _ "$out"

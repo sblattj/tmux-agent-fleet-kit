@@ -671,14 +671,68 @@ def check_mcp():
     except (OSError, ValueError):
         return [item("mcp", "fleet MCP entry", cj, "foreign", None, "~/.claude.json is not plain JSON")]
     if not srv:
-        return [item("mcp", "fleet MCP entry", cj, "optional", None, "not registered user-wide; the fleet plugin serves it (plugin:fleet:fleet) and lanes get it from fleet launch (--mcp-config). A user-wide entry: fleet install claude --mesh")]
+        return [item("mcp", "fleet MCP entry", cj, "optional", None, "not registered user-wide; the fleet plugin serves it (plugin:fleet:fleet) in lanes too (they get --plugin-dir, #756). A user-wide entry next to the plugin loads it twice")]
     want = os.path.join(ROOT, "lib", "fleet_mesh.py")
     args = [os.path.realpath(a) if os.path.isabs(a) else a for a in (srv.get("args") or [])]
+    twice = mesh_twice_user()
+    if twice:  # issue #756: the plugin serves the mesh too, so every session of yours lists each tool twice
+        return [item("mcp", "fleet MCP entry", cj, "foreign", "claude mcp remove --scope user fleet", twice)]
     if os.path.realpath(want) in args:
         return [item("mcp", "fleet MCP entry", cj, "linked", detail="python3 %s serve" % want)]
     return [item("mcp", "fleet MCP entry", cj, "foreign",
                  "claude mcp remove --scope user fleet && fleet install claude --mesh",
                  "runs %s, not this kit" % " ".join([srv.get("command") or ""] + (srv.get("args") or [])))]
+
+
+def mesh_twice_user():
+    """issue #756: why the user-scope fleet entry loads the mesh a second time, or None. With fleet@fleet-kit enabled
+    the plugin serves it as plugin:fleet:fleet; unless a settings scope blocks that one, both load."""
+    sp = os.path.join(claude_dir(), "settings.json")
+    try:
+        with open(sp) as f:
+            on = (json.load(f).get("enabledPlugins") or {}).get(PLUGIN_ID) is True
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not on:
+        return None
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_claude_mesh
+    verdict, _ = fleet_claude_mesh.launcher_entry(None)
+    if verdict != "plugin":
+        return None
+    return ("the plugin %s already serves the mesh (plugin:fleet:fleet), so every Claude session loads it twice and lists "
+            "each tool as mcp__fleet__* and mcp__plugin_fleet_fleet__* (#756); remove this entry, or keep it and deny "
+            "the plugin's with {\"serverName\": \"plugin:fleet:fleet\"} in deniedMcpServers" % PLUGIN_ID)
+
+
+def check_mesh_twice():
+    """issue #756: a live lane launched before the fix loads the mesh twice (the launcher's fleet entry next to the
+    plugin). Only live roster lanes count: a parked or done lane's record is rewritten when it reopens, and a record
+    with no roster row (a forgotten lane) has nothing to fix. A standing desk restarts; other lanes park and reopen."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import fleet_claude_mesh
+    try:
+        with open(os.path.join(state_dir(), "roster.json")) as f:
+            roster = json.load(f)
+    except (OSError, ValueError):
+        roster = {}
+    if not isinstance(roster, dict):
+        roster = {}
+    items = []
+    for name, path in fleet_claude_mesh.twice(state_dir()):
+        e = roster.get(name)
+        if not isinstance(e, dict) or e.get("status") != "live":
+            continue
+        if e.get("role") in ("route", "decide", "auth", "outbox", "inbox"):
+            fix, how = "%s %s" % ("fleet desks restart", name), "a desk restart launches it with one"
+        else:
+            fix, how = "%s {0} && %s {0}".format(name) % ("fleet park", "fleet reopen"), "a park and reopen launch it with one"
+        items.append(item("mesh", "lane %s" % name, path, "stale", fix,
+                          "loads the fleet mesh twice: the launcher's fleet --mcp-config entry and the plugin's "
+                          "plugin:fleet:fleet (#756); " + how))
+    return items
 
 
 def lane_shell_env(base=None):
@@ -1424,7 +1478,7 @@ def doctor():
     items += check_skills() + check_rules(claude) + check_bins()
     items += check_desk_layout()  # issue #674
     if claude:
-        items += check_mcp() + check_rm_waiver() + check_rm_timeout()
+        items += check_mcp() + check_mesh_twice() + check_rm_waiver() + check_rm_timeout()
     if agy:
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:

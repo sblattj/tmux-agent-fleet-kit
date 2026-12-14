@@ -178,6 +178,18 @@ class MeshBase(unittest.TestCase):
         self.assertTrue(mesh.has_mesh("ki", self.roster["ki"]))
         self.assertFalse(mesh.has_mesh("ag", self.roster["ag"]))  # control: agy config absent
 
+    def test_has_mesh_plugin_dir_record(self):
+        """issue #756: a claude lane launched with --plugin-dir and no launcher fleet entry still has the mesh."""
+        cl = self.roster["cl"]
+        os.makedirs(os.path.join(self.state, "launch"))
+        rec = os.path.join(self.state, "launch", "cl.sh")
+        with open(rec, "w") as fh:
+            fh.write("exec claude --settings s.json\n")
+        self.assertFalse(mesh.has_mesh("cl", cl))  # control: neither the mesh nor the plugin
+        with open(rec, "w") as fh:
+            fh.write("exec claude --settings s.json --plugin-dir /kit\n")
+        self.assertTrue(mesh.has_mesh("cl", cl))
+
     def test_mesh_cli_lists_yes_and_no(self):
         os.makedirs(os.path.join(self.state, "launch"))
         with open(os.path.join(self.state, "launch", "cl.sh"), "w") as fh:
