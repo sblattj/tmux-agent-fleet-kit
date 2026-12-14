@@ -236,10 +236,14 @@ class TestTotpCheck(Case):
         self.assertIn("(True, \"password-injector (the lane's direct servers)\")", out)
 
     def test_control_without_lane_agent_mcp_json_is_not_counted(self):
+        # the half that must differ from test_agy_direct_switch_counts_mcp_json_before_launch: the same mcp.json with
+        # #666's switch off counts nothing, since that launch would attach none of its servers (#729)
         cfg = self.mcp_json(["fill_totp"])
-        rc, out = self.run_cmd([sys.executable, TOTP, "check", "--dir", self.work, "--lane", "AUTH"],
-                               FLEET_CONFIG_DIR=cfg)
-        self.assertEqual(rc, 1, out)  # agy on this tree attaches no mcp.json server, so it is not reachable
+        code = ("import sys; sys.path.insert(0, %r); import fleet_mcp_direct as d; d.AGY_DIRECT = False; "
+                "import fleet_auth_totp as t; print(t.check(workdir=%r, lane='AUTH'))" % (DOCTOR_LIB, self.work))
+        rc, out = self.run_cmd([sys.executable, "-c", code], FLEET_CONFIG_DIR=cfg)
+        self.assertIn("(False, ", out)
+        self.assertNotIn("direct servers)\")", out)
 
     def test_lane_agent_with_injector_lacking_totp_is_missing(self):
         self.lane_agent(["login"])
