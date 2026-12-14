@@ -9,15 +9,17 @@
         (@ai-sdk/openai-compatible, baseURL = endpoint, the model with limit.context = window, or 0 when unset so
         OpenCode leaves compaction to the compact plugin), `model` and `small_model` on it, the compaction, title and
         summary agents and every agent the user's global opencode.json pins to a model moved onto it (nothing leaves
-        the box), the goal plugin entry with its own compaction off (compactAtTokens 0) and the compact plugin entry
+        the box), every MCP server but the kit's fleet one (and [local_models] mcp) turned off and the skills
+        listing denied (permission.skill, unless [local_models] skills = true) so the opening request fits a local
+        window, the goal plugin entry with its own compaction off (compactAtTokens 0) and the compact plugin entry
         at the cap. lib/fleet_opencode_compact.py merge runs after this and keeps the lower of this cap and the
         [compact] threshold. A missing goal plugin is refused (exit 3), as a missing compact plugin is.
   python3 fleet_local_model.py cap      the cap a local lane gets on this box (one integer)
   python3 fleet_local_model.py is-local SPEC     exit 0 when SPEC names a local model, else 1
 
 Cap: [local_models] context_cap, kit default 75000 (fleet_roles.LOCAL_KIT_CAP), or "auto" = RAM in GiB x 1000
-tokens, floor 16000, ceiling 128000. With window set, the cap is at most 85% of it rounded down to 1000, so the
-plugin compacts before the server runs out of KV cache. RAM: $FLEET_LOCAL_RAM_GIB (tests), else the OS page count.
+tokens, floor 16000, ceiling 128000. With window set, the cap is at most 70% of it rounded down to 1000, so the
+plugin compacts before the server does (mlx-vlm's server compacts on its own at 75% of its limit). RAM: $FLEET_LOCAL_RAM_GIB (tests), else the OS page count.
 The API key is never written: api_key_env becomes OpenCode's `{env:NAME}` reference, else the placeholder "local".
 Env: FLEET_OC_GOAL_PLUGIN_DIR overrides the goal plugin dir (default
 ${XDG_DATA_HOME:-~/.local/share}/opencode-goal-pro-max-complete-plugin, where install/opencode.sh clones it).
@@ -36,7 +38,8 @@ GOAL_PLUGIN = "opencode-goal-pro-max-complete-plugin"
 AUTO_PER_GIB = 1000
 AUTO_FLOOR = 16000
 AUTO_CEILING = 128000
-WINDOW_SHARE = 0.85
+WINDOW_SHARE = 0.70
+KIT_MCP = ("fleet",)
 HELPER_AGENTS = ("compaction", "title", "summary")
 
 
@@ -121,6 +124,16 @@ def user_agents():
     return sorted(k for k, v in agents.items() if isinstance(v, dict) and v.get("model"))
 
 
+def user_mcp():
+    """MCP server names the user's global opencode.json declares (read only)."""
+    try:
+        with open(fleet_opencode_compact.user_config_path()) as f:
+            mcp = json.load(f).get("mcp") or {}
+    except (OSError, ValueError, AttributeError):
+        return []
+    return sorted(mcp) if isinstance(mcp, dict) else []
+
+
 def merge(occ, spec, t=None):
     t = table() if t is None else t
     name = name_of(spec, t=t)
@@ -151,6 +164,23 @@ def merge(occ, spec, t=None):
         cur["model"] = mid
         agents[a] = cur
     occ["agent"] = agents
+    # The opening request has to fit the local window: every tool schema and the skills listing ride in it. Only
+    # the kit's own MCP server (plus [local_models] mcp) stays on; the skills listing is off unless skills = true.
+    keep = set(KIT_MCP) | set(t.get("mcp") or [])
+    mcp = occ.get("mcp") if isinstance(occ.get("mcp"), dict) else {}
+    for m in sorted(set(user_mcp()) | set(mcp)):
+        if m in keep:
+            continue
+        cur = mcp.get(m) if isinstance(mcp.get(m), dict) else {}
+        cur["enabled"] = False
+        mcp[m] = cur
+    if mcp:
+        occ["mcp"] = mcp
+    if not t.get("skills"):
+        perm = occ.get("permission")
+        perm = perm if isinstance(perm, dict) else ({"*": perm} if isinstance(perm, str) else {})
+        perm["skill"] = "deny"
+        occ["permission"] = perm
     gref, cref = "file://" + gdir, "file://" + cdir
     plugins = [p for p in (occ.get("plugin") or []) if (p[0] if isinstance(p, list) and p else p) not in (gref, cref)]
     occ["plugin"] = plugins + [[gref, {"compactAtTokens": 0}], [cref, {"limit": cap(t)}]]
