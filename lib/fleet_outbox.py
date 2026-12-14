@@ -2554,8 +2554,8 @@ def stage_for_send(a, cfg):
     same send N still counts. Returns (staged, tab): staged true means the send must take --snapshot.
     Issue #711: it stages into an agent's tab only (the recorded stagedTab, else the only agent Teams tab), with
     --replace there, so an earlier try's text in that agent's box is replaced, never doubled; a box in a tab no agent
-    opened is never cleared. A draft already staged with this text in that tab is not staged again: the read-back
-    before the send checks the box."""
+    opened is never cleared. A draft already staged with this text in that tab (or, #768, with no agent tab, staged
+    with no tab) is not staged again: the read-back before the send checks the box."""
     with Locked():
         m = get(load_ledger(), a.id)
         if not living.stages_on_send(cfg, m):
@@ -2575,7 +2575,9 @@ def stage_for_send(a, cfg):
         tab = tabs.choose(a.id, None, m.get("stagedTab"), "stage into", open_tab=True)
     except Fail as e:
         raise Fail("send: %s; nothing was staged or sent and the approval still counts" % e)
-    if tab and m["state"] == "staged" and m.get("stagedSha") == m.get("sha") and m.get("stagedTab") == tab:
+    # issue #768: with no agent tab too, a draft already staged with this text (OUTBOX ran fleet outbox stage first) is
+    # not staged again into its full compose box; the --snapshot send's compare gate checks the box before the press
+    if m["state"] == "staged" and m.get("stagedSha") == m.get("sha") and m.get("stagedTab") == tab:
         return True, tab
     argv = living.stage_file_argv(cfg["adapter"])
     if tab:

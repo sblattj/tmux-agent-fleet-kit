@@ -16,6 +16,7 @@ THREAD='19:0a1b2c3d4e5f60718293a4b5c6d7e8f9@thread.v2'
 THREAD2='19:f1e2d3c4b5a60718293a4b5c6d7e8f90@thread.v2'
 THREAD3='19:00112233445566778899aabbccddeeff@thread.v2'
 THREAD4='19:ffeeddccbbaa99887766554433221100@thread.v2'
+THREAD5='19:0f1e2d3c4b5a69788796a5b4c3d2e1f0@thread.v2'
 
 cat > "$SB/whosaid" <<EOS
 #!/usr/bin/env bash
@@ -184,6 +185,20 @@ out=$(send loc5 2>&1); rc=$?
 eq "the same approval sends once the box is clear" 0 "$rc"
 eq "loc5 is sent" sent "$(state loc5)"
 eq "loc5 pressed once" 1 "$(presses loc5)"
+
+# ---- (7c) issue #768: OUTBOX staged the local draft first (fleet outbox stage, as its role says), so the compose box
+#      already holds exactly that text. Send N doesn't stage it again (whosaid would refuse a full box); it sends once,
+#      and whosaid's compare gate checks the box holds the approved text.
+local_draft loc6 "$THREAD5" "A sixth local draft, staged first."
+t "OUTBOX stages loc6 first" as_outbox "$FLEET" outbox stage loc6
+eq "loc6 is staged" staged "$(state loc6)"
+eq "loc6 was staged once" 1 "$(stages loc6)"
+preview loc6; t "approve loc6" approve loc6
+out=$(send loc6 2>&1); rc=$?
+eq "#768: send of a pre-staged local draft exits 0" 0 "$rc"
+eq "and loc6 is sent" sent "$(state loc6)"
+eq "and it was not staged a second time" 1 "$(stages loc6)"
+eq "and pressed once" 1 "$(presses loc6)"
 
 # ---- (8) control: a local draft with no thread is still refused before any card
 printf 'No thread.\n' > "$T/loc4.txt"
