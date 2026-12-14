@@ -17,6 +17,7 @@ unset FLEET_PROBE_ALLOW_UNVERIFIED  # test-only override for test_probe_live.sh;
 export FLEET_CLAUDE_BIN=$HERE/stubs/claude
 export FLEET_CODEX_BIN=$HERE/stubs/codex
 export FLEET_OPENCODE_BIN=$HERE/stubs/opencode
+export FLEET_OC_COMPACT_PLUGIN_DIR=${FLEET_OC_COMPACT_PLUGIN_DIR:-$HERE/stubs/opencode-compact-plugin}  # #742: alone, no compact plugin refuses an opencode launch (#704)
 export FLEET_DIR=$T
 export FLEET_CONFIG_DIR=$T/config  # issue #103: never the host's rules.env (a host in lanes scope changed every role-file check)
 unset FLEET_RULES_SCOPE
