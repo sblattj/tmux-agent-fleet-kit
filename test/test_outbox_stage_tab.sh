@@ -87,7 +87,7 @@ agent_tab() { jq -n --arg t "$1" '{backend:"chrome",targetId:$t,openedBy:"cli",k
   > "$CDP_ARTIFACT_DIR/origin-chrome-$1.json"; }
 echo '{"Browser":"stub"}' > "$FX/cdp/json/version"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
-python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$FX/cdp" >/dev/null 2>&1 &
+python3 "$(dirname "$0")/loopback_httpd.py" --port "$PORT" --directory "$FX/cdp" >/dev/null 2>&1 &  # no getfqdn at bind (#367, #727)
 HTTP_PID=$!
 trap 'kill $HTTP_PID 2>/dev/null; cleanup' EXIT
 export FLEET_CDP_URL=http://127.0.0.1:$PORT

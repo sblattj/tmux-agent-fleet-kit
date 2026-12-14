@@ -20,6 +20,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent / "lib")]
 import outbox_living_base as living  # noqa: E402
+from loopback_httpd import ThreadingServer  # no reverse DNS lookup at bind (#367, #727)  # noqa: E402
 
 TOKEN = "tok-Zq81-jira-4242-made-up"
 USER = "me@example.com"
@@ -64,7 +65,7 @@ class Stub(http.server.BaseHTTPRequestHandler):
 class JiraSend(living.LivingBase):
     def setUp(self):
         super().setUp()
-        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stub)
+        self.srv = ThreadingServer(("127.0.0.1", 0), Stub)
         self.srv.daemon_threads = True
         self.srv.requests, self.srv.mode = [], {}
         self.srv.arrived, self.srv.release = threading.Event(), threading.Event()
