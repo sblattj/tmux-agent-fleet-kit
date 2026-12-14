@@ -2,7 +2,13 @@
 
 ## Unreleased
 
+### Added
+
 - `fleet inbox routing status` shows the owner map (refs #495). A fleet with routing off printed `off` and nothing else, so a missing switch, an empty `accounts.json`, claims that never arrived and calls that name no account all looked the same. Status now prints how many accounts this fleet lists, whether claims are shared, each peer's claims (`fresh`, `stale`, `missing`, `excluded`, `off`, with a count) and whether calls and mail and chat from it are allowed, how many of the newest live transcripts carry `meta.account`, and while off the path to write to turn it on. `--json` gains `owners` and `liveAccounts`. Counts only: no account is printed. New `TestStatusOwnerMap` in `test/test_account_routing.py`.
+
+### Fixed
+
+- `fleet outbox add ID` refuses an ID that whosaid already lists, under the whosaid adapter format (fixes #751). It took the ID, sync then marked the local draft `whosaidCollision`, and the send card failed with "this ID belongs to a local draft and also exists in whosaid". Now add exits 1 up front, names the clash and says to use a new id, and writes nothing. An update of an existing local draft, a free ID and an adapter that can't be read are unchanged (sync still catches a clash then). New test `test_outbox_add_whosaid_id_collision.py`. From a peer fleet's report.
 
 ## v1.0.18 (2026-12-14)
 

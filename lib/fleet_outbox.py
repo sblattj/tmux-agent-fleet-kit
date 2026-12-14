@@ -944,6 +944,18 @@ def open_in_chat(d, app, thread, chat, but=None):
                    and living.same_chat(x, app, thread, chat)), key=lambda x: x.get("createdAt") or "")
 
 
+def whosaid_listed_ids():
+    """The ids whosaid lists now, under the whosaid adapter format (a collision guard for add, issue #751). An adapter
+    that is missing, can't be run or prints something unreadable gives no ids: sync still marks a clash later."""
+    try:
+        ad = load_config()["adapter"]
+        if ad["format"] != "whosaid" or not ad["list"]:
+            return set()
+        return {r["id"] for r in normalize("whosaid", run_adapter("list", ad["list"]))[0]}
+    except Fail:
+        return set()
+
+
 def cmd_add(a):
     check_id(a.id)
     text = None
@@ -967,10 +979,15 @@ def cmd_add(a):
             check_attachment(path)
     if a.mention is not None or a.clear_mentions:
         metadata["mentions"] = check_mentions(a.mention or [])
+    whosaid_ids = whosaid_listed_ids()
     with Locked():
         d = load_ledger()
         living.refuse_damaged(d, a.id)
         cur = d.get(a.id)
+        if not cur and a.id in whosaid_ids:
+            raise Fail("%s is already a draft in whosaid: a local draft and a whosaid draft can't share one id (the send "
+                       "card would be refused). Use a new id for this text, or work on the whosaid draft there; nothing "
+                       "was written" % a.id)
         if living.in_merge(cur):
             return living.add_part(d, a, cur, text, sha, metadata)
         if cur and not allowed(cur, "add"):
