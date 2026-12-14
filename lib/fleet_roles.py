@@ -76,6 +76,13 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   [compact.codex]        # per-CLI override (claude, codex, opencode, kiro, agy); wins over [compact] for that CLI
   threshold = 150000
 
+  [local_models]         # issue #760: OpenCode lanes on a model served on the box (off by default; --model local[:NAME])
+  enabled = true         # kit default false
+  endpoint = "http://127.0.0.1:8090/v1"   # an OpenAI-compatible base URL
+  default = "local-a"    # what --model local picks; models = ["local-a", "local-b"] is an optional allow list
+  window = 65536         # optional: the server's context window; the cap is at most 85% of it
+  context_cap = 75000    # kit default 75000, or "auto" (RAM GiB x 1000, 16000..128000); api_key_env = "NAME" optional
+
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
   worker = "codex"       # optional override; --cli wins; --needs monitor forces Claude
@@ -118,11 +125,15 @@ KIT_MODEL = {"claude": "opus"}
 # issue #345: the kit's own wake per role (unset for the rest: today's role-file duties). INBOX polls, so it needs a
 # timer; the cost-mode wake preset never names it, so the mode never turns its poll into event
 KIT_WAKE = {"inbox": "cron:15m"}
-TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact")
+TABLES = ("model", "effort", "wake", "idle_park", "register_renew", "cli", "compact", "local_models")
 CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 # Q844: [compact] threshold and [compact.CLI] threshold, the token count kit-launched lanes and desks compact at
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
 COMPACT_KEYS = ("threshold",)
+# issue #760: [local_models], OpenCode lanes on a model served on the box itself (off by default; lib/fleet_local_model.py)
+LOCAL_MODEL_KEYS = ("enabled", "endpoint", "default", "models", "window", "context_cap", "api_key_env")
+_LOCAL_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
+_ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 KIT_COMPACT_THRESHOLD = 175000
 # issue #700, Q996: no kit-launched lane's context grows past COMPACT_CAP. Every CLI checks its limit between model
 # steps, so one large step (a big tool result) can carry a lane past it; the kit default for those CLIs leaves room
@@ -131,6 +142,7 @@ KIT_COMPACT_THRESHOLD = 175000
 # lib/fleet_kiro_compact.py, lib/fleet_opencode_compact.py, lib/fleet_compact_cap.py for --env values).
 COMPACT_CAP = 200000
 KIT_CLI_COMPACT_THRESHOLD = {}  # per-CLI kit defaults; none differ from KIT_COMPACT_THRESHOLD now
+LOCAL_KIT_CAP = 75000           # issue #760: a local-model lane's context cap when [local_models] context_cap is unset
 COMPACT_MIN = 10000              # below this a lane would spend its turns compacting
 # issue #603: Claude Code reads CLAUDE_CODE_AUTO_COMPACT_WINDOW as a context window and compacts at that window minus a
 # fixed autocompact buffer. Measured on Claude Code 2.1.345 with `claude -p /context`: "Autocompact buffer 33k" at
@@ -520,6 +532,33 @@ def _validate_compact(doc, s):
                 cli, floor, "raise it" if name != "compact" else "raise it or add [compact.%s] threshold" % cli))
 
 
+def _validate_local_models(doc, s):
+    """issue #760: [local_models] keys, each checked on its own so one bad key costs only itself."""
+    if "local_models" not in doc:
+        return
+    t = doc["local_models"]
+    for k, (v, n) in t.items():
+        key = "local_models.%s" % k
+        if k not in LOCAL_MODEL_KEYS:
+            raise RolesError(n, key, "unknown key (%s)" % ", ".join(LOCAL_MODEL_KEYS))
+        if k == "enabled" and not isinstance(v, bool):
+            raise RolesError(n, key, "true or false (kit default false)")
+        if k == "endpoint" and not (isinstance(v, str) and re.match(r"^https?://[^\s]+$", v)):
+            raise RolesError(n, key, "an http(s) base URL of an OpenAI-compatible server, e.g. \"http://127.0.0.1:8090/v1\"")
+        if k == "default" and not (isinstance(v, str) and _LOCAL_NAME.match(v)):
+            raise RolesError(n, key, "a model name the endpoint serves, e.g. \"local-a\"")
+        if k == "models" and not (isinstance(v, list) and v and all(isinstance(x, str) and _LOCAL_NAME.match(x) for x in v)):
+            raise RolesError(n, key, "a list of model names, e.g. [\"local-a\", \"local-b\"]")
+        if k == "window" and not (_is_int(v) and v >= 16000):
+            raise RolesError(n, key, "the server's context window in whole tokens, at least 16000")
+        if k == "context_cap" and not (v == "auto" or (_is_int(v) and COMPACT_MIN <= v <= COMPACT_CAP)):
+            raise RolesError(n, key, "\"auto\" or whole tokens from %d to %d (kit default %d)"
+                             % (COMPACT_MIN, COMPACT_CAP, LOCAL_KIT_CAP))
+        if k == "api_key_env" and not (isinstance(v, str) and _ENV_NAME.match(v)):
+            raise RolesError(n, key, "the name of an env var holding the key (never the key itself)")
+    s["local_models"] = {k: v for k, (v, _) in t.items()}
+
+
 def compact_file_threshold(cli=None, settings=None):
     """The raw roles.toml value for CLI ([compact.CLI], else [compact]), uncapped, or None."""
     s = load()[0] if settings is None else settings
@@ -600,6 +639,7 @@ def validate(doc):
     _validate_cli_tables(doc, s)
     _check_agy_tiers(doc, s)
     _validate_compact(doc, s)
+    _validate_local_models(doc, s)
     if "wake" in doc:
         t = doc["wake"]
         _role_keys(t, "wake", ROLES)
