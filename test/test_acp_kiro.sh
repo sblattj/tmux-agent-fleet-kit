@@ -74,7 +74,10 @@ LH=$FLEET_STATE/acp/kiro/k1
 t "roster kiroHome is the lane's own home" test "$(rj k1 kiroHome)" = "$LH"
 t "lane home: allow-all preset at user scope" test "$(cat "$LH/settings/permissions.yaml")" = "$(printf 'rules: []\npolicies:\n  - allow-all')"
 t "lane home: role agent fleet-worker with its deny rules" jq -e '[.permissions.rules[] | select(.effect == "deny") | .match[]] | index("fleet launch*")' "$LH/agents/fleet-worker.json"
-t "lane home: every role agent (a mode switch finds them)" test "$(ls "$LH/agents" | grep -c '^fleet-.*\.json$')" -ge 9
+# every role with a kiro agent but the 1.0 desks #653 retired (gone on a fresh state, so not written: #728)
+want=$(cd "$HERE/../roles" && ls *.kiro.json | sed 's/\.kiro\.json$//' | grep -cvxE 'watch|learn|listen|browse')
+t "lane home: every role agent (a mode switch finds them)" test "$(ls "$LH/agents" | grep -c '^fleet-.*\.json$')" -ge "$want"
+t "lane home: no agent for a retired 1.0 desk (#653)" test -z "$(ls "$LH/agents" | grep -E '^fleet-(watch|learn|listen|browse)\.json$')"
 t "lane home: steering carries the fleet rules" grep -q 'Fleet operating rules' "$LH/steering/AGENTS.fleet.md"
 t "lane home: fleet-worker's server enables fleet_call" jq -e '.mcpServers.fleet.args | (.[0] | endswith("lib/fleet_mesh.py")) and .[1:] == ["serve","--kiro"]' "$LH/agents/fleet-worker.json"
 t "lane home: the human's own MCP server kept" jq -e '.mcpServers.theirs' "$LH/settings/mcp.json"

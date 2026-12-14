@@ -405,7 +405,11 @@ done
 for r in $OLD_ROLES; do
   t "installers wrote no fleet-$r profile (codex, kiro, opencode)" bash -c 'test ! -e "$1/.codex/fleet-$2.config.toml" && test ! -e "$1/.kiro/agents/fleet-$2.json" && ! jq -e --arg r "fleet-$2" ".agent|has(\$r)" "$1/.config/opencode/opencode.json" >/dev/null' _ "$IH" "$r"
 done
-for r in watch learn route decide worker; do
+# issue #653: a retired 1.0 desk that is gone (a fresh state counts) gets no profile from the installers (#728)
+for r in watch learn; do
+  t "installers wrote no fleet-$r profile, a desk retired in 1.0 (codex, kiro, opencode)" bash -c 'test ! -e "$1/.codex/fleet-$2.config.toml" && test ! -e "$1/.kiro/agents/fleet-$2.json" && ! jq -e --arg r "fleet-$2" ".agent|has(\$r)" "$1/.config/opencode/opencode.json" >/dev/null' _ "$IH" "$r"
+done
+for r in route decide worker; do
   t "install/codex.sh wrote fleet-$r.config.toml" bash -c 'cmp -s <(sed "s|@FLEET_ROOT@|$1|g" "$2") "$3"' _ "$ROOT" "$ROOT/roles/$r.codex.toml" "$IH/.codex/fleet-$r.config.toml"
   t "install/kiro.sh wrote agents/fleet-$r.json (name fleet-$r)" jq -e --arg n "fleet-$r" '.name==$n' "$IH/.kiro/agents/fleet-$r.json"
   t "install/opencode.sh merged agent fleet-$r" jq -e --arg r "fleet-$r" '.agent[$r].prompt | endswith("/roles/" + ($r|ltrimstr("fleet-")) + ".md}")' "$IH/.config/opencode/opencode.json"

@@ -44,6 +44,7 @@ for scope in global lanes; do
     bad=
     for rf in "$KIT"/roles/*.agy.md; do
       r=$(basename "$rf" .agy.md); [ -f "$KIT/roles/$r.md" ] || continue
+      case " watch learn listen browse " in *" $r "*) continue ;; esac  # #653: gone 1.0 desks get no role file (#728)
       for py in plain notoml; do
         [ "$py" = plain ] || [ "$cli" = codex ] || continue
         if [ "$py" = plain ]; then got=$(python3 "$KIT/lib/fleet_role_text.py" "$cli" "$r" 2>&1)
