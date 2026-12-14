@@ -57,6 +57,26 @@ class Parse(unittest.TestCase):
         self.assertFalse(mesh.account_dialog(low + "\n\n\u276f "), "a copy above an input box")
         self.assertFalse(mesh.account_dialog_part("  Continue\n  Go Back\n\u276f type here"))
 
+    def test_the_real_confirm_screens_of_2_1_347(self):
+        """Copied off the screen (70 and 120 columns, addresses made up): Continue's confirm says more than Copy's, and
+        both open on Go Back, so one Enter too many goes back and shares nothing."""
+        foot = "\n\n    Continue\n  \u276f Go Back\n\n  enter to confirm \u00b7 esc to cancel\n"
+        narrow = ("  Continue this session as new@example.com?\n\n"
+                  "  Continuing this conversation in a new account shares its history,\n"
+                  "  including the files that Claude read, with that account. You won't\n"
+                  "  be asked again about sessions started as old@example.com while\n"
+                  "  you're logged in as new@example.com.")
+        wide = ("  Continue this session as new@example.com?\n\n"
+                "  Continuing this conversation in a new account shares its history, including the files that Claude read, with that\n"
+                "  account. You won't be asked again about sessions started as old@example.com while you're logged in as\n"
+                "  new@example.com.")
+        copy = ("  Copy this session to new@example.com?\n\n"
+                "  Continuing this conversation in a new account shares its history, including the files that Claude read, with that\n"
+                "  account.")
+        for body, kind in ((narrow, "confirm-continue"), (wide, "confirm-continue"), (copy, "confirm-copy")):
+            self.assertEqual(mesh.account_dialog_parse("\u2594" * 70 + "\n" + body + foot),
+                             {"kind": kind, "options": ["yes", "back"], "cursor": "back"}, body)
+
     def test_a_wrapped_continue_row_is_one_option(self):
         wrapped = "Continue, and don't ask again for old@example.com →\n     new@example.com"
         d = mesh.account_dialog_parse(main_screen((EXIT, LOGIN, COPY, wrapped), at=3))
@@ -349,6 +369,225 @@ class GmailPairRule(unittest.TestCase):
             lines, _ = ad.check("w1")
         self.assertIn("copy the default: both accounts are personal gmail", lines)
         self.assertFalse([ln for ln in lines if self.AT in ln], lines)
+
+
+# Claude Code 2.1.347, addresses made up. On screen (Parse.test_the_real_confirm_screens_of_2_1_347) both confirms keep
+# the "Continuing this conversation in a new account" body and open on Go Back. The bundle also holds this other body for
+# "Continue this session as <account>?", with no such row: BODY_2147 is rebuilt from those strings, not copied off a
+# screen, so the parser must read the confirm by its title too. The cursor of the main dialog can start anywhere.
+BODY_2147 = (" From then on, this conversation's loops and scheduled tasks can run, and remote control, if it's on,\n"
+             " can upload the history, even if you type nothing. Its organization's admins may be able to read it.\n\n")
+
+
+COPY_BODY = (" Continuing this conversation in a new account shares its history, including the files that Claude read,\n"
+             " with that account.\n\n")
+
+
+def confirm_2147(title="Continue this session as new@example.com?", at="Go back", back="Go back", yes="Continue",
+                 body=BODY_2147, order=None):
+    rows = "\n".join(" %s %s" % (CUR if o == at else " ", o) for o in (order or (back, yes)))
+    return "%s\n %s\n\n%s%s%s" % (RULE, title, body, rows, FOOT)
+
+
+def copy_confirm(at="Go Back"):
+    """Copy's confirm as 2.1.347 draws it: Continue above Go Back, the cursor on Go Back."""
+    return confirm_2147("Copy this session to new@example.com?", at, "Go Back", body=COPY_BODY, order=("Continue", "Go Back"))
+
+
+class Screens:
+    """A fake pane: a list of screens, the cursor moved by Up/Down, Enter goes to the next screen (or to the screen the
+    option leads to). _look, _shows, _key and _pane_there read and drive it, so the real _answer and _pick run."""
+
+    def __init__(self, test, screens, leads=None):
+        self.screens, self.i, self.keys, self.leads = list(screens), 0, [], leads or {}
+        self.picked = []
+        self.test = test
+
+    def text(self):
+        return self.screens[self.i] if self.i < len(self.screens) else "idle\n" + CUR + " "
+
+    def look(self, pane):
+        return mesh.account_dialog_parse(self.text()), None
+
+    def shows(self, pane):
+        return mesh.account_dialog(self.text())
+
+    def key(self, pane, key):
+        self.keys.append(key)
+        d = mesh.account_dialog_parse(self.text())
+        self.test.assertIsNotNone(d, "a key went out with no dialog on the screen")
+        opts, cur = d["options"], d["cursor"]
+        if key in ("Down", "Up"):
+            j = opts.index(cur) + (1 if key == "Down" else -1)
+            j = max(0, min(j, len(opts) - 1))
+            self.screens[self.i] = self._move(self.text(), cur, opts[j])
+        elif key == "Enter":
+            self.picked.append((d["kind"], cur))
+            self.i = self.leads.get((self.i, cur), self.i + 1)
+        return True
+
+    @staticmethod
+    def _move(text, frm, to):
+        res = []  # redraw: the cursor glyph goes to the row of `to`
+        for ln in text.split("\n"):
+            if ln.startswith(" " + CUR + " "):
+                ln = "   " + ln[3:]
+            res.append(ln)
+        tables = mesh._ACCOUNT_MAIN + mesh._ACCOUNT_YESNO
+        for n, ln in enumerate(res):
+            row = mesh._dialog_rows([ln])[0]
+            if ln.startswith("   ") and any(k == to and (row.lower() == t.lower() or (pre and row.startswith(t)))
+                                           for t, k, pre in tables):
+                res[n] = " " + CUR + " " + ln[3:]
+                break
+        return "\n".join(res)
+
+    def run(self, want, gate=None):
+        with mock.patch.object(ad, "_look", self.look), \
+                mock.patch.object(ad, "_shows", self.shows), \
+                mock.patch.object(ad, "_key", self.key), \
+                mock.patch.object(ad, "_pane_there", return_value=True), \
+                mock.patch.object(ad, "_changed", lambda pane, was, secs: self.look(pane)[0]), \
+                mock.patch.object(ad.time, "sleep"):
+            return ad._answer("%1", want, gate or (lambda: None))
+
+
+class ClaudeCode2147(unittest.TestCase):
+    """The account dialog of Claude Code 2.1.347: options by label, and the follow-up confirm."""
+
+    def test_main_with_the_cursor_on_change_login(self):
+        d = mesh.account_dialog_parse(main_screen(at=1))
+        self.assertEqual((d["kind"], d["options"], d["cursor"]), ("main", ["exit", "login", "copy", "continue"], "login"))
+
+    def test_copy_is_picked_by_its_label_not_the_cursor_default(self):
+        # item 1: the cursor starts on Change login; Enter must never go out there
+        # then Copy's own confirm, which opens on Go Back: one Enter too many there would go back and copy nothing
+        f = Screens(self, [main_screen(at=1), copy_confirm()])
+        res = f.run("copy")
+        self.assertEqual(f.picked, [("main", "copy"), ("confirm-copy", "yes")], f.keys)
+        self.assertEqual(f.keys, ["Down", "Enter", "Up", "Enter"])
+        self.assertEqual(res, "copied")
+
+    def test_continue_is_picked_by_its_label_from_change_login(self):
+        f = Screens(self, [main_screen(at=1), confirm_2147()])
+        res = f.run("continue")
+        self.assertEqual(f.picked, [("main", "continue"), ("confirm-continue", "yes")], f.keys)
+        self.assertEqual(res, "continued")
+
+    def test_the_2147_continue_confirm_is_read(self):
+        # item 2: no "Continuing this conversation" row, options Go back / Continue in either case
+        for back in ("Go back", "Go Back"):
+            for at, cur in ((back, "back"), ("Continue", "yes")):
+                s = confirm_2147(at=at, back=back)
+                d = mesh.account_dialog_parse(s)
+                self.assertIsNotNone(d, s)
+                self.assertEqual((d["kind"], d["options"], d["cursor"]), ("confirm-continue", ["back", "yes"], cur), s)
+                self.assertTrue(mesh.account_dialog(s))
+
+    def test_a_wrapped_confirm_title_is_read(self):
+        s = confirm_2147(title="Continue this session as\n new@example.com?")
+        d = mesh.account_dialog_parse(s)
+        self.assertEqual(d and d["kind"], "confirm-continue", s)
+
+    def test_the_answer_is_never_gone_while_the_2147_confirm_is_up(self):
+        # item 2: after "Continue, and don't ask again" the second dialog must be confirmed, never left as "gone"
+        f = Screens(self, [main_screen(at=1), confirm_2147(at="Go back")])
+        res = f.run("continue")
+        self.assertEqual(res, "continued")
+        self.assertEqual(f.picked[-1], ("confirm-continue", "yes"))
+        self.assertEqual(f.i, 2, "the confirm was answered")
+
+    def test_copy_never_confirms_the_continue_confirm(self):
+        # strict confirmation: a Copy that lands on the continue confirm backs out, then picks Copy
+        f = Screens(self, [confirm_2147(at="Continue"), main_screen(at=1), copy_confirm()], leads={(0, "back"): 1})
+        res = f.run("copy")
+        self.assertEqual(f.picked, [("confirm-continue", "back"), ("main", "copy"), ("confirm-copy", "yes")], f.keys)
+        self.assertEqual(res, "copied")
+
+    def test_an_unknown_confirm_is_backed_out_of(self):
+        s = confirm_2147(title="Something new?")
+        self.assertTrue(mesh.account_dialog(s), "still the dialog: a wake must not type into it")
+        d = mesh.account_dialog_parse(s)
+        self.assertIn(d and d["kind"], (None, "confirm-unknown"), "never taken for a known confirm")
+        f = Screens(self, [main_screen(at=1), s])
+        with mock.patch.object(ad, "ANSWER_WINDOW", 0.3):
+            res = f.run("continue")
+        self.assertTrue(res.startswith("failed"), res)
+        self.assertEqual(f.picked, [("main", "continue")], "nothing was confirmed on the unknown screen")
+        d = mesh.account_dialog_parse(confirm_2147(title="Copy this session to Claude Desktop?"))
+        self.assertNotEqual(d and d["kind"], "confirm-copy", "Claude Desktop's own copy prompt is not Copy's confirm")
+
+    def test_quoted_2147_confirm_above_an_input_box_is_not_the_dialog(self):
+        box = "%s\n%s \n%s\n" % ("─" * 40, CUR, "─" * 40)
+        self.assertIsNone(mesh.account_dialog_parse(confirm_2147() + box))
+        self.assertFalse(mesh.account_dialog(confirm_2147() + box))
+
+
+class SignedInUnderTheKitsDefaultHome(unittest.TestCase):
+    """Item 3: fleet-lifecycle exports FLEET_CLAUDE_HOME=$HOME/.claude into the fleet's tmux env, so lanes and the watcher
+    have it. Claude itself keeps its config beside that dir ($HOME/.claude.json), not in it. A made-up HOME only."""
+
+    AT = "@"
+
+    def setUp(self):
+        import json
+        import tempfile
+        self.td = tempfile.TemporaryDirectory()
+        self.homedir = os.path.join(self.td.name, "home")
+        os.makedirs(os.path.join(self.homedir, ".claude"))
+        self.vault = os.path.join(self.td.name, "macsub", "accounts")
+        os.makedirs(self.vault)
+        for n in ("a", "b"):
+            with open(os.path.join(self.vault, n + ".json"), "w") as f:
+                json.dump({"oauthAccount": self.acct(n)}, f)
+        with open(os.path.join(self.homedir, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": self.acct("b")}, f)
+        with open(os.path.join(self.homedir, ".claude", ".claude.json"), "w") as f:
+            json.dump({"firstStartTime": "2026-01-01T00:00:00Z"}, f)  # an old login-less leftover: never the login
+        self.env = mock.patch.dict(os.environ, {"HOME": self.homedir, "MACSUB_HOME": os.path.join(self.td.name, "macsub"),
+                                                "FLEET_CLAUDE_HOME": os.path.join(self.homedir, ".claude")})
+        self.env.start()
+        for k in ("FLEET_CLAUDE_JSON", "CLAUDE_CONFIG_DIR"):
+            os.environ.pop(k, None)
+        self.own = mock.patch.object(ad.owner, "session_owner_ids", lambda sid: ("acct-a", "org-a"))
+        self.own.start()
+
+    def tearDown(self):
+        self.own.stop()
+        self.env.stop()
+        self.td.cleanup()
+
+    def acct(self, n):
+        return {"accountUuid": "acct-" + n, "organizationUuid": "org-" + n, "emailAddress": n + self.AT + "gmail.com"}
+
+    def test_the_signed_in_account_is_read(self):
+        self.assertEqual(ad.owner.signed_in_ids(), ("acct-b", "org-b"))
+        self.assertEqual(ad.owner.signed_in_account(), "acct-b")
+
+    def test_check_sees_two_personal_gmail_accounts(self):
+        self.assertIsNone(ad.refusal("sid"))
+        self.assertTrue(ad.gmail_pair("sid"))
+        with mock.patch.object(ad.mesh, "load_roster", lambda: {"w1": {"session_id": "sid"}}), \
+                mock.patch.object(ad, "entry_of", lambda n: None), \
+                mock.patch.object(ad, "goal_condition", lambda *a: None):
+            lines, _ = ad.check("w1")
+        self.assertIn("accounts allowed, two different ones", lines)
+        self.assertIn("copy the default: both accounts are personal gmail", lines)
+
+    def test_a_test_home_never_reads_the_real_config(self):
+        other = os.path.join(self.td.name, "claude-home")  # not a dir named .claude: only its own config
+        os.makedirs(other)
+        with mock.patch.dict(os.environ, {"FLEET_CLAUDE_HOME": other}):
+            self.assertIsNone(ad.owner.signed_in_ids())
+
+    def test_a_moved_home_reads_only_its_own_config(self):
+        import json
+        other = os.path.join(self.td.name, "moved")
+        os.makedirs(other)
+        with open(os.path.join(other, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": self.acct("a")}, f)
+        with mock.patch.dict(os.environ, {"FLEET_CLAUDE_HOME": other}):
+            self.assertEqual(ad.owner.signed_in_ids(), ("acct-a", "org-a"))
 
 
 if __name__ == "__main__":

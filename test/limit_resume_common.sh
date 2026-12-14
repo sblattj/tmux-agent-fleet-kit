@@ -52,7 +52,8 @@ shows() { tm capture-pane -p -t "$(pane "$1")" | grep -qF -- "$2"; }
 at_limit() { shows "$1" "What do you want to do?"; }
 running() { "$FLEET" account-dialog status | grep -qx "watcher running"; }
 setting() { : > "$FLEET_ROLES_FILE"; for s in "$@"; do printf '%s\n' "$s" >> "$FLEET_ROLES_FILE"; done; }
-login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$FLEET_CLAUDE_HOME/.claude.json"; }
+login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$HOME/.claude.json"; }
+printf '{"firstStartTime":"2026-01-01T00:00:00Z"}\n' > "$FLEET_CLAUDE_HOME/.claude.json"  # the old leftover a real ~/.claude can hold: never the login
 vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s"}}\n' "$1" "$1" > "$V/$1.json"; }
 block() { printf '%s' "$(( $(date +%s) + ${2:-3600} ))" > "$LIM_STUB/blocked.acct-$1"; }
 unblock() { rm -f "$LIM_STUB/blocked.acct-$1"; }

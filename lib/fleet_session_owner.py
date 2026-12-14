@@ -21,14 +21,19 @@ def _claude_home():
 
 
 def _config_path():
-    """Claude's config file: FLEET_CLAUDE_JSON; else CLAUDE_CONFIG_DIR/.claude.json; else, with FLEET_CLAUDE_HOME set
-    (a test or a moved home), only FLEET_CLAUDE_HOME/.claude.json, never the real one; else ~/.claude.json."""
+    """Claude's config file: FLEET_CLAUDE_JSON; else CLAUDE_CONFIG_DIR/.claude.json; else, with FLEET_CLAUDE_HOME set to
+    another dir than ~/.claude (a test or a moved home), only FLEET_CLAUDE_HOME/.claude.json, never the real one; else
+    ~/.claude.json. bin/fleet-lifecycle and the lanes' own environment set FLEET_CLAUDE_HOME to plain ~/.claude, and
+    Claude keeps its login beside that dir, not in it: a ~/.claude/.claude.json there is an old leftover."""
     if os.environ.get("FLEET_CLAUDE_JSON"):
         return os.environ["FLEET_CLAUDE_JSON"]
-    for k in ("CLAUDE_CONFIG_DIR", "FLEET_CLAUDE_HOME"):
-        if os.environ.get(k):
-            return os.path.join(os.environ[k], ".claude.json")
-    return os.path.join(os.path.expanduser("~"), ".claude.json")
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        return os.path.join(os.environ["CLAUDE_CONFIG_DIR"], ".claude.json")
+    home = os.path.expanduser("~")
+    moved = os.environ.get("FLEET_CLAUDE_HOME")
+    if moved and os.path.realpath(moved) != os.path.realpath(os.path.join(home, ".claude")):
+        return os.path.join(moved, ".claude.json")
+    return os.path.join(home, ".claude.json")
 
 
 def ids_of(d):

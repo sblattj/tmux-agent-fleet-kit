@@ -53,7 +53,7 @@ def row(**r):
 
 
 def signed_in():
-    with open(os.path.join(HOME, ".claude.json")) as f:
+    with open(os.path.expanduser("~/.claude.json")) as f:
         return json.load(f)["oauthAccount"]
 
 

@@ -1205,13 +1205,17 @@ _DIALOG_ROW = re.compile(r"^[\s\u2502\u276f>]*(?:\d+\.\s+)?(.*?)[\s\u2502]*$")
 # from the Claude Code 2.1.337 bundle): a `This session belongs to another account` title, `Started as` / `Logged in
 # as` (or `Using`) rows, and the options `Exit Claude Code`, `Change login`, `Copy to <current> and continue`. Its
 # Copy option opens a confirm (`Continuing this conversation in a new account shares its history...`, Go Back /
-# Continue). This module only names it; lib/fleet_account_dialog.py answers it when roles.toml account_dialog lets
+# Continue; 2.1.347 drops that row from the Continue confirm and shows no Copy confirm, issue #780). This module only names it; lib/fleet_account_dialog.py answers it when roles.toml account_dialog lets
 # it (issue #374: Copy between two personal gmail accounts, never otherwise), else it is AUTH's.
 ACCOUNT_DIALOG_WHY = "Claude's 'This session belongs to another account' dialog"
 ACCOUNT_DIALOG_HINT = ("a resume under another Claude login; hand it to AUTH (fleet auth ask), unless roles.toml "
                        "account_dialog lets the kit answer it (fleet account-dialog status)")
 _ACCOUNT_TITLE = re.compile(r"^This session belongs to another \S+(?: \S+){0,2}$")
 _ACCOUNT_CONFIRM = "Continuing this conversation in a new account"
+# Claude Code 2.1.347 draws the confirm after "Continue, and don't ask again" with no such row: its title row is the
+# only anchor (`Continue this session as <account>?`, wrapped in a narrow pane). Claude Desktop's own "Copy this
+# session to Claude Desktop?" is not the account dialog's.
+_CONFIRM_TITLE = re.compile(r"^(?:Continue this session as|Copy this session to)(?:\s|$)(?!Claude Desktop)")
 
 
 def _dialog_rows(lines):
@@ -1221,10 +1225,14 @@ def _dialog_rows(lines):
 # issue #374: each screen's own option rows. Copy and Continue carry account labels and can wrap, so they match by prefix.
 _ACCOUNT_MAIN = (("Exit Claude Code", "exit", False), ("Change login", "login", False), ("Copy to ", "copy", True),
                  ("Continue, and don't ask again for ", "continue", True))
-_ACCOUNT_YESNO = (("Continue", "yes", False), ("Go Back", "back", False))
+_ACCOUNT_YESNO = (("Continue", "yes", False), ("Yes, continue", "yes", False), ("Go Back", "back", False),
+                  ("No, go back", "back", False))  # whole rows, any case (2.1.347 may draw "Go back")
 
 
 def _account_option(row, table):
+    if table is _ACCOUNT_YESNO:
+        row = row.casefold()
+        return next((key for text, key, _ in table if row == text.casefold()), None)
     return next((key for text, key, prefix in table if row == text or (prefix and row.startswith(text))), None)
 
 
@@ -1238,19 +1246,29 @@ def account_dialog_parse(screen):
     lines = screen.split("\n") if isinstance(screen, str) else list(screen)
     rows = _dialog_rows(lines)
     main = max([i for i, r in enumerate(rows) if _ACCOUNT_TITLE.match(r)] or [-1])
-    conf = max([i for i, r in enumerate(rows) if r.startswith(_ACCOUNT_CONFIRM)] or [-1])
+    body = max([i for i, r in enumerate(rows) if r.startswith(_ACCOUNT_CONFIRM)] or [-1])
+    named = max([i for i, r in enumerate(rows) if _CONFIRM_TITLE.match(r)] or [-1])
+    conf = max(body, named)
     top = max(main, conf)
     if top < 0:
         return None
     table, kind = (_ACCOUNT_MAIN, "main") if main > conf else (_ACCOUNT_YESNO, "confirm-unknown")
     if kind != "main":
-        i = top - 1
-        while i >= 0 and not rows[i]:
-            i -= 1
-        title = []
-        while i >= 0 and re.search(r"\w", rows[i]):  # the title, over more rows in a narrow pane; not the rule above it
-            title.insert(0, rows[i])
-            i -= 1
+        if named > body:  # 2.1.347: the title itself, maybe wrapped over the rows below it
+            title, i = [], named
+            while i < len(rows) and re.search(r"\w", rows[i]):
+                title.append(rows[i])
+                if rows[i].endswith("?"):
+                    break
+                i += 1
+        else:
+            i = top - 1
+            while i >= 0 and not rows[i]:
+                i -= 1
+            title = []
+            while i >= 0 and re.search(r"\w", rows[i]):  # the title, over more rows in a narrow pane; not the rule above
+                title.insert(0, rows[i])
+                i -= 1
         title = " ".join(title)
         if title.endswith("?"):
             kind = ("confirm-continue" if title.startswith("Continue this session as ")
