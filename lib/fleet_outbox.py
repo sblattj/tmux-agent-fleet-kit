@@ -105,8 +105,9 @@ Config: $FLEET_OUTBOX_CONFIG, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.con
   A send needs the app's switch, send.enabled and the app in send.apps (the apps the send command can reach).
   not_delivered_exit: exit codes that mean "nothing was sent" when the last output line is JSON with ok false and sent
   false. With no list, that line must also say result "not_sent" and exit with its own code (whosaid does). Such a
-  refusal is recorded as not sent, nothing typed, and the approval gets one retry. copy.command replaces the built-in
-  macOS clipboard copy.
+  refusal is recorded as not sent, nothing typed, with its reason (the line's "error", else the stderr tail), and the
+  approval gets one retry, unless it is a formatting refusal the same text always gets. copy.command replaces the
+  built-in macOS clipboard copy.
   The send command reports a message ID or explicit confirmation. A configured unconfirmed exit leaves the
   draft in delivery-unclear for reconciliation. The approval is spent before invoking the adapter.
   {approval_file} points to the approved snapshot receipt, valid for the duration of the send command; its keys
@@ -1151,6 +1152,10 @@ def _already_staged(a, ran=False):
     return seen
 
 
+def _whosaid_has_it_staged(mid, out):
+    return bool(re.search(r"^%s: skip, already staged with this content\b" % re.escape(mid), out or "", re.M))
+
+
 def _whosaid_staged(mid, out):
     """whosaid's stage CLI exits 0 both when it staged and when it skipped; only "ID: staged in ..." is a stage."""
     if re.search(r"^%s: (staged in |edit staged )" % re.escape(mid), out or "", re.M):
@@ -1217,6 +1222,8 @@ def cmd_stage(a):
     """Q793: a draft that is already staged is refused unless --replace, which runs the adapter's replace command; on a
     draft that isn't staged --replace runs the plain stage command, so whosaid keeps its double-send guards. A whosaid
     stage that doesn't print "ID: staged in ..." (a skip prints "ID: skip, why" and exits 0) is not a stage either.
+    Issue #767: under --replace, a whosaid skip that says it is already staged (whosaid has it, the ledger doesn't) runs
+    the stage once more with --replace.
     Issue #711: the stage goes to one tab, an agent's (--tab, else for a replace the recorded one, else the only agent
     Teams tab; fleet_outbox_tab), recorded as stagedTab. A draft kept in this ledger is staged from a stage file, where
     no double-send guard is lost, so there --replace reaches the stager in every state once the tab is an agent's: it
@@ -1249,6 +1256,10 @@ def cmd_stage(a):
         if from_file and tabs.whosaid_drafts(argv, ("stage-file",)):
             _stage_file_staged(a.id, out, m.get("sha"))
         elif ad["format"] == "whosaid":
+            if a.replace and name == "stage" and _whosaid_has_it_staged(a.id, out):
+                # issue #767: whosaid still has it staged though the ledger doesn't (a refused send reopened it), so
+                # this is the restage --replace asked for; any other skip keeps whosaid's guards
+                out = run_adapter("replace", tabs.with_replace(argv), mid=a.id)
             _whosaid_staged(a.id, out)
         if from_file and tab and cfg["send"]["enabled"] and tabs.readback_argv(cfg["send"]["command"] or [], tab):
             # #731: the stager's own word is that text went in; the read-back checks it is this text, mentions as
@@ -2736,8 +2747,9 @@ def cmd_send(a):
             raise Fail("send adapter failed; approval is spent. Check whether the message arrived. Why: %s." % why
                        + (double and " " + double))
         if undelivered:
-            kept = living.record_not_delivered(a.id, ap["approval"], noted)
-            why = living.why_not_sent(settings["command"], out)
+            why = living.why_not_sent(settings["command"], out, text, err)
+            kept = living.record_not_delivered(a.id, ap["approval"], noted, reason=why,
+                                               retry=not living.refused_every_time(why))
             living.ask_auth(settings["command"], out)  # issue #709: a Jira token that didn't resolve or was refused
             if kept:
                 desk.tell_decide(ap, "not sent", "Not sent, nothing typed: %s. The approval still counts for one retry, "

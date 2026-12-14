@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet outbox send` says why a send adapter refused before typing (fixes #766). Since #630 a whosaid refusal went down the "not sent, nothing typed" path, which printed only "the adapter proved that nothing went out" and logged a `not-sent` row with no reason: the receipt's `error` and the stderr that `send-failed` used to log (#600) were both dropped. Now the send output, the DECIDE message and the `not-sent` row's new `reason` carry the receipt's `error`, else the stderr tail, on one line with the message text masked and cut like the stderr tail; else the old sentence. A refusal the same staged text gets every time (whosaid's "contains unexpected elements or formatting", "formatting differs from the staged draft", "text colors differ") no longer offers the one retry, which could only be refused again and spend the approval: fixing it changes the draft, so it needs a new card and a new send. Other refusals keep #630's one retry. New tests in `test_outbox_refused_retry_once.py` and `test_outbox_send_adapter_error_text.py`. From a peer fleet's report.
+- `fleet outbox stage ID --replace` puts back a whosaid draft that whosaid still has staged while the ledger doesn't (fixes #767), the state a refused send leaves. `--replace` reached whosaid only when the ledger said `staged`, so whosaid answered "already staged with this content" and the stage failed. Now, under `--replace`, exactly that skip runs the stage once more with `--replace`. A draft whosaid hasn't staged still gets the plain stage, which keeps whosaid's new-chat already-sent check and its non-empty compose box check (Q793). New case in `test_outbox_regress.sh`.
+
 ## v1.0.19 (2026-12-14)
 
 ### Added

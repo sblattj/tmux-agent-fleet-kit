@@ -84,6 +84,55 @@ class RefusedRetryOnce(LivingBase):
         self.send("d1", rc=1)
         self.assertEqual(len(self.sent()), 2)
 
+    def test_the_adapters_refusal_reason_reaches_the_output_decide_and_the_log(self):
+        # whosaid names why it refused in "error"; the human and the log get that, not only "nothing went out"
+        self.ready("d1")
+        self.approve("d1")
+        hidden = "the Teams page is hidden; bring it to the front and send again (the sender never raises it)"
+        out = self.refuse(receipt=json.dumps({"ok": False, "sent": False, "result": "not_sent", "exit": 1,
+                                              "id": "d1", "error": hidden}))
+        self.assertIn(hidden, out)
+        self.assertNotIn("the adapter proved that nothing went out", out)
+        self.assertIn(hidden, self.inbox("DECIDE", "result")[-1])
+        self.assertEqual(self.log_rows("not-sent")[-1].get("reason"), hidden)
+
+    def test_a_refusal_reason_that_quotes_the_draft_is_masked(self):
+        self.ready("d1", text="The quarterly numbers are final now.\n")
+        self.approve("d1")
+        out = self.refuse(receipt=json.dumps({"ok": False, "sent": False, "result": "not_sent", "exit": 1, "id": "d1",
+                                              "error": "box holds 'The quarterly numbers are final' and\nmore"}))
+        self.assertIn("box holds '[message text]", out)
+        self.assertNotIn("quarterly numbers", out)
+        self.assertNotIn("quarterly numbers", json.dumps(self.log_rows("not-sent")[-1]))
+        self.assertNotIn("quarterly numbers", self.inbox("DECIDE", "result")[-1])
+
+    def test_a_refusal_with_no_error_keeps_the_generic_reason(self):
+        self.ready("d1")
+        self.approve("d1")
+        out = self.refuse(receipt=json.dumps({"ok": False, "sent": False, "result": "not_sent", "exit": 1, "id": "d1"}))
+        self.assertIn("the adapter proved that nothing went out", out)
+        self.assertEqual(self.log_rows("not-sent")[-1].get("reason"), "the adapter proved that nothing went out")
+
+    def test_a_refusal_the_same_text_always_gets_offers_no_retry(self):
+        # the compose box holds formatting the check rejects: the same staged text is refused again, so the one retry
+        # would only burn the approval; it needs a fixed draft, a new card and a new send
+        self.ready("d1")
+        self.approve("d1")
+        why = ("the compose box is not the staged draft: the compose box contains unexpected elements or "
+               "formatting: class on code")
+        out = self.refuse(receipt=json.dumps({"ok": False, "sent": False, "result": "not_sent", "exit": 1,
+                                              "id": "d1", "error": why}))
+        self.assertIn(why, out)
+        self.assertIn("needs a new preview", out)
+        self.assertNotIn("still counts", out)
+        self.assertNotIn("retry", self.inbox("DECIDE", "result")[-1])
+        self.assertNotIn("kept", self.row("d1")["notSent"][-1])
+        self.assertNotEqual(self.entry("d1")["state"], "approved")
+        self.assertNotIn("retry left", self.fleet("status"))
+        self.answer_with(SENT)
+        self.send("d1", rc=1)
+        self.assertEqual(len(self.sent()), 1)
+
     def test_an_expired_retry_says_so_and_offers_no_retry(self):
         self.ready("d1")
         self.approve("d1")

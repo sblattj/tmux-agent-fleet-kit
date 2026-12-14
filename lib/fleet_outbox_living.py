@@ -706,9 +706,32 @@ def sender_argv(command):
     return [sys.executable, own.__file__] + command[1:] if own else command
 
 
-def why_not_sent(command, out):
+NOT_SENT_WHY = "the adapter proved that nothing went out"
+# Issue #766: whosaid's compose-box checks that refuse the same staged text every time, so a retry of the same approved
+# text only spends the approval. Anything else (the page hidden, the box changed by a person) keeps the one retry.
+SAME_EVERY_TIME = ("contains unexpected elements or formatting", "formatting differs from the staged draft",
+                   "text colors differ")
+
+
+def why_not_sent(command, out, text="", err=""):
+    """The kit's own sender's fixed sentence, else the "error" of the adapter's receipt (whosaid names why it refused,
+    issue #766) on one line, the message text masked and cut like a stderr tail (#600), else that stderr tail, else the
+    generic sentence."""
     own = own_sender(command)
-    return (own and own.reason_of(out)) or "the adapter proved that nothing went out"
+    if own:
+        return own.reason_of(out) or NOT_SENT_WHY
+    lines = [x for x in (out or "").splitlines() if x.strip()]
+    try:
+        error = json.loads(lines[-1]).get("error") if lines else None
+    except (ValueError, AttributeError, RecursionError):
+        error = None
+    if not isinstance(error, str) or not ob.flat(error):
+        error = err if isinstance(err, str) else ""
+    return ob.stderr_tail(error, text) or NOT_SENT_WHY
+
+
+def refused_every_time(why):
+    return any(x in why for x in SAME_EVERY_TIME)
 
 
 def ask_auth(command, out):
@@ -1053,7 +1076,7 @@ def finish_not_sent(d, rows):
                    kept=kept and kept["approval"])
 
 
-def not_sent(d, m, by, keep=None):
+def not_sent(d, m, by, keep=None, reason=None):
     """Nothing went out. The approval stays spent; the draft needs a new preview and a new send. The journal is written
     first: a crash before the ledger leaves the draft unclear, and the same answer finishes it.
 
@@ -1083,7 +1106,7 @@ def not_sent(d, m, by, keep=None):
         successor.update(approval=kept, used=False, retryOf=this)
         ob.record_approval(successor)
     ob.log("not-sent", m, attempt=this, settledBy=by, **({"nothingTyped": True} if by == "adapter" else {}),
-           **({"kept": kept} if kept else {}))
+           **({"kept": kept} if kept else {}), **({"reason": reason} if reason else {}))
     return host, kept
 
 
@@ -1145,7 +1168,7 @@ def confirmed_not_delivered(rc, out, cfg):
             and (listed or (last.get("result") == "not_sent" and type(last.get("exit")) is int and last["exit"] == rc)))
 
 
-def record_not_delivered(mid, approval, noted=None):
+def record_not_delivered(mid, approval, noted=None, reason=None, retry=True):
     """The adapter proved it, so no question is needed, and the approval carries on (not_sent's keep). A row that
     something else settled meanwhile stays as it is. Returns None then, else the approval the retry can use, or ""
     when the draft lost it: it folded with another one, or the chat app said meanwhile that an earlier text of it went
@@ -1156,9 +1179,9 @@ def record_not_delivered(mid, approval, noted=None):
         if ob.allowed(m, "answer") and m.get("approval") == approval:
             rows = [r for r in ob.read_send_approvals(mid)
                     if r.get("id") == mid and r["approval"] == approval and r["used"] is False and "outcome" not in r and not r.get("voided")]
-            if noted is None or late_ids(m, noted):
+            if noted is None or late_ids(m, noted) or not retry:
                 rows = []
-            _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None)
+            _, kept = not_sent(d, m, "adapter", keep=rows[0] if rows else None, reason=reason)
             ob.save_ledger(d)
             return kept or ""
     return None

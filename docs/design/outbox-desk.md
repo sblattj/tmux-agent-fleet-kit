@@ -176,7 +176,10 @@ says `ok` false, `sent` false and `result` `"not_sent"`. So a clean refusal, lik
 not sent, nothing typed and keeps the approval for one retry: fix the cause and OUTBOX sends it again with no new card. If
 that retry is refused too, the approval is spent and the draft needs a new card. An `outbox.json` with no list (unset
 or `[]`, from before these examples) gets the same through the receipt alone: `result` `"not_sent"` and an `exit`
-equal to the real exit code (#630).
+equal to the real exit code (#630). The send output, the DECIDE message and the `not-sent` log row's `reason` say why:
+the receipt's `error`, else the stderr tail, masked and cut as a failed send's stderr is. A refusal the same staged
+text gets every time (whosaid's "contains unexpected elements or formatting", "formatting differs from the staged
+draft", "text colors differ") keeps no retry: fixing it changes the draft, which needs a new card anyway (#766).
 
 When a send fails in a way that spends the approval, the error and the `send-failed` row in the outbox log carry
 the adapter's exit code and the end of its stderr, on one line and at most 200 characters. Stdout is never shown,

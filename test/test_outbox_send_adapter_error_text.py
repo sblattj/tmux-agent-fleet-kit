@@ -150,8 +150,35 @@ class ShippedExamplesKeepARefusedApproval(LivingBase):
         (self.root / "stub-out").write_text(WHOSAID_REFUSAL + "\n")
         self.ready("d1", text=TEXT)
         self.approve("d1")
-        self.assertIn("not sent, nothing typed", self.send("d1", rc=1))
+        out = self.send("d1", rc=1)
+        self.assertIn("not sent, nothing typed", out)
         self.assertNotEqual(self.row("d1")["state"], "delivery-unclear")
+        # issue #766: the receipt's own reason, in the output and in the not-sent row
+        self.assertIn("(the compose box is not the staged draft)", out)
+        rows = [json.loads(x) for x in (self.odir / "log.jsonl").read_text().splitlines() if x.startswith("{")]
+        self.assertEqual([r.get("reason") for r in rows if r["event"] == "not-sent"],
+                         ["the compose box is not the staged draft"])
+
+    def test_a_receipt_with_no_error_shows_the_masked_stderr_tail(self):
+        # issue #766: an adapter whose receipt names no reason still has its stderr, as a failed send shows (#600)
+        self.use_example(EXAMPLES[0])
+        self.configure(send={**json.loads(self.config.read_text())["send"], "not_delivered_exit": []})
+        (self.root / "stub-rc").write_text("1")
+        (self.root / "stub-err").write_text("warming up\nsend: box holds 'Quarterly numbers look fine', refused\n")
+        receipt = json.loads(WHOSAID_REFUSAL)
+        receipt.pop("error")
+        (self.root / "stub-out").write_text(json.dumps(receipt) + "\n")
+        self.ready("d1", text=TEXT)
+        self.approve("d1")
+        out = self.send("d1", rc=1)
+        self.assertIn("not sent, nothing typed", out)
+        self.assertIn("refused", out)
+        self.assertNotIn("the adapter proved that nothing went out", out)
+        rows = [json.loads(x) for x in (self.odir / "log.jsonl").read_text().splitlines() if x.startswith("{")]
+        reason = [r for r in rows if r["event"] == "not-sent"][-1]["reason"]
+        self.assertIn("refused", reason)
+        for piece in PIECES:
+            self.assertNotIn(piece, out + reason)
 
 
 if __name__ == "__main__":

@@ -83,6 +83,20 @@ out=$(ob stage m9 --replace); rc=$?
 eq "--replace on a verified draft exits 0" 0 "$rc"
 eq "and runs the plain stage command, without --replace" "m9" "$(cat "$T/restage.log")"
 eq "and m9 is staged" staged "$(state m9)"
+# issue #767: the ledger says verified (a refused send reopened it) but whosaid still has it staged: --replace reaches
+# whosaid once its plain stage skips with "already staged with this content"
+printf 'whosaid keeps it staged\n' > "$T/m10.txt"; ob add m10 --chat rue --text-file "$T/m10.txt" >/dev/null; ob verify m10 >/dev/null
+printf '{"adapter": {"format": "whosaid", "stage": ["%s", "{id}"]}}\n' "$T/bin/fake-whosaid-stage" > "$CFG"
+: > "$T/restage.log"
+out=$(ob stage m10); rc=$?
+eq "#767: a plain stage whosaid skips still exits 1" 1 "$rc"
+eq "and runs only the plain stage" "m10" "$(cat "$T/restage.log")"
+: > "$T/restage.log"
+out=$(ob stage m10 --replace); rc=$?
+eq "#767: --replace on a draft whosaid still has staged exits 0" 0 "$rc"
+eq "and runs the plain stage, then the same with --replace" "m10
+m10 --replace" "$(cat "$T/restage.log")"
+eq "and m10 is staged" staged "$(state m10)"
 printf '#!/usr/bin/env bash\nprintf "%%s: skip, already in lee as your message at 2026-12-09T10:00; run mark-sent --check\\n" "$1"\n' > "$T/bin/fake-whosaid-sent"; chmod +x "$T/bin/fake-whosaid-sent"
 printf '{"adapter": {"format": "whosaid", "stage": ["%s", "{id}"]}}\n' "$T/bin/fake-whosaid-sent" > "$CFG"
 before=$(jq -r '.m7.stagedAt' "$L")
