@@ -2152,6 +2152,17 @@ Token rules:
 
 The default classifier is keyword rules (`classifier.rulesFile` adds regexes per `ask|action|decided|question`). A `command` classifier or watcher reads one JSON request on stdin (`utterances`, `tail` bounded to `tailChars`, `speakers`, `me`, `maxTokens`) and prints one item per line: `ASK:`, `ACTION:`, `SAY:`, `DECIDED:` or `NOTE:`, then the text, then optional ` | owner: X`, ` | due: Y`, ` | source: S`, ` | options: a; b`, ` | rec: a`, ` | uncertain`. Other lines are ignored and counted; a run that exits non-zero or times out routes nothing. It runs at most once per `minIntervalSec` (lines in between are batched into the next call), is killed after `timeoutSec`, and its latency shows in the status bar; any model call behind it needs its own token cap and deadline. Watcher triggers: `every Ns`, `on speaker X`, `on keyword K`; `routeTo: "say"` keeps only SAY and NOTE items.
 
+## Waiting for peers' replies (`fleet inbox wait`)
+
+A lane that hands work to other lanes and then assembles their answers waits for them with `fleet inbox wait` (#771), not a watcher on its inbox file:
+
+```sh
+fleet inbox wait --from lane-a,lane-b --until 2030-01-10T12:30:00Z   # or --for 600
+fleet inbox wait --from lane-a,lane-b --for 600 --since 2030-01-10T12:00:00Z --json
+```
+
+It watches the lane's mesh inbox (`--lane`, default `$FLEET_NAME`) read-only: the read cursor never moves, so `peer_inbox` still shows every message. A sender counts once it has a new line there: past the read cursor at the start of the wait, or with `--since`, any line whose `at` is at or after that time. Pass the time the fan-out went out as `--since`, so a reply that landed before the wait started still counts. It returns as soon as every named sender has one, or at the deadline; one of `--until` or `--for` is required, so the wait is always bounded. Exit 0 every sender replied, 1 the deadline passed with some missing, 2 a usage error. It prints `INBOX-WAIT ok|timeout lane=L got=a(id),b(id) missing=c`, or with `--json` `{lane, since, until, done, got: {sender: [ids]}, missing}`. `--every SECS` sets the poll interval (default 1). Read the replies themselves with `peer_inbox`.
+
 ## INBOX sources (`fleet inbox poll`)
 
 The INBOX desk reads new mail and chat messages through `fleet inbox poll`. Poll only collects. It never judges, sends, replies, reacts or marks anything read. The desk's role text decides what goes to DECIDE. The kit has no built-in mail or chat client. Each source is a command the box configures in `inbox.toml`, next to `roles.toml` (`${FLEET_CONFIG_DIR:-~/.config/fleet}/inbox.toml`, or `$FLEET_INBOX_CONFIG`; `fleet inbox path` prints it). See `docs/inbox.example.toml`:

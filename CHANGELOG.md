@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet inbox wait --from a,b (--until ISO | --for SECS)` blocks until each named peer has a new line in the lane's mesh inbox, or the deadline passes (fixes #771). A lane that fanned work out had to watch its own inbox file to know when the answers were in. Read-only (the read cursor never moves); `--since ISO` counts replies from the time the fan-out went out; exit 0 every sender replied, 1 the deadline passed with the missing ones listed, 2 a usage error; `--json` prints `{lane, since, until, done, got, missing}`. New `lib/fleet_inbox_wait.py` and `test/test_inbox_wait.py`.
+
 ## v1.0.19 (2026-12-14)
 
 ### Added
