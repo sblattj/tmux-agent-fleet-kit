@@ -47,6 +47,7 @@ import select
 import shutil
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1430,6 +1431,33 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
     if hasattr(signal, "SIGWINCH"):
         signal.signal(signal.SIGWINCH, winch)
     st, model, failed, due, poll_at, pending, dirty = ui.new_state(), None, None, 0.0, 0.0, b"", True
+    # issue #761: the data read (seconds on a busy host) runs on a worker thread, so a focus-in and the keys after it
+    # are drawn at once while it reads. A ui with read and take splits it: read off the loop touches no ui state, take
+    # puts the result in on the loop. Its own pipe says it is done (wake_r is the resize settle).
+    read, take = (ui.read, ui.take) if hasattr(ui, "read") and hasattr(ui, "take") else (ui.build, None)
+    built_r, built_w = os.pipe()
+    os.set_blocking(built_r, False)
+    os.set_blocking(built_w, False)
+    job = None
+
+    def read_off_loop(at, box):
+        try:
+            box["got"] = read(at)
+        except Exception as e:  # one bad read must not end the pane
+            box["err"] = e
+        try:
+            os.write(built_w, b"b")
+        except OSError:
+            pass
+
+    def landed(box):
+        """(model, failed) from a finished read."""
+        try:
+            if "err" in box:
+                raise box["err"]
+            return (take(box["got"]) if take else box["got"]), None
+        except Exception as e:
+            return None, e
     color = use_color(out)
     in_tmux = own_tmux() is not None
     if in_tmux and hasattr(ui, "start"):
@@ -1446,12 +1474,14 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
         set_title()
         while True:
             now = time.monotonic()
-            if now >= due:
-                try:
-                    model, failed = ui.build(now_epoch()), None
-                except Exception as e:  # one bad read must not end the pane
-                    model, failed = None, e
-                due, dirty = time.monotonic() + secs, True
+            if now >= due and job is None:
+                job, due = {}, math.inf
+                if model is None and failed is None:  # the first read: the pane just opened, nobody types yet
+                    read_off_loop(now_epoch(), job)
+                    drain_pipe(built_r)
+                    (model, failed), job, due, dirty = landed(job), None, time.monotonic() + secs, True
+                else:
+                    threading.Thread(target=read_off_loop, args=(now_epoch(), job), daemon=True).start()
             if in_tmux and now >= poll_at:  # ask tmux each second
                 polled, poll_at = tmux_focus(), now + 1.0
                 focus = polled
@@ -1486,13 +1516,17 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
             every = ui.idle_every(st) if in_tmux and hasattr(ui, "idle_every") else None
             if every:
                 wait = min(wait, every)
-            watched = [wake_r] + ([fd] if fd is not None else [])
-            ready, _, _ = select.select(watched, [], [], max(0.0, wait))
+            watched = [wake_r, built_r] + ([fd] if fd is not None else [])
+            ready, _, _ = select.select(watched, [], [], min(3600.0, max(0.0, wait)))
             if not ready and every and fd is not None:  # issue #683: no key waits, so read the key counter now
                 try:  # a true return (Q989: an alert or the send animation started, moves or ended) draws again
                     dirty = bool(ui.idle(st, lambda: bool(select.select([fd], [], [], 0)[0]))) or dirty
                 except Exception:
                     pass
+            if built_r in ready:
+                drain_pipe(built_r)
+                if job is not None and ("got" in job or "err" in job):
+                    (model, failed), job, due, dirty = landed(job), None, time.monotonic() + secs, True
             if wake_r in ready:  # a drag sends a burst: wait until it settles (bounded), then draw once
                 drain_pipe(wake_r)
                 settle = time.monotonic() + 1.0

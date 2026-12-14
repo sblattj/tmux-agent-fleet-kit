@@ -1233,15 +1233,23 @@ class UI:
         self.on = None  # the switched-on pieces of the last build
 
     def build(self, now):
+        return self.take(self.read(now))
+
+    def read(self, now):
+        """The data read (issue #761): watch_keys runs it on a worker thread, so it touches no state of this UI."""
         m = self.bp.build(now)
         info(m, now)
-        self.on = m.get("on")
         try:
             import fleet_mesh as mesh
-            self.roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
+            roster = {n: e for n, e in mesh.load_roster().items() if isinstance(e, dict)}
         except Exception:
-            self.roster = {}
-        self.cache, self.now = {}, now
+            roster = {}
+        return m, roster, now
+
+    def take(self, got):
+        """A finished read becomes the model, on the key loop, with the state screen() reads."""
+        m, self.roster, self.now = got
+        self.on, self.cache = m.get("on"), {}
         return m
 
     def session_texts(self, m, name):
