@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # test_local_model_remote.sh (#765): a local-model OpenCode lane (#760) whose model is served by another machine on
 # the LAN. [local_models] endpoint may name a host other than loopback only when its URL host is on [local_models] lan
-# (exact names, or private CIDRs an IP literal falls in), this fleet's relay.json self.type is "personal", and a key
-# source is set (api_key_from = "ferry-client" or "keychain:SERVICE"). The lane config holds only
-# {env:FLEET_LOCAL_MODEL_KEY}; the lane's wrapper reads the key into its env when it starts, so the key value is in no
-# argv, no lane script and no dry-run output. Window and cap come from the host's GET <endpoint>/ferry/info (bearer key
+# (exact names, or private CIDRs an IP literal falls in), on any fleet type. A gateway with keys takes api_key_from
+# ("ferry-client" or "keychain:SERVICE"): the lane config holds only {env:FLEET_LOCAL_MODEL_KEY} and the lane's wrapper
+# reads the key into its env when it starts, so the key value is in no argv, no lane script and no dry-run output. A
+# keyless gateway (no api_key_from) keeps the placeholder key "local" and gets no key line. Window and cap come from the host's GET <endpoint>/ferry/info (bearer key
 # in a header), else the configured window; a remote lane with neither is refused. A loopback endpoint is unchanged.
 # Dry runs plus one loopback HTTP server standing in for the host's info route: no opencode, no tmux, no tokens.
 set -u
@@ -63,16 +63,17 @@ relay_type() { # personal | company | none: this fleet's relay.json self.type
     > "$FLEET_STATE/relay.json"
 }
 
-# the host's info route: GET /v1/ferry/info answers only the right bearer key
+# the host's info route: GET /v1/ferry/info answers the right bearer key or no key (a keyless gateway), 401 a wrong one
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 cat > "$T/info_server.py" <<'EOF'
 import http.server, json, sys
 port, key, log = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        ok = self.headers.get("Authorization") == "Bearer " + key
+        auth = self.headers.get("Authorization")
+        ok = auth is None or auth == "Bearer " + key
         with open(log, "a") as f:
-            f.write("%s %s\n" % (self.path, "auth-ok" if ok else "auth-bad"))
+            f.write("%s %s\n" % (self.path, "noauth" if auth is None else "auth-ok" if ok else "auth-bad"))
         if self.path != "/v1/ferry/info" or not ok:
             self.send_response(401 if not ok else 404); self.end_headers(); return
         body = json.dumps({"models": {"local-a": {"window": 40000, "cap": 26000}, "local-b": {"window": 100000}}}).encode()
@@ -109,7 +110,7 @@ nokey() { # LABEL TEXT: neither sentinel key appears
 REMOTE=('[local_models]' 'enabled = true' 'endpoint = "http://192.0.2.10:8090/v1"' 'default = "local-a"'
         'models = ["local-a", "local-b"]' 'lan = ["192.0.2.0/24", "gw.lan.example"]' 'api_key_from = "ferry-client"')
 
-# ---- the happy path: a LAN endpoint on the allowlist, a personal fleet, the key from the ferry client profile
+# ---- the main path: a LAN endpoint on the allowlist, a personal fleet, the key from the ferry client profile
 relay_type personal
 roles "${REMOTE[@]}"
 out=$(FLEET_LOCAL_INFO_URL=$INFO launch --model local R1 prompt "$T/prompt.txt"); rc=$?; occ=$(occ_of "$out")
@@ -175,12 +176,27 @@ roles "${REMOTE[@]}"
 for ty in company none; do
   relay_type "$ty"
   out=$(FLEET_LOCAL_INFO_URL=$INFO launch --model local R7 prompt "$T/prompt.txt"); rc=$?
-  refused "relay type $ty: a remote endpoint is refused (personal fleets only)" "$out" "$rc" 'FAIL.*local model.*personal'
+  [ "$rc" = 0 ] && pass "relay type $ty: a remote endpoint on the allowlist launches too (any fleet, Q1097)" \
+    || fail "relay type $ty: a remote endpoint on the allowlist launches too (rc $rc): $out"
 done
-relay_type personal
+relay_type none
+
+# ---- a keyless gateway: no api_key_from
 roles "${REMOTE[@]/api_key_from = \"ferry-client\"/}"
-out=$(FLEET_LOCAL_INFO_URL=$INFO launch --model local R8 prompt "$T/prompt.txt"); rc=$?
-refused "a remote endpoint with no key source is refused" "$out" "$rc" 'FAIL.*local model.*api_key_from'
+: > "$T/info.log"
+out=$(FLEET_LOCAL_INFO_URL=$INFO launch --model local R8 prompt "$T/prompt.txt"); rc=$?; occ=$(occ_of "$out")
+[ "$rc" = 0 ] && pass "keyless: a remote endpoint with no key source launches" || fail "keyless: no key source launches (rc $rc): $out"
+check "keyless: the lane config keeps the placeholder key" '.provider["fleet-local"].options.apiKey == "local"' "$occ"
+if printf '%s\n' "$out" | grep -q 'FLEET_LOCAL_MODEL_KEY'; then fail "keyless: the lane script reads no key"; else pass "keyless: the lane script reads no key"; fi
+if grep -q '^/v1/ferry/info noauth$' "$T/info.log" 2>/dev/null; then pass "keyless: the info route is asked with no Authorization header"
+else fail "keyless: the info route is asked with no Authorization header (log: $(cat "$T/info.log" 2>/dev/null))"; fi
+check "keyless: the window still comes from the host info" '.provider["fleet-local"].models["local-a"].limit.context == 40000' "$occ"
+# a peer pilot shape: keyless, no info route on the host, window 65536 from roles.toml
+roles "${REMOTE[@]/api_key_from = \"ferry-client\"/}" 'window = 65536'
+out=$(FLEET_LOCAL_INFO_URL=http://127.0.0.1:1/v1/ferry/info launch --model local R10 prompt "$T/prompt.txt"); rc=$?; occ=$(occ_of "$out")
+[ "$rc" = 0 ] && [ "$(cap_of "$occ")" = 45000 ] \
+  && pass "keyless with no info route: window 65536 from roles.toml, cap 45000" \
+  || fail "keyless with no info route: window 65536, cap 45000 (rc $rc, cap $(cap_of "$occ")): $out"
 
 # ---- fleet roles check
 roles '[local_models]' 'lan = ["8.8.8.0/24"]' 'api_key_from = "env:X"'
@@ -194,7 +210,6 @@ out=$(python3 "$ROOT/lib/fleet_roles.py" check 2>&1); rc=$?
 [ "$rc" = 0 ] && pass "fleet roles check passes a remote [local_models] table" || fail "fleet roles check passes a remote table (rc $rc): $out"
 
 # ---- control: a loopback endpoint is unchanged (no relay type, no lan, no key, no info fetch)
-relay_type none
 : > "$T/info.log"
 roles '[local_models]' 'enabled = true' 'endpoint = "http://127.0.0.1:18090/v1"' 'default = "local-a"'
 out=$(FLEET_LOCAL_INFO_URL=$INFO launch --model local R9 prompt "$T/prompt.txt"); rc=$?; occ=$(occ_of "$out")

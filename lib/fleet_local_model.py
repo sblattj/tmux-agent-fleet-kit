@@ -24,13 +24,14 @@
         nothing on stdout when there is no key.
 
 Issue #765, a model served by another machine on the LAN: an endpoint whose URL host is not loopback needs the host on
-[local_models] lan (exact names, or private CIDRs an IP literal falls in; no DNS, no substring match), this fleet's
-relay.json self.type = "personal" (unset or no relay.json counts as company, #577) and api_key_from. The lane config
-then holds only {env:FLEET_LOCAL_MODEL_KEY}; the key is never in argv, the lane script, the dry run or a log. The window
-and cap come from the host: GET <endpoint>/ferry/info ($FLEET_LOCAL_INFO_URL in tests) with the key as a bearer header,
+[local_models] lan (exact names, or private CIDRs an IP literal falls in; no DNS, no substring match). Any fleet may use
+it. A gateway with keys takes api_key_from: the lane config then holds only {env:FLEET_LOCAL_MODEL_KEY}, and the key is
+never in argv, the lane script, the dry run or a log; with no api_key_from (a keyless gateway) apiKey is the placeholder
+"local". The window and cap come from the host: GET <endpoint>/ferry/info ($FLEET_LOCAL_INFO_URL in tests), with the
+key as a bearer header when there is one,
 3 s timeout, {"models": {NAME: {"window": N, "cap": N}}}; else the configured window. A remote lane with neither is
-refused, and context_cap "auto" never sizes it from this box's RAM. The kit check is a guardrail on the client; the
-serving host only answers keys it issued.
+refused, and context_cap "auto" never sizes it from this box's RAM. The lan list is a guardrail on the client; who may
+reach the gateway is the serving host's call.
 
 Cap: [local_models] context_cap, kit default 75000 (fleet_roles.LOCAL_KIT_CAP), or "auto" = RAM in GiB x 1000
 tokens, floor 16000, ceiling 128000. With window set, the cap is at most 70% of it rounded down to 1000, so the
@@ -135,29 +136,12 @@ def on_lan(host, lan):
     return False
 
 
-def relay_type():
-    """This fleet's relay.json self.type (#577), read raw: personal, else company (unset and no file count as company)."""
-    try:
-        import fleet_relay
-        with open(fleet_relay.config_path()) as f:
-            me = json.load(f).get("self") or {}
-    except (OSError, ValueError, AttributeError, ImportError):
-        return "company"
-    return "personal" if isinstance(me, dict) and me.get("type") == "personal" else "company"
-
-
 def check_remote(spec, t, path):
     host = endpoint_host(t.get("endpoint") or "")
     if not on_lan(host, t.get("lan")):
         raise Refused("FAIL local model %s: endpoint host %r is not loopback and not on [local_models] lan in %s; add "
                       "its exact name or a private CIDR it falls in (#765)" % (spec, host, path))
-    if relay_type() != "personal":
-        raise Refused("FAIL local model %s: a LAN endpoint is for personal fleets only; this fleet's relay.json "
-                      "self.type is not \"personal\" (#765, #577)" % spec)
-    if not t.get("api_key_from"):
-        raise Refused("FAIL local model %s: a LAN endpoint needs [local_models] api_key_from = \"ferry-client\" or "
-                      "\"keychain:SERVICE\" in %s (#765)" % (spec, path))
-    if t.get("api_key_env"):
+    if t.get("api_key_from") and t.get("api_key_env"):
         raise Refused("FAIL local model %s: set api_key_from or api_key_env in %s, not both (#765)" % (spec, path))
 
 
@@ -201,7 +185,10 @@ def read_key(src):
 def host_info(t, name, key):
     """{"window": N, "cap": N} the serving host reports for NAME, or {} when it can't be read."""
     url = os.environ.get("FLEET_LOCAL_INFO_URL") or t["endpoint"].rstrip("/") + "/ferry/info"
-    req = urllib.request.Request(url, headers={"Authorization": "Bearer " + key, "Accept": "application/json"})
+    headers = {"Accept": "application/json"}
+    if key:  # a keyless gateway (no api_key_from) gets no Authorization header
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=INFO_TIMEOUT) as r:
             doc = json.loads(r.read(1 << 20).decode("utf-8"))
@@ -303,12 +290,15 @@ def merge(occ, spec, t=None):
     key = t.get("api_key_env")
     window = int(t.get("window") or 0)
     lane_cap = cap(t)
-    if is_remote(t):  # issue #765: the key only in the lane's env; window and cap from the serving host
-        key = KEY_ENV
-        try:
-            info = host_info(t, name, read_key(t["api_key_from"]))
-        except NoKey as e:
-            raise Refused("FAIL local model %s: %s (#765)" % (spec, e))
+    if is_remote(t):  # issue #765: any key only in the lane's env; window and cap from the serving host
+        secret = None
+        if t.get("api_key_from"):
+            key = KEY_ENV
+            try:
+                secret = read_key(t["api_key_from"])
+            except NoKey as e:
+                raise Refused("FAIL local model %s: %s (#765)" % (spec, e))
+        info = host_info(t, name, secret)
         window = info.get("window") or window
         if not window:
             raise Refused("FAIL local model %s: the host at %s gave no window for %s (GET .../ferry/info) and "

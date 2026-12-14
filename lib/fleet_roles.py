@@ -83,9 +83,9 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   window = 65536         # optional: the server's context window; the cap is at most 70% of it
   context_cap = 75000    # kit default 75000, or "auto" (RAM GiB x 1000, 16000..128000); api_key_env = "NAME" optional
   mcp = []               # your OpenCode MCP servers a local lane keeps on (kit default: only fleet); skills = false
-  # issue #765: an endpoint on another LAN machine (personal fleets only: relay.json self.type = "personal")
+  # issue #765: an endpoint on another LAN machine (any fleet; the host is on lan)
   lan = ["192.168.1.0/24", "gw.local"]   # hosts a non-loopback endpoint may name: private CIDRs or exact names
-  api_key_from = "ferry-client"          # or "keychain:SERVICE": the per-device key, read when the lane starts
+  api_key_from = "ferry-client"          # optional, or "keychain:SERVICE": the device key, read at lane start
 
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes

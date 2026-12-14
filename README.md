@@ -222,7 +222,7 @@ Pick it like any lane model: `fleet launch --cli opencode --model local lane-l g
 
 The cap is `context_cap` (75000 by default), or `"auto"`: the box's RAM in GiB x 1000 tokens, at least 16000 and at most 128000 (64 GiB gives 64000). With `window` set the cap is at most 70% of it, rounded down to 1000 (a 65536 window gives 45000), so the plugin compacts before the server does (an mlx-vlm server compacts on its own at 75% of its limit). A lower `[compact.opencode]` or `[compact]` threshold still wins. `python3 lib/fleet_local_model.py cap` prints this box's number.
 
-**A model on another machine on the LAN** (#765). A personal fleet can point `endpoint` at a gateway on another machine on the home LAN, such as an [llm-ferry](https://github.com/sblattj/llm-ferry) host that serves GPU models to its clients. Three things must hold, or the launch is refused with one `FAIL local model ...` line:
+**A model on another machine on the LAN** (#765). A fleet can point `endpoint` at a gateway on another machine on the home LAN, such as an [llm-ferry](https://github.com/sblattj/llm-ferry) host that serves GPU models to its clients. The URL's host must be on `lan`, or the launch is refused with one `FAIL local model ...` line:
 
 ```toml
 [local_models]
@@ -230,13 +230,12 @@ enabled = true
 endpoint = "http://gw.local:8090/v1"          # a host other than loopback
 default = "local-orch"
 lan = ["gw.local", "192.168.1.0/24"]           # the hosts it may name: exact names, or private CIDRs for IP literals
-api_key_from = "ferry-client"                  # or "keychain:SERVICE"
+api_key_from = "ferry-client"                  # only for a gateway with keys; or "keychain:SERVICE"
 window = 65536                                 # used only when the host doesn't report its own
 ```
 
 - The URL's host is on `lan`: an exact name, or an IP literal inside one of its CIDRs. Public ranges are refused, there is no DNS lookup at launch, and nothing matches by substring (`http://127.0.0.1@other/` names `other`).
-- This fleet is personal: its relay.json `self.type` is `"personal"`. Unset, or no relay.json, counts as a company fleet, so a work box never turns it on by accident. This is a guardrail on the client; the real gate is the serving host, which only answers keys it issued.
-- `api_key_from` names this machine's own key: `"ferry-client"` is the `api_key` the ferry client bootstrap stored in `~/.config/ferry/client.json` (a profile with only the shared master key is refused), `"keychain:SERVICE"` a macOS Keychain item (`secret-tool` on Linux). The lane config holds only `{env:FLEET_LOCAL_MODEL_KEY}`; the lane's wrapper reads the key into its environment when it starts, so it is never in argv, the lane script, a dry run or a log. A lane that can't read its key stops before OpenCode starts.
+- `api_key_from` is optional: leave it out for a keyless gateway (the lane sends the placeholder key `local`). When set it names this machine's own key: `"ferry-client"` is the `api_key` the ferry client bootstrap stored in `~/.config/ferry/client.json` (a profile with only the shared master key is refused), `"keychain:SERVICE"` a macOS Keychain item (`secret-tool` on Linux). The lane config holds only `{env:FLEET_LOCAL_MODEL_KEY}`; the lane's wrapper reads the key into its environment when it starts, so it is never in argv, the lane script, a dry run or a log. A lane that can't read its key stops before OpenCode starts.
 
 The window and cap come from the serving host: the launch asks `GET <endpoint>/ferry/info` (with the key as a bearer header, 3 s timeout) for `{"models": {"local-orch": {"window": 65536, "cap": 45000}}}`, and falls back to `window`. The cap is the lowest of `context_cap` (75000 by default; `"auto"` means that default here, never this box's RAM), 70% of the window, and the host's cap. A remote lane with no window from either is refused. A loopback endpoint works exactly as above, with none of these checks.
 
