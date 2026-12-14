@@ -201,15 +201,15 @@ mode_on
 SM=$(uid 82); mkt "$SM" "$(asst 100 1000 100)"
 addlane M1 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"kit"}'
 addlane M2 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"flag"}'
-addlane M3 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"haiku"}'
-addlane M5 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus"}'
+addlane M30 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"haiku"}'
+addlane M50 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus"}'
 addlane M4 claude worker "$SM" "" '{"status":"parked","mode":"goal","model":"opus","modelSource":"cost-mode"}'
-for n in M1 M4 M5; do
+for n in M1 M4 M50; do
   : > "$T/fake.log"; out=$(reopen "$n")
   t "(2) $n (modelSource $(rget $n modelSource)): no --model, the launcher resolves it" bash -c 'printf "%s" "$1" | grep -q " $2 resume " && ! printf "%s" "$1" | grep -q -- "--model"' _ "$(lastfake)" "$n" \
     || printf '    %s\n' "$(lastfake)" "$out"
 done
-for x in M2:opus M3:haiku; do n=${x%%:*}
+for x in M2:opus M30:haiku; do n=${x%%:*}
   : > "$T/fake.log"; out=$(reopen "$n")
   t "(2) $n (modelSource $(rget $n modelSource), model ${x#*:}): keeps --model ${x#*:}" bash -c 'printf "%s" "$1" | grep -q -- "--model $3 .* $2 resume "' _ "$(lastfake)" "$n" "${x#*:}" \
     || printf '    %s\n' "$(lastfake)"

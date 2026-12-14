@@ -489,3 +489,4 @@ test_codex_limit.py	0.2
 test_tmux_socket_restart.sh	0.1
 test_answered_elsewhere.py	8.0
 test_kiro_usage.py	4.0
+test_learn_human_not_lane.py	0.2

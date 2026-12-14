@@ -310,7 +310,7 @@ eq "stub MCP created 2 AUTH asks for stub-mcp" \
   "$(jq -s '[.[] | select(.for=="stub-mcp" and .event=="requested")] | length' "$FLEET_STATE/auth/auth-log.jsonl")" "2"
 "$FLEET" stop stub-mcp >/dev/null 2>&1 || true
 
-# 3g. Standalone /provider zero-connected check (no Connect-a-provider modal line in pane; kills mutation M3)
+# 3g. Standalone /provider zero-connected check (no Connect-a-provider modal line in pane; kills mutation M30)
 printf '{"mode":"api_zero_providers"}\n' > "$FLEET_STATE/dialog-stub.json"
 t0=$(date +%s)
 out=$("$FLEET" launch --cli opencode --dir "$T/work" stub-apizero prompt "$T/prompt.txt" 2>&1); rc=$?

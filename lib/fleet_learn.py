@@ -2599,7 +2599,27 @@ OUTCOME_SUMMARY_TIMEOUT = 20
 OUTCOME_SUMMARY_MAX = 10
 OUTCOME_SUMMARY_LINES = 2
 _ITEM_LANE_TYPES = ("route-done", "goal", "decisions-log")
-_NOT_LANES = {"questions-desk", "stephen", "human", "manual"}
+_NOT_LANES = {"questions-desk", "human", "manual"}
+
+
+def _human_names():
+    """The configured human's name (FLEET_HUMAN from the environment or the fleet's rules.env), whole and its first
+    word, lowercased: a sender by that name is the human, never a work lane (issue #770). Empty when none is set."""
+    name = os.environ.get("FLEET_HUMAN") or ""
+    if not name:
+        cfg = os.environ.get("FLEET_CONFIG_DIR") or os.path.join(
+            os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config"), "fleet")
+        try:
+            import fleet_rules_env
+            name = fleet_rules_env.read(os.path.join(cfg, "rules.env")).get("FLEET_HUMAN") or ""
+            if name == fleet_rules_env.DEFAULTS["FLEET_HUMAN"]:
+                name = ""  # the placeholder "the human", not a name
+        except Exception:
+            name = ""
+    name = name.strip().lower()
+    return {name, name.split()[0]} if name else set()
+
+
 _FULL_REF_RE = re.compile(r"\b([\w.-]+/[\w.-]+)#(\d+)\b")
 _BARE_NUM_RE = re.compile(r"(?<![\w&#/])#(\d{1,6})\b")
 _VER_RE = re.compile(r"(?<![\w.])v?(\d+\.\d+\.\d+)(?![.\d])")
@@ -2655,7 +2675,7 @@ def item_lane(r):
     else:
         return None
     lane = str(lane or "").strip()
-    if not lane or lane.upper() in DESKS or lane.lower() in _NOT_LANES:
+    if not lane or lane.upper() in DESKS or lane.lower() in _NOT_LANES or lane.lower() in _human_names():
         return None
     return lane
 

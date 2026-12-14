@@ -132,7 +132,7 @@ ok=0; for _ in $(seq 1 50); do shellnow && { ok=1; break; }; sleep 0.1; done  # 
 t "(c) control: the pane now runs a bare shell" test "$ok" = 1
 D=$(deadpid)
 setrow ".ROUTE.status = \"parked\" | .ROUTE.pid = $D"
-res=$(relay m3 "hello c" 3)
+res=$(relay m30 "hello c" 3)
 echo "    (c) ack: $res"
 t "(c) a bare-shell pane is not taken for a live desk: the reopen ran" has "$res" "reopen"
 eq "(c) and no wake was typed into the shell" 0 "$(tm capture-pane -p -t "$P0" | grep -c 'hello c\|inbox' || true)"

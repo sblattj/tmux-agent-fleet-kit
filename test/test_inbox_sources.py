@@ -80,7 +80,7 @@ class Base(unittest.TestCase):
                 f.write(text)
             os.chmod(self.src(name), 0o755)
         self.rows(THREE)
-        self.msgs([msg("m1", "t-a"), msg("m2", "t-b"), msg("m3", "t-c")])
+        self.msgs([msg("m1", "t-a"), msg("m2", "t-b"), msg("m30", "t-c")])
         self.config()
 
     # --- fixtures
@@ -192,9 +192,9 @@ class PollTest(Base):
         self.refresh()
         self.ok("accept", "texts", "t-a", "t-b")
         self.assertEqual(self.ids(self.poll()), ["texts m1", "texts m2"])
-        self.msgs([msg("m4", "t-a"), msg("m5", "t-b")])
+        self.msgs([msg("m4", "t-a"), msg("m50", "t-b")])
         self.ok("drop", "texts", "t-a")
-        self.assertEqual(self.ids(self.poll()), ["texts m5"])
+        self.assertEqual(self.ids(self.poll()), ["texts m50"])
         self.ok("drop", "texts")  # the whole source
         os.remove(self.src("cmd.runs"))
         self.poll()
@@ -1293,9 +1293,9 @@ class SendersTest(Base):
         self.refresh()
         self.ok("accept", "texts", "t-a", "new-senders")
         via = {"via": "new-senders"}
-        self.msgs([msg("m1", "t-a"), msg("m2", "t-b", **via), msg("m3", "t-new", **via), msg("m4", "t-new2"),
-                   {"id": "m5", "body": "no thread", "via": "new-senders"}])
-        self.assertEqual(self.ids(self.poll()), ["texts m1", "texts m3"],
+        self.msgs([msg("m1", "t-a"), msg("m2", "t-b", **via), msg("m30", "t-new", **via), msg("m4", "t-new2"),
+                   {"id": "m50", "body": "no thread", "via": "new-senders"}])
+        self.assertEqual(self.ids(self.poll()), ["texts m1", "texts m30"],
                          "t-b was listed and left out; t-new2 has no via")
         h = self.handed()
         self.assertEqual(sorted(h["declined"]), ["t-b", "t-c"])
@@ -1315,7 +1315,7 @@ class SendersTest(Base):
     def test_not_accepted_lets_in_nobody(self):
         self.refresh()
         self.ok("accept", "texts", "t-a")
-        self.msgs([msg("m3", "t-new", via="new-senders")])
+        self.msgs([msg("m30", "t-new", via="new-senders")])
         self.assertEqual(self.ids(self.poll()), [])
 
     def test_a_dropped_new_sender_stays_out_and_is_not_asked(self):
@@ -1325,8 +1325,8 @@ class SendersTest(Base):
         self.refresh()
         self.poll()
         self.assertEqual(self.calls(), [], "new-senders already reads it, so there is nothing to ask")
-        self.msgs([msg("m3", "t-new", via="new-senders")])
-        self.assertEqual(self.ids(self.poll()), ["texts m3"])
+        self.msgs([msg("m30", "t-new", via="new-senders")])
+        self.assertEqual(self.ids(self.poll()), ["texts m30"])
         self.ok("drop", "texts", "t-new")
         self.msgs([msg("m6", "t-new", via="new-senders")])
         self.assertEqual(self.ids(self.poll()), [])
@@ -1343,10 +1343,10 @@ class WatchAllTest(Base):
     def test_every_conversation_with_nothing_accepted(self):
         r = self.poll(FLEET_ROLE="inbox", FLEET_NAME="INBOX")
         self.assertTrue(self.ran(), "cmd runs with nothing accepted")
-        self.assertEqual(sorted(self.ids(r)), ["texts m1", "texts m2", "texts m3"])
+        self.assertEqual(sorted(self.ids(r)), ["texts m1", "texts m2", "texts m30"])
         self.assertNotIn("INBOX-SKIP texts", r.stderr)
         self.assertEqual(self.calls(), [], "no call: nothing to accept")
-        self.msgs([msg("m4", "t-old-friend"), msg("m5", "new-senders"), {"id": "m6", "body": "no thread"}])
+        self.msgs([msg("m4", "t-old-friend"), msg("m50", "new-senders"), {"id": "m6", "body": "no thread"}])
         self.assertEqual(self.ids(self.poll()), ["texts m4"], "a thread the list never showed is read too")
 
     def test_what_cmd_is_handed(self):

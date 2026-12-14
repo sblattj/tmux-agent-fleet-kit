@@ -628,7 +628,7 @@ class Messages(Scratch):
         self.assertEqual(self.presses(), [["Lunch at one?", PERSON]])
 
     def test_an_unreadable_database_is_tried_once_per_command(self):
-        for mid, thread in (("m1", PERSON), ("m2", GROUP), ("m3", HANDLE)):
+        for mid, thread in (("m1", PERSON), ("m2", GROUP), ("m30", HANDLE)):
             self.ready(mid, thread=thread)
         self.db.chmod(0)
         for args in (("status",), ("preview", "m1", "--card")):

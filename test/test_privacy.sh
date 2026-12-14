@@ -3,16 +3,21 @@
 # Build output (node_modules, dist, target: gitignored, never committed) is skipped.
 # FLEET_PRIVACY_TERMS: pipe-separated extra terms (person names, account handles, hostnames, private
 # tool names, machine-specific ports), default empty. Keep that list outside the repo.
+# Local term list file (#769): FLEET_PRIVACY_LIST, else SCRUB_BLOCKLIST, else ~/.config/scrub/blocklist.txt
+# when it exists. One entry per line: '# comment', 're:<regex>' (case-insensitive), a bare literal
+# (word-bounded at a word char), 'allow:<regex>' (a hit inside an allow match is not a hit).
+# A hit prints file:line and the list's line number, never the term, so a log never quotes the list.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 self=test/test_privacy.sh
 fails=0
 emdash=$(printf '\342\200\224')
 
-scan() { # label, fixed-string pattern (case-insensitive when $3 = i)
+scan() { # label, fixed-string pattern (case-insensitive when $3 = i or q; q prints file:line only, never the line)
   local label=$1 pat=$2 ci=${3:-} hits flags=-rInF
-  [ "$ci" = i ] && flags=-rInFi
+  [ "$ci" = i ] || [ "$ci" = q ] && flags=-rInFi
   hits=$(cd "$ROOT" && grep $flags --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=target --exclude=.git --exclude="$(basename "$self")" -e "$pat" . 2>/dev/null | grep -v "^\./$self:" || true)
+  [ "$ci" = q ] && [ -n "$hits" ] && hits=$(printf '%s\n' "$hits" | cut -d: -f1,2)
   if [ -n "$hits" ]; then
     printf 'FAIL privacy: %s\n' "$label"
     printf '%s\n' "$hits" | sed 's/^/    /'
@@ -28,13 +33,80 @@ scan "em dash (U+2014)" "$emdash"
 
 terms=${FLEET_PRIVACY_TERMS:-}
 if [ -n "$terms" ]; then
-  old=$IFS; IFS='|'
-  for t in $terms; do
-    [ -n "$t" ] && scan "term '$t'" "$t" i
+  old=$IFS; IFS='|'; ti=0
+  for t in $terms; do  # the label is the term's index: a log never quotes the private list (#769)
+    ti=$((ti + 1))
+    [ -n "$t" ] && scan "FLEET_PRIVACY_TERMS term #$ti" "$t" q
   done
   IFS=$old
 else
   echo "PASS privacy: FLEET_PRIVACY_TERMS empty, name-list scan skipped"
+fi
+
+list=${FLEET_PRIVACY_LIST:-${SCRUB_BLOCKLIST:-}}
+if [ -z "$list" ] && [ -f "${HOME:-/nonexistent}/.config/scrub/blocklist.txt" ]; then
+  list=$HOME/.config/scrub/blocklist.txt
+fi
+if [ -z "$list" ]; then
+  echo "PASS privacy: no local term list, list scan skipped"
+elif [ ! -r "$list" ]; then
+  printf 'FAIL privacy: local term list %s is not readable\n' "$list"; fails=$((fails + 1))
+else
+  lout=$(python3 -I - "$ROOT" "$list" "$self" <<'LISTSCAN'
+import os, re, sys
+root, lpath, self_rel = sys.argv[1], sys.argv[2], sys.argv[3]
+terms, allows, bad = [], [], []
+for n, raw in enumerate(open(lpath, encoding="utf-8", errors="replace").read().splitlines(), 1):
+    line = raw.strip()
+    if not line or line.startswith("#"):
+        continue
+    try:
+        if line.startswith("allow:"):
+            allows.append(re.compile(line[6:].strip(), re.I)); continue
+        if line.startswith("re:"):
+            terms.append((n, re.compile(line[3:].strip(), re.I))); continue
+        lb = r"\b" if (line[0].isalnum() or line[0] == "_") else ""
+        rb = r"\b" if (line[-1].isalnum() or line[-1] == "_") else ""
+        terms.append((n, re.compile(lb + re.escape(line) + rb, re.I)))
+    except re.error:
+        bad.append(n)
+skip_dirs = {".git", "node_modules", "dist", "target"}
+hits = []
+for d, dirs, files in os.walk(root):
+    dirs[:] = sorted(x for x in dirs if x not in skip_dirs)
+    for f in sorted(files):
+        full = os.path.join(d, f); rel = os.path.relpath(full, root)
+        if rel == self_rel or f == ".git" or os.path.islink(full):
+            continue
+        try:
+            data = open(full, "rb").read()
+        except OSError:
+            continue
+        if b"\0" in data[:8192]:
+            continue
+        for ln, text in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+            spans = [m.span() for a in allows for m in a.finditer(text)]
+            for n, rx in terms:
+                if any(not any(s <= m.start() and m.end() <= e for s, e in spans) for m in rx.finditer(text)):
+                    hits.append(f"./{rel}:{ln} (list line {n})")
+for n in bad:
+    print(f"BAD list line {n}: not a valid regex")
+for h in hits:
+    print(h)
+print(f"SUMMARY {len(terms)} {len(allows)} {len(hits)} {len(bad)}")
+LISTSCAN
+)
+  set -- $(printf '%s\n' "$lout" | sed -n 's/^SUMMARY //p')
+  nterms=${1:-0} nallow=${2:-0} nhits=${3:-x} nbad=${4:-0}
+  if [ "$nhits" = x ]; then
+    printf 'FAIL privacy: local term list scan did not run\n'; fails=$((fails + 1))
+  elif [ "$nhits" -gt 0 ] || [ "$nbad" -gt 0 ]; then
+    printf 'FAIL privacy: local term list (%s terms, %s allow): %s hit(s), %s bad line(s)\n' "$nterms" "$nallow" "$nhits" "$nbad"
+    printf '%s\n' "$lout" | grep -v '^SUMMARY ' | sed 's/^/    /'
+    fails=$((fails + 1))
+  else
+    printf 'PASS privacy: local term list (%s terms, %s allow), no hits\n' "$nterms" "$nallow"
+  fi
 fi
 
 # a literal credential in watch.json is refused by `fleet watch check` (control: a reference passes)

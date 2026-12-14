@@ -146,7 +146,7 @@ PR=$(rget ROUTE pane)
 tm kill-pane -t "$PR"
 setrow '.ROUTE.status = "parked" | .ROUTE.parkedAt = "2026-11-30T10:00:00Z"'
 r0=$(launches ROUTE)
-res=$(relay ROUTE m3 "hello c" 3)
+res=$(relay ROUTE m30 "hello c" 3)
 echo "    (c) ack: $res"
 t "(c) the parked lane was reopened" has "$res" "reopened ROUTE"
 t "(c) relaunched once" test "$(launches ROUTE)" -gt "$r0"

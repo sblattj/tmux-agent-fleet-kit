@@ -299,7 +299,7 @@ class GmailPairRule(unittest.TestCase):
         self.assertTrue(ad._personal_gmail({"emailAddress": "X" + self.AT + "GMail.com"}))
 
     def test_an_account_outside_the_vault_is_refused_and_never_copied(self):
-        # the vault check itself (mutation M3 in #523's review: dropping it must turn this red)
+        # the vault check itself (mutation M30 in #523's review: dropping it must turn this red)
         self.vaulted("b", "gmail.com")
         self.case("a", "b")  # a: a gmail address, but not in the vault
         self.assertEqual(ad.refusal("sid"), "the session was started under an account that is not in the macsub vault")
