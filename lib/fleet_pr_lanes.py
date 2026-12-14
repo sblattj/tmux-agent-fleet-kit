@@ -929,7 +929,11 @@ def open_lane(key, row, to, start_dir=None, cli=None, no_proof=False, yes=False)
             if not have or os.path.realpath(os.path.expanduser(have)) != os.path.realpath(goal):
                 raise RuntimeError("a lane named %s exists and has another goal" % to)
             return False
-        argv = L.launch_argv(to, cli or L.default_cli(), cond, start_dir, no_proof, yes)
+        d = L.default_cli()
+        # issue #754: a CLI read back from the registry is a plain string; when it is today's default, launch with the
+        # default itself so its source (roles.toml, kit, fallback) is recorded instead of an explicit --cli
+        argv = L.launch_argv(to, d if not cli or (getattr(cli, "source", None) is None and cli == d) else cli,
+                             cond, start_dir, no_proof, yes)
         env = {k: v for k, v in os.environ.items() if k not in ("FLEET_ROLE", "FLEET_NAME", "FLEET_GOAL_FILE")}
         log("%s launches %s for %s" % (caller()[0] or "operator", to, key))
         try:

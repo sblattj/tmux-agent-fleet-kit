@@ -359,6 +359,17 @@ and browser access can still fail when the lane runs.
 `--needs monitor` continues to select Claude for a fresh launch without `--cli`. An explicit or saved
 non-Claude CLI is refused. Use `--needs browser,monitor` or repeat the flag to require both.
 
+**Where a lane's CLI came from (issue #754).** `launch/<name>.launch.json` and the roster row record `cliSource`:
+`flag` (`--cli`), `roles.toml` (the file's `[cli]` value), `kit` (no value in the file: Claude), or `fallback`, with
+`fallbackReason` saying why. A fallback is `--needs monitor` on a non-Claude default, a `[cli]` value the roles reader
+rejects (`Kiro`, `kiro-cli`), a roles reader that fails, or a PR loop on a CLI it can't run. Each prints one line on
+stderr, `fleet: CLI fallback: claude instead of kiro: <reason>`, and `--dry-run` prints `## cli C source=S`. With no
+roles.toml at the configured dir while one sits under `$XDG_CONFIG_HOME/fleet` or `~/.config/fleet`, the launch prints a
+note naming the unread file. A resume keeps the source its first launch recorded. A caller that picks `--cli` for the user
+passes `--cli-source roles.toml|kit|fallback` (and `--cli-reason R` for a fallback), as `fleet pr-loop` does, so the
+lane is not recorded as an explicit flag. `fleet ls` adds `cli-default=C source=S [reason="R"]` to a worker whose CLI
+is not the configured `[cli] worker` (`source=unknown` for a lane launched before this).
+
 ## Direct MCP servers per role (no gateway)
 
 A lane can get the MCP servers its role needs straight from `fleet launch`, over stdio, the way every lane already gets the fleet mesh. No shared HTTP gateway or bridge sits in between, so a gateway outage never takes a backend away from a lane. Write `${FLEET_CONFIG_DIR:-~/.config/fleet}/mcp.json` (`//` comment lines allowed):

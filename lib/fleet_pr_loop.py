@@ -84,21 +84,33 @@ ROLES = ("reviewer", "author")
 CLIS = ("claude", "codex", "opencode")
 
 
+class DefaultCli(str):
+    """issue #754: a CLI that came from roles.toml, not a --cli flag. source is "roles.toml", "kit" or "fallback";
+    reason says why a fallback happened. launch_argv hands both to fleet launch (--cli-source, --cli-reason), so the
+    lane's row says where its CLI came from instead of looking like a flag."""
+    def __new__(cls, value, source, reason=None):
+        o = str.__new__(cls, value)
+        o.source, o.reason = source, reason
+        return o
+
+
 def default_cli(err=None):
     """issue #316: no --cli means roles.toml [cli] worker, the box's worker default. A default outside CLIS (kiro, agy:
     pr-loop has never run them) falls back to claude with one note on stderr; a bad or missing file is the kit
-    default claude."""
+    default claude. Returns a DefaultCli carrying its source (issue #754)."""
     try:
         sys.path.insert(0, os.path.join(ROOT, "lib"))
         import fleet_roles
-        v, _src = fleet_roles.resolve("cli", "worker")
-    except Exception:
-        return "claude"
+        v, src = fleet_roles.resolve("cli", "worker")
+    except Exception as e:
+        return DefaultCli("claude", "fallback", "could not resolve roles.toml [cli] worker (%s)" % type(e).__name__)
     if v in CLIS:
-        return v
+        return DefaultCli(v, "roles.toml" if src == "file" else "kit")
     (err or sys.stderr).write("note: roles.toml [cli] worker is %s, which pr-loop does not run (it runs claude, "
                               "codex or opencode); this loop uses claude. Pass --cli to choose.\n" % v)
-    return "claude"
+    return DefaultCli("claude", "fallback", "pr-loop does not run %s (roles.toml [cli] worker)" % v)
+
+
 TICKET_RE = r"[A-Z][A-Z0-9]+-\d+|#\d+"
 KEY_RE = re.compile(r"^([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)#(\d+)$")
 FIX_RE = re.compile(r"\b(fixed|fixes|addressed|implemented|resolved|done|pushed|updated)\b", re.I)
@@ -1262,7 +1274,13 @@ def _write_goal(key, role, lane, url, host="github", host_name=None, doc=None):
 
 
 def launch_argv(lane, cli, cond, dir_=None, no_proof=False, yes=False):
-    a = [fleet_bin(), "launch", "--cli", cli, "--role", "worker"]
+    a = [fleet_bin(), "launch", "--cli", cli]
+    src = getattr(cli, "source", None)  # issue #754: a default (DefaultCli) is not a flag
+    if src in ("roles.toml", "kit", "fallback"):
+        a += ["--cli-source", src]
+        if src == "fallback":
+            a += ["--cli-reason", cli.reason or "pr-loop fallback"]
+    a += ["--role", "worker"]
     if dir_:
         a += ["--dir", dir_]
     if no_proof:

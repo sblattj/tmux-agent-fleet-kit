@@ -6,9 +6,14 @@
 #   fleet launch [opts] <name> prompt <text|file>       plain first prompt
 #   fleet launch [opts] <name> desk   [text|file]       standing decisions desk (never a /goal)
 #   fleet launch [opts] <name> resume <session-id>      resume a saved session under the same name
+#                                                       the CLI: --cli, else roles.toml [cli]; launch.json and the roster
+#                                                       record cliSource (flag|roles.toml|kit|fallback) and fallbackReason,
+#                                                       and a fallback prints one 'CLI fallback' line (issue #754). A caller
+#                                                       that picked --cli for the user passes --cli-source S [--cli-reason R]
 #   fleet ls                                            roster and liveness, one line per lane; a lane whose goal names
 #                                                       2+ issue/PR refs adds items=N bundle="<reason>" or
-#                                                       items=N BUNDLED-NO-REASON (issue #152)
+#                                                       items=N BUNDLED-NO-REASON (issue #152); a worker whose CLI is not
+#                                                       roles.toml [cli] worker adds cli-default=C source=S [reason="R"] (#754)
 #   fleet lane-view [--full|--json] [--width N]         live lane tasks, waits and desk failures
 #   fleet attach [NAME]                                 tmux attach to the fleet session; NAME (a desk or lane, e.g.
 #                                                       ROUTE in its hidden-route window, #644) selects its window first
@@ -798,10 +803,10 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   sid=$(jq -r '.sessionId // empty' "$adir/$name.status.json"); hpid=$(jq -r '.hostPid' "$adir/$name.status.json")
   local at rmode=${resumed_mode:-$mode}; at=$(now)
   publish_lane_launch "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" \
-    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
+    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --argjson clirec "$clirec" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "$hpid" --argjson wpid "$wpid" --arg at "$at" --arg rs "$resume" --arg msrc "$modelsrc" --arg gfile "$gpath" \
     --arg kept "$kept" --arg blocked "$blocked" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)} + $clirec')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
   local kh kgoal=
   kh=$(jq -r '.kiroHome // empty' <<< "$acpcfg")  # issue #294: lifecycle reads this lane's sessions from its own home
@@ -819,9 +824,9 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   local envj='{}' i
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg at "$at" \
-    --argjson env "$envj" --arg ctag "$costtag" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    --argjson env "$envj" --arg ctag "$costtag" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
     '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env,
-      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end)' > "$ldir/$name.launch.json"
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + $clirec' > "$ldir/$name.launch.json"
   # issue #293: an opencode goal lane's goal plugin puts ▶ on the session title, read over the same HTTP port as the
   # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed
   local gstate=n/a
@@ -988,10 +993,13 @@ record_last_working() { # name -> after a proved launch: the row's cli, session 
 cmd_launch() {
   local original_argv=("$@")
   local cli= needs= model= effort= dir= split= splitdir= size= dry=0 noproof=0 role= keep= nodesks=${FLEET_NO_DESKS:-0} envs=()
+  local clisrcflag= clireason=
   local mcpadd= mcponly= mcpset=0 costtag= yes=0 modelflag=0 effortflag=0 bundlereason= bundleset=0 rpin= transport= reuse_settings=0
   while [ $# -gt 0 ]; do
     case $1 in
       --cli) [ $# -ge 2 ] && [ -n "$2" ] || die "--cli needs a value"; cli=$2; shift 2 ;;
+      --cli-source) [ $# -ge 2 ] || usage; clisrcflag=$2; shift 2 ;;  # issue #754: a caller's own source for --cli
+      --cli-reason) [ $# -ge 2 ] || usage; clireason=$2; shift 2 ;;
       --needs) [ $# -ge 2 ] || usage; needs=${needs:+$needs,}$2; shift 2 ;;  # issue #316
       --model) [ $# -ge 2 ] || usage; model=$2; modelflag=1; shift 2 ;;
       --effort) [ $# -ge 2 ] && [ -n "$2" ] || die "--effort needs a level"; effort=$2; effortflag=1; shift 2 ;;
@@ -1058,17 +1066,70 @@ cmd_launch() {
       *) die "unknown --needs $need1 (browser, monitor)" ;;
     esac
   done
-  if [ -z "$cli" ]; then
-    clisrc=kit
-    if [ "$mode" = resume ]; then cli=$(roster_get "$name" cli); clisrc=roster; cli=${cli:-claude}  # a session id never changes CLI
-    elif [ "$monitor_needed" = 1 ]; then cli=claude
-    else
-      cli=$(python3 "$ROOT/lib/fleet_roles.py" get cli "$clirole" 2>/dev/null) || cli=
-      case $cli in
-        claude|codex|opencode|kiro|agy) clisrc=role ;;
-        *) printf 'fleet: could not resolve CLI for %s; using claude\n' "$clirole" >&2; cli=claude ;;
-      esac
+  # issue #754: clisrc says where the CLI came from (flag, roles.toml, kit, fallback, roster) and goes on the roster row
+  # and launch.json with clireason. A fallback (the configured CLI could not be used) prints one `fleet: CLI fallback:`
+  # line; a caller that resolved the default itself (pr-loop) passes --cli-source roles.toml|kit|fallback with --cli.
+  if [ -n "$clisrcflag" ]; then
+    [ -n "$cli" ] || die "--cli-source needs --cli"
+    case $clisrcflag in roles.toml|kit|fallback) ;; *) die "--cli-source must be roles.toml, kit or fallback: $clisrcflag" ;; esac
+    [ "$clisrcflag" != fallback ] || [ -n "$clireason" ] || die "--cli-source fallback needs --cli-reason"
+  elif [ -n "$clireason" ]; then
+    die "--cli-reason goes with --cli-source fallback"
+  fi
+  local cliwant= clistored= clinote=
+  if [ -n "$cli" ]; then
+    clisrc=${clisrcflag:-flag}
+    if [ "$clisrc" = fallback ]; then
+      cliwant=$(python3 "$ROOT/lib/fleet_roles.py" get cli "$clirole" 2>/dev/null) || cliwant=
+      cliwant=${cliwant:-the configured $clirole CLI}
     fi
+  elif [ "$mode" = resume ]; then  # a session id never changes CLI; the row keeps the source its first launch recorded
+    cli=$(roster_get "$name" cli); cli=${cli:-claude}; clisrc=roster
+    clistored=$(roster_get "$name" cliSource); clireason=$(roster_get "$name" fallbackReason)
+  else
+    local rrow= rerr= rrc=0 rtmp cfgsrc badkey rpath alt
+    rtmp=$(mktemp "${TMPDIR:-/tmp}/fleet-clisrc.XXXXXX") || die "mktemp failed"
+    rrow=$(python3 "$ROOT/lib/fleet_roles.py" get cli "$clirole" --source 2>"$rtmp") || rrc=$?
+    rerr=$(cat "$rtmp"); rm -f "$rtmp"
+    cli=${rrow%%$'\t'*}; cfgsrc=${rrow#*$'\t'}
+    case "$rrc:$cli" in 0:claude|0:codex|0:opencode|0:kiro|0:agy) ;; *) cli= ;; esac
+    if [ -z "$cli" ]; then
+      cli=claude clisrc=fallback cliwant="the configured $clirole CLI"
+      clireason="could not resolve CLI for $clirole (fleet roles get cli $clirole failed)"
+    else
+      if [ "$cfgsrc" = file ]; then clisrc=roles.toml; else clisrc=kit; fi
+      # a bad [cli] value is dropped by the resolver with a WARN on stderr: the kit default then is a fallback
+      badkey=$(printf '%s\n' "$rerr" | grep -oE "line [0-9]+: key cli\.(worker|desks|$clirole): [^;]*" | head -1) || badkey=
+      if [ "$clisrc" = kit ] && [ -n "$badkey" ]; then
+        clisrc=fallback cliwant="the roles.toml [cli] value"
+        clireason="roles.toml value ignored ($badkey)"
+      elif [ "$clisrc" = kit ] && [ -z "${FLEET_ROLES_FILE:-}" ]; then
+        # the kit default because the file the launch reads is missing: name a roles.toml it is not reading
+        rpath=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}/roles.toml
+        if [ ! -e "$rpath" ]; then
+          for alt in "${XDG_CONFIG_HOME:-$HOME/.config}/fleet/roles.toml" "$HOME/.config/fleet/roles.toml"; do
+            if [ -f "$alt" ] && ! [ "$alt" -ef "$rpath" ]; then
+              clinote+=$(printf 'fleet: note: no roles.toml at %s, so this %s gets the kit default %s; %s exists but is not read (FLEET_CONFIG_DIR)' \
+                "$rpath" "$clirole" "$cli" "$alt")$'\n'
+              break
+            fi
+          done
+        fi
+      fi
+    fi
+    if [ "$monitor_needed" = 1 ] && [ "$cli" != claude ]; then
+      clisrc=fallback cliwant=$cli
+      clireason="--needs monitor runs on claude only ([cli] $clirole is $cli)"; cli=claude
+    fi
+  fi
+  local clirecsrc=$clisrc
+  if [ "$clisrc" = fallback ]; then
+    clinote+=$(printf 'fleet: CLI fallback: %s instead of %s: %s' "$cli" "${cliwant:-the configured CLI}" "$clireason")$'\n'
+  elif [ "$clisrc" = roster ]; then  # a resume records the source its first launch recorded
+    clirecsrc=${clistored:-roster}
+    [ "$clirecsrc" = fallback ] || clireason=
+  else
+    clireason=
   fi
   if [ "$mode" = resume ] && [ "$clisrc" = flag ]; then
     case $(roster_get "$name" role) in
@@ -1085,6 +1146,7 @@ cmd_launch() {
   fi
   case $cli in claude|codex|opencode|kiro|agy) ;; *) die "unknown --cli $cli (claude|codex|opencode|kiro|agy)" ;; esac
   need jq
+  local clirec; clirec=$(jq -nc --arg s "$clirecsrc" --arg r "$clireason" '{cliSource:$s, fallbackReason:(if $r == "" then null else $r end)}')
   # issue #291: --transport tmux (default) runs the CLI in a pane; acp runs it under lib/fleet_acp_host.py with no pane.
   # A resume with no --transport keeps the row's own (fleet reopen passes it anyway).
   if [ -z "$transport" ] && [ "$mode" = resume ]; then transport=$(roster_get "$name" transport); fi
@@ -1127,6 +1189,8 @@ cmd_launch() {
   fi
 
   [ "$dry" = 1 ] || lock_lane_command "$name" "$SELF" launch "${original_argv[@]}"
+  # issue #754: the CLI notes print here, after the line above runs this script again under the lane lock, so once
+  [ -z "$clinote" ] || printf '%s' "$clinote" >&2
   # issue #473: fleet desks up looks for node once for all its desks. Read after the line above (it runs this script
   # again) and dropped before any tmux server starts, so no lane inherits it.
   local node_found=${FLEET_NODE_FOUND:-}; unset FLEET_NODE_FOUND
@@ -2017,6 +2081,7 @@ EOF
 
   [ "$transport" != acp ] || tmcmd="(no pane) fleet_acp_host.py spawn $name $q_sh: bash runs it detached, the ACP host serves $STATE/acp/$name.sock"
   if [ "$dry" = 1 ]; then
+    printf '## cli %s source=%s%s\n' "$cli" "$clirecsrc" "${clireason:+ reason=$clireason}"  # issue #754
     printf '## script %s\n%s\n' "$sh" "$body"
     [ "$transport" != acp ] || printf '## acp config %s\n%s\n' "$STATE/acp/$name.config.json" "$acpcfg"
     if [ -n "$text" ]; then printf '## prompt %s (%s chars)\n%s\n' "$txt" "${#text}" "$text"; fi
@@ -2102,10 +2167,10 @@ EOF
   launch_rollback_arm "$name" "$move_stage"
   local rmode=${resumed_mode:-$mode}
   publish_lane_launch "$name" "$(jq -n --arg name "$name" --arg cli "$cli" --arg mode "$rmode" --arg role "$role" --arg pane "$pane" \
-    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --arg effort "$effort" --arg esrc "$effortsrc" \
+    --arg sid "$sid" --argjson port "${port:-null}" --arg dir "$dir" --arg model "$model" --arg ctag "$costtag" --argjson clirec "$clirec" --arg effort "$effort" --arg esrc "$effortsrc" \
     --argjson pid "${panepid:-null}" --arg at "$at" --arg kept "$kept" --arg blocked "$blocked" --arg rs "$resume" \
     --arg msrc "$modelsrc" --arg gfile "$gpath" --argjson since "$t0ms" \
-    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,sidSince:(if $cli=="opencode" and $sid=="" then $since else null end),pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)}')"
+    '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,sidSince:(if $cli=="opencode" and $sid=="" then $since else null end),pane:$pane,session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)} + $clirec')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
   # issue #571: lifecycle, reopen and move find a tmux kiro lane's sessions through its overlay home
   [ "$cli" != kiro ] || [ -z "${KIRO_HOME:-}" ] || roster_merge "$name" "$(jq -nc --arg h "$KIRO_HOME" '{kiroHome:$h}')"
@@ -2113,9 +2178,9 @@ EOF
   local envj='{}'
   for i in ${ENVK[@]+"${!ENVK[@]}"}; do envj=$(jq -c --arg k "${ENVK[$i]}" --arg v "${ENVV[$i]}" '. + {($k): $v}' <<< "$envj"); done
   jq -n --arg name "$name" --arg mode "$mode" --arg cli "$cli" --arg sid "$sid" --arg script "$sh" --arg pane "$pane" --arg at "$at" \
-    --argjson env "$envj" --arg ctag "$costtag" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
+    --argjson env "$envj" --arg ctag "$costtag" --argjson clirec "$clirec" --arg madd "$mcpadd" --arg monly "$mcponly" --arg mnames "$mcpnames" \
     '{name:$name,cli:$cli,mode:$mode,pane:$pane,sessionId:$sid,script:$script,at:$at,env:$env,
-      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end)' > "$ldir/$name.launch.json"
+      mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + $clirec' > "$ldir/$name.launch.json"
 
   if [ -n "$needs" ]; then
     roster_merge "$name" "$(jq -n --arg needs "$needs" '{needs:$needs}')"
@@ -2954,7 +3019,10 @@ cmd_ls() {
   # them with the per-fleet lookups below. Per-row jq/awk forks made fleet ls take over a minute at 900 lanes.
   rows=$(jq -r 'def f($v): ($v // empty | if type == "string" then . else tojson end) // "";
     keys[] as $k | .[$k] as $r
-    | [$k, f($r.cli), f($r.mode), f($r.pane), f($r.transport), f($r.session_id)] | join("\u001f")' "$ROSTER")
+    | [$k, f($r.cli), f($r.mode), f($r.pane), f($r.transport), f($r.session_id), f($r.role), f($r.cliSource), f($r.fallbackReason)]
+    | join("\u001f")' "$ROSTER")
+  # issue #754: a worker whose CLI is not the configured worker default gets cli-default=C source=S [reason="..."]
+  local wcli; wcli=$(python3 "$ROOT/lib/fleet_roles.py" get cli worker 2>/dev/null) || wcli=
   lanes=$(lanes_alive)  # one tmux call: the lanes whose recorded pane is still theirs
   # issue #152: items=N bundle="<reason>" (or BUNDLED-NO-REASON) for a lane whose goal names 2+ issue/PR refs
   itags=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_items.py" ls 2>/dev/null || true)
@@ -2966,7 +3034,7 @@ cmd_ls() {
   for n in $(printf '%s\n' "$rows" | awk -F '\037' '$5 == "acp" {print $1}'); do
     if FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_acp_host.py" alive "$n"; then acp_alive="$acp_alive$n"$'\n'; fi
   done
-  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_SIDES=$sides \
+  [ -z "$rows" ] || printf '%s\n' "$rows" | LS_LANES=$lanes LS_ACP=$acp_alive LS_MESH=$meshes LS_ITAGS=$itags LS_SIDES=$sides LS_WCLI=$wcli \
     awk -F '\037' '
     BEGIN {
       n = split(ENVIRON["LS_LANES"], a, "\n"); for (i = 1; i <= n; i++) live[a[i]] = 1
@@ -2985,7 +3053,12 @@ cmd_ls() {
       if (pane == "") pane = "-"
       m = (name in mesh) ? mesh[name] : ""; if (m == "") m = "?"
       t = (name in itag) ? itag[name] : ""
-      printf "%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s\n", name, $2, $3, pane, alive, m, $6, (t != "" ? " " t : "")
+      d = ""
+      if (ENVIRON["LS_WCLI"] != "" && ($7 == "worker" || $7 == "") && $3 != "desk" && $2 != ENVIRON["LS_WCLI"]) {
+        d = " cli-default=" ENVIRON["LS_WCLI"] " source=" ($8 != "" ? $8 : "unknown")
+        if ($9 != "") d = d " reason=\"" $9 "\""
+      }
+      printf "%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s%s\n", name, $2, $3, pane, alive, m, $6, (t != "" ? " " t : ""), d
       printf "%s", side[name]
     }'
   FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_side.py" roster --gone 2>/dev/null || true

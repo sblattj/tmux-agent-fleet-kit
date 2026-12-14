@@ -94,6 +94,22 @@ RC=0; LOUT=$("$FLEET" launch --no-proof --dir "$T" R1 prompt "$T/prompt.txt" 2>&
 echo "real launch R1: rc=$RC $(printf '%s\n' "$LOUT" | grep '^OK' | head -1)"
 t "real launch with no --cli under [cli] worker=kiro prints cli=kiro" has "$LOUT" "OK R1 cli=kiro"
 t "roster row R1 has cli kiro" test "$(jq -r .R1.cli "$FLEET_STATE/roster.json")" = kiro
+# issue #754: the row and launch.json say where the CLI came from; a fallback keeps its reason
+echo "R1 record: roster=$(jq -c '.R1 | {cliSource, fallbackReason}' "$FLEET_STATE/roster.json") launch.json=$(jq -c '{cliSource, fallbackReason}' "$FLEET_STATE/launch/R1.launch.json")"
+t "#754 roster row R1 has cliSource roles.toml" test "$(jq -r .R1.cliSource "$FLEET_STATE/roster.json")" = roles.toml
+t "#754 R1 launch.json has cliSource roles.toml and no fallbackReason" \
+  test "$(jq -c '[.cliSource, .fallbackReason]' "$FLEET_STATE/launch/R1.launch.json")" = '["roles.toml",null]'
+RC=0; LOUT=$("$FLEET" launch --no-proof --dir "$T" --needs monitor R2 prompt "$T/prompt.txt" 2>&1) || RC=$?
+echo "real launch R2 (--needs monitor, file kiro): rc=$RC $(printf '%s\n' "$LOUT" | grep -E '^OK|CLI fallback' | tr '\n' ' ')"
+t "#754 --needs monitor under kiro prints the CLI fallback line" has "$LOUT" "fleet: CLI fallback: claude instead of kiro"
+t "#754 a real launch prints it once, not again from the lane-lock rerun" \
+  test "$(printf '%s\n' "$LOUT" | grep -c 'CLI fallback')" = 1
+t "#754 R2 launch.json records the fallback and its reason" \
+  test "$(jq -r '.cliSource + " " + (.fallbackReason // "")' "$FLEET_STATE/launch/R2.launch.json")" = "fallback --needs monitor runs on claude only ([cli] worker is kiro)"
+t "#754 roster row R2 records the fallback" test "$(jq -r .R2.cliSource "$FLEET_STATE/roster.json")" = fallback
+LSOUT=$("$FLEET" ls 2>&1)
+t "#754 fleet ls marks R2 off the default with its source" bash -c 'printf "%s\n" "$1" | grep "^R2 " | grep -qF "cli-default=kiro source=fallback reason="' _ "$LSOUT"
+t "#754 fleet ls does not mark R1 on the default" bash -c '! printf "%s\n" "$1" | grep "^R1 " | grep -qF "cli-default="' _ "$LSOUT"
 dry NEW resume 11111111-2222-4333-8444-555555555555
 echo "dry resume NEW (no roster row, file kiro): rc=$RC claude=$(uses claude && echo yes || echo no) err=$(printf '%s' "$ERR" | head -1)"
 t "file kiro: a resume with no roster row stays claude" uses claude
@@ -101,6 +117,7 @@ printf '[cli]\nworker = "codex"\n' > "$FILE"
 dry R1 resume sess_11111111-2222-4333-8444-555555555555
 echo "dry resume R1 (roster kiro, file codex): rc=$RC kiro=$(uses kiro && echo yes || echo no) err=$(printf '%s' "$ERR" | head -1)"
 t "a resume keeps its roster row's CLI over the file" uses kiro
+t "#754 a resume carries the source its first launch recorded" has "$OUT" "## cli kiro source=roles.toml"
 dry R1 resume sess_11111111-2222-4333-8444-555555555555 --needs browser
 t "--needs browser on a kiro resume is refused" test "$RC" != 0
 t "that refusal names the roster as the source" has "$ERR" "kiro (roster CLI"

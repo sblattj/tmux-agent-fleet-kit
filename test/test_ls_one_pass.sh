@@ -44,7 +44,7 @@ printf '#!/bin/sh\necho x >> "%s"\nexec "%s" "$@"\n' "$T/jqcalls" "$REALJQ" > "$
 
 # Synthetic roster and helper outputs: alive and dead panes, acp lanes up and down, no pane, a null or false or number
 # field, no session id, mesh yes/no/missing, a duplicate mesh line (first wins), items tags, two side runs under one
-# parent, a gone side run, and both footers. Keys are written unsorted; fleet ls lists them sorted.
+# parent, a gone side run, both footers, and worker, desk and role-less rows with and without a recorded CLI source. Keys are written unsorted; fleet ls lists them sorted.
 gen() { # count
   python3 - "$1" "$FLEET_STATE/roster.json" "$LSONE_STUB" <<'EOF'
 import json, os, random, sys
@@ -68,6 +68,9 @@ for i, name in enumerate(names):
     elif i % 4 == 1: mesh.append('%s no' % name)
     if i % 37 == 0: mesh.append('%s no' % name)
     if i % 50 == 0: itags.append('%s\titems=2 bundle="share one file"' % name)
+    if i % 7 == 0: row['role'] = 'worker'; row['cliSource'] = 'fallback'; row['fallbackReason'] = 'a reason'
+    elif i % 7 == 1: row['role'] = 'decide'
+    elif i % 7 == 2: row['cliSource'] = 'roles.toml'
     if i % 60 == 0: sides += ['%s\t  -> S%d relay host 1m/720m ? tok' % (name, i), '%s\t  -> S%d local 2m/720m ? tok' % (name, i + 1)]
     r[name] = row
 json.dump(r, open(roster, 'w'), indent=2)
@@ -104,8 +107,12 @@ for name in sorted(r):
     if f(row.get('transport')) == 'acp': pane = 'acp'; alive = 'alive' if name in acp else 'dead'
     else: alive = 'alive' if name in lanes else 'dead'
     t = itag.get(name, '')
-    out.append('%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s' % (name, f(row.get('cli')), f(row.get('mode')),
-               pane or '-', alive, mesh.get(name) or '?', f(row.get('session_id')), ' ' + t if t else ''))
+    d = ''  # issue #754: a worker off the configured default (no roles.toml here: claude) is marked
+    if f(row.get('role')) in ('worker', '') and f(row.get('mode')) != 'desk' and f(row.get('cli')) != 'claude':
+        d = ' cli-default=claude source=' + (f(row.get('cliSource')) or 'unknown')
+        if f(row.get('fallbackReason')): d += ' reason="%s"' % f(row.get('fallbackReason'))
+    out.append('%s cli=%s mode=%s pane=%s %s mesh=%s session=%s%s%s' % (name, f(row.get('cli')), f(row.get('mode')),
+               pane or '-', alive, mesh.get(name) or '?', f(row.get('session_id')), ' ' + t if t else '', d))
     out += side.get(name, [])
 out += [l for l in read('sides-gone') + read('cost') + read('night') if l]
 sys.stdout.write(''.join(l + '\n' for l in out))

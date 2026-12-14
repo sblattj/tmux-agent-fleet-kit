@@ -162,6 +162,7 @@ decisions.jsonl.pending  the new content while decisions.jsonl is being written 
                        unfinished write then, its raw bytes are saved first in `decisions.jsonl.torn-<sha256>`. On a disk read error (EIO)
                        with an unfinished write the copy stays in place, and changes are refused until it can be read (#514)
 launch/<name>.sh       the window script ; launch/<name>.txt the first prompt ; launch/<name>.launch.json
+                       (its `cliSource` flag|roles.toml|kit|fallback and `fallbackReason`, also on the roster row: issue #754)
 prompts/<name>/<sha256>.txt  the whole text of a first prompt over 120000 bytes, for a lane in a pane (#498; 0600). The CLI gets
                        a short prompt that names the file. OpenCode gets the text itself when the system takes it as an
                        argument. `fleet forget` archives the directory; park, stop and reopen leave it
