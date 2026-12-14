@@ -852,7 +852,19 @@ def _tmux_argv(*args):
     or an option. Don't use it to attach a client: there -u changes what the human's terminal gets."""
     import fleet_tmux_socket  # issue #680: the fleet's own -L socket, or an old fleet's default one
     sock = fleet_tmux_socket.ensure()
-    return ["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args)
+    return scoped_tmux_argv(["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args))
+
+
+TMUX_SCOPE_SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_tmux_scope.sh")
+
+
+def scoped_tmux_argv(argv):
+    """Issue #725: a tmux argv with new-session, on Linux, runs through lib/fleet_tmux_scope.sh run, which starts a new
+    server in its own systemd scope when this runs inside a .service unit, so the server outlives the unit. Any other
+    argv, and macOS, as is. The helper fails with "no systemd scope" (never retried) when the scope can't be made."""
+    if "new-session" in argv and os.path.exists("/proc/self/cgroup"):
+        return [TMUX_SCOPE_SH, "run"] + list(argv)
+    return list(argv)
 
 
 def acp_wake(frm, to, text, entry):
@@ -1406,7 +1418,7 @@ def _tmux_out(*args):
 
 
 # errors a retry can't fix: tm_new_pane in lib/fleet_tmux_pane.sh returns at once on the same ones (#225)
-_PANE_PERMANENT = ("duplicate session", "can't find")
+_PANE_PERMANENT = ("duplicate session", "can't find", "no systemd scope")  # #725: a scope a retry can't make
 
 
 def pane_retry():

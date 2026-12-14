@@ -129,7 +129,9 @@ class TmuxLocale(unittest.TestCase):
                     tm = re.search(r"^tm\(\) \{(?:.*\}.*\n|[^\n]*\n(?:.*\n)*?\}\n)", f.read(), re.M).group(0)
                 for lock in ("", "1:9") if script == "fleet" else ("",):
                     with self.subTest(locale=name, script=script, lock=lock):
-                        p = subprocess.run(["bash", "-c", tm + "\ntm display-message -p '#{@loc}'; tm show-options -gv @loc"],
+                        # each script sources lib/fleet_tmux_pane.sh before tm (tm_exec, issue #725)
+                        pane_lib = ". '%s'\n" % os.path.join(ROOT, "lib", "fleet_tmux_pane.sh")
+                        p = subprocess.run(["bash", "-c", pane_lib + tm + "\ntm display-message -p '#{@loc}'; tm show-options -gv @loc"],
                                            env=dict(self.env(name), SOCKET=self.sock, FLEET_LIFECYCLE_LOCK=lock),
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
                         self.assertEqual(p.stdout.decode("utf-8").splitlines(), [want, want], p.stderr)

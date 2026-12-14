@@ -280,8 +280,9 @@ class Mirror:
 # ---------------------------------------------------------------- fleet acp attach
 
 def tmux(*args):
+    import fleet_mesh  # issue #725: a new-session inside a systemd .service unit starts its server in a scope
     sock = os.environ.get("FLEET_TMUX_SOCKET")
-    return ["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args)
+    return fleet_mesh.scoped_tmux_argv(["tmux"] + (["-uL", sock] if sock else ["-u"]) + list(args))
 
 
 def default_label():

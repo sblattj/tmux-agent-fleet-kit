@@ -982,7 +982,8 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   /abs/path/to/fleet tmux-socket move --apply --yes`. Inside a `.service` unit (issue #721) it runs `fleet restore` in
   its own scope (`systemd-run --user --scope`, `--system` for a system unit), so the new server lives outside the unit's
   control group and does not die with the unit when it exits (`KillMode=control-group`, the default). It checks a scope
-  can be made before it stops the old server, and refuses while the old fleet is still up if not. A unit run with
+  can be made before it stops the old server, and refuses while the old fleet is still up if not. Every other kit
+  command that starts the server inside a unit does the same (issue #725, see Environment). A unit run with
   `-p KillMode=process`, or a shell whose own unit outlives the move, can skip the scope with
   `FLEET_TMUX_SOCKET_MOVE_SCOPE=off`. A user scope lives under the user manager, so without `loginctl enable-linger`
   the server still ends at your last logout, as any user service does. With `fleet remote` set up it ends with the new
@@ -996,7 +997,8 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   input refused). It backs up the roster and writes a rollback note next to its log under `$FLEET_STATE/log/`, runs
   `tmux -L <socket> kill-server`, waits until the old server process is gone and the socket answers no more (a
   server still up is a FAIL and nothing is restored), runs `fleet restore` on the same socket, and prints PASS/FAIL
-  lines for socket, new-server, restore, doctor and ls. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
+  lines for socket, new-server, restore, doctor and ls. Run inside a systemd unit, it checks a scope can be made
+  before anything stops (issue #725), as the move does. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
   where a full-path, `env -i` and `/bin/sh -l` tmux with a lane's env each miss the session; a hint on the default
   socket. Claude, codex and agy read `$TMUX` to probe tmux features; with the decoy, Claude turns inline images off,
   codex copies through OSC 52 instead of the tmux buffer, agy turns OSC 8 links off. `FLEET_TMUX_GUARD=0` at launch
@@ -1209,6 +1211,8 @@ fleet-mesh types one line into the Claude (or Kiro, or agy) pane: `[fleet] messa
 Goal lane processes receive the path to their living goal file in `FLEET_GOAL_FILE` and in their first prompt. This also applies when a lane reopens or resumes. Lanes without a goal file have the variable unset.
 
 All variables are optional. The full table (`FLEET_TMUX_SESSION`, `FLEET_TMUX_SOCKET`, `FLEET_STATE`, `FLEET_DIR`, `FLEET_HUMAN`, `FLEET_DECIDE`, `FLEET_ROUTE`, `FLEET_NAME`, `FLEET_CLAUDE_BIN`, `FLEET_CODEX_BIN`, `FLEET_OPENCODE_BIN`, `FLEET_KIRO_BIN`, `KIRO_HOME`, `FLEET_KIRO_GOAL_MAX`, `FLEET_AGY_BIN`, `FLEET_AGY_HOME`, `FLEET_GFX`, `FLEET_CHAFA_BIN`, `FLEET_DESK_PASSTHROUGH`, `FLEET_STATUS_LABEL`, `FLEET_LINK_DESK_SESSIONS`) and the state layout are in [INTERFACES.md](INTERFACES.md).
+
+On Linux, a kit command run inside a systemd `.service` unit (a timer's service, `systemd-run --user --wait fleet restore`, a unit that runs `fleet desks up`) that has to start the fleet's tmux server starts it in its own transient scope (`systemd-run --user --scope`, `--system` for a system unit), so the server and every lane in it outlive the unit; before issue #725 systemd's default `KillMode=control-group` killed them all when the unit ended. When no scope can be made it stops with `no systemd scope: ...` and the reason, and starts nothing. A unit that outlives the fleet (one run with `-p KillMode=process`) can skip it with `FLEET_TMUX_SCOPE=off`. Without `loginctl enable-linger` a user scope still ends at your last logout, as any user service does.
 
 Installer-only: `FLEET_OC_GOAL_PLUGIN_URL`, `FLEET_OC_GOAL_PLUGIN_REF`, `FLEET_OC_CONFIG_DIR`, `FLEET_PREFIX`, `FLEET_ROLES_DIR` (default `<repo>/roles`), `CODEX_HOME` (default `~/.codex`). Kiro: `FLEET_KIRO_BIN` (default `kiro-cli`), `KIRO_HOME` (default `~/.kiro`; passed to kiro lanes and read by the installer and lifecycle when set), `FLEET_KIRO_GOAL_MAX` (default 20, the `--max` of `/goal`). agy: `FLEET_AGY_BIN` (default `agy`), `FLEET_AGY_HOME` (default `~/.gemini`; where the installer writes and where launcher and lifecycle read transcripts; agy itself always uses `$HOME/.gemini` on tmux; an ACP lane passes `--gemini-dir $FLEET_AGY_HOME`, #320). Runtime: `FLEET_BIN` (the `fleet` script fleet-mesh runs to reopen a parked lane; default `<repo>/bin/fleet`).
 

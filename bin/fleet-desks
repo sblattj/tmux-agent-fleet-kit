@@ -142,7 +142,7 @@ desk_layout() {
 
 usage() { sed -n '2,/^# ---$/{/^# ---$/d;s/^# \{0,1\}//;p;}' "$0"; exit 2; }
 die() { printf 'FAIL %s\n' "$*" >&2; exit 1; }
-tm() { if [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"; else tmux -u "$@"; fi; } # -u: see _tmux_argv in lib/fleet_mesh.py
+tm() { if [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"; else tm_exec tmux -u "$@"; fi; } # -u: see _tmux_argv in lib/fleet_mesh.py
 . "$BINDIR/../lib/fleet_tmux_pane.sh"  # tm_new_pane: bounded retry of a pane tmux fails to fork (#190)
 . "$BINDIR/../lib/fleet_node_candidates.sh"  # fleet_node_find (issue #473)
 . "$BINDIR/../lib/fleet_cli_bin.sh"  # fleet_cli_bin: the codex binary the model check asks (issue #669)

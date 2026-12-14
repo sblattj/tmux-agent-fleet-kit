@@ -287,8 +287,9 @@ def handoff(argv):
     has = subprocess.run(tm + ["has-session", "-t", "=" + sess], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # an all-ACP fleet may have no tmux session yet: the handoff window starts it
     where = ["new-window", "-t", "=%s:" % sess] if has.returncode == 0 else ["new-session", "-d", "-s", sess]
-    p = subprocess.run(tm + where + ["-P", "-F", "#{pane_id}", "-n", name + "-tui", "-c", e.get("dir") or os.getcwd()]
-                       + envs + [shlex.join(run_argv)],
+    import fleet_mesh  # issue #725: a new-session inside a systemd .service unit starts its server in a scope
+    p = subprocess.run(fleet_mesh.scoped_tmux_argv(tm + where + ["-P", "-F", "#{pane_id}", "-n", name + "-tui", "-c",
+                                                         e.get("dir") or os.getcwd()] + envs + [shlex.join(run_argv)]),
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
     if p.returncode != 0:
         write_handoff(name, state="failed", error="tmux new-window: %s" % p.stderr.strip())

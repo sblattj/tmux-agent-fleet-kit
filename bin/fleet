@@ -316,17 +316,17 @@ rules_scope() {
   if [ -z "$s" ] && [ -f "$FLEET_CONFIG_DIR/rules.env" ]; then s=$(LC_ALL=C sed -n 's/^FLEET_RULES_SCOPE=//p' "$FLEET_CONFIG_DIR/rules.env" | tail -1); fi
   printf '%s' "${s:-global}"
 }
-tm() { # -u: see _tmux_argv in lib/fleet_mesh.py. Never attach a client with it.
+tm() { # -u: see _tmux_argv in lib/fleet_mesh.py. Never attach a client with it. tm_exec: lib/fleet_tmux_pane.sh (#725)
   if [ -n "${FLEET_LIFECYCLE_LOCK:-}" ]; then
     # tmux can inherit extra descriptors when it starts the server. The CLI must not hold the command's lock.
     (
       fd=${FLEET_LIFECYCLE_LOCK##*:}
       case $fd in ''|*[!0-9]*) ;; *) eval "exec $fd>&-" ;; esac
       unset FLEET_LIFECYCLE_LOCK FLEET_MOVE_STAGE FLEET_MOVE_RESUME
-      if [ -n "$SOCKET" ]; then exec tmux -uL "$SOCKET" "$@"; else exec tmux -u "$@"; fi
+      if [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"; else tm_exec tmux -u "$@"; fi
     )
-  elif [ -n "$SOCKET" ]; then tmux -uL "$SOCKET" "$@"
-  else tmux -u "$@"; fi
+  elif [ -n "$SOCKET" ]; then tm_exec tmux -uL "$SOCKET" "$@"
+  else tm_exec tmux -u "$@"; fi
 }
 LANE_MIN_INDEX=3 # tmux window indexes 0, 1 and 2 are kept for deskA, deskB and deskC (bin/fleet-desks, #208)
 lane_index() { # the first window index from LANE_MIN_INDEX that no window in $SESSION uses

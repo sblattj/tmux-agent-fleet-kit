@@ -2,6 +2,10 @@
 # bin/fleet-desks-restart; issues #190, #225). The caller defines tm (tmux on the fleet's socket) and STATE.
 # Python's twin is fleet_mesh.tmux_new_pane: same bound, same backoff, same errors that are never retried.
 #
+# tm_exec tmux ARGV... runs that tmux command; a new-session on Linux goes through lib/fleet_tmux_scope.sh run, which starts
+# a new server in its own systemd scope when this runs inside a .service unit, so the server outlives the unit (#725).
+# Every tm (bin/fleet, bin/fleet-desks, bin/fleet-desks-restart) calls tmux through it.
+#
 # tm_new_pane new-window|split-window|new-session args... -> sets PANE (tmux's -P output) or TMERR (tmux's error text).
 # Returns 0; 2 when the window index was taken (the caller picks another index); 1 on any other failure. Under load the
 # machine's pty pool can run dry for a moment and tmux then fails with "fork failed: Device not configured" or "create
@@ -11,6 +15,11 @@
 # The clock here is whole seconds (bash 3.2 has no EPOCHREALTIME), so the helper gives up only once more than N whole
 # seconds have passed: the window is at least N and under N+1 s, never short of it (issue #365: a whole-second deadline
 # reached with ">=" left 0 to 1 s for N=1, and a failure that came back after the tick got no retry). 0 never retries.
+FLEET_TMUX_SCOPE_SH=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/fleet_tmux_scope.sh
+tm_exec() {
+  case " $* " in *" new-session "*) [ -r /proc/self/cgroup ] && { "$FLEET_TMUX_SCOPE_SH" run "$@"; return; } ;; esac
+  "$@"
+}
 tm_new_pane() {
   local ef end delay=0.2 out n=${FLEET_PANE_RETRY:-30}
   PANE= TMERR=
@@ -22,7 +31,7 @@ tm_new_pane() {
     TMERR=$(tr '\n' ' ' < "$ef"); TMERR=${TMERR% }
     case $TMERR in
       *"index "*" in use"*) rm -f "$ef"; return 2 ;;
-      *"duplicate session"*|*"can't find"*) rm -f "$ef"; return 1 ;;
+      *"duplicate session"*|*"can't find"*|*"no systemd scope"*) rm -f "$ef"; return 1 ;;
     esac
     [ "$n" -gt 0 ] && [ "$(date +%s)" -le "$end" ] || { rm -f "$ef"; return 1; }
     if [ -n "${FLEET_PANE_RETRY_BACKOFF_SCALE:-}" ]; then  # issue #290: same knob as fleet_mesh.tmux_new_pane
