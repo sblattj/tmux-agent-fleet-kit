@@ -2033,12 +2033,18 @@ def cmd_tick(a):
         for job in (lambda: damage(st, d),
                     lambda: unclear_jobs(st, d, t),
                     lambda: remind(st, read_ledger(), t),
-                    lambda: refresh_job()):
+                    lambda: refresh_job(),
+                    lambda: delivered_job()):
             try:
                 job()
             except Exception as e:
                 print("WARN outbox tick, tried again next time: %s" % reason(e))
     return 0
+
+
+def delivered_job():
+    """Ask whether an unverified send landed, and apply the human's answer (issue #778, lib/fleet_outbox_delivered.py)."""
+    ob.delivered.tick_job()
 
 
 def refresh_job():

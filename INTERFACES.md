@@ -754,6 +754,10 @@ MCP tools: `peer_list {}`, `peer_send {to, text, from?, passive?}`, `peer_inbox 
 `decision_open {question, options?: [str], from?}` (appends decisions.jsonl and delivers to $FLEET_DECIDE),
 `decision_list {status?}`, `decision_answer {id, answer}` (marks answered, delivers to every asking lane; see Messaging routing),
 `decision_report {id, ok, note?}`, `decision_find {text}` (see DECISIONS UI). `decision_open` also takes `allow?: [pick|edit|own|snooze|refuse]`.
+`outbox_verify {id}` (#778, `lib/fleet_outbox_delivered.py`) runs `fleet outbox check-delivery ID --json` and returns
+its JSON line `{id, verified, message_id, server_time, source, reason, checkedAt, thisCheck}`: the delivery read-back
+again for a Teams draft OUTBOX sent. It never sends; a verified record is never downgraded. A draft that wasn't sent
+with a check comes back `isError: true`.
 Revisions (issue #60, `lib/fleet_revisions.py`):
 - `decision_revise {id, question?, options?, why, source?, from?}`: the asker (or the desk) revises an open call. It appends
   `revisions[] {rev, at, by, why, source?, old, new, changed}` to the row and bumps `rev` (absent = 1); `old`/`new` hold only

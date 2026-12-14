@@ -7,7 +7,8 @@
     "reconcile": ["whosaid", "drafts", "mark-sent", "--check"],
     "close": ["whosaid", "drafts", "mark-sent", "{id}"],
     "posted": ["whosaid", "drafts", "posted", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"],
-    "arrived": ["whosaid", "drafts", "arrived", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"]
+    "arrived": ["whosaid", "drafts", "arrived", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--json"],
+    "delivered": ["whosaid", "drafts", "delivered", "--thread", "{thread}", "--since", "{since}", "--body-file", "{body_file}", "--wait", "60"]
   },
   "send": {
     "enabled": false,

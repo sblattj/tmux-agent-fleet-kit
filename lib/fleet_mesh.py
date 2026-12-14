@@ -6796,9 +6796,9 @@ def t_outbox(args):
         raise ValueError("args must start with one of: %s" % ", ".join(box.OUTBOX_VERBS))
     stdin = args.get("stdin")
     try:
-        bound = float(os.environ.get("FLEET_OUTBOX_TIMEOUT") or 120) + 120
+        bound = float(os.environ.get("FLEET_OUTBOX_TIMEOUT") or 120) + 240  # a send's delivery check, #778
     except ValueError:
-        bound = 240
+        bound = 360
     try:
         p = subprocess.run([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_outbox.py")]
                            + argv, input=stdin if isinstance(stdin, str) else None, capture_output=True, text=True,
@@ -6806,6 +6806,13 @@ def t_outbox(args):
     except subprocess.TimeoutExpired:
         return "exit timeout after %ds: fleet outbox %s; check fleet outbox status before trying again" % (bound, argv[0])
     return "exit %d\n%s%s" % (p.returncode, p.stdout, p.stderr)
+
+
+def t_outbox_verify(args):
+    """Issue #778: run the delivery check again for a draft OUTBOX sent (`fleet outbox check-delivery ID --json`). It
+    reads the chat and records what it found; it never sends, and a verified record is never downgraded."""
+    import fleet_outbox_delivered
+    return fleet_outbox_delivered.mcp_verify(args)
 
 
 def _schema(props, required=()):
@@ -6922,6 +6929,9 @@ TOOLS = [
     ("side_list", "List side runs, one line each: id, status, host, model, elapsed/bound, tokens. all=true adds "
      "ended runs.", _schema({"parent": {"type": "string", "description": "default $FLEET_NAME; * for every lane"},
                              "all": {"type": "boolean"}}), t_side_list),
+    ("outbox_verify", "Ask the chat app again whether a Teams message OUTBOX sent really landed (fleet outbox "
+     "check-delivery ID --json): verified with message id, server time and source, or unverified with a reason. Never "
+     "sends; a verified record is never downgraded.", _schema({"id": _S}, ["id"]), t_outbox_verify),
     ("outbox", "OUTBOX only: run fleet outbox VERB ARGS... (add, verify, stage, drop, drop-ask, merge, recheck, ll, "
      "show, sync, status, switches, log, send, repair-approvals, config) outside your sandbox; stdin feeds --text-file -.",
      _schema({"args": {"type": "array", "items": _S}, "stdin": _S}, ["args"]), t_outbox),

@@ -432,6 +432,41 @@ all drafts. The error names the file and line. Run `fleet outbox repair-approval
 void affected pending approvals. It keeps complete spend records and marks affected open drafts for delivery
 reconciliation.
 
+### Did it land? (`adapter.delivered`, issue #778)
+
+whosaid's send exits 0 once Teams took the press, which isn't proof the message is in the chat. So after a confirmed
+Teams send OUTBOX asks whosaid to read it back: `whosaid drafts delivered --thread {thread} --since {since} --body-file
+{body_file} --wait 60`, plus `--mid M` when the send receipt named a message id and `--mention NAME` per mention. It
+reads the Teams app cache, then, read only, an open Teams page, and waits up to `--wait` seconds. Its last stdout line
+is the verdict `{verified, message_id, server_time, source: app|browser|null, reason, ...}`; exit 0 verified, 3
+unconfirmed, 2 usage. `since` is the send's start less 30 seconds, `body_file` a private copy of the exact text that
+was sent (`$FLEET_STATE/outbox/delivered/ID.md`, mode 600), kept so a later check compares the same words.
+
+Which check runs: `adapter.delivered` when set (an argv with `{id}`, or with `{thread}`, `{since}` and `{body_file}`;
+`false` turns it off), else, for a whosaid `drafts send` command, the same whosaid's `drafts delivered` as above. Any
+other sender gets no check, and the Jira paths keep their own read-back (#724).
+
+| what the check says | the ledger | DECIDE |
+|---|---|---|
+| exit 0, `verified: true`, a real message id, a server time, source `app` or `browser` | `sent`, flag `sent-verified`, `delivery {verified: true, message_id, server_time, source}`, the id as `messageId` if the receipt had none | the result line says verified via SOURCE |
+| exit 3 with a reason (`not_found`, `several`, `no_id`, `mid_mismatch`, `cannot_tell`), or exit 2 with reason `usage` | `sent`, flag `sent-unverified`, `delivery {verified: false, reason}` | one call: landed or not landed |
+| no verdict and exit 2, or no such program (an older whosaid without the verb) | the same, reason `no_check` | the same |
+| anything else: no verdict, or one that contradicts its exit code or lacks a field | the same, reason `check_failed` | the same |
+| the send stopped before the check gave a verdict (found by the tick about seven minutes later) | the same, reason `interrupted` | the same |
+
+The draft stays `sent` in every row: the press happened, and nothing is sent again by itself. The call's marker is
+`[outbox-delivery ID SINCE]`, so it is opened once; a call that couldn't be opened is opened by the next tick. The
+human's `landed` records `delivery {verified: true, source: human}`. `not landed` settles the spent approval as not
+sent and reopens the draft the way a `not sent` answer does (a new send revision, no card), so the old `send N` can't
+send it and a new card and `send N` can. The tick applies a pick made in DECIDE; `fleet outbox delivery-answer ID
+landed|not-landed` records it from DECIDE or the human's shell, and is refused for anyone else and for a send that
+isn't unverified.
+
+`fleet outbox check-delivery ID [--json]` and the fleet-mesh MCP tool `outbox_verify {id}` run the check again for a
+draft OUTBOX sent with a check. A verified read upgrades an unverified record and tells DECIDE to close the open call
+as overtaken; nothing downgrades a verified record (a later miss is logged as `delivery-recheck`). Log events:
+`delivery-verified`, `delivery-unverified`, `delivery-recheck`, `delivery-landed`, `delivery-not-landed`.
+
 ## Privacy
 
 Bodies stay in `$FLEET_STATE/outbox/bodies/<id>.md` (mode 600, dir 700). The ledger,
