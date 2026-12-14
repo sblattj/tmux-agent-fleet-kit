@@ -567,6 +567,17 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   fi
   occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
+  if [ -n "${localm:-}" ]; then # issue #765: a LAN endpoint's per-device key is read when the lane starts, straight
+    # into the lane's env (the config holds {env:FLEET_LOCAL_MODEL_KEY}), so no argv, script file or dry run holds it
+    local ksrc q_lm
+    ksrc=$(python3 "$ROOT/lib/fleet_local_model.py" key-source) || ksrc=
+    if [ -n "$ksrc" ]; then
+      q_lm=$(printf '%q' "$ROOT/lib/fleet_local_model.py")
+      exports="$exports
+FLEET_LOCAL_MODEL_KEY=\$(python3 $q_lm key --from $(printf '%q' "$ksrc")) || { echo 'FAIL: no local model key for this lane (see the line above, #765)' >&2; exit 3; }
+export FLEET_LOCAL_MODEL_KEY"
+    fi
+  fi
 }
 
 acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script's command line)
