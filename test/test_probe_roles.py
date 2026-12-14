@@ -68,6 +68,32 @@ def codex_toml(name):
     return (m.group(1) if m else None), (re.findall(r'"([^"]+)"', tools.group(1)) if tools else None), s
 
 
+
+def local_term_list():
+    """The optional local term list test_privacy.sh reads (#769): FLEET_PRIVACY_LIST, else SCRUB_BLOCKLIST, else
+    ~/.config/scrub/blocklist.txt. Same rules: re:<regex>, a literal (word-bounded at word-char ends), allow:<regex>,
+    all case-insensitive. Returns ([(list line, regex)], [allow regex]); no list gives ([], [])."""
+    path = os.environ.get("FLEET_PRIVACY_LIST") or os.environ.get("SCRUB_BLOCKLIST") or ""
+    if not path:
+        path = os.path.join(os.path.expanduser("~"), ".config", "scrub", "blocklist.txt")
+        if not os.path.isfile(path):
+            return [], []
+    terms, allows = [], []
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for n, raw in enumerate(fh.read().splitlines(), 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("allow:"):
+                allows.append(re.compile(line[6:].strip(), re.I))
+            elif line.startswith("re:"):
+                terms.append((n, re.compile(line[3:].strip(), re.I)))
+            else:
+                lb = r"\b" if (line[0].isalnum() or line[0] == "_") else ""
+                rb = r"\b" if (line[-1].isalnum() or line[-1] == "_") else ""
+                terms.append((n, re.compile(lb + re.escape(line) + rb, re.I)))
+    return terms, allows
+
 class TestProbeRoleFiles(unittest.TestCase):
     def test_every_cli_has_a_probe_file(self):
         for f in ("probe.md", "probe.claude.json", "probe.codex.toml", "probe.kiro.json", "probe.opencode.json",
@@ -132,13 +158,21 @@ class TestProbeRoleFiles(unittest.TestCase):
         self.assertFalse(P.can_host("gemini")[0])  # control: unknown CLIs fail closed
 
     def test_no_private_strings(self):
+        """FLEET_PRIVACY_TERMS and the local term list test_privacy.sh reads (#769); a failure names the file and the
+        term's index or list line, never the term."""
         terms = [t for t in re.split(r"[|,]", os.environ.get("FLEET_PRIVACY_TERMS") or "") if t]  # test_privacy.sh: pipes
+        listed, allows = local_term_list()
         names = [f for f in os.listdir(R) if f.startswith("probe.")]
         for f in names:
             s = text(f)
             self.assertIsNone(re.search("/" + "Users/|/" + "home/[a-z]", s), f)  # no home paths
-            for t in terms:
-                self.assertNotIn(t.lower(), s.lower(), f)
+            for i, t in enumerate(terms, 1):
+                self.assertFalse(t.lower() in s.lower(), "%s: FLEET_PRIVACY_TERMS term #%d" % (f, i))
+            for ln, line in enumerate(s.splitlines(), 1):
+                spans = [m.span() for a in allows for m in a.finditer(line)]
+                for n, rx in listed:
+                    hit = any(not any(b <= m.start() and m.end() <= e for b, e in spans) for m in rx.finditer(line))
+                    self.assertFalse(hit, "%s:%d (list line %d)" % (f, ln, n))
 
 
 class TestProblemProbeRouting(unittest.TestCase):
