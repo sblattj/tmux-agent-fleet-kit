@@ -1149,8 +1149,20 @@ def _in_source(quote, raw):
 
 
 # issue #783: the refresh request says who started it, so ROUTE never takes a lane's command for the human
-ORIGIN_TUI_KEY = "the human, the r key in the decisions TUI"
-ORIGIN_PAGE = "the human, the Refresh button on the decisions page"
+# "the human" only when no lane runs it: DECIDE may drive the TUI (tui --plain reads keys from stdin) or serve the page
+def _origin(what):
+    name = os.environ.get("FLEET_NAME") or ""
+    if name:
+        return "%s run by lane %s, not the human" % (what, name)
+    return "the human, %s" % what
+
+
+def origin_tui_key():
+    return _origin("the r key in the decisions TUI")
+
+
+def origin_page():
+    return _origin("the Refresh button on the decisions page")
 
 
 def cli_refresh_origin():
@@ -2229,7 +2241,7 @@ def make_handler(token, hub, allowed_hosts):
                 elif path == "/api/snooze":
                     res = snooze(body.get("id"), body.get("minutes") or 30)
                 elif path == "/api/refresh":
-                    res = refresh_all(origin=ORIGIN_PAGE)
+                    res = refresh_all(origin=origin_page())
                 elif path == "/api/refresh/choose":
                     res = refresh_choose(body.get("id"), body.get("choice"))
                 elif path == "/api/refresh/confirm":
@@ -2418,7 +2430,7 @@ class Tui:
             if key == "v":
                 return self.called_lines()
             if key == "r":
-                res = refresh_all(origin=ORIGIN_TUI_KEY)
+                res = refresh_all(origin=origin_tui_key())
                 out = ["refresh: %s; %d found, ungrounded: %d" % (res["request"], len(res["rows"]), res["ungrounded"])]
                 for r in res["rows"]:
                     out.append('  %s  B: "%s" (%s)  approve: fleet decisions refresh choose %s B, then refresh '

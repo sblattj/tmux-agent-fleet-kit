@@ -81,7 +81,8 @@ class Base(unittest.TestCase):
         r = self.run_cli(["ask", "Retry the flaky test once, or quarantine it?", "--options", "retry,quarantine"],
                          name="help-lane", role="worker")
         self.assertIn(r.returncode, (0, 2), r.stderr)
-        self.call_id = json.loads(open(os.path.join(self.state, "decisions.jsonl")).readline())["id"]
+        with open(os.path.join(self.state, "decisions.jsonl")) as f:
+            self.call_id = json.loads(f.readline())["id"]
 
     def env(self, name=None, role=None):
         keep = ("LANG", "LC_ALL", "TERM")
@@ -140,7 +141,8 @@ class RefreshSaysWhoStartedIt(Base):
         p = os.path.join(self.state, "inbox", "HELP-ROUTE.jsonl")
         if not os.path.exists(p):
             return []
-        return [json.loads(ln) for ln in open(p) if ln.strip()]
+        with open(p) as f:
+            return [json.loads(ln) for ln in f if ln.strip()]
 
     def refresh_line(self):
         rows = [m for m in self.route_inbox() if "refresh all" in (m.get("text") or "")]
@@ -162,7 +164,7 @@ class RefreshSaysWhoStartedIt(Base):
     def test_ui_key_and_page_button(self):
         env = self.env()
         code = ("import sys; sys.path.insert(0, %r); import fleet_decisions as d; "
-                "d.refresh_all(origin=d.ORIGIN_TUI_KEY); d.refresh_all(origin=d.ORIGIN_PAGE)"
+                "d.refresh_all(origin=d.origin_tui_key()); d.refresh_all(origin=d.origin_page())"
                 % os.path.join(ROOT, "lib"))
         r = subprocess.run(["python3", "-c", code], capture_output=True, text=True, timeout=30, env=env,
                            stdin=subprocess.DEVNULL)
@@ -171,6 +173,27 @@ class RefreshSaysWhoStartedIt(Base):
         self.assertEqual(len(texts), 2, texts)
         self.assertIn("started by: the human, the r key in the decisions TUI", texts[0])
         self.assertIn("started by: the human, the Refresh button on the decisions page", texts[1])
+
+    def test_tui_key_pressed_by_decide_names_the_lane(self):
+        env = self.env("HELP-DECIDE", "decide")
+        r = subprocess.run(["python3", DECISIONS, "tui", "--plain"], input="r\nq\n", capture_output=True, text=True,
+                           timeout=30, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        text = self.refresh_line()
+        self.assertIn("started by: the r key in the decisions TUI run by lane HELP-DECIDE, not the human", text)
+        self.assertNotIn("the human, the r key", text)
+
+    def test_through_bin_fleet(self):
+        fleet = os.path.join(ROOT, "bin", "fleet")
+        for argv in (["refresh", "-h"], ["refresh", "--help"], ["revise", "-h"], ["snooze", "Q1", "--help"]):
+            with self.subTest(argv=" ".join(argv)):
+                before = snapshot(self.state)
+                args = [self.call_id if a == "Q1" else a for a in argv]
+                r = subprocess.run([fleet, "decisions"] + args, capture_output=True, text=True, timeout=30,
+                                   stdin=subprocess.DEVNULL, env=self.env())
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("fleet decisions %s" % argv[0], r.stdout)
+                self.assertEqual(snapshot(self.state), before)
 
     def test_lane_cannot_refresh(self):
         before = snapshot(self.state)
