@@ -79,6 +79,7 @@ test_call_probes_damage.py	128.0
 test_call_probes_repos.py	69.5
 test_call_probes_restart.py	273.9
 test_call_source.py	2.6
+test_lane_name_rule.py	1.0
 test_call_ttl.py	46.2
 test_call_upkeep.py	162.1
 test_caller_out_survives.sh	11.5

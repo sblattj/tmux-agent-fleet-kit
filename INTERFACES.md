@@ -255,7 +255,7 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   tmux for the rest. Test hooks: FLEET_SHOW_CLIENTS, FLEET_SHOW_PS, FLEET_SHOW_PASSTHROUGH, FLEET_SHOW_SIZE,
   FLEET_SHOW_SHIM_LOG. Exit 0 once a mode ran (chafa failing adds a last `mode=text (chafa failed ...)` line); 2 on
   usage, a missing image or a bad FLEET_GFX.
-- `<name>` matches `^[A-Za-z0-9._-]+$`; refuse if roster has a live pane for it.
+- `<name>` is `[A-Za-z0-9._-]`, 1 to 200 characters, not only dots (`lib/fleet_names.py lane NAME`, #737; else `name must match [A-Za-z0-9._-], 1 to 200 characters, not only dots: NAME`). 200 is the one real limit: a lane's files are single path components (NAME_MAX 255) holding the name plus a suffix. The same rule checks a call's `source`, `fleet probe --reply-to`, the UI API's `/lanes/NAME` routes and tell body, and a codex OUTBOX's sandbox workspace. Refuse if roster has a live pane for it.
 - goal mode condition lint (same as today's launcher): starts with `/goal `, <= 4000 chars, names a `*.json` goal file,
   contains `file wins`, contains `stop after`. desk mode refuses text starting with `/goal`.
 - desk mode default text: `You are <name>, the standing decisions desk for $FLEET_HUMAN. Load the running-the-decisions-desk skill (fleet:running-the-decisions-desk in Claude Code) and run it. Never set a /goal.`
@@ -580,9 +580,10 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   `mark_decision` resolve them, and `decision_answer` logs the row id. `origin: "desk"` marks a goal-only call.
   `decision_open` builds the row through one cleaner per optional field (`_clean_options`, `_clean_claims`,
   `_clean_verified`, `_clean_recheck`, `_clean_source`); a cleaner raises to refuse the call. `source` (Q385) is where
-  the call came from, one short word: `probe` (fleet_probe), `listen` (LISTEN's heard asks), `watch` (WATCH asks,
+  the call came from, one word: `probe` (fleet_probe), `listen` (LISTEN's heard asks), `watch` (WATCH asks,
   TASK-CANDIDATE intake, watch-repos), `human` (`fleet decisions ask` from a shell with no `FLEET_NAME` or `FLEET_ROLE`, or
-  `--source`) or a lane name; left out it is the asker. `fleet_mesh.source_tag(row)` is the one visible text, `from
+  `--source`), a lane name (any name the launcher takes: `fleet_names.is_source`, #737) or
+  `NAME@FLEET`; left out it is the asker. `fleet_mesh.source_tag(row)` is the one visible text, `from
   <source>`, empty for rows without one and when it equals `from`; `ll` (asker cell), the TUI card, the page badge,
   `/api/v1/calls` and the delivered `[decision Qn from X (from probe)]` line all print it. `fleet_mesh.py decision get <id> |
   mark <id> <answer> [answered|answered-elsewhere] | append` (JSON row on stdin) is desk.sh's door to the store.

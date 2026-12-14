@@ -1033,7 +1033,7 @@ cmd_launch() {
   fi
   local name=$1 mode=$2 arg=${3:-}
   [ "$reuse_settings" = 0 ] || [ "$mode" = desk ] || die "--reuse-settings is for desk replacements"
-  printf '%s' "$name" | grep -Eq '^[A-Za-z0-9._-]+$' || die "name must match [A-Za-z0-9._-]+: $name"
+  python3 "$ROOT/lib/fleet_names.py" lane "$name" || die "name must match [A-Za-z0-9._-], 1 to 200 characters, not only dots: $name"  # one rule, lib/fleet_names.py (#737)
   case "$name" in
     [Ll][Ii][Vv][Ee]-[Ii][Nn][Tt][Aa][Kk][Ee]) die "lane name $name is reserved for live transcript intake" ;;
   esac

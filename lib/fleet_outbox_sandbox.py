@@ -19,7 +19,6 @@ Messages) are not fenced by codex's seatbelt profile; an outer sandbox-exec arou
 """
 import argparse
 import os
-import re
 import secrets
 import socket
 import subprocess
@@ -95,7 +94,8 @@ def sandbox_cmd(codex, codex_home, workspace, argv):
 
 
 def make_workspace(state, name, create=True):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name):
+    import fleet_names  # #737: the launcher's rule, which refuses "." and "..", the path steps
+    if not fleet_names.is_lane_name(name):
         raise SystemExit("bad lane name for a workspace: %r" % name)
     ws = os.path.join(state, "outbox-desk", name)
     if create:

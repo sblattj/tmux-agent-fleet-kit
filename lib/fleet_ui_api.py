@@ -34,7 +34,8 @@ if HERE not in sys.path:
 API = 1
 PREFIX = "/api/v1"
 MAX_BODY = 64 * 1024
-_NAME = r"([A-Za-z0-9][A-Za-z0-9._-]{0,63})"
+import fleet_names  # noqa: E402
+_NAME = r"(%s)" % fleet_names.LANE_NAME_RX  # #737: every lane the launcher takes
 
 
 class ApiError(Exception):

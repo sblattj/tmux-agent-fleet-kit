@@ -12,10 +12,10 @@ Enter only once the box reads back exactly the text. Python 3.9+ stdlib only. La
 import hashlib
 import json
 import os
-import re
 import threading
 import time
 
+import fleet_names
 import fleet_pane_owner
 from fleet_ui_api import ApiError
 
@@ -28,7 +28,6 @@ MAX_TEXT = 32 * 1024
 LOCK_WAIT = 2.0  # seconds /input and /keys wait for another writer's pane lock before answering 409 busy
 READBACK_SEC = 2.0  # seconds to wait for the box to read back the typed text
 TRIES = 3  # attempts when the box ends up holding a fragment of our own text (keys eaten)
-_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _buf_n = [0]
 _buf_lock = threading.Lock()
 
@@ -266,7 +265,7 @@ def tell(ctx, lane, text):
         raise ApiError(400, "empty", "nothing to tell")
     if len(text) > MAX_TEXT:
         raise ApiError(400, "too_long", "text over %d characters" % MAX_TEXT)
-    if lane is not None and (not isinstance(lane, str) or not _NAME.match(lane)):
+    if lane is not None and not fleet_names.is_lane_name(lane):  # #737: the launcher's rule
         raise ApiError(400, "bad_body", "lane must be a lane name or null")
     if os.path.realpath(ctx.state) != os.path.realpath(ctx.mesh.state_dir()):
         # fleet_mesh.deliver writes to $FLEET_STATE; never let a ctx on one state dir write another's inbox

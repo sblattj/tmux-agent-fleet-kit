@@ -275,6 +275,19 @@ class Dispatch(LivingBase):
         self.assertIn("already has the drop call", self.fleet("drop-ask", "d1", "--reason", "again", FLEET_NAME="lane-a"))
         self.assertEqual(len(self.questions()), 1)
 
+    def test_drop_ask_from_a_long_lane_name_the_launcher_takes_opens_the_call(self):
+        # issue #737: the call's source was capped at 40 characters, so a lane the launcher accepts with a longer
+        # name got a ValueError from drop-ask. Control: the 40-character name worked before and still does.
+        for i, name in enumerate(("l" * 40, "kit-outbox-drop-ask-for-a-lane-with-a-long-name-x1", "a" * 120)):
+            mid = "d%d" % (i + 1)
+            self.lane(name)
+            self.ready(mid, FLEET_NAME=name)
+            self.dispatch(self.row_for(mid))
+            out = self.fleet("drop-ask", mid, "--reason", "the PR was closed", FLEET_NAME=name)
+            self.assertIn("asked DECIDE", out)
+            [q] = [x for x in self.questions() if ("Drop OUTBOX draft %s (" % mid) in x["question"]]
+            self.assertEqual((q["from"], q["source"]), (name, name))
+
     def test_a_drop_call_whose_id_was_not_kept_is_found_by_its_question_not_asked_twice(self):
         self.lane("lane-a")
         self.ready("d1", FLEET_NAME="lane-a")

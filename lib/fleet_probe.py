@@ -348,7 +348,7 @@ def probe_log(pid, verb, args, ok, nbytes, err=""):
 
 _TARGET = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$")
 _LOCAL = re.compile(r"^local:[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
-_LANE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")  # a local lane name: no NAME@FLEET, so no relay
+import fleet_names  # noqa: E402  (#737: the launcher's lane-name rule; a local lane, no NAME@FLEET, so no relay)
 
 
 def check_target(t):
@@ -1144,7 +1144,7 @@ def list_repos():
 
 def reply_to_ok(name):
     """--reply-to names ROUTE or a worker lane on the roster (role worker), else ValueError."""
-    if not (isinstance(name, str) and _LANE.fullmatch(name)):
+    if not fleet_names.is_lane_name(name):
         raise ValueError("bad --reply-to lane name %r (a local lane, no NAME@FLEET)" % (name,))
     if name == mesh.orch_name():
         return name

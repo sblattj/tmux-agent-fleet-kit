@@ -4779,15 +4779,15 @@ def _open_fields(args, rec):
     return rec
 
 
-SOURCE_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@-]{0,39}$")
-
-
 def _clean_source(v):
-    """Where a call came from (Q385): probe, listen, watch, a lane name or human. One short word; empty = the asker."""
+    """Where a call came from (Q385): probe, listen, watch, a lane name or human, or NAME@FLEET. Any name the launcher
+    takes (issue #737: one rule, lib/fleet_names.py, no length cap of its own); empty = the asker."""
     if v is None or v == "":
         return None
-    if not isinstance(v, str) or not SOURCE_OK.match(v.strip()):
-        raise ValueError("`source` must be one short word: probe, listen, watch, human or a lane name (got %r)" % (v,))
+    import fleet_names  # lib/ is on sys.path: this file's own dir
+    if not isinstance(v, str) or not fleet_names.is_source(v.strip()):
+        raise ValueError("`source` must be one word: probe, listen, watch, human, a lane name ([A-Za-z0-9._-]+) or "
+                         "NAME@FLEET (got %r)" % (v,))
     return v.strip()
 
 
