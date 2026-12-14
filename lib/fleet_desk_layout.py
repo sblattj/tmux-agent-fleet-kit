@@ -428,8 +428,9 @@ def burn_env():
     env = {"FLEET_STATE": owner.state_dir(),
            "FLEET_TMUX_SOCKET": os.environ.get("FLEET_TMUX_SOCKET", ""),
            "FLEET_TMUX_SESSION": os.environ.get("FLEET_TMUX_SESSION", "fleet"),
-           # issue #683: the info pane is the human's, so no FLEET_ROLE a lane started the tmux server with reaches it
-           "FLEET_ROLE": ""}
+           # issue #683: the info pane is the human's, so no FLEET_ROLE a lane started the tmux server with reaches it.
+           # Issue #757: nor its FLEET_NAME or FLEET_SIDE, or a letter on a call runs as that lane and is refused
+           "FLEET_ROLE": "", "FLEET_NAME": "", "FLEET_SIDE": ""}
     for name in ("FLEET_CONFIG_DIR", "FLEET_ROLES_FILE"):
         if os.environ.get(name):
             env[name] = os.environ[name]

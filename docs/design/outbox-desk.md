@@ -287,8 +287,8 @@ when `--from-info-pane` is given (`lib/fleet_info_pane_send.py`), so a caller ca
 1. **The caller.** The nearest ancestor that isn't a shell, `env` or `fleet` itself is this kit's own
    `lib/fleet_burn_pane.py`, and the only hops between it and the tmux pane process are of those kinds too. Its stdin is that
    pane's tty. No ancestor is a live lane or was started with a non-empty `FLEET_ROLE`. The pane is the one a desk
-   window names in `@fleet-desk-burn-pane`. `fleet desks up` starts the pane with `FLEET_ROLE` empty, so a server
-   started by a lane passes no role down to it.
+   window names in `@fleet-desk-burn-pane`. `fleet desks up` starts the pane with `FLEET_ROLE`, `FLEET_NAME` and
+   `FLEET_SIDE` empty, so a server started by a lane passes neither its role nor its name down to it (#757).
 2. **No keys from a tmux command.** The pane installs global hooks at the kit's array index 683 (the human's own
    hooks keep theirs): `after-send-keys`, `after-paste-buffer` and `after-pipe-pane` each add 1 to the target pane's
    `@fleet-keys-in`. The pane reads that count only while no key is waiting, and keeps the value from when `:` opened
