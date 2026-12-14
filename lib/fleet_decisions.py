@@ -1451,7 +1451,13 @@ TASK_FORM = WC.TASK_FORM  # issue #193: the one form intake accepts (built by WC
 PR_SWEEP_FORM = "PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots.jsonl>"  # issue #206
 _PR_SWEEP_LINE = re.compile(r"^PR-SWEEP\s+(\d+)\s+pending:\s+(.+?)\s+file=(\S+)\s*$")
 INTAKE_FORMS = (TASK_FORM, "FYI <n> events: <eid> ...", "FYI <free text>",
-                'PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)', PR_SWEEP_FORM, "STALE ... / RECHECK ... (from fleet decisions stale)")
+                'PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)', PR_SWEEP_FORM, "STALE ... / RECHECK ... (from fleet decisions stale)",
+                "RECHECK R<n> <lane>: <reason> (<age>) / HOLDS-DUE <n> ... (lane holds on ROUTE, from fleet tick)")
+# issue #781: fleet tick's lane holds on ROUTE (fleet_hold_recheck.py). Not calls: ROUTE answers them, so intake
+# records them and does nothing else (no forward: ROUTE already has them from tick)
+_HOLD_LINE = re.compile(r"^RECHECK\s+(R\d+)\s+(\S+?):\s+(.*)$")
+_HOLDS_DUE_LINE = re.compile(r"^HOLDS-DUE\s+(\d+)\b\s*(.*)$")
+HOLD_NOTE = "a lane hold on ROUTE, not a call: ROUTE answers it (fleet tick sent it there); nothing for DECIDE"
 
 
 def _task_form_problem(line):
@@ -1795,6 +1801,8 @@ def intake(text):
     TASK-CANDIDATE <eid> <ref> "<quote>" <url>  -> a call for the human; ROUTE gets nothing until a yes
     PROBE-ASK <owner/repo> "<line>" (<who>, <clock>)  -> `fleet probe start <owner/repo> --what <line>` (issue #86):
         a read-only probe whose report comes back as a yes / no / nuke call; busy and nuked targets are not started
+    RECHECK R<n> <lane>: ... / HOLDS-DUE <n> ...  -> listed in out["holds"] with a note that ROUTE answers them, no
+        call and no forward (issue #781: fleet tick's lane holds on ROUTE)
     Each eid is handled once. Unknown lines are skipped and listed; out["why"] says why for each skipped line and,
     for a line in the wrong form, the form intake expects (issue #193; also printed to stderr by the CLI)."""
     import fleet_probe_contract as probe_c
@@ -1885,6 +1893,15 @@ def _intake_lines(text, out, desk, orch, probe_c):
             _fyi_text(line, out, desk, orch, probe_c)
             continue
         if _stale_intake(line, out, desk):
+            continue
+        m = _HOLD_LINE.match(line) or _HOLDS_DUE_LINE.match(line)
+        if m:
+            h = {"line": line[:200], "note": HOLD_NOTE}
+            if m.re is _HOLD_LINE:
+                h.update(id=m.group(1), lane=m.group(2))
+            else:
+                h["count"] = int(m.group(1))
+            out.setdefault("holds", []).append(h)
             continue
         if re.match(r"^TASK[-_ ]?CANDIDATE\b", line, re.I):
             _skip(out, line[:120], _task_form_problem(line), TASK_FORM)
@@ -2670,6 +2687,8 @@ def main(argv):
                 exp = (" | ".join(exp) if isinstance(exp, list) else exp) if exp else ""
                 sys.stderr.write("intake skipped: %s\n  why: %s\n%s" % (
                     h["line"], h["why"], "  expected: %s\n" % exp if exp else ""))
+            if res.get("holds"):  # issue #781: say once where these belong
+                sys.stderr.write("intake: %d lane hold line(s) recorded: %s\n" % (len(res["holds"]), HOLD_NOTE))
             return 0
         if cmd == "forward":
             human_only("forward answered task calls")

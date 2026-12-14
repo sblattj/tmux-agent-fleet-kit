@@ -5,11 +5,15 @@ A lane that ends its goal with `fleet-goal wait --on ROUTE --reason TEXT [--reso
 in its goal file and parks. If ROUTE misses the message that should answer it, the lane stays parked for good.
 
   fleet_hold_recheck.py send    (fleet tick, not under FLEET_TICK_READONLY=1) for every open hold on ROUTE older
-                                than 2h in a worker's goal file, parked lanes included, retired ones (status done or
-                                archived) and desks not, sends "RECHECK R<n> <lane>: <reason> (<age>)" to ROUTE and
-                                DECIDE: a plain line that wakes a live desk and reopens nothing. At most once per hold
-                                per 2h; the last send of each hold is kept in $FLEET_STATE/hold-recheck.json. Prints
-                                one line per send.
+                                than 2h in a worker's goal file, parked lanes included, sends ROUTE one message with a
+                                "RECHECK R<n> <lane>: <reason> (<age>)" line per due hold, and DECIDE at most one
+                                "HOLDS-DUE <n> ..." digest line naming them (issue #781: one line per hold to
+                                DECIDE flooded its inbox). Both are plain lines that wake a live desk and reopen
+                                nothing. A hold whose wait is dead is never sent: a retired lane (status done, archived
+                                or retired), a goal whose every phase and gate is in done[], or a pr-loop goal
+                                (prLoop.key) whose loop is done (its PR merged or closed). At most once per hold per
+                                2h; the last send of each hold is kept in $FLEET_STATE/hold-recheck.json. Prints one
+                                line per send.
   fleet_hold_recheck.py queue   who waits on each resource (--resource KEY), oldest first, one line per resource
   fleet_hold_recheck.py holds   the open holds as JSON (for tests and tools)
 """
@@ -25,7 +29,8 @@ from fleet_probe import to_epoch  # noqa: E402
 RECHECK_AFTER = 2 * 3600  # a hold this old is rechecked, and again at most every RECHECK_AFTER
 OPEN = ("open", "waiting", "pending")
 DESK_ROLES = ("route", "decide", "watch", "learn", "auth", "browse", "listen", "outbox", "inbox")
-TO = ("ROUTE", "DECIDE")
+RETIRED = ("done", "archived", "retired")  # fleet retire (issue #710) sets done
+DIGEST_MAX = 400  # the HOLDS-DUE digest stays one short line; past this it ends with "+N more"
 
 
 def _json(path):
@@ -50,11 +55,12 @@ def holds(now=None, roster=None, state=None):
     now = time.time() if now is None else now
     state = state or mesh.state_dir()
     roster = mesh.load_roster() if roster is None else roster
+    loops = _loops(state)
     out = []
     for name, entry in sorted(roster.items()):
-        if not isinstance(entry, dict) or entry.get("role") in DESK_ROLES \
-                or entry.get("status") in ("done", "archived"):
+        if not isinstance(entry, dict) or entry.get("role") in DESK_ROLES:
             continue
+        retired = entry.get("status") in RETIRED
         path = entry.get("goalFile")
         if not path:
             m = _json(os.path.join(state, "goal-wait", name + ".json"))
@@ -63,6 +69,7 @@ def holds(now=None, roster=None, state=None):
         if not isinstance(g, dict):
             continue
         items = g.get("openCalls", g.get("openForHuman"))
+        dead = "lane retired (status %s)" % entry.get("status") if retired else dead_wait(g, loops)
         for q in items if isinstance(items, list) else []:
             if not (isinstance(q, dict) and str(q.get("on", "")) == "ROUTE"
                     and str(q.get("status", "")).lower() in OPEN and q.get("id")):
@@ -71,15 +78,46 @@ def holds(now=None, roster=None, state=None):
             out.append({"lane": name, "id": str(q["id"]), "reason": str(q.get("question") or "").strip(),
                         "resource": str(q.get("resource") or "").strip() or None, "at": at,
                         "age": max(0, round(now - at)) if at is not None else None,
-                        "status": entry.get("status")})
+                        "status": entry.get("status"), "dead": dead})
     return out
+
+
+def _loops(state):
+    d = _json(os.path.join(state, "pr-loops.json"))
+    lp = d.get("loops") if isinstance(d, dict) else None
+    return lp if isinstance(lp, dict) else {}
+
+
+def _done_ids(g):
+    ids = set()
+    for d in g.get("done") if isinstance(g.get("done"), list) else []:
+        if isinstance(d, dict):
+            ids.update(str(d[k]) for k in ("phase", "step", "id", "gate") if d.get(k))
+    return ids
+
+
+def dead_wait(g, loops):
+    """Why a goal's holds can no longer be answered usefully, or None. Offline only (tick never asks a PR host):
+    a pr-loop goal whose loop the registry marks done (its PR merged or closed), or a goal whose every phase and
+    gate is already in done[] (nothing left for the hold to block)."""
+    pl = g.get("prLoop")
+    key = pl.get("key") if isinstance(pl, dict) else None
+    if key:
+        e = loops.get(key)
+        if isinstance(e, dict) and e.get("state") == "done":
+            return "pr-loop %s is done (PR merged or closed)" % key
+    phases = [str(p["id"]) for p in g.get("phases") or [] if isinstance(p, dict) and p.get("id")]
+    gates = [str(k) for k in g.get("gates")] if isinstance(g.get("gates"), dict) else []
+    if phases and not set(phases + gates) - _done_ids(g):
+        return "goal finished: every phase and gate is in done[]"
+    return None
 
 
 def queues(hs):
     """resource -> its holds, oldest first (FIFO)."""
     q = {}
     for h in hs:
-        if h["resource"]:
+        if h["resource"] and not h.get("dead"):
             q.setdefault(h["resource"], []).append(h)
     for v in q.values():
         v.sort(key=lambda h: (h["at"] if h["at"] is not None else float("inf"), h["lane"]))
@@ -94,6 +132,20 @@ def line(h, qs):
     return text
 
 
+def digest(hs):
+    """The one HOLDS-DUE line DECIDE gets per tick: a count and the lanes, nothing to act on (ROUTE answers holds)."""
+    head = "HOLDS-DUE %d hold%s on ROUTE 2h+ old, sent to ROUTE: " % (len(hs), "" if len(hs) == 1 else "s")
+    parts, body = [], head
+    for i, h in enumerate(hs):
+        p = "%s %s (%s)" % (h["lane"], h["id"], age_text(h["age"]))
+        if len(body) + len(p) + 2 > DIGEST_MAX:
+            parts.append("+%d more" % (len(hs) - i))
+            break
+        parts.append(p)
+        body = head + ", ".join(parts)
+    return head + ", ".join(parts)
+
+
 def send(now=None):
     now = time.time() if now is None else now
     state = mesh.state_dir()
@@ -102,27 +154,35 @@ def send(now=None):
     seen = seen if isinstance(seen, dict) else {}
     hs = holds(now, state=state)
     qs = queues(hs)
-    keep, sent = {}, []
+    keep, due = {}, []
     for h in hs:
         key = "%s:%s:%s" % (h["lane"], h["id"], int(h["at"]) if h["at"] is not None else "?")
         last = seen.get(key)
         if isinstance(last, (int, float)):
             keep[key] = last
-        if h["age"] is None or h["age"] < RECHECK_AFTER:
+        if h.get("dead") or h["age"] is None or h["age"] < RECHECK_AFTER:
             continue
         if isinstance(last, (int, float)) and now - last < RECHECK_AFTER:
             continue
-        text = line(h, qs)
-        for to in TO:
-            try:
-                mesh.deliver("fleet", to, text, reopen=False)
-            except Exception as e:  # noqa: BLE001 a failed send is retried at the next tick (no throttle stamp)
-                mesh.log("hold recheck to %s not written: %s (%s)" % (to, text, e))
-                break
+        due.append((key, h, line(h, qs)))
+    sent = []
+    if due:  # issue #781: one message to ROUTE, one digest line to DECIDE, however many holds are due
+        text = "\n".join(t for _, _, t in due)
+        try:
+            mesh.deliver("fleet", mesh.orch_name(), text, reopen=False)
+        except Exception as e:  # noqa: BLE001 a failed send is retried at the next tick (no throttle stamp)
+            mesh.log("hold recheck to %s not written: %s (%s)" % (mesh.orch_name(), text.replace("\n", " | "), e))
         else:
-            keep[key] = now
-            sent.append(text)
-            mesh.log("tick: " + text)
+            for key, _, t in due:
+                keep[key] = now
+                sent.append(t)
+                mesh.log("tick: " + t)
+            dg = digest([h for _, h, _ in due])
+            try:
+                mesh.deliver("fleet", mesh.desk_name(), dg, reopen=False)
+                sent.append(dg)
+            except Exception as e:  # noqa: BLE001 the digest is only a heads-up; ROUTE has the holds
+                mesh.log("hold digest to %s not written: %s (%s)" % (mesh.desk_name(), dg, e))
     if keep != seen and (keep or os.path.exists(path)):  # written only on a change: a tick with no hold writes nothing
         tmp = "%s.%d.tmp" % (path, os.getpid())
         with open(tmp, "w") as fh:  # only holds still open stay in the file
