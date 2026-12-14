@@ -13,7 +13,7 @@ started by `fleet desks up`, never parked, no `/goal`, a role file and a role ho
 
 ## Rules
 1. **Only AUTH runs interactive sign-ins as the human.** A lane that hits an auth failure runs
-   `fleet auth ask --what "<what failed>"` (or `peer_send AUTH`) and keeps working on what does not need it. Silent
+   `fleet auth ask --what "<what failed>" [--site S]` (or `peer_send AUTH`) and keeps working on what does not need it. `--site` is one name token (letters, digits, `. _ : / @ -`), the name `fleet auth begin --site` and `identities.json` use; it is stored on the ask row, shown to AUTH as `(site: S)` and in `fleet auth status`, so AUTH picks its helper by site. A lane that cannot go on runs `fleet auth wait (--site S | --ask A<n>) [--timeout SECS]` (any role, read-only): it blocks until the newest ask for that site, from any lane, or that ask is fixed. Exit 0 fixed (a `resolved` row, or an ok `end` of a sign-in that served the ask via `begin --ask`, or that began with `--site S` at or after the ask), 1 no such ask, 3 AUTH ended the sign-in failed or cancelled with none open, 124 timed out (default 900 s). A wrong-account end keeps waiting. `FLEET_AUTH_WAIT_POLL` sets the poll interval (default 5 s). Silent
    cached-token reads (a token already in a keychain, a still-valid session) stay allowed for everyone.
 2. **One sign-in at a time.** `fleet auth begin` takes a slot (`$FLEET_STATE/auth/slot.json`, under a lock). A second
    `begin` is refused while the slot is held. A slot older than `FLEET_AUTH_SLOT_SECS` (900 s) is broken with a

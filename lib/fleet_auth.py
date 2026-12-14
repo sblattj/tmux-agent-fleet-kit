@@ -5,7 +5,18 @@ AUTH is the fifth standing desk, always open in window deskA, top left beside DE
 the fleet and is the only session that runs interactive sign-ins as the human. This module holds its state and verbs,
 the same snapshot()/verbs split as the other desks, so a page can sit on top later.
 
-  fleet auth ask --what W [--why Y]                     any lane: hand an auth failure to AUTH, keep working
+  fleet auth ask --what W [--why Y] [--site S]         any lane: hand an auth failure to AUTH, keep working. --site
+                                                        names the site (the same name begin --site and identities.json
+                                                        use), stored on the ask and shown to AUTH, so AUTH picks its
+                                                        sign-in helper without parsing --what (#755)
+  fleet auth wait (--site S | --ask A<n>) [--timeout SECS]
+                                                        any role, read-only: block until AUTH reports the newest ask
+                                                        for site S (any lane's) or ask A<n> fixed. Exit 0 fixed (a
+                                                        `resolved` row, or an ok end of a sign-in that served the ask
+                                                        or began with --site S at or after it), 1 no such ask, 3 AUTH
+                                                        ended it failed or cancelled with no retry open, 124 timed out
+                                                        (default 900 s). A wrong-account end keeps waiting (AUTH signs
+                                                        in again). Polls every FLEET_AUTH_WAIT_POLL s (default 5, #755)
   fleet auth begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>] [--site S]
                                                         AUTH only: take the one sign-in slot, post a one-line heads-up
                                                         to DECIDE, log `started`. --flow session (reuse an already
@@ -131,6 +142,7 @@ import datetime
 import fcntl
 import importlib.util
 import json
+import math
 import os
 import stat
 import sys
@@ -384,21 +396,33 @@ def big(number):
 
 # ---------------------------------------------------------------- verbs
 
-def ask(what, why=""):
+def ask(what, why="", site=""):
     what = _clean("what", what)
     if not what:
         raise Refused("--what is empty")
     why = _clean("why", why)
+    site = _site_ok(site)
     with _Locked():
         rows = read_log()
         rid = _next_id(rows)
         row = {"id": rid, "at": now_iso(), "event": "requested", "by": me(), "for": me(), "what": what}
         if why:
             row["why"] = why
+        if site:
+            row["site"] = site  # #755: AUTH picks its helper by site, and fleet auth wait --site finds the ask
         _append(row)
-    text = "AUTH-ASK %s from %s: %s%s" % (rid, me(), what, (" (why: %s)" % why) if why else "")
+    text = "AUTH-ASK %s from %s: %s%s%s" % (rid, me(), what, (" (site: %s)" % site) if site else "",
+                                          (" (why: %s)" % why) if why else "")
     res = mesh.deliver(me(), auth_name(), text)
     return row, res
+
+
+def _site_ok(site):
+    """#755: a site name is one token (letters, digits, . _ : / @ -), the name begin --site and identities.json use."""
+    site = _clean("site", site, 120)
+    if site and not all(c.isalnum() or c in "._:/@-" for c in site):
+        raise Refused("--site is one name (letters, digits and . _ : / @ -), not free text: %r" % site)
+    return site
 
 
 def _match_ok(match):
@@ -1039,6 +1063,76 @@ def open_asks(rows=None):
     return [r for r in rows if r.get("event") == "requested" and r.get("id") not in served]
 
 
+WAIT_TIMEOUT_RC = 124  # like coreutils timeout(1)
+WAIT_NOT_FIXED_RC = 3
+
+
+def wait_state(rows, site="", ask_id=""):
+    """#755: (state, ask row, detail) for fleet auth wait. The ask is ask_id, else the newest `requested` row with
+    site S from any lane (parallel lanes share one ask). state: fixed | not-fixed | waiting. Fixed: a `resolved` row
+    for the ask, or an `ended` ok row of a sign-in that served the ask (its `ask`) or that began with --site S at or
+    after the ask was made; an older ok for the same site does not count. not-fixed: the ask's newest sign-in ended
+    failed or cancelled and none is open. A wrong-account end keeps waiting: AUTH signs in again."""
+    asks = [(i, r) for i, r in enumerate(rows) if r.get("event") == "requested" and
+            ((r.get("id") == ask_id) if ask_id else (site and r.get("site") == site))]
+    if not asks:
+        raise Refused("no ask %s in the auth log%s" % (
+            ask_id or "for site %s" % site,
+            "" if ask_id else "; file one first: fleet auth ask --what W --site %s" % site))
+    pos, a = asks[-1]
+    rid, site = a.get("id"), a.get("site") or ""
+    started = {}
+    for i, r in enumerate(rows):  # the log is append-only, so "at or after the ask" is its position, not a clock
+        if r.get("event") != "started":
+            continue
+        if r.get("ask") == rid or (site and r.get("site") == site and i > pos):
+            started[r.get("id")] = r
+    ends = {}
+    for r in rows:
+        ev = r.get("event")
+        if ev == "resolved" and r.get("id") == rid:
+            return "fixed", a, "%s resolved: %s" % (rid, r.get("note") or "")
+        if ev == "ended" and r.get("id") in started:
+            ends[r.get("id")] = r
+            if r.get("result") == "ok":
+                return "fixed", a, "sign-in %s ended ok: %s" % (r.get("id"), r.get("what"))
+    own = [k for k, r in started.items() if r.get("ask") == rid]
+    if own and all(k in ends for k in own):
+        last = ends[own[-1]]
+        if last.get("result") in ("failed", "cancelled"):
+            return "not-fixed", a, "sign-in %s for %s ended %s%s" % (
+                own[-1], rid, last.get("result"), (": %s" % last["note"]) if last.get("note") else "")
+    return "waiting", a, ""
+
+
+def wait(site="", ask_id="", timeout=900.0, poll=None):
+    """#755: poll the auth log until wait_state says fixed or not-fixed, or timeout seconds pass. Read-only: no row,
+    no lock held across a sleep. Returns (state, ask row, detail); state timeout when the bound is hit."""
+    site = _site_ok(site)
+    ask_id = _clean("ask", ask_id, 16)
+    if not site and not ask_id:
+        raise Refused("name the ask: --site S or --ask A<n>")
+    if site and ask_id:
+        raise Refused("name the ask one way: --site S (its newest ask) or --ask A<n>, not both")
+    if timeout is None or not math.isfinite(timeout) or timeout < 0:
+        raise Refused("--timeout is seconds, 0 or more")
+    if poll is None:
+        try:
+            poll = float(os.environ.get("FLEET_AUTH_WAIT_POLL") or 5)
+        except ValueError:
+            poll = 5.0
+    poll = max(0.05, poll)
+    deadline = time.monotonic() + timeout
+    while True:
+        state, a, detail = wait_state(read_log(), site, ask_id)
+        if state != "waiting":
+            return state, a, detail
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return "timeout", a, ""
+        time.sleep(min(poll, left))
+
+
 def trace_centers(s):
     """The instants a trace TIME can mean: a bare HH:MM is UTC first, then the same clock time read as local when
     that is a different instant (the human may read the time off their phone). An ISO time means one instant."""
@@ -1133,6 +1227,12 @@ def main(argv=None):
     a = sp.add_parser("ask", help="hand an auth failure to AUTH and keep working")
     a.add_argument("--what", required=True)
     a.add_argument("--why", default="")
+    a.add_argument("--site", default="", help="the site to sign in to, one name (as begin --site and identities.json "
+                                              "use it): AUTH picks its helper by it, fleet auth wait --site finds it")
+    w = sp.add_parser("wait", help="any role, read-only: block until AUTH reports the ask for a site fixed (#755)")
+    w.add_argument("--site", default="", help="wait on the newest ask for this site, from any lane")
+    w.add_argument("--ask", dest="ask_id", default="", help="wait on this ask, A<n>")
+    w.add_argument("--timeout", type=float, default=900.0, help="seconds before giving up, exit 124 (default 900)")
     b = sp.add_parser("begin", help="AUTH only: take the sign-in slot, heads-up to DECIDE, log started")
     b.add_argument("--what", required=True)
     b.add_argument("--for", dest="for_lane", default="")
@@ -1254,9 +1354,22 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         if args.cmd == "ask":
-            row, res = ask(args.what, args.why)
-            print("OK %s asked AUTH: %s" % (row["id"], row["what"]))
+            row, res = ask(args.what, args.why, args.site)
+            print("OK %s asked AUTH: %s%s" % (row["id"], row["what"], (" (site %s)" % row["site"])
+                                              if row.get("site") else ""))
             print(res)
+        elif args.cmd == "wait":
+            state, a, detail = wait(args.site, args.ask_id, args.timeout)
+            if state == "fixed":
+                print("OK %s fixed: %s (%s)" % (a["id"], a.get("what"), detail))
+                return 0
+            if state == "not-fixed":
+                print("FAIL %s not fixed: %s (%s); AUTH tells this lane if it tries again" % (
+                    a["id"], a.get("what"), detail))
+                return WAIT_NOT_FIXED_RC
+            print("FAIL %s still open after %gs: %s (fleet auth status shows it; wait again or keep working)" % (
+                a["id"], args.timeout, a.get("what")))
+            return WAIT_TIMEOUT_RC
         elif args.cmd == "begin":
             row, res, notes = begin(args.what, args.for_lane, args.match, args.ask_id, args.flow, args.site)
             for x in notes:

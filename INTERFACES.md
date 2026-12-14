@@ -4325,9 +4325,10 @@ Setting: roles.toml top level `limit_resume` = `off` (kit default) | `on`. READM
   optional `helpers.json` (the human's, never written by the kit; `FLEET_AUTH_HELPERS` overrides the path). Writes
   hold a `flock` on `auth/.lock`. Text that looks like a secret (`fleet_listen.is_secret`) is refused with `FAIL`
   before anything is written; an unwritable inbox or state file is `FAIL` too, never a traceback.
-- `ask --what W [--why Y]` (anyone): logs `requested` and tells AUTH (`fleet_mesh.deliver`). Prints the id. It is the
+- `ask --what W [--why Y] [--site S]` (anyone): logs `requested` and tells AUTH (`fleet_mesh.deliver`). Prints the id. `--site` (#755) is one name token (letters, digits, `. _ : / @ -`), the name `begin --site` and `identities.json` use; it goes on the row as `site` and shows as `(site: S)` in the AUTH-ASK text and in `status`. It is the
   only way a login step leaves a lane or desk: DECIDE's role text and desk skill forbid running a login command or
   handing the human a `!` command for a fleet pane.
+- `wait (--site S | --ask A<n>) [--timeout SECS]` (anyone, read-only, #755): blocks until the newest ask for site S (any lane's) or ask A<n> is fixed. Exit 0 fixed (a `resolved` row, or an ok `end` of a sign-in that served the ask via `begin --ask`, or that began with `--site S` at or after the ask), 1 no such ask, 3 the ask's sign-in ended failed or cancelled with none open, 124 timed out (default 900 s). A wrong-account end keeps waiting. `FLEET_AUTH_WAIT_POLL` sets the poll interval (default 5 s). AUTH passes the ask's site on itself: `begin --site S --ask A<n>`.
 - `begin --what W [--flow session|password] [--for LANE] [--match NN] [--ask A<n>] [--site S]` (role auth or unset; `--site`, #714, goes on the `started` row as `site`): refused
   (exit 1) when frozen or while another slot is held. A slot older than `FLEET_AUTH_SLOT_SECS` (900) is broken first
   (`slot-broken` row, `WARN`). Sends DECIDE `AUTH heads-up: sign-in A<n>, <what> for <lane>, starting now (<flow>);
