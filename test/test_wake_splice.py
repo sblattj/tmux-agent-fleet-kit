@@ -197,7 +197,7 @@ class WakeSpliceTest(unittest.TestCase):
         got = _wait(lambda: len(self.submitted()) >= 1 and self.submitted(), timeout=5)
         time.sleep(1)
         print("RESULT parallel: outs=%r submitted=%r cursor_line=%r" % (outs, self.submitted(), self.cursor_line()))
-        notes = {mesh.wake_note(f, "cl", {"cli": "claude"}) for f in ("alpha", "beta")}
+        notes = {unsent(mesh.wake_note(f, "cl", {"cli": "claude"})) for f in ("alpha", "beta")}
         self.assertTrue(got)
         self.assertTrue(set(self.submitted()) <= notes, "a merged or partial pointer was submitted")
         self.assertEqual(self.cursor_line(), "❯", "the box was left jammed with an unsent pointer")
