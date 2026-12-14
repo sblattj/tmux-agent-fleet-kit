@@ -1585,8 +1585,9 @@ class TestCli(FileBase):
 
 
 class TestFleetTypeCrossing(FileBase):
-    """#577 (Q854 a): a message from a company or unset peer into a personal fleet carries a [company fleet] tag;
-    relay send and send-file from a company fleet to a personal peer print a WARN line and still send."""
+    """#577: a message from a company or unset peer into a personal fleet carries a [company fleet] tag; relay send
+    and send-file from a company fleet to a personal peer just send, with no WARN (Q1101 a dropped it: every normal
+    report from a company box to a personal one would print it)."""
 
     def types(self, a_self=None, a_peer=None, b_self=None, b_peer=None):
         for fleet, other, me, peer in ((self.a, self.b, a_self, a_peer), (self.b, self.a, b_self, b_peer)):
@@ -1630,20 +1631,20 @@ class TestFleetTypeCrossing(FileBase):
     def test_company_receiver_is_not_tagged(self):
         self.assertEqual(self.inbound("plan", b_self="company", b_peer="company"), ["plan"])
 
-    def test_relay_send_company_to_personal_warns_and_still_sends(self):
+    def test_relay_send_company_to_personal_sends_with_no_warn(self):
         self.types(a_self="company", a_peer="personal")
         r = self.fleet_cli("send", "cx@bravo", "hello", "--from", "alice")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertNotIn("WARN", r.stderr)
         self.assertRegex(r.stdout, r"relayed cx@bravo \(id [0-9a-f]{32}, seq 1\)")
         self.round_trip()
         self.assertEqual(self.texts(self.b, "cx"), ["hello"])
 
-    def test_relay_send_unset_self_to_personal_warns(self):
+    def test_relay_send_unset_self_to_personal_no_warn(self):
         self.types(a_peer="personal")
         r = self.fleet_cli("send", "bravo", "hello", "--from", "alice")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertNotIn("WARN", r.stderr)
 
     def test_relay_send_no_warn_otherwise(self):
         for a_self, a_peer in ((None, None), ("company", "company"), ("personal", "personal"), ("personal", None)):
@@ -1652,13 +1653,13 @@ class TestFleetTypeCrossing(FileBase):
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
             self.assertNotIn("WARN", r.stderr, (a_self, a_peer))
 
-    def test_send_file_company_to_personal_warns_and_still_queues(self):
+    def test_send_file_company_to_personal_queues_with_no_warn(self):
         self.types(a_self="company", a_peer="personal")
         p = os.path.join(self.src, "a.md")
         write(p, "hi\n")
         r = self.fleet_cli("send-file", "cx@bravo", p, "--from", "alice")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertNotIn("WARN", r.stderr)
         self.assertRegex(r.stdout, r"QUEUED [0-9a-f]{32} to cx@bravo: 1 files, 3 bytes, 1 chunks")
 
     def test_file_notice_into_personal_fleet_is_tagged(self):
@@ -1672,13 +1673,13 @@ class TestFleetTypeCrossing(FileBase):
             self.assertEqual(len(notes), 1, notes)
             self.assertTrue(notes[0].startswith(want), (b_self, notes[0]))
 
-    def test_send_file_unset_self_to_personal_warns(self):
+    def test_send_file_unset_self_to_personal_no_warn(self):
         self.types(a_peer="personal")
         p = os.path.join(self.src, "a.md")
         write(p, "hi\n")
         r = self.fleet_cli("send-file", "bravo", p, "--from", "alice")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-        self.assertIn("WARN: company fleet alpha is sending to personal fleet bravo", r.stderr)
+        self.assertNotIn("WARN", r.stderr)
         self.assertRegex(r.stdout, r"QUEUED [0-9a-f]{32} to ROUTE@bravo: ")
 
     def test_send_file_no_warn_to_company_peer(self):
@@ -1688,6 +1689,144 @@ class TestFleetTypeCrossing(FileBase):
         r = self.fleet_cli("send-file", "cx@bravo", p, "--from", "alice")
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertNotIn("WARN", r.stderr)
+
+
+class TestAutoForwardGate(FileBase):
+    """#577 (Q1101 a): a personal fleet takes no automatic forwarding (live call transcripts, routed mail and chat,
+    the calendar forward) from a company or unset peer unless its own relay.json turns it on for that peer
+    (peers.FLEET.auto_forward, default off). Ordinary messages still pass, tagged, with no WARN on the sender."""
+
+    GATE = "takes no automatic forwarding"
+    LANES = ["cx", "INBOX", rfile.LIVE_INTAKE, rfile.INBOX_INTAKE]
+
+    def types(self, a_self=None, a_peer=None, b_self=None, b_peer=None, auto=None):
+        for fleet, other, me, peer, on in ((self.a, self.b, a_self, a_peer, None), (self.b, self.a, b_self, b_peer, auto)):
+            entry = {"pub": other.pub(), "allow": list(self.LANES)}
+            if peer:
+                entry["type"] = peer
+            if on is not None:
+                entry["auto_forward"] = on
+            fleet.configure({other.name: entry})
+            if me:
+                path = os.path.join(fleet.state, "relay.json")
+                with open(path) as f:
+                    doc = json.load(f)
+                doc["self"]["type"] = me
+                with open(path, "w") as f:
+                    json.dump(doc, f)
+
+    def fleet_cli(self, fleet, *args):
+        env = dict(os.environ, **fleet.env())
+        env.pop("FLEET_RELAY_CONFIG", None)
+        env.pop("FLEET_NAME", None)
+        return subprocess.run([os.path.join(ROOT, "bin", "fleet"), "relay"] + list(args), env=env,
+                              capture_output=True, text=True, timeout=60)
+
+    def manifest(self, lane, name):
+        """What fleet bravo answers to an auto-forward manifest from alpha: (status, detail)."""
+        m = {"files": [{"name": name, "size": 10, "sha256": "0" * 64}], "size": 10, "sha256": "0" * 64,
+             "chunk": rfile.CHUNK, "chunks": 1}
+        with self.at(self.b):
+            cfg = relay.load_config()
+            return rfile.on_item(cfg, "alpha", os.urandom(16).hex(), {
+                "kind": "file-manifest", "xfer": os.urandom(16).hex(), "from_lane": "alice", "to_lane": lane,
+                "manifest": m})
+
+    AUTO = ((rfile.LIVE_INTAKE, rfile.LIVE_TRANSCRIPT), (rfile.INBOX_WIRE, rfile.INBOX_ITEM),
+            ("INBOX", "cal-events.jsonl"))
+
+    def cal_notice(self):
+        self.send(self.a, "INBOX", "INBOX@bravo", "CAL-EVENT %s cal-events.jsonl from alpha: 1 records (1 upsert, "
+                  "0 cancel)" % ("c" * 32))
+        self.round_trip()
+        return self.texts(self.b, "INBOX")
+
+    def test_company_auto_forward_to_personal_is_refused_by_default(self):
+        for b_peer in ("company", None):
+            self.types(b_self="personal", b_peer=b_peer)
+            for lane, name in self.AUTO:
+                st, detail = self.manifest(lane, name)
+                self.assertEqual(st, "refused", (b_peer, lane, detail))
+                self.assertIn(self.GATE, detail, (b_peer, lane))
+                self.assertIn("fleet relay peer alpha --auto-forward on", detail)
+        self.assertEqual(self.cal_notice(), [])
+
+    def test_company_auto_forward_to_personal_passes_when_turned_on(self):
+        self.types(b_self="personal", b_peer="company", auto=True)
+        for lane, name in self.AUTO:
+            st, detail = self.manifest(lane, name)
+            self.assertNotIn(self.GATE, detail, (lane, st, detail))
+        st, detail = self.manifest("INBOX", "cal-events.jsonl")
+        self.assertNotEqual(st, "refused", detail)
+        self.assertEqual(self.cal_notice(), ["[company fleet] CAL-EVENT %s cal-events.jsonl from alpha: 1 records "
+                                             "(1 upsert, 0 cancel)" % ("c" * 32)])
+
+    def test_turned_off_by_hand_is_refused_again(self):
+        self.types(b_self="personal", b_peer="company", auto=False)
+        st, detail = self.manifest(rfile.LIVE_INTAKE, rfile.LIVE_TRANSCRIPT)
+        self.assertIn(self.GATE, detail)
+
+    def test_personal_to_company_auto_forward_passes(self):
+        for b_self, b_peer in (("company", "personal"), (None, "personal"), (None, None), ("personal", "personal")):
+            self.types(a_self="personal", b_self=b_self, b_peer=b_peer)
+            for lane, name in self.AUTO:
+                st, detail = self.manifest(lane, name)
+                self.assertNotIn(self.GATE, detail, (b_self, b_peer, lane))
+
+    def test_ordinary_company_report_passes_tagged_and_sender_prints_no_warn(self):
+        self.types(a_self="company", a_peer="personal", b_self="personal", b_peer="company")
+        r = self.fleet_cli(self.a, "send", "cx@bravo", "kit bug: relay check fails on a fresh box", "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("WARN", r.stderr)
+        self.round_trip()
+        self.assertEqual(self.texts(self.b, "cx"), ["[company fleet] kit bug: relay check fails on a fresh box"])
+        p = os.path.join(self.src, "repro.md")
+        write(p, "steps\n")
+        r = self.fleet_cli(self.a, "send-file", "cx@bravo", p, "--from", "alice")
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertNotIn("WARN", r.stderr)
+
+    def test_live_intake_is_not_advertised_to_a_gated_company_peer(self):
+        self.types(b_self="personal", b_peer="company")
+        with self.at(self.b):
+            cfg = relay.load_config()
+            self.assertFalse(rfile.live_permitted(cfg, "alpha"))
+        self.types(b_self="personal", b_peer="company", auto=True)
+        with self.at(self.b):
+            self.assertTrue(rfile.live_permitted(relay.load_config(), "alpha"))
+
+    def test_peer_cli_turns_it_on_and_off_and_check_refuses_a_bad_value(self):
+        self.types(b_self="personal", b_peer="company")
+        r = self.fleet_cli(self.b, "peer", "alpha")
+        self.assertIn("auto_forward=off", r.stdout, r.stderr)
+        r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", "on")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("auto_forward=on", r.stdout)
+        st, detail = self.manifest(rfile.LIVE_INTAKE, rfile.LIVE_TRANSCRIPT)
+        self.assertNotIn(self.GATE, detail)
+        r = self.fleet_cli(self.b, "peer", "alpha", "--auto-forward", "off")
+        self.assertIn("auto_forward=off", r.stdout)
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path) as f:
+            doc = json.load(f)
+        doc["peers"]["alpha"]["auto_forward"] = "yes"
+        with open(path, "w") as f:
+            json.dump(doc, f)
+        r = self.fleet_cli(self.b, "check")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("auto_forward must be true or false", r.stderr + r.stdout)
+
+    def test_type_change_reaches_a_running_agent_without_a_restart(self):
+        self.types(b_peer="company")
+        d = os.path.join(self.b.state, "agentd")
+        os.makedirs(d, exist_ok=True)
+        with self.at(self.b):
+            agent = Agent(d, relay.load_config(), FakeClient(self.relay, self.b.token))
+        r = self.fleet_cli(self.b, "type", "personal")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("fleet relay stop", r.stdout)
+        with self.at(self.b):
+            self.assertEqual(agent.reload_config()["self"]["type"], "personal")
 
 
 if __name__ == "__main__":

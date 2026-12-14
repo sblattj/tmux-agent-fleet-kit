@@ -237,25 +237,21 @@ def inbound_tag(cfg, fleet):
     return ""
 
 
-def crossing_warning(cfg, fleet):
-    """A WARN line when a company (or unset) fleet sends to a peer recorded as personal (#577), else None. It only
-    warns: the send still goes."""
+CAL_EVENT_NOTICE = "CAL-EVENT "  # the calendar forward's relay message (#651, fleet_calendar_forward.py)
+
+
+def auto_forward_refusal(cfg, fleet):
+    """Why this fleet refuses automatic forwarding from peer `fleet`, or None (#577, Q1101 a). Automatic forwarding is
+    what a box sends with no lane writing it: live call transcripts and mail or chat from account routing (#495) and
+    the calendar forward (#651). A personal fleet takes none of it from a company or unset peer unless its own
+    relay.json turns it on for that peer (peers.FLEET.auto_forward, default off). Every other pairing passes, and so
+    does every ordinary message (tagged, see inbound_tag)."""
     peer = cfg["peers"].get(fleet) or {}
-    if fleet_type(cfg["self"].get("type")) == "company" and peer.get("type") == "personal":
-        return ("WARN: company fleet %s is sending to personal fleet %s; check it holds no company data (it still "
-                "goes)" % (cfg["self"]["name"], fleet))
+    if (cfg["self"].get("type") == "personal" and fleet_type(peer.get("type")) == "company"
+            and peer.get("auto_forward") is not True):
+        return ("personal fleet %s takes no automatic forwarding from company fleet %s; its human can turn it on with: "
+                "fleet relay peer %s --auto-forward on" % (cfg["self"]["name"], fleet, fleet))
     return None
-
-
-def warn_crossing(fleet):
-    """Print crossing_warning() for `fleet` to stderr, if any. A config that can't load prints nothing here; the
-    send itself reports that."""
-    try:
-        line = crossing_warning(load_config(), fleet)
-    except RelayError:
-        return
-    if line:
-        sys.stderr.write(line + "\n")
 
 
 def _check_type(value, where):
@@ -307,8 +303,12 @@ def load_config(path=None):
         account_claims = p.get("account_claims")
         if "account_claims" in p and not isinstance(account_claims, bool):
             raise RelayError("relay.json peers.%s.account_claims must be true or false" % fleet)
+        auto_forward = p.get("auto_forward", False)
+        if not isinstance(auto_forward, bool):
+            raise RelayError("relay.json peers.%s.auto_forward must be true or false" % fleet)
         peers[fleet] = {"account_claims": account_claims, "pub": _b64_32(p.get("pub"), "relay.json peers.%s.pub" % fleet), "allow": allow,
-                        "files": files, "type": _check_type(p.get("type"), "peers.%s" % fleet)}
+                        "files": files, "type": _check_type(p.get("type"), "peers.%s" % fleet),
+                        "auto_forward": auto_forward}
     trust = relay.get("trust_ca_file")
     if trust is not None and (not isinstance(trust, str) or not trust):
         raise RelayError("relay.json relay.trust_ca_file must be a CA certificate file path")
@@ -675,6 +675,8 @@ def _process(cfg, fleet, msg_id, inner, refusal=None):
             status, detail = "refused", "LIVE-INTAKE accepts transcript files only"
         elif lane.upper() == _files().INBOX_INTAKE:
             status, detail = "refused", "INBOX-INTAKE takes mail and chat from account routing only"
+        elif text.startswith(CAL_EVENT_NOTICE) and auto_forward_refusal(cfg, fleet):
+            status, detail = "refused", auto_forward_refusal(cfg, fleet)
         else:
             to = mesh.orch_name() if lane == DOOR else lane
             detail = mesh.deliver("%s@%s" % (from_lane, fleet), to, inbound_tag(cfg, fleet) + text,
@@ -1575,7 +1577,6 @@ def _send_main(argv):
     text = sys.stdin.read() if a.text == "-" else a.text
     frm = a.frm or os.environ.get("FLEET_NAME") or mesh.orch_name()
     print(send_to_peer(frm, a.target, text))
-    warn_crossing(a.target.rpartition("@")[2])
     return 0
 
 
