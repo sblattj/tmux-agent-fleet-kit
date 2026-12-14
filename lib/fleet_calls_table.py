@@ -591,7 +591,7 @@ def main_lc(args):
             width = int(args[i + 1])
             i += 2
         else:
-            raise ValueError("usage: lc [--json] [--width N] | lc --tui [--width N] [--interval SECS]")
+            raise ValueError("lc: unknown or empty flag %s; usage: lc [--json] [--width N] | lc --tui [--width N] [--interval SECS]" % args[i])
     warnings = set()
     entries, hidden = lc_calls(warnings)
     if as_json:
@@ -697,7 +697,7 @@ def main_lr(args):
             width = int(args[i + 1])
             i += 2
         else:
-            raise ValueError("usage: lr [--json] [--width N]")
+            raise ValueError("lr: unknown or empty flag %s; usage: lr [--json] [--width N]" % args[i])
     warnings = set()
     entries, hidden = lr_calls(warnings)
     if as_json:
@@ -749,7 +749,7 @@ def main(args):
             width = int(args[i + 1])
             i += 2
         else:
-            raise ValueError("usage: ll [--json] [--width N]")
+            raise ValueError("ll: unknown or empty flag %s; usage: ll [--json] [--width N]" % args[i])
     warnings = set()
     entries, hidden = calls(warnings)
     if as_json:

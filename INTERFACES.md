@@ -432,6 +432,11 @@ fleet decisions upkeep                   one pass without WATCH: stale and reche
                                          Prints the counts as one JSON line; exit 1 when a step failed (`upkeepErrors`)
 fleet decisions ask "<q>" [--options a,b] [--allow ...] [--wait] [--timeout 30m] [--new]   exit 0 picked, 1 refused/own/changes, 2 no answer
 fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>   confirm needs a prior "choose B"
+                                         the request to ROUTE reads "[DECISIONS UI] refresh all (started by: ORIGIN): ...",
+                                         ORIGIN the TUI r key, the page's Refresh button, or the command and the lane
+                                         (FLEET_NAME) that ran it, else the human's own shell (#783)
+fleet decisions <sub> -h|--help          every subcommand: its usage lines, exit 0, nothing written; an unknown flag is
+                                         refused naming the flag, nothing written (#783)
 fleet decisions lessons on|off|pause|next|status|list   lessons and quizzes in DECIDE's
                                          quiet view (#502, lib/fleet_decide_lessons.py): off by default; the switch and the cards
                                          are in $FLEET_STATE/decisions-lessons.json, no file means off. on, off, pause, next: the

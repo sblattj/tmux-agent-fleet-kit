@@ -57,7 +57,10 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
                                                                   reconciles after a backup (exit 1 = not clean)
   fleet decisions refresh [--json] | refresh choose <id> A|B | refresh confirm <id>
                                                                   ask every lane to re-sync, look for answers given
-                                                                  elsewhere; B rows relay only after choose B + confirm
+                                                                  elsewhere; B rows relay only after choose B + confirm;
+                                                                  the request to ROUTE names who started it (#783)
+Every subcommand prints its own usage on -h or --help (anywhere before a --) and does nothing else; an unknown flag
+is refused (issue #783).
 Config: $FLEET_STATE/decisions-ui.json  {port, notify, notifyCommand, copyOrchestrator, refreshSources, quietQueue}
 """
 import datetime
@@ -1145,14 +1148,26 @@ def _in_source(quote, raw):
     return bool(quote) and (quote in raw or json.dumps(quote)[1:-1] in raw)
 
 
-def refresh_all(cfg=None):
+# issue #783: the refresh request says who started it, so ROUTE never takes a lane's command for the human
+ORIGIN_TUI_KEY = "the human, the r key in the decisions TUI"
+ORIGIN_PAGE = "the human, the Refresh button on the decisions page"
+
+
+def cli_refresh_origin():
+    name = os.environ.get("FLEET_NAME") or ""
+    if name:
+        return "`fleet decisions refresh` run by lane %s, not the human" % name
+    return "`fleet decisions refresh` run in the human's own shell"
+
+
+def refresh_all(cfg=None, origin=None):
     cfg = cfg or load_config()
     cards, _ = open_cards(include_snoozed=True)
     frm = sender()
     ids = ", ".join(c["id"] for c in cards) or "none"
     request = mesh.deliver(frm, mesh.orch_name(), (
-        "[DECISIONS UI] refresh all: please ask every live lane to re-sync (git, CI, tracker, whatever its goal "
-        "file says) and report back. Open calls: %s." % ids))
+        "[DECISIONS UI] refresh all (started by: %s): please ask every live lane to re-sync (git, CI, tracker, "
+        "whatever its goal file says) and report back. Open calls: %s." % (origin or "an unnamed caller", ids)))
     found, ungrounded, errors = {}, 0, []
     for src in cfg.get("refreshSources") or []:
         kind, label = src.get("kind"), src.get("label") or src.get("kind")
@@ -2231,7 +2246,7 @@ def make_handler(token, hub, allowed_hosts):
                 elif path == "/api/snooze":
                     res = snooze(body.get("id"), body.get("minutes") or 30)
                 elif path == "/api/refresh":
-                    res = refresh_all()
+                    res = refresh_all(origin=ORIGIN_PAGE)
                 elif path == "/api/refresh/choose":
                     res = refresh_choose(body.get("id"), body.get("choice"))
                 elif path == "/api/refresh/confirm":
@@ -2420,7 +2435,7 @@ class Tui:
             if key == "v":
                 return self.called_lines()
             if key == "r":
-                res = refresh_all()
+                res = refresh_all(origin=ORIGIN_TUI_KEY)
                 out = ["refresh: %s; %d found, ungrounded: %d" % (res["request"], len(res["rows"]), res["ungrounded"])]
                 for r in res["rows"]:
                     out.append('  %s  B: "%s" (%s)  approve: fleet decisions refresh choose %s B, then refresh '
@@ -2607,12 +2622,73 @@ def state_text(snap):
     return "\n".join(lines + t.called_lines())
 
 
+HELP_FLAGS = ("-h", "--help")
+COMMANDS = ("serve", "tui", "pick", "retry", "upkeep", "revise", "overtaken", "snooze", "state", "queue", "lessons",
+            "ll", "lc", "lr", "refresh-call", "ask", "find", "learn", "intake", "forward", "report", "desk",
+            "desk-path", "doctor", "refresh")
+
+
+def wants_help(rest):
+    """issue #783: -h/--help anywhere before a `--` asks for usage; nothing after it runs."""
+    for a in rest:
+        if a == "--":
+            return False
+        if a in HELP_FLAGS:
+            return True
+    return False
+
+
+def usage_for(cmd):
+    """The docstring lines for one subcommand: its `fleet decisions <cmd>` lines and their indented continuations."""
+    out, keep = [], False
+    for ln in __doc__.split("\n"):
+        if ln.startswith("  fleet decisions "):
+            words = ln.split()
+            keep = len(words) > 2 and words[2] == cmd
+        elif not ln.startswith("   "):
+            keep = False
+        if keep:
+            out.append(ln)
+    return "\n".join(out) + "\n"
+
+
+def flag_like(a):
+    return a.startswith("-") and a != "-"
+
+
+def refuse_flags(cmd, rest, allowed=()):
+    """issue #783: an unknown flag is refused, never ignored or taken for an id or text."""
+    for a in rest:
+        if a == "--":
+            return
+        if flag_like(a) and a not in allowed:
+            raise ValueError("%s: unknown flag %s; fleet decisions %s -h" % (cmd, a, cmd))
+
+
+def need_id(cmd, rest):
+    """issue #783: the call id comes first; a flag there is refused, never read as an id."""
+    if rest and flag_like(rest[0]):
+        raise ValueError("%s: unknown flag %s (the call id comes first); fleet decisions %s -h" % (cmd, rest[0], cmd))
+
+
 def main(argv):
     args = argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         sys.stdout.write(__doc__.split("\n\n", 1)[1])
         return 0 if args else 2
     cmd, rest = args[0], args[1:]
+    if cmd in COMMANDS and wants_help(rest):  # issue #783: help before any action, on every subcommand
+        sys.stdout.write(usage_for(cmd))
+        if cmd == "desk":
+            with open(DESK_SH) as f:
+                sys.stdout.write("desk.sh verbs:\n" + "".join(f.readlines()[1:29]))
+        return 0
+    if cmd == "desk-path":  # issue #83: the one desk.sh the page and the desk both run
+        if rest:
+            sys.stderr.write("FAIL desk-path: unknown argument %s; fleet decisions desk-path -h\n" % rest[0])
+            return 1
+        print(DESK_SH)
+        return 0
     if cmd == "desk-path":  # issue #83: the one desk.sh the page and the desk both run
         print(DESK_SH)
         return 0
@@ -2638,6 +2714,7 @@ def main(argv):
                     raise ValueError("unknown serve flag %s" % rest[i])
             return serve(port, bind, op)
         if cmd == "tui":
+            refuse_flags(cmd, rest, ("--one", "--plain"))
             human_only("answer calls")
             if "--plain" in rest or not sys.stdin.isatty():
                 return tui_plain(sys.stdin, sys.stdout)
@@ -2647,6 +2724,7 @@ def main(argv):
         if cmd == "pick":
             human_only("answer calls")
             mesh.check_no_quiz()
+            need_id(cmd, rest)
             if not rest:
                 raise ValueError("usage: pick <id> [--version TOKEN] [--frontend info-pane|lc-tui] <letter|--text T|--edit T|--refuse [why]>")
             cid, r = rest[0], rest[1:]
@@ -2659,6 +2737,8 @@ def main(argv):
                 else:
                     binding[{"--rev": "rev", "--version": "version"}[r[0]]] = r[1]
                 r = r[2:]
+            if r and flag_like(r[0]) and r[0] not in ("--text", "--edit", "--refuse"):
+                raise ValueError("pick: unknown flag %s; fleet decisions pick -h" % r[0])
             if r[:1] == ["--text"] and len(r) >= 2:
                 res = pick(cid, text=r[1], kind="own", via="ui", frontend=fe, **binding)
             elif r[:1] == ["--edit"] and len(r) >= 2:
@@ -2674,11 +2754,15 @@ def main(argv):
                 sys.stderr.write("WARN %s\n" % n)
             return 0
         if cmd == "learn":
+            refuse_flags(cmd, rest)
+            if len(rest) > 1:
+                raise ValueError("learn: one call id at most; fleet decisions learn -h")
             human_only("learn this")
             _print(learn_this(rest[0] if rest else None))
             return 0
         if cmd == "intake":
             human_only("take in WATCH items")
+            refuse_flags(cmd, rest)
             text = sys.stdin.read() if (not rest or rest == ["-"]) else " ".join(rest)
             res = intake(text)
             _print(res, as_json=True)
@@ -2691,17 +2775,22 @@ def main(argv):
                 sys.stderr.write("intake: %d lane hold line(s) recorded: %s\n" % (len(res["holds"]), HOLD_NOTE))
             return 0
         if cmd == "forward":
+            if rest:
+                raise ValueError("forward: unknown argument %s; fleet decisions forward -h" % rest[0])
             human_only("forward answered task calls")
             _print(forward_answered(), as_json=True)
             return 0
         if cmd == "upkeep":
             if rest:
-                raise ValueError("usage: fleet decisions upkeep")
+                raise ValueError("upkeep: unknown argument %s; usage: fleet decisions upkeep" % rest[0])
             from fleet_watch import run_call_upkeep
             result = run_call_upkeep()
             _print(result)
             return 1 if result.get("upkeepErrors") else 0
         if cmd == "retry":
+            need_id(cmd, rest)
+            if len(rest) != 1:
+                raise ValueError("usage: retry <id>")
             human_only("retry relays")
             res = retry(rest[0])
             if res["status"] == "amended":
@@ -2725,6 +2814,7 @@ def main(argv):
             import fleet_calls_table
             return fleet_calls_table.main_lr(rest)
         if cmd == "refresh-call":  # issue #140: decision_refresh from a shell (a lane started before the tool existed)
+            need_id(cmd, rest)
             if not rest:
                 raise ValueError("usage: refresh-call <id> [--note N] [--host H] [--ttl D] "
                                  "[--recheck-after T] [--by NAME]")
@@ -2745,6 +2835,7 @@ def main(argv):
             print(mesh.t_decision_refresh(args))
             return 0
         if cmd == "revise":  # issue #60: the one revise path; desk.sh revise calls this
+            need_id(cmd, rest)
             if not rest:
                 raise ValueError("usage: revise <id> [--question Q] [--options-json JSON] --why W [--source S] [--by NAME]")
             cid, kw, i = rest[0], {}, 1
@@ -2762,6 +2853,7 @@ def main(argv):
             _print(revise(cid, **kw))
             return 0
         if cmd == "overtaken":  # issue #384; desk.sh overtaken calls this
+            need_id(cmd, rest)
             mesh.overtaken_fence()
             if len(rest) != 3 or rest[1] != "--reason":
                 raise ValueError("a call id and a reason are required: overtaken <id> --reason \"<why>\"")
@@ -2771,14 +2863,22 @@ def main(argv):
                 sys.stderr.write("WARN %s\n" % n)
             return 0
         if cmd == "snooze":
+            need_id(cmd, rest)
+            refuse_flags(cmd, rest[1:])
+            if not rest or len(rest) > 2:
+                raise ValueError("usage: snooze <id> [minutes]")
             human_only("snooze calls")
             _print(snooze(rest[0], float(rest[1]) if len(rest) > 1 else 30))
             return 0
         if cmd == "state":
+            refuse_flags(cmd, rest, ("--json",))
+            if any(not flag_like(a) for a in rest):
+                raise ValueError("usage: state [--json]")
             snap = snapshot()
             print(json.dumps(snap, indent=2) if "--json" in rest else state_text(snap))
             return 0
         if cmd == "find":
+            refuse_flags(cmd, rest)
             hits = find(" ".join(rest))
             if not hits:
                 print("no past decision matches")
@@ -2789,9 +2889,6 @@ def main(argv):
             return 0
         if cmd == "ask":
             usage = "usage: ask \"<question>\" [--options a,b] [--wait] [--timeout 30m] [--source S] [--send-approval true|false]"
-            if rest[:1] in (["-h"], ["--help"]):  # issue #610: help, never a call whose question is "-h"
-                print(usage)
-                return 0
             if not rest:
                 raise ValueError(usage)
             mesh.check_question(rest[0])  # issue #610: refuse an empty or flag-only question before anything runs
@@ -2825,14 +2922,25 @@ def main(argv):
                     raise ValueError("unknown or invalid ask flag %s" % f)
             return ask(q, opts, allow, wait, timeout, new, source=src, send_approval=send_approval)
         if cmd == "report":
+            need_id(cmd, rest)
             if len(rest) < 2 or rest[1] not in ("ok", "fail"):
                 raise ValueError("usage: report <id> ok|fail [note]")
             print(mesh.t_decision_report({"id": rest[0], "ok": rest[1] == "ok", "note": " ".join(rest[2:])}))
             return 0
         if cmd == "doctor":
+            refuse_flags(cmd, rest, ("--apply", "--json"))
+            if any(not flag_like(a) for a in rest):
+                raise ValueError("usage: doctor [--apply] [--json]")
             import fleet_decisions_doctor as doc
             return doc.main(rest)
         if cmd == "refresh":
+            if rest[:1] in (["choose"], ["confirm"]):
+                need_id("refresh %s" % rest[0], rest[1:])
+                if len(rest) != (3 if rest[0] == "choose" else 2) or (rest[0] == "choose" and rest[2] not in ("A", "B")):
+                    raise ValueError("usage: refresh choose <id> A|B | refresh confirm <id>")
+            elif rest not in ([], ["--json"]):
+                raise ValueError("refresh: unknown argument %s; usage: refresh [--json] | refresh choose <id> A|B "
+                                 "| refresh confirm <id>" % next(a for a in rest if a != "--json"))
             if rest[:1] == ["choose"]:
                 human_only("approve refresh rows")
                 _print(refresh_choose(rest[1], rest[2]))
@@ -2843,7 +2951,7 @@ def main(argv):
                 _print(res)
                 return 0
             human_only("refresh all")
-            res = refresh_all()
+            res = refresh_all(origin=cli_refresh_origin())
             if "--json" in rest:
                 print(json.dumps(res, indent=2))
             else:

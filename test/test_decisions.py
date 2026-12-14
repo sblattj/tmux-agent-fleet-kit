@@ -660,7 +660,7 @@ class TestAskFind(Base):
             p = self.ask_bg(flag)
             out, err = p.communicate(timeout=30)
             self.assertEqual(p.returncode, 0, out + err)
-            self.assertIn("usage: ask", out)
+            self.assertIn("fleet decisions ask \"<q>\"", out)  # issue #783: the shared per-subcommand usage
             self.assertNotIn("opened", out)
             self.assertEqual(self.store_bytes(), before, "%s opened a call" % flag)
 

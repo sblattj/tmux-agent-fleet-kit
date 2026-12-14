@@ -506,3 +506,4 @@ test_outbox_mark_sent_own_post.py	21.0
 test_lane_bin_path.sh	5.6
 test_info_pane_answer_identity.py	12.9
 test_learn_human_not_lane.py	0.2
+test_decisions_help_flags.py	13.1
