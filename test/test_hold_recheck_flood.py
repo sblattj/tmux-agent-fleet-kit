@@ -4,7 +4,7 @@ fleet tick's hold recheck (lib/fleet_hold_recheck.py, issue #713) used to send o
 due hold to ROUTE and to DECIDE, so a box with many holds put dozens of lines in DECIDE's inbox at once, and
 `fleet decisions intake` skipped every one as "not a line intake knows". Now ROUTE gets the per-hold lines in one
 message, DECIDE gets at most one HOLDS-DUE digest per tick, holds whose wait is dead (retired lane, PR loop done,
-goal finished) are not sent, and intake records both forms as holds for ROUTE.
+hold's blocks all done) are not sent, and intake records both forms as holds for ROUTE.
 
 No tmux: send() and intake() run in a child python with a decoy HOME, FLEET_STATE and config, and a tmux socket name
 no server listens on. Run: python3 -m unittest test/test_hold_recheck_flood.py
@@ -46,8 +46,9 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.T, ignore_errors=True)
 
-    def lane(self, name, secs, reason="PUBLISH GO", status="parked", goal_extra=None, resource=None):
-        hold = {"id": "R1", "question": reason, "status": "open", "on": "ROUTE", "blocks": ["P1"], "at": iso_ago(secs)}
+    def lane(self, name, secs, reason="PUBLISH GO", status="parked", goal_extra=None, resource=None, blocks=("P2",)):
+        hold = {"id": "R1", "question": reason, "status": "open", "on": "ROUTE", "blocks": list(blocks),
+                "at": iso_ago(secs)}
         if resource:
             hold["resource"] = resource
         g = {"goal": "g " + name, "phases": [{"id": "P1"}, {"id": "P2"}], "gates": {"G1": "x"},
@@ -104,6 +105,20 @@ class Flood(Base):
         self.assertFalse(any("hyoung" in ln for ln in r))
         self.assertEqual(out.count("sent RECHECK "), 12)
 
+    def test_incident_size_37_holds_one_short_digest(self):
+        for i in range(37):
+            self.lane("hbig-lane-%02d" % i, 3 * H)
+        self.send()
+        decide = self.inbox("DECIDE")
+        self.assertEqual(len(decide), 1)
+        t = decide[0]["text"]
+        self.assertTrue(t.startswith("HOLDS-DUE 37 holds "), t)
+        self.assertNotIn("\n", t)
+        self.assertLessEqual(len(t), 400)
+        self.assertRegex(t, r", \+\d+ more$")
+        self.assertEqual(len(self.lines("ROUTE", "RECHECK ")), 37)
+        self.assertEqual(len(self.inbox("ROUTE")), 1)
+
     def test_second_tick_sends_nothing_new(self):
         self.lane("hf00", 3 * H)
         self.send()
@@ -128,26 +143,32 @@ class DeadWaits(Base):
         self.lane("hlive", 3 * H)                       # control: parked, wait alive -> rechecked
         self.lane("hret", 3 * H, status="done")         # fleet retire sets done
         self.lane("harch", 3 * H, status="archived")
-        self.lane("hfin", 3 * H, goal_extra={"done": [{"phase": "P1"}, {"phase": "P2"}, {"gate": "G1"}]})
+        self.lane("hblk", 3 * H, goal_extra={"done": [{"phase": "P1"}, {"phase": "P2"}]})  # its blocks [P2] are done
+        # control: every phase and gate done, hold with no blocks: a lane waiting for PUBLISH GO, still live
+        self.lane("hpub", 3 * H, blocks=(), goal_extra={"done": [{"phase": "P1"}, {"phase": "P2"}, {"gate": "G1"}]})
+        self.lane("hprc", 3 * H, goal_extra={"prLoop": {"key": "Acme/Widget#7"}})  # key case differs from registry
         self.lane("hprm", 3 * H, goal_extra={"prLoop": {"key": "acme/widget#5"}})
         self.lane("hpro", 3 * H, goal_extra={"prLoop": {"key": "acme/widget#6"}})  # control: PR still open
         with open(os.path.join(self.state, "pr-loops.json"), "w") as fh:
             json.dump({"loops": {"acme/widget#5": {"key": "acme/widget#5", "lane": "hprm", "state": "done"},
+                                 "acme/widget#7": {"key": "acme/widget#7", "lane": "hprc", "state": "done"},
                                  "acme/widget#6": {"key": "acme/widget#6", "lane": "hpro",
                                                    "state": "waiting-on-them"}}}, fh)
         self.send()
-        self.assertEqual(self.sent_lanes(), {"hlive", "hpro"})
+        self.assertEqual(self.sent_lanes(), {"hlive", "hpro", "hpub"})
         digest = self.inbox("DECIDE")
         self.assertEqual(len(digest), 1)
-        self.assertTrue(digest[0]["text"].startswith("HOLDS-DUE 2 "), digest[0]["text"])
+        self.assertTrue(digest[0]["text"].startswith("HOLDS-DUE 3 "), digest[0]["text"])
 
     def test_holds_json_says_why_a_hold_is_dead(self):
-        self.lane("hfin", 3 * H, goal_extra={"done": [{"phase": "P1"}, {"phase": "P2"}, {"gate": "G1"}]})
+        self.lane("hblk", 3 * H, goal_extra={"done": [{"phase": "P1"}, {"phase": "P2"}]})
+        self.lane("hret", 3 * H, status="retired")
         self.lane("hlive", 3 * H)
         hs = json.loads(self.py("import json, fleet_hold_recheck as h; print(json.dumps(h.holds()))"))
         by = {h["lane"]: h for h in hs}
         self.assertIsNone(by["hlive"].get("dead"))
-        self.assertIn("goal", by["hfin"].get("dead") or "")
+        self.assertIn("P2", by["hblk"].get("dead") or "")
+        self.assertIn("retired", by["hret"].get("dead") or "")
 
     def test_no_due_hold_sends_nothing(self):
         self.lane("hret", 3 * H, status="done")
