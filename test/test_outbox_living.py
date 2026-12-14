@@ -349,6 +349,8 @@ class Living(LivingBase):
         table = {"add": every + ["drafted+"], "recheck": every + ["drafted+"], "drop-ask": every + ["drafted+"], "merge": ["drafted+"],
                  "verify": ["drafted", "stale", "verified"], "stage": ["verified", "staged"], "copy": ["verified", "staged"],
                  "preview": ["verified", "staged"], "approve": ["verified", "staged"], "send": ["verified", "staged"],
+                 # #731: OUTBOX records its own hand press of an approved card; the approval is made below
+                 "hand-sent": ["verified", "staged"],
                  "mark-sent": every + unclear, "drop": every + unclear + ["drafted+"], "answer": unclear + ["unclear+"],
                  # #619: only a send recorded on a person's word, or an open sent N question, is undone; none here
                  "mark-unsent": [], "repair-approvals": None}
@@ -439,12 +441,12 @@ class Living(LivingBase):
                         "drop": ["--with-merged"] if state.endswith("+") else [],
                         # Q793: a staged draft restages only with --replace (test_outbox.sh covers the refusal)
                         "stage": ["--replace"] if word == "staged" else []}.get(verb, [])
-                desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox",
+                desk = {"preview": "decide", "approve": "decide", "answer": "decide", "send": "outbox", "hand-sent": "outbox",
                         "mark-sent": "human", "mark-unsent": "human"}.get(verb)
                 if ok and verb == "approve":
                     card = self.preview("d1")
                     args = ["--version", card["version"], "--words", "send %d" % card["number"]]
-                if ok and verb == "send":
+                if ok and verb in ("send", "hand-sent"):
                     self.approve("d1")
                 rc = 0 if ok else 1
                 if not ok and verb == "approve":  # its card was shown, so only the state is left to refuse it
@@ -455,7 +457,7 @@ class Living(LivingBase):
                 if ok:
                     self.assertNotEqual(self.tree(), before)
                 else:
-                    why = ("a previous attempt is spent" if verb == "send" and state in unclear else
+                    why = ("a previous attempt is spent" if verb in ("send", "hand-sent") and state in unclear else
                            "aren't combined yet" if state == "drafted+" and verb not in ("answer", "approve") else word)
                     self.assertIn(why, out)  # refused because of the state, not the desk or the usage
                     self.assertEqual(self.tree(), before)

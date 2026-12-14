@@ -7,12 +7,15 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
 
   fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
                                     [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]
+                                    [--mention NAME ... | --clear-mentions]
         record a draft (state drafted). With text, the body is kept locally (mode 600) and only its sha256 goes in
         the ledger and log. Guard: a chat that already holds another open draft (drafted, verified or staged) is
         refused with an ASK line, exit 3, instead of overwriting it: --join OLD drops OLD into ID, --separate keeps
         both. Drafts with the same --app and the same exact --thread stay separate (NOTE line); --join OLD merges ID
         with OLD only and keeps both texts (MERGE line), for fleet outbox merge to combine (#628).
-        Re-adding an open ID with new text records the new hash (staged -> stale)
+        Re-adding an open ID with new text records the new hash (staged -> stale). --mention NAME (repeat, in order):
+        the people to @mention, by full name; they go to the stager and onto the card, and send N approves them (#731).
+        An @Name in the text that no --mention covers gets a WARN line
   fleet outbox verify ID            drafted|stale -> verified (pins the hash)
   fleet outbox stage ID [--replace] [--tab TARGET]
                                     runs the adapter's stage command when one is set (it fills a compose box; it never
@@ -76,6 +79,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter. A draft
                                     staged in a tab (#711) is sent only there, after whosaid read that compose box back
                                     (drafts send --dry-run --tab) as the approved text; else nothing is spent
+  fleet outbox hand-sent ID         OUTBOX only (#731): it pressed Send by hand for the card the human's live send N
+                                    approved. Spends that approval, records delivery-unclear (never sent on OUTBOX's
+                                    word) and reads the chat once: a post of the text settles it sent. No live send N
+                                    for the shown card: refused, nothing recorded
   fleet outbox copy ID              put a verified draft on the clipboard as rich text: the human pastes and sends it, then
                                     types sent NUMBER in DECIDE. An approval that wasn't used is void
   fleet outbox answer ID sent|not-sent --attempt A
@@ -173,6 +180,7 @@ VERBS = {
     "preview": (READY, ()),
     "approve": (READY, ()),
     "send": (READY, ()),
+    "hand-sent": (READY, ()),
     "mark-sent": (OPEN + (UNCLEAR,), ()),
     "mark-unsent": (OPEN + ("sent",), ()),
     "drop": (OPEN + (UNCLEAR,), OPEN),
@@ -180,7 +188,7 @@ VERBS = {
     "repair-approvals": (OPEN, OPEN),
 }
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$")
-SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "answer": "decide",
+SEND_ROLES = {"preview": "decide", "approve": "decide", "send": "outbox", "hand-sent": "outbox", "answer": "decide",
               "jira-body": "outbox", "jira-posted": "outbox"}  # issue #724: the two steps of a Jira MCP post
 
 
@@ -915,6 +923,8 @@ def cmd_add(a):
         metadata["attachments"] = [os.path.abspath(path) for path in (a.attachment or [])]
         for path in metadata["attachments"]:
             check_attachment(path)
+    if a.mention is not None or a.clear_mentions:
+        metadata["mentions"] = check_mentions(a.mention or [])
     with Locked():
         d = load_ledger()
         living.refuse_damaged(d, a.id)
@@ -991,7 +1001,53 @@ def cmd_add(a):
             return 0
         living.kept_apart(d, m)
     print("OK %s %s (chat %s, sha %s)" % (a.id, m["state"], m["chat"], (m.get("sha") or "-")[:12]))
+    warn_unlisted_mentions(m)
     return 0
+
+
+def check_mentions(raw):
+    """--mention names, in order (#731): one line each, no leading @, no repeats. The stager picks each one from the
+    chat app's @ list, so the name is the full name that list shows."""
+    names = []
+    for value in raw:
+        name = " ".join((value or "").split())
+        if not name or not name.isprintable() or len(name) > 200:
+            raise Fail("--mention needs a person's full name on one line")
+        if name.startswith("@"):
+            raise Fail("--mention takes the name without the @ (--mention %s)" % shlex.quote(name[1:]))
+        if name in names:
+            raise Fail("--mention %s is given twice" % shlex.quote(name))
+        names.append(name)
+    return names
+
+
+AT_NAME = re.compile(r"(?<![\w@./:+-])@([A-Za-z][\w'-]*)")
+CODE_SPAN = re.compile(r"```.*?```|`[^`\n]*`", re.S)
+
+
+def unlisted_mentions(text, mentions):
+    """The @Name words in text (outside code) that no mention covers: by its first name, or a one-word mention. The
+    stager refuses those, since they would paste as plain text and ping nobody (#731)."""
+    first = {n.split()[0].lower() for n in mentions or [] if n.split()}
+    out = []
+    for hit in AT_NAME.finditer(CODE_SPAN.sub(" ", text or "")):
+        word = "@" + hit.group(1)
+        if hit.group(1).lower() not in first and word not in out:
+            out.append(word)
+    return out
+
+
+def warn_unlisted_mentions(m):
+    if m.get("app") not in (None, "teams") or not living.local(m) or not os.path.isfile(body_path(m["id"])):
+        return
+    try:
+        text = Path(body_path(m["id"])).read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        return
+    for word in unlisted_mentions(text, m.get("mentions")):
+        print("WARN %s: the text has %s but no --mention covers it, so a Teams stage refuses it (it would paste as "
+              "plain text and ping nobody). Add it again with --mention \"Full Name\" (every name, in order), or "
+              "put it in backticks if it isn't a person" % (m["id"], word))
 
 
 def _transition(a, verb, to, seen=None, unset=(), **extra):
@@ -1070,7 +1126,8 @@ def stage_file(m):
         path.write_text(json.dumps({
             "id": m["id"], "app": m.get("app"), "destination": m.get("chat"), "threadId": m.get("threadId"),
             "body_file": os.path.abspath(body), "bodyHash": digest,
-            "attachments": [os.path.abspath(p) for p in m.get("attachments", [])], "mentions": []}))
+            "attachments": [os.path.abspath(p) for p in m.get("attachments", [])],
+            "mentions": list(m.get("mentions") or [])}))
         yield str(path)
     finally:
         shutil.rmtree(folder, ignore_errors=True)
@@ -1134,6 +1191,11 @@ def cmd_stage(a):
             _stage_file_staged(a.id, out, m.get("sha"))
         elif ad["format"] == "whosaid":
             _whosaid_staged(a.id, out)
+        if from_file and tab and cfg["send"]["enabled"] and tabs.readback_argv(cfg["send"]["command"] or [], tab):
+            # #731: the stager's own word is that text went in; the read-back checks it is this text, mentions as
+            # picked from the @ list included, before the ledger says staged. Only with sending on: it is the check
+            # send N makes, and with sending off nothing is pressed from this box
+            readback(a.id, cfg, tab)
     return _transition(a, "stage", "staged", seen=_already_staged(a, ran=bool(argv)), stagedSha=m.get("sha"),
                        stagedAt=iso(), stagedTab=tab, unset=("stagedBy",) if tab else ("stagedTab", "stagedBy"))
 
@@ -1515,7 +1577,7 @@ def whosaid_payload(m, adapter, verb):
         raise Fail("whosaid adapter.show returned the wrong draft")
     spent_view = verb == "show" and m["state"] in ("sent", UNCLEAR)
     # #619: a draft put back with mark-unsent stays closed in whosaid; its text can still be shown and copied, never sent.
-    undone = verb != "send" and m.get("whosaidClosed") and m["state"] in OPEN and row.get("state") == "sent"
+    undone = verb not in ("send", "hand-sent") and m.get("whosaidClosed") and m["state"] in OPEN and row.get("state") == "sent"
     if row.get("state") not in ("verified", "staged") and not (spent_view and row.get("state") == "sent") and not undone:
         raise Fail("whosaid draft must be verified or staged")
     if verb == "send" and row["state"] != "staged":
@@ -1552,12 +1614,18 @@ def read_attachment(path):
         return f.read()
 
 
-def content(app, chat, thread, digest, files):
+def content(app, chat, thread, digest, files, mentions=None):
     """What the human approves, apart from the draft's id and version. The fingerprint is made of it, and `add`
-    compares it to see whether anything changed (living.facts). A new field in here counts in both."""
-    return {"bodyHash": digest, "app": app, "destination": chat, "threadId": thread,
-            "attachments": [{"name": name, "hash": data if data is None else hashlib.sha256(data).hexdigest()}
-                            for name, data in files]}
+    compares it to see whether anything changed (living.facts). A new field in here counts in both.
+    Issue #731: who gets @mentioned is part of what send N approves, so a draft's mentions are in here, in order, and
+    reach the send receipt, where whosaid compares them with the compose box. Only when there are some: a draft with
+    none keeps the fingerprint it had before, so an approval given before the upgrade still counts."""
+    out = {"bodyHash": digest, "app": app, "destination": chat, "threadId": thread,
+           "attachments": [{"name": name, "hash": data if data is None else hashlib.sha256(data).hexdigest()}
+                           for name, data in files]}
+    if mentions:
+        out["mentions"] = list(mentions)
+    return out
 
 
 def send_payload(m, cfg, verb):
@@ -1580,7 +1648,8 @@ def send_payload(m, cfg, verb):
             if adapter["format"] == "whosaid" and app == "teams" and verb != "copy" and (not isinstance(thread, str) or not thread.strip()):
                 raise Fail("local draft has no whosaid thread; create it in whosaid, then sync and preview again")
             # A stager fed by {stage_file} fills the compose box; a sender that only presses (whosaid --snapshot)
-            # finds it empty unless this exact text was staged, so refuse before the approval is spent.
+            # finds it empty unless this exact text was staged, so refuse before the approval is spent. hand-sent
+            # (#731) records a press already made, so it needs no stage here.
             if (verb == "send" and app not in cfg["sendBuiltin"]
                     and any("{stage_file}" in word for word in adapter.get("stage") or [])
                     and (m["state"] != "staged" or m.get("stagedSha") != m.get("sha"))):
@@ -1599,7 +1668,7 @@ def send_payload(m, cfg, verb):
         raise Fail("draft body differs from its ledger hash; refresh and verify it")
     binding = {
         "id": m["id"], "revision": m.get("sendRevision"), "hash": extra.get("adapterHash", digest),
-        **content(app, chat, thread, digest, files), **extra,
+        **content(app, chat, thread, digest, files, m.get("mentions") if not extra else None), **extra,
         **(living.bound_chat(cfg, app, m) if verb != "copy" and not spent_view else {}),
     }
     encoded = json.dumps([binding, living.for_app(cfg, app)["send"], adapter["show"]], sort_keys=True, separators=(",", ":")).encode()
@@ -1812,7 +1881,7 @@ def mask_preview(value):
 # Recheck the ledger version after slow reads. Preview metadata and the latest
 # approval history are read only after reacquiring the lock.
 PAYLOAD_FIELDS = ("state", "source", "whosaidCollision", "orphan", "app", "chat", "threadId",
-                  "sha", "attachments", "sendRevision")
+                  "sha", "attachments", "mentions", "sendRevision")
 
 
 @contextmanager
@@ -1823,8 +1892,8 @@ def checked_payload(mid, cfg, verb):
         if verb != "show" and before.get("merge"):
             check(before, verb)
         read_send_approvals(mid)
-        if verb == "send" and before["state"] == UNCLEAR:
-            raise Fail("send: a previous attempt is spent; reconcile delivery before any further send")
+        if verb in ("send", "hand-sent") and before["state"] == UNCLEAR:
+            raise Fail("%s: a previous attempt is spent; reconcile delivery before any further send" % verb)
     payload = send_payload(before, cfg, verb)
     if verb == "preview":
         binding, text, files, fingerprint = payload
@@ -2670,6 +2739,63 @@ def cmd_send(a):
     return 0
 
 
+def cmd_hand_sent(a):
+    """Issue #731: OUTBOX pressed Send by hand, in its own tab, for the card the human approved with send N. Never a
+    way to send: it records a press already made, and only one the human's live send N for the shown card covers,
+    which it spends. The draft goes to delivery-unclear (never sent on OUTBOX's word, since recorder() keeps OUTBOX
+    from declaring a send delivered), so the card says unclear, not expired; then the chat is read once (adapter.posted
+    or arrived), and a post of the text settles it sent. Else the tick looks again and DECIDE asks the human. That
+    look only settles sent: a chat read seconds after the press may not show the post yet, so "not there" is left to
+    the tick's later looks, never a reopen that would invite a second send."""
+    require_sender("hand-sent")
+    cfg = load_config()
+    if cfg["sendBuiltin"]:
+        with Locked():
+            cfg = living.for_app(cfg, get(load_ledger(), a.id).get("app"))
+    after = ("nothing was recorded. A send no live send N covers is the human's to record: tell DECIDE, and the "
+             "human types sent N for its card")
+    with checked_payload(a.id, cfg, "hand-sent") as (d, m, (binding, _text, _files, fingerprint)):
+        shown = m.get("sendPreview")
+        if not shown:
+            raise Fail("hand-sent: %s has no card the human saw; %s" % (a.id, after))
+        try:
+            desk.require_way(cfg, binding["app"], m, shown, "send")
+        except Fail as e:
+            raise Fail("hand-sent: %s; %s" % (e, after))
+        if sent_ask(m, ageless=True):
+            raise Fail("hand-sent: the human was asked whether they sent %s by hand (sent %s); their answer in DECIDE "
+                       "records it, so nothing was recorded" % (a.id, m["sentAsk"].get("number")))
+        if shown["fingerprint"] != fingerprint:
+            raise Fail("hand-sent: %s changed after its card was shown, so that send N doesn't cover it; %s"
+                       % (a.id, after))
+        try:
+            ap = live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
+        except Fail as e:
+            raise Fail("hand-sent: no live send N for the card shown (%s); %s" % (e, after))
+        record_approval({**ap, "used": True, "handSent": True})
+        set_state(m, UNCLEAR)
+        m["approval"] = ap["approval"]
+        m["handSentAt"] = iso()
+        save_ledger(d)
+        log("hand-sent", m, approval=ap["approval"], words=ap["words"])
+    desk.tell_decide(ap, "unclear", "OUTBOX pressed Send by hand in its own tab; it is recorded only once the chat "
+                     "shows the post, or the human says")
+    try:
+        changes = living.posted_once(cfg, pick=lambda c: c["id"] == a.id, settle_absent=False)
+    except Fail as e:
+        changes = [("WARN", a.id, "the chat couldn't be checked: %s" % e)]
+    for kind, mid, what in changes:
+        print("%s %s: %s" % ("WARN" if kind == "WARN" else "OK", mid, what))
+    with Locked():
+        m = get(load_ledger(), a.id)
+    if m["state"] == "sent":
+        desk.tell_decide(ap, "sent", "The chat shows the post (message %s)" % m.get("messageId"))
+        return 0
+    print("OK %s delivery-unclear: the hand send on approval %s is recorded and the approval is spent. The chat "
+          "doesn't show it yet; the tick looks again, and DECIDE asks the human" % (a.id, ap["approval"]))
+    return 0
+
+
 def cmd_log(a):
     rs = read_jsonl(LOG)
     if a.json:
@@ -2701,6 +2827,10 @@ def main(argv=None):
     attachments = x.add_mutually_exclusive_group()
     attachments.add_argument("--attachment", action="append")
     attachments.add_argument("--clear-attachments", action="store_true")
+    mentions = x.add_mutually_exclusive_group()
+    mentions.add_argument("--mention", action="append",
+                          help="a person to @mention, by full name as the chat's @ list shows it; repeat in order (#731)")
+    mentions.add_argument("--clear-mentions", action="store_true")
     x.add_argument("--sha")
     x.add_argument("--from", dest="from_")
     g = x.add_mutually_exclusive_group()
@@ -2759,6 +2889,8 @@ def main(argv=None):
     x.add_argument("--from-info-pane", action="store_true",
                    help="run by the info pane for send N the human typed there; needs its --turn (#683)")
     sp.add_parser("send").add_argument("id")
+    sp.add_parser("hand-sent", help="OUTBOX only: record that it pressed Send by hand for the approved card (#731); "
+                  "the draft goes to delivery-unclear and the chat is checked, never sent on OUTBOX's word").add_argument("id")
     sp.add_parser("repair-approvals")
     sp.add_parser("log").add_argument("--json", action="store_true")
     sp.add_parser("config")
@@ -2775,7 +2907,7 @@ def main(argv=None):
     fn = {"add": cmd_add, "verify": cmd_verify, "stage": cmd_stage, "mark-staged": cmd_mark_staged, "drop": cmd_drop, "mark-sent": cmd_mark_sent,
           "mark-unsent": cmd_mark_unsent,
           "ll": cmd_ll, "show": cmd_show, "sync": cmd_sync, "preview": cmd_preview, "approve": cmd_approve, "send": cmd_send,
-          "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
+          "hand-sent": cmd_hand_sent, "repair-approvals": cmd_repair_approvals, "log": cmd_log, "config": cmd_config,
           "status": desk.cmd_status, **more}[a.verb]
     try:
         living.check_words(a)

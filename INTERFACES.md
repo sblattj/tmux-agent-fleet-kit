@@ -1141,7 +1141,11 @@ State: `$FLEET_STATE/outbox/` (dir 700): `ledger.json` id -> {id, chat, topic, s
 verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX_CONFIG`, else
 `${FLEET_CONFIG_DIR:-~/.config/fleet}/outbox.json` (`docs/outbox.example.json` for whosaid drafts, `docs/outbox.whosaid-ledger.example.json` for drafts added here; both ship with sending off); no file = no adapter and send off.
 - `fleet outbox add ID --chat C [--topic T] [--text-file F|-] [--sha HEX] [--from LANE] [--join OLD|--separate]
-  [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments]`: `OK ID drafted (chat C ...)`. A draft that is to be
+  [--app APP] [--thread ID] [--attachment FILE ... | --clear-attachments] [--mention NAME ... | --clear-mentions]`:
+  `OK ID drafted (chat C ...)`. `--mention NAME` (#731, repeat in order; one line, no leading `@`, no repeats) is a person to
+  @mention by the full name the chat's @ list shows: kept as the row's `mentions`, passed in the stage file, shown on the card
+  and, only when there are some, part of the approved binding and the send receipt, so a change voids the approval. A Teams
+  text with an `@Name` no mention covers gets `WARN ID: the text has @Name but no --mention covers it ...`. A draft that is to be
   sent needs `--app` and its full text. An open draft with text and the same `--app` and exact `--thread` stays separate:
   `NOTE ID stays apart from OLD ...` (#628); `--join OLD` merges ID with OLD only and keeps both texts: `MERGE NEW into OLD: ...`
   (#492). A send that comes back not sent takes no other draft in. Otherwise, a chat holding another open draft: `ASK chat C
@@ -1163,7 +1167,9 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   (verified or stale included), since an earlier text may still sit in that tab's compose box; other drafts keep the rule
   above), `mark-staged ID --tab TARGET --sha SHA` (#711, for a stage done by hand into an agent tab: SHA must be the row's sha,
   the tab an agent's, and the send read-back below must pass; then state staged, `stagedTab`, `stagedBy: hand`, else exit 1
-  and nothing recorded), `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
+  and nothing recorded; the read-back compares the draft's mentions too, #731). A `stage-file` stage into an agent tab is
+  confirmed by the same read-back when sending is on and `send.command` is whosaid's (#731): a box that isn't this text with these mentions is
+  exit 1, state left alone, `drop ID [--reason R] [--with-merged]` (needed while texts wait to be combined; drops them all),
   `show ID [--json | --body --version V]` (`--body` prints the full text of that
   preview version).
 - `ll [--all] [--json]`: header `ID CHAT STATE AGE FLAGS TEXT`, unsent rows (`--all`: sent and dropped too), last line
@@ -1221,6 +1227,13 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `tamper`, `client`, `turn`, `caller`) and sends DECIDE one line from `INFO` (a fixed reason and the draft id, at most one
   per reason in 60 seconds); the info pane shows a red banner for each new row. The approval row adds `frontend: "info-pane"`;
   `mark-sent` records `sentBy: "info-pane"` and asks first, exactly as from DECIDE.
+- `hand-sent ID` (#731): the live OUTBOX desk only, for a Send OUTBOX pressed by hand in its own tab. Needs the card shown
+  (`sendPreview`) and a live, unused approval for it with the current fingerprint and the send way, else `FAIL hand-sent: ...;
+  nothing was recorded ...`, exit 1. Then, under the lock: the approval row is recorded `used` with `handSent: true`, the
+  draft goes to `delivery-unclear` (`approval`, `handSentAt`), log event `hand-sent`, and DECIDE gets `[outbox result ...]
+  ... unclear`. It never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
+  per mention for whosaid's `drafts arrived`), and only a proving post settles it (`sentBy: sync`); a post not seen yet never reopens it, the tick looks
+  again and DECIDE asks the human. A draft already unclear is refused like `send`.
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.
   With `{stage_file}` in `adapter.stage`, a draft added here must be staged with its current text first, else `FAIL send: stage the draft ...`, exit 1, nothing spent (#593).

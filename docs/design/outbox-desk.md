@@ -206,7 +206,13 @@ that tab and, for a draft added here, works from any state, so an edited draft c
 compose box against the approved hash and the tab, before the approval is spent. A wrong tab or a box that changed is
 refused with the approval unspent; stage it again there and the same `send NUMBER` still counts. A stage done by hand
 (`whosaid drafts stage-file FILE --tab TARGET`) reaches staged with `fleet outbox mark-staged ID --tab TARGET --sha
-SHA`, which runs the same read-back first. With no Teams page in the browser (the Teams desktop app) none of this runs
+SHA`, which runs the same read-back first. A text that starts with an @mention (#731) names the person with
+`fleet outbox add ID ... --mention "Full Name"` (repeat, in order): the stage file passes it to the stager, which picks it
+from the chat's @ list; the card shows it, send N approves it, and the read-back checks the box holds that mention and the
+text, so a box with the wrong person, or none, is refused before the approval is spent. A `stage-file` stage into an agent
+tab is confirmed by that read-back too, with sending on. When OUTBOX pressed Send by hand for an approved card, `fleet outbox hand-sent ID`
+spends that approval and records delivery-unclear (so the card says unclear, never expired), then looks at the chat once;
+only a matching post records it sent, and a miss never reopens it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.
 
 ### Turning Teams sending on

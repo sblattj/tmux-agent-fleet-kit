@@ -311,7 +311,7 @@ def facts(m):
     """What the human approves about a draft, in the fingerprint's own fields, with attachment paths instead of their
     bytes: the same path with new bytes is caught by the fingerprint itself, which reads the files again."""
     return ob.content(m.get("app"), m.get("chat"), m.get("threadId"), m.get("sha"),
-                      [(path, None) for path in m.get("attachments") or []])
+                      [(path, None) for path in m.get("attachments") or []], m.get("mentions"))
 
 
 def void(m):
@@ -1449,7 +1449,7 @@ def posted_candidates(d, cfg):
         if isinstance(since, str) and ob.parse_iso(since) is not None:
             out.append({"id": m["id"], "state": m["state"], "attempt": this, "thread": thread, "since": since,
                         "sha": m.get("sha"), "copiedAt": m.get("copiedAt"), "approval": approval,
-                        "whosaid": not mine})
+                        "whosaid": not mine, "mentions": list(m.get("mentions") or []) if mine else []})
     return out
 
 
@@ -1499,7 +1499,8 @@ def posted_match(out, since):
 
 def arrived_absent(out, c):
     """whosaid drafts arrived's exit 1 proves the text isn't in the chat only with no near miss, no message without an
-    id, and every mention the draft starts with known to it (the argv passes none)."""
+    id, and no mention: the argv passes a ledger draft's mentions (#731), but a miss on a mention post isn't trusted to
+    prove it absent."""
     try:
         data = json.loads(out, object_pairs_hook=ob.unique_receipt)
     except (ValueError, RecursionError):
@@ -1532,6 +1533,10 @@ def read_chat(c, cfg, body, timeout):
             verdict = ("unknown", "%s" % e)
     if not arrived:
         return verdict
+    if c.get("mentions") and ob.tabs.whosaid_drafts(arrived, ("arrived",)):
+        # #731: the stager types the mentions first and drops their @Name from the text; whosaid matches that form
+        # only when it knows the names
+        arrived = list(arrived) + [w for name in c["mentions"] for w in ("--mention", name)]
     try:
         rc, out, _ = ob.run_adapter("arrived", arrived, mid=c["id"], ok=(0, 1, 3, 4), with_rc=True, timeout=timeout,
                                     fields=fields)
@@ -1548,14 +1553,15 @@ def read_chat(c, cfg, body, timeout):
 
 
 def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None, pick=None, looks=None, deadline=None,
-                before=None, reopened=None):
+                before=None, reopened=None, settle_absent=True):
     """Settle a draft as sent when exactly one post of the human's in its thread is its text (adapter.posted, then
     adapter.arrived, #634), and an unclear send as not sent when the open chat reaches back to the send without it
     (arrived only). It only reads: nothing is sent, staged or typed, and the post's text is never logged. The adapter
     runs outside the lock; the draft is checked again under it. only: just that draft, for DECIDE's `sent N` (#619),
     recorded as DECIDE's with the post as its proof, and only while the card shown as version is still the draft's; it
     never records not sent. For the tick: pick says which candidates to look at, no look starts after deadline
-    (time.monotonic), before(c) runs before each look, looks gets {id: verdict}, reopened the drafts recorded not sent."""
+    (time.monotonic), before(c) runs before each look, looks gets {id: verdict}, reopened the drafts recorded not sent.
+    settle_absent=False: never record not sent (hand-sent's look right after the press, #731)."""
     if not (cfg["adapter"].get("posted") or cfg["adapter"].get("arrived")):
         return []
     with ob.Locked(wait):
@@ -1580,7 +1586,7 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
             changes.append(("WARN", c["id"], "the chat couldn't be checked: %s" % verdict[1]))
         elif verdict[0] == "sent":
             found.setdefault(verdict[1], []).append(c)
-        elif verdict[0] == "absent" and c["state"] == ob.UNCLEAR and only is None:
+        elif verdict[0] == "absent" and c["state"] == ob.UNCLEAR and only is None and settle_absent:
             absent.append(c)
     if not (found or absent):
         return changes
