@@ -72,6 +72,7 @@ import fleet_stopped as stopped  # noqa: E402
 import fleet_agy_quota as agy_quota  # noqa: E402
 import fleet_codex_limit as codex_limit  # noqa: E402
 import fleet_limit_resume as limit  # noqa: E402
+import fleet_resume_dialog as resume_dialog  # noqa: E402
 import fleet_table  # noqa: E402
 
 FROM = "account-dialog"
@@ -805,6 +806,9 @@ def _watch_lane(name):
 
 # What the watcher looks for: (label, on() -> bool, lane(name) -> "none" or what it did). Another kind of stopped lane is
 # one more row: the watcher runs while any row is on, and per lane the first row that does something ends the round.
+# RIDERS (issue #784, Claude's resume-size dialog) act while the watcher runs but never start or keep it by themselves,
+# so a fleet with every WATCHES row off still runs no watcher; a typed wake and the launch proof answer that dialog.
+RIDERS = [(resume_dialog.FROM, resume_dialog.on, resume_dialog.step)]
 WATCHES = [(FROM, lambda: mode() in MODES, _watch_lane),
            (limit.FROM, limit.on, limit.step),  # issue #378
            (agy_quota.FROM, limit.on, agy_quota.step),  # issue #662: an agy lane stopped on its quota
@@ -812,7 +816,8 @@ WATCHES = [(FROM, lambda: mode() in MODES, _watch_lane),
 
 
 def watches_on():
-    return [w for w in WATCHES if w[1]()]
+    on = [w for w in WATCHES if w[1]()]
+    return ([r for r in RIDERS if r[1]()] + on) if on else []
 
 
 def scan(on):
@@ -856,9 +861,14 @@ def answer_all(how, explicit=False):
     return out
 
 
+def _stamp_files():
+    return (__file__, mesh.__file__, stopped.__file__, limit.__file__, resume_dialog.__file__, fleet_table.__file__,
+            fleet_roster.__file__)
+
+
 def _stamp():
     out = []
-    for f in (__file__, mesh.__file__, stopped.__file__, limit.__file__, fleet_table.__file__, fleet_roster.__file__):
+    for f in _stamp_files():
         try:
             out.append(os.stat(f).st_mtime)
         except OSError:

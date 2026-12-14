@@ -3,6 +3,8 @@
 on, the first row that does something ends a lane's round, and a row that raises does not stop the others.
 Issue #403: a roles.toml that is empty for a moment (truncated, then written) is not "off": the watcher goes on, and a
 lane's step that reads it then presses nothing. A setting that stays off still ends the watcher.
+Issue #784: the resume-size dialog rider rides along only while another row is on (its own test is in
+test_resume_size_dialog.py); this file is about the WATCHES rows and leaves the riders out.
 No tmux: the roster and the rows are fakes, FLEET_STATE and the roles file are in a temp dir."""
 import os
 import sys
@@ -15,6 +17,8 @@ os.environ["FLEET_STATE"] = T.name
 os.environ["FLEET_ROLES_FILE"] = os.path.join(T.name, "roles.toml")
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
 import fleet_account_dialog as ad  # noqa: E402
+
+ad.RIDERS = []
 
 
 class Watches(unittest.TestCase):

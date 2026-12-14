@@ -330,6 +330,19 @@ account_dialog_on() { # new pane, desks up output -> prints the dialog when the 
   if grep -q '^FAIL .*belongs to another account' "$2" 2>/dev/null; then echo "$ACCT_DIALOG"; fi
   return 0
 }
+RESUME_DLG="Claude's resume-size dialog (Resume from summary / Resume full session as-is)"
+resume_dialog_left() { # new pane -> 0 and prints why when the resumed desk is still on Claude's resume-size dialog
+  # (issue #784) after the kit picked Resume full session as-is; 1 when it is not on it. One look each time it is
+  # called: once after the relaunch and once after ROLE-CURRENT, which is later, so no settle wait.
+  tm capture-pane -p -t "$1" 2>/dev/null | grep -qF 'Resume full session as-is' || return 1  # cheap: no python off it
+  case $(roster_get "$desk" cli) in ''|claude) ;; *) return 1 ;; esac
+  local out
+  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" shows "$1" >/dev/null 2>&1 || return 1
+  out=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" answer "$1" 2>&1 || true)
+  log "$desk: $out" >&2
+  FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_resume_dialog.py" shows "$1" >/dev/null 2>&1 || return 1
+  echo "${out#resume-dialog }"
+}
 relay_side_of() { # -> "ID BOUNDSEC" when this fleet's relay agent runs as a live side run of DESK (issue #361): the
   # stop ends every side run of DESK, the relay agent with them. Nothing otherwise.
   local f=$STATE/relay/agent/side.json id row pid
@@ -457,7 +470,7 @@ move_done() { # role_current's rc -> the move worked: record it on the row, star
 }
 runner() {
   local tabs; sides=${FLEET_RESTART_CHECK_TABS:-}; unset FLEET_RESTART_CHECK_TABS  # only `fleet update` sets it; not for the desk
-  local pane sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= backnote= relay= relaynote= upok= dlg= reopened= focus_win= focus_clients=
+  local pane sid start dl ok=0 why up rc dir rc_line newp= newsid held bgseen= rearm= lh upwarn= rr= rpf= backnote= relay= relaynote= upok= dlg= rdlg= reopened= focus_win= focus_clients=
   local mfcli= bcli= bsid=
   trap 'rm -rf "${LOCK:?}"; desks_lock_drop $$' EXIT
   pane=$(roster_get "$desk" pane); sid=$(roster_get "$desk" session_id); dir=$(roster_get "$desk" dir)
@@ -622,6 +635,12 @@ runner() {
     tell "$WHAT of $desk FAILED: its resumed session sits at $dlg in pane $newp (desks up exit $rc), so $desk is not working. The pane is left at the dialog: hand it to AUTH (fleet auth ask --what \"$desk: Claude account dialog on resume\"), then fleet desks restart $desk$relaynote. Log: $LOG"
     return 1
   fi
+  if pane_alive "$newp" && [ "$newp" != "$pane" ] && rdlg=$(resume_dialog_left "$newp"); then  # issue #784
+    [ "$move" != 1 ] || { move_relay; relaynote="$relaynote; once it is past the dialog, fleet desks move $desk --recover finishes the move"; }
+    log "FAIL $desk's resumed session sits at $RESUME_DLG in pane $newp (desks up exit $rc): $rdlg"
+    tell "$WHAT of $desk FAILED: its resumed session sits at $RESUME_DLG in pane $newp ($rdlg), so $desk is not working. Pick 2 (Resume full session as-is) in the pane (fleet attach $desk), never Resume from summary$relaynote. Log: $LOG"
+    return 1
+  fi
   local copied_sid=0
   if [ -n "$newsid" ] && [ "$newsid" != "$sid" ] \
      && grep -qF "account-dialog $desk: copied ($sid -> $newsid)" "$STATE/log/fleet.log" 2>/dev/null; then
@@ -666,6 +685,9 @@ runner() {
   fi
   focus_back
   set +e; rc_line=$(role_current); rc=$?; set -e
+  if [ "$rc" != 1 ] && rdlg=$(resume_dialog_left "$newp"); then  # issue #784: ok only off the resume-size dialog
+    rc_line="ROLE-CURRENT FAIL pane $newp sits on $RESUME_DLG ($rdlg): pick 2 (Resume full session as-is) in the pane, never Resume from summary"; rc=1
+  fi
   log "$rc_line"
   if [ "$move" = 1 ]; then move_done "$rc"; return $?; fi
   if [ "$rc" = 1 ]; then tell "$WHAT of $desk: back on pane $newp, session $sid, but $rc_line$rearm$upwarn$relaynote. Log: $LOG"; return 1; fi
