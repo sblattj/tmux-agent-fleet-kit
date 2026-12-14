@@ -1596,6 +1596,7 @@ For mail and chat, add `INBOX-INTAKE` to the sending peer's `allow` in the recei
 - `fleet inbox routing keep-here FLEET` stops waiting for that fleet and gives what waits to this fleet's INBOX at its next poll. Only the human's shell and DECIDE can run it.
 - DECIDE gets `ACCOUNT-ROUTE waiting FLEET ...` when a fleet has taken nothing for 2 minutes, and `ACCOUNT-ROUTE arrived FLEET` when it has everything. ROUTE hears once about a broken routing state.
 - What is routed to you shows in `fleet inbox poll` as `relay-mail` or `relay-chat`, through your own switch and filters, once.
+- Known limit: the reading fleet's own conversation filter runs first. Mail and chat from a conversation that fleet does not accept (or mutes with `watch = "all"`) are left out there, as always, and so are never routed, even when another fleet owns the account. Accept the conversation on the reading fleet too, or read that account only on its owner. Calls have no such filter and are always routed.
 
 Order for a first rollout: update every fleet (either order is safe: a fleet that can't take an item yet refuses it and the sender keeps it), then set each fleet's account list and `account_claims`, the `allow` lanes, the exporters' `account` and the live and inbox switches, then write `account-routing.json` on the fleets that own accounts first and after that on the fleets that read. A fleet whose own switch is still off refuses routed mail and chat, so a sender that is switched on first only gets a waiting line in DECIDE after 2 minutes.
 

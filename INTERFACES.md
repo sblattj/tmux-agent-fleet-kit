@@ -3834,6 +3834,9 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
   `sms`, `imessage`, `imessages`, `rcs`, `message` or `messages`, also with `my` before it or digits after it. `message(s)`
   does not count beside `chat`, `chats`, `slack` or `teams`. A source with `kind = "mail"` is mail. Sources of kind `live` in inbox.toml are not routed. The
   receiver can't tell a text, so it refuses only an account it does not list.
+- Known limit: in `fleet_inbox.poll` the reading fleet's `lets_through` filter runs before `reader.route`, so a mail or chat
+  item of a conversation it does not accept (or mutes) is left out and never routed, whoever owns the account. Calls are not
+  filtered that way. Kept on purpose (decision Q1054): the reader's accepted list also limits what it sends on.
 - Calls: `live-nudge.json` `"inbox": true`, `"inboxLocal"` not `false`, and `fleet inbox source-enabled live` exit 0. The call
   goes to its owner over relay lane `LIVE-INTAKE`. Intake settles it before LISTEN hears of it, so LISTEN and INBOX here are not
   told of a call that left. `fleet watch live-nudge tee` and `probe hear` hold the lines of a call that is not settled (at most

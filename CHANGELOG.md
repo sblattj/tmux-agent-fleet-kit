@@ -18,6 +18,10 @@
 - LEARN's `item_lane` no longer carries a person's name in its not-a-lane set (fixes #770). It now treats the configured human, `FLEET_HUMAN` from the environment or the fleet's `rules.env` (the whole name and its first word, any case), as the human; the placeholder `the human` is not a name. New test `test_learn_human_not_lane.py`.
 - `test_opencode_noblock.sh` passes on a box with OpenCode sessions running and when run alone (fixes #779). The live-home guard (`test/live_home.py`) hashed everything under `~/.local/share/opencode` and `~/.local/state/opencode`, so another session writing OpenCode's SQLite db (`opencode.db-shm`) failed the test. That runtime state (the db and its journals, logs, snapshots, session storage, the TUI state dir) is now compared by mtime and size only, and a changed file fails only when it names the test's scratch dir, which is what a session leaking out of the test would write. Config and credentials files are still compared by hash. Run alone, part 1 failed 38 dry-run assertions because only part 2 set the compact plugin stub dir (the #704 refusal); the file now sets it at the top. Its live zero-provider check raced the box's load (under 12 seconds with a 15-second proof timeout; a loaded box took 12 to 19); that launch now waits up to 60 seconds and must fail in under 45, so a missed dialog still fails it.
 
+### Changed
+
+- Docs: account routing's known limit (#495). The reading fleet's conversation filter runs before mail and chat routing, so an item from a conversation it does not accept is never routed to the account's owner. README "Account routing" and INTERFACES say so and how to work around it.
+
 ## v1.0.20 (2026-12-14)
 
 ### Added
