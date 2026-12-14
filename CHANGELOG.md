@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet decisions <sub> -h` and `--help` print that subcommand's usage and do nothing else, on every subcommand (fixes #783). Help was only read as the first word after `fleet decisions`, so `refresh --help` sent ROUTE a real "[DECISIONS UI] refresh all" request and ROUTE asked every live lane to re-sync, `revise -h` took `-h` for a call id, and `snooze -h`, `learn -h`, `retry -h`, `doctor --apply -h`, `desk add -h` and `tui -h` acted too. Now `-h` or `--help` anywhere before a `--` prints the subcommand's lines from the usage text (exit 0, nothing written), and an unknown flag is refused with the flag named (nonzero exit, nothing written) instead of being ignored or read as an id or text. The refresh request now says who started it: `(started by: the human, the r key in the decisions TUI)`, `(started by: the human, the Refresh button on the decisions page)`, or `(started by: \`fleet decisions refresh\` run by lane NAME, not the human)` / `run in the human's own shell`, so ROUTE never takes a lane's command for the human. New test `test_decisions_help_flags.py` (every subcommand, on a decoy state).
+
 ## v1.0.20 (2026-12-14)
 
 ### Added

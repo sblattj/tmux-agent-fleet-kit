@@ -881,7 +881,7 @@ def main(args):
             interval = max(0.2, float(args[i + 1]))
             i += 2
         else:
-            raise ValueError("usage: lc --tui [--width N] [--interval SECS]")
+            raise ValueError("lc --tui: unknown or empty flag %s; usage: lc --tui [--width N] [--interval SECS]" % args[i])
     try:
         return run(interval, width)
     except KeyboardInterrupt:

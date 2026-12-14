@@ -769,7 +769,9 @@ def main(args):
     verbs = {"on": lambda: switch(True), "off": lambda: switch(False), "pause": pause, "next": ask_next,
              "status": show_status, "list": show_list}
     if len(args) != 1 or args[0] not in verbs:
-        sys.stderr.write("usage: fleet decisions lessons on|off|pause|next|status|list\n")
+        bad = " ".join(args) or "(none)"  # issue #783: name what was refused
+        sys.stderr.write("lessons: unknown argument %s; usage: fleet decisions lessons on|off|pause|next|status|list\n"
+                         % bad)
         return 2
     if args[0] not in ("status", "list"):
         decisions.human_only("change lessons")
