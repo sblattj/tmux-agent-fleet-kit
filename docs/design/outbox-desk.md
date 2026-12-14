@@ -18,7 +18,10 @@ stage a reply in the same chat, and a "send it" could reach the wrong text after
   message id), `dropped`, `stale` (new text after staging). Flags on top: `dup-chat` (two open drafts in one chat:
   the same app and thread id, or the same label when a thread id is missing; the preview names them in `sameChat`),
   `orphan-compose` (text in a compose box no draft owns, a row `compose:<chat>`), `changed-since-staged`,
-  `replied-since-staged`.
+  `replied-since-staged`. A lane reads the list with `fleet outbox ll --json` (#777): per draft the full id, state,
+  app, recipient chat, topic, owner, created, updated, staged and sent times, message id, age, flags and `mine`, and
+  `line` and the full `text` only on drafts the lane owns (owner read from the roster lane above the caller, never
+  `FLEET_NAME`). It takes no lock and writes nothing. DECIDE, OUTBOX and the human get the whole ledger rows.
 - **Lanes hand drafts to OUTBOX, not DECIDE**: `fleet outbox add ID --chat C --topic T --text-file F` plus a
   `peer_send` to OUTBOX. Questions about a draft's wording or recipient stay DECIDE calls.
 - **One open draft per chat.** A second `add` for a chat that already holds an open draft prints
