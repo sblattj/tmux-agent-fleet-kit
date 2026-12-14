@@ -80,8 +80,9 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
   enabled = true         # kit default false
   endpoint = "http://127.0.0.1:8090/v1"   # an OpenAI-compatible base URL
   default = "local-a"    # what --model local picks; models = ["local-a", "local-b"] is an optional allow list
-  window = 65536         # optional: the server's context window; the cap is at most 85% of it
+  window = 65536         # optional: the server's context window; the cap is at most 70% of it
   context_cap = 75000    # kit default 75000, or "auto" (RAM GiB x 1000, 16000..128000); api_key_env = "NAME" optional
+  mcp = []               # your OpenCode MCP servers a local lane keeps on (kit default: only fleet); skills = false
 
   [cli]
   desks = "claude"       # default CLI for the desks and, if worker is unset, lanes
@@ -131,7 +132,7 @@ CLIS = ("claude", "codex", "opencode", "kiro", "agy")
 COMPACT_TABLES = tuple("compact.%s" % c for c in CLIS)
 COMPACT_KEYS = ("threshold",)
 # issue #760: [local_models], OpenCode lanes on a model served on the box itself (off by default; lib/fleet_local_model.py)
-LOCAL_MODEL_KEYS = ("enabled", "endpoint", "default", "models", "window", "context_cap", "api_key_env")
+LOCAL_MODEL_KEYS = ("enabled", "endpoint", "default", "models", "window", "context_cap", "api_key_env", "mcp", "skills")
 _LOCAL_NAME = re.compile(r"^[A-Za-z0-9._/-]+$")
 _ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 KIT_COMPACT_THRESHOLD = 175000
@@ -556,6 +557,11 @@ def _validate_local_models(doc, s):
                              % (COMPACT_MIN, COMPACT_CAP, LOCAL_KIT_CAP))
         if k == "api_key_env" and not (isinstance(v, str) and _ENV_NAME.match(v)):
             raise RolesError(n, key, "the name of an env var holding the key (never the key itself)")
+        if k == "mcp" and not (isinstance(v, list) and all(isinstance(x, str) and _LOCAL_NAME.match(x) for x in v)):
+            raise RolesError(n, key, "a list of your OpenCode MCP server names a local lane keeps on, e.g. [\"tools\"] "
+                             "(kit default []: only the fleet server)")
+        if k == "skills" and not isinstance(v, bool):
+            raise RolesError(n, key, "true or false (kit default false: no skills listing on a local lane)")
     s["local_models"] = {k: v for k, (v, _) in t.items()}
 
 

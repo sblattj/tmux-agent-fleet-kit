@@ -34,10 +34,12 @@ GOALP=$XDG_DATA_HOME/opencode-goal-pro-max-complete-plugin
 mkdir -p "$FLEET_STATE" "$FLEET_CONFIG_DIR" "$T/work" "$XDG_CONFIG_HOME/opencode" "$PLUG" "$GOALP"
 printf '{"name":"opencode-compact-at-token-limit"}\n' > "$PLUG/package.json"
 printf '{"name":"opencode-goal-pro-max-complete-plugin"}\n' > "$GOALP/package.json"
-# the user's global config pins helper agents to a remote provider; a local lane moves them onto the local model
+# the user's global config pins helper agents to a remote provider (a local lane moves them onto the local model) and
+# turns on two box-wide MCP servers (a local lane turns them off: their tool schemas alone can outgrow a local window)
 jq -n --slurpfile w "$ROOT/roles/worker.opencode.json" \
   '{model: "remote/big", small_model: "remote/small",
-    agent: {"fleet-worker": $w[0], explore: {model: "remote/small"}, compaction: {model: "remote/small"}}}' \
+    agent: {"fleet-worker": $w[0], explore: {model: "remote/small"}, compaction: {model: "remote/small"}},
+    mcp: {"box-tools": {type: "local", command: ["box-tools"]}, "box-remote": {type: "remote", url: "http://127.0.0.1:1/mcp"}}}' \
   > "$XDG_CONFIG_HOME/opencode/opencode.json"
 printf 'check prompt\n' > "$T/prompt.txt"
 
@@ -92,6 +94,8 @@ else fail "the goal plugin entry is in the lane config with compactAtTokens 0 (g
   || fail "the compact plugin caps a local lane at the default 75000 (got $(cap_of "$occ"))"
 check "the placeholder api key when no api_key_env is set" '.provider["fleet-local"].options.apiKey == "local"' "$occ"
 check "the lane keeps its fleet MCP and permissions" '.mcp.fleet.enabled and .permission.question == "deny"' "$occ"
+check "the user's other MCP servers are off on a local lane" '.mcp["box-tools"].enabled == false and .mcp["box-remote"].enabled == false' "$occ"
+check "the skills listing is off on a local lane (permission.skill deny)" '.permission.skill == "deny"' "$occ"
 
 # ---- a named model, an unknown one, another CLI
 out=$(launch --model local:local-b L4 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
@@ -118,8 +122,8 @@ for pair in 32:32000 8:16000 512:128000; do
 done
 roles "${ON[@]}" 'window = 65536'
 out=$(launch --model local L9 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
-[ "$(cap_of "$occ")" = 55000 ] && pass "window 65536 holds the default 75000 cap to 85% of the window: 55000" \
-  || fail "window 65536 holds the default 75000 cap to 85% of the window: 55000 (got $(cap_of "$occ"))"
+[ "$(cap_of "$occ")" = 45000 ] && pass "window 65536 holds the default 75000 cap to 70% of the window: 45000" \
+  || fail "window 65536 holds the default 75000 cap to 70% of the window: 45000 (got $(cap_of "$occ"))"
 check "  ...and tells OpenCode the real window" '.provider["fleet-local"].models["local-a"].limit.context == 65536' "$occ"
 roles "${ON[@]}" 'context_cap = 60000' '' '[compact.opencode]' 'threshold = 40000'
 out=$(launch --model local L10 prompt "$T/prompt.txt"); got=$(cap_of "$(occ_of "$out")")
@@ -127,6 +131,12 @@ out=$(launch --model local L10 prompt "$T/prompt.txt"); got=$(cap_of "$(occ_of "
 roles "${ON[@]}" 'api_key_env = "LOCAL_GATEWAY_KEY"'
 out=$(launch --model local L11 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
 check "api_key_env becomes an {env:NAME} reference, never a value" '.provider["fleet-local"].options.apiKey == "{env:LOCAL_GATEWAY_KEY}"' "$occ"
+
+roles "${ON[@]}" 'mcp = ["box-tools"]' 'skills = true'
+out=$(launch --model local L14 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
+check "mcp = [\"box-tools\"] keeps that server on and the rest off" \
+  '(.mcp["box-tools"].enabled // true) != false and .mcp["box-remote"].enabled == false and .mcp.fleet.enabled' "$occ"
+check "skills = true keeps the skills listing" '.permission.skill != "deny"' "$occ"
 
 # ---- the goal plugin is required
 roles "${ON[@]}"
@@ -138,16 +148,18 @@ mv "$GOALP.gone" "$GOALP"
 # ---- control: an OpenCode lane without a local model is unchanged
 out=$(launch --model remote/big L13 prompt "$T/prompt.txt"); occ=$(occ_of "$out")
 check "control: a non-local OpenCode lane gets no fleet-local provider" '(.provider // {}) | has("fleet-local") | not' "$occ"
+check "control: a non-local OpenCode lane leaves the user's MCP servers and skills alone" \
+  '((.mcp // {}) | has("box-tools") | not) and (.permission.skill // "allow") != "deny"' "$occ"
 [ "$(cap_of "$occ")" = 175000 ] && pass "control: a non-local OpenCode lane keeps the 175000 cap" \
   || fail "control: a non-local OpenCode lane keeps the 175000 cap (got $(cap_of "$occ"))"
 
 # ---- fleet roles check names bad [local_models] keys
-roles '[local_models]' 'enabled = "yes"' 'endpoint = "ftp://x"' 'context_cap = "big"' 'colour = "red"'
+roles '[local_models]' 'enabled = "yes"' 'endpoint = "ftp://x"' 'context_cap = "big"' 'colour = "red"' 'mcp = "box"' 'skills = 1'
 out=$(python3 "$ROOT/lib/fleet_roles.py" check 2>&1); rc=$?
 n=$(printf '%s\n' "$out" | grep -c 'local_models\.')
-if [ "$rc" = 1 ] && [ "$n" = 4 ]; then pass "fleet roles check names each bad [local_models] key"
+if [ "$rc" = 1 ] && [ "$n" = 6 ]; then pass "fleet roles check names each bad [local_models] key"
 else fail "fleet roles check names each bad [local_models] key (rc $rc, $n lines): $out"; fi
-roles "${ON[@]}" 'window = 65536' 'context_cap = "auto"' 'api_key_env = "LOCAL_GATEWAY_KEY"'
+roles "${ON[@]}" 'window = 65536' 'context_cap = "auto"' 'api_key_env = "LOCAL_GATEWAY_KEY"' 'mcp = ["box-tools"]' 'skills = false'
 out=$(python3 "$ROOT/lib/fleet_roles.py" check 2>&1); rc=$?
 [ "$rc" = 0 ] && pass "fleet roles check passes a full [local_models] table" || fail "fleet roles check passes a full [local_models] table (rc $rc): $out"
 
