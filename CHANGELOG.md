@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- OUTBOX marks a Teams draft sent-verified only once whosaid reads it back from the chat (fixes #778). A send whose press whosaid confirmed was recorded as delivered, though nothing had seen it in the chat. Now, after a confirmed Teams send, the kit runs `whosaid drafts delivered` (new `adapter.delivered`, derived from a whosaid `drafts send` command when unset, `false` turns it off) with the thread, the send's start time, the exact sent text, the receipt's message id and the mentions. Exit 0 with a full verdict records `delivery {verified, message_id, server_time, source}` and the flag `sent-verified`; any other end, an older whosaid without the verb (`no_check`) a verdict that contradicts its exit code (`check_failed`) or a send cut off before the verdict (`interrupted`, found by the tick) included, records `sent-unverified` with the reason and opens one DECIDE call, landed or not landed. The draft stays sent and is never sent again by itself. `landed` records it verified by the human; `not landed` settles the spent approval as not sent and puts the draft back for a new card and `send N`. New verbs `fleet outbox check-delivery ID [--json]` (read the chat again, upgrade only) and `fleet outbox delivery-answer ID landed|not-landed` (DECIDE or the human), a tick job that asks and applies the answer, and the fleet-mesh MCP tool `outbox_verify {id}`. Other senders and the Jira paths are unchanged. New test `test_outbox_send_delivered.py`.
+
 ## v1.0.20 (2026-12-14)
 
 ### Added

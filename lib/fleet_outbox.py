@@ -80,18 +80,30 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     OUTBOX is woken. Exit 4: the draft changed, nothing was recorded, show a new card
   fleet outbox send ID              OUTBOX spends the current approval and runs the enabled snapshot adapter. A draft
                                     staged in a tab (#711) is sent only there, after whosaid read that compose box back
-                                    (drafts send --dry-run --tab) as the approved text; else nothing is spent
+                                    (drafts send --dry-run --tab) as the approved text; else nothing is spent. A
+                                    confirmed Teams send is then read back (adapter.delivered, #778): sent-verified with
+                                    the message id, server time and source, else sent-unverified and DECIDE asks
+                                    whether it landed
   fleet outbox hand-sent ID         OUTBOX only (#731): it pressed Send by hand for the card the human's live send N
                                     approved. Spends that approval, records delivery-unclear (never sent on OUTBOX's
                                     word) and reads the chat once: a post of the text settles it sent. No live send N
                                     for the shown card: refused, nothing recorded
+  fleet outbox check-delivery ID [--json]
+                                    run the delivery check again for a Teams draft OUTBOX sent (#778): whosaid drafts
+                                    delivered reads the chat back, read-only. A verified read upgrades sent-unverified
+                                    to sent-verified; nothing downgrades a verified one. Also the MCP tool outbox_verify
+  fleet outbox delivery-answer ID landed|not-landed
+                                    DECIDE or the human's shell: the human's answer to "did it land?" for a send the
+                                    read-back couldn't confirm. landed records it delivered; not-landed sends nothing and
+                                    puts the draft back, so it needs a new card and a new send N (#778)
   fleet outbox copy ID              put a verified draft on the clipboard as rich text: the human pastes and sends it, then
                                     types sent NUMBER in DECIDE. An approval that wasn't used is void
   fleet outbox answer ID sent|not-sent --attempt A
                                     DECIDE relays the human's answer about an unclear delivery. not-sent sends nothing:
                                     the draft needs a new preview and a new send
   fleet outbox switches [--json]    per app: the switch, the adapter, and whether the way out is send or copy
-  fleet outbox tick                 run by fleet tick: reminders, unclear deliveries, damaged rows
+  fleet outbox tick                 run by fleet tick: reminders, unclear deliveries, damaged rows, the landed question
+                                    for an unverified send and its answer (#778)
   fleet outbox repair-approvals   discard damaged records and revoke affected pending sends
   fleet outbox log [--json]         the append-only log: ids and hashes, never bodies
   fleet outbox config               the resolved config (send on or off, adapter commands)
@@ -150,6 +162,7 @@ import fleet_outbox_refresh as refresh  # noqa: E402  claims, TTLs, the cheap re
 import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft whose facts moved, the stale hold (#557)
 import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
 import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there, read back, send there (issue #711)
+import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message land: whosaid drafts delivered (#778)
 
 desk.bind(globals())
 
@@ -303,7 +316,8 @@ def load_config():
         raise Fail("outbox config %s: send.unconfirmed_exit must be a list of exit codes > 0" % p)
     return {"path": p, "exists": os.path.exists(p), "adapter": {"format": ad.get("format", "fleet"),
             "list": ad.get("list"), "show": living.show_argv(ad), "stage": ad.get("stage"), "replace": replace_argv(ad), "reconcile": ad.get("reconcile"),
-            "posted": ad.get("posted"), "arrived": ad.get("arrived"), "close": close},
+            "posted": ad.get("posted"), "arrived": ad.get("arrived"), "close": close,
+            "delivered": delivered.read_setting(ad, p)},
             "send": {"enabled": enabled, "snapshot": sd.get("snapshot") is True,
                      "command": cmd if enabled else None, "unconfirmed_exit": unc,
                      "require_typed_turn": sd.get("require_typed_turn") is True,
@@ -1432,7 +1446,7 @@ def flags(m, d):
         out.append(living.plain(m["flag"]))
     if m.get("replied") and m.get("state") in OPEN:
         out.append("replied-since-staged")
-    return sorted(set(out + living.flags(m)))
+    return sorted(set(out + living.flags(m) + delivered.flags(m)))
 
 
 def rows(d, everything=False):
@@ -2703,6 +2717,10 @@ def cmd_send(a):
                 raise Fail("send: draft changed; show a fresh preview in DECIDE")
             ap = live_approval(a.id, shown, fingerprint, settings["require_typed_turn"])
             receipt, lease_fd = prepare_snapshot(snapshot, ap, text, files)
+            # issue #778: the sent text for the read-back, written before the approval is spent
+            check = delivered.plan(cfg, binding["app"], a.id, text, binding.get("mentions"), now())
+            if check is not None:
+                check["thread"] = binding.get("threadId")
             record_approval({**ap, "used": True})
             set_state(m, UNCLEAR)
             m["approval"] = ap["approval"]
@@ -2786,6 +2804,11 @@ def cmd_send(a):
                     m.pop("droppedReason", None)
                     if unverified:
                         m["flag"] = "sent-unverified: " + unverified
+                    m.pop("delivery", None)
+                    if rc == 0 and check is not None and not unverified:
+                        m["delivery"] = check  # the read-back below fills it in (issue #778)
+                    else:
+                        check = None
                     if copies:
                         m.update(flag="posted %d copies" % copies, copiesPosted=copies)
                     if mid and (m.get("sentOutside") or {}).get(a.id) == mid:
@@ -2808,16 +2831,28 @@ def cmd_send(a):
               % (a.id, copies))
         desk.tell_decide(ap, "sent", "It went out %d times; delete the extra copies in the chat" % copies)
         return 0
+    landed = None
+    if rc == 0 and check is not None:  # issue #778: ask the chat app whether it really landed
+        try:
+            landed, rec, note = delivered.after_send(cfg, a.id, ap, mid)
+            mid = rec.get("message_id") or mid
+        except Exception as e:  # the press is recorded; a check that broke never fails the send, the tick asks
+            print("WARN %s: the delivery check couldn't run (%s); the tick asks DECIDE whether it landed"
+                  % (a.id, living.reason(e)), file=sys.stderr)
     if rc == 0 and unverified:
         print("WARN sent %s (message %s), unverified: %s. It is never sent again" % (a.id, mid or "?", unverified))
+    elif rc == 0 and landed is False:
+        print("WARN sent %s (message %s) on approval %s, but %s: it is never sent again; DECIDE asks whether it "
+              "landed" % (a.id, mid or "?", ap["approval"], delivered.line(a.id, rec)))
     elif rc == 0:
-        print("OK sent %s (message %s) on approval %s: %s" % (a.id, mid or "?", ap["approval"], ap["words"]))
+        print("OK sent %s (message %s) on approval %s: %s%s" % (a.id, mid or "?", ap["approval"], ap["words"],
+                                                            ", " + delivered.line(a.id, rec) if landed else ""))
     elif not twice:
         print("WARN %s delivery unclear; check whether the message arrived" % a.id)
     double = "%s: message %s of an earlier attempt or text was found while this one was being sent" % (
         "went out twice" if mid else "may have gone out twice", ", ".join(twice)) if twice else ""
     notes = (["Sent unverified: %s; check it, it is never sent again" % unverified] if rc == 0 and unverified else []) \
-        + (["It " + double] if double else [])
+        + ([note] if landed is not None else []) + (["It " + double] if double else [])
     desk.tell_decide(ap, "sent" if rc == 0 else "unclear", ". ".join(notes))
     if twice:
         print("WARN %s %s" % (a.id, double))
@@ -2982,6 +3017,7 @@ def main(argv=None):
     more = living.add_parsers(sp)
     more.update(refresh.add_parsers(sp))
     more.update(dispatch.add_parsers(sp))
+    more.update(delivered.add_parsers(sp))
     a = p.parse_args(argv)
     for out in (sys.stdout, sys.stderr):
         if hasattr(out, "reconfigure"):
@@ -3008,6 +3044,7 @@ def main(argv=None):
 
 living.bind(globals())
 ips.bind(globals())
+delivered.bind(globals())
 refresh.bind(globals())
 dispatch.bind(globals())
 
