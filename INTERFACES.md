@@ -3556,19 +3556,28 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   transfers; default true, a non-bool is a config error). `fleet relay peer FLEET --files off|on` sets it (#362): an
   atomic write of that one key, every other key kept, no key, token or relay call; an unknown peer or bad fleet name
   is refused with exit 1 and the file untouched; with no `--files` it prints `peer FLEET: files=on|off allow=...`.
-  `join --peer` on a rerun keeps an existing peer's `files` and `type` and replaces its `pub` and `allow`.
+  `join --peer` on a rerun keeps an existing peer's `files`, `type` and `auto_forward` and replaces its `pub` and `allow`.
   Optional fleet type (#577): `self.type` and per peer `"type"`, each `"personal"` or `"company"`; anything else is a
   config error, and unset counts as company (`fleet_relay.fleet_type`), shown as `company (unset)`
   (`type_label`). `fleet relay type [personal|company]` shows or sets `self.type` (`fleet NAME: type=LABEL`) and
   `fleet relay peer FLEET --type personal|company` sets a peer's, by the same atomic one-key write; `peer` prints
   `peer FLEET: files=on|off allow=... type=LABEL`, `check` adds `types: NAME=LABEL, PEER=LABEL, ...` after its OK
-  line and `status` prints `fleet NAME (LABEL) via ..., peers: PEER (LABEL), ...`. Where it acts (Q854), nothing is
-  refused: a fleet whose `self.type` is `personal` delivers each message and `RELAY-FILE` notice from a company or
-  unset peer with `[company fleet] ` in front of the text (`inbound_tag`); RELAY-ACK and RELAY-FILE-ACK lines,
-  INBOX-INTAKE and LIVE-INTAKE are not tagged. `fleet relay send` and `fleet relay send-file` from a company or unset
-  fleet to a peer whose type is `personal` print `WARN: company fleet NAME is sending to personal fleet PEER; check it
-  holds no company data (it still goes)` on stderr after the send is queued, exit unchanged (`warn_crossing`);
-  `deliver()`/`peer_send`/`fleet send` to `NAME@FLEET` and the automatic routed sends print no warning.
+  line and `status` prints `fleet NAME (LABEL) via ..., peers: PEER (LABEL), ...`. Tag (Q854): a fleet whose
+  `self.type` is `personal` delivers each message and `RELAY-FILE` notice from a company or unset peer with
+  `[company fleet] ` in front of the text (`inbound_tag`); RELAY-ACK and RELAY-FILE-ACK lines, INBOX-INTAKE and
+  LIVE-INTAKE are not tagged. No sender prints a warning for any pairing (Q1101 a dropped the old `WARN`).
+  Automatic forwarding gate (Q1101 a): optional per peer `"auto_forward"` (true or false, default false; anything
+  else is a config error), set by `fleet relay peer FLEET --auto-forward on|off`, which prints
+  `peer FLEET: files=on|off allow=... type=LABEL auto_forward=on|off` and, while the gate refuses that peer, a
+  `NOTE <refusal>` line. When `self.type` is `personal`, the peer's type is company or unset and its `auto_forward` is
+  not true, `auto_forward_refusal(cfg, FLEET)` returns `personal fleet NAME takes no automatic forwarding from
+  company fleet FLEET; its human can turn it on with: fleet relay peer FLEET --auto-forward on`, and the receiver
+  refuses, with that detail in the ack: a file manifest to LIVE-INTAKE or `INBOX-INTAKE:1`, or naming a file whose
+  last path part is `cal-events.jsonl`, on any lane (`fleet_relay_file._auto_forward`); a chunk labeled `live`; and a
+  message whose text starts with `CAL-EVENT `. `live_permitted(cfg, FLEET)` is false for such a peer, so the
+  live-intake capability it advertises says not permitted. Every other pairing and every other message passes as
+  before. A running agent takes `self.type` and every peer key on its next pump (`Agent.reload_config`); other
+  `self` keys and `relay` still need a restart.
   `LIVE-INTAKE` and `INBOX-INTAKE` are reserved lane names (#447, #495): `deliver()` and `peer_send` refuse them (ValueError), and a
   plain message to one is `refused`. Put them in a peer's `allow` only to take routed calls or routed mail and chat from it.
 - **Outbox items** (`relay/outbox.jsonl`, final when written; seq and append under one flock):

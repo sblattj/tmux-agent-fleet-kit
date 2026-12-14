@@ -1496,19 +1496,27 @@ DRY RUN fleet relay rename alpha delta: nothing is changed; run again with --app
 
 ## Fleet to fleet: personal or company (`fleet relay type`)
 
-Each fleet records whether it is a personal fleet or a company fleet, for itself and for each peer (#577). Company fleets can hold work data that a personal fleet should not take in unmarked. The kit holds only the mechanism; each box sets its own values.
+Each fleet records whether it is a personal fleet or a company fleet, for itself and for each peer (#577). Company fleets can hold work data that a personal fleet should not take in unmarked, or take at all without its human's say. The kit holds only the mechanism; each box sets its own values.
 
 ```bash
 fleet relay type                      # fleet alpha: type=company (unset)
 fleet relay type personal             # record this fleet as personal (relay.json self.type)
 fleet relay peer bravo --type company # record a peer (relay.json peers.bravo.type)
-fleet relay peer bravo                # peer bravo: files=on allow=... type=company
+fleet relay peer bravo                # peer bravo: files=on allow=... type=company auto_forward=off
 ```
 
 - **Unset counts as company**, the stricter one, and shows as `company (unset)`, so a fleet nobody has marked is never treated as personal.
 - **Where it shows:** `fleet relay type`, `fleet relay peer FLEET`, `fleet relay status` (`fleet alpha (personal) via ..., peers: bravo (company)`) and `fleet relay check` (a `types:` line after the OK line).
-- **Where data crosses fleets (Q854):** a personal fleet puts `[company fleet] ` in front of each relayed message and each `RELAY-FILE` notice from a peer that is company or unset (acks and routed mail, chat and transcripts are not tagged), so the reader sees where it came from before acting on it. `fleet relay send` and `fleet relay send-file` from a company (or unset) fleet to a peer recorded as personal print `WARN: company fleet alpha is sending to personal fleet bravo; check it holds no company data (it still goes)` on stderr and still send, exit 0. Nothing is refused, and every other pairing (personal to personal, anything into a company or unset fleet, anything to a company or unset peer) runs as before. A `peer_send` or `fleet send` to `NAME@FLEET` and the automatic routed sends (mail, chat, live transcripts) print no warning; the tag on the receiving side still applies.
-- **What the commands change:** both commands write only the keys they set in relay.json and call no relay. A `join --peer` rerun keeps a peer's type. A bad value (anything but `personal` or `company`) is refused, and a relay.json that holds one fails `fleet relay check`. The running agent reads relay.json at start, so restart it (`fleet relay stop`, then `fleet relay start`) for a change to reach it; the command prints a `NOTE` when an agent is running.
+- **The tag (Q854, Q1101):** a personal fleet puts `[company fleet] ` in front of each relayed message and each `RELAY-FILE` notice from a peer that is company or unset (acks are not tagged), so the reader sees where it came from before acting on it. Ordinary messages and files still pass both ways with no warning: a company box's daily report, a scrubbed bug report or a feature ask reaches a personal box tagged, and anything it asks for still needs the human's yes in DECIDE, as for every relay message.
+- **No automatic forwarding from company to personal unless that box turns it on (Q1101):** a personal fleet refuses what a company or unset peer sends with no lane writing it: live call transcripts (`LIVE-INTAKE`) and mail or chat items (`INBOX-INTAKE`) from account routing (#495), and the calendar forward (#651: a `cal-events.jsonl` transfer and its `CAL-EVENT` notice). The sender gets a refused ack (`personal fleet bravo takes no automatic forwarding from company fleet alpha; its human can turn it on with: fleet relay peer alpha --auto-forward on`), and a personal fleet doesn't advertise live intake to that peer, so a company box doesn't start sending transcripts. Only the receiving box's own relay.json can turn it on, one peer at a time:
+
+  ```bash
+  fleet relay peer alpha --auto-forward on   # this personal fleet takes alpha's routed calls, mail, chat and calendar
+  fleet relay peer alpha --auto-forward off  # back to the default: refused
+  ```
+
+  Personal to company (a personal box routing a work call to the work box) is never gated, nor is anything between two personal or two company fleets. The rule needs this box marked `personal`: an unmarked fleet counts as company and refuses nothing.
+- **What the commands change:** `type` and `peer` write only the keys they set in relay.json and call no relay. A `join --peer` rerun keeps a peer's `type` and `auto_forward`. A bad value (a type other than `personal` or `company`, an `auto_forward` other than true or false) is refused, and a relay.json that holds one fails `fleet relay check`. A running agent takes the new values on its next pump, with no restart.
 
 ## Fleet to fleet: who owns an account (`fleet relay account-owner`)
 

@@ -35,7 +35,8 @@ once at start. The token is never in argv, env, the log, status or `fleet side l
 
 relay.json is reread when its mtime, size or inode changes: before each pump and again when a long poll returns, so
 peers (files, allow, pub, a new peer) take effect without a restart and the log says `relay.json reloaded`. A file that
-no longer loads keeps the last good config (one log line). self and relay settings keep their start values (#589).
+no longer loads keeps the last good config (one log line). self and relay settings keep their start values (#589),
+except self.type (#577).
 """
 import argparse
 import base64
@@ -384,7 +385,7 @@ class Agent:
         """The config for this pump: relay.json is reread when its mtime, size or inode changed since the last read,
         so a hand edit (say peers.X.files) takes effect without a restart (#589). A file that no longer loads keeps
         the last good config and logs one line; self and relay settings (key, endpoint, token) keep their start
-        values, since the client was built from them."""
+        values, since the client was built from them. self.type is policy and is taken at once (#577)."""
         sig = _cfg_sig()
         if sig == self.cfg_sig:
             return self.cfg
@@ -399,8 +400,9 @@ class Agent:
             self.say("relay.json changed but does not load (%s); keeping the last good config" % type(e).__name__)
             return self.cfg
         note = ""
-        if new["self"] != self.cfg["self"] or new["relay"] != self.cfg["relay"]:
-            new = dict(new, self=self.cfg["self"], relay=self.cfg["relay"])
+        # self.type is taken at once (#577): it is policy, not the key, name or endpoint the client was built from
+        if dict(new["self"], type=None) != dict(self.cfg["self"], type=None) or new["relay"] != self.cfg["relay"]:
+            new = dict(new, self=dict(self.cfg["self"], type=new["self"]["type"]), relay=self.cfg["relay"])
             note = "; self and relay changes need fleet relay stop, then fleet relay start"
         self.cfg = new
         self.say("relay.json reloaded: peers %s%s" % (", ".join(
@@ -1087,7 +1089,7 @@ def cmd_join(argv):
             prev = doc["peers"].get(fleet, {})
             if not isinstance(prev, dict):
                 prev = {}
-            for kept in ("files", "type"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
+            for kept in ("files", "type", "auto_forward"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
                 if kept in prev:
                     peer[kept] = prev[kept]
             key = base64.b64decode(peer["pub"], validate=True)
@@ -1157,9 +1159,10 @@ def cmd_join(argv):
 
 
 def cmd_peer(argv):
-    """fleet relay peer FLEET [--files on|off] [--type personal|company]: show a peer's settings, turn its file
-    transfers on or off (#362), or record whether it is a personal or company fleet (#577). Records account exclusions
-    and changes only peers.<fleet>.files and .type in relay.json. Reads no secret and calls no relay."""
+    """fleet relay peer FLEET [--files on|off] [--type personal|company] [--auto-forward on|off]: show a peer's
+    settings, turn its file transfers on or off (#362), record whether it is a personal or company fleet, or, on a
+    personal fleet, take or refuse its automatic forwarding (#577). Records account exclusions and changes only
+    peers.<fleet>.files, .type and .auto_forward in relay.json. Reads no secret and calls no relay."""
     from fleet_accounts import record_exclusions_for_inspection
     core = _core()
     ap = argparse.ArgumentParser(prog="fleet relay peer")
@@ -1168,6 +1171,9 @@ def cmd_peer(argv):
     ap.add_argument("--renamed-to", metavar="NEW", help="re-key this peer as NEW by hand, when its rename notice can't "
                     "reach this fleet (#722); keeps allow, files and account_claims")
     ap.add_argument("--type", choices=core.FLEET_TYPES, help="record it as a personal or company fleet (unset: company)")
+    ap.add_argument("--auto-forward", choices=("on", "off"), dest="auto_forward",
+                    help="on a personal fleet: take (on) or refuse (off, the default) automatic forwarding from this "
+                    "company peer: live call transcripts, routed mail and chat, the calendar forward (#577)")
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.fleet):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.fleet)
@@ -1181,7 +1187,7 @@ def cmd_peer(argv):
     if a.fleet not in cfg["peers"]:
         raise AgentError("no peer %s in relay.json (peers: %s); add it with fleet relay join --peer %s=PUB"
                          % (a.fleet, ", ".join(cfg["peers"]) or "none", a.fleet))
-    if a.files is not None or a.type is not None:
+    if a.files is not None or a.type is not None or a.auto_forward is not None:
         cfg_path = core.config_path()
         with open(cfg_path) as f:
             doc = json.load(f)
@@ -1189,12 +1195,18 @@ def cmd_peer(argv):
             doc["peers"][a.fleet]["files"] = a.files == "on"
         if a.type is not None:
             doc["peers"][a.fleet]["type"] = a.type
+        if a.auto_forward is not None:
+            doc["peers"][a.fleet]["auto_forward"] = a.auto_forward == "on"
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
         cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     record_exclusions_for_inspection(cfg)
     p = cfg["peers"][a.fleet]
-    print("peer %s: files=%s allow=%s type=%s" % (a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none",
-                                                 core.type_label(p["type"])))
+    print("peer %s: files=%s allow=%s type=%s auto_forward=%s" % (
+        a.fleet, "on" if p["files"] else "off", ",".join(p["allow"]) or "none", core.type_label(p["type"]),
+        "on" if p["auto_forward"] else "off"))
+    refusal = core.auto_forward_refusal(cfg, a.fleet)
+    if refusal:
+        print("NOTE %s" % refusal)
     return 0
 
 
@@ -1212,9 +1224,7 @@ def cmd_type(argv):
             doc = json.load(f)
         doc["self"]["type"] = a.type
         _write_atomic(cfg_path, json.dumps(doc, indent=2) + "\n")
-        cfg = core.load_config()
-        if _alive(_row(agent_dir())):
-            print("NOTE the running relay agent still uses the old setting: fleet relay stop, then fleet relay start")
+        cfg = core.load_config()  # a running agent takes self.type on its next pump, like a peer setting (#589)
     print("fleet %s: type=%s" % (cfg["self"]["name"], core.type_label(cfg["self"]["type"])))
     return 0
 

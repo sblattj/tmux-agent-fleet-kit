@@ -831,12 +831,29 @@ def _valid_advertisement(record):
             and type(record.get("next_at")) in (int, float) and math.isfinite(record["next_at"]))
 
 
+CAL_EVENTS_FILE = "cal-events.jsonl"  # the calendar forward's one file (#651, fleet_calendar_forward.FILE_NAME)
+
+
+def _auto_forward(lane, manifest):
+    """True for a transfer a box sends by itself (#577): a live call transcript, a routed mail or chat item, or the
+    calendar forward's cal-events.jsonl."""
+    return (lane in (LIVE_INTAKE, INBOX_INTAKE)
+            or any(f.get("name", "").rsplit("/", 1)[-1] == CAL_EVENTS_FILE for f in manifest.get("files") or []))
+
+
+def live_permitted(cfg, fleet):
+    """Whether this fleet tells peer `fleet` it takes live call transcripts: files on, LIVE-INTAKE on its allow list,
+    and not refused as automatic forwarding from a company peer into a personal fleet (#577)."""
+    peer = cfg["peers"][fleet]
+    return bool(peer["files"] and LIVE_INTAKE in peer["allow"] and not _core().auto_forward_refusal(cfg, fleet))
+
+
 def advertise_live_intake(cfg):
     core = _core()
     now = time.time()
     for fleet, peer in cfg["peers"].items():
         path = core.relay_dir("live-advertised", fleet)
-        permitted = peer["files"] and LIVE_INTAKE in peer["allow"]
+        permitted = live_permitted(cfg, fleet)
         policy = {"version": LIVE_CAPABILITY, "permitted": permitted, "key": peer["pub"].hex()}
         try:
             if not permitted and not os.path.exists(path):
@@ -1129,6 +1146,8 @@ def _on_manifest(cfg, fleet, inner):
             return _refuse(cfg, fleet, x, "invalid mail or chat item name, count or size")
     elif lane.upper() == INBOX_INTAKE:
         return _refuse(cfg, fleet, x, "%s takes mail and chat from account routing only" % INBOX_INTAKE)
+    if _auto_forward(lane, inner["manifest"]) and _core().auto_forward_refusal(cfg, fleet):
+        return _refuse(cfg, fleet, x, _core().auto_forward_refusal(cfg, fleet))
     if not peer.get("files", True):
         return _refuse(cfg, fleet, x, "fleet %s does not take files from fleet %s (relay.json peers.%s.files; "
                        "turn it on there with: fleet relay peer %s --files on)" % (
@@ -1192,6 +1211,8 @@ def _on_chunk(cfg, fleet, inner):
     rec = _incoming_meta(fleet, x)
     if (inner.get("live") is True or (rec and rec["to_lane"] == LIVE_INTAKE)) and not _live_enabled(cfg):
         return _refuse(cfg, fleet, x, LIVE_PAUSED)
+    if inner.get("live") is True and _core().auto_forward_refusal(cfg, fleet):
+        return _refuse(cfg, fleet, x, _core().auto_forward_refusal(cfg, fleet))
     if (rec is None and "live" not in inner and LIVE_INTAKE in cfg["peers"][fleet]["allow"]
             and not _live_enabled(cfg)):
         # An older sender did not label its chunks. Wait for a manifest before accepting any bytes.
@@ -1393,7 +1414,6 @@ def cli(argv):
     except (ValueError, OSError, _core().RelayError) as e:
         sys.stderr.write("FAIL send-file: %s\n" % e)
         return 1
-    _core().warn_crossing(meta["to"])
     m = meta["manifest"]
     print("QUEUED %s to %s@%s: %d files, %d bytes, %d chunks" % (meta["xfer"], meta["to_lane"], meta["to"],
                                                                  len(m["files"]), m["size"], m["chunks"]))
