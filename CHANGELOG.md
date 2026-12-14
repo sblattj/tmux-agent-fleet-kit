@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.19 (2026-12-14)
+
 ### Added
 
 - `fleet inbox routing status` shows the owner map (refs #495). A fleet with routing off printed `off` and nothing else, so a missing switch, an empty `accounts.json`, claims that never arrived and calls that name no account all looked the same. Status now prints how many accounts this fleet lists, whether claims are shared, each peer's claims (`fresh`, `stale`, `missing`, `excluded`, `off`, with a count) and whether calls and mail and chat from it are allowed, how many of the newest live transcripts carry `meta.account`, and while off the path to write to turn it on. `--json` gains `owners` and `liveAccounts`. Counts only: no account is printed. New `TestStatusOwnerMap` in `test/test_account_routing.py`.
@@ -10,6 +12,8 @@
 
 - `fleet outbox add ID` refuses an ID that whosaid already lists, under the whosaid adapter format (fixes #751). It took the ID, sync then marked the local draft `whosaidCollision`, and the send card failed with "this ID belongs to a local draft and also exists in whosaid". Now add exits 1 up front, names the clash and says to use a new id, and writes nothing. An update of an existing local draft, a free ID and an adapter that can't be read are unchanged (sync still catches a clash then). New test `test_outbox_add_whosaid_id_collision.py`. From a peer fleet's report.
 - `fleet outbox stage` (and the stage on send) no longer leaves an approved Teams draft stuck when the only Teams tab in the browser is one no agent opened (fixes #752). It refused and told OUTBOX to open its own tab with cdp-toolkit `new_page`, which an OUTBOX without a browser tool (a Codex OUTBOX in its sandbox) can't do. Now the kit opens its own agent tab on that Teams site through cdp-toolkit (the toolkit writes the origin record), stages there and records it as `stagedTab`; the human's tab is never touched. It refuses as before, with the reason added, when the tab can't be opened. Pressing Send never opens a tab, and every send gate stays: the human's `send N`, the exact staged text and the read-back. `test_outbox_stage_tab.sh` section 8 covers it, with a stub toolkit.
+- `test/run_all.py` precompiles `lib/` and `test/` into checked-hash bytecode once before any file starts, so parallel files stop compiling the same modules over and over, and the committed CI times for the 20 slowest files come from the v1.0.18 run's records (fixes #678). New `test_run_all_bytecode.py`.
+- The browse_tabs rebuild sequences also drop a decisions-log row and check it stays dropped, so they fail when `_replay_drops` is off instead of passing either way (fixes #750).
 
 ## v1.0.18 (2026-12-14)
 
