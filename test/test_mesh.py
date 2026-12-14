@@ -243,8 +243,9 @@ class TestDelivery(MeshBase):
         path, body = self.srv.posts[0]
         self.assertEqual(path, "/session/ses_abc/prompt_async")
         self.assertEqual(body, {"parts": [{"type": "text", "text": "[fleet message from alpha] ping there"},
-                                          {"type": "text", "text": OC_HINT + " (no peer_inbox tool? read %s)"
-                                           % os.path.join(self.state, "inbox", "oc.jsonl")}]})
+                                          {"type": "text", "text": OC_HINT + " (no peer_inbox tool? read %s)%s"
+                                           % (os.path.join(self.state, "inbox", "oc.jsonl"),
+                                              self.sent("alpha", "oc"))}]})
         self.assertIn("opencode", res)
         self.assertEqual(self.inbox_lines("oc")[0]["text"], "ping there")
 
@@ -269,7 +270,8 @@ class TestDelivery(MeshBase):
         self.oc_launch_record('/opt/oc/opencode --port 4242 --agent fleet-decide --prompt "$(cat /s/oc.txt)" /work')
         body = self.oc_post()
         self.assertEqual(body.get("agent"), "fleet-decide")
-        self.assertEqual([p["text"] for p in body["parts"]], ["[fleet message from alpha] ping there", OC_HINT])
+        self.assertEqual([p["text"] for p in body["parts"]], ["[fleet message from alpha] ping there",
+                                                              OC_HINT + self.sent("alpha", "oc")])
 
     def test_send_opencode_resumed_lane_keeps_its_agent(self):
         self.oc_launch_record("/opt/oc/opencode --port 4242 --agent fleet-worker -s ses_abc /work")
@@ -302,7 +304,8 @@ class TestDelivery(MeshBase):
         self.oc_launch_record("/opt/oc/opencode --port 4242 -s ses_abc /work")
         body = self.oc_post()
         self.assertNotIn("agent", body)
-        self.assertEqual([p["text"] for p in body["parts"]], ["[fleet message from alpha] ping there", OC_HINT])
+        self.assertEqual([p["text"] for p in body["parts"]], ["[fleet message from alpha] ping there",
+                                                              OC_HINT + self.sent("alpha", "oc")])
         os.remove(os.path.join(self.state, "launch", "oc.sh"))
         self.srv.posts.clear()
         self.assertNotIn("agent", self.oc_post())
