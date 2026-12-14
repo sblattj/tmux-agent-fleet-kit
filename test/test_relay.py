@@ -490,12 +490,13 @@ class TestCase2ExactlyOnce(RelayBase):
 
 class TestCase3Order(RelayBase):
     def test_send_order_kept_when_relay_reorders(self):
-        for i in range(1, 6):
-            self.send(self.a, "alice", "cx@bravo", "m%d" % i)
+        ids = ["m1", "m2", "m30", "m4", "m50"]
+        for i in ids:
+            self.send(self.a, "alice", "cx@bravo", i)
         self.pump(self.a)
         self.relay.reorder("bravo")
         rb = self.pump(self.b)
-        self.assertEqual(self.texts(self.b, "cx"), ["m1", "m2", "m3", "m4", "m5"])
+        self.assertEqual(self.texts(self.b, "cx"), ids)
         self.assertIn("held", [r["status"] for r in rb["received"]], "control: the relay really reordered")
 
     def test_gap_past_bound_delivers_the_rest(self):

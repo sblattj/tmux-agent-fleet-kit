@@ -29,12 +29,12 @@ out=$(ob add m2 --chat alex --text-file "$T/m2.txt" --separate); rc=$?
 eq "--separate keeps both (exit 0)" 0 "$rc"
 out=$(ob ll)
 t "ll flags both drafts in one chat as dup-chat" bash -c '[ "$(printf "%s\n" "$1" | grep -c dup-chat)" = 2 ]' _ "$out"
-out=$(ob add m3 --chat alex --text-file "$T/m2.txt" --join m2); rc=$?
+out=$(ob add m30 --chat alex --text-file "$T/m2.txt" --join m2); rc=$?
 eq "--join OLD exits 0" 0 "$rc"
 eq "--join drops the old draft" dropped "$(state m2)"
-t "the joined draft records why" bash -c 'jq -e ".m2.droppedReason|test(\"joined into m3\")" "$1"' _ "$L"
-ob drop m3 --reason "test cleanup" >/dev/null
-eq "drop sets dropped" dropped "$(state m3)"
+t "the joined draft records why" bash -c 'jq -e ".m2.droppedReason|test(\"joined into m30\")" "$1"' _ "$L"
+ob drop m30 --reason "test cleanup" >/dev/null
+eq "drop sets dropped" dropped "$(state m30)"
 
 # ---- (3) states: drafted -> verified -> staged; new text after staging -> stale; verify again
 ob verify m1 >/dev/null; eq "verify sets verified" verified "$(state m1)"
@@ -121,18 +121,18 @@ eq "the adapter still ran once after restart" 1 "$(invocations)"
 
 LOGF=$FLEET_STATE/outbox/log.jsonl
 # ---- (8) sync, fleet format: sent marked, compose text no draft owns flagged, replies since staging flagged
-printf 'hello sam\n' > "$T/m5.txt"; ob add m5 --chat sam --text-file "$T/m5.txt" >/dev/null; ob verify m5 >/dev/null; ob stage m5 >/dev/null
+printf 'hello sam\n' > "$T/m50.txt"; ob add m50 --chat sam --text-file "$T/m50.txt" >/dev/null; ob verify m50 >/dev/null; ob stage m50 >/dev/null
 printf 'later for jo\n' > "$T/m6.txt"; ob add m6 --chat jo --text-file "$T/m6.txt" >/dev/null; ob verify m6 >/dev/null; ob stage m6 >/dev/null
 cat > "$T/list.json" <<'EOF'
-{"messages": [{"id": "m5", "chat": "sam", "state": "sent", "messageId": "mid-77"},
+{"messages": [{"id": "m50", "chat": "sam", "state": "sent", "messageId": "mid-77"},
               {"id": "m6", "chat": "jo", "state": "staged", "replied": true}],
  "compose": [{"chat": "pat", "sha": "abc", "line": "left in a box"}]}
 EOF
 printf '{"adapter": {"format": "fleet", "list": ["cat", "%s"]}}\n' "$T/list.json" > "$CFG"
 out=$(ob sync); rc=$?
 eq "sync (fleet format) exits 0" 0 "$rc"
-eq "sync marks a message the chat app shows as sent" sent "$(state m5)"
-eq "sync keeps the chat app's message id" mid-77 "$(jq -r .m5.messageId "$L")"
+eq "sync marks a message the chat app shows as sent" sent "$(state m50)"
+eq "sync keeps the chat app's message id" mid-77 "$(jq -r .m50.messageId "$L")"
 out=$(ob ll)
 t "ll flags compose-box text no draft owns" bash -c 'printf "%s\n" "$1" | grep "compose:pat" | grep -q orphan-compose' _ "$out"
 t "ll flags a reply since staging" bash -c 'printf "%s\n" "$1" | grep "^m6 " | grep -q replied-since-staged' _ "$out"

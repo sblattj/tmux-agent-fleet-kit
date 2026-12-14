@@ -46,7 +46,7 @@ EOS
 chmod +x "$T/bin/fake-send"
 printf '{"switches": {"teams": true}, "send": {"enabled": true, "snapshot": true, "command": ["%s", "{id}", "{approval_file}"]}}\n' "$T/bin/fake-send" \
   > "$FLEET_CONFIG_DIR/outbox.json"
-for m in m1 m2 m3 m4 m5 m6 m7 m8 m9 m10 m11; do
+for m in m1 m2 m30 m4 m50 m6 m7 m8 m9 m10 m11; do
   printf 'note %s for the chat\n' "$m" > "$T/$m.txt"
   "$FLEET" outbox add "$m" --app teams --chat "chat-$m" --text-file "$T/$m.txt" >/dev/null 2>&1
   "$FLEET" outbox verify "$m" >/dev/null 2>&1
@@ -67,7 +67,7 @@ out=$(as lane:worker:W1 env FLEET_ROLE=outbox FLEET_NAME=OUTBOX "$FLEET" outbox 
 eq "worker lane + FLEET_ROLE=outbox: send refused (exit 1)" 1 "$rc"
 
 # ---- (3) each kind of evidence alone is enough to refuse
-out=$(as roster:worker:W2 "$FLEET" outbox approve m5 --words "send it" 2>&1); rc=$?
+out=$(as roster:worker:W2 "$FLEET" outbox approve m50 --words "send it" 2>&1); rc=$?
 eq "a roster worker pid above, no FLEET_ROLE anywhere: refused (exit 1)" 1 "$rc"
 out=$(as env:worker env -u FLEET_ROLE "$FLEET" outbox approve m6 --words "send it" 2>&1); rc=$?
 eq "an ancestor launched with FLEET_ROLE=worker, not in the roster: refused (exit 1)" 1 "$rc"
@@ -145,10 +145,10 @@ pane_try() { # MSG ROLE|- ENV... : run approve MSG in a new pane of the server (
   fi
   printf '%s %s' "$(cat "$T/pane.rc" 2>/dev/null || echo timeout)" "$(cat "$T/pane.out" 2>/dev/null)"
 }
-out=$(pane_try m3 - env -u FLEET_ROLE)
+out=$(pane_try m30 - env -u FLEET_ROLE)
 eq "an unknown pane in the fleet's tmux server: approve refused (exit 1)" 1 "${out%% *}"
 t "it says the pane is in the fleet's tmux server" has "$out" "pane of the fleet's tmux server"
-out=$(pane_try m3 - env FLEET_ROLE=outbox)
+out=$(pane_try m30 - env FLEET_ROLE=outbox)
 eq "an unknown pane in the fleet's tmux server with FLEET_ROLE=outbox: refused (exit 1)" 1 "${out%% *}"
 
 # ---- (7) lanes with no recorded CLI pid (codex, opencode, kiro, agy) are named by their roster pane
@@ -202,7 +202,7 @@ echo '{}' > "$FLEET_STATE/roster.json"
 out=$(pane_try m11 worker env -u FLEET_ROLE)
 eq "a pane-only worker lane in a fleet with no CLI pids (all codex): refused (exit 1)" 1 "${out%% *}"
 t "it names the pane's lane there too" has "$out" "runs under lane p-worker"
-out=$(pane_try m3 - env -u FLEET_ROLE)
+out=$(pane_try m30 - env -u FLEET_ROLE)
 eq "the same pane with no live lane still cannot approve (exit 1)" 1 "${out%% *}"
 
 # ---- (8) if ps fails the answer is no (fail closed); unit-level, no env seam in the command

@@ -245,21 +245,21 @@ eq "(2) m2 is sent" sent "$(jq -r '.m2.state' "$L")"
 
 # ---- (3) mismatches are refused: nothing pressed, the approval unspent
 rm -f "$FX/box/"*
-draft m3 "$TEXT" --mention "$NAME"
-hand_stage m3 "$TAB_A" "$OTHER" 2>/dev/null || jq -n --arg o "$OTHER" '{text:"x", mentions:[$o]}' > "$FX/box/$TAB_A"
-refused "(3) mark-staged with another person mentioned is refused" ob mark-staged m3 --tab "$TAB_A" --sha "$(sha_of m3)"
+draft m30 "$TEXT" --mention "$NAME"
+hand_stage m30 "$TAB_A" "$OTHER" 2>/dev/null || jq -n --arg o "$OTHER" '{text:"x", mentions:[$o]}' > "$FX/box/$TAB_A"
+refused "(3) mark-staged with another person mentioned is refused" ob mark-staged m30 --tab "$TAB_A" --sha "$(sha_of m30)"
 t "(3) the refusal says the mentions or text differ" grep -q "differ" "$T/refusal"
-eq "(3) m3 stays verified" verified "$(jq -r '.m3.state' "$L")"
-hand_stage m3 "$TAB_A" "$NAME"
-t "(3) mark-staged once the box is right" ob mark-staged m3 --tab "$TAB_A" --sha "$(sha_of m3)"
-preview m3; t "(3) approve m3" approve m3
+eq "(3) m30 stays verified" verified "$(jq -r '.m30.state' "$L")"
+hand_stage m30 "$TAB_A" "$NAME"
+t "(3) mark-staged once the box is right" ob mark-staged m30 --tab "$TAB_A" --sha "$(sha_of m30)"
+preview m30; t "(3) approve m30" approve m30
 before=$(approvals)
-hand_stage m3 "$TAB_A" "$OTHER" 2>/dev/null || jq -n --arg o "$OTHER" '{text:"x", mentions:[$o]}' > "$FX/box/$TAB_A"
-refused "(3) send with the wrong mention in the box is refused" send m3
-eq "(3) nothing pressed" 0 "$(presses m3)"
+hand_stage m30 "$TAB_A" "$OTHER" 2>/dev/null || jq -n --arg o "$OTHER" '{text:"x", mentions:[$o]}' > "$FX/box/$TAB_A"
+refused "(3) send with the wrong mention in the box is refused" send m30
+eq "(3) nothing pressed" 0 "$(presses m30)"
 eq "(3) the approval is unspent" "$before" "$(approvals)"
-eq "(3) m3 still staged" staged "$(jq -r '.m3.state' "$L")"
-eq "(3) the card still says approved" approved "$(status_of m3)"
+eq "(3) m30 still staged" staged "$(jq -r '.m30.state' "$L")"
+eq "(3) the card still says approved" approved "$(status_of m30)"
 
 # ---- (4) hand-sent: the press OUTBOX made by hand, for the approved card
 rm -f "$FX/box/"* "$FX/chat"
@@ -289,13 +289,13 @@ ob sync >/dev/null
 eq "(4) sync settles m4 as sent from the post" sent "$(jq -r '.m4.state' "$L")"
 eq "(4) the post is its proof" '"1765400000731"' "$(ledger m4 messageId)"
 # and at once, when the post is already there
-draft m5 "@$NAME the deploy is green." --mention "$NAME"
-preview m5; t "(5) approve m5" approve m5
+draft m50 "@$NAME the deploy is green." --mention "$NAME"
+preview m50; t "(5) approve m50" approve m50
 jq -cn --arg n "$NAME" '{mid:"1765400000732", text:"the deploy is green.\n", mentions:[$n]}' > "$FX/chat"
-out=$(as_outbox "$FLEET" outbox hand-sent m5 2>&1); rc=$?
+out=$(as_outbox "$FLEET" outbox hand-sent m50 2>&1); rc=$?
 eq "(5) hand-sent exits 0" 0 "$rc"
-eq "(5) the chat look settles m5 sent at once" sent "$(jq -r '.m5.state' "$L")"
-eq "(5) sent by the chat's proof, not OUTBOX's word" '"sync"' "$(ledger m5 sentBy)"
+eq "(5) the chat look settles m50 sent at once" sent "$(jq -r '.m50.state' "$L")"
+eq "(5) sent by the chat's proof, not OUTBOX's word" '"sync"' "$(ledger m50 sentBy)"
 # a plain draft: the look right after the press may miss the post; that never reopens it (no second send invited)
 rm -f "$FX/chat"
 draft m7 "Plain text for a hand send."

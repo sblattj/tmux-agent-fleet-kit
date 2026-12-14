@@ -138,7 +138,7 @@ class Counting(Base):
         self.lane("first", "s1")
         self.lane("second", "s2")
         m = [self.msg("m1", 5000, 1, 10, 100, 1), self.msg("m2", 4000, 2, 20, 200, 2)]
-        self.claude_file("s2", m + [self.msg("m3", 60, 4, 40, 400, 4)])
+        self.claude_file("s2", m + [self.msg("m30", 60, 4, 40, 400, 4)])
         self.claude_file("s1", m, ago=4000)
         d = self.burn()
         self.assertEqual(self.rows["first"]["h24"], k(3, 30, 300, 3))
@@ -159,7 +159,7 @@ class Counting(Base):
         self.lane("widget", "s3")
         self.claude_file("s1", [self.named("widget"), self.msg("m1", 300000, 1000)], ago=300000)
         self.claude_file("s2", [self.named("widget"), self.msg("m2", 7200, 100)], ago=7200)
-        self.claude_file("s3", [self.named("widget"), self.msg("m3", 60, 10)])
+        self.claude_file("s3", [self.named("widget"), self.msg("m30", 60, 10)])
         self.burn()
         r = self.rows["widget"]
         self.assertEqual((r["h1"], r["h24"], r["total"], r["sessions"]), (k(10), k(110), k(1110), 3))
@@ -252,13 +252,13 @@ class Desks(Base):
             self.user("u2", 5000, ptr, "human"), self.msg("m2", 4990, 1),
             self.user("u3", 4000, origin="peer", isMeta=True), self.user("u4", 3000, origin="task-notification"),
             self.user("u5", 1000, origin="human"), tool, self.user("u7", 800, turnOrigin="scheduled", isMeta=True),
-            self.user("u8", 700, isMeta=True), self.user("u5", 1000, origin="human"), self.msg("m3", 600, 1)])
+            self.user("u8", 700, isMeta=True), self.user("u5", 1000, origin="human"), self.msg("m30", 600, 1)])
         self.session("d1", "idle")
         self.burn()
         r = self.rows["INBOX"]
         self.assertEqual(r["wakes24"], {"timer": 2, "message": 2, "feed": 1, "human": 1})
         self.assertEqual((r["state"], r["activeHours24"]), ("idle", 2))  # 7190 and 4990 s ago are the same hour
-        # issue #689: the last usage event's time, for view 1's sort (m3, 600 s ago)
+        # issue #689: the last usage event's time, for view 1's sort (m30, 600 s ago)
         self.assertEqual(r["lastAt"], time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - 600)))
 
 
@@ -270,7 +270,7 @@ class State(Base):
             self.claude_file(s, [self.msg("m" + s, 1800, 1)])
         self.claude_file("s3", [self.msg("h", 30, 1)], helper="agent-a")
         self.lane("e", "s5", status="parked")
-        self.claude_file("s5", [self.msg("m5", 1800, 1)])
+        self.claude_file("s5", [self.msg("m50", 1800, 1)])
         self.burn()
         self.assertEqual({n: self.rows[n]["state"] for n in "abcde"},
                          {"a": "working", "b": "idle", "c": "working", "d": "waiting", "e": "parked"})
@@ -419,7 +419,7 @@ class Safe(Base):
         self.lane("WATCH", "s2", role="watch")
         for s in ("s1", "s2"):
             self.claude_file(s, [self.user("u" + s, 70, origin="human"), self.msg("m" + s, 60, 1, 2, 3, 4)])
-        with open(self.claude_file("s3", [self.msg("m3", 60, 1)]), "a") as f:
+        with open(self.claude_file("s3", [self.msg("m30", 60, 1)]), "a") as f:
             f.write('{"type":"assistant","usage" broken ' + SECRET + "\n")
         self.run_burn()
         before = self.snap()

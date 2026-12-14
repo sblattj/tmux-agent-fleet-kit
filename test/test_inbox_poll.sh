@@ -52,7 +52,7 @@ MAIL=$T/mail.jsonl CHAT=$T/chat.jsonl
 cat > "$MAIL" <<'EOF'
 {"id":"m1","category":"task","time":"2026-01-02T03:04:05Z","from":"Alice Example <alice@example.com>","subject":"rollout plan","body":"can you look at\nthe rollout plan today","thread":"t1","link":"https://mail.example.com/m1"}
 {"id":"m2","category":"task","time":"2026-01-02T03:05:00Z","from":"bob@example.com","subject":"lunch","body":"lunch?","thread":"t2","link":"https://mail.example.com/m2"}
-{"id":"m3","time":"2026-01-02T03:06:00Z","from":"carol@example.com","subject":"logs","body":"see the logs","thread":"t3","link":"https://mail.example.com/m3"}
+{"id":"m30","time":"2026-01-02T03:06:00Z","from":"carol@example.com","subject":"logs","body":"see the logs","thread":"t3","link":"https://mail.example.com/m30"}
 EOF
 cat > "$CHAT" <<'EOF'
 {"id":"c1","category":"task","time":"2026-01-02T04:00:00Z","from":"Dana Example","chat":"build team","body":"the build is green","thread":"th1","link":"https://chat.example.com/c1"}
@@ -109,7 +109,7 @@ eq "then marked" "" "$(poll --source chat)"
 
 # ---- (5) --source mail polls only mail
 echo '{"id":"c4","category":"task","from":"Hal Example","chat":"build team","body":"only chat"}' >> "$CHAT"
-echo '{"id":"m5","category":"task","from":"ivy@example.com","subject":"only mail","body":"mail"}' >> "$MAIL"
+echo '{"id":"m50","category":"task","from":"ivy@example.com","subject":"only mail","body":"mail"}' >> "$MAIL"
 out=$(poll --source mail)
 eq "source mail: 1 mail line" 1 "$(count "$out" mail)"
 eq "source mail: no chat line" 0 "$(count "$out" chat)"
