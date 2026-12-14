@@ -67,8 +67,9 @@ class CardWrap(Base):
 
     def card_rows(self, out):
         """The card's rows on screen: between the view bar and the rule."""
-        rule = next(i for i, x in enumerate(out) if x.startswith("--") or x.startswith("----"))
-        return out[3:rule], out[rule]
+        bar = next(i for i, x in enumerate(out) if x.startswith("1 ") and "[3 outbox]" in x)  # found, not counted (#730)
+        rule = next(i for i, x in enumerate(out) if i > bar and (x.startswith("--") or x.startswith("----")))
+        return out[bar + 1:rule], out[rule]
 
     def test_long_lines_wrap_by_default(self):
         out = self.open_card()
