@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # test_hold_recheck.sh (issue #713): a hold on ROUTE (fleet-goal wait --on ROUTE) nobody answered is not left calm.
-# fleet tick sends "RECHECK R<n> <lane>: <reason> (<age>)" to ROUTE and DECIDE for each open hold 2h old (parked lanes
+# fleet tick sends "RECHECK R<n> <lane>: <reason> (<age>)" to ROUTE for each open hold 2h old, DECIDE one HOLDS-DUE digest (#781) (parked lanes
 # included, retired ones not), at most once per hold per 2h, never under FLEET_TICK_READONLY=1, with --json kept pure;
 # --resource KEY tags a hold and tick lists each resource's waiters oldest first; view 1 pins a parked wait 2h old.
 # Private tmux socket, temp FLEET_STATE and homes. One PASS/FAIL line per assertion.
@@ -94,14 +94,15 @@ FLEET_TICK_READONLY=1 "$LC" tick >/dev/null 2>&1
 eq "FLEET_TICK_READONLY=1: no RECHECK to ROUTE" 0 "$(count ROUTE)"
 t "FLEET_TICK_READONLY=1: no throttle file" test ! -e "$FLEET_STATE/hold-recheck.json"
 
-# ---- one tick: RECHECK for the old holds, to ROUTE and DECIDE
+# ---- one tick: RECHECK for the old holds to ROUTE, one HOLDS-DUE digest to DECIDE (#781)
 out=$("$LC" tick 2>"$T/tick.err")
 r=$(rechecks ROUTE)
 t "ROUTE gets RECHECK for ho, with reason, age and its queue place" bash -c 'printf "%s\n" "$1" | grep -qx "RECHECK R1 ho: TEST SLOT GO (3h0[0-9]m) \[test-slot 1 of 2\]"' _ "$r"
 t "ROUTE gets RECHECK for the live lane hl" bash -c 'printf "%s\n" "$1" | grep -qx "RECHECK R1 hl: PUBLISH GO (4h0[0-9]m)"' _ "$r"
 t "no RECHECK for hy (30m old)" bash -c '! printf "%s\n" "$1" | grep -q " hy:"' _ "$r"
 t "no RECHECK for the retired hr" bash -c '! printf "%s\n" "$1" | grep -q " hr:"' _ "$r"
-eq "DECIDE gets the same two lines" "$r" "$(rechecks DECIDE)"
+eq "DECIDE gets no per-hold RECHECK line (#781)" 0 "$(count DECIDE)"
+eq "DECIDE gets one HOLDS-DUE digest naming both" 1 "$(jq -r 'select(.text|test("^HOLDS-DUE 2 holds on ROUTE")) | .text' "$FLEET_STATE/inbox/DECIDE.jsonl" | grep -c 'hl R1' )"
 t "the RECHECK is a plain line, not a quiet one (it wakes)" bash -c '[ "$(jq -r "select(.text|test(\"RECHECK\")) | .quiet // false" "$1" | sort -u)" = false ]' _ "$FLEET_STATE/inbox/ROUTE.jsonl"
 t "tick prints what it sent (stderr)" grep -q "^sent RECHECK R1 ho" "$T/tick.err"
 t "tick lists test-slot's waiters, oldest first" bash -c 'printf "%s\n" "$1" | grep -qx "QUEUE test-slot: ho R1 (3h0[0-9]m), hy R1 (30m)"' _ "$out"
