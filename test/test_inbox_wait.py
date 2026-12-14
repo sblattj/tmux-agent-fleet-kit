@@ -8,6 +8,7 @@ not exist; it writes inbox lines by hand in the mesh format (id, at, from, to, t
   LiveTest      a reply that lands during the wait ends it at once, well before the deadline
   SinceTest     --since counts a reply from before the wait and skips an older line from the same sender
   CursorTest    the read cursor is unchanged, and lines before it do not count without --since
+  NativeTest    a line already delivered by native SendMessage does not count, one landing during the wait does
   UsageTest     no deadline, no lane, a bad time or an empty --from: exit 2
 Run: python3 -m unittest test/test_inbox_wait.py
 """
@@ -43,10 +44,12 @@ class Base(unittest.TestCase):
     def inbox(self):
         return os.path.join(self.state, "inbox", "%s.jsonl" % LANE)
 
-    def post(self, frm, at=None, text="partial"):
+    def post(self, frm, at=None, text="partial", native=False):
         self.n += 1
         rec = {"id": "m%d" % self.n, "at": iso(at if at is not None else time.time()), "from": frm, "to": LANE,
                "text": text}
+        if native:
+            rec["via"] = "native"
         with open(self.inbox(), "a") as f:
             f.write(json.dumps(rec) + "\n")
         return rec["id"]
@@ -156,6 +159,35 @@ class CursorTest(Base):
         self.assertIsNone(self.cursor())
 
 
+class NativeTest(Base):
+    def test_native_delivered_line_is_stale(self):
+        self.post("lane-a", native=True)  # past the cursor, but the lane already had it by native SendMessage
+        p, _ = self.run_wait("--from", "lane-a", "--for", "0", "--json")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["missing"], ["lane-a"])
+
+    def test_native_confirmed_peer_send_line_is_stale(self):
+        self.post("lane-a")
+        with open(os.path.join(self.state, "inbox", "%s.native" % LANE), "w") as f:
+            f.write("read:m1\n")
+        p, _ = self.run_wait("--from", "lane-a", "--for", "0")
+        self.assertEqual(p.returncode, 1, p.stderr)
+
+    def test_native_reply_during_wait_counts(self):
+        self.post("lane-a", native=True)
+
+        def later():
+            time.sleep(0.5)
+            self.post("lane-a", native=True, text="the reply")
+        t = threading.Thread(target=later)
+        t.start()
+        p, took = self.run_wait("--from", "lane-a", "--for", "20", "--every", "0.1", "--json")
+        t.join()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["got"], {"lane-a": ["m2"]})
+        self.assertLess(took, 10)
+
+
 class UsageTest(Base):
     def test_usage_errors(self):
         for args, lane in ((["--from", "lane-a"], LANE),
@@ -165,7 +197,11 @@ class UsageTest(Base):
                            (["--for", "1"], LANE),
                            (["--from", "lane-a", "--for", "-1"], LANE),
                            (["--from", "lane-a", "--for", "1", "--until", iso(time.time())], LANE),
-                           (["--from", "a/../b", "--for", "1"], LANE)):
+                           (["--from", "a/../b", "--for", "1"], LANE),
+                           (["--from", "lane-a", "--for", "nan"], LANE),
+                           (["--from", "lane-a", "--for", "1e999"], LANE),
+                           (["--from", "lane-a", "--for", "1", "--every", "nan"], LANE),
+                           (["--from", "lane-a", "--for", "1", "--every", "0"], LANE)):
             p, _ = self.run_wait(*args, lane=lane)
             self.assertEqual(p.returncode, 2, "%s: %s %s" % (args, p.stdout, p.stderr))
 

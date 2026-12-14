@@ -4,8 +4,9 @@
   fleet inbox wait --from A,B[,...] (--until ISO | --for SECS) [--lane NAME] [--since ISO] [--json] [--every SECS]
 
 Watches $FLEET_STATE/inbox/<lane>.jsonl (--lane, default $FLEET_NAME) read-only: the read cursor never moves, so
-peer_inbox still shows every message. A sender counts once it has a new line there: past the lane's read cursor at the
-start of the wait, or with --since, any line whose `at` is at or after that time (pass the time the fan-out went out,
+peer_inbox still shows every message. A sender counts once it has a new line there: one that lands during the wait, or
+one already past the lane's read cursor that the lane has not had (a line a Claude lane already got by native
+SendMessage is read, as peer_inbox counts it); or with --since, any line whose `at` is at or after that time (pass the time the fan-out went out,
 so a reply that came before the wait started still counts). Returns as soon as every sender has one, or at the
 deadline; the wait is always bounded.
 
@@ -15,6 +16,7 @@ Prints `INBOX-WAIT ok|timeout lane=L got=a(id,..),b(id) missing=c`; --json print
 """
 import calendar
 import json
+import math
 import os
 import re
 import sys
@@ -44,9 +46,11 @@ def _iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
-def scan(lane, senders, start, since):
-    """{sender: [ids]} of the new lines from each named sender. start: the first line index that counts (the read
-    cursor at the start of the wait); since: an epoch, which replaces start when set."""
+def scan(lane, senders, start, since, base, done):
+    """{sender: [ids]} of the new lines from each named sender. A line counts when its index is at or past base (the
+    line count at the start of the wait: it landed during the wait), or at or past start (the read cursor then) and not
+    already delivered by native SendMessage per done (the lane's native-confirmed set then, fleet_mesh._delivered).
+    since: an epoch; when set, a line counts by its `at` alone."""
     got = {}
     lines = fleet_mesh._read_lines(fleet_mesh._inbox_path(lane), errors="replace")
     for i, ln in enumerate(lines):
@@ -57,6 +61,8 @@ def scan(lane, senders, start, since):
         except ValueError:
             continue
         if not isinstance(rec, dict) or rec.get("from") not in senders:
+            continue
+        if since is None and i < base and fleet_mesh._delivered(rec, done):
             continue
         if since is not None:
             try:
@@ -106,8 +112,8 @@ def main(argv):
         return _usage("bad sender name %s" % bad[0])
     if (until is None) == (dur is None):
         return _usage("give exactly one of --until ISO or --for SECS (the wait is always bounded)")
-    if dur is not None and dur < 0 or not every > 0:
-        return _usage("--for and --every are not negative, --every is above 0")
+    if dur is not None and not (math.isfinite(dur) and dur >= 0) or not (math.isfinite(every) and every > 0):
+        return _usage("--for is a finite number of seconds, 0 or more; --every is finite and above 0")
     if not lane:
         return _usage("no lane: pass --lane NAME or set FLEET_NAME")
     try:
@@ -116,9 +122,10 @@ def main(argv):
         return _usage(str(e))
     deadline = until if until is not None else time.time() + dur
     senders = list(dict.fromkeys(senders))
-    start = fleet_mesh.read_cursor(lane)
+    start, done = fleet_mesh.read_cursor(lane), fleet_mesh._native_confirmed(lane)
+    base = len(fleet_mesh._read_lines(fleet_mesh._inbox_path(lane), errors="replace"))
     while True:
-        got = scan(lane, set(senders), start, since)
+        got = scan(lane, set(senders), start, since, base, done)
         missing = [s for s in senders if s not in got]
         left = deadline - time.time()
         if not missing or left <= 0:

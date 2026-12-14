@@ -1615,6 +1615,17 @@ back but the relay's own acks. Ingest (primary INBOX) and the conflict check bui
 - **The primary fleet** does not forward to itself. Ingest stores only records other fleets send; the conflict check
   reads the primary's own times from `busy.json` as fleet `here`. Roll-out: `docs/calendar-forward.md`.
 
+### fleet inbox wait (lib/fleet_inbox_wait.py, issue #771)
+- `fleet inbox wait --from A,B[,...] (--until ISO | --for SECS) [--lane NAME] [--since ISO] [--json] [--every SECS]`:
+  reads the mesh mailbox `$FLEET_STATE/inbox/<lane>.jsonl` (`--lane`, default `$FLEET_NAME`), never the INBOX
+  sources, and writes nothing (the `.cursor` and `.native` files are untouched). A line counts for its `from` when its
+  index is at or past the line count at the start of the wait, or at or past the read cursor then and not delivered by
+  native SendMessage (`via: native`, or `read:<id>` in `<lane>.native`); with `--since`, when its `at` is at or after
+  that time. Polls every `--every` seconds (default 1) until every sender counts or the deadline; exactly one of
+  `--until`/`--for` is required, finite. Exit 0 all counted, 1 deadline with some missing, 2 usage. Text:
+  `INBOX-WAIT ok|timeout lane=L got=a(id,..),b(id) missing=c` (`-` for none). `--json`: `{"lane", "since" (ISO or
+  null), "until", "done", "got": {sender: [ids]}, "missing": [senders]}`, senders in `--from` order.
+
 ### fleet inbox sources (lib/fleet_inbox_sources.py, issue #402)
 Poll runs and prints accepted sources and conversations only. A source without `list_cmd` is accepted whole; one with it
 is accepted per conversation, and its `cmd` is not run while none is. The two are stored apart, so adding or removing
