@@ -551,7 +551,8 @@ class TestPty(PtyBase):
         f = self.wait_for(t, lambda f: "Q1 answered b" in f[-1] or "not answered" in f[-1], 60)
         self.assertIn("Q1 answered b", f[-1])
         with open(self.fx + ".argv") as fh:
-            self.assertIn("decisions pick Q1 --version %s b" % self.calls["Q1"]["pickVersion"], fh.read())
+            self.assertIn("decisions pick Q1 --frontend lc-tui --version %s b" % self.calls["Q1"]["pickVersion"],
+                          fh.read())  # issue #741: the pane names itself for the log
         row = self.rows()["Q1"]
         self.assertEqual(row["status"], "answered")
         self.assertTrue(any(a.startswith("[answer Q1] b") for a in self.answers_in("lane-b")),

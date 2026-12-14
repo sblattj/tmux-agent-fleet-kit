@@ -120,8 +120,17 @@ def fleet_bin():
 PICK_TIMEOUT = 600  # a pick re-reads its subject and relays; killing it after the commit would lose the relay
 
 
+def with_frontend(args, frontend):
+    """A `decisions pick` argv with `--frontend NAME` after the call id (issue #741), unless it names one already."""
+    if args[:2] != ["decisions", "pick"] or "--frontend" in args or len(args) < 3:
+        return list(args)
+    return args[:3] + ["--frontend", frontend] + args[3:]
+
+
 def run_fleet(args, timeout=None):
-    """(returncode, stdout, stderr) of fleet with no tty (its output must not draw over the pane), bounded."""
+    """(returncode, stdout, stderr) of fleet with no tty (its output must not draw over the pane), bounded. A pick
+    names this pane as its frontend (lc-tui) unless the caller (the info pane) named its own."""
+    args = with_frontend(args, "lc-tui")
     timeout = timeout or (PICK_TIMEOUT if args[1:2] == ["pick"] else 20)
     try:
         p = subprocess.run([fleet_bin()] + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

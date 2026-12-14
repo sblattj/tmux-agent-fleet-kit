@@ -1329,7 +1329,7 @@ class UI:
     def run(self, args):
         if args[:2] == ["decisions", "pick"]:
             import fleet_lc_tui as lt
-            return lt.run_fleet(args)
+            return lt.run_fleet(lt.with_frontend(args, "info-pane"))  # issue #741: the log names the info pane
         return self.bp.run_fleet(args)
 
     def bar(self, width, st, color=False):

@@ -631,7 +631,14 @@ fleet decisions learn [<id>]             one LEARN row with the human's verbatim
   (reported as a `WARN` line, with the log line still written) cannot reopen the call for a second relay. `pick` and
   `snooze` enforce the card's `allow` (pick, own, edit, refuse, snooze) and refuse the rest (exit 1). One log line per id per pick:
   `{id, at, asker, verbatim, relayedTo, via:"ui", frontend, kind, copiedTo, delivery:{target: deliver() result}}`.
-  Option picks record verbatim `"<letter>: <option text>"`.
+  Option picks record verbatim `"<letter>: <option text>"`. `frontend` is where the human answered (#741): `cli` (the
+  human's shell or DECIDE), `info-pane` (the info pane's calls view), `lc-tui` (`fleet decisions lc --tui`), `tui`
+  (`fleet decisions tui`) or `web`; `fleet decisions pick --frontend info-pane|lc-tui` is how those panes name
+  themselves. A pick not made by DECIDE's own session (`FLEET_NAME` = the desk and `FLEET_ROLE=decide`, frontend
+  `cli`) also delivers DECIDE `ANSWERED-ELSEWHERE <id> <letter|own|edit|refuse> (<frontend>)`, a woken row (not quiet,
+  one per answer, a reopened call answered again included). A later `pick` of that call exits 3 with `already
+  answered: <id> is already answered: <verbatim> (<frontend>, at <answeredAt>)`, and `queue input` on a view that
+  showed it starts its refusal with `<id> was already answered: ... Nothing recorded for it.`
 - Badge = worst of the delivery results: `FAILED` anywhere -> failed, `queued` -> queued, `reopened` -> reopened,
   `delivered` -> relayed. `retry` re-wakes failed/queued targets (`fleet_mesh.wake`, reopening parked ones) without a
   second inbox line, and appends a new log line with `retry: true` and the new results.

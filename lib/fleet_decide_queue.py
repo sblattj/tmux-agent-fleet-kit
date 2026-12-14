@@ -614,10 +614,24 @@ def queue_state(path, warnings=None):
     return state if isinstance(state, dict) else {}
 
 
+def answered_since(store, state):
+    """Issue #741: one line per shown call answered since it was shown (in the info pane, another frontend or another
+    session), naming the answer, where and when, so DECIDE never shows or answers it again. Reads the rows of the store
+    the caller holds (inside mesh._with_decisions a fresh read would wait on the lock this process holds)."""
+    rows = {r.get("id"): r for r in store or [] if isinstance(r, dict)}
+    out = []
+    for cid in sorted(state.get("displayed") or {}):
+        detail = decisions.answered_detail(cid, rows.get(cid) or {})
+        if detail:
+            out.append("%s was already answered: %s. Nothing recorded for it.\n" % (cid, detail))
+    return "".join(out)
+
+
 def require_view(store, state, shown, meta=None):
     slots, rows, cards, _, _, _, _ = view(store, saved_slots(state), failed_checks=failed_checks(state), fill=False)
     if not shown or not state.get("displayed") or receipt_for(slots, rows, cards, state, meta) != shown:
-        raise Changed("The shown calls changed or the view receipt is missing. Review the current cards and answer again.")
+        raise Changed(answered_since(store, state) + "The shown calls changed or the view receipt is missing. "
+                      "Review the current cards and answer again.")
     return [(rows[cid], cards[cid]) for cid in slots if cid]
 
 

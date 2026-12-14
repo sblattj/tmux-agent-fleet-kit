@@ -487,8 +487,43 @@ def find_open(cid):
         if r and r.get("status") in (mesh.OVERTAKEN, mesh.TABLED, mesh.TABLE_DROPPED):
             raise mesh.closed_error(r)
     if cid in all_calls():
-        raise AlreadyAnswered("%s is already answered" % cid)
+        detail = answered_detail(cid)
+        raise AlreadyAnswered("%s is already answered%s" % (cid, ": " + detail if detail else ""))
     raise NotFound("no such call: %s" % cid)
+
+
+def answered_detail(cid, row=None):
+    """Issue #741: what an answered call was answered with, where and when (`a: alone (info-pane, at T)`), or "".
+    A caller holding the decisions store lock passes the row it already has: get_decision would take it again."""
+    if row is None:
+        try:
+            row = mesh.get_decision(cid) or {}
+        except (OSError, ValueError):
+            return ""
+    if row.get("status") != "answered" or row.get("answer") is None:
+        return ""
+    where = [x for x in (row.get("answerFrontend"), "at " + row["answeredAt"] if row.get("answeredAt") else "") if x]
+    return "%s%s" % (row["answer"], " (%s)" % ", ".join(where) if where else "")
+
+
+PICK_FRONTENDS = ("cli", "info-pane", "lc-tui")  # what `fleet decisions pick --frontend` may name (issue #741)
+
+
+def picked_by_decide():
+    """True when DECIDE's own session runs this pick (its lane name and role), not the human in another frontend."""
+    return os.environ.get("FLEET_NAME") == mesh.desk_name() and os.environ.get("FLEET_ROLE") == "decide"
+
+
+def tell_decide_answered_elsewhere(cid, option, kind, frontend):
+    """Issue #741: a call answered outside the DECIDE pane (the info pane, the lc TUI, the page, the human's shell)
+    sends DECIDE one `ANSWERED-ELSEWHERE Qn <letter> (<frontend>)` line with a wake, so it stops showing the call.
+    The pick may run under DECIDE's own name (no FLEET_NAME), so the wake is wake_self. No dedup key: a reopened call
+    answered again keeps its rev, and each answer is news to DECIDE."""
+    if frontend == "cli" and picked_by_decide():
+        return None
+    what = option if kind == "pick" and option else kind
+    desk = mesh.desk_name()
+    return mesh.deliver(sender(), desk, "ANSWERED-ELSEWHERE %s %s (%s)" % (cid, what, frontend), wake_self=True)
 
 
 class PickChanged(ValueError):
@@ -581,7 +616,15 @@ def pick(cid, option=None, text=None, kind=None, refuse=False, via="ui", extra=N
                 raise PickChanged(find_open(cid)) from None
             include_marked_askers(card, marked)
         warning = "" if "subjectCheck" in fields else note
-        return relay_pick(card, [card["id"]], verbatim, fields, frontend, warning, cfg, extra, marked=marked)
+        res = relay_pick(card, [card["id"]], verbatim, fields, frontend, warning, cfg, extra, marked=marked)
+    if res.get("status") != "superseded":
+        try:
+            told = tell_decide_answered_elsewhere(card["id"], option, kind, frontend)
+            if told:
+                res["delivery"]["%s (answered elsewhere)" % mesh.desk_name()] = told
+        except (ValueError, OSError) as exc:  # the answer is committed and relayed; a lost notice is only a note
+            res.setdefault("notes", []).append("DECIDE was not told %s was answered here: %s" % (card["id"], exc))
+    return res
 
 
 def relay_pick(card, ids, verbatim, fields, frontend, stale, cfg, extra=None, task_meta=None, marked=None):
@@ -2583,22 +2626,27 @@ def main(argv):
             human_only("answer calls")
             mesh.check_no_quiz()
             if not rest:
-                raise ValueError("usage: pick <id> [--version TOKEN] <letter|--text T|--edit T|--refuse [why]>")
+                raise ValueError("usage: pick <id> [--version TOKEN] [--frontend info-pane|lc-tui] <letter|--text T|--edit T|--refuse [why]>")
             cid, r = rest[0], rest[1:]
-            binding = {}
-            while r and r[0] in ("--rev", "--version"):
-                binding[{"--rev": "rev", "--version": "version"}[r[0]]] = r[1]
+            binding, fe = {}, "cli"
+            while r and r[0] in ("--rev", "--version", "--frontend") and len(r) >= 2:
+                if r[0] == "--frontend":  # issue #741: the info pane and the lc TUI name themselves for the log
+                    if r[1] not in PICK_FRONTENDS:
+                        raise ValueError("--frontend must be one of %s" % ", ".join(PICK_FRONTENDS))
+                    fe = r[1]
+                else:
+                    binding[{"--rev": "rev", "--version": "version"}[r[0]]] = r[1]
                 r = r[2:]
             if r[:1] == ["--text"] and len(r) >= 2:
-                res = pick(cid, text=r[1], kind="own", via="ui", frontend="cli", **binding)
+                res = pick(cid, text=r[1], kind="own", via="ui", frontend=fe, **binding)
             elif r[:1] == ["--edit"] and len(r) >= 2:
-                res = pick(cid, text=r[1], kind="edit", via="ui", frontend="cli", **binding)
+                res = pick(cid, text=r[1], kind="edit", via="ui", frontend=fe, **binding)
             elif r[:1] == ["--refuse"]:
-                res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend="cli", **binding)
+                res = pick(cid, text=r[1] if len(r) > 1 else None, refuse=True, via="ui", frontend=fe, **binding)
             elif len(r) == 1:
-                res = pick(cid, option=r[0], via="ui", frontend="cli", **binding)
+                res = pick(cid, option=r[0], via="ui", frontend=fe, **binding)
             else:
-                raise ValueError("usage: pick <id> [--version TOKEN] <letter|--text T|--edit T|--refuse [why]>")
+                raise ValueError("usage: pick <id> [--version TOKEN] [--frontend info-pane|lc-tui] <letter|--text T|--edit T|--refuse [why]>")
             print("%s %s: %s" % (res["id"], res["status"], json.dumps(res["delivery"])))
             for n in res.get("notes") or []:
                 sys.stderr.write("WARN %s\n" % n)
