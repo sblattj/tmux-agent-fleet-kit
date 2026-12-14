@@ -62,7 +62,8 @@ setting() { if [ "$1" = off ]; then : > "$FLEET_ROLES_FILE"; else printf 'accoun
 # accounts a and b are personal gmail ones, w and x are work ones (domain built at run time: test_privacy.sh refuses the
 # literal at-gmail string in the repo)
 dom() { case $1 in w|x) echo example.com ;; *) echo gmail.com ;; esac; }
-login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s","emailAddress":"u%s@%s"}}\n' "$1" "${2:-$1}" "$1" "$(dom "$1")" > "$FLEET_CLAUDE_HOME/.claude.json"; }
+login() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s","emailAddress":"u%s@%s"}}\n' "$1" "${2:-$1}" "$1" "$(dom "$1")" > "$HOME/.claude.json"; }
+printf '{"firstStartTime":"2026-01-01T00:00:00Z"}\n' > "$FLEET_CLAUDE_HOME/.claude.json"  # the old leftover a real ~/.claude can hold: never the login
 vaulted() { printf '{"oauthAccount":{"accountUuid":"acct-%s","organizationUuid":"org-%s","emailAddress":"u%s@%s"}}\n' "$1" "$1" "$1" "$(dom "$1")" > "$V/$1.json"; }
 lane() { printf 'work on it\n' > "$T/$1.txt"; "$FLEET" launch --dir "$W" "$1" prompt "$T/$1.txt" 2>&1; }
 dialog() { local n=$1; shift; printf '%s\n' "$*" > "$T/d.$n"; mv "$T/d.$n" "$ACCT_STUB/$n.dialog"; }

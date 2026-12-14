@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The account dialog watcher, `fleet account-dialog answer` and `check` read the signed-in Claude account again, and the kit reads every confirm Claude Code 2.1.347 can draw (fixes #780, refs #374). `bin/fleet-lifecycle` exports `FLEET_CLAUDE_HOME=$HOME/.claude` to every lane and desk, and the kit then looked for `~/.claude/.claude.json`, while Claude keeps its login in `~/.claude.json`. So after a login change each lane at "This session belongs to another account" was refused with `no readable signed-in Claude account`, `check --all` said the accounts were not two personal gmail ones, and a human had to click. Only a `FLEET_CLAUDE_HOME` that is another dir than `~/.claude` (real paths compared) is read as a moved home now; `FLEET_CLAUDE_JSON` and `CLAUDE_CONFIG_DIR` still win. The stubs and fixtures keep the login where Claude does, with an old login-less `~/.claude/.claude.json` beside it. Both 2.1.347 confirms (`Continue this session as <account>?` and `Copy this session to <account>?`) open on Go Back; the parser already read them, and now also reads a confirm by its title when the "Continuing this conversation in a new account" row is not there (another body in the 2.1.347 bundle), wrapped or not, with Go back in any case; a confirm whose title it does not know is still the dialog, and is never confirmed. Options were already picked by label, never by the cursor's default, which can start on Change login. Copy stays limited to two personal gmail accounts. New `ClaudeCode2147` and `SignedInUnderTheKitsDefaultHome` in `test/test_account_dialog.py`, the real 2.1.347 confirm screens in `Parse`, and two `_config_path` tests in `test/test_session_owner.py`. From a peer fleet's report.
+
 ## v1.0.20 (2026-12-14)
 
 ### Added

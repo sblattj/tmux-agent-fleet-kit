@@ -104,6 +104,34 @@ class SessionOwner(unittest.TestCase):
         self.assertIn("new-id", lines[0])
         self.assertIn("old", lines[0])
 
+    def test_default_claude_home_reads_the_config_beside_it(self):
+        """FLEET_CLAUDE_HOME is plain ~/.claude in every lane: the login is ~/.claude.json, not an old ~/.claude/.claude.json."""
+        home = os.path.join(self.tmp, "user")
+        os.makedirs(os.path.join(home, ".claude"))
+        with open(os.path.join(home, ".claude", ".claude.json"), "w") as f:
+            json.dump({"firstStartTime": "2026-01-01T00:00:00Z"}, f)  # no oauthAccount
+        with open(os.path.join(home, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": {"accountUuid": ME, "organizationUuid": OTHER}}, f)
+        link = os.path.join(self.tmp, "link")
+        os.symlink(home, link)
+        for moved in (os.path.join(home, ".claude"), os.path.join(home, ".claude") + "/", os.path.join(link, ".claude")):
+            with mock.patch.dict(os.environ, {"HOME": home, "FLEET_CLAUDE_HOME": moved}):
+                os.environ.pop("FLEET_CLAUDE_JSON")
+                os.environ.pop("CLAUDE_CONFIG_DIR", None)
+                self.assertEqual(so.signed_in_ids(), (ME, OTHER), moved)
+
+    def test_moved_claude_home_never_reads_the_real_config(self):
+        home = os.path.join(self.tmp, "user")
+        os.makedirs(home)
+        with open(os.path.join(home, ".claude.json"), "w") as f:
+            json.dump({"oauthAccount": {"accountUuid": ME, "organizationUuid": OTHER}}, f)
+        with mock.patch.dict(os.environ, {"HOME": home}):
+            os.environ.pop("FLEET_CLAUDE_JSON")
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            self.assertIsNone(so.signed_in_ids())  # FLEET_CLAUDE_HOME is self.home, which has no config
+            with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": home}):
+                self.assertEqual(so.signed_in_ids(), (ME, OTHER))  # Claude's own setting wins
+
 
 if __name__ == "__main__":
     unittest.main()
