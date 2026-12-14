@@ -471,6 +471,7 @@ test_info_pane_build_off_loop.py	6.0
 test_info_pane_focus.py	5.0
 test_info_outbox_card_wrap.py	8.0
 test_info_pane_socket_guard.py	4.0
+test_info_pane_wheel.py	18.0
 test_info_pane_send.py	60.0
 test_info_pieces.py	5.0
 test_desks_restart_codex_composer.sh	35.8

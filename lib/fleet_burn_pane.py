@@ -883,7 +883,8 @@ SS3 = {"A": "up", "B": "down", "H": "home", "F": "end"}
 
 def parse_keys(buf):
     """(tokens, rest) from the bytes a cbreak tty gave. A CSI or SS3 sequence is one token, an unknown one is
-    swallowed whole (its bytes hold letters such as j or G); rest is an unfinished sequence to wait on."""
+    swallowed whole (its bytes hold letters such as j or G); rest is an unfinished sequence to wait on. A mouse report
+    (SGR CSI <...M or m, or legacy X10 CSI M and 3 raw bytes) is the token "mouse" (issue #763)."""
     out, i = [], 0
     while i < len(buf):
         c = buf[i]
@@ -896,6 +897,16 @@ def parse_keys(buf):
                     j += 1
                 if j >= len(buf):
                     return out, buf[i:]
+                if j == i + 2 and buf[j] == ord("M"):  # issue #763: X10 mouse, its 3 raw bytes could read as keys
+                    if j + 3 >= len(buf):
+                        return out, buf[i:]
+                    out.append("mouse")
+                    i = j + 4
+                    continue
+                if buf[i + 2] == ord("<") and buf[j] in (ord("M"), ord("m")):
+                    out.append("mouse")
+                    i = j + 1
+                    continue
                 out.append(CSI.get(buf[i + 2:j + 1].decode("latin-1"), "unknown"))
                 i = j + 1
                 continue
@@ -1472,6 +1483,10 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
         out.write("\x1b[?25l\x1b[?1049h\x1b[3J\x1b[?1004h\x1b[H\x1b[J")  # 1004: the terminal reports focus
         out.flush()
         set_title()
+        # 1000 and 1006 (issue #763): the pane asks for mouse reports (SGR), so tmux's mouse bindings forward a wheel
+        # or a drag to it (mouse_any_flag) instead of entering copy-mode, which froze the frame; the loop drops them
+        out.write("\x1b[?1000h\x1b[?1006h")
+        out.flush()
         while True:
             now = time.monotonic()
             if now >= due and job is None:
@@ -1551,11 +1566,17 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
                     tokens, pending = tokens + ["esc"], b""
                 elif pending:
                     pending = b""  # a cut sequence: drop it
-                for t in tokens:
+                tokens = [t for t in tokens if t != "mouse"]  # issue #763: a wheel or click is no key, not even an
+                for t in tokens:  # unknown one (that answers a quit? y/n or a pick prompt)
                     if ui.apply(t, st, model) == "exit":
                         return 0
                 dirty = dirty or bool(tokens)
     finally:
+        try:
+            out.write("\x1b[?1006l\x1b[?1000l")  # issue #763: the mouse back to tmux
+            out.flush()
+        except (OSError, ValueError):
+            pass
         try:
             termios.tcsetattr(tty_fd, termios.TCSANOW, saved)
         except (termios.error, OSError, ValueError):
