@@ -10,7 +10,7 @@ in its goal file and parks. If ROUTE misses the message that should answer it, t
                                 "HOLDS-DUE <n> ..." digest line naming them (issue #781: one line per hold to
                                 DECIDE flooded its inbox). Both are plain lines that wake a live desk and reopen
                                 nothing. A hold whose wait is dead is never sent: a retired lane (status done, archived
-                                or retired), a goal whose every phase and gate is in done[], or a pr-loop goal
+                                or retired), a hold whose own blocks are all in done[], or a pr-loop goal
                                 (prLoop.key) whose loop is done (its PR merged or closed). At most once per hold per
                                 2h; the last send of each hold is kept in $FLEET_STATE/hold-recheck.json. Prints one
                                 line per send.
@@ -69,11 +69,11 @@ def holds(now=None, roster=None, state=None):
         if not isinstance(g, dict):
             continue
         items = g.get("openCalls", g.get("openForHuman"))
-        dead = "lane retired (status %s)" % entry.get("status") if retired else dead_wait(g, loops)
         for q in items if isinstance(items, list) else []:
             if not (isinstance(q, dict) and str(q.get("on", "")) == "ROUTE"
                     and str(q.get("status", "")).lower() in OPEN and q.get("id")):
                 continue
+            dead = "lane retired (status %s)" % entry.get("status") if retired else dead_wait(g, q, loops)
             at = to_epoch(q.get("at")) if isinstance(q.get("at"), str) else None
             out.append({"lane": name, "id": str(q["id"]), "reason": str(q.get("question") or "").strip(),
                         "resource": str(q.get("resource") or "").strip() or None, "at": at,
@@ -96,20 +96,27 @@ def _done_ids(g):
     return ids
 
 
-def dead_wait(g, loops):
-    """Why a goal's holds can no longer be answered usefully, or None. Offline only (tick never asks a PR host):
-    a pr-loop goal whose loop the registry marks done (its PR merged or closed), or a goal whose every phase and
-    gate is already in done[] (nothing left for the hold to block)."""
+def _loop(loops, key):
+    e = loops.get(key)
+    if e is None:  # keys are matched without case, as fleet_pr_lanes.find does
+        e = next((v for k, v in loops.items() if str(k).lower() == key.lower()), None)
+    return e if isinstance(e, dict) else None
+
+
+def dead_wait(g, hold, loops):
+    """Why a hold can no longer be answered usefully, or None. Offline only (tick never asks a PR host):
+    a pr-loop goal (prLoop.key, a dedicated PR lane too) whose registry loop is done (its PR merged or closed), or a
+    hold whose own blocks list names phases or gates that are all in done[] already. A hold with no blocks on a
+    finished goal is live: a lane that did everything and waits for PUBLISH GO holds just that way."""
     pl = g.get("prLoop")
     key = pl.get("key") if isinstance(pl, dict) else None
-    if key:
-        e = loops.get(key)
-        if isinstance(e, dict) and e.get("state") == "done":
+    if isinstance(key, str) and key:
+        e = _loop(loops, key)
+        if e and e.get("state") == "done":
             return "pr-loop %s is done (PR merged or closed)" % key
-    phases = [str(p["id"]) for p in g.get("phases") or [] if isinstance(p, dict) and p.get("id")]
-    gates = [str(k) for k in g.get("gates")] if isinstance(g.get("gates"), dict) else []
-    if phases and not set(phases + gates) - _done_ids(g):
-        return "goal finished: every phase and gate is in done[]"
+    blocks = hold.get("blocks")
+    if isinstance(blocks, list) and blocks and not {str(b) for b in blocks} - _done_ids(g):
+        return "everything it blocks (%s) is in done[]" % ", ".join(str(b) for b in blocks)
     return None
 
 
@@ -135,14 +142,14 @@ def line(h, qs):
 def digest(hs):
     """The one HOLDS-DUE line DECIDE gets per tick: a count and the lanes, nothing to act on (ROUTE answers holds)."""
     head = "HOLDS-DUE %d hold%s on ROUTE 2h+ old, sent to ROUTE: " % (len(hs), "" if len(hs) == 1 else "s")
-    parts, body = [], head
+    parts = []
     for i, h in enumerate(hs):
         p = "%s %s (%s)" % (h["lane"], h["id"], age_text(h["age"]))
-        if len(body) + len(p) + 2 > DIGEST_MAX:
+        more = ", +%d more" % (len(hs) - i - 1) if i + 1 < len(hs) else ""
+        if len(head + ", ".join(parts + [p]) + more) > DIGEST_MAX:  # room kept for the "+N more" tail
             parts.append("+%d more" % (len(hs) - i))
             break
         parts.append(p)
-        body = head + ", ".join(parts)
     return head + ", ".join(parts)
 
 
