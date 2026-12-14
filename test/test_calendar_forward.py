@@ -13,6 +13,8 @@ followed through to the file and the notice landing in the primary fleet's INBOX
   RoundTripTest the file and the CAL-EVENT notice reach INBOX@primary; records pass the check; nothing private in them
   DeltaTest     a second run sends nothing; an edit keeps its uid; cancels (source, gone, failed source, over); full resend
   ResendTest    a transfer that failed sends its records again
+  HoldTest      a personal primary that takes no automatic forwarding from this company fleet (#577): one refused try,
+                then the forward holds with a growing wait instead of resending every run, and goes on once turned on
   GateTest      the relay refuses a cal-events.jsonl that is off, malformed or unscrubbed, and still refuses calendar/
   ScheduleTest  `fleet schedule job calendar-forward` runs it and stays green while off
 Run: python3 -m unittest test/test_calendar_forward.py
@@ -389,6 +391,91 @@ class ResendTest(Base):
         r = self.forward()
         self.assertIn("6 record(s) (5 upsert, 1 cancel)", r.stdout)  # all of it, the cancel too
         self.assertNotIn(xfer, self.state()["pending"])
+
+
+class HoldTest(Base):
+    """#577, Q1101 a: the primary is a personal fleet and this (unset, so company) fleet is not turned on there."""
+    GATE = "takes no automatic forwarding"
+
+    def setUp(self):
+        Base.setUp(self)
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path) as f:
+            doc = json.load(f)
+        doc["self"]["type"] = "personal"
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def settle(self):
+        """Pump both fleets until the newest transfer is delivered or failed; return its meta."""
+        with self.at(self.a):
+            names = sorted(os.listdir(rfile.sending_dir()), key=lambda n: os.path.getmtime(rfile.sending_dir(n)))
+        for _ in range(20):
+            self.pump(self.a)
+            self.pump(self.b)
+            with self.at(self.a):
+                meta = rfile.transfer_state(names[-1]) or {}
+            if meta.get("state") in ("delivered", "failed"):
+                return meta
+        self.fail("transfer %s never settled" % names[-1])
+
+    def transfers(self):
+        with self.at(self.a):
+            return len(os.listdir(rfile.sending_dir()))
+
+    def auto_forward(self, on):
+        path = os.path.join(self.b.state, "relay.json")
+        with open(path) as f:
+            doc = json.load(f)
+        doc["peers"]["alpha"]["auto_forward"] = on
+        with open(path, "w") as f:
+            json.dump(doc, f)
+
+    def test_refused_forward_holds_and_goes_on_once_turned_on(self):
+        self.forward()
+        meta = self.settle()
+        self.assertEqual(meta["state"], "failed")
+        self.assertIn(self.GATE, meta["detail"])
+        self.assertEqual([t for t in (m["text"] for m in self.b.inbox("INBOX")) if t.startswith("CAL-EVENT ")], [])
+        self.now += 300  # the next timer run: held, nothing sent, the reason shown
+        r = self.forward()
+        self.assertIn("calendar forward: held until ", r.stdout)
+        self.assertIn(self.GATE, r.stdout)
+        self.assertEqual(self.transfers(), 1)
+        self.assertIn("held until", self.forward("status").stdout)
+        self.now += 3600  # past the wait: one more try, refused again, held longer
+        self.forward()
+        self.assertEqual(self.settle()["state"], "failed")
+        self.assertEqual(self.transfers(), 2)
+        self.now += 300
+        self.assertIn("held until", self.forward().stdout)
+        self.assertEqual(self.transfers(), 2)
+        self.assertEqual(self.state()["held"]["tries"], 2)  # the second refusal, settled by this run
+        self.auto_forward(True)  # the personal box's human turns it on; the hold runs out and the records go
+        self.now += 7200
+        r = self.forward()
+        self.assertIn("6 record(s) (5 upsert, 1 cancel)", r.stdout)
+        self.assertEqual(self.settle()["state"], "delivered")
+        self.now += 300
+        r = self.forward()
+        self.assertNotIn("held", r.stdout)
+        self.assertNotIn("held", self.state())
+
+    def test_another_failure_does_not_hold(self):
+        self.auto_forward(True)
+        self.forward()
+        with self.at(self.a):
+            xfer = os.listdir(rfile.sending_dir())[0]
+            p = os.path.join(rfile.sending_dir(xfer), "meta.json")
+        with open(p) as f:
+            meta = json.load(f)
+        meta.update(state="failed", detail="no answer from the peer")
+        with open(p, "w") as f:
+            json.dump(meta, f)
+        self.now += 60
+        r = self.forward()
+        self.assertIn("6 record(s) (5 upsert, 1 cancel)", r.stdout)
+        self.assertNotIn("held", self.state())
 
 
 class GateTest(Base):

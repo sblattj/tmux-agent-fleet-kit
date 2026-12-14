@@ -62,6 +62,7 @@ REASONS = (
     ("does not take files", "it takes no files from this fleet"),
     (OFF, "account routing is off there"),
     ("source is paused", "live calls are switched off"),
+    ("takes no automatic forwarding", "it is a personal fleet that takes no automatic forwarding from this one"),  # #577
     ("backlog is full", "too much is already waiting there"),
     ("in flight", "too many transfers at once"),
     (NOT_OURS, "it does not list the account (any more)"),
