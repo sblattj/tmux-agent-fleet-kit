@@ -374,6 +374,8 @@ def fold(d, m, other, new=False):
             host["mergedFrom"] = host.get("mergedFrom", []) + o.pop("mergedFrom")
         if o.get("sentOutside"):
             host.setdefault("sentOutside", {}).update(o.pop("sentOutside"))
+        if o.get("mentions"):  # the joined text's mentions go with it (#740)
+            host["mentions"] = list(dict.fromkeys(list(host.get("mentions") or []) + o["mentions"]))
         o.pop("merge", None)
         new_revision(o)
         ob.set_state(o, "dropped")
@@ -423,13 +425,25 @@ def add_part(d, a, cur, text, sha, metadata):
     mine = own_parts(host).get(a.id) or {}
     before, label = facts(host), mine.get("chat", cur.get("chat"))
     files = metadata.get("attachments", list(mine.get("attachments") or []))
+    # A clear through the merged id clears the whole draft: the files of every text joined to it too (#740). A clear
+    # through a joined id clears only that id's own files, and --attachment stays per text either way.
+    cleared = [p for p in host.get("mergedFrom", []) + (host.get("merge") or {}).get("parts", [])
+               if a.clear_attachments and cur is host and p["id"] != a.id and p.get("attachments")]
+    for p in cleared:
+        p["attachments"] = []
+    # Mentions belong to the whole draft, whichever of its ids names them (#740: they were dropped here).
+    mentioned = "mentions" in metadata and metadata["mentions"] != list(host.get("mentions") or [])
+    if "mentions" in metadata:
+        host["mentions"] = metadata["mentions"]
+    if a.topic and cur is host:
+        host["topic"] = a.topic  # a label, not something the human approves, so it voids nothing (#740)
     if a.chat != label:
         host["chat"] = a.chat  # the newest change of the label counts for the whole draft
         host.pop("chatFrom", None)
     if text is not None:
         save_part(text.encode())  # also when it is unchanged: that repairs a lost file
     if mine and (text is None or sha == mine["sha"] or (cur is host and not host.get("merge") and sha == host.get("sha"))):
-        changed = a.chat != label or files != list(mine.get("attachments") or [])
+        changed = a.chat != label or files != list(mine.get("attachments") or []) or bool(cleared) or mentioned
         mine.update(chat=a.chat, attachments=files)
         if host.get("merge"):
             if changed:

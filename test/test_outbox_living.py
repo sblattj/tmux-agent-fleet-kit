@@ -302,6 +302,71 @@ class Living(LivingBase):
         self.assertEqual(self.row("d1")["attachments"], [])
         self.assertEqual(self.sent(), [])
 
+    def test_a_clear_through_the_merged_id_clears_every_joined_part(self):
+        path = {n: self.root / (n + ".html") for n in ("a1", "a2", "a3", "b1", "b2", "b3")}
+        for name, p in path.items():
+            p.write_text(name)
+        have = lambda *names: [str(path[n]) for n in names]  # noqa: E731
+        # while the three texts wait to be combined: the old token is refused and nothing of theirs stays
+        self.add("a1", "one")  # the merged id has no page of its own: only the joined texts do
+        self.add("a2", "two", "--join", "a1", "--attachment", str(path["a2"]))
+        self.add("a3", "three", "--join", "a1", "--attachment", str(path["a3"]))
+        token = self.parts("a1")["token"]
+        self.assertEqual(self.parts("a1")["attachments"], have("a2", "a3"))  # control: the joined parts had pages
+        self.assertIn("changed", self.add("a1", "one", "--clear-attachments"))
+        self.assertEqual(self.parts("a1")["attachments"], [])
+        self.assertIn("another text arrived", self.combine("a1", "all", token, rc=1))
+        self.combine("a1", "all three")
+        self.assertEqual(self.row("a1")["attachments"], [])
+        # after the combined text is approved: a clear with the combined text voids it, and the send takes no file
+        self.add("b1", "one", "--attachment", str(path["b1"]), thread="t-2")
+        self.add("b2", "two", "--join", "b1", "--attachment", str(path["b2"]), thread="t-2")
+        self.add("b3", "three", "--join", "b1", "--attachment", str(path["b3"]), thread="t-2")
+        self.combine("b1", "all three")
+        self.fleet("verify", "b1")
+        self.approve("b1")
+        self.add("b2", "two", "--clear-attachments", thread="t-2")  # control: a joined id clears only its own page
+        self.assertEqual(self.row("b1")["attachments"], have("b1", "b3"))
+        self.fleet("verify", "b1")
+        self.approve("b1")
+        self.add("b1", "all three", "--clear-attachments", thread="t-2")
+        self.assertEqual((self.row("b1")["state"], self.row("b1")["attachments"]), ("stale", []))
+        self.send("b1", rc=1)
+        self.fleet("verify", "b1")
+        self.assertIn("draft changed", self.send("b1", rc=1))
+        self.approve("b1")
+        self.send("b1")
+        self.assertEqual(self.files(), [[]])
+        # a new text through the merged id with a clear: the joined pages don't come back with the next combine
+        for n in "123":
+            self.add("c" + n, "text " + n, *(("--join", "c1") if n != "1" else ()), "--attachment", str(path["a" + n]),
+                     thread="t-3")
+        self.combine("c1", "all three")
+        self.assertEqual(self.row("c1")["attachments"], have("a1", "a2", "a3"))  # control
+        self.add("c1", "all three, corrected", "--clear-attachments", thread="t-3")
+        self.assertEqual(self.parts("c1")["attachments"], [])
+        self.combine("c1", "all three, corrected")
+        self.assertEqual(self.row("c1")["attachments"], [])
+
+    def test_a_mention_through_the_merged_id_is_kept(self):
+        self.merged("mn")
+        self.add("mn", "one and two", "--mention", "Pat Doe", thread="mn", chat="mn")
+        self.assertEqual((self.row("mn")["state"], self.row("mn").get("mentions")), ("stale", ["Pat Doe"]))
+        self.add("mn", "one and two", "--clear-mentions", thread="mn", chat="mn")
+        self.assertEqual(self.row("mn").get("mentions"), [])
+        self.add("mn-2", "two", "--mention", "Sam Roe", thread="mn", chat="mn")  # through the joined id too
+        self.assertEqual(self.row("mn").get("mentions"), ["Sam Roe"])
+
+        # a joined draft's mentions go with its text into the merged draft
+        self.add("mj", "one", "--mention", "Pat Doe", thread="mj", chat="mj")
+        self.add("mj-2", "two", "--mention", "Sam Roe", "--join", "mj", thread="mj", chat="mj")
+        self.assertEqual(self.row("mj").get("mentions"), ["Pat Doe", "Sam Roe"])
+
+    def test_a_topic_through_the_merged_id_is_kept(self):
+        self.merged("tp")
+        self.add("tp", "one and two", "--topic", "renamed", thread="tp", chat="tp")
+        self.assertEqual(self.row("tp").get("topic"), "renamed")
+
     def test_a_replaced_file_does_not_come_back_with_the_combined_text(self):
         path = {name: self.root / (name + ".txt") for name in "abc"}
         for name in path:
