@@ -103,6 +103,10 @@
 #                                                       new mail and chat messages for the INBOX desk from the source
 #                                                       commands in inbox.toml, seen-state per source; never judges or
 #                                                       sends (lib/fleet_inbox.py, issue #346)
+#   fleet inbox wait --from A,B (--until ISO | --for SECS) [--lane NAME] [--since ISO] [--json]
+#                                                       block until each named peer has a new line in the lane's mesh
+#                                                       inbox or the deadline passes; read-only, exit 0 all replied,
+#                                                       1 some missing (lib/fleet_inbox_wait.py, issue #771)
 #   fleet inbox sources suggested [--refresh] [--json] | accepted [--json] | accept SOURCE [ID...|--all] |
 #                       drop SOURCE [ID...] | ask       what INBOX could read and what it does read; only the human
 #                                                       accepts or drops (lib/fleet_inbox_sources.py, issue #402)

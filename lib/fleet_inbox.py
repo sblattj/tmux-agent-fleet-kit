@@ -13,6 +13,9 @@
       Inspect or manage source and conversation approval.
   fleet inbox routing status [--json] | keep-here FLEET
       Account routing: accounts with no settled owner, what waits for another fleet, and giving that to this INBOX.
+  fleet inbox wait --from A,B (--until ISO | --for SECS) [--lane NAME] [--since ISO] [--json] [--every SECS]
+      Block until each named peer has a new line in the lane's mesh inbox, or the deadline passes. Read-only:
+      the read cursor never moves. Exit 0 all replied, 1 deadline with some missing (lib/fleet_inbox_wait.py, #771).
   fleet inbox path
       Print the config path. See docs/inbox.example.toml for the config and JSONL source contract.
 
@@ -1050,13 +1053,16 @@ def main(argv):
         return _routing().main(rest)
     if verb == "calendar":
         return _calendar().main(rest)
+    if verb == "wait":  # issue #771: the mesh inbox, not an INBOX source
+        import fleet_inbox_wait
+        return fleet_inbox_wait.main(rest)
     if verb == "source-enabled":
         if len(rest) != 1 or rest[0] not in KINDS:
             return usage()
         _, switches = load_config(config_path())
         return 0 if switches[rest[0]] else 1
     if verb not in ("poll", "what-changed"):
-        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|routing|calendar|path)" % verb,
+        print("fleet inbox: unknown verb %s (poll|what-changed|source-enabled|sources|routing|calendar|wait|path)" % verb,
               file=sys.stderr)
         return 2
     which, as_json, mark, include_suppressed = "all", False, True, False
