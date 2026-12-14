@@ -220,6 +220,8 @@
 #                                 KEY=VALUE lines, optional quotes, only these keys, never sourced). --env and the hook win;
 #                                 not stored in launch.json (a resume or reopen reads current values). FLEET_NO_CA_ENV=1 turns it off.
 #                                 FLEET_STRIP_EXTRA="VAR1 VAR2": appended to the window script's unset line.
+#                                 Lane PATH (issue #755): when ${FLEET_CONFIG_DIR:-~/.config/fleet}/lane-bin is a dir, it goes on
+#                                 the lane's PATH right after lib/pr-shim (FLEET_LANE_BIN), kept there in login shells.
 #   --mcp LIST                    comma list of servers from mcp.json to attach on top of the role's list (repeatable)
 #   --mcp-only LIST|none          attach exactly these servers from mcp.json instead of the role's list
 #   --no-mcp                      attach no direct servers (same as --mcp-only none)
@@ -1874,7 +1876,27 @@ unset FLEET_COST_TAG
   # FLEET_TMUX_GUARD=0. FLEET_TMUX_SOCKET_PATH is the fleet socket from $TMUX at lane start, for the guard.
   local prpath= shimdir=1
   [ "${FLEET_PR_SHIM:-1}" = 0 ] && [ "${FLEET_TMUX_GUARD:-1}" = 0 ] && shimdir=0
-  [ "$shimdir" = 0 ] || prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):\$PATH"
+  # issue #755: a box's own command dir, $FLEET_CONFIG_DIR/lane-bin (a wrapper that sends a cloud CLI's interactive
+  # sign-in to AUTH, say), goes on PATH right after lib/pr-shim, so the PR shim and the tmux guard still come first.
+  # A fixed dir, not a roles.toml path: the login hooks below re-front it in every shell and can't parse TOML, the
+  # launcher has already made FLEET_CONFIG_DIR absolute (a dir whose path holds a ':' is skipped: it would split PATH). The
+  # launcher reads it at every launch and hands it on in FLEET_LANE_BIN, which only the hooks read; with no dir the
+  # lane script unsets it, so no hook re-fronts another fleet's dir (a PATH entry inherited from the launching shell
+  # stays where it was). With FLEET_PR_SHIM=0 and
+  # FLEET_TMUX_GUARD=0 it still goes first on PATH, but no hook moves it back in a login shell.
+  local lanebin=$FLEET_CONFIG_DIR/lane-bin lbpath=
+  case $lanebin in *:*) lanebin= ;; esac
+  if [ -n "$lanebin" ] && [ -d "$lanebin" ]; then lbpath=$(printf '%q' "$lanebin"):
+  else lanebin=; fi
+  if [ "$shimdir" = 0 ]; then
+    [ -z "$lbpath" ] || prpath="export PATH=$lbpath\$PATH"
+  else
+    prpath="export PATH=$(printf '%q' "$ROOT/lib/pr-shim"):$lbpath\$PATH"
+  fi
+  if [ -n "$lanebin" ]; then prpath="${prpath:+$prpath
+}export FLEET_LANE_BIN=$(printf '%q' "$lanebin")"
+  else prpath="${prpath:+$prpath
+}unset FLEET_LANE_BIN"; fi
   [ "${FLEET_PR_SHIM:-1}" != 0 ] || prpath="$prpath
 export FLEET_PR_SHIM=0"
   [ "${FLEET_TMUX_GUARD:-1}" != 0 ] || prpath="$prpath

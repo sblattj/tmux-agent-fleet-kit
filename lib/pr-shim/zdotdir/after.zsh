@@ -6,6 +6,9 @@
 #   Dirs that were ahead of the shim when this shell started (_fleet_entry_path, from .zshenv: a test's `tmux` or
 #   `fleet` stub, PATH="$stub:$PATH" zsh -lc ...) go back ahead of it, in their order, as in a non-login shell. When
 #   the shim was not on PATH at start, it goes first. Nothing else on PATH moves.
+# - issue #755: the box's own lane-bin dir (FLEET_LANE_BIN, set by fleet launch from $FLEET_CONFIG_DIR/lane-bin) goes
+#   right behind the shim, so path_helper's and the profile's dirs don't shadow a box-local wrapper either. Not when
+#   it was ahead of the shim at start (it keeps that place then).
 # - ZDOTDIR stays on this dir after startup: codex's shell snapshot sources "${ZDOTDIR:-$HOME}/.zshrc" itself once
 #   the login startup is done, so that source has to come through this dir's .zshrc too. Every file here hands on to
 #   the user's own, so a shell started later from a lane command gets the same setup plus the shim.
@@ -20,12 +23,15 @@ if [[ ${FLEET_PR_SHIM:-1} != 0 || ${FLEET_TMUX_GUARD:-1} != 0 ]]; then  # string
   _fleet_a=":${_fleet_entry_path-}:"
   if [[ $_fleet_a == *":${_fleet_zd:h}:"* ]]; then _fleet_a=${_fleet_a%%":${_fleet_zd:h}:"*}; _fleet_a=${_fleet_a#:}
   else _fleet_a=; fi
-  for _fleet_d in ${_fleet_zd:h} ${(s.:.)_fleet_a}; do
+  _fleet_lb=
+  if [[ -n ${FLEET_LANE_BIN-} && $FLEET_LANE_BIN == /* && -d $FLEET_LANE_BIN && $FLEET_LANE_BIN != ${_fleet_zd:h} &&
+        ":$_fleet_a:" != *":$FLEET_LANE_BIN:"* ]]; then _fleet_lb=$FLEET_LANE_BIN; fi
+  for _fleet_d in ${_fleet_zd:h} $_fleet_lb ${(s.:.)_fleet_a}; do
     while [[ $_fleet_p == *":$_fleet_d:"* ]]; do _fleet_p=${_fleet_p//":$_fleet_d:"/:}; done
   done
   _fleet_p=${_fleet_p#:}; _fleet_p=${_fleet_p%:}
-  PATH=${_fleet_a:+$_fleet_a:}${_fleet_zd:h}${_fleet_p:+:$_fleet_p}
-  unset _fleet_p _fleet_a _fleet_d
+  PATH=${_fleet_a:+$_fleet_a:}${_fleet_zd:h}${_fleet_lb:+:$_fleet_lb}${_fleet_p:+:$_fleet_p}
+  unset _fleet_p _fleet_a _fleet_d _fleet_lb
 fi
 # Issue #690: stock compinit dumps to ${ZDOTDIR:-$HOME}/.zcompdump, and ZDOTDIR is this dir outside the user's own
 # startup files: a compinit after startup, or a harness that sources $HOME/.zshrc by path (likely Claude Code's

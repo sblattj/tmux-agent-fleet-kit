@@ -5,6 +5,8 @@
 # - the user's own BASH_ENV runs first (FLEET_USER_BASH_ENV, kept by fleet launch when the lane had one);
 # - a login shell gets lib/pr-shim (this file's dir) back in front of PATH; nothing else moves. A non-login shell keeps
 #   the PATH it got, so a test's `PATH="$stub:$PATH" bash -c ...` stub still wins there.
+# - issue #755: in a login shell the box's own lane-bin dir (FLEET_LANE_BIN, set by fleet launch from
+#   $FLEET_CONFIG_DIR/lane-bin) goes back right behind the shim too, ahead of path_helper's and the profile's dirs.
 # Not covered: a dir that was ahead of the shim before a bash login shell started (a test's stub) ends up behind the
 # profile's dirs, since bash has no hook before the profile (zsh has one: zdotdir/.zshenv). /bin/sh -l (bash in POSIX
 # mode) never reads BASH_ENV; the lane's private TMUX_TMPDIR covers a tmux it finds with TMUX unset.
@@ -25,8 +27,14 @@ if shopt -q login_shell 2>/dev/null && { [ "${FLEET_PR_SHIM:-1}" != 0 ] || [ "${
   if [ -n "$_fleet_s" ] && [ -x "$_fleet_s/tmux" ]; then
     _fleet_p=":$PATH:"
     while case $_fleet_p in *":$_fleet_s:"*) true ;; *) false ;; esac; do _fleet_p=${_fleet_p//":$_fleet_s:"/:}; done
+    _fleet_lb=
+    if [ -n "${FLEET_LANE_BIN:-}" ] && [ "$FLEET_LANE_BIN" != "$_fleet_s" ] && [ -d "$FLEET_LANE_BIN" ] &&
+       case $FLEET_LANE_BIN in /*) true ;; *) false ;; esac; then
+      _fleet_lb=$FLEET_LANE_BIN
+      while case $_fleet_p in *":$_fleet_lb:"*) true ;; *) false ;; esac; do _fleet_p=${_fleet_p//":$_fleet_lb:"/:}; done
+    fi
     _fleet_p=${_fleet_p#:}; _fleet_p=${_fleet_p%:}
-    PATH=$_fleet_s${_fleet_p:+:$_fleet_p}
+    PATH=$_fleet_s${_fleet_lb:+:$_fleet_lb}${_fleet_p:+:$_fleet_p}
   fi
-  unset _fleet_s _fleet_p
+  unset _fleet_s _fleet_p _fleet_lb
 fi

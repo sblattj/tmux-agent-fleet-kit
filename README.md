@@ -967,6 +967,15 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   gets the same from `BASH_ENV=<kit>/lib/pr-shim/bash-env.sh`, which bash reads after the login profile (your own
   `BASH_ENV` runs first); there a stub dir ahead of the shim does end up behind your profile's dirs (issue #673). `FLEET_PR_SHIM=0` (at launch or in the
   lane) turns the recording off; it doesn't turn off the PR lanes check.
+- A box can put its own command dir on every lane's PATH (issue #755): make `$FLEET_CONFIG_DIR/lane-bin` (default
+  `~/.config/fleet/lane-bin`) and put executables in it, say a wrapper that turns a build's cloud CLI sign-in into a
+  `fleet auth ask` instead of opening the human's browser. Each launch, reopen and resume that finds the dir puts it
+  right after `lib/pr-shim`, so the PR shim and the tmux guard still come first, and exports `FLEET_LANE_BIN` with its
+  path. The same zsh and bash login hooks put it back right behind the shim after path_helper and your profile, so
+  `zsh -l`, `bash -l`, `zsh -c`, `bash -c` and `sh -c` all find it first. No dir, no change, and a `FLEET_LANE_BIN`
+  the launching shell had is unset in the lane, so no hook re-fronts it (a PATH entry the launching shell had stays where it was). A dir, not a `roles.toml` path: the login hooks run in every shell and
+  can't read TOML (a config dir whose path holds a `:` is skipped, since it would split PATH). With `FLEET_PR_SHIM=0` and
+  `FLEET_TMUX_GUARD=0` it still goes first on PATH, but no hook moves it back in a login shell. `--env PATH=...` wins.
 - The same dir holds a tmux guard (issue #285). Inside a lane `$TMUX` names the fleet server and wins over
   `TMUX_TMPDIR`, so a bare `tmux kill-server` in a cleanup script meant for a sandbox server kills every lane and
   desk. The guard refuses `kill-server` and `kill-session` (prefixes and `;` chains included) when the call is bare
