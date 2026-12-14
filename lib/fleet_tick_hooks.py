@@ -6,7 +6,11 @@ the last one, and a register_renew with every = "30m" runs on the first tick tha
 Nothing wakes a lane while ROUTE is not ticking.
 
   wake cron:D    a live desk lane (route decide auth watch learn browse listen outbox inbox) whose resolved wake is cron:D gets a mesh
-                 message when it has been idle at least D AND the last wake this hook sent it is at least D old
+                 message when it has been idle at least D AND the last wake this hook sent it is at least D old. A desk
+                 parked by idle_park (issue #782: roster idleParked true, or idle_park set for its role now; never a
+                 fleet night park, an off desk or a stopped one) gets it too: the mesh send reopens a parked lane
+                 (lib/fleet_mesh.py deliver), as the expiry wake does for AUTH, so a parked INBOX is not left down. Tick
+                 holds back a desk's idle_park mark on the tick its cron wake is due (cron_wake_due)
                  (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
                  bin/fleet-lifecycle facts() (the lane's own session record, now while a turn runs; never the other
                  panes of its tmux window, issue #401), the same number the tick table prints as LAST-ACTIVE; 0 (never)
@@ -206,32 +210,77 @@ def _desks_off():
     return d if isinstance(d, dict) else dict.fromkeys(MAYBE_OFF, {})
 
 
+def _idle_parked(f, settings):
+    """Issue #782: a desk parked by idle_park, which its cron wake reopens: roster status parked, an idle-parkable role,
+    not parked by fleet night (nightParked), and the idleParked stamp true. A row with no stamp counts while idle_park
+    is set for its role now (the #143 rule), and so does an inbox row stamped false: the park command never stamped
+    inbox before #782, so that false is launch's. Any other false stamp wins, as in #147 (a desk that went down
+    without an idle park). The caller skips an off desk; a stopped desk (live row, pane gone) is not parked."""
+    role = f.get("role")
+    if f.get("status") != "parked" or f.get("nightParked") or role not in fleet_roles.PARKABLE:
+        return False
+    stamp = f.get("idleParked")
+    if stamp is True:
+        return True
+    if stamp is not None and role != "inbox":
+        return False
+    v, _ = fleet_roles.resolve("idle_park", role, settings=settings)
+    return bool(v) and v != "off"
+
+
+def _cron_due(f, settings, now, wake, off):
+    """(wake value, its source, interval secs, idle secs, last wake epoch or None, due now) for a desk whose resolved
+    wake is cron:D and that a wake may reach (live with its pane, or parked by idle_park), else None."""
+    role = f.get("role")
+    if role not in DESK_ROLES:
+        return None
+    if not ((f.get("status") == "live" and f.get("paneAlive")) or _idle_parked(f, settings)):
+        return None
+    if str(f.get("name") or "").upper() in off:  # issue #279: an off desk gets no wake, even with a live pane
+        return None
+    v, src = fleet_roles.resolve("wake", role, settings=settings)
+    if not (isinstance(v, str) and v.startswith("cron:")) or not _wake_counts(role, src, settings):
+        return None
+    d = fleet_roles.duration_secs(v[5:])
+    if not d:
+        return None
+    idle = now - (f.get("lastActive") or 0)
+    last = _epoch(wake.get(f.get("name")))
+    due = not f.get("turnOpen") and idle >= d and (last is None or now - last >= d)
+    return v, src, d, idle, last, due
+
+
+def cron_wake_due(f):
+    """Issue #782: True when this tick's hooks send desk F (tick facts: name, role, status, paneAlive, lastActive,
+    turnOpen) its cron wake. bin/fleet-lifecycle holds back the desk's idle_park mark then, so a wake and a park never
+    land on the same tick (the park would cut the wake's turn). Any error reads as False (the mark as before)."""
+    try:
+        settings = fleet_roles.load()[0]
+        wake = _read_json(os.path.join(_state(), "wake.json"), {})
+        r = _cron_due(f, settings, _now(), wake, _desks_off())
+        return bool(r and r[5])
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _cron_wakes(lanes, settings, now, wake, emit):
     frm = os.environ.get("FLEET_NAME") or "fleet-tick"
     off = _desks_off()
     for f in lanes:
-        role = f.get("role")
-        if f.get("status") != "live" or not f.get("paneAlive") or role not in DESK_ROLES:
+        r = _cron_due(f, settings, now, wake, off)
+        if not r:
             continue
-        if str(f.get("name") or "").upper() in off:  # issue #279: an off desk gets no wake, even with a live pane
-            continue
-        v, src = fleet_roles.resolve("wake", role, settings=settings)
-        if not (isinstance(v, str) and v.startswith("cron:")) or not _wake_counts(role, src, settings):
-            continue
-        d = fleet_roles.duration_secs(v[5:])
-        if not d:
-            continue
+        v, src, d, idle, last, due = r
         name = f["name"]
-        idle = now - (f.get("lastActive") or 0)
-        last = _epoch(wake.get(name))
-        if f.get("turnOpen") or idle < d or (last is not None and now - last < d):
+        if not due:
             _overdue(f, v, d, last, idle, now, emit)
             continue
-        ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v))
+        parked = f.get("status") == "parked"  # issue #782: the mesh send reopens it first (deliver, reopen --for-message)
+        ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v), REOPEN_SEND_TIMEOUT if parked else SEND_TIMEOUT)
         if ok:
             wake[name] = _iso(now)
             _write_json(os.path.join(_state(), "wake.json"), wake)
-            emit("WAKE %s (%s, idle %s)" % (name, v, _age(idle)))
+            emit("WAKE %s (%s, idle %s%s)" % (name, v, _age(idle), ", parked: the wake reopens it" if parked else ""))
         else:
             emit("WAKE %s failed (%s)" % (name, detail))
             _overdue(f, v, d, last, idle, now, emit)

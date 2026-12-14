@@ -74,7 +74,9 @@
 # With a roles.toml (issue #143) a desk its desks list leaves out, and an idle-parked desk, are down on purpose and not
 # counted. Idle-parked = the roster idleParked stamp fleet park writes for a desk (issue #147: it stays parked by
 # design after the cost mode goes off or idle_park leaves roles.toml); a row with no stamp counts when its role has
-# idle_park set now (not off). A parked desk with idleParked false, or no stamp and no idle_park, counts as missing.
+# idle_park set now (not off). A parked desk with idleParked false, or no stamp and no idle_park, counts as missing,
+# except a parked INBOX stamped false while idle_park is set for inbox (parked before #782 stamped inbox), which reads
+# `INBOX parked by cost mode idle_park` (or roles.toml idle_park).
 # Then one `STALE mesh <lane> pid N: <why>` line per fleet-mesh server of this kit running older code than lib/fleet_mesh.py
 # on disk (issue #31; FLEET_TICK_NO_MESH_SCAN=1 skips the ps scan).
 # After the table, roles.toml hooks (issue #143, lib/fleet_tick_hooks.py; none without a file): `WAKE NAME (cron:30m, idle 41m)`,
@@ -90,7 +92,8 @@
 # cleanup skips it); orchestrator-decides = worker with goal none; forget = a row with a retired role (orchestrator, desk, listener,
 # replaced by the four desks): `fleet forget` it; - = nothing. Workers are parked by goal state; route, decide and listen (#230) never are.
 # A watch/learn/auth/browse/outbox/inbox desk is parked (action park, `fleet park NAME`) only when roles.toml sets idle_park for its role
-# (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it. Without
+# (issue #143), it is live and idle that long, and no unread inbox line is under 3600 s old; a message reopens it, and so
+# does its next due cron wake (#782; tick holds back the mark on the tick that wake is due). Without
 # idle_park, `fleet park` refuses a standing desk (retire one with `fleet handoff NAME` then `fleet stop NAME`).
 # Stopped-since time, in order: roster goalStoppedAt (epoch secs or ISO), the transcript record's timestamp
 # (claude), the goals db row's updated_at else db mtime (codex), session time.updated (opencode), else file mtime.
@@ -954,6 +957,22 @@ def desk_idle_park_secs(role):
         return None
 
 
+def desk_cron_wake_due(name, role, last):
+    """Issue #782: True when this tick's hooks (lib/fleet_tick_hooks.py) send the live idle desk its cron wake, so its
+    idle_park mark waits a tick. No FLEET_KIT_LIB, or any error: False (the mark as before)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return False
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_tick_hooks
+        return fleet_tick_hooks.cron_wake_due({"name": name, "role": role, "status": "live", "paneAlive": True,
+                                               "lastActive": last, "turnOpen": False})
+    except Exception:
+        return False
+
+
 def retired_desks(r):
     """Part of issue #505: (the old desks no command may start any more, whether only the 1.x desks are left), by the
     rule fleet desks uses (lib/fleet_desks_retired.py gone). With a damaged desks-off.json only the desks without a
@@ -1119,8 +1138,10 @@ def facts(name, e, act):
         if action == "park" and shell:
             action = "keep-shell"               # issue #390: a park would kill the background command
     elif status == "live" and alive and not turn and young == 0 and last and desk_idle_park_secs(role) \
-            and NOW - last >= desk_idle_park_secs(role):
-        action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread
+            and NOW - last >= desk_idle_park_secs(role) \
+            and not desk_cron_wake_due(name, role, last):
+        action = "park"                         # issue #143: a desk idle past its roles.toml idle_park, nothing unread;
+                                                # #782: not on the tick its cron wake is due (the park would cut that turn)
     elif status == "live" and role == "probe" and alive and last and NOW - last > probe_limits()[0]:
         action = "park-stalled"
     elif role in RETIRED_ROLES and not alive:  # the four desks replaced these; a live one is left alone, as
@@ -1129,7 +1150,8 @@ def facts(name, e, act):
             "pane": pane, "paneAlive": alive, "goalState": gs, "goalStoppedAt": int(since) if gs == "stopped" else 0,
             "lastActive": int(last), "unread": un, "unreadYoung": young, "action": action, "bgShell": shell,
             "turnOpen": bool(turn), "launchedAt": int(launched), "goalCompletedAt": completed,
-            "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, [])}
+            "session_id": e.get("session_id"), "sides": sides_by_parent().get(name, []),
+            "idleParked": e.get("idleParked"), "nightParked": bool(e.get("nightParked"))}  # #782: the cron wake reads them
 
 
 def age(last):
@@ -1240,7 +1262,14 @@ def desks_line(r):
             if d == "INBOX" and e is None and fdesks is None and not only_new:  # issue #345: opt-in on 0.x; never run here is not down
                 continue
             pane = (e or {}).get("pane") or ""
-            if not pane or (e or {}).get("status") in ("parked", "done"):
+            role = (e or {}).get("role") or ""
+            if role == "inbox" and (e or {}).get("status") == "parked" and not (e or {}).get("nightParked") \
+                    and desk_idle_park_secs(role) is not None:
+                # issue #782: before it, the park command never stamped inbox, so a parked INBOX kept launch's false
+                # stamp. While idle_park is set for it, name what parked it (not a lost pane); its cron wake reopens
+                # it. Any other role's false stamp still wins (#147): a desk that went down without an idle park
+                why.append("%s parked by %s" % (d, idle_park_label(role)))
+            elif not pane or (e or {}).get("status") in ("parked", "done"):
                 why.append("%s missing" % d)
             elif not pane_is_live(d, e, act, no_dead=True):
                 why.append("%s dead" % d)
@@ -2465,7 +2494,7 @@ $(printf '%s\n' "$procs" | awk -F '\t' '{ print "  pid " $1 ": " substr($3, 1, 1
   # issue #147: a standing desk only gets this far with idle_park set, so it is parked by design; the stamp keeps it so
   # after the cost mode goes off or idle_park leaves roles.toml (desks up, restore and tick key on it). Workers: none
   local idp=false
-  case $(roster_get "$name" role) in watch|learn|auth|browse|outbox) idp=true ;; esac
+  case $(roster_get "$name" role) in watch|learn|auth|browse|outbox|inbox) idp=true ;; esac  # inbox: #782
   local capture='{"goalSnapshot":false,"goalSnapshotRetry":null}'
   if [ "$gs" = achieved ]; then
     capture=$(FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_learn.py" _capture-goal "$name" parked \

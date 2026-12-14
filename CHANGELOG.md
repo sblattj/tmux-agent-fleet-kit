@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A desk that idle_park parked now gets its cron wake, so INBOX under cost mode no longer stays down after ROUTE parks it on tick's mark (fixes #782). With cost mode on, INBOX has `idle_park` 15m and the kit's `cron:15m` wake, but the cron wake only went to a desk that was live with a pane, so a parked INBOX waited for a message (about two hours in the report). A due cron wake now also reaches a desk parked by idle_park (roster `idleParked` true, or `idle_park` set for its role now): the mesh send reopens it, with the reopen bound the expiry wake already uses for AUTH, and tick prints `WAKE INBOX (cron:15m, idle 40m, parked: the wake reopens it)`. A fleet night park, an off desk and a stopped desk stay down. Tick no longer marks a desk `park` on the tick its cron wake is due: both used the same idle threshold, so ROUTE could park a desk mid-way through the wake's turn. The park command now stamps `idleParked` for inbox too (it stamped watch, learn, auth, browse and outbox only), and the desks-down line names an INBOX parked before this fix (stamped false while idle_park is set for inbox) as `deskB (INBOX parked by cost mode idle_park)` where it said `INBOX missing`, which read like a lost pane; that INBOX also gets its cron wake. For every other role an explicit false stamp still wins (#147). Tick's facts carry `idleParked` and `nightParked`. New test `test_parked_desk_cron_wake.py`: red on v1.0.20 (6 of 16), green now. From a peer fleet's report.
+
 ## v1.0.20 (2026-12-14)
 
 ### Added
