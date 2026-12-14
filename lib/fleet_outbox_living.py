@@ -1441,6 +1441,20 @@ def apply_answer(st, waiting, this, q):
 # ---- was it sent? (read-only) -----------------------------------------------------------------------------------
 
 POSTED_TIMEOUT = 60  # one adapter.posted run
+RELOOK = (2, 3, 5)  # sent N: seconds before each further look while nothing is found (FLEET_OUTBOX_RELOOK overrides)
+RELOOK_BOUND = 20  # sent N: every further look ends within this many seconds of the start (the info pane waits 30)
+
+
+def relook():
+    """The pauses before sent N looks again. The Teams cache shows a post a moment after it is sent, and the human may
+    type sent N right away: a single look missed it."""
+    raw = os.environ.get("FLEET_OUTBOX_RELOOK")
+    if raw is None:
+        return RELOOK
+    try:
+        return tuple(min(float(x), 30.0) for x in raw.split(",") if x.strip() and float(x) >= 0)[:5]
+    except ValueError:
+        return RELOOK
 
 
 def live_approval(m, rows):
@@ -1474,7 +1488,8 @@ def posted_candidates(d, cfg):
             rows = ob.read_send_approvals(m["id"])
             this = attempt(m, rows)
             since = next((r.get("at") for r in rows if r.get("approval") == this), None)
-        elif m["state"] in ob.READY and mine and m.get("copiedAt") and m.get("copiedWhat") == ob.desk.what(m):
+        elif m["state"] in ob.READY and m.get("copiedAt") and m.get("copiedWhat") == ob.desk.what(m):
+            # copied by hand: the kit's own file, or whosaid's text of it (the copy reads the same text)
             this, since = None, m["copiedAt"]
         elif m["state"] in ob.READY and not ob.snapshot_active(m):
             live = live_approval(m, ob.read_send_approvals(m["id"]))
@@ -1534,6 +1549,57 @@ def posted_match(out, since):
     return mid
 
 
+_READ_DROP = dict.fromkeys(map(ord, "\u2060\u200b\u200c\u200d\ufeff"))
+_URL_AFTER = re.compile(r" \(<?(?:https?|mailto):[^\s)]*>?\)")
+_TEAMS_MID = re.compile(r"[0-9]{1,16}")
+
+
+def post_key(text):
+    """A post's text as read back: invisible joiners dropped, no-break spaces as spaces, every whitespace run one space,
+    and without the " (url)" the Teams cache shows after a link's label. Case, punctuation, _ and * are kept."""
+    s = (text or "").translate(_READ_DROP).replace("\u00a0", " ")
+    return _URL_AFTER.sub("", re.sub(r"\s+", " ", s).strip())
+
+
+def body_forms(text):
+    """The forms a faithful paste of the draft takes in the chat: the rich text the copy put on the clipboard as the
+    chat renders it (a link shows its label, code and bold lose their marks, paragraphs and bullets run on), and the
+    draft as written (a plain-text paste). Nothing else is dropped, so fleet_outbox is never fleetoutbox."""
+    page = re.sub(r"<(?:/?p|br|/?li|/?ul|/?pre)\b[^>]*>", " ", rich(text))
+    return {k for k in (post_key(html.unescape(re.sub(r"<[^>]+>", "", page))), post_key(text)) if k}
+
+
+def rendered_match(out, since, forms):
+    """The one post of the human's own since `since` whose text is a faithful paste of the draft (body_forms), when the
+    adapter's own match found none: whosaid drops every _ and * from the body before it compares, so a draft with
+    fleet_outbox.py or ls *.py in it never matches there. A Teams message id is needed, and anything but exactly one
+    such post settles nothing."""
+    if not forms:
+        return None
+    try:
+        data = json.loads(out, object_pairs_hook=ob.unique_receipt)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("posts"), list) or not isinstance(data.get("match"), dict):
+        return None
+    match = data["match"]
+    floor = ob.parse_iso(since)
+    if type(match.get("count")) is not int or match["count"] != 0 or match.get("matched") or match.get("unidentified") \
+            or floor is None:
+        return None
+    hits = []
+    for post in data["posts"]:
+        if not (isinstance(post, dict) and post.get("mine") is True and isinstance(post.get("text"), str)
+                and post_key(post["text"]) in forms):
+            continue
+        at = ob.parse_iso(post.get("at"))
+        if at is None or at < floor:
+            continue
+        mid = post.get("mid")
+        hits.append(mid if isinstance(mid, str) and _TEAMS_MID.fullmatch(mid) else None)
+    return hits[0] if len(hits) == 1 else None
+
+
 def arrived_absent(out, c):
     """whosaid drafts arrived's exit 1 proves the text isn't in the chat only with no near miss, no message without an
     id, and no mention: the argv passes a ledger draft's mentions (#731), but a miss on a mention post isn't trusted to
@@ -1572,7 +1638,7 @@ def with_mentions(argv, c):
     return list(argv) + [w for name in c.get("mentions") or [] for w in ("--mention", name)]
 
 
-def read_chat(c, cfg, body, timeout):
+def read_chat(c, cfg, body, timeout, kit_match=False):
     """One look at the chat for draft c (#634): adapter.posted (whosaid's Teams cache) first, then adapter.arrived (the
     chat open on the Teams page, whosaid 1.68.0) when posted is missing, failed or found nothing. Both get the draft's
     mentions: arrived always (#731), posted from whosaid 1.70.0 (#736). ("sent", message id),
@@ -1580,6 +1646,10 @@ def read_chat(c, cfg, body, timeout):
     ("unknown", why) when it couldn't be read, or None: nothing learned."""
     fields = {"thread": c["thread"], "since": c["since"], "body_file": body}
     posted, arrived = cfg["adapter"].get("posted"), cfg["adapter"].get("arrived")
+    try:  # a draft with mentions is left to whosaid, which knows how the stager types them
+        forms = body_forms(Path(body).read_text(encoding="utf-8")) if kit_match and not c.get("mentions") else set()
+    except (OSError, ValueError):
+        forms = set()
     verdict = None
     if posted and c.get("mentions") and posted_takes_mentions(posted):
         # #736: whosaid 1.70.0 matches the typed form of a mention post in its cache once it knows the names
@@ -1589,6 +1659,7 @@ def read_chat(c, cfg, body, timeout):
             rc, out, _ = ob.run_adapter("posted", posted, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
                                         fields=fields)
             mid = posted_match(out, c["since"]) if rc == 0 else None
+            mid = mid or (rendered_match(out, c["since"], forms) if rc in (0, 1) else None)
             if mid:
                 return "sent", mid
             if rc == 3:
@@ -1609,6 +1680,7 @@ def read_chat(c, cfg, body, timeout):
     if rc == 4:
         return "unknown", "whosaid can't tell from the open chat"
     mid = posted_match(out, c["since"]) if rc == 0 else None
+    mid = mid or (rendered_match(out, c["since"], forms) if rc in (0, 1) else None)
     if mid:
         return "sent", mid
     if rc == 1 and arrived_absent(out, c):
@@ -1617,7 +1689,7 @@ def read_chat(c, cfg, body, timeout):
 
 
 def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None, pick=None, looks=None, deadline=None,
-                before=None, reopened=None, settle_absent=True):
+                before=None, reopened=None, settle_absent=True, relook=()):
     """Settle a draft as sent when exactly one post of the human's in its thread is its text (adapter.posted, then
     adapter.arrived, #634), and an unclear send as not sent when the open chat reaches back to the send without it
     (arrived only). It only reads: nothing is sent, staged or typed, and the post's text is never logged. The adapter
@@ -1625,7 +1697,9 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
     recorded as DECIDE's with the post as its proof, and only while the card shown as version is still the draft's; it
     never records not sent. For the tick: pick says which candidates to look at, no look starts after deadline
     (time.monotonic), before(c) runs before each look, looks gets {id: verdict}, reopened the drafts recorded not sent.
-    settle_absent=False: never record not sent (hand-sent's look right after the press, #731)."""
+    settle_absent=False: never record not sent (hand-sent's look right after the press, #731). relook: pauses before
+    each further look at a draft while a look learned nothing or found it absent; each further look ends by deadline.
+    With only (sent N), the kit's own match of the posts counts too when the adapter matched none (#753)."""
     if not (cfg["adapter"].get("posted") or cfg["adapter"].get("arrived")):
         return []
     with ob.Locked(wait):
@@ -1637,11 +1711,21 @@ def posted_once(cfg, timeout=POSTED_TIMEOUT, wait=None, only=None, version=None,
             break  # the rest wait for a later tick
         if before:
             before(c)
-        try:
-            with posted_body(c, cfg) as body:
-                verdict = read_chat(c, cfg, body, timeout)
-        except ob.Fail as e:
-            verdict = ("unknown", "%s" % e)
+        for n, pause in enumerate((0,) + tuple(relook)):
+            look_timeout = timeout
+            if n:  # a further look waits, then gets only the time left, so sent N stays bounded
+                left = (deadline - time.monotonic() - pause) if deadline is not None else timeout
+                if left < 1:
+                    break
+                time.sleep(pause)
+                look_timeout = min(timeout, left)
+            try:
+                with posted_body(c, cfg) as body:
+                    verdict = read_chat(c, cfg, body, look_timeout, kit_match=only is not None)
+            except ob.Fail as e:
+                verdict = ("unknown", "%s" % e)
+            if verdict is not None and verdict[0] != "absent":
+                break
         if verdict is None:
             continue
         if looks is not None:

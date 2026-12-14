@@ -105,7 +105,7 @@ class LivingBase(unittest.TestCase):
             str(self.root))
         (self.root / "tmux").mkdir()
         self.env.update(FLEET_STATE=str(self.state), FLEET_OUTBOX_CONFIG=str(self.config), FLEET_OUTBOX_TIMEOUT="20",
-                        FIXTURE=str(self.root), TMUX_TMPDIR=str(self.root / "tmux"),
+                        FLEET_OUTBOX_RELOOK="", FIXTURE=str(self.root), TMUX_TMPDIR=str(self.root / "tmux"),
                         FLEET_TMUX_SOCKET="outbox-living-%d" % os.getpid(), PYTHONDONTWRITEBYTECODE="1")
         self.answer_with('{"sent":true,"mid":"first-mid"}')
         (self.root / "list.json").write_text("[]")

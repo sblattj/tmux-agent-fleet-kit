@@ -1320,7 +1320,8 @@ def cmd_mark_sent(a):
                            "again and answer its question")
         proof = "confirmed"
     elif by in ("decide", "info-pane"):
-        matched = living.posted_once(load_config(), only=a.id, version=a.version)
+        matched = living.posted_once(load_config(), only=a.id, version=a.version, relook=living.relook(),
+                                     deadline=time.monotonic() + living.RELOOK_BOUND)
         with Locked():
             m = get(load_ledger(), a.id)
         if m["state"] == "sent" and m.get("sentProof") == "chat":

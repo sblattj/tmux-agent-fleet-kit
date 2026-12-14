@@ -1437,7 +1437,7 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   running delivery, for `answer --attempt`.
 - `repair-approvals`: removes damaged lines from `approvals.jsonl`, voids the unused approvals of the drafts they touch and
   moves those open drafts to `delivery-unclear`.
-- `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s).
+- `log [--json]`, `config`. Env: FLEET_OUTBOX_TIMEOUT (adapter, 120 s), FLEET_OUTBOX_RELOOK (`sent N`'s pauses in seconds before each further look at the chat while nothing is found, comma-separated, default `2,3,5`, at most 5, each at most 30, empty for one look; every further look ends within 20 s of the start, #753).
 
 ## fleet inbox (lib/fleet_inbox.py, issue #346; the INBOX desk's sources, umbrella #345)
 Config: `$FLEET_INBOX_CONFIG`, else `${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/fleet}/inbox.toml`
