@@ -57,7 +57,7 @@ printf -- '---\nname: fleet-auth\ndescription: "x"\nmainAgent: true\ninheritMcp:
 out=$(python3 "$D" agy-agent --name fleet-auth-direct --src "$T/role.agy.md" --role auth --mesh /kit/lib/fleet_mesh.py 2>&1)
 eq "agy-agent: renamed in frontmatter" "$(printf '%s\n' "$out" | sed -n 2p)" "name: fleet-auth-direct"
 eq "agy-agent: one name line" "$(printf '%s\n' "$out" | grep -c '^name:')" 1
-eq "agy-agent: the old mcpServers list is gone" "$(printf '%s\n' "$out" | grep -c 'old')" 0
+eq "agy-agent: the old mcpServers list is gone" "$(printf '%s\n' "$out" | grep -c -e 'name: old' -e '"old"' -e '/bin/false')" 0
 has "agy-agent: other frontmatter keys kept" "$out" "tools: [read_file]"
 has "agy-agent: body kept" "$out" "body line"
 s=$(servers_of "$out")
