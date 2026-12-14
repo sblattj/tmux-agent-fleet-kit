@@ -69,14 +69,24 @@ class TestSlot(unittest.TestCase):
 
     def test_done_frees_and_a_waiting_take_gets_the_slot(self):
         self.slot("take", "--slots", "1", "--holder", "first")
-        w = subprocess.Popen([sys.executable, SLOT, "take", "--slots", "1", "--holder", "second", "--wait", "30"],
-                             env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # the waiter's stderr goes to a file, so the test frees the slot only once the waiter has said it waits:
+        # slot-1.json is the first holder's and exists before the waiter starts (#735)
+        errf = os.path.join(self.tmp, "waiter.err")
+        with open(errf, "w") as ef:
+            w = subprocess.Popen([sys.executable, SLOT, "take", "--slots", "1", "--holder", "second", "--wait", "30"],
+                                 env=self.env(), stdout=subprocess.PIPE, stderr=ef, text=True)
         self.addCleanup(lambda: w.poll() is None and w.kill())
-        self.assertTrue(wait_for(lambda: w.poll() is None and os.path.exists(os.path.join(self.dir, "slot-1.json"))))
+
+        def said_wait():
+            with open(errf) as f:
+                return "waiting for one of 1 test slots" in f.read()
+        self.assertTrue(wait_for(lambda: w.poll() is None and said_wait()))
         d = self.slot("done", "--holder", "first")
         self.assertEqual(d.returncode, 0, d.stdout)
         self.assertIn("FREED slot 1 holder=first", d.stdout)
-        out, err = w.communicate(timeout=30)
+        out, _ = w.communicate(timeout=30)
+        with open(errf) as f:
+            err = f.read()
         self.assertEqual(w.returncode, 0, out + err)
         self.assertIn("SLOT 1/1 holder=second", out)
         self.assertIn("waiting for one of 1 test slots", err)
