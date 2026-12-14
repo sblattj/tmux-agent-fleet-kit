@@ -562,6 +562,9 @@ opencode_lane_config() { # per-lane unattended config for opencode (tmux and ACP
   occ=$(jq -c --argjson perm "$perm" --argjson mcp "$mcp" \
     '({autoupdate: false, permission: $perm, mcp: $mcp} * .) | .autoupdate = false | .permission = ((.permission // {}) * $perm)' <<< "$occ") \
     || die "--cli opencode: could not build OPENCODE_CONFIG_CONTENT"
+  if [ -n "${localm:-}" ]; then # issue #760: the local provider, the goal plugin and the local cap (compact merge keeps the lower)
+    occ=$(python3 "$ROOT/lib/fleet_local_model.py" merge "$localm" <<< "$occ") || die "${occ#FAIL }"
+  fi
   occ=$(python3 "$ROOT/lib/fleet_opencode_compact.py" merge <<< "$occ") || die "--cli opencode: launch refused, no 200000-token compaction cap for this lane (the line above names the fix, #704)"
   exports=$'export OPENCODE_DISABLE_AUTOUPDATE=1\n'"export OPENCODE_CONFIG_CONTENT=$(printf '%q' "$occ")"
 }
@@ -594,7 +597,7 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   if [ -n "$mcpnames" ] && [ "$cli" != opencode ] && [ "$cli" != agy ]; then mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"} --direct "${mcpargs[@]}") || die "direct MCP: $mcp"
   else mcp=$(python3 "$ROOT/lib/fleet_acp_host.py" mcp --cli "$cli" --mesh "$mesh" ${pserv[@]+"${pserv[@]}"}); fi
   # the lane's config, re-sent by the host on every start and every reopen (an agent may not keep it across a load)
-  [ -z "$model" ] || acfg=$(jq -c --arg m "$model" '. + {model: $m}' <<< "$acfg")
+  [ -z "$model" ] || acfg=$(jq -c --arg m "${ocmodel:-$model}" '. + {model: $m}' <<< "$acfg")
   case $cli in
     claude) amode=bypassPermissions  # the adapter starts in it; set again so a reopen can never come back asking
             extra="$extra CLAUDE_CODE_EXECUTABLE=$(printf '%q' "$bin")"  # #296: the adapter runs the system claude
@@ -1324,6 +1327,19 @@ cmd_launch() {
     fi
   fi
 
+  # issue #760: `local` or `local:NAME` (flag, roles.toml or a reopen's saved model) is a model served on the box
+  # itself. The roster keeps the spec, so a reopen resolves it again; OpenCode gets ocmodel (fleet-local/NAME), and
+  # opencode_lane_config adds the provider, both plugins and the cap (lib/fleet_local_model.py). Refused when the box
+  # has [local_models] off, on any other CLI, on a probe lane or for a name outside its models list.
+  local ocmodel=$model localm=
+  case $model in
+    local|local:*)
+      localm=$model
+      ocmodel=$(python3 "$ROOT/lib/fleet_local_model.py" model "$model" --cli "$cli" --role "${role:-worker}") \
+        || die "${ocmodel#FAIL }"
+      ;;
+  esac
+
   # agy refuses a model id that ends in one effort (gemini-4-carbon-medium) next to a different --effort. A --model
   # flag's own effort beats a default; an --effort flag can't change a model id, so say what to pass.
   if [ "$cli" = agy ] && [ -n "$effort" ]; then
@@ -1742,7 +1758,7 @@ cmd_launch() {
       elif [ "$mode" != goal ] || [ "$transport" != tmux ]; then cmd="$cmd$first"; fi ;;
     opencode)
       cmd="$q_bin --auto --port $port$rflags"
-      [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$model")"
+      [ -z "$model" ] || cmd="$cmd -m $(printf '%q' "$ocmodel")"
       if [ "$resume" = 1 ]; then
         [ -z "$resume_arg" ] || cmd="$cmd --prompt$resume_arg"
         cmd="$cmd -s $sid $q_dir"

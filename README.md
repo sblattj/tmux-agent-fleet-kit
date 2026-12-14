@@ -203,6 +203,25 @@ threshold = 175000   # every CLI
 threshold = 150000   # OpenCode lanes and desks compact at 150k
 ```
 
+**OpenCode lanes on a box-local model** (#760). A box that serves a model itself (an OpenAI-compatible gateway on the box, such as a local MLX or llama.cpp server behind a proxy) can run OpenCode lanes on it. It is off by default; turn it on per box in roles.toml:
+
+```toml
+[local_models]
+enabled = true                               # kit default false: every local launch is refused
+endpoint = "http://127.0.0.1:8090/v1"        # the OpenAI-compatible base URL
+default = "local-a"                          # what --model local picks
+models = ["local-a", "local-b"]              # optional allow list
+window = 65536                               # optional: the server's real context window (its KV cache size)
+context_cap = 75000                          # kit default 75000, or "auto"
+api_key_env = "LOCAL_GATEWAY_KEY"            # optional; else the placeholder key "local"
+```
+
+Pick it like any lane model: `fleet launch --cli opencode --model local lane-l goal cond.txt` (the default) or `--model local:local-b`, or `[model.opencode] worker = "local:local-b"`. The roster keeps `local:NAME`, so a reopen resolves it again. The lane's `OPENCODE_CONFIG_CONTENT` gets a `fleet-local` provider (`@ai-sdk/openai-compatible`, the endpoint, the model with `limit.context` = `window`, or 0 when unset so OpenCode leaves compaction to the plugin), OpenCode runs with `-m fleet-local/NAME`, and `small_model` plus the compaction, title and summary agents and every agent your global `opencode.json` pins to a model move onto it too, so nothing leaves the box. The goal plugin goes in with its own compaction off (`compactAtTokens: 0`) and the compact plugin at the cap; a missing goal plugin refuses the launch, as a missing compact plugin does. Your OpenCode config is only read, never written.
+
+The cap is `context_cap` (75000 by default), or `"auto"`: the box's RAM in GiB x 1000 tokens, at least 16000 and at most 128000 (64 GiB gives 64000). With `window` set the cap is at most 85% of it, rounded down to 1000 (a 65536 window gives 55000), so the lane compacts before the server runs out. A lower `[compact.opencode]` or `[compact]` threshold still wins. `python3 lib/fleet_local_model.py cap` prints this box's number.
+
+Refused with one `FAIL local model ...` line: `[local_models]` missing or `enabled` not true, any CLI but opencode, a probe lane, no name and no `default`, or a name outside `models`. `fleet roles check` names each bad key.
+
 **OpenCode over ACP** (#293). `fleet launch --cli opencode --transport acp ...` runs `opencode acp` under the lane host (`lib/fleet_acp_host.py`) instead of the TUI in tmux; `--transport tmux` stays the default. Both transports share `opencode_lane_config`: `OPENCODE_DISABLE_AUTOUPDATE=1`, `OPENCODE_CONFIG_CONTENT` (`autoupdate: false`, explicit per-tool allow rules with `question`/`plan_enter`/`plan_exit` denied, plus the role's direct MCP map and the compact plugin entry; on `--role probe` only the compact plugin entry), and the same stripped `OPENCODE_*` env vars unless `--env` sets them on purpose. The role comes in as ACP config option `mode` = `fleet-<role>`, which keeps that agent's bash deny rules (`fleet launch*`, `opencode upgrade*`, and non-`auth` CLI sign-in commands). The option is listed in the lane's `requireConfig`, so if opencode refuses it, or answers with another mode, the start fails rather than running without the deny rules. A `--model` is set the same way, as option `model`. In a goal lane, the launcher waits until opencode's `/session` shows the goal plugin's goal active (skip with `--no-proof`). A reopen loads the same session and sets the model and mode again.
 
 **Headed ACP lanes: the mirror** (#297). An ACP lane has no pane, but `fleet acp attach NAME` opens one: a tmux window `acp:NAME` (detached; `--focus` to switch to it, `--here` to run in this terminal) that subscribes to the lane host, shows the stream (the agent's text, tool calls, permission answers, each turn's end) after replaying recent history, and sends every line you type as a prompt. It is the same for claude, kiro, codex and opencode, since it only talks to the host. Each prompt carries the pane's label (`mirror:%N`, or `--from LABEL`), which the frame log records as `from` on that `session/prompt`. The host sends one prompt at a time, so lines from two attached panes, `fleet send` and the mesh queue in order and never interleave. In the pane: `/now TEXT` cancels the running turn and goes first, `/cancel`, `/status`, `/quit` (leaving never stops the lane), `//text` for a leading slash. It is not the CLI's own TUI: no slash-command menus. When the lane stops the mirror says so and the pane stays to show its last lines.
