@@ -202,7 +202,15 @@ jobs:
           cpu() { if [ -r /proc/stat ]; then head -1 /proc/stat; fi; }
           before=$(cpu)
           rc=0
-          python3 test/run_all.py ${JOBS:+-j "$JOBS"} ${SET:+--set "$SET"} --part "$PART" -o "$OUT" || rc=$?
+          # #744: on Linux the runner's job runs inside the system unit hosted-compute-agent.service, and since #725 the
+          # kit refuses to start a tmux server from a .service unit it can't scope out of (an unprivileged user can't
+          # make a system scope here). Run the suite the way a login shell would: as this same user, in its own scope.
+          run=()
+          if [ "$RUNNER_OS" = Linux ]; then
+            run=(sudo --preserve-env systemd-run --scope --quiet --uid="$(id -u)" --gid="$(id -g)" -- env PATH="$PATH")
+          fi
+          ${run[@]+"${run[@]}"} bash -c 'echo "test cgroup: $(sed -n "s/^0:://p" /proc/self/cgroup 2>/dev/null) uid: $(id -u)"; exec "$@"' _ \
+            python3 test/run_all.py ${JOBS:+-j "$JOBS"} ${SET:+--set "$SET"} --part "$PART" -o "$OUT" || rc=$?
           after=$(cpu)
           if [ -n "$before" ]; then
             printf '%s\n%s\n' "$before" "$after" | awk '{ t = 0; for (i = 2; i <= NF; i++) t += $i; tot[NR] = t; idle[NR] = $5 + $6 }
