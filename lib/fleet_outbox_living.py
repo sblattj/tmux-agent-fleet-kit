@@ -1512,14 +1512,41 @@ def arrived_absent(out, c):
             and match.get("near") == [] and not match.get("unidentified") and not c.get("mentions"))
 
 
+POSTED_MENTION = (1, 70, 0)  # whosaid `drafts posted --mention NAME` (#736)
+_whosaid_versions = {}
+
+
+def posted_takes_mentions(argv):
+    """True when argv is whosaid's `drafts posted` and that whosaid reports 1.70.0 or later (#736). `whosaid --version`
+    runs once per program in a process, with fleet_whosaid_version's timeout. A version that can't be read counts as
+    older, so posted keeps its argv and never fails on a flag it doesn't know."""
+    if not ob.tabs.whosaid_drafts(argv, ("posted",)):
+        return False
+    import fleet_whosaid_version as wv
+    prog, _ = wv.program(argv)
+    if prog not in _whosaid_versions:
+        _whosaid_versions[prog] = wv.installed(prog)[1]
+    have = _whosaid_versions[prog]
+    return have is not None and have >= POSTED_MENTION
+
+
+def with_mentions(argv, c):
+    """argv plus --mention NAME per mention of draft c, in order (#731, #736)."""
+    return list(argv) + [w for name in c.get("mentions") or [] for w in ("--mention", name)]
+
+
 def read_chat(c, cfg, body, timeout):
     """One look at the chat for draft c (#634): adapter.posted (whosaid's Teams cache) first, then adapter.arrived (the
-    chat open on the Teams page, whosaid 1.68.0) when posted is missing, failed or found nothing. ("sent", message id),
+    chat open on the Teams page, whosaid 1.68.0) when posted is missing, failed or found nothing. Both get the draft's
+    mentions: arrived always (#731), posted from whosaid 1.70.0 (#736). ("sent", message id),
     ("absent", None) only from arrived, ("unsure", None) for two copies or a near miss: a person checks the chat,
     ("unknown", why) when it couldn't be read, or None: nothing learned."""
     fields = {"thread": c["thread"], "since": c["since"], "body_file": body}
     posted, arrived = cfg["adapter"].get("posted"), cfg["adapter"].get("arrived")
     verdict = None
+    if posted and c.get("mentions") and posted_takes_mentions(posted):
+        # #736: whosaid 1.70.0 matches the typed form of a mention post in its cache once it knows the names
+        posted = with_mentions(posted, c)
     if posted:
         try:
             rc, out, _ = ob.run_adapter("posted", posted, mid=c["id"], ok=(0, 1, 3), with_rc=True, timeout=timeout,
@@ -1536,7 +1563,7 @@ def read_chat(c, cfg, body, timeout):
     if c.get("mentions") and ob.tabs.whosaid_drafts(arrived, ("arrived",)):
         # #731: the stager types the mentions first and drops their @Name from the text; whosaid matches that form
         # only when it knows the names
-        arrived = list(arrived) + [w for name in c["mentions"] for w in ("--mention", name)]
+        arrived = with_mentions(arrived, c)
     try:
         rc, out, _ = ob.run_adapter("arrived", arrived, mid=c["id"], ok=(0, 1, 3, 4), with_rc=True, timeout=timeout,
                                     fields=fields)

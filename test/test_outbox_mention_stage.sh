@@ -8,6 +8,8 @@
 # (4) `hand-sent`: OUTBOX pressed Send by hand for the approved card. It spends that approval and records
 #     delivery-unclear (never expired, never sent on OUTBOX's word); the chat look passes --mention to whosaid's
 #     arrived and a proving post settles it sent. No live send N: refused, nothing recorded. Only OUTBOX may run it.
+# (8) #736: a whosaid that reports 1.70.0 or later gets the mentions on posted too, so the Teams cache settles a mention
+#     post without the open chat; (9) an older one keeps posted's argv as it was, and arrived still settles it.
 # A stub `whosaid` (the only one on PATH) keeps one compose box per tab: the text's hash and the mentions picked. Like
 # whosaid's stager it refuses an @Name no mention covers; like its sender it compares text and mentions with the
 # receipt. A stub DevTools endpoint lists the tabs. Nothing reaches a real chat. Exit 1 on any FAIL.
@@ -29,6 +31,14 @@ import hashlib, json, os, re, sys, time
 from pathlib import Path
 fx = Path(os.environ["FX"])
 args = sys.argv[1:]
+if args == ["--version"]:  # $FX/version holds the version to report (#736); no file: no version, like an old build
+    if not (fx / "version").exists():
+        sys.exit(2)
+    with (fx / "calls").open("a") as f:
+        f.write(json.dumps(args) + "\n")
+    v = (fx / "version").read_text().strip()
+    print("whosaid %s (git v%s)" % (v, v))
+    sys.exit(0)
 if args[:1] != ["drafts"]:
     sys.exit(2)
 with (fx / "calls").open("a") as f:
@@ -96,15 +106,18 @@ if verb == "send":
          "approval": {"by": receipt.get("by"), "words": receipt.get("words"),
                       "decision_id": receipt.get("decision_id")}}, 0)
 if verb in ("posted", "arrived"):
-    # the chat holds the posts in $FX/chat: {mid, text (the typed form), mentions}; posted has no --mention, so it
-    # compares the whole body and misses a mention post
+    # the chat holds the posts in $FX/chat: {mid, text (the typed form), mentions}; posted without --mention (whosaid
+    # before 1.70.0) compares the whole body and misses a mention post. $FX/arrived-blind: the open chat can't tell
     body = Path(opt("--body-file")).read_text()
     names = opts("--mention")
+    if verb == "arrived" and (fx / "arrived-blind").exists():
+        say({"result": "unknown", "exit": 4}, 4)
     posts = [json.loads(x) for x in (fx / "chat").read_text().splitlines()] if (fx / "chat").exists() else []
     now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     rows = []
     for p in posts:
-        same = p["text"] == body if verb == "posted" else (p["mentions"] == names and p["text"] == bare(body, names))
+        same = (p["text"] == body if verb == "posted" and not names
+                else p["mentions"] == names and p["text"] == bare(body, names))
         rows.append({"mid": p["mid"], "message_id": p["mid"], "mine": True, "matches": same, "at": now, "text": "x"})
     matched = [r["mid"] for r in rows if r["matches"]]
     out = {"posts": rows, "match": {"matched": matched, "count": len(matched), "near": []},
@@ -292,6 +305,33 @@ eq "(7) hand-sent exits 0" 0 "$rc"
 eq "(7) an empty chat leaves m7 delivery-unclear" delivery-unclear "$(jq -r '.m7.state' "$L")"
 eq "(7) the approval stays spent" true "$(jq -rs 'map(select(.id=="m7"))|last|.used' "$FLEET_STATE/outbox/approvals.jsonl")"
 t "(7) the look ran" grep -q '"arrived"' "$FX/calls"
+t "(7) no --version file: the posted look carried no --mention" hasnot "$(grep '"posted"' "$FX/calls")" "--mention"
+
+# ---- (8) #736: whosaid 1.70.0 takes --mention on posted, so the cache settles a mention post at once (open chat blind)
+echo 1.70.0 > "$FX/version"; touch "$FX/arrived-blind"; : > "$FX/calls"
+draft m8 "@$NAME the tag is pushed." --mention "$NAME"
+preview m8; t "(8) approve m8" approve m8
+jq -cn --arg n "$NAME" '{mid:"1765400000736", text:"the tag is pushed.\n", mentions:[$n]}' > "$FX/chat"
+out=$(as_outbox "$FLEET" outbox hand-sent m8 2>&1); rc=$?
+eq "(8) hand-sent exits 0" 0 "$rc"
+t "(8) the posted look passed the mention" grep -q "\"posted\".*\"--mention\", \"$NAME\"" "$FX/calls"
+eq "(8) posted alone settles m8 sent at once" sent "$(jq -r '.m8.state' "$L")"
+eq "(8) the post is its proof" '"1765400000736"' "$(ledger m8 messageId)"
+eq "(8) whosaid --version was read once" 1 "$(grep -c '"--version"' "$FX/calls" | tr -d ' ')"
+
+# ---- (9) an older whosaid (1.69.0): posted keeps today's argv, arrived still settles it
+echo 1.69.0 > "$FX/version"; rm -f "$FX/arrived-blind"; : > "$FX/calls"
+draft m9 "@$NAME the notes are out." --mention "$NAME"
+preview m9; t "(9) approve m9" approve m9
+jq -cn --arg n "$NAME" '{mid:"1765400000737", text:"the notes are out.\n", mentions:[$n]}' > "$FX/chat"
+out=$(as_outbox "$FLEET" outbox hand-sent m9 2>&1); rc=$?
+eq "(9) hand-sent exits 0" 0 "$rc"
+t "(9) posted ran" grep -q '"posted"' "$FX/calls"
+t "(9) the posted look carried no --mention" hasnot "$(grep '"posted"' "$FX/calls")" "--mention"
+t "(9) arrived got the mention" grep -q "\"arrived\".*\"--mention\", \"$NAME\"" "$FX/calls"
+eq "(9) arrived settles m9 sent" sent "$(jq -r '.m9.state' "$L")"
+rm -f "$FX/version" "$FX/chat"
+
 # control: mark-sent stays closed to OUTBOX
 draft m6 "Plain text, no mention."
 preview m6; t "(6) approve m6" approve m6

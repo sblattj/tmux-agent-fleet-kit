@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A Teams draft that @mentions someone, sent by hand, settles as sent from whosaid's Teams cache at once (fixes #736). After #731 the chat look passed the mentions to `whosaid drafts arrived` but not to `drafts posted`, so posted never matched the typed form of a mention post and the look needed the chat open in a Teams tab. Now `--mention NAME` (per mention, in order) goes to `drafts posted` too when `whosaid --version` says 1.70.0 or later, read once per process with the doctor's timeout; an older whosaid, or a version that can't be read, keeps posted's argv as it was and `arrived` settles it as before. `test_outbox_mention_stage.sh` covers both.
+
 ## v1.0.17 (2026-12-13)
 
 ### Added

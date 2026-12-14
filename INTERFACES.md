@@ -1232,7 +1232,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   nothing was recorded ...`, exit 1. Then, under the lock: the approval row is recorded `used` with `handSent: true`, the
   draft goes to `delivery-unclear` (`approval`, `handSentAt`), log event `hand-sent`, and DECIDE gets `[outbox result ...]
   ... unclear`. It never records sent: one chat look follows (`adapter.posted`, then `adapter.arrived`, with `--mention NAME`
-  per mention for whosaid's `drafts arrived`), and only a proving post settles it (`sentBy: sync`); a post not seen yet never reopens it, the tick looks
+  per mention for whosaid's `drafts arrived`, and for whosaid's `drafts posted` when `whosaid --version` says 1.70.0 or
+  later, read once per process (#736); an older or unreadable version keeps posted's argv), and only a proving post settles it (`sentBy: sync`); a post not seen yet never reopens it, the tick looks
   again and DECIDE asks the human. A draft already unclear is refused like `send`.
 - `send ID`: the live OUTBOX desk only. `FAIL send is off` unless `send.enabled` is JSON `true`; also needs the app's switch and
   either the app in `send.apps`, `send.snapshot: true` and `{approval_file}` in `send.command`, or the app in `send.builtin`.

@@ -212,7 +212,9 @@ from the chat's @ list; the card shows it, send N approves it, and the read-back
 text, so a box with the wrong person, or none, is refused before the approval is spent. A `stage-file` stage into an agent
 tab is confirmed by that read-back too, with sending on. When OUTBOX pressed Send by hand for an approved card, `fleet outbox hand-sent ID`
 spends that approval and records delivery-unclear (so the card says unclear, never expired), then looks at the chat once;
-only a matching post records it sent, and a miss never reopens it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
+only a matching post records it sent, and a miss never reopens it. The look passes the mentions to `drafts arrived`,
+and to `drafts posted` when `whosaid --version` says 1.70.0 or later (#736), so the Teams cache settles a mention post
+without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.
 
 ### Turning Teams sending on
