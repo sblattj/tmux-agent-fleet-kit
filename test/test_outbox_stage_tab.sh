@@ -89,7 +89,7 @@ echo '{"Browser":"stub"}' > "$FX/cdp/json/version"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
 python3 "$(dirname "$0")/loopback_httpd.py" --port "$PORT" --directory "$FX/cdp" >/dev/null 2>&1 &  # no getfqdn at bind (#367, #727)
 HTTP_PID=$!
-trap 'kill $HTTP_PID 2>/dev/null; cleanup' EXIT
+trap 'rc=$?; kill $HTTP_PID 2>/dev/null; (exit "$rc"); cleanup' EXIT  # cleanup reads $?: hand it the run's code, not kill's
 export FLEET_CDP_URL=http://127.0.0.1:$PORT
 for _ in $(seq 1 100); do curl -sf "$FLEET_CDP_URL/json/version" >/dev/null && break; sleep 0.1; done
 t "the stub browser answers" curl -sf "$FLEET_CDP_URL/json/version"
