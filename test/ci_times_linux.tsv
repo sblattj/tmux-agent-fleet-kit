@@ -259,6 +259,7 @@ test_opencode_park_unknown.sh	38.8
 test_opencode_read.py	27.7
 test_opencode_resume.sh	11.9
 test_outbox.sh	12.2
+test_outbox_add_whosaid_id_collision.py	8.0
 test_outbox_close_in_whosaid.py	8.0
 test_outbox_codex_sandbox.sh	8.0
 test_outbox_desks.sh	17.5
