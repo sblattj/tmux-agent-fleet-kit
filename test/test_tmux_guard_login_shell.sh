@@ -80,12 +80,14 @@ ZSH=; for z in /bin/zsh /usr/bin/zsh; do [ -x "$z" ] && { ZSH=$z; break; }; done
 BASH_BIN=/bin/bash
 
 # the env lines of a lane script, from a dry-run launch in a decoy fleet: no tmux server, no host state, no real tmux
+# (the FLEET_* drop above took run_all's compact-plugin stub, and an opencode launch with none is refused since #704: #748)
 lane_env() {  # lane_env <cli> <name> [socket, default: default] -> $T/<name>.env
   # #680: a fleet with no socket named runs on tmux -L fleet now; FLEET_TMUX_SOCKET=default is the older
   # default-socket fleet these cases are about (#673's private TMUX_TMPDIR), and it skips the launcher's socket probe
   local sock=(FLEET_TMUX_SOCKET="${3:-default}")
   env -i HOME="$H" PATH="$T/bins:$BASE" FLEET_STATE="$T/state" FLEET_CONFIG_DIR="$H/.config/fleet" \
     FLEET_ROLES_FILE="$T/no-roles.toml" TMUX=/fake/fleet.sock,1,0 ${sock[@]+"${sock[@]}"} \
+    FLEET_OC_COMPACT_PLUGIN_DIR="$SRC/test/stubs/opencode-compact-plugin" \
     "$KIT/bin/fleet" launch --dry-run --cli "$1" --dir "$T/work" "$2" prompt "hello" 2>/dev/null \
     | sed -n '/^export FLEET_NAME=/,/^mkdir -p/p' | sed '$d' > "$T/$2.env"
   [ -s "$T/$2.env" ]

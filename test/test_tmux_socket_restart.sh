@@ -34,8 +34,10 @@ command -v tmux >/dev/null || { echo "SKIP no tmux"; exit 0; }
 command -v jq >/dev/null || { echo "SKIP no jq"; exit 0; }
 command -v python3 >/dev/null || { echo "SKIP no python3"; exit 0; }
 T=$(mktemp -d "${TMPDIR:-/tmp}/tsr712.XXXXXX"); T=$(cd "$T" && pwd -P)
-mkdir -p "$T/bin" "$T/drop" "$T/state" "$T/h/.config/fleet" "$T/s"
-export HOME=$T/h TMUX_TMPDIR=$T/s
+# the tmux dir is short and under /tmp: a socket path over 104 bytes fails on macOS, where $T under run_all is long (#748)
+SD=$(mktemp -d /tmp/tsr.XXXXXX); SD=$(cd "$SD" && pwd -P)
+mkdir -p "$T/bin" "$T/drop" "$T/state" "$T/h/.config/fleet"
+export HOME=$T/h TMUX_TMPDIR=$SD
 S=tsr712f-$$ O=tsr712o-$$
 EV=$T/events.log
 fails=0
@@ -48,7 +50,7 @@ hasnt() { case $2 in *"$3"*) fail "$1 ('$3' in: $2)" ;; *) pass "$1" ;; esac; }
 cleanup() {
   local rc=$?
   kill_own_tmux "$S" "$O" default || rc=1
-  reap_run_procs "$T"; rm -rf "${T:?}"
+  reap_run_procs "$T"; rm -rf "${T:?}" "${SD:?}"
   exit "$rc"
 }
 trap cleanup EXIT
@@ -77,11 +79,15 @@ PATH=\$(printf '%s' "\$PATH" | sed "s#^$T/drop:##") exec tmux "\$@"
 EOF
 cat > "$T/type_word.py" <<'EOF'
 # type_word.py WORD CMD...: run CMD on a new pty, type WORD and Enter once the restart prompt shows; print all output, exit CMD's rc
-import os, pty, select, sys, time
+import fcntl, os, pty, select, subprocess, sys, termios, time
 word, cmd = sys.argv[1], sys.argv[2:]
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvp(cmd[0], cmd)
+# openpty, not pty.fork: this process keeps the slave end open too, so the last lines CMD writes stay readable after it
+# exits (macOS drops unread pty output once the last slave fd closes; Linux keeps it) (#748)
+fd, slave = pty.openpty()
+def ctty():
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, start_new_session=True, preexec_fn=ctty)
+pid = proc.pid
 # a tmux server started under CMD (the restore) keeps the pty open, so EOF may never come: stop once CMD has exited
 out, typed, end, st = b"", False, time.time() + 120, None
 while time.time() < end:
@@ -132,7 +138,7 @@ OP=$(spid "$O" other)
 start_fleet || { echo "FAIL could not start the throwaway fleet server"; exit 1; }
 P0=$(spid "$S" fleet)
 case $P0 in ''|*[!0-9]*) echo "FAIL no fleet server pid"; exit 1 ;; esac
-eq "socket proof: the fleet server's socket is under this test's TMUX_TMPDIR" "$(TM "$S" display-message -p '#{socket_path}')" "$T/s/tmux-$(id -u)/$S"
+eq "socket proof: the fleet server's socket is under this test's TMUX_TMPDIR" "$(TM "$S" display-message -p '#{socket_path}')" "$SD/tmux-$(id -u)/$S"
 
 # ---- (1) dry run
 : > "$EV"
@@ -145,7 +151,7 @@ has "(1) dry run names the kill by -L" "$out" "tmux -L $S kill-server"
 has "(1) dry run says nothing was done" "$out" "Dry run: nothing done"
 has "(1) dry run: --apply from a plain terminal" "$out" "Run it from a plain terminal outside tmux"
 untouched "(1) dry run"
-out=$(env TMUX="$T/s/x,1,0" TMUX_PANE=%1 FLEET_ROLE=route FLEET_NAME=ROUTE FLEET_STATE="$T/state" FLEET_TMUX_SESSION=fleet \
+out=$(env TMUX="$SD/x,1,0" TMUX_PANE=%1 FLEET_ROLE=route FLEET_NAME=ROUTE FLEET_STATE="$T/state" FLEET_TMUX_SESSION=fleet \
   FLEET_TMUX_SOCKET="$S" FLEET_TMUX_SOCKET_MOVE_FLEET="$T/bin/fleetstub" "$KIT/bin/fleet" tmux-socket restart --dry-run 2>&1); rc=$?
 eq "(1) ROUTE inside tmux: dry run exit 0" "$rc" 0
 has "(1) ROUTE inside tmux: the plan" "$out" "Dry run: nothing done"
@@ -156,7 +162,7 @@ untouched "(1) ROUTE dry run"
 out=$(env FLEET_ROLE=worker FLEET_STATE="$T/state" FLEET_TMUX_SOCKET="$S" "$KIT/bin/fleet" tmux-socket restart --dry-run 2>&1); rc=$?
 eq "(2) a worker: exit 1" "$rc" 1
 has "(2) a worker: the role guard" "$out" "role worker can't tmux-socket restart"
-out=$(env TMUX="$T/s/x,1,0" FLEET_STATE="$T/state" FLEET_TMUX_SESSION=fleet FLEET_TMUX_SOCKET="$S" \
+out=$(env TMUX="$SD/x,1,0" FLEET_STATE="$T/state" FLEET_TMUX_SESSION=fleet FLEET_TMUX_SOCKET="$S" \
   FLEET_TMUX_SOCKET_MOVE_FLEET="$T/bin/fleetstub" "$KIT/bin/fleet" tmux-socket restart --apply 2>&1 </dev/null); rc=$?
 eq "(2) inside tmux: exit 1" "$rc" 1
 has "(2) inside tmux: refused" "$out" "REFUSED: this shell runs inside tmux or a fleet lane"
