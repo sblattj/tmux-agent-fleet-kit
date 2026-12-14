@@ -217,6 +217,7 @@ only a matching post records it sent, and a miss never reopens it. The look pass
 and to `drafts posted` when `whosaid --version` says 1.70.0 or later (#736), so the Teams cache settles a mention post
 without the open chat; an older whosaid keeps posted's argv and the open chat settles it. OUTBOX still never records a send on its own word. With no Teams page in the browser (the Teams desktop app) none of this runs
 and the stager picks its window as before.
+When the browser lists Teams pages but none is an agent's (#752), a stage opens the kit's own agent tab on that Teams site through cdp-toolkit `new_page` and stages there, so an OUTBOX with no browser tool is not stuck; it is refused, naming why, when the tab can't be opened, and a send never opens one.
 
 ### Turning Teams sending on
 

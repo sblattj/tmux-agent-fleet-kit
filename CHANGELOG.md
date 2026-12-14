@@ -9,6 +9,7 @@
 ### Fixed
 
 - `fleet outbox add ID` refuses an ID that whosaid already lists, under the whosaid adapter format (fixes #751). It took the ID, sync then marked the local draft `whosaidCollision`, and the send card failed with "this ID belongs to a local draft and also exists in whosaid". Now add exits 1 up front, names the clash and says to use a new id, and writes nothing. An update of an existing local draft, a free ID and an adapter that can't be read are unchanged (sync still catches a clash then). New test `test_outbox_add_whosaid_id_collision.py`. From a peer fleet's report.
+- `fleet outbox stage` (and the stage on send) no longer leaves an approved Teams draft stuck when the only Teams tab in the browser is one no agent opened (fixes #752). It refused and told OUTBOX to open its own tab with cdp-toolkit `new_page`, which an OUTBOX without a browser tool (a Codex OUTBOX in its sandbox) can't do. Now the kit opens its own agent tab on that Teams site through cdp-toolkit (the toolkit writes the origin record), stages there and records it as `stagedTab`; the human's tab is never touched. It refuses as before, with the reason added, when the tab can't be opened. Pressing Send never opens a tab, and every send gate stays: the human's `send N`, the exact staged text and the read-back. `test_outbox_stage_tab.sh` section 8 covers it, with a stub toolkit.
 
 ## v1.0.18 (2026-12-14)
 

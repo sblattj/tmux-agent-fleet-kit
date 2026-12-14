@@ -1231,7 +1231,7 @@ def cmd_stage(a):
     name = "stage"
     from_file = bool(argv) and any("{stage_file}" in word for word in argv)
     whosaid = ad["format"] == "whosaid" or tabs.whosaid_drafts(argv)
-    tab = (tabs.choose(a.id, a.tab, m.get("stagedTab") if a.replace else None, auto=bool(argv) and whosaid)
+    tab = (tabs.choose(a.id, a.tab, m.get("stagedTab") if a.replace else None, auto=bool(argv) and whosaid, open_tab=True)
            if argv or a.tab else None)
     if a.replace and argv and (m["state"] == "staged" or (from_file and tab)):
         argv, name = (ad["replace"] if not derived and ad["replace"] else tabs.with_replace(argv) if whosaid
@@ -2561,7 +2561,7 @@ def stage_for_send(a, cfg):
             raise Fail("send: draft changed; show a fresh preview in DECIDE")
         live_approval(a.id, shown, fingerprint, cfg["send"]["require_typed_turn"])
     try:
-        tab = tabs.choose(a.id, None, m.get("stagedTab"), "stage into")
+        tab = tabs.choose(a.id, None, m.get("stagedTab"), "stage into", open_tab=True)
     except Fail as e:
         raise Fail("send: %s; nothing was staged or sent and the approval still counts" % e)
     if tab and m["state"] == "staged" and m.get("stagedSha") == m.get("sha") and m.get("stagedTab") == tab:

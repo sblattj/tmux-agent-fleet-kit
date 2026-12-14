@@ -110,6 +110,24 @@ clear_boxes() { rm -f "$FX/box/"*; human_types; }
 setcfg outbox.whosaid-ledger.example.json  # the reporter's setup: adapter.stage is drafts stage-file {stage_file}
 human_types
 
+# the kit's cdp-toolkit CLI (FLEET_CDP_CLI), a stub: `new_page` opens tab TAB_D the way the toolkit does (an origin record,
+# the tab listed on Teams, a call logged); it fails while $FX/cdp_down exists. Never the real toolkit or a real browser.
+TAB_D=D3D3D3D3D3D3D3D3D3D3D3D3D3D3D3D3
+cat > "$SB/cdp" <<EOS
+#!/usr/bin/env bash
+echo "\$*" >> "$FX/cdp_calls"
+[ "\${1:-}" = new_page ] || exit 2
+[ ! -e "$FX/cdp_down" ] || { echo "Error: browser did not answer" >&2; exit 1; }
+echo "$TAB_D" >> "$FX/tabs"
+jq -c '. + [{"id":"$TAB_D","type":"page","url":"https://teams.microsoft.com/v2/","title":"Teams"}]' "$FX/cdp/json/list" > "$FX/cdp/json/list.new" \
+  && mv "$FX/cdp/json/list.new" "$FX/cdp/json/list"
+jq -n '{backend:"chrome",targetId:"$TAB_D",openedBy:"cli",kept:false,label:"outbox",createdAt:1,pid:1}' > "$CDP_ARTIFACT_DIR/origin-chrome-$TAB_D.json"
+echo '{"targetId":"$TAB_D"}'
+EOS
+chmod +x "$SB/cdp"
+export FLEET_CDP_CLI="$SB/cdp"
+: > "$FX/cdp_down"  # down until (8)
+
 # ---- (1) stage lands only in the agent tab, and the tab is recorded
 draft demo-1 "First text."
 out=$(ob stage demo-1 --tab "$TAB_A"); rc=$?
@@ -215,6 +233,36 @@ eq "(4) loc4 is sent" sent "$(state loc4)"
 eq "(4) one press, in tab A" 1 "$(presses loc4 "$TAB_A")"
 t "(4) the stage on send replaced tab A" grep -q "stage-file .* --replace --tab $TAB_A" "$FX/calls"
 eq "(4) tab B untouched" "$HUMAN_TEXT" "$(box "$TAB_B")"
+
+# ---- (8) only the human's tab is open and OUTBOX has no browser tool: the kit opens its own agent tab and stages there
+setcfg outbox.whosaid-ledger.example.json
+clear_boxes; tabs "$TAB_B"; rm -f "$CDP_ARTIFACT_DIR/origin-chrome-$TAB_D.json"; : > "$FX/cdp_calls"
+draft demo-8 "Eighth text."
+refused "(8) the toolkit down: a stage with only the human's tab is refused" ob stage demo-8
+t "(8) the refusal says the kit could not open its own tab" grep -q "could not open its own tab" "$T/refusal"
+eq "(8) tab B untouched when the open failed" "$HUMAN_TEXT" "$(box "$TAB_B")"
+rm -f "$FX/cdp_down"; : > "$FX/cdp_calls"
+out=$(ob stage demo-8); rc=$?
+eq "(8) the toolkit up: the stage exits 0" 0 "$rc"
+eq "(8) one new_page, on the Teams site root" 1 "$(grep -c '^new_page' "$FX/cdp_calls" | tr -d ' ')"
+t "(8) the new tab opened on the Teams site, not the human's chat" grep -q 'https://teams.microsoft.com/' "$FX/cdp_calls"
+eq "(8) the draft is in the kit's own tab" "$(sha_of demo-8)" "$(box "$TAB_D")"
+eq "(8) the human's tab B is untouched" "$HUMAN_TEXT" "$(box "$TAB_B")"
+eq "(8) stagedTab is the new tab" "$TAB_D" "$(ledger demo-8 stagedTab)"
+refused "(8) send with no approval is refused" send demo-8
+eq "(8) nothing pressed without the human's send N" 0 "$(presses demo-8)"
+preview demo-8; t "(8) approve demo-8" approve demo-8
+out=$(send demo-8 2>&1); rc=$?
+eq "(8) the approved send exits 0" 0 "$rc"
+eq "(8) one press, in the kit's tab" 1 "$(presses demo-8 "$TAB_D")"
+eq "(8) no press in the human's tab" 0 "$(presses demo-8 "$TAB_B")"
+eq "(8) the human's box still untouched" "$HUMAN_TEXT" "$(box "$TAB_B")"
+clear_boxes; draft demo-8b "Eighth text, again."
+: > "$FX/cdp_calls"; ob stage demo-8b >/dev/null
+eq "(8) a second stage reuses the agent tab, no new_page" 0 "$(grep -c '^new_page' "$FX/cdp_calls" | tr -d ' ')"
+eq "(8) the second draft is in the kit's tab" "$(sha_of demo-8b)" "$(box "$TAB_D")"
+
+setcfg outbox.example.json
 
 # ---- control: with no Teams tab in the browser (the Teams app), stage and send run as before, with no --tab
 tabs; echo "$TAB_B" > "$FX/tabs"; rm -f "$FX/box/"*  # the Teams app's one chat window, its box empty

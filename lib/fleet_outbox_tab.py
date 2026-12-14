@@ -6,6 +6,10 @@ can be the human's, where they may be typing. So:
 - a tab is "the agent's" when cdp-toolkit wrote an origin record for it (origin-chrome-<targetId>.json in
   CDP_ARTIFACT_DIR): only the toolkit's own new_page writes one, never a tab the human opened;
 - `fleet outbox stage ID --tab TARGET` stages into that tab only, and refuses a tab with no origin record;
+- when the browser shows only tabs no agent opened, a stage opens the kit's own agent tab on that Teams site (cdp-toolkit
+  new_page through the kit, so the toolkit writes the origin record) and stages there: an OUTBOX with no browser tool of
+  its own (the Codex sandbox) can't follow "open your own tab", and the human's tab stays untouched. Opening a tab
+  sends nothing; the send still needs the human's own `send N` and the read-back. Refused as before when it can't open;
 - with no --tab, the kit lists the browser's tabs (FLEET_CDP_URL): exactly one agent Teams tab is used, any other
   mix of Teams tabs is refused with their ids, and no Teams tab in that browser (the Teams desktop app, or no browser)
   leaves the stager to pick its own page, as before;
@@ -60,6 +64,32 @@ def teams_tabs():
             if t.get("type") == "page" and TEAMS_URL.match(t.get("url") or "")]
 
 
+def teams_home(mid):
+    """https://host/ of a Teams page the browser lists: where the kit's own tab opens (never the human's chat deep link)."""
+    by_id = _browse().targets() or {}
+    for _i, t in sorted(by_id.items()):
+        if t.get("type") == "page" and TEAMS_URL.match(t.get("url") or ""):
+            m = re.match(r"^(https://[^/?#]+)", t["url"])
+            if m:
+                return m.group(1) + "/"
+    raise _ob().Fail("%s: no Teams page to open the kit's own tab next to" % mid)
+
+
+def open_own(mid):
+    """Open a tab for the kit through cdp-toolkit and return its target id, which must carry an origin record. Fail with
+    the reason when it can't."""
+    try:
+        r = _browse().cdp_json(None, "new_page", url=teams_home(mid), label="outbox-" + str(mid)[:40], focus=False, timeout=60)
+        tab = r.get("targetId") if isinstance(r, dict) else None
+        if not (isinstance(tab, str) and TAB_RE.fullmatch(tab)):
+            raise RuntimeError("new_page returned no target id")
+    except RuntimeError as e:
+        raise _ob().Fail("%s" % e)
+    if not is_agent(tab):
+        raise _ob().Fail("the new tab %s has no cdp-toolkit origin record" % tab)
+    return tab
+
+
 def need_agent(mid, tab, why="stage into"):
     valid(tab)
     if not is_agent(tab):
@@ -69,7 +99,7 @@ def need_agent(mid, tab, why="stage into"):
     return tab
 
 
-def choose(mid, explicit=None, recorded=None, why="stage into", auto=True):
+def choose(mid, explicit=None, recorded=None, why="stage into", auto=True, open_tab=False):
     """The tab to act in: --tab, else the recorded one, else the only agent Teams tab in the browser. None: the browser
     shows no Teams tab (or does not answer), so the stager keeps picking its own page, the Teams app's included."""
     tab = explicit or recorded
@@ -82,10 +112,16 @@ def choose(mid, explicit=None, recorded=None, why="stage into", auto=True):
     if len(agents) == 1:
         return agents[0]
     others = [i for i, agent in pages if not agent]
+    opened = ""
+    if open_tab and not agents:
+        try:
+            return open_own(mid)
+        except _ob().Fail as e:
+            opened = " (the kit could not open its own tab: %s)" % e
     raise _ob().Fail("%s: %s; nothing was run. Pass --tab with the agent's own tab%s" % (
         mid, "%d Teams tabs were opened by an agent (%s)" % (len(agents), ", ".join(agents)) if agents
         else "the only Teams tab open (%s) was not opened by an agent, so it may be the human's" % ", ".join(others),
-        " (open the chat with cdp-toolkit new_page first)" if not agents else ""))
+        (" (open the chat with cdp-toolkit new_page first)" if not agents else "") + opened))
 
 
 def whosaid_drafts(argv, verbs=("stage", "stage-file", "send")):
