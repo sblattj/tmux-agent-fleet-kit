@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `fleet inbox routing status` shows the owner map (refs #495). A fleet with routing off printed `off` and nothing else, so a missing switch, an empty `accounts.json`, claims that never arrived and calls that name no account all looked the same. Status now prints how many accounts this fleet lists, whether claims are shared, each peer's claims (`fresh`, `stale`, `missing`, `excluded`, `off`, with a count) and whether calls and mail and chat from it are allowed, how many of the newest live transcripts carry `meta.account`, and while off the path to write to turn it on. `--json` gains `owners` and `liveAccounts`. Counts only: no account is printed. New `TestStatusOwnerMap` in `test/test_account_routing.py`.
+
 ## v1.0.18 (2026-12-14)
 
 ### Added

@@ -3786,10 +3786,17 @@ outbound. `fleet relay ...` execs `python3 lib/fleet_relay_agent.py ...` (stdlib
 - Limits: 1000 received items and 256 MiB per peer in `in/`, 256 MiB in `out/`, 3 transfers in flight per owner; at a limit new
   items wait at their source.
 - `fleet inbox routing status [--json]`: exit 0. Text: `account routing: on|off`, `mail and chat: routed|not routed ...`,
-  `calls: ...`, one line per asked account (`ref account source=... lookup=... owner=... question=... settled|UNSETTLED`),
-  `problem: ...`, `waiting FLEET calls=N items=N since=ISO reason=...`, `received=N kept-here=N`. `--json`: `enabled`,
-  `damaged`, `routed{"mail and chat","calls"}`, `accounts`, `waiting`, `received`, `kept`, `unreadable`, `unsettledCalls`,
-  `heardUnsettled`, `problems`. No message text. Other arguments: usage on stderr, exit 2.
+  `calls: ...`, while off `to turn it on: write {"enabled": true} to PATH ...`, the owner map (`accounts: this fleet lists
+  N (accounts.json)` or `accounts: no accounts.json ...` or `accounts: problem: ...`; `account claims: shared ...|not
+  shared ...` when relay.json exists; `peer FLEET: claims fresh|stale|missing|excluded|off [N account(s)]; calls from it
+  allowed|refused (...); mail and chat from it allowed|refused (...)`; `live transcripts: N of the newest M name their
+  account[; without meta.account ...]` when the live glob matches files), one line per asked account (`ref account
+  source=... lookup=... owner=... question=... settled|UNSETTLED`), `problem: ...`, `waiting FLEET calls=N items=N
+  since=ISO reason=...`, `received=N kept-here=N`. `--json`: `enabled`, `damaged`, `owners{listed (null without
+  accounts.json), problem, relay, claims, peers{FLEET: {claims, accounts, liveIntake, inboxIntake, files}}}`,
+  `liveAccounts{checked, named}` (the newest 5 live transcripts, first line only), `routed{"mail and chat","calls"}`,
+  `accounts`, `waiting`, `received`, `kept`, `unreadable`, `unsettledCalls`, `heardUnsettled`, `problems`. No message
+  text and no account outside the asked-account rows. Other arguments: usage on stderr, exit 2.
 - `fleet inbox routing keep-here FLEET`: moves what waits for FLEET to `kept/`, which the next `fleet inbox poll` shows; calls
   go back to this fleet's INBOX (prints `fleet watch live-nudge follow ID`). Exit 0, 1 when something can't be read or moved
   right now (run it again), 2 usage, 3 when `FLEET_ROLE` is set and is not `decide`. Items already on the way may still reach

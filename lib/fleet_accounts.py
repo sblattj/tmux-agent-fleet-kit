@@ -585,6 +585,47 @@ def lookup(account):
     return {"status": "unknown", "owner": None}
 
 
+def summary():
+    """What the owner map looks like from here, for `fleet inbox routing status` (issue #495). Counts and fleet names
+    only: never an account, a fingerprint or a key. "listed" is None without accounts.json; "problem" names what can't
+    be read. Each peer's "claims" is fresh, stale (older than the lease), missing (none received), excluded
+    (account_claims false or a remembered exclusion) or off (this fleet shares no claims)."""
+    doc = {"listed": None, "problem": None, "relay": False, "claims": False, "peers": {}}
+    try:
+        local = _read_local()
+        doc["listed"] = None if local is None else len(local)
+    except SettingsError as error:
+        doc["problem"] = str(error)
+    if not os.path.lexists(relay.config_path()):
+        return doc
+    try:
+        cfg = relay.load_config()
+        doc["relay"] = True
+        doc["claims"] = bool(_enabled(cfg))
+        taking = set(_participants(cfg)) if doc["claims"] else set()
+        key = relay.relay_key(cfg) if taking else None
+    except (SettingsError, *_STATE_ERRORS) as error:
+        doc["problem"] = doc["problem"] or ("relay.json or the claim state can't be read (%s)" % type(error).__name__)
+        return doc
+    now = time.time_ns()
+    for fleet, peer in sorted(cfg["peers"].items()):
+        row = {"claims": "off" if not doc["claims"] else "excluded", "accounts": None,
+               "liveIntake": "LIVE-INTAKE" in peer["allow"], "inboxIntake": "INBOX-INTAKE" in peer["allow"],
+               "files": bool(peer["files"])}
+        if fleet in taking:
+            try:
+                snapshot = _read_snapshot(_peer_path(fleet, _pair_key(cfg, fleet, key)))
+            except (OSError, ValueError, RecursionError):
+                snapshot = None
+            if snapshot is None:
+                row["claims"] = "missing"
+            else:
+                row["claims"] = "fresh" if _fresh(snapshot["issued_ns"], now) else "stale"
+                row["accounts"] = len(snapshot["claims"])
+        doc["peers"][fleet] = row
+    return doc
+
+
 def cli(argv):
     parser = argparse.ArgumentParser(prog="fleet relay account-owner", description="Look up an account read from stdin.")
     if argv == ["-h"] or argv == ["--help"]:

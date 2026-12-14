@@ -1219,6 +1219,8 @@ def status():
             "owner": found.get("owner"), "call": ask.get("call"), "question": ask["state"], "answer": ask.get("choice"),
             "settled": found["status"] in ("local", "owner") or ask.get("choice") == "a"})
 
+    doc["owners"] = part("the account lists", accounts.summary, {})
+    doc["liveAccounts"] = part("the live transcripts", _live_accounts, {})
     doc["routed"] = {"mail and chat": part("relay.json", active, False),
                      "calls": part("the live settings", lambda: _nudge().calls_routed(), False)}
     if doc["routed"]["calls"]:
@@ -1234,6 +1236,53 @@ def status():
     for row in doc["waiting"].values():
         row["since"] = _utc(row["since"])
     return doc
+
+
+LIVE_CHECKED = 5  # newest live transcripts status reads for an account
+
+
+def _live_accounts():
+    """How many of the newest live transcripts name the account they were read with. Only the first line is read and
+    nothing of it is kept or shown: without meta.account a call can never be routed (issue #495)."""
+    import glob
+    paths = sorted(glob.glob(_nudge().live_glob()), key=lambda p: os.stat(p).st_mtime, reverse=True)[:LIVE_CHECKED]
+    named = 0
+    for path in paths:
+        try:
+            with open(path, "rb") as stream:
+                head = json.loads(stream.readline(65536) or b"{}")
+            meta = head.get("meta") if isinstance(head, dict) else None
+            named += bool(isinstance(meta, dict) and accounts._normalize(meta.get("account")))
+        except (OSError, ValueError, RecursionError):
+            continue
+    return {"checked": len(paths), "named": named}
+
+
+def _owner_lines(doc):
+    """The owner map and what each peer may send here, in counts. Never an account."""
+    owners, lines = doc.get("owners") or {}, []
+    if owners.get("problem"):
+        lines.append("accounts: problem: %s, so lookups say unreadable and items stay here" % owners["problem"])
+    elif owners.get("listed") is None:
+        lines.append("accounts: no accounts.json, so this fleet lists no accounts of its own")
+    else:
+        lines.append("accounts: this fleet lists %d (accounts.json)" % owners["listed"])
+    if owners.get("relay"):
+        lines.append("account claims: %s" % ("shared with the peers in relay.json" if owners.get("claims") else
+                     "not shared (no accounts.json here and no \"account_claims\": true in relay.json), so no "
+                     "peer's accounts are known here"))
+    for fleet, row in sorted((owners.get("peers") or {}).items()):
+        claims = row["claims"] + (" %d account(s)" % row["accounts"] if row["accounts"] is not None else "")
+        lines.append("peer %s: claims %s; calls from it %s; mail and chat from it %s" % (
+            fleet, claims, "allowed" if row["liveIntake"] and row["files"] else "refused (needs LIVE-INTAKE in allow"
+            " and files on)", "allowed" if row["inboxIntake"] and row["files"] else "refused (needs INBOX-INTAKE in"
+            " allow and files on)"))
+    live = doc.get("liveAccounts") or {}
+    if live.get("checked"):
+        lines.append("live transcripts: %d of the newest %d name their account%s" % (
+            live["named"], live["checked"], "" if live["named"] else
+            "; without meta.account (whosaid 1.61.0 or later) every call stays here"))
+    return lines
 
 
 NEEDS = {"mail and chat": "relay.json names no other fleet",
@@ -1257,6 +1306,11 @@ def main(argv):
         for what, yes in doc["routed"].items():
             print("%s: %s" % (what, "routed" if yes else "not routed, they stay here" + (" (%s)" % NEEDS[what]
                                                                                         if doc["enabled"] else "")))
+        if not doc["enabled"] and not doc["damaged"]:
+            print("to turn it on: write {\"enabled\": true} to %s (mode 0600) on each fleet, owners first"
+                  % switch_path())
+        for line in _owner_lines(doc):
+            print(line)
         for row in doc["accounts"]:
             print("%s %s source=%s lookup=%s%s question=%s%s%s %s" % (
                 row["ref"], row["account"] or "(no usable account)", row["source"], row["lookup"],

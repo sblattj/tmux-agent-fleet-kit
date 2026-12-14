@@ -505,5 +505,87 @@ if left:
 """
 
 
+class TestStatusOwnerMap(RoutingBase):
+    """Issue #495: status shows the owner map and what each peer may send, in counts, never an account. A fleet that
+    printed "off" and no rows could not tell a missing switch from missing claims."""
+
+    def status(self, *args, **env):
+        run = subprocess.run([live.COMMAND[0], "inbox", "routing", "status", *args], text=True, capture_output=True,
+                             timeout=30, env=dict(self.cli_env(self.a), **env))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def no_accounts_in(self, text):
+        for account in (OURS, THEIRS, BOTH, NOBODY):
+            self.assertNotIn(account, text)
+
+    def test_fresh_claims_are_counted_per_peer(self):
+        self.claim()
+        doc = json.loads(self.status("--json"))
+        self.assertEqual((doc["owners"]["listed"], doc["owners"]["claims"]), (2, True))
+        self.assertEqual(doc["owners"]["peers"]["bravo"],
+                         {"claims": "fresh", "accounts": 2, "liveIntake": True, "inboxIntake": True, "files": True})
+        text = self.status()
+        self.assertIn("accounts: this fleet lists 2 (accounts.json)", text)
+        self.assertIn("account claims: shared with the peers in relay.json", text)
+        self.assertIn("peer bravo: claims fresh 2 account(s); calls from it allowed; mail and chat from it allowed",
+                      text)
+        self.no_accounts_in(text)
+        self.no_accounts_in(json.dumps(doc))
+
+    def test_claims_not_received_yet_are_missing(self):
+        doc = json.loads(self.status("--json"))
+        self.assertEqual((doc["owners"]["peers"]["bravo"]["claims"], doc["owners"]["peers"]["bravo"]["accounts"]),
+                         ("missing", None))
+        self.assertIn("peer bravo: claims missing;", self.status())
+
+    def test_old_claims_are_stale(self):
+        self.claim()
+        later = Path(self.src, "later")
+        later.mkdir()
+        Path(later, "sitecustomize.py").write_text(
+            "import time\nlater = time.time_ns() + %d\ntime.time_ns = lambda: later\n"
+            % (2 * fleet_accounts.LEASE_NS))
+        doc = json.loads(self.status("--json", PYTHONPATH=str(later)))
+        self.assertEqual(doc["owners"]["peers"]["bravo"], dict(doc["owners"]["peers"]["bravo"], claims="stale",
+                                                               accounts=2))
+
+    def test_off_says_how_to_turn_it_on_and_why_nothing_maps(self):
+        Path(self.a.state, "account-routing.json").unlink()
+        Path(self.a.state, "accounts.json").unlink()
+        Path(self.a.state, "relay", "account-claims", "settings-seen").unlink(missing_ok=True)
+        path = Path(self.a.state, "relay.json")
+        cfg = json.loads(path.read_text())
+        cfg["self"]["account_claims"] = False
+        cfg["peers"]["bravo"]["allow"] = ["DECIDE"]
+        path.write_text(json.dumps(cfg))
+        text = self.status()
+        self.assertTrue(text.startswith("account routing: off\n"), text)
+        self.assertIn('to turn it on: write {"enabled": true} to %s' % Path(self.a.state, "account-routing.json"),
+                      text)
+        self.assertIn("accounts: no accounts.json, so this fleet lists no accounts of its own", text)
+        self.assertIn("account claims: not shared", text)
+        self.assertIn("peer bravo: claims off; calls from it refused (needs LIVE-INTAKE in allow and files on); "
+                      "mail and chat from it refused (needs INBOX-INTAKE in allow and files on)", text)
+        self.assertFalse(Path(self.a.state, "account-routing").exists())
+
+    def test_unreadable_account_list_is_named(self):
+        Path(self.a.state, "accounts.json").chmod(0o644)
+        doc = json.loads(self.status("--json"))
+        self.assertIn("0600", doc["owners"]["problem"])
+        self.assertIn("accounts: problem: account settings must be a private 0600 regular file", self.status())
+
+    def test_live_transcripts_without_an_account_are_counted(self):
+        self.write_call(THEIRS, live.turn(0, 1, "Synthetic line"), name="named")
+        self.write_call(None, live.turn(0, 1, "Synthetic line"), name="bare")
+        where = str(Path(self.src, "*.jsonl"))
+        doc = json.loads(self.status("--json", FLEET_LIVE_GLOB=where))
+        self.assertEqual(doc["liveAccounts"], {"checked": 2, "named": 1})
+        self.assertIn("live transcripts: 1 of the newest 2 name their account\n", self.status(FLEET_LIVE_GLOB=where))
+        Path(self.src, "named.jsonl").unlink()
+        self.assertIn("live transcripts: 0 of the newest 1 name their account; without meta.account",
+                      self.status(FLEET_LIVE_GLOB=where))
+
+
 if __name__ == "__main__":
     unittest.main()
