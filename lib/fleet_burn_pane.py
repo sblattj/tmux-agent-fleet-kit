@@ -1439,7 +1439,9 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
             pass
     try:
         termios.tcsetattr(fd, termios.TCSANOW, mode)
-        out.write("\x1b[?25l\x1b[?1004h\x1b[H\x1b[J")  # 1004: the terminal (tmux with focus-events on) reports focus
+        # 1049 and 3J (issue #759): the alternate screen keeps no history, so a shorter pane pushes no frame rows
+        # into tmux's and a wheel has nothing to scroll; 3J clears what the pane started with
+        out.write("\x1b[?25l\x1b[?1049h\x1b[3J\x1b[?1004h\x1b[H\x1b[J")  # 1004: the terminal reports focus
         out.flush()
         set_title()
         while True:
@@ -1525,7 +1527,7 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
         except (termios.error, OSError, ValueError):
             pass
         try:
-            out.write("\x1b[?1004l\x1b[?25h")
+            out.write("\x1b[?1004l\x1b[?25h\x1b[?1049l")
             out.flush()
         except (OSError, ValueError):
             pass
