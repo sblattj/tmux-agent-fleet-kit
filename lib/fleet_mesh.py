@@ -1289,6 +1289,40 @@ def account_dialog(screen):
     return account_dialog_parse(screen) is not None or account_dialog_part(screen)
 
 
+# issue #784: on a resume of an old, large session, or on a message typed into one that sat idle, Claude Code (2.1.347)
+# asks how to go on, in the input box's place: `Resume from summary (instant, recommended)`, `Resume full session as-is`
+# and a `Don't ask again` row (option strings from the bundle; the title, with its age and token count, and the third
+# row are drawn at run time). The kit answers only "full" (lib/fleet_resume_dialog.py): a summary drops the lane's
+# context, and "Don't ask again" changes the human's own Claude settings.
+RESUME_DIALOG_WHY = "Claude's resume-size dialog (Resume from summary / Resume full session as-is)"
+RESUME_DIALOG_HINT = "the kit picks Resume full session as-is (roles.toml resume_dialog, lib/fleet_resume_dialog.py)"
+_RESUME_OPTS = (("Resume from summary (instant, recommended)", "summary"), ("Resume full session as-is", "full"))
+_RESUME_NEVER = re.compile(r"^Don.t ask again$")
+
+
+def resume_size_dialog_parse(screen):
+    """Issue #784: the resume-size dialog on a captured screen, or None: {"options": [summary, full(, never)],
+    "cursor": the selected option or None}. Whole rows only: the summary row, then the full row right under it (a quoted
+    sentence that names them is no dialog); and no other prompt row below them (the dialog takes the input box's
+    place, so a quoted copy above a lane's own empty prompt is not taken for it)."""
+    lines = screen.split("\n") if isinstance(screen, str) else list(screen)
+    rows = _dialog_rows(lines)
+    top = max([i for i, r in enumerate(rows) if r == _RESUME_OPTS[0][0]] or [-1])
+    if top < 0 or top + 1 >= len(rows) or rows[top + 1] != _RESUME_OPTS[1][0]:
+        return None
+    options, cursor = ["summary", "full"], None
+    if top + 2 < len(rows) and _RESUME_NEVER.match(rows[top + 2]):
+        options.append("never")
+    for k, (ln, row) in enumerate(zip(lines[top:], rows[top:])):
+        t = _plain(screen_cells(ln)).strip().lstrip("│").strip()
+        if t[:1] not in PROMPT_GLYPHS or not t:
+            continue
+        if k >= len(options) or cursor is not None:  # an input box's prompt row below, or two selected rows
+            return None
+        cursor = options[k]
+    return {"options": options, "cursor": cursor}
+
+
 def _install_dialog(lines):
     rows = set(_dialog_rows(lines))
     for marks, why in CLAUDE_INSTALL_DIALOGS:
@@ -1296,6 +1330,8 @@ def _install_dialog(lines):
             return why
     if account_dialog(lines):
         return "%s (%s)" % (ACCOUNT_DIALOG_WHY, ACCOUNT_DIALOG_HINT)
+    if resume_size_dialog_parse(lines):
+        return "%s; %s" % (RESUME_DIALOG_WHY, RESUME_DIALOG_HINT)
     return None
 
 
@@ -1775,7 +1811,14 @@ def type_wake(pane, note, cli=None, still=None, lane=None):
     with _PaneLock(pane) as got:
         if not got:
             return None, "another wake is typing into %s" % pane
-        return _type_wake_locked(pane, note, cli, still, lane)
+        res = _type_wake_locked(pane, note, cli, still, lane)
+    if res[0] is True and (cli or "claude") == "claude" and os.environ.get("FLEET_RESUME_DIALOG_AFTER") != "0":
+        try:  # issue #784: the message can bring up Claude's resume-size dialog in an old idle session
+            import fleet_resume_dialog
+            fleet_resume_dialog.after_spawn(pane)
+        except Exception:
+            pass
+    return res
 
 
 def _squash(text):

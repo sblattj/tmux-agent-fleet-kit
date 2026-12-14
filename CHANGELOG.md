@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- No lane or desk stalls on Claude Code's resume-size dialog ("Resume from summary (instant, recommended)" / "Resume full session as-is" / "Don't ask again") any more, and `fleet desks restart` no longer says done with `ROLE-CURRENT ok` while a pane sits on it (fixes #784). No Claude setting or environment variable is known to turn the dialog off, so the kit answers it: always "Resume full session as-is", never the summary, never "Don't ask again". A resume's launch proof picks it (new proof code 7), so reopen, restore, `desks up --resume`, `desks restart` and a message that reopens a parked lane go on; a message the kit types into an idle Claude lane starts a short detached follow-up (3 s, `FLEET_RESUME_DIALOG_AFTER`) that picks it if the message brought it up, which covers ROUTE's sighting of it after a typed message; while the account-dialog watcher runs for `account_dialog` or `limit_resume`, a new `resume-dialog` rider picks it in any live lane within a poll, but never starts that watcher by itself; `fleet desks restart` looks again after the relaunch and after `ROLE-CURRENT`, and FAILS (`ROLE-CURRENT FAIL`) when the pane is still on it. `fleet tick` prints a WARN line per pane on it. It matches whole option rows only, with the pane lock and human-typing check, moves with arrow keys and presses Enter only after two identical reads with the cursor on the full row, never a digit. New roles.toml key `resume_dialog` (`full`, the default, or `off`: press nothing, warn and fail the restart), new `fleet resume-dialog status|shows|answer`, new `lib/fleet_resume_dialog.py`; `mesh.input_state` now names the dialog, so a wake waits instead of typing into it. New tests `test_resume_size_dialog.py` and `test_resume_size_dialog_tmux.sh` (red on v1.0.20: the restart said done with the pane on the dialog). The dialog was not caught live in a kit test: the fixture is built from the option strings in Claude Code 2.1.347 and the footer seen on a desk.
+
 ## v1.0.20 (2026-12-14)
 
 ### Added

@@ -500,3 +500,5 @@ test_info_pane_no_overscroll.py	5.0
 test_outbox_mark_sent_own_post.py	21.0
 test_lane_bin_path.sh	5.3
 test_info_pane_answer_identity.py	12.9
+test_resume_size_dialog.py	0.5
+test_resume_size_dialog_tmux.sh	210.0

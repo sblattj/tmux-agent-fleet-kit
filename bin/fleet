@@ -34,6 +34,8 @@
 #                                                       get Claude lanes past 'This session belongs to another account',
 #                                                       between the owner's own macsub accounts only (issue #374);
 #                                                       roles.toml account_dialog = off (default) | fresh | copy | continue
+#   fleet resume-dialog status|shows NAME|answer NAME   Claude's resume-size dialog: the kit picks Resume full session
+#                                                       as-is (roles.toml resume_dialog = full, the default | off)
 #   fleet goal-rearm <name> [--turns N]                 type a Claude or Codex goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
@@ -2267,10 +2269,11 @@ env_check() { # pid -> sets $miss (empty = all checks passed) and $envskip (non-
 }
 
 # pane -> 2 workspace-trust dialog, 3 Bypass Permissions accept dialog, 4 LSP plugin recommendation, 5 plugin-hint
-# recommendation, 6 another-account dialog on resume (issue #353), 1 none. 4 and 5 (issue #69) are only named, never
-# answered: install/claude.sh turns them off. 6 is AUTH's, unless roles.toml account_dialog lets the kit answer it
+# recommendation, 6 another-account dialog on resume (issue #353), 7 resume-size dialog (issue #784), 1 none. 4 and 5
+# (issue #69) are only named, never answered: install/claude.sh turns them off. 6 is AUTH's, unless roles.toml account_dialog lets the kit answer it
 # between the owner's own vaulted accounts (issue #374, lib/fleet_account_dialog.py).
 acctdlg() { env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_account_dialog.py" "$@"; }
+resdlg() { env FLEET_STATE="$STATE" FLEET_TMUX_SESSION="$SESSION" python3 "$ROOT/lib/fleet_resume_dialog.py" "$@"; }  # issue #784
 claude_dialog() {
   local txt
   txt=$(tm capture-pane -p -t "$1" 2>/dev/null || true)
@@ -2290,6 +2293,10 @@ claude_dialog_text() { # captured pane text -> the codes above
      && printf '%s\n' "$1" | grep -Eq "${pre}Exit Claude Code${post}"; then return 6; fi
   if printf '%s\n' "$1" | grep -Eq "${pre}Continuing this conversation in a new account" \
      && printf '%s\n' "$1" | grep -Eq "${pre}Go Back${post}"; then return 6; fi
+  # 7 (issue #784): Claude's resume-size dialog, by its two option rows as whole rows (lib/fleet_mesh.py
+  # resume_size_dialog_parse is the exact rule; lib/fleet_resume_dialog.py answers it with Resume full session as-is)
+  if printf '%s\n' "$1" | grep -Eq "${pre}Resume from summary \(instant, recommended\)${post}" \
+     && printf '%s\n' "$1" | grep -Eq "${pre}Resume full session as-is${post}"; then return 7; fi
   return 1
 }
 claude_dialog_why() { # code [lane] -> what the pane is waiting at, and the key that stops it
@@ -2353,13 +2360,22 @@ proof_claude() { # name sid pane mode pane_pid
     # workspace-trust and Bypass Permissions dialogs, and wait for Claude's own registration of this process,
     # <claude home>/sessions/<pid>.json with this pid, which is only written once the session is past both dialogs.
     local reg; reg=$(claude_home)/sessions/$pid.json
-    poll 'claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
-    if [ "${rc:-0}" = 6 ] && acctdlg proof "$name" >/dev/null 2>&1; then  # issue #374: past it; wait for the registration
-      rc=0
-      poll 'claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1' "$PROOF_T" || rc=$?
-    fi
+    local rpoll='claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1'
+    local seen= rdout=
+    while :; do
+      rc=0; poll "$rpoll" "$PROOF_T" || rc=$?
+      case ${rc:-0}:$seen in
+        6:*6*) break ;;
+        6:*) seen="$seen 6"; acctdlg proof "$name" >/dev/null 2>&1 || break ;;  # issue #374: past it; wait for the registration
+        7:*7*7*7*) break ;;  # issue #784: answered three times and still there
+        7:*) seen="$seen 7"  # issue #784: the resume-size dialog; Resume full session as-is, never the summary
+             rdout=$(resdlg answer "$pane" 2>&1 || true); flog "$name resume-size dialog: ${rdout#resume-dialog }" ;;
+        *) break ;;
+      esac
+    done
     case ${rc:-0} in
       0) ;;
+      7) die "pid $pid is waiting at Claude's resume-size dialog in pane $pane (resume): ${rdout:-not answered}; pick 2 (Resume full session as-is) in the pane (fleet attach $name), never Resume from summary" ;;
       2) trust_dialog_die "$name" "$pid" "$pane" " (resume)" ;;
       3) die "pid $pid is waiting at Claude's Bypass Permissions accept dialog in pane $pane (resume); accept it in the pane (fleet attach) or fleet stop $name and relaunch" ;;
       4|5|6) die "pid $pid is waiting at $(claude_dialog_why "$rc" "$name") in pane $pane (resume)" ;;
@@ -3376,6 +3392,10 @@ case $sub in
   account-dialog) # issue #374: status|answer|ensure|run. Keys into a lane's pane: the human, ROUTE or AUTH
     case ${1:-}:${FLEET_ROLE:-} in answer:|answer:route|answer:auth|run:|run:route|run:auth) ;; answer:*|run:*) die "role $FLEET_ROLE can't account-dialog $1" ;; esac
     acctdlg "$@" ;;
+  resume-dialog) # issue #784: status|shows|answer. answer picks Resume full session as-is in a lane's pane: the human,
+    # ROUTE or AUTH only, like account-dialog
+    case ${1:-}:${FLEET_ROLE:-} in answer:|answer:route|answer:auth) ;; answer:*) die "role $FLEET_ROLE can't resume-dialog answer" ;; esac
+    resdlg "$@" ;;
   listen) exec python3 "$ROOT/lib/fleet_listen.py" "$@" ;;
   release-gate) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-release-gate" "$@" ;;  # issue #646: run|status, records $FLEET_STATE/release-gate/<sha>.json
   test-slot) exec env FLEET_STATE="$STATE" python3 "$BINDIR/fleet-test-slot" "$@" ;;  # issue #675: take|done|lock|unlock|status|run, $FLEET_STATE/test-slots/

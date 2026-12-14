@@ -1316,6 +1316,22 @@ def session_owner_lines():
         return ["WARN account check: %s" % e]
 
 
+def resume_dialog_lines():
+    """Issue #784: 'WARN NAME: pane P sits on Claude's resume-size dialog; ...' per live Claude lane whose pane shows
+    it now (lib/fleet_resume_dialog.py). The watcher picks Resume full session as-is; a pane left on it is news. Never
+    fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return []
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_resume_dialog
+        return fleet_resume_dialog.tick_lines()
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN resume-dialog check: %s" % e]
+
+
 def overtaken_lines():
     """Issue #384: 'OVERTAKEN NAME: ...' per lane whose GOAL WAIT names a call DECIDE closed as overtaken. That close
     wakes nobody, so this is how ROUTE sees the wait is over. Never fails tick."""
@@ -1503,6 +1519,8 @@ def cmd_tick_table(args):
     for ln in acp_perm_lines():
         print(ln)
     for ln in session_owner_lines():
+        print(ln)
+    for ln in resume_dialog_lines():
         print(ln)
     for ln in overtaken_lines():
         print(ln)
