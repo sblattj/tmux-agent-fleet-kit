@@ -66,7 +66,10 @@ for that exact version in DECIDE: off by default, and a peer message or a stage 
                                     an open sent N question. Only DECIDE and the human's own shell; logged (#619)
   fleet outbox status [--json]      each draft's number and state: waiting, approved, expired, sending, unclear, copy,
                                     sent. Read-only, for everyone, no recipients and no text
-  fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only)
+  fleet outbox ll [--all] [--json]  every unsent message: id, chat, state, age, flags, one line of text (local only).
+                                    --json from a lane (#777): full ids, state, app, chat, topic, owner, created,
+                                    updated, staged and sent times, messageId, age, flags, mine; line and text only on
+                                    the lane's own drafts. DECIDE, OUTBOX and the human get the whole ledger rows
   fleet outbox show ID [--json | --body --version V]
                                     --body prints a preview version's full text locally
   fleet outbox sync [--json]        reconcile against the chat app through the adapter: states, sent message ids,
@@ -725,6 +728,12 @@ def _pane_lane(pane_pid, rows):
 
 def resolve_caller():
     """Resolve a privileged desk from ancestry and the live roster."""
+    kind, why, _ = resolve_caller_lane()
+    return kind, why
+
+
+def resolve_caller_lane():
+    """resolve_caller, plus the roster lane's name when one is above the caller (issue #777), else None."""
     table = _proc_table()
     chain = _chain(os.getpid(), table)
     by_pid, by_pane, desk_pids = _live_lanes(table)
@@ -742,7 +751,7 @@ def resolve_caller():
     if who and who[1] in ("decide", "outbox") and top in desk_pids and desk_pids[top]:
         pane = _pane_proc(chain, table)
         if not pane or _pane_id(pane, server) != desk_pids[top] or _pane_lane(pane, [who]) != who:
-            return "lane", "the live desk pid is outside its registered launch pane"
+            return "lane", "the live desk pid is outside its registered launch pane", who[0]
     if not who or (who[1] in ("decide", "outbox") and top not in desk_pids):
         who, top = None, None
         # Lanes without a recorded CLI pid (codex, opencode, kiro, agy) are named by their roster pane: the tmux pane id
@@ -755,23 +764,23 @@ def resolve_caller():
                 who, top = _pane_lane(pane, by_pane[pid_]), pane
                 if not who:  # recorded for a lane, but not shown to be its pane: never the OUTBOX lane, nor the human
                     return "lane", "it runs in pane %s, which the roster gives to %s but which does not run its launch " \
-                                   "script" % (pid_, ", ".join(sorted(w[0] for w in by_pane[pid_])))
+                                   "script" % (pid_, ", ".join(sorted(w[0] for w in by_pane[pid_]))), None
     envs = _env_roles(chain[:chain.index(top) + 1] if top else chain)
     seen = sorted({r.strip("'\";") for rs in envs.values() for r in rs}, key=str.lower)
     if who:
         name, role = who
         if role not in ("decide", "outbox"):
-            return "lane", "it runs under lane %s (roster role %s, pid %d)" % (name, role or "none", top)
+            return "lane", "it runs under lane %s (roster role %s, pid %d)" % (name, role or "none", top), name
         bad = [r for r in seen if r.lower() != role]
         if bad:
-            return "lane", "it runs under %s but an ancestor was launched as %s" % (name, bad[0])
-        return role, "%s lane %s (pid %d)" % (role.upper(), name, top)
+            return "lane", "it runs under %s but an ancestor was launched as %s" % (name, bad[0]), name
+        return role, "%s lane %s (pid %d)" % (role.upper(), name, top), name
     if seen:
-        return "lane", "an ancestor process was launched with FLEET_ROLE=%s and no authorized desk is above it" % seen[0]
+        return "lane", "an ancestor process was launched with FLEET_ROLE=%s and no authorized desk is above it" % seen[0], None
     if server and server in fleet_servers:
         return "lane", "it runs in a pane of the fleet's tmux server (pid %d, which hosts live lanes) that is no " \
-                       "lane" % server
-    return "human", "no fleet lane, fleet launch env or fleet tmux pane above it"
+                       "lane" % server, None
+    return "human", "no fleet lane, fleet launch env or fleet tmux pane above it", None
 
 
 def pane_check(a, verb, words=None):
@@ -1428,7 +1437,51 @@ def rows(d, everything=False):
     return sorted(rs, key=lambda m: (m.get("chat") or "", m.get("createdAt") or m.get("updatedAt") or ""))
 
 
+# issue #777: what a lane sees of each draft in `ll --json`. An allowlist, so a field added to the ledger later stays
+# hidden from lanes until it is listed here. `line` and `text` are filled only on the drafts the lane owns.
+LANE_FIELDS = ("id", "state", "app", "chat", "topic", "createdAt", "updatedAt", "stagedAt", "sentAt", "messageId")
+
+
+def ll_viewer():
+    """Who reads `ll --json`: (None, None) for DECIDE, OUTBOX and the human's own shell, which see whole rows;
+    ("lane", NAME or None) for any other caller. NAME comes from the roster lane above the caller, never from
+    FLEET_NAME. A FLEET_ROLE other than decide or outbox in the env, or a caller that can't be resolved, is a lane."""
+    role = caller_role()
+    try:
+        kind, _, name = resolve_caller_lane()
+    except (OSError, subprocess.SubprocessError):
+        return "lane", None
+    if kind in ("decide", "outbox", "human") and (not role or role.lower() == kind):
+        return None, None
+    return "lane", name if kind == "lane" else None
+
+
+def lane_row(m, x, viewer):
+    """One draft as a lane sees it: the allowlist, its owner, and its text only if the lane owns it."""
+    row = {k: m.get(k) for k in LANE_FIELDS}
+    owner = m.get("from")
+    mine = bool(viewer) and owner == viewer
+    row.update(owner=owner, age=x["age"], flags=x["flags"], mine=mine, line=x["line"] if mine else "", text=None)
+    if mine and living.local(m):
+        try:
+            with open(body_path(m["id"]), encoding="utf-8") as f:
+                row["text"] = f.read()
+        except (OSError, ValueError):
+            pass
+    return row
+
+
 def cmd_ll(a):
+    if a.json:
+        kind, viewer = ll_viewer()
+        if kind == "lane":
+            # read-only: no lock (the ledger is replaced whole, so a read sees one version) and no snapshot cleanup
+            d = load_ledger()
+            rs = rows(d, a.all)
+            print(json.dumps([lane_row(m, living.listed(m, d), viewer) for m in rs]
+                             + [{"id": mid, "state": "damaged", "flags": ["damaged"], "mine": False, "line": "",
+                                 "text": None} for mid in sorted(d.damaged)], indent=1))
+            return 0
     with Locked():
         clean_snapshots()
         d = load_ledger()

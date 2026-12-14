@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet outbox ll --json` gives lanes a redacted, read-only view of the outbox (fixes #777). A worker that wanted to know whether its draft was staged or sent had no safe read: `ll` cuts ids at 22 characters, the card is DECIDE's, and `ll --json` printed every draft's whole ledger row to any caller, other lanes' first line of text, the send preview, approval id and attachment paths included. Now a lane caller gets an allowlist per draft: the full `id`, `state`, `app`, `chat` (the recipient), `topic`, `owner`, `createdAt`, `updatedAt`, `stagedAt`, `sentAt`, `messageId`, `age`, `flags` and `mine`, and `line` plus the full `text` only on the drafts it owns. Ownership comes from the roster lane above the caller, the same ancestry check the send verbs use, never from `FLEET_NAME`; a caller that can't be resolved gets the list with no text. The lane view takes no lock and cleans nothing, so it writes nothing under the outbox dir. DECIDE, OUTBOX and the human's own shell still get the full rows. New test `test_outbox_ll_lane_view.py`.
+
 ## v1.0.19 (2026-12-14)
 
 ### Added
