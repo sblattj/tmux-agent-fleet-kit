@@ -64,6 +64,17 @@ def key_for(text):
     return text.lower()
 
 
+TRACKED = REVISABLE + ("pr",)  # a revision may also move the PR facts behind a policy prefill (#552)
+
+
+def without_rec(options):
+    # Where the rec sits is advice, not the authorization: a PR facts revise can move it (#762).
+    if not isinstance(options, list):
+        return options
+    return [{k: v for k, v in option.items() if k != "rec"} if isinstance(option, dict) else option
+            for option in options]
+
+
 def verify_call_history(call):
     # Keep the grant question and the meaning of the options fixed across revisions.
     error = "grant call history changed or could not be verified; open a new call"
@@ -71,7 +82,7 @@ def verify_call_history(call):
     history = call.get("revisions", [])
     if type(rev) is not int or rev < 1 or not isinstance(history, list) or len(history) != rev - 1:
         raise Refused(error)
-    snapshot = {field: call.get(field) for field in REVISABLE}
+    snapshot = {field: call.get(field) for field in TRACKED}
     for number, entry in zip(range(rev, 1, -1), reversed(history)):
         if not isinstance(entry, dict) or type(entry.get("rev")) is not int or entry["rev"] != number:
             raise Refused(error)
@@ -79,7 +90,8 @@ def verify_call_history(call):
         if (not isinstance(old, dict) or not isinstance(new, dict) or not new
                 or old.keys() != new.keys() or new.keys() - snapshot.keys()
                 or any(value != snapshot[field] for field, value in new.items())
-                or any(old[field] != new[field] for field in ("question", "options") if field in new)
+                or ("question" in new and old["question"] != new["question"])
+                or ("options" in new and without_rec(old["options"]) != without_rec(new["options"]))
                 or not all(value is None or isinstance(value, list)
                            for value in (old.get("claims"), new.get("claims")))
                 or entry.get("changed") != changed_fields(old, new)):
@@ -168,13 +180,15 @@ def verify_subject_host(key, subject):
 
 
 def latest_answer(call):
+    """(the pick row, the amendment rows naming this call in log order)."""
     rows, damaged = mesh.read_decision_file(mesh.decisions_log_path(), require_id=False, answer_log=True)
     cid = call["id"]
     identities = set(mesh._decision_identities(call))
-    # Delivery can append the original pick after the desk recorded an amendment.
-    if any(row.get("amend") is True and isinstance(row.get("id"), str) and row["id"] in identities for row in rows):
-        raise Refused(f"grant call {cid} was amended. Open a fresh call and answer it again.")
-    answer_position = next((i for i in range(len(rows), 0, -1) if rows[i - 1].get("id") == cid), 0)
+    # Delivery can append the original pick after the desk recorded an amendment, so the amendments are
+    # collected wherever they sit and judged against the pick in verify_amendments.
+    amendments = [row for row in rows if "amend" in row and isinstance(row.get("id"), str) and row["id"] in identities]
+    answer_position = next((i for i in range(len(rows), 0, -1)
+                            if rows[i - 1].get("id") == cid and "amend" not in rows[i - 1]), 0)
     for item in damaged:
         position, raw, detail = item
         # A decoded object with bad fields can name this call explicitly. Retain
@@ -197,7 +211,47 @@ def latest_answer(call):
         if named or possible:
             raise Refused(f"decisions-log.jsonl line {detail['line']} may affect {cid} ({detail['issue']}). "
                           "Open a fresh call and answer it again.")
-    return rows[answer_position - 1] if answer_position else {}
+    return (rows[answer_position - 1] if answer_position else {}), amendments
+
+
+def restates_pick(addendum, picked):
+    # "<the human's words> = <the picked option>": the desk only recorded what the human typed for the same pick.
+    # Anything after the option, another option or free text is a different answer (#762).
+    lead, sep, tail = addendum.strip().rpartition(" = ")
+    return bool(sep and lead.strip() and tail.strip().lower() == picked.lower())
+
+
+def verify_amendments(call, pick, amendments):
+    """Accept desk amendments that only add the human's words to the same current pick; refuse anything else."""
+    cid = call["id"]
+    refused = Refused(f"grant call {cid} was amended. Open a fresh call and answer it again.")
+    stored = call.get("answerAmendment")
+    words = pick.get("verbatim")
+    picked = mesh.answer_with_text(call, words) if isinstance(words, str) else None
+    if (not isinstance(stored, dict) or not isinstance(picked, str) or not pick.get("deliveryId")
+            or stored != amendments[-1] or call.get("answerAmendmentLogged") is not True):
+        raise refused
+    verbatim = words
+    for number, line in enumerate(amendments):
+        addendum = line.get("amended")
+        verbatim = f"{verbatim} | amended: {addendum}"
+        # The first amendment cancels the pick's receipt, so only it names the delivery; the verbatim chain
+        # ties each later one to it.
+        delivery = (pick["deliveryId"],) if number == 0 else (None, pick["deliveryId"])
+        if (line.get("amend") is not True or line.get("id") != cid or not isinstance(addendum, str)
+                or not isinstance(line.get("amendmentId"), str) or line.get("amendsDeliveryId") not in delivery
+                or "amendsIdentity" in line or line.get("by") != mesh.desk_name() or line.get("verbatim") != verbatim
+                or any(field in line for field in ("shownVersion", "answeredRev", "deliveryId", "frontend"))
+                or not restates_pick(addendum, picked)):
+            raise refused
+    if verbatim != call.get("answer"):
+        raise refused
+    if pick.get("answeredRev") != call.get("rev", 1):
+        raise Refused("grant answer was for a previous call revision")
+    # The store dropped the pick's binding when the amendment replaced the answer; bind against the logged pick.
+    return dict(call, answer=words, shownVersion=pick.get("shownVersion"), answeredRev=pick.get("answeredRev"),
+                answerKind=pick.get("kind"), via=pick.get("via"), answerFrontend=pick.get("frontend"),
+                answerDelivery={"key": pick["deliveryId"], "from": pick.get("by")})
 
 
 def verify_notes(call, row, answered):
@@ -231,7 +285,11 @@ def decision(key, cid):
     if call.get("answeredRev", call.get("rev", 1)) != call.get("rev", 1):
         raise Refused("grant answer was for a previous call revision")
     verify_call_history(call)
-    row = latest_answer(call)
+    row, amendments = latest_answer(call)
+    if amendments:
+        call = verify_amendments(call, row, amendments)
+    elif "answerAmendment" in call:
+        raise Refused(f"grant call {cid} was amended. Open a fresh call and answer it again.")
     verify_pick_binding(call, row)
     via, frontend = row.get("via"), row.get("frontend")
     delivery = call.get("answerDelivery")

@@ -642,6 +642,112 @@ with patch.object(decisions.mesh, "retry_decision_delivery", side_effect=die_in_
                     self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
         self.assertEqual(self.mutations(), [])
 
+    def lane_python(self, script, *args, name="fixture-lane", **env):
+        return subprocess.run([sys.executable, "-c", script, *args],
+                              env=dict(self.env, PYTHONPATH=str(FLEET.parents[1] / "lib"), FLEET_NAME=name, **env),
+                              capture_output=True, text=True, timeout=LIMIT, check=True).stdout.strip()
+
+    def open_revised_grant_call(self, options, facts, **env):
+        # The real producers: open with PR facts, then the asker revises only the facts (#762).
+        script = """
+import json, sys
+from unittest.mock import patch
+import fleet_mesh as mesh, fleet_decisions as d
+args = json.loads(sys.argv[1])
+with patch.object(mesh, 'deliver', return_value='local fixture'):
+    opened = {"question": args["question"], "options": args["options"]}
+    if args["facts"][0]:
+        opened["pr"] = args["facts"][0]
+    mesh.t_decision_open(opened)
+    for facts in args["facts"][1:]:
+        d.revise("Q1", pr=facts, why="PR facts moved", by="fixture-lane")
+        print(d.find_open("Q1")["pickVersion"])
+"""
+        question = f"Authorize standing PR actions for {PR} until stopped or closed?"
+        return self.lane_python(script, json.dumps({"question": question, "options": options, "facts": facts}),
+                                **env).splitlines()
+
+    def test_pick_on_a_card_revised_only_in_pr_facts_grants(self):
+        policy = self.root / "pr-policy.json"
+        policy.write_text(json.dumps({"rows": [
+            {"id": "green", "when": {"build": ["passing"]}, "action": "merge"},
+            {"id": "red", "when": {"build": ["failing"]}, "action": "comment"}]}))
+        plain = [YES, "Decline the grant"]
+        acting = [{"text": YES, "action": "merge"}, {"text": "Decline the grant", "action": "comment"}]
+        facts = [{"ask": "merge", "role": "author", "build": build} for build in ("unknown", "passing", "failing")]
+        # Without a policy the call starts with no facts at all, so the first revise adds them.
+        for options, env, first in ((plain, {}, None), (acting, {"FLEET_PR_POLICY": str(policy)}, facts[0])):
+            with self.subTest(policy=bool(env)):
+                self.reset_grant_records()
+                versions = self.open_revised_grant_call(options, [first] + facts[1:], **env)
+                row, = map(json.loads, (self.state / "decisions.jsonl").read_text().splitlines())
+                self.assertEqual(row["rev"], 3)
+                if env:
+                    self.assertIn("options", row["revisions"][-1]["new"])  # the policy moved the rec
+                # A pick on the rev 2 card is stale: the producer refuses it and nothing is granted.
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.decisions("pick", "Q1", "--version", versions[0], "a")
+                self.cli("grant", PR, "--call", "Q1", error="no answered standing grant")
+                self.decisions("pick", "Q1", "--version", versions[-1], "a")
+                self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+        self.assertEqual(self.mutations(), [])
+
+    def test_grant_refuses_a_pick_recorded_for_an_earlier_revision(self):
+        path = self.state / "decisions.jsonl"
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        call = {"id": "Q1", "from": "fixture-lane", "at": at, "status": "open",
+                "question": f"Authorize standing PR actions for {PR} until stopped or closed?",
+                "options": [YES, "Decline the grant"], "pr": {"build": "unknown"}}
+        for build in ("passing", "failing"):
+            apply_revision(call, {"pr": {"build": build}}, "PR facts moved", "fixture-lane")
+        call.update(status="answered", answer=f"a: {YES}", answeredAt=at, answeredRev=2)
+        call, pick = self.bound_pick(call)
+        path.write_text(json.dumps(call) + "\n")
+        (self.state / "decisions-log.jsonl").write_text(json.dumps(pick) + "\n")
+        self.cli("grant", PR, "--call", "Q1", error="previous call revision")
+
+    def desk_amend(self, *addenda):
+        root = FLEET.parents[1]
+        goal = self.state / "desk.goal.json"
+        if not goal.exists():
+            subprocess.run([str(root / "bin/fleet-goal"), "new", str(goal), "--goal", "Run the decisions desk"],
+                           env=self.env, capture_output=True, text=True, timeout=LIMIT, check=True)
+        env = dict(self.env, FLEET_GOAL_BIN=str(root / "bin/fleet-goal"), FLEET_DESK_GOAL=str(goal))
+        for addendum in addenda:
+            result = subprocess.run(["bash", str(root / "skills/running-the-decisions-desk/desk.sh"),
+                                     "amend", "Q1", addendum], env=env, capture_output=True, text=True, timeout=LIMIT)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_amend_that_only_adds_the_humans_words_still_grants(self):
+        restate = f'Typed words: "1a" = a: {YES}'
+        for addenda, granted in (
+            ((restate,), True),
+            ((restate, f'Typed words: "go" = a: {YES}'), True),
+            (('Typed words: "1b" = b: Decline the grant',), False),
+            ((f"{restate}, but only comments",), False),
+            ((f"{restate} | amended: x",), False),
+            ((restate, "Withdraw the grant"), False),
+            (("Withdraw the grant", restate), False),
+        ):
+            with self.subTest(addenda=addenda):
+                self.reset_grant_records()
+                (self.state / "desk.goal.json").unlink(missing_ok=True)
+                self.pick_grant_call()
+                self.desk_amend(*addenda)
+                if granted:
+                    # The amended call keeps no binding of its own, so the logged pick must be for the current rev.
+                    log = self.state / "decisions-log.jsonl"
+                    kept = log.read_text()
+                    pick, *rest = kept.splitlines()
+                    log.write_text("\n".join([json.dumps(dict(json.loads(pick), answeredRev=2)), *rest]) + "\n")
+                    self.cli("grant", PR, "--call", "Q1", error="previous call revision")
+                    log.write_text(kept)
+                    self.assertEqual(self.cli("grant", PR, "--call", "Q1")["state"], "active")
+                    self.assertEqual(self.cli("status", PR)["words"], "a")
+                else:
+                    self.cli("grant", PR, "--call", "Q1", error="Open a fresh call and answer it again")
+        self.assertEqual(self.mutations(), [])
+
     def test_bound_answer_requires_matching_shown_version_and_revision(self):
         question = f"Authorize standing PR actions for {PR} until stopped or closed?"
         subject = {"ref": PR, "headSha": HEAD, "state": "open", "host": "github"}
