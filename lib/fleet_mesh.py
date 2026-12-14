@@ -348,10 +348,67 @@ def kiro_goal_running(entry):
     return running
 
 
+def sent_time(rec):
+    """Issue #776: when a message was sent. A relayed row keeps the sender fleet's time in `sentAt`; every other row's
+    `at` is stamped by the kit when the line is appended. None when the row has neither."""
+    if not isinstance(rec, dict):
+        return None
+    ts = rec.get("sentAt") or rec.get("at")
+    return ts if isinstance(ts, str) and _SENT_ISO.match(ts) else None
+
+
+_SENT_ISO = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+
+
+def age_text(ts, now_s=None):
+    """How long ago `ts` (UTC ISO) was: `<1m`, `7m`, `2h15m`, `3d`. A time ahead of this clock reads `<1m`; an
+    unreadable one reads ``."""
+    if not isinstance(ts, str) or not _SENT_ISO.match(ts):
+        return ""
+    when = _parse_ts(ts)
+    if not when:  # matches the shape but is no date (month 13)
+        return ""
+    secs = int(max(0, (time.time() if now_s is None else now_s) - when))
+    if secs < 60:
+        return "<1m"
+    if secs < 3600:
+        return "%dm" % (secs // 60)
+    if secs < 86400:
+        return "%dh%dm" % (secs // 3600, secs % 3600 // 60)
+    return "%dd" % (secs // 86400)
+
+
+def inbox_line(rec, now_s=None):
+    """One message as peer_inbox and `fleet inbox` print it: `[sent <UTC>, <age> ago] from X: text` (#776)."""
+    ts = sent_time(rec)
+    when = "sent %s, %s ago" % (ts, age_text(ts, now_s)) if ts else "sent ?"
+    return "[%s] from %s%s: %s" % (when, rec.get("from", "?"), " (native copy)" if rec.get("via") == "native" else "",
+                                   rec.get("text", ""))
+
+
+def _newest_unread_time(frm, to):
+    """The send time of the newest unread inbox row from `frm` to `to`, for the typed pointer (#776), else None."""
+    try:
+        lines = _read_lines(_inbox_path(to))[read_cursor(to):]
+    except (OSError, ValueError):
+        return None
+    for ln in reversed(lines):
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("from") == frm:
+            return sent_time(rec)
+    return None
+
+
 def wake_note(frm, to, entry):
     """The pointer line typed into a pane. A lane with no fleet MCP (not started by `fleet launch`) has no
     peer_inbox tool, so its line also names the inbox file to read by hand."""
     note = "[fleet] message from %s: run peer_inbox to read it" % frm
+    ts = _newest_unread_time(frm, to)  # issue #776: after the colon, so fleet_burn still reads the sender whole
+    if ts:
+        note += " (sent %s)" % ts
     if has_mesh(to, entry):
         return note
     return note + " (no peer_inbox tool? read %s)" % _inbox_path(to)
@@ -928,6 +985,16 @@ def _wake_signin(to, entry, cli):
     return signin_guard(pane, cli, to)
 
 
+def opencode_parts(frm, to, text, entry, at=None):
+    """The prompt parts of an OpenCode wake. The first stays the exact text opencode_confirm looks for in the session
+    log, so the send time (#776) rides in the second, the hint."""
+    hint = OPENCODE_WAKE_HINT if has_mesh(to, entry) else \
+        OPENCODE_WAKE_HINT + " (no peer_inbox tool? read %s)" % _inbox_path(to)
+    if at:
+        hint += " (sent %s)" % at
+    return [{"type": "text", "text": "[fleet message from %s] %s" % (frm, text)}, {"type": "text", "text": hint}]
+
+
 def wake(frm, to, text, entry):
     cli = entry.get("cli")
     if entry.get("transport") == "acp":
@@ -955,9 +1022,7 @@ def wake(frm, to, text, entry):
         # issue #554: without `agent` the turn runs as OpenCode's default build agent, with neither the role's prompt
         # nor its deny rules, and nothing in it says to read the inbox. A second part asks for that; the first stays the
         # exact text opencode_confirm looks for in the session log.
-        doc = {"parts": [{"type": "text", "text": "[fleet message from %s] %s" % (frm, text)},
-                         {"type": "text", "text": OPENCODE_WAKE_HINT if has_mesh(to, entry) else
-                          OPENCODE_WAKE_HINT + " (no peer_inbox tool? read %s)" % _inbox_path(to)}]}
+        doc = {"parts": opencode_parts(frm, to, text, entry, _newest_unread_time(frm, to))}
         agent = launch_agent(to)
         if agent:
             doc["agent"] = agent
@@ -1647,7 +1712,8 @@ def _claude_prompt_row(screen, cy):
 
 # one pointer, squashed (whitespace dropped). The sender is a lane name or `?`, so two pointers glued together never
 # read as one (a lazy `\S+?` used to match `...readit[fleet]messagefrom...`, issue #150)
-_PTR_ONE = r"\[fleet\]messagefrom[A-Za-z0-9._?-]+:runpeer_inboxtoreadit(?:\(nopeer_inboxtool\?read[^()\[\]]+\))?"
+_PTR_ONE = (r"\[fleet\]messagefrom[A-Za-z0-9._?-]+:runpeer_inboxtoreadit(?:\(sent\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\))?"
+            r"(?:\(nopeer_inboxtool\?read[^()\[\]]+\))?")  # issue #776: the optional send time
 _POINTER = re.compile("^%s$" % _PTR_ONE)
 _POINTERS = re.compile("^(?:%s)+$" % _PTR_ONE)
 
@@ -2766,7 +2832,23 @@ def _inbox_message_read(to, message_key):
     return cursor > 0 and any(row.get("id") == message_key for row in _decision_inbox_rows(to, cursor))
 
 
-def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None, wake_self=False, reopen=True):
+def native_reply(frm, to, ts, typed):
+    """deliver()'s result when a Claude -> Claude send rides SendMessage. The receiving lane sees only the SendMessage
+    text, so it asks for the row's own send time up front (#776). typed: the target's pane may get a typed pointer."""
+    grace = int(_env_float("FLEET_NATIVE_GRACE", NATIVE_GRACE))
+    same = ("to=\"%s\" and this same text, starting with `[sent %s] ` (for a decision or an answer, the question or "
+            "answer line)" % (to, ts))
+    if not typed:
+        return ("delivered %s -> %s (inbox written; %s's pane never gets typed keys. Now call SendMessage with %s: it "
+                "is the only thing that wakes %s, and the mirror hook links it to this inbox line. Without it, only a "
+                "tmux notice is left after %ds)" % (frm, to, to, same, to, grace))
+    return ("delivered %s -> %s (inbox written; no typed wake into a Claude pane. Now call SendMessage with %s: it "
+            "reaches %s natively without touching its input box, and the mirror hook links it to this inbox line. If no "
+            "SendMessage follows within %ds, a typed pointer goes once %s's input is empty)" % (frm, to, same, to, grace,
+                                                                                               to))
+
+
+def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=None, wake_duplicate=None, message_key=None, wake_existing=False, steps=None, wake_self=False, reopen=True, sent_at=None):
     """Append to inbox/<to>.jsonl, then wake by roster cli. Returns a result string.
 
     A stable message_id suppresses a duplicate inbox append. The default keeps relay replay's damage
@@ -2814,7 +2896,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             import fleet_desks_retired  # live_name put this directory on the path
             return fleet_desks_retired.forward(frm, to, text, record_only=record_only, message_id=message_id,
                                                wake_duplicate=wake_duplicate, message_key=message_key,
-                                               wake_existing=wake_existing, steps=steps)
+                                               wake_existing=wake_existing, steps=steps, sent_at=sent_at)
         to = mapped
     ts = now()
     path = _inbox_path(to)
@@ -2827,6 +2909,8 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             return "%s %s -> %s (inbox already written)" % (status, frm, to)
     msg_id = message_key or message_id or "%s-%s-%d" % (ts, to, len(_read_lines(path)) + 1)
     rec = {"id": msg_id, "at": ts, "from": frm, "to": to, "text": text}
+    if sent_at:  # issue #776: a relayed line keeps the sender fleet's send time; `at` stays the receive time
+        rec["sentAt"] = sent_at
     entry = roster.get(to)
     repick_socket()  # issue #723: a sender older than the move to the fleet's own socket asks the right server
     is_stopped = stopped(entry, to)
@@ -2882,16 +2966,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
     if native:
         spawn_waker(to)  # safety net: a typed wake after the grace, once the input is empty, if no SendMessage came
         log("deliver %s -> %s native pending (no typed wake)" % (frm, to))
-        if no_type(entry):
-            return ("delivered %s -> %s (inbox written; %s's pane never gets typed keys. Now call SendMessage with "
-                    "to=\"%s\" and this same text (for a decision or an answer, the question or answer line): it is "
-                    "the only thing that wakes %s, and the mirror hook links it to this inbox line. Without it, only a "
-                    "tmux notice is left after %ds)" % (frm, to, to, to, to,
-                                                        int(_env_float("FLEET_NATIVE_GRACE", NATIVE_GRACE))))
-        return ("delivered %s -> %s (inbox written; no typed wake into a Claude pane. Now call SendMessage with "
-                "to=\"%s\" and this same text (for a decision or an answer, the question or answer line): it reaches %s "
-                "natively without touching its input box, and the mirror hook links it to this inbox line. If no SendMessage follows within %ds, a typed pointer goes once "
-                "%s's input is empty)" % (frm, to, to, to, int(_env_float("FLEET_NATIVE_GRACE", NATIVE_GRACE)), to))
+        return native_reply(frm, to, ts, not no_type(entry))
     if not entry:
         log("deliver %s -> %s queued (no live lane)" % (frm, to))
         return "queued (no live lane): %s -> %s" % (frm, to)
@@ -4711,9 +4786,7 @@ def t_peer_inbox(args):
         if (load_roster().get(name) or {}).get("cli") == "opencode" and not args.get("all"):
             return "no unread messages (one that came as a [fleet message from ...] prompt is not repeated; all=true lists it)"
         return "no unread messages"
-    return "\n".join("[%s] from %s%s: %s" % (m.get("at", ""), m.get("from", "?"),
-                                          " (native copy)" if m.get("via") == "native" else "", m.get("text", ""))
-                     for m in msgs)
+    return "\n".join(inbox_line(m) for m in msgs)
 
 
 ALLOW_TYPES = ("pick", "edit", "own", "snooze", "refuse")
@@ -7384,7 +7457,7 @@ def main(argv):
         return reopen_follow(argv[2], int(argv[3]))
     if cmd == "inbox" and len(argv) == 3:
         for m in read_inbox(argv[2]):
-            print("[%s] from %s: %s" % (m.get("at", ""), m.get("from", "?"), m.get("text", "")))
+            print(inbox_line(m))
         return 0
     if cmd == "mirror":  # PostToolUse hook: stdin is the hook JSON; always exit 0 so a hook never blocks a send
         try:

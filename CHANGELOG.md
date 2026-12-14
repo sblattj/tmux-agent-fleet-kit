@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Every peer message carries the kit-stamped UTC send time, and every reader sees it (fixes #776). Lanes were writing guessed clock times in their reports because the time never reached them on the path they read. `peer_inbox` and `fleet inbox` now print `[sent <UTC>, <age> ago] from X: ...`; the typed pointer ends with `(sent <UTC>)` of the newest unread line from that sender (the pointer matcher takes old and new pointers, and the sender `fleet burn` reads stays whole); an OpenCode wake carries it in its hint part, so the first part `opencode_confirm` looks for is unchanged; a Claude to Claude `peer_send` asks the sender to start its `SendMessage` with `[sent <UTC>]`, the inbox row's own time. A relayed message keeps the sender fleet's send time as `sentAt` in the sealed body (a time ahead of this clock is clamped, anything but a strict UTC stamp is dropped), so its age no longer starts at the relay round; a message from an older sender falls back to the receive time, and an older receiver ignores the new key. New `test_peer_send_time.py`.
+
 ## v1.0.19 (2026-12-14)
 
 ### Added
