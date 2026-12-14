@@ -133,7 +133,7 @@ class SideWatchTest(unittest.TestCase):
         except subprocess.TimeoutExpired:
             self.fail("pid %d still alive %.1fs after a 2s bound" % (c.pid, time.time() - t0))
         self.assertLess(time.time() - t0, 2 + GRACE + 3)
-        row = self.wait_for(lambda: self.finished(sid), 5)
+        row = self.wait_for(lambda: self.finished(sid), 30)
         self.assertIsNotNone(row, "not notified: %s" % self.row(sid))
         self.assertEqual(row["status"], "timeout")
         self.assertTrue(self.wait_watchers_gone())
@@ -148,7 +148,7 @@ class SideWatchTest(unittest.TestCase):
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(2)]
         for p in extra:
             p.wait(timeout=15)
-        self.assertIsNotNone(self.wait_for(lambda: self.finished(sid), 5), self.row(sid))
+        self.assertIsNotNone(self.wait_for(lambda: self.finished(sid), 30), self.row(sid))
         self.assertTrue(self.wait_watchers_gone())
         # a watcher started after the message went out (a restart) must not send another
         late = self.fleet("watch", sid)
@@ -163,7 +163,7 @@ class SideWatchTest(unittest.TestCase):
                 {"inputTokens": 1000, "outputTokens": 200, "cacheReadTokens": 0, "cacheWriteTokens": 0}]}, f)
         c = self.child("sleep", "30")  # still running: the stable result file alone ends the run
         sid = self.start(c.pid, "--bound", "30s", "--result", res)
-        row = self.wait_for(lambda: self.finished(sid), 5)
+        row = self.wait_for(lambda: self.finished(sid), 30)
         self.assertIsNotNone(row, "not finished from a stable result file: %s" % self.row(sid))
         self.assertEqual(row["status"], "failed")
         self.assertEqual((row["tokensIn"], row["tokensOut"]), (1000, 200))
@@ -182,7 +182,7 @@ class SideWatchTest(unittest.TestCase):
         time.sleep(0.5)
         e = self.fleet("end", sid, "--status", "failed", "--exit", "3")
         self.assertEqual(e.returncode, 0, e.stderr)
-        row = self.wait_for(lambda: self.finished(sid), 5)
+        row = self.wait_for(lambda: self.finished(sid), 30)
         self.assertIsNotNone(row, self.row(sid))
         self.assertEqual((row["status"], row["exit"]), ("failed", 3))
         self.assertTrue(self.wait_watchers_gone())

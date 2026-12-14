@@ -245,6 +245,8 @@ class BrowserJobTests(unittest.TestCase):
         self.assertEqual(self.lines("starts"), [])
         self.config()  # control: the same request with the opt-in on
         self.request()
+        # the session writes its starts line once its pane runs, after the request returns (#738)
+        self.until("a session start", lambda: self.lines("starts"))
         self.assertEqual(len(self.lines("starts")), 1)
 
     def test_whole_run_results_idle_stop_and_next_session(self):
@@ -274,6 +276,7 @@ class BrowserJobTests(unittest.TestCase):
             out, err = p.communicate(timeout=90)
             self.assertEqual(p.returncode, 0, out + err)
         self.assertEqual(len(self.jobs()), 6)
+        self.until("a session start", lambda: self.lines("starts"))  # written from its pane, after the requests (#738)
         self.assertEqual(len(self.lines("starts")), 1, self.log())
         self.assertEqual(len(self.supervisors()), 1)
         (self.state / "auto").touch()  # a wake gets all six done by that one session

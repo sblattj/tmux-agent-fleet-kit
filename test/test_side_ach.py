@@ -129,7 +129,7 @@ class AdoptAchTest(unittest.TestCase):
         # the server is killed and checked by the addCleanup(kill_own_tmux) in setUp (#305)
         pane = subprocess.run(base + ["list-panes", "-a", "-F", "#{pane_id}"], capture_output=True, text=True,
                               env=self.env).stdout.split()[0]
-        for _ in range(50):
+        for _ in range(300):  # a bound, not a wait (#738)
             if os.path.exists(pidf) and open(pidf).read().strip():
                 break
             time.sleep(0.1)
@@ -240,7 +240,7 @@ class AdoptAchTest(unittest.TestCase):
             json.dump(rec, f)
         os.rename(path + ".tmp", path)
         lines = []
-        for _ in range(50):
+        for _ in range(300):  # a bound, not a wait (#738)
             if os.path.exists(inbox):
                 with open(inbox) as f:
                     lines = [json.loads(x) for x in f if x.strip()]

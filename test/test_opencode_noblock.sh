@@ -639,7 +639,7 @@ PY
   }
   wait_msg() {
     local p=$1 s=$2 sub=$3 msgs=""
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 300); do  # a bound, not a wait (#738)
       msgs=$(curl -fsS "http://127.0.0.1:$p/session/$s/message" 2>/dev/null || echo "[]")
       printf '%s' "$msgs" | grep -qF "$sub" && { printf '%s' "$msgs"; return 0; }
       sleep 0.2

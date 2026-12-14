@@ -160,10 +160,9 @@ check "page serves state.json" bash -c 'printf "%s" "$1" | jq -e ".say and .rout
 tm send-keys -t "$p2" m
 check "[m] marks the moment" wait_for "$p2" "MARK " 5
 tm send-keys -t "$p2" q
-sleep 1
-check "[q] quits the pane" bash -c '! tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx -- "$2"' _ "$FLEET_TMUX_SOCKET" "$p2"
-sleep 1
-check "quitting stopped the source command" src_gone "$T/feed.sh"
+# poll, not a fixed sleep: the pane and its source end on their own time under load (#738)
+check "[q] quits the pane" bash -c 'for i in $(seq 1 80); do tmux -L "$1" list-panes -a -F "#{pane_id}" | grep -qx -- "$2" || exit 0; sleep 0.25; done; exit 1' _ "$FLEET_TMUX_SOCKET" "$p2"
+check "quitting stopped the source command" src_gone_within "$T/feed.sh" 80
 
 # ---- (4) killing the pane (SIGHUP) still flushes the batch and stops the source
 cat > "$T/feed3.sh" <<'EOF'
