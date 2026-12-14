@@ -6,6 +6,7 @@ a splice shows up as a submitted `good morni[fleet] message from ...` line.
 """
 import importlib.util
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -55,6 +56,15 @@ def _wait(pred, timeout=8.0, step=0.1):
             return v
         time.sleep(step)
     return pred()
+
+
+SENT = re.compile(r" \(sent \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\)")
+
+
+def unsent(text):
+    """A pointer without its send time (#776): a later line from the same sender moves the time `note()` reads, and
+    the time itself is tested in test_mesh.py and test_peer_send_time.py."""
+    return SENT.sub("", text)
 
 
 @unittest.skipUnless(shutil.which("tmux"), "needs tmux")
@@ -122,10 +132,14 @@ class WakeSpliceTest(unittest.TestCase):
 
     def submitted(self):
         with open(self.log) as f:
+            return [unsent(ln[len("SUBMIT:"):].rstrip("\n")) for ln in f if ln.startswith("SUBMIT:")]
+
+    def raw_submitted(self):
+        with open(self.log) as f:
             return [ln[len("SUBMIT:"):].rstrip("\n") for ln in f if ln.startswith("SUBMIT:")]
 
     def note(self):
-        return mesh.wake_note("alpha", "cl", {"cli": "claude"})
+        return unsent(mesh.wake_note("alpha", "cl", {"cli": "claude"}))
 
     def test_wake_never_splices_into_typed_input(self):
         self.tm("send-keys", "-t", self.pane, "-l", "good morni")  # the human, mid-word
@@ -248,7 +262,8 @@ class WakeSpliceTest(unittest.TestCase):
         self.assertFalse(mesh.deliver("alpha", "cl", "cli body").count("SendMessage"))
         _wait(lambda: self.submitted(), timeout=3)
         self.assertEqual(self.submitted(), [self.note()], "control: the CLI send got the plain guarded wake")
-        first = self.submitted()  # issue #776: it names the send time of the line it woke for
+        first = self.submitted()
+        self.assertRegex(self.raw_submitted()[0], SENT)  # issue #776: the typed pointer names a send time
         res = mesh.call_tool("peer_send", {"to": "cl", "text": "the body"})["content"][0]["text"]
         self.assertIn("SendMessage", res)
         rec = json.loads(open(os.path.join(self.state, "inbox", "cl.jsonl")).readlines()[-1])
@@ -565,10 +580,14 @@ class VimNormalWakeTest(unittest.TestCase):
 
     def submitted(self):
         with open(self.log) as f:
+            return [unsent(ln[len("SUBMIT:"):].rstrip("\n")) for ln in f if ln.startswith("SUBMIT:")]
+
+    def raw_submitted(self):
+        with open(self.log) as f:
             return [ln[len("SUBMIT:"):].rstrip("\n") for ln in f if ln.startswith("SUBMIT:")]
 
     def note(self):
-        return mesh.wake_note("ORCHESTRATOR", "cl", mesh.load_roster()["cl"])
+        return unsent(mesh.wake_note("ORCHESTRATOR", "cl", mesh.load_roster()["cl"]))
 
     def test_control_typed_keys_in_normal_mode_leave_the_issue_38_fragment(self):
         # the fixture must reproduce the live failure, or the tests below prove nothing
