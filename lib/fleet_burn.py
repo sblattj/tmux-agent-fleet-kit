@@ -926,6 +926,10 @@ def show(d, every):
 
 
 def main(argv):
+    if argv[:2] == ["kiro", "record"]:  # issue #743: Kiro's plan reading for view 5 (kiro-cli /usage, no model call)
+        import fleet_kiro_usage
+
+        return fleet_kiro_usage.main(argv[2:], to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time())
     if argv and argv[0] in ("hourly", "top", "weekly"):
         import fleet_token_reports
 
@@ -933,7 +937,8 @@ def main(argv):
     if any(a not in ("--json", "--all") for a in argv):
         ok = argv in (["-h"], ["--help"], ["help"])
         print("usage: fleet burn [--all] [--json]   (read-only: tokens per lane and desk, no model call)\n"
-              "       fleet burn hourly|top|weekly --help",
+              "       fleet burn hourly|top|weekly --help\n"
+              "       fleet burn kiro record --help   (save Kiro's plan reading for the info pane, #743)",
               file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 2
     d = report(to_epoch(os.environ.get("FLEET_BURN_NOW")) or time.time())

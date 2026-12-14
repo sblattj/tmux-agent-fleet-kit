@@ -15,8 +15,9 @@ stale: it shows what was used and how old the reading is, never a share left.
             `ach quota --json`'s 7d row
   standby   the account vault's usage.json                 the same
   codex     weekly(): the kit's rollout reading and ach's  the same
-  kiro      no reader                                      credits (fleet_burn.kiro_credits, view 1's reader), every
-                                                           Kiro roster lane, live or parked
+  kiro      kiro-usage.json, which `fleet burn kiro record`  that reading (account-wide), plus the lanes' credits
+            saves from kiro-cli /usage (the schedule's      (fleet_burn.kiro_credits, view 1's reader), every Kiro
+            kiro-usage job, #743), else no reader          roster lane, live or parked
   opencode  no reader                                      no reader
   agy       no reader (issue #662)                         no reader
 
@@ -230,22 +231,56 @@ def rows(now, m, roster, settings=None, vault=None):
                 e = (roster or {}).get(u)
                 if isinstance(e, dict):
                     credits += burn.kiro_credits(e) or []
-            row = {"id": "sub:kiro", "name": "kiro", "limit": NO_READER, "left": NO_READER, "reset": NO_READER,
-                   "users": users, "source": "Kiro session usage_summary rows (credits)", "stale": False,
-                   "reader": False, "why": None, "used": None, "age": None}
-            if credits:
-                c = burn.credit_sums(credits, now)
-                row["credits"] = c
-                row["age"] = max(0, int(now - max(t for t, _ in credits)))
-            else:
-                row["why"] = NO_READING
-            out.append(row)
+            out.append(kiro_row(now, users, credits))
         else:
             name = cli if not dep["provider"] or dep["provider"] == cli else "%s %s" % (cli, dep["provider"])
             out.append({"id": "sub:%s:%s" % (cli, dep["provider"] or ""), "name": name, "limit": NO_READER,
                         "used": None, "left": NO_READER, "reset": NO_READER, "age": None, "users": users,
                         "source": None, "stale": False, "reader": False, "why": NO_READER})
     return out
+
+
+KIRO_STATES = {"no login": "kiro-cli is not logged in (AUTH fixes a login: fleet auth ask)",
+               "no kiro": "kiro-cli is not on the schedule's PATH"}
+
+
+def kiro_row(now, users, credits):
+    """The kiro row (issue #743): limit, used, left and reset from the plan reading `fleet burn kiro record` saved
+    (fleet_kiro_usage; account-wide, every Kiro use on the login, not only the fleet's lanes), plus the lanes' own
+    credits from their session rows. A reading from before its reset is stale: it shows what was used, never what is
+    left. A check that found no login or no kiro-cli keeps the last reading and says so in the detail; with no reading
+    the row says it where #686's said no reader."""
+    import fleet_burn as burn
+    import fleet_kiro_usage as ku
+    row = {"id": "sub:kiro", "name": "kiro", "limit": NO_READER, "left": NO_READER, "reset": NO_READER,
+           "users": users, "source": "Kiro session usage_summary rows (credits)", "stale": False,
+           "reader": False, "why": None, "used": None, "age": None}
+    if credits:
+        row["credits"] = burn.credit_sums(credits, now)
+        row["age"] = max(0, int(now - max(t for t, _ in credits)))
+    got = ku.load_raw() or {}
+    state = got.get("state") if got.get("state") in KIRO_STATES else None
+    r = ku.reading(got)
+    if state:
+        row["note"] = "last check: %s, %s" % (state, KIRO_STATES[state])
+    if r is None:
+        if state:
+            row.update(limit=state, left=state, reset=state)
+        if not credits:
+            row["why"] = state or NO_READING
+        return row
+    at, resets = _secs(r.get("at")), _secs(r.get("resetsAt"))
+    pct = _num(r.get("percent"))
+    pct = round(100.0 * r["used"] / r["plan"], 1) if pct is None else pct
+    row.update(reader=True, limit="%g credits/month" % r["plan"], age=max(0, int(now - at)) if at else None,
+               source="kiro-cli /usage (fleet burn kiro record, %s), lanes: Kiro session usage_summary rows"
+               % ku.path(), account={"used": r["used"], "plan": r["plan"], "percent": pct})
+    if resets is not None and resets <= now:
+        row["stale"] = True
+        return row
+    row["left"] = "%g (%s)" % (round(max(0.0, r["plan"] - r["used"]), 2), _pct(max(0.0, 100 - pct)))
+    row["reset"] = max(0, int(resets - now)) if resets is not None else "?"
+    return row
 
 
 # ---------------------------------------------------------------- text
@@ -257,7 +292,12 @@ def _pct(v):
 def cells(r):
     """{limit, used, left, reset, read}: the row's five values as text."""
     import fleet_info_pieces as pieces
-    if r.get("credits"):
+    if r.get("account"):  # issue #743: Kiro's plan reading, account-wide, with the lanes' own credits beside it
+        a = r["account"]
+        used = "%g (%s)" % (round(a["used"], 2), _pct(a["percent"]))
+        if r.get("credits"):
+            used += ", lanes %g 24h, %g so far" % (r["credits"]["h24"], r["credits"]["total"])
+    elif r.get("credits"):
         used = "%g credits 24h, %g so far" % (r["credits"]["h24"], r["credits"]["total"])
     elif r["used"] == "-":
         used = "-"
@@ -303,4 +343,5 @@ def detail(r, width=80):
     return ["  %s" % r["name"],
             "  limit  %s" % c["limit"], "  used   %s" % c["used"], "  left   %s" % c["left"],
             "  reset  %s" % c["reset"], "  read   %s" % c["read"],
-            "  from   %s" % (r.get("source") or NO_READER), "  used by %s" % (who or "?")]
+            "  from   %s" % (r.get("source") or NO_READER), "  used by %s" % (who or "?")] + \
+        (["  %s" % r["note"]] if r.get("note") else [])

@@ -49,7 +49,8 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_CODEX_UI_MAX | `120` | the hard bound, in seconds, for a codex start whose screen still shows startup progress (`Waiting for startup`, MCP servers booting, loading): it keeps waiting past `FLEET_CODEX_UI_WAIT` up to this (issue #679) |
 | FLEET_REOPEN_WAIT | `180` | seconds a sender (`peer_send`, `fleet send`) waits on a message's automatic reopen (`fleet reopen NAME --for-message`, run by `deliver` in `lib/fleet_mesh.py`). A reopen that takes longer is not killed: it goes on in its own session, logging to `$FLEET_STATE/log/reopen/`, the send reports it as still running, and a follower sends the lane one inbox pointer once it is live again (issue #679) |
 | FLEET_CODEX_MODEL_CHECK | on | `0` turns off the codex model check of `fleet launch`, `fleet desks up` and `fleet doctor install` (issue #669, `lib/fleet_codex_model.py`; timeouts FLEET_CODEX_VERSION_TIMEOUT 3 s, FLEET_CODEX_MODELS_TIMEOUT 15 s) |
-| FLEET_KIRO_BIN | `kiro-cli` | Kiro binary (tests point it at a stub) |
+| FLEET_KIRO_BIN | `kiro-cli` | Kiro binary (tests point it at a stub); also the one `fleet burn kiro record` runs (#743) |
+| FLEET_KIRO_USAGE | `$FLEET_STATE/kiro-usage.json` | where `fleet burn kiro record` saves Kiro's plan reading and view 5 reads it (issue #743) |
 | KIRO_HOME | `~/.kiro` | Kiro's global dir (sessions, leases, agents, settings, steering); passed to kiro lanes when set; read by install/kiro.sh and bin/fleet-lifecycle |
 | FLEET_KIRO_GOAL_MAX | `20` | kiro goal mode rewrites `/goal ` to `/goal --max N `; positive integer (Kiro's own default is 5, DOC) |
 | FLEET_AGY_BIN | `agy` | Antigravity CLI binary (tests point it at a stub) |
@@ -183,8 +184,12 @@ started-on-1.json      {"version": "1.0.0"}: this fleet started on 1.x, so `flee
                        Edit it only when `fleet update` says so (#505)
 schedule/              `fleet schedule`: run.lock, hold (after `stop`), and per job NAME.lock, NAME.json (last run), NAME.out, NAME.err
 night.json             {"on", "since", "by", "desks", "lanes", "autoPrior", "offAt", "offBy", "left"} of `fleet night` (issue #269)
-auto.json              {"watch"|"learn"|"listen": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
+auto.json              {"watch"|"learn"|"listen"|"kiro-usage": {"on": false, "since", "until": ISO|null, "by", "why"}} (issue #142): no file or no
                        entry = automation on; a past "until" reads as on (`fleet auto`, lib/fleet_auto.py)
+kiro-usage.json        {"at", "used", "plan", "percent", "resetsAt", "checkedAt", "state"} (issue #743, lib/fleet_kiro_usage.py):
+                       Kiro's plan reading from `fleet burn kiro record`, numbers and fixed words only; `state` is
+                       `ok`, `no login` or `no kiro`, the reading keys stay from the last good one
+kiro-usage-run/        the empty cwd `fleet burn kiro record` runs kiro-cli from (issue #743)
 watch/suggested.json   {"at", "windowDays", "cap", "default", "accounts": {LOGIN: {"private", "restricted", "repos": [{"repo",
                        "score", "commits", "prs", "reviews"}]}}} (0600, issues #149/#166, lib/fleet_watch_active.py): the
                        SUGGESTED repos; no effect until accepted. A kit upgraded from #149 reads watch/active-repos.json as the
@@ -2254,6 +2259,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   the clock for tests.
 - Each flip appends `{"kind": "auto", "at", "by", "desk", "on", "until", "text"}` to `decisions-log.jsonl` (no `id`,
   no `verbatim`, so LEARN sync skips it). `by` = `$FLEET_NAME`, else `human` (`ui` from the page).
+- `kiro-usage` (#743) is a job switch, not a desk: `fleet auto off|on|status kiro-usage` takes it by name, `all` never
+  includes it (so night mode and cost mode leave it alone), and `fleet burn kiro record` without `--force` or `--stdin`
+  skips while it is off.
 - Python API for the gates: `fleet_auto.is_on(desk)`, `state(desk)`, `why_skipped(desk, what)` (the one line a skipped
   path prints), `set_auto(which, on, for_=None, why=None, by=None)`.
 - Off stops: WATCH = the scheduled `fleet watch run` loop and `fleet probe due --start`; LISTEN (#208) = the live-nudge
@@ -2516,6 +2524,31 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `tmux -S <$TMUX socket> select-pane -t $TMUX_PANE -T BURN` once; the socket is the `$TMUX` socket, or
   `$FLEET_TMUX_SOCKET_PATH` only when `$TMUX` is a lane's decoy (`.../no-fleet-server`, #680), so a variable inherited
   from a lane never aims the pane at another server (#720); FLEET_TMUX_SOCKET is not used for it.
+
+### fleet burn kiro record (lib/fleet_kiro_usage.py, issue #743)
+
+- `fleet burn kiro record [--if-older SECS] [--stdin] [--force] [--timeout S] [--json]`: runs
+  `$FLEET_KIRO_BIN chat --v2 --no-interactive /usage` (default `kiro-cli`; V2 runs `/usage` as a command with no model
+  turn, the default V3 engine would send it to the model), stdin closed, `NO_COLOR=1 TERM=dumb`, `KIRO_API_KEY`
+  removed, cwd `$FLEET_STATE/kiro-usage-run`, time limit `--timeout` (60 s). Never retried, never another engine.
+- Parse: ANSI stripped, `Credits (USED of PLAN covered in plan)[, P%]` (commas allowed; P from USED/PLAN when absent)
+  and `resets on YYYY-MM-DD` (UTC midnight). Saves `kiro-usage.json` (State layout) atomically.
+- Exit 0: saved; `skipped: ...` (`fleet auto off kiro-usage` without `--force`, no Kiro lane on the roster live or
+  parked and no Kiro role in roles.toml, or `--if-older` and the later of `at`/`checkedAt` younger than SECS); kiro-cli
+  missing (`state: no kiro`); a nonzero exit whose output says `not logged in` or `kiro-cli login` (`state: no login`,
+  the message points at AUTH). Those two keep the last reading's numbers. Exit 1, file unchanged: a time-out, another
+  nonzero exit, or output with no Credits line, stderr `no reading: <why>`. So the schedule's three-failures ping only
+  fires for a real fault, never for a login.
+- Sessions: kiro-cli leaves `<id>.json` and `<id>.jsonl` under `${KIRO_HOME:-~/.kiro}/sessions/cli` for each one-shot
+  chat. The recorder removes only pairs new since its start whose `.json` names its run dir as `cwd` and whose
+  `.jsonl` is missing or empty.
+- `--stdin` parses piped `/usage` text and skips the switch, user and age checks. `--json`: `{ok, message, saved}`.
+- `fleet schedule` job `kiro-usage`: `fleet burn kiro record --if-older 840`, every 900 s, limit 120 s; the schedule passes `KIRO_HOME` and `FLEET_KIRO_BIN` on to it.
+- View 5's kiro row (`fleet_usage_subs.kiro_row`): with a reading, limit `PLAN credits/month`, used
+  `USED (P%), lanes H24 24h, TOTAL so far` (lanes from `fleet_burn.kiro_credits`), left `PLAN-USED (100-P%)`, reset
+  from `resetsAt`, age from `at`; a `resetsAt` at or before now is stale (used only, never left). No reading: the #686
+  row (`no reader`, lanes' credits), or the state word (`no login`, `no kiro`) in limit, left and reset. The detail
+  adds `last check: <state>, <why>` for those states. The pane never runs kiro-cli.
 
 ### fleet lane-view (lib/fleet_lane_view.py, issue #430)
 

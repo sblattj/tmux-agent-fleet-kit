@@ -37,7 +37,7 @@
 #   fleet show IMAGE [--text SUMMARY]                  draw an image in this pane: real image (Kitty placeholders) when every
 #                                                       viewer can see it, block art otherwise (mosh), always a text line;
 #                                                       FLEET_GFX=auto|kitty|symbols|text; never sets a tmux option (bin/fleet-show)
-#   fleet auto on|off|status [watch|learn|listen|all] [--for D]   WATCH/LEARN/LISTEN automated ticks (lib/fleet_auto.py, #142)
+#   fleet auto on|off|status [watch|learn|listen|all|kiro-usage] [--for D]   WATCH/LEARN/LISTEN automated ticks, the kiro-usage job (lib/fleet_auto.py, #142, #743)
 #   fleet roles show|get|check|path                     the box's per-role settings, roles.toml (lib/fleet_roles.py, #143)
 #   fleet cost-mode on|off|status [--json]              cost saving preset over roles.toml + WATCH/LEARN auto (lib/fleet_cost_mode.py, #147)
 #                                                       on [PART...]: model wake idle_park auto | all; no PART keeps every model (#267)

@@ -1,9 +1,10 @@
-"""fleet auto (issue #142): one switch for WATCH's, LEARN's and LISTEN's automated work, on by default.
+"""fleet auto (issue #142): one switch for WATCH's, LEARN's and LISTEN's automated work, on by default (and one
+for the schedule's kiro-usage job, #743).
 
-  fleet auto status [watch|learn|listen|all] [--json]   each desk's state: `auto: on`, or
+  fleet auto status [watch|learn|listen|all|kiro-usage] [--json] each desk's state: `auto: on`, or
                                                       `auto: off (since 14:02, back on at 16:02)`
-  fleet auto off [watch|learn|listen|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns it back on by itself
-  fleet auto on  [watch|learn|listen|all]             back on now
+  fleet auto off [watch|learn|listen|all|kiro-usage] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns it back on by itself
+  fleet auto on  [watch|learn|listen|all|kiro-usage]  back on now
 
 The desk defaults to all. What "off" stops:
   watch: the scheduled `fleet watch run` loop's feed sources (GitHub, trackers, programs).
@@ -14,7 +15,9 @@ The desk defaults to all. What "off" stops:
           "migratedFrom": "watch"), prints one WARN on stderr and logs the flip, so `fleet auto off watch` from
           before still holds for LISTEN once. Every write keeps a listen key, so the copy never happens again.
   learn: `fleet learn sync` run on its own (LEARN's source mining) and WATCH's LEARN-ITEM hand-offs to LEARN.
-What it does not stop: explicit commands (`fleet watch run --once`, `fleet watch poll-now NAME`, `fleet probe start`,
+  kiro-usage (issue #743): the schedule's `fleet burn kiro record`, Kiro's plan reading for the info pane. A job, not
+          a desk: `all` (and so night mode and cost mode) leaves it alone; name it: `fleet auto off kiro-usage`.
+What it does not stop: explicit commands (`fleet burn kiro record --force`, `fleet watch run --once`, `fleet watch poll-now NAME`, `fleet probe start`,
 `fleet learn sync --force`), messages a lane sends by hand, and the desks themselves (they stay up and read their
 inboxes).
 
@@ -41,6 +44,7 @@ import fleet_mesh as mesh  # noqa: E402
 import fleet_stale as stale  # noqa: E402
 
 DESKS = ("watch", "learn", "listen")
+JOBS = ("kiro-usage",)  # issue #743: a switch for one schedule job; never part of `all`
 
 
 def now():
@@ -90,8 +94,8 @@ def _desks(which):
     which = (which or "all").lower()
     if which == "all":
         return list(DESKS)
-    if which not in DESKS:
-        raise ValueError("unknown desk %r (watch|learn|listen|all)" % which)
+    if which not in DESKS + JOBS:
+        raise ValueError("unknown desk %r (watch|learn|listen|all, or kiro-usage)" % which)
     return [which]
 
 

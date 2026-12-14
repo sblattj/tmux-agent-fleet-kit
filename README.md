@@ -770,7 +770,7 @@ Top to bottom it draws two header lines (the fleet's last hour and 24 hours of o
 - **2 calls**: the grouped calls of `fleet decisions lc --tui`, drawn by the same code. A letter answers the selected call through `fleet decisions pick`, a call that posts asks y/n first, and Space takes the rec.
 - **3 outbox**: OUTBOX's drafts with their channel, target, state and age; the detail shows the text and what a send does. The pane never sends.
 - **4 desks**: each desk's last hour and 24 hours and what it does; the detail adds its unread inbox count and park policy.
-- **5 usage**: the fleet totals, the weekly bars, the top five lanes by 24 hours (the detail shows the selected one's last 12 hours), the account pieces (5h and 7d used per account with the time to the reset, the active account and the other accounts' 7d use), and one row per subscription or account the box depends on. That list comes from roles.toml `[cli]` for the worker and each desk plus every roster lane, live or parked: the active Claude account and the other vaulted ones, a proxied Claude backend (no plan limit), Codex, Kiro, and opencode and agy by provider. Each row shows limit, used, left, the time to the reset and the reading's age; the detail adds the source and who uses it. `no reader` means the kit can't read that limit (Kiro's limit, opencode, agy), `no reading` means it can but has nothing recorded. Kiro shows its credits from the same reader as view 1, parked Kiro lanes included. An account named by an address shows as `account N`.
+- **5 usage**: the fleet totals, the weekly bars, the top five lanes by 24 hours (the detail shows the selected one's last 12 hours), the account pieces (5h and 7d used per account with the time to the reset, the active account and the other accounts' 7d use), and one row per subscription or account the box depends on. That list comes from roles.toml `[cli]` for the worker and each desk plus every roster lane, live or parked: the active Claude account and the other vaulted ones, a proxied Claude backend (no plan limit), Codex, Kiro, and opencode and agy by provider. Each row shows limit, used, left, the time to the reset and the reading's age; the detail adds the source and who uses it. `no reader` means the kit can't read that limit (opencode, agy), `no reading` means it can but has nothing recorded. Kiro's limit, used, left and reset come from `kiro-cli /usage`, which the schedule's `kiro-usage` job saves every 15 minutes while a Kiro lane or role exists (`fleet burn kiro record`, run on kiro-cli's V2 engine so no model turn or credit is spent; `fleet auto off kiro-usage` stops it). Its used is account-wide, with the lanes' own credits beside it from the same reader as view 1, parked Kiro lanes included. A kiro-cli that is not logged in or not installed shows `no login` or `no kiro` in the row; a login is AUTH's. With no reading yet the row says `no reader` as before. An account named by an address shows as `account N`.
 - **One weekly reading.** The quota line's 7d, the WEEK rows, header line 1 and the subscription rows all read one weekly reading per account: the later of the kit's own (`claude-limits.json` and `burn-weekly.jsonl` for Claude, the rollouts for Codex) and `ach quota --json`'s 7d row. A reading from before the current reset shows as `stale` with what was used and how old it is, never as a share left.
 
 Keys: `1` to `5` or Tab switch views (each keeps its own selection), `j` `k`, the arrows, PgUp PgDn and `g` `G` move, Enter runs the row's action (`fleet attach NAME` for a lane or desk), `?` opens the legend, `r` swaps ROUTE into this spot, `q` asks `quit? y/n`. Tokens only, never money, and `?` is unknown, never zero.
@@ -861,6 +861,7 @@ On a 1.x kit a background loop in the tmux session `<fleet session>-bg` runs the
 | `decisions` | `fleet decisions upkeep` | 180 seconds |
 | `calendar` | `fleet inbox calendar busy`: writes `calendar/busy.json` from the accepted calendar sources; with none on it does nothing ([Calendars](#calendars-596)) | 300 seconds |
 | `calendar-forward` | `fleet inbox calendar forward`: opt-in, off by default; sends scrubbed calendar records to the primary fleet's INBOX ([docs/calendar-forward.md](docs/calendar-forward.md)) | 300 seconds |
+| `kiro-usage` | `fleet burn kiro record --if-older 840`: Kiro's plan reading for the info pane's view 5 (`kiro-cli chat --v2 --no-interactive /usage`, no model turn); does nothing with no Kiro lane or role; `fleet auto off kiro-usage` makes it do nothing | 15 minutes |
 
 ```
 fleet schedule status [--json]   # is it running, and each job's last run; exit 1 when it is down or a job's last run failed
@@ -1781,6 +1782,7 @@ python3 -m unittest test/test_pr_policy.py   # PR action policy (#552): prefille
 python3 -m unittest test/test_overtaken.py   # close a call events overtook: no answer, no wake, every reader agrees (#384)
 python3 -m unittest test/test_calls_ll.py   # `fleet decisions ll`: every open call, one block each, fits 60 and 160 columns (#141, #283); `lc`: one line each, the same ids (#612)
 python3 -m unittest test/test_auto.py test/test_auto_watch.py test/test_auto_learn.py test/test_ui_auto.py   # `fleet auto`: WATCH/LEARN/LISTEN automation on|off, --for, gates, page toggle (#142)
+python3 -m unittest test/test_kiro_usage.py   # `fleet burn kiro record`: Kiro's /usage reading for view 5 with a stand-in kiro-cli, the kiro-usage job and switch (#743)
 python3 -m unittest test/test_side_guard.py   # side runs: decision calls refused, peer_send only to the parent as <parent>/<id>
 python3 -m unittest test/test_watch_serve.py   # WATCH page: loopback + token (403 without), page action = pane key, same state
 python3 -m unittest test/test_probe.py test/test_probe_roles.py   # DECIDE probes: read verbs, calls, nuke/resume, stats, host allow-list
@@ -1983,6 +1985,7 @@ probes (WATCH), the live-call watcher and problem probes (LISTEN), LEARN's sync.
 fleet auto off [watch|learn|listen|all] [--for 2h] [--why TEXT]   stop the automated ticks; --for turns them back on by itself
 fleet auto on [watch|learn|listen|all]                            back on now
 fleet auto status [--json]                                 WATCH auto: off (since 14:02, back on at 16:02)
+fleet auto off kiro-usage                                  stop the schedule's Kiro /usage reading (not part of `all`)
 fleet desks status                                         each desk live or down, plus WATCH/LEARN/LISTEN auto
 ```
 
