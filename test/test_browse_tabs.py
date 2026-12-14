@@ -1963,6 +1963,28 @@ esac
         check([first, inserted, second])
         rebuild_twice([first, inserted, second])
 
+        # A goal row's drop also survives a rebuild through the ledger copy of its dropped row. A row from any other
+        # source (here the decisions log) is kept dropped only by _replay_drops from its drops.jsonl tombstone.
+        said = "PROJ-9 downloads now time out after 45 seconds"
+        (self.state / "decisions-log.jsonl").write_text(json.dumps({
+            "id": "Q72", "at": "2026-01-03T00:00:00Z", "status": "answered", "who": "human", "verbatim": said,
+        }) + "\n")
+
+        def live_said():
+            return [r for r in json.loads(self.fleet("learn", "list", "--json", **opts))
+                    if r["quote"] == said and r["source"]["type"] != "goal"]
+
+        self.assertEqual(len(self.learn_sync(opts)["added"]), 1)
+        row, = live_said()
+        self.fleet("learn", "drop", row["lid"], "--reason", "not a lesson", **opts)
+        self.assertEqual(live_said(), [])
+        for _ in range(2):
+            self.fleet("learn", "rebuild", **opts)
+            self.assertEqual(live_said(), [])
+            self.assertEqual(self.learn_sync(opts)["added"], [])
+            self.assertEqual(live_said(), [])
+        check([first, inserted, second])
+
         # After forget, explicit sync of the same identifiable goal is still idempotent.
         self.fleet("forget", OWNER, **opts)
         check([first, inserted, second])
