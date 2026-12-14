@@ -9,11 +9,16 @@ Live (a private tmux server, `-f /dev/null`, its own socket): the info pane is m
 (fleet_desk_layout.resolve_burn with deska_info_pane on), then joined beside a probe pane that asks for focus events
 (CSI ?1004h) and echoes what it gets. A person's terminal (test/info_pane_terminal.py) is attached through a pty, so
 tmux has a focused client. Checks: the info pane, and only it, has the pane styles (window-style default,
-window-active-style bg=colour17) and the server has focus-events on; select-pane delivers focus events; selecting the
+window-active-style bg=#18202e, roles.toml info_pane_tint's default, #726) and the server has focus-events on; select-pane delivers focus events; selecting the
 info pane draws the FOCUSED row, selecting the probe clears it and leaves the probe's style untouched; in views 1-5
 the screens focused and not are the same text except row 0; a style taken off by hand comes back on the next
 resolve_burn (desks up, layout enable, refresh). The red alert (Q989) takes the row under the bar (Q1012), so both
 show at once.
+
+Tint setting (#726): with no tmux, roles.toml info_pane_tint resolves to #18202e by default, takes a custom colour
+(lowercased), WARNs on a bad value and falls back to the default, and off or none sets window-active-style default;
+live, a resolve_burn applies a custom colour, moves a pane left on colour17 to the default, keeps the default on a bad
+value (WARN and a note), and off takes the tint away while the FOCUSED bar stays.
 
 Run: python3 -m unittest test/test_info_pane_focus.py
 """
@@ -156,6 +161,50 @@ class Frame(unittest.TestCase):
         print("PASS the FOCUSED bar and the red alert show at once: bar row 0, alert row 1 (row 0 with focusbar off)")
 
 
+class TintSetting(unittest.TestCase):
+    """Issue #726: roles.toml info_pane_tint, no tmux: what fleet_desk_layout.focus_styles() gets from each value."""
+
+    def setUp(self):
+        import fleet_desk_layout as d
+        import fleet_roles as r
+        self.d, self.r = d, r
+
+    def styles(self, text):
+        settings, findings, _ = self.r.read(text)
+        colour = self.r.resolve("info_pane_tint", settings=settings)[0]
+        return dict(self.d.focus_styles(colour)), [str(e) for e in findings]
+
+    def test_default_is_slate_navy(self):
+        st, bad = self.styles('deska_info_pane = "on"\n')
+        self.assertEqual(st, {"window-style": "default", "window-active-style": "bg=#18202e"})
+        self.assertEqual(bad, [])
+        self.assertEqual(self.r.KIT_TOP["info_pane_tint"], self.d.DEFAULT_TINT)
+        print("PASS info_pane_tint unset: window-active-style bg=#18202e")
+
+    def test_custom_values(self):
+        for line, want in (('"#2B2B3A"  # a comment after it', "bg=#2b2b3a"), ('"colour236"', "bg=colour236"),
+                           ('"color8"', "bg=color8"), ('"brightblack"', "bg=brightblack"), ('"Blue"', "bg=blue")):
+            st, bad = self.styles("info_pane_tint = %s\n" % line)
+            self.assertEqual((st["window-active-style"], bad), (want, []), line)
+        print("PASS info_pane_tint custom: #rrggbb (lowercased), colourN, colorN and names apply")
+
+    def test_bad_value_warns_and_falls_back(self):
+        for line in ("#2b2b3a", '"colour256"', '"#12345"', '"navy"', '"bg=red"', "17"):
+            st, bad = self.styles("info_pane_tint = %s\n" % line)
+            self.assertEqual(st["window-active-style"], "bg=#18202e", line)
+            self.assertEqual(len(bad), 1, line)
+            self.assertIn("info_pane_tint", bad[0], line)
+        print("PASS info_pane_tint bad (unquoted #, colour256, short hex, unknown name, a style, a number): one "
+              "finding each, the default applies")
+
+    def test_off_and_none_disable(self):
+        for v in ("off", "none", "OFF"):
+            st, bad = self.styles('info_pane_tint = "%s"\n' % v)
+            self.assertEqual(st, {"window-style": "default", "window-active-style": "default"}, v)
+            self.assertEqual(bad, [], v)
+        print("PASS info_pane_tint off/none: window-active-style default (no tint)")
+
+
 class Live(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -203,13 +252,18 @@ class Live(unittest.TestCase):
         return p.stdout
 
     @classmethod
-    def resolve(cls):
-        """What desks up, layout enable and refresh run for the info pane."""
+    def resolve(cls, roles=None):
+        """What desks up, layout enable and refresh run for the info pane. roles: the roles.toml text to run it with
+        (#726), left in place afterwards. Returns the run's stderr."""
+        if roles is not None:
+            with open(cls.T + "/config/roles.toml", "w") as f:
+                f.write(roles)
         code = ("import fleet_desk_layout as d; t = d.fmt('=' + %r + ':', '#{session_id}'); d.resolve_burn(t)"
                 % SESSION)
         p = subprocess.run([sys.executable, "-c", code], cwd=LIB, env=dict(cls.env, PYTHONPATH=LIB),
                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
         assert p.returncode == 0, p.stdout + p.stderr
+        return p.stderr
 
     @classmethod
     def terminal(cls, name):
@@ -266,7 +320,7 @@ class Live(unittest.TestCase):
     def test_1_styles_on_the_info_pane_only(self):
         opts = self.pane_opts(self.info)
         self.assertIn("window-style default", opts)
-        self.assertIn("window-active-style bg=colour17", opts)
+        self.assertEqual(self.active_style(), "bg=#18202e")  # -v: the full list quotes a value with # in it
         self.assertEqual(self.pane_opts(self.probe), "")  # no other pane's style changes
         self.assertEqual(self.tmux("show-options", "-gv", "window-style").strip(), "default")
         self.assertEqual(self.tmux("show-options", "-gv", "window-active-style").strip(), "default")
@@ -289,7 +343,7 @@ class Live(unittest.TestCase):
         self.assertEqual(self.tmux("display", "-p", "-t", self.info, "#{pane_active}").strip(), "1")
         self.unfocused()
         self.assertEqual(self.tmux("display", "-p", "-t", self.info, "#{pane_active}").strip(), "0")
-        self.assertIn("window-active-style bg=colour17", self.pane_opts(self.info))
+        self.assertEqual(self.active_style(), "bg=#18202e")
         self.assertEqual(self.pane_opts(self.probe), "")
         self.focused()  # and back
         self.unfocused()
@@ -312,8 +366,37 @@ class Live(unittest.TestCase):
         self.tmux("set-option", "-p", "-u", "-t", self.info, "window-active-style")
         self.assertNotIn("window-active-style", self.pane_opts(self.info))
         self.resolve()
-        self.assertIn("window-active-style bg=colour17", self.pane_opts(self.info))
+        self.assertEqual(self.active_style(), "bg=#18202e")
         self.assertEqual(self.pane_opts(self.probe), "")
+
+    def active_style(self):
+        return self.tmux("show-options", "-pv", "-t", self.info, "window-active-style").strip()
+
+    def test_5a_tint_setting_applies_on_resolve(self):  # issue #726
+        base = 'deska_info_pane = "on"\n'
+        try:
+            self.assertEqual(self.resolve(base + 'info_pane_tint = "#2B2B3A"\n'), "")
+            self.assertEqual(self.active_style(), "bg=#2b2b3a")
+            self.resolve(base + 'info_pane_tint = "colour236"\n')
+            self.assertEqual(self.active_style(), "bg=colour236")
+            self.tmux("set-option", "-p", "-t", self.info, "window-active-style", "bg=colour17")  # a pre-#726 pane
+            self.resolve(base)
+            self.assertEqual(self.active_style(), "bg=#18202e")
+            err = self.resolve(base + 'info_pane_tint = "colour300"\n')
+            self.assertIn("WARN 1 bad key", err)
+            self.assertIn("info_pane_tint is not a tmux colour; the default #18202e applies", err)
+            self.assertEqual(self.active_style(), "bg=#18202e")
+            self.resolve(base + 'info_pane_tint = "off"\n')
+            self.assertEqual(self.active_style(), "default")
+            self.assertIn("window-style default", self.pane_opts(self.info))
+            self.focused()  # the FOCUSED bar does not depend on the tint
+            self.assertIn("48;5;226", self.screen(self.info, escapes=True).split("\n")[0])
+            self.assertEqual(self.pane_opts(self.probe), "")
+        finally:
+            self.resolve(base)
+        self.assertEqual(self.active_style(), "bg=#18202e")
+        print("PASS info_pane_tint live: custom applies, colour17 moves to #18202e, bad warns and keeps the default, "
+              "off takes the tint away, the FOCUSED bar stays")
 
     def gone(self, why):
         self.assertTrue(wait(lambda: not self.rows(self.info)[0].strip()), why + "\n" + self.screen(self.info))

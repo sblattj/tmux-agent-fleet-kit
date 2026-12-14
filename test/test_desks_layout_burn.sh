@@ -46,7 +46,7 @@ t "on: the burn pane sits left of DECIDE, in ROUTE's spot" test "$(bgeo pane_lef
 t "on: ROUTE is in its own hidden-route window" route_hidden
 eq "on: ROUTE keeps its process" "$route_pid" "$(geo ROUTE pane_pid)"
 eq "on: focus stays on DECIDE" "$(pane DECIDE)" "$(focus)"
-eq "on: the burn pane gets the focus tint (#717)" "bg=colour17" "$(tm show-options -pqv -t "$(burn)" window-active-style)"
+eq "on: the burn pane gets the focus tint (#717, #726 default)" "bg=#18202e" "$(tm show-options -pqv -t "$(burn)" window-active-style)"
 eq "on: DECIDE's pane styles are untouched (#717)" "" "$(tm show-options -p -t "$(pane DECIDE)" | grep -E '^window-(active-)?style ')"
 eq "on: focus-events on, on the fleet's own socket (#717)" "on" "$(tm show-options -sqv focus-events)"
 t "on: DECIDE keeps 80 columns" test "$(geo DECIDE pane_width)" -ge 80

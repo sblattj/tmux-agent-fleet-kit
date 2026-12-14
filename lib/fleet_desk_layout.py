@@ -450,10 +450,30 @@ def ensure_burn_pane(target):
     return pane
 
 
-# issue #717: the info pane's own background while it is the active pane of its window (a dark navy, xterm-256 index
-# 17, so it survives mosh and any 256-color terminal), and its plain style otherwise. Pane options (set -p): no other
-# pane's style changes, and they travel with the pane through join, break and swap.
-FOCUS_STYLES = (("window-style", "default"), ("window-active-style", "bg=colour17"))
+# issue #717: the info pane's own background while it is the active pane of its window, and its plain style otherwise.
+# Pane options (set -p): no other pane's style changes, and they travel with the pane through join, break and swap.
+# Issue #726: the colour is roles.toml info_pane_tint, kit default #18202e (a deep slate; it was colour17), off for none.
+DEFAULT_TINT = "#18202e"
+
+
+def tint():
+    """Issue #726: roles.toml info_pane_tint, normalised ("off" or a tmux colour). A bad value is a bad key like any
+    other (the reader WARNs, fleet roles check names it) and the default applies; this logs a note for it too."""
+    try:
+        import fleet_roles
+        settings, _, err = fleet_roles.load()
+        if err and "info_pane_tint" in err:
+            note(f"roles.toml info_pane_tint is not a tmux colour; the default {fleet_roles.KIT_TOP['info_pane_tint']} "
+                 "applies (fleet roles check)")
+        return fleet_roles.resolve("info_pane_tint", settings=settings)[0] or DEFAULT_TINT
+    except Exception as err:  # fleet_roles.RolesError and friends: an unreadable roles.toml keeps the default
+        note(f"roles.toml info_pane_tint not read ({err}); the default {DEFAULT_TINT} applies")
+        return DEFAULT_TINT
+
+
+def focus_styles(colour=None):
+    colour = tint() if colour is None else colour
+    return (("window-style", "default"), ("window-active-style", "default" if colour == "off" else "bg=" + colour))
 
 
 def own_socket():
@@ -467,11 +487,12 @@ def style_burn_pane(pane):
     enable and refresh come through here, so a pane made before the upgrade gets them too). On the
     fleet's own tmux server focus-events goes on, so tmux tells the pane at once when it gains or loses focus (the
     FOCUSED bar, lib/fleet_info_views.py); on the human's default server that server-wide option is left alone and the
-    pane's once-a-second #{pane_active} poll draws the bar instead. A tmux without pane options only logs a note."""
+    pane's once-a-second #{pane_active} poll draws the bar instead. A tmux without pane options only logs a note.
+    Issue #726: the tint is roles.toml info_pane_tint; off sets window-active-style back to default."""
     if not pane:
         return
     try:
-        for name, value in FOCUS_STYLES:
+        for name, value in focus_styles():
             if tm("show-options", "-pqv", "-t", pane, name) != value:
                 tm("set-option", "-p", "-t", pane, name, value)
         if own_socket() and tm("show-options", "-sqv", "focus-events") != "on":

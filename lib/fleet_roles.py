@@ -38,6 +38,10 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # lists them); default: none, every piece shows
   tmux_prefix2 = "off"                           # issue #647: ` (kit default) | off: the fleet server's second tmux
                                                  # prefix, backtick (twice types a literal backtick); C-b stays the prefix
+  info_pane_tint = "#2b2b3a"                     # issue #726: the info pane's background while it has focus: "#18202e"
+                                                 # (kit default), a tmux colour name, colourN (0-255), "#rrggbb" (quoted:
+                                                 # # starts a comment), or off/none for no tint; fleet desks layout refresh
+                                                 # applies a change
 
   [model]                # existing Claude role keys, plus CLI-wide defaults
   default = "sonnet"     # every role without its own line
@@ -148,7 +152,7 @@ _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
        "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume",
-       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2")
+       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "info_pane_tint")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -170,7 +174,24 @@ COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
            "cost_source": None, "night_desks": KIT_NIGHT_DESKS, "night_lane_idle": "15m",
            "account_dialog": "off", "limit_resume": "off", "deska_burn_pane": "off",
-           "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`"}
+           "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`",
+           "info_pane_tint": "#18202e"}
+# issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
+TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
+                                                            "white"))
+_TINT = re.compile(r"^(colou?r([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])|#[0-9a-f]{6})$")
+
+
+def tint_value(v):
+    """issue #726: the normalised info_pane_tint value ("off", a colour name, colourN or #rrggbb), or None if bad."""
+    if not isinstance(v, str):
+        return None
+    v = v.strip().lower()
+    if v in ("off", "none"):
+        return "off"
+    return v if v in TINT_NAMES or _TINT.match(v) else None
+
+
 _DUR = re.compile(r"^([1-9][0-9]*)([mhd])$")
 _KEY = re.compile(r"^[A-Za-z0-9_-]+$")
 _MODEL = re.compile(r"^[A-Za-z0-9._:/\[\]@-]+$")
@@ -363,7 +384,8 @@ def _validate_cost_keys(top, s):
 
 def _validate_night_keys(top, s):
     """issue #269: fleet night's top-level keys; issue #374: account_dialog; issue #378: limit_resume; issue #644:
-    deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2."""
+    deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2; issue
+    #726: info_pane_tint."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
@@ -378,6 +400,15 @@ def _validate_night_keys(top, s):
             s[k] = v
     if "deska_info_pane" in s or "deska_burn_pane" in s:
         s["deska_info_pane"] = s["deska_burn_pane"] = s.get("deska_info_pane", s.get("deska_burn_pane"))
+    k = "info_pane_tint"
+    if k in top:
+        v, n = top[k]
+        t = tint_value(v)
+        if t is None:
+            raise RolesError(n, k, "a tmux colour: a name (blue, brightblack), colourN (0-255) or \"#rrggbb\" in quotes, "
+                                   "or off/none (the info pane's focus background; kit default %s)"
+                             % KIT_TOP["info_pane_tint"])
+        s[k] = t
     k = "info_pieces_off"
     if k in top:
         v, n = top[k]

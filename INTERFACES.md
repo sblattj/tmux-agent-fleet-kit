@@ -2395,7 +2395,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   own focus-out leaves `pane_active` alone, so the poll never undoes it. A red alert banner (Q989) takes the row under the bar while
   it shows (Q1012), so the bar is never painted over (`fleet_info_fx.overlay(..., top=1)`).
   `fleet_desk_layout.style_burn_pane(pane)` (from `resolve_burn`: desks up, layout enable and refresh) sets pane
-  options on the info pane only, when they differ: `window-style default` and `window-active-style bg=colour17`; on
+  options on the info pane only, when they differ: `window-style default` and `window-active-style bg=<tint>`, the tint being
+  roles.toml top level `info_pane_tint` (#726: `fleet_desk_layout.focus_styles()`; kit default `#18202e`, a tmux colour
+  name, `colourN` 0-255 or `#rrggbb`, lowercased; `off` or `none` sets `window-active-style default`; a bad value is a
+  bad key, so the reader WARNs, `fleet roles check` fails on it, `desk-layout.log` gets a note and the default applies); on
   the fleet's own socket (`FLEET_TMUX_SOCKET` set and not `default`) it also sets the server option
   `focus-events on`, and leaves it alone on the default socket. A tmux that refuses them logs a note
   in `desk-layout.log`; the layout goes on.
