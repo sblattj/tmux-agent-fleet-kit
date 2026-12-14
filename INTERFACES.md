@@ -508,6 +508,19 @@ fleet decisions lc [--json] [--width N]   read-only, any role (#612, grouped by 
                                          pickVersion, group, groupTitle, dueAt, dueSoon, dueIn, posts, unchecked (count), urgent, cheap}],
                                          "groups":[{id, title, askers, calls (the call objects), batch, batchExpands, staleCount, cheap (ids)}],
                                          "closedOnDesk":[ids]}; calls stays flat in ll order, groups nests the same objects.
+fleet decisions lr [--json] [--width N]   read-only, any role (#758): the ll calls (same set, same order, same footer for calls
+                                         closed on the desk), flat, one line each: "<id>  <age> [STALE]  rec <x>: <text>
+                                         [DECIDE <y>: <text>]", or "no rec" (options but no rec) or "no options". rec is the
+                                         asker's rec (the card's rec, or the policy's askerRec when the PR action policy, #552,
+                                         moved it); DECIDE <y> is the prefilled letter, shown only when it differs from the
+                                         asker's. The id, age, STALE and letters are never cut; the rec texts share the rest of
+                                         the width (a short one keeps what it needs) and are clipped with …. Footer: "N open
+                                         calls, oldest first[; K STALE]. rec = the asker's rec[, DECIDE = the rec the PR action
+                                         policy prefilled where it differs]. Type ll for the full text." Width as ll.
+                                         --json: {"calls":[{id, age, stale, question, options (count), rec, recText, deskRec,
+                                         deskRecText, cardRec (the rec ll and lc show), policyRow, pickVersion}],
+                                         "closedOnDesk":[ids]}; texts whole, deskRec/deskRecText/policyRow null unless the
+                                         desk's rec differs.
 fleet decisions refresh-call <id> [--note N] [--host H] [--ttl D] [--recheck-after T] [--by NAME]   the asker's shell route to
                                          decision_refresh (#140), for a lane whose session predates the tool; --host (#471) reads the
                                          pinned ref on H (github, bitbucket, gitlab, ado or a prSweep host name) and keeps H

@@ -417,5 +417,151 @@ class TestLc(TD.Base):
         self.assertIn("usage: lc [--json] [--width N]", p.stdout + p.stderr)
 
 
+def lr_rows():
+    """Issue #758 fixture: lc's calls plus a PR call whose rec the PR action policy moved (#552), a call written with
+    "(Recommended)" in its option text, a call with no options, and a call whose rec text is long."""
+    return lc_rows() + [
+        {"id": "Q910", "at": iso_ago(0.4), "from": "pr-acme-widget-14", "status": "open",
+         "question": "Review acme/widget#14 (draft attached)?",
+         "options": [{"letter": "a", "text": "approve", "rec": False, "action": "approve"},
+                     {"letter": "b", "text": "comment only", "rec": True, "action": "comment"}],
+         "policy": {"row": "draft-default", "action": "comment", "letter": "b", "rule": "draft=true -> comment",
+                    "askerRec": "a"}},
+        {"id": "Q911", "at": iso_ago(0.3), "from": "lane-f", "status": "open",
+         "question": "Which log level for the poller?",
+         "options": [{"letter": "a", "text": "debug"}, {"letter": "b", "text": "info (Recommended: quiet enough)"}]},
+        {"id": "Q912", "at": iso_ago(0.2), "from": "lane-g", "status": "open",
+         "question": "What should the new lane be called?"},
+        {"id": "Q913", "at": iso_ago(0.1), "from": "lane-h", "status": "open",
+         "question": "Ship the rename?",
+         "options": [{"letter": "a", "rec": True, "text": "ship the rename now and keep an alias for one release so "
+                      "old scripts keep working while their owners move over to the new name"},
+                     {"letter": "b", "text": "wait"}]},
+    ]
+
+
+class TestLr(TD.Base):
+    """Issue #758: `fleet decisions lr`, every open call one line each with its rec letter and the rec's own text, plus
+    the desk side's rec where it differs, through the real entry point."""
+
+    def setUp(self):
+        super().setUp()
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            for r in lr_rows():
+                f.write(json.dumps(r) + "\n")
+
+    def run_cmd(self, cmd, *args, env=None):
+        p = self.fleet(cmd, *args, env=env) if env else self.fleet(cmd, *args)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        return p.stdout
+
+    def lines(self, out):
+        return {m.group(1): ln for ln in out.splitlines() for m in [re.match(r"^(Q\d+) ", ln)] if m}
+
+    def test_lr_lists_the_ll_ids_in_ll_order_one_line_each(self):
+        for width in ("60", "120"):
+            ll_ids = re.findall(r"(?m)^(Q\d+) ", self.run_cmd("ll", "--width", width))
+            out = self.run_cmd("lr", "--width", width)
+            self.assertEqual(re.findall(r"(?m)^(Q\d+) ", out), ll_ids, out)
+            self.assertNotIn("Q360", out)
+
+    def test_each_line_has_age_stale_and_the_rec_with_its_text(self):
+        got = self.lines(self.run_cmd("lr", "--width", "120"))
+        self.assertRegex(got["Q364"], r"^Q364 +5h +STALE +rec a: post needs work$")
+        self.assertRegex(got["Q365"], r"^Q365 +3h +rec b: mint, the calm one$")
+        self.assertNotIn("STALE", got["Q365"])
+
+    def test_no_rec_and_no_options(self):
+        got = self.lines(self.run_cmd("lr", "--width", "120"))
+        self.assertRegex(got["Q367"], r" no rec$")
+        self.assertRegex(got["Q912"], r" no options$")
+
+    def test_rec_written_into_the_option_text_counts(self):
+        got = self.lines(self.run_cmd("lr", "--width", "120"))
+        self.assertIn("rec b: info (Recommended: quiet enough)", got["Q911"])
+
+    def test_desk_rec_shown_only_where_it_differs(self):
+        out = self.run_cmd("lr", "--width", "120")
+        got = self.lines(out)
+        self.assertRegex(got["Q910"], r"rec a: approve +DECIDE b: comment only$")
+        self.assertEqual([cid for cid, ln in got.items() if "DECIDE" in ln], ["Q910"], out)
+
+    def test_policy_that_agrees_with_the_asker_shows_no_desk_rec(self):
+        rows = lr_rows()
+        rows[5]["policy"]["askerRec"] = "b"
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+        got = self.lines(self.run_cmd("lr", "--width", "120"))
+        self.assertRegex(got["Q910"], r"rec b: comment only$")
+        self.assertNotIn("DECIDE", got["Q910"])
+
+    def test_fits_the_width_and_clips_with_an_ellipsis(self):
+        for width in (40, 60, 100):
+            out = self.run_cmd("lr", "--width", str(width))
+            self.assertEqual([ln for ln in out.splitlines() if len(ln) > width], [], out)
+            got = self.lines(out)
+            self.assertTrue(got["Q913"].endswith("\u2026"), got["Q913"])
+            self.assertRegex(got["Q913"], r"rec a: ship")
+            self.assertRegex(got["Q910"], r"rec a: .*DECIDE b: ", out)
+        self.assertNotIn("\u2026", self.lines(self.run_cmd("lr", "--width", "100"))["Q364"])
+
+    def test_columns_env_sets_the_width(self):
+        out = self.run_cmd("lr", env={"COLUMNS": "50"})
+        self.assertEqual([ln for ln in out.splitlines() if len(ln) > 50], [], out)
+
+    def test_json(self):
+        d = json.loads(self.run_cmd("lr", "--json"))
+        ll = [c["id"] for c in json.loads(self.run_cmd("ll", "--json"))["calls"]]
+        self.assertEqual([c["id"] for c in d["calls"]], ll)
+        self.assertEqual(d["closedOnDesk"], [])
+        by = {c["id"]: c for c in d["calls"]}
+        for c in d["calls"]:
+            self.assertEqual(sorted(c), ["age", "cardRec", "deskRec", "deskRecText", "id", "options", "pickVersion",
+                                         "policyRow", "question", "rec", "recText", "stale"])
+        self.assertEqual({k: by["Q910"][k] for k in ("rec", "recText", "deskRec", "deskRecText", "cardRec",
+                                                     "policyRow")},
+                         {"rec": "a", "recText": "approve", "deskRec": "b", "deskRecText": "comment only",
+                          "cardRec": "b", "policyRow": "draft-default"})
+        self.assertEqual((by["Q364"]["rec"], by["Q364"]["deskRec"], by["Q364"]["cardRec"]), ("a", None, "a"))
+        self.assertIsNone(by["Q367"]["rec"])
+        self.assertEqual(by["Q912"]["options"], 0)
+        self.assertEqual(by["Q913"]["recText"].split()[-1], "name", "json keeps the full rec text")
+
+    def test_a_call_the_desk_already_closed_is_left_out(self):
+        with open(self.goal) as f:
+            g = json.load(f)
+        key = "openCalls" if "openCalls" in g else "openForHuman"
+        g[key].append({"id": "Q365", "status": "answered", "answer": "365b", "from": "lane-a"})
+        with open(self.goal, "w") as f:
+            json.dump(g, f)
+        out = self.run_cmd("lr", "--width", "80")
+        self.assertNotRegex(out, r"(?m)^Q365 ")
+        self.assertIn("already closed on the desk", out)
+        self.assertEqual(json.loads(self.run_cmd("lr", "--json"))["closedOnDesk"], ["Q365"])
+
+    def test_footer_and_no_open_calls(self):
+        out = self.run_cmd("lr", "--width", "100")
+        self.assertIn("8 open calls, oldest first", out)
+        self.assertIn("Type ll for the full text", out)
+        with open(os.path.join(self.state, "decisions.jsonl"), "w") as f:
+            f.write(json.dumps(lc_rows()[4]) + "\n")
+        self.assertIn("No open calls.", self.run_cmd("lr"))
+        self.assertEqual(json.loads(self.run_cmd("lr", "--json"))["calls"], [])
+
+    def test_a_lane_can_read_it(self):
+        self.run_cmd("lr", env={"FLEET_ROLE": "worker", "FLEET_NAME": "lane-a"})
+
+    def test_ll_and_lc_output_unchanged_by_lr(self):
+        """lr adds nothing to the ll or lc JSON (their key sets are pinned by TestLl and TestLc)."""
+        lc = json.loads(self.run_cmd("lc", "--json"))["calls"]
+        self.assertTrue(all("deskRec" not in c and "cardRec" not in c for c in lc))
+
+    def test_bad_flag_prints_usage(self):
+        p = self.fleet("lr", "--wide")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("usage: lr [--json] [--width N]", p.stdout + p.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

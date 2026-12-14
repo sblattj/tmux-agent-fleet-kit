@@ -23,6 +23,13 @@ A call whose store row is open but the desk goal file closed (a doctor "ghost") 
 Groups (pr:owner/repo#N, ticket:owner/repo#N, lane:NAME, solo:<id>; one-call groups fold into `other`) are ordered by
 their oldest call. A cheap call has a rec, is not stale, cannot post outside the fleet, has no unchecked claims and is
 not urgent; a batch line needs two of them. `--json` adds the grouping fields to each call and a `groups` list.
+
+`fleet decisions lr` (issue #758) draws the same calls, one line each, oldest first, with what each recommends:
+  Q364   5h STALE  rec a: post needs work
+  Q910  20m        rec a: approve  DECIDE b: comment only
+  Q912  10m        no options
+`rec` is the asker's rec with its option text; `DECIDE` is the rec the PR action policy prefilled (#552), shown only
+where it differs from the asker's. Texts are clipped to the width with an ellipsis; `--json` keeps them whole.
 """
 import copy
 import fcntl
@@ -592,6 +599,115 @@ def main_lc(args):
     else:
         width = width or term_width()
         print(render_lc(entries, width, hidden))
+        for warning in sorted(warnings):
+            print("\n".join(_wrap(warning, width)))
+    return 0
+
+
+def lr_entry(e, row=None):
+    """One `lr` call (issue #758): the rec the asker gave with its own text, and the desk side's rec where it differs.
+    The card's rec (`cardRec`, what ll and lc show) is the asker's unless the PR action policy (#552) moved it: then
+    `rec` is the policy's `askerRec` and `deskRec` the prefilled letter. `deskRec` is null when the two agree."""
+    row = row or {}
+    by = {o["letter"]: o for o in e["options"]}
+    text = lambda letter: (re.sub(r"\s+", " ", _option_text(dict(by[letter], rec=False))).strip()  # noqa: E731
+                           if letter in by else None)
+    pol = row.get("policy") if isinstance(row.get("policy"), dict) else {}
+    card = e["rec"]
+    asker, desk = card, None
+    if pol.get("letter") and pol["letter"] == card:
+        mine = pol.get("askerRec")
+        asker = mine if mine in by else None
+        desk = card if card != asker else None
+    return {"id": e["id"], "age": e["age"], "stale": e["stale"], "question": e["question"],
+            "options": len(e["options"]), "rec": asker, "recText": text(asker) if asker else None,
+            "deskRec": desk, "deskRecText": text(desk) if desk else None, "cardRec": card,
+            "policyRow": pol.get("row") if desk else None, "pickVersion": e.get("pickVersion")}
+
+
+def lr_calls(warnings=None):
+    """`calls()` for lr: the same entries and order as ll (issue #758)."""
+    warnings = warnings if warnings is not None else set()
+    rows = display_rows(warnings)
+    hide = set(closed_on_desk(rows, warnings))
+    now = stale.utcnow()
+    return [lr_entry(call_entry(r, now), r) for r in open_rows(rows) if r.get("id") not in hide], sorted(hide)
+
+
+def _lr_line(r, id_w, age_w, width):
+    """`Q910   1h        rec a: approve  DECIDE b: comment only`; id, age, STALE and the letters stay whole, the
+    rec texts share what is left of the width and are clipped with an ellipsis."""
+    from fleet_decide_queue import clip, columns, plain
+    head = plain(r["id"]).ljust(id_w) + "  " + (r["age"] or "?").rjust(age_w) + " " + \
+        ("STALE" if r["stale"] else "").ljust(5) + "  "
+    if not r["options"]:
+        parts = [["no options", None]]
+    else:
+        parts = [["rec %s: " % plain(r["rec"]), plain(r["recText"])] if r["rec"] else ["no rec", None]]
+    if r["deskRec"]:
+        parts.append(["DECIDE %s: " % plain(r["deskRec"]), plain(r["deskRecText"])])
+    room = width - columns(head) - sum(columns(p[0]) for p in parts) - 2 * (len(parts) - 1)
+    texts = [p[1] for p in parts if p[1] is not None]
+    if texts and room > 0:
+        need = [columns(t) for t in texts]
+        if sum(need) > room:  # share the room: a short text keeps what it needs, the longer ones split the rest
+            share, left = [None] * len(need), room
+            for i in sorted(range(len(need)), key=lambda k: need[k]):
+                rest = sum(1 for x in share if x is None)
+                share[i] = max(1, min(need[i], left // rest))
+                left -= share[i]
+            texts = [clip(t, s) for t, s in zip(texts, share)]
+    elif texts:
+        texts = [clip(t, 1) for t in texts]
+    it = iter(texts)
+    body = "  ".join(p[0] + (next(it) if p[1] is not None else "") for p in parts)
+    line = (head + body).rstrip()
+    return clip(line, width) if columns(line) > width else line
+
+
+def render_lr(entries, width, hidden=()):
+    """`fleet decisions lr` (issue #758): every open call one line each, oldest first, with its rec and the rec's text,
+    and the desk side's rec where it differs."""
+    from fleet_decide_queue import columns, plain
+    tail = ("%d more open in the store but already closed on the desk, left out (%s): fleet decisions doctor --apply"
+            % (len(hidden), " ".join(hidden))) if hidden else ""
+    if not entries:
+        return "\n".join(_wrap("No open calls." + (" " + tail if tail else ""), width))
+    id_w = max(columns(plain(r["id"])) for r in entries)
+    age_w = max(columns(r["age"] or "?") for r in entries)
+    out = [_lr_line(r, id_w, age_w, width) for r in entries]
+    stale_n = sum(1 for r in entries if r["stale"])
+    desk = any(r["deskRec"] for r in entries)
+    out += _wrap("%d open call%s, oldest first%s. rec = the asker's rec%s. Type ll for the full text."
+                 % (len(entries), "" if len(entries) == 1 else "s", ("; %d STALE" % stale_n) if stale_n else "",
+                    ", DECIDE = the rec the PR action policy prefilled where it differs" if desk else ""), width)
+    if tail:
+        out += _wrap(tail, width)
+    return "\n".join(out)
+
+
+def main_lr(args):
+    """lr [--json] [--width N] (issue #758)"""
+    as_json, width, i = False, None, 0
+    while i < len(args):
+        if args[i] == "--json":
+            as_json = True
+            i += 1
+        elif args[i] == "--width" and i + 1 < len(args):
+            width = int(args[i + 1])
+            i += 2
+        else:
+            raise ValueError("usage: lr [--json] [--width N]")
+    warnings = set()
+    entries, hidden = lr_calls(warnings)
+    if as_json:
+        result = {"calls": entries, "closedOnDesk": hidden}
+        if warnings:
+            result["warnings"] = sorted(warnings)
+        print(json.dumps(result, indent=1))
+    else:
+        width = width or term_width()
+        print(render_lr(entries, width, hidden))
         for warning in sorted(warnings):
             print("\n".join(_wrap(warning, width)))
     return 0

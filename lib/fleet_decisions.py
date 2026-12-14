@@ -31,6 +31,9 @@ desk.sh answer/revise), so the desk pane and the UI end in the same state.
   fleet decisions lc --tui [--width N] [--interval SECS]          the calls grouped by subject in a standing pane: a
                                                                   cursor, the selected call or group in full, a letter
                                                                   answers through pick with its version (#655)
+  fleet decisions lr [--json] [--width N]                         the same open calls, one line each: id, age, STALE,
+                                                                  the asker's rec letter and its text, the rec the PR
+                                                                  action policy prefilled where it differs (#758)
   fleet decisions refresh-call <id> [--note N] [--ttl D]          the asker: the call still holds (decision_refresh,
       [--host H]                                                  #140); restarts its TTL, re-pins its subject (read
                                                                   on host H: bitbucket, gitlab, ado, github, #471)
@@ -2697,6 +2700,9 @@ def main(argv):
         if cmd == "lc":  # issue #612: the ll calls condensed to one line each (read-only, any role)
             import fleet_calls_table
             return fleet_calls_table.main_lc(rest)
+        if cmd == "lr":  # issue #758: the ll calls one line each with the rec's own text (read-only, any role)
+            import fleet_calls_table
+            return fleet_calls_table.main_lr(rest)
         if cmd == "refresh-call":  # issue #140: decision_refresh from a shell (a lane started before the tool existed)
             if not rest:
                 raise ValueError("usage: refresh-call <id> [--note N] [--host H] [--ttl D] "
