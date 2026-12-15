@@ -89,14 +89,50 @@ def state_paths(state):
 TASK_FORM = 'TASK-CANDIDATE <eid> <ref> "<quote>" <url>'  # the one form `fleet decisions intake` accepts
 
 
-def task_candidate_line(eid, ref, quote, url):
+# Issue #821: optional owner keys after the url, so intake can tell a candidate that is not the human's own work.
+OWNER_KEYS = ("author", "assignee", "reviewer")
+OWNER_FORM = "[author=<who>] [assignee=<who>] [reviewer=<who>]"
+OWNER_VALUE = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$")  # one login or address, no quotes or spaces
+
+
+def owner_value(v):
+    """A clean owner value (one token, leading @ dropped), or None when it is not one."""
+    v = str(v or "").strip()
+    return v.lstrip("@") if OWNER_VALUE.match(v) else None
+
+
+def parse_owner_keys(tail):
+    """The owner keys of a TASK-CANDIDATE after its url ("author=x reviewer=y") -> {key: value}. ValueError names
+    the bad word: an unknown key, a value that is not one login, or a key given twice."""
+    out = {}
+    for word in (tail or "").split():
+        k, sep, v = word.partition("=")
+        if not sep or k not in OWNER_KEYS:
+            raise ValueError("unknown word after the url: %r (only %s)" % (word[:40], ", ".join(k + "=" for k in OWNER_KEYS)))
+        if k in out:
+            raise ValueError("%s= given twice" % k)
+        clean = owner_value(v)
+        if not clean:
+            raise ValueError("%s= is not one login (letters, digits, . _ @ + -, at most 100)" % k)
+        out[k] = clean
+    return out
+
+
+def task_candidate_line(eid, ref, quote, url, owners=None):
     """The one TASK-CANDIDATE form intake accepts (issue #193). WATCH builds every candidate with this: the quote
-    loses its double quotes and line breaks, and an empty ref or url becomes "-", so the line always parses."""
+    loses its double quotes and line breaks, and an empty ref or url becomes "-", so the line always parses.
+    owners (issue #821): {author, assignee, reviewer} -> key=value words after the url; a value that is not one
+    login is left out, so the line still parses."""
     eid = "".join(str(eid or "").split()).replace('"', "") or "-"
     ref = "".join(str(ref or "").split()).replace('"', "") or "-"
     quote = " ".join(str(quote or "").replace('"', "'").split()) or "-"
     url = "".join(str(url or "").split()).replace('"', "") or "-"
-    return 'TASK-CANDIDATE %s %s "%s" %s' % (eid, ref, quote, url)
+    line = 'TASK-CANDIDATE %s %s "%s" %s' % (eid, ref, quote, url)
+    for k in OWNER_KEYS:
+        v = owner_value((owners or {}).get(k))
+        if v:
+            line += " %s=%s" % (k, v)
+    return line
 
 
 def make_eid(source_kind, instance, ref, updated_at, change_kind):

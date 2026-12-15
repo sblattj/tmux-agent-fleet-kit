@@ -1476,10 +1476,14 @@ Config `$FLEET_STATE/decisions-ui.json` (all optional):
 {"port": 7340, "notify": true, "notifyCommand": ["terminal-notifier", "-title", "{title}", "-message", "{body}", "-open", "{url}"],
  "copyOrchestrator": false,
  "quietQueue": true,
+ "intakeNotOurs": "mark",
+ "intakeIdentities": ["my-other-login"],
  "refreshSources": [{"kind": "jsonl", "path": "$FLEET_STATE/decisions-log.jsonl", "label": "decisions log"},
                     {"kind": "command", "run": "my-chat-export --since 1d", "label": "chat"},
                     {"kind": "candidates", "run": "my-matcher", "label": "matcher"}]}
 ```
+
+`intakeNotOurs` (#821) says what `fleet decisions intake` does with a TASK-CANDIDATE that is someone else's work: `mark` (the default) opens the call with `not yours: owner X.` in front, `fyi` sends ROUTE one FYI line instead of a call, `drop` skips it. A candidate says whose work it is with `author=`, `assignee=` or `reviewer=` after its url, or with a row `{"eid": ..., "author": ...}` in `$FLEET_STATE/decide/candidate-owners.jsonl`. It is the human's when any of those names one of their identities: `intakeIdentities`, watch.json `me` names and ids, and the prSweep hosts' `me` and `account`. With no owner fields, or no identities set up, intake works as before. Two candidates for the same `owner/repo#N` (a PR approved, then merged) while its call is open give one call, not two.
 
 `jsonl` and `command` sources yield lines (JSON with `text`, `at`, `id`, or plain text) that name a call id; `candidates` yields `{id, quote, path, kind}` rows whose quote must appear verbatim in `path`. Python 3.9+ stdlib only, one static HTML file (`lib/decisions-ui.html`).
 

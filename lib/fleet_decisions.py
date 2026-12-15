@@ -1473,7 +1473,10 @@ _GH_URL = re.compile(r"^https?://github\.com/([A-Za-z0-9][A-Za-z0-9._-]{0,99})/(
                      re.I)
 _URL_OK = re.compile(r"^https?://[^\s\"'<>\\]+$", re.I)
 _EID_OK = re.compile(r"^[A-Za-z0-9][^\s\"]{0,279}$")
-_TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)\s*$')
+_TASK_LINE = re.compile(r'^TASK-CANDIDATE\s+(\S+)\s+(\S+)\s+"(.*)"\s+(\S+)((?:\s+\S+=\S*)*)\s*$')  # #821: owner keys
+OWNER_SIDECAR = os.path.join("decide", "candidate-owners.jsonl")  # issue #821: {eid, author, assignee, reviewer} rows
+NOT_OURS_MODES = ("mark", "fyi", "drop")  # decisions-ui.json intakeNotOurs; anything else is mark
+_MERGE_REF = re.compile(r"^[^\s#]+#\d+$")  # issue #821: a PR or issue ref; candidates for one merge into one call
 TASK_FORM = WC.TASK_FORM  # issue #193: the one form intake accepts (built by WC.task_candidate_line)
 PR_SWEEP_FORM = "PR-SWEEP <n> pending: <key>(as=<role>,host=<host>) ... file=<snapshots.jsonl>"  # issue #206
 _PR_SWEEP_LINE = re.compile(r"^PR-SWEEP\s+(\d+)\s+pending:\s+(.+?)\s+file=(\S+)\s*$")
@@ -1500,7 +1503,11 @@ def _task_form_problem(line):
     if not tail:
         return "no <url> after the quote (use - when there is none)"
     if len(tail) > 1:
-        return "more than one word after the quote (only the <url> goes there)"
+        try:
+            WC.parse_owner_keys(" ".join(tail[1:]))
+        except ValueError as e:
+            return ("more than one word after the quote (only the <url> goes there, then optional %s): %s"
+                    % (WC.OWNER_FORM, e))
     return "does not match the TASK-CANDIDATE form"
 
 
@@ -1852,14 +1859,35 @@ def _intake_lines(text, out, desk, orch, probe_c):
             continue
         m = _TASK_LINE.match(line)
         if m:
-            eid, ref, quote, url = m.groups()
+            eid, ref, quote, url, tail = m.groups()
             if not _EID_OK.match(eid):
                 _skip(out, line[:120], "the <eid> must start with a letter or digit, at most 280 characters",
                       TASK_FORM)
                 continue
-            dup = [c for c, mm in calls_meta().items() if (mm.get("task") or {}).get("eid") == eid]
+            try:
+                line_owners = WC.parse_owner_keys(tail)
+            except ValueError as e:
+                _skip(out, line[:120], "%s (after the url only %s)" % (e, WC.OWNER_FORM), TASK_FORM)
+                continue
+            dup = [c for c, mm in calls_meta().items()
+                   if (mm.get("task") or {}).get("eid") == eid or eid in (mm.get("merged") or [])]
             if dup:
                 _skip(out, "%s (already %s)" % (eid, dup[0]), "already a call: %s" % dup[0])
+                continue
+            owners = candidate_owners(eid, line_owners)
+            owner = not_ours_owner(owners)
+            mode = not_ours_mode() if owner else None
+            if mode == "drop":
+                _skip(out, "%s %s (not yours)" % (eid, ref), "not yours: owner %s (intakeNotOurs=drop)" % owner)
+                continue
+            if mode == "fyi":
+                _not_ours_fyi(eid, ref, quote, url, owner, out, desk, orch, probe_c)
+                continue
+            into = _open_call_for_ref(ref)
+            if into:
+                merged = list((calls_meta().get(into) or {}).get("merged") or []) + [eid]
+                _update_meta(into, {"merged": merged})
+                out.setdefault("merged", []).append({"eid": eid, "into": into})
                 continue
             ev = watch_event(eid) or {}
             parts = eid.split(":")
@@ -1867,12 +1895,18 @@ def _intake_lines(text, out, desk, orch, probe_c):
                              "source": ev.get("source") or (parts[1] if len(parts) > 1 else ""),
                              "ref": ev.get("ref") or ref, "url": ev.get("url") or url, "eid": eid}) or {}
             q = '%s %s: start a writing lane? "%s"' % (w.get("source") or w.get("sourceKind") or "watch", ref, quote)
+            if owner:  # issue #821: first, so the clipped lc line and a wrapped ll block both show it
+                q = "not yours: owner %s. %s" % (owner, q)
             repo = repo_of(ref, w.get("url") or url)
             opts = TASK_OPTIONS + ([PROBE_OPTION % repo] if repo else [])
             res = mesh.t_decision_open({"from": desk, "question": q, "options": opts,
                                         "allow": ["pick", "snooze", "refuse"], "watch": w, "source": "watch"})
             cid = re.match(r"opened (Q\d+)", res).group(1)
             extra = {"target": repo} if repo else {}
+            if owners:
+                extra["owners"] = owners
+            if owner:
+                extra["notOurs"] = owner
             register_call(cid, "task-candidate", watch=w, task={"eid": eid, "ref": ref, "quote": quote,
                                                                  "url": w.get("url")}, **extra)
             out["calls"].append(cid)
@@ -1934,6 +1968,94 @@ def _intake_lines(text, out, desk, orch, probe_c):
             _skip(out, line[:120], _task_form_problem(line), TASK_FORM)
         else:
             _skip(out, line[:120], "not a line intake knows", list(INTAKE_FORMS))
+
+
+def candidate_owners(eid, line_owners=None):
+    """Issue #821: a candidate's owner fields: the line's own keys, else the latest sidecar row for its eid
+    ($FLEET_STATE/decide/candidate-owners.jsonl). Only author, assignee and reviewer, each one clean login."""
+    if line_owners:
+        return dict(line_owners)
+    hit = {}
+    for rec in mesh._parse_lines(state_path(OWNER_SIDECAR)):
+        if isinstance(rec, dict) and rec.get("eid") == eid:
+            hit = {k: WC.owner_value(rec.get(k)) for k in WC.OWNER_KEYS}
+    return {k: v for k, v in hit.items() if v}
+
+
+def human_identities():
+    """Issue #821: every name the box knows the human by, casefolded: decisions-ui.json intakeIdentities, watch.json
+    (else the shared sources.json) `me` names and ids, and each prSweep host's `me` and `account`."""
+    vals = list(load_config().get("intakeIdentities") or [])
+    p = WC.state_paths(mesh.state_dir())["config"]
+    shared = state_path("sources.json")
+    try:
+        cfg = WC.load_config(shared if not os.path.exists(p) and os.path.exists(shared) else p)
+    except (OSError, ValueError):
+        cfg = {}
+    cfg = cfg if isinstance(cfg, dict) else {}
+    me = cfg.get("me") if isinstance(cfg.get("me"), dict) else {}
+    vals += list(me.get("names") or []) + list((me.get("ids") or {}).values() if isinstance(me.get("ids"), dict) else [])
+    sweep = cfg.get("prSweep") if isinstance(cfg.get("prSweep"), dict) else {}
+    for h in sweep.get("hosts") or []:
+        if isinstance(h, dict):
+            vals += [h.get("me"), h.get("account")]
+    out = set()
+    for v in vals:
+        if isinstance(v, str):
+            c = WC.owner_value(v)
+            if c:
+                out.add(c.casefold())
+    return out
+
+
+def not_ours_owner(owners):
+    """Issue #821: the owner to name when a candidate is not the human's (author, else assignee, else reviewer), or
+    None: no owner fields, no identities configured (intake cannot tell), or any field names the human."""
+    if not owners:
+        return None
+    ids = human_identities()
+    if not ids or any(v.casefold() in ids for v in owners.values()):
+        return None
+    return next(owners[k] for k in WC.OWNER_KEYS if owners.get(k))
+
+
+def not_ours_mode():
+    v = load_config().get("intakeNotOurs")
+    return v if v in NOT_OURS_MODES else "mark"
+
+
+def _open_call_for_ref(ref):
+    """Issue #821: the open task-candidate call for this PR or issue ref (owner/repo#N), or None."""
+    if not _MERGE_REF.match(ref or ""):
+        return None
+    want = ref.casefold()
+    hits = [c for c, mm in calls_meta().items() if mm.get("kind") == "task-candidate" and not mm.get("settledAt")
+            and str((mm.get("task") or {}).get("ref") or "").casefold() == want]
+    if not hits:
+        return None
+    rows = {d.get("id"): d for d in mesh.decisions()}
+    live = [c for c in hits if (rows.get(c) or {}).get("status") == "open"]
+    return min(live, key=_idnum) if live else None
+
+
+def _not_ours_fyi(eid, ref, quote, url, owner, out, desk, orch, probe_c):
+    """Issue #821, intakeNotOurs=fyi: one FYI line to ROUTE per eid instead of a call."""
+    key = "notours:" + eid
+    seen = _forwarded_fyi()
+    if key in seen:
+        _skip(out, "%s (already forwarded)" % eid, "already forwarded")
+        return
+    msg = 'FYI %s not yours: owner %s, "%s" %s (%s) decidedBy: decide:probe' % (ref, owner, quote[:300], url, eid)
+    res = mesh.deliver(desk, orch, msg)
+    row = probe_c.log_row("fyi-forward", mesh.now(), "watch", verbatim=msg, relayed_to=[orch])
+    row.update({"eids": [eid], "notOurs": owner, "delivery": {orch: res}})
+    errs = probe_c.validate_log_row(row)
+    if errs:
+        raise ValueError("fyi-forward row invalid: %s" % "; ".join(errs))
+    mesh._append_line(mesh.decisions_log_path(), json.dumps(row))
+    seen[key] = row["at"]
+    mesh._atomic_write(os.path.join(decide_dir(), "fyi-forwarded.json"), json.dumps(seen, indent=2, sort_keys=True) + "\n")
+    out["fyi"].append({"eids": [eid], "notOurs": owner, "result": res})
 
 
 def _pr_sweep_forward(line, m, out, desk, orch, probe_c):

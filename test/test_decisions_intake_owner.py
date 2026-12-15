@@ -69,8 +69,11 @@ class TestNotOurs(OwnerBase):
         self.assertEqual(res["calls"], [calls[0]["id"]])
         self.assertIn("not yours: owner other-dev", calls[0]["question"])
         self.assertEqual([m["eid"] for m in res.get("merged") or []], [E_MERGED])
-        ll = self.fleet("ll")
-        self.assertIn("not yours: owner other-dev", ll.stdout, "the human sees it in ll too")
+        self.assertTrue(calls[0]["question"].startswith("not yours: owner other-dev. pr-notify %s:" % PR),
+                        calls[0]["question"])
+        for view in ("ll", "lc"):
+            p = self.fleet(view)
+            self.assertIn("not yours: owner other-dev", p.stdout, "the human sees it in %s too" % view)
 
     def test_line_keys_mark_the_call(self):
         self.identities()
