@@ -2255,7 +2255,9 @@ if __name__ == "__main__":
      "swapped": cmd_swapped}[sys.argv[1]](sys.argv[2:])
 PY
 
-pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I -c "$PYLIB" "$@"; }
+# -I ignores every PYTHON* variable, so pass -B for PYTHONDONTWRITEBYTECODE ourselves: the tick-hooks job runs this
+# on a timer, and a caller that asked for no bytecode gets no lib/__pycache__ in the kit (#797)
+pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I ${PYTHONDONTWRITEBYTECODE:+-B} -c "$PYLIB" "$@"; }
 
 # ---------------------------------------------------------------- commands
 cmd_tick() {
