@@ -200,7 +200,7 @@ grep -q 'held-lane' "$T/state/roster.json" && fail "(1) no roster row for the re
 [ -e "$LOCK" ] && fail "(1) no hold left after DONE" || pass "(1) no hold left after DONE"
 waitfor "(1) after the restart the follower reopens lane-b for its message" "$EV" "reopenstub reopen lane-b --for-message" 30
 grep -c 'reopenstub reopen lane-b' "$EV" | { read -r n; eq "(1) lane-b reopened once" "$n" 1; }
-wl=$(sed -n 's/^WAS_LIVE=//p' "$EV" | tr ' ' '\n' | grep . | sort | tr '\n' ' ')
+wl=$(sed -n 's/^WAS_LIVE=//p' "$EV" | tr ' ' '\n' | grep . | LC_ALL=C sort | tr '\n' ' ')
 eq "(2) the restore gets every lane that had a live pane" "$wl" "ROUTE lane-a lane-b "
 log=$(printf '%s\n' "$out" | sed -n 's/^Log: //p' | tail -1)
 has "(2) the rollback note names the was-live list" "$(cat "${log%.log}.rollback.txt" 2>/dev/null)" "FLEET_RESTORE_WAS_LIVE="
