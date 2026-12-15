@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The account dialog's fresh start no longer carries the old session's text into the other Claude account (fixes #792). When Claude's "this session belongs to another account" dialog ended in `fresh` (Exit, then `fleet reopen --fresh`), the new session's first prompt was the full `fleet handoff`: the last goal text (or the last user message), up to 20 assistant messages and the files touched. Now `fresh` writes it with the new `fleet handoff NAME --pointers`: the lane's cli, role and dir, its goal file and its inbox path, nothing quoted. Every other handoff (park, a plain `reopen --fresh`, move, cost mode) is unchanged. New `test/test_account_dialog_fresh_handoff.py` (red before: all three sentinels quoted; a plain handoff still quotes them, the control); `test_account_dialog_answer_rest.sh` (E) and `test_account_dialog_answer_desks.sh` (H) check the real fresh start's handoff.
+
 ## v1.0.23 (2026-12-14)
 
 ### Fixed

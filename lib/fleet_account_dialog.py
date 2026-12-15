@@ -555,7 +555,8 @@ def fresh(name, entry, sid, pane):
         if os.path.exists(hp):
             shutil.copy2(hp, hp[:-3] + ".prev.md")
         t0 = time.time()
-        ok, out = _fleet_run("handoff", name, timeout=120)
+        # issue #792: the new session runs under another Claude account, so its handoff quotes nothing of the old one
+        ok, out = _fleet_run("handoff", name, "--pointers", timeout=120)
         if not ok or not os.path.isfile(hp) or not os.path.getsize(hp) or os.path.getmtime(hp) < t0 - 2:
             return "failed: no new handoff, so nothing was pressed (%s)" % out
         args = ["reopen", name, "--fresh"]

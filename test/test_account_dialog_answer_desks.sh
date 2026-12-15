@@ -14,6 +14,7 @@ s0=$(sid INBOX); login b; dialog INBOX exit login copy
 t "H: Exit is picked" until_ok 120 grep -qx exit "$ACCT_STUB/INBOX.picks"
 rm -f "$ACCT_STUB/INBOX.dialog"
 t "H: the desk starts fresh" until_ok 200 grep -q "account-dialog INBOX: fresh" "$FLEET_STATE/log/fleet.log" || tail -5 "$FLEET_STATE/log/fleet.log"
+t "H: the desk's handoff quotes nothing of the old session (issue #792)" bash -c 'grep -qF "/inbox/INBOX.jsonl" "$1" && ! grep -q "Last assistant messages\|Files touched\|Last goal" "$1"' _ "$FLEET_STATE/handoff/INBOX.md"
 t "H: a new session in window deskB" bash -c '[ "$1" != "$2" ] && [ "$3" = deskB ]' _ "$s0" "$(sid INBOX)" "$(tm display-message -p -t "$(pane INBOX)" '#{window_name}')"
 
 # --- (K)

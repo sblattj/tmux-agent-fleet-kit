@@ -34,6 +34,7 @@ s1=$(sid acda-goal); TR=$FLEET_CLAUDE_HOME/projects/slug/$s1.jsonl
 t "E: a new session" test -n "$s1" -a "$s1" != "$s0"
 t "E: the goal is set again on the same goal file and turn bound" bash -c 'grep -q "Goal set:" "$1" && grep -qF "$2" "$1" && grep -q "stop after 77 turns" "$1"' _ "$TR" "$G"
 t "E: the new session is pointed at the handoff" grep -qF "$FLEET_STATE/handoff/acda-goal.md" "$TR"
+t "E: the handoff has only the goal file and inbox pointers (issue #792)" bash -c 'grep -qF "$2" "$1" && grep -qF "/inbox/acda-goal.jsonl" "$1" && ! grep -q "Last assistant messages\|Files touched\|Last goal" "$1"' _ "$FLEET_STATE/handoff/acda-goal.md" "$G"
 t "E: the lane has the note in its inbox" until_ok 40 grep -q "fresh start of acda-goal" "$FLEET_STATE/inbox/acda-goal.jsonl"
 t "E: Exit only, never Copy" test "$(picks acda-goal)" = "exit "
 
