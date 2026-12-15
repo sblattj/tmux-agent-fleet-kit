@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `test/test_privacy.sh` no longer fails on a gitignored file (fixes #795). Both of its scans, the fixed strings and the local term list (#769), walked every file on disk but `.git`, `node_modules`, `dist` and `target`, so a local tool cache (a `.wrangler/` cache under `deploy/relay/cloudflare/`) that holds an account name made the test red on a file that is never committed. In a git checkout it now scans `git ls-files -co --exclude-standard` (tracked files plus untracked files git does not ignore); with no `.git` at the repo root (an exported tree) it keeps the old walk. New `test/test_privacy_ignored.sh` plants made-up terms in a copy of the tree: a gitignored file passes, an untracked and a tracked file fail with `file:line` and never the term, and the same tree with no `.git` fails on the ignored file again (the base script fails the ignored-file cases).
+
 ## v1.0.25 (2026-12-14)
 
 ### Fixed

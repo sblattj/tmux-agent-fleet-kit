@@ -1957,7 +1957,7 @@ bash test/test_lifecycle_sides.sh           # side runs follow the parent: kille
 bash test/test_fleet.sh       # fleet launch (dry run + stub CLIs on a private tmux socket); run with FLEET_* unset
 bash test/test_roles.sh       # role files and launch wiring; run with FLEET_* unset
 bash test/test_launch_env.sh  # fleet launch --env, FLEET_STRIP_EXTRA, FLEET_PRELAUNCH_HOOK, env proof (issue #4); on macOS a bash-script stub is a SKIP with the reason, a hidden env on any other process FAILs env-unreadable
-bash test/test_privacy.sh     # no personal data in the repo (FLEET_PRIVACY_TERMS=a|b adds names; a local list file, FLEET_PRIVACY_LIST or ~/.config/scrub/blocklist.txt, adds re:, literal and allow: lines and prints file:line, never the term; #769)
+bash test/test_privacy.sh     # no personal data in the repo (FLEET_PRIVACY_TERMS=a|b adds names; a local list file, FLEET_PRIVACY_LIST or ~/.config/scrub/blocklist.txt, adds re:, literal and allow: lines and prints file:line, never the term; #769; in a git checkout it scans tracked and untracked-not-ignored files only, #795)
 python3 -m unittest test/test_ci_concurrency.py   # CI concurrency (#341): a push to main never cancels or replaces another push's run; only a PR's newer run cancels its older one
 python3 -m unittest test/test_contracts.py   # four-desks contracts (WATCH, probe) and the watch|learn|probe dispatch
 bash test/test_learn.sh       # fleet learn: ledger, sync, quiz, 24 h proof with an injected clock, export
