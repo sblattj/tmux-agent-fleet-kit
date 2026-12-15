@@ -2367,7 +2367,7 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
 - Preset (`fleet_roles.COST_PRESET`, applied per part in `fleet_roles.explain`, the one choke point for `resolve`, `show`,
   `idle_park_secs` and the tick hooks; a setting applies only while its part is on): model `sonnet` for route decide auth watch learn browse probe worker (Claude
   only; a worker goal `complexity` >= `cost_worker_top_model_min_complexity` gets `opus`), wake `event` (auth
-  `expiry`), idle_park `15m` for auth watch learn browse. Resolution: CLI flag > roles.toml > cost-mode > kit; source
+  `expiry`), idle_park `15m` for auth watch learn browse and `10m` for inbox (under its kit `cron:15m` wake, so it parks between wakes; issue #789). Resolution: CLI flag > roles.toml > cost-mode > kit; source
   `cost-mode`.
 - Auto part: `on` saves the watch, learn and listen auto.json entries, then `fleet_auto.set_auto(desk, False, by="cost-mode")`.
   `off` calls `fleet_auto.restore_entry(desk, prior)` for each desk whose entry is still `by: cost-mode`; an entry

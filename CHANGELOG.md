@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- Cost mode parks INBOX between its cron wakes again (fixes #789). The preset gave INBOX `idle_park` 15m next to the kit's `cron:15m` wake, and since #782 tick never marks a desk for park on the tick its cron wake is due, so a healthy INBOX, which runs each wake, was woken every 15 minutes and never parked: cost mode saved nothing on it while its preset and docs said it parks. The preset now sets INBOX `idle_park` 10m and keeps the 15m wake: after a wake's turn INBOX is idle 10 minutes, tick marks it park, ROUTE parks it and the next cron wake reopens it. AUTH, WATCH, LEARN and BROWSE keep 15m, and a roles.toml `idle_park` for inbox still beats the preset. New `test/test_cost_mode_inbox_idle_park.py`: two hours of ticks with cost mode on and no roles.toml mark INBOX park 0 times on v1.0.23 and between every wake now, with a wake each interval still.
+
 ## v1.0.23 (2026-12-14)
 
 ### Fixed

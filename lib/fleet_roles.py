@@ -98,7 +98,7 @@ ignored on its own, with one warning on stderr naming each (issue #676): every o
 never stops a launch and never throws the rest of the file away. `check` lists every one and exits 1.
 Cost-mode preset (COST_PRESET), in parts (issue #267): model (sonnet for every Claude role; a worker whose goal
 complexity is at least cost_worker_top_model_min_complexity gets opus), wake (event for the desks but auth, expiry),
-idle_park (15m for auth, watch, learn, browse and inbox; never listen: LISTEN is never parked, issue #230) and auto (WATCH,
+idle_park (15m for auth, watch, learn and browse, 10m for inbox so it parks between its cron:15m wakes, issue #789; never listen: LISTEN is never parked, issue #230) and auto (WATCH,
 LEARN and LISTEN automated ticks off, done by fleet cost-mode). Only the parts that are on apply; the default set is
 COST_DEFAULT_PARTS (every part but model, so the mode never changes a model unless asked: `fleet cost-mode on model`
 or `on all`). The mode is $FLEET_COST_MODE (on|off) with $FLEET_COST_MODE_PARTS (a comma list or all; unset: the
@@ -179,7 +179,8 @@ COST_PRESET = {
     "wake": {"route": "event", "decide": "event", "watch": "event", "learn": "event", "browse": "event", "listen": "event",
              "outbox": "event",
              "auth": "expiry"},
-    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m", "inbox": "15m"},  # never listen (#230)
+    "idle_park": {"auth": "15m", "watch": "15m", "learn": "15m", "browse": "15m",
+                  "inbox": "10m"},  # never listen (#230); inbox under its cron:15m wake so it parks between wakes (#789)
 }
 COST_TOP_MODEL = "opus"
 # issue #267: the preset's parts, each its own switch. model is off unless asked for, so cost mode never forces sonnet
