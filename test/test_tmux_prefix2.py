@@ -205,8 +205,12 @@ class Tmux37c(Dedicated):
         bindir = os.path.join(self.tmp, "shim")
         os.makedirs(bindir)
         os.symlink(os.path.join(ROOT, "test", "stubs", "tmux-listkeys-37c"), os.path.join(bindir, "tmux"))
+        # the real tmux past every pr-shim dir: in a lane the first tmux is the kit's tmux guard, which drops itself
+        # from PATH, so inside the outer pane it would fall back to this stub and the two exec each other (#825)
+        real = os.pathsep.join(d for d in self.env.get("PATH", "").split(os.pathsep)
+                               if os.path.basename(d.rstrip("/")) != "pr-shim")
         self.env.update(PATH=bindir + os.pathsep + self.env.get("PATH", ""),
-                        CZ_REAL_TMUX=shutil.which("tmux") or "tmux")
+                        CZ_REAL_TMUX=shutil.which("tmux", path=real) or "tmux")
 
 
 class Shared(Base):
