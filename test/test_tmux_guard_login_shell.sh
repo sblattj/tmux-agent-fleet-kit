@@ -70,6 +70,8 @@ real() { type -aP "$1" | grep -v '/pr-shim/' | head -1; }
 for x in jq python3; do p=$(real "$x") || { echo "SKIP no $x"; exit 0; }; printf '#!/bin/sh\nexec %q "$@"\n' "$p" > "$TOOLS/$x"; done
 PY=$(real python3)
 for c in claude codex opencode kiro-cli agy; do printf '#!/bin/sh\nexit 0\n' > "$T/bins/$c"; done
+# OpenCode v1's flags on --help: an opencode lane start reads them to tell v1 from v2 (#389), and dies on none (#806)
+printf '#!/bin/sh\n[ "${1:-}" != --help ] || echo "--port --agent --model"\nexit 0\n' > "$T/bins/opencode"
 chmod +x "$TOOLS"/* "$T/bins"/*
 BASE=$TOOLS:/usr/bin:/bin:/usr/sbin:/sbin
 for d in /usr/bin /bin /usr/sbin /sbin; do
