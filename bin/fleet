@@ -514,7 +514,7 @@ session_name_pid() { # name -> pid of a live process of this fleet whose <claude
 # an ancestor lane wrapper <state>/launch/<lane>.sh under another state dir). See lib/fleet_name_holder.py.
 name_argv_pid() { python3 "$ROOT/lib/fleet_name_holder.py" --state "$STATE" --name "$1" 2>/dev/null | head -1 | tr -d '\n'; return 0; }
 
-valid_env_name() { printf '%s' "$1" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$'; }
+valid_env_name() { grep -Eq '^[A-Za-z_][A-Za-z0-9_]*$' <<< "$1"; }
 
 env_add() { # KEY=VALUE source : append to ENVK/ENVV (a later KEY replaces an earlier one)
   local kv=$1 src=$2 k v i
@@ -823,7 +823,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
       [ -z "$hnew" ] || htail=$(printf '%s\n' "$hnew" | tail -3 | tr '\n' ' ')
     fi
     [ "$cli" != codex ] || hnote=$(codex_auth_route "$name" "$role" "$htail")
-    if [ "$cli" = agy ] && printf '%s\n' "$hnew" | grep -qi "Authentication required"; then
+    if [ "$cli" = agy ] && grep -qi "Authentication required" <<< "$hnew"; then
       local aid; aid=$(agy_auth_ask "$name" "$role" "$name: agy sign-in (ACP)" "agy acp failed with Authentication required" || true)
       die "agy is waiting for sign-in on ACP for $name (Authentication required); routed to AUTH (fleet auth ask${aid:+ $aid}); $hlog: $htail"
     fi
@@ -1080,7 +1080,7 @@ cmd_launch() {
       *) die "--split must be right, left, above or below: $splitdir" ;;
     esac
     if [ -n "$size" ]; then
-      printf '%s' "$size" | grep -Eq '^[1-9][0-9]?$' || die "--size must be a percent 1-99: $size"
+      grep -Eq '^[1-9][0-9]?$' <<< "$size" || die "--size must be a percent 1-99: $size"
       splitflags="$splitflags -l $size%"
     fi
   fi
@@ -1255,7 +1255,7 @@ cmd_launch() {
       local gmax=
       if [ "$cli" = kiro ]; then # Kiro: /goal <objective> --max N, default 5 iterations
         gmax=${FLEET_KIRO_GOAL_MAX:-20}
-        printf '%s' "$gmax" | grep -Eq '^[1-9][0-9]*$' || die "FLEET_KIRO_GOAL_MAX must be a positive integer: $gmax"
+        grep -Eq '^[1-9][0-9]*$' <<< "$gmax" || die "FLEET_KIRO_GOAL_MAX must be a positive integer: $gmax"
       fi
       local glen=${#text}  # the lint counts Kiro's ' --max N' as before (#785 moved it to the end), not the actor text
       [ "$cli" != kiro ] || glen=$((glen + 7 + ${#gmax}))
@@ -1283,13 +1283,13 @@ cmd_launch() {
     resume)
       [ -n "$arg" ] || die "resume needs a session id"
       if [ "$cli" = claude ]; then
-        printf '%s' "$arg" | grep -Eq '^[0-9a-f-]{36}$' || die "claude resume needs a session uuid"
+        grep -Eq '^[0-9a-f-]{36}$' <<< "$arg" || die "claude resume needs a session uuid"
       elif [ "$cli" = kiro ]; then
-        printf '%s' "$arg" | grep -Eq '^sess_[0-9A-Fa-f-]{36}$' || die "kiro resume needs a session id like sess_<uuid>: $arg"
+        grep -Eq '^sess_[0-9A-Fa-f-]{36}$' <<< "$arg" || die "kiro resume needs a session id like sess_<uuid>: $arg"
       elif [ "$cli" = agy ]; then
-        printf '%s' "$arg" | grep -Eq '^[0-9a-f-]{36}$' || die "agy resume needs a conversation uuid: $arg"
+        grep -Eq '^[0-9a-f-]{36}$' <<< "$arg" || die "agy resume needs a conversation uuid: $arg"
       else
-        printf '%s' "$arg" | grep -Eq '^[A-Za-z0-9_.-]+$' || die "bad session id: $arg"
+        grep -Eq '^[A-Za-z0-9_.-]+$' <<< "$arg" || die "bad session id: $arg"
       fi
       sid=$arg; resume=1 ;;
     *) usage ;;
@@ -1468,7 +1468,7 @@ cmd_launch() {
     if [ "$yes" = 1 ]; then gout=$(python3 "$ROOT/lib/fleet_cost_mode.py" guard --yes 2>&1 >/dev/null) || grc=$?
     else gout=$(python3 "$ROOT/lib/fleet_cost_mode.py" guard 2>&1 >/dev/null) || grc=$?; fi
     [ -z "$gout" ] || printf '%s\n' "$gout" >&2
-    if [ "$grc" = 1 ] && printf '%s\n' "$gout" | grep -q '^FAIL spend '; then exit 1; fi
+    if [ "$grc" = 1 ] && grep -q '^FAIL spend ' <<< "$gout"; then exit 1; fi
   fi
 
   # binary
@@ -2342,23 +2342,23 @@ claude_dialog() {
   claude_dialog_text "$txt"
 }
 claude_dialog_text() { # captured pane text -> the codes above
-  if printf '%s' "$1" | grep -q "trust this folder\|one you trust"; then return 2; fi
-  if printf '%s' "$1" | grep -q "Yes, I accept"; then return 3; fi
+  if grep -q "trust this folder\|one you trust" <<< "$1"; then return 2; fi
+  if grep -q "Yes, I accept" <<< "$1"; then return 3; fi
   # 4 and 5 match only whole dialog rows (an optional border, selector and option number, then the text alone), so
   # a pane whose history merely quotes these strings in a sentence is not taken for the dialog
   local pre='^(│|❯|>|[[:space:]])*([0-9]+\.[[:space:]]+)?' post='(│|[[:space:]])*$'
-  if printf '%s\n' "$1" | grep -Eq "${pre}(Install this LSP plugin\?|Disable all LSP recommendations)${post}"; then return 4; fi
-  if printf '%s\n' "$1" | grep -Eq "${pre}No, and don't show plugin installation hints again${post}"; then return 5; fi
+  if grep -Eq "${pre}(Install this LSP plugin\?|Disable all LSP recommendations)${post}" <<< "$1"; then return 4; fi
+  if grep -Eq "${pre}No, and don't show plugin installation hints again${post}" <<< "$1"; then return 5; fi
   # 6 (issue #353): Claude's account dialog on a resume under another login (title row plus its Exit option row), or
   # its Copy confirm (the shares-its-history row plus Go Back). Same whole-row rule; lib/fleet_mesh.py account_dialog
-  if printf '%s\n' "$1" | grep -Eq "${pre}This session belongs to another [^ ]+( [^ ]+){0,2}${post}" \
-     && printf '%s\n' "$1" | grep -Eq "${pre}Exit Claude Code${post}"; then return 6; fi
-  if printf '%s\n' "$1" | grep -Eq "${pre}Continuing this conversation in a new account" \
-     && printf '%s\n' "$1" | grep -Eq "${pre}Go Back${post}"; then return 6; fi
+  if grep -Eq "${pre}This session belongs to another [^ ]+( [^ ]+){0,2}${post}" <<< "$1" \
+     && grep -Eq "${pre}Exit Claude Code${post}" <<< "$1"; then return 6; fi
+  if grep -Eq "${pre}Continuing this conversation in a new account" <<< "$1" \
+     && grep -Eq "${pre}Go Back${post}" <<< "$1"; then return 6; fi
   # 7 (issue #784): Claude's resume-size dialog, by its two option rows as whole rows (lib/fleet_mesh.py
   # resume_size_dialog_parse is the exact rule; lib/fleet_resume_dialog.py answers it with Resume full session as-is)
-  if printf '%s\n' "$1" | grep -Eq "${pre}Resume from summary \(instant, recommended\)${post}" \
-     && printf '%s\n' "$1" | grep -Eq "${pre}Resume full session as-is${post}"; then return 7; fi
+  if grep -Eq "${pre}Resume from summary \(instant, recommended\)${post}" <<< "$1" \
+     && grep -Eq "${pre}Resume full session as-is${post}" <<< "$1"; then return 7; fi
   return 1
 }
 claude_dialog_why() { # code [lane] -> what the pane is waiting at, and the key that stops it
@@ -2551,7 +2551,7 @@ opencode_twin() { # name dir prompt -> 0 when another live opencode lane in dir 
   lanes=$(lanes_alive)
   while IFS= read -r other; do
     [ -n "$other" ] || continue
-    if printf '%s\n' "$lanes" | grep -qxF -- "$other" && [ "$(cat "$STATE/launch/$other.txt" 2>/dev/null)" = "$3" ]; then return 0; fi
+    if grep -qxF -- "$other" <<< "$lanes" && [ "$(cat "$STATE/launch/$other.txt" 2>/dev/null)" = "$3" ]; then return 0; fi
   done <<< "$rows"
   return 1
 }
@@ -2747,9 +2747,9 @@ opencode_screen() { # pane port [name log-offset] -> 2 no provider, 3 remote sig
   if [ -n "$pane" ]; then
     txt=$(tm capture-pane -p -t "$pane" 2>/dev/null || true)
     jtxt=$(tm capture-pane -p -J -t "$pane" 2>/dev/null || printf '%s' "$txt")
-    if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Connect a provider[[:space:]]+esc[[:space:]│┃]*$'; then return 2; fi
+    if grep -Eq '^[[:space:]│┃]*Connect a provider[[:space:]]+esc[[:space:]│┃]*$' <<< "$txt"; then return 2; fi
     if opencode_remote_auth <<< "$jtxt"; then return 3; fi
-    if printf '%s\n' "$txt" | grep -Eq '^[[:space:]│┃]*Workspace Unavailable[[:space:]]+esc[[:space:]│┃]*$'; then return 4; fi
+    if grep -Eq '^[[:space:]│┃]*Workspace Unavailable[[:space:]]+esc[[:space:]│┃]*$' <<< "$txt"; then return 4; fi
   fi
   if [ -n "$pane" ] && [ "$(tm display-message -p -t "$pane" '#{pane_id}:#{pane_dead}' 2>/dev/null)" != "$pane:0" ]; then
     if tail -c "+$((offset + 1))" "$STATE/log/fleet.log" 2>/dev/null |
@@ -3003,14 +3003,14 @@ agy_screen_text() { # captured pane text -> 2 trust, 3 onboarding, 4 sign-in/aut
   # Match dialog header/prompt rows (stripped of leading spaces), never prose quoted mid-line in a conversation transcript.
   # Note: during a silent background OAuth token refresh (~0.5s), AuthModel renders "You are currently not signed in." over
   # "Signing in..."; wait for that refresh to settle and match only interactive sign-in menus, code prompts or auth failures.
-  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Do you trust the contents|Accessing workspace:)'; then return 2; fi
-  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Choose your color scheme|Terms of Service|Terms and Privacy:)'; then return 3; fi
-  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Waiting for authentication|Select login method:|No authentication methods available\.|ADC authentication failed\.|Select Google Cloud sign-in method:|Provide Google Cloud project:|Select (available )?subscription:|Select billing model:|SSO Endpoint:|Authenticate MCP Server|(If you aren'\''t automatically redirected, p|P)aste the authorization code below:)'; then return 4; fi
-  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*(Welcome [^[:cntrl:]]* )?You are currently not signed in\.' \
-     && printf '%s\n' "$1" | grep -Eq '^[[:space:]]*Got an error:'; then return 4; fi
-  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*⚠ (Settings Error|Overwrite settings\.json\?)'; then return 5; fi
-  if printf '%s\n' "$1" | grep -Eq '^[[:space:]]*Question 1/[0-9]+:' \
-     && printf '%s\n' "$1" | grep -Eq 'enter (Select|Submit)'; then return 6; fi
+  if grep -Eq '^[[:space:]]*(Do you trust the contents|Accessing workspace:)' <<< "$1"; then return 2; fi
+  if grep -Eq '^[[:space:]]*(Choose your color scheme|Terms of Service|Terms and Privacy:)' <<< "$1"; then return 3; fi
+  if grep -Eq '^[[:space:]]*(Waiting for authentication|Select login method:|No authentication methods available\.|ADC authentication failed\.|Select Google Cloud sign-in method:|Provide Google Cloud project:|Select (available )?subscription:|Select billing model:|SSO Endpoint:|Authenticate MCP Server|(If you aren'\''t automatically redirected, p|P)aste the authorization code below:)' <<< "$1"; then return 4; fi
+  if grep -Eq '^[[:space:]]*(Welcome [^[:cntrl:]]* )?You are currently not signed in\.' <<< "$1" \
+     && grep -Eq '^[[:space:]]*Got an error:' <<< "$1"; then return 4; fi
+  if grep -Eq '^[[:space:]]*⚠ (Settings Error|Overwrite settings\.json\?)' <<< "$1"; then return 5; fi
+  if grep -Eq '^[[:space:]]*Question 1/[0-9]+:' <<< "$1" \
+     && grep -Eq 'enter (Select|Submit)' <<< "$1"; then return 6; fi
   return 1
 }
 

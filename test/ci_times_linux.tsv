@@ -530,3 +530,4 @@ test_tmux_ctrl_z.py	27.0
 test_cost_mode_inbox_idle_park.py	14.5
 test_detach_others.sh	22.1
 test_tmux_keys.py	2.0
+test_pipefail_grep_q_lint.sh	0.8

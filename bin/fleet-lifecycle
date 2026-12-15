@@ -2985,7 +2985,7 @@ cmd_reopen() {
   if [ "$formsg" = 0 ] && [ "$natv" = 0 ] && [ "${FLEET_REOPEN_NO_SPEND_GUARD:-0}" != 1 ]; then
     grc=0; gout=$(python3 "$HERE/../lib/fleet_cost_mode.py" guard $yes 2>&1 >/dev/null) || grc=$?
     [ -z "$gout" ] || printf '%s\n' "$gout" >&2
-    if [ "$grc" = 1 ] && printf '%s\n' "$gout" | grep -q '^FAIL spend '; then
+    if [ "$grc" = 1 ] && grep -q '^FAIL spend ' <<< "$gout"; then
       flog "$name reopen refused by the cost-mode spend guard"
       exit 1
     fi
