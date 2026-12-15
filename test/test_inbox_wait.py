@@ -174,18 +174,33 @@ class NativeTest(Base):
         self.assertEqual(p.returncode, 1, p.stderr)
 
     def test_native_reply_during_wait_counts(self):
+        # Issue #807: the wait counts a native line only at or past its baseline, the line count it takes after it
+        # starts (lib/fleet_inbox_wait.py main, `base`). A single reply posted after a fixed sleep landed before that
+        # baseline when the process started slowly under load, so it read as already delivered and the wait ran out.
+        # The poster keeps posting native replies until the wait returns: those before the baseline are stale, the
+        # first one after it must end the wait.
         self.post("lane-a", native=True)
+        stop = threading.Event()
 
-        def later():
-            time.sleep(0.5)
-            self.post("lane-a", native=True, text="the reply")
-        t = threading.Thread(target=later)
+        def replies():
+            while not stop.is_set():
+                self.post("lane-a", native=True, text="the reply")
+                stop.wait(0.1)
+        t = threading.Thread(target=replies)
         t.start()
-        p, took = self.run_wait("--from", "lane-a", "--for", "20", "--every", "0.1", "--json")
-        t.join()
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertEqual(json.loads(p.stdout)["got"], {"lane-a": ["m2"]})
-        self.assertLess(took, 10)
+        try:
+            p, took = self.run_wait("--from", "lane-a", "--for", "20", "--every", "0.1", "--json")
+        finally:
+            stop.set()
+            t.join()
+        with open(self.inbox()) as f:
+            why = "took %.2fs\nstdout: %s\nstderr: %s\ninbox:\n%s" % (took, p.stdout, p.stderr, f.read())
+        self.assertEqual(p.returncode, 0, why)
+        got = json.loads(p.stdout)["got"]
+        self.assertEqual(list(got), ["lane-a"], why)
+        self.assertTrue(got["lane-a"], why)
+        self.assertNotIn("m1", got["lane-a"], why)
+        self.assertLess(took, 10, why)
 
 
 class UsageTest(Base):
