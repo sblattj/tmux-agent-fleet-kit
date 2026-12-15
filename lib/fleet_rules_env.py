@@ -213,10 +213,11 @@ def parse(path):
     return text, found, vals, bad
 
 
-def read(path):
-    """All four values by key. FLEET_RULES_KEEP_SAVED=1: a saved value wins over the environment (issue #540)."""
+def read(path, keep_saved=None):
+    """All four values by key. FLEET_RULES_KEEP_SAVED=1, or keep_saved=True: a saved value wins over the environment
+    (issue #540); keep_saved=False: the environment wins whatever FLEET_RULES_KEEP_SAVED says."""
     _, _, vals, bad = parse(path)
-    keep = os.environ.get("FLEET_RULES_KEEP_SAVED") == "1"
+    keep = os.environ.get("FLEET_RULES_KEEP_SAVED") == "1" if keep_saved is None else keep_saved
     out = {}
     for key, default in DEFAULTS.items():
         out[key] = (keep and key not in bad and vals.get(key)) or os.environ.get(key)

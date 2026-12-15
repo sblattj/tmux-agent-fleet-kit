@@ -533,3 +533,4 @@ test_cost_mode_inbox_idle_park.py	14.5
 test_detach_others.sh	22.1
 test_tmux_keys.py	2.0
 test_pipefail_grep_q_lint.sh	1.0
+test_doctor_rules_env_mismatch.py	6.5

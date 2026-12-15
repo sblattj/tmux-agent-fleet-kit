@@ -492,9 +492,23 @@ def config_dir():
         os.environ.get("XDG_CONFIG_HOME") or os.path.join(home(), ".config"), "fleet")
 
 
+NAME_KEYS = ("FLEET_HUMAN", "FLEET_DECIDE", "FLEET_ROUTE")
+
+
 def rules_values(cfg):
-    """The names and the rules scope the installers would use. Raises fleet_rules_env.Bad for a line they refuse."""
-    return fleet_rules_env.read(os.path.join(cfg, "rules.env"))
+    """(values, env_differs): the names the rules copy was rendered with and the rules scope. Raises
+    fleet_rules_env.Bad for a line the installers refuse.
+
+    Issue #822: the names come from rules.env first, as fleet update renders them (#540); the environment fills only
+    a name rules.env lacks. So a pane whose environment holds another name (a stale one in the fleet tmux server, or
+    the first word of a two-word name) no longer makes an untouched copy look edited. env_differs lists the name keys
+    whose environment value differs from the saved one, since an installer or fleet rules refresh run from that shell
+    would render the environment's. The scope keeps the environment first, as bin/fleet reads it."""
+    path = os.path.join(cfg, "rules.env")
+    env_first = fleet_rules_env.read(path, keep_saved=False)
+    saved = fleet_rules_env.read(path, keep_saved=True)
+    values = dict(env_first, **{k: saved[k] for k in NAME_KEYS})
+    return values, [k for k in NAME_KEYS if env_first[k] != saved[k]]
 
 
 # issue #578: Claude Code's memory docs: "Imported files can recursively import other files, with a maximum depth of
@@ -576,9 +590,9 @@ def render_rules(v):
 def check_rules(claude=True):
     cfg = config_dir()
     md = os.path.join(cfg, "AGENTS.fleet.md")
-    items, values = [], None
+    items, values, env_differs = [], None, []
     try:
-        values = rules_values(cfg)
+        values, env_differs = rules_values(cfg)
     except (fleet_rules_env.Bad, OSError) as e:
         items.append(item("rules", "rules.env", os.path.join(cfg, "rules.env"), "invalid",
                           "correct the line, then: fleet rules refresh", str(e)))
@@ -587,17 +601,23 @@ def check_rules(claude=True):
     elif values:
         with open(md, encoding="utf-8", errors="surrogateescape") as f:
             have = f.read()
+        note = None
+        if env_differs:
+            note = ("%s in this shell's environment differs from rules.env; the copy is checked against rules.env, and "
+                    "an install or fleet rules refresh run from this shell would render the environment's (unset it, "
+                    "or for a fleet tmux server: tmux set-environment -gu NAME)" % " and ".join(env_differs))
         if have == render_rules(values):
-            items.append(item("rules", "AGENTS.fleet.md", md, "copied"))
+            items.append(item("rules", "AGENTS.fleet.md", md, "copied", detail=note))
         else:
             first = have.split("\n", 1)[0]
             cur = "v%s," % kit_version()
             if first.startswith("<!-- AGENTS.fleet.md v") and cur not in first:
                 items.append(item("rules", "AGENTS.fleet.md", md, "stale", "fleet rules refresh",
-                                  first.split()[2].rstrip(",") + " rendered; this kit is v" + kit_version()))
+                                  "; ".join(filter(None, [first.split()[2].rstrip(",") + " rendered; this kit is v"
+                                                          + kit_version(), note]))))
             else:
                 items.append(item("rules", "AGENTS.fleet.md", md, "edited",
-                                  "fleet rules refresh (edit rules/AGENTS.fleet.md in the kit, not this copy)"))
+                                  "fleet rules refresh (edit rules/AGENTS.fleet.md in the kit, not this copy)", note))
     if not claude or not values:
         pass  # issue #284: the kit is not in use for Claude Code here, so no CLAUDE.md check; nor without a known scope
     elif os.path.isdir(os.path.join(home(), ".claude")) and values["FLEET_RULES_SCOPE"] == "lanes":
