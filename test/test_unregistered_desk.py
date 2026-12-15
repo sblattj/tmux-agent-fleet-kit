@@ -78,6 +78,12 @@ class UnregisteredDesk(LivingBase):
                      "ROUTE": {"name": "ROUTE", "role": "route", "mode": "desk", "cli": "claude", "status": "live",
                                "pane": None}})
         self.desk_pane = self.start_pane("desk", tag="decide")
+        # The stub must show as `claude` in ps, as a real desk does. Linux ps shows the symlink's name; where it shows
+        # the interpreter instead (macOS framework python re-execs), the case can't be built here.
+        comm = subprocess.run(["ps", "-o", "comm=", "-p", (self.root / "pane-desk" / "pid").read_text()],
+                              stdout=subprocess.PIPE, text=True).stdout.strip()
+        if os.path.basename(comm) != "claude":
+            self.skipTest("ps shows the stub CLI as %r, not claude, on this system" % comm)
         self.ready("d1")
 
     # ---- helpers
@@ -117,7 +123,11 @@ class UnregisteredDesk(LivingBase):
 
     def as_human(self, *args, **env):
         """A fleet command from the human's own shell: a detached parent with no lane above it."""
-        p = subprocess.run([sys.executable, str(HERE / "fleet_as.py"), "human", "--", FLEET] + list(args),
+        return self.as_who("human", *args, **env)
+
+    def as_who(self, mode, *args, **env):
+        """A fleet command under fleet_as.py MODE (lane:ROLE:NAME puts a live roster row above it, then removes it)."""
+        p = subprocess.run([sys.executable, str(HERE / "fleet_as.py"), mode, "--", FLEET] + list(args),
                            env=dict(self.env, **env), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            timeout=120)
         return p.returncode, p.stdout
@@ -191,12 +201,27 @@ class UnregisteredDesk(LivingBase):
         self.assertNotIn("adopted", json.dumps(json.loads((self.state / "roster.json").read_text())["DECIDE"]))
         self.tm("kill-pane", "-t", other)
 
-        # 6. adopt as the human: registered without a restart
+        # a worker lane above the caller with FLEET_ROLE unset: the process ancestry refuses it, not just the role guard
+        rc, out = self.as_who("lane:worker:W-ADOPT", "desks", "adopt", "DECIDE")
+        print("verdict adopt from a worker lane, FLEET_ROLE unset: rc=%d %r" % (rc, out))
+        self.assertEqual(rc, 1)
+        self.assertIn("only ROUTE or the human adopts a desk", out)
+        self.assertNotIn("adopted", json.dumps(json.loads((self.state / "roster.json").read_text())["DECIDE"]))
+
+        # a pane tagged decide whose CLI is another live lane's registered session is never a candidate
+        held = self.start_pane("held", tag="decide")
+        self.roster({"W-HELD": {"name": "W-HELD", "role": "worker", "cli": "claude", "status": "live", "pane": held,
+                                "pid": int((self.root / "pane-held" / "pid").read_text())}})
+
+        # 6. adopt by ROUTE: registered without a restart
         rc, out = self.as_human("desks", "adopt", "DECIDE", "--dry-run")
+        print("verdict adopt --dry-run beside another lane's decide-tagged pane: rc=%d %r" % (rc, out))
         self.assertEqual(rc, 0, out)
         self.assertIn("would adopt", out)
-        rc, out = self.as_human("desks", "adopt", "DECIDE")
-        print("verdict adopt: rc=%d %r" % (rc, out))
+        self.assertIn(self.desk_pane, out)
+        self.assertNotIn(held, out)
+        rc, out = self.as_who("lane:route:RT-ADOPT", "desks", "adopt", "DECIDE")
+        print("verdict adopt by a ROUTE lane: rc=%d %r" % (rc, out))
         self.assertEqual(rc, 0, out)
         row = json.loads((self.state / "roster.json").read_text())["DECIDE"]
         pid = int((self.root / "pane-desk" / "pid").read_text())

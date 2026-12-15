@@ -438,6 +438,7 @@ test_ui_lanes.py	5.7
 test_ui_transcript.py	0.8
 test_ui_version.sh	1.9
 test_unlisted_sender.py	2.3
+test_unregistered_desk.py	3.0
 test_update.sh	23.4
 test_update_keeps_names.sh	3.4
 test_update_migration.sh	101.7

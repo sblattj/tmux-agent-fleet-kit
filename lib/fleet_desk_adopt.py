@@ -180,8 +180,17 @@ def _role(name, entry):
     return ((entry.get("role") if isinstance(entry, dict) else None) or name).lower()
 
 
-def check(name, entry, pane_rows, table):
-    """The detector (see the module doc)."""
+def _taken(name):
+    """Pids other live roster rows hold: another lane's session is never a candidate for this desk."""
+    out = set()
+    for other, e in load_roster().items():
+        if other != name and isinstance(e, dict) and e.get("status") not in GONE and isinstance(e.get("pid"), int):
+            out.add(e["pid"])
+    return out
+
+
+def check(name, entry, pane_rows, table, taken=None):
+    """The detector (see the module doc). taken: pids other lanes hold (default: read from the roster)."""
     if pane_rows is None or table is None:
         return {"state": UNKNOWN, "detail": "tmux or ps can't answer", "candidates": []}
     entry = entry if isinstance(entry, dict) else {}
@@ -193,10 +202,11 @@ def check(name, entry, pane_rows, table):
             and (adoption_ok(entry, pid, table) or launched_ok(entry, pid, table)):
         pane = by_id.get(entry.get("pane") or "")
         registered = pane is None if not entry.get("pane") else bool(pane and under(pid, pane[1], table))
+    taken = _taken(name) if taken is None else taken
     cands = []
     for pane_id, pane_pid, tag in pane_rows:
         cpid = pane_cli(pane_pid, table, cli)
-        if not cpid or (registered and cpid == pid):
+        if not cpid or (registered and cpid == pid) or cpid in taken:
             continue
         if tag == role or (len(sid) >= 8 and sid in proc_command(cpid)):
             cands.append({"pane": pane_id, "pid": cpid, "cli": table[cpid][1], "tag": tag or None})
