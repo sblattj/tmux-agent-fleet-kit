@@ -47,9 +47,21 @@ def signed_in():
         return json.load(f)["oauthAccount"]
 
 
-os.makedirs(os.path.join(HOME, "sessions"), exist_ok=True)
-with open(os.path.join(HOME, "sessions", "%d.json" % os.getpid()), "w") as fh:
-    json.dump({"pid": os.getpid(), "sessionId": sid, "status": "idle"}, fh)
+REG = os.path.join(HOME, "sessions", "%d.json" % os.getpid())
+
+
+def register():
+    """Claude's registration of this process, which fleet's resume proof waits for. Like the real one, a resume writes it
+    only once past the account dialog (issue #807: written first, a proof could pass before the dialog was drawn)."""
+    if os.path.exists(REG):
+        return
+    os.makedirs(os.path.dirname(REG), exist_ok=True)
+    with open(REG, "w") as fh:
+        json.dump({"pid": os.getpid(), "sessionId": sid, "status": "idle"}, fh)
+
+
+if not (resume and os.path.exists(CFG)):
+    register()
 note("starts", "%s %s" % ("resume" if resume else "fresh", sid))
 if not resume:
     prompt = a[-1]
@@ -273,6 +285,8 @@ prompt_box(box)
 end = time.time() + 600
 REFUSE = os.path.join(D, name + ".refuse")
 while time.time() < end:
+    if not os.path.exists(CFG):
+        register()
     if os.path.exists(REFUSE):
         with open(REFUSE) as fh:
             words = fh.read().split()

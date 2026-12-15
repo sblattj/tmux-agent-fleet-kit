@@ -34,16 +34,33 @@ t "I: picked Continue and nothing else" test "$(picks acda-off)" = "open-continu
 t "I: same session id" test "$(sid acda-off)" = "$s0"
 
 # --- control: the stub can be made to Copy
-dialog acda-off $ALL; until_ok 40 at_dialog acda-off
-p=$(pane acda-off); tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Enter
-until_ok 40 shows "$p" "Copy this session to"; sleep 0.8; tm send-keys -t "$p" Up; sleep 0.3; tm send-keys -t "$p" Enter
-t "control: keys that pick Copy are recorded as COPIED" until_ok 40 grep -qx COPIED "$ACCT_STUB/acda-off.picks"
+# Issue #807: the stub reads a burst of keys as one unknown key and drops it, so one key goes at a time and the next waits
+# until the stub has drawn the cursor where the last one put it (a fixed sleep let two keys meet under load).
+cursor() { tm capture-pane -p -t "$1" | grep -qxF -- " ❯ $2"; }
+key_to() { tm send-keys -t "$1" "$2"; until_ok 80 cursor "$1" "$3"; }
+# the confirm ignores keys for its first half second, a time the screen does not show: press Up again until it lands
+# (Up on the top row stays there, so a late first Up can't overshoot)
+up_to() { local n; for n in 1 2 3 4 5 6 7 8 9 10; do tm send-keys -t "$1" Up; until_ok 8 cursor "$1" "$2" && return 0; done; return 1; }
+state() { echo "--- picks: $(picks "$1")"; echo "--- pane:"; tm capture-pane -p -t "$(pane "$1")"; echo "--- fleet.log tail:"; tail -n 20 "$FLEET_STATE/log/fleet.log" 2>/dev/null; }
+to_copy_confirm() {  # Down, Down onto Copy, Enter: the Copy confirm, its cursor on Go Back
+  key_to "$1" Down "Change login" && key_to "$1" Down "Copy to new@example.com and continue" &&
+    tm send-keys -t "$1" Enter && until_ok 80 cursor "$1" "Go Back" && shows "$1" "Copy this session to"
+}
+dialog acda-off $ALL
+t "control: the dialog shows again" until_ok 40 at_dialog acda-off || state acda-off
+p=$(pane acda-off)
+t "control: keys open the Copy confirm" to_copy_confirm "$p" || state acda-off
+t "control: Up puts the cursor on Continue" up_to "$p" Continue || state acda-off
+tm send-keys -t "$p" Enter
+t "control: keys that pick Copy are recorded as COPIED" until_ok 40 grep -qx COPIED "$ACCT_STUB/acda-off.picks" || state acda-off
 # the kit, finding the Copy confirm open, goes back and takes Continue
-: > "$ACCT_STUB/acda-off.picks"; dialog acda-off $ALL; until_ok 40 at_dialog acda-off
-tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Down; sleep 0.3; tm send-keys -t "$p" Enter
-until_ok 40 shows "$p" "Copy this session to"
+# the stub notes COPIED, then removes its dialog file: wait for that, or it removes the next one written here
+t "control: the stub is past its dialog" until_ok 40 not test -e "$ACCT_STUB/acda-off.dialog" || state acda-off
+: > "$ACCT_STUB/acda-off.picks"; dialog acda-off $ALL
+t "control: the dialog shows a third time" until_ok 40 at_dialog acda-off || state acda-off
+t "control: keys open the Copy confirm again" to_copy_confirm "$p" || state acda-off
 out=$("$FLEET" account-dialog answer acda-off --mode continue 2>&1)
-t "an open Copy confirm is left by Go Back, then Continue" test "$(picks acda-off)" = "open-copy back open-continue CONTINUED " || picks acda-off
+t "an open Copy confirm is left by Go Back, then Continue" test "$(picks acda-off)" = "open-copy back open-continue CONTINUED " || { echo "$out"; state acda-off; }
 
 # --- (B)
 setting continue; login a
@@ -52,7 +69,7 @@ t "B: fleet launch started the watcher" until_ok 40 running
 s0=$(sid acda-run); p0=$(pane acda-run)
 login b; dialog acda-run $ALL
 t "B: the running lane gets past it with no human step" until_ok 120 grep -qx CONTINUED "$ACCT_STUB/acda-run.picks"
-t "B: Continue only, never Copy" test "$(picks acda-run)" = "open-continue CONTINUED "
+t "B: Continue only, never Copy" test "$(picks acda-run)" = "open-continue CONTINUED " || state acda-run
 t "B: same session and pane" test "$(sid acda-run) $(pane acda-run)" = "$s0 $p0"
 t "B: one log line" until_ok 40 bash -c '[ "$(grep -c "account-dialog acda-run: continued" "$1")" = 1 ]' _ "$FLEET_STATE/log/fleet.log"
 t "B: the log has no account id or address" not grep -Eq 'acct-|org-|@example' "$FLEET_STATE/log/fleet.log"
@@ -61,7 +78,7 @@ t "B: the log has no account id or address" not grep -Eq 'acct-|org-|@example' "
 "$FLEET" stop acda-run >/dev/null 2>&1; : > "$ACCT_STUB/acda-run.picks"; dialog acda-run $ALL
 out=$("$FLEET" reopen acda-run 2>&1); rc=$?
 t "C: a resume gets past the dialog and the reopen succeeds" test "$rc" = 0 || echo "$out"
-t "C: Continue only, same session" test "$(picks acda-run)|$(sid acda-run)" = "open-continue CONTINUED |$s0"
+t "C: Continue only, same session" test "$(picks acda-run)|$(sid acda-run)" = "open-continue CONTINUED |$s0" || { echo "--- sid $(sid acda-run), was $s0; reopen said:"; echo "$out"; state acda-run; }
 
 # --- (C2) a resume where Continue is not offered, and the fresh setting where it is
 "$FLEET" stop acda-run >/dev/null 2>&1; : > "$ACCT_STUB/acda-run.picks"; dialog acda-run exit login copy
