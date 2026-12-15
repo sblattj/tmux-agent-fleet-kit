@@ -326,6 +326,8 @@ check "opencode: tui.json lists the plugin once, as a plain entry" jq -e --arg p
 check "opencode: mcp.fleet entry is local, enabled, runs fleet_mesh.py serve" jq -e --arg m "$ROOT/lib/fleet_mesh.py" '.mcp.fleet == {"type":"local","command":["python3",$m,"serve"],"enabled":true}' "$cdir/opencode.json"
 check "opencode: --bypass sets autoupdate false and unattended permission map denying question/plan tools" jq -e '.autoupdate == false and .permission["*"] == "allow" and .permission.external_directory == "allow" and .permission.doom_loop == "allow" and .permission.question == "deny" and .permission.plan_enter == "deny" and .permission.plan_exit == "deny"' "$cdir/opencode.json"
 check "opencode: kv.json disables go upsell and rate-limit modals" jq -e '.go_upsell_dont_show == true and .go_upsell_account_rate_limit_dont_show == true' "$h/.local/state/opencode/kv.json"
+# #801: OpenCode v1 knows /goal only from this entry; without it a session command call for goal fails, so #794's arm can't
+check "opencode: opencode.json has the goal plugin's /goal command" jq -e '.command.goal == {"description":"Set a session-scoped goal and auto-continue until complete.","template":"$ARGUMENTS","agent":"build"}' "$cdir/opencode.json"
 check "opencode: mcp.fleet-probe entry runs fleet_probe.py serve" jq -e --arg p "$ROOT/lib/fleet_probe.py" '.mcp["fleet-probe"] == {"type":"local","command":["python3",$p,"serve"],"enabled":true}' "$cdir/opencode.json"
 check "opencode: fleet-probe tools off by default, on only in agent fleet-probe" jq -e '.tools["fleet-probe_*"] == false and .agent["fleet-probe"].tools["fleet-probe_*"] == true and (.agent["fleet-worker"].tools // {} | has("fleet-probe_*") | not)' "$cdir/opencode.json"
 check "opencode: agent fleet-probe denies bash and edit, all other tools off" jq -e '.agent["fleet-probe"] | .tools["*"] == false and .tools.bash == false and .tools.write == false and .tools.edit == false and .permission.bash == {"*":"deny"} and .permission.edit == "deny"' "$cdir/opencode.json"
@@ -356,6 +358,10 @@ eq "opencode.sh second run exits 0" "$rc" 0
 eq "opencode: second run leaves opencode.json byte-identical" "$(cksum < "$cdir/opencode.json")" "$before"
 check "opencode: plugin array still has two entries" jq -e '.plugin | length == 2' "$cdir/opencode.json"
 eq "opencode: git clone ran exactly twice (goal + compact) across two runs" "$(count 'git clone' "$STUB_LOG")" 2
+hg=$(newhome opencode-owngoal); mkdir -p "$hg/.config/opencode"
+echo '{"command":{"goal":{"template":"mine $ARGUMENTS","agent":"plan"}}}' > "$hg/.config/opencode/opencode.json"
+inst "$hg" opencode.sh --prefix "$hg/.local" >/dev/null 2>&1; eq "opencode: install over a user's own /goal command exits 0" "$?" 0
+check "opencode: a /goal command the user already has is kept as it is" jq -e '.command.goal == {"template":"mine $ARGUMENTS","agent":"plan"}' "$hg/.config/opencode/opencode.json"
 out=$(inst "$h" opencode.sh --bypass --prefix "$h/.local" 2>&1)
 check "opencode: a rerun says the compact plugin is unchanged" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: compact plugin already cloned'" _ "$out"
 check "opencode: instructions entry still once after second run" jq -e --arg f "$h/.config/fleet/AGENTS.fleet.md" '[.instructions[] | select(. == $f)] | length == 1' "$cdir/opencode.json"

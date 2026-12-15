@@ -170,7 +170,7 @@ def acp(argv):
         return json.loads(raw) if raw.strip() else {}
 
     call("GET", "/info")  # the service must answer, or this agent never starts
-    record("acp", argv)
+    record("acp", ["acp"] + argv)
 
     def send(m):
         sys.stdout.write(json.dumps(m) + "\n")

@@ -158,7 +158,8 @@ ASVC=$FLEET_STATE/opencode/OCA2/opencode/service.json
 eq "its service.json is readable by the user only" 600 "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$ASVC")"
 out=$("$FLEET" send OCA2 "ping over acp" 2>&1); rc=$?
 eq "a message to the ACP lane exits 0" 0 "$rc"
-t "it reached the session" until_ok bash -c 'jq -e --arg s "$1" "[.[\$s].messages[].text] | any(contains(\"ping over acp\"))" "$2"' _ "$ASID" "$OC/store.json"
+# an ACP wake queues the inbox pointer as the prompt, never the text (#698)
+t "its inbox pointer reached the session" until_ok bash -c 'jq -e --arg s "$1" "[.[\$s].messages[].text] | any(contains(\"run peer_inbox\"))" "$2"' _ "$ASID" "$OC/store.json"
 ASP=$(srvpid OCA2)
 t "control: its server is up" kill -0 "$ASP"
 out=$("$FLEET" stop OCA2 2>&1); rc=$?

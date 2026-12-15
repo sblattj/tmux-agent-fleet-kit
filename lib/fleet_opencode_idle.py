@@ -11,6 +11,7 @@ import os
 import re
 import socket
 import time
+import urllib.error
 import uuid
 from urllib.parse import quote
 
@@ -219,6 +220,51 @@ def server_reason(port, sid, timeout=5):
                 if asked:
                     return why
         return "an OpenCode turn is running" if _running(port, dirs, end) else None
+    except ServerError as e:
+        return str(e)
+
+
+def server_reason_v2(name, port, sid, timeout=5):
+    """server_reason for an OpenCode v2 lane (issue #801): its /api, with the password in the lane's service.json
+    (lib/fleet_opencode.py). /session/active lists every session of the server whose agent runs, a child's or one the
+    human opened included, and a session waiting on a permission or a question stays in it (live 2.4.5). The desk's own
+    session names the reason: a permission prompt, a question (a form), a prompt waiting in its inbox. Fails closed: any
+    error or an answer of another shape is a reason, never idle."""
+    import fleet_opencode as api
+    end = time.monotonic() + timeout
+
+    def data(path, kind, gone=None):
+        try:
+            doc = api.api(name, port, "GET", path, timeout=_left(end))
+        except api.OpenCodeError:
+            raise ServerError("no OpenCode server on record for this desk") from None
+        except socket.timeout:
+            raise ServerError("the OpenCode server did not answer in time") from None
+        except urllib.error.HTTPError as e:
+            if e.code == 404 and gone:  # live 2.4.5: a session it doesn't have
+                raise ServerError(gone) from None
+            raise ServerError("the OpenCode server needs a password" if e.code == 401 else
+                              "the OpenCode server answered with HTTP status %d" % e.code) from None
+        except (OSError, http.client.HTTPException):
+            raise ServerError(NO_ANSWER) from None
+        except ValueError:  # an HTML page (a v1 path, or no v2 at all) is not JSON
+            raise ServerError(UNEXPECTED) from None
+        got = doc.get("data") if isinstance(doc, dict) else None
+        if not isinstance(got, kind):
+            raise ServerError(UNEXPECTED)
+        return got
+
+    try:
+        if not sid:
+            return NOT_OURS
+        own = "/session/" + quote(str(sid), safe="")
+        if data(own, dict, NOT_OURS).get("id") != sid:
+            return NOT_OURS
+        for path, why in (("/permission", "an OpenCode permission prompt is open"), ("/form", "an OpenCode question is open"),
+                          ("/inbox", "a prompt waits in the OpenCode session's inbox")):
+            if data(own + path, list):
+                return why
+        return "an OpenCode turn is running" if data("/session/active", dict) else None
     except ServerError as e:
         return str(e)
 

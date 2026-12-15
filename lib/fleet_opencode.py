@@ -315,6 +315,36 @@ def wait_tui(tui):
 
 
 def run(o):
+    return _serve(o, _tui)
+
+
+def _tui(o, d, url, env, senv):
+    sid = open_session(o.name, o.port, o.dir, o.agent, o.model, o.sid)
+    if o.prompt_file:  # over the API, where the goal plugin reads a /goal line
+        with open(o.prompt_file) as fh:
+            send_prompt(o.name, o.port, sid, fh.read().rstrip("\n"), 30)
+
+    def start():
+        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C belongs to the TUI
+        return subprocess.Popen([o.bin, "--server", url, "--session", sid, o.dir], env=env,
+                                preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+    return sid, start
+
+
+def _acp(o, d, url, env, senv):
+    """Issue #801: v2's `opencode acp` takes no --port and starts no server: it talks to the one named in
+    $XDG_STATE_HOME/opencode/service.json. So the lane's own server runs first, as for the TUI, and the ACP agent gets the
+    same state dir. The ACP host makes the session and sets the role agent as its mode; the agent is checked here first,
+    since v2 would run an agent it doesn't have without the role's limits. stdout stays the agent's: JSON-RPC."""
+    if o.agent:
+        check_agent(o.name, o.port, o.dir, o.agent)
+
+    def start():
+        return subprocess.Popen([o.bin, "acp"], cwd=o.dir, env=senv)
+    return None, start
+
+
+def _serve(o, prepare):
     d = lane_dir(o.name)
     os.makedirs(os.path.join(d, "opencode"), mode=0o700, exist_ok=True)
     os.chmod(d, 0o700)
@@ -343,18 +373,14 @@ def run(o):
         write_private(lane, rec)
         try:
             wait_server(o.name, o.port, server)
-            sid = open_session(o.name, o.port, o.dir, o.agent, o.model, o.sid)
-            if o.prompt_file:  # over the API, where the goal plugin reads a /goal line
-                with open(o.prompt_file) as fh:
-                    send_prompt(o.name, o.port, sid, fh.read().rstrip("\n"), 30)
+            sid, start = prepare(o, d, url, env, senv)
         except (OpenCodeError, OSError, ValueError) as e:
             write_private(lane, dict(rec, error=str(e)))
             print("FAIL %s" % e, file=sys.stderr)
             return 1
-        write_private(lane, dict(rec, sid=sid))
-        signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl-C belongs to the TUI
-        tui = subprocess.Popen([o.bin, "--server", url, "--session", sid, o.dir], env=env,
-                               preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL))
+        if sid:
+            write_private(lane, dict(rec, sid=sid))
+        tui = start()
         return wait_tui(tui)
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -378,6 +404,12 @@ def main(argv):
     r.add_argument("--port", type=int, required=True)
     for f in ("--agent", "--model", "--sid", "--prompt-file"):
         r.add_argument(f)
+    a = sub.add_parser("acp")
+    a.add_argument("name")
+    for f in ("--bin", "--dir"):
+        a.add_argument(f, required=True)
+    a.add_argument("--port", type=int, required=True)
+    a.add_argument("--agent")
     s = sub.add_parser("session")
     s.add_argument("name")
     s.add_argument("port", type=int)
@@ -389,6 +421,8 @@ def main(argv):
     o = p.parse_args(argv)
     if o.cmd == "run":
         return run(o)
+    if o.cmd == "acp":
+        return _serve(o, _acp)
     if o.cmd == "session":
         rec = read_json(os.path.join(lane_dir(o.name), "lane.json"))
         if rec.get("port") != o.port:  # an earlier start's record
