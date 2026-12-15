@@ -267,7 +267,7 @@ t "route.md: a peer's files land in the relay drop dir with a RELAY-FILE notice 
 t "route.md: fleet tick restarts a stopped relay agent (#338)" bash -c 'printf "%s" "$1" | grep -F "fleet tick" | grep -qF "restarts a stopped relay agent"' _ "$rmd"
 for rf in route.md route.codex.toml; do  # issue #654: same story as the OLD CODE WARN in fleet relay status
   rl=$(grep -F 'OLD CODE' "$ROOT/roles/$rf")
-  t "$rf: ROUTE's own tick restarts an old-code relay agent, no timer (#654)" bash -c 'printf "%s" "$1" | grep -qF "Your \`fleet tick\` restarts" && printf "%s" "$1" | grep -qF "no timer does"' _ "$rl"
+  t "$rf: ROUTE's own tick restarts an old-code relay agent, and the schedule's tick-hooks job does too (#654, #787)" bash -c 'printf "%s" "$1" | grep -qF "Your \`fleet tick\` restarts" && printf "%s" "$1" | grep -qF "so does the schedule'"'"'s \`tick-hooks\` job every 2 minutes"' _ "$rl"
   t "$rf: or a later tick inside the back-off or mid-round; --no-hooks skips it (#654)" bash -c 'printf "%s" "$1" | grep -qF "or a later one inside the restart back-off or while the old agent finishes a round" && printf "%s" "$1" | grep -qF "\`--no-hooks\` skips it"' _ "$rl"
 done
 

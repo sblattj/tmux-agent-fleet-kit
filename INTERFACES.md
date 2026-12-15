@@ -2620,6 +2620,13 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `PLANNER_RESPONSE` containing `<!-- GOAL_COMPLETE -->` -> achieved, `<!-- GOAL_CANCELLED -->` -> stopped (since = that
   row's `created_at`). Only PLANNER_RESPONSE rows count: the USER_INPUT metadata quotes both markers (PROVEN 1.5.13).
   No goal ever set -> `none`.
+- `fleet tick --hooks-only` (issue #787; the schedule's `tick-hooks` job, every 120 s, limit 1800 s): the RECHECK of holds on ROUTE
+  (`fleet_hold_recheck.py send`, one at a time under `$FLEET_STATE/hold-recheck.lock`), then `fleet_tick_hooks.run(tell_route=True)`
+  and the relay restart. No table, no roster pass, no park, no other tick step. The hooks hold `tick-hooks.lock` and read
+  `wake.json` under it, as `fleet tick` does, so one interval sends one wake. An overdue WARN also goes to ROUTE as a message
+  once per streak (`wake.json` `_overdue_told` {NAME: the last wake or launch it was told for}; a wake that fires drops it).
+  A wake this job sent under 300 s ago (`wake.json` `_job_woke` {NAME: iso}; a tick's own wake drops it) that the desk has not
+  been active since holds back its idle_park mark, as a due wake does (#782).
 - `fleet tick [--json]`: read-only, but for the RECHECK lines it sends for holds on ROUTE 2h old (issue #713, see
   `fleet-goal wait --on ROUTE`). Prints one row per lane: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION,
   where ACTION is `park` when: role is worker (never a desk, nor a roster entry with a retired role) AND (goal achieved OR goal stopped
@@ -4331,6 +4338,9 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
 - One loop per state dir and one run per job at a time (flock). It starts again by itself after a crash and when the kit's code
   changed.
 - `pr-poll` starts once the round's sync has ended or has run for 60 s.
+- `tick-hooks` (#787) runs `fleet tick --hooks-only` every 120 s, time limit 1800 s (240 s per parked desk its wake reopens). A box
+  on an older kit gets it with no step of its own: the loop starts again on new kit code (`fleet update`, a pull) and reads the
+  new job list.
 - `pr-new` runs `fleet pr-loop find-new` every `prSweep.everyMin` minutes (default 15, at most 10080), time limit 1800 s. It is the one
   PR job that runs without `watch.json`; `pr-poll` does not (`status` prints `off: no watch.json` for `pr-poll` only). With no
   `watch.json` and PR lanes off (a fleet that never used them) it takes the human's open PRs from `gh` search (authored, review

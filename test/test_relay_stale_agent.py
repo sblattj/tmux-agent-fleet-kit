@@ -132,7 +132,7 @@ class TestStatus(StaleBase):
         self.assertRegex(out, r"(?m)^WARN .*old code.*fleet tick.*fleet relay stop, then fleet relay start")
         # issue #654: the WARN names who runs the tick and the cases where the next one does not restart it
         warn = next(ln for ln in out.splitlines() if ln.startswith("WARN "))
-        for part in ("ROUTE's next fleet tick restarts it", "or a later one inside the restart back-off",
+        for part in ("ROUTE's next fleet tick or the schedule's tick-hooks job (every 2 minutes) restarts it", "or a later one inside the restart back-off",
                      "while the agent finishes a round", "can't load the new code or confirm the pid", "--no-hooks skips it"):
             self.assertIn(part, warn)
 

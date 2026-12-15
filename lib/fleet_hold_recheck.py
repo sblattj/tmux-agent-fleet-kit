@@ -4,7 +4,8 @@
 A lane that ends its goal with `fleet-goal wait --on ROUTE --reason TEXT [--resource KEY]` records an open hold R<n>
 in its goal file and parks. If ROUTE misses the message that should answer it, the lane stays parked for good.
 
-  fleet_hold_recheck.py send    (fleet tick, not under FLEET_TICK_READONLY=1) for every open hold on ROUTE older
+  fleet_hold_recheck.py send    (fleet tick and the schedule's `fleet tick --hooks-only`, issue #787, not under
+                                FLEET_TICK_READONLY=1; one at a time, hold-recheck.lock) for every open hold on ROUTE older
                                 than 2h in a worker's goal file, parked lanes included, sends ROUTE one message with a
                                 "RECHECK R<n> <lane>: <reason> (<age>)" line per due hold, and DECIDE at most one
                                 "HOLDS-DUE <n> ..." digest line naming them (issue #781: one line per hold to
@@ -17,6 +18,7 @@ in its goal file and parks. If ROUTE misses the message that should answer it, t
   fleet_hold_recheck.py queue   who waits on each resource (--resource KEY), oldest first, one line per resource
   fleet_hold_recheck.py holds   the open holds as JSON (for tests and tools)
 """
+import fcntl
 import json
 import os
 import sys
@@ -154,8 +156,20 @@ def digest(hs):
 
 
 def send(now=None):
-    now = time.time() if now is None else now
+    """Issue #787: `fleet tick` and the schedule's `fleet tick --hooks-only` may run this at the same moment, so it
+    holds a non-blocking flock on $FLEET_STATE/hold-recheck.lock and reads hold-recheck.json under it; a run that finds
+    the lock held sends nothing (the other run does)."""
     state = mesh.state_dir()
+    os.makedirs(state, exist_ok=True)
+    with open(os.path.join(state, "hold-recheck.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return []
+        return _send_locked(state, time.time() if now is None else now)
+
+
+def _send_locked(state, now):
     path = os.path.join(state, "hold-recheck.json")
     seen = _json(path)
     seen = seen if isinstance(seen, dict) else {}

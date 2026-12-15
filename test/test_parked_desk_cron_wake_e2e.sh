@@ -3,7 +3,8 @@
 # private tmux server. Tick marks it for park, the real park command parks it and stamps idleParked true, the desks-down
 # line stays quiet, and the next due `fleet tick` (hooks on, the real mesh send) sends the parked INBOX its wake, which
 # reopens it: the roster row is live again with a pane. Then an INBOX parked before the fix (stamped false) reads
-# `INBOX parked by cost mode idle_park` on the desks-down line, not `INBOX missing`.
+# `INBOX parked by cost mode idle_park` on the desks-down line, not `INBOX missing`. Issue #787: the schedule's
+# `fleet tick --hooks-only` does the same wake with no tick, and its fresh wake holds back the next tick's park mark.
 # Private tmux server, temp state and homes, a stub claude. PDCW_E2E_KIT runs another tree (a red run against an older
 # commit). Exit 1 on any FAIL.
 set -u
@@ -103,6 +104,35 @@ eq "the wake reopened INBOX: roster row live" live "$(rget INBOX status)"
 pane=$(rget INBOX pane)
 t "the reopened INBOX has a live pane" bash -c 'tmux -L "$1" list-panes -a -F "#{pane_id} #{pane_dead}" | grep -qx "$2 0"' _ "$FLEET_TMUX_SOCKET" "$pane"
 eq "a reopen stamps idleParked false" false "$(rget INBOX idleParked)"
+
+# issue #787: the schedule's tick-hooks job, from its own env (no FLEET_ROLE or FLEET_NAME, bin/fleet, the real mesh
+# send), wakes the parked INBOX with no tick at all, and its fresh wake holds back the park mark of ROUTE's next tick
+"$LC" park INBOX --no-compact >/dev/null 2>&1
+eq "INBOX parked again" parked "$(rget INBOX status)"
+JOB_AT=$((WAKE_AT + 960))
+out=$(env -u FLEET_ROLE -u FLEET_NAME FLEET_NOW=$JOB_AT "$KIT/bin/fleet" tick --hooks-only 2>&1); rc=$?
+eq "tick --hooks-only exits 0" 0 "$rc"
+t "the job's run sends the parked INBOX its cron wake" bash -c 'printf "%s\n" "$1" | grep -q "^WAKE INBOX (cron:15m, idle .*, parked: the wake reopens it)$"' _ "$out" \
+  || printf '%s\n' "$out" | sed 's/^/    /'
+t "the job's run prints no table" bash -c '! printf "%s\n" "$1" | grep -q LAST-ACTIVE' _ "$out"
+eq "the job's wake is in INBOX's mesh inbox (two wakes in all)" 2 "$(grep -c "wake cron:15m): run your standing duties" "$FLEET_STATE/inbox/INBOX.jsonl")"
+t "wake.json marks the job's wake" bash -c 'jq -e --arg t "$1" "._job_woke.INBOX == \$t" "$2"' _ "$(iso $JOB_AT)" "$FLEET_STATE/wake.json"
+for _ in $(seq 1 100); do [ "$(rget INBOX status)" = live ] && break; sleep 0.2; done
+eq "the job's wake reopened INBOX: roster row live" live "$(rget INBOX status)"
+wc -l < "$FLEET_STATE/inbox/INBOX.jsonl" | tr -d ' ' > "$FLEET_STATE/inbox/INBOX.cursor"  # read: unread would hold the mark too
+eq "ROUTE's tick 20 s after the job's wake does not mark INBOX for park" - \
+  "$(FLEET_NOW=$((JOB_AT + 20)) "$LC" tick --json --no-hooks | jq -r '.[]|select(.name=="INBOX")|.action')"
+out=$(env -u FLEET_ROLE -u FLEET_NAME FLEET_NOW=$((JOB_AT + 120)) "$KIT/bin/fleet" tick --hooks-only 2>&1); rc=$?
+eq "the job's next run exits 0" 0 "$rc"
+eq "the job's next run sends no second wake" 2 "$(grep -c "wake cron:15m): run your standing duties" "$FLEET_STATE/inbox/INBOX.jsonl")"
+jq 'del(._job_woke)' "$FLEET_STATE/wake.json" > "$FLEET_STATE/wake.json.t" && mv "$FLEET_STATE/wake.json.t" "$FLEET_STATE/wake.json"
+eq "control: the same tick with a tick's own wake marks park" park \
+  "$(FLEET_NOW=$((JOB_AT + 20)) "$LC" tick --json --no-hooks | jq -r '.[]|select(.name=="INBOX")|.action')"
+exec 9>"$FLEET_STATE/tick-hooks.lock"; flock -n 9 || true
+out=$(env -u FLEET_ROLE -u FLEET_NAME FLEET_NOW=$((JOB_AT + 1920)) "$KIT/bin/fleet" tick --hooks-only 2>&1); rc=$?
+exec 9>&-
+eq "tick --hooks-only with the hooks lock busy exits 0" 0 "$rc"
+eq "and sends nothing" 2 "$(grep -c "wake cron:15m): run your standing duties" "$FLEET_STATE/inbox/INBOX.jsonl")"
 
 # an INBOX parked before #782 (the park command never stamped inbox, so the row kept launch's false stamp)
 "$LC" park INBOX --no-compact >/dev/null 2>&1
