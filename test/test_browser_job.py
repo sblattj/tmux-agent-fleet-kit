@@ -151,24 +151,36 @@ class BrowserJobTests(unittest.TestCase):
     def state_is(self, jid, state):
         self.until("%s %s" % (jid, state), lambda: self.show(jid)["state"] == state)
 
-    def supervisors(self):
-        """Live supervisor pids of this test, from its own log."""
+    def supervisors(self, spawned=False):
+        """Live supervisor pids of this test, from its own log: the ones up, or (spawned) every one a command started,
+        up or not yet (#820)."""
         pids = [int(x.split()[2]) for x in self.lines("browser-jobs/supervise.log")
-                if x.endswith(" up") and x.split()[1] == "supervisor"]
+                if x.endswith((" up", " spawned") if spawned else " up") and x.split()[1] == "supervisor"]
         live = []
         for p in pids:
             cmd = subprocess.run(["ps", "-p", str(p), "-o", "command="], capture_output=True, text=True).stdout
-            if "fleet_browser_job.py supervise" in cmd:
-                live.append(p)
+            if "fleet_browser_job.py supervise" in cmd and self.cwd_of(p) == str(self.state / "browser-jobs"):
+                live.append(p)  # #820: files run in parallel, so a pid of ours that ended may be another test's now
         return live
 
+    @staticmethod
+    def cwd_of(pid):
+        """The working dir of pid (a supervisor runs in its own job dir), or None."""
+        try:
+            return os.path.realpath(os.readlink("/proc/%d/cwd" % pid))
+        except OSError:
+            pass
+        out = subprocess.run(["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+        cwd = [x[1:] for x in out.splitlines() if x.startswith("n")]
+        return os.path.realpath(cwd[0]) if cwd else None
+
     def end_supervisors(self):
-        for p in self.supervisors():
+        for p in sorted(set(self.supervisors(spawned=True))):
             try:
                 os.killpg(p, signal.SIGKILL)  # its own session: the fleet command it is running goes too
             except ProcessLookupError:
                 pass
-        self.until("end of the supervisors", lambda: not self.supervisors(), 10)
+        self.until("end of the supervisors", lambda: not self.supervisors(spawned=True), 10)
 
     def end_all(self):
         """Nothing of this test may still write to its temp dir when that is deleted."""
@@ -189,6 +201,9 @@ class BrowserJobTests(unittest.TestCase):
                 finally:
                     subprocess.run(["bash", "-c", '. "$0"; reap_run_procs "$1"', str(HERE / "reap_run_procs.sh"), str(self.root)],
                                    timeout=60)
+                    # issue #820: a lane command reaped just now may have spawned one that is not up yet; while the lock
+                    # is still held, end it too, or it takes the lock once it is let go and writes into the deleted dir
+                    self.end_supervisors()
 
     def settled(self, n):
         """The n commands so far each spawned a supervisor: wait for them, so none comes up later than the test thinks."""

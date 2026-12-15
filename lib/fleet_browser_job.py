@@ -402,8 +402,11 @@ def child_env():
 def spawn_supervisor():
     os.makedirs(base(), mode=0o700, exist_ok=True)
     with open(os.path.join(base(), "supervise.log"), "a") as log:
-        subprocess.Popen([sys.executable, os.path.abspath(__file__), "supervise"], stdin=subprocess.DEVNULL, stdout=log,
-                         stderr=log, start_new_session=True, close_fds=True, cwd=base(), env=child_env())
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), "supervise"], stdin=subprocess.DEVNULL,
+                             stdout=log, stderr=log, start_new_session=True, close_fds=True, cwd=base(), env=child_env())
+        # issue #820: known by pid before this command returns, not only once it logs up (a test ends every one)
+        with contextlib.suppress(OSError):
+            log.write("%s supervisor %d spawned\n" % (_iso(), p.pid))
 
 
 def say(text):
