@@ -175,12 +175,20 @@ class BrowserJobTests(unittest.TestCase):
         return os.path.realpath(cwd[0]) if cwd else None
 
     def end_supervisors(self):
-        for p in sorted(set(self.supervisors(spawned=True))):
-            try:
-                os.killpg(p, signal.SIGKILL)  # its own session: the fleet command it is running goes too
-            except ProcessLookupError:
-                pass
-        self.until("end of the supervisors", lambda: not self.supervisors(spawned=True), 10)
+        def gone():
+            left = sorted(set(self.supervisors(spawned=True)))
+            for p in left:  # every poll, so one a command spawned since the last kill goes too (#820)
+                for kill in (os.killpg, os.kill):  # killpg: its own session, so the fleet command it runs goes too
+                    with contextlib.suppress(OSError):
+                        kill(p, signal.SIGKILL)
+            return not left
+        try:
+            self.until("end of the supervisors", gone, 10)
+        except AssertionError as e:
+            left = self.supervisors(spawned=True)
+            ps = subprocess.run(["ps", "-o", "pid,ppid,pgid,stat,etime,args", "-p", ",".join(map(str, left)) or "0"],
+                                capture_output=True, text=True).stdout
+            raise AssertionError("%s\n--- still live after SIGKILL\n%s" % (e, ps)) from None
 
     def end_all(self):
         """Nothing of this test may still write to its temp dir when that is deleted."""
