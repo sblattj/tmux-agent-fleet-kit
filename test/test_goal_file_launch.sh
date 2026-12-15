@@ -33,6 +33,7 @@ import os
 from pathlib import Path
 import sys
 import termios
+if sys.argv[1:] == ["--help"]: print("--port --agent --model"); sys.exit(0)  # OpenCode v1's flags: fleet reads them (#389)
 
 state = Path(os.environ['FLEET_STATE'])
 record = state / (os.environ['FLEET_NAME'] + '.seen')

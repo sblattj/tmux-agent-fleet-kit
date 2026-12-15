@@ -40,7 +40,7 @@ has() { printf '%s' "$1" | grep -qF -- "$2"; }
 hasnot() { ! printf '%s' "$1" | grep -qF -- "$2"; }
 
 for c in claude codex opencode kiro agy; do
-  printf '#!/usr/bin/env bash\nprintf "\\342\\235\\257 "\nexec sleep 600\n' > "$T/bin/$c"; chmod +x "$T/bin/$c"
+  printf '#!/usr/bin/env bash\n[ "${1:-}" != --help ] || { echo "--port --agent --model"; exit 0; }\nprintf "\\342\\235\\257 "\nexec sleep 600\n' > "$T/bin/$c"; chmod +x "$T/bin/$c"
 done
 export FLEET_CLAUDE_BIN=$T/bin/claude FLEET_CODEX_BIN=$T/bin/codex FLEET_OPENCODE_BIN=$T/bin/opencode
 export FLEET_KIRO_BIN=$T/bin/kiro FLEET_AGY_BIN=$T/bin/agy

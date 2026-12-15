@@ -1020,6 +1020,17 @@ def wake(frm, to, text, entry):
         hit = _wake_signin(to, entry, cli)
         if hit:  # issue #691: a prompt posted under the provider-connect dialog would not reach a signed-in session
             return "opencode prompt_async", True, "not posted (sign-in screen: %s; routed to AUTH); the message waits unread" % hit
+        if entry.get("opencodeApi") == "v2":  # issue #389: its own route, behind the lane server's password
+            # v2 takes one text: the message, then the inbox hint main's v1 wake sends as a second part (#554, #776).
+            # The session got the role agent when the lane started, so none rides along here.
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            import fleet_opencode
+            parts = opencode_parts(frm, to, text, entry, _newest_unread_time(frm, to))
+            try:
+                fleet_opencode.send_prompt(to, port, sid, "\n\n".join(x["text"] for x in parts))
+                return "opencode prompt", True, "sent"
+            except Exception as e:
+                return "opencode prompt", False, str(e)
         url = "http://127.0.0.1:%s/session/%s/prompt_async" % (port, sid)
         # issue #554: without `agent` the turn runs as OpenCode's default build agent, with neither the role's prompt
         # nor its deny rules, and nothing in it says to read the inbox. A second part asks for that; the first stays the

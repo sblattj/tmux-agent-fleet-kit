@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- OpenCode lanes launch on OpenCode v2 again (fixes #389, re-applies the launch from #398 on current main). v2 refuses `--port`, `--agent` and `-m` and moved its HTTP API under `/api`, behind a password, so every v2 launch failed. The launcher now reads `opencode --help` and picks: v1 keeps its command line; on v2 the lane runs its own `opencode serve` on loopback with a per-lane password (`--stdio`, so the agent's shell never sees it), checks the role agent's denies, makes or checks the session, sends the prompt over the API and attaches the TUI. The roster marks such a row `opencodeApi: "v2"`, and wake, goal proof, park's compact, tick's activity read and resume take the v2 route. A binary that is neither v1 nor v2 is refused with a clear message. Known limits: the goal plugin does not follow v2 turns yet, `--transport acp` needs v1, and the desk restart idle check and wake confirm still read v1's API.
+
 ## v1.0.24 (2026-12-14)
 
 ### Fixed

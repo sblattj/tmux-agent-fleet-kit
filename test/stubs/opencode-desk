@@ -13,6 +13,9 @@ TEST = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, TEST)
 from loopback_httpd import Server  # noqa: E402  (no reverse DNS lookup at bind, #367)
 args = sys.argv[1:]
+if args == ["--help"]:  # OpenCode v1's flags: fleet reads them to tell v1 from v2 (#389)
+    print("  --port\n  -m, --model\n  -s, --session\n  --prompt\n  --agent")
+    sys.exit(0)
 port = int(args[args.index("--port") + 1])
 state = os.environ["FLEET_STATE"]
 with open(os.path.join(TEST, "fixtures", "opencode_screens.json"), encoding="utf-8") as fh:
