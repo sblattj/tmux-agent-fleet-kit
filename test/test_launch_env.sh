@@ -70,6 +70,12 @@ t "dry-run: FLEET_STRIP_EXTRA vars end the unset line" bash -c 'printf "%s\n" "$
 out=$(dry W1 prompt "$T/prompt.txt")
 t "control: without it the unset line has neither" bash -c '! printf "%s\n" "$1" | grep "^unset " | grep -q "HELPER_MARK_X"' _ "$out"
 
+# ---- (2b) issue #370: the lane drops CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT, so a dangerous-rm / parse approval
+# dialog auto-blocks after two minutes instead of waiting forever; it holds when the launching env exports it
+out=$(CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT=1 dry W1 prompt "$T/prompt.txt")
+t "dry-run: the unset line drops CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT" bash -c 'printf "%s\n" "$1" | grep "^unset " | grep -qw CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT' _ "$out"
+t "the unset line clears it from an env that exports it" bash -c 'eval "$(printf "%s\n" "$1" | grep "^unset ")"; [ -z "${CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT+x}" ]' _ "$out"
+
 # ---- (3) validation
 for bad in '1A=x' 'A-B=x' ' A=x' '=x'; do
   out=$(dry --env "$bad" W1 prompt "$T/prompt.txt"); rc=$?

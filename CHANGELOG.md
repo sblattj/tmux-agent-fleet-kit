@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A lane no longer sits unseen on Claude's "Do you want to proceed?" approval dialog (fixes #370), the backstop behind the rm-dialog gate (#373) and the doctor checks (#376). Bypass mode skips that dialog only while `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` stays in force, and a deny or ask rule on Bash, Edit or Read in any settings scope (a repo's own `Read(./.env)` deny is enough) turns it off; with `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` in the lane's env the dialog never auto-blocks, so the lane waited forever. The launcher now drops `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` from lanes (the dialog keeps its 2-minute auto-block), warns at launch when a settings scope the lane loads turns the waiver off (new `fleet_role_guard.py waiver DIR`: user, managed and the repo's `.claude/settings{,.local}.json`; `fleet doctor` reads the same user and managed list), and denies `EnterPlanMode` next to `AskUserQuestion`. `fleet tick` prints `WARN approval dialog NAME (pane %N, seen Ns): ...` per lane whose pane shows the dialog, matched on its rows, and ROUTE gets one `APPROVAL-DIALOG` line per episode (after 30 s for a dialog with no countdown, `FLEET_APPROVAL_DIALOG_MIN`; after 180 s for one with a countdown). The schedule's `fleet tick --hooks-only` job (#787) sends the same alert, under one lock, so ROUTE hears with nobody ticking and only once. Tick never sends a key. New `fleet approval-decline NAME` (ROUTE or the human) re-reads the pane under the pane lock and sends Escape, never Enter (the cursor rests on Yes), then messages the lane an `APPROVAL-DECLINED` line to rewrite the command, since Escape interrupts its turn. The wake guard names the dialog, so a wake never types into it. New `test/test_approval_dialog.py` (red on v1.0.23: 4 failures, 6 errors); `test_fleet.sh`, `test_launch_env.sh` and `test_probe_ach.sh` follow the new deny list and unset line. The matcher's two screens were captured on Claude Code 2.1.337.
+
 ## v1.0.23 (2026-12-14)
 
 ### Fixed
