@@ -13,7 +13,9 @@ class Filters(unittest.TestCase):
         for line in ("added state/pr-sweep", "added state/pr-sweep/offer.jsonl", "added state/learn/cursors.json",
                      "added state/watch/.lock", "changed state/schedule/pr-lanes.json", "removed state/schedule/x.json",
                      "added state/tick-hooks.lock", "added state/hold-recheck.lock", "added state/hold-recheck.json",
-                     "added state/register-renew.json", "added state/logs/register-renew.log"):
+                     "added state/register-renew.json", "added state/logs/register-renew.log",
+                     "added state/approval-dialog", "added state/approval-dialog/.lock",
+                     "added state/approval-dialog/w1.json"):
             self.assertTrue(checks.schedule_runtime(line), line)
 
     def test_schedule_runtime_still_flags_real_changes(self):
@@ -22,7 +24,8 @@ class Filters(unittest.TestCase):
                      "added state/watch.json", "added state/learnx", "changed config/roles.toml", "added kit/bin/x",
                      "added state/scheduled/x", "changed state/hold-recheck.json", "removed state/tick-hooks.lock",
                      "added state/wake.json", "changed state/wake.json", "added state/tick-hooks.lockx",
-                     "added state/logs/other.log"):
+                     "added state/logs/other.log", "changed state/approval-dialog/w1.json",
+                     "removed state/approval-dialog/.lock", "added state/approval-dialogx"):
             self.assertFalse(checks.schedule_runtime(line), line)
 
     def test_housekeeping(self):

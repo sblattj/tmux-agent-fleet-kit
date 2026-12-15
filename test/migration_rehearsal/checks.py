@@ -41,6 +41,9 @@ JOB_DIRS = ("state/learn", "state/pr-sweep", "state/watch")
 # changed or removed line still count (#800).
 JOB_FILES = ("state/tick-hooks.lock", "state/hold-recheck.lock", "state/hold-recheck.json",
              "state/register-renew.json", "state/logs/register-renew.log")
+# Its hooks-only tick also runs the approval-dialog check (#370), whose first run makes state/approval-dialog/ and its
+# lock and may write an episode file there; only an `added` line is runtime (#804).
+JOB_DIRS += ("state/approval-dialog",)
 
 
 def schedule_runtime(line):
