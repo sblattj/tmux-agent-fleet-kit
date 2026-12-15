@@ -82,7 +82,9 @@
 # Then the relay restart (issue #339, outside the gate): `RELAY restarted the relay agent (side S12 pid=4242)` or a WARN.
 # Then `WARN unread: DECIDE has N unread ask(s), oldest Xm (from F); over FLEET_DECIDE_UNREAD_MIN=10` per no-type lane
 # (FLEET_NO_TYPE_ROLES) whose oldest unread ask is past the limit; ROUTE also gets one DECIDE-UNREAD line per oldest
-# ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it).
+# ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it). Then `WARN wake: NAME has N unread, its typed wake deferred Xm
+# (<why>; latest from F); over FLEET_WAKE_DEFER_WARN_MIN=5` per lane of any CLI whose typed wake has stayed deferred
+# that long (a menu or dialog holds its pane); ROUTE also gets one WAKE-DEFERRED line per deferral (issue #785).
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
@@ -446,16 +448,21 @@ def kiro_events(f):
                 yield p, to_epoch(r.get("timestamp"))
 
 
+KIRO_WF_ROWS = tuple("_kiro/workflow/" + m for m in ("run_start", "run_complete", "paused", "node_start",
+                                                    "loop_iteration"))
+
+
 def kiro_workflow(p):
-    """The workflow marker JSON inside a steer user line, or None."""
+    """The workflow marker JSON inside a steer user line (run_start, run_complete, and for issue #785 paused,
+    node_start and loop_iteration), or None."""
     c = p.get("content")
-    if p.get("type") != "user" or not isinstance(c, str) or "_kiro/workflow/run_" not in c:
+    if p.get("type") != "user" or not isinstance(c, str) or "_kiro/workflow/" not in c:
         return None
     try:
         d = json.loads(c)
     except ValueError:
         return None
-    return d if isinstance(d, dict) and str(d.get("method", "")).startswith("_kiro/workflow/run_") else None
+    return d if isinstance(d, dict) and str(d.get("method", "")) in KIRO_WF_ROWS else None
 
 
 def kiro_goal(sid):
@@ -475,8 +482,15 @@ def kiro_goal(sid):
             if d.get("status") == "completed":
                 if state != "achieved":
                     state, since = "achieved", (ts if p.get("source") == "steer" else 0)
-            else:   # failed / paused at max iterations / cancelled: the goal isn't running and wasn't met
+            else:   # failed (a GOAL WAIT ends the loop that way) / cancelled: the goal isn't running and wasn't met
                 state, since = "stopped", (ts or mt)
+        elif wid and d.get("workflowId") == wid and state in ("active", "stopped"):
+            # issue #785: a loop at its iteration limit (or a step asking for input) writes `paused`, never run_complete;
+            # it is stopped until a node_start or loop_iteration resumes it (kiro_goal_running in fleet_mesh agrees)
+            if d["method"].endswith("/paused"):
+                state, since = "stopped", (ts or mt)
+            elif d["method"].endswith(("/node_start", "/loop_iteration")) and state == "stopped":
+                state, since = "active", 0
     return state, since
 
 
@@ -848,7 +862,8 @@ def stale_mesh_lines():
 
 def unread_lines():
     """Issue #119: 'WARN unread: DECIDE has N unread ask(s), oldest Xm ...' per no-type lane (fleet_mesh.py unread-tick,
-    which also tells ROUTE once per oldest line). FLEET_TICK_NO_UNREAD=1 skips it."""
+    which also tells ROUTE once per oldest line), and issue #785: 'WARN wake: ...' per lane whose typed wake stays
+    deferred. FLEET_TICK_NO_UNREAD=1 skips both."""
     lib = os.environ.get("FLEET_KIT_LIB")
     if not lib or os.environ.get("FLEET_TICK_NO_UNREAD") == "1":
         return []
@@ -857,7 +872,7 @@ def unread_lines():
                              text=True, timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
         return []
-    return [ln for ln in out.splitlines() if ln.startswith("WARN unread: ")]
+    return [ln for ln in out.splitlines() if ln.startswith(("WARN unread: ", "WARN wake: "))]
 
 
 _SIDES = None

@@ -34,7 +34,7 @@
 #                                                       get Claude lanes past 'This session belongs to another account',
 #                                                       between the owner's own macsub accounts only (issue #374);
 #                                                       roles.toml account_dialog = off (default) | fresh | copy | continue
-#   fleet goal-rearm <name> [--turns N]                 type a Claude or Codex goal lane's /goal back from its roster goalFile,
+#   fleet goal-rearm <name> [--turns N]                 type a Claude, Codex or Kiro goal lane's /goal back from its roster goalFile,
 #                                 fresh from fleet-goal condition (issue #259; ROUTE or the human). Never types over text.
 #                                 Prints a start line, waits up to 90s for idle, ends with OK/SKIP/FAIL; exit 0 only on OK (#322).
 #   fleet listen [--source NAME [ARG]] [--speakers "A,B"] [--page] [--pane-right-of NAME | --here]
@@ -256,7 +256,7 @@
 #
 # env: FLEET_TMUX_SESSION (fleet)  FLEET_TMUX_SOCKET (-L socket)  FLEET_STATE (~/.local/state/fleet)
 #      FLEET_DIR  FLEET_HUMAN  FLEET_CLAUDE_BIN / FLEET_CODEX_BIN / FLEET_OPENCODE_BIN / FLEET_KIRO_BIN (kiro-cli)
-#      KIRO_HOME (~/.kiro; passed to kiro lanes when set)  FLEET_KIRO_GOAL_MAX (20; kiro goal mode sends /goal --max N)
+#      KIRO_HOME (~/.kiro; passed to kiro lanes when set)  FLEET_KIRO_GOAL_MAX (20; kiro goal mode sends /goal <text> --max N)
 #      FLEET_AGY_BIN (agy)  FLEET_AGY_HOME (~/.gemini: agy's config/ and antigravity-cli/ data; passed to agy lanes when set)
 #      FLEET_PROOF_TIMEOUT (90 seconds; also bounds the codex UI wait at 30 and opencode/kiro session wait at 60)
 #      FLEET_LINK_DESK_SESSIONS (1; 0 = a new lane window is not linked into other sessions that link deskA)
@@ -267,7 +267,7 @@
 set -euo pipefail
 
 SKIPVAR=CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS
-KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: start every iteration with peer_inbox and act on what it holds."
+KIRO_GOAL_ACTOR="While this goal workflow runs you are this lane's only actor: start every iteration with peer_inbox and act on what it holds. When all that is left is an answer from someone else (DECIDE, AUTH or ROUTE), run fleet-goal wait on your goal file, then end the iteration at once with send_message to the parent, severity error, text starting GOAL WAIT, so the loop starts no new round; never spend iterations waiting, and never call goal(complete) for a wait."
 COST_TAG_SED='s/(^|,)fleet\.cost_tag=[^,]*//g; s/^,//'  # issue #143: drop fleet.cost_tag=... from an OTEL list
 STRIP="CLAUDE_CODE_CHILD_SESSION CLAUDECODE CLAUDE_CODE_SESSION_ID CLAUDE_CODE_AGENT CLAUDE_CODE_MESSAGING_SOCKET CLAUDE_CODE_MESSAGING_TOKEN CLAUDE_JOB_DIR CLAUDE_PID CLAUDE_CODE_ENTRYPOINT CLAUDE_CODE_SESSION_ATTENDED CLAUDE_CODE_EXECPATH DISABLE_AUTO_COMPACT DISABLE_COMPACT"
 
@@ -709,8 +709,8 @@ acp_kiro_config() { # issue #294: the lane's own KIRO_HOME (allow-all preset, ro
   acpcfg=$(jq -c --arg h "$lh" '.kiroHome = $h | .env = ((.env // {}) + {KIRO_HOME: $h}) | .unset = ((.unset // []) + ["KIRO_API_KEY"] | unique)' <<< "$acpcfg")
   # /goal typed as a prompt is plain text over ACP (probe r20): the host runs kiro's bundled goal workflow instead
   if [ "$resume" = 0 ] && [ "$mode" = goal ]; then
-    case $text in "/goal --max "*) ;; *) die "kiro goal text must start with '/goal --max N': ${text:0:40}" ;; esac
-    obj=${text#/goal --max }; local gmax=${obj%% *}; obj=${obj#"$gmax" }
+    [[ $text =~ ^/goal\ (.+)\ --max\ ([1-9][0-9]*)$ ]] || die "kiro goal text must be '/goal <text> --max N': ${text:0:40}"
+    obj=${BASH_REMATCH[1]}; local gmax=${BASH_REMATCH[2]}
     acpcfg=$(jq -c --arg o "$obj" --arg m "$gmax" '.goal = {prompt: $o, maxIterations: $m} | .prompt = null' <<< "$acpcfg")
   fi
 }
@@ -1225,19 +1225,23 @@ cmd_launch() {
       [ -f "$arg" ] || die "goal mode needs a condition file"
       text=$(cat "$arg")
       case $text in "/goal "*) ;; *) die "condition must start with '/goal '" ;; esac
-      if [ "$cli" = kiro ]; then # Kiro: /goal [--max N] <objective>, default 5 iterations; rewrite before the length check
-        local gmax=${FLEET_KIRO_GOAL_MAX:-20}
+      local gmax=
+      if [ "$cli" = kiro ]; then # Kiro: /goal <objective> --max N, default 5 iterations
+        gmax=${FLEET_KIRO_GOAL_MAX:-20}
         printf '%s' "$gmax" | grep -Eq '^[1-9][0-9]*$' || die "FLEET_KIRO_GOAL_MAX must be a positive integer: $gmax"
-        text="/goal --max $gmax ${text#/goal }"
       fi
-      [ "${#text}" -le 4000 ] || die "condition is ${#text} chars, max 4000"
+      local glen=${#text}  # the lint counts Kiro's ' --max N' as before (#785 moved it to the end), not the actor text
+      [ "$cli" != kiro ] || glen=$((glen + 7 + ${#gmax}))
+      [ "$glen" -le 4000 ] || die "condition is $glen chars, max 4000"
       case $text in *.json*) ;; *) die "condition does not name a *.json goal file" ;; esac
       case $text in *"file wins"*) ;; *) die "condition lacks 'file wins'" ;; esac
       case $text in *"stop after"*) ;; *) die "condition has no turn bound ('or stop after N turns')" ;; esac
       # issue #606: the workflow's step is the lane's one actor; the main session leaves the inbox to it. Added after
       # the lint: 4000 is the kit's cap (Claude Code's /goal limit), and Kiro takes a longer /goal, so the kit's own
       # text never makes a condition fleet-goal allowed fail to launch.
-      [ "$cli" != kiro ] || text="$text $KIRO_GOAL_ACTOR"
+      # issue #785: --max goes LAST. Kiro strips a trailing --max N (capped at 200) and honours it; a leading one stays
+      # in the prompt text and the loop runs its default 5 iterations, then pauses on a menu.
+      [ "$cli" != kiro ] || text="$text $KIRO_GOAL_ACTOR --max $gmax"
       if [ -n "$move_resume" ]; then
         [[ "$move_resume" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid saved session ID"
         sid=$move_resume resume=1
@@ -1531,7 +1535,7 @@ cmd_launch() {
   # issue #143: cost tag. --cost-tag, else a goal-mode worker's goal file costTag, else a non-worker role's roles.toml
   # cost_tag, else (resume only) the launch record's costTag. Nothing found means no export (today's behavior).
   if [ -z "$costtag" ] && [ "$mode" = goal ] && [ "$role" = worker ]; then
-    # Preserve the original tag source: a generated condition with a space-free path before Kiro's --max form.
+    # Preserve the original tag source: a generated condition with a space-free path (Kiro's --max is last, #785).
     case $text in
       "/goal Work the living goal file $gpath. Read it"*)
         if [ -n "$gpath" ] && [ "${gpath// /}" = "$gpath" ]; then
