@@ -101,6 +101,9 @@ addlane kP kiro worker sess_kp %901; addlane kR kiro worker sess_kr %901
 eq "kiro paused at its iteration limit (no run_complete) -> stopped" stopped "$(field kP goalState)"
 eq "kiro paused stopped-since is the paused row timestamp" "$(epoch 2026-01-01T10:04:40Z)" "$(field kP goalStoppedAt)"
 eq "kiro paused then resumed (loop_iteration) -> active" active "$(field kR goalState)"
+kfix kiro-goal-paused-input sess_kq >/dev/null; addlane kQ kiro worker sess_kq %901  # issue #785, a real row shape
+eq "kiro paused by a step's send_message (node_paused rows, no pause object) -> stopped" stopped "$(field kQ goalState)"
+eq "kiro send_message pause stopped-since is the paused row timestamp" "$(epoch 2026-01-01T10:03:21Z)" "$(field kQ goalStoppedAt)"
 eq "kiro last activity = session.json lastModifiedAt" "$(epoch 2026-01-01T10:05:00Z)" "$(field kA lastActive)"
 t "kiro mtime fallback differs from a session.json lastModifiedAt (control)" test "$(field kD lastActive)" != "$(field kA lastActive)"
 eq "kiro mtime fallback is what tick reports" "$(field kD lastActive)" "$(python3 -c 'import os,glob,sys;print(int(os.path.getmtime(glob.glob(sys.argv[1]+"/sessions/*/sess_kd/messages.jsonl")[0])))' "$KIRO_HOME")"

@@ -4025,15 +4025,20 @@ def _goal_rearm_kiro(to, marker, wait, alert):
     confirm = _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
     confirm_by = time.time() + confirm
     while time.time() < confirm_by:
-        if kiro_goal_runs(load_roster().get(to) or entry)[0] > n_runs:
+        now_entry = load_roster().get(to) or entry
+        # a new goal run_start, or (a loop paused at its limit: Kiro 3.10.2's prompt says "type to resume") the paused
+        # run going on: a node_start or loop_iteration after its paused row
+        started = kiro_goal_runs(now_entry)[0] > n_runs
+        if started or kiro_goal_running(now_entry):
             try:
                 cur = read_goal_wait(to)
                 if cur and cur.get("at") == marker.get("at"):
                     os.remove(goal_wait_path(to))
             except OSError:
                 pass
-            log("goal-rearm %s: Kiro goal run started; re-armed" % to)
-            return "re-armed: Kiro goal run started in %s" % to
+            what = "Kiro goal run started" if started else "the paused Kiro goal run resumed"
+            log("goal-rearm %s: %s; re-armed" % (to, what))
+            return "re-armed: %s in %s" % (what, to)
         time.sleep(0.5)
     _rearm_alert(to, "Enter was sent but no new Kiro goal run started within %ds" % int(confirm), alert)
     return "failed: no Kiro goal run"

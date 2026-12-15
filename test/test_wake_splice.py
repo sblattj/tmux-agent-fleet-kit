@@ -362,7 +362,8 @@ class InputStateTest(unittest.TestCase):
     def test_recorded_screens(self):
         with open(os.path.join(ROOT, "test", "fixtures", "wake_screens.json")) as f:
             screens = json.load(f)
-        want = {"agy_empty": "empty", "claude_empty": "empty", "kiro_empty": "empty"}
+        # kiro_goal_paused_footer (issue #785, kiro-cli 3.10.2): a paused goal loop's footer over an idle empty prompt
+        want = {"agy_empty": "empty", "claude_empty": "empty", "kiro_empty": "empty", "kiro_goal_paused_footer": "empty"}
         for key, v in sorted(screens.items()):
             got = mesh.input_state(v["screen"], v["cx"], v["cy"])[0]
             print("LABEL %s -> %s" % (key, got))
