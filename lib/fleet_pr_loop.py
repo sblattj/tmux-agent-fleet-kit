@@ -241,7 +241,7 @@ def issue_level(th):
 
 # Reason codes that are notes: shown by eval, but they never make the state waiting-on-us (issue #265).
 NOTE_CODES = ("thread-others", "thread-acked", "check-optional", "check-acked", "task-answered", "task-acked",
-              "stamp-declined", "stamp-comment")
+              "stamp-declined", "stamp-comment", "draft-hold")  # issue #786: draft-hold is a note too
 CHECK_STATES = ("passing", "failing", "pending")
 
 
@@ -529,14 +529,18 @@ def evaluate(snap, as_=None, regex=None):
     if role == "reviewer":
         last_rev = snap.get("lastReviewedSha")
         stamp = snap.get("myStamp")
-        if snap.get("voteHeadUnknown"):
+        if snap.get("voteHeadUnknown") and not (pr.get("draft") is True and drafts_quiet()):
             why("vote-head-unknown", "the host did not identify the commit covered by our vote")
         # Issue #551: a stamp the human declined at this head (fleet pr-loop ack --stamp), or our COMMENT review at
         # this head, covers the head: no new-commits, no-stamp or stale-stamp until a new commit
         declined = snap.get("ackedStamp") if isinstance(snap.get("ackedStamp"), dict) else {}
         commented = snap.get("myCommentReview") if isinstance(snap.get("myCommentReview"), dict) else {}
         current = bool(stamp and head and stamp.get("sha") == head)
-        if head and not current and declined.get("sha") == head:
+        if pr.get("draft") is True and drafts_quiet():
+            # issue #786: prSweep.reviewDrafts false: no review on a draft, so its head or our stamp never waits on
+            # us (lane-state, the park guard and tick read this state); a thread or task still does
+            why("draft-hold", "a draft: no review until it is ready (prSweep.reviewDrafts false)")
+        elif head and not current and declined.get("sha") == head:
             q = ack_call(declined)
             why("stamp-declined", "no stamp at %s: %s (fleet pr-loop ack --stamp); a new commit raises it again" % (
                 _short(head), ("declined by human (%s)" % q) if q else "acked"))
@@ -890,6 +894,14 @@ def sweep_facts(snap, *, keep_bot_flags=False):
         if pr.get("build") == "pending":
             legacy["pr"] = dict(pr, build="unknown")
     return legacy
+
+
+def drafts_quiet():
+    """Issue #786: does this fleet set prSweep.reviewDrafts to false? Any read error means no (today's behavior)."""
+    try:
+        return (_repos().sweep_block(state_dir()) or {}).get("reviewDrafts") is False
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def idle_wait(entry, fp):
@@ -2037,13 +2049,6 @@ def cmd_sweep(a):
                 was = (cur or {}).get("state")
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
                 if verb == "PARKED" or was != WAITING:
-                    if (cfg.get("reviewDrafts") is False and ev["as"] == "reviewer"
-                            and (s.get("pr") or {}).get("draft") is True):
-                        # issue #786: no review on a draft; the poller wakes the lane when it goes ready
-                        print("SKIP %s draft lane=%s as=%s state=%s next=%s" % (
-                            key, lane, ev["as"], ev["state"],
-                            json.dumps("a draft: prSweep.reviewDrafts is false, so the lane sleeps until it is ready")))
-                        continue
                     calls = idle_wait(cur or {}, fingerprint(s))
                     if calls:  # issue #344: nothing new on the PR and the lane waits on open calls: no reopen
                         print("SKIP %s idle lane=%s as=%s state=%s waiting=%s next=%s" % (
@@ -2396,8 +2401,9 @@ def main(argv):
     ap = argparse.ArgumentParser(
         prog="fleet pr-loop", description="PR loops (issue #115)",
         epilog="watch.json prSweep.reviewDrafts (default true): false keeps a reviewer loop on a draft PR asleep "
-               "through pushes (poll records the head, sweep prints SKIP draft); it wakes on ready, merge, close or "
-               "a reply on our thread (issue #786)")
+               "through pushes: its state is waiting-on-them (reason draft-hold), so poll records the head without a "
+               "wake and sweep, lane-state, park and tick all let it sleep; it wakes on ready, merge, close or a "
+               "reply on our thread (issue #786)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, as_=True, tre=True):
