@@ -1932,6 +1932,46 @@ def collect_agy(sid):
     return goal, users, asst, files
 
 
+POINTERS_MARK = "so this handoff carries no text from the old session"  # the line handoff_pointers writes
+
+
+def account_changed(e):
+    """Issue #799: True when e is a Claude lane whose transcript's last session-owner (accountUuid, organizationUuid)
+    differs from the signed-in account's (lib/fleet_session_owner.py). Unknown on either side (no owner row, an API key
+    login, an unreadable config), another CLI or any error is False: that handoff keeps quoting, as before."""
+    if e.get("cli") != "claude" or not e.get("session_id"):
+        return False
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib:
+        return False
+    if lib not in sys.path:
+        sys.path.insert(0, lib)
+    try:
+        import fleet_session_owner as owner
+        was, now = owner.session_owner_ids(e["session_id"]), owner.signed_in_ids()
+    except Exception:
+        return False
+    return bool(was and now and was != now)
+
+
+def pointers_only(path):
+    """True when the handoff file at path is the pointer-only one (handoff_pointers wrote it)."""
+    try:
+        with open(path, errors="replace") as fh:
+            return POINTERS_MARK in fh.read(4096)
+    except OSError:
+        return False
+
+
+def cmd_acctstale(args):
+    """Issue #799: exit 0 when lane NAME's Claude account changed since its session ran and its handoff file is not
+    the pointer-only one (missing, or one that quotes the old session): a fresh start must rewrite it first."""
+    e = load_roster().get(args[0]) if args else None
+    if not e or not account_changed(e):
+        sys.exit(1)
+    sys.exit(1 if pointers_only(os.path.join(STATE, "handoff", args[0] + ".md")) else 0)
+
+
 def handoff_pointers(name, out, e):
     """Issue #792: the handoff of a fresh start under another Claude account (the account dialog's fresh): the goal
     file and inbox pointers only, no text from the old session. The goal file is the path named in the transcript's
@@ -1944,9 +1984,9 @@ def handoff_pointers(name, out, e):
     g = g or e.get("goalFile") or ""
     lines = ["Was: %s" % name,
              "You are a fresh start of lane %s (cli=%s role=%s dir=%s). The Claude login changed to another account, "
-             "so this handoff carries no text from the old session. Start from the goal file and your inbox, and "
+             "%s. Start from the goal file and your inbox, and "
              "verify the repo state before relying on anything." % (name, e.get("cli"), e.get("role") or "worker",
-                                                                     e.get("dir") or "?"),
+                                                                     e.get("dir") or "?", POINTERS_MARK),
              "", "## Goal file", g if g and os.path.isfile(g) else "(none)",
              "", "## Inbox", "%s (read it with peer_inbox)" % os.path.join(STATE, "inbox", name + ".jsonl")]
     if out != "-":
@@ -1959,7 +1999,9 @@ def cmd_handoff(args):
     e = load_roster().get(name)
     if not e:
         sys.exit("no lane named %s" % name)
-    if "--pointers" in args[2:]:
+    # issue #799: any handoff of a Claude lane whose login changed to another account (a fresh reopen, the cost mode, a
+    # retire or restore handoff) is the pointer-only one, as the account dialog's is (#792)
+    if "--pointers" in args[2:] or account_changed(e):
         return handoff_pointers(name, out, e)
     cli, sid = e.get("cli"), e.get("session_id")
     if not sid:
@@ -2289,6 +2331,8 @@ def cmd_restoreplan(args):
                 need_handoff = True
             elif tf and os.path.getmtime(tf) > os.path.getmtime(hf):
                 need_handoff = True
+            elif account_changed(e) and not pointers_only(hf):  # issue #799: written before an account swap
+                need_handoff = True
         print(json.dumps({"name": name, "role": role, "status": status, "cli": e.get("cli"),
                           "model": e.get("model") or "", "dir": e.get("dir") or "", "pane": pane,
                           "alive": alive, "goalState": gs, "session_id": e.get("session_id"),
@@ -2303,7 +2347,7 @@ if __name__ == "__main__":
         sys.exit()
     {"tick": cmd_tick, "tick-hooks": cmd_tick_hooks, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
      "compactcount": cmd_compactcount, "compactfails": cmd_compactfails, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
-     "swapped": cmd_swapped}[sys.argv[1]](sys.argv[2:])
+     "swapped": cmd_swapped, "acctstale": cmd_acctstale}[sys.argv[1]](sys.argv[2:])
 PY
 
 # -I ignores every PYTHON* variable, so pass -B for PYTHONDONTWRITEBYTECODE ourselves: the tick-hooks job runs this
@@ -2657,7 +2701,8 @@ reopen_desk() { # name role fresh cli dir model noproof fleet-bin -> 0 when flee
   set -- desks up --only "$name" --reopen "$name" --cli "${cli:-claude}" --dir "$dir"
   if [ "$fresh" = 1 ]; then
     file=$STATE/handoff/$name.md
-    [ -s "$file" ] || cmd_handoff "$name" >/dev/null
+    # issue #799: after an account change a quoting handoff on disk is rewritten to the pointer-only one
+    { [ -s "$file" ] && ! pyh acctstale "$name" 2>/dev/null; } || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
     set -- "$@" --handoff "$STATE/handoff"
     [ -z "$model" ] || set -- "$@" --model "$model"  # legacy explicit model
@@ -2694,10 +2739,12 @@ reopen_fresh_past_threshold() { # name sid -> 0 (and one line) when the cost mod
   [ "$ctx" -gt "$thr" ] 2>/dev/null || return 1
   hf=$STATE/handoff/$name.md
   tf=$(compgen -G "$FLEET_CLAUDE_HOME/projects/*/$sid.jsonl" | head -1)
-  if [ ! -s "$hf" ] || { [ -n "$tf" ] && [ "$tf" -nt "$hf" ]; }; then
+  # issue #799: a handoff that quotes a session started under another Claude account than the signed-in one is
+  # rewritten too (cmd_handoff then writes the pointer-only one)
+  if [ ! -s "$hf" ] || { [ -n "$tf" ] && [ "$tf" -nt "$hf" ]; } || pyh acctstale "$name" 2>/dev/null; then
     ( cmd_handoff "$name" >/dev/null 2>&1 ) || true   # cmd_handoff dies on failure: a subshell keeps the reopen going
   fi
-  if [ ! -s "$hf" ] || { [ -n "$tf" ] && [ "$tf" -nt "$hf" ]; }; then
+  if [ ! -s "$hf" ] || { [ -n "$tf" ] && [ "$tf" -nt "$hf" ]; } || pyh acctstale "$name" 2>/dev/null; then
     echo "WARN reopen $name: context $ctx tokens > cost mode threshold $thr, but no current handoff could be written; resuming the whole session" >&2
     flog "$name reopen: context $ctx > $thr, no handoff; resumed"
     return 1
@@ -2911,7 +2958,8 @@ cmd_reopen() {
   fi
   if [ "$fresh" = 1 ]; then
     file=$STATE/handoff/$name.md
-    [ -s "$file" ] || cmd_handoff "$name" >/dev/null
+    # issue #799: after an account change a quoting handoff on disk is rewritten to the pointer-only one
+    { [ -s "$file" ] && ! pyh acctstale "$name" 2>/dev/null; } || cmd_handoff "$name" >/dev/null
     [ -s "$file" ] || die "no handoff for $name"
     if [ "$withgoal" = 1 ]; then FLEET_ROLE= "$fb" launch "$@" "$name" goal "$STATE/handoff/$name.goal.txt"
     else FLEET_ROLE= "$fb" launch "$@" "$name" prompt "$file"; fi  # the reopen guard above already passed

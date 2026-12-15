@@ -2,7 +2,8 @@
 """Issue #792: when Claude's "this session belongs to another account" dialog ends in a fresh start (fleet_account_dialog.
 fresh), the new session runs under the other Claude account. Its handoff holds only the goal file and inbox pointers:
 no text from the old session (assistant messages, user messages, the /goal line, files touched). A plain
-`fleet handoff NAME` (park, reopen --fresh, move, cost mode) is unchanged and still quotes the transcript.
+`fleet handoff NAME` of a transcript with no session-owner row (park, reopen --fresh, move, cost mode) is unchanged
+and still quotes the transcript (#799: only an account change switches it to pointers).
 No tmux: press() and the reopen are stubbed; `fleet handoff` runs for real against a fake transcript."""
 import json
 import os

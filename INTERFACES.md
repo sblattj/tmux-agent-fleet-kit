@@ -2754,6 +2754,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `fleet handoff NAME --pointers` writes the same file with only the `Was: NAME` line, the lane's cli, role and dir, its
   goal file (the roster's `goalFile`, else the path in the transcript's `/goal` line) and its inbox path: no transcript text.
   The account dialog's `fresh` uses it, since that new session runs under another Claude account (#792).
+  `fleet handoff NAME` writes the pointer-only file by itself for a Claude lane whose transcript's last session-owner
+  (accountUuid, organizationUuid) differs from the signed-in account's (#799); an unknown side (no owner row, an API key
+  login) keeps quoting. A `--fresh` reopen (worker or desk), the cost mode's fresh reopen and `fleet restore` rewrite a
+  quoting handoff already on disk for such a lane before they start from it.
 - `fleet cleanup [--apply]`: dry run by default. Reports: (1) goal-less workers quiet > 2 h, (2) tmux windows in the
   fleet session with no roster lane, (3) roster live entries whose pane or pid is gone (-> mark parked),
   (4) claude/codex/opencode/kiro/agy processes whose argv names a roster lane but no pane. `--apply` parks (1), marks (3),
