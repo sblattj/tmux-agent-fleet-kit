@@ -1187,6 +1187,20 @@ class TestSweepSkipsIdleLoop(StateCase):
         out, state = self.lane_state_after_update(snap)
         self.assertEqual((out, state), ("waiting-on-us " + self.KEY, "waiting-on-us"))
 
+    def test_no_lane_starts_for_a_draft_review_request_with_review_drafts_false(self):
+        """Issue #786: a draft that asks for our review starts no loop lane while reviewDrafts is false; it starts
+        once the PR is ready."""
+        snap = copy.deepcopy(self.snap)
+        snap["pr"].update(key="acme/widget#13", url="https://example.invalid/acme/widget/pull/13", draft=True)
+        self.review_drafts(False)
+        r, _ = self.sweep(snap)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#13 waiting-on-them as=reviewer ")
+        self.assertNotRegex(r.stdout, r"(?m)^START acme/widget#13 ")
+        snap["pr"]["draft"] = False  # control: ready, the lane starts
+        r, _ = self.sweep(snap)
+        self.assertRegex(r.stdout, r"(?m)^START acme/widget#13 ", r.stdout + r.stderr)
+
     def test_draft_reply_on_our_thread_still_wakes_with_review_drafts_false(self):
         """Issue #786: reviewDrafts false only hides a push to a draft; a reply on one of our threads still wakes."""
         snap = copy.deepcopy(self.snap)
