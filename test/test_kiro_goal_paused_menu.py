@@ -164,6 +164,69 @@ class PausedMenuWake(MeshBase):
         print("RESULT controls: claude lane and human keys, no Escape")
 
 
+# A real capture (kiro-cli 3.10.2, 176x55, the last 13 rows; test/fixtures/wake_screens.json kiro_goal_paused_footer,
+# the cwd and a decision id replaced): a loop paused at its limit can show NO menu, only the footer
+# '⏸ goal paused 5/5' over an idle empty prompt, cursor at column 2 of row 11. This fake tmux draws that screen with
+# the cursor there; typed text is drawn in the prompt row, Enter runs $0.onenter (if any) and clears it.
+FOOTER_TMUX = r"""#!/bin/sh@SPLIT_JOINED@for a in "$@"; do printf '%s\n' "$a"; done >> "$0.argv"
+printf -- '--END--\n' >> "$0.argv"
+case "$3" in
+  capture-pane)
+    if [ -s "$0.typed" ]; then head -n 11 "$0.screen"; printf '\342\200\272 %s\n' "$(cat "$0.typed")"; tail -n +13 "$0.screen"
+    else cat "$0.screen"; fi ;;
+  display-message)
+    case "$*" in
+      *pane_pid*) if [ -f "$0.panepid" ]; then cat "$0.panepid"; fi ;;
+      *) if [ "$4" = "-p" ]; then printf '2\t11\t0\n'; fi ;;
+    esac ;;
+  send-keys)
+    if [ "$6" = "-l" ]; then lit=$7; [ "$lit" = "--" ] && lit=$8
+      case "$lit" in *'\;') lit="${lit%??};" ;; esac
+      printf '%s' "$lit" >> "$0.typed"
+    elif [ "$6" = "Enter" ]; then [ -f "$0.onenter" ] && sh "$0.onenter"; rm -f "$0.typed"; fi ;;
+  set-buffer) printf '%s' "$7" > "$0.buf" ;;
+  paste-buffer) cat "$0.buf" >> "$0.typed"; rm -f "$0.buf" ;;
+  list-panes)@LIST_PANES@
+esac
+""".replace("@LIST_PANES@", LIST_PANES).replace("@SPLIT_JOINED@", SPLIT_JOINED)
+FOOTER = SCREENS["kiro_goal_paused_footer"]
+
+
+def use_footer(tmux):
+    with open(tmux, "w") as f:
+        f.write(FOOTER_TMUX)
+    with open(tmux + ".screen", "w") as f:
+        f.write(FOOTER["screen"])
+
+
+class PausedFooterScreen(unittest.TestCase):
+    """The real capture: an idle, empty prompt under the paused-goal footer, never the menu."""
+
+    def test_the_footer_is_an_empty_prompt_not_the_menu(self):
+        st = mesh.input_state(FOOTER["screen"], FOOTER["cx"], FOOTER["cy"])
+        print("RESULT kiro_goal_paused_footer input_state: %r" % (st,))
+        self.assertEqual(st, ("empty", "empty prompt"))
+        self.assertIn("goal paused 5/5", " ".join(mesh._plain(mesh.screen_cells(r)) for r in FOOTER["screen"].split("\n")))
+        self.assertFalse(mesh.goal_paused_menu(FOOTER["screen"], FOOTER["cy"]))
+
+
+class PausedFooterWake(MeshBase):
+    def setUp(self):
+        super().setUp()
+        use_footer(self.tmux)
+
+    def test_a_wake_types_straight_in_no_esc_no_deferral(self):
+        res = mesh.deliver("alpha", "ki", "your answer is in")
+        got = keys(self.tmux) if os.path.exists(self.tmux + ".argv") else []
+        print("RESULT kiro paused footer wake: %s" % res)
+        print("RESULT keys: %r" % [k[5:] for k in got])
+        self.assertNotIn("deferred", res)
+        self.assertFalse(any("Escape" in k for k in got), "no Escape for the footer")
+        self.assertEqual(got[0][5], "-l", "the pointer first")
+        self.assertEqual(got[-1][5:], ["Enter"])
+        self.assertEqual(len(got), 2)
+
+
 class DeferredWakeWarn(MeshBase):
     """Any CLI: a typed wake still deferred after FLEET_WAKE_DEFER_WARN_MIN minutes is a fleet tick WARN line and one
     WAKE-DEFERRED line to ROUTE; it ends once the lane reads its inbox."""
@@ -350,6 +413,40 @@ class KiroRearm(test_goal_rearm.RearmBase):
         self.assertEqual(out, "skipped: the input box holds text; marker kept")
         self.assertEqual([c for c in test_goal_rearm.keys(self.tmux) if "-l" in c], [])
         self.assertTrue(os.path.exists(marker))
+
+    def test_a_loop_paused_under_the_real_footer_is_typed_back(self):
+        """The real capture: the loop paused at its limit, only the footer shows. Re-arm reads the loop as paused (not
+        running), types the /goal back with --max last into the empty prompt and confirms the new run."""
+        marker = self.wait()
+        use_footer(self.tmux)
+        self.rows(self.row("_kiro/workflow/run_start", workflowName="goal",
+                           inputs={"prompt": "Work ... or stop after 7 turns.", "max_iterations": "5"}),
+                  self.row("_kiro/workflow/paused", pauseReason="Repeat 'goal-loop' reached maxIterations."))
+        self.assertIsNone(mesh.kiro_goal_running(self.roster["lane"]), "a paused loop is not running")
+        out = mesh.goal_rearm("lane")
+        print("RESULT %s" % out)
+        self.assertEqual(out, "re-armed: Kiro goal run started in lane")
+        sent = test_goal_rearm.keys(self.tmux)
+        self.assertFalse(any("Escape" in c for c in sent), "no Escape for the footer")
+        typed = "".join(t[:-2] + ";" if t.endswith("\;") else t for t in (c[-1] for c in sent if "-l" in c))
+        self.assertTrue(typed.startswith("/goal ") and typed.endswith(" --max 20"), typed[-40:])
+        self.assertEqual(sent[-1][-1], "Enter")
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_paused_run_that_resumes_on_the_typed_goal_counts_as_re_armed(self):
+        """Kiro 3.10.2's prompt under a paused goal says 'type to resume': if the typed /goal resumes the paused run
+        (a loop_iteration after its paused row) instead of starting a new one, that is a re-arm too, not an alert."""
+        marker = self.wait()
+        use_footer(self.tmux)
+        self.rows(self.row("_kiro/workflow/run_start", workflowName="goal", inputs={"prompt": "x"}),
+                  self.row("_kiro/workflow/paused", pauseReason="Step requested user input via send_message."))
+        with open(self.tmux + ".onenter", "w") as f:
+            f.write("printf '%%s\\n' %s >> %s\n" % (shlex.quote(json.dumps(self.row(
+                "_kiro/workflow/loop_iteration", nodeId="goal-loop"))), shlex.quote(self.msgs)))
+        out = mesh.goal_rearm("lane")
+        print("RESULT %s" % out)
+        self.assertEqual(out, "re-armed: the paused Kiro goal run resumed in lane")
+        self.assertFalse(os.path.exists(marker))
 
     def inbox(self, name):
         try:
