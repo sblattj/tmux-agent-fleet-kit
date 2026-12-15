@@ -129,15 +129,35 @@ class Hook(unittest.TestCase):
                 self.assertEqual((r.returncode, r.stdout), (0, ""))
 
     def test_fast(self):
+        # CPU time of this process, best of several batches (the timeit.repeat convention): time other processes
+        # take under a parallel run (77 ms at -j 4 in wall time) does not count, while a slow regex is slow in
+        # every batch (#802)
         long_cmd = "; ".join(RAN * 40)
-        t = time.perf_counter()
-        for _ in range(200):
-            G.verdict(long_cmd, env={})
-        per = (time.perf_counter() - t) / 200
+        per = best_cpu_per_call(lambda: G.verdict(long_cmd, env={}))
         self.assertLess(per, 0.05, "verdict on a %d-char command took %.1f ms" % (len(long_cmd), per * 1000))
         t = time.perf_counter()
         run_hook(bash("rm -rf $(pwd)"))
         self.assertLess(time.perf_counter() - t, 2.0)
+
+    def test_fast_check_catches_a_slow_verdict(self):
+        # control for test_fast: a call that burns 60 ms of CPU must fail the 50 ms bound in every batch
+        def slow():
+            end = time.process_time() + 0.06
+            while time.process_time() < end:
+                pass
+        self.assertGreaterEqual(best_cpu_per_call(slow, batches=2, calls=1), 0.05)
+
+
+def best_cpu_per_call(fn, batches=5, calls=40):
+    """Lowest CPU seconds per call over several batches of calls."""
+    best = None
+    for _ in range(batches):
+        t = time.process_time()
+        for _ in range(calls):
+            fn()
+        per = (time.process_time() - t) / calls
+        best = per if best is None else min(best, per)
+    return best
 
 
 if __name__ == "__main__":
