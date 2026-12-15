@@ -993,10 +993,26 @@ def _tmux_argv(*args):
 TMUX_SCOPE_SH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet_tmux_scope.sh")
 
 
+def server_hold():
+    """Issue #790: why this process must not start a tmux server, session or pane now (`fleet tmux-socket restart`
+    holds lane starts and this is not its own restore), else None. A cheap stat first: no lock dir, no hold."""
+    if not os.path.isdir(os.path.join(state_dir(), "locks", "tmux-restart")):
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_tmux_restart_hold
+    return fleet_tmux_restart_hold.reason()
+
+
 def scoped_tmux_argv(argv):
     """Issue #725: a tmux argv with new-session, on Linux, runs through lib/fleet_tmux_scope.sh run, which starts a new
     server in its own systemd scope when this runs inside a .service unit, so the server outlives the unit. Any other
-    argv, and macOS, as is. The helper fails with "no systemd scope" (never retried) when the scope can't be made."""
+    argv, and macOS, as is. The helper fails with "no systemd scope" (never retried) when the scope can't be made.
+    Issue #790: while `fleet tmux-socket restart` holds lane starts, a new-session argv becomes one that fails with
+    the hold's reason, so no caller starts a server under the restart's feet."""
+    if "new-session" in argv:
+        why = server_hold()
+        if why:
+            return ["sh", "-c", 'echo "$1" >&2; exit 1', "sh", why]
     if "new-session" in argv and os.path.exists("/proc/self/cgroup"):
         return [TMUX_SCOPE_SH, "run"] + list(argv)
     return list(argv)
@@ -1700,6 +1716,9 @@ def tmux_new_pane(*args, retry=None):
     FLEET_PANE_RETRY, 30). A taken index, an existing session, a missing target and a 15 s timeout (the pane may exist)
     are never retried. Only a nonzero exit counts as a failure: exit 0 with no output is returned as is.
     FLEET_PANE_RETRY_BACKOFF_SCALE (default 1) multiplies each backoff step; tests set it small to skip idle sleeps."""
+    why = server_hold()  # issue #790: no pane while fleet tmux-socket restart holds lane starts
+    if why:
+        return None, why
     end = time.time() + (pane_retry() if retry is None else retry)
     scale = max(0.0, _env_float("FLEET_PANE_RETRY_BACKOFF_SCALE", 1))
     delay = 0.2
@@ -3108,8 +3127,8 @@ def reopen_or_heal(frm, to, entry):
         heal_live(to)
         log("deliver %s -> %s row said %s, lane is live: healed, no reopen" % (frm, to, entry.get("status") or "live"))
         return "", load_roster().get(to) or entry, None
-    held = restart_hold(to)  # issue #764: never under a restart's feet; checked before reopen() takes the lane lock
-    if held:
+    held = server_restart_hold(to) or restart_hold(to)  # issues #790, #764: never under a restart's feet; checked
+    if held:                                                # before reopen() takes the lane lock
         spawn_restart_follow(to)
         log("deliver %s -> %s held: %s" % (frm, to, held))
         return None, entry, held
@@ -3146,7 +3165,33 @@ def move_pending(to):
 # lives the message stays in the inbox; the restart's own done line wakes the desk, and restart_follow reopens a desk
 # the restart left down.
 RESTART_HELD = "fleet desks restart in progress"  # in reopen_or_heal's detail
+SERVER_RESTART_HELD = "fleet tmux-socket restart in progress"  # issue #790; fleet_tmux_restart_hold.HELD
 RESTART_PID_GRACE = 30  # seconds a lock dir with no pid file yet counts as a restart being queued
+
+
+def held_by_restart(detail):
+    """Is reopen_or_heal's detail a restart's hold (the message waits in the inbox, nothing failed)?"""
+    return bool(detail) and (RESTART_HELD in detail or SERVER_RESTART_HELD in detail)
+
+
+def server_restart_pending():
+    """Issue #790: the pid of a live `fleet tmux-socket restart` runner holding lane starts (-1: pid not written yet),
+    else 0."""
+    if not os.path.isdir(os.path.join(state_dir(), "locks", "tmux-restart")):
+        return 0
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_tmux_restart_hold
+    return fleet_tmux_restart_hold.pending()
+
+
+def server_restart_hold(to):
+    """reopen_or_heal's detail while `fleet tmux-socket restart` holds lane starts (issue #790), else None. A message
+    is held even from the restart's own children: its restore brings the lanes back and restart_follow wakes them."""
+    if not server_restart_pending():
+        return None
+    import fleet_tmux_restart_hold  # server_restart_pending put this directory on the path
+    why = fleet_tmux_restart_hold.reason(for_message=True)
+    return "%s: %s" % (to, why) if why else None
 
 
 def restart_pending(to):
@@ -3217,7 +3262,12 @@ def restart_follow(to, poll=1.0, bound=None):
     if bound is None:
         bound = _env_float("FLEET_RESTART_FOLLOW_MAX", 3600)
     end = time.monotonic() + bound
-    while restart_pending(to):
+    server = False  # issue #790: a fleet tmux-socket restart held the message, so no done line woke the lane
+    while True:
+        if server_restart_pending():
+            server = True
+        elif not restart_pending(to):
+            break
         if time.monotonic() >= end:
             log("restart-follow %s: the restart still runs after %ds; left as it is" % (to, int(bound)))
             return 1
@@ -3226,8 +3276,9 @@ def restart_follow(to, poll=1.0, bound=None):
     n = unread_count(to)
     down = entry.get("status") in ("parked", "done") or stopped(entry, to)
     log("restart-follow %s: restart ended, status %s%s, %d unread" % (to, entry.get("status"), " (stopped)" if down else "", n))
-    if n and entry and down:
-        print(deliver("fleet", to, "%d message(s) waited in your inbox while fleet desks restart ran: run peer_inbox" % n))
+    if n and entry and (down or server):
+        print(deliver("fleet", to, "%d message(s) waited in your inbox while %s ran: run peer_inbox" % (
+            n, "fleet tmux-socket restart" if server else "fleet desks restart")))
     return 0
 
 
@@ -3467,7 +3518,7 @@ def deliver(frm, to, text, native_ok=False, record_only=False, *, message_id=Non
             log("deliver %s -> %s %s: not reopened (reopen=False)" % (frm, to, why))
             return "delivered %s -> %s (inbox written; %s is %s, not reopened: reopen=False)" % (frm, to, to, why)
         prefix, entry, r_detail = reopen_or_heal(frm, to, entry)
-        if prefix is None and RESTART_HELD in r_detail:
+        if prefix is None and held_by_restart(r_detail):
             return "delivered %s -> %s (inbox written; %s)" % (frm, to, r_detail)
         if prefix is None:
             return "delivered %s -> %s (inbox written; reopen FAILED: %s)" % (frm, to, r_detail)

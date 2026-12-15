@@ -1079,7 +1079,17 @@ fleet pr-ledger record https://github.com/acme/widgets/pull/43   # by hand, for 
   `tmux -L <socket> kill-server`, waits until the old server process is gone and the socket answers no more (a
   server still up is a FAIL and nothing is restored), runs `fleet restore` on the same socket, and prints PASS/FAIL
   lines for socket, new-server, restore, doctor and ls. Run inside a systemd unit, it checks a scope can be made
-  before anything stops (issue #725), as the move does. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
+  before anything stops (issue #725), as the move does. From the typed `restart` until its restore is done it holds lane
+  starts (issue #790, lock `$FLEET_STATE/locks/tmux-restart` with its pid): `fleet launch`, reopen, restore and `desks
+  up|on|restart` refuse with the reason, and so does every new tmux session or pane the kit makes, except in the
+  restart's own restore; a message to a lane that is down waits in its inbox and is not reopened, and a follower wakes
+  the lane once the restart is done. A second restart refuses while the first runs, the hold goes on every exit, and a
+  lock whose runner died holds nothing (`fleet tick` warns about it). The restore brings back every lane that had a
+  live pane before the stop (`FLEET_RESTORE_WAS_LIVE`), not only active-goal workers. The last line checks the model
+  gateway from a pane of the new server: with `gateway.json` in the fleet config dir (`{"address": "HOST:PORT",
+  "model": "PROVIDER/MODEL", "timeout": 120}`) it connects to the address, then makes one small `opencode run` call
+  (with `--standalone` when the installed OpenCode has it) and prints PASS or FAIL; with no file or no OpenCode it
+  prints SKIP, which is no FAIL. `fleet doctor install` has `tmux-socket` items: ok on its own socket,
   where a full-path, `env -i` and `/bin/sh -l` tmux with a lane's env each miss the session; a hint on the default
   socket. Claude, codex and agy read `$TMUX` to probe tmux features; with the decoy, Claude turns inline images off,
   codex copies through OSC 52 instead of the tmux buffer, agy turns OSC 8 links off. `FLEET_TMUX_GUARD=0` at launch

@@ -15,14 +15,29 @@
 # The clock here is whole seconds (bash 3.2 has no EPOCHREALTIME), so the helper gives up only once more than N whole
 # seconds have passed: the window is at least N and under N+1 s, never short of it (issue #365: a whole-second deadline
 # reached with ">=" left 0 to 1 s for N=1, and a failure that came back after the tick got no retry). 0 never retries.
+#
+# Issue #790: while `fleet tmux-socket restart` holds lane starts ($STATE/locks/tmux-restart), tm_exec refuses a
+# new-session and tm_new_pane refuses every pane (TMERR is the hold's reason, return 1), except in the restart's own
+# restore (lib/fleet_tmux_restart_hold.py). No lock dir costs one stat.
 FLEET_TMUX_SCOPE_SH=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/fleet_tmux_scope.sh
+tm_restart_hold() { # prints the hold's reason and returns 0 while held for this process
+  local why
+  [ -d "${STATE:-}/locks/tmux-restart" ] || return 1
+  why=$(FLEET_STATE=$STATE python3 "${FLEET_TMUX_SCOPE_SH%/*}/fleet_tmux_restart_hold.py" check) && return 1
+  printf '%s\n' "${why:-fleet tmux-socket restart in progress}"
+}
 tm_exec() {
-  case " $* " in *" new-session "*) [ -r /proc/self/cgroup ] && { "$FLEET_TMUX_SCOPE_SH" run "$@"; return; } ;; esac
+  local why
+  case " $* " in *" new-session "*)
+    if why=$(tm_restart_hold); then echo "$why" >&2; return 1; fi
+    [ -r /proc/self/cgroup ] && { "$FLEET_TMUX_SCOPE_SH" run "$@"; return; } ;; esac
   "$@"
 }
 tm_new_pane() {
   local ef end delay=0.2 out n=${FLEET_PANE_RETRY:-30}
   PANE= TMERR=
+  if TMERR=$(tm_restart_hold); then return 1; fi
+  TMERR=
   mkdir -p "$STATE"
   ef=$(mktemp "$STATE/.tmerr.XXXXXX")
   end=$(( $(date +%s) + n ))

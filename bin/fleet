@@ -3466,6 +3466,19 @@ case $sub in
   doctor|tmux-socket|help|-h|--help) fleet_tmux_socket_resolve || { SOCKET=; export FLEET_TMUX_SOCKET_SPLIT=1; } ;;
   *) fleet_tmux_socket_resolve || exit 1 ;;
 esac
+# issue #790: while fleet tmux-socket restart holds lane starts, only its own restore starts lanes or desks; a dry run
+# changes nothing and a reopen for a message is held (the message waits in the inbox, the restart's follower wakes it)
+if [ -d "$STATE/locks/tmux-restart" ]; then
+  case "$sub:${1:-}" in
+    launch:*|reopen:*|restore:*|desks:up|desks:on|desks:restart)
+      case " $* " in
+        *" --dry-run "*) ;;
+        *) hold_msg=; case " $* " in *" --for-message "*) hold_msg=--for-message ;; esac
+           hold_why=$(FLEET_STATE=$STATE python3 "$ROOT/lib/fleet_tmux_restart_hold.py" check $hold_msg) \
+             || { printf 'FAIL %s: %s\n' "$sub" "$hold_why" >&2; exit 1; } ;;
+      esac ;;
+  esac
+fi
 case $sub in
   launch) cmd_launch "$@" ;;
   move)
