@@ -11,14 +11,18 @@ from migration_rehearsal import checks  # noqa: E402
 class Filters(unittest.TestCase):
     def test_schedule_runtime_ignored(self):
         for line in ("added state/pr-sweep", "added state/pr-sweep/offer.jsonl", "added state/learn/cursors.json",
-                     "added state/watch/.lock", "changed state/schedule/pr-lanes.json", "removed state/schedule/x.json"):
+                     "added state/watch/.lock", "changed state/schedule/pr-lanes.json", "removed state/schedule/x.json",
+                     "added state/tick-hooks.lock", "added state/hold-recheck.lock", "added state/hold-recheck.json",
+                     "added state/register-renew.json", "added state/logs/register-renew.log"):
             self.assertTrue(checks.schedule_runtime(line), line)
 
     def test_schedule_runtime_still_flags_real_changes(self):
         for line in ("changed state/watch/accepted-repos.json", "removed state/learn/learn.json",
                      "changed state/learn/cursors.json", "removed state/pr-sweep/repos-ask.json",
                      "added state/watch.json", "added state/learnx", "changed config/roles.toml", "added kit/bin/x",
-                     "added state/scheduled/x"):
+                     "added state/scheduled/x", "changed state/hold-recheck.json", "removed state/tick-hooks.lock",
+                     "added state/wake.json", "changed state/wake.json", "added state/tick-hooks.lockx",
+                     "added state/logs/other.log"):
             self.assertFalse(checks.schedule_runtime(line), line)
 
     def test_housekeeping(self):

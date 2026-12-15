@@ -36,6 +36,11 @@ def everything(fleet):
 # active-config.json, repos-ask.json ...), so a changed or removed line there still counts.
 SCHEDULE_DIR = "state/schedule"
 JOB_DIRS = ("state/learn", "state/pr-sweep", "state/watch")
+# The tick-hooks job (#787) keeps its runtime files at the top of state/: its first run makes its lock and the hold
+# recheck's, and may write the recheck and register-renew records. Only an `added` line is runtime; wake.json and any
+# changed or removed line still count (#800).
+JOB_FILES = ("state/tick-hooks.lock", "state/hold-recheck.lock", "state/hold-recheck.json",
+             "state/register-renew.json", "state/logs/register-renew.log")
 
 
 def schedule_runtime(line):
@@ -43,7 +48,7 @@ def schedule_runtime(line):
     what, _, path = line.partition(" ")
     if path == SCHEDULE_DIR or path.startswith(SCHEDULE_DIR + "/"):
         return True
-    return what == "added" and any(path == d or path.startswith(d + "/") for d in JOB_DIRS)
+    return what == "added" and (path in JOB_FILES or any(path == d or path.startswith(d + "/") for d in JOB_DIRS))
 
 
 def untouched(before, fleet):
