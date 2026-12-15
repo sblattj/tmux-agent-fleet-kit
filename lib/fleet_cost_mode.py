@@ -12,7 +12,7 @@
   python3 lib/fleet_cost_mode.py is-on           exit 0 when the mode is on, 1 when off
   python3 lib/fleet_cost_mode.py ls-line         one footer line for `fleet ls`, or nothing when off
 
-The preset itself (model sonnet, wake event/expiry, idle_park 15m) lives in lib/fleet_roles.py COST_PRESET and is
+The preset itself (model sonnet, wake event/expiry, idle_park 15m, inbox 10m under its cron:15m wake, #789) lives in lib/fleet_roles.py COST_PRESET and is
 applied in fleet_roles.explain(), between roles.toml and the kit, for the parts that are on: a CLI flag beats
 roles.toml beats the preset beats the kit. The mode never edits roles.toml and never touches a running lane.
 The auto part also skips WATCH's scheduled suggested-repo refresh and its repo questions. With any parts on, the

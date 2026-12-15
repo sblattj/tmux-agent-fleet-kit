@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Issue #782, from the real entry points: cost mode on (idle_park inbox 15m, wake inbox cron:15m), INBOX live in a
+# Issue #782, from the real entry points: cost mode on (idle_park inbox 10m since #789, wake inbox cron:15m), INBOX live in a
 # private tmux server. Tick marks it for park, the real park command parks it and stamps idleParked true, the desks-down
 # line stays quiet, and the next due `fleet tick` (hooks on, the real mesh send) sends the parked INBOX its wake, which
 # reopens it: the roster row is live again with a pane. Then an INBOX parked before the fix (stamped false) reads
