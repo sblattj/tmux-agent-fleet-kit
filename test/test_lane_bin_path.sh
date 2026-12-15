@@ -50,6 +50,7 @@ cp "$H/.zprofile" "$H/.bash_profile"
 real() { type -aP "$1" | grep -v '/pr-shim/' | head -1; }
 for x in jq python3; do p=$(real "$x") || { echo "SKIP no $x"; exit 0; }; printf '#!/bin/sh\nexec %q "$@"\n' "$p" > "$TOOLS/$x"; done
 for c in claude codex opencode kiro-cli agy; do printf '#!/bin/sh\nexit 0\n' > "$T/bins/$c"; done
+printf '#!/bin/sh\n[ "${1:-}" != --help ] || echo "--port --agent --model"\nexit 0\n' > "$T/bins/opencode"  # OpenCode v1's flags: fleet reads them (#389)
 chmod +x "$TOOLS"/* "$T/bins"/*
 BASE=$TOOLS:/usr/bin:/bin:/usr/sbin:/sbin
 ZSH=; for z in /bin/zsh /usr/bin/zsh; do [ -x "$z" ] && { ZSH=$z; break; }; done
