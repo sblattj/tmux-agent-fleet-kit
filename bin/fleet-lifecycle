@@ -7,6 +7,9 @@
 #                                     it sends to ROUTE, plus one HOLDS-DUE digest line to DECIDE, issues #713, #781); with one, the wake and register_renew hooks run
 #                                     after the table (they send WAKE messages, print WARN wake for a cron wake 4 intervals
 #                                     overdue (issue #401) and run the renew command; issue #143), and --no-hooks skips them
+#   fleet tick --hooks-only           (issue #787, the schedule's tick-hooks job every 120 s) only the clock work: the
+#                                     RECHECK of holds on ROUTE, the hooks above (an overdue WARN also goes to ROUTE,
+#                                     once per streak) and the relay restart. No table, no park, nothing else
 #   fleet park NAME [--no-compact] [--keep-sides] [--force]   type /compact and wait for the CLI's own compact record in the transcript,
 #                                     then stop the CLI, kill its pane, roster status=parked + resume command;
 #                                     an unconfirmed compact refuses to park (--no-compact skips the compact);
@@ -1294,7 +1297,7 @@ def desks_line(r):
     return "\n".join(ln for ln in (damaged, down) if ln)
 
 
-def tick_hooks(args):
+def tick_hooks(args, tell_route=False):
     """Issue #143: the roles.toml hooks (wake cron:D, wake expiry, register_renew) after the table; lib/fleet_tick_hooks.py.
     Their lines go to stdout, or to stderr under --json so stdout stays pure JSON; --no-hooks skips them. Never fails tick."""
     lib = os.environ.get("FLEET_KIT_LIB")
@@ -1305,7 +1308,7 @@ def tick_hooks(args):
     try:
         import fleet_tick_hooks
         err = "--json" in args
-        fleet_tick_hooks.run(all_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout))
+        fleet_tick_hooks.run(all_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout), tell_route=tell_route)
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN tick hooks: %s" % e, file=sys.stderr)
 
@@ -1513,6 +1516,13 @@ def cmd_tick(args):
     account_dialog_tick(args)
     schedule_tick(args)
     live_call_tick(args)
+
+
+def cmd_tick_hooks(args):
+    """Issue #787: `fleet tick --hooks-only`, the schedule's tick-hooks job: the roles.toml hooks with the overdue WARN
+    told to ROUTE (nobody reads the job's output), then the relay restart. No table and no other tick step."""
+    tick_hooks(args, tell_route=True)
+    relay_tick(args)
 
 
 def cmd_tick_table(args):
@@ -2240,7 +2250,7 @@ if __name__ == "__main__":
         with open(os.environ["FLEET_MOVE_STAGE"]) as f:
             print(goal_state(json.load(f)[sys.argv[2]])[0])
         sys.exit()
-    {"tick": cmd_tick, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
+    {"tick": cmd_tick, "tick-hooks": cmd_tick_hooks, "facts": cmd_facts, "scan": cmd_scan, "handoff": cmd_handoff,
      "compactcount": cmd_compactcount, "compactfails": cmd_compactfails, "restoreplan": cmd_restoreplan, "ctxtokens": cmd_ctxtokens, "goalwait": cmd_goalwait,
      "swapped": cmd_swapped}[sys.argv[1]](sys.argv[2:])
 PY
@@ -2250,8 +2260,16 @@ pyh() { FLEET_KIT_LIB=$HERE/../lib python3 -I -c "$PYLIB" "$@"; }
 # ---------------------------------------------------------------- commands
 cmd_tick() {
   need python3
-  local a adopt= rest=()
-  for a in "$@"; do case $a in --adopt) adopt=--apply ;; *) rest+=("$a") ;; esac; done
+  local a adopt= hooks_only= rest=()
+  for a in "$@"; do case $a in --adopt) adopt=--apply ;; --hooks-only) hooks_only=1 ;; *) rest+=("$a") ;; esac; done
+  if [ -n "$hooks_only" ]; then
+    # issue #787: the schedule's tick-hooks job (lib/fleet_schedule.py, every 120 s). Only the clock work: the RECHECK of
+    # holds on ROUTE, then the tick hooks and the relay restart (pyh tick-hooks). No table, no park, no roster pass;
+    # the hooks lock and wake.json are the same ones `fleet tick` uses, so the two never wake a desk twice
+    [ "${FLEET_TICK_READONLY:-}" = 1 ] || FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_hold_recheck.py" send || flog "tick --hooks-only: hold recheck failed"
+    pyh tick-hooks
+    return
+  fi
   # issue #642: FLEET_TICK_READONLY=1 (fleet overnight) skips the two passes below, which can write the roster
   if [ "${FLEET_TICK_READONLY:-}" != 1 ]; then
   # issue #479: OpenCode lanes launched without finding their session; on stderr, so --json stays JSON

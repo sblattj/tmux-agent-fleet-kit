@@ -23,6 +23,10 @@ Jobs (JOBS below), each in its own process with its own time limit, never two of
   kiro-usage fleet burn kiro record --if-older 840   every 900 s: Kiro's plan reading for view 5 (`kiro-cli chat
                                           --v2 --no-interactive /usage`, no model turn); with no Kiro lane or role it
                                           does nothing; `fleet auto off kiro-usage` makes it do nothing (#743)
+  tick-hooks fleet tick --hooks-only      every 120 s: the clock work that used to wait for ROUTE's `fleet tick`
+                                          (#787): cron and expiry desk wakes, register_renew, the overdue wake WARN
+                                          (to ROUTE once per streak), RECHECKs of holds on ROUTE and the relay restart.
+                                          No table, no park; it shares wake.json and the hooks lock with `fleet tick`
 
 The supervisor is one plain loop in the tmux session `<fleet session>-bg`. It only starts `job NAME` processes, so a job
 that hangs or fails never holds up another one. The `job` process keeps the time limit, also when the supervisor dies.
@@ -69,7 +73,9 @@ JOBS = {
     "calendar": ("inbox", "calendar", "busy"),
     "calendar-forward": ("inbox", "calendar", "forward"),
     "kiro-usage": ("burn", "kiro", "record", "--if-older", "840"),
+    "tick-hooks": ("tick", "--hooks-only"),
 }
+TICK_HOOKS_EVERY = 120  # #787: a cron:15m wake lands at most 2 minutes late with nobody ticking
 PR_JOBS = ("pr-lanes", "pr-poll", "pr-new")
 PASS_ENV = ("HOME", "PATH", "FLEET_TMUX_SOCKET", "FLEET_TMUX_SESSION", "FLEET_ROLES_FILE", "FLEET_CONFIG_DIR",
             "XDG_CONFIG_HOME", "XDG_STATE_HOME", "CLAUDE_CONFIG_DIR", "FLEET_CLAUDE_HOME", "FLEET_CLAUDE_JSON",
@@ -142,6 +148,8 @@ def interval(job):
         return scaled(300)
     if job == "kiro-usage":
         return scaled(900)
+    if job == "tick-hooks":
+        return scaled(TICK_HOOKS_EVERY)
     if job == "pr-new":
         return scaled(60 * _every_min())
     try:
@@ -154,9 +162,11 @@ def interval(job):
 
 
 def limit(job):
-    """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane."""
+    """Seconds a run may take. A sync that starts a lane may need 900 s for each, a poll 180 s for each reopened lane,
+    the tick hooks 240 s for each parked desk their wake reopens plus the expiry check, register_renew and the relay."""
     return scaled({"pr-lanes": 3600, "pr-poll": 1800, "pr-new": 1800, "decisions": 600,
-                   "calendar": 600, "calendar-forward": 600, "kiro-usage": 120}.get(job) or 300 * (_sources() + 1))
+                   "calendar": 600, "calendar-forward": 600, "kiro-usage": 120,
+                   "tick-hooks": 1800}.get(job) or 300 * (_sources() + 1))
 
 
 # ---------------------------------------------------------------- locks: who runs

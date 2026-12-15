@@ -696,8 +696,8 @@ def cmd_status(argv):
                                             ", OLD CODE" if old else ""))
     if old:
         # issue #654: say who runs the tick and when the next one does not restart it (_tick_locked, _stop_old)
-        print("WARN the running agent has old code (started with: %s; installed: %s): ROUTE's next fleet tick restarts it, "
-              "or a later one inside the restart back-off or while the agent finishes a round (a tick that can't load the "
+        print("WARN the running agent has old code (started with: %s; installed: %s): ROUTE's next fleet tick or the schedule's "
+              "tick-hooks job (every 2 minutes) restarts it, or a later one inside the restart back-off or while the agent finishes a round (a tick that can't load the "
               "new code or confirm the pid says so; --no-hooks skips it), or run fleet relay stop, then fleet relay start" % old)
     print("side run %s pid=%s" % ((r or {}).get("id") or "-", (r or {}).get("pid") or "-"))
     print(where)

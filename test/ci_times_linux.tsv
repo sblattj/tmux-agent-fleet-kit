@@ -406,6 +406,8 @@ test_status_label.sh	5.3
 test_subject_hosts.py	78.8
 test_subject_issue.py	16.5
 test_tabling.py	32.3
+test_tick_hooks_schedule.sh	25.6
+test_tick_hooks_schedule_unit.py	0.7
 test_tmux_guard_login_shell.sh	3.0
 test_tmux_guard.sh	2.0
 test_tmux_guard_private_socket.sh	1.2

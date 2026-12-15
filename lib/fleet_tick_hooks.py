@@ -1,9 +1,12 @@
 """Hooks that ride on `fleet tick` (issue #143): the roles.toml settings that need something to run on a clock.
 
-The kit has no scheduler. `fleet tick` runs whenever ROUTE runs it, "every few turns" (roles/route.md), so every
-interval here is a floor, not an exact period: a `cron:30m` wake fires on the first tick at least 30 minutes after
-the last one, and a register_renew with every = "30m" runs on the first tick that finds the last run 30 minutes old.
-Nothing wakes a lane while ROUTE is not ticking.
+Two callers run them: `fleet tick` whenever ROUTE runs it, "every few turns" (roles/route.md), and, on a 1.x kit,
+the schedule's tick-hooks job (`fleet tick --hooks-only` every 120 s, lib/fleet_schedule.py, issue #787), so the
+hooks go on while ROUTE is quiet. Every interval here is a floor, not an exact period: a `cron:30m` wake fires on the
+first run at least 30 minutes after the last one (at most 2 minutes late on the timer), and a register_renew with
+every = "30m" runs on the first run that finds the last one 30 minutes old. Both callers share wake.json and the
+hooks lock below, so a desk gets one wake per interval whichever runs first. The job prints to a file nobody reads,
+so there an overdue WARN also goes to ROUTE as a message, once per streak.
 
   wake cron:D    a live desk lane (route decide auth watch learn browse listen outbox inbox) whose resolved wake is cron:D gets a mesh
                  message when it has been idle at least D AND the last wake this hook sent it is at least D old. A desk
@@ -71,6 +74,7 @@ SEND_TIMEOUT = 30
 REOPEN_SEND_TIMEOUT = 240  # a send to a parked lane runs `fleet reopen --for-message` first, which the mesh bounds at 180 s
 RENEW_TIMEOUT = 60
 OVERDUE = 4  # issue #401: intervals without a cron wake before tick warns
+WAKE_GRACE = 300  # issue #787: a wake the schedule's job sent this recently, not answered yet, holds back the idle_park mark
 
 
 # ---- small helpers ---------------------------------------------------------------------------------------------
@@ -256,19 +260,32 @@ def _cron_due(f, settings, now, wake, off):
 def cron_wake_due(f):
     """Issue #782: True when this tick's hooks send desk F (tick facts: name, role, status, paneAlive, lastActive,
     turnOpen) its cron wake. bin/fleet-lifecycle holds back the desk's idle_park mark then, so a wake and a park never
-    land on the same tick (the park would cut the wake's turn). Any error reads as False (the mark as before)."""
+    land on the same tick (the park would cut the wake's turn). Issue #787: also while a wake the schedule's tick-hooks
+    job sent (wake.json "_job_woke" {NAME: iso}) is under WAKE_GRACE old and the desk has not been active since, so
+    ROUTE's tick seconds after the job's wake does not park the desk before its turn opens. A wake a tick sent holds
+    nothing past its own tick, as before. Any error reads as False (the mark as before)."""
     try:
         settings = fleet_roles.load()[0]
         wake = _read_json(os.path.join(_state(), "wake.json"), {})
-        r = _cron_due(f, settings, _now(), wake, _desks_off())
-        return bool(r and r[5])
+        now = _now()
+        r = _cron_due(f, settings, now, wake, _desks_off())
+        if not r:
+            return False
+        job = wake.get("_job_woke") if isinstance(wake.get("_job_woke"), dict) else {}
+        last = _epoch(job.get(f["name"]))
+        fresh = last is not None and 0 <= now - last < WAKE_GRACE and (f.get("lastActive") or 0) < last
+        return bool(r[5] or fresh)
     except Exception:  # noqa: BLE001
         return False
 
 
-def _cron_wakes(lanes, settings, now, wake, emit):
+def _cron_wakes(lanes, settings, now, wake, emit, tell_route=False):
     frm = os.environ.get("FLEET_NAME") or "fleet-tick"
     off = _desks_off()
+
+    def overdue(f, v, d, last, idle):
+        _overdue(f, v, d, last, idle, now, emit, wake if tell_route else None, frm)
+
     for f in lanes:
         r = _cron_due(f, settings, now, wake, off)
         if not r:
@@ -276,7 +293,7 @@ def _cron_wakes(lanes, settings, now, wake, emit):
         v, src, d, idle, last, due = r
         name = f["name"]
         if not due:
-            _overdue(f, v, d, last, idle, now, emit)
+            overdue(f, v, d, last, idle)
             continue
         parked = f.get("status") == "parked"  # issue #782: the mesh send reopens it first (deliver, reopen --for-message)
         failed = wake.get("_reopen_failed") if isinstance(wake.get("_reopen_failed"), dict) else {}
@@ -284,12 +301,23 @@ def _cron_wakes(lanes, settings, now, wake, emit):
         if parked and tried is not None and 0 <= now - tried < d:
             # issue #782: a reopen that failed waits one interval before the next try, so a desk that can't come back
             # doesn't hold every tick for the reopen bound; the overdue WARN still says it is behind
-            _overdue(f, v, d, last, idle, now, emit)
+            overdue(f, v, d, last, idle)
             continue
         ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v), REOPEN_SEND_TIMEOUT if parked else SEND_TIMEOUT)
         if ok:
             wake[name] = _iso(now)
             failed.pop(name, None)
+            told = wake.get("_overdue_told")
+            if isinstance(told, dict) and told.pop(name, None) is not None and not told:
+                wake.pop("_overdue_told", None)  # issue #787: the streak is over
+            job = wake.get("_job_woke") if isinstance(wake.get("_job_woke"), dict) else {}
+            job.pop(name, None)
+            if tell_route:
+                job[name] = _iso(now)  # issue #787: cron_wake_due holds the park mark while this is fresh
+            if job:
+                wake["_job_woke"] = job
+            else:
+                wake.pop("_job_woke", None)
         elif parked:
             failed[name] = _iso(now)
         if failed:
@@ -302,21 +330,48 @@ def _cron_wakes(lanes, settings, now, wake, emit):
             emit("WAKE %s (%s, idle %s%s)" % (name, v, _age(idle), ", parked: the wake reopens it" if parked else ""))
         else:
             emit("WAKE %s failed (%s%s)" % (name, detail, "; the next try waits %s" % v[5:] if parked else ""))
-            _overdue(f, v, d, last, idle, now, emit)
+            overdue(f, v, d, last, idle)
 
 
-def _overdue(f, v, d, last, idle, now, emit):
+def _overdue(f, v, d, last, idle, now, emit, wake=None, frm="fleet-tick"):
     """Issue #401: one WARN line when the desk's cron wake has not fired for OVERDUE intervals. A desk never woken
     counts from its launch, so a wake that never fires at all is seen too. The lane that runs this tick (ROUTE) is in a
-    turn by definition, so it is not warned about."""
+    turn by definition, so it is not warned about. With wake (issue #787, the schedule's `fleet tick --hooks-only`,
+    whose output nobody reads) the line also goes to ROUTE as a message, once per streak: wake.json "_overdue_told"
+    {NAME: the last wake or launch it was told for}; a wake that fires starts a new streak."""
     if f["name"] == os.environ.get("FLEET_NAME"):
         return
     since = max(last or 0, f.get("launchedAt") or 0)
     if not since or now - since < OVERDUE * d:
         return
-    emit("WARN wake %s: %s is overdue, %s; %s" % (
+    line = "WARN wake %s: %s is overdue, %s; %s" % (
         f["name"], v, "last wake %s ago" % _age(now - last) if last else "none since its launch %s ago" % _age(now - since),
-        "a turn is open" if f.get("turnOpen") else "last active %s ago" % _age(idle)))
+        "a turn is open" if f.get("turnOpen") else "last active %s ago" % _age(idle))
+    emit(line)
+    if wake is None:
+        return
+    told = wake.get("_overdue_told") if isinstance(wake.get("_overdue_told"), dict) else {}
+    if told.get(f["name"]) == _iso(since):
+        return
+    route = _route_name()
+    if not route or route == f["name"]:
+        return
+    ok, detail = _send(frm, route, line + " (from the schedule's tick-hooks job; told once until a wake fires)")
+    if not ok:
+        emit("WARN wake %s: could not tell %s (%s); the next run tries again" % (f["name"], route, detail))
+        return
+    told[f["name"]] = _iso(since)
+    wake["_overdue_told"] = told
+    _write_json(os.path.join(_state(), "wake.json"), wake)
+
+
+def _route_name():
+    """ROUTE's lane name (lib/fleet_mesh.py orch_name), or None when it can't be read."""
+    try:
+        import fleet_mesh
+        return fleet_mesh.orch_name()
+    except Exception:  # noqa: BLE001
+        return None
 
 
 # ---- wake expiry (auth) ----------------------------------------------------------------------------------------
@@ -408,9 +463,11 @@ def _register_renew(lanes, conf, now, emit):
 
 # ---- entry point -----------------------------------------------------------------------------------------------
 
-def run(facts_fn, emit):
+def run(facts_fn, emit, tell_route=False):
     """Run the due hooks. facts_fn() returns the tick's lane facts (only called once a hook is configured); emit(line)
-    prints one result line. Never raises: a broken hook is one line, not a failed tick."""
+    prints one result line. tell_route (issue #787, `fleet tick --hooks-only`): an overdue WARN also goes to ROUTE as a
+    message, once per streak, since nobody reads the schedule job's output. Never raises: a broken hook is one line,
+    not a failed tick."""
     _browser_jobs(emit)
     _owed(emit)
     try:
@@ -430,7 +487,7 @@ def run(facts_fn, emit):
             lanes = [f for f in facts_fn() if isinstance(f, dict)]
             wake = _read_json(os.path.join(_state(), "wake.json"), {})  # read under the lock
             if wants_wake:
-                _cron_wakes(lanes, settings, now, wake, emit)
+                _cron_wakes(lanes, settings, now, wake, emit, tell_route)
                 _expiry_wake(lanes, settings, now, wake, emit)
             if conf:
                 _register_renew(lanes, conf, now, emit)
