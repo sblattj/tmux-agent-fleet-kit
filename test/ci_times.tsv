@@ -53,6 +53,7 @@ test_auth_githost_step.py	37.0
 test_auth_identity.py	13.0
 test_auth_site_wait.py	12.0
 test_auth_keys.py	10.0
+test_auth_sso.py	19.8
 test_auth_mcp.py	20.5
 test_auto.py	5.8
 test_auto_learn.py	2.0

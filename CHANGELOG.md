@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `fleet auth renew` watches AWS SSO sessions (#385). It reads `expiresAt` of each session in `~/.aws/sso/cache` and, from 2 hours before it (`FLEET_AUTH_SSO_LEAD_HOURS`), tells AUTH it is due, files one ask for any other role, and prints `auth.sso-expiring` / `auth.sso-expired` under `--events`, which the roles.toml expiry wake counts. The kit never starts the sign-in and keeps no token value. Client registrations and other tools' tokens are skipped. A session with a refresh token is listed but never warned about: the AWS CLI refreshes it, and the cache does not say when it ends. A renewal that only lasts until the portal session ends is not asked about again until it expires. `fleet auth doctor` lists the sessions. On by default; `FLEET_AUTH_SSO=0` turns it off.
+
+### Changed
+
+- The expiry wake no longer wakes AUTH when the due set only got smaller (#385). It wakes when something is due that the last wake did not name. This applies to git-host tokens and API keys too.
+
 ## v1.0.25 (2026-12-14)
 
 ### Fixed
