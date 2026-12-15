@@ -1112,6 +1112,32 @@ class TestSweepSkipsIdleLoop(StateCase):
         self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
         self.assertEqual(len(sends), 1, sends)
 
+    def review_drafts(self, value):
+        with open(os.path.join(self.state, "watch.json")) as f:
+            cfg = json.load(f)
+        cfg["prSweep"]["reviewDrafts"] = value
+        self.write("watch.json", cfg)
+
+    def test_draft_new_head_skips_with_review_drafts_false_and_wakes_otherwise(self):
+        """Issue #786: prSweep.reviewDrafts false keeps a parked reviewer lane asleep on a draft's new head;
+        unset or true wakes it as before, and a draft flag on an author loop changes nothing."""
+        snap = copy.deepcopy(self.snap)
+        snap["pr"].update(headSha=OLD, draft=True)
+        self.review_drafts(False)
+        r, sends = self.sweep(snap)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^SKIP acme/widget#12 draft lane=prl-widget-12 as=reviewer ")
+        self.assertEqual(sends, [])
+        snap["pr"]["draft"] = False  # control: the same PR once it is ready
+        r, sends = self.sweep(snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 1, sends)
+        snap["pr"]["draft"] = True
+        self.review_drafts(True)  # control: a fleet that reviews drafts
+        r, sends = self.sweep(snap)
+        self.assertRegex(r.stdout, r"(?m)^WAKE acme/widget#12 ")
+        self.assertEqual(len(sends), 2, sends)
+
     def test_new_comment_wakes(self):
         snap = copy.deepcopy(self.snap)
         snap["threads"][0]["comments"].append({"author": "dev-example", "at": "2026-11-21T09:00:00Z", "body": "ping"})

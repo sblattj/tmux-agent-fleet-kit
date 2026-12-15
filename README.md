@@ -1141,6 +1141,12 @@ names the host.
               {"kind": "ado", "org": "my-org", "project": "my-project", "auth": {"type": "pat", "token": "env:ADO_PAT"}}]}
 ```
 
+- Draft PRs (issue #786): `prSweep.reviewDrafts` (default `true`) is for a fleet that never reviews drafts. Set it
+  `false` and a reviewer loop whose PR the host reports as a draft (GitHub, Bitbucket, GitLab, Azure DevOps) is not
+  woken by a push to it: the PR poller records the new head without a wake, and `fleet pr-loop sweep` prints
+  `SKIP <key> draft` instead of waking the parked lane. The lane still wakes when the PR is marked ready (once, at
+  that head), merged or closed, or when someone replies on one of our threads. Author loops are unchanged.
+  `fleet watch check` rejects anything but `true` or `false`.
 - Only listed repos are babysat (issue #354): `prSweep.repos` is your explicit list. A PR in any other repo is never
   snapshotted, started or woken; with no list (missing or `[]`) the sweep acts on nothing, and `fleet pr-loop sweep`,
   `start` and `wake` refuse. Each pass WATCH writes the repos holding your open PRs that are not listed to

@@ -296,6 +296,12 @@ class TestConfigFlag(unittest.TestCase):
         self.assertEqual(C.pr_sweep_errors(dict(ok, watchBabysits=False)), [])
         self.assertIn("prSweep.watchBabysits must be true or false", C.pr_sweep_errors(dict(ok, watchBabysits="yes")))
 
+    def test_review_drafts_must_be_a_bool(self):  # issue #786
+        ok = {"hosts": [{"kind": "github"}]}
+        self.assertEqual(C.pr_sweep_errors(dict(ok, reviewDrafts=True)), [])
+        self.assertEqual(C.pr_sweep_errors(dict(ok, reviewDrafts=False)), [])
+        self.assertIn("prSweep.reviewDrafts must be true or false", C.pr_sweep_errors(dict(ok, reviewDrafts="no")))
+
 
 class TestWatchRunFlagOn(S.SweepCase):
     """`fleet watch run` with the flag on (the default: no key) and the same two pending PRs test_pr_sweep sees."""

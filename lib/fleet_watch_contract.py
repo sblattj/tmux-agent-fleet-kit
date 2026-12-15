@@ -500,7 +500,7 @@ _ADO_REPO_NAME = re.compile(r"^[^/\\]+$")
 
 
 def pr_sweep_errors(ps):
-    """Errors for the prSweep block (issue #206): {everyMin, watchBabysits (#355), hosts: [{kind, name?, api?, auth?, repos?}],
+    """Errors for the prSweep block (issue #206): {everyMin, watchBabysits (#355), reviewDrafts (#786), hosts: [{kind, name?, api?, auth?, repos?}],
     tickets: [{kind, name?, api?, auth?, jql?}]}. An ado entry (issue #262) needs org and project; base, repos
     (repo names) and query are optional. None = no sweep."""
     if ps is None:
@@ -513,6 +513,8 @@ def pr_sweep_errors(ps):
         errs.append("prSweep.everyMin must be an int >= 1")
     if "watchBabysits" in ps and not isinstance(ps["watchBabysits"], bool):  # issue #355
         errs.append("prSweep.watchBabysits must be true or false")
+    if "reviewDrafts" in ps and not isinstance(ps["reviewDrafts"], bool):  # issue #786
+        errs.append("prSweep.reviewDrafts must be true or false")
     if "lanes" in ps:  # issue #496
         import fleet_pr_lanes
         errs.extend(fleet_pr_lanes.setting_errors(ps["lanes"]))

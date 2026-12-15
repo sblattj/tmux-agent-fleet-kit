@@ -1673,7 +1673,9 @@ def snapshot_github(key, me=None, regex=None, token=None, cfg=None, pin_me=False
     snap = {"pr": {"key": key, "url": p.get("url") or "", "state": st, "author": _login(p.get("author")),
                    "title": p.get("title") or "", "branch": p.get("headRefName") or "", "reviewers": reviewers,
                    "build": build, "reviewState": review_state, "headSha": p.get("headRefOid") or "",
-                   **({"checks": checks} if checks else {})},
+                   **({"checks": checks} if checks else {}),
+                   # issue #786: the sweep's untracked snapshot names a draft too (prSweep.reviewDrafts)
+                   **({"draft": True} if p.get("isDraft") and not tracked else {})},
             "me": {"ids": me_ids}, "threads": threads, "tasks": tasks,
             "lastReviewedSha": ((mine[-1].get("commit") or {}).get("oid") if mine else None), "myStamp": my_stamp,
             **({"myCommentReview": my_comment_review} if my_comment_review else {}),
@@ -2035,6 +2037,13 @@ def cmd_sweep(a):
                 was = (cur or {}).get("state")
                 edit_registry(lambda d, ev=ev: _apply_eval(d["loops"][ev["key"]], ev))
                 if verb == "PARKED" or was != WAITING:
+                    if (cfg.get("reviewDrafts") is False and ev["as"] == "reviewer"
+                            and (s.get("pr") or {}).get("draft") is True):
+                        # issue #786: no review on a draft; the poller wakes the lane when it goes ready
+                        print("SKIP %s draft lane=%s as=%s state=%s next=%s" % (
+                            key, lane, ev["as"], ev["state"],
+                            json.dumps("a draft: prSweep.reviewDrafts is false, so the lane sleeps until it is ready")))
+                        continue
                     calls = idle_wait(cur or {}, fingerprint(s))
                     if calls:  # issue #344: nothing new on the PR and the lane waits on open calls: no reopen
                         print("SKIP %s idle lane=%s as=%s state=%s waiting=%s next=%s" % (
@@ -2384,7 +2393,11 @@ def cmd_lane_state(a):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="fleet pr-loop", description="PR loops (issue #115)")
+    ap = argparse.ArgumentParser(
+        prog="fleet pr-loop", description="PR loops (issue #115)",
+        epilog="watch.json prSweep.reviewDrafts (default true): false keeps a reviewer loop on a draft PR asleep "
+               "through pushes (poll records the head, sweep prints SKIP draft); it wakes on ready, merge, close or "
+               "a reply on our thread (issue #786)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def common(p, as_=True, tre=True):

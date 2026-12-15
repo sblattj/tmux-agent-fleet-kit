@@ -336,6 +336,7 @@ class Poller:
         self.records = None
         self.save_lock = threading.RLock()
         self.workers = []
+        self.review_drafts = True
 
     def load(self):
         self.doc = read_checkpoints(self.doc_path)
@@ -369,6 +370,13 @@ class Poller:
             prior = dict(old.get("actions", {}))
             ready = dict(old.get("readyDelivered", {}))
             current, thread_facts = ({}, {}) if terminal else action_inputs(snap, ev)
+            # issue #786: with prSweep.reviewDrafts false, a reviewer has no review to do on a draft, so its new
+            # head is saved without a wake; replies on our threads and a close still wake, and the flip to ready does
+            draft_hold = (not self.review_drafts and not terminal and ev["as"] == "reviewer"
+                          and snap["pr"].get("draft") is True)
+            if draft_hold:
+                current.pop(digest("review"), None)
+            ready_after_hold = bool(old.get("draftHold")) and not draft_hold and not terminal
             lane_fp = entry.get("seenPollFingerprint")
             legacy = loops.sweep_facts(with_acks) if not lane_fp else None
             if lane_fp:
@@ -471,7 +479,8 @@ class Poller:
                     else:
                         lane_saw_fact = seen and (legacy_actions is None or
                                                   legacy_actions.get(fact) == (reason, revision))
-                        if has_handoff or (not lane_saw_fact and prior.get(fact) != revision):
+                        if (has_handoff or (not lane_saw_fact and prior.get(fact) != revision)
+                                or (ready_after_hold and fact == digest("review"))):
                             reasons.add(reason)
                             if fact in thread_facts:
                                 new_threads.add(thread_facts[fact])
@@ -500,7 +509,9 @@ class Poller:
                          threadFacts=dict(prior_threads, **thread_facts),
                          redFacts=sorted(prior_red), comments=dict(old_comments, **comments),
                          readyUnknown=ready_state is None, observation=uuid.uuid4().hex,
-                         laneFingerprint=entry.get("seenFingerprint"))
+                         laneFingerprint=entry.get("seenFingerprint"), draftHold=True)
+            if not draft_hold:
+                fresh.pop("draftHold")
             # spool before the save: a poll stopped in between repeats an event (the refresh marks it once) rather than
             # saving the new head with no event behind it
             if old.get("head") and head and old["head"] != head and not terminal:
@@ -701,6 +712,7 @@ class Poller:
             cfg = loops.sweep_config(config)
             if not isinstance(cfg, dict):
                 raise ValueError("missing prSweep configuration")
+            self.review_drafts = cfg.get("reviewDrafts") is not False
             self.recover_terminal(cfg)
             registry = loops.load_registry(strict=True)["loops"]
             if not self.doc_path.exists():

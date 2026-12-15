@@ -650,7 +650,7 @@ class BitbucketHost:
                        **({"reviewRevision": revisions, "draft": bool(p.get("draft")),
                            "checksPending": "INPROGRESS" in sv and build == "unknown",
                            "mergeBlocked": merge_blocked}
-                          if tracked else {})},
+                          if tracked else {"draft": True} if p.get("draft") else {})},
                 "me": {"ids": list(ids)}, "threads": list(threads.values()), "tasks": tasks,
                 "lastReviewedSha": last_rev, "myStamp": my_stamp,
                 **({"sweepLastReviewedSha": legacy_last_review} if tracked else {}),
@@ -804,7 +804,7 @@ class GitlabHost:
                            "checksPending": pipe in {"pending", "running", "preparing", "waiting_for_resource"},
                            "mergeBlocked": None if p.get("detailed_merge_status") in (None, "unchecked", "checking")
                            else p["detailed_merge_status"] != "mergeable"}
-                          if tracked else {})},
+                          if tracked else {"draft": True} if p.get("draft") else {})},
                 "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
                 "lastReviewedSha": reviewed_commit or (head if (spoke or my_stamp) else None), "myStamp": my_stamp,
                 **({"myVoteRevision": max(vote_evidence, default=None)} if tracked and not reviewed_commit else {})}
@@ -1063,7 +1063,8 @@ class AdoHost:
                        "build": self._build(base, p, proj, n, tracked=tracked), "reviewState": review_state, "headSha": head,
                        **({"reviewRevision": revisions, "draft": bool(p.get("isDraft")),
                            "mergeBlocked": None if p.get("mergeStatus") in (None, "notSet", "queued")
-                           else p["mergeStatus"] != "succeeded"} if tracked else {})},
+                           else p["mergeStatus"] != "succeeded"} if tracked
+                          else {"draft": True} if p.get("isDraft") else {})},
                 "me": {"ids": list(ids)}, "threads": threads, "tasks": tasks,
                 "lastReviewedSha": reviewed_commit or (head if (spoke or my_stamp) else None), "myStamp": my_stamp,
                 **({"myVoteRevision": max(vote_evidence, default=None)} if tracked and not reviewed_commit else {})}

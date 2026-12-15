@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- `prSweep.reviewDrafts` (bool, default true) stops reviewer loops waking on every push to a draft PR (fixes #786). A fleet that never reviews drafts had about 16 parked reviewer lanes reopen in minutes when an author updated a stack of drafts, each finding nothing to do. With it false, for a reviewer loop on a PR the host reports as a draft (GitHub, Bitbucket, GitLab, Azure DevOps), the PR poller records the new head without a wake and `fleet pr-loop sweep` prints `SKIP <key> draft` instead of waking the parked lane; the lane still wakes once when the PR is marked ready, on merge or close, and on a reply on one of our threads. The sweep's own snapshots now carry `draft: true` for a draft (no key otherwise). Author loops and the default are unchanged; `fleet watch check` rejects a non-bool. Documented in README, INTERFACES and `fleet pr-loop --help`. New tests in `test/test_pr_poller.py` (5), `test/test_pr_loop.py` and `test/test_pr_sweep.py`.
+
 ## v1.0.21 (2026-12-14)
 
 ### Added
