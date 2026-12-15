@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- The info pane (`fleet info-pane --watch`) picks up a new kit after `fleet update` instead of drawing with the code it started on until someone restarts it (fixes #813). Both watch loops note the kit's VERSION (and HEAD in a git checkout) at start; when a new kit reads the same on two data ticks, with no key half read, no read or other thread running and no prompt or outbox card open, a child python first imports the new tree's pane modules and builds its UI, and only then the pane execs itself with the same python and argv, carrying the view, selection and scroll across (`FLEET_INFO_PANE_CARRY`, dropped at start). A failed check keeps the pane running with one line, `kit updated to X, pane still on Y (restart failed: <reason>)`, and each kit gets one try. The pane writes `$FLEET_STATE/info-pane.json` (pid, version, startedAt, pane) and `fleet doctor` has an `info-pane` item: stale, with `fleet info-pane --restart` as the fix, when the live pane runs an older version. `fleet update` runs `fleet info-pane --after-update` after a swap (the new tree's migration hook does it when an older updater runs the update): a tagged info pane from before this is respawned with its own command and the layout's env, one that restarts itself is left to it, another kit's pane is left alone, and a failed respawn prints `info pane %N runs vX, restart it`. View 5's Kiro row marks a reading over an hour old `(old)`, and with no usable reading says `no reading` (or the last check's state) for limit, left and reset, where it said `no reader`. New `lib/fleet_info_pane_reexec.py` and `test/test_info_pane_reexec.py`.
+
 ## v1.0.28 (2026-12-15)
 
 ### Fixed

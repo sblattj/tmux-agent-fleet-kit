@@ -17,7 +17,9 @@ stale: it shows what was used and how old the reading is, never a share left.
   codex     weekly(): the kit's rollout reading and ach's  the same
   kiro      kiro-usage.json, which `fleet burn kiro record`  that reading (account-wide), plus the lanes' credits
             saves from kiro-cli /usage (the schedule's      (fleet_burn.kiro_credits, view 1's reader), every Kiro
-            kiro-usage job, #743), else no reader          roster lane, live or parked
+            kiro-usage job, #743), else no reading or the  roster lane, live or parked
+            last check's state (no login, no kiro; #813);
+            a reading over an hour old is marked old
   opencode  no reader                                      no reader
   agy       no reader (issue #662)                         no reader
 
@@ -34,6 +36,7 @@ if HERE not in sys.path:
 
 NO_READER = "no reader"
 NO_READING = "no reading"
+OLD_SECS = 3600  # issue #813: a kiro plan reading older than this is marked old (the schedule reads it every 15 min)
 ORDER = ("claude", "codex", "kiro", "opencode", "agy")
 DESK_CLI_ROLES = ("route", "decide", "auth", "outbox", "inbox")
 
@@ -249,7 +252,9 @@ def kiro_row(now, users, credits):
     (fleet_kiro_usage; account-wide, every Kiro use on the login, not only the fleet's lanes), plus the lanes' own
     credits from their session rows. A reading from before its reset is stale: it shows what was used, never what is
     left. A check that found no login or no kiro-cli keeps the last reading and says so in the detail; with no reading
-    the row says it where #686's said no reader."""
+    the row says it where #686's said no reader. Issue #813: with no usable reading (no file, one that does not parse,
+    or no numbers in it) limit, left and reset say no reading or the last check's state, never a number; a reading
+    over OLD_SECS old is marked old (the row's own reading age, not the lanes' credit times)."""
     import fleet_burn as burn
     import fleet_kiro_usage as ku
     row = {"id": "sub:kiro", "name": "kiro", "limit": NO_READER, "left": NO_READER, "reset": NO_READER,
@@ -264,8 +269,8 @@ def kiro_row(now, users, credits):
     if state:
         row["note"] = "last check: %s, %s" % (state, KIRO_STATES[state])
     if r is None:
-        if state:
-            row.update(limit=state, left=state, reset=state)
+        word = state or NO_READING
+        row.update(limit=word, left=word, reset=word)
         if not credits:
             row["why"] = state or NO_READING
         return row
@@ -273,6 +278,7 @@ def kiro_row(now, users, credits):
     pct = _num(r.get("percent"))
     pct = round(100.0 * r["used"] / r["plan"], 1) if pct is None else pct
     row.update(reader=True, limit="%g credits/month" % r["plan"], age=max(0, int(now - at)) if at else None,
+               old=bool(at) and now - at > OLD_SECS,
                source="kiro-cli /usage (fleet burn kiro record, %s), lanes: Kiro session usage_summary rows"
                % ku.path(), account={"used": r["used"], "plan": r["plan"], "percent": pct})
     if resets is not None and resets <= now:
@@ -318,6 +324,8 @@ def cells(r):
     else:
         reset = "in " + pieces.dur(r["reset"]) if _num(r["reset"]) is not None else "?"
     read = (pieces.dur(r["age"]) + " ago") if _num(r.get("age")) is not None else "?"
+    if r.get("old"):  # issue #813: the kiro plan reading is over an hour old
+        read += " (old)"
     if r.get("limit") == NO_READER and not r.get("credits"):
         read = NO_READER if r.get("why") == NO_READER else read
     return {"limit": r["limit"], "used": used, "left": left, "reset": reset, "read": read}
@@ -325,8 +333,8 @@ def cells(r):
 
 def line(r):
     c = cells(r)
-    if c["limit"] == NO_READER and c["used"] == NO_READER:
-        return "  %-20s %s" % (r["name"][:20], NO_READER)
+    if c["limit"] == c["used"] == c["left"] and c["limit"] in (NO_READER, NO_READING, *KIRO_STATES):
+        return "  %-20s %s" % (r["name"][:20], c["limit"])  # nothing read: one word (#813: kiro no reading, no login)
     if r.get("stale"):
         return "  %-20s %s  stale: %s used, read %s, before the reset" % (r["name"][:20], c["limit"], c["used"],
                                                                          c["read"])

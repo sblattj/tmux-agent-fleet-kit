@@ -93,7 +93,7 @@ class EveryCli(View5, tbp.Proxied):
         lines, _ = self.view5()
         self.assertNotIn("kiro-old-686", [r["name"] for r in self.m["lanes"] + self.m["parked"]["lanes"]])
         row = self.sub(lines, "kiro")
-        self.assertIn("no reader  used 1.5 credits 24h, 5.5 so far  left no reader  resets no reader  read 10m ago",
+        self.assertIn("no reading  used 1.5 credits 24h, 5.5 so far  left no reading  resets no reading  read 10m ago",
                       row)
         self.assertIn("kiro-old-686", self.detail("sub:kiro"))
 

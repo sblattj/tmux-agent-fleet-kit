@@ -1459,6 +1459,24 @@ def socket_note(install_root):
     return True
 
 
+def info_panes(install_root):
+    """Issue #813: the info pane keeps drawing with the kit it started on. An updater that knows (bin/fleet-update from
+    #813 on) runs `fleet info-pane --after-update` itself and says so with FLEET_UPDATE_PANES=1; an older one, which runs
+    the update that ships #813, doesn't, so this hook of the new tree does. Bounded, and it never fails the update."""
+    if os.environ.get("FLEET_UPDATE_PANES") == "1":
+        return False
+    try:
+        p = subprocess.run([str(Path(install_root) / "bin" / "fleet"), "info-pane", "--after-update"],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                           timeout=60)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    for line in (p.stdout or "").splitlines():
+        if line.strip():
+            say(line)
+    return True
+
+
 def detached(argv):
     # The waiting front end relays TERM/INT, even though the writer has its own
     # session. A pane hangup, or a killed updater, leaves the writer and its
@@ -1544,6 +1562,7 @@ def main(argv=None):
         status = detached(argv)
         if status == 0 and not args.rollback:  # a rollback leaves this release; its command is not there to run
             socket_note(args.install_root)
+            info_panes(args.install_root)
         return status
     except Interrupted as exc:
         return 128 + exc.args[0]

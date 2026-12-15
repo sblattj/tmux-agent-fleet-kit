@@ -36,6 +36,12 @@ the same data the text is drawn from. --width N sets the width (at least 40; def
 it is). Below 60 columns lane names shorten, then the bar narrows, then the 1h column goes, so the used+rest label
 stays. On a terminal it draws in design 5's colors (256-color SGR); NO_COLOR (any value), TERM=dumb or output that
 is not a tty draw plain text. Clock: $FLEET_BURN_NOW (ISO) overrides now, for tests.
+
+New kit (#813, lib/fleet_info_pane_reexec.py): --watch notes the kit's VERSION (and HEAD in a git checkout) at start
+and writes $FLEET_STATE/info-pane.json; once a new kit reads the same on two data ticks and nothing is half done, it
+checks the new tree imports in a child python, then execs itself with the same argv, keeping the view and selection.
+A failed check leaves one note line and the pane on its old kit. --after-update (fleet update runs it) respawns the
+tagged info panes that predate this, or says to restart them; --restart respawns every tagged info pane.
 """
 import argparse
 import inspect
@@ -1342,7 +1348,25 @@ def key_mode(fd):
     return new
 
 
-def watch(secs, width_arg):
+def watch(secs, width_arg, argv=None):
+    """argv (issue #813): the pane's own arguments; with them it re-execs itself on a new kit (Watcher in
+    lib/fleet_info_pane_reexec.py) and keeps $FLEET_STATE/info-pane.json. None (a test calling in): neither."""
+    pane = None
+    if argv is not None:
+        import fleet_info_pane_reexec as reexec
+        pane = reexec.Watcher(argv)
+        pane.record()
+    try:
+        rc = watch_loop(secs, width_arg, pane)
+    finally:
+        if pane is not None and pane.plan is None:
+            pane.forget()
+    if pane is not None and pane.plan is not None:
+        pane.exec_now()  # the loop is out and the terminal is back as it found it
+    return rc
+
+
+def watch_loop(secs, width_arg, pane=None):
     g = glyphs()
     out = sys.stdout
     try:
@@ -1351,7 +1375,7 @@ def watch(secs, width_arg):
     except (AttributeError, ValueError, OSError):
         fd, keys = None, False
     if keys:
-        return watch_keys(secs, width_arg, g, out, fd)
+        return watch_keys(secs, width_arg, g, out, fd, pane=pane)
 
     def stop(*_):
         raise SystemExit(0)
@@ -1383,6 +1407,8 @@ def watch(secs, width_arg):
     try:
         while True:
             if time.monotonic() >= due:  # new data on the --watch cadence only; a resize redraws what it has
+                if pane is not None and model is not None and pane.tick() and pane.attempt():
+                    break  # issue #813: a new kit that imports cleanly; nothing half done without keys
                 try:
                     model, failed = build(now_epoch()), None
                 except Exception as e:  # one bad read must not end the pane
@@ -1393,10 +1419,13 @@ def watch(secs, width_arg):
             try:
                 if model is None:
                     raise failed or RuntimeError("no data")
-                lines = render(model, width, g, rows=max(5, rows - 1), color=color)
+                lines = render(model, width, g, rows=max(5, rows - 1) - (1 if pane and pane.note else 0),
+                               color=color)
             except Exception as e:
                 lines = [fit("fleet burn-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
                              width, g)]
+            if pane is not None and pane.note:
+                lines = lines + [fit(pane.note, width, g)]
             out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
             out.flush()
             ready, _, _ = select.select([wake_r], [], [], max(0.0, due - time.monotonic()))
@@ -1413,11 +1442,12 @@ def watch(secs, width_arg):
     return 0
 
 
-def watch_keys(secs, width_arg, g, out, fd, ui=None):
+def watch_keys(secs, width_arg, g, out, fd, ui=None, pane=None):
     """--watch on a terminal with keys (#652): the same cadence and resize redraw, plus a cursor, the detail of the
     selected row, a legend, and a quit that asks. The tty mode is put back on every way out. ui (issue #659) draws
     the frame: build(now), new_state(), apply(token, st, m), screen(m, width, rows, g, st, color); default the info
-    pane's structure A (lib/fleet_info_views.py)."""
+    pane's structure A (lib/fleet_info_views.py). pane (issue #813) is the Watcher: on each data tick with nothing half
+    done it may plan an exec into a new kit; the loop then returns, so the tty mode is put back first."""
     import termios
     if ui is None:
         import fleet_info_views
@@ -1442,6 +1472,9 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
     if hasattr(signal, "SIGWINCH"):
         signal.signal(signal.SIGWINCH, winch)
     st, model, failed, due, poll_at, pending, dirty = ui.new_state(), None, None, 0.0, 0.0, b"", True
+    if pane is not None and pane.carried:  # issue #813: the view and selection of the pane that exec'd this one
+        import fleet_info_pane_reexec as reexec
+        reexec.apply_carry(st, pane.carried)
     # issue #761: the data read (seconds on a busy host) runs on a worker thread, so a focus-in and the keys after it
     # are drawn at once while it reads. A ui with read and take splits it: read off the loop touches no ui state, take
     # puts the result in on the loop. Its own pipe says it is done (wake_r is the resize settle).
@@ -1489,6 +1522,11 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
         out.flush()
         while True:
             now = time.monotonic()
+            if pane is not None and now >= due and job is None and model is not None and pane.tick():
+                import fleet_info_pane_reexec as reexec  # issue #813: a new kit, read the same on two ticks
+                if reexec.busy(st, pending, job, ui) is None and pane.attempt(st):
+                    return 0  # the finally below puts the terminal back; watch() then execs
+                dirty = dirty or bool(pane.note)
             if now >= due and job is None:
                 job, due = {}, math.inf
                 if model is None and failed is None:  # the first read: the pane just opened, nobody types yet
@@ -1516,12 +1554,15 @@ def watch_keys(secs, width_arg, g, out, fd, ui=None):
                 try:
                     if model is None:
                         raise failed or RuntimeError("no data")
-                    lines = ui.screen(model, width, max(5, rows - 1), g, st, color=color)
+                    lines = ui.screen(model, width, max(5, rows - 1) - (1 if pane and pane.note else 0), g, st,
+                                      color=color)
                 except Exception as e:
                     lines = [fit("fleet info-pane: read failed (%s), retrying in %gs" % (type(e).__name__, secs),
                                  width, g)]
                     if hasattr(ui, "bar"):  # issue #717: the FOCUSED row stays even while a read fails
                         lines = ui.bar(width, st, color) + lines
+                if pane is not None and pane.note:  # issue #813: the one line a failed restart leaves
+                    lines = lines + [fit(pane.note, width, g)]
                 out.write("\x1b[H" + "".join(ln + "\x1b[K\n" for ln in lines) + "\x1b[J")
                 out.flush()
                 dirty = False
@@ -1613,7 +1654,14 @@ def main(argv):
     ap.add_argument("--watch", type=float, metavar="SECS", help="redraw in place every SECS seconds (at least 1)")
     ap.add_argument("--json", action="store_true", help="print the pane's data as JSON")
     ap.add_argument("--width", type=int, metavar="N", help="width in columns (at least %d)" % MIN_WIDTH)
+    ap.add_argument("--restart", action="store_true",
+                    help="respawn every info pane (tagged @fleet-desk-burn-pane) with its own command (issue #813)")
+    ap.add_argument("--after-update", action="store_true",
+                    help="what fleet update runs: respawn info panes that can't restart themselves (issue #813)")
     a = ap.parse_args(argv)
+    if a.restart or a.after_update:
+        import fleet_info_pane_reexec as reexec
+        return 1 if reexec.after_update(force=a.restart) else 0
     if a.width is not None and a.width < MIN_WIDTH:
         ap.error("--width must be at least %d" % MIN_WIDTH)
     if a.watch is not None and (not math.isfinite(a.watch) or a.watch < 1):
@@ -1621,7 +1669,7 @@ def main(argv):
     if a.watch is not None and a.json:
         ap.error("--watch and --json don't mix")
     if a.watch is not None:
-        return watch(a.watch, a.width)
+        return watch(a.watch, a.width, list(argv))
     m = build(now_epoch())
     if a.json:
         m["pieces"] = info_pieces(m, now_epoch())

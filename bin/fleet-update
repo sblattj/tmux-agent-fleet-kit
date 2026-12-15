@@ -18,9 +18,11 @@
 #     ${CLAUDE_CONFIG_DIR:-~/.claude}/settings.json is a directory that no longer exists (the checkout was moved or
 #     deleted), it is re-pointed here (install/claude.sh --plugin-only: `claude plugin marketplace add ROOT`); when it
 #     is another checkout that still exists, a WARN names the one command that moves it. No fleet-kit entry: no claude
-#     call. Prints "updated: vOLD -> vNEW".
+#     call. Then the info panes (tagged @fleet-desk-burn-pane, issue #813): one that restarts itself on a new kit is left
+#     to it, an older one is respawned with its own command, and one that can't be says "info pane %N runs vX,
+#     restart it" (fleet info-pane --after-update, from the new tree). Prints "updated: vOLD -> vNEW".
 #   Already current: resume any installed migration and refresh its links and rules, then check the
-#     Claude plugin marketplace. Prints "already at vX.Y.Z" on success. An installed migration can
+#     Claude plugin marketplace and the info panes. Prints "already at vX.Y.Z" on success. An installed migration can
 #     also recover locally if the latest release cannot be checked.
 #   --to TAG: select an exact stable or vX.Y.Z-rc.N tag on origin (Git checkouts only).
 #   --check: report versions and any pending migration in the installed release; writes nothing.
@@ -65,6 +67,7 @@ update_main() {
   REPO=${FLEET_UPDATE_REPO:-sblattj/tmux-agent-fleet-kit}
   PREFIX_BIN=${FLEET_PREFIX:-$HOME/.local}/bin
   export GIT_TERMINAL_PROMPT=0
+  export FLEET_UPDATE_PANES=1  # issue #813: this updater checks the info panes, so the new tree's migration hook doesn't
   if [ "$refresh" = 1 ]; then
     relink 0
     # issue #540: a saved name wins over the environment, which a long-lived tmux server can hold stale
@@ -300,6 +303,7 @@ update_current() {
   else
     recover_migration "$cur" "$dry"
     refresh_plugin "$dry"  # a stale marketplace is fixed even when the kit is current (#284)
+    restart_panes "$dry"  # issue #813: a pane an older update left behind
     echo "$line"
   fi
 }
@@ -485,6 +489,12 @@ preview_git_migration() {
   run_migration "$STAGE/tree" "$cur" "$latest" --dry-run
 }
 
+restart_panes() {  # issue #813: the info panes, from the new tree; bounded, never fails the update
+  if [ "$1" = 1 ]; then echo "would check: the info panes (fleet info-pane --after-update)"; return 0; fi
+  [ -f "$ROOT/lib/fleet_info_pane_reexec.py" ] || return 0
+  perl -e 'alarm 60; exec @ARGV or exit 127' "$ROOT/bin/fleet" info-pane --after-update </dev/null || true
+}
+
 refresh_rules() {
   if [ "$1" = 1 ]; then echo "would refresh: the fleet rules layer, the installed role files and the agy skill copies (install/rules.sh refresh)"; return 0; fi
   [ -f "$ROOT/install/rules.sh" ] || return 0
@@ -582,6 +592,7 @@ update_git() {
     relink 1
     refresh_rules 1
     refresh_plugin 1
+    restart_panes 1
     echo "dry run: $cur -> $latest, nothing changed"
     return "$preview_status"
   fi
@@ -601,6 +612,7 @@ update_git() {
   relink 0
   refresh_rules 0
   refresh_plugin 0
+  restart_panes 0
   echo "updated: $cur -> $latest ($ROOT)"
 }
 
@@ -662,6 +674,7 @@ update_tree() {
     relink 1
     refresh_rules 1
     refresh_plugin 1
+    restart_panes 1
     echo "dry run: $cur -> $latest, nothing changed"
     return "$preview_status"
   fi
@@ -673,6 +686,7 @@ update_tree() {
   relink 0
   refresh_rules 0
   refresh_plugin 0
+  restart_panes 0
   echo "updated: $cur -> $latest ($ROOT; the old tree is kept at $prev)"
 }
 

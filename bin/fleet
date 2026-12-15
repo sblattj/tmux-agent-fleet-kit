@@ -66,6 +66,8 @@
 #                                                       with views (1 lanes, 2 calls, 3 outbox, 4 desks, 5 usage), a fleet header,
 #                                                       per-lane detail and the status line pieces; read-only (lib/fleet_burn_pane.py,
 #                                                       #644, #652, #659); --watch on a terminal takes keys: 1-5/tab, j/k, enter, ?
+#                                                       and re-execs itself on a new kit (#813); --restart respawns the info panes,
+#                                                       --after-update (run by fleet update) only those on an older kit
 #   fleet night on|off|status [--json]                  night mode: night desks off, idle pr-loop lanes parked, auto off,
 #                                                       every model kept; off brings back what on took (lib/fleet_night.py, #269)
 #   fleet overnight [--until TIME] [--json]             what works before --until (next 08:00): desks, lanes, table, timers,

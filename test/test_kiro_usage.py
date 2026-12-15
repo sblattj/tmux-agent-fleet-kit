@@ -323,9 +323,30 @@ class KiroRow(tis.EveryCli):
         self.assertIn("left 2999.5 (30%)", self.sub(lines, "kiro"))
         self.assertIn("last check: no login", self.detail("sub:kiro"))
 
-    def test_no_reading_file_keeps_the_686_row(self):
+    def test_no_reading_file_says_no_reading(self):  # issue #813: there is a reader now, so not #686's no reader
         lines, _ = self.view5()
-        self.assertIn("no reader  used 1.5 credits 24h, 5.5 so far  left no reader", self.sub(lines, "kiro"))
+        self.assertIn("no reading  used 1.5 credits 24h, 5.5 so far  left no reading", self.sub(lines, "kiro"))
+
+    def test_a_reading_over_an_hour_old_is_marked_old(self):  # issue #813
+        self.reading(NOW + 10 * DAY, at=NOW - 2 * 3600)
+        lines, _ = self.view5(width=160)
+        row = self.sub(lines, "kiro")
+        self.assertIn("left 2999.5 (30%)", row)
+        self.assertIn("read 2h00m ago (old)", row)
+        self.reading(NOW + 10 * DAY, at=NOW - 1800)
+        lines, _ = self.view5(width=160)
+        self.assertNotIn("(old)", self.sub(lines, "kiro"))
+
+    def test_a_reading_that_does_not_parse_says_no_reading_never_0(self):  # issue #813
+        with open(os.path.join(self.state, "kiro-usage.json"), "w") as f:
+            f.write("{not json")
+        lines, _ = self.view5(width=160)
+        row = self.sub(lines, "kiro")
+        self.assertIn("no reading  used 1.5 credits 24h, 5.5 so far  left no reading", row)
+        self.assertNotRegex(row, r"left 0\b|\b0 credits")
+        self.save({"state": "no login", "checkedAt": tbp.iso(NOW - 60)})
+        lines, _ = self.view5(width=160)
+        self.assertIn("no login  used 1.5 credits 24h, 5.5 so far  left no login", self.sub(lines, "kiro"))
 
     # the inherited EveryCli tests already run in test_info_usage_subs.py
     test_one_row_per_cli_the_box_depends_on = test_no_reader_rows = None

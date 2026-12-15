@@ -50,7 +50,9 @@ once with a timeout; no outbox.json, no whosaid command in it, or no whosaid on 
 login shells (tmux-guard, issue #673: a `zsh -lc` and a `bash -lc` with the lane's PATH, ZDOTDIR and BASH_ENV and
 your own profile must find lib/pr-shim/tmux; a profile that puts another tmux first blocks), and the tmux socket (tmux-socket, issue
 #680: ok on the fleet's own tmux -L socket, where a full-path, env -i and /bin/sh -l tmux with a lane's env each
-miss the fleet session; hint on an old default-socket fleet; blocks when both servers hold the session). Issue #669: on a box that runs codex lanes,
+miss the fleet session; hint on an old default-socket fleet; blocks when both servers hold the session), and the
+running info pane (info-pane, issue #813: $FLEET_STATE/info-pane.json, which the pane writes; stale when its pid is
+live and it runs an older version than VERSION, ok when it runs this one, no item without a live pane). Issue #669: on a box that runs codex lanes,
 one codex item per model a codex lane would get, from that codex binary's own catalog (`codex debug models`, no turn,
 lib/fleet_codex_model.py): ok when it lists the model, stale when it does not (an older codex-cli refuses a newer
 model at the first turn), hint when it could not tell (FLEET_CODEX_MODEL_CHECK=0 skips it). Exit 0 when nothing needs a fix, 1 with findings (each names the file and a fix command), 2 on bad usage.
@@ -792,6 +794,22 @@ def check_tmux_guard_login():
     return out
 
 
+def check_info_pane():
+    """Issue #813: the info pane (fleet info-pane --watch) draws with the kit it started on until it restarts. Its
+    $FLEET_STATE/info-pane.json says which; no file, an unreadable one or a pane no longer running is no item."""
+    import fleet_info_pane_reexec as reexec
+    path = os.path.join(state_dir(), reexec.STATE_FILE)
+    got = reexec.read_state(path)
+    if not got or not reexec.pid_alive(got.get("pid")):
+        return []
+    ran, kit = reexec.version_tuple(got.get("version")), reexec.version_tuple(kit_version())
+    where = "pane %s, pid %s" % (got.get("pane") or "?", got.get("pid"))
+    if ran is not None and kit is not None and ran < kit:
+        return [item("info-pane", "info pane", path, "stale", "fleet info-pane --restart",
+                     "%s runs v%s, the kit is v%s" % (where, got.get("version"), kit_version()))]
+    return [item("info-pane", "info pane", path, "ok", detail="%s runs v%s" % (where, got.get("version")))]
+
+
 def check_tmux_socket():
     """issue #680: the fleet's tmux server is on its own socket (tmux -L fleet), so a lane's decoy TMUX leaves a
     full-path tmux, an env -i or env -u TMUX_TMPDIR tmux and a /bin/sh -l tmux nothing to reach. ok on its own socket
@@ -1482,7 +1500,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_doorbell() + check_whosaid()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_doorbell() + check_whosaid()
 
 
 def roles_main(rest):
