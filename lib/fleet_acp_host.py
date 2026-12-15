@@ -1293,6 +1293,10 @@ class Host:
             self.write_status()
             self.start_over.set()
             self.shutdown("start failed")
+            # issue #816: start_over lets the reader end the host too; if its shutdown("agent exited") won, ours
+            # returned at once. A failed start never falls through to ready: wait for that shutdown's os._exit
+            while True:
+                time.sleep(1)
         with self.lock:
             self.state = "ready"
             if self.cfg.get("prompt"):

@@ -60,6 +60,30 @@ sys.exit(h.main(["serve", sys.argv[2]]) or 0)
 """
 
 
+# serve, with the start path's shutdown("start failed") held until the reader's shutdown("agent exited") has begun,
+# and the reader's shutdown held in kill_agent, so the reader always wins that race and is still stopping when the
+# start path's shutdown returns (issue #816: the start path then fell through and wrote state ready)
+READER_WINS_SERVE = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import fleet_acp_host as h
+real = h.Host.shutdown
+def held(self, why):
+    if why == "start failed":
+        end = time.time() + 10
+        while not self.stopping and time.time() < end:
+            time.sleep(0.01)
+    return real(self, why)
+h.Host.shutdown = held
+real_kill = h.Host.kill_agent
+def slow_kill(self, *a, **k):  # keep the reader's shutdown going, as a loaded runner does, while the start path runs on
+    time.sleep(1.0)
+    return real_kill(self, *a, **k)
+h.Host.kill_agent = slow_kill
+sys.exit(h.main(["serve", sys.argv[2]]) or 0)
+"""
+
+
 class StartFailRace(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -69,10 +93,10 @@ class StartFailRace(unittest.TestCase):
         self.addCleanup(env.stop)
         os.makedirs(h.acp_dir())
 
-    def serve(self, name, mode):
+    def serve(self, name, mode, serve=SLOW_SERVE):
         with open(h.paths(name)["config"], "w") as f:
             json.dump({"name": name, "cli": "agy", "cwd": h.acp_dir(), "argv": [sys.executable, "-c", AGENT, mode]}, f)
-        p = subprocess.Popen([sys.executable, "-c", SLOW_SERVE, LIB, name],
+        p = subprocess.Popen([sys.executable, "-c", serve, LIB, name],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: p.poll() is None and p.kill())
         try:
@@ -91,6 +115,13 @@ class StartFailRace(unittest.TestCase):
         self.assertIn("Authentication required", log, "the launcher reads the sign-in error from host.log")
         self.assertRegex(log, r"FAIL session/new gave no sessionId: .*Authentication required")
         self.assertNotIn("agent exited", log, "the reader must leave a failing start to the start path")
+
+    def test_failed_start_stays_failed_when_the_reader_ends_the_host_first(self):
+        st, log = self.serve("readerwins", "noauth", READER_WINS_SERVE)
+        self.assertIn("stopping: agent exited", log, "the race this test forces did not happen:\n%s" % log)
+        self.assertEqual(st.get("state"), "failed", "status: %s\nhost.log:\n%s" % (st, log))
+        self.assertNotIn("ready session", log, "a failed start must never reach the ready path (#816)")
+        self.assertRegex(log, r"FAIL session/new gave no sessionId: .*Authentication required")
 
     def test_agent_exit_after_a_good_start_still_ends_the_host(self):
         st, log = self.serve("late", "exit-after-start")
