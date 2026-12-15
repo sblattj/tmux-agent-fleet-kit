@@ -139,4 +139,4 @@ the chat app), and sends DECIDE only `TASK-CANDIDATE`, `FYI` and ask lines. It r
 (`fleet inbox sources`, #402); `accept` and `drop` refuse every `FLEET_ROLE`. Its files start from `watch`'s and add
 denies for `fleet outbox stage` and the chat stager's `drafts send` and `drafts stage`, on top of `watch`'s
 outbox verbs above: a reply is a draft handed to OUTBOX with `fleet outbox add`. PRs, tickets and feeds stay
-`watch`'s. Idle-parkable like `watch` (roles.toml `idle_park`, 15m under the cost-mode preset); not a night desk.
+`watch`'s. Idle-parkable like `watch` (roles.toml `idle_park`, 10m under the cost-mode preset, so it parks between its 15m wakes, #789); not a night desk.
