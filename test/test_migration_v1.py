@@ -531,7 +531,8 @@ def wait_at(path):
         self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
 
         def keys(table):
-            return " ".join(self.command(*self.tmux, "list-keys", "-T", table, "C-z").stdout.split())
+            got = self.command(*self.tmux, "list-keys", "-T", table, "C-z", code=None)  # unbound: exit 1, no line
+            return " ".join(got.stdout.split()) if got.returncode == 0 else ""
         self.assertEqual(keys("root"), "")  # a fresh server lets Ctrl+Z through to the pane
         result = self.run_hook(tree)
         self.assertIn("migration: OK tmux Ctrl+Z block on the fleet server", result.stdout, result.stderr)
