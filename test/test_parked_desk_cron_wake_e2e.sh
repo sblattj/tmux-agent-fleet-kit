@@ -128,9 +128,20 @@ eq "the job's next run sends no second wake" 2 "$(grep -c "wake cron:15m): run y
 jq 'del(._job_woke)' "$FLEET_STATE/wake.json" > "$FLEET_STATE/wake.json.t" && mv "$FLEET_STATE/wake.json.t" "$FLEET_STATE/wake.json"
 eq "control: the same tick with a tick's own wake marks park" park \
   "$(FLEET_NOW=$((JOB_AT + 20)) "$LC" tick --json --no-hooks | jq -r '.[]|select(.name=="INBOX")|.action')"
-exec 9>"$FLEET_STATE/tick-hooks.lock"; flock -n 9 || true
+# a stand-in tick holds the hooks lock (python's fcntl: macOS has no flock(1))
+python3 - "$FLEET_STATE/tick-hooks.lock" "$FLEET_STATE/locked" <<'PY' &
+import fcntl, os, sys, time
+f = open(sys.argv[1], "a"); fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+open(sys.argv[2], "w").close()
+end = time.time() + 60
+while os.path.exists(sys.argv[2]) and time.time() < end:
+    time.sleep(0.05)
+PY
+LOCKER=$!
+for _ in $(seq 1 200); do [ -f "$FLEET_STATE/locked" ] && break; sleep 0.05; done
+eq "a stand-in tick holds the hooks lock" yes "$([ -f "$FLEET_STATE/locked" ] && echo yes || echo no)"
 out=$(env -u FLEET_ROLE -u FLEET_NAME FLEET_NOW=$((JOB_AT + 1920)) "$KIT/bin/fleet" tick --hooks-only 2>&1); rc=$?
-exec 9>&-
+rm -f "$FLEET_STATE/locked"; wait "$LOCKER" 2>/dev/null
 eq "tick --hooks-only with the hooks lock busy exits 0" 0 "$rc"
 eq "and sends nothing" 2 "$(grep -c "wake cron:15m): run your standing duties" "$FLEET_STATE/inbox/INBOX.jsonl")"
 
