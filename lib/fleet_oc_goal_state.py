@@ -5,7 +5,7 @@ The plugin keeps one state file per session in the session's project directory:
     <directory>/.opencode/goals/state.json.sessions/<sha256(session id)>/state.json
 ({"version": 1, "goals": [...], "results": [...], "archives": [...]}). A goal entry in "goals" for the session is live:
 active unless it carries "terminalState", "blockedReason" or "stopped" (the same rule as the plugin's own sidebar state);
-a "results" entry with terminalState "completed" is a finished goal. OPENCODE_GOAL_STATE_PATH (in this process's env)
+a "results" entry is an ended goal: achieved when its "state" is "achieved" (seen live on 1.19.0), else stopped. OPENCODE_GOAL_STATE_PATH (in this process's env)
 moves the file the way it moves the plugin's: the per-session files then sit under "<that path>.sessions".
 
 The session title's play icon and metadata.goal are the plugin's other two marks; OpenCode 1.19 can drop both, so the
@@ -53,9 +53,10 @@ def file_state(directory, sid, env=None):
             if g.get("terminalState") or g.get("blockedReason") or g.get("stopped"):
                 return "stopped"
             return "active"
-    for r in data.get("results") or []:
-        if isinstance(r, dict) and r.get("sessionID") == sid and r.get("terminalState") == "completed":
-            return "achieved"
+    ended = [r for r in data.get("results") or [] if isinstance(r, dict) and r.get("sessionID") == sid]
+    if ended:  # the last result is the latest goal; the plugin writes "state" (achieved, blocked, ...) there
+        r = ended[-1]
+        return "achieved" if r.get("state") == "achieved" or r.get("terminalState") == "completed" else "stopped"
     return None
 
 
