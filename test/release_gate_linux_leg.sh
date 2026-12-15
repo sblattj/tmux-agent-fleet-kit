@@ -22,7 +22,7 @@
 #    so no ref is written here), with every tag, since some tests compare against old tags. A fresh clone inside.
 # 4. Runs test/release_gate_linux_leg_inner.sh there: $TAFK_GATE_PARTS parts (default 26, CI's Linux matrix) of
 #    `run_all.py -j $TAFK_GATE_JOBS --part I/N` by the committed Linux ci_times split, $TAFK_GATE_CONCURRENCY at a
-#    time (default 1), verdict from `check_parts.py --expect Linux=N`, CI's "suite complete" check. CI=true, so the
+#    time (default 4), verdict from `check_parts.py --expect Linux=N`, CI's "suite complete" check. CI=true, so the
 #    same tests skip as on a runner. $TAFK_GATE_TESTS (space-separated test file names) runs just those instead.
 #    The run is its own session inside the machine (setsid); every exit of the leg, a TERM included, ends that session
 #    and removes the run dir, since killing the orb client does not stop what it started.
