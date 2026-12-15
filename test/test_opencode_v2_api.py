@@ -257,6 +257,14 @@ class V2Idle(V2Base):
         self.oc.reply()
         self.assertEqual(self.why(), (False, "could not read pane %2"))
 
+    def test_a_session_the_server_lacks_is_not_ours(self):
+        """live 2.4.5 answers 404 for a session it doesn't have: that server is not this desk's"""
+        rows = json.load(open(os.path.join(self.state, "roster.json")))
+        rows["oc"]["session_id"] = "ses_gone"
+        with open(os.path.join(self.state, "roster.json"), "w") as f:
+            json.dump(rows, f)
+        self.assertEqual(self.why(), (False, oc.NOT_OURS))
+
     def test_a_running_turn_is_busy(self):
         self.oc.active["ses_child"] = {"type": "running"}
         self.assertEqual(self.why(), (False, "an OpenCode turn is running"))

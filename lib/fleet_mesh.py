@@ -517,6 +517,76 @@ def _opencode_prompts(log):
     return prompts
 
 
+def _opencode_v2_read(name, entry, limit, end):
+    """Issue #801: an OpenCode v2 lane's newest `limit` session items (oldest first), whether its session runs, and the
+    prompts waiting in its inbox; None when any of it can't be read by `end`. The v2 API sits under /api behind the lane
+    server's password (lib/fleet_opencode.py); its v1 paths answer with a web page."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fleet_opencode
+    sid = urllib.parse.quote(str(entry["session_id"]), safe="")
+    got = []
+    for path in ("/session/%s/message?order=desc&limit=%d" % (sid, limit), "/session/active", "/session/%s/inbox" % sid):
+        left = end - time.monotonic()
+        if left <= 0:
+            return None
+        try:
+            doc = fleet_opencode.api(name, entry["port"], "GET", path, timeout=left)
+        except Exception:
+            return None
+        data = doc.get("data") if isinstance(doc, dict) else None
+        if not isinstance(data, dict if path == "/session/active" else list):
+            return None
+        got.append(data)
+    items, active, inbox = got
+    if not all(isinstance(m, dict) for m in items + inbox):
+        return None
+    return list(reversed(items)), entry["session_id"] in active, inbox
+
+
+def _opencode_v2_prompts(items, active, inbox):
+    """_opencode_prompts for v2 items. A user item is a prompt (its whole text in `joined`: the wake sends the message and
+    its inbox hint as one text). An assistant item with text, reasoning or a tool in its content and no error is model
+    output, so every prompt before it reached the model. A compaction that did not fail starts a new floor, as in v1. A
+    prompt after the last output of a running session, or one waiting in the inbox while the session runs, is queued; once
+    the session stops it is unseen (live 2.4.5: a prompt sent mid-turn waits in the inbox, then turns into a user item)."""
+    prompts, floor, seen_to = [], 0, 0
+
+    def prompt(text, t):
+        times = t if isinstance(t, dict) else {}
+        return {"texts": [], "joined": text if isinstance(text, str) else "",
+                "at": (times.get("created") or 0) / 1000.0, "state": "unseen"}
+
+    for m in items:
+        kind = m.get("type")
+        if kind == "user":
+            prompts.append(prompt(m.get("text"), m.get("time")))
+        elif kind == "compaction" and m.get("status") not in ("failed", "error"):
+            floor = len(prompts)
+        elif kind == "assistant" and not m.get("error") and m.get("finish") != "error" and any(
+                isinstance(c, dict) and (c.get("type") == "tool" or (c.get("type") in ("text", "reasoning") and c.get("text")))
+                for c in m.get("content") or []):
+            for q in prompts[floor:]:
+                q["state"] = "seen"
+            seen_to = len(prompts)
+    for m in inbox:
+        payload = m.get("payload") if isinstance(m.get("payload"), dict) else {}
+        prompts.append(prompt(payload.get("text"), m.get("time")))
+    if active:
+        for q in prompts[seen_to:]:
+            if q["state"] == "unseen":
+                q["state"] = "queued"
+    return prompts
+
+
+def _prompt_has(q, want):
+    """The prompt holds want as a whole text: one of its parts (v1), or a run of blank-line separated parts of its
+    joined text (v2), so a message with blank lines of its own still matches."""
+    if want in q["texts"]:
+        return True
+    joined = q.get("joined")
+    return bool(joined) and ("\n\n%s\n\n" % want) in ("\n\n%s\n\n" % joined)
+
+
 def opencode_confirm(name):
     """Issue #476: an OpenCode wake carries the full text, so its inbox line is read once that text reached the model.
     The proof is the session's own log, never the accepted POST. Writes `read:<id>` per proven line to inbox/<name>.native
@@ -547,10 +617,16 @@ def _opencode_confirm(name):
     oldest = min(_parse_ts(r.get("at")) for r in waiting)
     end = time.monotonic() + OPENCODE_LOG_SECS
     for limit in (100, 1000):  # the second read only when a long turn pushed the prompt out of the first
-        log_ = _opencode_log(entry, limit, end)
-        if log_ is None:
-            return set()
-        prompts = _opencode_prompts(log_)
+        if entry.get("opencodeApi") == "v2":  # issue #801
+            got = _opencode_v2_read(name, entry, limit, end)
+            if got is None:
+                return set()
+            log_, prompts = got[0], _opencode_v2_prompts(*got)
+        else:
+            log_ = _opencode_log(entry, limit, end)
+            if log_ is None:
+                return set()
+            prompts = _opencode_prompts(log_)
         if len(log_) < limit or (prompts and prompts[0]["at"] < oldest):
             break
     state, free = {}, list(prompts)
@@ -559,7 +635,7 @@ def _opencode_confirm(name):
         if at < oldest and i < cur:
             break
         want = "[fleet message from %s] %s" % (rec.get("from"), rec.get("text"))
-        hit = next((q for q in reversed(free) if want in q["texts"] and q["at"] >= at), None)
+        hit = next((q for q in reversed(free) if _prompt_has(q, want) and q["at"] >= at), None)
         if hit:
             free.remove(hit)
         state[i] = hit["state"] if hit else "unseen"
@@ -1761,7 +1837,10 @@ def restart_idle(pane, name=None):
     if isinstance(entry, dict) and entry.get("cli") == "opencode":
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
         import fleet_opencode_idle as oc
-        why = oc.server_reason(entry.get("port"), entry.get("session_id"))
+        if entry.get("opencodeApi") == "v2":  # issue #801: v2 serves its state under /api, behind the lane's password
+            why = oc.server_reason_v2(name, entry.get("port"), entry.get("session_id"))
+        else:
+            why = oc.server_reason(entry.get("port"), entry.get("session_id"))
         if why:
             return False, why
     if human_active(pane):

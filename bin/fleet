@@ -603,7 +603,12 @@ acp_config() { # sets acpcfg (the host's config JSON) and cmd (the window script
   else
     argv=$(python3 "$ROOT/lib/fleet_acp_host.py" agent-argv "$cli" | jq -R . | jq -sc .) || die "--transport acp: no ACP agent for --cli $cli"
     case $cli in # the native ACP CLIs run the binary fleet already resolved; adapters must be on PATH or set
-      opencode) argv=$(jq -c --arg b "$bin" --arg p "$port" '[$b] + .[1:] + ["--port", $p]' <<< "$argv") ;;
+      opencode) # issue #801: v2's `opencode acp` has no --port and starts no server; the lane's wrapper starts it first
+        if [ "${ocgen:-}" = v2 ]; then
+          argv=$(jq -nc --arg py "$(command -v python3)" --arg w "$ROOT/lib/fleet_opencode.py" --arg n "$name" --arg b "$bin" \
+            --arg p "$port" --arg d "$dir" --arg r "${rflags# --agent }" \
+            '[$py, $w, "acp", $n, "--bin", $b, "--port", $p, "--dir", $d] + (if $r == "" then [] else ["--agent", $r] end)')
+        else argv=$(jq -c --arg b "$bin" --arg p "$port" '[$b] + .[1:] + ["--port", $p]' <<< "$argv"); fi ;;
       kiro) argv=$(jq -c --arg b "$bin" '[$b] + .[1:]' <<< "$argv") ;;
       agy) # issue #320: no --dangerously-skip-permissions, so every tool call asks the host; the agy home it reads
            # settings from is named, so the settings acp_agy_config checks are the ones agy runs with
@@ -837,6 +842,8 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     --arg kept "$kept" --arg blocked "$blocked" \
     '{name:$name,cli:$cli,mode:$mode,role:$role,status:"live",parkedAt:null,nightParked:false,pane:null,transport:"acp",session_id:(if $sid=="" then null else $sid end),port:$port,dir:$dir,model:(if $model=="" then null else $model end),modelSource:$msrc,effort:(if $effort=="" then null else $effort end),effortSource:$esrc,idleParked:false,pid:$pid,wrapperPid:$wpid,at:$at,resumedAt:(if $rs=="1" then $at else null end),keepTools:$kept,blockedTools:$blocked} + (if $ctag=="" then {} else {costTag:$ctag} end) + {goalFile:(if $gfile=="" then null else $gfile end)} + $clirec')"
   [ -z "$itemsjson" ] || record_items "$name" "$itemsjson"
+  # issue #801: before any proof below, which reads the v2 API by it (the tmux path merges it after its own start)
+  [ "$cli" != opencode ] || roster_merge "$name" "$(jq -nc --arg g "${ocgen:-}" '{opencodeApi:(if $g=="v2" then $g else null end)}')"
   local kh kgoal=
   kh=$(jq -r '.kiroHome // empty' <<< "$acpcfg")  # issue #294: lifecycle reads this lane's sessions from its own home
   [ -z "$kh" ] || roster_merge "$name" "$(jq -nc --arg h "$kh" '{kiroHome:$h}')"
@@ -861,7 +868,11 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   local gstate=n/a
   if [ "$mode" = goal ]; then
     gstate=${kgoal:-unverified}  # kiro (#294) and agy (#320): armed by the polls above
-    if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
+    if [ "$cli" = opencode ] && [ "$noproof" = 0 ] && [ "${ocgen:-}" = v2 ]; then # issue #801: the v2 API, behind the password
+      poll 'python3 "$ROOT/lib/fleet_opencode.py" goal-active "$name" "$port" "$sid" >/dev/null 2>&1' "$PROOF_T" \
+        || die "opencode goal for $name not active after ${PROOF_T}s (ACP host up, session $sid; $adir/$name.frames.jsonl)"
+      gstate=active
+    elif [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
       poll 'opencode_goal_on "$port" "$sid" "${dir:-}"' "$PROOF_T" \
         || die "opencode goal for $name not active after ${PROOF_T}s (ACP host up, session $sid; $adir/$name.frames.jsonl)"
       gstate=active
@@ -870,7 +881,7 @@ acp_start() { # write the script and config, start the host detached (no pane), 
   # issue #299: the ACP env check is this launch's proof, on a fresh start and a reopen: the live host, its policy, the
   # mode the agent reports, no unexpected permission requests (lib/fleet_acp_check.py). Never the tmux env_check: its
   # SKIPVAR test is a false green under ACP. The session id it reports is the claude and kiro proof (no pane, no dialogs).
-  if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
+  if [ "$cli" = opencode ] && [ "$noproof" = 0 ] && [ "${ocgen:-}" != v2 ]; then # v1 routes; v2 checked its agent itself
     local ocscr=0
     opencode_screen "" "$port" || ocscr=$?
     [ "$ocscr" != 2 ] || opencode_screen_die 2 "$name" "$port" "" "$model"
@@ -1616,8 +1627,6 @@ cmd_launch() {
     need python3; port=$(free_port)
     if [ "$transport" != acp ] || [ -z "${FLEET_ACP_AGENT_CMD:-}" ]; then # issue #389: v1 and v2 start differently
       ocgen=$(python3 "$ROOT/lib/fleet_opencode.py" detect "$bin" 2>&1) || die "opencode: $ocgen"
-      [ "$transport" != acp ] || [ "$ocgen" != v2 ] \
-        || die "--transport acp --cli opencode needs OpenCode v1: on v2, opencode acp has no --port, so fleet can't reach its server; launch without --transport acp"
     fi
   fi
 
