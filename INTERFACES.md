@@ -1173,6 +1173,15 @@ fleet skills local --hook    PostToolUse hook (matcher Skill): stdin hook JSON; 
 ```
 Name lookup: the exact skill name, then the part after the last `:`. A name with `/`, `\\`, `.` or `..` is refused. Add-ons over 64 KB are truncated. Role hook command (roles/{route,decide,watch,learn,auth,worker}.claude.json): `[ -z "${FLEET_MESH:-}" ] || python3 "${FLEET_MESH%/*}/fleet_skill_local.py" local --hook; exit 0`. The probe role has no hook. Nothing in the kit writes under `<config>/skills/`.
 
+## lib/fleet_reground.py (`fleet reground ...`, issue #818)
+
+```
+fleet reground [--json]                       the report: sources (freshness, UNREADABLE), open calls (flag, elsewhere[]),
+                                              tabled, drafts (handsOff), views per area (quote or "no view found"); exit 0
+fleet reground sources [--check] [--json]     every source, on or off (kind, maxAgeHours, timeout, covers); --check reads each
+```
+Read-only: stdout only, no lock it would create (decisions read with `repair=False`; outbox read as the lane `ll --json` path does, no lock, no snapshot cleanup), no outbox verb, no call answer. Config: the first fenced `reground` JSON block in the add-on of `regrounding-on-every-source-before-recommending` (`fleet skills path ...`): `builtins` (`decisions`, `decisions-log`, `table`, `outbox`: on unless `false`; `git`: `{repos}`; slots `code-host`, `tracker`, `transcripts`, `chat`, `email`: on with a `cmd` or `file`), `sources` (`{name, cmd: [argv] | file, maxAgeHours, timeout (30), covers}`), `areas` (`{area, people, match}`). Source items are JSONL `{at, who, text, ref, area, answers}`, `text` required; a source with no parsable line is unreadable. `--json` keys: `at, readOnly, config{path, found, sources, areas, error, problems}, sources[{name, kind, covers, maxAgeHours, timeout, ok, error, items, badLines, newest, age, stale, undated}], unreadable[], openCalls[{id, from, at, question, flag, elsewhere[{where, at, who, quote, how}]}], tabled[], drafts[{id, state, chat, topic, owner, handsOff, why}], outboxRead, views[{area, who, status, quote, at, source, ref}]`.
+
 ## lib/fleet_mcp_direct.py (`fleet mcp ...`, direct MCP servers per role, issue #87)
 
 ```

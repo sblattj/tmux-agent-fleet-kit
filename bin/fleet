@@ -190,6 +190,9 @@
 #                                                       one writer per session (lib/fleet_acp_handoff.py)
 #   fleet skills local <name>                           print the skill's local add-on, ${FLEET_CONFIG_DIR:-~/.config/fleet}/skills/<name>.local.md,
 #                                                       or nothing (issue #82); `local --hook` is the PostToolUse Skill hook; `path <name>`
+#   fleet reground [--json] | sources [--check]         read-only: every source the box set up (the skill's local add-on),
+#                                                       freshness, unreadable ones named, open calls answered elsewhere,
+#                                                       tabled items, unsent drafts, views per area (issue #818)
 #   fleet mcp ls|check|path|resolve [...]               direct MCP servers per role from mcp.json (lib/fleet_mcp_direct.py):
 #                                                       ls = each role's list; check [NAME..|--role R] [--call NAME:TOOL:JSON]
 #                                                       starts each over stdio (initialize, tools/list, the call): OK/FAIL lines
@@ -3517,7 +3520,8 @@ case $sub in
     . "$ROOT/bootstrap.sh"
     fleet_python_check "FAIL " || exit $?
     exec python3 "$ROOT/lib/fleet_doctor.py" "$@" ;;
-  skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;  # fleet skills local|path <name> (issue #82), read-only
+  skills) exec python3 "$ROOT/lib/fleet_skill_local.py" "$@" ;;
+  reground) exec env FLEET_STATE="$STATE" python3 "$ROOT/lib/fleet_reground.py" "$@" ;;  # issue #818: read every source before recommending, read-only  # fleet skills local|path <name> (issue #82), read-only
   mcp) exec python3 "$ROOT/lib/fleet_mcp_direct.py" "$@" ;;  # fleet mcp ls|check|path|resolve (issue #87), read-only
   app) exec python3 "$ROOT/lib/fleet_app.py" "$@" ;;
   ui) exec python3 "$ROOT/lib/fleet_ui.py" "$@" ;;  # fleet ui [open|build|serve|url]: the fleet UI (#124) and its hub: one port, one token

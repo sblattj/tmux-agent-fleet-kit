@@ -338,17 +338,30 @@ class Reground(unittest.TestCase):
         finally:
             restore()
 
+    def test_shipped_example_parses(self):
+        add = self.t / "config" / "skills" / (SKILL + ".local.md")
+        keep = add.read_text()
+        add.write_text((HERE.parent / "skills" / SKILL / "example.local.md").read_text())
+        try:
+            out = json.loads(self.reground("sources", "--json"))
+        finally:
+            add.write_text(keep)
+        self.assertIsNone(out["config"]["error"])
+        on = {s["name"] for s in out["sources"] if s["on"]}
+        self.assertTrue({"git", "chat", "outbox", "team-notes", "ticket-feed"} <= on, on)
+        self.assertEqual(out["config"]["areas"], 2)
+
     def test_works_on_read_only_dirs(self):
         roots = (self.t / "state", self.t / "config")
         before = tree(*roots)
-        dirs = [p for root in roots for p in [root, *root.rglob("*")] if p.is_dir()]
+        dirs = {p: stat.S_IMODE(p.stat().st_mode) for root in roots for p in [root, *root.rglob("*")] if p.is_dir()}
         for p in dirs:
             p.chmod(0o500)
         try:
             r = self.report()
         finally:
-            for p in dirs:
-                p.chmod(0o700)
+            for p, mode in dirs.items():
+                p.chmod(mode)
         self.assertIn(self.drafts["approved"], {d["id"] for d in r["drafts"]})
         self.assertEqual(sorted(c["id"] for c in r["openCalls"]), ["Q10", "Q7", "Q8", "Q9"])
         self.assertEqual(tree(*roots), before)
