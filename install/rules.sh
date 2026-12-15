@@ -20,12 +20,14 @@
 # Flags: --dry-run (print, change nothing)  --cli LIST (comma list of claude,codex,opencode,kiro,agy; default all)
 #        --allow-git-dir (edit ~/.claude/CLAUDE.md even when it is a symlink or inside a git repo; issue #80)
 #        --rules-scope global|lanes (refresh only: save and apply a new scope; issue #94)
+#        --human NAME, --decide NAME, --route NAME (refresh only: save and render a new name; issue #540)
 set -eu
 cmd=${1:-}; [ $# -gt 0 ] && shift
 FLEET_CONFIG_DIR=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
-# fc_load_names (common.sh) reads the saved names and scope (rules.env, as data); an explicit FLEET_* in the env wins,
-# except under fleet update (FLEET_RULES_KEEP_SAVED=1, or an older updater as the parent): there a saved value wins and
-# the env only fills a missing one, because a long-lived tmux server can hand every pane a stale name (issue #540)
+# fc_load_names (common.sh) reads the saved names and scope (rules.env, as data). A saved name wins over FLEET_* in the
+# env, which only fills a missing one, because a long-lived tmux server can hand every pane a stale name; --human,
+# --decide and --route rename (issue #540). An explicit FLEET_RULES_SCOPE wins, except under fleet update
+# (FLEET_RULES_KEEP_SAVED=1, or an older updater as the parent)
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 CLIS=claude,codex,opencode,kiro,agy
@@ -36,7 +38,8 @@ while [ $# -gt 0 ]; do
     --allow-git-dir) FC_ALLOW_GIT=1; shift ;;
     --cli) [ $# -ge 2 ] || fc_die "--cli needs a list"; CLIS=$2; shift 2 ;;
     --rules-scope) [ $# -ge 2 ] || fc_die "--rules-scope needs global or lanes"; fc_check_scope "$2"; NEW_SCOPE=$2; shift 2 ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    --human|--decide|--route) fc_name_flag "$@"; shift 2 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done

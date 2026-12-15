@@ -499,11 +499,11 @@ def rules_values(cfg):
     """(values, env_differs): the names the rules copy was rendered with and the rules scope. Raises
     fleet_rules_env.Bad for a line the installers refuse.
 
-    Issue #822: the names come from rules.env first, as fleet update renders them (#540); the environment fills only
-    a name rules.env lacks. So a pane whose environment holds another name (a stale one in the fleet tmux server, or
-    the first word of a two-word name) no longer makes an untouched copy look edited. env_differs lists the name keys
-    whose environment value differs from the saved one, since an installer or fleet rules refresh run from that shell
-    would render the environment's. The scope keeps the environment first, as bin/fleet reads it."""
+    Issue #822: the names come from rules.env first, as every installer, fleet rules refresh and fleet update render
+    them (#540); the environment fills only a name rules.env lacks. So a pane whose environment holds another name (a
+    stale one in the fleet tmux server, or the first word of a two-word name) does not make an untouched copy look
+    edited. env_differs lists the name keys whose environment value differs from the saved one, so the detail can say
+    that name was not used and how to rename. The scope keeps the environment first, as bin/fleet reads it."""
     path = os.path.join(cfg, "rules.env")
     env_first = fleet_rules_env.read(path, keep_saved=False)
     saved = fleet_rules_env.read(path, keep_saved=True)
@@ -604,10 +604,9 @@ def check_rules(claude=True):
         note = None
         if env_differs:
             note = ("%s in this shell's environment %s from rules.env; the copy is checked against rules.env, and "
-                    "an install or fleet rules refresh run from this shell would render the environment's. To keep "
-                    "rules.env, unset %s in this shell and in the fleet tmux server's global environment"
+                    "installs and fleet rules refresh keep rules.env too. To rename, run one with %s"
                     % (" and ".join(env_differs), "differ" if len(env_differs) > 1 else "differs",
-                       "them" if len(env_differs) > 1 else "it"))
+                       " ".join("%s NAME" % fleet_rules_env.FLAGS[k] for k in env_differs)))
         if have == render_rules(values):
             items.append(item("rules", "AGENTS.fleet.md", md, "copied", detail=note))
         else:

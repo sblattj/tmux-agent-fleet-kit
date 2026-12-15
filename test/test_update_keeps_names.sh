@@ -3,8 +3,10 @@
 # FLEET_HUMAN (or FLEET_DECIDE, FLEET_ROUTE, FLEET_RULES_SCOPE) set there once reaches every pane started later. An
 # update typed in such a pane used to take that stale value over the one saved in rules.env and write it back. Now
 # `fleet update` keeps a saved value, and still fills a value rules.env does not have from the environment, as before;
-# `FLEET_HUMAN=x fleet rules refresh` (or an installer) still renames. An older updater moving to this release gets the
-# same through install/rules.sh refresh (an rc.2-style and a pre-0.74 stub updater, with a control that is no updater).
+# `fleet rules refresh --human x` (or an installer's --human) renames, and a stale FLEET_HUMAN in the pane does not
+# (installers and refresh keep saved names too; test_installs_saved_names.sh). An older updater moving to this release
+# gets the same, the saved scope included, through install/rules.sh refresh (an rc.2-style and a pre-0.74 stub updater,
+# with a control that is no updater, where an explicit FLEET_RULES_SCOPE still wins).
 # Each update runs from a pane of a private tmux server (its own -L socket) whose environment holds only scratch
 # paths, so nothing reaches the real fleet state, config or tmux server. One PASS/FAIL line per assertion.
 set -u
@@ -116,12 +118,16 @@ if update default; then
   eq "default: a FLEET_HUMAN neither has is the default" "$(saved "$env_file" FLEET_HUMAN)" "the human"
 fi
 
-# ---- case 5 (control): an explicit rename through fleet rules refresh still wins, also in a stale pane
+# ---- case 5 (control): an explicit rename through fleet rules refresh --human wins, also in a stale pane
 reset_cfg "FLEET_HUMAN='Configured Name'" "FLEET_DECIDE=DESKX" "FLEET_ROUTE=ROUTEX" "FLEET_RULES_SCOPE=lanes"
 genv FLEET_HUMAN 'Stale Zed'
-if in_pane rename env FLEET_HUMAN='New Name' bash "$ROOT/bin/fleet" rules refresh; then
+if in_pane rename bash "$ROOT/bin/fleet" rules refresh --human 'New Name'; then
   eq "rename: fleet rules refresh exits 0" "$(cat "$tmp/rename.rc")" 0
-  eq "rename: FLEET_HUMAN=x fleet rules refresh replaces the saved name" "$(saved "$env_file" FLEET_HUMAN)" "New Name"
+  eq "rename: fleet rules refresh --human x replaces the saved name" "$(saved "$env_file" FLEET_HUMAN)" "New Name"
+fi
+# and the stale name alone, in front of a plain refresh, renames nothing (issue #540)
+if in_pane plainref bash "$ROOT/bin/fleet" rules refresh; then
+  eq "plainref: a refresh in a stale pane keeps the saved name" "$(saved "$env_file" FLEET_HUMAN)" "New Name"
 fi
 genv FLEET_HUMAN ""
 
@@ -153,27 +159,32 @@ fi
 # before v0.74: bash "$ROOT/install/rules.sh" refresh, nothing else; rules.sh knows it by its parent, bin/fleet-update.
 # Under that parent rules.sh runs the real 1.0 migration first (refresh_migration --from legacy), which can start desks:
 # the migration here is a stub that records the environment it got, which must not carry the flag (a desk started with
-# it would keep a saved name over a later FLEET_HUMAN=x fleet rules refresh).
+# it would keep a saved scope over a later FLEET_RULES_SCOPE=x fleet rules refresh).
 stub "$kit/bin/fleet-update"
 printf 'import os, sys\nwith open(os.environ["KEEPNAMES_MIGRATION_ENV"], "w") as f:\n    f.write("\\n".join("%%s=%%s" %% kv for kv in os.environ.items()) + "\\n" + " ".join(sys.argv[1:]) + "\\n")\n' \
   > "$kit/lib/fleet_update_migration.py"
 tmux -L "$SOCK" set-environment -g KEEPNAMES_MIGRATION_ENV "$tmp/old.migration.env"
 reset_cfg "FLEET_HUMAN='Configured Name'" "FLEET_RULES_SCOPE=lanes"
+genv FLEET_RULES_SCOPE global
 if in_pane old bash "$kit/bin/fleet-update"; then
   eq "old: a pre-0.74 updater's refresh exits 0" "$(cat "$tmp/old.rc")" 0
   eq "old: rules.env keeps FLEET_HUMAN" "$(saved "$env_file" FLEET_HUMAN)" "Configured Name"
+  eq "old: rules.env keeps FLEET_RULES_SCOPE" "$(saved "$env_file" FLEET_RULES_SCOPE)" lanes
   eq "old: rules.sh ran the legacy migration" "$(grep -c -- '--from legacy' "$tmp/old.migration.env" 2>/dev/null)" 1
   eq "old: the migration's environment has no FLEET_RULES_KEEP_SAVED" "$(grep -c '^FLEET_RULES_KEEP_SAVED=' "$tmp/old.migration.env" 2>/dev/null)" 0
 fi
 tmux -L "$SOCK" set-environment -gu KEEPNAMES_MIGRATION_ENV
-# control: the same stub under another name is no updater, so the environment wins as for any refresh
+# control: the same stub under another name is no updater, so an explicit scope wins as for any refresh; a saved
+# name wins there too (issue #540: no refresh takes a name from the environment over rules.env)
 cp "$kit/bin/fleet-update" "$kit/bin/not-an-updater"
 reset_cfg "FLEET_HUMAN='Configured Name'" "FLEET_RULES_SCOPE=lanes"
 if in_pane notupd bash "$kit/bin/not-an-updater"; then
   eq "notupd: the refresh exits 0" "$(cat "$tmp/notupd.rc")" 0
-  eq "notupd: a refresh that no updater runs takes the environment's name" "$(saved "$env_file" FLEET_HUMAN)" "Stale Zed"
+  eq "notupd: a refresh that no updater runs takes the environment's scope" "$(saved "$env_file" FLEET_RULES_SCOPE)" global
+  eq "notupd: and keeps the saved name" "$(saved "$env_file" FLEET_HUMAN)" "Configured Name"
 fi
 genv FLEET_HUMAN ""
+genv FLEET_RULES_SCOPE ""
 
 # ---- the flag never leaks: the refresh's own environment carries it, the pane's does not
 eq "leak: the pane that ran the updates has no FLEET_RULES_KEEP_SAVED" "$(grep -c '^FLEET_RULES_KEEP_SAVED=' "$tmp/stale.env")" 0

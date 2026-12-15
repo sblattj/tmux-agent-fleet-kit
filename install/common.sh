@@ -34,13 +34,20 @@ fc_require_python() {
   fc_load_names
 }
 
-# The three names and the rules scope, each on its own: FLEET_* in the environment (for the scope also --rules-scope),
-# then rules.env (read as data, never run), then the default. With FLEET_RULES_KEEP_SAVED=1 (fleet update, issue #540)
-# rules.env comes first and the environment only fills a value it does not have.
+# The three names, each on its own: --human, --decide or --route, then rules.env (read as data, never run), then
+# FLEET_* in the environment, then the default. A long-lived tmux server hands every pane the FLEET_* it was once given,
+# so the environment only fills a name rules.env does not have, and a differing one is named on stderr (issue #540).
+# The rules scope: FLEET_RULES_SCOPE or --rules-scope, then rules.env, then global; with FLEET_RULES_KEEP_SAVED=1
+# (fleet update) rules.env comes first.
+FC_SET_HUMAN="" FC_SET_DECIDE="" FC_SET_ROUTE=""
 fc_load_names() {
   local t
+  set -- read "$FC_FLEET_DIR/rules.env"
+  [ -z "$FC_SET_HUMAN" ] || set -- "$@" --set "FLEET_HUMAN=$FC_SET_HUMAN"
+  [ -z "$FC_SET_DECIDE" ] || set -- "$@" --set "FLEET_DECIDE=$FC_SET_DECIDE"
+  [ -z "$FC_SET_ROUTE" ] || set -- "$@" --set "FLEET_ROUTE=$FC_SET_ROUTE"
   fc_mktemp; t=$FC_TMP
-  if ! FLEET_RULES_SCOPE=$FC_RULES_SCOPE python3 -B "$FC_REPO/lib/fleet_rules_env.py" read "$FC_FLEET_DIR/rules.env" > "$t"; then rm -f "$t"; exit 1; fi
+  if ! FLEET_RULES_SCOPE=$FC_RULES_SCOPE python3 -B "$FC_REPO/lib/fleet_rules_env.py" "$@" > "$t"; then rm -f "$t"; exit 1; fi
   { IFS= read -r -d '' FC_HUMAN && IFS= read -r -d '' FC_DESK && IFS= read -r -d '' FC_ORCH && IFS= read -r -d '' FC_RULES_SCOPE; } < "$t" \
     || { rm -f "$t"; fc_die "could not read the fleet names from $FC_FLEET_DIR/rules.env"; }
   rm -f "$t"
@@ -533,9 +540,16 @@ fc_common_flag() {
     --allow-git-dir) FC_ALLOW_GIT=1; FC_SHIFT=1 ;;
     --gitignore) FC_GITIGNORE=1; FC_ALLOW_GIT=1; FC_SHIFT=1 ;;
     --rules-scope) [ $# -ge 2 ] || fc_die "--rules-scope needs global or lanes"; fc_check_scope "$2"; FC_RULES_SCOPE=$2; FC_SHIFT=2 ;;
+    --human|--decide|--route) fc_name_flag "$@"; FC_SHIFT=2 ;;
     *) return 1 ;;
   esac
   return 0
+}
+
+# --human, --decide, --route NAME (issue #540): rename on purpose; saved in rules.env and rendered into the rules.
+fc_name_flag() {
+  [ $# -ge 2 ] && [ -n "$2" ] || fc_die "$1 needs a name, for example $1 'Ann Lee'"
+  case $1 in --human) FC_SET_HUMAN=$2 ;; --decide) FC_SET_DECIDE=$2 ;; --route) FC_SET_ROUTE=$2 ;; esac
 }
 
 # Resolve the --trust dir to a real path; dies if it is missing.

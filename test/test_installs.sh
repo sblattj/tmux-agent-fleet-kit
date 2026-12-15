@@ -149,7 +149,10 @@ eq "claude: second run leaves ~/.claude.json byte-identical" "$(cksum < "$h/.cla
 eq "claude: no second ~/.claude.json backup" "$(find "$h" -maxdepth 1 -name '.claude.json.fleet-bak.*' | wc -l | tr -d ' ')" 1
 check "claude: second run says the dialogs are already off" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: plugin install dialogs off'" _ "$out"
 check "claude: second run reports unchanged" bash -c "printf '%s' \"\$1\" | grep -q unchanged" _ "$out"
-FLEET_DECIDE=DESKY inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1
+# issue #540: a name in the environment no longer renames (FLEET_DECIDE=DESKX is still exported); --decide does
+FLEET_DECIDE=DESKZ inst "$h" claude.sh --prefix "$h/.local" >/dev/null 2>&1
+eq "claude: an env name that differs from rules.env renames nothing" "$(count 'DESKZ' "$fmd")" 0
+inst "$h" claude.sh --prefix "$h/.local" --decide DESKY >/dev/null 2>&1
 eq "claude: changed placeholder replaces the block (markers still once)" "$(count 'fleet-rules:begin' "$md")" 1
 check "claude: re-rendered rules carry the new value" grep -q 'DESKY' "$fmd"
 eq "claude: re-rendered rules dropped the old value" "$(count 'DESKX' "$fmd")" 0

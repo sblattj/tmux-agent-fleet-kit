@@ -108,12 +108,14 @@ class Reader(Case):
         self.assertEqual(self.read()[0], "Ann")
 
     def test_keep_saved_puts_the_file_before_the_environment(self):
-        """Issue #540: under fleet update a saved value wins; the environment fills a missing one, then the default."""
+        """Issue #540: a saved name always wins and the environment fills a missing one, then the default; the scope
+        keeps the environment first except under fleet update (FLEET_RULES_KEEP_SAVED=1)."""
         self.put("FLEET_HUMAN='Configured Name'\nFLEET_RULES_SCOPE=lanes\n")
         for k, v in (("FLEET_HUMAN", "Stale"), ("FLEET_DECIDE", "OLDDESK"), ("FLEET_RULES_SCOPE", "global")):
             os.environ[k] = v
             self.addCleanup(os.environ.pop, k, None)
-        self.assertEqual(self.read(), ["Stale", "OLDDESK", "ROUTE", "global"])  # without it the environment wins
+        self.assertEqual(self.read(), ["Configured Name", "OLDDESK", "ROUTE", "global"])
+        self.assertEqual(list(rules_env.read(self.env, keep_saved=False).values()), ["Stale", "OLDDESK", "ROUTE", "global"])
         os.environ["FLEET_RULES_KEEP_SAVED"] = "1"
         self.addCleanup(os.environ.pop, "FLEET_RULES_KEEP_SAVED", None)
         self.assertEqual(self.read(), ["Configured Name", "OLDDESK", "ROUTE", "lanes"])
@@ -122,6 +124,31 @@ class Reader(Case):
         del os.environ["FLEET_HUMAN"]
         with self.assertRaises(rules_env.Bad):
             self.read()
+
+    def test_set_renames_and_the_unused_environment_is_named(self):
+        """Issue #540: read --set (the installers' --human, --decide, --route) wins over the saved name; a differing
+        environment name is named on stderr by key, never by value, and not when --set replaced it."""
+        self.put("FLEET_HUMAN='Configured Name'\nFLEET_DECIDE=DESKP\n")
+        os.environ["FLEET_HUMAN"] = "Stale Zed"
+        self.addCleanup(os.environ.pop, "FLEET_HUMAN", None)
+        env = dict(os.environ, FLEET_HUMAN="Stale Zed")
+        cli = [sys.executable, "-B", os.path.join(ROOT, "lib", "fleet_rules_env.py"), "read", self.env]
+        p = subprocess.run(cli, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.split(b"\0")[:2], [b"Configured Name", b"DESKP"])
+        self.assertIn(b"FLEET_HUMAN", p.stderr)
+        self.assertIn(b"--human NAME", p.stderr)
+        self.assertNotIn(b"Stale", p.stderr)
+        p = subprocess.run(cli + ["--set", "FLEET_HUMAN=Ann Lee", "--set", "FLEET_DECIDE=DESKN"], env=env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(p.stdout.split(b"\0")[:2], [b"Ann Lee", b"DESKN"])
+        self.assertEqual(p.stderr, b"")
+        for bad in (["--set", "FLEET_HUMAN="], ["--set", "FLEET_HUMAN=A\nB"]):
+            p = subprocess.run(cli + bad, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            self.assertEqual(p.returncode, 1, bad)
+            self.assertTrue(p.stderr.startswith(b"FAIL "), p.stderr)
+        p = subprocess.run(cli + ["--set", "FLEET_RULES_SCOPE=lanes"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(p.returncode, 2)  # the scope has its own flag, --rules-scope
 
     def test_never_a_guess(self):
         """Random files: the reader agrees with bash or refuses, and a rewrite keeps every value."""

@@ -16,15 +16,16 @@
 # deny rules), plus --agent fleet-<role> (installed here, keeping ask_question and invoke_subagent off).
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli agy`)  --prefix DIR (default $HOME/.local)  --trust DIR
 #   --link  --allow-git-dir  --gitignore
+#   --human NAME, --decide NAME, --route NAME  rename (saved in rules.env; issue #540)
 # Env: FLEET_AGY_HOME (default $HOME/.gemini); FLEET_AGY_BIN (agy); FLEET_ROLES_DIR overrides the roles dir.
-# Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
+# Placeholders come from rules.env; FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE fill only a name it does not have.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done

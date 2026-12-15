@@ -172,6 +172,7 @@
 #                                                       the rules layer (bin/fleet-update)
 #   fleet install CLI [flags]                           run install/CLI.sh (claude|codex|opencode|kiro|agy)
 #   fleet rules refresh|uninstall|path|scope [--dry-run] [--cli LIST] [--rules-scope global|lanes]
+#                 [--human NAME] [--decide NAME] [--route NAME]
 #                                                       the AGENTS.fleet.md rules layer (install/rules.sh); scope lanes
 #                                                       (issue #94): only fleet lanes load the rules, with the role prompt
 #   fleet uninstall [--dry-run] [--cli LIST]            same as fleet rules uninstall

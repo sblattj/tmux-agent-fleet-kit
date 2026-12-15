@@ -2856,12 +2856,17 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `config/skills/<name>/`, and `antigravity-cli/settings.json` `showFeedbackSurvey: false` (plus `trustedWorkspaces` with `--trust DIR`); claude.sh installs the fleet plugin (roles are passed per launch).
 - Rules layer (#55): `rules/AGENTS.fleet.md` is rendered to `$FLEET_CONFIG_DIR/AGENTS.fleet.md` (default
   `~/.config/fleet`), with the placeholder values in `rules.env`. `lib/fleet_rules_env.py` reads and
-  writes that file as data and never runs it. Each of `FLEET_HUMAN`, `FLEET_DECIDE` and `FLEET_ROUTE` comes from a non-empty
-  environment variable, else the saved line, else the default. Under `fleet update` (`FLEET_RULES_KEEP_SAVED=1`, which
+  writes that file as data and never runs it. Each of `FLEET_HUMAN`, `FLEET_DECIDE` and `FLEET_ROUTE` comes from the
+  installer's or `fleet rules refresh`'s `--human`, `--decide` or `--route` (`fleet_rules_env.py read --set KEY=VALUE`), else
+  the saved line, else a non-empty environment variable, else the default (#540): a tmux server keeps its global
+  environment, so a name set there once reaches every pane started later, and no install, refresh or update writes it over
+  a saved one. When a non-empty environment name differs from the one used and no flag set it, `read` prints one stderr
+  line naming the key (never the value) and its flag. An empty flag value, or a name with a line break, is refused before
+  any write. `FLEET_RULES_SCOPE` comes from `--rules-scope` or a non-empty environment variable, else the saved line, else
+  `global`; under `fleet update` (`FLEET_RULES_KEEP_SAVED=1`, which
   `bin/fleet-update` passes to `install/rules.sh refresh` and the migration's rules check; `rules.sh refresh` also sets it, after its migration
-  step, under `FLEET_UPDATE_MIGRATION_HANDLED=1`, which updaters from v0.74 on set, or when an older `bin/fleet-update` is its parent) the saved line comes first, for `FLEET_RULES_SCOPE` too, and the environment only fills a value the
-  file does not have (#540): a tmux server keeps its global environment, so a name set there once reaches every pane started
-  later. A refused saved line still lets the environment answer. Installers and `fleet rules refresh` keep env-first. Lines other than those three and `FLEET_RULES_SCOPE` keep their
+  step, under `FLEET_UPDATE_MIGRATION_HANDLED=1`, which updaters from v0.74 on set, or when an older `bin/fleet-update` is its parent) the saved scope
+  comes first and the environment only fills a missing one. A refused saved line still lets the environment answer. Lines other than those three and `FLEET_RULES_SCOPE` keep their
   place and bytes. Quotes, backslashes, `export`, several names on one line and values over several lines read as bash reads them,
   except that a bare `~` is a `~`. A line that only a shell can read (`FLEET_HUMAN=$USER`, a command) is refused with its line
   number, and the file stays as it was. `fleet doctor install` shows it as `invalid`, and `fleet rules uninstall` works with one.

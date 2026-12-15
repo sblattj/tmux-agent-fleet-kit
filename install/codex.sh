@@ -8,8 +8,9 @@
 #   - writes ${CODEX_HOME:-~/.codex}/rules/fleet-outbox.rules (issue #175: forbids outbox send in codex sessions)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli codex`)  --prefix DIR (default $HOME/.local)  --trust DIR
+#   --human NAME, --decide NAME, --route NAME  rename (saved in rules.env; issue #540)
 #   --trust  append [projects."DIR"] trust_level = "trusted" to $CODEX_HOME/config.toml (for hand-run codex; fleet launch trusts its --dir per launch)
-# Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
+# Placeholders come from rules.env; FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE fill only a name it does not have.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
@@ -18,7 +19,7 @@ while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
     --uninstall) action=uninstall; shift ;;
-    -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done

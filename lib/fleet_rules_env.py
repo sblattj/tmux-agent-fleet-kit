@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """rules.env as data: the names and the scope of the fleet rules. The file is parsed, never run.
 
-  fleet_rules_env.py read RULES_ENV   print human, decide, route, scope, each ended by a NUL
+  fleet_rules_env.py read RULES_ENV [--set KEY=VALUE]...   print human, decide, route, scope, each ended by a NUL
   fleet_rules_env.py write RULES_ENV OUT HUMAN DECIDE ROUTE SCOPE   render the new rules.env into OUT
 
-Each value on its own: a non-empty FLEET_* variable, then the saved one, then the default. With
-FLEET_RULES_KEEP_SAVED=1 (what fleet update sets, issue #540) the saved one comes first: then the environment fills
-only a value the file does not have. A tmux server keeps its global environment, so a name set there once reaches
-every pane started later, and an update typed in one must not write that stale name over the saved one.
+Each value on its own. The three names (FLEET_HUMAN, FLEET_DECIDE, FLEET_ROUTE): a --set value (the installers'
+--human, --decide and --route), then the saved one, then a non-empty FLEET_* variable, then the default (issue #540).
+A tmux server keeps its global environment, so a name set there once reaches every pane started later, and an install,
+refresh or update typed in one must not write that stale name over the saved one: the environment fills only a name
+the file does not have, and read prints a line naming each key whose environment value it did not use. The scope:
+FLEET_RULES_SCOPE (the installers pass --rules-scope there), then the saved one, then global; with
+FLEET_RULES_KEEP_SAVED=1 (what fleet update sets) the saved scope comes first.
 A value is what a shell would get from the file, or the file is refused with the line: never a guess. So the
 file holds NAME=value lines and comments. One exception: a bare ~ is a ~, because bash 3.2's printf %q, which older kits
 saved the names with, does not escape it. Every line that does not set one of our four keys keeps its bytes.
@@ -20,6 +23,8 @@ import sys
 DEFAULTS = {"FLEET_HUMAN": "the human", "FLEET_DECIDE": "DECIDE", "FLEET_ROUTE": "ROUTE", "FLEET_RULES_SCOPE": "global"}
 KEYS = tuple(DEFAULTS)
 SCOPE = "FLEET_RULES_SCOPE"
+NAME_KEYS = ("FLEET_HUMAN", "FLEET_DECIDE", "FLEET_ROUTE")
+FLAGS = {"FLEET_HUMAN": "--human", "FLEET_DECIDE": "--decide", "FLEET_ROUTE": "--route"}
 OURS = re.compile(r"(%s)=(.*)" % "|".join(KEYS), re.S)
 ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
@@ -213,21 +218,48 @@ def parse(path):
     return text, found, vals, bad
 
 
-def read(path, keep_saved=None):
-    """All four values by key. FLEET_RULES_KEEP_SAVED=1, or keep_saved=True: a saved value wins over the environment
-    (issue #540); keep_saved=False: the environment wins whatever FLEET_RULES_KEEP_SAVED says."""
+def one_line(key, value, where):
+    if re.search(r"[\n\r]", value):
+        raise Bad("%s from %s has a line break; a name is one line. Nothing was changed" % (key, where))
+    return value
+
+
+def read(path, keep_saved=None, overrides=None):
+    """All four values by key. A name: overrides, then the saved value, then the environment (issue #540). The scope:
+    the environment first, unless FLEET_RULES_KEEP_SAVED=1 (fleet update). keep_saved=True puts every saved value
+    first; keep_saved=False puts the environment first for all four (what fleet doctor compares against)."""
     _, _, vals, bad = parse(path)
-    keep = os.environ.get("FLEET_RULES_KEEP_SAVED") == "1" if keep_saved is None else keep_saved
+    overrides = overrides or {}
     out = {}
     for key, default in DEFAULTS.items():
+        if keep_saved is None:
+            keep = key in NAME_KEYS or os.environ.get("FLEET_RULES_KEEP_SAVED") == "1"
+        else:
+            keep = keep_saved
+        if overrides.get(key):
+            out[key] = one_line(key, overrides[key], FLAGS.get(key, key))
+            continue
         out[key] = (keep and key not in bad and vals.get(key)) or os.environ.get(key)
         if not out[key]:
             if key in bad:
                 raise bad[key]
             out[key] = vals.get(key) or default
-        elif re.search(r"[\n\r]", out[key]):
-            raise Bad("%s from the environment has a line break; a name is one line. Nothing was changed" % key)
+        elif out[key] == os.environ.get(key):
+            one_line(key, out[key], "the environment")
     return out
+
+
+def env_unused(values, overrides=None):
+    """The names whose non-empty environment value read() did not use (a saved name kept over it)."""
+    overrides = overrides or {}
+    return [k for k in NAME_KEYS if os.environ.get(k) and not overrides.get(k) and os.environ[k] != values[k]]
+
+
+def unused_note(keys):
+    return ("note: kept the %s saved in rules.env; %s in the environment %s not used. To rename, run the installer or "
+            "fleet rules refresh with %s" % (
+                "name" if len(keys) == 1 else "names", " and ".join(keys), "was" if len(keys) == 1 else "were",
+                " ".join("%s NAME" % FLAGS[k] for k in keys)))
 
 
 def render(path, values):
@@ -269,8 +301,22 @@ def says(text, st, want):
 
 def main(argv):
     try:
-        if len(argv) == 2 and argv[0] == "read":
-            sys.stdout.buffer.write(b"".join(os.fsencode(v) + b"\0" for v in read(argv[1]).values()))
+        if len(argv) >= 2 and argv[0] == "read":
+            sets, rest = {}, argv[2:]
+            while rest:
+                if len(rest) < 2 or rest[0] != "--set" or "=" not in rest[1] or rest[1].split("=", 1)[0] not in NAME_KEYS:
+                    sys.stderr.write(__doc__)
+                    return 2
+                key, value = rest[1].split("=", 1)
+                if not value:
+                    raise Bad("%s needs a name; nothing was changed" % FLAGS[key])
+                sets[key] = value
+                rest = rest[2:]
+            values = read(argv[1], overrides=sets)
+            unused = env_unused(values, sets)
+            if unused:
+                sys.stderr.buffer.write(enc(unused_note(unused)) + b"\n")
+            sys.stdout.buffer.write(b"".join(os.fsencode(v) + b"\0" for v in values.values()))
             return 0
         if len(argv) == 7 and argv[0] == "write":
             text = render(argv[1], dict(zip(KEYS, argv[3:7])))

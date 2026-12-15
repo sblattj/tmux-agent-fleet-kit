@@ -34,7 +34,8 @@
 #   --rules-scope global|lanes  where the fleet rules load (default: the scope saved in rules.env, else global)
 #   --link   has no effect here any more: the plugin loads the skills from the checkout (agy still uses it)
 #   --plugin-only  only re-point a stale fleet-kit marketplace at this checkout, nothing else (what `fleet update` runs)
-# Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
+#   --human NAME, --decide NAME, --route NAME  rename: save the name in rules.env and render it (issue #540)
+# Placeholders come from rules.env; FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE fill only a name it does not have.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
@@ -46,7 +47,7 @@ while [ $# -gt 0 ]; do
     --trust-only) TRUST_ONLY=1; shift ;;
     --no-cdp-toolkit) CDP=0; shift ;;
     --plugin-only) PLUGIN_ONLY=1; shift ;;
-    -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done

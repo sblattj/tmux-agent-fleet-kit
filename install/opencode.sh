@@ -10,6 +10,7 @@
 #     "{file:./roles/<role>.md}" prompt path is rewritten to the absolute repo path; FLEET_ROLES_DIR overrides)
 #   - symlinks bin/fleet, bin/fleet-goal and bin/tafk into <prefix>/bin
 # Flags: --dry-run  --no-desks (skip the closing `fleet desks up --cli opencode`)  --prefix DIR (default $HOME/.local)  --bypass
+#   --human NAME, --decide NAME, --route NAME  rename (saved in rules.env; issue #540)
 #   --bypass  set unattended permission rules and autoupdate=false in opencode.json (question/plan_enter/plan_exit denied;
 #             off by default because fleet launch injects per-lane unattended config)
 # Env: FLEET_OC_GOAL_PLUGIN_URL (default https://github.com/sblattj/opencode-goal-pro-max-complete-plugin)
@@ -20,7 +21,7 @@
 #        in opencode.json, else 175000). The only limit knob: it is written as the plugin option, which beats
 #        OPENCODE_COMPACT_AT_TOKENS. The goal plugin's own compactAtTokens is set to 0 (one compactor per lane).
 #      FLEET_OC_CONFIG_DIR (default ${XDG_CONFIG_HOME:-$HOME/.config}/opencode, the dir opencode and the launcher read)
-# Placeholders come from FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE.
+# Placeholders come from rules.env; FLEET_HUMAN / FLEET_DECIDE / FLEET_ROUTE fill only a name it does not have.
 set -eu
 . "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
@@ -29,7 +30,7 @@ while [ $# -gt 0 ]; do
   if fc_common_flag "$@"; then shift "$FC_SHIFT"; continue; fi
   case $1 in
     --bypass) BYPASS=1; shift ;;
-    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) fc_die "unknown flag $1 (see --help)" ;;
   esac
 done
