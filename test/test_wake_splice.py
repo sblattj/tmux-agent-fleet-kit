@@ -363,7 +363,10 @@ class InputStateTest(unittest.TestCase):
         with open(os.path.join(ROOT, "test", "fixtures", "wake_screens.json")) as f:
             screens = json.load(f)
         # kiro_goal_paused_footer (issue #785, kiro-cli 3.10.2): a paused goal loop's footer over an idle empty prompt
-        want = {"agy_empty": "empty", "claude_empty": "empty", "kiro_empty": "empty", "kiro_goal_paused_footer": "empty"}
+        # kiro_working_queued (issue #788, reconstructed): a running turn's dim `Kiro is working` row reads as an empty
+        # prompt; the Kiro re-arm tells it apart with kiro_turn_running (test_kiro_rearm_queued.py)
+        want = {"agy_empty": "empty", "claude_empty": "empty", "kiro_empty": "empty", "kiro_goal_paused_footer": "empty",
+                "kiro_working_queued": "empty", "kiro_working_2_queued": "empty"}
         for key, v in sorted(screens.items()):
             got = mesh.input_state(v["screen"], v["cx"], v["cy"])[0]
             print("LABEL %s -> %s" % (key, got))
