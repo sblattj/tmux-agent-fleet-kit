@@ -923,7 +923,7 @@ def poll(cfg, names, switches, as_json, mark, out=sys.stdout, err=sys.stderr):
             received = reader = None
             try:
                 if current[n].get("relay"):
-                    received = routing.Received(current[n]["kind"])
+                    received = routing.Received(current[n]["kind"], mark)
                     results[n] = "\n".join(map(json.dumps, received.items)), None
                 elif not is_local(n, current[n]) and routing.active():
                     reader = routing.Reader(sys.modules[__name__], n, current[n]["kind"], mark)

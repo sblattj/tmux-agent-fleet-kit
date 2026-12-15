@@ -1274,6 +1274,14 @@ def all_facts():
     return [facts(n, r[n], act) for n in sorted(r) if isinstance(r[n], dict)]
 
 
+def lane_facts(names):
+    """facts() of these lanes only, read now."""
+    r = load_roster()
+    act = pane_activity()
+    read_opencode_turns(r)
+    return [facts(n, r[n], act) for n in names if isinstance(r.get(n), dict)]
+
+
 def chrome_tabs():
     """Read-only count of Chrome page targets from the DevTools /json/list endpoint. Never opens or closes a tab.
     Agent = a page with a cdp-toolkit origin record (origin-chrome-<targetId>.json in CDP_ARTIFACT_DIR).
@@ -1388,7 +1396,8 @@ def tick_hooks(args, tell_route=False):
     try:
         import fleet_tick_hooks
         err = "--json" in args
-        fleet_tick_hooks.run(all_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout), tell_route=tell_route)
+        fleet_tick_hooks.run(all_facts, lambda ln: print(ln, file=sys.stderr if err else sys.stdout), tell_route=tell_route,
+                             one=lambda n: (lane_facts([n]) or [None])[0])
     except Exception as e:  # bookkeeping: never breaks the tick
         print("WARN tick hooks: %s" % e, file=sys.stderr)
 
@@ -1612,12 +1621,23 @@ def cmd_tick(args):
 
 def cmd_tick_hooks(args):
     """Issue #787: `fleet tick --hooks-only`, the schedule's tick-hooks job: the roles.toml hooks with the overdue WARN
-    told to ROUTE (nobody reads the job's output), the approval-dialog check (#370), then the relay restart. No table
-    and no other tick step."""
+    told to ROUTE (nobody reads the job's output), the approval-dialog check (#370), the relay restart, then the wait
+    for INBOX's open turn. No table and no other tick step."""
     tick_hooks(args, tell_route=True)
     for ln in approval_lines():  # issue #370: the APPROVAL-DIALOG alert to ROUTE must not wait on a ROUTE tick
         print(ln)
     relay_tick(args)
+    after_turn(args)
+
+
+def after_turn(args):
+    """INBOX's clock: a wake that waits for an open turn goes out when it ends (up to 90 s here, else the next run)."""
+    if os.environ.get("FLEET_KIT_LIB") and "--no-hooks" not in args:
+        try:
+            import fleet_tick_hooks  # tick_hooks put the lib on sys.path
+            fleet_tick_hooks.after_turn(lane_facts, print)
+        except Exception as e:
+            print("WARN tick hooks: %s" % e, file=sys.stderr)
 
 
 def cmd_tick_table(args):

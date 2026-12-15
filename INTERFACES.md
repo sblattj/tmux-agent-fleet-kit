@@ -2682,6 +2682,15 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   once per streak (`wake.json` `_overdue_told` {NAME: the last wake or launch it was told for}; a wake that fires drops it).
   A wake this job sent under 300 s ago (`wake.json` `_job_woke` {NAME: iso}; a tick's own wake drops it) that the desk has not
   been active since holds back its idle_park mark, as a due wake does (#782).
+- INBOX's fixed clock (role inbox, wake `cron:D`, at least one source switched on): slots of D from the epoch; the first hooks run in
+  a slot runs `fleet_inbox.py poll --json --no-mark` (bound: the slowest source's timeout + 30 s, at most 600 s), whatever the desk's
+  idle time or turn (#819). `fleet tick` (not `--hooks-only`) runs that check only while the schedule's tick-hooks job is not
+  running (`$FLEET_STATE/schedule/tick-hooks.json` `startedAt` missing or 300 s old or more); it still sends a wake that waits. `wake.json` `_inbox_check` {NAME: {"at": iso of the last check, "refs": [16-hex hash of source and id, already
+  announced and still unseen], "pending"?: {"since": iso, "why": "N new" | "full poll" | "the check could not read every source",
+  "new": [refs]}}}. `pending` is sent when no turn is open and is worked out again at each slot; a failed send stays pending. The
+  wake text ends in ` (WHY)`. After the relay restart `--hooks-only` waits up to 90 s for the end of a turn that holds a wake back.
+  A check due or a wake pending holds back the idle_park mark. The overdue WARN counts from `pending.since`. Test seam:
+  `FLEET_TICK_HOOKS_POLL` (an executable in place of `fleet_inbox.py`).
 - `fleet tick [--json]`: read-only, but for the RECHECK lines it sends for holds on ROUTE 2h old (issue #713, see
   `fleet-goal wait --on ROUTE`). Prints one row per lane: NAME CLI ROLE TIER LAST-ACTIVE GOAL UNREAD ACTION,
   where ACTION is `park` when: role is worker (never a desk, nor a roster entry with a retired role) AND (goal achieved OR goal stopped

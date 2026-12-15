@@ -238,6 +238,37 @@ class TestItems(RoutingBase):
             self.assertEqual(len(self.poll(self.b, "--no-mark")), 1)
         self.assertEqual((len(self.poll(self.b)), self.poll(self.b)), (1, []))
 
+    def tree(self, fleet):
+        """Every file and folder under the fleet's state, with a hash of each file's bytes."""
+        import hashlib
+        out = {}
+        for path in sorted(Path(fleet.state).rglob("*")):
+            rel = str(path.relative_to(fleet.state))
+            out[rel] = "dir" if path.is_dir() else hashlib.sha256(path.read_bytes()).hexdigest()
+        return out
+
+    def test_a_no_mark_preview_writes_nothing(self):
+        """Issue #819: the tick hooks run `poll --no-mark` on INBOX's clock. It moves, marks, routes and sets aside
+        nothing: every file under both fleets' state is as it was, a torn received item included."""
+        self.damages = True
+        self.claim()
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, NOBODY))
+        self.poll(self.a)
+        self.relay_rounds()
+        got = [p for p in Path(self.b.state, "account-routing", "in").rglob("*.json")]
+        self.assertTrue(got)
+        (got[0].parent / "torn.json").write_text("{torn")
+        self.export(self.a, "mail", self.mail(1, THEIRS), self.mail(2, NOBODY), self.mail(3, THEIRS),
+                    self.mail(4, NOBODY))
+        before = (self.tree(self.a), self.tree(self.b))
+        for _ in range(2):
+            self.assertEqual([r["id"] for r in self.poll(self.a, "--no-mark")], ["m-4"])
+            self.assertEqual(len(self.poll(self.b, "--no-mark")), 1)
+        self.assertEqual((self.tree(self.a), self.tree(self.b)), before)
+        self.poll(self.b)  # the real poll still sets the torn item aside
+        self.assertEqual([p.read_text() for p in Path(self.b.state, "account-routing", "damaged").iterdir()],
+                         ["{torn"])
+
     def test_same_mailbox_on_both_fleets_shows_once(self):
         self.claim()
         self.claim(self.a, self.b)

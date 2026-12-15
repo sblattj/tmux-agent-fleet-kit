@@ -734,20 +734,23 @@ def _valid_item(doc):
     return doc
 
 
-def _read(path, check=_valid_item):
+def _read(path, check=_valid_item, touch=True):
     """One stored item. None for one that can't be read right now, which stays for the next pass, and for a damaged
-    one, which is set aside. Needs locked()."""
+    one, which is set aside. touch False (a preview, issue #819) sets nothing aside and records no fault: it only
+    reads. Needs locked()."""
     try:
         try:
             return check(_parse(_bytes(path, 2 * files.INBOX_MAX_BYTES + 1)))
         except (IsADirectoryError, *DAMAGE):
-            _set_aside(path)
+            if touch:
+                _set_aside(path)
     except FileNotFoundError:
         pass
     except OSError as exc:
-        _fault("unreadable-" + type(exc).__name__, "a stored mail or chat item can't be read right now (%s). It is "
-               "kept and tried again, the others go on, and `fleet inbox routing status` counts such items"
-               % type(exc).__name__)
+        if touch:
+            _fault("unreadable-" + type(exc).__name__, "a stored mail or chat item can't be read right now (%s). It is "
+                   "kept and tried again, the others go on, and `fleet inbox routing status` counts such items"
+                   % type(exc).__name__)
     return None
 
 
@@ -1011,14 +1014,15 @@ def sources(cfg):
 class Received:
     """What waits for this fleet's INBOX as one kind. Files go away only after finish() knows the item is recorded."""
 
-    def __init__(self, kind):
-        self.kind, self.items, self.files, self.closed, self.copies = kind, [], [], [], {}
+    def __init__(self, kind, mark=True):
+        """mark False (`fleet inbox poll --no-mark`, issue #819): read only, nothing damaged is set aside."""
+        self.kind, self.items, self.files, self.closed, self.copies, self.mark = kind, [], [], [], {}, mark
         with locked():
             _each("received item(s)", _incoming() + _paths("kept"), self._take)
 
     def _take(self, path):
         kept = path.parent == root() / "kept"
-        doc = _read(path, _valid_out if kept else _valid_item)
+        doc = _read(path, _valid_out if kept else _valid_item, self.mark)
         if doc is None or doc["kind"] != self.kind:
             return
         if kept and _delivered(doc):

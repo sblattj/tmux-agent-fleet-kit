@@ -21,6 +21,16 @@ so there an overdue WARN also goes to ROUTE as a message, once per streak.
                  counts as idle. A lane with an open turn (turnOpen, a dialog too) is never woken. A desk whose last
                  wake (or launch, when that is newer) is OVERDUE intervals old and that gets none on this tick prints
                  `WARN wake NAME: ...` on every tick until one fires.
+  INBOX's clock  an inbox desk with a source to read does not use that idle rule: each message it handled would push
+                 its next check back. Its cron:D is cut in fixed slots of D, and the first run in a slot polls the
+                 sources itself (`fleet inbox poll --json --no-mark`: read-only, no model), idle desk or not. INBOX gets
+                 a wake only when an item is new since the last wake, when the last wake is about 30 minutes old
+                 (or D, when that is longer: its own poll also does the housekeeping a preview skips), or when the check
+                 failed or a source reported an error (so a blind check never means silence). A wake that comes due
+                 in an open turn waits in wake.json "_inbox_check" {NAME: {at, refs, pending}}; the schedule's job
+                 looks for the end of that turn for up to 90 s a run (after_turn). refs are hashes, never an id or text.
+                 ROUTE's own tick runs the check only while that job is not running (_job_alive), so a slow source
+                 never holds ROUTE's turn; it still sends a wake that waits (issue #819).
   wake expiry    auth only; a live AUTH (pane alive), else a parked one: the mesh send reopens a parked lane on
                  delivery (lib/fleet_mesh.py deliver), so idle_park.auth pairs with wake.auth = "expiry". At most once an hour (wake.json "_expiry_checked") `fleet auth renew --events` runs
                  in a subprocess (timeout 60 s); each event line is a git-host token near its renew window, or a registered API
@@ -48,11 +58,13 @@ that opted in to INBOX (a roles.toml desks line naming it, or an inbox row in ro
 box without INBOX still reads no lane facts on a tick. Clock: FLEET_NOW (epoch seconds), as bin/fleet-lifecycle.
 
 Test seams (env): FLEET_TICK_HOOKS_SEND (a command run as `CMD FROM TO TEXT`, replaces `fleet_mesh.py send`),
-FLEET_TICK_HOOKS_RENEW (an executable replacing `fleet_auth.py renew --events`), FLEET_TICK_HOOKS_EXPIRY_TIMEOUT
+FLEET_TICK_HOOKS_RENEW (an executable replacing `fleet_auth.py renew --events`), FLEET_TICK_HOOKS_POLL (an executable
+replacing `fleet_inbox.py`, run with `poll --json --no-mark`), FLEET_TICK_HOOKS_EXPIRY_TIMEOUT
 and FLEET_REGISTER_RENEW_TIMEOUT (seconds; roles.toml durations start at 1m).
 """
 import calendar
 import fcntl
+import hashlib
 import json
 import os
 import signal
@@ -76,6 +88,13 @@ REOPEN_SEND_TIMEOUT = 240  # a send to a parked lane runs `fleet reopen --for-me
 RENEW_TIMEOUT = 60
 OVERDUE = 4  # issue #401: intervals without a cron wake before tick warns
 WAKE_GRACE = 300  # issue #787: a wake the schedule's job sent this recently, not answered yet, holds back the idle_park mark
+
+FULL_WAKE = 1800  # INBOX's clock: a wake at least this often even when the check finds nothing new
+POLL_SLACK = 30  # the check's bound over the slowest source's own timeout, so a slow source is cut by the poll itself
+POLL_MAX = 600
+AFTER_TURN = 90  # how long one run of the schedule's job waits for an open turn to end; under its 120 s interval
+AFTER_TURN_EVERY = 2
+JOB_ALIVE = 300  # the schedule's tick-hooks job counts as running while its last start is this recent (2.5 runs)
 
 
 # ---- small helpers ---------------------------------------------------------------------------------------------
@@ -136,14 +155,14 @@ def _float_env(name, default):
         return default
 
 
-def _run(argv_or_cmd, timeout, shell=False, stdin_text=None, out_file=None):
+def _run(argv_or_cmd, timeout, shell=False, stdin_text=None, out_file=None, env=None):
     """(rc, stdout) with a hard bound: the child gets its own process group, killed whole on timeout (rc 124).
     out_file: append stdout+stderr there instead of capturing them."""
     sink = open(out_file, "ab") if out_file else subprocess.PIPE
     try:
         p = subprocess.Popen(argv_or_cmd, shell=shell, stdin=subprocess.PIPE, stdout=sink,
                              stderr=subprocess.STDOUT if out_file else subprocess.PIPE,
-                             universal_newlines=not out_file, start_new_session=True)
+                             universal_newlines=not out_file, start_new_session=True, env=env)
         try:
             data = stdin_text.encode() if (out_file and stdin_text is not None) else stdin_text
             out, _ = p.communicate(data, timeout=timeout)
@@ -237,9 +256,9 @@ def _idle_parked(f, settings):
     return bool(v) and v != "off"
 
 
-def _cron_due(f, settings, now, wake, off):
-    """(wake value, its source, interval secs, idle secs, last wake epoch or None, due now) for a desk whose resolved
-    wake is cron:D and that a wake may reach (live with its pane, or parked by idle_park), else None."""
+def _cron_spec(f, settings, off):
+    """(wake value, its source, interval secs) for a desk whose resolved wake is cron:D and that a wake may reach (live
+    with its pane, or parked by idle_park), else None."""
     role = f.get("role")
     if role not in DESK_ROLES:
         return None
@@ -251,8 +270,15 @@ def _cron_due(f, settings, now, wake, off):
     if not (isinstance(v, str) and v.startswith("cron:")) or not _wake_counts(role, src, settings):
         return None
     d = fleet_roles.duration_secs(v[5:])
-    if not d:
+    return (v, src, d) if d else None
+
+
+def _cron_due(f, settings, now, wake, off):
+    """_cron_spec plus (idle secs, last wake epoch or None, due now), or None."""
+    spec = _cron_spec(f, settings, off)
+    if not spec:
         return None
+    v, src, d = spec
     idle = now - (f.get("lastActive") or 0)
     last = _epoch(wake.get(f.get("name")))
     due = not f.get("turnOpen") and idle >= d and (last is None or now - last >= d)
@@ -273,6 +299,9 @@ def cron_wake_due(f):
         r = _cron_due(f, settings, now, wake, _desks_off())
         if not r:
             return False
+        if _clocked(f):  # a wake that waits, or a check this tick runs that may send one
+            rec = _check_rec(wake, f["name"])
+            r = r[:5] + (bool(rec.get("pending")) or _slot_due(rec, r[2], now),)
         job = wake.get("_job_woke") if isinstance(wake.get("_job_woke"), dict) else {}
         last = _epoch(job.get(f["name"]))
         fresh = last is not None and 0 <= now - last < WAKE_GRACE and (f.get("lastActive") or 0) < last
@@ -282,72 +311,216 @@ def cron_wake_due(f):
 
 
 def _cron_wakes(lanes, settings, now, wake, emit, tell_route=False):
-    frm = os.environ.get("FLEET_NAME") or "fleet-tick"
     off = _desks_off()
-
-    def overdue(f, v, d, last, idle):
-        _overdue(f, v, d, last, idle, now, emit, wake if tell_route else None, frm)
-
     for f in lanes:
         r = _cron_due(f, settings, now, wake, off)
-        if not r:
+        if not r or _clocked(f):  # INBOX's clock: _clock_checks, after the other hooks
             continue
         v, src, d, idle, last, due = r
+        if not due or not _cron_send(f, v, src, d, now, wake, emit, tell_route, WAKE_TEXT % (_src_word(src), v)):
+            _overdue(f, v, d, last, idle, now, emit, wake if tell_route else None)
+
+
+def _cron_send(f, v, src, d, now, wake, emit, tell_route, text, why=""):
+    """Send desk F its cron wake and record it in wake.json. True when it went out."""
+    name = f["name"]
+    parked = f.get("status") == "parked"  # issue #782: the mesh send reopens it first (deliver, reopen --for-message)
+    failed = wake.get("_reopen_failed") if isinstance(wake.get("_reopen_failed"), dict) else {}
+    tried = _epoch(failed.get(name))
+    if parked and tried is not None and 0 <= now - tried < d:
+        # issue #782: a reopen that failed waits one interval before the next try, so a desk that can't come back
+        # doesn't hold every tick for the reopen bound; the overdue WARN still says it is behind
+        return False
+    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", name, text,
+                       REOPEN_SEND_TIMEOUT if parked else SEND_TIMEOUT)
+    if ok:
+        wake[name] = _iso(now)
+        failed.pop(name, None)
+        told = wake.get("_overdue_told")
+        if isinstance(told, dict) and told.pop(name, None) is not None and not told:
+            wake.pop("_overdue_told", None)  # issue #787: the streak is over
+        job = wake.get("_job_woke") if isinstance(wake.get("_job_woke"), dict) else {}
+        job.pop(name, None)
+        if tell_route:
+            job[name] = _iso(now)  # issue #787: cron_wake_due holds the park mark while this is fresh
+        if job:
+            wake["_job_woke"] = job
+        else:
+            wake.pop("_job_woke", None)
+    elif parked:
+        failed[name] = _iso(now)
+    if failed:
+        wake["_reopen_failed"] = failed
+    else:
+        wake.pop("_reopen_failed", None)
+    if ok or parked:
+        _write_json(os.path.join(_state(), "wake.json"), wake)
+    if ok:
+        emit("WAKE %s (%s, idle %s%s%s)" % (name, v, _age(now - (f.get("lastActive") or 0)), why,
+                                            ", parked: the wake reopens it" if parked else ""))
+    else:
+        emit("WAKE %s failed (%s%s)" % (name, detail, "; the next try waits %s" % v[5:] if parked else ""))
+    return ok
+
+
+# ---- INBOX's fixed clock ---------------------------------------------------------------------------------------
+
+def _poll_bound():
+    """Seconds the check may take, or None when no source is switched on (then there is nothing to be late for, and
+    the idle rule holds). A config that can't be read counts as a source: the check fails and INBOX is woken to see."""
+    try:
+        import fleet_inbox as fi
+        cfg, switches = fi.load_config(fi.config_path())
+        cfg = {**cfg, **fi._routing().sources(cfg)}
+        on = [s.get("timeout") or 0 for s in cfg.values() if any(fi.switch_status(s, switches))]
+        return min(POLL_MAX, max(on) + POLL_SLACK) if on else None
+    except Exception:  # noqa: BLE001
+        return POLL_SLACK
+
+
+def _job_alive(now):
+    """True while the schedule's tick-hooks job runs (its last start under JOB_ALIVE s ago). Then ROUTE's own tick
+    leaves the check to it, so a slow source never holds ROUTE's turn; with no job running, a tick checks."""
+    try:
+        at = _read_json(os.path.join(_state(), "schedule", "tick-hooks.json"), {}).get("startedAt")
+        return isinstance(at, (int, float)) and not isinstance(at, bool) and 0 <= now - at < JOB_ALIVE
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _clocked(f):
+    return f.get("role") == "inbox" and _poll_bound() is not None
+
+
+def _check_rec(wake, name):
+    recs = wake.get("_inbox_check")
+    rec = recs.get(name) if isinstance(recs, dict) else None
+    return rec if isinstance(rec, dict) else {}
+
+
+def _slot_due(rec, d, now):
+    """True once per fixed slot of D seconds. Slots don't move, so neither a late run nor a message shifts the next."""
+    at = _epoch(rec.get("at"))
+    return at is None or now // d != at // d
+
+
+def _poll_refs():
+    """The unseen items as short hashes, or None when the check can't vouch for every source."""
+    cmd = os.environ.get("FLEET_TICK_HOOKS_POLL")
+    argv = [cmd] if cmd else [sys.executable, os.path.join(HERE, "fleet_inbox.py")]
+    # the schedule's PATH can lack the user's bin dir that INBOX's own shell has, and then a source's tool is not found
+    path = os.pathsep.join([os.environ.get("PATH") or os.defpath, os.path.expanduser("~/.local/bin")])
+    rc, out = _run(argv + ["poll", "--json", "--no-mark"], _poll_bound() or POLL_SLACK, env=dict(os.environ, PATH=path))
+    if rc != 0:
+        return None
+    refs = set()
+    for ln in out.splitlines():
+        try:
+            o = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(o, dict):
+            continue
+        if "error" in o:
+            return None
+        refs.add(hashlib.sha256(json.dumps([o.get("source"), o.get("id") or o]).encode()).hexdigest()[:16])
+    return refs
+
+
+def _clock_checks(lanes, settings, now, wake, emit, tell_route, one=None):
+    """The check of this slot, if it has not run yet, then the wake that waits, if no turn is open."""
+    off = _desks_off()
+    for f in lanes:
+        spec = _cron_spec(f, settings, off) if f.get("role") == "inbox" else None
+        if not spec or not _clocked(f):
+            continue
+        v, src, d = spec
         name = f["name"]
-        if not due:
-            overdue(f, v, d, last, idle)
-            continue
-        parked = f.get("status") == "parked"  # issue #782: the mesh send reopens it first (deliver, reopen --for-message)
-        failed = wake.get("_reopen_failed") if isinstance(wake.get("_reopen_failed"), dict) else {}
-        tried = _epoch(failed.get(name))
-        if parked and tried is not None and 0 <= now - tried < d:
-            # issue #782: a reopen that failed waits one interval before the next try, so a desk that can't come back
-            # doesn't hold every tick for the reopen bound; the overdue WARN still says it is behind
-            overdue(f, v, d, last, idle)
-            continue
-        ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v), REOPEN_SEND_TIMEOUT if parked else SEND_TIMEOUT)
-        if ok:
-            wake[name] = _iso(now)
-            failed.pop(name, None)
-            told = wake.get("_overdue_told")
-            if isinstance(told, dict) and told.pop(name, None) is not None and not told:
-                wake.pop("_overdue_told", None)  # issue #787: the streak is over
-            job = wake.get("_job_woke") if isinstance(wake.get("_job_woke"), dict) else {}
-            job.pop(name, None)
-            if tell_route:
-                job[name] = _iso(now)  # issue #787: cron_wake_due holds the park mark while this is fresh
-            if job:
-                wake["_job_woke"] = job
-            else:
-                wake.pop("_job_woke", None)
-        elif parked:
-            failed[name] = _iso(now)
-        if failed:
-            wake["_reopen_failed"] = failed
-        else:
-            wake.pop("_reopen_failed", None)
-        if ok or parked:
+        rec = _check_rec(wake, name)
+        if _slot_due(rec, d, now) and (tell_route or not _job_alive(now)):
+            found = _poll_refs()
+            told = set(rec.get("refs") or [])
+            last = _epoch(wake.get(name))
+            new = sorted(found - told) if found is not None else []
+            # half an interval early is the nearest slot, so a run some seconds late does not skip one
+            full = last is None or now - last >= max(d, FULL_WAKE) - d / 2
+            why = ("the check could not read every source" if found is None else
+                   "%d new" % len(new) if new else "full poll" if full else None)
+            old = rec.get("pending") if isinstance(rec.get("pending"), dict) else {}
+            rec = {"at": _iso(now), "refs": sorted(told if found is None else told & found)}
+            if why:
+                rec["pending"] = {"since": old.get("since") or _iso(now), "why": why, "new": new}
+            if not isinstance(wake.get("_inbox_check"), dict):
+                wake["_inbox_check"] = {}
+            wake["_inbox_check"][name] = rec
             _write_json(os.path.join(_state(), "wake.json"), wake)
-        if ok:
-            emit("WAKE %s (%s, idle %s%s)" % (name, v, _age(idle), ", parked: the wake reopens it" if parked else ""))
-        else:
-            emit("WAKE %s failed (%s%s)" % (name, detail, "; the next try waits %s" % v[5:] if parked else ""))
-            overdue(f, v, d, last, idle)
+            f = (one(name) if one else None) or f  # the poll took a while: is a turn open now?
+        if rec.get("pending"):
+            _pending_wake(f, spec, rec, now, wake, emit, tell_route)
 
 
-def _overdue(f, v, d, last, idle, now, emit, wake=None, frm="fleet-tick"):
+def _pending_wake(f, spec, rec, now, wake, emit, tell_route):
+    v, src, d = spec
+    p = rec["pending"]
+    if not f.get("turnOpen"):
+        text = "%s (%s)" % (WAKE_TEXT % (_src_word(src), v), p.get("why"))
+        if _cron_send(f, v, src, d, now, wake, emit, tell_route, text, ", %s" % p.get("why")):
+            rec["refs"] = sorted(set(rec.get("refs") or []) | set(p.get("new") or []))
+            rec.pop("pending")
+            _write_json(os.path.join(_state(), "wake.json"), wake)
+            return
+    _overdue(f, v, d, _epoch(p.get("since")), now - (f.get("lastActive") or 0), now, emit, wake if tell_route else None,
+             "a wake has waited %s")
+
+
+def after_turn(facts, emit, bound=AFTER_TURN, every=AFTER_TURN_EVERY):
+    """The end of the schedule's job: while a wake for INBOX waits on an open turn, look for the end of that turn, so it
+    goes out right after it and not at the next run. facts(names) returns those lanes' facts. The lock is held only to
+    send, so a tick is never kept out. Never raises."""
+    try:
+        end = time.monotonic() + bound
+        path = os.path.join(_state(), "wake.json")
+        while True:
+            recs = _read_json(path, {}).get("_inbox_check")
+            names = [n for n in recs if _check_rec({"_inbox_check": recs}, n).get("pending")] if isinstance(recs, dict) else []
+            if not names:
+                return
+            lanes = [f for f in facts(names) if isinstance(f, dict) and f.get("status") == "live" and f.get("paneAlive")]
+            if not lanes:
+                return  # parked or gone: the next run's business
+            ready = [f for f in lanes if not f.get("turnOpen")]
+            lock = _lock() if ready else None
+            if lock:
+                try:
+                    settings, now, wake = fleet_roles.load()[0], _now(), _read_json(path, {})
+                    for f in ready:
+                        spec, rec = _cron_spec(f, settings, _desks_off()), _check_rec(wake, f["name"])
+                        if spec and rec.get("pending"):
+                            _pending_wake(f, spec, rec, now, wake, emit, True)
+                finally:
+                    lock.close()
+                return  # sent, or it failed: the next run tries again
+            if time.monotonic() + every >= end:
+                return
+            time.sleep(every)
+    except Exception as e:  # noqa: BLE001
+        emit("WARN tick hooks: %s: %s" % (type(e).__name__, e))
+
+
+def _overdue(f, v, d, last, idle, now, emit, wake=None, waited=None):
     """Issue #401: one WARN line when the desk's cron wake has not fired for OVERDUE intervals. A desk never woken
     counts from its launch, so a wake that never fires at all is seen too. The lane that runs this tick (ROUTE) is in a
     turn by definition, so it is not warned about. With wake (issue #787, the schedule's `fleet tick --hooks-only`,
     whose output nobody reads) the line also goes to ROUTE as a message, once per streak: wake.json "_overdue_told"
-    {NAME: the last wake or launch it was told for}; a wake that fires starts a new streak."""
+    {NAME: the last wake or launch it was told for}; a wake that fires starts a new streak. waited: LAST is when a wake
+    of INBOX's clock came due, and these are its words."""
     if f["name"] == os.environ.get("FLEET_NAME"):
         return
     since = max(last or 0, f.get("launchedAt") or 0)
     if not since or now - since < OVERDUE * d:
         return
     line = "WARN wake %s: %s is overdue, %s; %s" % (
-        f["name"], v, "last wake %s ago" % _age(now - last) if last else "none since its launch %s ago" % _age(now - since),
+        f["name"], v, (waited or "last wake %s ago") % _age(now - last) if last else "none since its launch %s ago" % _age(now - since),
         "a turn is open" if f.get("turnOpen") else "last active %s ago" % _age(idle))
     emit(line)
     if wake is None:
@@ -358,7 +531,7 @@ def _overdue(f, v, d, last, idle, now, emit, wake=None, frm="fleet-tick"):
     route = _route_name()
     if not route or route == f["name"]:
         return
-    ok, detail = _send(frm, route, line + " (from the schedule's tick-hooks job; told once until a wake fires)")
+    ok, detail = _send(os.environ.get("FLEET_NAME") or "fleet-tick", route, line + " (from the schedule's tick-hooks job; told once until a wake fires)")
     if not ok:
         emit("WARN wake %s: could not tell %s (%s); the next run tries again" % (f["name"], route, detail))
         return
@@ -471,10 +644,11 @@ def _register_renew(lanes, conf, now, emit):
 
 # ---- entry point -----------------------------------------------------------------------------------------------
 
-def run(facts_fn, emit, tell_route=False):
+def run(facts_fn, emit, tell_route=False, one=None):
     """Run the due hooks. facts_fn() returns the tick's lane facts (only called once a hook is configured); emit(line)
     prints one result line. tell_route (issue #787, `fleet tick --hooks-only`): an overdue WARN also goes to ROUTE as a
-    message, once per streak, since nobody reads the schedule job's output. Never raises: a broken hook is one line,
+    message, once per streak, since nobody reads the schedule job's output. one(name): that lane's facts read again, for a fresh turn state after
+    INBOX's poll. Never raises: a broken hook is one line,
     not a failed tick."""
     _browser_jobs(emit)
     _owed(emit)
@@ -499,6 +673,8 @@ def run(facts_fn, emit, tell_route=False):
                 _expiry_wake(lanes, settings, now, wake, emit)
             if conf:
                 _register_renew(lanes, conf, now, emit)
+            if wants_wake:
+                _clock_checks(lanes, settings, now, wake, emit, tell_route, one)  # last: its poll delays no other hook
         finally:
             lock.close()  # closing the fd drops the flock
     except Exception as e:  # noqa: BLE001

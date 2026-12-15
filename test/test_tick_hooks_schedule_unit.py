@@ -53,7 +53,8 @@ class Base(unittest.TestCase):
         for k, v in env.items():
             self.addCleanup(self._restore, k, os.environ.get(k))
             os.environ[k] = v
-        for k in ("FLEET_NAME", "FLEET_ROUTE", "FLEET_SCHEDULE_SCALE", "FLEET_TICK_HOOKS_RENEW", "FLEET_COST_MODE_PARTS"):
+        for k in ("FLEET_NAME", "FLEET_ROUTE", "FLEET_SCHEDULE_SCALE", "FLEET_TICK_HOOKS_RENEW", "FLEET_COST_MODE_PARTS",
+                  "FLEET_INBOX_CONFIG", "FLEET_TICK_HOOKS_POLL"):
             self.addCleanup(self._restore, k, os.environ.get(k))
             os.environ.pop(k, None)
         import fleet_tick_hooks
