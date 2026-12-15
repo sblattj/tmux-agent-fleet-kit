@@ -1145,6 +1145,248 @@ class TestRelayPeerFiles(RelayAgentBase):
         self.assertEqual(self._cfg()["peers"]["b"], {"pub": self.b.pub, "allow": ["ROUTE", "DECIDE"], "files": False})
 
 
+class TestRelayPeerAllow(RelayAgentBase):
+    """#519: `fleet relay peer FLEET --allow LANE[,LANE]` adds lanes to peers.<fleet>.allow, `--disallow` drops them,
+    `--allow-default` goes back to the default list (no allow key); each edit is checked first and written atomically
+    (mode 600, every other key kept), a refusal leaves relay.json byte-identical, and a join --peer rerun with no lane
+    list keeps the list. ROUTE or the human only."""
+    AGENT_WAIT = 1
+
+    def _path(self, f=None):
+        return os.path.join((f or self.a).state, "relay.json")
+
+    def _cfg(self, f=None):
+        with open(self._path(f)) as fh:
+            return json.load(fh)
+
+    def _raw(self, f=None):
+        with open(self._path(f), "rb") as fh:
+            return fh.read()
+
+    def _loaded_allow(self, f=None, peer="b"):
+        code = "import fleet_relay as r, json, sys; print(json.dumps(list(r.load_config()['peers'][sys.argv[1]]['allow'])))"
+        p = subprocess.run([sys.executable, "-c", code, peer], env=dict((f or self.a).env, PYTHONPATH=LIB),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return json.loads(p.stdout)
+
+    def test_allow_adds_dedupes_and_keeps_every_other_key_and_mode(self):
+        doc = self._cfg()
+        doc["note"] = "kept"
+        doc["peers"]["b"]["files"] = False
+        with open(self._path(), "w") as fh:
+            json.dump(doc, fh)
+        os.chmod(self._path(), 0o600)
+        with open(self._path() + ".tmp", "w") as fh:  # a stale temp file from an old crash must not lend its mode
+            fh.write("junk")
+        os.chmod(self._path() + ".tmp", 0o644)
+        self.relay.stop()  # no relay call: works with the relay down
+        p = self.a.fleet("relay", "peer", "b", "--allow", "worker-1,DECIDE,ROUTE,worker-1", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("allow=ROUTE,worker-1,DECIDE", p.stdout)
+        after = self._cfg()
+        self.assertEqual(after["peers"]["b"], {"pub": self.b.pub, "allow": ["ROUTE", "worker-1", "DECIDE"], "files": False})
+        for k in ("self", "relay", "note"):
+            self.assertEqual(after[k], doc[k])
+        self.assertEqual(os.stat(self._path()).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(self._path() + ".tmp"))
+        self.assertEqual(self._loaded_allow(), ["ROUTE", "worker-1", "DECIDE"])
+        again = self._raw()
+        p = self.a.fleet("relay", "peer", "b", "--allow", "DECIDE", check=False)  # already there: a no-op
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self._raw(), again)
+
+    def test_disallow_drops_names_and_can_leave_an_empty_list(self):
+        self.a.fleet("relay", "peer", "b", "--allow", "worker-1,DECIDE")
+        p = self.a.fleet("relay", "peer", "b", "--disallow", "worker-1", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self._cfg()["peers"]["b"]["allow"], ["ROUTE", "DECIDE"])
+        p = self.a.fleet("relay", "peer", "b", "--disallow", "ROUTE,DECIDE", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self._cfg()["peers"]["b"]["allow"], [])  # empty is reach-nothing, not the default
+        self.assertIn("allow=none", p.stdout)
+        self.assertIn("NOTE", p.stdout)
+        self.assertEqual(self._loaded_allow(), [])
+
+    def test_allow_default_removes_the_key_and_allow_on_a_default_peer_refuses(self):
+        p = self.a.fleet("relay", "peer", "b", "--allow-default", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotIn("allow", self._cfg()["peers"]["b"])
+        self.assertIn("ROUTE", self._loaded_allow())  # the live default: every desk plus every roster lane
+        before = self._raw()
+        p = self.a.fleet("relay", "peer", "b", "--allow-default", check=False)  # already default: a no-op
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(self._raw(), before)
+        # --allow on a peer with the default list refuses: an explicit list would narrow it to the names given
+        p = self.a.fleet("relay", "peer", "b", "--allow", "worker-9", check=False)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("default", p.stderr)
+        self.assertEqual(self._raw(), before)
+        p = self.a.fleet("relay", "peer", "b", "--disallow", "ROUTE", check=False)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertEqual(self._raw(), before)
+
+    def test_refusals_leave_the_file_byte_identical(self):
+        before = self._raw()
+        cases = ((["zz", "--allow", "ROUTE"], 1),                    # unknown peer
+                 (["b", "--allow", "bad name"], 1),                   # not a lane name
+                 (["b", "--allow", "x@y"], 1),
+                 (["b", "--allow", ","], 1),                          # no names
+                 (["b", "--disallow", "nobody"], 1),                  # not on the list
+                 (["b", "--allow", "ROUTE", "--disallow", "ROUTE"], 2),  # one edit at a time
+                 (["b", "--allow", "x", "--allow-default"], 2),
+                 (["Bad_Name", "--allow", "x"], 1))
+        for args, rc in cases:
+            with self.subTest(args=args):
+                p = self.a.fleet("relay", "peer", *args, check=False)
+                self.assertEqual(p.returncode, rc, p.stdout + p.stderr)
+                self.assertNotIn("Traceback", p.stderr, p.stderr)
+                self.assertEqual(self._raw(), before)
+
+    def test_only_route_or_the_human_edits_the_allow_list(self):
+        before = self._raw()
+        env = dict(self.a.env, FLEET_ROLE="worker")
+        p = subprocess.run([FLEET, "relay", "peer", "b", "--allow", "worker-1"], env=env, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("role worker", p.stderr)
+        self.assertEqual(self._raw(), before)
+        show = subprocess.run([FLEET, "relay", "peer", "b"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL, universal_newlines=True, timeout=60)
+        self.assertEqual(show.returncode, 0, show.stderr)  # showing stays open to every lane
+        p = subprocess.run([FLEET, "relay", "peer", "b", "--allow", "worker-1"], env=dict(self.a.env, FLEET_ROLE="route"),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+
+    def test_join_peer_rerun_without_lanes_keeps_the_allow_list(self):
+        doc = self._cfg()  # set by hand, so this case is red on the join bug alone
+        doc["peers"]["b"]["allow"] = ["ROUTE", "DECIDE"]
+        with open(self._path(), "w") as fh:
+            json.dump(doc, fh)
+        p = self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                         "--peer", "b=%s" % self.b.pub, check=False)
+        self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(self._cfg()["peers"]["b"], {"pub": self.b.pub, "allow": ["ROUTE", "DECIDE"]})
+        p = self.a.fleet("relay", "join", "--name", "a", "--endpoint", self.relay.url, "--no-tools",
+                         "--peer", "b=%s:ROUTE" % self.b.pub, check=False)  # an explicit list still replaces it
+        self.assertIn("STEP peers      done", p.stdout, p.stdout + p.stderr)
+        self.assertEqual(self._cfg()["peers"]["b"]["allow"], ["ROUTE"])
+
+    def test_running_agent_takes_an_added_lane_without_a_restart(self):
+        self.b.configure([(self.a, ["ROUTE"])])  # b lets a reach ROUTE only
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+        sid = _read_side(self.b)["id"]
+        t1 = "before allow " + os.urandom(4).hex()
+        self.assertEqual(self.a.send("ROUTE", "worker-1@b", t1).returncode, 0)
+        self.assertTrue(wait_for(lambda: any("refused" in m["text"] for m in self.a.acks("ROUTE"))),
+                        "a never got a refused RELAY-ACK: %r\n%s" % (self.a.acks("ROUTE"), self.b.log()))
+        self.assertFalse(self.delivered(self.b, "worker-1", t1))
+        p = self.b.fleet("relay", "peer", "a", "--allow", "worker-1", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(wait_for(lambda: "relay.json reloaded" in self.b.log()), self.b.log())
+        t2 = "after allow " + os.urandom(4).hex()
+        self.assertEqual(self.a.send("ROUTE", "worker-1@b", t2).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "worker-1", t2)), self.b.log())
+        self.assertEqual(_read_side(self.b)["id"], sid)  # the same agent run took it
+
+
+def _read_side(f):
+    with open(os.path.join(f.agent_dir(), "side.json")) as fh:
+        return json.load(fh)
+
+
+def _side_row(f, sid):
+    p = subprocess.run([sys.executable, "-c", "import sys, json, fleet_side as s; print(json.dumps(s.get(sys.argv[1])))",
+                        sid], env=dict(f.env, PYTHONPATH=LIB), stdout=subprocess.PIPE, universal_newlines=True, timeout=60)
+    return json.loads(p.stdout)
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+class TestRelayRestart(RelayAgentBase):
+    """#519: `fleet relay restart` stops the running agent, waits for it to exit, then starts it again with the same
+    bound and parent; --dry-run says what it would do and changes nothing; a stopped agent is not started."""
+    AGENT_WAIT = 1
+
+    def test_restart_replaces_the_agent_and_messages_still_flow(self):
+        self.assert_started(self.a, self.a.start())
+        self.assert_started(self.b, self.b.start())
+        old = _read_side(self.b)
+        old_row = _side_row(self.b, old["id"])
+        p = self.b.fleet("relay", "restart", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("OK restarted the relay agent", p.stdout)
+        new = _read_side(self.b)
+        self.assertNotEqual(new["id"], old["id"])
+        new_row = _side_row(self.b, new["id"])
+        self.assertTrue(_side_row(self.b, old["id"]).get("endedAt"), "the old run never ended")
+        self.assertFalse(_pid_alive(old_row["pid"]), "the old agent pid %s is still alive" % old_row["pid"])
+        self.assertEqual(new_row["boundSec"], old_row["boundSec"])
+        self.assertEqual(new_row["parent"], old_row["parent"])
+        self.assertFalse(os.path.exists(os.path.join(self.b.agent_dir(), "hold")))
+        self.assertTrue(wait_for(lambda: self.b.status() == "ok", 30), self.b.log())
+        text = "after restart " + os.urandom(4).hex()
+        self.assertEqual(self.a.send("ROUTE", "worker-1@b", text).returncode, 0)
+        self.assertTrue(wait_for(lambda: self.delivered(self.b, "worker-1", text)), self.b.log())
+
+    def test_dry_run_changes_nothing(self):
+        self.assert_started(self.b, self.b.start())
+        old = _read_side(self.b)
+        pid = _side_row(self.b, old["id"])["pid"]
+        p = self.b.fleet("relay", "restart", "--dry-run", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("DRY-RUN", p.stdout)
+        self.assertIn(str(pid), p.stdout)
+        self.assertEqual(_read_side(self.b), old)
+        self.assertTrue(_pid_alive(pid))
+        self.assertIsNone(_side_row(self.b, old["id"]).get("endedAt"))
+        self.assertFalse(os.path.exists(os.path.join(self.b.agent_dir(), "hold")))
+
+    def test_a_stopped_agent_is_not_started(self):
+        self.assert_started(self.b, self.b.start())
+        self.b.stop()
+        side = _read_side(self.b)
+        p = self.b.fleet("relay", "restart", check=False)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("not running", p.stderr)
+        self.assertEqual(_read_side(self.b), side)
+        self.assertTrue(os.path.exists(os.path.join(self.b.agent_dir(), "hold")))  # the stop hold stays
+
+    def test_a_broken_config_refuses_before_stopping(self):
+        self.assert_started(self.b, self.b.start())
+        old = _read_side(self.b)
+        pid = _side_row(self.b, old["id"])["pid"]
+        with open(self._cfg_path(), "w") as fh:
+            fh.write("{ not json")
+        p = self.b.fleet("relay", "restart", check=False)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertTrue(_pid_alive(pid), "a refused restart stopped the agent")
+        self.assertEqual(_read_side(self.b), old)
+
+    def test_only_route_or_the_human_restarts(self):
+        self.assert_started(self.b, self.b.start())
+        old = _read_side(self.b)
+        p = subprocess.run([FLEET, "relay", "restart"], env=dict(self.b.env, FLEET_ROLE="worker"),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                           universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+        self.assertIn("role worker", p.stderr)
+        self.assertEqual(_read_side(self.b), old)
+
+    def _cfg_path(self):
+        return os.path.join(self.b.state, "relay.json")
+
+
 class TestRelayFleetType(RelayAgentBase):
     """#577: each fleet and each peer is personal or company (relay.json self.type, peers.<fleet>.type); unset is
     company, the stricter one. `fleet relay type` and `fleet relay peer --type` set it; status, peer and check show it."""

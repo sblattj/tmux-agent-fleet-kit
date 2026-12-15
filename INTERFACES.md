@@ -3727,7 +3727,22 @@ both fleets reach outbound. Neither fleet opens a listening socket. This is the 
   transfers; default true, a non-bool is a config error). `fleet relay peer FLEET --files off|on` sets it (#362): an
   atomic write of that one key, every other key kept, no key, token or relay call; an unknown peer or bad fleet name
   is refused with exit 1 and the file untouched; with no `--files` it prints `peer FLEET: files=on|off allow=...`.
-  `join --peer` on a rerun keeps an existing peer's `files`, `type` and `auto_forward` and replaces its `pub` and `allow`.
+  `join --peer` on a rerun keeps an existing peer's `files`, `type` and `auto_forward` and replaces its `pub`; it
+  replaces `allow` only when the spec has a lane list (`FLEET=PUB:LANE,LANE`), else keeps it (#519).
+  Allow list (#519): `fleet relay peer FLEET --allow LANE[,LANE]` appends the names not already in `peers.FLEET.allow`
+  (order kept, repeats dropped), `--disallow LANE[,LANE]` removes them (each must be on it; an empty result is kept as
+  `[]`, reach nothing, plus a `NOTE` line), `--allow-default` deletes the key (the live default list). The three are
+  mutually exclusive (exit 2). Each name must pass `fleet_mesh._check_name`; `--allow` on a peer with no `allow` key is
+  refused. Refusals exit 1 with relay.json byte-identical. The write holds `relay/relay.json.lock`, writes
+  `relay.json.tmp` (fchmod 0600, fsync), checks it with `load_config`, then `os.replace`s it; a no-op writes nothing.
+  `FLEET_ROLE` must be unset or `route` (else exit 1 `role R can't change a peer's allow list`); showing is open.
+  `fleet relay restart [--dry-run] [--wait S]` (#519): ROUTE or the human only. Checks relay.json, the token file and
+  the rename guard, then under `relay/agent/change.lock` refuses (exit 1, nothing stopped) when no agent is alive, the
+  stop hold exists or the pid can't be confirmed; `--dry-run` prints `DRY-RUN would stop ...` and returns. Else it
+  SIGTERMs the agent pid alone, waits up to `FLEET_RELAY_STOP_WAIT_S` (30) for the lock to free and the run to end
+  (on timeout exit 1, nothing started, no hold written), starts it with the old `boundSec`, `_restart_parent` and the
+  `wait` recorded in `relay/agent/side.json` (new key, #519; `--wait` overrides; default 25), removes
+  `restarts.json` and prints `OK restarted the relay agent (OLD -> NEW pid=P)`.
   Optional fleet type (#577): `self.type` and per peer `"type"`, each `"personal"` or `"company"`; anything else is a
   config error, and unset counts as company (`fleet_relay.fleet_type`), shown as `company (unset)`
   (`type_label`). `fleet relay type [personal|company]` shows or sets `self.type` (`fleet NAME: type=LABEL`) and

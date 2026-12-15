@@ -6,6 +6,8 @@
   fleet relay init --name FLEET --endpoint URL      (once per fleet: key, token, relay.json; prints pub and token_sha256)
   fleet relay start [--wait 25] [--bound 12h] [--parent LANE]
   fleet relay ls | status | stop
+  fleet relay restart [--dry-run] [--wait S]       (stop the running agent, wait for it to exit, start it again with
+                                                     the same bound and parent; ROUTE or the human; #519)
   fleet relay tick                                  (what `fleet tick` runs: restart a dead agent, backed off; #339;
                                                      and one still running the code from before a kit update; #381)
   fleet relay admit --admin-token-file PATH [--name FLEET --pub B64 --token-sha256 HEX|--token-file PATH]
@@ -14,6 +16,9 @@
   fleet relay peer FLEET [--files on|off] [--type personal|company]
                                                      (show a peer, or accept/refuse its file transfers, or record whether
                                                      it is a personal or company fleet; no relay call)
+  fleet relay peer FLEET --allow LANE,LANE | --disallow LANE,LANE | --allow-default
+                                                     (add lanes to or drop lanes from the local lanes a peer may reach, or
+                                                     go back to the default list; checked, atomic, ROUTE or the human; #519)
   fleet relay type [personal|company]               (show or record whether this fleet is personal or company; unset
                                                      counts as company; #577)
 
@@ -112,8 +117,11 @@ def _now_iso():
 def _write_atomic(path, text, mode=0o600):
     tmp = path + ".tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    os.fchmod(fd, mode)  # a stale temp file from a crash keeps its own mode through O_CREAT (#519)
     with os.fdopen(fd, "w") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -662,7 +670,7 @@ def _start(wait, bound, parent):
     kv = dict(p.split("=", 1) for p in parts[1:] if "=" in p)
     row = _side().get(sid) or {}
     _write_atomic(os.path.join(d, "side.json"), json.dumps({"id": sid, "nonce": row.get("nonce"),
-                                                                "code": code}) + "\n")
+                                                                "code": code, "wait": wait}) + "\n")
     print("OK relay agent %s %s pid=%s via %s" % (cfg["self"]["name"], sid, kv.get("pid", "?"),
                                                   safe_url(cfg["relay"]["endpoint"])))
     print("log=%s" % os.path.join(d, "log"))
@@ -733,6 +741,70 @@ def cmd_stop(argv):
                 break
             time.sleep(0.1)
         print("OK stopped the relay agent (%s)" % r["id"])
+
+
+def _role_guard(verb):
+    """Only the human (no FLEET_ROLE) or ROUTE changes who a peer reaches or restarts the agent (#519), as bin/fleet's
+    role_guard does for lane lifecycle."""
+    role = os.environ.get("FLEET_ROLE") or ""
+    if role not in ("", "route"):
+        raise AgentError("role %s can't %s (ROUTE or the human only)" % (role, verb))
+
+
+def cmd_restart(argv):
+    """fleet relay restart [--dry-run] [--wait S]: stop the running agent, wait for it to exit, then start it again
+    with the same bound, parent and long-poll wait (#519). relay.json edits need no restart (#589); this is for a
+    self or relay setting, or a stuck agent. Refuses, and stops nothing, when the agent is not running (a `fleet
+    relay stop` hold stays), when relay.json or the token file would not load, or while a rename is half done."""
+    ap = argparse.ArgumentParser(prog="fleet relay restart")
+    ap.add_argument("--dry-run", action="store_true", help="say what it would stop and start; change nothing")
+    ap.add_argument("--wait", type=int, help="long-poll seconds for the new agent (default: the old agent's)")
+    a = ap.parse_args(argv)
+    _role_guard("restart the relay agent")
+    if a.wait is not None and not 0 <= a.wait <= 25:
+        raise AgentError("--wait must be 0..25")
+    _load()  # a config that would not start never costs the running agent
+    _rename_guard()
+    d = agent_dir()
+    if not os.path.isdir(d):
+        raise AgentError("the relay agent is not running; start it with fleet relay start")
+    with _change(d):
+        r = _row(d)
+        if not _alive(r):
+            raise AgentError("the relay agent is not running; start it with fleet relay start")
+        if os.path.exists(os.path.join(d, HOLD)):
+            raise AgentError("the relay agent is being stopped (fleet relay stop); start it with fleet relay start")
+        if _side().whose(r) is not True:
+            raise AgentError("can't confirm that pid %s is still the relay agent, so it was left alone; look at it "
+                             "with ps" % r["pid"])
+        side = _read_json(os.path.join(d, "side.json"), {}) or {}
+        wait = a.wait if a.wait is not None else side.get("wait")
+        if not isinstance(wait, int) or not 0 <= wait <= 25:
+            wait = DEFAULT_WAIT
+        bound = r.get("boundSec") or "12h"
+        parent = _restart_parent(r)
+        limit = _stop_wait()
+        if a.dry_run:
+            print("DRY-RUN would stop the relay agent %s pid=%s, wait up to %ds for it to exit, then start it again "
+                  "(wait=%s bound=%ss parent=%s)" % (r["id"], r["pid"], limit, wait, bound, parent or "-"))
+            return
+        try:
+            os.kill(int(r["pid"]), signal.SIGTERM)  # the agent alone, as _stop_old: a lane reopen it started goes on
+        except ProcessLookupError:
+            pass
+        end = time.monotonic() + limit
+        while _lock_busy(d) or _alive(_row(d)):
+            if time.monotonic() >= end:
+                raise AgentError("the old relay agent (%s pid=%s) did not exit within %ds, so no new one was started; "
+                                 "fleet relay status shows it, and fleet tick starts one once it is gone"
+                                 % (r["id"], r["pid"], limit))
+            time.sleep(0.1)
+        sid, pid = _start(wait, bound, parent)
+        try:
+            os.unlink(os.path.join(d, RESTARTS))  # a restart by hand lifts the tick's give-up, as a start does
+        except OSError:
+            pass
+        print("OK restarted the relay agent (%s -> %s pid=%s)" % (r["id"], sid, pid))
 
 
 def _admin_client(cfg, endpoint, trust_ca_file=None):
@@ -1092,6 +1164,8 @@ def cmd_join(argv):
             for kept in ("files", "type", "auto_forward"):  # set by `fleet relay peer`; a join rerun keeps them (#362, #577)
                 if kept in prev:
                     peer[kept] = prev[kept]
+            if "allow" not in peer and "allow" in prev:  # FLEET=PUB with no lane list keeps the list (#519)
+                peer["allow"] = prev["allow"]
             key = base64.b64decode(peer["pub"], validate=True)
             policy = prev.get("account_claims")
             if policy is True and base64.b64decode(prev["pub"], validate=True) != key:
@@ -1174,9 +1248,22 @@ def cmd_peer(argv):
     ap.add_argument("--auto-forward", choices=("on", "off"), dest="auto_forward",
                     help="on a personal fleet: take (on) or refuse (off, the default) automatic forwarding from this "
                     "company peer: live call transcripts, routed mail and chat, the calendar forward (#577)")
+    edit = ap.add_mutually_exclusive_group()
+    edit.add_argument("--allow", metavar="LANE[,LANE]", help="add local lanes this peer may reach to its allow list "
+                      "(names already there are kept once); a peer on the default list is refused: give it a list "
+                      "first with fleet relay join --peer FLEET=PUB:LANE,LANE (#519)")
+    edit.add_argument("--disallow", metavar="LANE[,LANE]", help="drop lanes from this peer's allow list; every name "
+                      "must be on it. The last one out leaves an empty list: the peer reaches no lane (#519)")
+    edit.add_argument("--allow-default", action="store_true", dest="allow_default",
+                      help="go back to the default allow list: every desk plus every roster lane, read live (#519)")
     a = ap.parse_args(argv)
     if not core.FLEET_NAME.match(a.fleet):
         raise AgentError("bad fleet name %r: [a-z0-9][a-z0-9-]{0,31}" % a.fleet)
+    allow_edit = a.allow is not None or a.disallow is not None or a.allow_default
+    if allow_edit:
+        _role_guard("change a peer's allow list")
+    listed = a.allow if a.allow is not None else a.disallow
+    names = _lane_list(listed) if listed is not None else None  # checked before anything is read or written
     cfg = core.load_config()  # refuses a broken relay.json before anything is written
     if a.renamed_to is not None:
         if not core.FLEET_NAME.match(a.renamed_to):
@@ -1187,6 +1274,17 @@ def cmd_peer(argv):
     if a.fleet not in cfg["peers"]:
         raise AgentError("no peer %s in relay.json (peers: %s); add it with fleet relay join --peer %s=PUB"
                          % (a.fleet, ", ".join(cfg["peers"]) or "none", a.fleet))
+    if allow_edit:
+        with _config_lock():
+            cfg_path = core.config_path()
+            with open(cfg_path) as f:
+                doc = json.load(f)
+            peer = doc["peers"][a.fleet]
+            changed = _edit_allow(peer, a.fleet, names if a.allow is not None else None,
+                                  names if a.disallow is not None else None, a.allow_default)
+            if changed:
+                _replace_config(cfg_path, doc)
+        cfg = core.load_config()  # a running agent rereads relay.json on its next pump (#589); no restart
     if a.files is not None or a.type is not None or a.auto_forward is not None:
         cfg_path = core.config_path()
         with open(cfg_path) as f:
@@ -1207,7 +1305,84 @@ def cmd_peer(argv):
     refusal = core.auto_forward_refusal(cfg, a.fleet)
     if refusal:
         print("NOTE %s" % refusal)
+    if allow_edit and not p["allow"]:
+        print("NOTE peer %s now reaches no local lane; fleet relay peer %s --allow LANE or --allow-default opens it "
+              "again" % (a.fleet, a.fleet))
     return 0
+
+
+def _lane_list(value):
+    """LANE[,LANE] as a list: names checked as lane names, order kept, repeats dropped, at least one."""
+    import fleet_mesh as mesh
+    out = []
+    for n in (x.strip() for x in value.split(",")):
+        if not n:
+            continue
+        try:
+            mesh._check_name(n)
+        except ValueError:
+            raise AgentError("bad lane name %r: letters, digits, '.', '_' and '-' only" % n)
+        if n not in out:
+            out.append(n)
+    if not out:
+        raise AgentError("no lane names in %r: want LANE[,LANE]" % value)
+    return out
+
+
+def _edit_allow(peer, fleet, add, drop, default):
+    """Apply one allow-list edit to the raw peer object; True when it changed. Refuses (AgentError) before any write."""
+    if default:
+        return peer.pop("allow", None) is not None
+    if "allow" not in peer:
+        raise AgentError("peer %s uses the default allow list (every desk plus every roster lane, read live); an "
+                         "explicit list would narrow it to the names given, so nothing was changed. Set a list with "
+                         "fleet relay join --peer %s=PUB:LANE,LANE, then add or drop names here" % (fleet, fleet))
+    cur = list(peer["allow"])
+    if add is not None:
+        new = cur + [n for n in add if n not in cur]
+    else:
+        missing = [n for n in drop if n not in cur]
+        if missing:
+            raise AgentError("not on peer %s's allow list: %s (it has: %s); nothing was changed"
+                             % (fleet, ", ".join(missing), ", ".join(cur) or "none"))
+        new = [n for n in cur if n not in drop]
+    if new == cur:
+        return False
+    peer["allow"] = new
+    return True
+
+
+class _config_lock:
+    """relay/relay.json.lock: one read-modify-write of relay.json by this verb at a time, so two edits never lose one."""
+
+    def __enter__(self):
+        core = _core()
+        os.makedirs(core.relay_dir(), mode=0o700, exist_ok=True)
+        self.f = open(core.relay_dir("relay.json.lock"), "a")
+        fcntl.flock(self.f.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *a):
+        self.f.close()
+
+
+def _replace_config(cfg_path, doc):
+    """Write relay.json atomically (mode 600), but only once the new text loads: a temp file is written, checked with
+    load_config and moved into place; a refusal removes it and leaves relay.json as it was."""
+    core = _core()
+    tmp = cfg_path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)  # a stale temp file keeps its own mode through O_CREAT
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(doc, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        core.load_config(tmp)
+    except (core.RelayError, ValueError) as e:
+        os.unlink(tmp)
+        raise AgentError("the edit would not load (%s); relay.json was left as it was" % e)
+    os.replace(tmp, cfg_path)
 
 
 def cmd_type(argv):
@@ -1624,11 +1799,11 @@ def cmd_tick(argv):
 
 
 COMMANDS = {"init": cmd_init, "join": cmd_join, "start": cmd_start, "ls": cmd_ls, "stop": cmd_stop, "status": cmd_status,
-            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "tick": cmd_tick, "rename": cmd_rename, "type": cmd_type}
+            "admit": cmd_admit, "revoke": cmd_revoke, "peer": cmd_peer, "restart": cmd_restart, "tick": cmd_tick, "rename": cmd_rename, "type": cmd_type}
 USAGE = ("usage: fleet relay join --name N --endpoint URL [--peer F=PUB[:LANES]] [--admin-token-file F] [--cloudflare] "
-         "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | ls | status | stop | tick | "
+         "[--no-tools] [--start] [--trust-ca-file PEM] | init --name N --endpoint URL [--trust-ca-file PEM] | start [--wait S] [--bound 12h] | restart [--dry-run] [--wait S] | ls | status | stop | tick | "
          "admit --admin-token-file F [--name N --pub B64 --token-sha256 HEX|--token-file F] [--trust-ca-file PEM] | "
-         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] | "
+         "revoke NAME --admin-token-file F [--trust-ca-file PEM] | peer FLEET [--files on|off] [--renamed-to NEW] [--type personal|company] [--auto-forward on|off] [--allow LANE,LANE | --disallow LANE,LANE | --allow-default] | "
          "type [personal|company] | rename OLD NEW [--apply] [--grace S] | send PEER|NAME@PEER TEXT|- [--from NAME] |\n"
          "  send-file [LANE@]FLEET PATH... [--from LANE] [--wait S] | pub | check | account-owner < ACCOUNT\n")
 
