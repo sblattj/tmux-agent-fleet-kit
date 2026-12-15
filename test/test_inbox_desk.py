@@ -1,5 +1,5 @@
 """Issue #345: the INBOX desk's roles.toml entry and tick behavior. INBOX is opt-in (never a kit desk), idle-parkable
-like WATCH (unset by the kit, 15m under the cost-mode preset), not a night desk, and wakes on the kit's cron:15m (a
+like WATCH (unset by the kit, 10m under the cost-mode preset so it parks between its 15m wakes, #789), not a night desk, and wakes on the kit's cron:15m (a
 poll needs a timer; the cost-mode preset never turns it into event). The tick hooks wake a live INBOX on that cron, but
 a box that never opted in to INBOX still reads no lane facts on a tick. Every test runs on a temp FLEET_STATE and a temp
 roles.toml; the mesh send is a fake script, so nothing reaches a live fleet.
@@ -122,7 +122,7 @@ class TestRolesEntry(Base):
         self.assertNotIn("inbox", self.roles_mod.NEVER_PARKED)
         self.assertEqual(self.resolve("idle_park"), ("off", "kit"))
         os.environ["FLEET_COST_MODE"] = "on"
-        self.assertEqual(self.resolve("idle_park"), ("15m", "cost-mode"))
+        self.assertEqual(self.resolve("idle_park"), ("10m", "cost-mode"))  # under its cron:15m wake (#789)
         self.assertEqual(self.resolve("idle_park", "watch"), ("15m", "cost-mode"))
 
     def test_file_idle_park_for_inbox_is_valid(self):
