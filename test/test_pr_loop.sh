@@ -182,6 +182,24 @@ rm -f "$FLEET_STATE/goal-wait/prl-widget-2.json"
 out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
 t "fleet park refuses a loop lane whose PR waits on us" bash -c '[ "$1" != 0 ] && printf "%s" "$2" | grep -q "waits on us"' _ "$rc" "$out"
 eq "the refused lane is still live" live "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
+# issue #786: the same lane once its PR is a draft and prSweep.reviewDrafts is false: no review waits on us, so
+# lane-state (the park guard), tick and park agree, with no GOAL WAIT marker (a wake that re-arms the goal voids it)
+cp "$FLEET_STATE/watch.json" "$T/watch.saved"
+jq '.prSweep.reviewDrafts = false' "$T/watch.saved" > "$FLEET_STATE/watch.json"
+snap acme/widget#2 dev-example '["me-example"]' open '[]' '[]' null "" | jq -c '.pr.draft = true' > "$T/draft2.json"
+"$FLEET" pr-loop update acme/widget#2 "$T/draft2.json" >/dev/null 2>&1
+eq "a reviewer loop on a draft with reviewDrafts false is waiting-on-them (#786)" waiting-on-them "$(jq -r '.loops["acme/widget#2"].state' "$FLEET_STATE/pr-loops.json")"
+eq "lane-state prints nothing for it (#786)" "" "$("$FLEET" pr-loop lane-state prl-widget-2)"
+eq "tick says park for it with no GOAL WAIT marker (#786)" park "$(act prl-widget-2)"
+out=$("$FLEET" park prl-widget-2 --no-compact 2>&1); rc=$?
+eq "the park guard takes it, agreeing with tick (#786)" 0 "$rc"
+eq "the draft lane is parked" parked "$(jq -r '.["prl-widget-2"].status' "$FLEET_STATE/roster.json")"
+# restore the lane and its waiting-on-us state for the cases below
+cp "$T/watch.saved" "$FLEET_STATE/watch.json"
+snap acme/widget#2 dev-example '["me-example"]' open '[]' '[]' null "" > "$T/ready2.json"
+"$FLEET" pr-loop update acme/widget#2 "$T/ready2.json" >/dev/null 2>&1
+jq '.["prl-widget-2"].status = "live"' "$FLEET_STATE/roster.json" > "$T/r" && mv "$T/r" "$FLEET_STATE/roster.json"
+eq "control: ready again, the loop waits on us" waiting-on-us "$(jq -r '.loops["acme/widget#2"].state' "$FLEET_STATE/pr-loops.json")"
 
 # issue #273: a loop lane whose goal ended on GOAL WAIT is idle until an answer or a wake: tick parks it, park takes it
 GW=$T/prl-widget-2.goal.json

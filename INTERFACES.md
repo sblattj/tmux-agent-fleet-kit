@@ -3362,7 +3362,7 @@ On 0.x WATCH's sweep, on 1.0 the schedule's `pr-new` job (`lib/fleet_schedule.py
   reviewer on such a draft the note reason `draft-hold` in place of `new-commits`, `no-stamp`, `stale-stamp` and
   `vote-head-unknown`, so with no thread or task waiting its state is `waiting-on-them`: `fleet pr-loop sweep` prints
   `SKIP <key> waiting-on-them`, and `lane-state` (the `fleet park` guard) and `fleet tick`'s `keep-pr-loop` both see
-  a lane that may park. A reply on one of our threads or an open task still makes it `waiting-on-us`.
+  a lane that may park; a draft review request with no loop yet is skipped, not started. A reply on one of our threads or an open task still makes it `waiting-on-us`.
 - WATCH babysits (#355), `prSweep.watchBabysits` (bool, default true; `fleet watch check` rejects any other type).
   On, the pass splits the fresh pending PRs with `split_pending`: a PR goes to a lane when it is heavy (author role
   with a `build-failing` or `needs-work` reason, `HEAVY_CODES`) or a worker lane holds its loop (`lane_holder`: a
