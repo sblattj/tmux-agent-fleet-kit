@@ -122,6 +122,7 @@ test_decision_amend_delivery.py	100.7
 test_decision_answer_log_integrity.py	5.2
 test_decision_store_atomic.py	9.2
 test_decisions.py	133.0
+test_decisions_intake_owner.py	6.4
 test_decisions_claims.py	0.3
 test_decisions_letters.py	4.6
 test_decisions_store.py	26.2
