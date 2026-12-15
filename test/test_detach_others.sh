@@ -104,6 +104,7 @@ t "run: the output says it detached B" grep -q "$TB" "$T/run.out"
 # ===== 3. no keeper (run outside any fleet pane): refused, nothing detached
 to respawn-pane -k -t "=B:" "$T/attach.sh"
 t "setup: B is back" waitfor 10 nclients_is 2
+TB=$(ptty B)  # a respawned pane gets a new pty, and under load its old number is gone (#805)
 out=$(fl detach-others 2>&1); rc=$?
 t "no keeper: refused with exit 2 (got $rc)" test "$rc" = 2
 t "no keeper: points at --keep" bash -c 'printf "%s" "$1" | grep -q -- "--keep"' _ "$out"
@@ -119,13 +120,14 @@ out=$(fl detach-others --keep /dev/nope 2>&1); rc=$?
 t "keep unknown: refused" test "$rc" != 0
 t "keep unknown: nothing detached" test "$(nclients)" = 2
 out=$(fl detach-others --keep "${TB#/dev/}" 2>&1); rc=$?
-t "keep B (short tty): exits 0" test "$rc" = 0
+t "keep B (short tty): exits 0" test "$rc" = 0 || printf '%s\n' "$out"
 t "keep B: only B is left" waitfor 10 has_clients "$TB"
 t "keep B: the row says --keep" test "$(tail -1 "$S/detach-others.jsonl" | jq -r .keeperHow)" = keep
 
 # ===== 5. lanes may look but not detach
 to respawn-pane -k -t "=A:" "$T/attach.sh"
 t "setup: A is back" waitfor 10 nclients_is 2
+TA=$(ptty A)  # a respawned pane gets a new pty, and under load its old number is gone (#805)
 out=$(env FLEET_ROLE=worker FLEET_NAME=w1 FLEET_STATE="$S" FLEET_TMUX_SOCKET="$IN" FLEET_TMUX_SESSION="$SESS" "$FLEET" detach-others --keep "$TA" 2>&1); rc=$?
 t "lane: a worker's real run is refused" test "$rc" != 0
 t "lane: nothing detached" test "$(nclients)" = 2
@@ -139,6 +141,7 @@ t "attach --only-me inside: only A is left" waitfor 10 has_clients "$TA"
 # ===== 7. fleet attach --detach-others from a fresh terminal: every other client goes, the new one attaches
 to respawn-pane -k -t "=B:" "$T/attach.sh"
 t "setup: B is back" waitfor 10 nclients_is 2
+TB=$(ptty B)  # a respawned pane gets a new pty, and under load its old number is gone (#805)
 cat > "$T/attach-c.sh" <<EOF
 #!/usr/bin/env bash
 unset TMUX TMUX_PANE
@@ -153,6 +156,7 @@ t "attach --detach-others outside: logged with --keep none" test "$(tail -1 "$S/
 # ===== 8. --keep none detaches everyone
 to respawn-pane -k -t "=A:" "$T/attach.sh"
 t "setup: A is back" waitfor 10 nclients_is 2
+TA=$(ptty A)  # a respawned pane gets a new pty, and under load its old number is gone (#805)
 out=$(fl detach-others --keep none 2>&1); rc=$?
 t "keep none: exits 0" test "$rc" = 0
 t "keep none: no client left" waitfor 10 nclients_is 0

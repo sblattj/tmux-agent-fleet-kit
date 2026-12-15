@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- test_detach_others.sh: re-reads each pane's tty after a respawn, since a respawned pane gets a new pty, and prints the command's output when keep B fails (#805).
 - Migration rehearsal: an added state/approval-dialog path (the #370 check's dir, lock and episode file, made by the tick-hooks job) counts as schedule runtime, not an update change; a changed or removed line still counts (#804).
 - test_tmux_guard_login_shell.sh: its opencode stub answers --help with OpenCode v1's flags, so the opencode lane start's v1/v2 detect (#389) no longer dies on the macOS CI legs (#806).
 
