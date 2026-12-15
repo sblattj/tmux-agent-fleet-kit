@@ -333,9 +333,9 @@ out=$(dry kiro --dir "$T" --model m1 K0 prompt "$T/prompt.txt")
 t "kiro dry-run with the agent file has --agent fleet-worker" has "$out" '--trust-workspace --agent fleet-worker --model m1 "$(cat '
 t "kiro dry-run with the agent file does not warn" bash -c '! printf "%s" "$1" | grep -q "^warn:"' _ "$out"
 out=$(dry kiro --dir "$T" K0 goal "$T/good.txt")
-t "kiro goal prompt is rewritten to /goal --max 20" bash -c 'printf "%s\n" "$1" | grep -qx "/goal --max 20 Work from goal.json; the file wins over memory, then stop after 5 turns. While this goal workflow runs you are this lane'"'"'s only actor: start every iteration with peer_inbox and act on what it holds."' _ "$out"
+t "kiro goal prompt is /goal <text> --max 20, --max last (#785)" bash -c 'printf "%s\n" "$1" | grep -qx "/goal Work from goal.json; the file wins over memory, then stop after 5 turns. While this goal workflow runs you are this lane'"'"'s only actor: start every iteration with peer_inbox and act on what it holds. When all that is left is an answer from someone else (DECIDE, AUTH or ROUTE), run fleet-goal wait on your goal file, then end the iteration at once with send_message to the parent, severity error, text starting GOAL WAIT, so the loop starts no new round; never spend iterations waiting, and never call goal(complete) for a wait. --max 20"' _ "$out"
 out=$(FLEET_KIRO_GOAL_MAX=7 "$FLEET" launch --dry-run --cli kiro --dir "$T" K0 goal "$T/good.txt" 2>&1)
-t "FLEET_KIRO_GOAL_MAX=7 gives /goal --max 7" has "$out" '/goal --max 7 Work from goal.json'
+t "FLEET_KIRO_GOAL_MAX=7 gives a trailing --max 7" bash -c 'printf "%s\n" "$1" | grep -q "^/goal Work from goal.json.* --max 7$"' _ "$out"
 out=$(FLEET_KIRO_GOAL_MAX=0 "$FLEET" launch --dry-run --cli kiro --dir "$T" K0 goal "$T/good.txt" 2>&1); rc=$?
 t "FLEET_KIRO_GOAL_MAX=0 is refused" bash -c 'test "$2" -eq 1 && printf "%s" "$1" | grep -q "^FAIL FLEET_KIRO_GOAL_MAX must be a positive integer"' _ "$out" "$rc"
 out=$(dry claude --dir "$T" K0 goal "$T/good.txt")
@@ -383,7 +383,9 @@ out=$("$FLEET" launch --cli kiro --dir "$T" K2 goal "$T/good.txt" 2>&1); rc=$?
 t "kiro goal K2 exits 0 with goal=active" bash -c 'test "$2" -eq 0 && printf "%s\n" "$1" | grep -Eqx "OK K2 cli=kiro mode=goal pane=%[0-9]+ session=sess_[0-9a-f-]{36} goal=active"' _ "$out" "$rc" \
   || printf '    launcher said: %s\n' "$out"
 k2sid=$(jq -r '.K2.session_id // empty' "$R")
-t "kiro stub got /goal --max 20" has "$(cat "$FLEET_STATE/stub-kiro.argv" 2>/dev/null)" '/goal --max 20 Work from goal.json'
+t "kiro K2 goal run honours the trailing --max: max_iterations 20, no --max in the prompt (#785)" bash -c '
+  grep -h "workflow/run_start" "$1"/sessions/*/"$2"/messages.jsonl | jq -e "(.payload.content | fromjson | .inputs) as \$i | \$i.max_iterations == \"20\" and (\$i.prompt | contains(\"--max\") | not)" >/dev/null' _ "$KIRO_HOME" "$k2sid"
+t "kiro stub got /goal <text> --max 20" bash -c 'printf "%s" "$1" | grep -q "/goal Work from goal.json.* --max 20"' _ "$(cat "$FLEET_STATE/stub-kiro.argv" 2>/dev/null)"
 t "K2 has a live goal child lease that sorts first (rootConversationId = K2)" bash -c '
   for f in "$1"/session-leases/sess_00000000-*.lease; do
     s=$(basename "$f" .lease); jq -e --arg r "$2" ".rootConversationId == \$r" "$1"/sessions/*/"$s"/session.json >/dev/null && exit 0

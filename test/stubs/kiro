@@ -155,9 +155,11 @@ try:
             append(sid, {"id": str(uuid.uuid4()), "timestamp": ts(),
                          "payload": {"type": "user", "content": text, "documents": [], "images": []}})
         if goal:
+            # kiro-cli 3.10.2: only a trailing `--max N` is stripped and honoured (capped at 200); a leading one stays
+            # in the prompt and the loop gets the default 5 iterations (issue #785)
             words = text.split()
-            if len(words) > 2 and words[1] == "--max":
-                mx, prompt = words[2], " ".join(words[3:])
+            if len(words) > 3 and words[-2] == "--max" and words[-1].isdigit():
+                mx, prompt = str(min(int(words[-1]), 200)), " ".join(words[1:-2])
             else:
                 mx, prompt = "5", " ".join(words[1:])
             wf = "wf_" + uuid.uuid4().hex[:16]

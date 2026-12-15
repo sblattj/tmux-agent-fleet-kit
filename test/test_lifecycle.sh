@@ -96,6 +96,11 @@ eq "kiro run_complete(failed) -> stopped" stopped "$(field kC goalState)"
 eq "kiro no goal markers -> none" none "$(field kD goalState)"
 eq "kiro session dir missing -> none (roster fallback)" none "$(field kE goalState)"
 eq "kiro stopped-since is the run_complete timestamp" "$(epoch 2026-01-01T10:04:30Z)" "$(field kC goalStoppedAt)"
+kfix kiro-goal-paused sess_kp >/dev/null; kfix kiro-goal-resumed sess_kr >/dev/null  # issue #785
+addlane kP kiro worker sess_kp %901; addlane kR kiro worker sess_kr %901
+eq "kiro paused at its iteration limit (no run_complete) -> stopped" stopped "$(field kP goalState)"
+eq "kiro paused stopped-since is the paused row timestamp" "$(epoch 2026-01-01T10:04:40Z)" "$(field kP goalStoppedAt)"
+eq "kiro paused then resumed (loop_iteration) -> active" active "$(field kR goalState)"
 eq "kiro last activity = session.json lastModifiedAt" "$(epoch 2026-01-01T10:05:00Z)" "$(field kA lastActive)"
 t "kiro mtime fallback differs from a session.json lastModifiedAt (control)" test "$(field kD lastActive)" != "$(field kA lastActive)"
 eq "kiro mtime fallback is what tick reports" "$(field kD lastActive)" "$(python3 -c 'import os,glob,sys;print(int(os.path.getmtime(glob.glob(sys.argv[1]+"/sessions/*/sess_kd/messages.jsonl")[0])))' "$KIRO_HOME")"

@@ -1084,6 +1084,7 @@ def wake(frm, to, text, entry):
         if ok:
             mark_woken(to)
         if ok is None:  # the pane is busy: never type into it now; a detached waker retries, then leaves a notice
+            note_deferred(to, detail)
             if spawn_waker(to):
                 return "tmux send-keys", True, "deferred (%s); retrying for up to %ds, then a tmux notice" % (
                     detail, int(_env_float("FLEET_WAKE_DEFER_MAX", DEFER_MAX)))
@@ -1885,6 +1886,67 @@ def slash_menu(screen, cy, want):
     return above[:1] in PROMPT_GLYPHS and _squash(above[1:]) == w
 
 
+
+# issue #785: a Kiro goal loop that used all its iterations pauses and draws this menu under the prompt. Its rows are
+# solid, so input_state reads "more input lines below the prompt" and every typed wake deferred until the waker gave
+# up: the lane sat on its inbox. Esc leaves the loop paused and gives the prompt back; Enter would pick "Run 1 more
+# iteration", so it is never sent while the menu is up.
+_PAUSED_TITLE = re.compile(r'Workflow "[^"]+" paused: Loop "[^"]+" used all \d+ iterations?')
+_PAUSED_MORE = re.compile(r"Run \d+ more iterations?")
+PAUSED_MENU_ESC_EVERY = 900.0  # seconds before a menu that outlived one Esc gets another (FLEET_WAKE_MENU_ESC_EVERY)
+PAUSED_MENU_WAIT = 2.0  # seconds to wait for the menu to close after the Esc (FLEET_WAKE_MENU_WAIT)
+
+
+def goal_paused_menu(screen, cy):
+    """True when the rows around the cursor show Kiro's paused-goal-loop menu: the title (from 3 rows above the
+    cursor down), and at or below the cursor row both options and the 'esc to leave it paused' hint. The menu quoted in
+    the transcript above the prompt, or a draft naming one option, never matches."""
+    lines = (screen or "").split("\n")
+    if not 0 <= cy < len(lines):
+        return False
+    below = [_plain(screen_cells(ln)) for ln in lines[cy:cy + 14]]
+    near = [_plain(screen_cells(ln)) for ln in lines[max(0, cy - 3):cy]] + below
+    return (any(_PAUSED_TITLE.search(t) for t in near) and any(_PAUSED_MORE.search(t) for t in below)
+            and any("Mark loop complete and continue" in t for t in below)
+            and any("esc to leave it paused" in t for t in below))
+
+
+def _menu_esc_path(pane):
+    return os.path.join(state_dir(), "wake", "pane-%s.menuesc" % re.sub(r"[^A-Za-z0-9_.-]", "_", pane))
+
+
+def _close_paused_menu(pane):
+    """One Escape for the paused-goal menu at the cursor, then wait for it to close. (closed, detail). A menu still up
+    after its Esc gets no second one for FLEET_WAKE_MENU_ESC_EVERY s: the wake defers and fleet tick's WARN names it."""
+    stamp = _menu_esc_path(pane)
+    try:
+        age = time.time() - os.stat(stamp).st_mtime
+    except OSError:
+        age = None
+    if age is not None and age < _env_float("FLEET_WAKE_MENU_ESC_EVERY", PAUSED_MENU_ESC_EVERY):
+        return False, "the Kiro paused goal menu is still up; one Esc was sent %ds ago" % age
+    try:
+        _ensure_write_dir(stamp)
+        _atomic_write(stamp, "%d\n" % time.time())
+    except OSError as e:
+        log("type_wake %s: menu stamp: %s" % (pane, e))
+    log("type_wake %s: the Kiro paused goal menu is up; sending one Escape (the loop stays paused)" % pane)
+    ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Escape"))
+    if not ok:
+        return False, "Escape for the Kiro paused goal menu failed: %s" % detail
+    end = time.time() + _env_float("FLEET_WAKE_MENU_WAIT", PAUSED_MENU_WAIT)
+    while True:
+        s = _read_screen(pane)
+        if s and s[0] is not None and not goal_paused_menu(s[0], s[2]):
+            try:
+                os.remove(stamp)
+            except OSError:
+                pass
+            return True, "closed the Kiro paused goal menu with Esc"
+        if time.time() > end:
+            return False, "the Kiro paused goal menu is still up after one Esc"
+        time.sleep(0.05)
+
 def _box(pane, want, span=None):
     """(text, screen, cy): what the input box at the cursor holds, or Nones when tmux can't read the pane.
     Solid text wins; placeholder-styled cells count only when they read as our own text (Claude draws a typed
@@ -2027,6 +2089,13 @@ def _type_wake_locked(pane, note, cli=None, still=None, lane=None):
         if screen is not None and slash_menu(screen, cy, want):
             log("type_wake %s: the %s menu from an earlier try is still up; sending its Enter" % (pane, want))
             return _submit(pane, want)
+    if busy and not why.startswith("keys from") and cli == "kiro":
+        got = _read_screen(pane)
+        if got and got[0] is not None and not got[3] and goal_paused_menu(got[0], got[2]):
+            closed, detail = _close_paused_menu(pane)
+            if not closed:
+                return None, detail
+            busy, why = pane_busy(pane)
     if busy:
         return None, why
     if is_ptr and _inflight(pane, lane) is not None:  # an earlier paste is not drawn yet: never paste a second one
@@ -2163,8 +2232,91 @@ def _woken_path(to):
     return os.path.join(state_dir(), "wake", "%s.woken" % to)
 
 
+def _deferred_path(to):
+    return os.path.join(state_dir(), "wake", "%s.deferred" % to)
+
+
+DEFER_WARN_MIN = 5.0  # minutes a typed wake may stay deferred before fleet tick warns (FLEET_WAKE_DEFER_WARN_MIN)
+
+
+def note_deferred(to, why):
+    """Issue #785: record when a typed wake to `to` was first deferred (kept until it lands or the lane reads its
+    inbox), so fleet tick can warn after the waker has given up. The latest reason replaces the old one."""
+    path = _deferred_path(to)
+    try:
+        with open(path) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        rec = {}
+    if not isinstance(rec, dict) or _iso_epoch(rec.get("since")) is None:
+        rec = {"since": now()}  # ISO UTC like the rest of the state (a state copy shifts it; an epoch it would not)
+    rec["why"] = str(why)[:200]
+    try:
+        _ensure_write_dir(path)
+        _atomic_write(path, json.dumps(rec) + "\n")
+    except OSError as e:
+        log("note_deferred %s: %s" % (to, e))
+
+
+def clear_deferred(to):
+    try:
+        os.remove(_deferred_path(to))
+    except OSError:
+        pass
+
+
+def deferred_wake_tick():
+    """fleet tick: `WARN wake: ...` per lane whose typed wake has been deferred past FLEET_WAKE_DEFER_WARN_MIN with
+    lines still unread, and one WAKE-DEFERRED line to ROUTE per deferral. A marker with nothing left to wake for, or
+    on a parked or finished lane, is dropped."""
+    out, limit = [], _env_float("FLEET_WAKE_DEFER_WARN_MIN", DEFER_WARN_MIN) * 60
+    d = os.path.join(state_dir(), "wake")
+    try:
+        names = sorted(f[:-len(".deferred")] for f in os.listdir(d) if f.endswith(".deferred"))
+    except OSError:
+        return out
+    roster = load_roster()
+    for to in names:
+        try:
+            _check_name(to)
+            with open(_deferred_path(to)) as f:
+                rec = json.load(f)
+            since = _iso_epoch(rec["since"])
+            if since is None:
+                raise ValueError(rec["since"])
+        except (OSError, ValueError, KeyError, TypeError):
+            clear_deferred(to)
+            continue
+        entry = roster.get(to)
+        if not isinstance(entry, dict) or entry.get("status") in ("parked", "done"):
+            clear_deferred(to)
+            continue
+        need, _, frm = (_rewake_lines if typed_doorbell(entry) else _wake_needed)(to)
+        if not need:
+            clear_deferred(to)
+            continue
+        age = time.time() - since
+        if age < limit:
+            continue
+        line = ("WARN wake: %s has %d unread, its typed wake deferred %dm (%s; latest from %s); over "
+                "FLEET_WAKE_DEFER_WARN_MIN=%g" % (to, need, age // 60, rec.get("why") or "?", frm or "?",
+                                                   limit / 60))
+        out.append(line)
+        route = live_name(os.environ.get("FLEET_ROUTE", "ROUTE"))
+        if route != to and rec.get("alerted") != rec["since"]:
+            rec["alerted"] = rec["since"]
+            try:
+                _atomic_write(_deferred_path(to), json.dumps(rec) + "\n")
+            except OSError as e:
+                log("deferred_wake_tick %s: %s" % (to, e))
+            deliver("fleet", route, "WAKE-DEFERRED %s; the lane has not seen these messages. Look at its pane (a "
+                                    "menu or dialog may hold it), then fleet send again." % line[len("WARN wake: "):])
+    return out
+
+
 def mark_woken(to):
     """Record that a typed pointer reached `to` covering every inbox line so far (no second pointer for them)."""
+    clear_deferred(to)
     try:
         path = _woken_path(to)
         _ensure_write_dir(path)
@@ -3220,7 +3372,7 @@ def _drop_foreign_marker(to, marker, roster=None):
 
 def maybe_rearm(frm, to, text, entry, record_only=False):
     """Called by deliver() after the inbox line is written. Returns a log note, or None when nothing starts."""
-    if record_only or not isinstance(entry, dict) or entry.get("cli") not in ("claude", "codex") or entry.get("transport") == "acp":
+    if record_only or not isinstance(entry, dict) or entry.get("cli") not in ("claude", "codex", "kiro") or entry.get("transport") == "acp":
         return None
     marker = read_goal_wait(to)
     if not marker:
@@ -3748,6 +3900,145 @@ def _goal_rearm_codex(to, marker, wait, alert):
     return "re-armed: verified Codex goal in %s" % sid
 
 
+# issue #785: the text the launcher appends to a Kiro lane's /goal (bin/fleet KIRO_GOAL_ACTOR; a test keeps the two
+# the same). Kiro's goal step ends its loop on a send_message signal: severity error fails the step and the loop
+# stops (no new round, no more credits), so a lane on GOAL WAIT ends its loop that way.
+KIRO_GOAL_ACTOR = ("While this goal workflow runs you are this lane's only actor: start every iteration with peer_inbox "
+                   "and act on what it holds. When all that is left is an answer from someone else (DECIDE, AUTH or "
+                   "ROUTE), run fleet-goal wait on your goal file, then end the iteration at once with send_message to "
+                   "the parent, severity error, text starting GOAL WAIT, so the loop starts no new round; never spend "
+                   "iterations waiting, and never call goal(complete) for a wait.")
+
+
+def kiro_goal_line(cond, gmax=None):
+    """Issue #785: the /goal line typed into a Kiro lane: the condition, the actor text, then `--max N` LAST (Kiro
+    3.10 strips a trailing --max and honours it; a leading one stays in the prompt and the loop runs 5 iterations)."""
+    gmax = str(gmax or os.environ.get("FLEET_KIRO_GOAL_MAX") or 20)
+    if not re.match(r"^[1-9][0-9]*$", gmax):
+        raise RuntimeError("FLEET_KIRO_GOAL_MAX must be a positive integer: %s" % gmax)
+    return "%s %s --max %s" % (cond.rstrip(), KIRO_GOAL_ACTOR, gmax)
+
+
+def kiro_goal_runs(entry):
+    """(goal runs started, the last run's prompt) from the Kiro main session's steer rows; (0, None) when unread."""
+    if not entry.get("session_id"):
+        return 0, None
+    home = entry.get("kiroHome") or os.environ.get("KIRO_HOME") or os.path.join(os.path.expanduser("~"), ".kiro")
+    files = glob.glob(os.path.join(home, "sessions", "*", entry["session_id"], "messages.jsonl"))
+    n, prompt = 0, None
+    if not files:
+        return n, prompt
+    try:
+        with open(files[0], errors="replace") as fh:
+            for line in fh:
+                if "_kiro/workflow/run_start" not in line:
+                    continue
+                try:
+                    c = json.loads(line).get("payload", {}).get("content")
+                    d = json.loads(c) if isinstance(c, str) else None
+                except (ValueError, AttributeError):
+                    continue
+                if isinstance(d, dict) and d.get("method") == "_kiro/workflow/run_start" and d.get("workflowName") == "goal":
+                    n += 1
+                    prompt = (d.get("inputs") or {}).get("prompt")
+    except OSError:
+        pass
+    return n, prompt
+
+
+def _goal_rearm_kiro(to, marker, wait, alert):
+    """Issue #785: a Kiro lane's goal loop ended on GOAL WAIT (the step's send_message error signal, a paused loop, or a
+    park). Once the answer is in, wait for its pane to be idle with an empty prompt (closing a paused goal menu with one
+    Esc), type its /goal back (fleet-goal condition, the actor text, --max last) and confirm a new goal run_start row."""
+    start = time.time()
+    deadline = start + wait
+    poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
+    running_since, why = None, None
+    while True:
+        roster = load_roster()
+        foreign = _drop_foreign_marker(to, marker, roster)
+        if foreign:
+            return "skipped: %s; marker dropped" % foreign
+        entry = roster.get(to) or {}
+        pane = entry.get("pane")
+        if pane and not_own_pane(to, entry):
+            pane = None
+        if lane_parking(to) or _parked_since(entry, start):
+            log("goal-rearm %s: the lane is being parked; marker kept for the next message" % to)
+            return "skipped: %s is being parked; marker kept" % to
+        if kiro_goal_running(entry):  # the loop still runs: its step may be ending on the wait right now
+            running_since = running_since or time.time()
+            if time.time() - running_since > _env_float("FLEET_GOAL_REARM_JUDGE_SETTLE", 60.0):
+                os.remove(goal_wait_path(to))  # it went on: its next iteration reads the inbox itself
+                log("goal-rearm %s: the Kiro goal loop is still running; marker dropped" % to)
+                return "skipped: goal loop still running; marker dropped"
+        else:
+            running_since = None
+            if pane and entry.get("status", "live") == "live":
+                got = _read_screen(pane)
+                if got and got[0] is not None and goal_paused_menu(got[0], got[2]):
+                    _close_paused_menu(pane)
+                busy, why = pane_busy(pane)
+                if busy and why == "typed text in the input":
+                    log("goal-rearm %s: the input box holds text; not typing, marker kept for the next message" % to)
+                    return "skipped: the input box holds text; marker kept"
+                if not busy:
+                    break
+        if time.time() > deadline:
+            _rearm_alert(to, "the Kiro lane was not idle with an empty prompt within %ds%s"
+                         % (int(wait), " (%s)" % why if why else ""), alert)
+            return "failed: not idle before the deadline"
+        time.sleep(poll)
+    n_runs, old = kiro_goal_runs(entry)
+    try:
+        cond = kiro_goal_line(rearm_condition(marker, old))
+    except Exception as e:
+        _rearm_alert(to, str(e), alert)
+        return "failed: %s" % e
+    want = _squash(cond)
+    with _PaneLock(pane) as got:
+        if not got:
+            return "skipped: another wake is typing into %s; marker kept" % pane
+        busy, why = pane_busy(pane)
+        if not busy and lane_parking(to):
+            busy, why = True, "the lane is being parked"
+        if busy:
+            log("goal-rearm %s: pane turned busy (%s); marker kept" % (to, why))
+            return "skipped: pane busy (%s); marker kept" % why
+        ok, detail, parked_mid, sent_text = _type_goal(pane, cond, to)
+        land_by = time.time() + _env_float("FLEET_GOAL_REARM_LAND", 5.0)
+        landed, box = False, None
+        while ok and not parked_mid:
+            box, _screen, _cy = _box(pane, want, REARM_SPAN)
+            landed = bool(box and _ours(box, want) and _squash(box).endswith(want[-REARM_CHUNK:]))
+            if landed or time.time() > land_by:
+                break
+            time.sleep(0.1)
+        if not landed:
+            cleared = _clear_ours(pane, _squash(sent_text), REARM_SPAN, lossy=True)
+            if parked_mid or lane_parking(to):
+                return "skipped: %s is being parked (its park started while the /goal was typed); marker kept" % to
+            _rearm_alert(to, "the typed /goal did not land whole in the input box (%s; read %d of %d chars%s)" % (
+                detail, len(_squash(box or "")), len(want), "" if cleared else "; text may still be in the box"), alert)
+            return "failed: typed text did not land"
+        ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
+    confirm = _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
+    confirm_by = time.time() + confirm
+    while time.time() < confirm_by:
+        if kiro_goal_runs(load_roster().get(to) or entry)[0] > n_runs:
+            try:
+                cur = read_goal_wait(to)
+                if cur and cur.get("at") == marker.get("at"):
+                    os.remove(goal_wait_path(to))
+            except OSError:
+                pass
+            log("goal-rearm %s: Kiro goal run started; re-armed" % to)
+            return "re-armed: Kiro goal run started in %s" % to
+        time.sleep(0.5)
+    _rearm_alert(to, "Enter was sent but no new Kiro goal run started within %ds" % int(confirm), alert)
+    return "failed: no Kiro goal run"
+
+
 def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
     marker = read_goal_wait(to)
     if not marker:
@@ -3756,6 +4047,8 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
         wait = _env_float("FLEET_GOAL_REARM_WAIT", 1800)
     if (load_roster().get(to) or {}).get("cli") == "codex":
         return _goal_rearm_codex(to, marker, wait, alert)
+    if (load_roster().get(to) or {}).get("cli") == "kiro":  # issue #785
+        return _goal_rearm_kiro(to, marker, wait, alert)
     start = time.time()
     deadline = start + wait
     idle_since = None  # issue #550: when the lane went idle with its GOAL WAIT turn still unjudged
@@ -3967,8 +4260,8 @@ def goal_rearm_now(to, turns=None, out=None):
     g = e.get("goalFile")
     if not g or not os.path.exists(g):
         return 2, "FAIL goal-rearm %s: no goalFile in the roster" % to
-    if e.get("cli") == "codex" and e.get("transport") == "acp":
-        return 2, "FAIL goal-rearm %s: Codex re-arm requires a tmux pane" % to
+    if e.get("cli") in ("codex", "kiro") and e.get("transport") == "acp":
+        return 2, "FAIL goal-rearm %s: %s re-arm requires a tmux pane" % (to, e["cli"].capitalize())
     why = _not_goal_owner(to, g)  # issue #386: a desk never gets a goal, by hand either
     if why:
         return 2, "FAIL goal-rearm %s: %s" % (to, why)
@@ -3988,6 +4281,8 @@ def goal_rearm_now(to, turns=None, out=None):
             from fleet_codex_goal import goal_row
             row = goal_row(to, sid)
             state = row[0] if row else "none"
+        elif e.get("cli") == "kiro":  # issue #785
+            state = "running" if kiro_goal_running(e) else "not running"
         else:
             state = transcript_goal(sid)[0]
         out.write("goal-rearm %s: waiting up to %ds for the lane to be idle with an empty input box (goal: %s)\n"
@@ -7635,6 +7930,8 @@ def main(argv):
                 if st:
                     print(unread_line(name, st))
                     alert_unread(name, st)
+        for ln in deferred_wake_tick():  # issue #785: any CLI whose typed wake stays deferred
+            print(ln)
         return 0
     if cmd == "goal-rearm" and len(argv) in (3, 4, 6):  # issue #259: detached re-arm (maybe_rearm); --now = by hand
         if len(argv) >= 4 and argv[3] == "--now":

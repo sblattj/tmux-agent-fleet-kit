@@ -509,3 +509,4 @@ test_lane_bin_path.sh	5.3
 test_info_pane_answer_identity.py	12.9
 test_learn_human_not_lane.py	0.2
 test_decisions_help_flags.py	13.1
+test_kiro_goal_paused_menu.py	14.1
