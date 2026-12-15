@@ -40,6 +40,8 @@ File: $FLEET_ROLES_FILE, else ${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-~/.config}/
                                                  # lists them); default: none, every piece shows
   tmux_prefix2 = "off"                           # issue #647: ` (kit default) | off: the fleet server's second tmux
                                                  # prefix, backtick (twice types a literal backtick); C-b stays the prefix
+  tmux_ctrl_z = "off"                            # issue #796: block (kit default) | off: Ctrl+Z is off in fleet panes
+                                                 # (prefix + Ctrl+Z sends it), on a fleet tmux server of its own only
   info_pane_tint = "#2b2b3a"                     # issue #726: the info pane's background while it has focus: "#18202e"
                                                  # (kit default), a tmux colour name, colourN (0-255), "#rrggbb" (quoted:
                                                  # # starts a comment), or off/none for no tint; fleet desks layout refresh
@@ -167,7 +169,7 @@ _EFFORT = re.compile(r"^[a-z][a-z0-9_-]*$")
 KIT_CLI = "claude"
 TOP = ("desks", "cost_tag", "cost_worker_top_model_min_complexity", "cost_fresh_context_tokens", "cost_cap",
        "cost_source", "night_desks", "night_lane_idle", "account_dialog", "limit_resume", "resume_dialog",
-       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "info_pane_tint")
+       "deska_burn_pane", "deska_info_pane", "info_pieces_off", "tmux_prefix2", "tmux_ctrl_z", "info_pane_tint")
 # issue #269: fleet night. These desks are never night desks (ROUTE runs the tick, DECIDE takes answers, AUTH sign-ins)
 NIGHT_NEVER = ("ROUTE", "DECIDE", "AUTH")
 # issue #587: OUTBOX, the 1.x night desk. The retired WATCH, LEARN and LISTEN were in it; INBOX runs through the night
@@ -190,7 +192,7 @@ COST_PART_ALIASES = {"idle-park": "idle_park", "loops": "auto"}
 KIT_TOP = {"cost_worker_top_model_min_complexity": 4, "cost_fresh_context_tokens": 120000, "cost_cap": None,
            "cost_source": None, "night_desks": KIT_NIGHT_DESKS, "night_lane_idle": "15m",
            "account_dialog": "off", "limit_resume": "off", "resume_dialog": "full", "deska_burn_pane": "off",
-           "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`",
+           "deska_info_pane": "off", "info_pieces_off": [], "tmux_prefix2": "`", "tmux_ctrl_z": "block",
            "info_pane_tint": "#18202e"}
 # issue #726: info_pane_tint, the colours tmux takes for the info pane's focus background (lowercased; none is off)
 TINT_NAMES = tuple(b + c for b in ("", "bright") for c in ("black", "red", "green", "yellow", "blue", "magenta", "cyan",
@@ -402,12 +404,18 @@ def _validate_night_keys(top, s):
     """issue #269: fleet night's top-level keys; issue #374: account_dialog; issue #378: limit_resume; issue #784:
     resume_dialog; issue #644:
     deska_burn_pane (issue #659: deska_info_pane, its new name, and info_pieces_off); issue #647: tmux_prefix2; issue
-    #726: info_pane_tint."""
+    #796: tmux_ctrl_z; issue #726: info_pane_tint."""
     k = "tmux_prefix2"
     if k in top:
         v, n = top[k]
         if v not in ("`", "off"):
             raise RolesError(n, k, "` or off (the fleet tmux server's second prefix: backtick, or none from the kit)")
+        s[k] = v
+    k = "tmux_ctrl_z"  # issue #796
+    if k in top:
+        v, n = top[k]
+        if v not in ("block", "off"):
+            raise RolesError(n, k, "block or off (Ctrl+Z off in fleet panes, prefix + Ctrl+Z sends it; or no binding)")
         s[k] = v
     for k in ("deska_burn_pane", "deska_info_pane"):  # issue #659: the info pane's key; the burn pane's is its alias
         if k in top:

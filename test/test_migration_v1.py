@@ -523,6 +523,25 @@ def wait_at(path):
         self.assertEqual(" ".join(self.command(*self.tmux, "list-keys", "-T", "prefix", "`").stdout.split()),
                          "bind-key -T prefix ` send-prefix -2")
 
+    def test_every_update_blocks_ctrl_z(self):
+        """#796: the end of every applied update applies roles.toml tmux_ctrl_z (default block) to the live fleet
+        server: a plain Ctrl+Z shows a message, prefix + Ctrl+Z sends one; a server that lost it gets it again."""
+        tree = self.hook_tree()
+        self.state_fixture()
+        self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
+
+        def keys(table):
+            return " ".join(self.command(*self.tmux, "list-keys", "-T", table, "C-z").stdout.split())
+        self.assertEqual(keys("root"), "")  # a fresh server lets Ctrl+Z through to the pane
+        result = self.run_hook(tree)
+        self.assertIn("migration: OK tmux Ctrl+Z block on the fleet server", result.stdout, result.stderr)
+        self.assertIn("Ctrl+Z is off (prefix + Ctrl+Z sends it)", keys("root"))
+        self.assertEqual(keys("prefix"), "bind-key -T prefix C-z send-keys C-z")
+        self.command(*self.tmux, "unbind-key", "-T", "root", "C-z")
+        again = self.run_hook(tree)  # nothing pending: only the steps at the end
+        self.assertIn("migration: OK tmux Ctrl+Z block on the fleet server", again.stdout, again.stderr)
+        self.assertIn("Ctrl+Z is off (prefix + Ctrl+Z sends it)", keys("root"))
+
     def test_a_later_update_keeps_a_disable(self):
         tree = self.hook_tree()
         self.state_fixture()

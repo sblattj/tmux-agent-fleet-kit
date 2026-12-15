@@ -2215,6 +2215,17 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   applied update (with nothing pending too) runs `fleet_update_migration.prefix2_on` before the layout step: `apply` with
   roles.toml `tmux_prefix2`, one `migration:` line, none without a live server, a WARN line and never a failure on an
   error. The dry run prints `migration: at the end: ` and the `apply --dry-run` line.
+- tmux Ctrl+Z block (#796, lib/fleet_tmux_ctrl_z.py `apply [--dry-run] [--want block|off]`, `status`): roles.toml top level
+  `tmux_ctrl_z` = `block` (kit default) | `off`. `fleet desks up` runs `apply` after the prefix2 step on every run, and the
+  end of every applied `fleet update` runs `fleet_update_migration.ctrl_z_on` after `prefix2_on` (dry run: one
+  `migration: at the end: ` line). Only with `FLEET_TMUX_SOCKET`; without it (shared default server) nothing is bound and
+  `apply` says so. Block: `bind-key -N <note> -T prefix C-z send-keys C-z` and `set-option -g @fleet-ctrl-z-prefix-was`
+  (`suspend-client`, or empty when prefix C-z was unbound) first, then `bind-key -N <note> -T root C-z display-message
+  'Ctrl+Z is off (prefix + Ctrl+Z sends it)'`, then `@fleet-ctrl-z` and `@fleet-ctrl-z-prefix` = tmux's `list-keys` line for
+  each, whitespace folded. A binding is the kit's while its line equals its marker. A root C-z that isn't the kit's, or a
+  prefix C-z that is neither the kit's nor `suspend-client`, is the human's: nothing is bound (printed `kept`). `off`:
+  unbinds the kit's root C-z, puts the kit's prefix C-z back to `suspend-client` (or unbound, per `-was`), unsets the
+  three markers; with no marker, nothing. No fleet server: nothing.
 - Geometry: from 101 columns ROUTE is left of DECIDE, and DECIDE keeps 80 columns by 18 rows. Below that ROUTE is one row above a
   full-width DECIDE, except at 18 or 19 rows with 82 columns or more, where they stay side by side.
 
