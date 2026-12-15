@@ -24,7 +24,7 @@ reap_run_procs() {
   local pids i
   pids=$(run_procs "$@")
   [ -n "$pids" ] || return 0
-  kill -TERM $pids 2>/dev/null
+  kill -TERM $pids 2>/dev/null || true  # #823: a pid gone already is the goal, and callers run under set -e
   # bounded poll (up to 1 s, as the fixed sleep was) for the TERMed processes to go, then KILL what is left
   i=0
   while [ $i -lt 10 ]; do
@@ -33,7 +33,7 @@ reap_run_procs() {
     sleep 0.1; i=$((i + 1))
   done
   pids=$(run_procs "$@")
-  [ -n "$pids" ] && kill -KILL $pids 2>/dev/null
+  [ -z "$pids" ] || kill -KILL $pids 2>/dev/null || true
   return 0
 }
 

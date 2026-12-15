@@ -60,5 +60,12 @@ reap_run_procs "$T/run"
 t "helper: nothing is left after reap_run_procs" test -z "$(run_procs "$T/run")"
 t "helper: run_procs with no dir lists nothing" test -z "$(run_procs "")"
 
+# issue #823: a pid that exits between the snapshot and the kill must not end a set -e cleanup (silent rc 1)
+printf '%s\n' 'set -eu' 'GONE=$2 DIR=$3' '. "$1/reap_run_procs.sh"' 'run_procs() { echo "$GONE"; }' \
+  'cleanup() { local rc=$?; reap_run_procs "$DIR"; echo cleanup-done; exit "$rc"; }' 'trap cleanup EXIT' 'exit 0' > "$T/gone.sh"
+bash -c 'exit 0' & gone=$!; wait "$gone"  # a pid that has surely exited
+t "helper: a set -e cleanup goes on past a pid that is gone" test "$(bash "$T/gone.sh" "$HERE" "$gone" "$T/run")" = cleanup-done
+t "helper: and exits 0" bash "$T/gone.sh" "$HERE" "$gone" "$T/run"
+
 echo
 if [ "$FAILS" -eq 0 ]; then echo "ALL PASS"; else echo "$FAILS FAILED"; exit 1; fi
