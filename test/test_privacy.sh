@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # test_privacy.sh: the repo must carry no personal data. Any hit = FAIL, exit 1.
-# Build output (node_modules, dist, target: gitignored, never committed) is skipped.
+# In a git checkout it scans what can be committed: tracked files plus untracked files git does not
+# ignore (git ls-files -co --exclude-standard), so a gitignored local cache never fails it (#795).
+# With no .git at ROOT (an exported tree) it walks every file but .git, node_modules, dist and target.
 # FLEET_PRIVACY_TERMS: pipe-separated extra terms (person names, account handles, hostnames, private
 # tool names, machine-specific ports), default empty. Keep that list outside the repo.
 # Local term list file (#769): FLEET_PRIVACY_LIST, else SCRUB_BLOCKLIST, else ~/.config/scrub/blocklist.txt
@@ -13,10 +15,36 @@ self=test/test_privacy.sh
 fails=0
 emdash=$(printf '\342\200\224')
 
+# the files to scan, NUL-separated, './'-prefixed, regular files only (no symlinks), this test left out
+flist=$(mktemp)
+trap 'rm -f "$flist"' EXIT
+python3 -I - "$ROOT" "$self" > "$flist" <<'FILELIST'
+import os, subprocess, sys
+root, self_rel = sys.argv[1], sys.argv[2]
+try:
+    top = subprocess.run(["git", "-C", root, "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+except OSError:
+    top = ""
+if top and os.path.realpath(top) == os.path.realpath(root):
+    out = subprocess.run(["git", "-C", root, "ls-files", "-co", "--exclude-standard", "-z"], capture_output=True, check=True).stdout
+    rels = sorted(set(x.decode("utf-8", "surrogateescape") for x in out.split(b"\0") if x))
+else:
+    skip = {".git", "node_modules", "dist", "target"}
+    rels = []
+    for d, dirs, files in os.walk(root):
+        dirs[:] = sorted(x for x in dirs if x not in skip)
+        rels += [os.path.relpath(os.path.join(d, f), root) for f in sorted(files) if f != ".git"]
+for rel in rels:
+    full = os.path.join(root, rel)
+    if rel == self_rel or os.path.islink(full) or not os.path.isfile(full):
+        continue
+    sys.stdout.buffer.write(b"./" + rel.encode("utf-8", "surrogateescape") + b"\0")
+FILELIST
+
 scan() { # label, fixed-string pattern (case-insensitive when $3 = i or q; q prints file:line only, never the line)
-  local label=$1 pat=$2 ci=${3:-} hits flags=-rInF
-  [ "$ci" = i ] || [ "$ci" = q ] && flags=-rInFi
-  hits=$(cd "$ROOT" && grep $flags --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=dist --exclude-dir=target --exclude=.git --exclude="$(basename "$self")" -e "$pat" . 2>/dev/null | grep -v "^\./$self:" || true)
+  local label=$1 pat=$2 ci=${3:-} hits flags=-HInF
+  [ "$ci" = i ] || [ "$ci" = q ] && flags=-HInFi
+  hits=$( [ -s "$flist" ] && cd "$ROOT" && xargs -0 grep $flags -e "$pat" -- < "$flist" 2>/dev/null || true)
   [ "$ci" = q ] && [ -n "$hits" ] && hits=$(printf '%s\n' "$hits" | cut -d: -f1,2)
   if [ -n "$hits" ]; then
     printf 'FAIL privacy: %s\n' "$label"
@@ -52,9 +80,9 @@ if [ -z "$list" ]; then
 elif [ ! -r "$list" ]; then
   printf 'FAIL privacy: local term list %s is not readable\n' "$list"; fails=$((fails + 1))
 else
-  lout=$(python3 -I - "$ROOT" "$list" "$self" <<'LISTSCAN'
+  lout=$(python3 -I - "$ROOT" "$list" "$flist" <<'LISTSCAN'
 import os, re, sys
-root, lpath, self_rel = sys.argv[1], sys.argv[2], sys.argv[3]
+root, lpath, flist = sys.argv[1], sys.argv[2], sys.argv[3]
 terms, allows, bad = [], [], []
 for n, raw in enumerate(open(lpath, encoding="utf-8", errors="replace").read().splitlines(), 1):
     line = raw.strip()
@@ -70,25 +98,22 @@ for n, raw in enumerate(open(lpath, encoding="utf-8", errors="replace").read().s
         terms.append((n, re.compile(lb + re.escape(line) + rb, re.I)))
     except re.error:
         bad.append(n)
-skip_dirs = {".git", "node_modules", "dist", "target"}
 hits = []
-for d, dirs, files in os.walk(root):
-    dirs[:] = sorted(x for x in dirs if x not in skip_dirs)
-    for f in sorted(files):
-        full = os.path.join(d, f); rel = os.path.relpath(full, root)
-        if rel == self_rel or f == ".git" or os.path.islink(full):
-            continue
-        try:
-            data = open(full, "rb").read()
-        except OSError:
-            continue
-        if b"\0" in data[:8192]:
-            continue
-        for ln, text in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
-            spans = [m.span() for a in allows for m in a.finditer(text)]
-            for n, rx in terms:
-                if any(not any(s <= m.start() and m.end() <= e for s, e in spans) for m in rx.finditer(text)):
-                    hits.append(f"./{rel}:{ln} (list line {n})")
+for entry in open(flist, "rb").read().split(b"\0"):
+    if not entry:
+        continue
+    rel = entry.decode("utf-8", "surrogateescape")[2:]
+    try:
+        data = open(os.path.join(root, rel), "rb").read()
+    except OSError:
+        continue
+    if b"\0" in data[:8192]:
+        continue
+    for ln, text in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+        spans = [m.span() for a in allows for m in a.finditer(text)]
+        for n, rx in terms:
+            if any(not any(s <= m.start() and m.end() <= e for s, e in spans) for m in rx.finditer(text)):
+                hits.append(f"./{rel}:{ln} (list line {n})")
 for n in bad:
     print(f"BAD list line {n}: not a valid regex")
 for h in hits:
