@@ -264,7 +264,11 @@ class TestItems(RoutingBase):
         for _ in range(2):
             self.assertEqual([r["id"] for r in self.poll(self.a, "--no-mark")], ["m-4"])
             self.assertEqual(len(self.poll(self.b, "--no-mark")), 1)
-        self.assertEqual((self.tree(self.a), self.tree(self.b)), before)
+        # the one write a preview may make: the poll's own lock (its folder and lock file), first made here on b
+        lock = {"inbox-poll", os.path.join("inbox-poll", ".lock")}
+        for name, was, now in (("a", before[0], self.tree(self.a)), ("b", before[1], self.tree(self.b))):
+            changed = sorted(k for k in set(was) | set(now) if was.get(k) != now.get(k) and k not in lock)
+            self.assertEqual(changed, [], "fleet %s state changed under --no-mark" % name)
         self.poll(self.b)  # the real poll still sets the torn item aside
         self.assertEqual([p.read_text() for p in Path(self.b.state, "account-routing", "damaged").iterdir()],
                          ["{torn"])
