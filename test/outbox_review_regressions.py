@@ -1079,7 +1079,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.row("compose:inbox")["state"], "dropped")
         sync("two")
         self.assertEqual(self.row("compose:inbox")["sha"], "two")
-        rows = json.loads(self.run_fleet("ll", "--json"))
+        rows = json.loads(self.run_fleet("ll", "--json", desk="human"))  # whole rows, whoever runs it (#826)
         self.assertEqual(rows[0]["flags"], ["orphan-compose"])
         self.assertEqual(rows[0]["line"], "Compose two")
 
@@ -1091,7 +1091,7 @@ class FleetTests(unittest.TestCase):
         self.assertEqual(self.row("compose:inbox")["state"], "dropped")
         changes = json.loads(self.run_fleet("sync", "--json"))["changes"]
         self.assertEqual(changes, [{"kind": "orphan", "id": "compose:inbox", "what": "inbox"}])
-        rows = json.loads(self.run_fleet("ll", "--json"))
+        rows = json.loads(self.run_fleet("ll", "--json", desk="human"))  # whole rows, whoever runs it (#826)
         self.assertEqual([(r["state"], r["flags"]) for r in rows], [("staged", ["orphan-compose"])])
         self.assertEqual(json.loads(self.run_fleet("sync", "--json"))["changes"], [])
         self.assertEqual(self.row("compose:inbox")["state"], "staged")
