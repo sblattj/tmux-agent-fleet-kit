@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.26 (2026-12-15)
+
 ### Added
 
 - `fleet detach-others` (alias `fleet attach --only-me`, also `fleet attach --detach-others`) detaches every tmux client from the fleet server except yours (fixes #791). With `window-size latest`, a second device (a phone over mosh, a laptop over ssh) made every pane resize, and the only fix was a hand-run `tmux -L fleet detach-client` with the tty guessed from activity times. `--dry-run` lists each client's tty, size, last activity, attach kind (local, ssh or mosh, from `who` and the client's process ancestors) and remote address, and marks the keeper. The keeper is `--keep TTY`, or, run from a fleet pane, the client that typed last on that pane's session, only when the shell's tty is that pane's tty; with no keeper a real run refuses (exit 2) and detaches nothing; `--keep none` detaches every client, which `fleet attach --only-me` uses from a plain terminal right before it attaches. Detach only (`detach-client`, never `-P` or a kill); each real run appends a row to `$FLEET_STATE/detach-others.jsonl`; lanes may only `--dry-run`. New `lib/fleet_detach_others.py` and `test/test_detach_others.sh`, which attaches real clients from a second private tmux server and types the command through one of them.
