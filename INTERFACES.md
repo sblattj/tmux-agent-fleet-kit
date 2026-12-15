@@ -356,7 +356,13 @@ fleet show IMAGE [--text S]   draw IMAGE in this pane (bin/fleet-show, issue #41
   TUI (`--server URL --session ID`). Lane files, `$FLEET_STATE/opencode/NAME/` (0700): `opencode/service.json` (url and password, 0600, removed
   at lane end; the dir is the lane's `XDG_STATE_HOME`), `lane.json` (the session, or why there is none; what the proof reads), `serve.log`.
   The kit never puts the password in argv, the roster, a log or the pane. The server stops with the TUI or its pane. Roster: `opencodeApi: "v2"` (null: v1).
-  Goal proof: same title and metadata rule. `--transport acp` is refused on v2.
+  Goal proof: same title and metadata rule.
+  `--transport acp` on v2 (#801): the agent command is `python3 lib/fleet_opencode.py acp NAME --bin B --port P --dir D [--agent fleet-<role>]`.
+  It starts the same server and lane files as `run`, checks the role agent, then runs `B acp` (v2 takes only `--login`) with `XDG_STATE_HOME` set
+  to the lane dir, so the agent reaches that server through `service.json`; its stdout is the agent's JSON-RPC. The host makes the session and
+  sets the mode. Goal proof: `fleet_opencode.py goal-active`. The roster gets `opencodeApi` before the proofs. Server and password file end with it.
+  `fleet desks restart` (`fleet_opencode_idle.server_reason_v2`) and the wake confirm (`fleet_mesh._opencode_v2_read`) read `/api` with the
+  lane's password: session, `/permission`, `/form`, `/inbox`, `/session/active`, `/message?order=desc`. Unreadable is busy (restart) or unread (confirm).
 - kiro: `kiro-cli chat --agent-engine v3 --trust-all-tools --trust-workspace [--agent fleet-<role>] [--model <m>] "$(cat <txt>)"`
   (resume: `... --resume-id sess_<uuid>`, followed by the goal file prompt if a goal file exists). Goal mode: the first prompt's leading `/goal ` becomes
   `/goal --max $FLEET_KIRO_GOAL_MAX ` (default 20; the `/goal ` prefix check runs on the original text, the length check on the rewritten text). Session id: poll (<= 60 s)
