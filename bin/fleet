@@ -2422,7 +2422,11 @@ proof_claude() { # name sid pane mode pane_pid
     # workspace-trust and Bypass Permissions dialogs, and wait for Claude's own registration of this process,
     # <claude home>/sessions/<pid>.json with this pid, which is only written once the session is past both dialogs.
     local reg; reg=$(claude_home)/sessions/$pid.json
-    local rpoll='claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1'
+    # issue #807: the account dialog (6) shows while the session registers, so a pane captured before the dialog was
+    # drawn and a registration read just after it was written passed as OK. The registration only counts once a capture
+    # taken after it was seen still shows no dialog.
+    local rpoll='claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7) return $cdlg ;; esac; jq -e --argjson p "$pid" ".pid == \$p" "$reg" >/dev/null 2>&1 \
+      && { claude_dialog "$pane"; cdlg=$?; case $cdlg in 2|3|4|5|6|7) return $cdlg ;; esac; true; }'
     local seen= rdout=
     while :; do
       rc=0; poll "$rpoll" "$PROOF_T" || rc=$?

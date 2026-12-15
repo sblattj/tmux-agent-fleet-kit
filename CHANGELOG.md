@@ -11,6 +11,7 @@
 - `test/release_gate_linux_leg.sh`'s header says `TAFK_GATE_CONCURRENCY` defaults to 4, as the code does, not 1 (fixes #812).
 - `test/test_inbox_wait.py`: the native reply case posted one reply after a fixed 0.5 s sleep, which raced the wait's start, so under load the reply could land before the wait counted the inbox lines and read as already delivered. It now keeps posting native replies until the wait returns and checks the first line still does not count, and a failure prints the wait's output and the whole inbox (refs #807).
 - `test/test_agy_noblock.sh`: the missing A6 ask was not a late read of the auth log. The launcher files the ask before it exits; the ACP host's reader thread ended the host before the start path logged `Authentication required`, so no ask was filed. That race was fixed in #601 (after the failing run); a forced repeat of it is red on the old host and green now. When an ACP case fails, the test now also prints `auth/auth-log.jsonl` and the AUTH inbox (fixes #568).
+- test/test_fleet.sh: the #353 account dialog check could see `OK` under load. The resume proof captured the pane before Claude's account dialog was drawn, then read the session registration written just after it, and took the lane as past every dialog. The resume proof in `bin/fleet` now counts a registration only when a pane capture taken after it still shows no dialog, and the check prints the roster, the registration and the pane when it fails (refs #807).
 
 ## v1.0.27 (2026-12-15)
 
