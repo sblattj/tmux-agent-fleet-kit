@@ -515,3 +515,4 @@ test_kiro_goal_paused_menu.py	28.8
 test_resume_size_dialog.py	0.5
 test_resume_size_dialog_tmux.sh	210.0
 test_kiro_rearm_queued.py	29.5
+test_opencode_goal_arm.sh	41.1

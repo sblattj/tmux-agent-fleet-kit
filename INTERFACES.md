@@ -2614,7 +2614,10 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   same text quoted in a tool result or chat is ignored (issue #125); codex = `thread_goals.status` (active -> active; complete -> achieved; else stopped);
   opencode = `GET /session/<id>` (falling back to the `GET /session` list): the title's leading icon first, the same
   rule as the launch proof (`▶` -> active, `✓` -> achieved, `⏸` / `⛔` -> stopped), else `.metadata.goal.state`
-  (active -> active; complete|completed|achieved -> achieved; other -> stopped); no icon and no metadata goal -> none.
+  (active -> active; complete|completed|achieved -> achieved; other -> stopped), else the goal plugin's per-session state
+  file `<session directory>/.opencode/goals/state.json.sessions/<sha256(sid)>/state.json` (`OPENCODE_GOAL_STATE_PATH` moves
+  the base; an open `goals[]` entry -> active, one with `stopped` or `blockedReason` -> stopped, the session's last `results[]`
+  entry -> achieved when its `state` is `achieved`, else stopped; `lib/fleet_oc_goal_state.py`, issue #794); none of the three -> none.
   The goal plugin's metadata write is dropped on real lanes (`metadata` null), so the title is the usual source (issue #125);
   kiro = the `goal` workflow markers in messages.jsonl (`_kiro/workflow/run_start` -> active; `run_complete` with status
   `completed` -> achieved; any other status -> stopped; a goal stopped at max iterations: UNVERIFIED, never observed);

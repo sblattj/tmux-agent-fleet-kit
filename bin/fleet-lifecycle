@@ -384,6 +384,21 @@ def opencode_session(port, sid):
     return None
 
 
+def opencode_goal_file(directory, sid):
+    """The goal plugin's per-session state file (lib/fleet_oc_goal_state, issue #794): active, stopped, achieved or None
+    (also None without FLEET_KIT_LIB or on any error)."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not directory or not sid:
+        return None
+    try:
+        if lib not in sys.path:
+            sys.path.insert(0, lib)
+        import fleet_oc_goal_state
+        return fleet_oc_goal_state.file_state(directory, sid)
+    except Exception:
+        return None
+
+
 def opencode_goal(e):
     port, sid = e.get("port"), e.get("session_id")
     if not port or not sid:
@@ -396,9 +411,12 @@ def opencode_goal(e):
     state = next((state for icon, state in OC_TITLE_ICONS if title.startswith(icon)), None)
     if state is None:
         g = (((s.get("metadata") or {}).get("goal") or {}) if isinstance(s.get("metadata"), dict) else {}).get("state")
-        if not g:
-            return "none", 0
-        state = "active" if g == "active" else ("achieved" if g in ("complete", "completed", "achieved") else "stopped")
+        if g:
+            state = "active" if g == "active" else ("achieved" if g in ("complete", "completed", "achieved") else "stopped")
+        else:
+            state = opencode_goal_file(s.get("directory") or e.get("dir"), sid)  # issue #794: 1.19 can drop both marks
+            if state is None:
+                return "none", 0
     if state == "achieved":
         # Creation is a lower bound on completion for a new session. Updated is
         # session-wide and can advance without any goal transition.

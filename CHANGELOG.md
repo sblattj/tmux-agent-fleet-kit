@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- An OpenCode 1.19.0 goal lane no longer fails its launch with `opencode goal for X not active after 90s` (fixes #794). The issue read it as a goal that ran while the proof missed it; the lane's own records say otherwise: OpenCode 1.19.0's TUI hands a `--prompt "/goal ..."` to the model as plain text, so the goal plugin never armed (no `goal_set` call, the plugin's state file empty) unless the model happened to call the goal tool itself. Now, when no goal shows within `FLEET_OC_ARM_AFTER` seconds (default 15, capped at the proof timeout) of a fresh tmux launch, the launcher sends the launch's `/goal` once over the server's `POST /session/<id>/command` route (in the background: the route answers only when the turn ends), then waits the proof timeout again. The proof, the ACP proof and `fleet-lifecycle`'s goal reader (tick, park) also read the plugin's per-session state file when the session shows neither the `▶` title nor `metadata.goal` (new `lib/fleet_oc_goal_state.py`). A resume and a plain prompt lane send nothing. New `test/test_opencode_goal_arm.sh` (red on v1.0.23) with a 1.19 mode in the OpenCode server stub.
+
 ## v1.0.24 (2026-12-14)
 
 ### Fixed

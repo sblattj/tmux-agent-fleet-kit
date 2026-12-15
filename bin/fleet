@@ -843,12 +843,12 @@ acp_start() { # write the script and config, start the host detached (no pane), 
     '{name:$name,cli:$cli,mode:$mode,pane:null,transport:"acp",sessionId:$sid,script:$script,at:$at,env:$env,
       mcp:{add:$madd,only:$monly,attached:($mnames|split(",")|map(select(.!="")))}} + (if $ctag=="" then {} else {costTag:$ctag} end) + $clirec' > "$ldir/$name.launch.json"
   # issue #293: an opencode goal lane's goal plugin puts ▶ on the session title, read over the same HTTP port as the
-  # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed
+  # tmux proof and fleet-lifecycle's opencode_goal, so goal=active is observed, not assumed (#794: or its state file)
   local gstate=n/a
   if [ "$mode" = goal ]; then
     gstate=${kgoal:-unverified}  # kiro (#294) and agy (#320): armed by the polls above
     if [ "$cli" = opencode ] && [ "$noproof" = 0 ]; then
-      poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
+      poll 'opencode_goal_on "$port" "$sid" "${dir:-}"' "$PROOF_T" \
         || die "opencode goal for $name not active after ${PROOF_T}s (ACP host up, session $sid; $adir/$name.frames.jsonl)"
       gstate=active
     fi
@@ -2725,6 +2725,26 @@ opencode_screen_die() { # code name port [pane] [model] -> route sign-in screens
   esac
 }
 
+opencode_goal_on() { # port sid dir -> true when the goal plugin shows an active goal: metadata, play title or its state file (#794)
+  python3 "$ROOT/lib/fleet_oc_goal_state.py" proof "$1" "$2" "$3" 2>/dev/null
+}
+
+opencode_goal_arm() { # name port sid -> 0 when sent: this launch's /goal, once, over POST /session/<sid>/command (#794), without waiting
+  # for the answer (the route answers only when the turn ends; a dropped connection does not stop the turn)
+  local first body
+  first=$(head -n 1 "$STATE/launch/$1.txt" 2>/dev/null) || return 1
+  case $first in /[!\ ]*\ *) ;; *) return 1 ;; esac
+  body=$(jq -Rs '(sub("\n+$"; "")) as $t | ($t | capture("^/(?<c>[^\\s]+)[ \t]+(?<a>[\\s\\S]*)$")) | {command: .c, arguments: .a}' "$STATE/launch/$1.txt" 2>/dev/null) || return 1
+  [ -n "$body" ] || return 1
+  flog "$1 goal not armed from the TUI prompt; sending /$(jq -r .command <<< "$body") over the command route (#794)"
+  # 000 in the log line means no answer within 30 s, the usual case: the route holds until the goal's turn ends. A
+  # busy session is fine (OpenCode 1.19.0 took the command mid-turn, armed in under 5 s and dropped the plain-text
+  # turn), and a second send only replaces the goal with the same text
+  ( ( code=$(curl -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' --data-binary @- \
+      "http://127.0.0.1:$2/session/$3/command" <<< "$body" 2>/dev/null); flog "$1 command route answered ${code:-000} (#794)" ) \
+    >/dev/null 2>&1 & )
+}
+
 proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [model] [log-offset]
   local name=$1 port=$2 dir=$3 mode=$4 want=${5:-} start=${6:-0} pane=${7:-} model=${8:-} offset=${9:-0} sid= holders rc=0 ocscr=0
   need curl
@@ -2776,8 +2796,17 @@ proof_opencode() { # name port dir mode [resume-sid] [launch-start-ms] [pane] [m
   fi
   roster_merge "$name" "$(jq -n --arg s "$sid" '{session_id:$s}')"
   if [ "$mode" = goal ]; then
-    poll 'curl -fsS --max-time 3 "http://127.0.0.1:$port/session" 2>/dev/null | jq -e --arg i "$sid" "[.[]|select(.id==\$i)]|first|((.metadata.goal.state // \"\")==\"active\" or ((.title // \"\")|startswith(\"▶\")))" >/dev/null 2>&1' "$PROOF_T" \
-      || die "opencode goal for $name not active after ${PROOF_T}s"
+    # issue #794: OpenCode 1.19.0's TUI hands a --prompt "/goal ..." to the model as plain text, so the goal plugin arms
+    # only if the model calls its goal tool. No goal after FLEET_OC_ARM_AFTER s on a fresh launch: send the /goal once
+    # over the server's command route. The proof reads the plugin's per-session state file too (1.19 can drop both the
+    # play-icon title and metadata.goal).
+    local arm_after more
+    arm_after=$(min "${FLEET_OC_ARM_AFTER:-15}" "$PROOF_T")
+    if ! poll 'opencode_goal_on "$port" "$sid" "$dir"' "$arm_after"; then
+      more=$((PROOF_T - arm_after))   # no arm (a resume): the proof keeps its old total
+      if [ -z "$want" ] && opencode_goal_arm "$name" "$port" "$sid"; then more=$PROOF_T; fi
+      poll 'opencode_goal_on "$port" "$sid" "$dir"' "$more" || die "opencode goal for $name not active after $((arm_after + more))s"
+    fi
   fi
   opencode_mcp_auth_check "$name" "$port"
 }

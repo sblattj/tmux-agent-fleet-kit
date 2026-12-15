@@ -47,7 +47,7 @@ R=$FLEET_STATE/roster.json
 CMDS=$FLEET_STATE/oc-command.jsonl
 port() { jq -r --arg n "$1" '.[$n].port // ""' "$R"; }
 stub() { printf '%s\n' "$1" > "$FLEET_STATE/oc-stub.json"; }
-posts() { [ -f "$CMDS" ] && grep -c "/session/ses_MINE$1/command" "$CMDS" || echo 0; }
+posts() { local n; n=$(grep -c "/session/ses_MINE$1/command" "$CMDS" 2>/dev/null) || n=0; echo "$n"; }  # grep -c prints 0 and fails on no match
 printf '/goal finish what goal.json says; the file wins\nor stop after 3 turns\n' > "$T/goal.txt"
 printf 'work on it\n' > "$T/prompt.txt"
 
@@ -98,18 +98,40 @@ sf ses_a '{"goals":[{"sessionID":"ses_a"}]}'
 sf ses_p '{"goals":[{"sessionID":"ses_p","stopped":true}]}'
 sf ses_b '{"goals":[{"sessionID":"ses_b","blockedReason":"x"}]}'
 sf ses_c '{"goals":[],"results":[{"sessionID":"ses_c","terminalState":"completed"}]}'
+sf ses_r '{"goals":[],"results":[{"sessionID":"ses_r","state":"achieved","lastStatus":"Goal completed."}]}'
+sf ses_u '{"goals":[],"results":[{"sessionID":"ses_u","state":"achieved"},{"sessionID":"ses_u","state":"blocked"}]}'
 sf ses_e '{"version":1,"goals":[],"results":[],"archives":[]}'
 sf ses_x 'not json'
 eq "state: an open goal is active" active "$(python3 "$H" state "$D" ses_a)"
 eq "state: a paused goal is stopped" stopped "$(python3 "$H" state "$D" ses_p)"
 eq "state: a blocked goal is stopped" stopped "$(python3 "$H" state "$D" ses_b)"
 eq "state: a completed result is achieved" achieved "$(python3 "$H" state "$D" ses_c)"
+eq "state: a result the plugin wrote on 1.19.0 (state achieved) is achieved" achieved "$(python3 "$H" state "$D" ses_r)"
+eq "state: the last result wins (blocked after achieved is stopped)" stopped "$(python3 "$H" state "$D" ses_u)"
 eq "state: the empty file (the #794 probe's) is none" none "$(python3 "$H" state "$D" ses_e)"
 eq "state: a bad file is none" none "$(python3 "$H" state "$D" ses_x)"
 eq "state: no file is none" none "$(python3 "$H" state "$D" ses_zz)"
 mkdir -p "$T/alt"
 f=$(OPENCODE_GOAL_STATE_PATH=$T/alt/g.json python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import fleet_oc_goal_state as g; print(g.state_file(sys.argv[2], "ses_q"))' "$HERE/../lib" "$D")
 case $f in "$T/alt/g.json.sessions/"*/state.json) echo "PASS OPENCODE_GOAL_STATE_PATH moves the file"; ;; *) echo "FAIL OPENCODE_GOAL_STATE_PATH moves the file (got $f)"; FAILS=$((FAILS+1)) ;; esac
+
+# ---- (6) fleet-lifecycle's opencode_goal (tick, park) reads the state file when the title and metadata say nothing
+lc() { # sid title -> what opencode_goal returns for a session in $D with that title and metadata null
+  FLEET_KIT_LIB=$HERE/../lib FLEET_CLAUDE_HOME=$T/claude CODEX_HOME=$T/codex python3 -I - "$HERE/../bin/fleet-lifecycle" "$D" "$1" "$2" <<'PY'
+import sys
+text = open(sys.argv[1]).read()
+start = text.index("\n", text.index("PYLIB <<'PY'")) + 1
+g = {"__name__": "fleet_lifecycle_pylib"}
+exec(compile(text[start:text.index("\nPY\n", start)], "PYLIB", "exec"), g)
+d, sid, title = sys.argv[2], sys.argv[3], sys.argv[4]
+g["opencode_session"] = lambda port, s: {"id": s, "title": title, "metadata": None, "directory": d, "time": {}}
+print(g["opencode_goal"]({"port": 1, "session_id": sid})[0])
+PY
+}
+eq "lifecycle: 1.19 session with an active goal in the state file is active" active "$(lc ses_a 'Working goal file')"
+eq "lifecycle: a paused one is stopped" stopped "$(lc ses_p 'Working goal file')"
+eq "lifecycle: the #794 probe's empty file is none" none "$(lc ses_e 'Working goal file')"
+eq "lifecycle: the play title still wins" active "$(lc ses_e '▶ goal')"
 
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]
