@@ -6,6 +6,7 @@
 # OCR_TEST_FLEET: run against an older tree for a red run.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
+export FLEET_OC_COMPACT_PLUGIN_DIR=${FLEET_OC_COMPACT_PLUGIN_DIR:-$HERE/stubs/opencode-compact-plugin}  # #803: alone (not via run_all.py), no compact plugin refuses every opencode launch (#704)
 FLEET=${OCR_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/ocrtest.XXXXXX")
 export FLEET_TMUX_SOCKET=ocrtest-$$
