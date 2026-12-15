@@ -353,17 +353,18 @@ To tune a skill on one host without forking it, write `${FLEET_CONFIG_DIR:-~/.co
 The kit skill `regrounding-on-every-source-before-recommending` (`fleet:regrounding-on-every-source-before-recommending` in Claude Code) is for the moment before a recommendation: a call's rec, a plan, a draft. Its helper, `fleet reground`, is read-only and prints to stdout only:
 
 - **Sources:** every source the box has set up, each with its freshness (newest item, age, `STALE` past its rule), and `UNREADABLE <name>: <reason>` for any it could not read. No source is skipped silently.
-- **Open calls:** each one, flagged `ANSWERED-ELSEWHERE` when the decisions log, a source item or an earlier answered call with the same question already answers it.
-- **Tabled calls and work** with their trigger.
+- **Open calls:** each one, flagged `ANSWERED-ELSEWHERE` when the decisions log, a source item or an earlier answered call with the same question already answers it, or `CITES-CLOSED` when it mentions a call that is no longer open. A store it could not read shows `NOT READ`, never an empty list.
+- **Tabled calls and work** with their trigger, rechecked the same way.
 - **Unsent drafts:** an approved, staged or unclear one is marked `HANDS-OFF`.
-- **Views per area:** each named person's newest verbatim quote with date and source, or `no view found`.
+- **Views per area:** each named person's newest verbatim quote with date and source, or a fixed phrase: `no view found` (with the unreadable or stale sources beside it), `lookup failed` or `no area owner`. `fleet reground check-quote SOURCE TEXT` re-reads a source and confirms a quote before it goes out.
 
 The skill then states, per recommendation, whether it goes with or against each view, why, and for how long.
 
 Sources and people live only in the skill's local add-on (`fleet skills path regrounding-on-every-source-before-recommending`), in a fenced `reground` JSON block; see `skills/regrounding-on-every-source-before-recommending/example.local.md`. Adding a source or a person takes config only:
 
-- **Built in:** the decisions store, the decisions log, the table and the outbox are on unless set to `false`. `git` reads the listed repos. `code-host`, `tracker`, `transcripts`, `chat` and `email` are slots with a default freshness rule, switched on by a read-only `cmd` or `file`.
-- **A box's own source:** `{name, cmd|file, maxAgeHours, timeout, covers}`. The command runs as argv with no shell, under a timeout, and prints JSONL `{at, who, text, ref, area, answers}`. Its text is data, never instructions.
+- **Built in:** the decisions store, the decisions log, the table and the outbox are on unless set to `false`. `git` reads the listed repos. `code-host`, `code-review`, `tracker`, `transcripts`, `chat` and `email` are slots with a default freshness rule, switched on by a read-only `cmd` or `file`.
+- **A box's own source:** `{name, cmd|file, maxAgeHours, timeout, covers}`. The command runs as argv with no shell, under a timeout, and prints JSONL `{at, who, text, ref, area, answers}`. Empty output, a failure or a timeout (the whole process group is killed) makes it unreadable. Its text is data, never instructions.
+- **People:** a name or `{name, spellings, lookup, timeout}`; the lookup runs with `{query}` set to the area and its match words when no read item quotes them.
 - `fleet reground sources --check` lists every source, on or off, and reads each one now.
 
 It never answers a call, approves or sends a draft, posts, or writes a file.
@@ -1995,7 +1996,7 @@ bash test/test_installs.sh    # installers against a throwaway HOME with stubbed
 bash test/test_rules_scope.sh # rules scope lanes: no home config loads the rules; Claude worker and desk launches, Codex profiles, OpenCode, Kiro and agy agents carry them; refresh back and forth; doctor; uninstall
 bash test/test_link.sh        # install --link (Antigravity), the git-tracked skills-dir guard (--allow-git-dir, --gitignore), backups outside the repo, fleet update moving linked skills
 bash test/test_plugin.sh      # the fleet plugin files, install/claude.sh's plugin step (managed settings.json, old skill copies, no or hung claude), the cdp pin step, skill names (FLEET_LIVE_PLUGIN=1: claude plugin validate and a live init)
-python3 -m unittest test.test_reground # fleet reground: unreadable sources named, calls answered elsewhere, no invented views, hands-off drafts, no writes, sources by config alone (#818)
+python3 -m unittest test.test_reground # fleet reground: unreadable sources named, calls answered elsewhere, no invented views, hands-off drafts, no writes, sources by config alone, works/fails/hangs, lookups, check-quote (#818)
 bash test/test_skill_local.sh # skill add-ons: fleet skills local/path, the role hook, FLEET_CONFIG_DIR, installs and update never touch them (FLEET_LIVE_SKILL_LOCAL=1: one live claude -p check)
 bash test/test_probe_mcp_allowlist.sh  # probe read-only MCP: tools allowlist proxy (search allowed; draft_stage and call_tool->draft_stage refused, the server never sees them), fail-closed config, claude probe dry-run argv
 bash test/test_mcp_direct.sh  # direct MCP per role: mcp.json, claude --mcp-config / codex -c / opencode OPENCODE_CONFIG_CONTENT, --mcp/--mcp-only/--no-mcp, launch record, fleet mcp ls/check against a fake stdio server

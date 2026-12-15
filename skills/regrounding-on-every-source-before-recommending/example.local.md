@@ -19,7 +19,9 @@ Extra guidance for this box can go here as plain text; it is read on top of the 
  ],
  "areas": [
   {"area": "deploys", "people": ["person-a", "person-b"], "match": ["deploy", "rollout", "canary"]},
-  {"area": "pricing", "people": ["person-c"], "match": ["price", "pricing", "plan"]}
+  {"area": "pricing", "match": ["price", "pricing", "plan"], "people": [
+    {"name": "person-c", "spellings": ["p. c"], "lookup": ["~/bin/search-person", "person-c", "{query}"],
+     "timeout": 20}]}
  ]
 }
 ```

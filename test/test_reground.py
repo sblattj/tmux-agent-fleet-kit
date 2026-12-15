@@ -19,6 +19,8 @@ REGROUND_TEST_FLEET: run against an older tree for a red run.
 import datetime as dt
 import hashlib
 import json
+import time
+import re
 import os
 from pathlib import Path
 import stat
@@ -81,6 +83,7 @@ class Reground(unittest.TestCase):
             {"at": iso(30), "who": "reviewer-a", "text": "older deploy note, superseded", "ref": "note-0"},
             {"at": iso(1), "who": "reviewer-c", "text": "for Q8 go with b, we settled it in the room", "answers": "Q8",
              "ref": "note-2"},
+            {"at": iso(1), "who": "reviewer-c", "text": "leave the cache size at 64", "answers": "Q11", "ref": "note-3"},
         ])
         jsonl(t / "src" / "old.jsonl", [{"at": iso(200), "who": "reviewer-b", "text": "lunch plans", "ref": "old-1"}])
         (t / "src" / "bad.jsonl").write_text("{not json\n")
@@ -137,11 +140,12 @@ class Reground(unittest.TestCase):
 
         # outbox: one plain draft, one staged and approved draft (the fields a send flow leaves), made through the
         # kit's own add so the ledger is real
-        cls.drafts = {"plain": "reground-plain-draft", "approved": "reground-approved-draft"}
+        cls.drafts = {"plain": "reground-plain-draft", "approved": "reground-approved-draft",
+                      "verified": "reground-verified-approved"}
         for key, did in cls.drafts.items():
             body = t / (key + ".md")
             body.write_text("%s body line\n" % key)
-            cls.run_fleet("outbox", "add", did, "--app", "teams", "--chat", "chat-" + key, "--topic", "t-" + key,
+            cls.run_fleet("outbox", "add", did, "--chat", "chat-" + key, "--topic", "t-" + key,
                           "--text-file", str(body), "--from", "lane-q", check=True)
         led = st / "outbox" / "ledger.json"
         d = json.loads(led.read_text())
@@ -149,6 +153,11 @@ class Reground(unittest.TestCase):
                                          sendPreview={"version": "v-1", "number": 4}, sendSnapshot="snap",
                                          approval="ap-1", sendRevision=2)
         led.write_text(json.dumps(d))
+        # approved but not staged: the approval lives only in approvals.jsonl, the way the desk's approve step records it
+        cls.run_fleet("outbox", "verify", cls.drafts["verified"], check=True)
+        with open(st / "outbox" / "approvals.jsonl", "a") as f:
+            f.write(json.dumps({"id": cls.drafts["verified"], "approval": "ap-2", "used": False, "by": "human",
+                                "at": iso(0.5)}) + "\n")
 
     @classmethod
     def tearDownClass(cls):
@@ -186,7 +195,7 @@ class Reground(unittest.TestCase):
         for name in ("notes-file", "old-file", "good-cmd"):
             self.assertTrue(src[name]["ok"], name)
             self.assertTrue(src[name]["newest"], name)
-        self.assertEqual(src["notes-file"]["items"], 3)
+        self.assertEqual(src["notes-file"]["items"], 4)
         self.assertFalse(src["notes-file"]["stale"])
         self.assertTrue(src["old-file"]["stale"], "a source past maxAgeHours is marked stale")
         self.assertEqual(sorted(r["unreadable"]), ["bad-file", "failing-cmd", "missing-file"])
@@ -226,8 +235,12 @@ class Reground(unittest.TestCase):
             line = [ln for ln in text.splitlines() if ln.strip().startswith(q + " ")][0]
             self.assertIn("ANSWERED-ELSEWHERE", line)
         self.assertNotIn("ANSWERED-ELSEWHERE", [ln for ln in text.splitlines() if ln.strip().startswith("Q9 ")][0])
-        tabled = {x["id"] for x in r["tabled"]}
-        self.assertEqual(tabled, {"Q11", "T" + "a" * 32})
+        tabled = {x["id"]: x for x in r["tabled"]}
+        self.assertEqual(set(tabled), {"Q11", "T" + "a" * 32})
+        self.assertEqual(tabled["Q11"]["flag"], "ANSWERED-ELSEWHERE", "a tabled call is rechecked too")
+        self.assertTrue(any(e["where"] == "notes-file" and "64" in e["quote"] for e in tabled["Q11"]["elsewhere"]))
+        self.assertIsNone(tabled["T" + "a" * 32]["flag"])
+        self.assertIn("ANSWERED-ELSEWHERE", [ln for ln in text.splitlines() if ln.strip().startswith("Q11 ")][0])
 
     # 3 -------------------------------------------------------------------------------------------------------------
     def test_no_view_found_never_invented(self):
@@ -253,6 +266,10 @@ class Reground(unittest.TestCase):
         r = self.report()
         drafts = {d["id"]: d for d in r["drafts"]}
         self.assertEqual(drafts[self.drafts["plain"]]["state"], "drafted")
+        va = drafts[self.drafts["verified"]]
+        self.assertEqual(va["state"], "verified")
+        self.assertTrue(va["handsOff"], "an approval in approvals.jsonl alone makes a draft hands-off")
+        self.assertEqual(va["why"], "approved")
         ap = drafts[self.drafts["approved"]]
         self.assertEqual(ap["state"], "staged")
         self.assertTrue(ap["handsOff"], ap)
@@ -303,6 +320,10 @@ class Reground(unittest.TestCase):
             self.assertEqual({(v["area"], v["who"]): v for v in r["views"]}[("pricing", "reviewer-e")]["status"],
                              "no view found")
             self.assertIn("UNREADABLE made-up-feed:", self.reground("sources", "--check"))
+            line = [ln for ln in self.reground().splitlines() if "reviewer-e" in ln][0]
+            self.assertIn("no view found", line)
+            self.assertIn("not read: ", line)
+            self.assertIn("made-up-feed", line, "a no view found names the sources that could not be read")
         finally:
             (self.t / "src" / "made-up.fail").unlink(missing_ok=True)
             restore()
@@ -338,6 +359,138 @@ class Reground(unittest.TestCase):
         finally:
             restore()
 
+    def test_unread_store_is_never_shown_as_empty(self):
+        st = self.t / "state"
+        keep = {p: p.read_bytes() for p in (st / "decisions.jsonl", st / "outbox" / "ledger.json")}
+        try:
+            (st / "decisions.jsonl").write_text("garbage{\n")
+            (st / "outbox" / "ledger.json").write_text("[not a ledger")
+            r = self.report()
+            self.assertIn("decisions", r["unreadable"])
+            self.assertIn("outbox", r["unreadable"])
+            self.assertTrue(r["notRead"]["openCalls"])
+            self.assertTrue(r["notRead"]["drafts"])
+            text = self.reground()
+            self.assertIn("OPEN CALLS: NOT READ", text)
+            self.assertIn("DRAFTS: NOT READ", text)
+            self.assertNotIn("OPEN CALLS (0)", text)
+            self.assertNotIn("DRAFTS (0", text)
+            m = re.search(r"SOURCES \((\d+): (\d+) read, (\d+) unreadable\)", text)
+            self.assertTrue(m)
+            self.assertEqual(int(m.group(1)), int(m.group(2)) + int(m.group(3)))
+        finally:
+            for p, b in keep.items():
+                p.write_bytes(b)
+        self.assertIsNone(self.report()["notRead"]["openCalls"])
+
+    def test_works_fails_hangs_and_empty_sources(self):
+        src = self.t / "src"
+        pids = src / "hang.pids"
+        hang = src / "hang.sh"
+        hang.write_text("#!/bin/sh\nsleep 60 &\necho $$ $! > '%s'\nwait\n" % pids)
+        hang.chmod(0o755)
+
+        def change(c):
+            c["sources"] += [
+                {"name": "t-works", "cmd": ["sh", "-c", "echo '{\"text\": \"works fine\", \"at\": \"%s\"}'" % iso(1)]},
+                {"name": "t-fails", "cmd": ["sh", "-c", "echo boom >&2; exit 5"]},
+                {"name": "t-hangs", "cmd": [str(hang)], "timeout": 1},
+                {"name": "t-empty", "cmd": ["true"]},
+            ]
+        restore = self.with_conf(change)
+        try:
+            t0 = time.monotonic()
+            r = self.report()
+            took = time.monotonic() - t0
+            src_ = {x["name"]: x for x in r["sources"]}
+            self.assertTrue(src_["t-works"]["ok"])
+            self.assertIn("exit 5", src_["t-fails"]["error"])
+            self.assertIn("timed out", src_["t-hangs"]["error"])
+            self.assertIn("empty result", src_["t-empty"]["error"], "an empty read is unreadable, never nothing new")
+            for n in ("t-fails", "t-hangs", "t-empty"):
+                self.assertIn(n, r["unreadable"])
+            self.assertLess(took, 20, "a hanging source must not hold the report")
+            for pid in pids.read_text().split():  # the shell and its background child: the whole group is gone
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(int(pid), 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail("process %s from the hung source still runs" % pid)
+        finally:
+            restore()
+
+    def test_people_spellings_lookup_and_failed_lookup(self):
+        src = self.t / "src"
+        look = src / "lookup.sh"
+        look.write_text("#!/bin/sh\n[ -f '%s' ] && { echo down >&2; exit 9; }\n"
+                        "echo \"{\\\"at\\\": \\\"%s\\\", \\\"text\\\": \\\"searched for $1: keep prices\\\"}\"\n"
+                        % (src / "lookup.fail", iso(30)))
+        look.chmod(0o755)
+
+        def change(c):
+            c["areas"].append({"area": "billing", "match": ["prices"], "people": [
+                {"name": "reviewer-f", "spellings": ["rev f"]},
+                {"name": "reviewer-g", "lookup": [str(look), "{query}"]}]})
+            c["areas"].append({"area": "orphan-area", "match": ["x"], "people": []})
+            c["sources"].append({"name": "spelled", "cmd": ["sh", "-c", "echo '{\"who\": \"Rev F\", \"text\": "
+                                 "\"prices go up in spring\", \"at\": \"%s\"}'" % iso(2)]})
+        restore = self.with_conf(change)
+        try:
+            v = {(x["area"], x["who"]): x for x in self.report()["views"]}
+            self.assertEqual(v[("billing", "reviewer-f")]["quote"], "prices go up in spring", "a spelling matches")
+            g = v[("billing", "reviewer-g")]
+            self.assertEqual(g["status"], "quoted")
+            self.assertIn("searched for billing prices", g["quote"], "{query} is the area and its match words")
+            self.assertEqual(v[("orphan-area", None)]["status"], "no area owner")
+            (src / "lookup.fail").write_text("x")
+            g = {(x["area"], x["who"]): x for x in self.report()["views"]}[("billing", "reviewer-g")]
+            self.assertEqual(g["status"], "lookup failed", "a failed lookup is never read as no view found")
+            self.assertIn("exit 9", g["error"])
+            line = [ln for ln in self.reground().splitlines() if "billing / reviewer-g" in ln][0]
+            self.assertIn("lookup failed", line)
+            self.assertNotIn("no view found", line)
+        finally:
+            restore()
+
+    def test_call_citing_a_closed_call_is_flagged(self):
+        r = self.report()
+        q9 = {c["id"]: c for c in r["openCalls"]}["Q9"]
+        self.assertIsNone(q9["flag"])
+        st = self.t / "state"
+        keep = (st / "decisions.jsonl").read_bytes()
+        try:
+            with open(st / "decisions.jsonl", "a") as f:
+                f.write(json.dumps({"id": "Q12", "at": iso(1), "from": "lane-w", "status": "open",
+                                    "question": "Once Q3 lands, rename the flag?"}) + "\n")
+            q12 = {c["id"]: c for c in self.report()["openCalls"]}["Q12"]
+            self.assertEqual(q12["flag"], "CITES-CLOSED")
+            self.assertTrue(any(e["where"] == "Q3" and "answered" in e["how"] for e in q12["elsewhere"]))
+        finally:
+            (st / "decisions.jsonl").write_bytes(keep)
+
+    def test_check_quote_rematches_against_the_source(self):
+        p = self.run_fleet("reground", "check-quote", "notes-file", "leave the cache   size at 64")
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("FOUND notes-file", p.stdout)
+        self.assertIn("note-3", p.stdout)
+        p = self.run_fleet("reground", "check-quote", "notes-file", "leave the cache size at 128")
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("NOT FOUND", p.stdout)
+        p = self.run_fleet("reground", "check-quote", "failing-cmd", "anything")
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("UNREADABLE failing-cmd", p.stdout)
+        self.assertEqual(self.run_fleet("reground", "check-quote", "no-such", "x").returncode, 2)
+
+    def test_code_review_is_its_own_slot(self):
+        listing = self.reground("sources")
+        cr = [ln for ln in listing.splitlines() if ln.startswith("code-review ")]
+        self.assertEqual(len(cr), 1)
+        self.assertIn("review comments", cr[0])
+
     def test_shipped_example_parses(self):
         add = self.t / "config" / "skills" / (SKILL + ".local.md")
         keep = add.read_text()
@@ -350,6 +503,7 @@ class Reground(unittest.TestCase):
         on = {s["name"] for s in out["sources"] if s["on"]}
         self.assertTrue({"git", "chat", "outbox", "team-notes", "ticket-feed"} <= on, on)
         self.assertEqual(out["config"]["areas"], 2)
+        self.assertEqual(out["config"]["problems"], [])
 
     def test_works_on_read_only_dirs(self):
         roots = (self.t / "state", self.t / "config")
