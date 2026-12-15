@@ -1135,8 +1135,9 @@ class PtyKeys(Base):
             calls = f.read().splitlines()
         self.assertEqual([c for c in calls if "select-pane" in c], ["-u -S %s select-pane -t %%99 -T INFO" % sock])  # #659
         # issue #683: the info pane puts the kit's key-count hooks on its own server, globally, at their own index
+        # issue #811: they go in as one tmux command list (one logged call), so read every set-hook -g in each call
         hooks = [c for c in calls if " set-hook -g " in c]
-        self.assertEqual(sorted(c.split(" set-hook -g ")[1].split(" ")[0] for c in hooks),
+        self.assertEqual(sorted(n for c in calls for n in re.findall(r"(?:^| )set-hook -g (\S+)", c)),
                          ["after-paste-buffer[683]", "after-pipe-pane[683]", "after-send-keys[683]",
                           "after-set-hook[683]", "after-set-option[683]"], calls)
         self.assertTrue(all(c.startswith("-u -S %s " % sock) for c in calls), calls)
