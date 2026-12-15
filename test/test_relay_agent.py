@@ -1196,6 +1196,15 @@ class TestRelayPeerAllow(RelayAgentBase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertEqual(self._raw(), again)
 
+    def test_files_write_does_not_take_a_stale_temp_files_mode(self):
+        os.chmod(self._path(), 0o600)
+        with open(self._path() + ".tmp", "w") as fh:  # left by a crash, world-readable
+            fh.write("junk")
+        os.chmod(self._path() + ".tmp", 0o644)
+        p = self.a.fleet("relay", "peer", "b", "--files", "off", check=False)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertEqual(os.stat(self._path()).st_mode & 0o777, 0o600)
+
     def test_disallow_drops_names_and_can_leave_an_empty_list(self):
         self.a.fleet("relay", "peer", "b", "--allow", "worker-1,DECIDE")
         p = self.a.fleet("relay", "peer", "b", "--disallow", "worker-1", check=False)
@@ -1235,7 +1244,8 @@ class TestRelayPeerAllow(RelayAgentBase):
                  (["b", "--disallow", "nobody"], 1),                  # not on the list
                  (["b", "--allow", "ROUTE", "--disallow", "ROUTE"], 2),  # one edit at a time
                  (["b", "--allow", "x", "--allow-default"], 2),
-                 (["Bad_Name", "--allow", "x"], 1))
+                 (["Bad_Name", "--allow", "x"], 1),
+                 (["b", "--renamed-to", "c", "--allow", "x"], 1))        # a rename would write first
         for args, rc in cases:
             with self.subTest(args=args):
                 p = self.a.fleet("relay", "peer", *args, check=False)
@@ -1333,6 +1343,8 @@ class TestRelayRestart(RelayAgentBase):
         self.assertFalse(_pid_alive(old_row["pid"]), "the old agent pid %s is still alive" % old_row["pid"])
         self.assertEqual(new_row["boundSec"], old_row["boundSec"])
         self.assertEqual(new_row["parent"], old_row["parent"])
+        self.assertEqual(new["wait"], old["wait"])  # the long-poll wait carries over
+        self.assertEqual(new["wait"], self.AGENT_WAIT)
         self.assertFalse(os.path.exists(os.path.join(self.b.agent_dir(), "hold")))
         self.assertTrue(wait_for(lambda: self.b.status() == "ok", 30), self.b.log())
         text = "after restart " + os.urandom(4).hex()

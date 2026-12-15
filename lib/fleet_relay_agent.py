@@ -120,8 +120,6 @@ def _write_atomic(path, text, mode=0o600):
     os.fchmod(fd, mode)  # a stale temp file from a crash keeps its own mode through O_CREAT (#519)
     with os.fdopen(fd, "w") as f:
         f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -768,7 +766,10 @@ def cmd_restart(argv):
     d = agent_dir()
     if not os.path.isdir(d):
         raise AgentError("the relay agent is not running; start it with fleet relay start")
-    with _change(d):
+    with _change(d) as lock:
+        if not lock.ok:
+            raise AgentError("another relay start, stop or tick restart is still running; nothing was stopped, try "
+                             "again in a minute")
         r = _row(d)
         if not _alive(r):
             raise AgentError("the relay agent is not running; start it with fleet relay start")
@@ -1262,6 +1263,9 @@ def cmd_peer(argv):
     allow_edit = a.allow is not None or a.disallow is not None or a.allow_default
     if allow_edit:
         _role_guard("change a peer's allow list")
+        if a.renamed_to is not None:  # the rename writes relay.json first; a later refusal could not undo it
+            raise AgentError("--renamed-to can't be combined with --allow, --disallow or --allow-default; run them "
+                             "one after the other")
     listed = a.allow if a.allow is not None else a.disallow
     names = _lane_list(listed) if listed is not None else None  # checked before anything is read or written
     cfg = core.load_config()  # refuses a broken relay.json before anything is written
