@@ -16,12 +16,20 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from test_decisions import FLEET, ROOT, DeskBase, _load  # noqa: E402
 
+LIB = os.path.join(ROOT, "lib")
+if LIB not in sys.path:
+    sys.path.insert(0, LIB)
+
 PR = "acme/widget#40"
 URL = "https://github.example.com/acme/widget/pull/40"
 E_APPROVED = "mail:pr-notify:acme/widget#40:2026-12-15T09:00:00Z:approved"
 E_MERGED = "mail:pr-notify:acme/widget#40:2026-12-15T10:00:00Z:merged"
+E_COMMENT = "mail:pr-notify:acme/widget#40:2026-12-15T11:00:00Z:comment.7:created"
+E_GH = "github:gh-main:acme/widget#40:2026-12-15T09:00:00Z:pr.opened"
 L_APPROVED = 'TASK-CANDIDATE %s %s "other-dev\'s PR was approved" %s' % (E_APPROVED, PR, URL)
 L_MERGED = 'TASK-CANDIDATE %s %s "other-dev\'s PR was merged" %s' % (E_MERGED, PR, URL)
+L_COMMENT = 'TASK-CANDIDATE %s %s "can you also update the docs page?" %s' % (E_COMMENT, PR, URL)
+L_GH = 'TASK-CANDIDATE %s %s "add the widget cache" %s' % (E_GH, PR, URL)
 ME = {"names": ["sam-dev"], "ids": {"github": "sam-gh"}}
 
 
@@ -36,8 +44,12 @@ class OwnerBase(DeskBase):
             cfg["prSweep"] = pr_sweep
         self.write_json("watch.json", cfg)
 
-    def switch(self, value):
-        self.write_json("decisions-ui.json", {"intakeNotOurs": value})
+    def switch(self, value, identities=("sam-dev",)):
+        """intakeIdentities makes the identities cover every source kind, so fyi and drop may act."""
+        cfg = {"intakeNotOurs": value}
+        if identities:
+            cfg["intakeIdentities"] = list(identities)
+        self.write_json("decisions-ui.json", cfg)
 
     def sidecar(self, *rows):
         d = os.path.join(self.state, "decide")
@@ -183,6 +195,208 @@ class TestSameRefMerge(OwnerBase):
         self.assertEqual(len(res["calls"]), 2)
 
 
+
+class TestHideOnlyWhenSure(OwnerBase):
+    """ROUTE's limit 4: fyi and drop hide a candidate only when its owner fields name someone, none of them is the
+    human, and the identities surely cover it. Anything less falls back to mark, so the human's own item is never
+    hidden."""
+
+    def test_no_identities_under_drop_still_opens_a_plain_call(self):
+        self.switch("drop", identities=())
+        res = self.take(L_APPROVED + " author=other-dev")
+        self.assertEqual(len(res["calls"]), 1, "nothing to compare with: never hidden")
+        self.assertNotIn("not yours", self.task_calls()[0]["question"])
+
+    def test_no_identities_under_fyi_still_opens_a_plain_call(self):
+        self.switch("fyi", identities=())
+        res = self.take(L_APPROVED + " author=other-dev")
+        self.assertEqual(len(res["calls"]), 1)
+        self.assertEqual(self.fyi_lines(), [])
+
+    def test_partial_identity_kind_not_covered_marks_instead_of_hiding(self):
+        """Identities only for github; the item comes from mail, where the human may go by another login."""
+        self.identities()  # me.ids has github only
+        self.switch("drop", identities=())
+        res = self.take(L_APPROVED + " author=other-dev")
+        self.assertEqual(len(res["calls"]), 1, "not sure, so not dropped")
+        self.assertIn("not yours: owner other-dev", self.task_calls()[0]["question"])
+        self.assertIn("no identity for mail", self.meta()[res["calls"][0]].get("notOursWhy", ""))
+
+    def test_partial_identity_covered_kind_is_dropped(self):
+        """The control: the same identities do cover a github item, so drop acts there."""
+        self.identities()
+        self.switch("drop", identities=())
+        res = self.take(L_GH + " author=other-dev")
+        self.assertEqual(res["calls"], [])
+        self.assertTrue(any("not yours: owner other-dev" in w["why"] for w in res.get("why") or []), res)
+
+    def test_partial_identity_own_item_is_never_hidden(self):
+        """Only the github login is configured; the item's author is someone else but the human is its assignee."""
+        self.identities(me={"ids": {"github": "sam-gh"}})
+        self.switch("drop", identities=())
+        res = self.take(L_GH + " author=other-dev assignee=sam-gh")
+        self.assertEqual(len(res["calls"]), 1)
+        self.assertNotIn("not yours", self.task_calls()[0]["question"])
+
+    def test_address_matches_its_login(self):
+        self.identities(me={"names": ["sam-dev"]})
+        self.switch("drop")
+        res = self.take(L_APPROVED + " author=sam-dev@example.invalid")
+        self.assertEqual(len(res["calls"]), 1, "sam-dev@... is the human sam-dev")
+        self.assertNotIn("not yours", self.task_calls()[0]["question"])
+
+    def test_empty_owner_field_marks_instead_of_hiding(self):
+        self.switch("drop")
+        res = self.take(L_APPROVED + " author=other-dev assignee=")
+        self.assertEqual(len(res["calls"]), 1)
+        self.assertIn("not yours: owner other-dev", self.task_calls()[0]["question"])
+        self.assertIn("empty assignee=", self.meta()[res["calls"][0]].get("notOursWhy", ""))
+
+    def test_reviewer_only_marks_instead_of_hiding(self):
+        """A reviewer says who reviews, not whose work it is: the human may be the author."""
+        self.switch("fyi")
+        res = self.take(L_APPROVED + " reviewer=other-dev")
+        self.assertEqual(len(res["calls"]), 1)
+        self.assertEqual(self.fyi_lines(), [])
+        self.assertIn("not yours: owner other-dev", self.task_calls()[0]["question"])
+
+    def test_any_login_in_a_comma_list_makes_it_ours(self):
+        self.switch("drop")
+        res = self.take(L_APPROVED + " author=other-dev reviewer=third-dev,sam-dev")
+        self.assertEqual(len(res["calls"]), 1)
+        self.assertNotIn("not yours", self.task_calls()[0]["question"])
+
+
+class TestSameAsk(OwnerBase):
+    """ROUTE's limits 1 and 2: only the same ask on the same ref merges, the call shows every merged quote, and a yes
+    forwards every merged eid."""
+
+    def test_a_different_ask_on_the_same_open_ref_stays_its_own_call(self):
+        res = self.take(L_APPROVED + "\n" + L_COMMENT)
+        self.assertEqual(len(res["calls"]), 2, "a comment asking for more work is not a state update")
+        self.assertEqual(res.get("merged") or [], [])
+
+    def test_state_updates_merge_and_the_call_shows_each_quote(self):
+        res = self.take(L_APPROVED + "\n" + L_MERGED)
+        cid = res["calls"][0]
+        q = [c for c in self.task_calls() if c["id"] == cid][0]["question"]
+        self.assertIn("PR was approved", q)
+        self.assertIn("PR was merged", q, "the merged candidate's quote shows on the call")
+        self.assertIn("PR was merged", self.fleet("ll").stdout)
+        self.assertEqual([t["eid"] for t in self.meta()[cid].get("mergedTasks") or []], [E_MERGED])
+
+    def test_the_same_words_asked_again_merge(self):
+        other = L_COMMENT.replace("2026-12-15T11:00:00Z:comment.7", "2026-12-15T12:00:00Z:comment.8")
+        res = self.take(L_COMMENT + "\n" + other)
+        self.assertEqual(len(res["calls"]), 1)
+        self.assertEqual(len(res.get("merged") or []), 1)
+
+    def test_ours_does_not_merge_into_a_not_yours_call(self):
+        self.identities()
+        res = self.take(L_APPROVED + " author=other-dev\n" + L_MERGED + " author=sam-dev")
+        self.assertEqual(len(res["calls"]), 2, "the human's own update never hides under a not-yours call")
+
+    def test_a_yes_forwards_every_merged_eid_in_one_task(self):
+        res = self.take(L_APPROVED + "\n" + L_MERGED)
+        cid = res["calls"][0]
+        card = [c for c in json.loads(self.fleet("ll", "--json").stdout)["calls"] if c["id"] == cid][0]
+        self.run_ok([FLEET, "decisions", "pick", cid, "--version", card["pickVersion"], "a"])
+        sent = [m["text"] for m in self.inbox("ORCHESTRATOR") if m["text"].startswith("TASK ")]
+        self.assertEqual(len(sent), 1, "one delivery for one PR: %s" % sent)
+        lines = sent[0].split("\n")
+        self.assertTrue(lines[0].startswith("TASK %s %s " % (E_APPROVED, PR)), lines)
+        self.assertTrue(lines[1].startswith("TASK %s %s " % (E_MERGED, PR)), lines)
+        self.assertTrue(all(ln.endswith("by human:%s" % cid) for ln in lines[:2]), lines)
+        self.assertTrue(lines[2].startswith("Items: 1 (%s)" % PR), lines[2])
+
+    def test_a_single_candidate_forwards_as_before(self):
+        res = self.take(L_APPROVED)
+        self.run_ok([FLEET, "decisions", "pick", res["calls"][0], "a"])
+        sent = [m["text"] for m in self.inbox("ORCHESTRATOR") if m["text"].startswith("TASK ")]
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(len(sent[0].split("\n")), 2, "TASK line, then the items line")
+
+
+class TestKitProducers(OwnerBase):
+    """ROUTE's limit 3: the kit's own feeds carry owner keys, so the fix fires for them."""
+
+    PAYLOAD = {"type": "PullRequestEvent", "created_at": "2026-12-15T09:00:00Z", "actor": {"login": "other-dev"},
+               "repo": {"name": "acme/widget"},
+               "payload": {"action": "opened", "number": 40, "pull_request": {
+                   "number": 40, "title": "add the widget cache", "body": "add the widget cache",
+                   "html_url": URL, "state": "open", "user": {"login": "other-dev"},
+                   "assignees": [{"login": "third-dev"}], "requested_reviewers": [{"login": "fourth-dev"}],
+                   "created_at": "2026-12-15T09:00:00Z", "updated_at": "2026-12-15T09:00:00Z",
+                   "base": {"ref": "main"}, "head": {"ref": "cache"}}}}
+
+    def github_event(self):
+        from watch_sources import github as gh
+        src = gh.GitHubSource({"name": "gh-main", "kind": "github", "repos": ["acme/widget"]}, {}, {})
+        return src.map_event(json.loads(json.dumps(self.PAYLOAD)))
+
+    def test_github_source_fills_the_owner_fields(self):
+        ev = self.github_event()
+        self.assertEqual((ev.fields["author"], ev.fields["assignees"], ev.fields["reviewers"]),
+                         ("other-dev", ["third-dev"], ["fourth-dev"]))
+
+    def test_a_not_ours_pr_from_the_watcher_is_marked(self):
+        """The real path: the github source's event, through `fleet watch run` (a command feed replays it), to the
+        TASK-CANDIDATE WATCH sends DECIDE, through intake, to a marked call."""
+        ev = self.github_event().to_dict()
+        feed = os.path.join(self.state, "feed.jsonl")
+        with open(feed, "w") as f:
+            f.write(json.dumps(ev) + "\n")
+        self.write_json("watch.json", {
+            "me": ME, "defaults": {"pollSec": 900},
+            "sources": [{"name": "gh-main", "kind": "command", "argv": ["cat", feed], "timeoutSec": 10}],
+            "filters": [{"kind": "task-candidate", "when": {"type": ["pr.opened"]}}, {"kind": "fyi", "when": {"any": True}}]})
+        env = dict(os.environ, FLEET_STATE=self.state)
+        for k in ("FLEET_NAME", "FLEET_ROLE", "TMUX", "FLEET_DECIDE", "FLEET_ROUTE"):
+            env.pop(k, None)
+        import subprocess
+        r = subprocess.run([FLEET, "watch", "run", "--once", "--json"], env=env, capture_output=True, text=True,
+                           timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        lines = [ln for m in self.inbox("DECIDE") for ln in m["text"].split("\n") if ln.startswith("TASK-CANDIDATE")]
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].endswith(" author=other-dev assignee=third-dev reviewer=fourth-dev"), lines[0])
+        self.take(lines[0])
+        self.assertTrue(self.task_calls()[0]["question"].startswith("not yours: owner other-dev. "),
+                        self.task_calls()[0]["question"])
+
+    def test_actor_is_not_the_owner(self):
+        """Someone else approving the human's PR: the actor is other-dev, the author is the human."""
+        import fleet_watch as W
+        import fleet_watch_contract as C
+        ev = C.Event(eid=E_GH, source="gh-main", sourceKind="github", at="2026-12-15T09:00:00Z", type="pr.review.approved",
+                     ref=PR, actor="other-dev", fields={"author": "sam-gh"})
+        self.assertEqual(W.event_owners(ev), {"author": "sam-gh"})
+
+    def test_jira_custom_query_tickets_carry_the_assignee(self):
+        import fleet_pr_hosts as H
+        got = []
+
+        class FakeHttp:
+            def __init__(self, *a, **k):
+                pass
+
+            def get(self, path, params):
+                got.append(params)
+                return {"issues": [{"key": "ACME-7", "fields": {"summary": "fix it", "assignee": {"accountId": "acc-9"}}},
+                                   {"key": "ACME-8", "fields": {"summary": "nobody", "assignee": None}}]}
+        real = H._Http
+        H._Http = FakeHttp
+        try:
+            custom = H.tickets_jira({"api": "https://jira.example.invalid", "jql": "project = ACME"})
+            default = H.tickets_jira({"api": "https://jira.example.invalid"})
+        finally:
+            H._Http = real
+        self.assertIn("assignee", got[0]["fields"])
+        self.assertNotIn("assignee", got[1]["fields"])
+        self.assertTrue(H.task_candidate(custom[0]).endswith(" assignee=acc-9"), H.task_candidate(custom[0]))
+        self.assertTrue(H.task_candidate(custom[1]).endswith(" assignee="), "unassigned: known and empty, mark only")
+        self.assertNotIn("assignee", H.task_candidate(default[0]), "the default query is assigned-to-me already")
+
 class TestUnchanged(OwnerBase):
     def test_no_owner_fields_question_is_unchanged(self):
         self.identities()
@@ -199,6 +413,9 @@ class TestBuilder(unittest.TestCase):
         line = WC.task_candidate_line(E_APPROVED, PR, "approved", URL, owners={"author": "other-dev", "reviewer": "x"})
         self.assertTrue(line.endswith(" author=other-dev reviewer=x"), line)
         self.assertEqual(WC.parse_owner_keys(line.split(URL, 1)[1]), {"author": "other-dev", "reviewer": "x"})
+        line = WC.task_candidate_line(E_APPROVED, PR, "approved", URL, owners={"reviewer": ["a", "@b"], "assignee": ""})
+        self.assertTrue(line.endswith(" assignee= reviewer=a,b"), line)
+        self.assertEqual(WC.parse_owner_keys("assignee= reviewer=a,b"), {"assignee": "", "reviewer": "a,b"})
         self.assertEqual(WC.task_candidate_line(E_APPROVED, PR, "approved", URL),
                          'TASK-CANDIDATE %s %s "approved" %s' % (E_APPROVED, PR, URL), "no owners, same line as before")
 

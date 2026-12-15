@@ -1120,11 +1120,22 @@ def tickets_jira(cfg, env=None, state=None):
         raise HostError("jira ticket host needs api (https://<site>.atlassian.net)")
     http = _Http(api, cfg.get("auth"), env)
     jql = cfg.get("jql") or "assignee = currentUser() AND resolution = Unresolved ORDER BY updated DESC"
-    d = http.get("/rest/api/2/search", {"jql": jql, "fields": "summary,updated", "maxResults": 100}) or {}
+    custom = bool(cfg.get("jql"))  # issue #821: the default query is assigned-to-me; a custom one may not be
+    d = http.get("/rest/api/2/search", {"jql": jql, "fields": "summary,updated" + (",assignee" if custom else ""),
+                                        "maxResults": 100}) or {}
     web = (cfg.get("web") or api).rstrip("/")
-    return [{"ref": i["key"], "title": (i.get("fields") or {}).get("summary") or "",
-             "url": "%s/browse/%s" % (web, i["key"]), "updated": (i.get("fields") or {}).get("updated") or ""}
-            for i in d.get("issues") or [] if isinstance(i, dict) and i.get("key")]
+    out = []
+    for i in d.get("issues") or []:
+        if not (isinstance(i, dict) and i.get("key")):
+            continue
+        f = i.get("fields") or {}
+        t = {"ref": i["key"], "title": f.get("summary") or "", "url": "%s/browse/%s" % (web, i["key"]),
+             "updated": f.get("updated") or ""}
+        if custom:
+            a = f.get("assignee") if isinstance(f.get("assignee"), dict) else {}
+            t["assignee"] = a.get("accountId") or a.get("name") or a.get("emailAddress") or ""
+        out.append(t)
+    return out
 
 
 ADO_TICKET_FIELDS = ("System.Id", "System.Title", "System.ChangedDate")
@@ -1174,10 +1185,14 @@ TICKETS = {"github": tickets_github, "jira": tickets_jira, "ado": tickets_ado}
 
 
 def task_candidate(t):
-    """The one-line TASK-CANDIDATE form DECIDE's intake reads (#193)."""
+    """The one-line TASK-CANDIDATE form DECIDE's intake reads (#193). A ticket that names its assignee (a custom
+    Jira query; the default queries are assigned-to-me already) carries it as `assignee=` (#821); an unassigned one
+    carries an empty `assignee=`, which intake only marks, never hides."""
     import fleet_watch_contract as C
     ref = _one_word(t["ref"])
-    return C.task_candidate_line("ticket:" + ref, ref, _quote(t.get("title")) or "(no title)", t.get("url"))
+    owners = {"assignee": t.get("assignee") or ""} if "assignee" in t else None
+    return C.task_candidate_line("ticket:" + ref, ref, _quote(t.get("title")) or "(no title)", t.get("url"),
+                                 owners=owners)
 
 
 # ---------------------------------------------------------------- backoff and snapshot cache (issue #281)

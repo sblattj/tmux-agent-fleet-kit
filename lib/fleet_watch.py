@@ -539,6 +539,16 @@ def ask_question(ev):
     return q
 
 
+def event_owners(ev):
+    """Issue #821: the owner keys a TASK-CANDIDATE carries, from what the source already put in the event's fields:
+    author (author, else branchOwner), assignee (assignees, else assignee) and reviewer (reviewers, else reviewer).
+    Never the actor: the actor made the change (an approver, a merger), which says nothing about whose work it is."""
+    f = ev.fields or {}
+    pick = lambda *ks: next((f[k] for k in ks if f.get(k)), None)  # noqa: E731
+    return {k: v for k, v in (("author", pick("author", "branchOwner")), ("assignee", pick("assignees", "assignee")),
+                              ("reviewer", pick("reviewers", "reviewer"))) if v}
+
+
 def sender_of(ev):
     """Issue #230: LISTEN owns the call source, so a call event goes out as LISTEN; every other event as WATCH."""
     return LISTEN_NAME if getattr(ev, "origin", None) == "call" or getattr(ev, "sourceKind", None) == "call" \
@@ -1212,7 +1222,8 @@ class Engine:
                 else:
                     _open_decision(ask_question(ev), ev)
             elif ev.kind == C.KIND_TASK:
-                tasks.setdefault(who, []).append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url))
+                tasks.setdefault(who, []).append(C.task_candidate_line(ev.eid, ev.ref, ev.quote or ev.title, ev.url,
+                                                                       owners=event_owners(ev)))
             else:
                 fyis.setdefault(who, []).append(ev.eid)
             if ev.is_learn_item(min_score):

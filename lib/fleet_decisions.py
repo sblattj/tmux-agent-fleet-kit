@@ -1695,6 +1695,17 @@ def _task_text(cid, t):
                                                       cid, _items_line(t), LANES_HINT)
 
 
+def _tasks_text(cid, tmeta):
+    """Issue #821: what a yes forwards: one TASK line per eid (the call's own, then each merged candidate's), then
+    the items line and the lanes hint once, so one PR's state updates read as one item."""
+    tasks = [tmeta["task"]] + [t for t in tmeta.get("mergedTasks") or [] if isinstance(t, dict) and t.get("eid")]
+    if len(tasks) == 1:
+        return _task_text(cid, tasks[0])
+    lines = ['TASK %s %s "%s" %s by human:%s' % (t["eid"], t.get("ref") or "-", (t.get("quote") or "").replace('"', "'"),
+                                                t.get("url") or "-", cid) for t in tasks]
+    return "%s\n%s %s" % ("\n".join(lines), _items_line(tasks[0]), LANES_HINT)
+
+
 def picked_fix(answer, options, kind):
     """Issue #144: the solution number a `fix N: ...` pick names (by letter or text), or None."""
     if kind not in ("pick", "desk"):
@@ -1754,7 +1765,7 @@ def _settle_task(cid, tmeta, verbatim, kind, options):
     choice = choice_of(verbatim, options, kind)
     notes, res, fields = [], None, {"settledAt": mesh.now(), "choice": choice}
     if choice == "yes":
-        res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _task_text(cid, tmeta["task"]))
+        res = mesh.deliver(mesh.desk_name(), mesh.orch_name(), _tasks_text(cid, tmeta))
         fields.update({"forwardedAt": mesh.now(), "forwardResult": res})
     elif choice == "fix" and tmeta.get("solutions"):  # issue #144: a picked solution is the human's yes to it
         n = picked_fix(verbatim, options, kind)
@@ -1875,18 +1886,18 @@ def _intake_lines(text, out, desk, orch, probe_c):
                 _skip(out, "%s (already %s)" % (eid, dup[0]), "already a call: %s" % dup[0])
                 continue
             owners = candidate_owners(eid, line_owners)
-            owner = not_ours_owner(owners)
-            mode = not_ours_mode() if owner else None
+            own = ownership(owners, eid)
+            owner = own["owner"]
+            mode = (not_ours_mode() if own["sure"] else "mark") if owner else None
             if mode == "drop":
                 _skip(out, "%s %s (not yours)" % (eid, ref), "not yours: owner %s (intakeNotOurs=drop)" % owner)
                 continue
             if mode == "fyi":
                 _not_ours_fyi(eid, ref, quote, url, owner, out, desk, orch, probe_c)
                 continue
-            into = _open_call_for_ref(ref)
+            ask = ask_key(eid, ref, quote)
+            into = _merge_into_open_call(eid, ref, quote, url, ask, owner, desk, out)
             if into:
-                merged = list((calls_meta().get(into) or {}).get("merged") or []) + [eid]
-                _update_meta(into, {"merged": merged})
                 out.setdefault("merged", []).append({"eid": eid, "into": into})
                 continue
             ev = watch_event(eid) or {}
@@ -1907,6 +1918,10 @@ def _intake_lines(text, out, desk, orch, probe_c):
                 extra["owners"] = owners
             if owner:
                 extra["notOurs"] = owner
+                if own["why"]:
+                    extra["notOursWhy"] = own["why"]
+            if ask:
+                extra["ask"] = ask
             register_call(cid, "task-candidate", watch=w, task={"eid": eid, "ref": ref, "quote": quote,
                                                                  "url": w.get("url")}, **extra)
             out["calls"].append(cid)
@@ -1972,51 +1987,104 @@ def _intake_lines(text, out, desk, orch, probe_c):
 
 def candidate_owners(eid, line_owners=None):
     """Issue #821: a candidate's owner fields: the line's own keys, else the latest sidecar row for its eid
-    ($FLEET_STATE/decide/candidate-owners.jsonl). Only author, assignee and reviewer, each one clean login."""
+    ($FLEET_STATE/decide/candidate-owners.jsonl). Only author, assignee and reviewer; each value one login or a
+    comma list of them, "" when the producer knows the field is empty."""
     if line_owners:
         return dict(line_owners)
     hit = {}
     for rec in mesh._parse_lines(state_path(OWNER_SIDECAR)):
         if isinstance(rec, dict) and rec.get("eid") == eid:
-            hit = {k: WC.owner_value(rec.get(k)) for k in WC.OWNER_KEYS}
-    return {k: v for k, v in hit.items() if v}
+            hit = {}
+            for k in WC.OWNER_KEYS:
+                if k in rec:
+                    got = WC.owner_list(rec.get(k))
+                    if got is not None:
+                        hit[k] = ",".join(got)
+    return hit
 
 
-def human_identities():
-    """Issue #821: every name the box knows the human by, casefolded: decisions-ui.json intakeIdentities, watch.json
-    (else the shared sources.json) `me` names and ids, and each prSweep host's `me` and `account`."""
-    vals = list(load_config().get("intakeIdentities") or [])
+def _identity_config():
     p = WC.state_paths(mesh.state_dir())["config"]
     shared = state_path("sources.json")
     try:
         cfg = WC.load_config(shared if not os.path.exists(p) and os.path.exists(shared) else p)
     except (OSError, ValueError):
         cfg = {}
-    cfg = cfg if isinstance(cfg, dict) else {}
-    me = cfg.get("me") if isinstance(cfg.get("me"), dict) else {}
-    vals += list(me.get("names") or []) + list((me.get("ids") or {}).values() if isinstance(me.get("ids"), dict) else [])
-    sweep = cfg.get("prSweep") if isinstance(cfg.get("prSweep"), dict) else {}
-    for h in sweep.get("hosts") or []:
-        if isinstance(h, dict):
-            vals += [h.get("me"), h.get("account")]
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def _clean_ids(vals):
     out = set()
     for v in vals:
         if isinstance(v, str):
             c = WC.owner_value(v)
-            if c:
+            if c and "," not in c:
                 out.add(c.casefold())
     return out
 
 
-def not_ours_owner(owners):
-    """Issue #821: the owner to name when a candidate is not the human's (author, else assignee, else reviewer), or
-    None: no owner fields, no identities configured (intake cannot tell), or any field names the human."""
-    if not owners:
-        return None
-    ids = human_identities()
-    if not ids or any(v.casefold() in ids for v in owners.values()):
-        return None
-    return next(owners[k] for k in WC.OWNER_KEYS if owners.get(k))
+def identity_cover():
+    """Issue #821: (identities, kinds). identities: every name the box knows the human by, casefolded:
+    decisions-ui.json intakeIdentities, watch.json (else the shared sources.json) `me` names and ids, and each prSweep
+    host's `me` and `account`. kinds: the source kinds those identities surely cover: every kind ("*") once
+    intakeIdentities is set, else each kind with a `me.ids` entry or a prSweep host with `me` or `account`."""
+    own = _clean_ids(load_config().get("intakeIdentities") or [])
+    cfg = _identity_config()
+    me = cfg.get("me") if isinstance(cfg.get("me"), dict) else {}
+    ids = me.get("ids") if isinstance(me.get("ids"), dict) else {}
+    vals = list(me.get("names") or []) + list(ids.values())
+    kinds = {"*"} if own else set()
+    kinds.update(k for k, v in ids.items() if _clean_ids([v]))
+    sweep = cfg.get("prSweep") if isinstance(cfg.get("prSweep"), dict) else {}
+    for h in sweep.get("hosts") or []:
+        if isinstance(h, dict):
+            hv = [h.get("me"), h.get("account")]
+            vals += hv
+            if _clean_ids(hv):
+                kinds.add(str(h.get("kind") or "github"))
+    return own | _clean_ids(vals), kinds
+
+
+def human_identities():
+    return identity_cover()[0]
+
+
+def _is_me(login, ids):
+    c = login.casefold()
+    if c in ids:
+        return True
+    local = c.split("@")[0] if "@" in c[1:] else None  # an address matches its login part, and the other way round
+    return bool(local and local in ids) or any("@" in i[1:] and i.split("@")[0] == c for i in ids)
+
+
+def ownership(owners, eid=""):
+    """Issue #821: whose work a candidate is. {owner, sure, why}: owner names who it belongs to when no owner field
+    names the human (author, else assignee, else reviewer), None when it is ours or intake cannot tell (no owner
+    fields, no identities). sure is True only when hiding it is safe (intakeNotOurs fyi or drop): no owner field is
+    empty, an author or assignee is named, and the identities cover the candidate's source kind (intakeIdentities
+    set, or a me.ids entry or prSweep login for that kind). Otherwise it is only marked; why says what was missing."""
+    named = {k: WC.owner_list(v) or [] for k, v in (owners or {}).items() if k in WC.OWNER_KEYS}
+    ids, kinds = identity_cover()
+    if not ids or not any(named.values()):
+        return {"owner": None, "sure": False, "why": ""}
+    if any(_is_me(v, ids) for vs in named.values() for v in vs):
+        return {"owner": None, "sure": False, "why": ""}
+    owner = next(",".join(named[k]) for k in WC.OWNER_KEYS if named.get(k))
+    kind = (eid or "").split(":")[0]
+    why = []
+    empty = [k for k in WC.OWNER_KEYS if k in named and not named[k]]
+    if empty:
+        why.append("empty %s" % ", ".join(k + "=" for k in empty))
+    if not (named.get("author") or named.get("assignee")):
+        why.append("only a reviewer named")
+    if "*" not in kinds and kind not in kinds:
+        why.append("no identity for %s" % (kind or "this source"))
+    return {"owner": owner, "sure": not why, "why": "; ".join(why)}
+
+
+def not_ours_owner(owners, eid=""):
+    """Issue #821: the owner to name when a candidate is not the human's, or None (see ownership)."""
+    return ownership(owners, eid)["owner"]
 
 
 def not_ours_mode():
@@ -2024,18 +2092,63 @@ def not_ours_mode():
     return v if v in NOT_OURS_MODES else "mark"
 
 
-def _open_call_for_ref(ref):
-    """Issue #821: the open task-candidate call for this PR or issue ref (owner/repo#N), or None."""
-    if not _MERGE_REF.match(ref or ""):
+STATE_WORDS = frozenset(("opened", "reopened", "approved", "changes_requested", "dismissed", "merged", "closed",
+                         "released", "ready_for_review", "converted_to_draft", "transition", "transitioned"))
+
+
+def ask_key(eid, ref, quote):
+    """Issue #821: what a candidate asks, so two candidates merge only when they are the same ask on one ref.
+    "state": a state update about the ref (the eid's part after the ref names a state, e.g. approved or merged);
+    else "q:<normalized quote>": the same words asked again. None (never merges) when there is neither."""
+    e, r = (eid or "").casefold(), (ref or "").casefold()
+    i = e.find(":" + r + ":") if r else -1
+    if i >= 0 and set(re.split(r"[:./-]+", e[i + len(r) + 2:])) & STATE_WORDS:
+        return "state"
+    q = mesh._norm(quote)
+    return ("q:" + q) if q else None
+
+
+def _open_call_for_ref(ref, ask=None, owner=None):
+    """Issue #821: the open task-candidate call this candidate merges into: same owner/repo#N ref, same ask (see
+    ask_key; a call with no ask never merges), the same not-yours mark (both marked or both not), not settled."""
+    if not _MERGE_REF.match(ref or "") or not ask:
         return None
     want = ref.casefold()
     hits = [c for c, mm in calls_meta().items() if mm.get("kind") == "task-candidate" and not mm.get("settledAt")
-            and str((mm.get("task") or {}).get("ref") or "").casefold() == want]
+            and str((mm.get("task") or {}).get("ref") or "").casefold() == want and mm.get("ask") == ask
+            and bool(mm.get("notOurs")) == bool(owner)]
     if not hits:
         return None
     rows = {d.get("id"): d for d in mesh.decisions()}
     live = [c for c in hits if (rows.get(c) or {}).get("status") == "open"]
     return min(live, key=_idnum) if live else None
+
+
+def _merge_into_open_call(eid, ref, quote, url, ask, owner, desk, out):
+    """Issue #821: fold a same-ask candidate into the open call for its ref. Under the pick lock (a yes settling at the
+    same moment must see the merged eid, or must win first and leave this one to open its own call): revise the call
+    so its question shows the new quote, then add {eid, ref, quote, url} to its tasks. Returns the call id, or None
+    when there is no call to merge into or the revise was refused (the candidate then opens its own call)."""
+    lk = _lock()
+    try:
+        into = _open_call_for_ref(ref, ask, owner)
+        if not into:
+            return None
+        row = mesh.get_decision(into) or {}
+        q = '%s Also: "%s"' % (row.get("question") or "", quote)
+        try:
+            revise(into, question=q, why="merged candidate %s, the same ask on %s" % (eid, ref), by=desk,
+                   source="intake")
+        except ValueError as e:
+            out.setdefault("notes", []).append("not merged into %s (%s): %s opens its own call" % (into, e, eid))
+            return None
+        mm = calls_meta().get(into) or {}
+        _update_meta(into, {"merged": list(mm.get("merged") or []) + [eid],
+                            "mergedTasks": list(mm.get("mergedTasks") or []) + [
+                                _clean_task({"eid": eid, "ref": ref, "quote": quote, "url": url})]})
+        return into
+    finally:
+        lk.close()
 
 
 def _not_ours_fyi(eid, ref, quote, url, owner, out, desk, orch, probe_c):

@@ -297,7 +297,8 @@ class GitLabSource(Source):
                 tags.append("mention")
         fields = {"repo": pr["repo"], "number": pr["number"], "state": pr["state"], "flavor": self.flavor,
                   "targetBranch": pr["target"], "sourceBranch": pr["source"], "sha": pr["sha"],
-                  "draft": pr["draft"], "reviewers": pr["reviewers"]}
+                  "draft": pr["draft"], "reviewers": pr["reviewers"], "author": pr["author"],
+                  "assignees": pr["assignees"]}  # author and assignees: the owner keys of #821
         fields.update(extra_fields or {})
         at = at or pr["updatedAt"] or _iso(self.clock())
         return Event(

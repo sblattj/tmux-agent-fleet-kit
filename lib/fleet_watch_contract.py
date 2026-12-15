@@ -92,18 +92,36 @@ TASK_FORM = 'TASK-CANDIDATE <eid> <ref> "<quote>" <url>'  # the one form `fleet 
 # Issue #821: optional owner keys after the url, so intake can tell a candidate that is not the human's own work.
 OWNER_KEYS = ("author", "assignee", "reviewer")
 OWNER_FORM = "[author=<who>] [assignee=<who>] [reviewer=<who>]"
-OWNER_VALUE = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9._@+-]{0,99}$")  # one login or address, no quotes or spaces
+OWNER_VALUE = re.compile(r"^@?[A-Za-z0-9][A-Za-z0-9._@+:-]{0,99}$")  # one login, address or id, no quotes or spaces
+OWNER_MAX = 10  # logins in one comma list (reviewer=a,b,c)
+
+
+def owner_list(v):
+    """Issue #821: an owner value as a list of clean logins (leading @ dropped). Takes one login, a comma list
+    ("a,b") or a list; None when any entry is not one login. An empty value is [] (the field is known and empty)."""
+    items = v if isinstance(v, (list, tuple)) else str(v if v is not None else "").split(",")
+    out = []
+    for i in items:
+        i = str(i if i is not None else "").strip()
+        if not i:
+            continue
+        if not OWNER_VALUE.match(i):
+            return None
+        if i.lstrip("@") not in out:
+            out.append(i.lstrip("@"))
+    return out[:OWNER_MAX]
 
 
 def owner_value(v):
-    """A clean owner value (one token, leading @ dropped), or None when it is not one."""
-    v = str(v or "").strip()
-    return v.lstrip("@") if OWNER_VALUE.match(v) else None
+    """A clean owner value ("a" or "a,b"), or None when it is empty or not one login or a comma list of them."""
+    got = owner_list(v)
+    return ",".join(got) if got else None
 
 
 def parse_owner_keys(tail):
-    """The owner keys of a TASK-CANDIDATE after its url ("author=x reviewer=y") -> {key: value}. ValueError names
-    the bad word: an unknown key, a value that is not one login, or a key given twice."""
+    """The owner keys of a TASK-CANDIDATE after its url ("author=x reviewer=y,z") -> {key: value}. An empty value
+    (`assignee=`) is kept as "": the producer knows the field and it is empty. ValueError names the bad word: an
+    unknown key, a value that is not one login or a comma list of them, or a key given twice."""
     out = {}
     for word in (tail or "").split():
         k, sep, v = word.partition("=")
@@ -111,27 +129,32 @@ def parse_owner_keys(tail):
             raise ValueError("unknown word after the url: %r (only %s)" % (word[:40], ", ".join(k + "=" for k in OWNER_KEYS)))
         if k in out:
             raise ValueError("%s= given twice" % k)
-        clean = owner_value(v)
-        if not clean:
-            raise ValueError("%s= is not one login (letters, digits, . _ @ + -, at most 100)" % k)
-        out[k] = clean
+        got = owner_list(v)
+        if got is None or (v and not got):
+            raise ValueError("%s= is not a login or a comma list of them (letters, digits, . _ @ + : -, at most 100)" % k)
+        out[k] = ",".join(got)
     return out
 
 
 def task_candidate_line(eid, ref, quote, url, owners=None):
     """The one TASK-CANDIDATE form intake accepts (issue #193). WATCH builds every candidate with this: the quote
     loses its double quotes and line breaks, and an empty ref or url becomes "-", so the line always parses.
-    owners (issue #821): {author, assignee, reviewer} -> key=value words after the url; a value that is not one
-    login is left out, so the line still parses."""
+    owners (issue #821): {author, assignee, reviewer} -> key=value words after the url. A value is one login, a
+    comma list or a list; "" or [] writes `key=` (known and empty); None or a value that is not logins is left out,
+    so the line still parses."""
     eid = "".join(str(eid or "").split()).replace('"', "") or "-"
     ref = "".join(str(ref or "").split()).replace('"', "") or "-"
     quote = " ".join(str(quote or "").replace('"', "'").split()) or "-"
     url = "".join(str(url or "").split()).replace('"', "") or "-"
     line = 'TASK-CANDIDATE %s %s "%s" %s' % (eid, ref, quote, url)
     for k in OWNER_KEYS:
-        v = owner_value((owners or {}).get(k))
-        if v:
-            line += " %s=%s" % (k, v)
+        raw = (owners or {}).get(k)
+        if raw is None:
+            continue
+        got = owner_list(raw)
+        if got is None:
+            continue
+        line += " %s=%s" % (k, ",".join(got))
     return line
 
 

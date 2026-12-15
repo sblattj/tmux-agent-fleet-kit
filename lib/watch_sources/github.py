@@ -90,6 +90,15 @@ def _next_link(headers):
     return m.group(1) if m else None
 
 
+
+def _owner_fields(o):
+    """Issue #821: whose issue or PR this is, from the object the payload already carries: author (its user),
+    assignees and requested reviewers (logins). Only keys with a value; the watcher passes them on as owner keys."""
+    logins = lambda xs: [x.get("login") for x in xs or [] if isinstance(x, dict) and x.get("login")]  # noqa: E731
+    out = {"author": (o.get("user") or {}).get("login"), "assignees": logins(o.get("assignees")),
+           "reviewers": logins(o.get("requested_reviewers"))}
+    return {k: v for k, v in out.items() if v}
+
 class GitHubSource(Source):
     kind = "github"
 
@@ -368,6 +377,7 @@ class GitHubSource(Source):
                                     (p.get("label") or {}).get("name") or "")
             if is_pr:
                 fields.update({"base": (o.get("base") or {}).get("ref"), "head": (o.get("head") or {}).get("ref")})
+            fields.update(_owner_fields(o))
             quote = o.get("body") if action == "opened" else (o.get("title") or "")
             return self._event(repo, ref, at, type_, actor, ts, change, url=o.get("html_url") or "%s/%s/%s" % (
                 html, "pull" if is_pr else "issues", num), title=o.get("title"), quote=quote, fields=fields, tags=tags)
@@ -396,7 +406,8 @@ class GitHubSource(Source):
             return self._event(repo, ref, at, "pr.review.%s" % ("dismissed" if dismissed else state or action),
                                actor, ONCE if dismissed else r.get("submitted_at") or at, change,
                                url=r.get("html_url") or o.get("html_url") or "", title=o.get("title"),
-                               quote=r.get("body") or state, fields={"state": "dismissed" if dismissed else state})
+                               quote=r.get("body") or state,
+                               fields=dict(_owner_fields(o), state="dismissed" if dismissed else state))
 
         if t == "ReleaseEvent":
             r = p.get("release") or {}
