@@ -530,9 +530,13 @@ def wait_at(path):
         self.state_fixture()
         self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
 
-        def keys(table):
-            got = self.command(*self.tmux, "list-keys", "-T", table, "C-z", code=None)  # unbound: exit 1, no line
-            return " ".join(got.stdout.split()) if got.returncode == 0 else ""
+        def keys(table):  # the whole listing: tmux 3.7c prints nothing for `list-keys -T root C-z` (#809)
+            got = self.command(*self.tmux, "list-keys", code=None)
+            for raw in got.stdout.splitlines():
+                w = raw.split()
+                if w[:1] == ["bind-key"] and "-T" in w and w[w.index("-T") + 1:w.index("-T") + 3] == [table, "C-z"]:
+                    return " ".join(w)
+            return ""
         self.assertEqual(keys("root"), "")  # a fresh server lets Ctrl+Z through to the pane
         result = self.run_hook(tree)
         self.assertIn("migration: OK tmux Ctrl+Z block on the fleet server", result.stdout, result.stderr)

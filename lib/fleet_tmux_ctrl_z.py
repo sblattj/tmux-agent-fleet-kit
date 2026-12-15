@@ -69,15 +69,47 @@ class Server:
         return self.tm("has-session", "-t", "=%s" % self.session)[0] == 0
 
     def key(self, table):
-        """The C-z line in TABLE, whitespace folded, or "" when unbound (list-keys of an unbound key is an error)."""
-        return " ".join((self.out("list-keys", "-T", table, KEY) or "").split())
+        """The C-z line in TABLE, whitespace folded, or "" when unbound. It reads the whole listing and picks the line
+        itself: tmux 3.7c prints nothing for `list-keys -T root C-z` and exits 0 even while C-z is bound (#809), where
+        3.6 printed the one line. The folded line is the same either way, so markers recorded before still match."""
+        return table_key(self.out("list-keys") or "", table, KEY)
 
     def opt(self, name):
         return self.out("show-options", "-gqv", name) or ""
 
+    def opt_set(self, name):
+        """Whether the user option NAME exists at all (an empty value still counts; -v can't tell the two apart)."""
+        return bool((self.out("show-options", "-gq", name) or "").strip())
+
     def read(self):
-        """(root line, prefix line, root marker, prefix marker, prefix-was marker)."""
-        return self.key("root"), self.key("prefix"), self.opt(MARK), self.opt(MARK_PREFIX), self.opt(MARK_WAS)
+        """(root line, prefix line, root marker, prefix marker, prefix-was marker). A server the kit bound before #809
+        on tmux 3.7c holds the kit's bindings and @fleet-ctrl-z-prefix-was but no line markers, since the kit read its
+        own bindings back as unbound and stopped: those bindings are adopted as the kit's (see adopt)."""
+        root, pfx, mark, mark_p, was = (self.key("root"), self.key("prefix"), self.opt(MARK), self.opt(MARK_PREFIX),
+                                        self.opt(MARK_WAS))
+        if not (mark or mark_p) and self.opt_set(MARK_WAS):
+            mark, mark_p = adopt(root, pfx)
+        return root, pfx, mark, mark_p, was
+
+
+def table_key(listing, table, key):
+    """The line of LISTING (tmux list-keys output) that binds KEY in TABLE, whitespace folded, or ""."""
+    for raw in listing.splitlines():
+        words = raw.split()
+        if not words or words[0] != "bind-key" or "-T" not in words:
+            continue
+        i = words.index("-T")
+        if words[i + 1:i + 3] == [table, key]:
+            return " ".join(words)
+    return ""
+
+
+def adopt(root, pfx):
+    """(root marker, prefix marker) for a server where only the kit's @fleet-ctrl-z-prefix-was is set: each binding that
+    is still the kit's own command (the root display-message with the kit's text, prefix send-keys C-z) is the kit's."""
+    kit_root = "display-message" in root.split() and MESSAGE in root
+    kit_pfx = pfx.split()[-2:] == ["send-keys", KEY]
+    return (root if kit_root else ""), (pfx if kit_pfx else "")
 
 
 def stock(line):
@@ -129,7 +161,7 @@ def apply(server, want, dry=False):
         steps.append(ROOT_BIND)
     if dry:
         return "set", "tmux Ctrl+Z block already on the fleet server" if not steps else dry_line(steps)
-    if steps:
+    if steps or server.opt(MARK) != mark or server.opt(MARK_PREFIX) != mark_p:  # bound now, or adopted (#809)
         warn = run_steps(server, steps)
         if warn:
             return "warn", warn

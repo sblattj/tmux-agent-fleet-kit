@@ -28,6 +28,19 @@ from own_tmux import kill_own_tmux  # noqa: E402
 ROOT_LINE = "bind-key -T root C-z display-message \"Ctrl+Z is off (prefix + Ctrl+Z sends it)\""
 PREFIX_LINE = "bind-key -T prefix C-z send-keys C-z"
 CATV = "sh -c 'stty -isig; exec cat -v'"
+# the test's own reads go to the real tmux by absolute path, so the 3.7c stand-in below reaches only the helper
+REAL_TMUX = shutil.which("tmux") or "tmux"
+SHIM = os.path.join(ROOT, "test", "stubs", "tmux-listkeys-37c")
+
+
+def table_line(listing, table, key="C-z"):
+    """The line of a whole `list-keys` listing that binds KEY in TABLE, whitespace folded, or "". tmux 3.7c prints
+    nothing for `list-keys -T root C-z` even while C-z is bound (#809), so no read here asks tmux for one key."""
+    for raw in listing.splitlines():
+        w = raw.split()
+        if w[:1] == ["bind-key"] and "-T" in w and w[w.index("-T") + 1:w.index("-T") + 3] == [table, key]:
+            return " ".join(w)
+    return ""
 
 
 def wait_for(cond, secs=10.0):
@@ -69,7 +82,7 @@ class Base(unittest.TestCase):
             shutil.rmtree(self.tmuxdir, ignore_errors=True)
 
     def tmux_argv(self, sock):
-        return ["tmux", "-f", "/dev/null"] + (["-L", sock] if sock else [])
+        return [REAL_TMUX, "-f", "/dev/null"] + (["-L", sock] if sock else [])
 
     def tm(self, *args, sock="", check=True):
         sock = self.sock if sock == "" else sock
@@ -99,9 +112,9 @@ class Base(unittest.TestCase):
         return p.stdout.strip()
 
     def key(self, table, sock=""):
-        p = subprocess.run(self.tmux_argv(self.sock if sock == "" else sock) + ["list-keys", "-T", table, "C-z"],
+        p = subprocess.run(self.tmux_argv(self.sock if sock == "" else sock) + ["list-keys"],
                            env=self.env, capture_output=True, text=True)
-        return " ".join(p.stdout.split()) if p.returncode == 0 else ""
+        return table_line(p.stdout, table) if p.returncode == 0 else ""
 
     def opt(self, name, sock=""):
         return self.tm("show-options", "-gqv", name, sock=sock)
@@ -245,6 +258,76 @@ class Dedicated(Base):
 
     def test_no_server_is_a_no_op(self):
         self.assertIn("no fleet tmux server running", self.helper("apply"))
+
+
+class Tmux37c(Base):
+    """Issue #809: tmux 3.7c prints nothing for `list-keys -T root C-z` and exits 0 although C-z is bound. The helper
+    runs under test/stubs/tmux-listkeys-37c (first on PATH as tmux), which gives that output shape on any tmux; the
+    test's own reads go to the real tmux. NoShim below runs the same cases on the real tmux as the control."""
+    shim = True
+
+    def setUp(self):
+        super().setUp()
+        if self.shim:
+            bindir = os.path.join(self.tmp, "shim")
+            os.makedirs(bindir)
+            os.symlink(SHIM, os.path.join(bindir, "tmux"))
+            self.env.update(PATH=bindir + os.pathsep + self.env.get("PATH", ""), CZ_REAL_TMUX=REAL_TMUX)
+
+    def start_with_conf(self, conf):
+        path = os.path.join(self.tmp, "tmux.conf")
+        with open(path, "w") as f:
+            f.write(conf)
+        subprocess.run([REAL_TMUX, "-f", path, "-L", self.sock, "new-session", "-d", "-s", "czfleet", "cat"],
+                       env=self.env, check=True)
+        self.servers.append(self.sock)
+
+    def test_a_user_c_z_from_tmux_conf_is_kept(self):
+        self.start_with_conf("bind-key -n C-z display-message mine\n")
+        out = self.helper("apply")
+        self.assertIn("kept off: Ctrl+Z is already bound", out)
+        self.assertNotIn("WARN", out)
+        self.assertEqual(self.key("root"), "bind-key -T root C-z display-message mine")
+        self.assertEqual(self.key("prefix"), "bind-key -T prefix C-z suspend-client")
+
+    def test_block_is_confirmed_and_marked_then_off_takes_it_out(self):
+        self.start()
+        out = self.helper("apply")
+        self.assertIn("OK tmux Ctrl+Z block on the fleet server", out)
+        self.assertNotIn("not confirmed", out)
+        self.assertEqual((self.opt("@fleet-ctrl-z"), self.opt("@fleet-ctrl-z-prefix")), (ROOT_LINE, PREFIX_LINE))
+        self.assertIn("already on", self.helper("apply", "--dry-run"))
+        self.assertIn("(the kit's); prefix + Ctrl+Z: %s (the kit's)" % PREFIX_LINE, self.helper("status"))
+        self.assertIn("OK tmux Ctrl+Z block off", self.helper("apply", roles='tmux_ctrl_z = "off"\n'))
+        self.assertEqual(self.key("root"), "")
+        self.assertEqual(self.key("prefix"), "bind-key -T prefix C-z suspend-client")
+
+    def bitten(self, root=("display-message", "Ctrl+Z is off (prefix + Ctrl+Z sends it)")):
+        """What v1.0.27 left on a 3.7c server: both kit bindings and @fleet-ctrl-z-prefix-was, no line markers."""
+        self.start()
+        self.tm("bind-key", "-T", "prefix", "C-z", "send-keys", "C-z")
+        self.tm("set-option", "-g", "@fleet-ctrl-z-prefix-was", "suspend-client")
+        self.tm("bind-key", "-T", "root", "C-z", *root)
+
+    def test_a_server_bound_before_the_fix_is_adopted_and_off_takes_it_out(self):
+        self.bitten()
+        out = self.helper("apply")
+        self.assertIn("OK tmux Ctrl+Z block on the fleet server", out)
+        self.assertEqual((self.opt("@fleet-ctrl-z"), self.opt("@fleet-ctrl-z-prefix")), (ROOT_LINE, PREFIX_LINE))
+        self.assertIn("OK tmux Ctrl+Z block off", self.helper("apply", roles='tmux_ctrl_z = "off"\n'))
+        self.assertEqual(self.key("root"), "")
+        self.assertEqual(self.key("prefix"), "bind-key -T prefix C-z suspend-client")
+
+    def test_a_user_root_c_z_is_never_adopted(self):
+        self.bitten(root=("display-message", "mine"))
+        self.assertIn("kept off: Ctrl+Z is already bound", self.helper("apply"))
+        self.helper("apply", roles='tmux_ctrl_z = "off"\n')
+        self.assertEqual(self.key("root"), "bind-key -T root C-z display-message mine")
+
+
+class NoShim(Tmux37c):
+    """The control: the same cases on the real tmux, so the shim is the one factor that differs."""
+    shim = False
 
 
 class Shared(Base):

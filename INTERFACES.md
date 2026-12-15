@@ -2229,7 +2229,9 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   `apply` says so. Block: `bind-key -N <note> -T prefix C-z send-keys C-z` and `set-option -g @fleet-ctrl-z-prefix-was`
   (`suspend-client`, or empty when prefix C-z was unbound) first, then `bind-key -N <note> -T root C-z display-message
   'Ctrl+Z is off (prefix + Ctrl+Z sends it)'`, then `@fleet-ctrl-z` and `@fleet-ctrl-z-prefix` = tmux's `list-keys` line for
-  each, whitespace folded. A binding is the kit's while its line equals its marker. A root C-z that isn't the kit's, or a
+  each, whitespace folded, picked from the whole `list-keys` listing (tmux 3.7c prints nothing for `list-keys -T root
+  C-z`, #809). A binding is the kit's while its line equals its marker; with no line markers but `-was` set (bound before
+  #809 on 3.7c), a binding that is still the kit's own command is adopted as the kit's. A root C-z that isn't the kit's, or a
   prefix C-z that is neither the kit's nor `suspend-client`, is the human's: nothing is bound (printed `kept`). `off`:
   unbinds the kit's root C-z, puts the kit's prefix C-z back to `suspend-client` (or unbound, per `-was`), unsets the
   three markers; with no marker, nothing. No fleet server: nothing.

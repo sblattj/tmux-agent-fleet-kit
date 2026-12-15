@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+"""tmux 3.7c stand-in for issue #809: `list-keys` with a key argument prints nothing and exits 0, even while that key
+is bound, as tmux 3.7c does for `list-keys -T root C-z`. Every other command, and list-keys without a key, goes to the
+real tmux in $CZ_REAL_TMUX. Put this file's directory first on PATH, named tmux."""
+import os
+import sys
+
+real = os.environ["CZ_REAL_TMUX"]
+args = sys.argv[1:]
+i = 0
+while i < len(args) and args[i].startswith("-"):  # global flags; these take a value
+    i += 2 if args[i] in ("-L", "-S", "-f", "-c", "-T") else 1
+if i < len(args) and args[i] in ("list-keys", "lsk"):
+    rest, j, keys = args[i + 1:], 0, []
+    while j < len(rest):
+        if rest[j] in ("-T", "-P"):
+            j += 2
+        elif rest[j].startswith("-"):
+            j += 1
+        else:
+            keys.append(rest[j])
+            j += 1
+    if keys:
+        sys.exit(0)
+os.execv(real, [real] + args)

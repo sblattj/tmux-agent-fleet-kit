@@ -5,6 +5,7 @@
 ### Fixed
 
 - `fleet burn weekly`: a fresh agy reading made while the command runs counts as the current one even when agy usage takes past the second the report window ends at, instead of leaving the agy account with no reading (#808).
+- The Ctrl+Z block (#796) works on tmux 3.7c (fixes #809). tmux 3.7c prints nothing for `list-keys -T root C-z` and exits 0 even while C-z is bound, so the kit read both tables as unbound: it bound over a C-z from your tmux.conf, printed `WARN tmux Ctrl+Z block not confirmed` on every run, never recorded its markers, and `tmux_ctrl_z = "off"` could not take the block out. It now reads the whole `list-keys` listing and picks the `-T <table> C-z` line itself; on tmux 3.6 that folded line is the same as before, so markers already recorded still match. A server the kit bound before this fix on 3.7c (its bindings and `@fleet-ctrl-z-prefix-was` but no line markers) gets those bindings adopted when they are still the kit's own command, so `off` can remove them. New `test/stubs/tmux-listkeys-37c` gives the 3.7c output on any tmux.
 
 ## v1.0.27 (2026-12-15)
 
