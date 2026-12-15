@@ -123,15 +123,25 @@ class SideRunTest(unittest.TestCase):
         self.assertIn("hi", self.log_text(sid))
 
     def test_1a_returns_while_the_run_goes_on(self):
-        # Issue #15: "returns at once without waiting for the run". CMD outlives the call by seconds, so a `side run`
-        # that waited for it would show here as a long call and an ended row, however loaded the runner is.
-        r, took = self.run_side("sh", "-c", "sleep 8")
-        sid, kv = self.parse_out(r)
-        row = next((x for x in self._rows() if x["id"] == sid), None)
-        self.assertIsNotNone(row)
-        self.assertFalse(row.get("endedAt"), row)
-        os.kill(int(kv["pid"]), 0)  # raises if the child is already gone
-        self.assertLess(took, 8.0, "fleet side run took %.2fs, as long as its run" % took)
+        # Issue #15: "returns at once without waiting for the run". Checked on order, as test_1 is, not on a clock
+        # (#807): CMD runs until a gate file the test makes only after `side run` has returned, so a `side run` that
+        # waited for CMD never returns (TimeoutExpired, red). The old check, a `sleep 8` CMD and a call under 8 s, went
+        # red on a loaded Linux VM at 8.75 s with nothing wrong. CMD bounds itself at 120 s, well past the 60 s call.
+        gate = os.path.join(self.tmp, "gate")
+        held = 'i=0; while [ ! -e %s ] && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done' % shlex.quote(gate)
+        try:
+            try:
+                r, _ = self.run_side("sh", "-c", held, extra=("--bound", "5m"), timeout=60)  # no watcher kill in 60 s
+            except subprocess.TimeoutExpired:
+                self.fail("fleet side run did not return while its CMD was still held: it waits for CMD")
+            sid, kv = self.parse_out(r)
+            row = next((x for x in self._rows() if x["id"] == sid), None)
+            self.assertIsNotNone(row)
+            self.assertFalse(row.get("endedAt"), row)
+            os.kill(int(kv["pid"]), 0)  # raises if the child is already gone
+        finally:
+            with open(gate, "w"):
+                pass
 
     @unittest.skipUnless(HAS_WATCHER, "needs the #14 watcher (lib/fleet_side_watch.py)")
     def test_1b_parent_gets_one_inbox_line(self):
@@ -278,9 +288,15 @@ class SideRunTest(unittest.TestCase):
         self.assertEqual(row["status"], "done", row)
 
     def _paused_run(self):
-        """A run whose child ends with exit 7 once `go` exists, paused with SIGSTOP. Returns (sid, pid, go)."""
+        """A run whose child ends with exit 7 once `go` exists, paused with SIGSTOP. Returns (sid, pid, go).
+
+        The child is one process that never forks (issue #807). A `sh` loop around `sleep` failed now and then on
+        Linux with "the child never stopped": dash starts `sleep` with vfork, and a SIGSTOP to the group that lands
+        between vfork and exec stops the vfork child before its exec, so the parent sh waits in the kernel (ps state
+        D, wchan kernel_clone) for an exec that never comes and is never itself stopped (T)."""
         go = os.path.join(self.tmp, "go")
-        r, _ = self.run_side("sh", "-c", 'while [ ! -e "$1" ]; do sleep 0.05; done; exit 7', "sh", go)
+        r, _ = self.run_side(sys.executable, "-c", "import os, sys, time\n"
+                             "while not os.path.exists(sys.argv[1]):\n    time.sleep(0.05)\nsys.exit(7)", go)
         sid, kv = self.parse_out(r)
         pid = int(kv["pid"])
         self.addCleanup(self._cont, pid)
@@ -288,7 +304,10 @@ class SideRunTest(unittest.TestCase):
         end = time.monotonic() + 30  # a bound, not a wait: loaded hosts are slow (#738)
         while time.monotonic() < end and not self._stat(pid).startswith("T"):
             time.sleep(0.05)
-        self.assertTrue(self._stat(pid).startswith("T"), "the child never stopped")
+        if not self._stat(pid).startswith("T"):
+            ps = subprocess.run(["ps", "-o", "pid,ppid,pgid,stat,wchan,args", "-g", str(pid)], capture_output=True,
+                                text=True, timeout=10).stdout
+            self.fail("the child never stopped; its process group:\n%s" % ps)
         return sid, pid, go
 
     def test_8d_paused_child_stays_running_then_its_real_exit_is_recorded(self):
