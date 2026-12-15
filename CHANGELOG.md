@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v1.0.24 (2026-12-14)
+
 ### Fixed
 
 - The `tick-hooks` schedule job no longer writes `lib/__pycache__` into the kit when `PYTHONDONTWRITEBYTECODE` is set (fixes #797). `fleet tick` runs its Python through `pyh`, which calls `python3 -I`, and isolated mode ignores every `PYTHON*` variable; since #787 the schedule runs it every 120 s, so the migration rehearsal's "an update changes nothing" check saw new `.pyc` files whenever a run landed between its snapshots (v1.0.23's main and tag runs). `pyh` now passes `-B` when the variable is set; a box without it keeps its bytecode cache.
