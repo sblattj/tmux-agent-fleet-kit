@@ -89,7 +89,7 @@ addlane() { # name role sid [extra-json]
 mkt() {
   local sid=$1 owner=$2
   { [ "$owner" = - ] || printf '{"type":"session-owner","accountUuid":"%s","organizationUuid":"%s"}\n' "$owner" "$ORG"
-    printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "$ASKED"
+    printf '{"type":"user","message":{"role":"user","content":"%s"}}\n' "${USERMSG:-$ASKED}"
     printf '{"type":"assistant","isSidechain":false,"message":{"role":"assistant","content":[{"type":"text","text":"%s"},{"type":"tool_use","name":"Write","input":{"file_path":"%s","content":"x"}}],"usage":{"input_tokens":%s,"cache_read_input_tokens":%s,"cache_creation_input_tokens":%s,"output_tokens":10}}}\n' \
       "$SAID" "$TOUCHED" "${3:-100}" "${4:-0}" "${5:-0}"
   } > "$P/$sid.jsonl"
@@ -167,6 +167,39 @@ mkt "$(uid 33)" "$ACCT_B"; addlane FP3 worker "$(uid 33)"
 "$LC" handoff FP3 >/dev/null 2>&1; printf 'HAND-WRITTEN\n' >> "$(hf FP3)"
 reopen FP3 --fresh >/dev/null
 eq "(4) control, same account: an existing handoff is used as it is" 1 "$(grep -c HAND-WRITTEN "$(hf FP3)")"
+
+# a desk's pre-swap handoff, then reopen --fresh after the swap (the desk branch of cmd_reopen)
+rset AUTH '{"status":"parked","pane":""}'
+signin "$ACCT_A"; "$LC" handoff AUTH >/dev/null 2>&1; signin "$ACCT_B"
+eq "(4) setup: AUTH's pre-swap handoff quotes" quotes "$(kind "$(hf AUTH)")"
+reopen AUTH --fresh >/dev/null
+eq "(4) desk AUTH: reopen --fresh after the swap rewrites it to pointers only" pointers "$(kind "$(hf AUTH)")"
+
+# ============================================================ (5) a quoting handoff that quotes the pointer sentence
+# a goal-less lane fresh-started from a pointer handoff has that handoff's text as its last user message: the quoting
+# handoff then holds the sentence too, and must still count as quoting
+MARK="so this handoff carries no text from the old session"
+USERMSG="$ASKED Was: FS1. You are a fresh start of lane FS1 (cli=claude role=worker dir=x). The Claude login changed to another account, $MARK. Start from the goal file and your inbox" \
+  mkt "$(uid 41)" "$ACCT_A"
+addlane FS1 worker "$(uid 41)"
+signin "$ACCT_A"; "$LC" handoff FS1 >/dev/null 2>&1; signin "$ACCT_B"
+eq "(5) setup: FS1's quoting handoff holds the pointer sentence" "quotes 1" "$(kind "$(hf FS1)") $(grep -cF "$MARK" "$(hf FS1)")"
+reopen FS1 --fresh >/dev/null
+eq "(5) reopen --fresh after the swap still rewrites it to pointers only" pointers "$(kind "$(hf FS1)")"
+
+# ============================================================ (6) fleet desks up --handoff $FLEET_STATE/handoff
+printf '#!/usr/bin/env bash\nprintf "> "\nsleep 600\n' > "$T/bin/claude"
+chmod +x "$T/bin/claude"
+mkt "$(uid 51)" "$ACCT_A"; addlane INBOX inbox "$(uid 51)" '{"mode":"desk","status":"parked","pane":""}'
+signin "$ACCT_A"; "$LC" handoff INBOX >/dev/null 2>&1; signin "$ACCT_B"
+eq "(6) setup: INBOX's pre-swap handoff quotes" quotes "$(kind "$(hf INBOX)")"
+out=$(FLEET_CLAUDE_BIN=$T/bin/claude "$KIT/bin/fleet" desks up --only INBOX --handoff "$FLEET_STATE/handoff" --no-proof --dir "$W" 2>&1)
+eq "(6) desks up --handoff starts INBOX on its handoff" 1 "$(printf '%s\n' "$out" | grep -c '^INBOX picks up handoff .*/state/handoff/INBOX\.md$')"
+eq "(6) desks up --handoff after the swap rewrites it to pointers only" pointers "$(kind "$(hf INBOX)")"
+mkt "$(uid 52)" "$ACCT_B"; addlane OUTBOX outbox "$(uid 52)" '{"mode":"desk","status":"parked","pane":""}'
+"$LC" handoff OUTBOX >/dev/null 2>&1
+FLEET_CLAUDE_BIN=$T/bin/claude "$KIT/bin/fleet" desks up --only OUTBOX --handoff "$FLEET_STATE/handoff" --no-proof --dir "$W" >/dev/null 2>&1
+eq "(6) control, desks up --handoff same account: still quotes" quotes "$(kind "$(hf OUTBOX)")"
 
 echo "FAILS=$FAILS"
 [ "$FAILS" = 0 ]

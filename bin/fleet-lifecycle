@@ -43,6 +43,8 @@
 #   fleet handoff NAME                write $FLEET_STATE/handoff/NAME.md (first line "Was: NAME") from the transcript
 #   fleet handoff NAME --pointers     the same file with only the goal file and inbox pointers, no transcript text
 #                                     (the account dialog's fresh start under another Claude account, issue #792)
+#   fleet handoff NAME --if-account-changed   rewrite it (pointers only) only when NAME's Claude session ran under
+#                                     another account than the signed-in one and the file still quotes it (issue #799)
 #   fleet restore [--dry-run] [--no-proof]   bring a fleet back after a mass death (every lane SIGTERMed at once): write the
 #                                     missing or stale handoffs of dead desks, fleet desks up --resume --handoff (each
 #                                     desk resumes its own session id; one with no session starts fresh on its
@@ -1955,12 +1957,15 @@ def account_changed(e):
 
 
 def pointers_only(path):
-    """True when the handoff file at path is the pointer-only one (handoff_pointers wrote it)."""
+    """True when the handoff file at path is the pointer-only one: its second line is handoff_pointers' own opening
+    line. Matched by place, not anywhere in the file, since a quoting handoff can quote that very sentence (a goal-less
+    lane's last user message after an earlier fresh start)."""
     try:
         with open(path, errors="replace") as fh:
-            return POINTERS_MARK in fh.read(4096)
+            first, second = fh.readline(), fh.readline()
     except OSError:
         return False
+    return first.startswith("Was: ") and second.startswith("You are a fresh start of lane ") and POINTERS_MARK in second
 
 
 def cmd_acctstale(args):
@@ -2414,7 +2419,13 @@ cmd_handoff() {
     pyh handoff "$name" - || die "could not build a handoff for $name"
     return
   fi
-  case ${2:-} in --pointers) ptr=--pointers ;; '') ;; *) usage ;; esac  # issue #792: a fresh start under another account
+  case ${2:-} in
+    --pointers) ptr=--pointers ;;  # issue #792: a fresh start under another account
+    --if-account-changed)  # issue #799: rewrite only a handoff that quotes a session of another account than the signed-in one
+      pyh acctstale "$name" 2>/dev/null || { echo "OK handoff $name unchanged"; return 0; } ;;
+    '') ;;
+    *) usage ;;
+  esac
   lock_lane_command "$name" "$HERE/fleet-lifecycle" handoff "$@"
   mkdir -p "$STATE/handoff"
   out=$STATE/handoff/$name.md

@@ -462,7 +462,13 @@ handoff_for() { # desk -> its predecessor's handoff file in --handoff DIR, or no
   [ -n "$hdir" ] || return 0
   case $d in ROUTE) old=ORCHESTRATOR ;; DECIDE) old=DECISIONS ;; WATCH) old=LISTENER ;; *) old= ;; esac
   for f in "$hdir/$d.md" ${old:+"$hdir/$old.md"}; do
-    if [ -s "$f" ]; then printf '%s' "$f"; return 0; fi
+    [ -s "$f" ] || continue
+    # issue #799: a kit handoff ($FLEET_STATE/handoff, written by fleet handoff) that quotes a session started under
+    # another Claude account than the signed-in one is rewritten to the pointer-only one before a desk starts on it
+    if [ "$dry" != 1 ] && [ "$(cd "$hdir" 2>/dev/null && pwd -P)" = "$(cd "$STATE/handoff" 2>/dev/null && pwd -P)" ]; then
+      bash "$BINDIR/fleet-lifecycle" handoff "$(basename "$f" .md)" --if-account-changed >/dev/null 2>&1 || true
+    fi
+    printf '%s' "$f"; return 0
   done
 }
 
