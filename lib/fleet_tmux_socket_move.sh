@@ -23,6 +23,12 @@
 # backup and a rollback note next to the log, tmux -L <socket> kill-server, a wait until the old server pid has exited
 # and the socket answers no more (kill-server can return first; a server still up is a FAIL and nothing else runs),
 # fleet restore on the same socket, and one PASS/FAIL line each: socket, new-server, restore, doctor, ls.
+# Issue #790 (from PR #409): from the confirm to the end of the restore the restart holds lane starts
+# ($FLEET_STATE/locks/tmux-restart with this script's pid, lib/fleet_tmux_restart_hold.py): only its own restore (a
+# child of this process) starts lanes, desks or panes, and a message to a lane that is down waits in its inbox until a
+# follower wakes it after the restart. The hold is let go on every exit. The restore brings back every lane that had a
+# live pane before the stop (FLEET_RESTORE_WAS_LIVE), not only active-goal workers. The last line checks the model
+# gateway from a pane of the new server (lib/fleet_tmux_restart_gateway.py; SKIP with no gateway.json or no OpenCode).
 set -uo pipefail
 
 YES=0 MODE=move DRY=0 APPLY=0 BAD=0
@@ -122,6 +128,29 @@ if [ "$MODE" = restart ]; then
   export FLEET_TMUX_SOCKET=$SOCK
   T() { env -u TMUX tmux -L "$SOCK" "$@"; }  # the fleet's own server, always named by -L
   spid() { T display-message -p -t "=$SESS" '#{pid}' 2>/dev/null; }
+  check_gateway() { # issue #790: the model gateway from a pane of the new server; SKIP is no FAIL
+    local gw=$ROOT/lib/fleet_tmux_restart_gateway.py out wid bound n=0 res text
+    local cfg=${FLEET_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/fleet}
+    if [ ! -f "$cfg/gateway.json" ]; then say "SKIP gateway: not checked, no gateway.json in the fleet config dir"; return 0; fi
+    out=$STATE/log/tmux-socket-restart-$TS.gateway.json
+    bound=$(FLEET_CONFIG_DIR=$cfg python3 "$gw" bound 2>/dev/null) || bound=160
+    local a cmd= q="'\\''"  # the pane runs it with sh: plain single quotes, never bash's $'...'
+    for a in env FLEET_CONFIG_DIR="$cfg" FLEET_OPENCODE_BIN="${FLEET_OPENCODE_BIN:-}" PATH="$PATH" python3 "$gw" probe "$out"; do
+      cmd="$cmd '${a//\'/$q}'"
+    done
+    wid=$(T new-window -d -P -F '#{window_id}' -t "=$SESS:" -n gateway-check "$cmd" 2>&1) \
+      || { check gateway 0 "could not open a pane on the new server: $wid"; return 0; }
+    while [ ! -f "$out" ] && [ "$n" -lt $((bound * 4)) ]; do sleep 0.25; n=$((n + 1)); done
+    T kill-window -t "$wid" 2>/dev/null || true
+    if [ ! -f "$out" ]; then check gateway 0 "the check in a pane of the new server gave no result in ${bound}s"; return 0; fi
+    res=$(jq -r '.result // "FAIL"' "$out" 2>/dev/null) || res=FAIL
+    text=$(jq -r '.text // ""' "$out" 2>/dev/null) || text="unreadable result $out"
+    case $res in
+      PASS) check gateway 1 "$text" ;;
+      SKIP) say "SKIP gateway: $text" ;;
+      *) check gateway 0 "$text" ;;
+    esac
+  }
   if ! T has-session -t "=$SESS" 2>/dev/null; then
     say "The fleet is down: no tmux -L $SOCK server holds session $SESS, so there is nothing to restart."
     say "Bring it back with: fleet restore   (safe to rerun)"
@@ -138,11 +167,16 @@ if [ "$MODE" = restart ]; then
   T list-sessions 2>&1 || true
   say ""
   say "== steps"
-  say "  1. back up $ROSTER and write a rollback note under $STATE/log/"
+  say "  1. hold lane starts until the restore is done (issue #790: only the restart's own restore starts lanes, desks or"
+  say "     panes; a message to a lane that is down waits in its inbox and wakes it after), back up $ROSTER and write a"
+  say "     rollback note under $STATE/log/"
   say "  2. tmux -L $SOCK kill-server   (every lane and desk exits; their wrappers log the signal, which fleet restore reads)"
   say "  3. wait up to ${WAIT}s until server pid $OLDPID has exited and tmux -L $SOCK answers no more (a FAIL stops here)"
-  say "  4. fleet restore on tmux -L $SOCK   (desks up --resume, then every active-goal worker reopened on its session id)"
-  say "  5. verify: socket, new-server, restore, doctor, ls"
+  say "  4. fleet restore on tmux -L $SOCK   (desks up --resume, then every lane that had a live pane before step 2, and"
+  say "     every active-goal worker, reopened on its session id), then the hold is let go"
+  say "  5. verify: socket, new-server, restore, doctor, ls, gateway (from a pane of the new server; SKIP without gateway.json)"
+  hp=$(python3 "$ROOT/lib/fleet_tmux_restart_hold.py" pending 2>/dev/null) || hp=
+  [ -z "$hp" ] || say "NOTE another fleet tmux-socket restart is running (runner pid $hp): --apply refuses until it is done"
   # Issue #725: inside a systemd .service unit, step 4's new server starts in its own transient scope (bin/fleet tm ->
   # tm_exec -> lib/fleet_tmux_scope.sh run), so it outlives the unit. Check a scope can be made before step 2: when it
   # can't, stop here with the fleet still up, never after the kill-server.
@@ -172,15 +206,36 @@ if [ "$MODE" = restart ]; then
     exit 1
   fi
 
-  mkdir -p "$STATE/log" || die "can't make $STATE/log"
+  # issue #790: the hold, taken before anything else changes; one restart at a time
+  HOLD=$STATE/locks/tmux-restart HELD=0
+  mkdir -p "$STATE/locks" || die "can't make $STATE/locks"
+  if ! mkdir "$HOLD" 2>/dev/null; then
+    hp=$(python3 "$ROOT/lib/fleet_tmux_restart_hold.py" pending 2>/dev/null) || hp=
+    [ -z "$hp" ] || die "another fleet tmux-socket restart is running (runner pid $hp). Nothing done."
+    rm -rf "${HOLD:?}" && mkdir "$HOLD" 2>/dev/null || die "can't take the restart hold $HOLD. Nothing done."
+    say "(a hold left by a restart whose runner is gone was cleared)"
+  fi
+  HELD=1
+  release_hold() { if [ "$HELD" = 1 ]; then rm -rf "${HOLD:?}"; HELD=0; fi; }
+  echo "$$" > "$HOLD/pid" || { release_hold; die "can't write $HOLD/pid. Nothing done."; }
+
+  mkdir -p "$STATE/log" || { release_hold; die "can't make $STATE/log"; }
   TS=$(date -u +%Y%m%dT%H%M%SZ)
   LOG=$STATE/log/tmux-socket-restart-$TS.log
   BAK=$STATE/log/tmux-socket-restart-$TS.roster.json
   NOTE=$STATE/log/tmux-socket-restart-$TS.rollback.txt
   exec 3>&1 4>&2 > >(tee -a "$LOG") 2>&1
   TEEPID=$!
-  trap 'exec 1>&3 2>&4; wait "$TEEPID" 2>/dev/null' EXIT  # every line reaches the log and the terminal before exit
+  # the hold goes on every exit; every line reaches the log and the terminal before exit
+  trap 'release_hold; exec 1>&3 2>&4; wait "$TEEPID" 2>/dev/null' EXIT
   say "Log: $LOG"
+  say "OK hold: lane starts held while the restart runs ($HOLD, runner pid $$); messages to lanes that are down wait"
+  # issue #790: every lane with a live pane now comes back, whatever its goal says (fleet restore's FLEET_RESTORE_WAS_LIVE)
+  panes=$(T list-panes -a -F '#{pane_id} #{pane_dead}' 2>/dev/null | awk '$2 == 0 { print $1 }' | tr '\n' ' ')
+  WAS_LIVE=$(jq -r --arg p " $panes" 'to_entries[] | select((.value.status // "live") == "live")
+    | select((.value.pane // "") as $x | $x != "" and ($p | contains(" " + $x + " "))) | .key' "$ROSTER" 2>/dev/null | tr '\n' ' ')
+  WAS_LIVE=${WAS_LIVE% }
+  say "== lanes with a live pane before the stop (all of them come back): ${WAS_LIVE:-(none)}"
   say "== step 1: backup and rollback note"
   if [ -f "$ROSTER" ]; then cp -p "$ROSTER" "$BAK" || die "can't back up $ROSTER; nothing stopped"
   else BAK="(no roster file)"
@@ -193,7 +248,9 @@ A stopped tmux server can't be brought back as it was; the way back is the kit's
 If the restore did not finish:
   1. From a plain terminal outside tmux:  fleet tmux-socket   (want: tmux -L $SOCK)
   2. If roster.json was damaged, put the backup back first:  cp "$BAK" "$ROSTER"
-  3. fleet restore   (safe to rerun), then fleet doctor install and fleet ls
+  3. FLEET_RESTORE_WAS_LIVE="$WAS_LIVE" fleet restore   (safe to rerun; the list brings back every lane that had a
+     live pane before the stop, not only active-goal workers), then fleet doctor install and fleet ls
+The restart's hold on lane starts ($HOLD) ends with its process; a lock left behind holds nothing.
 If the old server never stopped (a FAIL at step 3), nothing was restored: find it with  tmux -L $SOCK display -p '#{pid}'
 and stop it with  tmux -L $SOCK kill-server  (always with -L $SOCK), then run fleet restore.
 EOF
@@ -225,8 +282,10 @@ EOF
   else say "WARN after ${WAIT}s lane processes still alive:$left; going on (fleet restore skips what it can't place)"
   fi
 
-  say "== step 4: fleet restore on tmux -L $SOCK"
-  rrc=0; kit restore || rrc=$?
+  say "== step 4: fleet restore on tmux -L $SOCK (every lane with a live pane before the stop: ${WAS_LIVE:-none})"
+  rrc=0; FLEET_RESTORE_WAS_LIVE=$WAS_LIVE kit restore || rrc=$?
+  release_hold
+  say "OK hold released: lane starts are open again; lanes that got a message meanwhile are woken by its follower"
 
   say ""
   say "== step 5: verify"
@@ -242,6 +301,7 @@ EOF
   say ""
   lrc=0; show_ls || lrc=$?
   check ls "$([ "$lrc" = 0 ] && echo 1 || echo 0)" "fleet ls exit $lrc"
+  check_gateway
   say ""
   if [ "$fails" = 0 ]; then say "DONE the fleet's tmux server is new: tmux -L $SOCK, pid $np. Attach: fleet attach"
   else say "DONE WITH $fails FAIL line(s). fleet restore is safe to rerun. Rollback note: $NOTE"

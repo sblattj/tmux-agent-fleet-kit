@@ -1328,6 +1328,18 @@ def bundle_lines(fs):
         return ["WARN bundle check: %s" % e]
 
 
+def tmux_restart_lines():
+    """Issue #790: a `fleet tmux-socket restart` holding lane starts, or a lock its gone runner left. Never fails tick."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or not os.path.isdir(os.path.join(STATE, "locks", "tmux-restart")):
+        return []
+    try:
+        return subprocess.run([sys.executable, os.path.join(lib, "fleet_tmux_restart_hold.py"), "tick"], capture_output=True,
+                              text=True, timeout=30, env=dict(os.environ, FLEET_STATE=STATE)).stdout.splitlines()
+    except Exception as e:  # bookkeeping: never breaks the tick
+        return ["WARN tmux restart lines: %s" % e]
+
+
 def acp_perm_lines():
     """Issue #292: 'WARN acp perm NAME: ...' per ACP lane whose perm log has downgrade, timed-out or no-option rows
     (lib/fleet_acp_perm.py tick_lines). Never fails tick."""
@@ -1539,6 +1551,8 @@ def cmd_tick_table(args):
         dl = desks_line(load_roster())
         if dl:
             print(dl)
+        for ln in tmux_restart_lines():
+            print(ln)
         for ln in acp_perm_lines():
             print(ln)
         for ln in stale_mesh_lines():
@@ -1568,6 +1582,8 @@ def cmd_tick_table(args):
     dl = desks_line(load_roster())
     if dl:
         print(dl)
+    for ln in tmux_restart_lines():
+        print(ln)
     for ln in bundle_lines(fs):
         print(ln)
     for ln in acp_perm_lines():
@@ -2186,6 +2202,7 @@ def cmd_restoreplan(args):
     gone, only_new = retired_desks(r)
     fdesks = roles_file_desks(only_new)
     unsure = off_damage()[1]
+    was_live = set((os.environ.get("FLEET_RESTORE_WAS_LIVE") or "").split())  # issue #790: fleet tmux-socket restart's list
     for name in sorted(r):
         e = r[name] or {}
         pane = e.get("pane") or ""
@@ -2223,6 +2240,8 @@ def cmd_restoreplan(args):
             action, why = "reopen", "parked by an earlier restore that did not finish"
         elif status != "live":
             action, why = "skip", "status " + status
+        elif name in was_live:
+            action, why = "restore", "had a live pane when fleet tmux-socket restart began (goal %s)" % gs
         elif role != "worker":
             action, why = "skip", "role " + role
         elif gs == "active":
@@ -2329,6 +2348,10 @@ cmd_handoff() {
 }
 
 park_sides() { # name [--keep-sides]
+  # issue #790: inside fleet tmux-socket restart's own restore the lane comes right back, so its side runs go on
+  if [ -d "$STATE/locks/tmux-restart" ] && FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_tmux_restart_hold.py" inside; then
+    echo "OK side runs of $1 left running: fleet tmux-socket restart brings $1 right back"; return 0
+  fi
   python3 "$HERE/../lib/fleet_side.py" stop-parent "$@" || echo "WARN could not stop side runs of $1" >&2
 }
 
@@ -2747,6 +2770,14 @@ cmd_reopen() {
     flog "$name reopen for a message refused: fleet desks restart in progress (runner pid $rp)"
     die "$name has a fleet desks restart in progress (runner pid $rp): not reopened for a message; the message waits in its inbox and the restart brings $name back"
   fi
+  # issue #790: nor while fleet tmux-socket restart holds lane starts; its follower wakes the lane after
+  if [ "$formsg" = 1 ] && [ "$natv" = 0 ] && [ -d "$STATE/locks/tmux-restart" ]; then
+    local srh=  # check exits 1 with the reason while the hold is on, 0 with nothing otherwise
+    if ! srh=$(FLEET_STATE="$STATE" python3 "$HERE/../lib/fleet_tmux_restart_hold.py" check --for-message); then
+      flog "$name reopen for a message refused: ${srh:-fleet tmux-socket restart in progress}"
+      die "$name: ${srh:-fleet tmux-socket restart in progress}"
+    fi
+  fi
   [ "$natv" = 1 ] || lock_lane_command "$name" "$HERE/fleet-lifecycle" reopen "${original_argv[@]}"
   if desk_is_off "$name"; then
     jq -e --arg d "$name" '.[$d].retired == true' "$STATE/desks-off.json" >/dev/null 2>&1 \
@@ -2941,7 +2972,7 @@ cmd_restore() {
     fi
   fi
 
-  echo "== lanes (live worker, goal active, pane dead: park, then reopen on its own session id)"
+  echo "== lanes (live worker, goal active or live before fleet tmux-socket restart, pane dead: park, then reopen on its own session id)"
   for n in $(printf '%s\n' "$plan" | jq -r 'select(.action == "restore" or .action == "reopen" or .action == "clear") | .name'); do
     case $(printf '%s\n' "$plan" | jq -r --arg n "$n" 'select(.name == $n) | .action') in
       restore)
