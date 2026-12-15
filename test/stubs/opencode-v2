@@ -8,6 +8,10 @@
 #                                 agent's shell commands inherit the password: $OC2_DIR/shellenv.<pid> is what they get
 #   --server U --session S [DIR]  the TUI: reads its session from the server, then stays up until it is stopped
 #   session export --standalone S the stored session as JSON
+#   acp                           the ACP agent (JSON-RPC on stdio). Like v2 it takes no --port: it reaches the server
+#                                 that $XDG_STATE_HOME/opencode/service.json names, and fails when that file is missing
+#                                 or its server does not answer. initialize, session/new|load, set_config_option mode
+#                                 (the session's agent), session/prompt (sent to the server's prompt route), cancel
 # The store is $OC2_DIR/store.json, shared by every server, like v2's. Agents come from $OC2_DIR/agents.json
 # ([{id, permissions: [{effect, ...}]}]). Like v2, POST /api/session accepts an agent that does not exist. A prompt that
 # starts with /goal sets the play-icon title only when $XDG_STATE_HOME/opencode/service.json names this server and its
@@ -21,6 +25,7 @@ STORE = os.path.join(D, "store.json")
 ROOT_FLAGS = {"--standalone": 0, "--server": 1, "--auto": 0, "--continue": 0, "-c": 0, "--session": 1, "-s": 1, "--prompt": 1}
 SERVE_FLAGS = {"--port": 1, "--hostname": 1, "--stdio": 0, "--service": 0}
 EXPORT_FLAGS = {"--standalone": 0}
+ACP_FLAGS = {"--login": 0}
 
 
 def parse(argv, flags, command):
@@ -146,6 +151,71 @@ def serve(argv):
     Server((o["--hostname"], port), H).serve_forever()
 
 
+def acp(argv):
+    o, _ = parse(argv, ACP_FLAGS, "opencode acp")
+    if "--login" in o:
+        print("stub: no login here", file=sys.stderr)
+        sys.exit(1)
+    svc = load(os.path.join(os.environ.get("XDG_STATE_HOME", "/nonexistent"), "opencode", "service.json"), {})
+    if not svc.get("url") or not svc.get("password"):
+        print("stub acp: no background service (no $XDG_STATE_HOME/opencode/service.json)", file=sys.stderr)
+        sys.exit(1)
+    tok = "Basic " + base64.b64encode(("opencode:" + svc["password"]).encode()).decode()
+
+    def call(method, path, body=None):
+        req = urllib.request.Request(svc["url"] + "/api" + path, method=method, headers={"Authorization": tok},
+                                     data=None if body is None else json.dumps(body).encode())
+        with urllib.request.urlopen(req, timeout=5) as r:
+            raw = r.read()
+        return json.loads(raw) if raw.strip() else {}
+
+    call("GET", "/info")  # the service must answer, or this agent never starts
+    record("acp", argv)
+
+    def send(m):
+        sys.stdout.write(json.dumps(m) + "\n")
+        sys.stdout.flush()
+
+    def mode_opt(sid):
+        cur = call("GET", "/session/" + sid)["data"].get("agent") or "build"
+        return [{"id": "mode", "category": "mode", "type": "select", "currentValue": cur,
+                 "options": [{"value": a["id"], "name": a["id"]} for a in call("GET", "/agent").get("data") or []]}]
+
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        m = json.loads(line)
+        meth, p, mid = m.get("method"), m.get("params") or {}, m.get("id")
+        try:
+            if meth == "initialize":
+                res = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "OpenCode", "version": "2.stub"}}
+            elif meth == "session/new":
+                sid = call("POST", "/session", {"location": {"directory": p.get("cwd")}})["data"]["id"]
+                res = {"sessionId": sid, "configOptions": mode_opt(sid)}
+            elif meth == "session/load":
+                res = {"configOptions": mode_opt(p["sessionId"])}
+            elif meth == "session/set_config_option" and p.get("configId") == "mode":
+                call("POST", "/session/%s/agent" % p["sessionId"], {"agent": p["value"]})
+                res = {"configOptions": mode_opt(p["sessionId"])}
+            elif meth == "session/prompt":
+                text = "".join(b.get("text", "") for b in p.get("prompt") or [] if b.get("type") == "text")
+                call("POST", "/session/%s/prompt" % p["sessionId"], {"text": text})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"], "update": {
+                    "sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ECHO: " + text}}}})
+                res = {"stopReason": "end_turn"}
+            elif meth == "session/cancel":
+                continue
+            elif mid is None:
+                continue
+            else:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "unknown method %s" % meth}})
+                continue
+            send({"jsonrpc": "2.0", "id": mid, "result": res})
+        except Exception as e:  # noqa: BLE001  a refused call answers an error, as v2 does
+            if mid is not None:
+                send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": str(e)}})
+
+
 def tui(argv):
     o, _ = parse(argv, ROOT_FLAGS, "opencode")
     tok = base64.b64encode(("opencode:" + os.environ.get("OPENCODE_PASSWORD", "")).encode()).decode()
@@ -163,6 +233,8 @@ if args == ["--help"]:
           "  --continue, -c\n  --session, -s string\n  --prompt string")
 elif args[:1] == ["serve"]:
     serve(args[1:])
+elif args[:1] == ["acp"]:
+    acp(args[1:])
 elif args[:2] == ["session", "export"]:
     _, rest = parse(args[2:], EXPORT_FLAGS, "opencode session export")
     print(json.dumps(load(STORE, {})[rest[0]]))
