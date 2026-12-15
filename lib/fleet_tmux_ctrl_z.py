@@ -89,6 +89,9 @@ class Server:
                                         self.opt(MARK_WAS))
         if not (mark or mark_p) and self.opt_set(MARK_WAS):
             mark, mark_p = adopt(root, pfx)
+            if mark_p and not was:
+                # that run read prefix C-z as unbound too, so it wrote an empty -was over stock suspend-client
+                was = STOCK
         return root, pfx, mark, mark_p, was
 
 
@@ -169,7 +172,10 @@ def apply(server, want, dry=False):
         root, pfx = server.key("root"), server.key("prefix")
         if not root or not pfx:
             return "warn", "WARN tmux Ctrl+Z block not confirmed: tmux lists no C-z binding after binding it"
-        warn = run_steps(server, [["set-option", "-g", MARK, root], ["set-option", "-g", MARK_PREFIX, pfx]])
+        marks = [["set-option", "-g", MARK, root], ["set-option", "-g", MARK_PREFIX, pfx]]
+        if ours_pfx:  # kept, not bound now: -was as read() gives it (an adopted one is fixed there, #809)
+            marks.append(["set-option", "-g", MARK_WAS, was])
+        warn = run_steps(server, marks)
         if warn:
             return "warn", warn
     return "set", "OK tmux Ctrl+Z block on the fleet server (Ctrl+Z is off in fleet panes; prefix + Ctrl+Z sends it)"

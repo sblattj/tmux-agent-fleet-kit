@@ -303,20 +303,30 @@ class Tmux37c(Base):
         self.assertEqual(self.key("prefix"), "bind-key -T prefix C-z suspend-client")
 
     def bitten(self, root=("display-message", "Ctrl+Z is off (prefix + Ctrl+Z sends it)")):
-        """What v1.0.27 left on a 3.7c server: both kit bindings and @fleet-ctrl-z-prefix-was, no line markers."""
+        """What v1.0.27 left on a 3.7c server: both kit bindings, @fleet-ctrl-z-prefix-was set but empty (that run read
+        the stock prefix suspend-client as unbound too), no line markers."""
         self.start()
-        self.tm("bind-key", "-T", "prefix", "C-z", "send-keys", "C-z")
-        self.tm("set-option", "-g", "@fleet-ctrl-z-prefix-was", "suspend-client")
-        self.tm("bind-key", "-T", "root", "C-z", *root)
+        self.tm("bind-key", "-N", "fleet: send a real Ctrl+Z to the pane (#796)", "-T", "prefix", "C-z", "send-keys",
+                "C-z")
+        self.tm("set-option", "-g", "@fleet-ctrl-z-prefix-was", "")
+        self.tm("bind-key", "-N", "fleet: Ctrl+Z is off in fleet panes (#796)", "-T", "root", "C-z", *root)
 
     def test_a_server_bound_before_the_fix_is_adopted_and_off_takes_it_out(self):
         self.bitten()
         out = self.helper("apply")
         self.assertIn("OK tmux Ctrl+Z block on the fleet server", out)
-        self.assertEqual((self.opt("@fleet-ctrl-z"), self.opt("@fleet-ctrl-z-prefix")), (ROOT_LINE, PREFIX_LINE))
+        marks = [self.opt(m) for m in ("@fleet-ctrl-z", "@fleet-ctrl-z-prefix", "@fleet-ctrl-z-prefix-was")]
+        self.assertEqual(marks, [ROOT_LINE, PREFIX_LINE, "suspend-client"])
         self.assertIn("OK tmux Ctrl+Z block off", self.helper("apply", roles='tmux_ctrl_z = "off"\n'))
         self.assertEqual(self.key("root"), "")
         self.assertEqual(self.key("prefix"), "bind-key -T prefix C-z suspend-client")
+
+    def test_off_straight_on_a_server_bound_before_the_fix(self):
+        self.bitten()
+        self.assertIn("OK tmux Ctrl+Z block off", self.helper("apply", roles='tmux_ctrl_z = "off"\n'))
+        self.assertEqual(self.key("root"), "")
+        self.assertEqual(self.key("prefix"), "bind-key -T prefix C-z suspend-client")
+        self.assertEqual(self.tm("show-options", "-gq", "@fleet-ctrl-z-prefix-was"), "")  # every marker gone
 
     def test_a_user_root_c_z_is_never_adopted(self):
         self.bitten(root=("display-message", "mine"))
