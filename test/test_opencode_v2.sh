@@ -14,6 +14,7 @@ no_host_tick "$T"
 export FLEET_TMUX_SOCKET=oc2test-$$ FLEET_TMUX_SESSION=oc2 FLEET_STATE=$T/state
 export FLEET_NO_DESKS=1 FLEET_SIDE_WATCH_SPAWN=0
 export FLEET_PROOF_TIMEOUT=20 FLEET_STOP_WAIT=1 XDG_CONFIG_HOME=$T/xdg
+export FLEET_OC_COMPACT_PLUGIN_DIR=$HERE/stubs/opencode-compact-plugin  # #704: no compact plugin refuses an opencode launch
 unset FLEET_ROLE FLEET_NAME TMUX FLEET_BIN OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_PASSWORD FLEET_ACP_AGENT_CMD
 W=$T/work; OC=$T/oc
 mkdir -p "$FLEET_STATE" "$W" "$OC" "$T/bin" "$XDG_CONFIG_HOME/opencode"
@@ -141,10 +142,29 @@ out=$("$FLEET" launch --cli opencode --dir "$W" OCM2 resume ses_GONE 2>&1); rc=$
 eq "resume of a missing session fails" 1 "$rc"
 t "and names it" has "$out" "never served session ses_GONE"
 
-# ---- (9) ACP needs v1
-out=$("$FLEET" launch --transport acp --cli opencode --dir "$W" OCA2 prompt hi 2>&1); rc=$?
-eq "--transport acp on v2 fails" 1 "$rc"
-t "with a clear message" has "$out" "needs OpenCode v1"
+# ---- (9) an ACP lane on v2 (issue #801): v2's `opencode acp` takes no --port and reaches the server its
+# $XDG_STATE_HOME/opencode/service.json names, so the kit starts the server and points the agent at it
+out=$("$FLEET" launch --transport acp --cli opencode --dir "$W" OCA2 goal "$T/cond.txt" 2>&1); rc=$?
+t "an ACP goal lane on v2 launches with its proof (exit 0)" test $rc -eq 0 || { printf '    %s\n' "$out"; tail -5 "$FLEET_STATE/acp/OCA2.host.log" 2>/dev/null | sed 's/^/    /'; }
+t "and reports its goal active" has "$out" "goal=active"
+ASID=$(row OCA2 session_id)
+eq "roster marks the v2 API" v2 "$(row OCA2 opencodeApi)"
+eq "roster marks the ACP transport" acp "$(row OCA2 transport)"
+eq "the session has the role agent" fleet-worker "$(ses "$ASID" '.[$s].info.agent')"
+t "the first message is the /goal line" has "$(ses "$ASID" '.[$s].messages[0].text')" "/goal finish the widget"
+t "the agent ran as v2's acp, with no v1 flag" grep -qx acp "$OC"/argv.acp.*
+t "no TUI for an ACP lane" bash -c '! grep -lx -- "$1" "$2"/argv.tui.* >/dev/null 2>&1' _ "$ASID" "$OC"
+ASVC=$FLEET_STATE/opencode/OCA2/opencode/service.json
+eq "its service.json is readable by the user only" 600 "$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$ASVC")"
+out=$("$FLEET" send OCA2 "ping over acp" 2>&1); rc=$?
+eq "a message to the ACP lane exits 0" 0 "$rc"
+t "it reached the session" until_ok bash -c 'jq -e --arg s "$1" "[.[\$s].messages[].text] | any(contains(\"ping over acp\"))" "$2"' _ "$ASID" "$OC/store.json"
+ASP=$(srvpid OCA2)
+t "control: its server is up" kill -0 "$ASP"
+out=$("$FLEET" stop OCA2 2>&1); rc=$?
+eq "stop exits 0" 0 "$rc"
+t "the server stopped with the lane" until_ok bash -c '! kill -0 "$1"' _ "$ASP"
+t "the password file is gone" until_ok test ! -e "$ASVC"
 
 # ---- (10) a killed pane takes its server with it
 SP=$(srvpid OCG2)

@@ -33,7 +33,7 @@ stubs=$tmp/stubs; mkdir -p "$stubs"
 export STUB_LOG=$tmp/argv.log FLEET_CDP_INSTALL=0
 cp "$ROOT/test/stubs/claude-plugin" "$stubs/claude"
 printf '#!/usr/bin/env bash\necho "codex $*" >> "$STUB_LOG"\nexit 0\n' > "$stubs/codex"
-printf '#!/usr/bin/env bash\necho "git $*" >> "$STUB_LOG"\nif [ "${1:-}" = -C ] && [ "${3:-}" = describe ]; then echo v1.5.3; exit 0; fi\nif [ "${1:-}" = clone ]; then for a in "$@"; do l=$a; done; mkdir -p "$l/.git"; fi\nexit 0\n' > "$stubs/git"
+printf '#!/usr/bin/env bash\necho "git $*" >> "$STUB_LOG"\nif [ "${1:-}" = -C ] && [ "${3:-}" = describe ]; then case $2 in *goal-pro-max*) echo v1.6.0;; *) echo v0.1.2;; esac; exit 0; fi\nif [ "${1:-}" = clone ]; then for a in "$@"; do l=$a; done; mkdir -p "$l/.git"; fi\nexit 0\n' > "$stubs/git"
 cat > "$stubs/agy" <<'EOF'
 #!/usr/bin/env bash
 # like agy 1.5.13: `agy mcp add NAME CMD ARGS...` writes $HOME/.gemini/config/mcp_config.json

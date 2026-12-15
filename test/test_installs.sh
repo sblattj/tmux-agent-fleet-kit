@@ -58,7 +58,12 @@ if [ "${1:-}" = clone ]; then
   last=""; for a in "$@"; do last=$a; done
   mkdir -p "$last/.git"; exit 0
 fi
-if [ "${1:-}" = -C ] && [ "${3:-}" = describe ]; then echo v1.5.3; exit 0; fi
+if [ "${1:-}" = -C ] && [ "${3:-}" = describe ]; then
+  # the tag a clone is at: STUB_GOAL_TAG / STUB_COMPACT_TAG, else the installer's pins
+  case $2 in *opencode-goal-pro-max-complete-plugin*) echo "${STUB_GOAL_TAG:-v1.6.0}" ;; *) echo "${STUB_COMPACT_TAG:-v0.1.2}" ;; esac
+  exit 0
+fi
+if [ "${1:-}" = -C ] && [ "${3:-}" = status ]; then printf '%s' "${STUB_DIRTY:-}"; exit 0; fi
 exit 0
 EOF
 chmod +x "$stubs"/*
@@ -304,9 +309,9 @@ h=$(newhome opencode)
 out=$(inst "$h" opencode.sh --bypass --prefix "$h/.local" 2>&1); rc=$?
 eq "opencode.sh first run exits 0" "$rc" 0
 cdir=$h/.config/opencode; pdir=$h/.local/share/opencode-goal-pro-max-complete-plugin; cpdir=$h/.local/share/opencode-compact-at-token-limit
-check "opencode: git clone pinned to v1.5.3 from the plugin repo" grep -qF "git clone --depth 1 --branch v1.5.3 https://github.com/sblattj/opencode-goal-pro-max-complete-plugin $pdir" "$STUB_LOG"
+check "opencode: git clone pinned to v1.6.0 from the plugin repo (OpenCode 2 support, #801)" grep -qF "git clone --depth 1 --branch v1.6.0 https://github.com/sblattj/opencode-goal-pro-max-complete-plugin $pdir" "$STUB_LOG"
 # One compactor: the compact plugin owns forced compaction, the goal plugin's compactAtTokens is 0.
-# goal-plugin.js v1.5.3 forcedCompactionAllowed needs compactAtTokens > 0; plugin options seed every goal.
+# goal-plugin.js (v1.5.3 on) forcedCompactionAllowed needs compactAtTokens > 0; plugin options seed every goal.
 ONE_COMPACTOR='[.plugin[] | if type == "array" then . else [., {}] end
   | if (.[0] | test("opencode-goal-pro-max-complete-plugin")) then (.[1].compactAtTokens // 200000) != 0
     elif (.[0] | test("opencode-compact-at-token-limit")) then ((.[1].limit // 175000) | tostring) != "0"
@@ -354,6 +359,23 @@ eq "opencode: git clone ran exactly twice (goal + compact) across two runs" "$(c
 out=$(inst "$h" opencode.sh --bypass --prefix "$h/.local" 2>&1)
 check "opencode: a rerun says the compact plugin is unchanged" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: compact plugin already cloned'" _ "$out"
 check "opencode: instructions entry still once after second run" jq -e --arg f "$h/.config/fleet/AGENTS.fleet.md" '[.instructions[] | select(. == $f)] | length == 1' "$cdir/opencode.json"
+# #801: a box cloned at the old pin moves to the new one on the next install; a clone with local changes is left alone
+: > "$STUB_LOG"
+out=$(STUB_GOAL_TAG=v1.5.3 inst "$h" opencode.sh --bypass --prefix "$h/.local" 2>&1); rc=$?
+eq "opencode: a rerun over an old goal plugin clone exits 0" "$rc" 0
+check "opencode: the old clone fetches the pinned tag" grep -qF "git -C $pdir fetch --depth 1 origin tag v1.6.0" "$STUB_LOG"
+check "opencode: the old clone checks out the pinned tag" grep -qF "git -C $pdir -c advice.detachedHead=false checkout --quiet v1.6.0" "$STUB_LOG"
+check "opencode: the update is reported" bash -c "printf '%s' \"\$1\" | grep -qF 'updated: goal plugin v1.5.3 -> v1.6.0'" _ "$out"
+eq "opencode: the compact plugin at its pin is not fetched" "$(count "git -C $cpdir fetch" "$STUB_LOG")" 0
+: > "$STUB_LOG"
+out=$(STUB_GOAL_TAG=v1.5.3 STUB_DIRTY=' M dist/goal-plugin.js' inst "$h" opencode.sh --bypass --prefix "$h/.local" 2>&1); rc=$?
+eq "opencode: a rerun over a changed old clone exits 0" "$rc" 0
+eq "opencode: a changed clone is not checked out" "$(count "checkout" "$STUB_LOG")" 0
+check "opencode: a changed clone is reported" bash -c "printf '%s' \"\$1\" | grep -qF 'has local changes'" _ "$out"
+: > "$STUB_LOG"
+out=$(inst "$h" opencode.sh --bypass --prefix "$h/.local" 2>&1)
+eq "control: a clone at the pin is not fetched" "$(count "fetch" "$STUB_LOG")" 0
+check "control: a clone at the pin says unchanged" bash -c "printf '%s' \"\$1\" | grep -q 'unchanged: goal plugin already cloned'" _ "$out"
 
 h=$(newhome opencode-nobypass)
 printf '{"theme":"x","plugin":["other"]}\n' > /dev/null
