@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `test/test_opencode_fresh.sh`, `test/test_opencode_resume.sh` and `test/test_opencode_park_unknown.sh` pass when run on their own on a box without the OpenCode compact plugin (fixes #803). Only `run_all.py` pointed `FLEET_OC_COMPACT_PLUGIN_DIR` at the test stub, so run alone every OpenCode launch in them was refused by the #704 check (33, 13 and 54 FAIL lines on a clean VM). Each now exports the stub dir at the top, as `test/roles_common.sh` (#742) and `test/test_opencode_noblock.sh` (#779) do; the #704 refusal is unchanged.
+
 ## v1.0.25 (2026-12-14)
 
 ### Fixed

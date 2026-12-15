@@ -4,6 +4,7 @@
 # opencode with bad answers (oc-bad). Exit 1 on any FAIL. OPU_TEST_FLEET runs it against an older tree.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd -P)
+export FLEET_OC_COMPACT_PLUGIN_DIR=${FLEET_OC_COMPACT_PLUGIN_DIR:-$HERE/stubs/opencode-compact-plugin}  # #803: alone (not via run_all.py), no compact plugin refuses every opencode launch (#704)
 FLEET=${OPU_TEST_FLEET:-$HERE/../bin/fleet}
 T=$(mktemp -d "${TMPDIR:-/tmp}/oputest.XXXXXX")
 . "$HERE/no_host_tick.sh"
