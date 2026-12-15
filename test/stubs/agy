@@ -25,6 +25,7 @@ if argv[:1] == ["usage"]:  # issue #662: `agy usage --json` prints $FLEET_AGY_US
     if not src or not os.path.isfile(src):
         print("Quota is not available when you connect with a GEMINI_API_KEY", file=sys.stderr)
         sys.exit(2)
+    time.sleep(float(os.environ.get("FLEET_AGY_USAGE_DELAY", "0")))  # issue #808: a slow agy usage crosses a second
     with open(src) as fh:
         sys.stdout.write(fh.read())
     sys.exit(int(os.environ.get("FLEET_AGY_USAGE_RC", "0")))

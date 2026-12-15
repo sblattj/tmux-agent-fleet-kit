@@ -115,6 +115,14 @@ class Burn(unittest.TestCase):
         self.assertIn("5-hour limit: 50% left", text)
         self.assertIn("agy-claude-and-gpt weekly limit: unknown", text)
 
+    def test_burn_weekly_keeps_a_reading_that_lands_in_a_later_second(self):
+        # issue #808: the window ends at the second the command started; a fresh agy reading made during the command
+        # (here 1.2 s later, as on a slow runner) is still the current reading, never dropped as after the window
+        reset_state(agy_lane(), usage(gemini_left=0.25))
+        p = run("burn", "weekly", "--json", FLEET_AGY_USAGE_DELAY="1.2")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(json.loads(p.stdout)["accounts"]["agy-gemini"]["remainingPercent"], 25.0)
+
     def test_burn_says_why_when_agy_shows_no_quota(self):
         reset_state(agy_lane(), None)  # the stub exits 2, as agy does on an API-key login
         acct = json.loads(run("burn", "--json").stdout)["account"]

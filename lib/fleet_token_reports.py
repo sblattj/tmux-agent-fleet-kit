@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import time
 
 import fleet_agy_quota as agy_quota
 import fleet_burn as burn
@@ -261,8 +262,13 @@ def weekly_report(since, until, now, source, all_history):
     _, _, codex = burn.codex_read(set(), now, since=since, include_archive=True, usage=False)
     claude = burn.claude_limit_sample()
     accounts = {"codex": codex, "claude": [claude] if claude else []}
-    for name, samples in agy_quota.weekly_samples().items():  # issue #662
-        accounts.setdefault(name, []).extend(samples)
+    agy = agy_quota.weekly_samples()  # issue #662
+    live_end = time.time()  # issue #808: agy usage may run past the second the window ends at
+    for name, samples in agy.items():
+        # a reading made while this command ran is the current one: with a window that ends now, count it at the end
+        accounts.setdefault(name, []).extend(
+            (until, used, resets) if until >= int(now) and until < at <= live_end else (at, used, resets)
+            for at, used, resets in samples)
     unavailable = []
     for path, label in ((store_path(), "local history"), (source, "external source")):
         if not path:

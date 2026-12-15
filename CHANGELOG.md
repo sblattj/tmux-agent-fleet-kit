@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- `fleet burn weekly`: a fresh agy reading made while the command runs counts as the current one even when agy usage takes past the second the report window ends at, instead of leaving the agy account with no reading (#808).
+
 ## v1.0.27 (2026-12-15)
 
 ### Added
