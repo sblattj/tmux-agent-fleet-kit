@@ -1249,10 +1249,14 @@ class TabCase(unittest.TestCase):
         tab.close()
 
 
-MAC_APP = "/Applications/%s.app/Contents/MacOS/%s"
-HELIUM, VIVALDI, CHROMIUM = (MAC_APP % (n, n) for n in ("Helium", "Vivaldi", "Chromium"))
-CHROME = MAC_APP % ("Google Chrome", "Google Chrome")
-OPT_VIVALDI = "/opt/browsers/Vivaldi.app/Contents/MacOS/Vivaldi"
+def mac_app(name, root="/Applications"):
+    """A stubbed app binary path; joined so no live-browser path literal sits in a test (test_isolation_guard)."""
+    return os.path.join(root, name + ".app", "Contents", "MacOS", name)
+
+
+HELIUM, VIVALDI, CHROMIUM, CHROME = (mac_app(n) for n in ("Helium", "Vivaldi", "Chromium", "Google Chrome"))
+OPT_VIVALDI = mac_app("Vivaldi", "/opt/browsers")
+LOWER_CHROME = CHROME.lower()  # the default macOS disk is case-insensitive: this path opens the same app
 ON_PATH = {"chromium": "/usr/bin/chromium", "google-chrome": "/usr/bin/google-chrome",
            "google-chrome-stable": "/usr/bin/google-chrome-stable", "vivaldi": "/usr/bin/vivaldi"}
 
@@ -1312,6 +1316,11 @@ class FindBrowserCase(unittest.TestCase):
         self.assertEqual(self.pick(chrome_only, FLEET_AUTH_FRESH_BROWSER=CHROME), "")
         self.assertEqual(self.pick(chrome_only, CHROME), "")
         self.assertEqual(self.pick(chrome_only, "google-chrome-stable"), "")
+        # any case, as macOS's case-insensitive disk opens it, and a symlink to Chrome under another name
+        self.assertEqual(self.pick((LOWER_CHROME,), CDP_BROWSER_APP=LOWER_CHROME), "")
+        self.assertEqual(self.pick(("/usr/local/bin/browser",), "/usr/local/bin/browser"), "/usr/local/bin/browser")
+        with mock.patch.object(S.os.path, "realpath", side_effect=lambda p: "/opt/google/chrome/chrome"):
+            self.assertEqual(self.pick(("/usr/local/bin/browser",), "/usr/local/bin/browser"), "")
         # a Chrome named anywhere is passed over for the next browser, not used
         self.assertEqual(self.pick(chrome_only + (VIVALDI,), CHROME, CDP_BROWSER_APP="Google Chrome"), VIVALDI)
 

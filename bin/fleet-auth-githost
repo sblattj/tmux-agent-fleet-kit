@@ -572,8 +572,13 @@ def app_binary(name):
 
 
 def is_chrome(path):
-    """Google Chrome, which the fresh profile never uses (#815): the macOS app or a google-chrome* command."""
-    return "Google Chrome" in path or os.path.basename(path).lower().startswith(("google-chrome", "chrome.exe"))
+    """Google Chrome, which the fresh profile never uses (#815): the macOS app, a google-chrome* command or Linux's
+    /opt/google/chrome, in any case (the default macOS disk is case-insensitive) and through symlinks."""
+    for p in {path, os.path.realpath(path)}:
+        low = p.lower()
+        if "google chrome" in low or "/google/chrome/" in low or os.path.basename(low).startswith("google-chrome"):
+            return True
+    return False
 
 
 def find_browser(explicit=""):
