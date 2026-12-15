@@ -1291,8 +1291,8 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   other hook that runs `send-keys`, `send-prefix`, `paste-buffer`, `pipe-pane` or `source-file`; and an attached, non-control client on that pane, active
   within `FLEET_INFO_PANE_ACTIVE_SECS` (default 3) of the typing, with no lane, tmux pane or `FLEET_ROLE` above it. A refusal
   is `FAIL VERB: refused from the info pane: REASON`, exit 1, nothing recorded. A refusal of keys or of the caller (Q989)
-  also appends `{id, at, t, code, draft, source, told}` to `outbox/info-pane-alerts.jsonl` (code one of `keys`, `hooks`,
-  `tamper`, `client`, `turn`, `caller`) and sends DECIDE one line from `INFO` (a fixed reason and the draft id, at most one
+  also appends `{id, at, t, code, draft, source, told, why}` to `outbox/info-pane-alerts.jsonl` (code one of `keys`, `hooks`,
+  `tamper`, `client`, `turn`, `caller`, `read`; `why` a fixed cause token such as `read-hooks` or `hook-foreign`, #811) and sends DECIDE one line from `INFO` (a fixed reason and the draft id, at most one
   per reason in 60 seconds); the info pane shows a red banner for each new row. The approval row adds `frontend: "info-pane"`;
   `mark-sent` records `sentBy: "info-pane"` and asks first, exactly as from DECIDE.
 - `hand-sent ID` (#731): the live OUTBOX desk only, for a Send OUTBOX pressed by hand in its own tab. Needs the card shown

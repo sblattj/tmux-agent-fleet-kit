@@ -75,7 +75,7 @@ ALERT_REASONS = {
     "client": "keys from a terminal that is no person's",
     "turn": "a send with no turn the info pane recorded",
     "caller": "a send run --from-info-pane by something other than the info pane",
-    "read": "a tmux read its key check needs failed or timed out twice in a row",
+    "read": "a key check it could not finish (a tmux read failed or timed out)",
 }
 # issue #811: the cause an alert row keeps (`why`), a fixed token, never text from a hook's command
 WHY = re.compile(r"[a-z][a-z-]{0,39}")
@@ -116,7 +116,17 @@ def install_hooks(tm=own_tmux):
         args += [";", "set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), HOOK_COMMAND]
     for h, cmd in WATCH_HOOKS:
         args += [";", "set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), cmd]
-    return tm(*args) is not None
+    if tm(*args) is not None:
+        return True
+    # a tmux that refuses the list: the separate calls, as before #811 (a live pane can then see a short gap)
+    ok = True
+    tm("set-hook", "-gu", "after-set-option[%d]" % HOOK_INDEX)
+    tm("set-option", "-gu", TAMPER)
+    for h in HOOKS:
+        ok = tm("set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), HOOK_COMMAND) is not None and ok
+    for h, cmd in WATCH_HOOKS:
+        ok = tm("set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), cmd) is not None and ok
+    return ok
 
 
 def counter(tm, pane):
@@ -190,21 +200,21 @@ def mark_state(tm, pane):
     'read' when a tmux read failed or timed out (the pane re-reads before it alerts), 'tamper' or 'hooks' for a real
     problem, and why is a fixed cause token for the alert row."""
     out = tm("show-options", "-p", "-q", "-v", "-t", pane, COUNTER)
-    if out is None:
-        return None, "read", "read-counter"
-    c = out.strip() or "0"
     t = tm("show-options", "-g", "-q", "-v", TAMPER)
-    if t is None:
-        return None, "read", "read-tamper"
-    if "o" in t.strip():
+    if t is not None and "o" in t.strip():  # a real problem wins over a failed read in the same sample
         return None, "tamper", "tamper-set"
-    if not c.isdigit():
+    if t is None:  # the server didn't answer: no more reads this sample (each can take the 5 s timeout)
+        return None, "read", "read-tamper"
+    c = None if out is None else out.strip() or "0"
+    if c is not None and not c.isdigit():
         return None, "tamper", "counter-not-a-number"
     kind, _ = hooks_state(tm, pane)
+    if kind and kind != "read":
+        return None, "hooks", "hook-" + kind
+    if c is None:
+        return None, "read", "read-counter"
     if kind == "read":
         return None, "read", "read-hooks"
-    if kind:
-        return None, "hooks", "hook-" + kind
     prefixes = [(tm("show-options", "-g", "-q", "-v", o) or "").strip() for o in ("prefix", "prefix2")]
     return "|".join([c, t.strip()] + prefixes), None, None
 
@@ -406,7 +416,9 @@ def require_keys(tm, pane, mark, typed_at):
                       "tamper")
     # the mark first (Q989): a prefix changed since the prompt opened is a send-prefix attack and raises the alert;
     # a prefix that types, set before it opened, is the human's own setting and a plain refusal
-    now = mark_now(tm, pane)
+    now, cause, _ = mark_state(tm, pane)
+    if now is None and cause == "read":  # issue #811: still refused, coded as the read it is
+        raise Refused("a tmux read the key check needs failed or timed out; type it again in a second", "read")
     if now is None or not isinstance(mark, str) or now != mark:
         raise Refused("keys were put into the info pane by a tmux command (send-keys, paste-buffer, pipe-pane, "
                       "set-hook or a prefix change), not typed; type it again yourself", "keys")

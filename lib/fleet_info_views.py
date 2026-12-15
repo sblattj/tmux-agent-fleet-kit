@@ -698,16 +698,17 @@ class OutboxView(PlainView):
         # Q989: the red alert for what the pane itself sees while nobody types a send: the mark lost (a foreign hook
         # that can type, the kit's hooks gone, its key options set) or the key counter moved (keys a tmux command
         # put in). Once per change, never per tick.
-        last = sub["lastMark"]
+        last, last_cause = sub["lastMark"], sub.get("lastCause")
         if value is None and cause == "read" and not sub.get("readRetry"):
             # issue #811: a tmux read failed or timed out. The mark is dropped above; the last good one stays, so the
             # next sample re-reads and still sees a counter that moved meanwhile. A second failure in a row alerts.
             sub["readRetry"] = True
             return
         sub["readRetry"] = False
-        sub["lastMark"] = value
+        sub["lastMark"], sub["lastCause"] = value, cause
         code = None
-        if value is None and last is not None:
+        if value is None and (last is not None or (last_cause == "read" and cause in ("hooks", "tamper"))):
+            # a real problem found after a 'read' alert still alerts
             code = cause or "hooks"
         elif value is not None and last not in (None, "unset") and value.split("|")[0] != last.split("|")[0]:
             code, why = "keys", None

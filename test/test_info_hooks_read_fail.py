@@ -157,6 +157,49 @@ class ReadFail(unittest.TestCase):
         self.assertEqual(self.rows(), [("hooks", "hook-foreign")])
         print("PASS a foreign hook found on the re-read raises 'hooks'")
 
+    def test_a_real_problem_after_a_read_alert_still_alerts(self):
+        for name, code in (("foreign", "hooks"), ("tamper", "tamper")):
+            self.setUp()
+            self.tick()
+            self.tm.fail = {"counter"}
+            self.tick()
+            self.tick()
+            self.tm.fail = set()
+            if name == "foreign":
+                self.tm.foreign = "after-select-pane[9] send-keys -t %1 x Enter\n"
+            else:
+                self.tm.tamper = "o"
+            self.tick()
+            self.tick()
+            self.assertEqual([c for c, _ in self.rows()], ["read", code], name)
+        print("PASS a foreign hook or the tamper mark found after a 'read' alert raises its own alert, once")
+
+    def test_a_real_problem_wins_over_a_failed_read_in_the_same_sample(self):
+        for name, code, why in (("tamper", "tamper", "tamper-set"), ("foreign", "hooks", "hook-foreign"),
+                                ("missing", "hooks", "hook-missing")):
+            self.setUp()
+            self.tick()
+            self.tm.fail = {"counter"}
+            if name == "tamper":
+                self.tm.tamper = "o"
+            elif name == "foreign":
+                self.tm.foreign = "after-select-pane[9] send-keys -t %1 x Enter\n"
+            else:
+                self.tm.kit = False
+            self.assertIsNone(self.tick())
+            self.assertEqual(self.rows(), [(code, why)], name)
+        print("PASS the tamper mark, a foreign hook or a missing kit hook alerts at once even when the counter read "
+              "fails in the same sample")
+
+    def test_require_keys_codes_failed_counter_and_tamper_reads_as_read(self):
+        mark = ips.mark_now(self.tm, "%1")
+        for read in ("counter", "tamper"):
+            self.tm.fail = {read}
+            with self.assertRaises(ips.Refused) as e:
+                ips.require_keys(self.tm, "%1", mark, time.time())
+            self.assertEqual(e.exception.code, "read", read)
+        print("PASS a send whose counter or tamper read fails is refused, coded 'read'")
+
     def test_the_first_read_failing(self):
         self.tm.fail = {"hooks"}
         self.assertIsNone(self.tick())
@@ -217,6 +260,15 @@ class ServerModel:
 
 
 class Reinstall(unittest.TestCase):
+    def test_a_tmux_that_refuses_the_list_still_gets_the_hooks(self):
+        server = ServerModel()
+
+        def tm(*args):
+            return None if ";" in args else server.run(*args)
+        self.assertTrue(ips.install_hooks(tm))
+        self.assertEqual(ips.hooks_ok(server.read, "%1"), (True, ""))
+        print("PASS a tmux that refuses the one command list gets the hooks from separate calls")
+
     def test_a_live_pane_never_sees_a_kit_hook_missing_while_another_pane_installs(self):
         server = ServerModel()
         ips.install_hooks(server.run)
