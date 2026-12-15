@@ -41,6 +41,8 @@
 #                                     forgets (7) STALE rows: parked/done workers, pane gone, goal stopped/achieved/none,
 #                                     silent over FLEET_STALE_SECS (default 86400); desks and other roles never
 #   fleet handoff NAME                write $FLEET_STATE/handoff/NAME.md (first line "Was: NAME") from the transcript
+#   fleet handoff NAME --pointers     the same file with only the goal file and inbox pointers, no transcript text
+#                                     (the account dialog's fresh start under another Claude account, issue #792)
 #   fleet restore [--dry-run] [--no-proof]   bring a fleet back after a mass death (every lane SIGTERMed at once): write the
 #                                     missing or stale handoffs of dead desks, fleet desks up --resume --handoff (each
 #                                     desk resumes its own session id; one with no session starts fresh on its
@@ -1930,11 +1932,35 @@ def collect_agy(sid):
     return goal, users, asst, files
 
 
+def handoff_pointers(name, out, e):
+    """Issue #792: the handoff of a fresh start under another Claude account (the account dialog's fresh): the goal
+    file and inbox pointers only, no text from the old session. The goal file is the path named in the transcript's
+    /goal line (only that path is kept), else the roster's goalFile: the order fleet_account_dialog.goal_condition uses."""
+    g = ""
+    if e.get("cli") == "claude" and e.get("session_id"):
+        f = claude_file(e["session_id"])
+        m = re.search(r"Work the living goal file (/\S+\.json)\. Read it", (collect_claude(f)[0] or "") if f else "")
+        g = m.group(1) if m else ""
+    g = g or e.get("goalFile") or ""
+    lines = ["Was: %s" % name,
+             "You are a fresh start of lane %s (cli=%s role=%s dir=%s). The Claude login changed to another account, "
+             "so this handoff carries no text from the old session. Start from the goal file and your inbox, and "
+             "verify the repo state before relying on anything." % (name, e.get("cli"), e.get("role") or "worker",
+                                                                     e.get("dir") or "?"),
+             "", "## Goal file", g if g and os.path.isfile(g) else "(none)",
+             "", "## Inbox", "%s (read it with peer_inbox)" % os.path.join(STATE, "inbox", name + ".jsonl")]
+    if out != "-":
+        with open(out, "w") as fh:
+            fh.write("\n".join(lines) + "\n")
+
+
 def cmd_handoff(args):
     name, out = args[0], args[1]
     e = load_roster().get(name)
     if not e:
         sys.exit("no lane named %s" % name)
+    if "--pointers" in args[2:]:
+        return handoff_pointers(name, out, e)
     cli, sid = e.get("cli"), e.get("session_id")
     if not sid:
         sys.exit("lane %s has no session id; nothing to read" % name)
@@ -2337,19 +2363,19 @@ PYH
 
 cmd_handoff() {
   [ $# -ge 1 ] && [ $# -le 2 ] || usage
-  local name=$1 out
+  local name=$1 out ptr=
   need jq; need python3
   has_lane "$name" || die "no lane named $name in the roster"
   if [ "${2:-}" = --check ]; then
     pyh handoff "$name" - || die "could not build a handoff for $name"
     return
   fi
-  [ $# = 1 ] || usage
-  lock_lane_command "$name" "$HERE/fleet-lifecycle" handoff "$name"
+  case ${2:-} in --pointers) ptr=--pointers ;; '') ;; *) usage ;; esac  # issue #792: a fresh start under another account
+  lock_lane_command "$name" "$HERE/fleet-lifecycle" handoff "$@"
   mkdir -p "$STATE/handoff"
   out=$STATE/handoff/$name.md
-  pyh handoff "$name" "$out" || die "could not build a handoff for $name"
-  flog "$name handoff written $out"
+  pyh handoff "$name" "$out" $ptr || die "could not build a handoff for $name"
+  flog "$name handoff written $out${ptr:+ (pointers only)}"
   echo "OK handoff $name $out"
 }
 
