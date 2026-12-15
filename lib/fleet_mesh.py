@@ -1954,6 +1954,33 @@ def goal_paused_menu(screen, cy):
             and any("esc to leave it paused" in t for t in below))
 
 
+# Issue #788: a /goal typed while a Kiro turn still runs is queued, not lost: the footer above the input box reads
+# `◇ N message queued` and the prompt row (dim, so input_state calls it an empty prompt) `Kiro is working · 38s · Type
+# to steer · Ctrl+S to queue`. Kiro runs the queued /goal once that turn ends.
+_KIRO_WORKING = re.compile(r"\bKiro is working\b")
+_KIRO_QUEUED = re.compile(r"\u25c7 (\d+ messages? queued)\b")
+
+
+def kiro_turn_running(screen, cy):
+    """Issue #788: why a Kiro pane shows a turn still running ("Kiro is working", "2 messages queued"), or None. Reads
+    only the prompt row at the cursor and the status footer above the input box: a row within 14 rows above the cursor
+    with `\u25c7 N message(s) queued` and `ctrl+x expand`, followed by a rule row, with or without a `goal paused` part
+    (kiro-cli 3.10.2 captures), so the same words in the transcript never match."""
+    lines = (screen or "").split("\n")
+    if not 0 <= cy < len(lines):
+        return None
+    why = []
+    m = _KIRO_WORKING.search(_plain(screen_cells(lines[cy])))
+    if m:
+        why.append(m.group(0))
+    for i in range(max(0, cy - 14), cy):
+        t = _plain(screen_cells(lines[i]))
+        m = _KIRO_QUEUED.search(t)
+        if m and "ctrl+x expand" in t and _is_rule(_plain(screen_cells(lines[i + 1])).strip()):
+            why.append(m.group(1))
+    return "; ".join(why) or None
+
+
 def _menu_esc_path(pane):
     return os.path.join(state_dir(), "wake", "pane-%s.menuesc" % re.sub(r"[^A-Za-z0-9_.-]", "_", pane))
 
@@ -3989,10 +4016,14 @@ def kiro_goal_runs(entry):
     return n, prompt
 
 
-def _goal_rearm_kiro(to, marker, wait, alert):
+def _goal_rearm_kiro(to, marker, wait, alert, queued_wait=None):
     """Issue #785: a Kiro lane's goal loop ended on GOAL WAIT (the step's send_message error signal, a paused loop, or a
     park). Once the answer is in, wait for its pane to be idle with an empty prompt (closing a paused goal menu with one
-    Esc), type its /goal back (fleet-goal condition, the actor text, --max last) and confirm a new goal run_start row."""
+    Esc), type its /goal back (fleet-goal condition, the actor text, --max last) and confirm a new goal run_start row.
+    Issue #788: a /goal typed while a turn still runs (the dim `Kiro is working` prompt row reads as an empty prompt)
+    waits in Kiro's queue: while the pane shows that turn the re-arm reports it queued and keeps checking, up to
+    queued_wait s (FLEET_GOAL_REARM_QUEUED), with a fresh confirm window once the turn ends; queued_wait 0 (the by-hand
+    verb) ends a /goal still queued at the confirm deadline as a SKIP."""
     start = time.time()
     deadline = start + wait
     poll = _env_float("FLEET_GOAL_REARM_POLL", 1.0)
@@ -4066,8 +4097,12 @@ def _goal_rearm_kiro(to, marker, wait, alert):
             return "failed: typed text did not land"
         ok, detail = _run(_tmux_argv("send-keys", "-t", pane, "Enter"))
     confirm = _env_float("FLEET_GOAL_REARM_CONFIRM", 30)
+    if queued_wait is None:
+        queued_wait = _env_float("FLEET_GOAL_REARM_QUEUED", REARM_QUEUED)
     confirm_by = time.time() + confirm
-    while time.time() < confirm_by:
+    queued_by = time.time() + max(confirm, queued_wait)
+    queued = None  # issue #788: why the /goal waits in Kiro's queue (the running turn the pane shows), once seen
+    while True:
         now_entry = load_roster().get(to) or entry
         # a new goal run_start, or (a loop paused at its limit: Kiro 3.10.2's prompt says "type to resume") the paused
         # run going on: a node_start or loop_iteration after its paused row
@@ -4082,8 +4117,32 @@ def _goal_rearm_kiro(to, marker, wait, alert):
             what = "Kiro goal run started" if started else "the paused Kiro goal run resumed"
             log("goal-rearm %s: %s; re-armed" % (to, what))
             return "re-armed: %s in %s" % (what, to)
+        got = _read_screen(pane)
+        turn = kiro_turn_running(got[0], got[2]) if got and got[0] is not None else None
+        if turn:
+            if not queued:
+                log("goal-rearm %s: the /goal is queued behind a running Kiro turn (%s); checking again when it ends"
+                    % (to, turn))
+            queued = turn
+            if lane_parking(to) or _parked_since(now_entry, start):
+                log("goal-rearm %s: the lane is being parked while its /goal waited queued; marker kept" % to)
+                return "skipped: %s is being parked while its /goal waited queued; marker kept" % to
+            if time.time() > queued_by:
+                if not queued_wait:
+                    log("goal-rearm %s: the /goal is queued behind a running Kiro turn; not run yet" % to)
+                    return "skipped: the /goal is queued behind a running Kiro turn; it runs when that turn ends"
+                _rearm_alert(to, "the /goal is still queued behind a running turn (%s) after %ds"
+                             % (turn, int(max(confirm, queued_wait))), alert)
+                return "failed: the /goal stayed queued"
+            confirm_by = time.time() + confirm  # a fresh confirm window once the turn ends
+        elif time.time() >= confirm_by:
+            break
         time.sleep(0.5)
-    _rearm_alert(to, "Enter was sent but no new Kiro goal run started within %ds" % int(confirm), alert)
+    if queued:
+        _rearm_alert(to, "Enter was sent; the /goal waited queued behind a running turn (%s), and no new Kiro goal run "
+                     "started within %ds after that turn ended" % (queued, int(confirm)), alert)
+    else:
+        _rearm_alert(to, "Enter was sent but no new Kiro goal run started within %ds" % int(confirm), alert)
     return "failed: no Kiro goal run"
 
 
@@ -4096,7 +4155,7 @@ def _goal_rearm_locked(to, force, wait=None, alert=True, queued_wait=None):
     if (load_roster().get(to) or {}).get("cli") == "codex":
         return _goal_rearm_codex(to, marker, wait, alert)
     if (load_roster().get(to) or {}).get("cli") == "kiro":  # issue #785
-        return _goal_rearm_kiro(to, marker, wait, alert)
+        return _goal_rearm_kiro(to, marker, wait, alert, queued_wait)  # issue #788: queued_wait too
     start = time.time()
     deadline = start + wait
     idle_since = None  # issue #550: when the lane went idle with its GOAL WAIT turn still unjudged

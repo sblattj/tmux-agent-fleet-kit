@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- A Kiro goal re-arm no longer sends ROUTE a false `GOAL-REARM FAILED` while its typed `/goal` waits in Kiro's queue behind a running turn (fixes #788, follows #785). A message that reopened a parked Kiro lane ran as a turn first; its prompt row `Kiro is working · 38s · Type to steer · Ctrl+S to queue` is drawn dim, so the re-arm read an empty prompt, typed the `/goal`, and Kiro queued it (footer `◇ 1 message queued`, or `◇ 2 messages queued · ctrl+x expand` with no `goal paused` part). The re-arm only watched for a new goal `run_start` row for 30 s and alerted, though the goal started once the turn ended. Now, while the pane shows that running turn (new `kiro_turn_running`: the working prompt row, or `◇ N message(s) queued` with `ctrl+x expand` in the status footer row above a rule, never the same words in the transcript), the re-arm logs the `/goal` as queued and keeps checking, up to `FLEET_GOAL_REARM_QUEUED` (600 s, the bound Claude lanes use), with a fresh `FLEET_GOAL_REARM_CONFIRM` window once the turn ends. No run by then is still a `GOAL-REARM FAILED` (naming the turn it waited behind), and so is a turn still running at the bound (`failed: the /goal stayed queued`). `fleet goal-rearm` by hand ends a `/goal` still queued at its confirm deadline as a SKIP, as for Claude lanes, and a park that starts while the `/goal` waits keeps the wait marker. A run that starts and at once ends on the lane's own GOAL WAIT (Kiro prints `Workflow failed "goal"`) counts as re-armed, and lifecycle keeps reading it as a stopped goal, not a failure. New `test/test_kiro_rearm_queued.py` (red on v1.0.22: `failed: no Kiro goal run` and the alert) and fixtures `kiro_working_2_queued` (a real capture of the second false FAILED) and `kiro_working_queued` (reconstructed in the layout of the real `kiro_goal_paused_footer` capture).
+
 ## v1.0.22 (2026-12-14)
 
 ### Added
