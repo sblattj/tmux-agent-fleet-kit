@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## v1.0.25 (2026-12-14)
+
+### Fixed
+
+- The migration rehearsal no longer counts the `tick-hooks` job's first-run files (`state/tick-hooks.lock`, `state/hold-recheck.lock`, the hold recheck and register-renew records) as a change made by `fleet update` (fixes #800). The job (#787) runs on the schedule's own timer, and on a slow runner its first run lands between the rehearsal's two snapshots, as on v1.0.24's tag run; only an added file there is ignored, and `wake.json` or a changed or removed file still counts. v1.0.25 supersedes v1.0.24, whose code is the same.
+
 ## v1.0.24 (2026-12-14)
 
 ### Fixed
