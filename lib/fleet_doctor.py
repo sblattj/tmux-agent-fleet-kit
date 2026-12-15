@@ -603,9 +603,11 @@ def check_rules(claude=True):
             have = f.read()
         note = None
         if env_differs:
-            note = ("%s in this shell's environment differs from rules.env; the copy is checked against rules.env, and "
-                    "an install or fleet rules refresh run from this shell would render the environment's (unset it, "
-                    "or for a fleet tmux server: tmux set-environment -gu NAME)" % " and ".join(env_differs))
+            note = ("%s in this shell's environment %s from rules.env; the copy is checked against rules.env, and "
+                    "an install or fleet rules refresh run from this shell would render the environment's. To keep "
+                    "rules.env, unset %s in this shell and in the fleet tmux server's global environment"
+                    % (" and ".join(env_differs), "differ" if len(env_differs) > 1 else "differs",
+                       "them" if len(env_differs) > 1 else "it"))
         if have == render_rules(values):
             items.append(item("rules", "AGENTS.fleet.md", md, "copied", detail=note))
         else:
