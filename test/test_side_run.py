@@ -309,14 +309,16 @@ class SideRunTest(unittest.TestCase):
         t0 = time.monotonic()
         sid, pid, _ = self._paused_run()
         row = self.wait_ended(sid, secs=1.0)
-        self.assertTrue(row and not row.get("endedAt"), self._why(sid, row, pid, t0, "the paused run's row"))
+        if not row or row.get("endedAt"):  # the message is built only on failure: it runs ps and reads logs
+            self.fail(self._why(sid, row, pid, t0, "the paused run's row ended or is missing"))
         try:
             os.killpg(pid, signal.SIGKILL)
         except ProcessLookupError:  # something else ended the paused child, e.g. the watcher's bound (--bound 30s)
             self.fail(self._why(sid, self.wait_ended(sid), pid, t0, "the paused child is gone before its SIGKILL"))
         row = self.wait_ended(sid)
-        self.assertEqual((row or {}).get("status"), "killed", self._why(sid, row, pid, t0, "after SIGKILL"))
-        self.assertEqual(row.get("exit"), 137, self._why(sid, row, pid, t0, "after SIGKILL"))
+        got = ((row or {}).get("status"), (row or {}).get("exit"))
+        if got != ("killed", 137):
+            self.fail("%r != ('killed', 137)\n%s" % (got, self._why(sid, row, pid, t0, "after SIGKILL")))
 
     def _why(self, sid, row, pid, t0, what):
         """issue #807: everything a flake of 8e needs to explain itself (no log was kept of the first ones)."""
@@ -326,13 +328,18 @@ class SideRunTest(unittest.TestCase):
                     return f.read()
             except OSError as e:
                 return "(%s)" % e
+        # under the store's shared lock, as _rows does: a plain read can catch a rewrite midway (#307)
+        stores = "\n".join(fleet_mesh._read_lines(os.path.join(self.state, "sides.jsonl")))
         sup = (row or {}).get("supervisorPid")
-        ps = subprocess.run(["ps", "-o", "pid=,ppid=,stat=,lstart=,command=", "-p",
-                             ",".join(str(p) for p in (pid, sup) if p)], capture_output=True, text=True,
-                            timeout=10).stdout
+        try:
+            ps = subprocess.run(["ps", "-o", "pid=,ppid=,stat=,lstart=,command=", "-p",
+                                 ",".join(str(p) for p in (pid, sup) if p)], capture_output=True, text=True,
+                                timeout=10).stdout
+        except (OSError, subprocess.SubprocessError) as e:  # never let the diagnostics hide the real failure
+            ps = "(ps: %s)" % e
         return ("%s: %s, %.2fs into the test\nrow: %s\nsides.jsonl:\n%s\nps child %s, supervisor %s:\n%s\n"
                 "log/side-watch.log:\n%s\nlog/fleet.log:\n%s" % (what, sid, time.monotonic() - t0, row,
-                                                                text("sides.jsonl"), pid, sup, ps,
+                                                                stores, pid, sup, ps,
                                                                 text("log", "side-watch.log"),
                                                                 text("log", "fleet.log")))
 
