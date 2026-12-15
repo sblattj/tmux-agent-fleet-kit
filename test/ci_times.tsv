@@ -319,6 +319,7 @@ test_pr_lanes.py	714.8
 test_pr_lanes_answers.py	97.9
 test_pr_lanes_damaged_answers.py	0.3
 test_pr_lanes_grant.py	56.0
+test_pr_lanes_live_owner.py	19.0
 test_pr_lanes_tmux.sh	23.2
 test_pr_ledger.sh	4.2
 test_pr_loop.py	24.7

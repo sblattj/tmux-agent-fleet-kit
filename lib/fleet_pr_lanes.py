@@ -17,6 +17,7 @@ not started. Locks at the flip: decisions store, grant receipts, registry. Nothi
   fleet pr-lanes brief [KEY]          what the calling lane owns, from the records
   fleet pr-lanes check KEY            exit 0 when the caller owns KEY, 3 when not
   fleet pr-lanes dedicate KEY --why TEXT [--worktree DIR]   move one PR to its own lane
+  fleet pr-lanes dedicate KEY --lane NAME [--why TEXT]     ROUTE: name a live worker lane (its own goal) the owner
   fleet pr-lanes return KEY [--worktree DIR]                move it back to the shared lane
   fleet pr-lanes note KEY --text-file F | settle KEY QN | posted KEY --kind K --head SHA --url URL
   fleet pr-lanes sync                 finish interrupted moves; no model calls
@@ -490,6 +491,45 @@ def target_for(s, role, key, rows):
     return SHARED[role] if getattr(s, role) == "shared" else dedicated_name(key, rows)
 
 
+def own_goal(lane, entry=None):
+    """Issue #817: a worker lane that runs a goal of its own, not one of these lanes' loop goals: its goal file is not
+    pr-loops/LANE.goal.json and has no prLoop or prLanes marker. None when that can't be told."""
+    entry = lane_entry(lane) if entry is None else entry
+    gf = entry.get("goalFile") if isinstance(entry, dict) else None
+    if not isinstance(gf, str) or not gf:
+        return None
+    if os.path.realpath(os.path.expanduser(gf)) == os.path.realpath(goal_path(lane)):
+        return False
+    try:
+        with open(os.path.expanduser(gf)) as f:
+            goal = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return None
+    return isinstance(goal, dict) and not goal.get("prLoop") and not goal.get("prLanes")
+
+
+def live_lane_refusal(name):
+    """Why NAME can't be named the owner of a PR with `dedicate --lane`, or None: only a live worker lane on the roster
+    that runs a goal of its own."""
+    if not is_name(name):
+        return "%s is no lane name" % json.dumps(name)
+    if name in SHARED.values():
+        return "%s is a shared PR lane; use fleet pr-lanes return" % name
+    entry = roster().get(name)
+    if entry is None:
+        return "%s is not on the roster" % name
+    if not isinstance(entry, dict) or (entry.get("role") or "worker") != "worker" or name == loops().DESK \
+            or (entry.get("status") or "live") != "live":
+        return "%s is not a live worker lane (role %s, status %s)" % (
+            name, (entry or {}).get("role") or "worker", (entry or {}).get("status") or "live")
+    mine = own_goal(name, entry)
+    if mine is False:
+        return "%s is a pr-loop lane; use fleet pr-lanes dedicate KEY --why TEXT" % name
+    if mine is None:
+        return "%s has no goal file that can be read" % name
+    return None
+
+
 # ---------------------------------------------------------------- calls
 
 def decision_rows(rows=None):
@@ -875,8 +915,9 @@ def still_on(to):
         raise Held("pr-lanes was turned off meanwhile, so nothing goes to %s; run the sweep again" % to)
 
 
-def begin(key, to, why, expect, code=None, check=None):
-    """Write 1. Returns the registry key. An unfinished handoff to the same lane is continued."""
+def begin(key, to, why, expect, code=None, check=None, live=False):
+    """Write 1. Returns the registry key. An unfinished handoff to the same lane is continued. LIVE: TO is a running
+    lane with a goal of its own (issue #817): nothing is written for it or launched, and it gets no loop goal."""
     def f(doc):
         k, row = sound(doc, key)
         h = row.get("handoff")
@@ -895,6 +936,8 @@ def begin(key, to, why, expect, code=None, check=None):
         still_on(to)
         row["handoff"] = {"id": "prh-" + uuid.uuid4().hex[:20], "from": expect, "to": to, "step": "begun",
                           "at": now_iso(), "by": caller()[0] or "operator", "why": why, "tries": 0}
+        if live:
+            row["handoff"]["live"] = True
         if code:
             row["code"] = code
         row.setdefault("lanesSince", (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
@@ -993,10 +1036,14 @@ def flip(key, hid, launched):
             past.pop(to, None)
             row.update(lane=to, pastLanes=past, updated=at)
             row.pop("seenFingerprint", None)  # the new owner has not looked yet
-            if to == L.DESK:
-                row.pop("goal", None)
+            if to == L.DESK or h.get("live"):
+                row.pop("goal", None)  # a live lane's goal file is its own: nothing here reads or rewrites it
             else:
                 row["goal"] = goal_path(to)
+            if h.get("live"):
+                row["goalLane"] = True
+            else:
+                row.pop("goalLane", None)
             h["step"] = "moved"
             h.pop("hold", None)
             mark_session(doc, to, launched)
@@ -1065,7 +1112,12 @@ def finish(key, start_dir=None, cli=None, no_proof=False, yes=False):
         if not h:
             return row["lane"]
         launched = False
-        if h["to"] != loops().DESK:
+        if h.get("live"):
+            why = live_lane_refusal(h["to"]) if h["step"] == "begun" else None
+            if why:  # it stopped meanwhile: the PR stays where it was, and nothing is launched for it
+                drop_handoff(k, h["id"])
+                raise Refused("%s stays with %s: %s" % (k, row["lane"], why))
+        elif h["to"] != loops().DESK:
             try:
                 place = start_dir or lane_dir(row, lane_entry(h.get("from")))
                 launched = open_lane(k, row, h["to"], place, cli or row.get("cli"), no_proof, yes)
@@ -1108,8 +1160,28 @@ def failed_launch(key, h, why):
     raise Held(why)
 
 
-def move(key, to, why, expect, code=None, check=None, **launch):
-    return finish(begin(key, to, why, expect, code, check), **launch)
+def move(key, to, why, expect, code=None, check=None, live=False, **launch):
+    return finish(begin(key, to, why, expect, code, check, live), **launch)
+
+
+def adopt_for_goal(key, lane):
+    """The sweep's half of issue #817: LANE, a live worker lane whose goal names KEY, owns it. A row that the shared lane,
+    WATCH, a lane that is gone or a goal lane that stopped holds moves to LANE the way `dedicate --lane` moves it. A row
+    another loop lane holds stays. Returns the owner after it, or None when there is no row or nothing to do."""
+    if not checks_on() or setup().state != "on" or live_lane_refusal(lane):
+        return None
+    k, row = find(registry()["loops"], key)
+    if k is None or row.get("state") == "done" or row["lane"] == lane:
+        return None
+    if row.get("handoff"):
+        return finish(k)
+    holder, entry = row["lane"], lane_entry(row["lane"])
+    status = (entry.get("status") or "live") if entry else None
+    if not (holder in SHARED.values() or holder == loops().DESK or status is None
+            or (row.get("goalLane") and status != "live")):
+        return None
+    return move(k, lane, "sweep: the goal of %s names this PR" % lane, holder, code_facts(k, row, [entry.get("dir")]),
+                live=True)
 
 
 # ---------------------------------------------------------------- new PRs (fleet pr-loop start and sweep, while on)
@@ -1123,6 +1195,8 @@ def place(key, role, cur, rows, dry_run=False):
     status = (entry.get("status") or "live") if isinstance(entry, dict) else None
     if cur.get("handoff"):
         return "LIVE", cur["lane"] if dry_run else finish(key)
+    if cur.get("goalLane") and status != "live":  # issue #817: its goal lane stopped; the normal rule takes it back
+        return "MOVE", target_for(s, cur["as"], key, rows) if s.state == "on" else dedicated_name(key, rows)
     if cur["lane"] != loops().DESK and status:
         return ("LIVE" if status == "live" else "PARKED"), cur["lane"]
     to = target_for(s, cur["as"], key, rows) if s.state == "on" else dedicated_name(key, rows)
@@ -1399,7 +1473,9 @@ def idle_lanes(rows):
     back = {n for r in rows.values() if r.get("state") != "done" for n in r.get("pastLanes", {})}  # may get its PR again
     past = {n for r in rows.values() for n in r.get("pastLanes", {})}
     past |= {r["lane"] for r in rows.values() if "lanesSince" in r}
-    return sorted(n for n in past - busy - back - set(SHARED.values()) - {loops().DESK} if n in roster())
+    names = roster()
+    return sorted(n for n in past - busy - back - set(SHARED.values()) - {loops().DESK}
+                  if n in names and not own_goal(n, names[n]))  # issue #817: a goal lane has work of its own
 
 
 def held_lanes(rows, calls=()):
@@ -1741,7 +1817,9 @@ def places(a, old):
 
 
 def cmd_dedicate(a):
-    why = " ".join(a.why.split())
+    if a.lane is not None:
+        return dedicate_live(a)
+    why = " ".join((a.why or "").split())
     if not why or len(why) > 500:
         raise Refused("--why needs one short reason (at most 500 characters)")
     k, row, old, to = mover(a.key, lambda s, k, r, rows: dedicated_name(k, rows), "dedicate")
@@ -1750,6 +1828,20 @@ def cmd_dedicate(a):
         if not is_boss() and not heavy(row):
             raise Refused("%s has no failing check or needs-work review on record; ask ROUTE for anything else" % k)
     print("OK %s is with %s" % (k, move(k, to, why, old, code_facts(k, row, places(a, old)), check)))
+
+
+def dedicate_live(a):
+    """Issue #817: ROUTE names a live worker lane, one with a goal of its own, the owner of a PR it works on."""
+    if not is_boss():
+        raise Refused("only ROUTE or the human can name a lane the owner of a PR (dedicate --lane); ask ROUTE")
+    why = " ".join((a.why or "ROUTE named %s the owner" % a.lane).split())
+    if len(why) > 500:
+        raise Refused("--why needs one short reason (at most 500 characters)")
+    refusal = live_lane_refusal(a.lane)
+    if refusal:
+        raise Refused(refusal)
+    k, row, old, to = mover(a.key, lambda s, k, r, rows: a.lane, "dedicate")
+    print("OK %s is with %s" % (k, move(k, to, why, old, code_facts(k, row, places(a, old)), live=True)))
 
 
 def cmd_return(a):
@@ -1858,7 +1950,8 @@ def parser():
     add("brief", cmd_brief, "maybe")
     add("check", cmd_check, "key")
     p = add("dedicate", cmd_dedicate, "key")
-    p.add_argument("--why", required=True)
+    p.add_argument("--why", help="why the PR moves (needed without --lane)")
+    p.add_argument("--lane", help="ROUTE only: a live worker lane with a goal of its own, named the owner (issue #817)")
     p.add_argument("--worktree")
     add("return", cmd_return, "key").add_argument("--worktree")
     add("note", cmd_note, "key").add_argument("--text-file", required=True)

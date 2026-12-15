@@ -14,6 +14,7 @@ DECIDE call per post with the draft attached; it never posts, approves or resolv
         read PR snapshots (JSONL, one per PR), evaluate each, start a loop for every PR that waits on us and has no
         loop; wake a parked one. One line per PR: START | LIVE | WAKE | SKIP | OWNED | FAIL. No prompt, no rollup to
         DECIDE. OWNED (issue #277): a live worker lane opened the PR (the PR ledger's opener), so no loop starts.
+        Issue #817: else the one live worker lane whose own goal file names the PR owns it the same way.
         SKIP ... idle (issue #344): the PR is unchanged since the lane's last `update` (same fingerprint) and the lane
         is on GOAL WAIT with every waiting call still open, so it is not reopened; a change or an answer wakes it.
   fleet pr-loop eval [FILE|-] [--as reviewer|author] [--ticket-re RE] [--json]
@@ -770,6 +771,59 @@ def lane_status(lane):
 
 
 def owner_lane(ev):
+    """The live worker lane that owns this PR by its own work, else None: the lane that opened it (ledger_owner, issue
+    #277), else the one live lane whose own goal names it (goal_owner, issue #817)."""
+    return ledger_owner(ev) or goal_owner(ev)
+
+
+def goal_lanes():
+    """Issue #817: roster lanes that run a goal of their own (not a loop goal). They stay goal lanes while they hold a
+    PR, so a PR they opened is still theirs."""
+    try:
+        return {n for n, e in _roster().items() if isinstance(e, dict) and _lanes().own_goal(n, e)}
+    except Exception:  # noqa: BLE001  never fail the sweep on it
+        return set()
+
+
+def goal_owner(ev):
+    """Issue #817: the one live worker lane whose own goal file names this PR (owner/repo#N or its URL, in the goal
+    statement or `parent`), else None. A goal with a prLoop or prLanes marker is a loop's and never counts, nor a bare
+    #N. Two lanes that name it: no owner. A registry row another live or parked loop lane holds keeps that owner.
+    Read-only, and it never raises: any trouble means not owned."""
+    try:
+        import fleet_items
+        key = (ev.get("key") or "").casefold()
+        if not key:
+            return None
+        want = {key} | {r for r in fleet_items.refs(ev.get("url") or "") if not r.startswith("#")}
+        found = []
+        for name, e in sorted(_roster().items()):
+            if not isinstance(e, dict) or (e.get("role") or "worker") != "worker" or name == DESK \
+                    or (e.get("status") or "live") != "live" or name in _lanes().SHARED.values():
+                continue
+            gf = e.get("goalFile")
+            if not isinstance(gf, str) or not gf or not _lanes().own_goal(name, e):
+                continue
+            goal = fleet_items.load_goal(os.path.expanduser(gf)) or {}
+            parent = goal.get("parent") if isinstance(goal.get("parent"), str) else ""
+            refs = fleet_items.refs(fleet_items.goal_statement(goal)) + fleet_items.refs(parent)
+            if any(r in want for r in refs if not r.startswith("#")):
+                found.append(name)
+        if len(found) != 1:
+            return None
+        lane = found[0]
+        cur = next((e for k, e in _read()["loops"].items() if k.casefold() == key and isinstance(e, dict)), None)
+        holder = (cur or {}).get("lane")
+        if cur and cur.get("state") != "done" and holder and holder != lane and holder != DESK \
+                and holder not in _lanes().SHARED.values() and not cur.get("goalLane") \
+                and lane_status(holder) in ("live", "parked"):
+            return None  # a loop lane works on it: `fleet pr-lanes dedicate KEY --lane NAME` moves it
+        return lane
+    except Exception:  # noqa: BLE001  the sweep must never fail on a goal file
+        return None
+
+
+def ledger_owner(ev):
     """Issue #277: the live worker lane that opened this PR, else None. The opener is the PR ledger's top row (#213,
     what `fleet who-opened` prints first: hook, shim, then manual rows, then the earliest backfill link) that names a
     lane. It owns the PR only while that lane is in roster.json and not parked or done; a pr-loop lane (the registry's
@@ -797,6 +851,7 @@ def owner_lane(ev):
         loops = {e.get("lane") for e in _read()["loops"].values() if isinstance(e, dict)}
         for e in _read()["loops"].values():  # issue #496: a lane that handed its PR over is a loop lane too
             loops |= set(e["pastLanes"]) if isinstance(e, dict) and isinstance(e.get("pastLanes"), dict) else set()
+        loops -= goal_lanes()  # issue #817: a goal lane that holds a PR is no loop lane
         if _lanes().checks_on():
             loops |= set(_lanes().SHARED.values())
         lane = next((r["lane"] for r in rows if r["lane"] not in loops), None)
@@ -2040,6 +2095,8 @@ def cmd_sweep(a):
                 print("SKIP %s %s as=%s next=%s" % (key, ev["state"], ev["as"], json.dumps(ev["next"])))
                 continue
             owner = owner_lane(ev)
+            if owner and _lanes().checks_on():  # issue #817: a row the shared lane holds moves to it, or its gh is refused
+                owner = _lanes().adopt_for_goal(key, owner) or owner
             if owner:  # issue #277: the lane that opened it lands it; a loop lane would race it on the same branch
                 print("OWNED %s lane=%s as=%s state=%s next=%s" % (key, owner, ev["as"], ev["state"],
                                                                    json.dumps(ev["next"])))

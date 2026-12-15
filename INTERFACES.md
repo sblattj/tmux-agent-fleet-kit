@@ -3053,7 +3053,7 @@ fleet pr-loop lane-state <lane>          (internal: prints `waiting-on-us <key>`
   every one of those calls is still `open` in `decisions.jsonl`; any other case, or a marker or log it can't read,
   wakes), `SKIP <key> waiting-on-them|done as=<role> next="..."`, `SKIP <key> not-ours`,
   `OWNED <key> lane=<lane> as=<role> state=waiting-on-us next="..."` (#277: a live worker lane opened the PR, so it
-  lands it and no loop starts), or `FAIL <key> <why>`. The role is derived per PR (ownership below) unless `--as` is
+  lands it and no loop starts; #817: or the one live worker lane whose own goal names it), or `FAIL <key> <why>`. The role is derived per PR (ownership below) unless `--as` is
   given. Exit 1 when any line is FAIL.
 - Owned PRs (#277): a PR that waits on us is owned when its opener in the PR ledger (#213: the row `fleet who-opened`
   ranks first that names a lane; hook, shim, then manual rows, then the earliest backfill link) is in `roster.json`
@@ -3550,6 +3550,7 @@ fleet pr-lanes status [KEY] [--json]  state, then per PR: owner, handoff, code, 
 fleet pr-lanes brief [KEY]            what the calling lane owns, from the records
 fleet pr-lanes check KEY              exit 0 when the caller owns KEY, 3 when not
 fleet pr-lanes dedicate KEY --why TEXT [--worktree DIR]   move a shared PR to its own lane
+fleet pr-lanes dedicate KEY --lane NAME [--why TEXT]     ROUTE: name a live worker lane with its own goal the owner
 fleet pr-lanes return KEY [--worktree DIR]                move it back to the shared lane
 fleet pr-lanes note KEY --text-file F | settle KEY Qn | posted KEY --kind K --head SHA --url URL   the owner's own record
 fleet pr-lanes sync                   finish interrupted moves; no model calls
@@ -3563,6 +3564,17 @@ fleet pr-lanes sync                   finish interrupted moves; no model calls
 - A move is a `handoff` on the registry row: target goal file, launch of the target when it is not in the roster, the flip of
   `lane`, a wake to the new owner, then the handoff is removed. Any step can be rerun. The flip takes the decisions,
   grant-receipt and registry locks; nothing is launched or sent under them.
+- `dedicate --lane NAME` (#817) is for ROUTE or a shell with no role. NAME must be a live worker lane on the roster whose
+  goal file is its own (not `pr-loops/NAME.goal.json`, no `prLoop` or `prLanes` marker); a desk, a shared lane, WATCH, a
+  parked or unknown lane and a pr-loop lane are refused with exit 1 and nothing written. The move is the usual handoff
+  marked `live`: no goal file is written and nothing is launched; the flip sets `lane`, drops the row's `goal` and sets
+  `goalLane`, and the new owner is woken. A lane that stopped before the flip ends the move with the PR where it was.
+- The sweep's goal owner (#817): when no live lane opened the PR, the one live worker lane whose own goal file names it
+  (`owner/repo#N` or the PR URL, in the goal statement or `parent`; a bare `#N` never counts) owns it, and the sweep prints
+  `OWNED`. With PR lanes on, a row the shared lane, WATCH or a gone lane holds moves to it as `dedicate --lane` would;
+  a row another live or parked loop lane holds stays. Two lanes naming the PR: no goal owner. A `goalLane` row whose lane
+  is parked or gone goes back to the normal rule at the next sweep (never reopened), and `status` never offers a goal
+  lane in `idleLanes`.
 - `dedicate` by the shared lane needs a PR it owns with a `build-failing` or `needs-work` reason on record; ROUTE and a shell
   may move any PR. `return` is refused for a role set to `dedicated`, when `code` shows unpushed or uncommitted work, and (for a
   lane) while either reason is left.
