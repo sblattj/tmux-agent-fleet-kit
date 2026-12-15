@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""tmux 3.7c stand-in for issue #809: `list-keys` with a key argument prints nothing and exits 0, even while that key
-is bound, as tmux 3.7c does for `list-keys -T root C-z`. Every other command, and list-keys without a key, goes to the
-real tmux in $CZ_REAL_TMUX. Put this file's directory first on PATH, named tmux."""
+"""tmux 3.7c stand-in for issues #809 and #810: `list-keys` with a key argument prints nothing and exits 0, even while
+that key is bound, as tmux 3.7c does for any filtered `list-keys -T <table> <key>`. Every other command, and list-keys
+without a key, goes to the real tmux in $CZ_REAL_TMUX. Put this file's directory first on PATH, named tmux."""
 import os
 import sys
 
 real = os.environ["CZ_REAL_TMUX"]
 args = sys.argv[1:]
 i = 0
-while i < len(args) and args[i].startswith("-"):  # global flags; these take a value
-    i += 2 if args[i] in ("-L", "-S", "-f", "-c", "-T") else 1
+while i < len(args) and args[i].startswith("-") and args[i] != "-":  # global flags, clusters too (-uL sock)
+    flags, i = args[i][1:], i + 1
+    for n, c in enumerate(flags):
+        if c in "LSfcT":  # takes a value: the rest of this word, else the next word
+            i += 0 if flags[n + 1:] else 1
+            break
 if i < len(args) and args[i] in ("list-keys", "lsk"):
     rest, j, keys = args[i + 1:], 0, []
     while j < len(rest):

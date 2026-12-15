@@ -28,6 +28,7 @@ from own_tmux import kill_own_tmux  # noqa: E402
 from migration_desks_base import end_all  # noqa: E402
 sys.path.insert(0, str(ROOT / "lib"))
 import migration_fixture_units  # noqa: E402
+from fleet_tmux_keys import table_key  # noqa: E402
 
 HOOK = ROOT / "lib/fleet_update_migration.py"
 BURN = '''deska_burn_pane = "on"  # issue #644: the burn pane in ROUTE's deskA spot, ROUTE in window hidden-route\n'''
@@ -109,6 +110,10 @@ class Migration(unittest.TestCase):
         if code is not None:
             self.assertEqual(result.returncode, code, f"{args}\n{result.stdout}{result.stderr}")
         return result
+
+    def key(self, table, key):
+        """KEY's line in TABLE from the whole listing: tmux 3.7c blanks any filtered list-keys (#809, #810)."""
+        return table_key(self.command(*self.tmux, "list-keys", code=None).stdout, table, key)
 
     def run_hook(self, root, *mode, code=0, install=None):
         return self.command(sys.executable, "-B", root / "lib/fleet_update_migration.py",
@@ -484,8 +489,7 @@ def wait_at(path):
         # #647: the update put backtick on the live fixture server as its second prefix, with its literal binding
         self.assertIn("migration: OK tmux prefix2 backtick on the fleet server", result.stdout, result.stderr)
         self.assertEqual(self.command(*self.tmux, "show-options", "-gv", "prefix2").stdout.strip(), "`")
-        self.assertEqual(" ".join(self.command(*self.tmux, "list-keys", "-T", "prefix", "`").stdout.split()),
-                         "bind-key -T prefix ` send-prefix -2")
+        self.assertEqual(self.key("prefix", "`"), "bind-key -T prefix ` send-prefix -2")
         windows = self.desk_windows()
         self.assert_burn_pane_in_route_spot(rows, windows)
         self.assertNotEqual(windows[rows["ROUTE"]["pane"]], windows[rows["worker-owned"]["pane"]])
@@ -520,8 +524,7 @@ def wait_at(path):
         again = self.run_hook(tree)  # nothing pending: only the steps at the end
         self.assertIn("migration: OK tmux prefix2 backtick on the fleet server", again.stdout, again.stderr)
         self.assertEqual(self.command(*self.tmux, "show-options", "-gv", "prefix2").stdout.strip(), "`")
-        self.assertEqual(" ".join(self.command(*self.tmux, "list-keys", "-T", "prefix", "`").stdout.split()),
-                         "bind-key -T prefix ` send-prefix -2")
+        self.assertEqual(self.key("prefix", "`"), "bind-key -T prefix ` send-prefix -2")
 
     def test_every_update_blocks_ctrl_z(self):
         """#796: the end of every applied update applies roles.toml tmux_ctrl_z (default block) to the live fleet
@@ -530,13 +533,8 @@ def wait_at(path):
         self.state_fixture()
         self.start_tmux([("ROUTE", "claude"), ("DECIDE", "claude")])
 
-        def keys(table):  # the whole listing: tmux 3.7c prints nothing for `list-keys -T root C-z` (#809)
-            got = self.command(*self.tmux, "list-keys", code=None)
-            for raw in got.stdout.splitlines():
-                w = raw.split()
-                if w[:1] == ["bind-key"] and "-T" in w and w[w.index("-T") + 1:w.index("-T") + 3] == [table, "C-z"]:
-                    return " ".join(w)
-            return ""
+        def keys(table):
+            return self.key(table, "C-z")
         self.assertEqual(keys("root"), "")  # a fresh server lets Ctrl+Z through to the pane
         result = self.run_hook(tree)
         self.assertIn("migration: OK tmux Ctrl+Z block on the fleet server", result.stdout, result.stderr)

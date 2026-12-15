@@ -31,6 +31,8 @@ import re
 import subprocess
 import sys
 
+from fleet_tmux_keys import table_key
+
 KEY = "`"
 OFF = "off"
 MARK = "@fleet-prefix2"
@@ -86,7 +88,8 @@ class Server:
         here = self.out("show-options", *self.scope(), "-qv", "prefix2") or ""
         glob = self.out("show-options", "-gqv", "prefix2") or ""
         mark = self.out("show-options", *self.scope(), "-qv", MARK) or ""
-        keys = self.out("list-keys", "-T", "prefix", KEY) or ""  # an unbound key is an error ("unknown key")
+        # the whole listing: tmux 3.7c prints nothing for any filtered `list-keys -T prefix <key>` (#810)
+        keys = table_key(self.out("list-keys") or "", "prefix", KEY)
         return here, glob, mark, keys
 
     def sessions(self):

@@ -11,6 +11,7 @@ import sys
 import time
 
 import fleet_pane_owner as owner
+from fleet_tmux_keys import table_key
 
 
 BROWSER_JOBS = "BROWSER-JOBS"
@@ -106,6 +107,12 @@ def tm(*args, stdin=None):
     command = ["tmux", *(["-uL", socket] if socket else ["-u"]), *args]
     return subprocess.run(command, check=True, capture_output=True, text=True,
                           timeout=10, input=stdin).stdout.removesuffix("\n")
+
+
+def prefix_key(key):
+    """KEY's line in the prefix table, or "". Read from the whole listing: tmux 3.7c prints nothing for any filtered
+    `list-keys -T prefix <key>` and exits 0, even while the key is bound (#810)."""
+    return table_key(tm("list-keys"), "prefix", key)
 
 
 def fmt(target, expression):
@@ -514,7 +521,7 @@ def bind_swap(target):
     """prefix R swaps ROUTE and the burn pane back and forth. Key tables are server-wide: a key bound to something
     else is left alone (fleet desks layout swap-route still works), and only a binding the kit made is taken out."""
     try:
-        current = tm("list-keys", "-T", "prefix", SWAP_KEY)
+        current = prefix_key(SWAP_KEY)
     except subprocess.CalledProcessError:
         current = ""
     if current and "swap-route" not in current:
@@ -530,7 +537,7 @@ def bind_swap(target):
 def unbind_swap(target):
     if option(target, BURN_KEY) == "1":
         try:
-            if "swap-route" in tm("list-keys", "-T", "prefix", SWAP_KEY):
+            if "swap-route" in prefix_key(SWAP_KEY):
                 tm("unbind-key", "-T", "prefix", SWAP_KEY)
         except subprocess.CalledProcessError:
             pass
@@ -1032,7 +1039,7 @@ def reapply_snapshot(target):
     except subprocess.CalledProcessError:
         windows = []
     try:
-        key = "swap-route" in tm("list-keys", "-T", "prefix", SWAP_KEY)
+        key = "swap-route" in prefix_key(SWAP_KEY)
     except subprocess.CalledProcessError:
         key = False
     return {"layout options": option(target, ENABLED) == "1",

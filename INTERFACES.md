@@ -2235,6 +2235,11 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   prefix C-z that is neither the kit's nor `suspend-client`, is the human's: nothing is bound (printed `kept`). `off`:
   unbinds the kit's root C-z, puts the kit's prefix C-z back to `suspend-client` (or unbound, per `-was`), unsets the
   three markers; with no marker, nothing. No fleet server: nothing.
+- Key binding reads (#810, lib/fleet_tmux_keys.py `table_key(listing, table, key)`; CLI `tmux list-keys | python3
+  lib/fleet_tmux_keys.py TABLE KEY` prints the line or nothing, exit 0; wrong arg count exit 2): every kit read of one key
+  binding (the Ctrl+Z block, the prefix2 backtick, the desk layout's prefix R) runs a plain `list-keys` and picks the
+  `bind-key ... -T TABLE KEY ...` line, whitespace folded, or "" when unbound. tmux 3.7c prints nothing and exits 0 for any
+  filtered `list-keys -T <table> <key>`, even while the key is bound; on 3.6 the folded line equals the filtered one.
 - Geometry: from 101 columns ROUTE is left of DECIDE, and DECIDE keeps 80 columns by 18 rows. Below that ROUTE is one row above a
   full-width DECIDE, except at 18 or 19 rows with 82 columns or more, where they stay side by side.
 

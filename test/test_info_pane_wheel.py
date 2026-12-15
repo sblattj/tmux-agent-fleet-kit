@@ -35,6 +35,7 @@ sys.path.insert(0, LIB)
 from lane_env import without_lane  # noqa: E402
 from own_tmux import kill_own_tmux  # noqa: E402
 import fleet_burn_pane  # noqa: E402
+from fleet_tmux_keys import table_key  # noqa: E402
 
 SESSION = "ipwheel"
 # a binding many tmux.conf files carry (from before alternate_on was in the default): it forwards the wheel only to a
@@ -94,7 +95,8 @@ class Live(unittest.TestCase):
                  "exec cat")
         cls.addClassCleanup(kill_own_tmux, cls.sock)
         cls.tmux("set-option", "-g", "mouse", "on")
-        cls.default_wheel = cls.tmux("list-keys", "-T", "root", "WheelUpPane").strip()
+        # the whole listing: tmux 3.7c prints nothing for any filtered `list-keys -T root <key>` (#810)
+        cls.default_wheel = table_key(cls.tmux("list-keys"), "root", "WheelUpPane")
         print("%s, default %s" % (cls.tmux("-V", check=False).strip(), cls.default_wheel))
         cls.probe = cls.tmux("display", "-p", "-t", SESSION, "#{pane_id}").strip()
         code = ("import fleet_desk_layout as d; t = d.fmt('=' + %r + ':', '#{session_id}'); d.resolve_burn(t)"

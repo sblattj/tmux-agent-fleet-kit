@@ -24,6 +24,8 @@ FLEET = os.path.join(ROOT, "bin", "fleet")
 HELPER = os.path.join(LIB, "fleet_tmux_prefix2.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from own_tmux import kill_own_tmux  # noqa: E402
+sys.path.insert(0, LIB)
+from fleet_tmux_keys import table_key  # noqa: E402
 
 NOTE = "fleet: backtick twice types a literal backtick (#647)"
 
@@ -94,9 +96,10 @@ class Base(unittest.TestCase):
         return p.stdout.strip()
 
     def keys(self, sock=""):
-        p = subprocess.run(self.tmux_argv(self.sock if sock == "" else sock) + ["list-keys", "-T", "prefix", "`"],
+        # the whole listing: tmux 3.7c prints nothing for any filtered `list-keys -T prefix <key>` (#810)
+        p = subprocess.run(self.tmux_argv(self.sock if sock == "" else sock) + ["list-keys"],
                            env=self.env, capture_output=True, text=True)
-        return " ".join(p.stdout.split()) if p.returncode == 0 else ""
+        return table_key(p.stdout, "prefix", "`") if p.returncode == 0 else ""
 
     def opt(self, *scope, name="prefix2", sock=""):
         return self.tm("show-options", *scope, "-qv", name, sock=sock)
@@ -190,6 +193,20 @@ class Dedicated(Base):
 
     def test_no_server_is_a_no_op(self):
         self.assertIn("no fleet tmux server running", self.helper("apply"))
+
+
+class Tmux37c(Dedicated):
+    """Issue #810: tmux 3.7c prints nothing for any filtered `list-keys -T prefix <key>` and exits 0 although the key is
+    bound. Every Dedicated case again with test/stubs/tmux-listkeys-37c first on PATH as tmux, which gives that output
+    shape on any tmux: a backtick the human bound stays theirs, and the kit still sees its own send-prefix -2."""
+
+    def setUp(self):
+        super().setUp()
+        bindir = os.path.join(self.tmp, "shim")
+        os.makedirs(bindir)
+        os.symlink(os.path.join(ROOT, "test", "stubs", "tmux-listkeys-37c"), os.path.join(bindir, "tmux"))
+        self.env.update(PATH=bindir + os.pathsep + self.env.get("PATH", ""),
+                        CZ_REAL_TMUX=shutil.which("tmux") or "tmux")
 
 
 class Shared(Base):

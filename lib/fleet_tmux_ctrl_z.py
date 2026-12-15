@@ -27,6 +27,8 @@ import os
 import subprocess
 import sys
 
+from fleet_tmux_keys import table_key  # the whole-listing reader (#809, #810)
+
 KEY = "C-z"
 BLOCK = "block"
 OFF = "off"
@@ -93,18 +95,6 @@ class Server:
                 # that run read prefix C-z as unbound too, so it wrote an empty -was over stock suspend-client
                 was = STOCK
         return root, pfx, mark, mark_p, was
-
-
-def table_key(listing, table, key):
-    """The line of LISTING (tmux list-keys output) that binds KEY in TABLE, whitespace folded, or ""."""
-    for raw in listing.splitlines():
-        words = raw.split()
-        if not words or words[0] != "bind-key" or "-T" not in words:
-            continue
-        i = words.index("-T")
-        if words[i + 1:i + 3] == [table, key]:
-            return " ".join(words)
-    return ""
 
 
 def adopt(root, pfx):

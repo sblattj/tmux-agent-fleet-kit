@@ -24,6 +24,8 @@ FLEET = os.path.join(ROOT, "bin", "fleet")
 HELPER = os.path.join(LIB, "fleet_tmux_ctrl_z.py")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from own_tmux import kill_own_tmux  # noqa: E402
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+from fleet_tmux_keys import table_key  # noqa: E402
 
 ROOT_LINE = "bind-key -T root C-z display-message \"Ctrl+Z is off (prefix + Ctrl+Z sends it)\""
 PREFIX_LINE = "bind-key -T prefix C-z send-keys C-z"
@@ -35,12 +37,9 @@ SHIM = os.path.join(ROOT, "test", "stubs", "tmux-listkeys-37c")
 
 def table_line(listing, table, key="C-z"):
     """The line of a whole `list-keys` listing that binds KEY in TABLE, whitespace folded, or "". tmux 3.7c prints
-    nothing for `list-keys -T root C-z` even while C-z is bound (#809), so no read here asks tmux for one key."""
-    for raw in listing.splitlines():
-        w = raw.split()
-        if w[:1] == ["bind-key"] and "-T" in w and w[w.index("-T") + 1:w.index("-T") + 3] == [table, key]:
-            return " ".join(w)
-    return ""
+    nothing for any filtered `list-keys -T <table> <key>` even while the key is bound (#809, #810), so no read here
+    asks tmux for one key; the kit's own reader picks the line."""
+    return table_key(listing, table, key)
 
 
 def wait_for(cond, secs=10.0):

@@ -23,7 +23,8 @@ burn() { sopt @fleet-desk-burn-pane; }
 bgeo() { tm display-message -p -t "$(burn)" "#{$1}"; }
 burn_in_deska() { [ -n "$(burn)" ] && [ "$(bgeo window_id)" = "$(geo DECIDE window_id)" ] && [ "$(bgeo pane_dead)" = 0 ]; }
 route_hidden() { hidden ROUTE && [ "$(geo ROUTE window_name)" = hidden-route ]; }
-key() { tm list-keys -T prefix R 2>/dev/null; }
+# the whole listing: tmux 3.7c prints nothing for any filtered `list-keys -T prefix R` (#810)
+key() { tm list-keys 2>/dev/null | python3 "$ROOT/lib/fleet_tmux_keys.py" prefix R; }
 burn_count() { tm list-panes -a -F '#{pane_dead} #{pane_start_command}' | grep -c "^0 .*burn.sh"; }
 lines() { [ -f "$LOG" ] && grep -c 'enable (' "$LOG" || echo 0; }
 saved_value() { jq -r '.layout // ""' "$SAVED" 2>/dev/null; }
