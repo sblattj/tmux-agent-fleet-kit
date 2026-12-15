@@ -75,7 +75,10 @@ ALERT_REASONS = {
     "client": "keys from a terminal that is no person's",
     "turn": "a send with no turn the info pane recorded",
     "caller": "a send run --from-info-pane by something other than the info pane",
+    "read": "a tmux read its key check needs failed or timed out twice in a row",
 }
+# issue #811: the cause an alert row keeps (`why`), a fixed token, never text from a hook's command
+WHY = re.compile(r"[a-z][a-z-]{0,39}")
 ALERT_QUIET = 60  # seconds: one DECIDE line per reason in this long; every alert still gets its row
 DRAFT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 
@@ -106,14 +109,14 @@ def install_hooks(tm=own_tmux):
     """Put the kit's key-injection and tamper hooks on the server, at their own array index so the human's hooks
     stay. A tamper mark left by an earlier tmux command that set the kit's own options is cleared first, with the
     option watcher off for that one step, so reopening the info pane is the way back."""
-    ok = True
-    tm("set-hook", "-gu", "after-set-option[%d]" % HOOK_INDEX)
-    tm("set-option", "-gu", TAMPER)
+    # Issue #811: one tmux command list. The server runs it with no other client's command in between, so an info
+    # pane already open never reads the option watcher missing while this one clears the tamper mark.
+    args = ["set-hook", "-gu", "after-set-option[%d]" % HOOK_INDEX, ";", "set-option", "-gu", TAMPER]
     for h in HOOKS:
-        ok = tm("set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), HOOK_COMMAND) is not None and ok
+        args += [";", "set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), HOOK_COMMAND]
     for h, cmd in WATCH_HOOKS:
-        ok = tm("set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), cmd) is not None and ok
-    return ok
+        args += [";", "set-hook", "-g", "%s[%d]" % (h, HOOK_INDEX), cmd]
+    return tm(*args) is not None
 
 
 def counter(tm, pane):
@@ -134,7 +137,14 @@ def _hook_lines(out):
 
 
 def hooks_ok(tm, pane):
-    """(ok, why): the kit's hooks are on globally, no session, window or pane hook of the same name hides them, and
+    """(ok, why): see hooks_state."""
+    kind, why = hooks_state(tm, pane)
+    return kind is None, why
+
+
+def hooks_state(tm, pane):
+    """(kind, why), kind None when all is well, else 'read' (show-hooks -g failed or timed out), 'missing', 'hidden'
+    or 'foreign' (issue #811). The checks: the kit's hooks are on globally, no session, window or pane hook of the same name hides them, and
     no other hook on any scope runs a command that can put keys into a pane or touch the kit's own options (issue
     #683: commands a hook runs fire no hooks, so the counter can't see them)."""
     scopes = [("-g",), ("-t", pane), ("-w", "-t", pane), ("-p", "-t", pane), ("-gw",)]
@@ -143,21 +153,21 @@ def hooks_ok(tm, pane):
         out = tm("show-hooks", *scope)
         if out is None:
             if i == 0:
-                return False, "the tmux hooks can't be read"
+                return "read", "the tmux hooks can't be read"
             continue
         lines = list(_hook_lines(out))
         for h in kit:
             mine = [(n, x, c) for n, x, c in lines if n == h]
             if i == 0 and not any(x == str(HOOK_INDEX) and (COUNTER in c or TAMPER in c) for n, x, c in mine):
-                return False, "the kit's %s hook is not on the tmux server" % h
+                return "missing", "the kit's %s hook is not on the tmux server" % h
             if i and mine and not any(COUNTER in c or TAMPER in c for n, x, c in mine):
-                return False, "a %s hook set on a session, window or pane hides the kit's" % h
+                return "hidden", "a %s hook set on a session, window or pane hides the kit's" % h
         for n, x, c in lines:
             if x == str(HOOK_INDEX) and n in kit:
                 continue
             if INJECTING.search(c):
-                return False, "the tmux hook %s[%s] runs a command that can put keys into a pane" % (n, x)
-    return True, ""
+                return "foreign", "the tmux hook %s[%s] runs a command that can put keys into a pane" % (n, x)
+    return None, ""
 
 
 def typeable_prefix(tm):
@@ -171,13 +181,32 @@ def typeable_prefix(tm):
 
 def mark_now(tm, pane):
     """The pane's key mark: its key counter, the server's tamper mark and the two prefix keys, or None when the
-    kit's hooks are off, a foreign hook can inject keys, or a tmux command set the kit's own options."""
-    c = counter(tm, pane)
+    kit's hooks are off, a foreign hook can inject keys, a tmux command set the kit's own options, or a read failed."""
+    return mark_state(tm, pane)[0]
+
+
+def mark_state(tm, pane):
+    """(mark, code, why) from one set of reads (issue #811). With a mark, code and why are None. Without one, code is
+    'read' when a tmux read failed or timed out (the pane re-reads before it alerts), 'tamper' or 'hooks' for a real
+    problem, and why is a fixed cause token for the alert row."""
+    out = tm("show-options", "-p", "-q", "-v", "-t", pane, COUNTER)
+    if out is None:
+        return None, "read", "read-counter"
+    c = out.strip() or "0"
     t = tm("show-options", "-g", "-q", "-v", TAMPER)
-    if c is None or t is None or "o" in t.strip() or not hooks_ok(tm, pane)[0]:
-        return None
+    if t is None:
+        return None, "read", "read-tamper"
+    if "o" in t.strip():
+        return None, "tamper", "tamper-set"
+    if not c.isdigit():
+        return None, "tamper", "counter-not-a-number"
+    kind, _ = hooks_state(tm, pane)
+    if kind == "read":
+        return None, "read", "read-hooks"
+    if kind:
+        return None, "hooks", "hook-" + kind
     prefixes = [(tm("show-options", "-g", "-q", "-v", o) or "").strip() for o in ("prefix", "prefix2")]
-    return "|".join([c, t.strip()] + prefixes)
+    return "|".join([c, t.strip()] + prefixes), None, None
 
 
 def no_mark_why(tm, pane):
@@ -186,7 +215,10 @@ def no_mark_why(tm, pane):
     ok, why = hooks_ok(tm, pane)
     if not ok:
         return why
-    if "o" in (tm("show-options", "-g", "-q", "-v", TAMPER) or ""):
+    t = tm("show-options", "-g", "-q", "-v", TAMPER)
+    if t is None:
+        return "the info pane's tamper mark can't be read"
+    if "o" in t:
         return "a tmux command set the info pane's key counters"
     if counter(tm, pane) is None:
         return "the info pane's key counter can't be read"
@@ -362,8 +394,10 @@ def _client_is_human(pid, table):
 def require_keys(tm, pane, mark, typed_at):
     """Refused unless the human's own attached client typed into `pane` when the turn was entered (typed_at) and no
     tmux command put keys there since `mark` was read."""
-    ok, why = hooks_ok(tm, pane)
-    if not ok:
+    kind, why = hooks_state(tm, pane)
+    if kind == "read":  # issue #811: still refused, but a failed read is not a missing or foreign hook
+        raise Refused(why + "; type it again in a second", "read")
+    if kind:
         raise Refused(why + ("; remove that hook" if "runs a command" in why else "; reopen the info pane (it puts "
                                                                                      "them back)"), "hooks")
     t = (tm("show-options", "-g", "-q", "-v", TAMPER) or "").strip()
@@ -480,9 +514,10 @@ def notify_decide(text, key):
         return False
 
 
-def alert(path, code, draft=None, source="pane", notify=None, now=None):
+def alert(path, code, draft=None, source="pane", notify=None, now=None, why=None):
     """Append one alert row (the pane shows its red banner for each new row) and send DECIDE one line, at most one
-    per reason in ALERT_QUIET seconds. Returns the row. Never raises."""
+    per reason in ALERT_QUIET seconds. `why` is a fixed cause token kept in the row (issue #811); anything else is
+    dropped. Returns the row. Never raises."""
     if code not in ALERT_REASONS:
         code = "keys"
     draft = draft if isinstance(draft, str) and DRAFT_ID.fullmatch(draft) else None
@@ -491,7 +526,8 @@ def alert(path, code, draft=None, source="pane", notify=None, now=None):
     quiet = any(r.get("code") == code and r.get("told") and
                 isinstance(r.get("t"), (int, float)) and 0 <= now - r["t"] < ALERT_QUIET for r in rows[-50:])
     row = {"id": "ia-" + uuid.uuid4().hex[:16], "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-           "t": now, "code": code, "draft": draft, "source": source, "told": False}
+           "t": now, "code": code, "draft": draft, "source": source, "told": False,
+           "why": why if isinstance(why, str) and WHY.fullmatch(why) else None}
     if not quiet:
         try:
             row["told"] = bool((notify or notify_decide)(alert_text(code, draft), row["id"]))

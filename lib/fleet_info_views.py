@@ -679,7 +679,7 @@ class OutboxView(PlainView):
 
     # ---- keys
     def idle(self, st, input_waiting):
-        """Read the pane's key mark (ips.mark_now: the key counter, the tamper mark, the prefix keys) while no key
+        """Read the pane's key mark (ips.mark_state: the key counter, the tamper mark, the prefix keys) while no key
         waits (issue #683): the mark a prompt opened later starts from. A tmux command that puts keys in moves the
         counter before the keys can be read, so a read with keys waiting is dropped."""
         sub = self.sub(st)
@@ -690,24 +690,31 @@ class OutboxView(PlainView):
             return
         sub["sampledAt"] = now
         import fleet_info_pane_send as ips
-        value = ips.mark_now(self.tmux, "{pane}")
-        # None (a hook that can inject keys, the kit's own options set): no mark, so : can't open a prompt
+        value, cause, why = ips.mark_state(self.tmux, "{pane}")
+        # None (a hook that can inject keys, the kit's own options set, a failed read): no mark, so : can't open a
+        # prompt
         if value is None or not input_waiting():
             sub["keysIdle"] = value
         # Q989: the red alert for what the pane itself sees while nobody types a send: the mark lost (a foreign hook
         # that can type, the kit's hooks gone, its key options set) or the key counter moved (keys a tmux command
         # put in). Once per change, never per tick.
-        last, sub["lastMark"] = sub["lastMark"], value
+        last = sub["lastMark"]
+        if value is None and cause == "read" and not sub.get("readRetry"):
+            # issue #811: a tmux read failed or timed out. The mark is dropped above; the last good one stays, so the
+            # next sample re-reads and still sees a counter that moved meanwhile. A second failure in a row alerts.
+            sub["readRetry"] = True
+            return
+        sub["readRetry"] = False
+        sub["lastMark"] = value
         code = None
         if value is None and last is not None:
-            t = self.tmux("show-options", "-g", "-q", "-v", ips.TAMPER) or ""
-            code = "tamper" if "o" in t else "hooks"
+            code = cause or "hooks"
         elif value is not None and last not in (None, "unset") and value.split("|")[0] != last.split("|")[0]:
-            code = "keys"
+            code, why = "keys", None
         if code:
-            self.raise_alert(code, (sub.get("card") or {}).get("id"))
+            self.raise_alert(code, (sub.get("card") or {}).get("id"), why)
 
-    def raise_alert(self, code, draft=None):
+    def raise_alert(self, code, draft=None, why=None):
         """One alert row (the pane's banner) and its DECIDE line, sent off the key loop."""
         import threading
         import fleet_outbox as ob
@@ -716,7 +723,7 @@ class OutboxView(PlainView):
         def notify(text, key):
             threading.Thread(target=ips.notify_decide, args=(text, key), daemon=True).start()
             return True
-        return ips.alert(ips.alerts_path(ob.ODIR), code, draft, "pane", notify=self.notify or notify)
+        return ips.alert(ips.alerts_path(ob.ODIR), code, draft, "pane", notify=self.notify or notify, why=why)
 
     def key(self, token, st, m, run):
         sub = self.sub(st)

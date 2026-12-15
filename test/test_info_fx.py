@@ -189,15 +189,15 @@ class Refusals(unittest.TestCase):
         return str(e.exception)
 
     def test_each_coded_refusal_raises_an_alert(self):
-        for code in ("keys", "hooks", "tamper", "client", "turn", "caller"):
+        for code in ("keys", "hooks", "tamper", "client", "turn", "caller", "read"):
             msg = self.refuse(code)
             self.assertIn("refused from the info pane", msg)
             self.assertEqual(ips.read_alerts(self.path)[-1]["code"], code)
             self.assertEqual(ips.read_alerts(self.path)[-1]["source"], "command")
-        self.assertEqual(len(ips.read_alerts(self.path)), 6)
-        self.assertEqual(len(self.sent), 6)
+        self.assertEqual(len(ips.read_alerts(self.path)), 7)
+        self.assertEqual(len(self.sent), 7)
         self.assertTrue(all("secret" not in s and "send-keys" not in s for s in self.sent), self.sent)
-        print("PASS each of the six refusal codes writes an alert row and one DECIDE line, with none of its text")
+        print("PASS each of the seven refusal codes writes an alert row and one DECIDE line, with none of its text")
 
     def test_a_plain_refusal_raises_none(self):
         self.refuse(None)
@@ -259,8 +259,8 @@ class ViewTriggers(unittest.TestCase):
         self.path = ips.alerts_path(ob.ODIR)
         if os.path.exists(self.path):
             os.remove(self.path)
-        saved = ips.mark_now
-        self.addCleanup(setattr, ips, "mark_now", saved)
+        saved = ips.mark_state
+        self.addCleanup(setattr, ips, "mark_state", saved)
 
     def notify(self, text, key):
         self.sent.append(text)
@@ -299,7 +299,8 @@ class ViewTriggers(unittest.TestCase):
 
     def test_the_mark_going_bad_or_the_count_moving_raises_one_alert_per_change(self):
         seq = iter(["1|t|C-b|None", "1|t|C-b|None", "2|t|C-b|None", None, None, "2|th|C-b|None", "2|th|C-b|None"])
-        ips.mark_now = lambda tm, pane: next(seq)
+        ips.mark_state = lambda tm, pane: (lambda v: (v, None, None) if v else (None, "hooks", "hook-missing"))(
+            next(seq))  # issue #811: a real missing hook still alerts on its own tick
         for _ in range(7):
             self.view.sub(self.st)["sampledAt"] = None
             self.view.idle(self.st, lambda: False)
@@ -342,7 +343,7 @@ class ViewTriggers(unittest.TestCase):
 
     def test_a_tick_inside_a_second_calls_no_tmux(self):
         n = []
-        ips.mark_now = lambda tm, pane: n.append(1) or "1|t|C-b|None"
+        ips.mark_state = lambda tm, pane: n.append(1) or ("1|t|C-b|None", None, None)
         for _ in range(5):
             self.view.idle(self.st, lambda: False)
         self.assertEqual(len(n), 1)
