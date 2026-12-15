@@ -217,6 +217,9 @@ acp_said() { # name fails-before: when this case added a FAIL, print $out, the l
   printf '  launcher output: %s\n' "$out"
   sed 's/^/  host.log: /' "$FLEET_STATE/acp/$1.host.log" 2>/dev/null
   printf '  status.json: %s\n' "$(cat "$FLEET_STATE/acp/$1.status.json" 2>/dev/null)"
+  # issue #568: the ask rows these cases count, so a missing or shifted A<n> shows which lane filed what
+  sed 's/^/  auth-log.jsonl: /' "$FLEET_STATE/auth/auth-log.jsonl" 2>/dev/null
+  sed 's/^/  inbox AUTH.jsonl: /' "$FLEET_STATE/inbox/AUTH.jsonl" 2>/dev/null
 }
 
 kill_lane_pane() {
