@@ -862,10 +862,9 @@ def check_tmux_socket():
 
 def claude_settings_paths():
     """The user and managed Claude settings files every lane inherits."""
-    cfg = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude")
-    return [os.path.join(cfg, "settings.json"), os.path.join(cfg, "settings.local.json"),
-            os.environ.get("FLEET_CLAUDE_MANAGED_SETTINGS")
-            or "/Library/Application Support/ClaudeCode/managed-settings.json"]
+    sys.path.insert(0, HERE)
+    import fleet_role_guard  # one list with fleet_role_guard.py waiver, which adds the repo scopes (#370)
+    return fleet_role_guard.user_scopes(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(home(), ".claude"))
 
 
 def check_rm_waiver():

@@ -693,6 +693,15 @@ resume_dialog = "off"   # full (default) | off
 - `off`: nothing is pressed. `fleet tick` prints a `WARN NAME: pane %N sits on Claude's resume-size dialog` line for each pane on it (with the setting on too, while it is there), a launch proof stops with a message to pick 2, and `fleet desks restart` FAILS (`ROLE-CURRENT FAIL`) instead of saying done.
 - By hand: `fleet resume-dialog status`, `fleet resume-dialog shows NAME` (exit 0 when it is up), `fleet resume-dialog answer NAME`.
 
+### Claude approval dialog
+
+Bypass mode skips Claude's "Do you want to proceed?" dialog for a Bash command Claude can't parse, or a dangerous `rm`, only while `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` stays in force. A deny or ask rule on Bash, Edit or Read in any settings scope the lane loads (a repo's `Read(./.env)` deny is enough), `blockReadsOutsideWorkingDirectories` or a PermissionRequest hook turns it off (#370). The rm-dialog gate (#373) denies most trigger shapes first; this is the backstop:
+
+- The launcher warns `NAME can stop on an approval dialog` when a scope breaks the waiver, drops `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT` from the lane (so the dialog keeps Claude's 2-minute auto-block) and denies `EnterPlanMode`, whose plan approval nobody would answer.
+- `fleet tick` prints `WARN approval dialog NAME (pane %N, seen Ns): ...` per lane on it, and ROUTE gets one `APPROVAL-DIALOG` line per episode (after 30 s with no countdown, 180 s with one), from `fleet tick` or the schedule's `--hooks-only` job. Tick never sends a key.
+- `fleet approval-decline NAME` (ROUTE or you) sends Escape, never Yes, and messages the lane to rewrite the command, since Escape interrupts its turn.
+- It sees only that dialog: an explicit ask rule's prompt for another tool, or an MCP tool waiting on input, is not detected.
+
 ### Claude usage limit
 
 A Claude session that hits its usage limit ends the turn, pauses its goal and can open a "What do you want to do?" dialog (#378). The first line typed into that dialog is lost. With one line at the top of roles.toml the kit gets every stopped lane and desk going again:

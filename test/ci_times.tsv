@@ -516,3 +516,4 @@ test_resume_size_dialog.py	0.5
 test_resume_size_dialog_tmux.sh	210.0
 test_kiro_rearm_queued.py	29.5
 test_privacy_ignored.sh	2.5
+test_approval_dialog.py	40.0

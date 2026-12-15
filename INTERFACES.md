@@ -67,6 +67,9 @@ and `$FLEET_ROUTE` (default `ROUTE`). There is no alias layer: a message goes to
 | FLEET_DECIDE_UNREAD_MIN | `10` | minutes an ask may sit unread in a no-type lane's inbox before `fleet tick` prints `WARN unread: ...` and ROUTE gets one `DECIDE-UNREAD` line (issue #119); fractions allowed |
 | FLEET_REWAKE_MAX | `82800` | seconds DECIDE's inbox doorbell (`fleet_mesh.py rewake`) waits before one quiet re-arm wake; under its hook `timeout` (86400), since a timed-out hook dies silently (issue #119) |
 | FLEET_TICK_NO_UNREAD | unset | `1`: `fleet tick` skips the unread alarm |
+| FLEET_TICK_NO_APPROVAL | unset | `1`: `fleet tick` and `fleet tick --hooks-only` skip the approval-dialog check (issue #370) |
+| FLEET_APPROVAL_DIALOG_MIN | `30` | seconds a Claude approval dialog with no countdown stays on a lane's pane before ROUTE gets its one `APPROVAL-DIALOG` line; one with a countdown waits 180 (issue #370) |
+| FLEET_APPROVAL_DECLINE_SETTLE | `5` | seconds `fleet approval-decline` waits for the dialog to leave the pane after Escape (issue #370) |
 | FLEET_TICK_READONLY | unset | `1`: `fleet tick` skips its two roster-writing passes (the OpenCode session lookup and the parked-desk heal); `fleet overnight` sets it (issue #642) |
 | FLEET_NATIVE_GRACE | `120` | seconds a Claude to Claude `peer_send` waits for the sender's `SendMessage` before the typed fallback |
 | FLEET_NATIVE | `1` | `0` turns the Claude to Claude native route off (every Claude target gets the guarded typed wake) |
@@ -4356,6 +4359,12 @@ fleet schedule ensure            start unless it runs, was stopped or must wait 
 - Env: `FLEET_SCHEDULE_SCALE` shortens every time (tests). `FLEET_SCHEDULE_SPAWN=0` in the environment of `fleet tick` or
   `fleet desks up` keeps them from starting the loop (`schedule: not started (FLEET_SCHEDULE_SPAWN=0)`); `fleet schedule start`
   ignores it.
+
+## fleet approval-decline (lib/fleet_mesh.py, issue #370)
+
+- `fleet_mesh.py approval-tick`: one `WARN approval dialog NAME (pane %N, seen Ns): <reason>; ...` line per live lane whose pane shows Claude's "Do you want to proceed?" dialog (`approval_dialog()`: the title row, a Yes and a No option row and the `Esc to cancel` footer below it, no input box row under the title). Run by `fleet tick` and `fleet tick --hooks-only`. Episode state: `$FLEET_STATE/approval-dialog/NAME.json` (`first`, `reason`, `pane`, `alerted`, `countdown`), dropped once the dialog is gone; `approval-dialog/.lock` serializes the two runners, so ROUTE gets one `APPROVAL-DIALOG` line per episode. Never sends a key.
+- `fleet approval-decline NAME` (ROUTE or the human; `role_guard`): under the pane lock, re-reads the pane, sends Escape only, waits `FLEET_APPROVAL_DECLINE_SETTLE` for the dialog to go, then delivers an `APPROVAL-DECLINED` line to the lane. Exit 0 `OK declined ...`; exit 1 `SKIP NAME: no approval dialog ...` (no key sent) or `FAIL ...`.
+- `fleet_role_guard.py waiver DIR`: lists the waiver breakers in every settings scope a Claude session started in DIR reads (`user_scopes()`: `$FLEET_CLAUDE_HOME`, `$CLAUDE_CONFIG_DIR` or `~/.claude` `settings{,.local}.json` and the managed settings, which `fleet doctor` reads too; plus `.claude/settings{,.local}.json` in DIR and its git root); exit 1 when there is one. The launcher prints a `warn: NAME can stop on an approval dialog` line from it (not for probes).
 
 ## fleet account-dialog (lib/fleet_account_dialog.py, issue #374)
 

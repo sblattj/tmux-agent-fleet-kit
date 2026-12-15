@@ -9,7 +9,8 @@
 #                                     overdue (issue #401) and run the renew command; issue #143), and --no-hooks skips them
 #   fleet tick --hooks-only           (issue #787, the schedule's tick-hooks job every 120 s) only the clock work: the
 #                                     RECHECK of holds on ROUTE, the hooks above (an overdue WARN also goes to ROUTE,
-#                                     once per streak) and the relay restart. No table, no park, nothing else
+#                                     once per streak), the approval-dialog alert (#370) and the relay restart. No
+#                                     table, no park, nothing else
 #   fleet park NAME [--no-compact] [--keep-sides] [--force]   type /compact and wait for the CLI's own compact record in the transcript,
 #                                     then stop the CLI, kill its pane, roster status=parked + resume command;
 #                                     an unconfirmed compact refuses to park (--no-compact skips the compact);
@@ -90,6 +91,10 @@
 # ask (issue #119; FLEET_TICK_NO_UNREAD=1 skips it). Then `WARN wake: NAME has N unread, its typed wake deferred Xm
 # (<why>; latest from F); over FLEET_WAKE_DEFER_WARN_MIN=5` per lane of any CLI whose typed wake has stayed deferred
 # that long (a menu or dialog holds its pane); ROUTE also gets one WAKE-DEFERRED line per deferral (issue #785).
+# Before the stale-mesh and unread lines, `WARN approval dialog NAME (pane %N, seen Ns): <reason>; ...` per live lane
+# whose pane shows Claude's Yes/No approval dialog; ROUTE gets one APPROVAL-DIALOG line per episode, from fleet tick or
+# fleet tick --hooks-only (issue #370; FLEET_TICK_NO_APPROVAL=1 skips it). Tick never sends a key; `fleet
+# approval-decline NAME` sends Escape.
 # ACTION: park = worker AND (goal achieved OR goal stopped > 600 s) AND no unread inbox line under 3600 s old;
 # keep-pr-loop = a worker that would be park but owns a pr-loop whose PR waits on us (issue #115; never parked by
 # tick or cleanup, and fleet park refuses it without --force); keep-shell = a claude worker that would be park but has a
@@ -881,6 +886,21 @@ def unread_lines():
     return [ln for ln in out.splitlines() if ln.startswith(("WARN unread: ", "WARN wake: "))]
 
 
+def approval_lines():
+    """Issue #370: 'WARN approval dialog NAME ...' per live lane whose pane shows Claude's Yes/No approval dialog
+    (fleet_mesh.py approval-tick, which also tells ROUTE once per episode). Read-only toward panes.
+    FLEET_TICK_NO_APPROVAL=1 skips it."""
+    lib = os.environ.get("FLEET_KIT_LIB")
+    if not lib or os.environ.get("FLEET_TICK_NO_APPROVAL") == "1":
+        return []
+    try:
+        out = subprocess.run([sys.executable, os.path.join(lib, "fleet_mesh.py"), "approval-tick"], capture_output=True,
+                             text=True, timeout=60).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [ln for ln in out.splitlines() if ln.startswith("WARN approval dialog ")]
+
+
 _SIDES = None
 
 
@@ -1520,8 +1540,11 @@ def cmd_tick(args):
 
 def cmd_tick_hooks(args):
     """Issue #787: `fleet tick --hooks-only`, the schedule's tick-hooks job: the roles.toml hooks with the overdue WARN
-    told to ROUTE (nobody reads the job's output), then the relay restart. No table and no other tick step."""
+    told to ROUTE (nobody reads the job's output), the approval-dialog check (#370), then the relay restart. No table
+    and no other tick step."""
     tick_hooks(args, tell_route=True)
+    for ln in approval_lines():  # issue #370: the APPROVAL-DIALOG alert to ROUTE must not wait on a ROUTE tick
+        print(ln)
     relay_tick(args)
 
 
@@ -1577,6 +1600,8 @@ def cmd_tick_table(args):
     for ln in resume_dialog_lines():
         print(ln)
     for ln in overtaken_lines():
+        print(ln)
+    for ln in approval_lines():
         print(ln)
     for ln in stale_mesh_lines():
         print(ln)
@@ -2266,7 +2291,7 @@ cmd_tick() {
   for a in "$@"; do case $a in --adopt) adopt=--apply ;; --hooks-only) hooks_only=1 ;; *) rest+=("$a") ;; esac; done
   if [ -n "$hooks_only" ]; then
     # issue #787: the schedule's tick-hooks job (lib/fleet_schedule.py, every 120 s). Only the clock work: the RECHECK of
-    # holds on ROUTE, then the tick hooks and the relay restart (pyh tick-hooks). No table, no park, no roster pass;
+    # holds on ROUTE, then the tick hooks, the approval-dialog alert and the relay restart (pyh tick-hooks). No table, no park, no roster pass;
     # the hooks lock and wake.json are the same ones `fleet tick` uses, so the two never wake a desk twice
     [ "${FLEET_TICK_READONLY:-}" = 1 ] || FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_hold_recheck.py" send || flog "tick --hooks-only: hold recheck failed"
     pyh tick-hooks
