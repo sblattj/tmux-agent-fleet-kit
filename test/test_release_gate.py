@@ -117,6 +117,14 @@ def slurp(path):
         return f.read()
 
 
+def slurp_msg(path):
+    """a log for a failure message: a missing one says so, and never hides the assert's own text (refs #807)"""
+    try:
+        return slurp(path)
+    except OSError as e:
+        return f"\n[{path}: {e.strerror}]"
+
+
 class ReleaseGate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="test_release_gate.")
@@ -147,7 +155,7 @@ class ReleaseGate(unittest.TestCase):
                               text=True).stdout.strip()
 
     def env(self, **extra):
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "STUB_"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("FLEET_", "TMUX", "STUB_", "TAFK_GATE_"))}  # no caller gate knobs (#828)
         env.update(FLEET_STATE=self.state, STUB_OUT=self.out,
                    FLEET_RELEASE_GATE_MAC_LEG=self.stubs["mac"], FLEET_RELEASE_GATE_LINUX_LEG=self.stubs["linux"])
         env.update(extra)
@@ -393,7 +401,7 @@ class ReleaseGate(unittest.TestCase):
         lock (the second leg FAILs); the gate's machine pool gives each its own."""
         res = self.two_gates()
         for text, rc, out, logdir, sha in res:
-            self.assertEqual(rc, 0, text + slurp(os.path.join(logdir, "linux.log")))
+            self.assertEqual(rc, 0, text + slurp_msg(os.path.join(logdir, "linux.log")))
             self.assertRegex(text, rf"(?m)^GATE-LEG linux PASS {sha} ")
         machines = sorted(slurp(os.path.join(out, "machine")) for _, _, out, _, _ in res)
         self.assertEqual(machines, ["tafk-gate-ubuntu2604", "tafk-gate-ubuntu2604-2"])
@@ -402,7 +410,7 @@ class ReleaseGate(unittest.TestCase):
     def test_two_gates_on_a_one_machine_pool_queue_instead_of_failing(self):
         res = self.two_gates(TAFK_GATE_MACHINES="1")
         for text, rc, out, logdir, sha in res:
-            self.assertEqual(rc, 0, text + slurp(os.path.join(logdir, "linux.log")))
+            self.assertEqual(rc, 0, text + slurp_msg(os.path.join(logdir, "linux.log")))
             self.assertEqual(slurp(os.path.join(out, "machine")), "tafk-gate-ubuntu2604")
         waited = [l for _, _, _, l, _ in res if "waiting for one of orbstack:tafk-gate-ubuntu2604" in
                   slurp(os.path.join(l, "linux.log"))]

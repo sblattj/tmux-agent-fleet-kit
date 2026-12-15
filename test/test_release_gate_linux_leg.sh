@@ -4,6 +4,10 @@
 # with the last line "GATE-LEG linux PASS <sha> <secs>s", else exit 1 with "GATE-LEG linux FAIL ...".
 # TAFK_GATE_REAL=1 adds one real run of two small test files in the OrbStack machine (a Mac with OrbStack only).
 set -uo pipefail
+# the caller's gate knobs never reach a leg run here (a gate started with TAFK_GATE_MACHINE pinned runs this file in its Mac leg, #828);
+# TAFK_GATE_REAL stays, it turns on the real run at the end
+unset TAFK_GATE_TESTS TAFK_GATE_MACHINE TAFK_GATE_ARCH TAFK_GATE_PARTS TAFK_GATE_JOBS TAFK_GATE_CONCURRENCY TAFK_GATE_TIMEOUT \
+  TAFK_GATE_KEEP_RUN TAFK_GATE_REAP FLEET_TEST_LOCK_ANY
 HERE=$(cd "$(dirname "$0")" && pwd)
 LEG="$HERE/release_gate_linux_leg.sh"
 T=$(mktemp -d "${TMPDIR:-/tmp}/tafk-test-gate-linux.XXXXXX")
