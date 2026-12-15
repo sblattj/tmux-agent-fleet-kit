@@ -77,6 +77,10 @@ class Base(unittest.TestCase):
         with open(os.path.join(self.state, "wake.json"), "w") as f:
             json.dump(doc, f)
 
+    def read_wake(self):
+        with open(os.path.join(self.state, "wake.json")) as f:
+            return json.load(f)
+
     def cost_mode_inbox(self):
         """The report's box: cost mode on, no roles.toml idle_park or wake, INBOX opted in by its roster row."""
         os.environ["FLEET_COST_MODE"] = "on"
@@ -123,7 +127,7 @@ class CronWakeReachesParkedDesk(Base):
         self.assertEqual(self.sent_to(), ["INBOX"])
         # a send to a parked lane reopens it first, so it gets the reopen bound, as the expiry wake does for AUTH
         self.assertEqual(self.sends, [("INBOX", self.hooks.REOPEN_SEND_TIMEOUT)])
-        self.assertIn("INBOX", json.load(open(os.path.join(self.state, "wake.json"))))
+        self.assertIn("INBOX", self.read_wake())
 
     def test_report_case_cost_mode_inbox_parked_without_a_stamp(self):
         self.cost_mode_inbox()
@@ -164,6 +168,37 @@ class CronWakeReachesParkedDesk(Base):
         self.assertEqual(self.run_hooks([desk("auth", "AUTH", status="parked", idleParked=True)]),
                          ["WAKE AUTH (cron:15m, idle 60m, parked: the wake reopens it)"])
 
+    def test_browser_job_session_is_left_down(self):
+        """BROWSER-JOBS has role browse and its idle park stamps it true (lib/fleet_browser_job.py); a job starts it,
+        never a cron wake. Control: a BROWSE desk parked the same way is woken."""
+        self.write_roles('[idle_park]\nbrowse = "15m"\n[wake]\nbrowse = "cron:15m"\n')
+        self.assertEqual(self.run_hooks([desk("browse", "BROWSER-JOBS", status="parked", idleParked=True)]), [])
+        self.assertEqual(self.run_hooks([desk("browse", "BROWSE", status="parked", idleParked=True)]),
+                         ["WAKE BROWSE (cron:15m, idle 60m, parked: the wake reopens it)"])
+
+    def test_failed_reopen_waits_one_interval_before_the_next_try(self):
+        """A reopen that fails must not hold every tick for the reopen bound: the next try waits one interval."""
+        self.write_roles(ROLES_FILE)
+        with open(os.environ["FLEET_TICK_HOOKS_SEND"], "w") as f:
+            f.write('#!/bin/sh\nprintf "%s|%s\\n" "$1" "$2" >> ' + self.sendlog + '\necho "reopen failed" >&2\nexit 1\n')
+        parked = desk("inbox", "INBOX", status="parked", idleParked=True)
+        out = self.run_hooks([parked])
+        self.assertEqual(len(out), 1)
+        self.assertTrue(out[0].startswith("WAKE INBOX failed (") and out[0].endswith("; the next try waits 15m)"), out)
+        self.assertNotIn("INBOX", {k for k in self.read_wake() if k != "_reopen_failed"})
+        os.environ["FLEET_NOW"] = str(NOW + 600)  # 10 min later: no second try
+        self.assertEqual([ln for ln in self.run_hooks([parked]) if ln.startswith("WAKE ")], [])
+        self.assertEqual(self.sent_to(), ["INBOX"])
+        os.environ["FLEET_NOW"] = str(NOW + 960)  # 16 min later: it tries again
+        self.run_hooks([parked])
+        self.assertEqual(self.sent_to(), ["INBOX", "INBOX"])
+        os.chmod(os.environ["FLEET_TICK_HOOKS_SEND"], 0o755)
+        with open(os.environ["FLEET_TICK_HOOKS_SEND"], "w") as f:  # control: once it works the retry stamp goes away
+            f.write('#!/bin/sh\nprintf "%s|%s\\n" "$1" "$2" >> ' + self.sendlog + "\n")
+        os.environ["FLEET_NOW"] = str(NOW + 1920)
+        self.assertEqual(self.run_hooks([parked]), ["WAKE INBOX (cron:15m, idle 92m, parked: the wake reopens it)"])
+        self.assertNotIn("_reopen_failed", self.read_wake())
+
     def test_stopped_desk_is_left_down(self):
         """A live roster row whose pane is gone is stopped, not parked: left alone, as before."""
         self.write_roles(ROLES_FILE)
@@ -192,7 +227,8 @@ else:
 class LifecycleSide(Base):
     def lifecycle(self, roster, what):
         self.write_roster(roster)
-        env = dict(self.env, FLEET_KIT_LIB=LIB, PATH="/usr/bin:/bin", FLEET_COST_MODE=os.environ["FLEET_COST_MODE"])
+        env = dict(self.env, FLEET_KIT_LIB=LIB, PATH="/usr/bin:/bin", FLEET_COST_MODE=os.environ["FLEET_COST_MODE"],
+                   FLEET_NOW=os.environ["FLEET_NOW"])
         p = subprocess.run([sys.executable, "-I", "-c", PYLIB_RUNNER, os.path.join(ROOT, "bin", "fleet-lifecycle"),
                             os.path.join(self.state, "roster.json"), what],
                            env=env, capture_output=True, text=True, timeout=60)
@@ -217,6 +253,27 @@ class LifecycleSide(Base):
     def test_control_desk_without_a_cron_wake_still_parks(self):
         self.write_roles('[idle_park]\nauth = "15m"\n')
         self.assertEqual(json.loads(self.lifecycle({"AUTH": self.live_desk("auth")}, "facts")), {"AUTH": "park"})
+
+    def test_equal_thresholds_a_polling_desk_is_never_marked(self):
+        """What the mark guard costs: with idle_park equal to the cron interval (cost mode's INBOX: 15m and 15m) a
+        desk that runs each wake is woken every interval and never marked, since its last wake is always at least as
+        old as its idle time. Two hours of 5 min ticks, each wake taking a 2 min turn."""
+        import fleet_tick_hooks
+        self.write_roles(ROLES_FILE)
+        row = self.live_desk("inbox", idle=0)
+        actions, wakes = [], 0
+        for i in range(25):
+            now = NOW + 300 * i
+            os.environ["FLEET_NOW"] = str(now)
+            act = json.loads(self.lifecycle({"INBOX": row}, "facts"))["INBOX"]
+            actions.append(act)
+            out = []
+            fleet_tick_hooks.run(lambda: [desk("inbox", "INBOX", lastActive=row["lastActive"])], out.append)
+            if any(ln.startswith("WAKE INBOX (") for ln in out):
+                wakes += 1
+                row = dict(row, lastActive=now + 120)
+        self.assertNotIn("park", actions)
+        self.assertGreaterEqual(wakes, 6)
 
     def test_desks_line_names_a_desk_parked_by_cost_mode_idle_park(self):
         self.cost_mode_inbox()

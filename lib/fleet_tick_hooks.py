@@ -8,8 +8,9 @@ Nothing wakes a lane while ROUTE is not ticking.
   wake cron:D    a live desk lane (route decide auth watch learn browse listen outbox inbox) whose resolved wake is cron:D gets a mesh
                  message when it has been idle at least D AND the last wake this hook sent it is at least D old. A desk
                  parked by idle_park (issue #782: roster idleParked true, or idle_park set for its role now; never a
-                 fleet night park, an off desk or a stopped one) gets it too: the mesh send reopens a parked lane
-                 (lib/fleet_mesh.py deliver), as the expiry wake does for AUTH, so a parked INBOX is not left down. Tick
+                 fleet night park, an off desk, a stopped one or BROWSER-JOBS) gets it too: the mesh send reopens a
+                 parked lane (lib/fleet_mesh.py deliver), as the expiry wake does for AUTH, so a parked INBOX is not
+                 left down; a failed reopen waits D before the next try (wake.json "_reopen_failed" {NAME: iso}). Tick
                  holds back a desk's idle_park mark on the tick its cron wake is due (cron_wake_due)
                  (last wakes: $FLEET_STATE/wake.json {NAME: iso}). Idle = the lane's `lastActive` from
                  bin/fleet-lifecycle facts() (the lane's own session record, now while a turn runs; never the other
@@ -219,6 +220,8 @@ def _idle_parked(f, settings):
     role = f.get("role")
     if f.get("status") != "parked" or f.get("nightParked") or role not in fleet_roles.PARKABLE:
         return False
+    if str(f.get("name") or "").upper() == "BROWSER-JOBS":  # #483: role browse, stamped idle-parked; its jobs start it
+        return False
     stamp = f.get("idleParked")
     if stamp is True:
         return True
@@ -276,13 +279,29 @@ def _cron_wakes(lanes, settings, now, wake, emit):
             _overdue(f, v, d, last, idle, now, emit)
             continue
         parked = f.get("status") == "parked"  # issue #782: the mesh send reopens it first (deliver, reopen --for-message)
+        failed = wake.get("_reopen_failed") if isinstance(wake.get("_reopen_failed"), dict) else {}
+        tried = _epoch(failed.get(name))
+        if parked and tried is not None and 0 <= now - tried < d:
+            # issue #782: a reopen that failed waits one interval before the next try, so a desk that can't come back
+            # doesn't hold every tick for the reopen bound; the overdue WARN still says it is behind
+            _overdue(f, v, d, last, idle, now, emit)
+            continue
         ok, detail = _send(frm, name, WAKE_TEXT % (_src_word(src), v), REOPEN_SEND_TIMEOUT if parked else SEND_TIMEOUT)
         if ok:
             wake[name] = _iso(now)
+            failed.pop(name, None)
+        elif parked:
+            failed[name] = _iso(now)
+        if failed:
+            wake["_reopen_failed"] = failed
+        else:
+            wake.pop("_reopen_failed", None)
+        if ok or parked:
             _write_json(os.path.join(_state(), "wake.json"), wake)
+        if ok:
             emit("WAKE %s (%s, idle %s%s)" % (name, v, _age(idle), ", parked: the wake reopens it" if parked else ""))
         else:
-            emit("WAKE %s failed (%s)" % (name, detail))
+            emit("WAKE %s failed (%s%s)" % (name, detail, "; the next try waits %s" % v[5:] if parked else ""))
             _overdue(f, v, d, last, idle, now, emit)
 
 
