@@ -1249,6 +1249,92 @@ class TabCase(unittest.TestCase):
         tab.close()
 
 
+MAC_APP = "/Applications/%s.app/Contents/MacOS/%s"
+HELIUM, VIVALDI, CHROMIUM = (MAC_APP % (n, n) for n in ("Helium", "Vivaldi", "Chromium"))
+CHROME = MAC_APP % ("Google Chrome", "Google Chrome")
+OPT_VIVALDI = "/opt/browsers/Vivaldi.app/Contents/MacOS/Vivaldi"
+ON_PATH = {"chromium": "/usr/bin/chromium", "google-chrome": "/usr/bin/google-chrome",
+           "google-chrome-stable": "/usr/bin/google-chrome-stable", "vivaldi": "/usr/bin/vivaldi"}
+
+
+class FindBrowserCase(unittest.TestCase):
+    """find_browser (#815): --browser, then FLEET_AUTH_FRESH_BROWSER, then the app CDP_BROWSER_APP names (an app name
+    or a full path), then Helium and Vivaldi, then Chromium, and never Google Chrome. Every path is stubbed: no
+    browser is looked up on the real disk or started."""
+
+    def pick(self, present, explicit="", **env):
+        """find_browser with only `present` (paths, and PATH names from ON_PATH) installed and only `env` set."""
+        present = set(present)
+        isfile = lambda p: p in present or p in {ON_PATH.get(n) for n in present}  # noqa: E731
+        which = lambda c, *a, **k: ON_PATH[c] if c in present and c in ON_PATH else None  # noqa: E731
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(S.os.path, "isfile", side_effect=isfile), \
+                mock.patch.object(S.os, "access", side_effect=lambda p, m: isfile(p)), \
+                mock.patch.object(S.shutil, "which", side_effect=which):
+            return S.find_browser(explicit)
+
+    EVERY = (HELIUM, CHROME, CHROMIUM, VIVALDI, "chromium", "google-chrome")
+
+    def test_cdp_browser_app_vivaldi_wins_over_helium_with_every_browser_present(self):
+        self.assertEqual(self.pick(self.EVERY, CDP_BROWSER_APP="Vivaldi"), VIVALDI)
+
+    def test_cdp_browser_app_as_a_full_path_resolves(self):
+        self.assertEqual(self.pick(self.EVERY + (OPT_VIVALDI,), CDP_BROWSER_APP=OPT_VIVALDI), OPT_VIVALDI)
+
+    def test_cdp_browser_app_as_an_app_bundle_path_resolves_to_its_binary(self):
+        self.assertEqual(self.pick(self.EVERY + (OPT_VIVALDI,), CDP_BROWSER_APP="/opt/browsers/Vivaldi.app"),
+                         OPT_VIVALDI)
+
+    def test_cdp_browser_app_as_a_name_on_path_resolves(self):
+        self.assertEqual(self.pick(("chromium", "vivaldi"), CDP_BROWSER_APP="vivaldi"), "/usr/bin/vivaldi")
+
+    def test_fresh_browser_env_wins_over_cdp_browser_app(self):
+        self.assertEqual(self.pick(self.EVERY, CDP_BROWSER_APP="Vivaldi", FLEET_AUTH_FRESH_BROWSER=CHROMIUM),
+                         CHROMIUM)
+
+    def test_browser_flag_wins_over_both(self):
+        self.assertEqual(self.pick(self.EVERY, HELIUM, CDP_BROWSER_APP="Vivaldi",
+                                   FLEET_AUTH_FRESH_BROWSER=CHROMIUM), HELIUM)
+
+    def test_a_missing_cdp_browser_app_falls_through_to_the_list(self):
+        self.assertEqual(self.pick(self.EVERY, CDP_BROWSER_APP="Brave Browser"), HELIUM)
+
+    def test_default_order_is_helium_then_vivaldi_then_chromium(self):
+        self.assertEqual(self.pick(self.EVERY), HELIUM)
+        self.assertEqual(self.pick((CHROME, CHROMIUM, VIVALDI, "chromium")), VIVALDI)
+        self.assertEqual(self.pick((CHROME, CHROMIUM, "chromium", "google-chrome")), CHROMIUM)
+        self.assertEqual(self.pick(("google-chrome", "chromium")), "/usr/bin/chromium")
+
+    def test_google_chrome_is_never_chosen_from_any_source(self):
+        chrome_only = (CHROME, "google-chrome", "google-chrome-stable")
+        self.assertEqual(self.pick(chrome_only), "")
+        self.assertEqual(self.pick(chrome_only, CDP_BROWSER_APP="Google Chrome"), "")
+        self.assertEqual(self.pick(chrome_only, FLEET_AUTH_FRESH_BROWSER=CHROME), "")
+        self.assertEqual(self.pick(chrome_only, CHROME), "")
+        self.assertEqual(self.pick(chrome_only, "google-chrome-stable"), "")
+        # a Chrome named anywhere is passed over for the next browser, not used
+        self.assertEqual(self.pick(chrome_only + (VIVALDI,), CHROME, CDP_BROWSER_APP="Google Chrome"), VIVALDI)
+
+    def test_a_chrome_only_box_gets_an_error_naming_the_settings(self):
+        o = S.argparse.Namespace(fresh_profile=True, name="github-alice", browser="", headed=False,
+                                 injector_mcp="inj", owner="alice", host="github.com", probe_entry=False)
+        with mock.patch.object(S, "find_browser", return_value=""), \
+                mock.patch.object(S, "injector_argv", return_value=["inj"]), \
+                mock.patch.object(S, "gh_bin", return_value=sys.executable):
+            with self.assertRaises(S.StepError) as cm:
+                S.a_mint(o)
+            res = S.a_check(o)
+        for msg in (str(cm.exception), res["reason"]):
+            for setting in ("--browser", "FLEET_AUTH_FRESH_BROWSER", "CDP_BROWSER_APP", "Google Chrome"):
+                self.assertIn(setting, msg)
+        self.assertFalse(res["ok"])
+
+    def test_help_names_the_order(self):
+        doc = " ".join(S.__doc__.split())
+        self.assertIn("CDP_BROWSER_APP", doc)
+        self.assertIn("never Google Chrome", doc)
+
+
 # What an extension sees of a request from 127.0.0.1, recorded inside its own background page: path, tabId, type.
 RECORDER_JS = r"""(() => {
   self.__fleetSeen = [];

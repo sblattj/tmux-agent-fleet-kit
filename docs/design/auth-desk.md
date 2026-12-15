@@ -142,7 +142,10 @@ A per-owner git-host token (GitHub CLI, one account per owner) that lapses used 
   - `confirm` approves a fresh device code in that browser: it types the code, clicks Continue, then Authorize. It
     fails with a reason when the browser is signed in as anyone else, or when GitHub asks to confirm the password.
   - `mint --fresh-profile --name github-{owner} --injector-mcp CMD` starts a throwaway headless profile of a
-    Chromium-family browser (`--browser`, `FLEET_AUTH_FRESH_BROWSER`, `--headed`). It runs the password injector's
+    Chromium-family browser (`--headed` shows it). The browser is the first that is installed of: `--browser`,
+    `FLEET_AUTH_FRESH_BROWSER`, the app `CDP_BROWSER_APP` names (an app name such as `Vivaldi`, or a path), then
+    Helium, Vivaldi and Chromium (#815). Google Chrome is never used, even when a setting names it; a box with only
+    Chrome gets an error naming those three settings. It runs the password injector's
     MCP server as a child on stdio, pointed at that profile, and signs in with the injector's `login` on entry
     `github-{owner}` and then `fill_totp`. An emailed device code uses `fill_email_code`, and a passkey nudge is
     skipped. It then approves the device code there, and kills the browser and deletes the profile afterwards.

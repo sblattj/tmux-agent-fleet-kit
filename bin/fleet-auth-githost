@@ -9,7 +9,8 @@
         step 2: GitHub's OAuth device flow (gh's own client id), the code approved in the human's CDP browser. Refuses
         when that browser is not signed in as O. A sudo (confirm password) page fails the step: the kit moves on.
   fleet-auth-githost mint --fresh-profile --name ENTRY --injector-mcp "CMD ARGS" [--browser PATH] [--headed] ...
-        step 3: a throwaway browser profile, signed in by the password injector's MCP server over stdio (`login` on
+        step 3: a throwaway browser profile (the browser: --browser, then FLEET_AUTH_FRESH_BROWSER, then the app
+        CDP_BROWSER_APP names, as an app name or a path, then Helium, Vivaldi, Chromium; never Google Chrome), signed in by the password injector's MCP server over stdio (`login` on
         entry ENTRY, then `fill_totp`), then the same device flow there. The profile is deleted afterwards. When the
         entry has no TOTP seed (`list_credentials` -> has_totp, read once; never the seed), the login 2FA page is
         answered with GitHub Mobile instead (#146): one push, the number through `fleet auth number`, a wait of
@@ -62,11 +63,15 @@ DEFAULT_SCOPES = "repo read:org gist workflow read:public_key read:gpg_key"  # t
 # device flow asks for them, whatever --scopes lists, so a custom list can't mint a token short of them (#145).
 KEY_SCOPES = (("read:public_key", ("write:public_key", "admin:public_key")),
               ("read:gpg_key", ("write:gpg_key", "admin:gpg_key")))
+# The fresh profile's browser when --browser, FLEET_AUTH_FRESH_BROWSER and CDP_BROWSER_APP name none that is here (#815).
+# Google Chrome is never one of them, nor used when a setting names it (is_chrome).
 BROWSERS = ("/Applications/Helium.app/Contents/MacOS/Helium",
-            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-            "/Applications/Chromium.app/Contents/MacOS/Chromium",
             "/Applications/Vivaldi.app/Contents/MacOS/Vivaldi",
-            "google-chrome", "chromium", "chromium-browser")
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            "helium", "vivaldi", "vivaldi-stable", "chromium", "chromium-browser")
+BROWSER_SETTINGS = "--browser, FLEET_AUTH_FRESH_BROWSER or CDP_BROWSER_APP"
+NO_BROWSER = ("no browser for the fresh profile: none of Helium, Vivaldi or Chromium is installed (Google Chrome is "
+              "never used); install one, or name one with " + BROWSER_SETTINGS)
 TOKEN_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
 
@@ -542,13 +547,50 @@ def click(tab, texts):
 
 # ---------------------------------------------------------------- browsers
 
-def find_browser(explicit=""):
-    for c in ([explicit] if explicit else []) + [os.environ.get("FLEET_AUTH_FRESH_BROWSER") or ""] + list(BROWSERS):
-        if not c:
-            continue
-        p = c if os.path.isabs(c) else shutil.which(c)
+def app_binary(name):
+    """The executable a browser setting names: a path (an .app bundle -> its Contents/MacOS binary), a macOS app name
+    ("Vivaldi" -> /Applications/Vivaldi.app/Contents/MacOS/Vivaldi, the form CDP_BROWSER_APP takes), or a command on
+    PATH ("chromium"). "" when it names nothing executable here."""
+    name = (name or "").strip()
+    if not name:
+        return ""
+    cands = []
+    if os.path.isabs(name) or name.startswith("~"):
+        p = os.path.expanduser(name).rstrip("/")
+        if p.endswith(".app"):
+            p = os.path.join(p, "Contents", "MacOS", os.path.basename(p)[:-4])
+        cands.append(p)
+    else:
+        app = name[:-4] if name.endswith(".app") else name
+        if "/" not in app:
+            cands.append("/Applications/%s.app/Contents/MacOS/%s" % (app, app))
+        cands.append(shutil.which(name) or "")
+    for p in cands:
         if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return p
+    return ""
+
+
+def is_chrome(path):
+    """Google Chrome, which the fresh profile never uses (#815): the macOS app or a google-chrome* command."""
+    return "Google Chrome" in path or os.path.basename(path).lower().startswith(("google-chrome", "chrome.exe"))
+
+
+def find_browser(explicit=""):
+    """The fresh profile's browser (#815): --browser, then FLEET_AUTH_FRESH_BROWSER, then the app CDP_BROWSER_APP
+    names, then BROWSERS (Helium, Vivaldi, Chromium). A setting that names nothing here, or names Google Chrome, is
+    passed over for the next one. "" when none resolves."""
+    settings = (("--browser", explicit), ("FLEET_AUTH_FRESH_BROWSER", os.environ.get("FLEET_AUTH_FRESH_BROWSER")),
+                ("CDP_BROWSER_APP", os.environ.get("CDP_BROWSER_APP")))
+    for where, c in list(settings) + [("", b) for b in BROWSERS]:
+        p = app_binary(c)
+        if not p:
+            continue
+        if is_chrome(p):
+            if where:
+                log("%s names Google Chrome, which the fresh profile never uses; trying the next browser" % where)
+            continue
+        return p
     return ""
 
 
@@ -1230,7 +1272,7 @@ def a_mint(o):
     argv = injector_argv(o)
     binary = find_browser(o.browser)
     if not binary:
-        raise StepError("no Chromium-family browser found for the fresh profile (--browser)")
+        raise StepError(NO_BROWSER)
     br = FreshBrowser(binary, headed=o.headed)
     inj = tab = None
     try:
@@ -1293,7 +1335,7 @@ def a_check(o):
         except StepError as ex:
             res.update(ok=False, reason=str(ex))
         if not res["browser"]:
-            res.update(ok=False, reason="no browser for the fresh profile")
+            res.update(ok=False, reason=NO_BROWSER)
         if not o.name:
             res.update(ok=False, reason="no --name injector entry")
         res["entry"] = o.name
