@@ -1480,6 +1480,10 @@ verified, staged, sent, dropped, stale, delivery-unclear. Config: `$FLEET_OUTBOX
   `unclear`, `copy`, `sent` (for two hours), `old approval, not used`, `not verified`, `texts waiting to be
   combined`, `unreadable`.
   JSON: `{"drafts": [{"id", "number", "version", "card", "state", "until"?, "copied"?, "cardCopied"?, "attempt"?}], "warnings": []}`.
+  `waitsOn` (#824, `waiting` only; the state stays `waiting`): `the human's send N in DECIDE` for a numbered draft, `preview by
+  DECIDE, which numbers its card` for one with no number, plus `; the DECIDE desk runs in pane %N (pid P, cli), which the roster
+  does not register, so its preview is refused: <repair>` while that is so (and a `warnings` line), or `; no live DECIDE session
+  runs (...)`. The text line prints it after the state: `waiting: <waitsOn>`.
   `copied`: the current text was put on the clipboard. `cardCopied`: it was when the card was shown. `attempt`: the unclear or
   running delivery, for `answer --attempt`.
 - `repair-approvals`: removes damaged lines from `approvals.jsonl`, voids the unused approvals of the drafts they touch and
@@ -2133,6 +2137,17 @@ fleet remote attach-line --blink [--read-only] [--ip ADDR]       issue #718: exa
   both down: its own window, named deskB), deskB is tidied to `OK deskB layout: WATCH | LEARN over INBOX`, the
   `--dry-run` deskB lines append ` over INBOX`, and the last line carries ` / INBOX=%N` after LEARN while it runs.
   `fleet desks restart INBOX` works; `fleet tick` counts a missing INBOX as down only once it is opted in.
+- `fleet desks adopt DESK [--pane %N] [--dry-run]` (#824, `lib/fleet_desk_adopt.py`): DESK is DECIDE or OUTBOX (a roster row with
+  mode `desk`). ROUTE or the human only (the role guard refuses the rest; a caller whose own process chain holds a candidate
+  is refused: `a desk never adopts itself`). Candidates: panes tagged `@fleet-desk <role>`, or whose CLI command line holds the
+  row's `session_id`, minus a pane the row already registers. The CLI process is the shallowest descendant of the pane process
+  named claude, codex, opencode, kiro-cli or agy. None: refused, naming `--pane` and `fleet desks restart`; two or more: refused,
+  listing them. Registered already: `already registered`, exit 0. Else it merges `{pid, pane, status: live, adopted: {pid, start,
+  pane, at, by}}` into the row and tags the pane, printing `adopted DESK: pane %N, pid P (cli); ...`. Refusals: stderr
+  `fleet desks adopt DESK: refused: <why>`, exit 1. The outbox caller check and the mesh `_sender` accept an adopted pid only
+  while `adopted.pid` equals the row's pid, its start time is unchanged, and the row's pane is the adopted pane. `fleet tick`
+  prints `WARN <DESK> desk runs in pane %N (pid P, cli), which the roster does not register: ...` per such desk (stderr under
+  `--json`); `fleet doctor install` lists it as kind `desk-pane`, verdict `blocks`. `lib/fleet_desk_adopt.py warn|check DESK [--json]`.
 - Idempotent: a desk whose roster pane is live is left alone (`<NAME> already live (pane %N)`); when all seven are live
   nothing changes (no launch, rename or tag). A dead right desk is relaunched split right of the live left one; a dead
   left desk is split beside the live right one and swapped to the left. The window is renamed `deskA`/`deskB`/`deskC` only

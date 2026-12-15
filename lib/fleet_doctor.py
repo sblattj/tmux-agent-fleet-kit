@@ -33,7 +33,9 @@ One line per kit file the installers place, with a verdict:
             Claude's rm safety prompt (issue #88: any deny/ask rule on Bash, Edit or Read, a PermissionRequest
             hook, or blockReadsOutsideWorkingDirectories), CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT set in a
             settings env block or this shell (the prompt then never times out), or a malformed/non-object
-            antigravity-cli/settings.json that freezes agy lanes at 'Settings Error' on startup
+            antigravity-cli/settings.json that freezes agy lanes at 'Settings Error' on startup, or (desk-pane, issue
+            #824) a DECIDE or OUTBOX desk whose live session runs in a pane the roster does not register, so its
+            outbox previews and its peer_send are refused (fix with fleet desks adopt NAME)
 Items: the Claude Code plugin `fleet` (issue #79: the settings keys in ~/.claude/settings.json that make claude load
 it from this checkout; the kit skills are fleet:<name>), any old kit skill copy or link left in ~/.claude/skills
 (stale: the plugin serves it now), the kit skills in the Antigravity config skills dir and antigravity-cli/settings.json
@@ -1381,6 +1383,21 @@ def check_desk_roles():
     return out
 
 
+def check_desk_registration():
+    """Issue #824: a DECIDE or OUTBOX desk whose live session runs in a pane the roster does not register (resumed or
+    started outside fleet desks up): its outbox previews or sends and its peer_send are refused until it is adopted."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    try:
+        import fleet_desk_adopt
+        lines = fleet_desk_adopt.warn_lines()
+    except Exception:  # never break doctor on the check
+        return []
+    roster = os.path.join(state_dir(), "roster.json")
+    return [item("desk-pane", ln.split(None, 2)[1].rstrip(":"), roster, "blocks",
+                 "fleet desks adopt %s" % ln.split(None, 2)[1].rstrip(":"), ln) for ln in lines]
+
+
 def check_desk_doorbell():
     """Issue #663: how each live no-type desk (DECIDE) wakes when an ask lands. Claude has its asyncRewake hook,
     codex and opencode a channel that types nothing; agy and kiro have no background hook, so they get the guarded
@@ -1521,7 +1538,7 @@ def doctor():
         items += check_agy_settings() + check_agy_auth_totp() + check_agy_quota() + check_agy_mesh()
     if cli_in_use("codex")[0]:
         items += check_codex_limit()
-    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_doorbell() + check_whosaid()
+    return items + check_tmux_guard_login() + check_tmux_socket() + check_info_pane() + check_desk_goal() + check_roles() + check_codex_model() + check_desk_roles() + check_desk_registration() + check_desk_doorbell() + check_whosaid()
 
 
 def roles_main(rest):

@@ -2497,6 +2497,11 @@ for name, entry in sorted(m.load_roster().items()):
         m.log("tick: %s row said parked, lane is live: healed" % name)
         print("healed %s: its row said parked, its lane is live" % name)
 PYH
+  # issue #824: a DECIDE or OUTBOX desk session in a pane the roster does not register; stdout, stderr under --json
+  case " ${rest[*]-} " in
+    *" --json "*) FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_desk_adopt.py" warn >&2 || true ;;
+    *) FLEET_STATE=$STATE python3 "$HERE/../lib/fleet_desk_adopt.py" warn || true ;;
+  esac
   # issue #713: a hold on ROUTE (fleet-goal wait --on ROUTE) 2h old, parked lane or not, goes to ROUTE as
   # RECHECK R<n> <lane>: <reason> (<age>), at most once per hold per 2h, all due holds in one message; DECIDE gets one
   # HOLDS-DUE digest line; dead waits (retired, PR merged or closed, blocks all done) are skipped (#781); on stderr, so

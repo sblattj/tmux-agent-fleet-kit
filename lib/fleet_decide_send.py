@@ -441,7 +441,34 @@ def status():
             entry = {"id": mid, "number": None, "state": "unreadable"}
         if entry:
             entries.append(entry)
+    waits_on(entries, warnings)
     return entries, warnings
+
+
+def waits_on(entries, warnings):
+    """Issue #824: say what each waiting draft waits on. One without a card number waits for DECIDE's preview, which
+    only the registered live DECIDE desk can make; when the desk session runs in a pane the roster does not register,
+    say so and name the repair. The desk check runs once, only when such a draft exists, and fails quiet."""
+    name = os.environ.get("FLEET_DECIDE") or "DECIDE"
+    unnumbered = [e for e in entries if e.get("state") == "waiting" and type(e.get("number")) is not int]
+    for e in entries:
+        if e.get("state") == "waiting" and type(e.get("number")) is int:
+            e["waitsOn"] = "the human's send %d in %s" % (e["number"], name)
+    if not unnumbered:
+        return
+    why = "preview by %s, which numbers its card" % name
+    try:
+        import fleet_desk_adopt as adoption
+        state, detail = adoption.decide_state()
+    except Exception:  # never break the list on the desk check
+        state, detail = "unknown", ""
+    if state == "unregistered":
+        why += "; the %s, so its preview is refused: %s" % (detail, adoption.repair_line(name))
+        warnings.append("%s: drafts can't get a card number until it is adopted; %s" % (detail, adoption.repair_line(name)))
+    elif state == "down":
+        why += "; no live %s session runs (%s)" % (name, detail)
+    for e in unnumbered:
+        e["waitsOn"] = why
 
 
 def cmd_status(a):
@@ -453,6 +480,8 @@ def cmd_status(a):
         state = entry["state"] + (", until " + entry["until"] if entry.get("until") else "")
         if entry.get("notSent"):
             state += "; not sent, nothing typed" + (": one retry left" if entry["state"] == "approved" else "")
+        if entry.get("waitsOn"):
+            state += ": " + entry["waitsOn"]
         number = entry["number"] if type(entry["number"]) is int else "-"
         print("%4s  %-30s %s" % (number, plain(entry["id"])[0], state))
     for warning in warnings:

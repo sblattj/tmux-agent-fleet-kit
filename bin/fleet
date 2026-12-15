@@ -74,6 +74,7 @@
 #                                                       tokens, box agents, a night on dry run; read-only (lib/fleet_overnight.py, #642)
 #   fleet desks status   each desk live/down/off + WATCH/LEARN auto (any role)
 #   fleet desks off DESK [--why T] [--yes] | on DESK | off-list   turn one desk off until `on` (lib/fleet_desks_off.py, #268)
+#   fleet desks adopt DESK [--pane %N] [--dry-run]   register a DECIDE or OUTBOX session the roster lost (ROUTE or human, #824)
 #   fleet desks restart DESK [--timeout S] [--no-proof] [--wait] [--dry-run]
 #                                                       restart one desk on its own session, detached, once it is idle;
 #                                                       a desk on itself, or ROUTE on any desk (bin/fleet-desks-restart)

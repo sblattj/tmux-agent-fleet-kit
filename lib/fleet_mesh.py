@@ -5536,7 +5536,10 @@ def _sender(args):
         return s
     if not s:
         raise NotALane("refused: this session is not a fleet lane (its fleet server has no lane name), so it can't "
-                       "send messages or open or answer calls; nothing was written. Do not retry under a made-up name")
+                       "send messages or open or answer calls; nothing was written. Do not retry under a made-up name. "
+                       "If this session is a standing desk the kit lost track of (resumed or started outside fleet "
+                       "desks up), ROUTE or the human (in their own shell) runs `fleet desks adopt <DESK>` to "
+                       "register it")
     roster = load_roster()
     if roster and s not in roster and live_name(s, roster) not in roster:
         raise NotALane("refused: %r is not a lane on the fleet roster, so nothing was written. Do not retry under a "
@@ -7774,6 +7777,23 @@ def schema_error(value, schema, path="arguments"):
     return None
 
 
+def _adopted_identity():
+    """Issue #824: a desk session started without FLEET_NAME (resumed or started outside fleet desks up) that
+    `fleet desks adopt` registered: its MCP server runs under the adopted CLI pid, so it takes that row's name and role.
+    Checked again on each call until found, so an adoption made after the server started counts at the next call."""
+    if os.environ.get("FLEET_NAME") or os.environ.get("FLEET_SIDE"):
+        return
+    try:
+        import fleet_desk_adopt
+        ident = fleet_desk_adopt.identity()
+    except Exception as e:  # never break a tool call on the lookup; the sender check refuses as before
+        log("adopted identity lookup failed: %s" % type(e).__name__)
+        return
+    if ident:
+        os.environ["FLEET_NAME"], os.environ["FLEET_ROLE"] = ident[0], ident[1]
+        log("adopted desk identity: %s (role %s)" % ident)
+
+
 def call_tool(name, args):
     if not isinstance(name, str) or name not in TOOL_MAP:
         return {"content": [{"type": "text", "text": "unknown tool: %s" % name}], "isError": True}
@@ -7783,6 +7803,7 @@ def call_tool(name, args):
     if error:
         return {"content": [{"type": "text", "text": error}], "isError": True}
     try:
+        _adopted_identity()
         _MCP_CALL[0] = True
         try:
             text = TOOL_MAP[name][3](args)

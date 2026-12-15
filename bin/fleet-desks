@@ -20,6 +20,11 @@
 #   fleet desks off DESK [--why TEXT] [--yes] [--no-compact]   turn one desk off until `fleet desks on DESK` (#268):
 #                        it is parked (without the /compact when the desk is busy, #279) and stays down through desks up
 #                        (--reopen too), restore, tick wakes and messages; launches go on without it (lib/fleet_desks_off.py)
+#   fleet desks adopt DESK [--pane %N] [--dry-run]   register the live session of a desk the kit lost track of (resumed
+#                        or started outside desks up, its lane env lost), so outbox previews and peer_send from it pass
+#                        again without a restart (#824): the one pane tagged @fleet-desk <role>, or whose CLI names the
+#                        desk's session id, or --pane. Refuses with two candidates or none, when the desk is registered
+#                        already, and from inside the session it would adopt. ROUTE or the human only (lib/fleet_desk_adopt.py)
 #   fleet desks on DESK [--no-proof]   bring an off desk back on its own session; off-list [--json] lists them
 #   fleet desks restart DESK [--timeout SECS] [--poll SECS] [--no-proof] [--wait] [--dry-run]
 #                        restart one desk on its own session once it is idle, from a detached fleet-bg window; a desk
@@ -249,6 +254,9 @@ if [ "${1:-}" = layout ]; then
   esac
 fi
 case ${1:-} in off|on|off-list) exec env FLEET_STATE="$STATE" python3 "$DESKS_OFF_PY" "$@" ;; esac  # issue #268
+# issue #824: register a desk session the kit lost track of (resumed or started outside desks up); ROUTE or the human
+# (bin/fleet role_guard), and lib/fleet_desk_adopt.py refuses a session adopting itself
+case ${1:-} in adopt) shift; exec env FLEET_STATE="$STATE" FLEET_TMUX_SOCKET="$SOCKET" python3 "$BINDIR/../lib/fleet_desk_adopt.py" adopt "$@" ;; esac
 if [ "${1:-}" = restart ] || [ "${1:-}" = move ]; then  # issue #161 (#660: move); an off desk (#268) comes back only with fleet desks on
   for a in "${@:2}"; do
     ad=$(printf '%s' "$a" | tr a-z A-Z); ! gone "$ad" || die "$(gone_msg "$ad")"

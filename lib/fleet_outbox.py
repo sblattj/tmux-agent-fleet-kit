@@ -166,6 +166,7 @@ import fleet_outbox_dispatch as dispatch  # noqa: E402  who re-checks a draft wh
 import fleet_info_pane_send as ips  # noqa: E402  send N typed in the info pane's view 3 (issue #683)
 import fleet_outbox_tab as tabs  # noqa: E402  the agent's own tab: stage there, read back, send there (issue #711)
 import fleet_outbox_delivered as delivered  # noqa: E402  did the Teams message land: whosaid drafts delivered (#778)
+import fleet_desk_adopt as adoption  # noqa: E402  a desk session the kit lost track of, and its repair (issue #824)
 
 desk.bind(globals())
 
@@ -716,6 +717,7 @@ def _live_lanes(table):
     except (OSError, ValueError, RecursionError):
         return {}, {}, {}
     by_pid, by_pane, desk_pids = {}, {}, {}
+    adopted = ADOPTED[0] = set()
     for name, e in (roster.items() if isinstance(roster, dict) else ()):
         if not isinstance(e, dict) or e.get("status") in GONE:
             continue
@@ -725,9 +727,17 @@ def _live_lanes(table):
             by_pid[pid] = who
             if who[1] in ("decide", "outbox") and _pid_matches_registration(pid, e, table):
                 desk_pids[pid] = e.get("pane")
+            elif who[1] in ("decide", "outbox") and adoption.adoption_ok(e, pid, table) \
+                    and PANE_ID.match(e.get("pane") or "") and e["adopted"].get("pane") == e.get("pane"):
+                # issue #824: `fleet desks adopt` registered this pid; it must still run in the pane adopted with it
+                desk_pids[pid] = e["pane"]
+                adopted.add(pid)
         if (not pid and isinstance(e.get("pane"), str) and PANE_ID.fullmatch(e["pane"])):
             by_pane.setdefault(e["pane"], []).append(who)
     return by_pid, by_pane, desk_pids
+
+
+ADOPTED = [set()]  # the desk pids the last _live_lanes() took on an adoption record (issue #824), not a launch
 
 
 def _pane_lane(pane_pid, rows):
@@ -765,7 +775,8 @@ def resolve_caller_lane():
     who, top = (by_pid[lane], lane) if lane else (None, None)
     if who and who[1] in ("decide", "outbox") and top in desk_pids and desk_pids[top]:
         pane = _pane_proc(chain, table)
-        if not pane or _pane_id(pane, server) != desk_pids[top] or _pane_lane(pane, [who]) != who:
+        if not pane or _pane_id(pane, server) != desk_pids[top] \
+                or (top not in ADOPTED[0] and _pane_lane(pane, [who]) != who):
             return "lane", "the live desk pid is outside its registered launch pane", who[0]
     if not who or (who[1] in ("decide", "outbox") and top not in desk_pids):
         who, top = None, None
@@ -821,7 +832,14 @@ def require_sender(verb):
     except (OSError, subprocess.SubprocessError):
         raise Fail("%s: could not resolve the calling desk" % verb)
     if kind != required:
-        raise Fail("%s: requires the live %s desk (%s)" % (verb, required.upper(), why))
+        raise Fail("%s: requires the live %s desk (%s). %s" % (verb, required.upper(), why, desk_repair(required)))
+
+
+def desk_repair(role):
+    """Issue #824: the refusal names the way out for a desk session the kit lost track of."""
+    name = (os.environ.get("FLEET_DECIDE") or "DECIDE") if role == "decide" else role.upper()
+    return ("If this session is the %s desk (resumed or started outside fleet desks up), %s; `fleet desks adopt %s "
+            "--dry-run` shows the pane it would take" % (name, adoption.repair_line(name), name))
 
 
 # ---- adapter ------------------------------------------------------------------------------------------------
